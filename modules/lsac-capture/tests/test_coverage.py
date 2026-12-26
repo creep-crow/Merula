@@ -207,9 +207,15 @@ class CoverageTests(unittest.TestCase):
             def request(method, path, host=None, origin=None):
                 headers = [f"{method} {path} HTTP/1.0"]
                 if host is not None:
-                    headers.append(f"Host: {host}")
+                    host_values = host if isinstance(host, (list, tuple)) else (host,)
+                    for value in host_values:
+                        headers.append(f"Host: {value}")
                 if origin is not None:
-                    headers.append(f"Origin: {origin}")
+                    origin_values = (
+                        origin if isinstance(origin, (list, tuple)) else (origin,)
+                    )
+                    for value in origin_values:
+                        headers.append(f"Origin: {value}")
                 headers.append("Content-Length: 0")
                 transport = Transport(("\r\n".join(headers) + "\r\n\r\n").encode())
                 server.RequestHandlerClass(transport, ("127.0.0.1", 12345), server)
@@ -218,6 +224,8 @@ class CoverageTests(unittest.TestCase):
                 head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1")
                 return status, head
 
+            valid_host = f"127.0.0.1:{bound_port}"
+            valid_origin = f"http://{valid_host}"
             rebind_host = f"rebind.invalid:{bound_port}"
             for path in ("/state.json", "/", "/index.html"):
                 self.assertEqual(request("GET", path, rebind_host)[0], 403)
@@ -226,6 +234,10 @@ class CoverageTests(unittest.TestCase):
                     request("GET", path, f"127.0.0.1:{bound_port + 1}")[0], 403
                 )
                 self.assertEqual(request("GET", path, "127.0.0.1:0")[0], 403)
+                self.assertEqual(request("GET", path, [valid_host, valid_host])[0], 403)
+                self.assertEqual(
+                    request("GET", path, [valid_host, rebind_host])[0], 403
+                )
 
             self.assertEqual(
                 request("POST", "/scan/stop", rebind_host, f"http://{rebind_host}")[0],
@@ -236,13 +248,38 @@ class CoverageTests(unittest.TestCase):
                 request(
                     "POST",
                     "/scan/stop",
-                    f"127.0.0.1:{bound_port}",
+                    valid_host,
                     "https://remote.invalid",
                 )[0],
                 403,
             )
+            self.assertEqual(request("POST", "/scan/stop", valid_host)[0], 403)
             self.assertEqual(
-                request("POST", "/scan/stop", f"127.0.0.1:{bound_port}")[0], 403
+                request("POST", "/scan/stop", [valid_host, valid_host], valid_origin)[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                request("POST", "/scan/stop", [valid_host, rebind_host], valid_origin)[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                request("POST", "/scan/stop", valid_host, [valid_origin, valid_origin])[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                request(
+                    "POST",
+                    "/scan/stop",
+                    valid_host,
+                    [valid_origin, "https://remote.invalid"],
+                )[0],
+                403,
             )
             self.assertFalse((capture / "FINISH.json").exists())
 

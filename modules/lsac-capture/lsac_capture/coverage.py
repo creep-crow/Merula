@@ -664,15 +664,25 @@ def serve(observer, port, closed_idle_seconds=60):
 
     class Handler(BaseHTTPRequestHandler):
         def local_host(self):
-            return self.headers.get("Host") in (
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) != 1:
+                return None
+            host = hosts[0].strip().lower()
+            if host not in (
                 "127.0.0.1:" + str(self.server.server_port),
                 "localhost:" + str(self.server.server_port),
-            )
+            ):
+                return None
+            return host
 
         def do_POST(self):
-            if not self.local_host() or self.headers.get(
-                "Origin"
-            ) != "http://" + self.headers.get("Host", ""):
+            host = self.local_host()
+            origins = self.headers.get_all("Origin") or []
+            if (
+                host is None
+                or len(origins) != 1
+                or origins[0].strip().lower() != "http://" + host
+            ):
                 self.send_error(403)
                 return
             if self.path not in ("/scan/start", "/scan/stop"):
