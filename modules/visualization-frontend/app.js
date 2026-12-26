@@ -14,7 +14,7 @@ import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
-import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
+import {createViewProjector,projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
 import {FrontendDiagnostics} from './diagnostics.js';
 import {uiReady,t} from './i18n.js';
@@ -29,6 +29,8 @@ const navigation=new Navigation(),heading=new VisualHeading(),forecast=new Navig
 let demoTick=0,spaceScale=null;
 let scenario='turn',manualUntil=0,lastNavigation=0,gridOffset=[0,0,0],lastHeadingYaw=0,lastHeadingPitch=0,lastRollSeq=-1;
 let listenerHidden=[],lastListenerOcclusion=-Infinity;
+const lastOcclusion={yaw:NaN,tilt:NaN,zoom:NaN,aspect:NaN,followYaw:NaN,followPitch:NaN,followRoll:NaN,listenerHeight:NaN};
+const navDomCache={headingStatusText:undefined,flowStatusText:undefined,flowResult:null,flowCoop:undefined,flowScene:undefined,flowObserver:undefined,flowConf:undefined,flowPred:undefined,flowDataset:undefined,energyStatusText:undefined,energyStatusTitle:undefined,patternHidden:undefined,patternStatusText:undefined,patternResult:null,patternVisible:undefined,patternDataset:undefined,headingNoteText:undefined,relocations:undefined,estimateResult:null,estimateYaw:NaN,estimatePitch:NaN,predNull:undefined,predPose:undefined,predFlow:undefined,predActive:undefined,predExitAfterMs:undefined,predFadeOutMs:undefined,predPoseAgeMs:undefined,predFlowAgeMs:undefined,estimateDataset:undefined};
 const stats={estimate:[],cpu:[],gpu:[]},record=(name,value)=>{stats[name].push(value);if(stats[name].length>600)stats[name].shift();};
 const $ = id => document.getElementById(id);
 let channelIds = ['FL','FR','C','LFE','SL','SR','BL','BR','TFL','TFR','TBL','TBR'];
@@ -428,17 +430,22 @@ if(gl){
   for(const [name,size,offset]of [['p',2,0],['color',4,2],['size',1,6]]){const loc=gl.getAttribLocation(program,name);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,28,offset*4);}
   pointMode=gl.getUniformLocation(program,'points');cloudTime=gl.getUniformLocation(program,'clock');gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
 }else $('fallback').hidden=false;
-function project(p){return projectViewPoint(p,state,canvas.width/canvas.height);}
-function vertex(p,color,size=1){const q=project(p),i=vertexCount*7;if(i+7>vertices.length)return;vertices.set([q[0],q[1],...color,size],i);vertexCount++;return q;}
-function line(a,b,color){vertex(a,color);vertex(b,color);}
+let frameProject=null,camCy=1,camSy=0,camCx=1,camSx=0,camScale=.69,camScaleX=.69;
+const tintScratch=[0,0,0],ringPrev=[0,0,0],ringCurr=[0,0,0],sparkPoint=[0,0,0],burstPoint=[0,0,0];
+const cloudPuffPool=Array.from({length:192},()=>({x:0,y:0,depth:0,energy:0,size:0,opacity:0,r:0,g:0,b:0}));
+function project(p){return frameProject?frameProject(p):projectViewPoint(p,state,canvas.width/canvas.height);}
+function vertex(p,r,g,b,a,size=1){const i=vertexCount*7;if(i+7>vertices.length)return;const x=p[0],y=p[1],z=p[2],xx=x*camCy+z*camSy,zz=-x*camSy+z*camCy,yy=y*camCx-zz*camSx,depth=-y*camSx-zz*camCx,persp=3.9/Math.max(.5,3.9+depth);vertices[i]=xx*camScaleX*persp;vertices[i+1]=yy*camScale*persp;vertices[i+2]=r;vertices[i+3]=g;vertices[i+4]=b;vertices[i+5]=a;vertices[i+6]=size;vertexCount++;}
+function vertexScreen(x,y,r,g,b,a,size=1){const i=vertexCount*7;if(i+7>vertices.length)return;vertices[i]=x;vertices[i+1]=y;vertices[i+2]=r;vertices[i+3]=g;vertices[i+4]=b;vertices[i+5]=a;vertices[i+6]=size;vertexCount++;}
+function vertexPick(p,r,g,b,a,size=1){const i=vertexCount*7;if(i+7>vertices.length)return;const x=p[0],y=p[1],z=p[2],xx=x*camCy+z*camSy,zz=-x*camSy+z*camCy,yy=y*camCx-zz*camSx,depth=-y*camSx-zz*camCx,persp=3.9/Math.max(.5,3.9+depth),sx=xx*camScaleX*persp,sy=yy*camScale*persp;vertices[i]=sx;vertices[i+1]=sy;vertices[i+2]=r;vertices[i+3]=g;vertices[i+4]=b;vertices[i+5]=a;vertices[i+6]=size;vertexCount++;return [sx,sy,depth];}
+function line(a,b,r,g,bCol,alpha){vertex(a,r,g,bCol,alpha);vertex(b,r,g,bCol,alpha);}
 function flush(points){gl.uniform1i(pointMode,points==='cloud'?2:points===true?1:0);gl.bufferSubData(gl.ARRAY_BUFFER,0,vertices.subarray(0,vertexCount*7));gl.drawArrays(points==='triangles'?gl.TRIANGLES:points?gl.POINTS:gl.LINES,0,vertexCount);vertexCount=0;}
-function tint(db){const t=clamp((db+60)/60),a=t<.6?[.08,.22,.29]:[.16,.64,.60],b=t<.6?[.16,.64,.60]:[.94,.82,.52],f=t<.6?t/.6:(t-.6)/.4;return a.map((v,i)=>v+(b[i]-v)*f);}
+function tintInto(db,out){const t=clamp((db+60)/60),low=t<.6,f=low?t/.6:(t-.6)/.4;const ar=low?.08:.16,ag=low?.22:.64,ab=low?.29:.60,br=low?.16:.94,bg=low?.64:.82,bb=low?.60:.52;out[0]=ar+(br-ar)*f;out[1]=ag+(bg-ag)*f;out[2]=ab+(bb-ab)*f;}
 function positionAt(v,now){const p=v.object.spatial.position;if(!p)return null;const f=clamp((now-v.seen)/v.interval);return mapPosition(v.from?v.from.map((x,i)=>x+(p[i]-x)*f):p,spaceScale);}
-function ring(p,r,alpha,color=[.32,.83,.72]){const n=norm(p)>1e-6?unit(p):[-Math.sin(state.yaw)*Math.cos(state.tilt),Math.sin(state.tilt),Math.cos(state.yaw)*Math.cos(state.tilt)],u=unit(Math.abs(n[1])<.9?[n[2],0,-n[0]]:[1,0,0]),v=[n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]];const point=a=>p.map((x,i)=>x+r*(Math.cos(a)*u[i]+Math.sin(a)*v[i]));for(let i=0;i<24;i++)line(point(i*Math.PI/12),point((i+1)*Math.PI/12),[...color,alpha]);}
+function ring(p,r,alpha,cr=.32,cg=.83,cb=.72){const n=norm(p)>1e-6?unit(p):[-Math.sin(state.yaw)*Math.cos(state.tilt),Math.sin(state.tilt),Math.cos(state.yaw)*Math.cos(state.tilt)],u=unit(Math.abs(n[1])<.9?[n[2],0,-n[0]]:[1,0,0]),v=[n[1]*u[2]-n[2]*u[1],n[2]*u[0]-n[0]*u[2],n[0]*u[1]-n[1]*u[0]];const px=p[0],py=p[1],pz=p[2];ringPrev[0]=px+r*u[0];ringPrev[1]=py+r*u[1];ringPrev[2]=pz+r*u[2];for(let i=1;i<=24;i++){const a=i*Math.PI/12,ca=Math.cos(a),sa=Math.sin(a);ringCurr[0]=px+r*(ca*u[0]+sa*v[0]);ringCurr[1]=py+r*(ca*u[1]+sa*v[1]);ringCurr[2]=pz+r*(ca*u[2]+sa*v[2]);line(ringPrev,ringCurr,cr,cg,cb,alpha);ringPrev[0]=ringCurr[0];ringPrev[1]=ringCurr[1];ringPrev[2]=ringCurr[2];}}
 function drawWeakField(now,dpr,alpha,haloKeys){
   const candidates=[];
-  for(const v of state.objects.values()){
-    if(v.object.kind!=='dynamic'||visualLayer(v.object)==='voice'||(v.weakField?.mix||0)<.12||!v.object.spatial.positionValid||state.weakEchoes.has(keyOf(v.object.objectKey))||haloKeys.has(keyOf(v.object.objectKey))||(state.transientUntil.get(keyOf(v.object.objectKey))||0)>state.snapshot.sourceTimeUs)continue;
+  for(const [key,v] of state.objects.entries()){
+    if(v.object.kind!=='dynamic'||visualLayer(v.object)==='voice'||(v.weakField?.mix||0)<.12||!v.object.spatial.positionValid||state.weakEchoes.has(key)||haloKeys.has(key)||(state.transientUntil.get(key)||0)>state.snapshot.sourceTimeUs)continue;
     const p=positionAt(v,now);if(p)candidates.push({p,mix:v.weakField.mix,dwell:v.weakField.dwell,outer:v.weakField.outer,slot:v.object.objectKey.slot});
   }
   const snapshotUs=state.snapshot?.sourceTimeUs||0;
@@ -453,7 +460,7 @@ function drawWeakField(now,dpr,alpha,haloKeys){
   const time=state.reduced?0:now/1000;
   const flicker=slot=>state.reduced?1:.84+.10*Math.sin(time*.54+slot*1.7)+.06*Math.sin(time*1.1+slot*.31);
   const strands=[],strokes=[],membranes=[],incident=new Map();
-  const trace=(a,b,color)=>strokes.push({a,b,color});
+  const trace=(a,b,r,g,bl,al)=>strokes.push({a,b,r,g,bl,al});
   for(const a of anchors){
     const growth=a.echo?a.reach:clamp((a.dwell-650)/1150),breath=a.echo||state.reduced?1:.90+.10*Math.sin(time*.42+a.slot*.63);
     const maturity=state.reduced?0:clamp((a.dwell-950)/850),roots=[a.p];
@@ -465,7 +472,7 @@ function drawWeakField(now,dpr,alpha,haloKeys){
       for(let i=0;i<points.length-1;i++){
         const midpoint=points[i].map((x,j)=>(x+points[i+1][j])*.5);
         const distance=Math.hypot(...midpoint.map((x,j)=>x-a.p[j]));
-        trace(points[i],points[i+1],[.30,.73,.77,weakFilamentBrightness(distance,path)*glow]);
+        trace(points[i],points[i+1],.30,.73,.77,weakFilamentBrightness(distance,path)*glow);
       }
       if(!path.branch&&!path.outward)strands.push({points,glow});
     }
@@ -488,7 +495,7 @@ function drawWeakField(now,dpr,alpha,haloKeys){
       const segment=side===0?i:points.length-path.length+i;
       const t=(segment+.5)/(points.length-1);
       const brightness=weakConnectionBrightness(t,flash,pulseAt);
-      trace(path[i],path[i+1],[.39+.12*flash,.84+.10*flash,.83+.08*flash,brightness*weight]);
+      trace(path[i],path[i+1],.39+.12*flash,.84+.10*flash,.83+.08*flash,brightness*weight);
     }
     if(bridge.connected){
       strands.push({points:bridge.points,glow:weight*.30,bridge:true});
@@ -505,24 +512,24 @@ function drawWeakField(now,dpr,alpha,haloKeys){
     for(const triangle of weakMembraneBetween(a.points,b.points,Math.min(a.outer,b.outer)))
       membranes.push(triangle.map(({p,alpha:opacity})=>({p,opacity:opacity*weight})));
   }
-  for(const triangle of membranes)for(const {p,opacity} of triangle)vertex(p,[.19,.60,.63,opacity]);
+  for(const triangle of membranes)for(const {p,opacity} of triangle)vertex(p,.19,.60,.63,opacity);
   flush('triangles');
-  for(const stroke of strokes)line(stroke.a,stroke.b,stroke.color);
+  for(const stroke of strokes)line(stroke.a,stroke.b,stroke.r,stroke.g,stroke.bl,stroke.al);
   flush(false);
   gl.uniform1f(cloudTime,time%1000);
   for(const strand of strands)for(const fraction of [.24,.5]){
     const point=strand.points[Math.min(strand.points.length-1,Math.floor(fraction*(strand.points.length-1)))];
     const gradient=strand.bridge?(.18+.82*Math.abs(2*fraction-1)):(1-fraction)*(1-fraction);
-    vertex(point,[.12,.43,.49,.06*strand.glow*gradient],(34-8*fraction)*dpr);
+    vertex(point,.12,.43,.49,.06*strand.glow*gradient,(34-8*fraction)*dpr);
   }
   flush('cloud');
-  for(const a of anchors)vertex(a.p,[.32,.72,.66,.21*a.mix*flicker(a.slot)*alpha],(4+5*a.mix)*dpr);
+  for(const a of anchors)vertex(a.p,.32,.72,.66,.21*a.mix*flicker(a.slot)*alpha,(4+5*a.mix)*dpr);
   flush(true);
 }
 function drawCloud(now,dpr,alpha,haloKeys){
   const time=state.reduced?0:now/1000,anchors=[],puffs=[];
-  for(const v of state.objects.values()){
-    if(v.object.kind!=='dynamic'||visualLayer(v.object)==='voice'||!v.cloud?.visible||!v.object.spatial.positionValid||haloKeys.has(keyOf(v.object.objectKey))||(state.transientUntil.get(keyOf(v.object.objectKey))||0)>state.snapshot.sourceTimeUs)continue;
+  for(const [key,v] of state.objects.entries()){
+    if(v.object.kind!=='dynamic'||visualLayer(v.object)==='voice'||!v.cloud?.visible||!v.object.spatial.positionValid||haloKeys.has(key)||(state.transientUntil.get(key)||0)>state.snapshot.sourceTimeUs)continue;
     const p=positionAt(v,now),energy=(v.visualEnergy||0)*(1-.9*(v.weakField?.mix||0));
     if(!p||energy<.08)continue;
     const f=clamp((now-v.seen)/v.interval),envelope=v.cloudFrom+(v.cloud.mix-v.cloudFrom)*f;
@@ -530,14 +537,20 @@ function drawCloud(now,dpr,alpha,haloKeys){
     anchors.push({p,energy,envelope,slot:v.object.objectKey.slot,sustain:clamp(v.sustained/700),depth:cloudDepthStyle(Math.hypot(...p))});
   }
   anchors.sort((a,b)=>b.energy*b.envelope-a.energy*a.envelope);anchors.length=Math.min(48,anchors.length);
+  let puffIndex=0;
   for(const a of anchors)for(let i=0;i<4;i++){
     const phase=a.slot*2.39996+i*1.7,spread=(.08+i*.065)*a.depth.spread;
-    const p=a.p.map((x,j)=>x+Math.sin(phase+j*2.1+time*.16)*spread);
-    puffs.push({p,energy:a.energy*(.55+.45*a.sustain),size:(115+70*a.energy+15*i)*a.depth.size*(.82+.18*a.envelope),opacity:.36*a.depth.opacity*a.envelope,color:i%2?[.25,.52,.66]:[.25,.66,.55]});
+    const px=a.p[0]+Math.sin(phase+time*.16)*spread,py=a.p[1]+Math.sin(phase+2.1+time*.16)*spread,pz=a.p[2]+Math.sin(phase+4.2+time*.16)*spread;
+    const xx=px*camCy+pz*camSy,zz=-px*camSy+pz*camCy,yy=py*camCx-zz*camSx,depth=-py*camSx-zz*camCx,persp=3.9/Math.max(.5,3.9+depth);
+    const puff=cloudPuffPool[puffIndex++],odd=i%2;
+    puff.x=xx*camScaleX*persp;puff.y=yy*camScale*persp;puff.depth=depth;
+    puff.energy=a.energy*(.55+.45*a.sustain);puff.size=(115+70*a.energy+15*i)*a.depth.size*(.82+.18*a.envelope);puff.opacity=.36*a.depth.opacity*a.envelope;
+    puff.r=.25;puff.g=odd?.52:.66;puff.b=odd?.66:.55;
+    puffs.push(puff);
   }
-  puffs.sort((a,b)=>project(b.p)[2]-project(a.p)[2]);
+  puffs.sort((a,b)=>b.depth-a.depth);
   gl.uniform1f(cloudTime,time%1000);
-  for(const p of puffs){const depth=project(p.p)[2],perspective=clamp(3.9/Math.max(.5,3.9+depth),.45,1.7);vertex(p.p,[...p.color,p.opacity*p.energy*alpha],Math.min(240,p.size*perspective)*dpr);}
+  for(const p of puffs){const perspective=clamp(3.9/Math.max(.5,3.9+p.depth),.45,1.7);vertexScreen(p.x,p.y,p.r,p.g,p.b,p.opacity*p.energy*alpha,Math.min(240,p.size*perspective)*dpr);}
   flush('cloud');
 }
 function drawVoiceArcs(now,alpha){
@@ -552,7 +565,7 @@ function drawVoiceArcs(now,alpha){
     const phase=state.reduced?0:now/700+v.object.objectKey.slot*.9;
     const opacity=(.22+.24*v.energy)*alpha;
     for(const s of voiceArcSegments(v.p,voiceArcRadius(-60+60*v.energy),phase,normal))
-      line(s.a,s.b,[.71,.81,.97,opacity*s.opacity]);
+      line(s.a,s.b,.71,.81,.97,opacity*s.opacity);
   }
   flush(false);
 }
@@ -581,19 +594,47 @@ function navigationStep(now){
   lastHeadingYaw=heading.yaw;lastHeadingPitch=heading.pitch;
   for(let i=0;i<3;i++)gridOffset[i]=(gridOffset[i]+heading.flow[i]*dt)% .5;
   const r=navigation.result,translation=r.translation,turn=Math.abs(r.sceneDelta[0])>.0003?(r.sceneDelta[0]>0?t('app.nav.turnLeft'):t('app.nav.turnRight')):t('app.nav.turnStable');
-  $('headingStatus').textContent=baseline?t('app.nav.baseline'):!fresh?t('app.nav.paused'):r.stationaryLock?.active?t('app.nav.stationaryLock'):prediction?.pose==='holding'?t('app.nav.holding'):prediction?.pose==='predicted'?t('app.nav.predicted'):prediction?.pose==='reconciling'?t('app.nav.reconciling'):r.valid?t('app.nav.valid',{turn,percent:Math.round(r.confidence*100)}):r.reason;
-  $('flowStatus').textContent=prediction?.flow==='predicted'?t('app.nav.flowPredicted',{direction:direction(displayNav.result.visualFlow||[0,0,0],.04)}):prediction?.flow==='reconciling'?t('app.nav.flowReconciling',{direction:direction(displayNav.result.visualFlow||[0,0,0],.04)}):r.cooperativeFlow?.valid?t('app.nav.flowCooperative',{scene:direction(r.cooperativeFlow.scene,.04),observer:direction(r.cooperativeFlow.observer,.04)}):translation?state.source==='replay'?t('app.nav.flowReplay',{direction:direction(translation,.04)}):t('app.nav.flowDemo',{direction:direction(translation)}):t('app.nav.flowInsufficient');
-  $('flowStatus').dataset.flow=JSON.stringify({cooperative:r.cooperativeFlow?.valid||false,scene:r.cooperativeFlow?.scene||translation||null,observer:r.cooperativeFlow?.observer||null,confidence:r.cooperativeFlow?.confidence||0,prediction:prediction?.flow||'none'});
-  $('energyStatus').textContent=t('app.nav.energyFlow',{direction:r.energyAvailable?direction(r.energyFlow):t('app.nav.energyInsufficient')});
-  $('energyStatus').title=r.flowAvailable?t('app.nav.energyTooltipAvailable',{direction:direction(r.dominantFlow)}):t('app.nav.energyTooltipUnavailable');
+  const headingStatusEl=$('headingStatus'),flowStatusEl=$('flowStatus'),energyStatusEl=$('energyStatus'),patternStatusEl=$('patternStatus'),headingNoteEl=$('headingNote');
+  const headingStatusText=baseline?t('app.nav.baseline'):!fresh?t('app.nav.paused'):r.stationaryLock?.active?t('app.nav.stationaryLock'):prediction?.pose==='holding'?t('app.nav.holding'):prediction?.pose==='predicted'?t('app.nav.predicted'):prediction?.pose==='reconciling'?t('app.nav.reconciling'):r.valid?t('app.nav.valid',{turn,percent:Math.round(r.confidence*100)}):r.reason;
+  if(headingStatusText!==navDomCache.headingStatusText){navDomCache.headingStatusText=headingStatusText;headingStatusEl.textContent=headingStatusText;}
+  const flowStatusText=prediction?.flow==='predicted'?t('app.nav.flowPredicted',{direction:direction(displayNav.result.visualFlow||[0,0,0],.04)}):prediction?.flow==='reconciling'?t('app.nav.flowReconciling',{direction:direction(displayNav.result.visualFlow||[0,0,0],.04)}):r.cooperativeFlow?.valid?t('app.nav.flowCooperative',{scene:direction(r.cooperativeFlow.scene,.04),observer:direction(r.cooperativeFlow.observer,.04)}):translation?state.source==='replay'?t('app.nav.flowReplay',{direction:direction(translation,.04)}):t('app.nav.flowDemo',{direction:direction(translation)}):t('app.nav.flowInsufficient');
+  if(flowStatusText!==navDomCache.flowStatusText){navDomCache.flowStatusText=flowStatusText;flowStatusEl.textContent=flowStatusText;}
+  const flowCoop=r.cooperativeFlow?.valid||false,flowScene=r.cooperativeFlow?.scene||translation||null,flowObserver=r.cooperativeFlow?.observer||null,flowConf=r.cooperativeFlow?.confidence||0,flowPred=prediction?.flow||'none';
+  if(r!==navDomCache.flowResult||flowCoop!==navDomCache.flowCoop||flowScene!==navDomCache.flowScene||flowObserver!==navDomCache.flowObserver||flowConf!==navDomCache.flowConf||flowPred!==navDomCache.flowPred){
+    navDomCache.flowResult=r;navDomCache.flowCoop=flowCoop;navDomCache.flowScene=flowScene;navDomCache.flowObserver=flowObserver;navDomCache.flowConf=flowConf;navDomCache.flowPred=flowPred;
+    const flowDataset=JSON.stringify({cooperative:flowCoop,scene:flowScene,observer:flowObserver,confidence:flowConf,prediction:flowPred});
+    if(flowDataset!==navDomCache.flowDataset){navDomCache.flowDataset=flowDataset;flowStatusEl.dataset.flow=flowDataset;}
+  }
+  const energyStatusText=t('app.nav.energyFlow',{direction:r.energyAvailable?direction(r.energyFlow):t('app.nav.energyInsufficient')});
+  if(energyStatusText!==navDomCache.energyStatusText){navDomCache.energyStatusText=energyStatusText;energyStatusEl.textContent=energyStatusText;}
+  const energyStatusTitle=r.flowAvailable?t('app.nav.energyTooltipAvailable',{direction:direction(r.dominantFlow)}):t('app.nav.energyTooltipUnavailable');
+  if(energyStatusTitle!==navDomCache.energyStatusTitle){navDomCache.energyStatusTitle=energyStatusTitle;energyStatusEl.title=energyStatusTitle;}
   const shape=pattern.result,shapeVisible=!baseline&&shape.valid&&(state.source!=='socket'||now-state.received<350);
-  $('patternStatus').hidden=!shapeVisible;
-  if(shapeVisible){const db=shape.anchors.map(a=>Math.round(a.db)),gradient=shape.gradientValid?t('app.nav.patternGradient',{end:shape.gradientDirection==='far-to-near-rising'?t('app.nav.patternNear'):t('app.nav.patternFar')}):'';$('patternStatus').textContent=t('app.nav.patternText',{levels:db.join(' / '),gradient});}
-  $('patternStatus').dataset.pattern=JSON.stringify({valid:shapeVisible,kind:shape.kind,slots:shape.anchors.map(a=>Number(a.key.split(':').at(-2))),db:shape.anchors.map(a=>a.db),span:shape.span,frames:shape.frames,gradient:shape.gradientValid?shape.gradientDirection:null});
+  const patternHidden=!shapeVisible;
+  if(patternHidden!==navDomCache.patternHidden){navDomCache.patternHidden=patternHidden;patternStatusEl.hidden=patternHidden;}
+  if(shapeVisible){
+    const db=shape.anchors.map(a=>Math.round(a.db)),gradient=shape.gradientValid?t('app.nav.patternGradient',{end:shape.gradientDirection==='far-to-near-rising'?t('app.nav.patternNear'):t('app.nav.patternFar')}):'';
+    const patternStatusText=t('app.nav.patternText',{levels:db.join(' / '),gradient});
+    if(patternStatusText!==navDomCache.patternStatusText){navDomCache.patternStatusText=patternStatusText;patternStatusEl.textContent=patternStatusText;}
+  }
+  if(shape!==navDomCache.patternResult||shapeVisible!==navDomCache.patternVisible){
+    navDomCache.patternResult=shape;navDomCache.patternVisible=shapeVisible;
+    const patternDataset=JSON.stringify({valid:shapeVisible,kind:shape.kind,slots:shape.anchors.map(a=>Number(a.key.split(':').at(-2))),db:shape.anchors.map(a=>a.db),span:shape.span,frames:shape.frames,gradient:shape.gradientValid?shape.gradientDirection:null});
+    if(patternDataset!==navDomCache.patternDataset){navDomCache.patternDataset=patternDataset;patternStatusEl.dataset.pattern=patternDataset;}
+  }
   const idle=state.mode==='navigation'&&!r.valid&&!['predicted','reconciling'].includes(prediction?.pose)&&!state.reduced&&!state.paused;
-  $('headingNote').textContent=heading.phase?t('app.nav.noteRelocating'):now<manualUntil?t('app.nav.noteManual'):idle?(r.cooperativeFlow?.valid?t('app.nav.noteIdleFlow'):t('app.nav.noteIdleInsufficient')):prediction?.pose==='predicted'?t('app.nav.notePredicted'):prediction?.pose==='reconciling'?t('app.nav.noteReconciling'):t('app.nav.noteCandidate',{yaw:(heading.yaw/rad).toFixed(0),pitch:(heading.pitch/rad).toFixed(0)});
-  $('headingStatus').dataset.relocations=heading.relocations;
-  $('headingStatus').dataset.estimate=JSON.stringify({algorithm:'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:prediction||null});
+  const headingNoteText=heading.phase?t('app.nav.noteRelocating'):now<manualUntil?t('app.nav.noteManual'):idle?(r.cooperativeFlow?.valid?t('app.nav.noteIdleFlow'):t('app.nav.noteIdleInsufficient')):prediction?.pose==='predicted'?t('app.nav.notePredicted'):prediction?.pose==='reconciling'?t('app.nav.noteReconciling'):t('app.nav.noteCandidate',{yaw:(heading.yaw/rad).toFixed(0),pitch:(heading.pitch/rad).toFixed(0)});
+  if(headingNoteText!==navDomCache.headingNoteText){navDomCache.headingNoteText=headingNoteText;headingNoteEl.textContent=headingNoteText;}
+  if(heading.relocations!==navDomCache.relocations){navDomCache.relocations=heading.relocations;headingStatusEl.dataset.relocations=heading.relocations;}
+  const pred=prediction||null;
+  const predSame=pred===null?navDomCache.predNull===true:navDomCache.predNull===false&&pred.pose===navDomCache.predPose&&pred.flow===navDomCache.predFlow&&pred.active===navDomCache.predActive&&pred.exitAfterMs===navDomCache.predExitAfterMs&&pred.fadeOutMs===navDomCache.predFadeOutMs&&pred.poseAgeMs===navDomCache.predPoseAgeMs&&pred.flowAgeMs===navDomCache.predFlowAgeMs;
+  if(r!==navDomCache.estimateResult||navigation.yaw!==navDomCache.estimateYaw||navigation.pitch!==navDomCache.estimatePitch||!predSame){
+    navDomCache.estimateResult=r;navDomCache.estimateYaw=navigation.yaw;navDomCache.estimatePitch=navigation.pitch;
+    if(pred===null){navDomCache.predNull=true;}
+    else{navDomCache.predNull=false;navDomCache.predPose=pred.pose;navDomCache.predFlow=pred.flow;navDomCache.predActive=pred.active;navDomCache.predExitAfterMs=pred.exitAfterMs;navDomCache.predFadeOutMs=pred.fadeOutMs;navDomCache.predPoseAgeMs=pred.poseAgeMs;navDomCache.predFlowAgeMs=pred.flowAgeMs;}
+    const estimateDataset=JSON.stringify({algorithm:'weighted',yaw:navigation.yaw/rad,pitch:navigation.pitch/rad,confidence:r.confidence,valid:r.valid,inlierRatio:r.inlierRatio??null,medianResidual:r.medianResidual??null,degenerate:r.degenerate??null,groups:r.groupMotion?.groups??0,signals:r.navigationCandidate?.signals??[],observerStatus:r.observerMotion?.status??'legacy-unknown',prediction:pred});
+    if(estimateDataset!==navDomCache.estimateDataset){navDomCache.estimateDataset=estimateDataset;headingStatusEl.dataset.estimate=estimateDataset;}
+  }
 }
 function draw(now){
   if(!gl)return;
@@ -613,8 +654,11 @@ function draw(now){
   const start=performance.now();let query=null;
   if(gpuTimer){while(gpuPending.length&&gl.getQueryParameter(gpuPending[0],gl.QUERY_RESULT_AVAILABLE)){const q=gpuPending.shift();if(!gl.getParameter(gpuTimer.GPU_DISJOINT_EXT))record('gpu',gl.getQueryParameter(q,gl.QUERY_RESULT)/1e6);gl.deleteQuery(q);}if(gpuPending.length<4){query=gl.createQuery();gl.beginQuery(gpuTimer.TIME_ELAPSED_EXT,query);}}
   if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;gl.viewport(0,0,w,h);}gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);picks=[];
-  const active=state.mode==='navigation'&&!baseline,grid=[.27,.52,.53,.21*(active?heading.fade:1)],ref=rotation(active?heading.yaw:0,active?heading.pitch:0);
-  const gridLine=(a,b)=>line(apply(ref,a),apply(ref,b),grid),gridNodes=[];
+  const aspect=canvas.width/canvas.height;
+  frameProject=createViewProjector(state,aspect);
+  camCy=frameProject.cy;camSy=frameProject.sy;camCx=frameProject.cx;camSx=frameProject.sx;camScale=frameProject.scale;camScaleX=frameProject.scaleX;
+  const active=state.mode==='navigation'&&!baseline,gridAlpha=.21*(active?heading.fade:1),ref=rotation(active?heading.yaw:0,active?heading.pitch:0);
+  const gridLine=(a,b)=>line(apply(ref,a),apply(ref,b),.27,.52,.53,gridAlpha),gridNodes=[];
   if(active){
     const offsetX=gridOffset[0],offsetZ=gridOffset[2],time=state.reduced?0:now/1000;
     const flowLine=(axis,lane,offset)=>{
@@ -623,7 +667,7 @@ function draw(now){
         const coordinate=-1.5+step/16;
         const source=axis==='x'?[coordinate,-.8,lane]:[lane,-.8,coordinate];
         const current={p:apply(ref,source),opacity:gridFlowOpacity(coordinate,offset,source[0],source[2],time)*heading.fade};
-        if(previous){vertex(previous.p,[.27,.52,.53,previous.opacity]);vertex(current.p,[.27,.52,.53,current.opacity]);}
+        if(previous){vertex(previous.p,.27,.52,.53,previous.opacity);vertex(current.p,.27,.52,.53,current.opacity);}
         previous=current;
       }
     };
@@ -639,9 +683,9 @@ function draw(now){
   flush(false);
   if(gridNodes.length){
     gl.uniform1f(cloudTime,(state.reduced?0:now/1000)%1000);
-    for(const node of gridNodes)vertex(node.p,[.27,.52,.53,node.opacity*.22],15*dpr);
+    for(const node of gridNodes)vertex(node.p,.27,.52,.53,node.opacity*.22,15*dpr);
     flush('cloud');
-    for(const node of gridNodes)vertex(node.p,[.36,.67,.67,node.opacity],4*dpr);
+    for(const node of gridNodes)vertex(node.p,.36,.67,.67,node.opacity,4*dpr);
     flush(true);
   }
   if(state.mode==='navigation'){
@@ -649,25 +693,42 @@ function draw(now){
     // position it below the fixed listener origin. Camera projection stays shared.
     const pose=listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
     for(const face of listenerConeFaces){
-      for(const p of face)vertex(pose(p),[.37,.92,.83,.72]);
+      for(const p of face)vertex(pose(p),.37,.92,.83,.72);
     }
     flush('triangles');
     const posed=listenerLines.map(([a,b])=>[pose(a),pose(b)]);
-    if(now-lastListenerOcclusion>=50||listenerHidden.length!==posed.length){
-      const occluders=prepareListenerOccluders(listenerFaces,pose,project);
-      listenerHidden=posed.map(([a,b])=>coveredListenerLine(a,b,occluders,project));
+    const occlusionDirty=listenerHidden.length!==posed.length
+      ||lastOcclusion.yaw!==state.yaw
+      ||lastOcclusion.tilt!==state.tilt
+      ||lastOcclusion.zoom!==state.zoom
+      ||lastOcclusion.aspect!==aspect
+      ||lastOcclusion.followYaw!==listenerFollow.yaw
+      ||lastOcclusion.followPitch!==listenerFollow.pitch
+      ||lastOcclusion.followRoll!==listenerFollow.roll
+      ||lastOcclusion.listenerHeight!==state.listenerHeight;
+    if(listenerHidden.length!==posed.length||(occlusionDirty&&now-lastListenerOcclusion>=50)){
+      const occluders=prepareListenerOccluders(listenerFaces,pose,frameProject);
+      listenerHidden=posed.map(([a,b])=>coveredListenerLine(a,b,occluders,frameProject));
       lastListenerOcclusion=now;
+      lastOcclusion.yaw=state.yaw;
+      lastOcclusion.tilt=state.tilt;
+      lastOcclusion.zoom=state.zoom;
+      lastOcclusion.aspect=aspect;
+      lastOcclusion.followYaw=listenerFollow.yaw;
+      lastOcclusion.followPitch=listenerFollow.pitch;
+      lastOcclusion.followRoll=listenerFollow.roll;
+      lastOcclusion.listenerHeight=state.listenerHeight;
     }
-    for(let i=0;i<posed.length;i++)line(posed[i][0],posed[i][1],[.28,.87,.68,listenerHidden[i] ? .14 : .78]);
+    for(let i=0;i<posed.length;i++)line(posed[i][0],posed[i][1],.28,.87,.68,listenerHidden[i] ? .14 : .78);
     flush(false);
     const corePos=pose(listenerCore);
-    vertex(corePos,[.20,.83,.60,.32],16*dpr);
-    vertex(corePos,[.65,.95,.82,.95],5.5*dpr);
+    vertex(corePos,.20,.83,.60,.32,16*dpr);
+    vertex(corePos,.65,.95,.82,.95,5.5*dpr);
     flush(true);
   }
   if(state.mode==='spectrum')for(let ring=0;ring<3;ring++)for(let i=0;i<96;i++){const a=i*Math.PI/48,b=(i+1)*Math.PI/48;
-    const p=t=>ring===0?[Math.cos(t),0,Math.sin(t)]:ring===1?[Math.cos(t),Math.sin(t),0]:[0,Math.sin(t),Math.cos(t)];line(p(a),p(b),[.3,.5,.53,.21]);}
-  if(state.mode==='spectrum'){line([-1.4,0,0],[1.4,0,0],[.42,.68,.65,.26]);line([0,0,-1.4],[0,0,1.4],[.42,.68,.65,.26]);}
+    const p=t=>ring===0?[Math.cos(t),0,Math.sin(t)]:ring===1?[Math.cos(t),Math.sin(t),0]:[0,Math.sin(t),Math.cos(t)];line(p(a),p(b),.3,.5,.53,.21);}
+  if(state.mode==='spectrum'){line([-1.4,0,0],[1.4,0,0],.42,.68,.65,.26);line([0,0,-1.4],[0,0,1.4],.42,.68,.65,.26);}
   flush(false);
   if(!m){if(state.mode==='spectrum')lastSpectrumSignature=spectrumSignature;if(query){gl.endQuery(gpuTimer.TIME_ELAPSED_EXT);gpuPending.push(query);}return;}
   const age=state.source==='socket'?now-state.received:0,alpha=age>1500?.15:1;
@@ -675,11 +736,12 @@ function draw(now){
     const field=getSpectrumField(state.layout),points=field.points;
     evaluateSpectrumField(field,displayedChannels(),spectrumDb);
     for(let i=0;i<field.count;i++){
-      const db=spectrumDb[i],col=tint(db),offset=i*3;
+      const db=spectrumDb[i],offset=i*3;
+      tintInto(db,tintScratch);
       spectrumPoint[0]=points[offset];spectrumPoint[1]=points[offset+1];spectrumPoint[2]=points[offset+2];
-      vertex(spectrumPoint,[...col,.12+clamp((db+60)/60)*.65],12*dpr);
+      vertex(spectrumPoint,tintScratch[0],tintScratch[1],tintScratch[2],.12+clamp((db+60)/60)*.65,12*dpr);
     }
-    for(const c of field.directions){const q=vertex(c.direction,[.79,.94,.83,.95],(state.selected===c.channelId?23:16)*dpr);picks.push({q,key:c.channelId});}
+    for(const c of field.directions){const q=vertexPick(c.direction,.79,.94,.83,.95,(state.selected===c.channelId?23:16)*dpr);picks.push({q,key:c.channelId});}
   }
   if(state.mode==='navigation'&&state.snapshot){
     const advancing=state.source==='demo'||state.source==='socket'||state.source==='replay'&&replay?.playing;
@@ -688,7 +750,7 @@ function draw(now){
     if(!baseline){drawCloud(now,dpr,alpha,haloKeys);drawWeakField(now,dpr,alpha,haloKeys);drawVoiceArcs(now,alpha);}
     if(!baseline&&pattern.result.valid&&(state.source!=='socket'||now-state.received<350)){
       const anchors=pattern.result.anchors.map(a=>({p:mapPosition(a.position,spaceScale),strength:clamp((a.db+60)/40,.12,1)}));
-      for(const a of anchors)ring(a.p,.035+.035*a.strength,.12+.20*a.strength,[.57,.87,.93]);
+      for(const a of anchors)ring(a.p,.035+.035*a.strength,.12+.20*a.strength,.57,.87,.93);
       flush(false);
     }
     for(const [key,value]of state.objects){const {object:o,seen}=value;let p=positionAt(value,now);
@@ -697,23 +759,24 @@ function draw(now){
       const strength=clamp(((o.meter.rmsDbfs??-60)+60)/60),fade=now-seen>1500&&state.source==='socket'?.15:alpha;
       const weak=baseline?0:value.weakField?.mix||0,voice=!baseline&&visualLayer(o)==='voice',transient=haloKeys.has(key)||(state.transientUntil.get(key)||0)>m.sourceTimeUs;
       const nodePriority=baseline||voice||transient?0:clamp((1.2-Math.hypot(...p))/.8)*clamp((.35-weak)/.35)*clamp((strength-.03)/.2);
-      if(!transient)vertex(p,[.35,.78,.73,(.18*strength*(1-.8*weak)*(voice?.28:1)+.05*nodePriority)*fade],(22+strength*(!baseline&&value.sustained>350?55:27))*(1-.35*weak)*(voice?.65:1)*dpr);
-      if(!baseline&&!state.reduced&&strength>0&&strength<.35)for(let i=0;i<3;i++){const a=now/700+i*2.1+o.objectKey.slot;vertex(p.map((x,j)=>x+(j===0?Math.cos(a):j===1?Math.sin(a):0)*.015),[.38,.68,.73,strength*.4],2*dpr);}
-      const q=vertex(p,voice?[.82,.87,1,(.12+strength*.6)*fade]:[.65,.98,.85,Math.min(1,(.05+strength*.95)*(1-.55*weak)+.16*nodePriority)*fade],(2+strength*12+1.5*nodePriority+(state.selected===key?7:0))*dpr);picks.push({q,key});
+      if(!transient)vertex(p,.35,.78,.73,(.18*strength*(1-.8*weak)*(voice?.28:1)+.05*nodePriority)*fade,(22+strength*(!baseline&&value.sustained>350?55:27))*(1-.35*weak)*(voice?.65:1)*dpr);
+      if(!baseline&&!state.reduced&&strength>0&&strength<.35)for(let i=0;i<3;i++){const a=now/700+i*2.1+o.objectKey.slot;sparkPoint[0]=p[0]+Math.cos(a)*.015;sparkPoint[1]=p[1]+Math.sin(a)*.015;sparkPoint[2]=p[2];vertex(sparkPoint,.38,.68,.73,strength*.4,2*dpr);}
+      const pointSize=(2+strength*12+1.5*nodePriority+(state.selected===key?7:0))*dpr;
+      const q=voice?vertexPick(p,.82,.87,1,(.12+strength*.6)*fade,pointSize):vertexPick(p,.65,.98,.85,Math.min(1,(.05+strength*.95)*(1-.55*weak)+.16*nodePriority)*fade,pointSize);picks.push({q,key});
     }
     for(const {channelId,meter} of displayedUpmix()){
       const p=upmixDirections[channelId];
       if(!p)continue;
       const level=clamp(((meter.rmsDbfs??-72)+72)/72);
-      vertex(p,[.49,.67,1,.3+.65*level],(6+21*level)*dpr);
+      vertex(p,.49,.67,1,.3+.65*level,(6+21*level)*dpr);
     }
     if(!baseline&&!state.reduced){
       const events=haloEvents;
       flush(true);
       for(const e of events){const t=(sourceNow-e.sourceTimeUs)/(e.expiresTimeUs-e.sourceTimeUs),p=mapPosition(e.spatial.position,spaceScale);
-        ring(p,.035+t*.32,(1-t)*(1-t)*.62,[.96,.79,.48]);
+        ring(p,.035+t*.32,(1-t)*(1-t)*.62,.96,.79,.48);
       }flush(false);
-      for(const e of events){const t=(sourceNow-e.sourceTimeUs)/(e.expiresTimeUs-e.sourceTimeUs),p=mapPosition(e.spatial.position,spaceScale);vertex(p,[1,.84,.52,Math.exp(-t*6)],(12+44*Math.exp(-t*9))*dpr);for(let i=0;i<18;i++){const offset=burstOffset(i,t,e.objectKey.slot);vertex(p.map((x,j)=>x+offset[j]),[.96,.79,.48,(1-t)*(1-t)*.8],(2+4*(1-t))*dpr);}}
+      for(const e of events){const t=(sourceNow-e.sourceTimeUs)/(e.expiresTimeUs-e.sourceTimeUs),p=mapPosition(e.spatial.position,spaceScale);vertex(p,1,.84,.52,Math.exp(-t*6),(12+44*Math.exp(-t*9))*dpr);for(let i=0;i<18;i++){const offset=burstOffset(i,t,e.objectKey.slot);burstPoint[0]=p[0]+offset[0];burstPoint[1]=p[1]+offset[1];burstPoint[2]=p[2]+offset[2];vertex(burstPoint,.96,.79,.48,(1-t)*(1-t)*.8,(2+4*(1-t))*dpr);}}
     }
   }
   flush(true);

@@ -1,5 +1,43 @@
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 
+export function createViewProjector({yaw,tilt,zoom},aspect){
+  const cy=Math.cos(yaw),sy=Math.sin(yaw),cx=Math.cos(tilt),sx=Math.sin(tilt);
+  const scale=zoom*.69,invAspect=1/Math.max(.1,aspect),scaleX=scale*invAspect;
+  // Camera sits at (-sin(yaw)*cos(tilt), sin(tilt), cos(yaw)*cos(tilt)).
+  // Screen up and depth must describe that SAME camera: depth increases away.
+  function project(p){
+    const x=p[0],y=p[1],z=p[2];
+    const xx=x*cy+z*sy,zz=-x*sy+z*cy,yy=y*cx-zz*sx,depth=-y*sx-zz*cx;
+    const perspective=3.9/Math.max(.5,3.9+depth);
+    return [xx*scaleX*perspective,yy*scale*perspective,depth];
+  }
+  project.into=(p,out)=>{
+    const x=p[0],y=p[1],z=p[2];
+    const xx=x*cy+z*sy,zz=-x*sy+z*cy,yy=y*cx-zz*sx,depth=-y*sx-zz*cx;
+    const perspective=3.9/Math.max(.5,3.9+depth);
+    out[0]=xx*scaleX*perspective;
+    out[1]=yy*scale*perspective;
+    out[2]=depth;
+    return out;
+  };
+  project.xyz=(x,y,z,out)=>{
+    const xx=x*cy+z*sy,zz=-x*sy+z*cy,yy=y*cx-zz*sx,depth=-y*sx-zz*cx;
+    const perspective=3.9/Math.max(.5,3.9+depth);
+    out[0]=xx*scaleX*perspective;
+    out[1]=yy*scale*perspective;
+    out[2]=depth;
+    return out;
+  };
+  project.cy=cy;
+  project.sy=sy;
+  project.cx=cx;
+  project.sx=sx;
+  project.scale=scale;
+  project.invAspect=invAspect;
+  project.scaleX=scaleX;
+  return project;
+}
+
 export function projectViewPoint(p,{yaw,tilt,zoom},aspect){
   const [x,y,z]=p,cy=Math.cos(yaw),sy=Math.sin(yaw),cx=Math.cos(tilt),sx=Math.sin(tilt);
   // Camera sits at (-sin(yaw)*cos(tilt), sin(tilt), cos(yaw)*cos(tilt)).
@@ -11,11 +49,12 @@ export function projectViewPoint(p,{yaw,tilt,zoom},aspect){
 
 export function fitViewZoom(points,yaw,tilt,aspect){
   if(!points.length)return 1;
+  const project=createViewProjector({yaw,tilt,zoom:1},aspect),out=[0,0,0];
   let maxX=0,maxY=0;
   for(const p of points){
     if(!p?.every(Number.isFinite))continue;
-    const q=projectViewPoint(p,{yaw,tilt,zoom:1},aspect);
-    maxX=Math.max(maxX,Math.abs(q[0]));maxY=Math.max(maxY,Math.abs(q[1]));
+    project.into(p,out);
+    maxX=Math.max(maxX,Math.abs(out[0]));maxY=Math.max(maxY,Math.abs(out[1]));
   }
   return clamp(Math.min(.86/Math.max(maxX,.01),.76/Math.max(maxY,.01)),.05,1.8);
 }
