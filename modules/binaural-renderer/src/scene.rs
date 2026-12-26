@@ -1,8 +1,12 @@
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 pub const MAX_DYNAMIC_OBJECTS: usize = 160;
-pub const MAX_BED_CHANNELS: usize = 17;
+/// 17 native spatial positions and five more WAVEFORMATEXTENSIBLE positions
+/// may coexist when a PCM stream is mixed with a spatial capture.
+pub const MAX_BED_CHANNELS: usize = 22;
 
-/// Windows Spatial Audio static bed channel identity (matches Croksor BED_TYPES bitmasks).
+/// Static bed identity. Bits 1 through 17 match Windows AudioObjectType.
+/// StereoLeft and StereoRight (18 and 19) mix into FrontLeft and FrontRight.
+/// Bits 20 through 24 are internal identifiers for PCM-only speaker positions.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BedChannel {
@@ -19,11 +23,17 @@ pub enum BedChannel {
     TopBackLeft = 2048,
     TopBackRight = 4096,
 
-    FrontLeftOfCenter = 8192,
-    FrontRightOfCenter = 16384,
-    BackCenter = 32768,
-    TopCenter = 65536,
-    BottomFrontLeft = 131072,
+    BottomFrontLeft = 8192,
+    BottomFrontRight = 16384,
+    BottomBackLeft = 32768,
+    BottomBackRight = 65536,
+    BackCenter = 131072,
+
+    FrontLeftOfCenter = 1 << 20,
+    FrontRightOfCenter = 1 << 21,
+    TopCenter = 1 << 22,
+    TopFrontCenter = 1 << 23,
+    TopBackCenter = 1 << 24,
 }
 
 /// Borrowed planar view of one active dynamic 3D object for the current block.
@@ -57,7 +67,9 @@ pub struct SceneFrame<'a> {
 }
 
 impl BedChannel {
-    pub const BED_714: [Self; 12] = [
+    pub const BED_714: [Self; 12] = *Self::ALL.first_chunk().unwrap();
+    pub const BED_8144: [Self; 17] = *Self::ALL.first_chunk().unwrap();
+    pub const ALL: [Self; MAX_BED_CHANNELS] = [
         Self::FrontLeft,
         Self::FrontRight,
         Self::FrontCenter,
@@ -70,6 +82,16 @@ impl BedChannel {
         Self::TopFrontRight,
         Self::TopBackLeft,
         Self::TopBackRight,
+        Self::BottomFrontLeft,
+        Self::BottomFrontRight,
+        Self::BottomBackLeft,
+        Self::BottomBackRight,
+        Self::BackCenter,
+        Self::FrontLeftOfCenter,
+        Self::FrontRightOfCenter,
+        Self::TopCenter,
+        Self::TopFrontCenter,
+        Self::TopBackCenter,
     ];
     pub fn direction(self) -> [f64; 3] {
         use BedChannel::*;
@@ -89,7 +111,12 @@ impl BedChannel {
             FrontRightOfCenter => (-15., 0.),
             BackCenter => (180., 0.),
             TopCenter => (0., 90.),
+            TopFrontCenter => (0., 45.),
+            TopBackCenter => (180., 45.),
             BottomFrontLeft => (45., -30.),
+            BottomFrontRight => (-45., -30.),
+            BottomBackLeft => (135., -30.),
+            BottomBackRight => (-135., -30.),
         };
         cartesian(az.to_radians(), el.to_radians(), 1.)
     }

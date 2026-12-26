@@ -108,7 +108,7 @@ pub struct Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nsp_lsac_adapter::loudness::{Level, Loudness};
     use std::sync::{
@@ -297,7 +297,7 @@ mod tests {
         }
         assert_eq!(a, b);
     }
-    static GAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static GAIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn live_gain_and_telemetry_report_actual_pre_limiter_signal() {
@@ -956,6 +956,274 @@ mod tests {
             out_true_peak >= ceiling - 0.02,
             "4x true peak over-attenuated: {out_true_peak}"
         );
+    }
+
+    /// Offline, independent 192 kHz reconstruction. Scatter each input sample
+    /// into a zero-stuffed stream with the 48-tap Annex 2 prototype in time
+    /// order, then also check a full 64-tap/phase Blackman sinc. Include both
+    /// boundaries and the drain. Neither check calls the sidechain.
+    pub(crate) fn reference_stereo_peak_4x(pcm: &[f32]) -> [f64; 2] {
+        const HALF: [f64; 24] = [
+            0.001708984375,
+            -0.0291748046875,
+            -0.0189208984375,
+            -0.00830078125,
+            0.010986328125,
+            0.029296875,
+            0.0330810546875,
+            0.014892578125,
+            -0.0196533203125,
+            -0.0517578125,
+            -0.0582275390625,
+            -0.026611328125,
+            0.033203125,
+            0.089111328125,
+            0.1015625,
+            0.047607421875,
+            -0.0594482421875,
+            -0.16650390625,
+            -0.2003173828125,
+            -0.102294921875,
+            0.1373291015625,
+            0.465087890625,
+            0.77978515625,
+            0.97216796875,
+        ];
+        const R: usize = 32;
+        let mut upsampled = vec![[0.0_f64; 2]; 2 * pcm.len() + 48];
+        let mut padded = vec![[0.; 2]; pcm.len() / 2 + 4 * R];
+        for (i, src) in pcm.chunks_exact(2).enumerate() {
+            assert!(src.iter().all(|s| s.is_finite()));
+            let stereo = [f64::from(src[0]), f64::from(src[1])];
+            padded[2 * R + i] = stereo;
+            for (k, &tap) in HALF.iter().chain(HALF.iter().rev()).enumerate() {
+                for ear in 0..2 {
+                    upsampled[i * 4 + k][ear] += stereo[ear] * tap;
+                }
+            }
+        }
+        let mut peak = [0.0_f64; 2];
+        for frame in upsampled {
+            for ear in 0..2 {
+                peak[ear] = peak[ear].max(frame[ear].abs());
+            }
+        }
+        for phase in 0..4 {
+            let mut h: [f64; 2 * R] = std::array::from_fn(|i| {
+                let x = std::f64::consts::PI * (i as f64 - (R - 1) as f64 - phase as f64 / 4.);
+                let w = x / R as f64;
+                let sinc = if x == 0. { 1. } else { x.sin() / x };
+                sinc * (0.42 + 0.5 * w.cos() + 0.08 * (2. * w).cos())
+            });
+            let dc = h.iter().sum::<f64>();
+            for tap in &mut h {
+                *tap /= dc;
+            }
+            for window in padded.windows(h.len()) {
+                let mut value = [0.; 2];
+                for (&tap, frame) in h.iter().zip(window) {
+                    value[0] += tap * frame[0];
+                    value[1] += tap * frame[1];
+                }
+                for ear in 0..2 {
+                    peak[ear] = peak[ear].max(value[ear].abs());
+                }
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn binaural_true_peak_after_stereo_fir_and_drain_survives_block_splits() {
+        let ceiling = 10.0_f64.powf(-1. / 20.);
+        let cfg = Config {
+            channels: 2,
+            ceiling,
+            ..Config::default()
+        };
+        assert_eq!((cfg.limiter, cfg.lookahead_frames), (1, 48));
+        let mut raw = Vec::new();
+        for i in 0..1963 {
+            // The sample peaks remain below the ceiling even after +6 dB
+            // headphone correction. Alternate the ear driving the limiter.
+            let x = if i % 4 < 2 { 0.42 } else { -0.42 };
+            raw.extend(if i < 960 {
+                [x, -x * 0.5]
+            } else {
+                [-x * 0.5, x]
+            });
+        }
+        let render = |cfg, block: usize| {
+            let mut p = Processor::new_for_output(cfg, true).unwrap();
+            let ir = [2.0_f32, 0., 0.];
+            let bank =
+                crate::convolution::ConvolverBank::from_impulses(&[Some(&ir), Some(&ir)], true, 0.)
+                    .unwrap();
+            p.set_convolution(Some(Box::new(bank))).unwrap();
+            let mut pcm = raw.clone();
+            for buf in pcm.chunks_mut(2 * block) {
+                p.process(buf).unwrap();
+            }
+            p.finish();
+            let mut tail = [0.; 34];
+            loop {
+                let n = p.drain(&mut tail).unwrap();
+                if n == 0 {
+                    break;
+                }
+                pcm.extend_from_slice(&tail[..2 * n]);
+            }
+            pcm
+        };
+        let unlimited = render(Config { limiter: 0, ..cfg }, 480);
+        assert!(unlimited.iter().all(|v| v.abs() < ceiling as f32));
+        assert!(
+            reference_stereo_peak_4x(&unlimited)
+                .iter()
+                .all(|&v| v > 1.15)
+        );
+        let pcm = render(cfg, 127);
+        assert_eq!(pcm, render(cfg, 480));
+        assert_eq!(pcm.len(), raw.len() + 2 * (48 + 2));
+        assert!(pcm[..96].iter().all(|&s| s == 0.));
+        for peak in reference_stereo_peak_4x(&pcm) {
+            let dbtp = 20. * peak.log10();
+            assert!(
+                (-1.5..=-1.).contains(&dbtp),
+                "stereo FIR peak {dbtp:.6} dBTP"
+            );
+        }
+        for (frame, input) in pcm[96..].chunks_exact(2).zip(raw.chunks_exact(2)) {
+            assert!((frame[0] * input[1] - frame[1] * input[0]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn binaural_true_peak_bounds_broadband_attacks_and_release_on_both_grids() {
+        let ceiling = 10.0_f64.powf(-1. / 20.);
+        for (lookahead_frames, release_ms) in [(46, 0.), (48, 50.), (96, 1.)] {
+            let cfg = Config {
+                channels: 2,
+                ceiling,
+                release_ms,
+                lookahead_frames,
+                ..Config::default()
+            };
+            let mut proc = Processor::new_for_output(cfg, true).unwrap();
+            let mut rng = 0x1234_abcd_u32;
+            let mut pcm = Vec::new();
+            for n in 0..8192 {
+                let level = if n % 127 < 61 { 0.1 } else { 2.5 };
+                for _ in 0..2 {
+                    rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    pcm.push((rng as i32 as f32 / i32::MAX as f32) * level);
+                }
+            }
+            for samples in pcm.chunks_mut(2 * 113) {
+                proc.process(samples).unwrap();
+            }
+            proc.finish();
+            let mut tail = [0.; 192];
+            let drained = proc.drain(&mut tail).unwrap();
+            assert_eq!(drained, lookahead_frames as usize);
+            pcm.extend_from_slice(&tail[..2 * drained]);
+            for peak in reference_stereo_peak_4x(&pcm) {
+                assert!(
+                    peak > 0.75 && peak <= ceiling,
+                    "lookahead {lookahead_frames}, peak {peak}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binaural_true_peak_protects_both_taps_when_lookahead_changes_mid_burst() {
+        let ceiling = 10.0_f64.powf(-1. / 20.);
+        for release_ms in [0., 1., 50.] {
+            for (from, to) in [(480, 48), (480, 96), (480, 240), (48, 480)] {
+                let cfg = Config {
+                    channels: 2,
+                    lookahead_frames: from,
+                    release_ms,
+                    ceiling,
+                    ..Config::default()
+                };
+                let mut p = Processor::new_for_output(cfg, true).unwrap();
+                let live = p.attach_live_control();
+                let mut pcm = vec![0.; 3 * 480 * 2];
+                // On a decrease only the outgoing tap can still see the burst.
+                // On an increase, a fresh burst arrives during its fade-out.
+                let start = if from > to { 0 } else { 480 };
+                for i in start..start + 180 {
+                    pcm[i * 2..i * 2 + 2].fill(if i % 4 < 2 { 0.84 } else { -0.84 });
+                }
+                p.process(&mut pcm[..960]).unwrap();
+                live.publish(Config {
+                    lookahead_frames: to,
+                    ..cfg
+                })
+                .unwrap();
+                for block in pcm[960..].chunks_mut(960) {
+                    p.process(block).unwrap();
+                }
+                assert_eq!(p.lookahead_xfade_left, 0);
+                assert!(pcm[960..1472].iter().any(|s| s.abs() > 0.3));
+                for peak in reference_stereo_peak_4x(&pcm) {
+                    assert!(
+                        peak <= ceiling,
+                        "{from} -> {to}, release {release_ms} ms, {:.6} dBTP",
+                        20. * peak.log10()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binaural_true_peak_guard_preserves_legacy_stereo_and_live_user_settings() {
+        let cfg = Config {
+            channels: 2,
+            ..Config::default()
+        };
+        assert_eq!(cfg.ceiling, 0.99);
+        let legacy = Processor::new(cfg).unwrap();
+        assert!(legacy.binaural_guard.is_none());
+        assert_eq!((legacy.lookahead, legacy.smooth_len), (48, 43));
+        let mut p = Processor::new_for_output(cfg, true).unwrap();
+        let live = p.attach_live_control();
+        assert_eq!(p.config.ceiling, cfg.ceiling);
+        for h in &p.binaural_guard.as_ref().unwrap().sinc {
+            assert!(h.iter().map(|v| v.abs()).sum::<f64>() < 3.);
+        }
+        for h in &p.binaural_guard.as_ref().unwrap().annex {
+            assert!(h.iter().map(|v| v.abs()).sum::<f64>() < 3.);
+        }
+        let mut nominal = vec![0.25; 960];
+        p.process(&mut nominal).unwrap();
+        assert!(nominal[96..].iter().all(|&s| s == 0.25));
+        for ceiling in [0.93, 0.70] {
+            live.publish(Config { ceiling, ..cfg }).unwrap();
+            let mut pcm = vec![0.; 4800];
+            for (i, frame) in pcm.chunks_exact_mut(2).enumerate() {
+                frame.fill(if i % 4 < 2 { 0.875 } else { -0.875 });
+            }
+            p.process(&mut pcm).unwrap();
+            assert_eq!(p.config.ceiling, ceiling);
+            let steady = &pcm[1024..];
+            let peak = f64::from(steady[0].abs()) * std::f64::consts::SQRT_2;
+            assert!((0.95 * ceiling..=ceiling).contains(&peak), "peak={peak}");
+        }
+        let mut no_delay = Processor::new_for_output(
+            Config {
+                lookahead_frames: 0,
+                ..cfg
+            },
+            true,
+        )
+        .unwrap();
+        let mut dry = [0.5, -0.25];
+        no_delay.process(&mut dry).unwrap();
+        assert_eq!(dry, [0.5, -0.25]);
     }
 
     #[test]
@@ -7668,6 +7936,156 @@ pub(crate) const TRUE_PEAK_GROUP_DELAY: u32 = 6;
 const TRUE_PEAK_TAPS_PER_PHASE: usize = 12;
 const TRUE_PEAK_RING_SLOTS: usize = 2 * TRUE_PEAK_TAPS_PER_PHASE;
 
+const BINAURAL_TAPS: usize = 38;
+// Preserve at least 10 frames of gain smoothing. Short user-selected delays
+// retain the existing detector, including sample-peak mode below six frames.
+const BINAURAL_MIN_LOOKAHEAD: u32 = BINAURAL_TAPS as u32 + 8;
+
+/// Extra stereo sidechain for the binaural backend. The normal meter still
+/// reports measured input peaks, independent of this gain safety bound.
+struct BinauralPeakGuard {
+    history: [[f64; BINAURAL_TAPS]; 2],
+    sinc: [[f64; BINAURAL_TAPS]; 3],
+    annex: [[f64; 12]; 4],
+    // The old delay tap stays audible during a live lookahead change. Its
+    // attack history must survive re-priming the incoming (possibly much
+    // shorter) sidechain from the pending ring.
+    fade_buf: Vec<f64>,
+    fade_len: usize,
+    fade_pos: usize,
+    fade_sum: f64,
+    fade_gain: f64,
+}
+
+impl BinauralPeakGuard {
+    // Control thread only. The Annex 2 phases straddle the integer sample
+    // grid. Also check a longer sinc on the 0, 1/4, 1/2, 3/4 grid, including
+    // the mid-point peaks of a 12 kHz tone sampled at 45 degrees.
+    fn new() -> Self {
+        // ITU-R BS.1770-5, Annex 2, pp. 18-19. The final two phases are mirrors.
+        const PHASES: [[i16; 12]; 2] = [
+            [
+                14, 90, -161, 272, -487, 1125, 7964, -838, 390, -218, 122, -68,
+            ],
+            [
+                -239, 240, -424, 730, -1364, 3810, 6388, -1641, 832, -477, 271, -155,
+            ],
+        ];
+        let annex = std::array::from_fn(|p| {
+            std::array::from_fn(|i| {
+                let tap = if p < 2 {
+                    PHASES[p][i]
+                } else {
+                    PHASES[3 - p][11 - i]
+                };
+                f64::from(tap) / 8192.0
+            })
+        });
+        // Cover a full 64-tap Blackman sinc within the 48-frame delay.
+        // Every emitted sample is itself <= ceiling, so omitted outer taps
+        // contribute at most ceiling * tail_l1 / dc. Reserve exactly that
+        // budget when constraining the inner 38 taps, leaving 12 attack frames.
+        let sinc = std::array::from_fn(|p| {
+            const START: usize = (64 - BINAURAL_TAPS) / 2;
+            let mut taps = [0.; BINAURAL_TAPS];
+            let mut dc = 0.;
+            let mut tail_l1 = 0.;
+            for i in 0..64 {
+                let x = std::f64::consts::PI * (i as f64 - 32. + (p + 1) as f64 * 0.25);
+                let c = (x / 32.).cos();
+                let t = (x.sin() / x) * (0.34 + 0.5 * c + 0.16 * c * c);
+                dc += t;
+                if (START..START + BINAURAL_TAPS).contains(&i) {
+                    taps[i - START] = t;
+                } else {
+                    tail_l1 += t.abs();
+                }
+            }
+            taps.map(|t| t / (dc - tail_l1))
+        });
+        Self {
+            history: [[0.; BINAURAL_TAPS]; 2],
+            sinc,
+            annex,
+            fade_buf: Vec::new(),
+            fade_len: 0,
+            fade_pos: 0,
+            fade_sum: 0.,
+            fade_gain: 1.,
+        }
+    }
+
+    /// Bound the *output* of one interpolation phase, even during an attack.
+    /// The gain applied to each sample is the mean of m gains in [0, G].
+    /// Regrouping the FIR terms by these gains gives weights b equal to the
+    /// m-wide sliding sums of x*h, including partial windows at both ends.
+    /// The larger of the positive and negative weight totals is
+    /// (|sum(b)| + sum(|b|))/2, with sum(b) = m * dot(x,h). Hold this bound
+    /// until the last sample of the interpolation window leaves the delay.
+    #[inline]
+    fn phase_bound<const N: usize>(x: &[f64], h: &[f64; N], m: usize) -> f64 {
+        let mut prefix = [0.; N];
+        let mut sum = 0.;
+        let mut l1 = 0.;
+        for i in 0..N {
+            sum += x[i] * h[i];
+            prefix[i] = sum;
+            let start = if i < m { 0. } else { prefix[i - m] };
+            l1 += (sum - start).abs();
+        }
+        l1 += m.saturating_sub(N) as f64 * sum.abs();
+        for p in &prefix[N.saturating_sub(m)..N - 1] {
+            l1 += (sum - p).abs();
+        }
+        0.5 * (sum.abs() + l1 / m as f64)
+    }
+
+    #[inline]
+    fn push(&mut self, frame: &[f32], smooth_len: usize, ceiling: f64) -> f64 {
+        debug_assert_eq!(frame.len(), 2);
+        for (x, &s) in self.history.iter_mut().zip(frame) {
+            x.copy_within(..BINAURAL_TAPS - 1, 1);
+            x[0] = f64::from(s);
+        }
+        self.bound(smooth_len, ceiling)
+    }
+
+    fn bound(&self, smooth_len: usize, ceiling: f64) -> f64 {
+        debug_assert!(smooth_len > 0);
+        let mut bound = 0.0_f64;
+        for x in &self.history {
+            // All phase L1 norms are below 3, even with varying gain <= 1.
+            if x.iter().all(|v| v.abs() <= 0.33 * ceiling) {
+                continue;
+            }
+            bound = bound.max(x[0].abs());
+            for taps in &self.annex {
+                bound = bound.max(Self::phase_bound(x, taps, smooth_len));
+            }
+            for taps in &self.sinc {
+                bound = bound.max(Self::phase_bound(x, taps, smooth_len));
+            }
+        }
+        // Allow for the final f64 -> f32 conversion and dot-product rounding.
+        bound * (1.0 + 4.0 * f64::from(f32::EPSILON))
+    }
+
+    fn fade_envelope(&mut self, ceiling: f64) -> f64 {
+        // Hold the outgoing queue's strongest pending reduction through the
+        // fade. New arrivals can still reduce gain at the old attack rate.
+        let peak = self.bound(self.fade_len, ceiling);
+        self.fade_gain = self.fade_gain.min(ceiling / peak.max(ceiling));
+        self.fade_sum += self.fade_gain - self.fade_buf[self.fade_pos];
+        self.fade_buf[self.fade_pos] = self.fade_gain;
+        self.fade_pos += 1;
+        if self.fade_pos == self.fade_len {
+            self.fade_pos = 0;
+            self.fade_sum = self.fade_buf[..self.fade_len].iter().sum();
+        }
+        (self.fade_sum / self.fade_len as f64).clamp(0., 1.)
+    }
+}
+
 /// 4-phase, 12-tap/phase (48-tap) 4x oversampling FIR filter for 48 kHz true-peak detection
 /// (ITU-R BS.1770-4 Annex 2 compliant 4x polyphase architecture, 6-frame group delay).
 /// Phase 0 is the exact integer delay `hist[6]` (`x[t - 6]`); phases 1..=3 interpolate
@@ -7927,10 +8345,21 @@ impl LiveControl {
     }
 
     pub fn publish(&self, config: Config) -> Result<(), String> {
+        self.validate_update(&config)?;
+        self.publish_prepared(config);
+        Ok(())
+    }
+
+    pub(crate) fn validate_update(&self, config: &Config) -> Result<(), String> {
         config.validate()?;
         if config.channels != self.channels {
             return Err("Live DSP channel mismatch".into());
         }
+        Ok(())
+    }
+
+    /// Control thread only. The reload owns a config validated against this handle.
+    pub(crate) fn publish_prepared(&self, config: Config) {
         let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
         let idx = *back as usize;
         // SAFETY: `idx` is exclusively owned by the control thread while holding `back`.
@@ -7941,7 +8370,6 @@ impl LiveControl {
             .middle
             .swap(LIVE_DIRTY_BIT | *back, std::sync::atomic::Ordering::AcqRel);
         *back = prev & LIVE_INDEX_MASK;
-        Ok(())
     }
 
     #[inline]
@@ -8305,7 +8733,7 @@ struct DerivedOutputParams {
 }
 
 impl DerivedOutputParams {
-    fn from_config(config: &Config, limits: Option<LiveBufferLimits>) -> Self {
+    fn from_config(config: &Config, limits: Option<LiveBufferLimits>, binaural: bool) -> Self {
         let channels = config.channels as usize;
         let bypassed = config.bypass != 0;
         let max_delay = if bypassed {
@@ -8327,12 +8755,17 @@ impl DerivedOutputParams {
             .map(|l| l.tp_history_len >= channels * TRUE_PEAK_RING_SLOTS)
             .unwrap_or(true);
         let use_true_peak = limiter_active && lookahead >= TRUE_PEAK_GROUP_DELAY && has_tp_capacity;
-        let effective_lookahead = if use_true_peak {
+        let guard = binaural && use_true_peak && lookahead >= BINAURAL_MIN_LOOKAHEAD;
+        let effective_lookahead = if guard {
+            // The oldest input must still have a complete attack ramp left
+            // when the newest sample of its FIR window becomes available.
+            lookahead - (BINAURAL_TAPS as u32 - 1)
+        } else if use_true_peak {
             lookahead - TRUE_PEAK_GROUP_DELAY
         } else {
             0
         };
-        let raw_peak_window = if use_true_peak {
+        let raw_peak_window = if use_true_peak && !guard {
             effective_lookahead
         } else {
             lookahead
@@ -8416,6 +8849,7 @@ pub struct Processor {
     delay: Vec<f32>,
     pending: Vec<f32>,
     peaks: Vec<Peak>,
+    binaural_guard: Option<Box<BinauralPeakGuard>>,
     tp_history: Vec<f32>,
     tp_write_pos: usize,
     tp_silent_frames: usize,
@@ -8441,9 +8875,16 @@ pub struct Processor {
 }
 impl Processor {
     pub fn new(config: Config) -> Result<Self, String> {
+        Self::new_for_output(config, false)
+    }
+
+    pub(crate) fn new_for_output(config: Config, binaural: bool) -> Result<Self, String> {
         config.validate()?;
         let channels = config.channels as usize;
-        let derived = DerivedOutputParams::from_config(&config, None);
+        if binaural && channels != 2 {
+            return Err("Binaural output requires stereo".into());
+        }
+        let derived = DerivedOutputParams::from_config(&config, None, binaural);
         let bypass_mix = if config.bypass != 0 { 1.0 } else { 0.0 };
         let mut current_trim = config.trim;
         for (ch, slot) in current_trim.iter_mut().enumerate().take(channels) {
@@ -8519,6 +8960,7 @@ impl Processor {
                     0
                 }
             ],
+            binaural_guard: binaural.then(|| Box::new(BinauralPeakGuard::new())),
             tp_history: vec![
                 0.0_f32;
                 if derived.use_true_peak {
@@ -8575,6 +9017,9 @@ impl Processor {
         if self.smooth_buf.len() < smooth_needed {
             self.smooth_buf.resize(smooth_needed, 1.);
         }
+        if let Some(guard) = self.binaural_guard.as_mut() {
+            guard.fade_buf.resize(smooth_needed, 1.);
+        }
         let control = std::sync::Arc::new(LiveControl::new(self.config));
         self.live = Some(std::sync::Arc::clone(&control));
         self.live_front = 0;
@@ -8598,6 +9043,15 @@ impl Processor {
                 ),
             ));
         }
+        self.set_prepared_convolution(bank);
+        Ok(())
+    }
+
+    /// Initial attachment before the writer takes the validated native pool sink.
+    pub(crate) fn set_prepared_convolution(
+        &mut self,
+        bank: Option<Box<crate::convolution::ConvolverBank>>,
+    ) {
         let active = bank.as_ref().is_some_and(|b| b.enabled());
         self.conv = bank;
         self.conv_prev = None;
@@ -8606,7 +9060,6 @@ impl Processor {
         self.conv_xfade_left = 0;
         self.conv_dirty = false;
         self.conv_pending_retire = false;
-        Ok(())
     }
 
     /// Control thread only: attaches wait-free live convolution handoff handle.
@@ -8851,6 +9304,9 @@ impl Processor {
         self.tp_write_pos = 0;
         self.tp_silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
         self.tp_wide_frames = 0;
+        if let Some(guard) = self.binaural_guard.as_mut() {
+            guard.history.fill([0.; BINAURAL_TAPS]);
+        }
         let smooth_seed = if preserve_release_gain {
             self.release_gain.clamp(0.0, 1.0)
         } else {
@@ -8888,7 +9344,10 @@ impl Processor {
         if max_avail == 0 {
             return;
         }
-        let tp_warm = if derived.use_true_peak {
+        let guard = self.binaural_guard.is_some() && derived.lookahead >= BINAURAL_MIN_LOOKAHEAD;
+        let tp_warm = if guard {
+            BINAURAL_TAPS
+        } else if derived.use_true_peak {
             TRUE_PEAK_TAPS_PER_PHASE
         } else {
             0
@@ -8913,7 +9372,12 @@ impl Processor {
                     .map(|&x| (x as f64).abs())
                     .fold(0.0_f64, f64::max)
             };
-            if f < warm_end {
+            let peak = if let Some(g) = self.binaural_guard.as_mut().filter(|_| guard) {
+                peak.max(g.push(&self.pending[read..read + channels], smooth_len, ceiling))
+            } else {
+                peak
+            };
+            if f < warm_end && !guard {
                 continue;
             }
             let oldest = f.saturating_sub(derived.peak_window as u64);
@@ -8988,6 +9452,7 @@ impl Processor {
                 peaks_len: self.peaks.len(),
                 smooth_buf_len: self.smooth_buf.len(),
             }),
+            self.binaural_guard.is_some(),
         );
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
@@ -9117,12 +9582,34 @@ impl Processor {
                     self.lookahead_xfade_left = XFADE_FRAMES;
                 }
             }
+            if let Some(guard) = self.binaural_guard.as_mut() {
+                if self.lookahead_xfade_left == 0
+                    || !self.prev_limiter_active
+                    || self.prev_lookahead < BINAURAL_MIN_LOOKAHEAD
+                    || derived.lookahead < BINAURAL_MIN_LOOKAHEAD
+                {
+                    guard.fade_len = 0;
+                } else if self.prev_lookahead == self.lookahead {
+                    // O(1) transfer, with both buffers allocated before playback.
+                    // A deferred increase can keep an earlier outgoing tap.
+                    std::mem::swap(&mut guard.fade_buf, &mut self.smooth_buf);
+                    guard.fade_len = self.smooth_len;
+                    guard.fade_pos = self.smooth_pos;
+                    guard.fade_sum = self.smooth_sum;
+                    guard.fade_gain = self.release_gain;
+                }
+            }
             self.prime_limiter_state_from_pending(
                 derived,
                 next.ceiling,
                 holding_full_bypass,
                 preserve_release_gain,
             );
+        } else if self.binaural_guard.is_some()
+            && derived.lookahead >= BINAURAL_MIN_LOOKAHEAD
+            && next.ceiling != self.config.ceiling
+        {
+            self.prime_limiter_state_from_pending(derived, next.ceiling, holding_full_bypass, true);
         }
 
         if !self.config.eq_config_equal(&next) {
@@ -9906,6 +10393,23 @@ impl Processor {
                             &aligned[..channels],
                         );
                     }
+                    let mut outgoing_envelope = None;
+                    let limit_peak = if let Some(guard) = self
+                        .binaural_guard
+                        .as_mut()
+                        .filter(|_| self.lookahead >= BINAURAL_MIN_LOOKAHEAD)
+                    {
+                        let guarded =
+                            guard.push(&aligned[..channels], self.smooth_len, self.config.ceiling);
+                        if la_xfade_active && guard.fade_len != 0 {
+                            let scale = (self.config.ceiling / self.prev_limiter_ceiling).min(1.);
+                            outgoing_envelope =
+                                Some(guard.fade_envelope(self.prev_limiter_ceiling) * scale);
+                        }
+                        peak.max(guarded)
+                    } else {
+                        peak
+                    };
                     let oldest = self.frame.saturating_sub(self.peak_window as u64);
                     while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
                         self.peak_head += 1;
@@ -9919,7 +10423,7 @@ impl Processor {
                         if back >= peaks_len {
                             back -= peaks_len;
                         }
-                        if self.peaks[back].value > peak {
+                        if self.peaks[back].value > limit_peak {
                             break;
                         }
                         self.peak_count -= 1;
@@ -9930,7 +10434,7 @@ impl Processor {
                     }
                     self.peaks[next] = Peak {
                         index: self.frame,
-                        value: peak,
+                        value: limit_peak,
                     };
                     self.peak_count += 1;
                     let maximum = self.peaks[self.peak_head].value;
@@ -9986,9 +10490,11 @@ impl Processor {
                                             .iter()
                                             .map(|x| (*x as f64).abs())
                                             .fold(0f64, f64::max);
-                                        let tap_env = self.envelope.min(
-                                            self.config.ceiling / tap_peak.max(self.config.ceiling),
-                                        );
+                                        let tap_env =
+                                            outgoing_envelope.unwrap_or(self.envelope).min(
+                                                self.config.ceiling
+                                                    / tap_peak.max(self.config.ceiling),
+                                            );
                                         for (out, &prev_sample) in output
                                             .iter_mut()
                                             .zip(&self.pending[old_read..old_read + channels])
@@ -10036,7 +10542,7 @@ impl Processor {
                                             .iter()
                                             .map(|x| (*x as f64).abs())
                                             .fold(0f64, f64::max);
-                                        self.envelope.min(
+                                        outgoing_envelope.unwrap_or(self.envelope).min(
                                             self.config.ceiling / old_peak.max(self.config.ceiling),
                                         )
                                     } else {
