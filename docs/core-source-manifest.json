@@ -5839,7 +5839,7 @@
     },
     {
       "path": "tools/ci/Test-PrepareWindows.ps1",
-      "sha256": "535f53694065d22a94e99a6375371de680778add1dcc31e59b72af4ddca316d6",
+      "sha256": "957a10cbc0a79e8f1154a29f49b52ca104ca1752cc51d99acd7fc231d412cb0b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

@@ -13,6 +13,16 @@ function Assert-FileContent([string]$Path, [string]$Expected, [string]$Message) 
     }
 }
 
+function Assert-NormalizedFileContent([string]$Path, [string]$Expected, [string]$Message) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "$Message. Expected file to remain intact: $Path"
+    }
+    $actual = (Get-Content -LiteralPath $Path -Raw) -replace "`r`n", "`n"
+    if ($actual -ne $Expected) {
+        throw "$Message. Unexpected file content at '$Path'. Expected '$Expected', got '$actual'."
+    }
+}
+
 function Assert-PrepareRustThrows(
     [string]$WorkspaceRoot,
     [string]$RustupHome,
@@ -223,21 +233,21 @@ try {
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read minhook HEAD').Trim() -ne $rev1) {
                 throw 'Fresh Checkout-Pinned did not check out rev1'
             }
-            Assert-FileContent $minhookFile "roar-v1`n" 'Fresh Checkout-Pinned content mismatch'
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Fresh Checkout-Pinned content mismatch'
 
             # 8b. Repeat Checkout-Pinned on clean matching checkout
             Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read minhook HEAD on repeat').Trim() -ne $rev1) {
                 throw 'Repeat Checkout-Pinned changed HEAD unexpectedly'
             }
-            Assert-FileContent $minhookFile "roar-v1`n" 'Repeat Checkout-Pinned content mismatch'
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Repeat Checkout-Pinned content mismatch'
 
             # 8c. Dirty working tree recovery
             Set-Content -LiteralPath $minhookFile -Value 'dirty-edit' -NoNewline -Encoding Ascii
             $untrackedFile = Join-Path $minhookDir 'untracked.txt'
             New-SentinelFile $untrackedFile 'stale'
             Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
-            Assert-FileContent $minhookFile "roar-v1`n" 'Dirty Checkout-Pinned did not restore tracked file'
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Dirty Checkout-Pinned did not restore tracked file'
             if (Test-Path -LiteralPath $untrackedFile) {
                 throw 'Dirty Checkout-Pinned did not clean untracked file'
             }
@@ -247,7 +257,7 @@ try {
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read updated HEAD').Trim() -ne $rev2) {
                 throw 'Checkout-Pinned did not update to rev2'
             }
-            Assert-FileContent $minhookFile "roar-v2`n" 'Updated Checkout-Pinned content mismatch'
+            Assert-NormalizedFileContent $minhookFile "roar-v2`n" 'Updated Checkout-Pinned content mismatch'
             $actualOrigin = (Invoke-GitChecked @('-C', $minhookDir, 'remote', 'get-url', 'origin') 'Failed to read origin URL').Trim()
             if ($actualOrigin -ne $upstreamMirrorUri) {
                 throw "Expected origin remote '$upstreamMirrorUri', got '$actualOrigin'"
@@ -296,13 +306,13 @@ try {
             $roarProductDir = Join-Path $root 'work/roar-product-1.1'
             $roarProductFile = Join-Path $roarProductDir 'hello.txt'
             Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-FileContent $roarProductFile "roar-v1-patched`n" 'Initial Reset-RoarProduct patch content mismatch'
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Initial Reset-RoarProduct patch content mismatch'
 
             Set-Content -LiteralPath $roarProductFile -Value 'corrupted-state' -NoNewline -Encoding Ascii
             $staleProductFile = Join-Path $roarProductDir 'stale.txt'
             New-SentinelFile $staleProductFile 'stale-roar'
             Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-FileContent $roarProductFile "roar-v1-patched`n" 'Repeat Reset-RoarProduct patch content mismatch'
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Repeat Reset-RoarProduct patch content mismatch'
             if (Test-Path -LiteralPath $staleProductFile) {
                 throw 'Repeat Reset-RoarProduct did not remove existing work/roar-product-1.1 before re-cloning'
             }
