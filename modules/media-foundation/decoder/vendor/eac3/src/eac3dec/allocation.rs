@@ -941,7 +941,8 @@ impl AllocationState {
     }
 
     /// Produce one block's transform coefficients from decoded AHT
-    /// pre-mantissas, applying the per-bin exponent shift (the AHT equivalent
+    /// pre-mantissas, applying the per-bin exponent shift and optional
+    /// ATSC A/52 §7.3.4 dither on `bap == 0` bins (the AHT equivalent
     /// of `decode_transform_coeffs`).
     pub(crate) fn extract_aht_coeffs(
         &self,
@@ -950,11 +951,13 @@ impl AllocationState {
         target: &mut [f32; MAX_ALLOCATION_SIZE],
         start: usize,
         end: usize,
+        mut dither: Option<&mut DitherRng>,
     ) {
         let end = end.min(pre_mantissas.len()).min(MAX_ALLOCATION_SIZE);
-        let (Some(bins), Some(pre_mantissas), Some(shifts)) = (
+        let (Some(bins), Some(pre_mantissas), Some(baps), Some(shifts)) = (
             target.get_mut(start..end),
             pre_mantissas.get(start..end),
+            self.bap.get(start..end),
             self.shifts.get(start..end),
         ) else {
             target.fill(0.0);
@@ -964,8 +967,17 @@ impl AllocationState {
             target.fill(0.0);
             return;
         }
-        for ((slot, pre), &shift) in bins.iter_mut().zip(pre_mantissas).zip(shifts) {
-            *slot = (pre[block] >> shift) as f32 * FROM_INT24;
+        for (((slot, pre), &bap), &shift) in
+            bins.iter_mut().zip(pre_mantissas).zip(baps).zip(shifts)
+        {
+            *slot = if bap == 0 {
+                match dither.as_deref_mut() {
+                    Some(rng) => rng.next_dither(shift),
+                    None => 0.0,
+                }
+            } else {
+                (pre[block] >> shift) as f32 * FROM_INT24
+            };
         }
         // Every bin of the range is now written; the rest of the target is
         // zero, whatever it held.
@@ -2237,6 +2249,78 @@ mod tests {
             mean.abs() < 0.05,
             "expected zero-mean bipolar dither, got mean * 16 = {mean:+.6}"
         );
+    }
+
+    #[test]
+    fn extract_aht_coeffs_dithers_only_bap_zero_bins() {
+        let mut alloc = AllocationState::new();
+        let start = 4;
+        let end = 64;
+        let mut pre_mantissas = vec![[0i32; 6]; end];
+        for bin in start..end {
+            alloc.shifts[bin] = (bin % 8) as u8;
+            if bin % 3 == 0 {
+                alloc.bap[bin] = 0;
+                pre_mantissas[bin] = [0; 6];
+            } else {
+                alloc.bap[bin] = 5;
+                pre_mantissas[bin] = [
+                    0x0010_0000,
+                    -0x0012_0000,
+                    0x0014_0000,
+                    -0x0016_0000,
+                    0x0018_0000,
+                    -0x001a_0000,
+                ];
+            }
+        }
+
+        let mut rng = DitherRng::new();
+        let mut expected_rng = DitherRng::new();
+        for block in 0..6 {
+            let mut out_on = [f32::NAN; MAX_ALLOCATION_SIZE];
+            let mut out_off = [f32::NAN; MAX_ALLOCATION_SIZE];
+            alloc.extract_aht_coeffs(
+                &pre_mantissas,
+                block,
+                &mut out_on,
+                start,
+                end,
+                Some(&mut rng),
+            );
+            alloc.extract_aht_coeffs(&pre_mantissas, block, &mut out_off, start, end, None);
+
+            for bin in 0..start {
+                assert_eq!(out_on[bin].to_bits(), 0);
+                assert_eq!(out_off[bin].to_bits(), 0);
+            }
+            for bin in end..MAX_ALLOCATION_SIZE {
+                assert_eq!(out_on[bin].to_bits(), 0);
+                assert_eq!(out_off[bin].to_bits(), 0);
+            }
+
+            let mut any_nonzero_dither = false;
+            for bin in start..end {
+                if alloc.bap[bin] == 0 {
+                    let expected = expected_rng.next_dither(alloc.shifts[bin]);
+                    assert_eq!(out_on[bin].to_bits(), expected.to_bits());
+                    assert!(out_on[bin].abs() <= DITHER_SCALE[alloc.shifts[bin] as usize]);
+                    assert_eq!(out_off[bin].to_bits(), 0);
+                    if out_on[bin] != 0.0 {
+                        any_nonzero_dither = true;
+                    }
+                } else {
+                    assert_eq!(out_on[bin].to_bits(), out_off[bin].to_bits());
+                    let expected =
+                        (pre_mantissas[bin][block] >> alloc.shifts[bin]) as f32 * FROM_INT24;
+                    assert_eq!(out_on[bin].to_bits(), expected.to_bits());
+                }
+            }
+            assert!(
+                any_nonzero_dither,
+                "expected non-zero dither on block {block}"
+            );
+        }
     }
 
     /// Each strategy's runs against the running sum they stand for.
