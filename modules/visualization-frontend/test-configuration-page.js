@@ -995,6 +995,42 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'pending');
  assert.equal(activeTimers.size,1,'Consecutive pending activations must not spawn additional polling chains');
  presetActivateMode='applied';
+ // Offline preset activation uses the savedOffline branch cleanly.
+ sessionState='stopped';
+ element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(element('dirtyState').dataset.tone,'saved');
+ assert.equal(element('dirtyState').textContent,'Saved; applies on next session start');
+ assert.equal(element('result').dataset.error,'false');
+ assert.equal(element('result').textContent,'Preset saved to playback.json; applies on next session start.');
+ assert.equal(element('presetFeedback').dataset.tone,'live');
+ assert.equal(element('presetFeedback').textContent,element('result').textContent);
+ sessionState='running';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ // Stale pendingLive activation after tab switch still records activated preset and schedules a poll.
+ let releasePendingTabGate;
+ holdNextActivation=new Promise(resolve=>{releasePendingTabGate=resolve;});
+ presetActivateMode='pending';
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
+ const stalePendingTabPromise=element('applyPreset').onclick();
+ await element('backendTab').onclick();
+ activeTimers.clear();
+ releasePendingTabGate();
+ await stalePendingTabPromise;
+ assert.equal(activeTimers.size,1,'Stale pendingLive response after tab switch must still schedule a poll');
+ assert.equal(element('presetBar').hidden,true);
+ assert.equal(element('presetFeedback').textContent,'','Stale preset activation after tab switch must not repopulate #presetFeedback');
+ presetActivateMode='applied';
+ await element('playbackTab').onclick();
+ assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'),'recordActivatedPreset must still run even when switching tabs mid-request');
+ // applyLive with rawDirty surfaces applyRawFirst error and resets writeBusy without leaking into #presetFeedback.
+ element('rawConfig').value='{"unsavedLive":true}';element('rawConfig').listeners.input();
+ await element('saveApply').onclick();
+ assert.equal(element('result').dataset.error,'true');
+ assert.equal(element('result').textContent,'Apply your JSON edits to the form before saving.');
+ assert.equal(element('presetFeedback').textContent,'','applyLive validation error must remain global and not populate #presetFeedback');
+ assert.equal(element('saveApply').disabled,false);
+ await element('reload').onclick();
+ element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
  // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
  focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
@@ -1903,6 +1939,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  let dockPlaybackSaves=0;
  let dockBackendSaves=0;
  let dockPresetActivateMode='applied';
+ let holdNextDockLiveApply=null;
  let dockCfg={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
@@ -1938,6 +1975,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   }
   if(url.endsWith('/dsp/apply')&&method==='POST'){
    const body=JSON.parse(options.body);
+   if(holdNextDockLiveApply){const gate=holdNextDockLiveApply;holdNextDockLiveApply=null;await gate;}
    dockLiveApplies++;
    dockCfg=body.config;
    dockRev='dock-rev-live-'+dockLiveApplies;
@@ -1955,6 +1993,9 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
     const entry=dockPresets.get(name);
     dockCfg=structuredClone(entry.config);
     dockRev=entry.revision;
+    if(dockPresetActivateMode==='pending'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-pending',appliedLive:false,pendingLive:true,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:dockRev,dspReloadError:null})};
+    }
     if(dockPresetActivateMode==='restart'){
      return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
     }
@@ -2014,6 +2055,11 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on activatePreset');
   assert.equal(el('presetHint').textContent,hintTextBeforeActivate,'activatePreset does not overwrite #presetHint');
 
+  dockPresetActivateMode='pending';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','activatePreset (pendingLive) sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on pending activatePreset');
+
   dockPresetActivateMode='restart';
   await el('applyPreset').onclick();
   assert.equal(el('presetFeedback').dataset.tone,'warn','activatePreset (restartRequired) sets warn tone');
@@ -2069,19 +2115,41 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(eqFeedback().dataset.tone,'error','16-band limit error sets error tone in #eqFeedback');
   assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on 16-band limit error');
 
-  // 3. Ctrl+S / Cmd+S keyboard shortcut invokes applyLive on playback tab when live-compatible.
+  // 3. Ctrl+S / Cmd+S keyboard shortcut invokes applyLive on playback tab when live-compatible,
+  //    updating #result globally without leaking into #presetFeedback or #eqFeedback.
+  el('presetSelect').listeners.change();
+  eqToggle().listeners.click();
+  assert.equal(el('presetFeedback').textContent,'','#presetFeedback cleared before applyLive');
+  assert.equal(eqFeedback().textContent,'','#eqFeedback cleared before applyLive');
   let prevented=false;
   const liveBeforeCtrlS=dockLiveApplies;
   await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
   assert.equal(prevented,true,'Ctrl+S calls preventDefault()');
   assert.equal(dockLiveApplies,liveBeforeCtrlS+1,'Ctrl+S invokes applyLive when Save & Apply Live is enabled');
+  assert.equal(el('result').dataset.error,'false','applyLive updates #result with success');
+  assert.equal(el('presetFeedback').textContent,'','applyLive does not populate #presetFeedback');
+  assert.equal(eqFeedback().textContent,'','applyLive does not populate #eqFeedback');
+
+  // Stale applyLive response when newer edits arrive mid-request preserves dirty state and does not clobber #result or #presetFeedback.
+  let releaseDockLiveGate;
+  holdNextDockLiveApply=new Promise(resolve=>{releaseDockLiveGate=resolve;});
+  const resultBeforeStaleLive=el('result').textContent;
+  const staleLivePromise=el('saveApply').onclick();
+  find('master').value='-6';find('master').listeners.input();
+  assert.equal(el('dirtyState').dataset.tone,'dirty','New edit mid-request marks form dirty');
+  releaseDockLiveGate();
+  await staleLivePromise;
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Stale applyLive response preserves dirty state after newer edit');
+  assert.equal(el('result').textContent,resultBeforeStaleLive,'Stale applyLive response does not clobber #result');
+  assert.equal(el('presetFeedback').textContent,'','Stale applyLive response does not populate #presetFeedback');
 
   // Cmd+S also invokes applyLive.
   find('master').value='-3';find('master').listeners.input();
   prevented=false;
+  const liveBeforeCmdS=dockLiveApplies;
   await winListeners.keydown({ctrlKey:false,metaKey:true,altKey:false,shiftKey:false,key:'S',preventDefault(){prevented=true;}});
   assert.equal(prevented,true,'Cmd+S calls preventDefault()');
-  assert.equal(dockLiveApplies,liveBeforeCtrlS+2,'Cmd+S invokes applyLive when Save & Apply Live is enabled');
+  assert.equal(dockLiveApplies,liveBeforeCmdS+1,'Cmd+S invokes applyLive when Save & Apply Live is enabled');
 
   // When structural change disables Save & Apply Live, Ctrl+S falls back to Save Only.
   find('sampleRate').value='96000';find('sampleRate').listeners.input();find('sampleRate').listeners.change();
