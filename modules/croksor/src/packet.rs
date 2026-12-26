@@ -5059,8 +5059,8 @@ mod source_lease_tests {
 
         let make_4ch_bed_packet = |value: f32| {
             let mut bytes = Vec::with_capacity(4 * (32 + 480 * 4));
-            for ch in 0..4usize {
-                for field in [(ch + 1) as u32, 480, BED_TYPES[ch], 0] {
+            for (ch, &bed_type) in BED_TYPES.iter().enumerate().take(4) {
+                for field in [(ch + 1) as u32, 480, bed_type, 0] {
                     bytes.extend(field.to_le_bytes());
                 }
                 for field in [0.0f32, 0.0, 0.0, 1.0] {
@@ -5328,8 +5328,8 @@ mod source_lease_tests {
 
         let make_stereo_bed_packet = |value: f32| {
             let mut bytes = Vec::with_capacity(2 * (32 + 480 * 4));
-            for ch in 0..2usize {
-                for field in [(ch + 1) as u32, 480, BED_TYPES[ch], 0] {
+            for (ch, &bed_type) in BED_TYPES.iter().enumerate().take(2) {
+                for field in [(ch + 1) as u32, 480, bed_type, 0] {
                     bytes.extend(field.to_le_bytes());
                 }
                 for field in [0.0f32, 0.0, 0.0, 1.0] {
@@ -5641,8 +5641,8 @@ mod source_lease_tests {
 
         let make_stereo_bed_packet = |value: f32| {
             let mut bytes = Vec::with_capacity(2 * (32 + 480 * 4));
-            for ch in 0..2usize {
-                for field in [(ch + 1) as u32, 480, BED_TYPES[ch], 0] {
+            for (ch, &bed_type) in BED_TYPES.iter().enumerate().take(2) {
+                for field in [(ch + 1) as u32, 480, bed_type, 0] {
                     bytes.extend(field.to_le_bytes());
                 }
                 for field in [0.0f32, 0.0, 0.0, 1.0] {

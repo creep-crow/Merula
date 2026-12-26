@@ -60,9 +60,9 @@ repos:
         pass_filenames: false
         stages: [manual]
       - id: zig-fmt-check
-        name: Check Zig scheduler formatting (manual)
-        entry: zig fmt --check modules/zig-scheduler
+        name: Check first-party Zig formatting (manual)
+        entry: zig fmt --check modules/zig-scheduler tools/asio-output/Test-HostAbi.zig
         language: system
-        files: ^modules/zig-scheduler/.*\.zig$
+        files: ^(modules/zig-scheduler/.*|tools/asio-output/Test-HostAbi)\.zig$
         pass_filenames: false
         stages: [manual]

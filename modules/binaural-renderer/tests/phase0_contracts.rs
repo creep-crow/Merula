@@ -148,8 +148,7 @@ fn t2_signed_routing_all_slots_and_beds() {
         } else {
             hoa_bus::project(a, h, 3)
         };
-        for ear in 0..2 {
-            let sign = if ear == 0 { 1. } else { -1. };
+        for (ear, sign) in [1.0_f32, -1.0_f32].into_iter().enumerate() {
             let d = 1. + (-itd * sign).max(0.);
             let t = d.fract() as f64;
             for (j, c) in [0.70 + sign * shade * 0.65, -sign * shade * 0.2]
@@ -405,15 +404,16 @@ fn t8_mode_levels_and_crossfade() {
         }
         let results = engines.each_mut().map(|e| render(e, &scene));
         if block == 100 {
-            for i in 0..256 {
+            for (i, ((r0, r1), r3)) in results[0]
+                .iter()
+                .zip(&results[1])
+                .zip(&results[3])
+                .take(256)
+                .enumerate()
+            {
                 let a = 0.5 - 0.5 * (std::f32::consts::PI * (i + 1) as f32 / 256.).cos();
-                for ear in 0..2 {
-                    assert!(
-                        (results[3][i][ear]
-                            - (results[0][i][ear] * (1. - a) + results[1][i][ear] * a))
-                            .abs()
-                            < 0.001
-                    );
+                for ((v0, v1), v3) in r0.iter().zip(r1).zip(r3) {
+                    assert!((v3 - (v0 * (1. - a) + v1 * a)).abs() < 0.001);
                 }
             }
         }
