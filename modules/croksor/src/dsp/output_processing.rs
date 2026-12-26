@@ -5831,7 +5831,21 @@ pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config
 }
 
 /// Transient control payload for the in-pipeline speaker test generator.
-/// Separate from `Config` ABI v2 so generator state is never persisted.
+/// Separate from `Config` ABI v3 so generator state is never persisted.
+///
+/// The generator is injected **pre-DSP** in `Processor::process` (before per-channel
+/// `effective_trim` (`mute_mask`, `invert_mask`, `trim`), `delay_frames`, parametric EQ,
+/// `master`, and the safety limiter):
+/// - **Muted channel** (`mute_mask` bit set): `effective_trim == 0.0` silences the test
+///   signal on the target channel with no bleed or rerouting to other channels.
+/// - **Polarity-inverted channel** (`invert_mask` bit set): `effective_trim == -trim[ch]`
+///   inverts the test signal 180° at the same calibrated magnitude (`level_dbfs * trim[ch]`).
+/// - **Soloed channels** (ephemeral Solo sets `mute_mask` on non-soloed channels and clears
+///   it on soloed channels): testing a soloed channel plays at its calibrated level
+///   (overriding persisted mute on that channel); testing a non-soloed channel is silenced
+///   without bleeding into soloed channels.
+/// - **Safety**: the `-6.0 dBFS` hard generator ceiling and downstream safety limiter
+///   remain active at all times.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TestSignalConfig {
@@ -9824,5 +9838,147 @@ mod test_signal_tests {
             "outgoing ch 0 exceeded -54 dBFS bound under tiled EQ: peak={ch0_fade_peak}"
         );
         assert!(peak_of_channel(&switch_buf[1400 * 4..], 4, 0) < 1e-6);
+    }
+
+    #[test]
+    fn test_signal_respects_per_channel_mute_invert_and_solo_mask() {
+        let base_cfg = Config {
+            channels: 4,
+            sample_rate: 48000,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+
+        // 1) Polarity inversion: 1 kHz sine at -20 dBFS (0.1) on ch 0 with invert_mask = 1<<0
+        //    must match exact negation of uninverted reference at the same magnitude.
+        let mut ref_proc = Processor::new(base_cfg).unwrap();
+        let ref_ctrl = ref_proc.attach_test_signal_control();
+        let mut inv_cfg = base_cfg;
+        inv_cfg.invert_mask = 1 << 0;
+        let mut inv_proc = Processor::new(inv_cfg).unwrap();
+        let inv_ctrl = inv_proc.attach_test_signal_control();
+
+        let ch0_sine = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: 0,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0,
+            ..TestSignalConfig::default()
+        };
+        ref_ctrl.publish(ch0_sine).unwrap();
+        inv_ctrl.publish(ch0_sine).unwrap();
+
+        let mut ref_buf = vec![0.0_f32; 2400 * 4];
+        let mut inv_buf = vec![0.0_f32; 2400 * 4];
+        ref_proc.process(&mut ref_buf).unwrap();
+        inv_proc.process(&mut inv_buf).unwrap();
+
+        let ref_steady = &ref_buf[1200 * 4..];
+        let inv_steady = &inv_buf[1200 * 4..];
+        let ref_peak = peak_of_channel(ref_steady, 4, 0);
+        let inv_peak = peak_of_channel(inv_steady, 4, 0);
+        assert!(
+            (ref_peak - 0.1).abs() < 0.005 && (inv_peak - 0.1).abs() < 0.005,
+            "expected -20 dBFS peak ~0.1 on ch 0, got ref={ref_peak} inv={inv_peak}"
+        );
+        let mut max_polarity_err = 0.0_f64;
+        for (r, i) in ref_steady.chunks_exact(4).zip(inv_steady.chunks_exact(4)) {
+            max_polarity_err = max_polarity_err.max((r[0] as f64 + i[0] as f64).abs());
+        }
+        assert!(
+            max_polarity_err < 1e-5,
+            "inverted test signal must be exact 180-degree negation: max_err={max_polarity_err}"
+        );
+        for ch in 1..4 {
+            assert!(peak_of_channel(inv_steady, 4, ch) < 1e-6);
+        }
+
+        // 2) Muted channel: mute_mask = 1<<0 silences ch 0 test signal with zero bleed;
+        //    live unmute restores ch 0 to calibrated level smoothly.
+        let mut muted_cfg = base_cfg;
+        muted_cfg.mute_mask = 1 << 0;
+        let mut proc = Processor::new(muted_cfg).unwrap();
+        let live = proc.attach_live_control();
+        let test_ctrl = proc.attach_test_signal_control();
+        test_ctrl.publish(ch0_sine).unwrap();
+
+        let mut muted_buf = vec![0.2_f32; 2400 * 4];
+        proc.process(&mut muted_buf).unwrap();
+        let muted_tail = &muted_buf[1200 * 4..];
+        for ch in 0..4 {
+            assert!(
+                peak_of_channel(muted_tail, 4, ch) < 1e-6,
+                "muted test channel {ch} should be completely silent"
+            );
+        }
+
+        muted_cfg.mute_mask = 0;
+        live.publish(muted_cfg).unwrap();
+        let mut unmuted_buf = vec![0.2_f32; 4800 * 4];
+        proc.process(&mut unmuted_buf).unwrap();
+        let unmuted_peak = peak_of_channel(&unmuted_buf[3600 * 4..], 4, 0);
+        assert!(
+            (unmuted_peak - 0.1).abs() < 0.005,
+            "unmuting ch 0 should restore -20 dBFS test signal (~0.1), got {unmuted_peak}"
+        );
+        for ch in 1..4 {
+            assert!(peak_of_channel(&unmuted_buf[3600 * 4..], 4, ch) < 1e-6);
+        }
+
+        // 3) Ephemeral Solo on ch 1 (mute_mask sets all non-soloed channels 0, 2, 3 and clears ch 1):
+        //    - Testing non-soloed ch 0 is silenced with zero bleed onto soloed ch 1.
+        //    - Testing soloed ch 1 plays at calibrated level (with trim & invert applied).
+        //    - Clearing Solo restores testing on ch 0.
+        let mut solo_cfg = base_cfg;
+        solo_cfg.mute_mask = (1 << 0) | (1 << 2) | (1 << 3);
+        solo_cfg.invert_mask = 1 << 1;
+        solo_cfg.trim[1] = 1.5;
+        live.publish(solo_cfg).unwrap();
+        let mut solo_muted_test = vec![0.0_f32; 4800 * 4];
+        proc.process(&mut solo_muted_test).unwrap();
+        let solo_muted_tail = &solo_muted_test[3600 * 4..];
+        for ch in 0..4 {
+            assert!(
+                peak_of_channel(solo_muted_tail, 4, ch) < 1e-6,
+                "testing non-soloed ch 0 must not bleed onto channel {ch}"
+            );
+        }
+
+        let ch1_sine = TestSignalConfig {
+            channel: 1,
+            ..ch0_sine
+        };
+        test_ctrl.publish(ch1_sine).unwrap();
+        let mut solo_active_test = vec![0.0_f32; 4800 * 4];
+        proc.process(&mut solo_active_test).unwrap();
+        let solo_active_tail = &solo_active_test[3600 * 4..];
+        let ch1_peak = peak_of_channel(solo_active_tail, 4, 1);
+        assert!(
+            (ch1_peak - 0.15).abs() < 0.01,
+            "soloed ch 1 with trim=1.5 should play at ~0.15, got {ch1_peak}"
+        );
+        for ch in [0, 2, 3] {
+            assert!(
+                peak_of_channel(solo_active_tail, 4, ch) < 1e-6,
+                "non-soloed channel {ch} must stay silent while testing soloed ch 1"
+            );
+        }
+
+        // Clear Solo and switch back to ch 0 -> ch 0 plays at -20 dBFS (~0.1)
+        solo_cfg.mute_mask = 0;
+        live.publish(solo_cfg).unwrap();
+        test_ctrl.publish(ch0_sine).unwrap();
+        let mut cleared_solo_buf = vec![0.0_f32; 4800 * 4];
+        proc.process(&mut cleared_solo_buf).unwrap();
+        let ch0_restored = peak_of_channel(&cleared_solo_buf[3600 * 4..], 4, 0);
+        assert!(
+            (ch0_restored - 0.1).abs() < 0.005,
+            "clearing Solo should restore ch 0 test signal (~0.1), got {ch0_restored}"
+        );
+        for ch in 1..4 {
+            assert!(peak_of_channel(&cleared_solo_buf[3600 * 4..], 4, ch) < 1e-6);
+        }
     }
 }

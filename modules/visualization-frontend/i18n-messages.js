@@ -819,6 +819,8 @@ const en = Object.freeze({
   'config.testSignal.testChannelAria': 'Test {channel} speaker',
   'config.testSignal.stopChannelAria': 'Stop testing {channel} speaker',
   'config.testSignal.sessionRequiredHint': 'Start an active playback session in FSA to enable live speaker testing.',
+  'config.testSignal.silencedBySoloHint': 'Testing {channel} is silenced by active Solo. Clear Solo or solo {channel} to hear it; Stop remains active.',
+  'config.testSignal.silencedByMuteHint': 'Testing {channel} is silenced by channel Mute. Unmute {channel} to hear it; Stop remains active.',
 
   // DSP preset switcher
   'config.preset.barAria': 'DSP preset switcher',
@@ -1678,6 +1680,8 @@ const zh = Object.freeze({
   'config.testSignal.testChannelAria': '测试 {channel} 扬声器',
   'config.testSignal.stopChannelAria': '停止测试 {channel} 扬声器',
   'config.testSignal.sessionRequiredHint': '请先在 FSA 中启动播放会话以启用实时扬声器测试。',
+  'config.testSignal.silencedBySoloHint': '当前独奏已将测试通道 {channel} 静音。请清除独奏或独奏 {channel} 以听到测试音；“停止”按钮仍可随时操作。',
+  'config.testSignal.silencedByMuteHint': '测试通道 {channel} 当前已静音。请取消静音 {channel} 以听到测试音；“停止”按钮仍可随时操作。',
 
   // DSP preset switcher
   'config.preset.barAria': 'DSP 预设切换',

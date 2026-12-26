@@ -328,6 +328,15 @@ function activeTestChannelLabel(){
  const labels=working&&id==='playback'?deviceChannels(working):[];
  return labels[testSignal.channel]??`Ch ${testSignal.channel+1}`;
 }
+function activeTestChannelSilenceReason(){
+ if(!testSignal.active||testSignal.channel==null||id!=='playback')return null;
+ const ch=testSignal.channel;
+ if(soloChannels.size>0)return soloChannels.has(ch)?null:'solo';
+ const activeCfg=activePlaybackBaseline??working;
+ if(!activeCfg)return null;
+ const prefix=activeCfg.outputBackend==='wasapi'?'lsac':'outputProcessing';
+ return Boolean(getPath(activeCfg,`${prefix}.mute.${ch}`))?'mute':null;
+}
 function updateTestSignalUi(){
  const canRun=Boolean(sessionRunning&&hostConnected&&id==='playback');
  syncToggleGroup(testSignalUi.waveButtons,btn=>btn.dataset.testWaveform===testSignal.waveform);
@@ -350,8 +359,22 @@ function updateTestSignalUi(){
   testSignalUi.stopBtn.disabled=!(testSignal.active||testSignal.stopPending||testSignal.needsReconcile)||testSignal.busy;
  }
  if(testSignalUi.hintEl){
-  testSignalUi.hintEl.hidden=canRun;
-  testSignalUi.hintEl.textContent=canRun?'':t('config.testSignal.sessionRequiredHint');
+  if(!canRun){
+   testSignalUi.hintEl.hidden=false;
+   testSignalUi.hintEl.textContent=t('config.testSignal.sessionRequiredHint');
+  }else{
+   const silenceReason=activeTestChannelSilenceReason();
+   if(silenceReason==='solo'){
+    testSignalUi.hintEl.hidden=false;
+    testSignalUi.hintEl.textContent=t('config.testSignal.silencedBySoloHint',{channel:activeTestChannelLabel()});
+   }else if(silenceReason==='mute'){
+    testSignalUi.hintEl.hidden=false;
+    testSignalUi.hintEl.textContent=t('config.testSignal.silencedByMuteHint',{channel:activeTestChannelLabel()});
+   }else{
+    testSignalUi.hintEl.hidden=true;
+    testSignalUi.hintEl.textContent='';
+   }
+  }
  }
  for(const binding of testSignalUi.rowBindings){
   const chIndex=binding.getChannel();
@@ -1602,6 +1625,7 @@ function syncCalibrationSoloUi(){
   if(anySolo&&!isSolo)entry.row.dataset.soloDimmed='true';
   else delete entry.row.dataset.soloDimmed;
  }
+ updateTestSignalUi();
 }
 function hasPendingPersistentDsp(){
  return Boolean(sessionRunning&&(pendingPlaybackBaseline||(pendingSessionRevision&&!transientSoloPending)));
@@ -2113,6 +2137,7 @@ function render(){
      markDirty();
      updateCalibrationHighlights();
      updateActionButtons();
+     updateTestSignalUi();
     };
    }else{
     setButtonPressed(btn,soloChannels.has(i));
@@ -3470,7 +3495,7 @@ async function applyLive(){
     }
    }
   },
-  syncUi:()=>{syncUnitInputsFromWorking();updateCalibrationHighlights();}
+  syncUi:()=>{syncUnitInputsFromWorking();updateCalibrationHighlights();updateTestSignalUi();}
  });
 }
 if($('saveApply'))$('saveApply').onclick=applyLive;

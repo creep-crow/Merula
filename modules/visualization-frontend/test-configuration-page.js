@@ -3014,10 +3014,10 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
  el('savePresetInline').hidden=true;
  el('savePresetAs').setAttribute('aria-expanded','false');
  let tsNextPoll=null;
- let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null;
+ let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null;
  let serverToken='ts-tok-1';
  let bootstrapCalls=0;
- let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0;
+ let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[];
  let rev='ts-rev-1';
  let testState={active:false,waveform:'pink',channel:0,levelDb:-20,frequencyHz:1000,remainingSec:0};
  let cfg={
@@ -3055,7 +3055,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
    fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
    backend:backendNull?null:(sessionRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}}:{sessionState:'idle',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:null}),
-   activeConfigurationRevision:sessionRunning?rev:null,pendingConfigurationRevision:null,dspReloadError:null
+   activeConfigurationRevision:sessionRunning?rev:null,pendingConfigurationRevision:sessionRunning?pendingRev:null,dspReloadError:null
   })};
   if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[],sessionRunning,activeRevision:sessionRunning?rev:null})};
   if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
@@ -3085,6 +3085,14 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
    if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
    const body=JSON.parse(options.body);
    liveApplyCalls++;
+   if(body.persist===false){
+    soloApplyCalls.push(body);
+    if(pendingSoloMode){
+     pendingRev='ts-rev-solo-pending-'+liveApplyCalls;
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:rev,pendingConfigurationRevision:pendingRev,dspReloadError:null})};
+    }
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
    cfg=body.config;
    rev='ts-rev-live-'+liveApplyCalls;
    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
@@ -3257,6 +3265,68 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   await findStopBtn().onclick();
   assert.equal(findStopBtn().disabled,true,'Retry Stop disables Stop button after host confirms silence');
   assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
+
+  // 14. Reconcile speaker test controls with per-channel Mute/Invert/Solo, shared calibration row bindings, pending Solo updates, and Stop reachability.
+  const calToggleBtn=(kind,ch)=>root.querySelectorAll('button').find(b=>b.dataset.calToggle===kind&&b.dataset.channelIndex===String(ch));
+  const calCh3Btn=findRowTestBtns()[3];
+  const ch2Row=calCh2Btn.parentElement.parentElement;
+  const ch3Row=calCh3Btn.parentElement.parentElement;
+  assert.equal(calToggleBtn('solo',2).parentElement.parentElement,ch2Row,'Solo toggle and Test button share the same calibration row');
+  assert.equal(calToggleBtn('mute',2).parentElement.parentElement,ch2Row,'Mute toggle and Test button share the same calibration row');
+  assert.equal(calToggleBtn('invert',2).parentElement.parentElement,ch2Row,'Invert toggle and Test button share the same calibration row');
+
+  // Pending Solo on ch 3 (LFE) while testing non-soloed ch 2 (C): shared row attributes coexist, silence hint shown, Stop remains reachable.
+  pendingSoloMode=true;
+  calToggleBtn('solo',3).onclick();
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(ch3Row.dataset.solo,'true','Soloed row has data-solo=true');
+  assert.equal(ch2Row.dataset.soloDimmed,'true','Non-soloed row has data-solo-dimmed=true');
+  await calCh2Btn.onclick();
+  assert.equal(ch2Row.dataset.testing,'true','Shared row keeps data-testing=true alongside data-solo-dimmed=true');
+  assert.equal(ch2Row.dataset.soloDimmed,'true','Starting test signal preserves data-solo-dimmed on shared row');
+  assert.equal(findHint().hidden,false,'Testing a solo-muted channel surfaces silenced-by-Solo hint');
+  assert.match(findHint().textContent,/Solo/i);
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable while Solo is pending');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop remains reachable on a solo-dimmed row');
+  // Confirm pending Solo revision via poll: pending Solo settles cleanly and Stop stays reachable.
+  pendingRev=null;
+  pendingSoloMode=false;
+  await tsNextPoll();
+  assert.equal(calToggleBtn('solo',3).attrs['aria-pressed'],'true','Pending Solo settles as confirmed without disruption from test signal');
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after Solo confirms');
+  assert.equal(calCh2Btn.disabled,false,'Row Stop remains reachable after Solo confirms');
+
+  // Switching test signal to the soloed channel (ch 3) clears the silence hint and keeps both data-solo and data-testing.
+  await calCh3Btn.onclick();
+  assert.equal(ch3Row.dataset.solo,'true','Soloed row retains data-solo=true while testing');
+  assert.equal(ch3Row.dataset.testing,'true','Soloed row sets data-testing=true while testing');
+  assert.equal(findHint().hidden,true,'Testing a soloed channel hides the silence hint');
+  assert.equal(findStopBtn().disabled,false);
+  assert.equal(calCh3Btn.disabled,false);
+
+  // Clear Solo, apply live Mute + Polarity Invert on ch 2, and verify Mute hint & Stop reachability.
+  const clearSoloBtn=root.querySelector('.cal-clear-solo');
+  assert.ok(clearSoloBtn,'Clear Solo button rendered in calibration toolbar');
+  clearSoloBtn.onclick();
+  for(let k=0;k<8;k++)await Promise.resolve();
+  assert.equal(ch2Row.dataset.soloDimmed,undefined,'Clearing Solo removes data-solo-dimmed');
+  calToggleBtn('mute',2).onclick();
+  calToggleBtn('invert',2).onclick();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.mute[2],true,'Live Mute applied to active config');
+  assert.equal(cfg.outputProcessing.invert[2],true,'Live Polarity Invert applied to active config');
+  await calCh2Btn.onclick();
+  assert.equal(findHint().hidden,false,'Testing a muted channel surfaces silenced-by-Mute hint');
+  assert.match(findHint().textContent,/Mute/i);
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable on a muted channel');
+  assert.equal(calCh2Btn.disabled,false,'Row Stop remains reachable on a muted channel');
+  // Unmuting ch 2 while keeping Polarity Invert clears the silence hint; row Stop stops cleanly.
+  calToggleBtn('mute',2).onclick();
+  await el('saveApply').onclick();
+  assert.equal(findHint().hidden,true,'Inverted unmuted channel hides silence hint');
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,true,'Row Stop cleanly stops active test signal');
+  assert.equal(ch2Row.dataset.testing,undefined);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
