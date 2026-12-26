@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* Logic-only regression; no windows, audio endpoints, EDID or driver changes. */
 #include "fluent_menu.c"
 #include <assert.h>

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 #if defined(_WIN32)
 #include <windows.h>

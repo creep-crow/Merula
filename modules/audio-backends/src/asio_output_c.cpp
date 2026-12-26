@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "asio_output_c.h"
 #include "asio_backend.h"
 #include "audio_platform.h"

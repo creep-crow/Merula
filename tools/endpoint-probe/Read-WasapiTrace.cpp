@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Snapshot the diagnostic WASAPI mapping without touching the playback queues.
 #include "../../modules/audio-backends/src/wasapi_trace.h"
 #include <cstdio>
@@ -13,7 +14,7 @@ int main(int argc, char** argv) {
     const auto pid = std::strtoul(argv[1], &end, 10);
     if (!pid || *end) return 1;
     wchar_t name[64]{};
-    swprintf(name, 64, L"Local\\NSP-WasapiTrace-%lu", pid);
+    swprintf(name, 64, L"Local\\Merula-WasapiTrace-%lu", pid);
     HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
     if (!mapping) {
         std::fprintf(stderr, "OpenFileMappingW: %lu\n", GetLastError());

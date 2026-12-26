@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // DOM contract fixture only: does not drive a browser or operate the desktop.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -241,7 +242,7 @@ try{
  unitToggle('gain','linear').onclick();
  assert.equal(unitToggle('gain','db').attrs['aria-pressed'],'true');
  assert.equal(unitToggle('gain','linear').attrs['aria-pressed'],'false');
- assert.equal(storageMap.get('nsp.config.gainUnit'),undefined);
+ assert.equal(storageMap.get('merula.config.gainUnit'),undefined);
  assert.equal(input('master').value,'30');
  assert.equal(input('master').attrs['aria-invalid'],'true');
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -259,7 +260,7 @@ try{
  unitToggle('delay','frames').onclick();
  assert.equal(unitToggle('delay','ms').attrs['aria-pressed'],'true');
  assert.equal(unitToggle('delay','frames').attrs['aria-pressed'],'false');
- assert.equal(storageMap.get('nsp.config.delayUnit'),undefined);
+ assert.equal(storageMap.get('merula.config.delayUnit'),undefined);
  assert.equal(input('outputProcessing.delayFrames.2').value,'1100');
  assert.equal(input('outputProcessing.delayFrames.2').attrs['aria-invalid'],'true');
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -283,8 +284,8 @@ try{
  // Toggle display units to Linear and Frames without marking dirty; verify localStorage persistence and readouts.
  unitToggle('gain','linear').onclick();
  unitToggle('delay','frames').onclick();
- assert.equal(storageMap.get('nsp.config.gainUnit'),'linear');
- assert.equal(storageMap.get('nsp.config.delayUnit'),'frames');
+ assert.equal(storageMap.get('merula.config.gainUnit'),'linear');
+ assert.equal(storageMap.get('merula.config.delayUnit'),'frames');
  assert.equal(unitToggle('gain','linear').attrs['aria-pressed'],'true');
  assert.equal(unitToggle('delay','frames').attrs['aria-pressed'],'true');
  assert.equal(input('master').type,'number');
@@ -644,7 +645,7 @@ try{
  input('master').value='0.91';input('master').listeners.input();
  await element('saveApply').onclick();
  assert.equal(liveApplies,5);assert.equal(playback.master,0.91);
- assert.equal(element('dirtyState').textContent,'Applied live to active session (0 dropouts)');
+ assert.equal(element('dirtyState').textContent,'Applied live to active session');
  assert.equal(element('sessionRevision').dataset.state,'synced');
  // Structural edit while running: switching ASIO (9.1.6) -> WASAPI (sets preservedOutputLayout) disables Save & Apply Live.
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
@@ -832,19 +833,19 @@ try{
  sessionState='running';
  await nextPoll();
  assert.ok(presetSelectRebuilds>0,'Session start must refresh #presetSelect option labels');
- assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP)');
  // Language switches must refresh #presetSelect option labels without breaking poll stability.
  presetSelectRebuilds=0;
  setLanguage('zh');
  await nextPoll();
  assert.ok(presetSelectRebuilds>0,'Language change must refresh #presetSelect option labels');
- assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP）');
  presetSelectRebuilds=0;
  await nextPoll();
  assert.equal(presetSelectRebuilds,0,'Unchanged zh poll must not rebuild #presetSelect');
  setLanguage('en');
  await nextPoll();
- assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ assert.equal(presetSelectEl.children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP)');
  presetSelectEl.replaceChildren=originalReplaceChildren;
  // Opening Save As again while "Daytime 7.1.4" is selected must still start empty.
  element('savePresetAs').onclick();
@@ -876,7 +877,7 @@ try{
  assert.equal(presetActivations,activationsBeforeCancel);
  assert.equal(element('rawConfig').value,'{"unsaved":true}');
  globalThis.confirm=()=>true;
- // Activate "Daytime 7.1.4" then "Late-Night Limiter" -> live-applied with 0 dropouts, enables A/B Toggle.
+ // Activate "Daytime 7.1.4" then "Late-Night Limiter" -> live-applied, enables A/B Toggle.
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  assert.equal(element('applyPreset').dataset.restartRequired,'false');
  await element('applyPreset').onclick();
@@ -1054,7 +1055,7 @@ try{
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.has('Studio Headphone'),true);
  assert.equal(element('presetSelect').value,'Studio Headphone');
- assert.equal(element('presetSelect').children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP · 0 dropouts)');
+ assert.equal(element('presetSelect').children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4 (Live DSP)');
  assert.equal(element('presetSelect').children.find(o=>o.value==='Studio Headphone').textContent,'Studio Headphone (Requires session restart)');
  assert.equal(element('applyPreset').dataset.restartRequired,'true');
  assert.equal(element('applyPreset').textContent,'Save for Next Session');
@@ -1066,12 +1067,12 @@ try{
  assert.equal(element('result').dataset.error,'true');
  assert.equal(element('result').textContent,'Preset saved to playback.json, but live DSP reload failed: NoDspPipelineAvailable.');
  presetActivateMode='applied';
- // Activating structural preset writes playback.json and informs user to restart via FSA.
+ // Activating structural preset writes playback.json and informs user to restart via Merula.
  element('presetSelect').value='Studio Headphone';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
  assert.equal(playback.driver,'asio:{other-driver}');
  assert.equal(element('dirtyState').dataset.tone,'warn');
- assert.ok(element('result').textContent.includes('FSA'));
+ assert.ok(element('result').textContent.includes('Merula'));
  // Export & Delete preset.
  await element('exportPreset').onclick();
  assert.equal(element('result').dataset.error,'false');
@@ -1095,16 +1096,16 @@ try{
  element('importPresetFile').files=[{name:'Studio Headphone.json',text:async()=>structuralJson}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(element('result').textContent,'预设已导入并保存。');
- assert.equal(element('presetSelect').children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+ assert.equal(element('presetSelect').children.find(o=>o.value==='Daytime 7.1.4').textContent,'Daytime 7.1.4（实时 DSP）');
  assert.equal(element('presetSelect').children.find(o=>o.value==='Studio Headphone').textContent,'Studio Headphone（需重启会话）');
  assert.equal(element('applyPreset').textContent,'保存供下次会话');
- assert.equal(element('presetHint').textContent,'所选预设包含结构性变更，将保存至 playback.json 供下次会话通过 FSA 重启生效。');
+ assert.equal(element('presetHint').textContent,'所选预设包含结构性变更，将保存至 playback.json 供下次会话通过 Merula 重启生效。');
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  assert.equal(element('applyPreset').textContent,'应用预设');
- assert.equal(element('presetHint').textContent,'所选预设与当前运行会话兼容，可实时切换且不中断音频。');
+ assert.equal(element('presetHint').textContent,'所选预设与当前运行会话兼容，可实时切换。');
  await element('applyPreset').onclick();
- assert.equal(element('dirtyState').textContent,'已实时应用到当前会话（0 丢帧）');
- assert.equal(element('result').textContent,'预设已实时应用到当前会话（0 丢帧）。');
+ assert.equal(element('dirtyState').textContent,'已实时应用到当前会话');
+ assert.equal(element('result').textContent,'预设已实时应用到当前会话。');
  element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
  assert.equal(element('abTogglePreset').textContent,'A/B 切换 (Daytime 7.1.4)');
@@ -1122,8 +1123,8 @@ try{
  presetActivateMode='applied';
  element('presetSelect').value='Studio Headphone';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
- assert.equal(element('dirtyState').textContent,'预设已保存，需通过 FSA 重启会话生效');
- assert.equal(element('result').textContent,'所选预设包含结构性变更，已保存至 playback.json，请通过 FSA 重启会话后生效。');
+ assert.equal(element('dirtyState').textContent,'预设已保存，需通过 Merula 重启会话生效');
+ assert.equal(element('result').textContent,'所选预设包含结构性变更，已保存至 playback.json，请通过 Merula 重启会话后生效。');
 
  // WASAPI live calibration & native endpoint picker (EN + ZH).
  setLanguage('en');
@@ -2604,7 +2605,7 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
 
   // 4. Persistent 403 WriteAuthorizationRequired stops after one retry and shows localized EN & ZH guidance.
   rejectAllWrites=true;
-  for(const [locale,expectedSubstr] of [['en','FSA'],['zh','FSA']]){
+  for(const [locale,expectedSubstr] of [['en','Merula'],['zh','Merula']]){
    setLanguage(locale);
    const bsBeforeFail=bootstrapCalls,wBeforeFail=writeCalls;
    await el('configForm').listeners.submit({preventDefault(){}});
@@ -2612,7 +2613,7 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
    assert.equal(writeCalls,wBeforeFail+2,`[${locale}] Only one write retry attempted (no infinite loop)`);
    assert.equal(el('result').dataset.error,'true',`[${locale}] #result marked as error`);
    assert.ok(!el('result').textContent.includes('WriteAuthorizationRequired'),`[${locale}] #result must not show raw WriteAuthorizationRequired`);
-   assert.ok(el('result').textContent.includes(expectedSubstr),`[${locale}] #result shows localized FSA recovery guidance`);
+   assert.ok(el('result').textContent.includes(expectedSubstr),`[${locale}] #result shows localized Merula recovery guidance`);
   }
  }finally{
   setLanguage(previousLanguage);

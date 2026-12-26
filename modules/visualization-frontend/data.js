@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {outputLayouts,deviceLayouts} from './layout-presets.js';
 import {t} from './i18n.js';
 const outputAliases={L:'FL',R:'FR',C:'C',LFE:'LFE',Ls:'SL',Rs:'SR',Lrs:'BL',Rrs:'BR',Lw:'FWL',Rw:'FWR',Ltf:'TFL',Rtf:'TFR',Ltm:'TML',Rtm:'TMR',Ltr:'TBL',Rtr:'TBR'};

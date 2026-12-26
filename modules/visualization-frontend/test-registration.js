@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
 import {weightedProcrustes,robustRegister,groupRigidConsensus} from './navigation-core.js';

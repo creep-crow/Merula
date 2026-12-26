@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$TargetDirectory='build/semantic-vocal-npu',[switch]$Diagnostics)
 $ErrorActionPreference='Stop';$root=(Resolve-Path "$PSScriptRoot/../..").Path;$out=Join-Path $root $TargetDirectory
 $ov=Join-Path $root 'work/npu-python/openvino';$llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang++.exe'

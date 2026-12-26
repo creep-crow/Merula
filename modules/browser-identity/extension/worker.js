@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Identity/lifecycle only. No tabCapture, getUserMedia or audio processing.
 let socket=null,instance='',seq=0,revision=0,timer=null;
 const blocked=new Set();
@@ -13,13 +14,13 @@ async function snapshot(reason){
   }));
   if(rev!==revision||socket?.readyState!==WebSocket.OPEN)return;
   socket.send(JSON.stringify({version:1,instance,seq:++seq,reason,blockedTabs:[...blocked],tabs:rows}));
- }catch(e){console.debug('NSp identity snapshot',String(e));}
+ }catch(e){console.debug('Merula identity snapshot',String(e));}
 }
 function invalidate(details){if(details.frameId===0){blocked.add(details.tabId);socket?.readyState===WebSocket.OPEN&&socket.send(JSON.stringify({version:1,instance,seq:++seq,invalidateTab:details.tabId}));}snapshot('navigation-start');}
 function committed(details){if(details.frameId===0)blocked.delete(details.tabId);snapshot('committed');}
 async function connect(){
  const stored=await chrome.storage.session.get('instance');instance=stored.instance||crypto.randomUUID();if(!stored.instance)await chrome.storage.session.set({instance});
- const settings=await chrome.storage.local.get('port');const port=Number(settings.port)||8784;
+ const settings=await chrome.storage.local.get('port');const port=Number(settings.port)||8884;
  socket=new WebSocket('ws://127.0.0.1:'+port+'/identity');socket.onopen=()=>snapshot('connected');socket.onclose=()=>{socket=null;setTimeout(connect,1000);};socket.onerror=()=>socket?.close();
 }
 chrome.webNavigation.onBeforeNavigate.addListener(invalidate);

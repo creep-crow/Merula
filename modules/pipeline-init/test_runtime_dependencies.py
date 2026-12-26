@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Preparation must remain runnable in an exported source/CI bundle."""
 
 from pathlib import Path

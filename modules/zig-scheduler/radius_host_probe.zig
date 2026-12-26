@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Actual Zig host ABI -> native pipeline -> reliable sink, no device.
 const std = @import("std");
 const native = @import("native.zig");

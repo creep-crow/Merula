@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 #include "../include/nsp_decoder.h"
 #include <mfapi.h>
@@ -9,18 +10,18 @@
 #include <windows.h>
 static HMODULE module;
 static LONG alive = 0;
-static const CLSID Class = {0x7c860c4b,
-                            0x817c,
-                            0x481f,
-                            {0xac, 0x76, 0x6d, 0x4c, 0xc2, 0xb5, 0x54, 0x9d}};
+static const CLSID Class = {0x173e4427,
+                            0x2284,
+                            0x4af4,
+                            {0x89, 0x30, 0xce, 0xef, 0x38, 0xef, 0x84, 0x25}};
 static const GUID TrueHD = {0xeb27cec4,
                             0x163e,
                             0x4ca3,
                             {0x8b, 0x74, 0x8e, 0x25, 0xf9, 0x1b, 0x51, 0x7e}};
 static const wchar_t FriendlyName[] =
-    L"NSP Dolby Digital Plus Decoder MFT (EAC3 JOC / TrueHD)";
+    L"Merula Dolby Digital Plus Decoder MFT (EAC3 JOC / TrueHD)";
 static const wchar_t ClassKey[] =
-    L"Software\\Classes\\CLSID\\{7C860C4B-817C-481F-AC76-6D4CC2B5549D}";
+    L"Software\\Classes\\CLSID\\{173E4427-2284-4AF4-8930-CEEF38EF8425}";
 static void sibling(wchar_t *out, const wchar_t *name) {
   GetModuleFileNameW(module, out, 32768);
   auto *p = wcsrchr(out, 92);
@@ -29,7 +30,7 @@ static void sibling(wchar_t *out, const wchar_t *name) {
 }
 static bool configuredAsync() {
   wchar_t config[32768];
-  sibling(config, L"nsp-mft.ini");
+  sibling(config, L"merula-mft.ini");
   return GetPrivateProfileIntW(L"spatial", L"enabled", 0, config) &&
          GetPrivateProfileIntW(L"spatial", L"asynchronous", 1, config);
 }

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "final_spatial_audio.c"
 #include <assert.h>
 int wmain(void){
@@ -37,13 +38,13 @@ int wmain(void){
         assert(GetPrivateProfileIntW(L"NSP",L"PersistEnumerationHook",0,ini)==(hooks!=0));
         assert(DeleteFileW(temporary));
     }
-    assert(!wcscmp(fsa_locked_nsp_label(0),L"Sonic NSp"));
-    assert(!wcscmp(fsa_locked_nsp_label(1),L"Dolby Atmos B NSp"));
-    assert(!wcscmp(fsa_locked_nsp_label(2),L"Dolby Atmos L NSp"));
-    assert(!wcscmp(fsa_locked_nsp_label(3),L"Dolby Atmos HT NSp"));
-    assert(!wcscmp(fsa_locked_nsp_label(4),L"DTS:X B NSp"));
-    assert(!wcscmp(fsa_locked_nsp_label(5),L"DTS:X L NSp"));
-    assert(!wcscmp(fsa_locked_nsp_label(6),L"DTS:X HT NSp"));
+    assert(!wcscmp(fsa_locked_nsp_label(0),L"Sonic Merula"));
+    assert(!wcscmp(fsa_locked_nsp_label(1),L"Dolby Atmos B Merula"));
+    assert(!wcscmp(fsa_locked_nsp_label(2),L"Dolby Atmos L Merula"));
+    assert(!wcscmp(fsa_locked_nsp_label(3),L"Dolby Atmos HT Merula"));
+    assert(!wcscmp(fsa_locked_nsp_label(4),L"DTS:X B Merula"));
+    assert(!wcscmp(fsa_locked_nsp_label(5),L"DTS:X L Merula"));
+    assert(!wcscmp(fsa_locked_nsp_label(6),L"DTS:X HT Merula"));
     assert(FAILED(route_lock_commit(7,L"fixture",0)) && FAILED(route_lock_commit(5,L"",4)));
     assert(GetTempFileNameW(directory,L"nat",0,temporary));wcscpy(ini,temporary);
     assert(SUCCEEDED(route_lock_commit(1,L"native-headphones",0)));route_lock_load();

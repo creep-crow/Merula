@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Offline evidence report; does not open hardware or certify pose accuracy."""
 
 from collections import Counter, defaultdict

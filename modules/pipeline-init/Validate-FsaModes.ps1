@@ -1,9 +1,10 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=[IO.Path]::GetFullPath($OutputDirectory);New-Item -ItemType Directory -Force $out|Out-Null
-$exe="$root/build/fsa-integration/bin/FinalSpatialAudio.exe"
-$ini="$root/build/fsa-integration/final-spatial-audio.ini"
+$exe="$root/build/fsa-integration/bin/Merula.exe"
+$ini="$root/build/fsa-integration/merula.ini"
 $py=(Get-Command python.exe).Source
 $original=[IO.File]::ReadAllBytes($ini)
 $report=[ordered]@{passed=$false;selections=@();error=$null}
@@ -34,7 +35,7 @@ function Wait-Format($format){
  return @{format=$format.name;active=$active;selected=$selected}
 }
 try {
- if(Get-Process FinalSpatialAudio -ErrorAction SilentlyContinue){throw 'Existing FSA must be left untouched; run only when it is stopped'}
+ if(Get-Process Merula -ErrorAction SilentlyContinue){throw 'Existing FSA must be left untouched; run only when it is stopped'}
  Add-Type -AssemblyName System.Runtime.WindowsRuntime
  $taskEndpoint=(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root/modules/pipeline-init/Get-DefaultRenderEndpoint.ps1"|ConvertFrom-Json).multimedia
  $before=Get-Configuration;$originalGuid=([string]$before.ActiveSpatialAudioFormat).Trim('{}')

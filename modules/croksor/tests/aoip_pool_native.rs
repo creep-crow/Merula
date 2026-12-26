@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Exercise the production Block and native source without loading a renderer,
 //! ASIO DLL, network device, Python callback or foreign pool implementation.
 #[path = "../src/dsp/convolution.rs"]

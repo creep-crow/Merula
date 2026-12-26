@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Three-tap fixed-rate offset; no drift or fused-pose latency claim."""
 
 import argparse

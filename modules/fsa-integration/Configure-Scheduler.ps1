@@ -1,4 +1,5 @@
-﻿param(
+﻿# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+param(
  [Parameter(Mandatory=$true)][string]$Configuration,
  [ValidateSet('Zig')][string]$Scheduler='Zig',
  [string]$TelemetryPython='',
@@ -9,7 +10,7 @@
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$native=if($ControlExecutable){[IO.Path]::GetFullPath($ControlExecutable)}else{Join-Path $root 'build/nsp-product/nsp-scheduler.exe'}
+$native=if($ControlExecutable){[IO.Path]::GetFullPath($ControlExecutable)}else{Join-Path $root 'build/nsp-product/merula-scheduler.exe'}
 if($Scheduler -eq 'Zig' -and -not(Test-Path -LiteralPath $native -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
 $path=(Resolve-Path -LiteralPath $Configuration).Path
 $text=[IO.File]::ReadAllText($path)
@@ -50,4 +51,4 @@ $replacement="[NSP]`r`n"+$body
 if($sections.Count){$section=$sections[0];$text=$text.Substring(0,$section.Index)+$replacement+$text.Substring($section.Index+$section.Length)}
 else{$text=$text.TrimEnd("`r","`n")+"`r`n`r`n"+$replacement}
 [IO.File]::WriteAllText($path,$text,[Text.Encoding]::Unicode)
-Write-Output "Configured FSA scheduler: $Scheduler"
+Write-Output "Configured Merula scheduler: $Scheduler"

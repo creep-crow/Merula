@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! FSA-owned audio host. Only control messages cross process boundaries.
 //! Renderer pools and Inferno live in this process across Hook sessions.
 const std = @import("std");
@@ -207,7 +208,7 @@ pub fn start(args: []const []const u8, root: []const u8, home: []const u8) !void
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     const owner = try std.fmt.parseInt(u32, u.option(args, "--owner-pid") orelse return error.OwnerRequired, 10);
     const ownerCreated = (try u.processIdentity(owner)) orelse return error.OwnerExited;
-    const mutexName = try u.fmt("Local\\NSP.AoipResident.{d}.{d}", .{ owner, ownerCreated });
+    const mutexName = try u.fmt("Local\\Merula.AoipResident.{d}.{d}", .{ owner, ownerCreated });
     defer a.free(mutexName);
     const mutex = c.CreateMutexW(null, 0, (try u.wide(mutexName)).ptr) orelse return error.ResidentMutex;
     defer _ = c.CloseHandle(mutex);

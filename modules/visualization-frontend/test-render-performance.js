@@ -163,7 +163,7 @@ async function runHarness({search='',hash=''}={}){
   const gl=createMockWebGL2();
   const sceneEl=getEl('scene');
   sceneEl._gl=gl;
-  getEl('endpoint').value='ws://127.0.0.1:8766/v1/telemetry';
+  getEl('endpoint').value='ws://127.0.0.1:8866/v1/telemetry';
   getEl('connection').hidden=true;
   getEl('navigationControls').hidden=true;
   getEl('loadReplay').hidden=true;

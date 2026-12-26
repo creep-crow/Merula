@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Wire-size screening only. Does not measure realtime, CPU, IPC or GPU budgets."""
 
 import json

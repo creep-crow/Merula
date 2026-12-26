@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Opt-in in-process Inferno backend. Control configuration crosses the ABI;
 //! PCM ownership stays inside Rust from DSP through packet encoding.
 use super::{
@@ -254,7 +255,7 @@ impl Runtime {
                             config.frames_per_packet.to_string(),
                         );
                         let mut settings = Settings::new(
-                            "NSP Native AoIP",
+                            "Merula AoIP",
                             "NSPNative",
                             Some(config.interface_ip),
                             &map,

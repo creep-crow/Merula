@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compatibility status for public endpoint preparation without extra enumeration."""
 
 

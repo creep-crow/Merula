@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param(
     [string]$TargetDirectory = 'build/backend-relocation-20261022',
     [string]$LlvmBin = ''

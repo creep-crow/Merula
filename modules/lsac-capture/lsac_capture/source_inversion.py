@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Experimental equivalent-source support from full FOA covariances.
 
 Only numpy; no device or raw-audio access. Scores are neither field energy nor

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Manual EDID orchestration regression. Registry/device/driver calls mocked."""
 
 import contextlib

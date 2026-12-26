@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param(
  [Parameter(Mandatory=$true)][string]$Python,
  [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','MediaFoundationDecoder','PackageRelease')]
@@ -75,9 +76,9 @@ try {
       if($LASTEXITCODE){throw 'Zig unit tests failed'}
      } finally { Pop-Location }
      New-Item -ItemType Directory -Force (Join-Path $root 'build/nsp-product') | Out-Null
-     Copy-Item -LiteralPath (Join-Path $stageRoot 'build/nsp-product/nsp-scheduler.exe') -Destination (Join-Path $root 'build/nsp-product/nsp-scheduler.exe') -Force
+     Copy-Item -LiteralPath (Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe') -Destination (Join-Path $root 'build/nsp-product/merula-scheduler.exe') -Force
      $env:NSP_SCHEDULER_TEST_ROOT=$stageRoot
-     $env:NSP_SCHEDULER_TEST_EXE=Join-Path $stageRoot 'build/nsp-product/nsp-scheduler.exe'
+     $env:NSP_SCHEDULER_TEST_EXE=Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
      $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $stageRoot 'build/nsp-product/runtime/release/nsp_croksor.dll'
      & $Python (Join-Path $root 'modules/zig-scheduler/Test-Scheduler.py')
      if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
@@ -87,12 +88,12 @@ try {
     $env:NSP_SCHEDULER_TEST_EXE=$savedTestExe
     $env:NSP_RENDER_BRIDGE_TEST_DLL=$savedBridgeDll
    }
-   $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/nsp-scheduler.exe'
+   $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
   } else {
    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
    if($LASTEXITCODE){throw 'Zig unit tests failed'}
-   $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/nsp-scheduler.exe'
+   $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
    & $Python modules/zig-scheduler/Test-Scheduler.py
    if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}

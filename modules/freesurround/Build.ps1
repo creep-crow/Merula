@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$TargetDirectory='build/freesurround-v1',[ValidateSet(240,256,480,510,512,1024)][int]$Window=1024,[switch]$HalfHop,[string]$LlvmBin='')
 $ErrorActionPreference='Stop';$root=(Resolve-Path "$PSScriptRoot/../..").Path;$out=Join-Path $root $TargetDirectory
 $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang.exe','clang++.exe'

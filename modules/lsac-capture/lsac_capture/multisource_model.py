@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Experimental coherent equivalent-source regions, not a loudspeaker FR fit.
 
 Unknown complex source covariances retain cross terms. Equivalent monopole

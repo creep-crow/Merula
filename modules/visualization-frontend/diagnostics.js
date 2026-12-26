@@ -1,7 +1,8 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Bounded connection/error history only; never stores audio or full snapshots.
 export class FrontendDiagnostics {
   constructor({storage=null,clock=()=>Date.now(),limit=80}={}){
-    this.storage=storage;this.clock=clock;this.limit=limit;this.key='nsp.frontendDiagnostics';this.events=[];
+    this.storage=storage;this.clock=clock;this.limit=limit;this.key='merula.frontendDiagnostics';this.events=[];
     try{const saved=JSON.parse(storage?.getItem(this.key)||'[]');
       if(Array.isArray(saved))this.events=saved.filter(e=>e&&typeof e.kind==='string'&&typeof e.message==='string'&&typeof e.time==='string').slice(-limit);
     }catch{}

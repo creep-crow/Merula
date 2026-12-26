@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* Reader-only contract. A disk preference never grants a validation bypass. */
 #ifndef NSP_PIPELINE_INIT_H
 #define NSP_PIPELINE_INIT_H
@@ -18,7 +19,7 @@ static int pipeline_index(void) {
 }
 static int pipeline_live_flags(const wchar_t *endpoint,int index,unsigned required_flags) {
     if(index<0 || index>=7)return 0;
-    HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Local\\NSp-PipelineInit-v1");if(!map)return 0;
+    HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,L"Local\\Merula-PipelineInit-v1");if(!map)return 0;
     const volatile NSP_PipelineTag *v=(const volatile NSP_PipelineTag*)MapViewOfFile(map,FILE_MAP_READ,0,0,2048);
     NSP_PipelineTag tag={0};DWORD seq=0;int valid=0;
     if(v){seq=v->seq;MemoryBarrier();memcpy(&tag,(const void*)v,sizeof(tag));MemoryBarrier();valid=!(seq&1) && seq==v->seq;UnmapViewOfFile((const void*)v);}

@@ -148,7 +148,7 @@ assert.ok(
   configForcedColors.indexOf('.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{')>configForcedColors.indexOf('.configuration [aria-invalid=true]{'),
   'forced-colors :focus-visible rule appears after .configuration [aria-invalid=true]',
 );
-assert.ok(!indexHtml.includes('aria-label="NSp 首页"'),'.brand link omits mismatched aria-label');
+assert.ok(!indexHtml.includes('aria-label="Merula 首页"'),'.brand link omits mismatched aria-label');
 assert.ok(indexHtml.includes('data-mode="navigation" aria-pressed="true"'),'navigation mode button has initial aria-pressed="true"');
 assert.ok(indexHtml.includes('data-mode="spectrum" aria-pressed="false"'),'spectrum mode button has initial aria-pressed="false"');
 assert.ok(indexHtml.includes('data-window="0" class="active" aria-pressed="true"'),'live window button has initial aria-pressed="true"');

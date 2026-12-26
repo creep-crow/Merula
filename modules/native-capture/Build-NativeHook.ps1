@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([switch]$TestFixtures,[switch]$Managed=$true,[ValidateSet('Auto','Legacy','Lnl20261102')][string]$AudiodgProfile='Auto')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path

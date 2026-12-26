@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Standalone offline CLI. Importing or running never opens audio/HID devices."""
 
 import argparse

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Robust weighted rigid registration. All arrays are row-major; no audio thread work.
 const UNIT_WEIGHTS=[1,1,1];
 const norm=a=>Math.hypot(a[0],a[1],a[2]);

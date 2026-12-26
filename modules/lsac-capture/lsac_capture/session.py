@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """LSL + upstream LabRecorder XDF integration; disk/analysis off capture threads."""
 
 from collections import Counter

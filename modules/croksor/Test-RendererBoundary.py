@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Focused hierarchy correction check; existing N09/N10 development artifacts only.
 No endpoint, driver, or production deployment. Build the bridge first.
 """

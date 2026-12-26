@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // NSP native packet source extension.
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::num::Wrapping;

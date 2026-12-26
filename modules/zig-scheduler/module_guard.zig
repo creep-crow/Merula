@@ -33,7 +33,7 @@ pub fn defaultRelativePath(kind: ModuleKind) []const u8 {
         .upmix_model => "work/stemgen-vocal/vocals.onnx",
         .browser_node_exe => "work/node/node.exe",
         .browser_agent_script => "modules/browser-identity/agent.mjs",
-        .browser_backend_exe => "build/browser-identity-v1/NSP.BrowserIdentity.exe",
+        .browser_backend_exe => "build/browser-identity-v1/Merula.BrowserIdentity.exe",
     };
 }
 
@@ -545,16 +545,16 @@ test "module_guard rejects UNC, traversal, device paths, ADS, and prefix escapes
 
     const expected = try validateAllowlistedPath(
         alloc,
-        "C:\\Program Files\\NativeSpatialPipe",
+        "C:\\Program Files\\Merula",
         .bridge_dll,
-        "c:/Program Files/NativeSpatialPipe/build/nsp-product/runtime/release/nsp_croksor.dll",
+        "c:/Program Files/Merula/build/nsp-product/runtime/release/nsp_croksor.dll",
     );
     defer alloc.free(expected);
-    try std.testing.expectEqualStrings("C:\\Program Files\\NativeSpatialPipe\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll", expected);
+    try std.testing.expectEqualStrings("C:\\Program Files\\Merula\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll", expected);
 
     try std.testing.expectError(
         error.UntrustedModulePath,
-        validateAllowlistedPath(alloc, "C:\\Program Files\\NativeSpatialPipe", .bridge_dll, "C:\\Program Files\\NativeSpatialPipe\\evil.dll"),
+        validateAllowlistedPath(alloc, "C:\\Program Files\\Merula", .bridge_dll, "C:\\Program Files\\Merula\\evil.dll"),
     );
 }
 

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
 import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
@@ -68,11 +69,11 @@ assert.equal(
 );
 assert.equal(
   t('config.error.bootstrapHost', {error: 'Failed to fetch'}, 'en'),
-  'Unable to connect to Web API Host: Failed to fetch. Open this page using the Web address from FSA.',
+  'Unable to connect to Web API Host: Failed to fetch. Open this page using the Web address from Merula.',
 );
 assert.equal(
   t('config.result.liveApplied', {}, 'en'),
-  'Applied live to the active session (0 dropped frames).',
+  'Applied live to the active session.',
 );
 
 // Route preview separator and whitespace check
@@ -117,8 +118,8 @@ assert.equal(t('common.unavailable', {}, 'en'), 'Unavailable');
 assert.equal(t('common.unavailable', {}, 'zh'), '不可用');
 
 // Parameterized DSP preset switcher templates across EN and ZH
-assert.equal(t('config.preset.optionLive', {name: 'Daytime 7.1.4'}, 'en'), 'Daytime 7.1.4 (Live DSP · 0 dropouts)');
-assert.equal(t('config.preset.optionLive', {name: 'Daytime 7.1.4'}, 'zh'), 'Daytime 7.1.4（实时 DSP · 0 丢帧）');
+assert.equal(t('config.preset.optionLive', {name: 'Daytime 7.1.4'}, 'en'), 'Daytime 7.1.4 (Live DSP)');
+assert.equal(t('config.preset.optionLive', {name: 'Daytime 7.1.4'}, 'zh'), 'Daytime 7.1.4（实时 DSP）');
 assert.equal(t('config.preset.optionRestart', {name: 'Studio Headphone'}, 'en'), 'Studio Headphone (Requires session restart)');
 assert.equal(t('config.preset.optionRestart', {name: 'Studio Headphone'}, 'zh'), 'Studio Headphone（需重启会话）');
 assert.equal(t('config.preset.abToggleTarget', {name: 'Late-Night Limiter'}, 'en'), 'A/B Toggle (Late-Night Limiter)');
@@ -170,14 +171,14 @@ assert.equal(t('config.runtime.hostOffline', {}, 'zh'), 'Web API Host 离线');
 assert.equal(t('config.offline.retryConnection', {}, 'en'), 'Retry connection');
 assert.equal(t('config.offline.retryConnection', {}, 'zh'), '重试连接');
 assert.ok(
-  t('config.err.WriteAuthorizationRequired', {}, 'en').includes('FSA')
+  t('config.err.WriteAuthorizationRequired', {}, 'en').includes('Merula')
     && !t('config.err.WriteAuthorizationRequired', {}, 'en').includes('WriteAuthorizationRequired'),
-  'EN WriteAuthorizationRequired guidance must be plain-language and reference FSA',
+  'EN WriteAuthorizationRequired guidance must be plain-language and reference Merula',
 );
 assert.ok(
-  t('config.err.WriteAuthorizationRequired', {}, 'zh').includes('FSA')
+  t('config.err.WriteAuthorizationRequired', {}, 'zh').includes('Merula')
     && !t('config.err.WriteAuthorizationRequired', {}, 'zh').includes('WriteAuthorizationRequired'),
-  'ZH WriteAuthorizationRequired guidance must be plain-language and reference FSA',
+  'ZH WriteAuthorizationRequired guidance must be plain-language and reference Merula',
 );
 
 // Calibration dB / ms unit controls and live readouts across EN and ZH

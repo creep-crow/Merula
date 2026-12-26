@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 inline void SpatialSubmitter::run() {
   static constexpr INT64 kDriftDeadband = 192;

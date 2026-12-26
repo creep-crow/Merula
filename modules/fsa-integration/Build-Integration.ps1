@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$Installation='',[switch]$SkipHookBuild,[switch]$FsaOnly,[string]$LlvmBin='', [string]$TelemetryPython='',[switch]$MediaFoundation)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -7,7 +8,7 @@ $destination=Join-Path $root 'build/fsa-integration'
 $bin=Join-Path $destination 'bin'
 $src=Join-Path $PSScriptRoot 'native'
 New-Item -ItemType Directory -Force $bin | Out-Null
-if($MediaFoundation){ foreach($name in @('NspDolbyMft.dll','nsp_mf_decoder.dll','libunwind.dll','NspMftRoute.dll','NspMftRouteControl.exe')) {
+if($MediaFoundation){ foreach($name in @('NspDolbyMft.dll','nsp_mf_decoder.dll','libunwind.dll','NspMftRoute.dll','MerulaMftRouteControl.exe')) {
  $source=Join-Path $root "build/media-foundation/$name"
  if(-not(Test-Path -LiteralPath $source)){throw "Build the native MFT module first: $name"}
  Copy-Item -LiteralPath $source -Destination (Join-Path $bin $name) -Force
@@ -22,7 +23,7 @@ if(-not $SkipHookBuild){
  if($LASTEXITCODE){throw 'Managed hook build failed'}
 }
 }
-$candidate=Join-Path $bin 'FinalSpatialAudio.exe'
+$candidate=Join-Path $bin 'Merula.exe'
 $flags=@('-O2','-DUNICODE','-D_UNICODE','-D_WIN32_WINNT=0x0A00','-std=c11','-Wall','-Wextra','-Werror')
 Push-Location $src
 try {
@@ -33,6 +34,10 @@ try {
 }finally{Pop-Location}
 & $clang @flags "$src/final_spatial_audio.c" "$src/fluent_menu.c" "$bin/fsa-resource.o" -lole32 -luuid -lksuser -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode '-Wl,--subsystem,windows' -o $candidate
 if($LASTEXITCODE){throw 'FSA build failed'}
+$versionInfo=(Get-Item -LiteralPath $candidate).VersionInfo
+if($versionInfo.ProductName -cne 'Merula' -or $versionInfo.OriginalFilename -cne 'Merula.exe'){
+ throw 'Merula version resource verification failed'
+}
 foreach($name in @('resolver','language','nsp-state')){
  & $clang @flags "$src/$($name)_test.c" -luser32 -lgdi32 -o "$bin/$name-test.exe"
  if($LASTEXITCODE){throw "$name test build failed"}
@@ -112,14 +117,14 @@ New-Item -ItemType Directory -Path $pcmFixture | Out-Null
 & "$bin/pcm-format-test.exe" $pcmFixture
 if($LASTEXITCODE){throw 'PCM format tests failed'}
 # Prepare a separate runnable installation; preserve existing snapshots and rules.
-if(-not(Test-Path "$destination/final-spatial-audio.ini")){
- if(Test-Path "$Installation/final-spatial-audio.ini"){Copy-Item -LiteralPath "$Installation/final-spatial-audio.ini" -Destination $destination}
- else{Copy-Item -LiteralPath "$src/final-spatial-audio.example.ini" -Destination "$destination/final-spatial-audio.ini"}
- if(Test-Path "$Installation/profiles"){Copy-Item -LiteralPath "$Installation/profiles" -Destination $destination -Recurse}
+if(-not(Test-Path "$destination/merula.ini")){
+ if($Installation -and (Test-Path -LiteralPath "$Installation/merula.ini")){Copy-Item -LiteralPath "$Installation/merula.ini" -Destination $destination}
+ else{Copy-Item -LiteralPath "$src/merula.example.ini" -Destination "$destination/merula.ini"}
+ if($Installation -and (Test-Path -LiteralPath "$Installation/profiles")){Copy-Item -LiteralPath "$Installation/profiles" -Destination $destination -Recurse}
 }
-$configure=@{Configuration="$destination/final-spatial-audio.ini";Scheduler='Zig'}
+$configure=@{Configuration="$destination/merula.ini";Scheduler='Zig'}
 if($TelemetryPython){$configure.TelemetryPython=$TelemetryPython}
 & "$PSScriptRoot/Configure-Scheduler.ps1" @configure
 # Build directly into the official output. If it is in use, fail without
 # closing FSA or creating another runnable copy.
-Write-Output "Built and verified NSp: $candidate"
+Write-Output "Built and verified Merula: $candidate"

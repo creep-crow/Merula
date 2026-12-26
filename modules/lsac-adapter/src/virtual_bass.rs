@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Conservative subband missing-fundamental prototype, BEFORE spatial FIR.
 //! Not a low-shelf boost. Separate subbands reduce (do not eliminate) IMD.
 

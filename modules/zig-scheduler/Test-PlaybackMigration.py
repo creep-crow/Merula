@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Isolated user-path migration; no backend, audio device or real user data."""
 
 import argparse

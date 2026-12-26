@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Output-only layout dimensions; capture/object semantics stay unchanged."""
 
 import struct

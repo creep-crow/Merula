@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 from pathlib import Path as _LayoutPath
 import sys as _layout_sys
 

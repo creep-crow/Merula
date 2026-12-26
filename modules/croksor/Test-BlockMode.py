@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compare block sizes and grouping with the pre-whole-block adapter DLL."""
 
 import argparse

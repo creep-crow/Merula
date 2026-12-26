@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Owned native packet consumption; the caller remains responsible for stream routing.
 use crate::capture_input::{CaptureInput, MAX_OBJECTS, Property};
 use crate::olr_input::{State, coordinates};

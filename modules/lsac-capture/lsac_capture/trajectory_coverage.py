@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Metric trajectory coverage; angular projections never decide occupancy.
 
 Straight segments between continuous pose callbacks are clipped exactly at

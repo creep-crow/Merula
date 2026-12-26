@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {projectViewPoint} from './view-camera.js';

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 // Isolated experiment: early publication -> matched residual -> half-hop FS.
 // Never opens an audio device or changes the running playback configuration.

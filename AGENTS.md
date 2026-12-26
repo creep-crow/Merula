@@ -2,7 +2,7 @@
 
 This file documents the local lint, format, build, test, and source-manifest
 commands required by CI for contributors and coding agents working in
-`NativeSpatialPipe`.
+`Merula`.
 
 ## Repository Scope and Vendored Exclusions
 
@@ -106,9 +106,9 @@ This script executes:
 Windows CI builds the product and runs isolated contracts with:
 
 ```powershell
-./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+./tools/Build-Product.ps1 -Python (python -c "import sys; print(sys.executable)") -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
 ./modules/freesurround/Build.ps1 -TargetDirectory build/freesurround-mature480 -Window 480 -HalfHop
-./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source
+./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)")
 ```
 
 `tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
@@ -118,8 +118,8 @@ locally, pass `-Suite` with any combination of `Core`, `Wasapi`, `SincResampler`
 `MediaFoundationDecoder`, or `PackageRelease`:
 
 ```powershell
-./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite Wasapi
-./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite Asio,SpatialRenderer
+./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -Suite Wasapi
+./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -Suite Asio,SpatialRenderer
 ```
 
 Individual offline suites (exact CI commands):
@@ -176,10 +176,10 @@ Other individual contract suites:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
-$env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/nsp-scheduler.exe"
+$env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python (Get-Command python.exe).Source -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python (python -c "import sys; print(sys.executable)") -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
 python -m unittest discover -s modules/pipeline-init -p 'test_*.py' -v
 python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v

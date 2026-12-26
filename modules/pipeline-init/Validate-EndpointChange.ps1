@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path;$py=(Get-Command python.exe).Source
@@ -15,5 +16,5 @@ try{
 }finally{
  & "$root/work/SetDefaultRenderEndpoint.exe" $defaults.multimedia 1|Set-Content "$out/restore-role.json" -Encoding UTF8
  & $py "$PSScriptRoot/manager.py" recover|Set-Content "$out/recovery.json" -Encoding UTF8
- Get-Content (Join-Path $env:LOCALAPPDATA 'NativeSpatialPipe/pipeline-init/resident.json') -Raw|Set-Content "$out/resident-final.json" -Encoding UTF8
+ Get-Content (Join-Path $env:LOCALAPPDATA 'Merula/pipeline-init/resident.json') -Raw|Set-Content "$out/resident-final.json" -Encoding UTF8
 }

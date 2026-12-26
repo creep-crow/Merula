@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Offline six-face speaker-box registration in an unchanged tracking world.
 
 Axes are mathematical labels: x=right, y=front, z=up, with x cross y = z.

@@ -1,5 +1,6 @@
 {
-  "name": "nsp-visualization-frontend",
+  "name": "merula-visualization-frontend",
+  "description": "Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.",
   "private": true,
   "type": "module",
   "scripts": {

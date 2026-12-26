@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Explicit WASAPI render route and bounded reference playback.
 
 No default endpoint, system volume, driver, firmware or audio-effect changes.

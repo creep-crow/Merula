@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Bounded, worker-owned PCM source roster and per-source input queues.
 //!
 //! This layer neither elects the primary nor assigns source clock periods. Its

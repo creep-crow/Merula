@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /*
  *      Copyright (C) 2014-2015 Team KODI
  *      Copyright (C) 2007-2010 Christian Kothe

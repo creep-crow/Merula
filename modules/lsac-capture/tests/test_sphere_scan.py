@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """File-backed integration checks; no recorder, tracker, or playback is opened."""
 
 import copy

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Generate immutable preset tables from the shared output-layout contract."""
 
 import json

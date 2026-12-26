@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Clock, rigid probe geometry, and tap-fit primitives; no hardware side effects."""
 
 import math

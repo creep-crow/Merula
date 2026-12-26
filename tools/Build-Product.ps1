@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$Python,[switch]$MediaFoundation,[switch]$PcmCapture,[switch]$BrowserIdentity,[switch]$Wasapi,[switch]$WasapiUpmix)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/..").Path
@@ -45,12 +46,12 @@ $profiles=Join-Path $root 'build/nsp-product/profiles'
 New-Item -ItemType Directory -Force $profiles | Out-Null
 Copy-Item -Path "$root/modules/native-capture/profiles/*" -Destination $profiles -Recurse -Force
 Build-Step 'modules/zig-scheduler/Build.ps1' @('-TargetDirectory','build/nsp-product','-SkipTests')
-$ini=Join-Path $root 'build/fsa-integration/final-spatial-audio.ini'
+$ini=Join-Path $root 'build/fsa-integration/merula.ini'
 if(-not(Test-Path -LiteralPath $ini)){
  New-Item -ItemType Directory -Force (Split-Path $ini)|Out-Null
- Copy-Item -LiteralPath "$root/modules/fsa-integration/native/final-spatial-audio.example.ini" -Destination $ini
+ Copy-Item -LiteralPath "$root/modules/fsa-integration/native/merula.example.ini" -Destination $ini
 }
 $fsaOptions=@('-FsaOnly');if($MediaFoundation){$fsaOptions+='-MediaFoundation'}
 Build-Step 'modules/fsa-integration/Build-Integration.ps1' $fsaOptions
-Build-Step 'modules/fsa-integration/Configure-Scheduler.ps1' @('-Configuration',$ini,'-TelemetryPython',$Python,'-ControlExecutable',"$root/build/nsp-product/nsp-scheduler.exe")
+Build-Step 'modules/fsa-integration/Configure-Scheduler.ps1' @('-Configuration',$ini,'-TelemetryPython',$Python,'-ControlExecutable',"$root/build/nsp-product/merula-scheduler.exe")
 Write-Output 'Product build complete; no audio session started and no installed user configuration deployed.'

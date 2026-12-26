@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "../../../work/minhook/include/MinHook.h"
 #include "decoder.h"
 #include <cwctype>
@@ -22,7 +23,7 @@ static bool matchesProcess() {
   for (auto *p = image; *p; p++)
     *p = towlower(*p);
   wchar_t config[32768];
-  sibling(config, L"nsp-mft.ini");
+  sibling(config, L"merula-mft.ini");
   if (!GetPrivateProfileIntW(L"routing", L"enabled", 0, config))
     return false;
   return (wcsstr(image, L"\\windowsapps\\appleinc.applemusicwin_") &&
@@ -188,7 +189,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI NspRouteStartThread(LPVOID) {
     registered = SUCCEEDED(hr);
   }
   wchar_t config[32768];
-  sibling(config, L"nsp-mft.ini");
+  sibling(config, L"merula-mft.ini");
   bool useHook =
       GetPrivateProfileIntW(L"routing", L"hookEnumeration", 0, config) != 0;
   wchar_t image[32768];

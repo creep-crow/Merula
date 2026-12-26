@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 use bridge_api::RDecodedFrame;
 
 /// Check that a decoded frame is shaped the way the host reads it: a sample

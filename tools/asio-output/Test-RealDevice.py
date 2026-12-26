@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N08 opt-in real ASIO probe/playback. Never edits endpoint or Dante routing."""
 
 import argparse

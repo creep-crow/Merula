@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$LlvmBin='',[string]$TargetDirectory='build/roar-native',[string]$Features='',[switch]$Test)
 $ErrorActionPreference='Stop'
 $project=if($PSScriptRoot){$PSScriptRoot}else{(Resolve-Path 'modules/croksor').Path}

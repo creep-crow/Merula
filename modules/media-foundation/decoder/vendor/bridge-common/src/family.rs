@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! One codec family as a bridge: the [`FamilyPipeline`] a family crate
 //! implements, and the [`PluginBridge`] that turns it into the
 //! [`FormatBridge`] a host loads.

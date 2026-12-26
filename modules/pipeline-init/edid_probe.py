@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Read-only EDID audio evidence probe. Python stdlib only; never changes endpoints.
 
 Bit interpretations cross-checked against v4l-utils utils/edid-decode/parse-cta-block.cpp.

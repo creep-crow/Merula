@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Offline pose evidence and path-local band levels. No hardware or clock fitting.
 
 Arrival previews are deliberately explicit. A tap fit alone never qualifies as

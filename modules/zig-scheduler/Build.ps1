@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$Zig='', [switch]$SkipTests, [string]$TargetDirectory='build/zig-scheduler')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -9,7 +10,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $env:ZIG_GLOBAL_CACHE_DIR=Join-Path $root 'build/zig-cache'
 $env:ZIG_LOCAL_CACHE_DIR=Join-Path $out 'cache'
 $flags=@('-target','x86_64-windows-gnu','-O','ReleaseSafe','-lc','-lws2_32','-ladvapi32','-luser32','-lole32','-I',"$root/modules/native-capture",'-I',"$root/modules/audio-backends/src")
-& $Zig build-exe "$PSScriptRoot/main.zig" @flags "-femit-bin=$out/nsp-scheduler.exe"
+& $Zig build-exe "$PSScriptRoot/main.zig" @flags "-femit-bin=$out/merula-scheduler.exe"
 if($LASTEXITCODE){throw 'Zig scheduler build failed'}
 if(-not $SkipTests){
  & $Zig test "$PSScriptRoot/stop_proof.zig" @flags "-femit-bin=$out/stop-proof-tests.exe"
@@ -51,4 +52,4 @@ if(-not $SkipTests){
  & $Zig test "$PSScriptRoot/profile_cli_tests.zig" @flags "-femit-bin=$out/profile-cli-tests.exe"
  if($LASTEXITCODE){throw 'Capture profile command tests failed'}
 }
-Write-Output "Built native scheduler: $out/nsp-scheduler.exe"
+Write-Output "Built native scheduler: $out/merula-scheduler.exe"

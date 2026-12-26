@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Load the real ASIO module without inheriting the compiler's PATH; no device open."""
 
 import argparse

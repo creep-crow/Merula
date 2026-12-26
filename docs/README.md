@@ -1,4 +1,5 @@
-# Native Spatial Pipe documentation
+# Merula documentation
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 - [Project goals, progress and performance](../README.md)
 - [User guide (English)](user-guide.md) / [用户手册（简体中文）](user-guide.zh-CN.md)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 #include "../../audio-backends/src/tpdf_dither.h"
 #include "../include/nsp_spatial_control.h"
@@ -15,14 +16,14 @@ static LONG64 totalInputs = 0, totalOutputs = 0, totalEvents = 0;
 static void diagnostic(const char *event, HRESULT hr = S_OK, LONGLONG pts = 0,
                        UINT64 submitted = 0, UINT64 nonzero = 0) {
   wchar_t cfg[32768];
-  sibling(cfg, L"nsp-mft.ini");
+  sibling(cfg, L"merula-mft.ini");
   if (!GetPrivateProfileIntW(L"diagnostics", L"trace", 0, cfg))
     return;
   wchar_t path[32768];
   DWORD length = GetTempPathW(32000, path);
   if (!length || length > 32000)
     return;
-  swprintf(path + length, 32768 - length, L"nsp-mft-%lu.jsonl",
+  swprintf(path + length, 32768 - length, L"merula-mft-%lu.jsonl",
            GetCurrentProcessId());
   HANDLE f =
       CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -74,7 +75,7 @@ struct TransformBase {
     if (attrs)
       attrs->SetUINT32(MF_TRANSFORM_ASYNC, FALSE);
     wchar_t cfg[32768];
-    sibling(cfg, L"nsp-mft.ini");
+    sibling(cfg, L"merula-mft.ini");
     preview = GetPrivateProfileIntW(L"testing", L"pcmPreview", 0, cfg) != 0;
     spatialEnabled = GetPrivateProfileIntW(L"spatial", L"enabled", 0, cfg) != 0;
     const bool applyDrcFlag =

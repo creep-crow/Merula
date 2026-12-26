@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {assert, createValidator} from "./data.js";
 import {outputLayouts,deviceLayouts} from './layout-presets.js';
 import {mapPosition,referenceScale,cloudDepthStyle,burstOffset} from './visual-space.js';
@@ -23,7 +24,7 @@ await uiReady;
 import {meterOnset,selectVisibleOnsets} from './transient-visual.js';
 let diagnosticStorage=null;try{diagnosticStorage=localStorage;}catch{}
 const diagnostics=new FrontendDiagnostics({storage:diagnosticStorage});
-function diagnostic(kind,message,details={}){const event=diagnostics.record(kind,message,details);if(event)console.info('[NSp frontend]',JSON.stringify(event));}
+function diagnostic(kind,message,details={}){const event=diagnostics.record(kind,message,details);if(event)console.info('[Merula frontend]',JSON.stringify(event));}
 const baseline=new URLSearchParams(location.search).get('navigation')==='off';
 const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),listenerFollow=new ListenerFollow(),listenerCenter=listenerBoundsCenter(listenerLines);
 let demoTick=0,spaceScale=null;
@@ -43,13 +44,13 @@ const signedDbText = x => x == null ? '—' : `${x > 0 ? '+' : ''}${x.toFixed(1)
 const upmixDirections = Object.fromEntries(Object.entries({FL:-30,FR:30,C:0,SL:-90,SR:90,BL:-150,BR:150}).map(([channel,az])=>[
   channel,[1.12*Math.sin(az*rad),0,-1.12*Math.cos(az*rad)]
 ]));
-const savedListenerHeight=()=>{try{const raw=localStorage.getItem('nsp.listenerHeight')??localStorage.getItem('nsp.toiletHeight');const value=Number(raw);return raw!==null&&Number.isFinite(value)?clamp(value,-.2,.55):.2;}catch{return .2;}};
-const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('nsp.defaultView'));
+const savedListenerHeight=()=>{try{const raw=localStorage.getItem('merula.listenerHeight')??localStorage.getItem('merula.toiletHeight');const value=Number(raw);return raw!==null&&Number.isFinite(value)?clamp(value,-.2,.55):.2;}catch{return .2;}};
+const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('merula.defaultView'));
   const height=value?.listenerHeight??value?.toiletHeight;
   if(value&&Number.isFinite(value.yaw)&&Number.isFinite(value.tilt)&&Number.isFinite(value.zoom)&&Number.isFinite(height))
     return {yaw:value.yaw,tilt:clamp(value.tilt,-Math.PI/2,Math.PI/2),zoom:clamp(value.zoom,.05,1.8),listenerHeight:clamp(height,-.2,.55)};
 }catch{}return {yaw:-.28,tilt:.36,zoom:1,listenerHeight:savedListenerHeight()};};
-const readCanvasShortcuts=()=>{try{return localStorage.getItem('nsp.canvasShortcuts')!=='false';}catch{return true;}};
+const readCanvasShortcuts=()=>{try{return localStorage.getItem('merula.canvasShortcuts')!=='false';}catch{return true;}};
 let defaultView=namedView('oblique',readDefaultView(),[],1);
 const state = {mode:'navigation', source:'socket', connectionState:'connecting', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
   snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
@@ -869,11 +870,11 @@ function setMode(mode){state.mode=mode;$('viewSwitch').hidden=mode!=='navigation
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
 $('reset').onclick=()=>setNamedView('oblique');
 $('saveView').onclick=()=>{defaultView={yaw:state.yaw,tilt:state.tilt,zoom:state.zoom,listenerHeight:state.listenerHeight};
-  try{localStorage.setItem('nsp.defaultView',JSON.stringify(defaultView));}catch{}
+  try{localStorage.setItem('merula.defaultView',JSON.stringify(defaultView));}catch{}
   markView('oblique');$('saveView').textContent=t('app.action.savedView');setTimeout(()=>$('saveView').textContent=t('app.action.saveView'),1800);};
 $('pause').onclick=()=>{state.paused=!state.paused;$('pause').textContent=state.paused?t('app.action.resume'):t('app.action.pause');syncToggleButton($('pause'),state.paused);announceStatus($('pausedBadge'),state.paused?t('app.pausedBadge'):'');if(!state.paused)updateUI();};
 $('motion').checked=state.reduced;$('motion').onchange=e=>state.reduced=e.target.checked;
-$('canvasShortcuts').checked=state.canvasShortcuts;$('canvasShortcuts').onchange=e=>{state.canvasShortcuts=e.target.checked;try{localStorage.setItem('nsp.canvasShortcuts',String(state.canvasShortcuts));}catch{}};
+$('canvasShortcuts').checked=state.canvasShortcuts;$('canvasShortcuts').onchange=e=>{state.canvasShortcuts=e.target.checked;try{localStorage.setItem('merula.canvasShortcuts',String(state.canvasShortcuts));}catch{}};
 $('clearSelection').onclick=()=>{state.selected=null;$('selectionTitle').textContent=t('app.aside.selectionTitle');updateUI();};
 $('objectSelect').onchange=e=>{state.selected=e.target.value||null;updateUI();};
 $('settings').onclick=()=>{$('connection').hidden=!$('connection').hidden;$('settings').setAttribute('aria-expanded',!$('connection').hidden);};
@@ -1083,7 +1084,7 @@ function watchSignalPath(http, generation) {
   update();
   signalPathTimer = setInterval(update, 1000);
 }
-function rememberConnection(){try{localStorage.setItem('nsp.liveConnection',JSON.stringify({enabled:liveWanted,endpoint:$('endpoint').value}));}catch{}}
+function rememberConnection(){try{localStorage.setItem('merula.liveConnection',JSON.stringify({enabled:liveWanted,endpoint:$('endpoint').value}));}catch{}}
 $('demo').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();});
 $('loadReplay').addEventListener('click',()=>{liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();});
 $('file').addEventListener('change',()=>{liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();});
@@ -1181,7 +1182,7 @@ $('file').onchange=async e=>{try{
 }catch(err){notice(t('app.error.importFailed',{error:err.message}));}finally{e.target.value='';}};
 async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));}catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
   const query = new URLSearchParams(location.search);
-  try{const saved=JSON.parse(localStorage.getItem('nsp.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
+  try{const saved=JSON.parse(localStorage.getItem('merula.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
   probeReplayAvailability(query);
   const demoRequested=location.hash==='#demo'||query.get('demo')==='1';
   if(query.get('replay')==='wwise-minute')await loadReplay();

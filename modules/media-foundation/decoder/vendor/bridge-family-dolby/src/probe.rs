@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Where a Dolby stream starts in raw bytes (`BridgeLib::probe`, Omniphony's
 //! `docs/multi-bridge.md`, "ABI: bridge_api 0.6"):
 //!

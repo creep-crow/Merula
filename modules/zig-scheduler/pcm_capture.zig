@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
 const n = @import("native.zig");
@@ -61,7 +62,7 @@ pub const Session = struct {
         errdefer if (pipeline) |*owned| owned.close();
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
-        const name = try u.fmt("Local\\NSP-PCM-{d}-{s}", .{ u.c.GetCurrentProcessId(), std.fmt.fmtSliceHexLower(&nonce) });
+        const name = try u.fmt("Local\\Merula-PCM-{d}-{s}", .{ u.c.GetCurrentProcessId(), std.fmt.fmtSliceHexLower(&nonce) });
         defer u.a.free(name);
         const event = try u.fmt("{s}-ready", .{name});
         defer u.a.free(event);

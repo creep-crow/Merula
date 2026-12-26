@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! DSP configuration only. Runtime PCM processing belongs to Rust.
 const std = @import("std");
 pub const max_eq_bands: usize = 16;

@@ -1,9 +1,10 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #ifndef FSA_WEB_HOST_H
 #define FSA_WEB_HOST_H
 #include "web_contract.h"
 #include <string.h>
 
-#define FSA_WEB_HOST_PORT 8767u
+#define FSA_WEB_HOST_PORT 8867u
 #define FSA_WEB_READY_TIMEOUT_MS 3000u
 #define FSA_WEB_READY_INTERVAL_MS 100u
 
@@ -21,8 +22,8 @@ typedef enum {
 
 static inline const wchar_t *fsa_web_route_url(FSA_WebRoute route) {
     return route == FSA_WEB_ROUTE_CONFIG
-        ? L"http://127.0.0.1:8767/configuration.html"
-        : L"http://127.0.0.1:8767/";
+        ? L"http://127.0.0.1:8867/configuration.html"
+        : L"http://127.0.0.1:8867/";
 }
 
 typedef int (*FSA_WebProbeFn)(void *context);

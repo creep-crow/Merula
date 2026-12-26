@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* Worker-only bridge. Files are observations, never proof that Hook is off. */
 #include "nsp_playback.h"
 static LONG nsp_requested;
@@ -25,7 +26,7 @@ static int nsp_program(wchar_t *program) {
     wchar_t *slash=wcsrchr(script,L'\\');if(!slash)slash=wcsrchr(script,L'/');
     if(!slash)return 0;*slash=0;
     wchar_t relative[2*MAX_PATH];
-    swprintf(relative,2*MAX_PATH,L"%ls\\..\\zig-scheduler\\nsp-scheduler.exe",script);
+    swprintf(relative,2*MAX_PATH,L"%ls\\..\\nsp-product\\merula-scheduler.exe",script);
     DWORD length=GetFullPathNameW(relative,MAX_PATH,program,NULL);
     return length>0 && length<MAX_PATH && !wcschr(program,L'"');
 }
@@ -68,7 +69,7 @@ static int nsp_control_process(const wchar_t *action) {
     wchar_t program[MAX_PATH],command[4096],local[MAX_PATH],marker[MAX_PATH],request_id[80],reply_id[80];
     if(!nsp_program(program))return 20;
     if(!GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return 20;
-    swprintf(marker,MAX_PATH,L"%ls\\NativeSpatialPipe\\hook-status.ini",local);
+    swprintf(marker,MAX_PATH,L"%ls\\Merula\\hook-status.ini",local);
     swprintf(request_id,80,L"%lu-%llu",GetCurrentProcessId(),GetTickCount64());
     swprintf(command,4096,L"\"%ls\" %ls --owner-pid %lu --endpoint \"%ls\" --request-id %ls",program,action,GetCurrentProcessId(),profiles[0].endpoint,request_id);
     if(!wcscmp(action,L"start")){
@@ -97,7 +98,7 @@ static int nsp_control_process(const wchar_t *action) {
     FILETIME ft;GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
     ULONGLONG seconds=now.QuadPart/10000000ULL-11644473600ULL;
     if(seconds<checked || seconds-checked>5 || disk!=(int)code)return 20;
-    if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic NSp %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
+    if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic Merula %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
     return (int)code;
 }
 #ifdef FSA_CONTROL_TEST

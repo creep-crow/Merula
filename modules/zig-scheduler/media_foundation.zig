@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! FSA invokes this control path. No media-controller work runs on audio threads.
 const std = @import("std");
 const u = @import("common.zig");

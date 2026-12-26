@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Batch PCM reductions in telemetry only, with an explicit reference backend."""
 
 import ctypes as C

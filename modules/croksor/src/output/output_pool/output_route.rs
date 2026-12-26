@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Control-plane source selection. No PCM copies and no processing under lock.
 //! One short critical section orders each block against a source-epoch change.
 use super::{

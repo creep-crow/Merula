@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! One backend owner thread. No endpoint polling or session ownership decisions.
 const std = @import("std");
 pub const Operation = enum { open, start, stop, close };

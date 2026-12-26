@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Single-owner pool -> datagram adapter. The writer moves blocks through a
 //! bounded channel; only the network thread touches Source or flow cursors.
 use super::{

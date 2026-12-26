@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #define FSA_CONTROL_TEST
 #include "final_spatial_audio.c"
 #include <assert.h>
@@ -15,7 +16,7 @@ static void pump(void) {
     }
 }
 int wmain(void) {
-    HANDLE mutex=CreateMutexW(NULL,FALSE,L"Local\\FSA-NSp-Exit-Regression");
+    HANDLE mutex=CreateMutexW(NULL,FALSE,L"Local\\Merula-Exit-Regression");
     assert(mutex && GetLastError()!=ERROR_ALREADY_EXISTS);
     wchar_t path[MAX_PATH];GetModuleFileNameW(NULL,path,MAX_PATH);
     assert(GetTempFileNameW(L".",L"fsa",0,ini));

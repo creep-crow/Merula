@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "language.h"
 #undef NDEBUG
 #include <assert.h>
@@ -26,10 +27,10 @@ int main(void) {
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_HT_SUPPORT),L"HT \u652f\u6301"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_NS_EXTREME),L"NS Extreme"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_NS_EXTREME),L"NS \u6269\u5c55"));
-    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_LOCK),L"NSp Lock"));
-    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_LOCK),L"NSp \u9501\u5b9a"));
-    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FRONTEND_VERIFIED),L"NSp frontend: verified"));
-    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_FRONTEND_VERIFIED),L"NSp \u524d\u7aef\uff1a\u5df2\u9a8c\u8bc1"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_LOCK),L"Merula Lock"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_LOCK),L"Merula \u9501\u5b9a"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FRONTEND_VERIFIED),L"Merula frontend: verified"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_FRONTEND_VERIFIED),L"Merula \u524d\u7aef\uff1a\u5df2\u9a8c\u8bc1"));
     for(int i=0;i<TXT_COUNT;i++) {
         assert(*fsa_text(FSA_ZH,(FSA_Text)i));
         const wchar_t *en=fsa_text(FSA_EN,(FSA_Text)i);

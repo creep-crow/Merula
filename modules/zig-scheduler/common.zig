@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const module_guard = @import("module_guard.zig");
 pub const c = @cImport({

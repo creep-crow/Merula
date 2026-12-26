@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Native DSP-output blocks -> packet payload, without an ABI lease or PCM ring.
 //! One owner serializes topology, publication, packet preparation and commit.
 //! PTP scheduling / resampling belong above this source-frame layer.

@@ -1,4 +1,5 @@
 # Contributing
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 Provide the source revision, Windows build/UBR, toolchain, endpoint/provider, input fixture, scheduling configuration and exact failure when reporting an issue. Use self-generated fixtures; do not upload game audio, process dumps, proprietary SDKs, credentials or unrelated system data.
 

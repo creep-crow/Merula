@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Recorded ADC peak/RMS/band levels; never reports sound pressure calibration."""
 
 import argparse

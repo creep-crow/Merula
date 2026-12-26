@@ -1,7 +1,6 @@
-# Native source code
+# Merula desktop source
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
-Simplified Chinese | [English](README.en.md)
+Build the Win32 tray with [Build-Integration.ps1](../Build-Integration.ps1). The product build stages Merula.exe under build/fsa-integration/bin and generates merula.ini in its parent directory. See the [build instructions](../../../docs/build.md).
 
-Pure C11/Win32 implementation. The build entry point is build.ps1, and the release packaging entry point is release.ps1 in the warehouse root directory.
-
-Copying final-spatial-audio.example.ini to final-spatial-audio.ini creates local rules; personal rules, snapshots, logs, and build artifacts are ignored.
+The [example rules](merula.example.ini) are disabled by default. Restart the tray after changing the language. Keep machine-specific settings and endpoint profiles out of source archives. See the [icon policy](assets/README.md).

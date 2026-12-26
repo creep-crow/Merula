@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #define INITGUID
 #include <windows.h>
 #include <shellapi.h>
@@ -32,7 +33,7 @@ int wmain(void) {
     for(int pass=0;pass<2;pass++){
     for(unsigned i=0;i<sizeof(sizes)/sizeof(sizes[0]);i++){
         int size=sizes[i];HICON frames[FSA_SPIN_FRAMES]={0};
-        HICON source=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(IDI_FSA_STEREO),IMAGE_ICON,size,size,0);assert(source);
+        HICON source=merula_stock_icon(size,size);assert(source);
         assert(make_spinner(source,size,size,frames));
         unsigned long long first=icon_hash(frames[0],size),rotated=icon_hash(frames[4],size);assert(first!=rotated);
         for(int f=0;f<FSA_SPIN_FRAMES;f++)icon_hash(frames[f],size);

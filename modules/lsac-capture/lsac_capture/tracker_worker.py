@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Native libsurvive isolation: callbacks -> bounded queue -> spool writer.
 
 Parent supervises only this child; native startup/close cannot hang the audio

@@ -1,10 +1,11 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
 const $=id=>document.getElementById(id);
-const GAIN_UNIT_STORAGE_KEY='nsp.config.gainUnit';
-const DELAY_UNIT_STORAGE_KEY='nsp.config.delayUnit';
+const GAIN_UNIT_STORAGE_KEY='merula.config.gainUnit';
+const DELAY_UNIT_STORAGE_KEY='merula.config.delayUnit';
 function readStoredUnit(key,allowed,fallback){
  try{const value=globalThis.localStorage?.getItem?.(key);return allowed.includes(value)?value:fallback;}catch{return fallback;}
 }

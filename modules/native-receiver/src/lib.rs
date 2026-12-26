@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Windows x64, one reader, NSP v1 ring. No Python calls on the worker.
 //! Control caller must stop producer before finish and keep the pipeline/DLL alive
 //! until finish succeeds. Failures retain an unconsumed slot and fail closed.

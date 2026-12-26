@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Experimental local 3D band-energy/FOA covariance field; offline only.
 
 One audio window is one moving microphone location, never four spatial points.

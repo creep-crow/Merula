@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Generate COM signatures from the SDK. Behavior lives in checked source headers."""
 
 import pathlib

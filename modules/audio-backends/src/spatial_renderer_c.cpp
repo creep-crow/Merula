@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "spatial_renderer_c.h"
 #include "native_scene.h"
 #include "layout_presets.h"

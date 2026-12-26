@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Isolated HTTP contract tests; never starts a capture/renderer/ASIO session."""
 
 import argparse

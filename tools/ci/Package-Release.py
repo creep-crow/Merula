@@ -36,23 +36,23 @@ EXPECTED_BINARIES = (
     "build/media-foundation/libunwind.dll",
     "build/media-foundation/NspDolbyMft.dll",
     "build/media-foundation/NspMftRoute.dll",
-    "build/media-foundation/NspMftRouteControl.exe",
+    "build/media-foundation/MerulaMftRouteControl.exe",
     "build/pcm-capture-v1/NSP.PcmCapture.dll",
     "build/pcm-capture-v1/NSP.PcmIngress.dll",
     "build/pcm-capture-v1/libunwind.dll",
-    "build/browser-identity-v1/NSP.BrowserIdentity.exe",
+    "build/browser-identity-v1/Merula.BrowserIdentity.exe",
     "build/browser-identity-v1/libunwind.dll",
     "build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll",
     "build/audio-backends/wasapi-exclusive-v1/libunwind.dll",
     "build/nsp-product/runtime/release/nsp_croksor.dll",
     "build/nsp-product/runtime/release/libunwind.dll",
-    "build/nsp-product/nsp-scheduler.exe",
-    "build/fsa-integration/bin/FinalSpatialAudio.exe",
+    "build/nsp-product/merula-scheduler.exe",
+    "build/fsa-integration/bin/Merula.exe",
     "build/fsa-integration/bin/NspDolbyMft.dll",
     "build/fsa-integration/bin/nsp_mf_decoder.dll",
     "build/fsa-integration/bin/libunwind.dll",
     "build/fsa-integration/bin/NspMftRoute.dll",
-    "build/fsa-integration/bin/NspMftRouteControl.exe",
+    "build/fsa-integration/bin/MerulaMftRouteControl.exe",
     "build/freesurround-mature480/NSP.FreeSurround.dll",
     "build/freesurround-mature480/libunwind.dll",
 )
@@ -72,10 +72,85 @@ EXCLUDED_BINARY_SUFFIXES = frozenset({".obj", ".o", ".pdb", ".rlib"})
 NOTICE_PREFIXES = ("LICENSE", "LICENSING", "NOTICE", "COPYING", "COPYRIGHT", "PATENTS")
 ROOT_NOTICE_FILES = (
     "LICENSE",
+    "COPYING",
+    "MODIFICATIONS.md",
     "LICENSING.md",
     "NOTICE",
     "PATENTS",
     "THIRD_PARTY_NOTICES.md",
+)
+
+
+# Explicitly retain provenance records that do not start with LICENSE or NOTICE.
+REQUIRED_NOTICES = (
+    *ROOT_NOTICE_FILES,
+    "licenses/MinHook-LICENSE.txt",
+    "licenses/ROAR-LICENSE",
+    "licenses/ROAR-PATENTS",
+    "modules/browser-identity/extension-id.txt.NOTICE",
+    "modules/zig-scheduler/playback.example.json.NOTICE",
+    "modules/audio-backends/LICENSING.md",
+    "modules/audio-backends/UPSTREAM-NOTICE",
+    "modules/audio-backends/UPSTREAM-LICENSE",
+    "modules/audio-backends/UPSTREAM-LICENSE-APACHE-2.0",
+    "modules/audio-backends/UPSTREAM-LICENSING.md",
+    "modules/audio-backends/UPSTREAM-THIRD-PARTY-NOTICES.md",
+    "modules/audio-backends/third_party/libsamplerate/ORIGIN.txt",
+    "modules/audio-backends/third_party/libsamplerate/LICENSE",
+    "modules/audio-backends/third_party/asio/LICENSE.txt",
+    "modules/freesurround/vendor/LICENSE.md",
+    "modules/freesurround/vendor/kissfft/COPYING",
+    "modules/fsa-integration/LICENSE",
+    "modules/inferno-windows/NSP-INTEGRATION.md",
+    "modules/inferno-windows/inferno_aoip/LICENSE",
+    "modules/inferno-windows/inferno_aoip/LICENSE-GPL",
+    "modules/inferno-windows/inferno_aoip/LICENSE-AGPL",
+    "modules/media-foundation/LICENSING.md",
+    "modules/media-foundation/decoder/vendor/ORIGINS.json",
+    "modules/media-foundation/decoder/vendor/eac3/LICENSE",
+    "modules/media-foundation/decoder/vendor/truehd/LICENSE",
+    "modules/media-foundation/decoder/vendor/bridge_api/LICENSE",
+    "modules/media-foundation/decoder/vendor/bridge-family-dolby/LICENSE",
+    "modules/media-foundation/decoder/vendor/bridge-common/LICENSE",
+)
+
+# Keep the relative paths used by the scheduler. Never ship the builder's
+# generated merula.ini, which contains absolute developer paths.
+RUNTIME_FILES = (
+    "contracts/output-layouts.json",
+    "contracts/visualization/v0/schema.json",
+    "modules/visualization-contract/contract.py",
+    "modules/telemetry/standalone.py",
+    "modules/telemetry/service.py",
+    "modules/telemetry/engine.py",
+    "modules/telemetry/soundscape.py",
+    "modules/telemetry/layout_presets.py",
+    "modules/telemetry/metering.py",
+    "modules/telemetry/transport.py",
+    "modules/telemetry/routing.py",
+    "modules/browser-identity/agent.mjs",
+    "modules/browser-identity/atomic-file.mjs",
+    "modules/browser-identity/extension-id.txt",
+    "modules/browser-identity/extension/manifest.json",
+    "modules/browser-identity/extension/worker.js",
+    "modules/pipeline-init/pipeline.py",
+    "modules/pipeline-init/windows.py",
+    "modules/pipeline-init/manager.py",
+    "modules/pipeline-init/model.py",
+    "modules/pipeline-init/edid.py",
+    "modules/pipeline-init/edid_menu.py",
+    "modules/pipeline-init/edid_probe.py",
+    "modules/pipeline-init/Spatial-Format.ps1",
+    "modules/pipeline-init/Get-DefaultRenderEndpoint.ps1",
+    "modules/pipeline-init/Reload-Display.ps1",
+    "modules/pipeline-init/Resolve-EdidAdapter.ps1",
+    "modules/pipeline-init/Probe.cs",
+    "modules/pipeline-init/PrivateBlockProbe.cs",
+    "tools/capture-profile/resolve.py",
+    "tools/capture-profile/layout.py",
+    "tools/capture-profile/pdb_symbols.py",
+    "modules/fsa-integration/native/merula.example.ini",
+    "modules/fsa-integration/Configure-Scheduler.ps1",
 )
 
 
@@ -227,7 +302,7 @@ def collect_module_notices(root: Path, tracked_files: list[str]) -> dict[str, Pa
     entries: dict[str, Path] = {}
     for rel in tracked_files:
         path = root / rel
-        if rel in ROOT_NOTICE_FILES or rel.startswith("licenses/"):
+        if rel in REQUIRED_NOTICES or rel.startswith("licenses/"):
             entries[rel] = path
             continue
         parts = Path(rel).parts
@@ -292,9 +367,18 @@ def package_release(
     expected = verify_expected_binaries(root)
     tracked_files = list_tracked_files(root)
 
+    tracked = set(tracked_files)
+    missing = [
+        name
+        for name in (*REQUIRED_NOTICES, *RUNTIME_FILES)
+        if name not in tracked or not (root / name).is_file()
+    ]
+    if missing:
+        raise FileNotFoundError("Missing release inputs: " + ", ".join(missing))
+
     # 1. Assemble binary ZIP entries
     binary_files: dict[str, Path] = {}
-    for rel in expected:
+    for rel in (*expected, *RUNTIME_FILES):
         binary_files[rel] = root / rel
 
     web_dir = root / "build/nsp-product/web"
@@ -324,6 +408,9 @@ def package_release(
     binary_files.update(profile_entries)
 
     binary_files.update(collect_module_notices(root, tracked_files))
+    missing_notices = sorted(set(REQUIRED_NOTICES) - binary_files.keys())
+    if missing_notices:
+        raise ValueError("Missing binary notices: " + ", ".join(missing_notices))
     binary_files.update(collect_llvm_notices(llvm_bin, "notices/llvm-mingw"))
 
     cargo_notices, resolved_crates = collect_cargo_notices(cargo_home)
@@ -345,7 +432,7 @@ def package_release(
             "Forbidden files matched binary release archive: " + ", ".join(forbidden)
         )
 
-    binary_zip_name = f"NativeSpatialPipe-{version}-windows-x64.zip"
+    binary_zip_name = f"Merula-{version}-windows-x64.zip"
     binary_zip_path = output_dir / binary_zip_name
     binary_manifest_files = write_deterministic_zip(
         binary_zip_path,
@@ -353,6 +440,8 @@ def package_release(
         binary_extra,
         {
             "archiveType": "windows-x64",
+            "product": "Merula",
+            "correspondingSource": f"Merula-{version}-corresponding-source.zip",
             "commit": commit,
             "runId": run_id,
             "version": version,
@@ -381,7 +470,7 @@ def package_release(
         collect_llvm_notices(llvm_bin, "dependency-sources/llvm-runtime-notices")
     )
 
-    source_zip_name = f"NativeSpatialPipe-{version}-corresponding-source.zip"
+    source_zip_name = f"Merula-{version}-corresponding-source.zip"
     source_zip_path = output_dir / source_zip_name
     source_manifest_files = write_deterministic_zip(
         source_zip_path,
@@ -389,6 +478,7 @@ def package_release(
         {},
         {
             "archiveType": "corresponding-source",
+            "product": "Merula",
             "commit": commit,
             "runId": run_id,
             "version": version,

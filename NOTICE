@@ -1,3 +1,15 @@
+Merula
+Maintained independently by creep-crow and Merula contributors.
+Based on BestGreed/NativeSpatialPipe, revision 5979c2d644144183946107754ad9e5271696560d.
+Merula modifications through 2026-12-27 include live calibration, DSP,
+output recovery, decoder and frontend changes, packaging and product identity.
+See MODIFICATIONS.md, LICENSING.md and THIRD_PARTY_NOTICES.md.
+This distribution has no warranty to the extent permitted by law.
+The combined GPL-covered application is distributed under GNU GPL version 3.
+Separate contributions and dependencies retain their respective terms.
+
+Original Native Spatial Pipe notice
+----------------------------------
 Native Spatial Pipe
 Copyright 2026 BestGreed and Native Spatial Pipe contributors.
 
@@ -5,3 +17,7 @@ Original NSP contributions: Apache-2.0. Separately licensed components retain th
 Spatial ASIO / LIRA contributions by hikari-taritsu (rmj) retain their original notices.
 ASIO device integration and SDK: GPL-3.0-only scope; see LICENSING.md.
 See THIRD_PARTY_NOTICES.md and modules/audio-backends/LICENSING.md.
+
+Spatial ASIO
+Copyright 2026 Spatial ASIO contributors
+See modules/audio-backends/UPSTREAM-NOTICE for the original notice.

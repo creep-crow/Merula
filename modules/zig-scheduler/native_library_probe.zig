@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Dependency resolution smoke only; never opens an audio driver.
 const std = @import("std");
 pub fn main() !void {

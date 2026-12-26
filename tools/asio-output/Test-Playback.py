@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N07: actual OLR -> public output -> owner worker -> fake callback recording."""
 
 import json
@@ -146,7 +147,7 @@ run(
         "build-exe",
         ROOT / "modules/zig-scheduler/main.zig",
         *flags,
-        "-femit-bin=" + str(OUT / "nsp-scheduler.exe"),
+        "-femit-bin=" + str(OUT / "merula-scheduler.exe"),
     ]
 )
 results = []

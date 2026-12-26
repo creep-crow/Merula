@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Opt-in live adapter for the combined480/240 candidate. Allocation at source creation.
 use std::{
     ffi::{CStr, c_char, c_void},

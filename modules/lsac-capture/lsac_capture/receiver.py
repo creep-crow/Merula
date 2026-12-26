@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """One-receiver Watchman pairing plan and guarded one-shot request.
 
 No libsurvive/HMD startup. Plan only reads OS HID attributes/caps. Actual send

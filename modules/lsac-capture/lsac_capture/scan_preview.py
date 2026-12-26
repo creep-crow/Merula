@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Render measured scan points as native SVG; never interpolate or claim SPL."""
 
 import argparse

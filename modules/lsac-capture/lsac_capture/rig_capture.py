@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Capture H3-VR with the existing A/B broker; never opens another HID handle."""
 
 import argparse

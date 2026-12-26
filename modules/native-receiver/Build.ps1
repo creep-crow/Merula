@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([switch]$Fetch,[switch]$Test,[string]$TargetDirectory='build/native-receiver')
 $ErrorActionPreference='Stop'
 $project=if($PSScriptRoot){$PSScriptRoot}else{(Resolve-Path 'modules/native-receiver').Path}

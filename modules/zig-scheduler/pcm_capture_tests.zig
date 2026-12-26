@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
 const n = @import("native.zig");
@@ -47,9 +48,9 @@ test "prepared PCM rings attach once before activation and retry a late source i
     const config = d.Config{ .bridgeDll = dll, .asioDll = "unused", .driver = "unused", .sourcePolicy = "unified", .unifiedSlotProfile = .dtsxHtCompact };
     var pipeline = try n.Pipeline.initUnified(dll, "unused.f32", false, 1.0, config);
     defer pipeline.close();
-    const name = try u.wide("Local\\NSP-PCM-fixture");
+    const name = try u.wide("Local\\Merula-PCM-fixture");
     defer u.a.free(name);
-    const event = try u.wide("Local\\NSP-PCM-fixture-ready");
+    const event = try u.wide("Local\\Merula-PCM-fixture-ready");
     defer u.a.free(event);
     test_sources = .{};
     var session = Session{

@@ -1,4 +1,5 @@
-# NSP native scheduling and configuration host
+# Merula native scheduling and configuration host
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 Updated on 2026-11-22. For the current module responsibilities and validation status, see [Active Progress](../../README.md#goals-support-and-progress). Phase N05–N12 wiring and old deployment statements have been moved to Historical Snapshot (reference outside this source tree).
 
@@ -10,7 +11,7 @@ Native FSA is the product entry point, and the scheduler only supports Zig. The 
 
 ## Build
 
-- Existing ASIO host: `powershell -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1`, output `build/zig-scheduler/nsp-scheduler.exe`; pass `-TargetDirectory build/nsp-product` for the product location.
+- Existing ASIO host: `powershell -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1`, output `build/zig-scheduler/merula-scheduler.exe`; pass `-TargetDirectory build/nsp-product` for the product location.
 - AoIP supporting host/bridge: `powershell -File tools/Build-Product.ps1 -Python <python.exe>`.
 - Zig is fixed in 0.13.0; ABI mismatch must be rejected, host and bridge are used as a set. Inferno uses modules/inferno-windows in the warehouse, and the C header files come from modules/native-capture; ROAR and the tool chain still have local preparation dependencies, and are not released installers. Network diagnostics are in tools/network-diagnostics, not the AoIP product startup step.
 
@@ -25,13 +26,13 @@ The new version first builds an independent candidate, and then replaces it afte
 | `media-foundation` | FSA control portal, press play JSON to call the MFT controller, and write out the user directory `mft-status.json` |
 | `standby-start` / `aoip-resident` | AoIP resident network host owned by FSA, mute without PCM |
 | `resident-session` | Control the waiter and hook the capture session to the resident host; do not transmit PCM |
-| `web-host` | Common permission status/configuration/static front end, default 127.0.0.1:8767, does not expose audio start and stop |
+| `web-host` | Common permission status/configuration/static front end, default 127.0.0.1:8867, does not expose audio start and stop |
 | `validate-playback --playback-config <absolute-json>` | Configuration verification and valid configuration instructions of the device without opening |
 | Backend `select-output` action | AoIP stream selection when running, does not equal backend hot switch; needs to match owner/session |
 
 For configuration, see [JSON Schema](playback.schema.json), [Module Switch](../../docs/archive/core/playback-json-configuration-20261022.md#radius-recovery-and-new-switches) and [WASAPI Example](playback.wasapi.example.json). `validate-playback` reports core `outputLayout` and physical `deviceOutputLayout` respectively. Re-establish the corresponding session or persistent AoIP process after modifying the output path. AoIP runtime selects streams using independent interfaces.
 
-The general user directory is `%LOCALAPPDATA%/NativeSpatialPipe`, and the default playback file is `playback.json`; the explicit FSA INI PlaybackConfig can be overridden, and the current AoIP candidate uses the same directory `output.json`. `--home` is used for explicit isolation, and the isolation test status cannot be used to pretend to be an actual user session.
+The general user directory is `%LOCALAPPDATA%/Merula`, and the default playback file is `playback.json`; the explicit FSA INI PlaybackConfig can be overridden, and the current AoIP candidate uses the same directory `output.json`. `--home` is used for explicit isolation, and the isolation test status cannot be used to pretend to be an actual user session.
 
 ## Validation and outstanding items
 

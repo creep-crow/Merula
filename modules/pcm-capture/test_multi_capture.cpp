@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Exercise the real producer with queues owned by this test process.
 #include "pcm_capture.cpp"
 #include <cassert>
@@ -275,7 +276,7 @@ int main() {
         if (profile.level == NSP_PCM_ANCHOR) { vtable_rva = profile.inputVtableRva; break; }
     assert(vtable_rva);
     capture.inputVtable = capture.image + vtable_rva;
-    capture.baseName = L"Local\\NSP-Multi-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
+    capture.baseName = L"Local\\Merula-Multi-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
     capture.baseEvent = capture.baseName + L"-event";
     for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) assert(capture.prepare(lane));
     assert(nsp_pcm_capture_source_mask(&capture) == 15);

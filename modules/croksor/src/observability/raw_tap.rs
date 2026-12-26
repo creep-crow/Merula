@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Bounded output tap. No JSON, network or consumer thread here.
 use std::{
     cell::UnsafeCell,

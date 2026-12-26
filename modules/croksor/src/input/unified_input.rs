@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Source-period spatial grouping and an independent PCM FIFO share one render clock.
 use std::{
     collections::VecDeque,

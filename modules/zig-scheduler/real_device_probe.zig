@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! N08 opt-in real callbacks; silence only, no endpoint/routing changes.
 const std = @import("std");
 const native = @import("native.zig");

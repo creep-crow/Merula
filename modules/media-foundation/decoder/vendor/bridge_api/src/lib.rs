@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! The ABI between the orender host and its decoder bridges.
 //!
 //! A bridge loads only in a host built against the same `bridge_api` minor

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Telemetry-only selection from existing render-output progress.
 
 Never called by Hook, receiver, renderer or writer. Reads file length only;

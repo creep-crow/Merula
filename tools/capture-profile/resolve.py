@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 # SPDX-License-Identifier: Apache-2.0
 """Build the capture-profile table that ships with the product.
 

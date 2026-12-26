@@ -1,9 +1,10 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "final_spatial_audio.c"
 #include <assert.h>
 int wmain(int argc,wchar_t **argv) {
-    assert(!wcscmp(names[MODE_NSP],L"NSp"));
-    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP),L"NSp"));
-    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP),L"NSp"));
+    assert(!wcscmp(names[MODE_NSP],L"Merula"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP),L"Merula"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP),L"Merula"));
     FSA_MenuState menu_state={0};menu_state.selected=MODE_SONIC;
     assert(fsa_menu_checked(&menu_state,105) && !fsa_menu_checked(&menu_state,106));
     assert(fsa_nsp_toggle_request(&menu_state)==1);
@@ -15,8 +16,9 @@ int wmain(int argc,wchar_t **argv) {
     for(UINT command=100;command<=106;command++)assert(!fsa_menu_checked(&menu_state,command));
     menu_state.nsp_locked=1;assert(fsa_nsp_toggle_request(&menu_state)==2);
     menu_state.nsp_locked=0;assert(fsa_nsp_toggle_request(&menu_state)==1);
-    puts("PASS independent Sonic endpoint and NSp feature checks, stop/start toggle, unknown state unselected");
-    assert(mode_icon_ids[MODE_NSP]==IDI_FSA_APP);
+    puts("PASS independent Sonic endpoint and Merula feature checks, stop/start toggle, unknown state unselected");
+    assert(load_mode_icons(GetModuleHandleW(NULL)) && mode_icons[MODE_NSP]);
+    release_icons();
     {
         wchar_t directory[MAX_PATH],temporary[MAX_PATH],program[MAX_PATH];
         GetModuleFileNameW(NULL,directory,MAX_PATH);
@@ -26,7 +28,7 @@ int wmain(int argc,wchar_t **argv) {
         assert(WritePrivateProfileStringW(L"NSP",L"Python",L"python.exe",ini));
         assert(WritePrivateProfileStringW(L"NSP",L"ControlScript",L"legacy.py",ini));
         assert(nsp_program(program));
-        assert(wcsstr(program,L"zig-scheduler\\nsp-scheduler.exe"));
+        assert(wcsstr(program,L"nsp-product\\merula-scheduler.exe"));
         assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Invalid",ini));
         assert(!nsp_program(program));
         assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Python",ini));
@@ -75,7 +77,7 @@ int wmain(int argc,wchar_t **argv) {
         assert(nsp_control(L"emergency-stop")==NSP_STOPPED);
         puts("PASS native FSA -> selected scheduler -> correlated user-state disk read (idle/stop/emergency)");
     }
-    puts("PASS seven spatial identities, active checkmarks, NSp frontend mapping and separate Hook qualification");
-    puts("PASS unified NSp start, cancel, fault stop, repeated stop and emergency priority");
+    puts("PASS seven spatial identities, active checkmarks, Merula frontend mapping and separate Hook qualification");
+    puts("PASS unified Merula start, cancel, fault stop, repeated stop and emergency priority");
     return 0;
 }

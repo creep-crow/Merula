@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! HTTP configuration, status, and live DSP reload. Never starts/stops sessions.
 const std = @import("std");
 const u = @import("common.zig");
@@ -1348,7 +1349,7 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
-    const mapping = c.OpenFileMappingW(c.FILE_MAP_READ, 0, std.unicode.utf8ToUtf16LeStringLiteral("Local\\NSP-FSA-Web-v1"));
+    const mapping = c.OpenFileMappingW(c.FILE_MAP_READ, 0, std.unicode.utf8ToUtf16LeStringLiteral("Local\\Merula-FSA-Web-v1"));
     if (mapping != null) {
         defer _ = c.CloseHandle(mapping);
         const view = c.MapViewOfFile(mapping, c.FILE_MAP_READ, 0, 0, @sizeOf(c.FSA_WebSnapshot));
@@ -1647,7 +1648,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     if (c.GetTokenInformation(process_token, c.TokenElevation, &elevation, @sizeOf(c.TOKEN_ELEVATION), &token_size) == 0) return error.TokenUnavailable;
     if (elevation.TokenIsElevated != 0) return error.WebHostRequiresUserToken;
     const ini = u.option(args, "--fsa-config") orelse return error.FsaConfigRequired;
-    const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8767", 10);
+    const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8867", 10);
     const owner = try std.fmt.parseInt(u32, u.option(args, "--owner-pid") orelse "0", 10);
     var nonce: [32]u8 = undefined;
     std.crypto.random.bytes(&nonce);

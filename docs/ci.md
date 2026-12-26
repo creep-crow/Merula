@@ -1,4 +1,5 @@
 # Public CI scope
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 The Windows workflow validates the cleaned public checkout using the current
 `modules/` ownership and `tools/Build-Product.ps1` entry point. It is independent

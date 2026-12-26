@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N09 reliable threaded sink/file output must match the synchronous OLR engine."""
 
 import ctypes as C

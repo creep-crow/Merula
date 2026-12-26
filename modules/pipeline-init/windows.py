@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Small Win32 helpers shared by resident controller and CLI."""
 
 import ctypes as C
@@ -122,4 +123,4 @@ def atomic(path, value):
 
 
 def home():
-    return Path(os.environ["LOCALAPPDATA"]) / "NativeSpatialPipe/pipeline-init"
+    return Path(os.environ["LOCALAPPDATA"]) / "Merula/pipeline-init"

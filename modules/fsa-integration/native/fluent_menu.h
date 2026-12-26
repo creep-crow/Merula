@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #ifndef FSA_FLUENT_MENU_H
 #define FSA_FLUENT_MENU_H
 #include "language.h"
@@ -13,8 +14,8 @@ typedef struct { int selected,automatic,startup; unsigned available; FSA_Languag
 #define FSA_CMD_CAPTURE_LAYOUT 415
 #define FSA_CMD_CAPTURE_IMPORT 416
 static inline const wchar_t *fsa_locked_nsp_label(int frontend){
-    static const wchar_t *labels[]={L"Sonic NSp",L"Dolby Atmos B NSp",L"Dolby Atmos L NSp",L"Dolby Atmos HT NSp",L"DTS:X B NSp",L"DTS:X L NSp",L"DTS:X HT NSp"};
-    return frontend>=0 && frontend<7?labels[frontend]:L"NSp";
+    static const wchar_t *labels[]={L"Sonic Merula",L"Dolby Atmos B Merula",L"Dolby Atmos L Merula",L"Dolby Atmos HT Merula",L"DTS:X B Merula",L"DTS:X L Merula",L"DTS:X HT Merula"};
+    return frontend>=0 && frontend<7?labels[frontend]:L"Merula";
 }
 static inline int fsa_menu_checked(const FSA_MenuState *state,UINT command) {
     if(command==106)return state->selected==6;

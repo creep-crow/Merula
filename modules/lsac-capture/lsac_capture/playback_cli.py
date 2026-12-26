@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Standalone reference tool; run python -m lsac_capture.playback_cli --help."""
 
 import argparse

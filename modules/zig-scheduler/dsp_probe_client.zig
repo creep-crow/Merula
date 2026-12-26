@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Diagnostic client of the current Rust DSP. No PCM algorithm lives in Zig.
 const std = @import("std");
 const p = @import("output_processing.zig");

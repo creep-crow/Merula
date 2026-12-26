@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Spatial calibration tools; sample/planes/heading are offline and silent."""
 
 import argparse

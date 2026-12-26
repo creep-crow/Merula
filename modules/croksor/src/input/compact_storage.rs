@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Session-local scratch for one DTS:X HT endpoint.
 //!
 //! The control plane prepares late lanes. The render worker only installs

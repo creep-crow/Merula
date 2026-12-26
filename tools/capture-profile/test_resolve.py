@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Self-check for offline profile import and PDB-backed selection.
 
 Run directly:  python tools/capture-profile/test_resolve.py

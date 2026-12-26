@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Cooperative process-wide and Windows cross-process receiver ownership."""
 
 import ctypes as C

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! The Dolby codec family: TrueHD (raw, and MAT over IEC 61937) and
 //! E-AC-3 / AC-3 with their JOC objects (raw and IEC 61937).
 //!

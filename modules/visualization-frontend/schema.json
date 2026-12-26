@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "NSp visualization V0.1 (offline contract)",
+  "title": "Merula visualization V0.1 (offline contract, modified by Merula on 2026-12-27)",
   "$defs": {
     "coverage": {
       "type": "object",

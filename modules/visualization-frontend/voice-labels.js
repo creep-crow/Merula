@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Offline VAD is an activity hypothesis, not a verified semantic classification.
 import {t} from './i18n.js';
 export function createVoiceOverlay(payload,manifest){

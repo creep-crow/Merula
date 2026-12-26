@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Recovery of a failed startup with no Hook identity marker. Absence is never
 //! evidence: require exited owners, completed restore AND a fresh live baseline.
 const std = @import("std");

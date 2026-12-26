@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Named device wiring; does not alter renderer or common DSP channel order.
 const std = @import("std");
 pub const presets = @import("layout_presets.zig");

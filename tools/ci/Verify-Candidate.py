@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Check the exported tree, required files, documentation links and public boundary."""
 
 from pathlib import Path

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Shipped-table to cached-profile refresh.
 //!
 //! The runtime reads exactly one cached profile and never derives layout values
@@ -107,7 +108,7 @@ pub const ProfileInfo = struct {
 pub fn profilePath() ![]u8 {
     const base = try std.process.getEnvVarOwned(a, "LOCALAPPDATA");
     defer a.free(base);
-    return u.join(&.{ base, "NativeSpatialPipe", profile_file });
+    return u.join(&.{ base, "Merula", profile_file });
 }
 
 /// Refresh the cached profile. Never fails the caller: the outcome is written to
