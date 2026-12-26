@@ -146,12 +146,17 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
   if (!mft_guard::create_protected_staging_directory(staging_root, enforce_acl))
     return 24;
 
-  const std::wstring stage = staging_root + L"\\" + version;
+  std::wstring verified_root;
+  if (!mft_guard::verify_path_under_trusted_root(
+          staging_root, staging_root, true, enforce_acl, verified_root, true))
+    return 39;
+
+  const std::wstring stage = verified_root + L"\\" + version;
   if (!mft_guard::create_protected_staging_directory(stage, enforce_acl))
     return 25;
 
   std::wstring verified_stage;
-  if (!mft_guard::verify_path_under_trusted_root(staging_root, stage, true,
+  if (!mft_guard::verify_path_under_trusted_root(verified_root, stage, true,
                                                  enforce_acl, verified_stage))
     return 39;
 
@@ -159,12 +164,15 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
     const std::wstring src = source_dir + L"\\" + names[i];
     const std::wstring target = verified_stage + L"\\" + names[i];
     if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES) {
-      if (!CopyFileW(src.c_str(), target.c_str(), TRUE))
+      if (!mft_guard::copy_file_with_protected_acl(src, target, enforce_acl))
         return 26;
     }
     std::wstring verified_target;
     if (!mft_guard::verify_path_under_trusted_root(
-            staging_root, target, false, enforce_acl, verified_target))
+            verified_root, target, false, enforce_acl, verified_target))
+      return 39;
+    if (!mft_guard::verify_protected_staging_policy(verified_target, false,
+                                                    enforce_acl))
       return 39;
     if (!mft_guard::verify_file_sha256_match(src, verified_target))
       return 40;
@@ -278,17 +286,23 @@ static int ensure_films_tv() {
 
   const std::wstring config = stage + L"\\merula-mft.ini";
   std::wstring verified_config;
-  if (GetFileAttributesW(config.c_str()) != INVALID_FILE_ATTRIBUTES) {
-    if (!mft_guard::verify_path_under_trusted_root(home, config, false,
-                                                   enforce_acl, verified_config)) {
+  if (GetFileAttributesW(config.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!mft_guard::create_protected_staging_file(config, enforce_acl)) {
       CoUninitialize();
-      return 39;
+      return 29;
     }
+  }
+  if (!mft_guard::verify_path_under_trusted_root(home, config, false,
+                                                 enforce_acl, verified_config) ||
+      !mft_guard::verify_protected_staging_policy(verified_config, false,
+                                                  enforce_acl)) {
+    CoUninitialize();
+    return 39;
   }
   const auto write = [&](const wchar_t *section, const wchar_t *key,
                          const wchar_t *value) {
-    return WritePrivateProfileStringW(section, key, value, config.c_str()) !=
-           FALSE;
+    return WritePrivateProfileStringW(section, key, value,
+                                      verified_config.c_str()) != FALSE;
   };
   const bool valid =
       write(L"testing", L"pcmPreview", L"0") &&
@@ -305,7 +319,9 @@ static int ensure_films_tv() {
       write(L"routing", L"bindSessionClock", L"1");
   if (!valid ||
       !mft_guard::verify_path_under_trusted_root(home, config, false,
-                                                 enforce_acl, verified_config)) {
+                                                 enforce_acl, verified_config) ||
+      !mft_guard::verify_protected_staging_policy(verified_config, false,
+                                                  enforce_acl)) {
     CoUninitialize();
     return 29;
   }

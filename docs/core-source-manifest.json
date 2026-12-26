@@ -3991,7 +3991,7 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "5b09cb46688fe1347ce352ec5521f7794fa0c846fce43d58d4012c5735497807"
+      "sha256": "05df5406b4e6253ffb873614d68cd0dbfebb1a7ebaf64491a40c7e156ba24ab3"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
@@ -4003,7 +4003,7 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cee7f201075b33de36094833244c68f6e9b356ab7e0effdea379f2bd52cc7038"
+      "sha256": "adaf6507ab280118176651511c019a061a5be7b8091b5c4b2f24dc6b678566b9"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -4089,7 +4089,7 @@
       "path": "modules/media-foundation/src/staging_security_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c2f8f035c3588e72ead4c2363f31dcfa35b09390e90aaed8a4da8e995d636a78"
+      "sha256": "f5372a6b059c13695a428cd29e947ca0718facbea91b53e3cc9f3ba4ea8f2547"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",

@@ -179,12 +179,14 @@ struct ScopedHandle {
   HANDLE value = INVALID_HANDLE_VALUE;
   ScopedHandle() = default;
   explicit ScopedHandle(HANDLE h) : value(h) {}
-  ~ScopedHandle() {
-    if (value && value != INVALID_HANDLE_VALUE)
-      CloseHandle(value);
-  }
+  ~ScopedHandle() { reset(); }
   ScopedHandle(const ScopedHandle &) = delete;
   ScopedHandle &operator=(const ScopedHandle &) = delete;
+  void reset() {
+    if (value && value != INVALID_HANDLE_VALUE)
+      CloseHandle(value);
+    value = INVALID_HANDLE_VALUE;
+  }
   bool valid() const { return value && value != INVALID_HANDLE_VALUE; }
 };
 
@@ -455,36 +457,198 @@ inline bool verify_path_under_trusted_root(const std::wstring &root,
   return true;
 }
 
-/// Creates `dir_path` with a protected NTFS DACL (`SE_DACL_PROTECTED`):
-/// - BUILTIN\Administrators: Full Control (OI)(CI)
-/// - NT AUTHORITY\SYSTEM:    Full Control (OI)(CI)
-/// - BUILTIN\Users:          Read & Execute (OI)(CI)
-/// - ALL APPLICATION PACKAGES (S-1-15-2-1): Read & Execute (OI)(CI)
-/// If `dir_path` already exists, verifies it is not a reparse point and passes
-/// ACL verification (when `verify_existing_acl` is true).
-inline bool create_protected_staging_directory(const std::wstring &dir_path,
-                                               bool verify_existing_acl = true) {
-  std::wstring lexical;
-  if (!canonicalize_lexical(dir_path, lexical))
-    return false;
-
-  BYTE admin_sid[SECURITY_MAX_SID_SIZE]{};
-  DWORD admin_size = sizeof(admin_sid);
+inline bool resolve_trusted_owner_sid(BYTE (&out_sid)[SECURITY_MAX_SID_SIZE]) {
   BYTE system_sid[SECURITY_MAX_SID_SIZE]{};
   DWORD system_size = sizeof(system_sid);
+  if (CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
+                         &system_size)) {
+    HANDLE raw_token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) &&
+        raw_token) {
+      ScopedHandle token(raw_token);
+      DWORD needed = 0;
+      GetTokenInformation(token.value, TokenUser, nullptr, 0, &needed);
+      if (needed >= sizeof(TOKEN_USER)) {
+        std::vector<BYTE> buf(needed);
+        if (GetTokenInformation(token.value, TokenUser, buf.data(), needed,
+                                &needed)) {
+          const auto *user = reinterpret_cast<const TOKEN_USER *>(buf.data());
+          if (user->User.Sid && EqualSid(user->User.Sid, system_sid)) {
+            return CopySid(sizeof(out_sid), out_sid, system_sid) != FALSE;
+          }
+        }
+      }
+    }
+  }
+  DWORD admin_size = sizeof(out_sid);
+  return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, out_sid,
+                            &admin_size) != FALSE;
+}
+
+/// Builds a protected NTFS security descriptor (`SE_DACL_PROTECTED`) for staged
+/// directories and files:
+/// - Owner: BUILTIN\Administrators (or NT AUTHORITY\SYSTEM when running as
+///          SYSTEM) if `set_trusted_owner` is true
+/// - BUILTIN\Administrators: Full Control
+/// - NT AUTHORITY\SYSTEM:    Full Control
+/// - BUILTIN\Users:          Read & Execute
+/// - ALL APPLICATION PACKAGES (S-1-15-2-1): Read & Execute
+struct StagingSecurityDescriptor {
+  BYTE admin_sid[SECURITY_MAX_SID_SIZE]{};
+  BYTE system_sid[SECURITY_MAX_SID_SIZE]{};
+  BYTE users_sid[SECURITY_MAX_SID_SIZE]{};
+  BYTE owner_sid[SECURITY_MAX_SID_SIZE]{};
+  PSID app_pkg_sid = nullptr;
+  PACL dacl = nullptr;
+  SECURITY_DESCRIPTOR sd{};
+  SECURITY_ATTRIBUTES sa{};
+
+  StagingSecurityDescriptor() = default;
+  ~StagingSecurityDescriptor() {
+    if (dacl)
+      LocalFree(dacl);
+    if (app_pkg_sid)
+      FreeSid(app_pkg_sid);
+  }
+  StagingSecurityDescriptor(const StagingSecurityDescriptor &) = delete;
+  StagingSecurityDescriptor &operator=(const StagingSecurityDescriptor &) =
+      delete;
+
+  bool init(bool is_dir, bool set_trusted_owner) {
+    DWORD admin_size = sizeof(admin_sid);
+    DWORD system_size = sizeof(system_sid);
+    DWORD users_size = sizeof(users_sid);
+
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid,
+                            &admin_size) ||
+        !CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
+                            &system_size) ||
+        !CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users_sid,
+                            &users_size)) {
+      return false;
+    }
+
+    // ALL APPLICATION PACKAGES (S-1-15-2-1)
+    SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
+    if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0,
+                                  &app_pkg_sid) ||
+        !app_pkg_sid) {
+      return false;
+    }
+
+    const DWORD inheritance =
+        is_dir ? SUB_CONTAINERS_AND_OBJECTS_INHERIT : NO_INHERITANCE;
+    EXPLICIT_ACCESS_W ea[4]{};
+    auto init_ea = [inheritance](EXPLICIT_ACCESS_W &entry, PSID sid,
+                                 DWORD access) {
+      entry.grfAccessPermissions = access;
+      entry.grfAccessMode = GRANT_ACCESS;
+      entry.grfInheritance = inheritance;
+      entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+      entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+      entry.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+    };
+
+    init_ea(ea[0], admin_sid, FILE_ALL_ACCESS);
+    init_ea(ea[1], system_sid, FILE_ALL_ACCESS);
+    init_ea(ea[2], users_sid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+    init_ea(ea[3], app_pkg_sid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+
+    if (SetEntriesInAclW(4, ea, nullptr, &dacl) != ERROR_SUCCESS || !dacl)
+      return false;
+
+    if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) ||
+        !SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED,
+                                      SE_DACL_PROTECTED)) {
+      return false;
+    }
+
+    if (set_trusted_owner) {
+      if (!resolve_trusted_owner_sid(owner_sid) ||
+          !SetSecurityDescriptorOwner(&sd, owner_sid, FALSE)) {
+        return false;
+      }
+    }
+
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = &sd;
+    sa.bInheritHandle = FALSE;
+    return true;
+  }
+};
+
+/// Verifies that a staged directory or file satisfies the protected staging
+/// policy:
+/// - not a reparse point and matches `is_dir`
+/// - non-NULL DACL
+/// - when `enforce_acl` is true: owner is Administrators/SYSTEM/TrustedInstaller
+///   and no non-admin write ACEs exist
+/// - when `is_dir` is true: `SE_DACL_PROTECTED` is set
+/// - both `BUILTIN\Users` and `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) have
+///   effective Read & Execute without write or conflicting deny ACEs
+inline bool verify_protected_staging_policy(const std::wstring &path,
+                                            bool is_dir, bool enforce_acl) {
+  const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
+                      (is_dir ? FILE_FLAG_BACKUP_SEMANTICS
+                              : FILE_ATTRIBUTE_NORMAL);
+  ScopedHandle handle(CreateFileW(
+      path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, flags, nullptr));
+  if (!handle.valid())
+    return false;
+
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(handle.value, &info))
+    return false;
+  if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    return false;
+  const bool actual_dir =
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (actual_dir != is_dir)
+    return false;
+
+  PSID owner_sid = nullptr;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD status = GetSecurityInfo(
+      handle.value, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sid,
+      nullptr, &dacl, nullptr, &sd);
+  if (status != ERROR_SUCCESS || !sd)
+    return false;
+
+  struct LocalFreeGuard {
+    PSECURITY_DESCRIPTOR ptr;
+    ~LocalFreeGuard() {
+      if (ptr)
+        LocalFree(ptr);
+    }
+  } sd_guard{sd};
+
+  if (enforce_acl && (!owner_sid || !is_trusted_admin_or_system_sid(owner_sid)))
+    return false;
+  if (!dacl)
+    return false;
+
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD rev = 0;
+  if (!GetSecurityDescriptorControl(sd, &control, &rev))
+    return false;
+  if (is_dir && (control & SE_DACL_PROTECTED) == 0)
+    return false;
+
   BYTE users_sid[SECURITY_MAX_SID_SIZE]{};
   DWORD users_size = sizeof(users_sid);
-
-  if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid,
-                          &admin_size) ||
-      !CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
-                          &system_size) ||
-      !CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users_sid,
-                          &users_size)) {
+  BYTE world_sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD world_size = sizeof(world_sid);
+  if (!CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users_sid,
+                          &users_size) ||
+      !CreateWellKnownSid(WinWorldSid, nullptr, world_sid, &world_size)) {
     return false;
   }
 
-  // ALL APPLICATION PACKAGES (S-1-15-2-1)
   SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
   PSID app_pkg_sid = nullptr;
   if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0,
@@ -500,54 +664,165 @@ inline bool create_protected_staging_directory(const std::wstring &dir_path,
     }
   } app_pkg_guard{app_pkg_sid};
 
-  EXPLICIT_ACCESS_W ea[4]{};
-  auto init_ea = [](EXPLICIT_ACCESS_W &entry, PSID sid, DWORD access) {
-    entry.grfAccessPermissions = access;
-    entry.grfAccessMode = GRANT_ACCESS;
-    entry.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-    entry.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
-  };
-
-  init_ea(ea[0], admin_sid, FILE_ALL_ACCESS);
-  init_ea(ea[1], system_sid, FILE_ALL_ACCESS);
-  init_ea(ea[2], users_sid, GENERIC_READ | GENERIC_EXECUTE);
-  init_ea(ea[3], app_pkg_sid, GENERIC_READ | GENERIC_EXECUTE);
-
-  PACL dacl = nullptr;
-  if (SetEntriesInAclW(4, ea, nullptr, &dacl) != ERROR_SUCCESS || !dacl)
-    return false;
-  struct AclGuard {
-    PACL ptr;
-    ~AclGuard() {
-      if (ptr)
-        LocalFree(ptr);
-    }
-  } dacl_guard{dacl};
-
-  SECURITY_DESCRIPTOR sd{};
-  if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ||
-      !SetSecurityDescriptorDacl(&sd, TRUE, dacl, FALSE) ||
-      !SetSecurityDescriptorControl(&sd, SE_DACL_PROTECTED,
-                                    SE_DACL_PROTECTED)) {
+  ACL_SIZE_INFORMATION acl_info{};
+  if (!GetAclInformation(dacl, &acl_info, sizeof(acl_info),
+                         AclSizeInformation)) {
     return false;
   }
 
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.lpSecurityDescriptor = &sd;
-  sa.bInheritHandle = FALSE;
+  constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA |
+                               FILE_WRITE_EA | FILE_DELETE_CHILD |
+                               FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
+                               WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+  constexpr DWORD kReadExecBits = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
-  if (!CreateDirectoryW(lexical.c_str(), &sa)) {
+  bool has_users_rx = false;
+  bool has_app_pkg_rx = false;
+
+  for (DWORD i = 0; i < acl_info.AceCount; ++i) {
+    LPVOID ace_ptr = nullptr;
+    if (!GetAce(dacl, i, &ace_ptr) || !ace_ptr)
+      return false;
+    const auto *header = static_cast<const ACE_HEADER *>(ace_ptr);
+    if (header->AceType == ACCESS_DENIED_ACE_TYPE) {
+      const auto *denied = static_cast<const ACCESS_DENIED_ACE *>(ace_ptr);
+      if ((header->AceFlags & INHERIT_ONLY_ACE) == 0 &&
+          (denied->Mask &
+           (kReadExecBits | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL)) !=
+              0) {
+        PSID sid_ptr =
+            const_cast<PSID>(reinterpret_cast<const void *>(&denied->SidStart));
+        if (EqualSid(sid_ptr, users_sid) || EqualSid(sid_ptr, app_pkg_sid) ||
+            EqualSid(sid_ptr, world_sid)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+      continue;
+    const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace_ptr);
+    PSID sid_ptr =
+        const_cast<PSID>(reinterpret_cast<const void *>(&allowed->SidStart));
+
+    if ((allowed->Mask & kWriteMask) != 0) {
+      if (enforce_acl && !is_trusted_admin_or_system_sid(sid_ptr))
+        return false;
+      if (EqualSid(sid_ptr, users_sid) || EqualSid(sid_ptr, app_pkg_sid))
+        return false;
+    }
+
+    if ((header->AceFlags & INHERIT_ONLY_ACE) == 0) {
+      const bool grants_rx =
+          (allowed->Mask & kReadExecBits) == kReadExecBits ||
+          (allowed->Mask & (GENERIC_READ | GENERIC_EXECUTE)) ==
+              (GENERIC_READ | GENERIC_EXECUTE);
+      if (grants_rx) {
+        if (EqualSid(sid_ptr, users_sid))
+          has_users_rx = true;
+        if (EqualSid(sid_ptr, app_pkg_sid))
+          has_app_pkg_rx = true;
+      }
+    }
+  }
+
+  return has_users_rx && has_app_pkg_rx;
+}
+
+/// Creates `dir_path` with an explicit trusted owner (when `enforce_acl` is
+/// true) and a protected NTFS DACL (`SE_DACL_PROTECTED`):
+/// - BUILTIN\Administrators: Full Control (OI)(CI)
+/// - NT AUTHORITY\SYSTEM:    Full Control (OI)(CI)
+/// - BUILTIN\Users:          Read & Execute (OI)(CI)
+/// - ALL APPLICATION PACKAGES (S-1-15-2-1): Read & Execute (OI)(CI)
+/// On both creation and reuse, validates that `dir_path` is not a reparse point
+/// and satisfies the full protected staging directory policy.
+inline bool create_protected_staging_directory(const std::wstring &dir_path,
+                                               bool enforce_acl = true) {
+  std::wstring lexical;
+  if (!canonicalize_lexical(dir_path, lexical))
+    return false;
+
+  StagingSecurityDescriptor sec;
+  if (!sec.init(true, enforce_acl))
+    return false;
+
+  if (!CreateDirectoryW(lexical.c_str(), &sec.sa)) {
     if (GetLastError() != ERROR_ALREADY_EXISTS)
       return false;
   }
 
-  if (!is_not_reparse_point(lexical))
+  return verify_protected_staging_policy(lexical, true, enforce_acl);
+}
+
+/// Creates an empty file at `dst_path` with `CREATE_NEW` using the protected
+/// staging security descriptor (explicit trusted owner when `enforce_acl` is
+/// true + protected DACL). Returns true if created or already existing.
+inline bool create_protected_staging_file(const std::wstring &dst_path,
+                                          bool enforce_acl) {
+  std::wstring lexical;
+  if (!canonicalize_lexical(dst_path, lexical))
     return false;
-  if (verify_existing_acl)
-    return verify_single_object_acl(lexical, true);
+
+  StagingSecurityDescriptor sec;
+  if (!sec.init(false, enforce_acl))
+    return false;
+
+  ScopedHandle dst(CreateFileW(lexical.c_str(), GENERIC_WRITE, 0, &sec.sa,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (dst.valid())
+    return true;
+  return GetLastError() == ERROR_FILE_EXISTS;
+}
+
+/// Copies `src_path` to a new file at `dst_path` (`CREATE_NEW`) with an
+/// explicit trusted owner (when `enforce_acl` is true) and protected NTFS DACL
+/// (`Administrators:F`, `SYSTEM:F`, `Users:RX`, `S-1-15-2-1:RX`).
+inline bool copy_file_with_protected_acl(const std::wstring &src_path,
+                                         const std::wstring &dst_path,
+                                         bool enforce_acl) {
+  std::wstring lexical_dst;
+  if (!canonicalize_lexical(dst_path, lexical_dst))
+    return false;
+
+  ScopedHandle src(CreateFileW(src_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                               nullptr));
+  if (!src.valid())
+    return false;
+
+  StagingSecurityDescriptor sec;
+  if (!sec.init(false, enforce_acl))
+    return false;
+
+  ScopedHandle dst(CreateFileW(lexical_dst.c_str(), GENERIC_WRITE, 0, &sec.sa,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!dst.valid())
+    return false;
+
+  BYTE buf[65536];
+  DWORD read_bytes = 0;
+  while (true) {
+    if (!ReadFile(src.value, buf, sizeof(buf), &read_bytes, nullptr)) {
+      dst.reset();
+      DeleteFileW(lexical_dst.c_str());
+      return false;
+    }
+    if (read_bytes == 0)
+      break;
+    DWORD offset = 0;
+    while (offset < read_bytes) {
+      DWORD written = 0;
+      if (!WriteFile(dst.value, buf + offset, read_bytes - offset, &written,
+                     nullptr) ||
+          written == 0) {
+        dst.reset();
+        DeleteFileW(lexical_dst.c_str());
+        return false;
+      }
+      offset += written;
+    }
+  }
   return true;
 }
 
