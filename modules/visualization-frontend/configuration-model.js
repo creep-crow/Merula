@@ -3,7 +3,7 @@ import {outputLayouts} from './layout-presets.js';
 import {t} from './i18n.js';
 export {outputLayouts};
 export const layoutFor=id=>outputLayouts.find(p=>p.id===id)??outputLayouts.find(p=>p.id==='7.1.4');
-export const deviceChannels=value=>value.outputBackend==='wasapi'?['L','R']:layoutFor(value.outputLayout).channels;
+export const deviceChannels=value=>value.outputBackend==='wasapi'||value.renderer==='binaural'?['L','R']:layoutFor(value.outputLayout).channels;
 // Pure form model: preserve existing optional/legacy fields and avoid coercing
 // empty/invalid numeric entries into valid zero values.
 export const channelLabels=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr'];
@@ -411,6 +411,35 @@ export function updateSourceSelection(value,backendChanged=false){
   value.wasapiUpmix.enabled=false;
  return value;
 }
+function headphoneSettings(settings={}){
+ return {enabled:true,mode:'hybrid',equalLoudnessMatch:true,headRadiusMm:87.5,maxDirectObjects:16,hoaOrder:3,
+  externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,lfeGainDb:0,
+  sofaFile:null,brirFile:null,...settings,
+  crossfeed:{angleDeg:30,feedDb:-4.5,lowpassHz:700,itdUs:220,...settings?.crossfeed}};
+}
+
+// An explicit renderer change migrates channel arrays. Editing raw JSON never does.
+export function switchRenderer(next,previous){
+ const entering=next.renderer==='binaural';
+ if(entering===(previous.renderer==='binaural'))return next;
+ const wasapi=next.outputBackend==='wasapi';
+ if(entering){
+  const layout=next.preservedOutputLayout??next.outputLayout;
+  migrateLayout(next,layout,'2.0');
+  if(layout!=='7.1.4')next.preservedOutputLayout=layout;
+  next.outputLayout='7.1.4';next.mode=null;next.sampleRate=48000;
+  if(next.lsac)next.lsac.enabled=false;
+  next.binaural=headphoneSettings(next.binaural);next.binaural.enabled=true;
+ }else{
+  delete next.binaural;
+  const layout=next.preservedOutputLayout??next.outputLayout;
+  migrateLayout(next,'2.0',layout);
+  if(wasapi){next.outputLayout='7.1.4';next.lsac??={filterFile:''};next.lsac.enabled=true;}
+  else delete next.preservedOutputLayout;
+ }
+ return next;
+}
+
 export function prepare(config,id){
  const value=structuredClone(config);
  if(id==='playback'){
@@ -428,8 +457,10 @@ export function prepare(config,id){
   }
   value.outputLayout??='7.1.4';
   const inactiveLayout=value.outputBackend==='wasapi'&&value.preservedOutputLayout?value.preservedOutputLayout:value.outputLayout;
-  const layoutCount=layoutFor(inactiveLayout).channels.length;
-  if(value.outputBackend==='wasapi'||value.lsac?.enabled){
+  const headphones=value.renderer==='binaural';
+  if(headphones)value.binaural=headphoneSettings(value.binaural);
+  const layoutCount=headphones?2:layoutFor(inactiveLayout).channels.length;
+  if(!headphones&&(value.outputBackend==='wasapi'||value.lsac?.enabled)){
    value.lsac??={enabled:value.outputBackend==='wasapi',filterFile:''};
    value.lsac.trim??=(value.outputProcessing?.trim?.length===2?value.outputProcessing.trim.slice():[1,1]);
    value.lsac.delayFrames??=(value.outputProcessing?.delayFrames?.length===2?value.outputProcessing.delayFrames.slice():[0,0]);
@@ -437,7 +468,7 @@ export function prepare(config,id){
    value.lsac.invert??=(value.outputProcessing?.invert?.length===2?value.outputProcessing.invert.map(Boolean):[false,false]);
   }
   if(value.renderer==='olr')value.renderer='roar';
-  value.mode=value.renderer==='lira'?null:(value.mode??'olr');value.channelOrder??='olr';value.rendererDll??='';
+  value.mode=headphones||value.renderer==='lira'?null:(value.mode??'olr');value.channelOrder??='olr';value.rendererDll??='';
   value.outputProcessing??={};value.outputProcessing.bypass??=false;
   value.outputProcessing.trim??=Array(layoutCount).fill(1);value.outputProcessing.delayFrames??=Array(layoutCount).fill(0);
   value.outputProcessing.mute??=Array(layoutCount).fill(false);value.outputProcessing.invert??=Array(layoutCount).fill(false);
@@ -567,9 +598,13 @@ export function finish(value,{preserveInactive=false}={}){
   if(value.pcmCapture.browserIdentity?.enabled)value.pcmCapture.browserIdentity.enabled=false;
  }
  if(value.wasapiUpmix?.cpuFallbackDll==='')value.wasapiUpmix.cpuFallbackDll=null;
- if(value.renderer==='lira'){value.mode=null;if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}}else value.mode='olr';
+ if(value.renderer==='binaural'){
+  value.mode=null;
+  if(value.binaural)for(const key of ['sofaFile','brirFile'])value.binaural[key]=value.binaural[key]?.trim()||null;
+  if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}
+ }else if(value.renderer==='lira'){value.mode=null;if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}}else value.mode='olr';
  if(!preserveInactive&&value.channelOrder!=='custom'&&value.routing)delete value.routing.sourceChannelIndices;
- if(!preserveInactive&&value.outputBackend!=='wasapi')delete value.preservedOutputLayout;
+ if(!preserveInactive&&value.outputBackend!=='wasapi'&&value.renderer!=='binaural')delete value.preservedOutputLayout;
  if(value.roarCustomLayout?.measurementFile==='')value.roarCustomLayout.measurementFile=null;
  if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
   const eq=value.outputProcessing.eq;
@@ -645,6 +680,10 @@ function stripLiveDspFields(config){
   delete copy.outputProcessing.eq;
   delete copy.outputProcessing.convolution;
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
+ }
+ if(copy.binaural){
+  const {sofaFile,brirFile,headTracking,enabled}=copy.binaural;
+  copy.binaural={sofaFile,brirFile,headTracking,enabled};
  }
  if(copy.lsac){
   delete copy.lsac.gain;

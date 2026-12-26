@@ -1000,7 +1000,9 @@ function watchSignalPath(http, generation) {
       const mft = status?.mediaFoundation;
       const pcmCapture = status?.pcm;
       const browser = status?.browserIdentity;
-      const outputPathLabel=[status?.rendererLayout,status?.adapter,status?.deviceLayout].filter(Boolean).join(' → ')||'—';
+      const mode=['config.binaural.crossfeed','config.binaural.hybrid','config.binaural.brir'][status?.binauralMetrics?.mode];
+      const adapter=status?.adapter==='Binaural'&&mode?t(mode):status?.adapter;
+      const outputPathLabel=[status?.rendererLayout,adapter,status?.deviceLayout].filter(Boolean).join(' → ')||'—';
       const peakLabel=meter?`${meter.postPeakDbfs.toFixed(1)} dBFS`:'—';
       rows($('signalPathSummary'), [
         [t('app.signal.outputChain'), outputPathLabel],
@@ -1009,7 +1011,7 @@ function watchSignalPath(http, generation) {
       ]);
       $('signalPathDiagMeta').textContent=[status?.rendererLayout||'7.1.4','48 kHz',peakLabel].join(' · ');
       rows($('signalPathRows'), [
-        ...(status?.rendererLayout ? [[t('app.signal.outputChain'), [status.rendererLayout,status.adapter,status.deviceLayout].filter(Boolean).join(' → ')]] : []),
+        ...(status?.rendererLayout ? [[t('app.signal.outputChain'), [status.rendererLayout,adapter,status.deviceLayout].filter(Boolean).join(' → ')]] : []),
         ['Media Foundation', mft?.state ?? t('common.notReceived')],
         [t('app.signal.pcmCapture'), pcmCapture?.state ?? (pcmCapture ? t('common.loaded') : t('common.notReceived'))],
         ...(pcmCapture?.activeSources == null ? [] : [

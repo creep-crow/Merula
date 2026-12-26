@@ -82,6 +82,7 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/native-receiver/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/croksor/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/lsac-adapter/Cargo.toml '--' --check
+   cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/media-foundation/decoder/Cargo.toml '--' --check
    ```
 2. **Rust linting** (`clippy` offline with lockfiles, warnings denied):
@@ -89,6 +90,7 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/native-receiver/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
    $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
    ```
@@ -114,7 +116,7 @@ Windows CI builds the product and runs isolated contracts with:
 `tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
 all compiled test artifacts under `build/ci-test/`. To run one or more suites
 locally, pass `-Suite` with any combination of `Core`, `Wasapi`, `SincResampler`,
-`NativeCapture`, `Asio`, `SpatialRenderer`, `FreeSurround`, `LsacAdapter`,
+`NativeCapture`, `Asio`, `SpatialRenderer`, `FreeSurround`, `LsacAdapter`, `Binaural`,
 `MediaFoundationDecoder`, or `PackageRelease`:
 
 ```powershell
@@ -160,6 +162,9 @@ New-Item -ItemType Directory -Force build/ci-test/freesurround | Out-Null
 
 # 6. LSAC adapter Rust unit tests
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml --target-dir build/ci-test/lsac-adapter
+
+# Binaural renderer and silent headphone contracts
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml --target-dir build/ci-test/binaural-renderer
 
 # 7. Media Foundation decoder Rust unit tests (nsp-mf-decoder + bridge-family-dolby)
 $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
