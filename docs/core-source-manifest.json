@@ -1350,7 +1350,7 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "a3adad81806f48a60d56a06cb8bebc762c060c9509855bc1f872be5c3c25b79f",
+      "sha256": "ec9bef5315c653055be0444f4d944f081b00d4bfb9a1b68b72784cd9edf17ede",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
