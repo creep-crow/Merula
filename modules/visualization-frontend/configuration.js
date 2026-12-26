@@ -107,20 +107,29 @@ const errorGuidance={
  InvalidTestSignalLevel:{field:null,key:'config.err.InvalidTestSignalLevel'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
+function clearPendingUndo(){
+ if(!pendingUndo)return;
+ pendingUndo=null;
+ syncUndoButton();
+}
 function syncUndoButton(){
  const btn=$('undoAction');
  if(!btn)return;
- if(pendingUndo){
+ if(pendingUndo&&pendingUndo.generation===editGeneration){
   btn.hidden=false;
   btn.textContent=pendingUndo.label||t('config.actions.undo');
   btn.onclick=()=>{
    const action=pendingUndo;
-   if(!action)return;
+   if(!action||action.generation!==editGeneration){
+    clearPendingUndo();
+    return;
+   }
    pendingUndo=null;
    syncUndoButton();
    action.restore();
   };
  }else{
+  pendingUndo=null;
   btn.hidden=true;
   btn.onclick=null;
  }
@@ -145,7 +154,7 @@ function message(text,error=false,options={}){
   result.textContent=text;
   result.dataset.error=String(error);
  }
- pendingUndo=options?.undo??null;
+ pendingUndo=options?.undo?{...options.undo,generation:editGeneration}:null;
  syncUndoButton();
  const scope=options?.scope??'global';
  if(scope==='preset'||scope==='eq'){
@@ -159,7 +168,7 @@ function message(text,error=false,options={}){
   }
  }
 }
-function markDirty(){editGeneration++;dirty=true;$('dirtyState').dataset.tone='dirty';announceStatus($('dirtyState'),'config.dirty.unsaved');updateActionButtons();}
+function markDirty(){editGeneration++;dirty=true;clearPendingUndo();$('dirtyState').dataset.tone='dirty';announceStatus($('dirtyState'),'config.dirty.unsaved');updateActionButtons();}
 async function api(path,options={}){
  let response;
  try{
@@ -1475,6 +1484,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
     input._edited=input.value!==input._renderedValue;
     updateUnitReadout(unitBinding);
    }
+   markDirty();
    if(path.startsWith('routing.'))updateRoutePreview();
    if(isCalibrationPath(path))updateCalibrationHighlights();
    updateActionButtons();
@@ -3796,19 +3806,42 @@ function renderParametricEq(channelLabels){
   };
  }
 
+ function createEqScopeUndo(targetScope,savedBands){
+  return {
+   label:t('config.actions.undo'),
+   restore(){
+    const state=ensureEqState();
+    const cloned=structuredClone(savedBands);
+    if(targetScope==='Global')state.globalBands=cloned;
+    else{
+     state.channelBands??={};
+     state.channelBands[targetScope]=cloned;
+    }
+    eqScope=targetScope;
+    clearAllEqErrors();
+    syncScopePills();
+    renderBandTable();
+    markDirty();
+    updateActionButtons();
+    message(t('config.eq.undoDone'),false,{scope:'eq'});
+   }
+  };
+ }
+
  resetScopeBtn.addEventListener('click',()=>{
   const curEq=working.outputProcessing?.eq??null;
   const scopeBands=getEqBandsForScope(curEq,eqScope,false);
   if(scopeBands.length===0)return;
-  const snapshot=captureEqSnapshot();
+  const targetScope=eqScope;
+  const savedBands=structuredClone(scopeBands);
   const state=ensureEqState();
-  if(eqScope==='Global')state.globalBands=[];
-  else if(state.channelBands)delete state.channelBands[eqScope];
+  if(targetScope==='Global')state.globalBands=[];
+  else if(state.channelBands)delete state.channelBands[targetScope];
   clearAllEqErrors();
   renderBandTable();
   markDirty();
   updateActionButtons();
-  message(t('config.eq.resetScopeDone',{scope:scopeDisplayLabel(eqScope)}),false,{scope:'eq',undo:createEqUndo(snapshot)});
+  message(t('config.eq.resetScopeDone',{scope:scopeDisplayLabel(targetScope)}),false,{scope:'eq',undo:createEqScopeUndo(targetScope,savedBands)});
  });
 
  resetAllBtn.addEventListener('click',()=>{
@@ -4008,6 +4041,7 @@ async function load(next=id){
  const shouldClearSolo=id==='playback'&&sessionRunning&&(soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0)||soloSyncInFlight);
  const transitionContext=shouldClearSolo?{revision:activeSoloRevision(),config:activeSoloBaseConfig()}:null;
  clearScopedFeedback('all');
+ clearPendingUndo();
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
  try{
   if(shouldClearSolo){

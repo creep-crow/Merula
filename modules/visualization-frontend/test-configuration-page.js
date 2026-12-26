@@ -2207,6 +2207,72 @@ try{
  assert.equal(trim0Input.dataset.modified,undefined,'Undo restores trim.0 unmodified highlight state');
  assert.equal(delay0Input.dataset.modified,undefined,'Undo restores delayFrames.0 unmodified highlight state');
 
+ // 8b. Stale undo invalidation on intervening edits:
+ // (a) Unrelated preamp edit after Reset scope invalidates Undo and preserves newer preamp value.
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqPreamp().value,'-2.5','Fixture starts with preamp -2.5 dB');
+ eqResetScopeBtn().listeners.click();
+ assert.equal(scopeBadge('L').hidden,true,'Reset scope clears L');
+ assert.equal(element('undoAction').hidden,false,'Undo visible immediately after Reset scope');
+ const staleScopeResetUndo=element('undoAction').onclick;
+ eqPreamp().value='-4';
+ eqPreamp().listeners.input();
+ assert.equal(element('undoAction').hidden,true,'Editing preamp after Reset scope hides stale Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing preamp after Reset scope clears Undo handler');
+ staleScopeResetUndo();
+ assert.equal(eqPreamp().value,'-4','Invoking stale Reset scope Undo handler does not overwrite newer preamp edit');
+ assert.equal(scopeBadge('L').hidden,true,'Stale Reset scope Undo handler is a no-op');
+
+ // (b) Unrelated channel edit after Reset scope invalidates Undo (while pure scope navigation keeps it available).
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ eqResetScopeBtn().listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Undo visible after Reset scope on L');
+ eqScopeBtn('Global').listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Switching scope tab without editing keeps Undo available');
+ eqAdd().listeners.click();
+ assert.equal(element('undoAction').hidden,true,'Editing another EQ channel invalidates Reset scope Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing another EQ channel clears Undo handler');
+ assert.equal(scopeBadge('Global').textContent,'2','New Global band edit is preserved');
+
+ // (c) Intervening edit after EQ import invalidates import Undo.
+ eqImport().files=[{text:async()=>'Channel: R\nFilter 1: ON PK Fc 250 Hz Gain -4 dB Q 2\n'}];
+ await eqImport().listeners.change();
+ assert.equal(scopeBadge('R').textContent,'1','Import adds band on R');
+ assert.equal(element('undoAction').hidden,false,'Undo visible after EQ import');
+ const staleImportUndo=element('undoAction').onclick;
+ const rFreqInput=element('fields').querySelectorAll('input').find(i=>i.dataset.eqProp==='frequencyHz');
+ rFreqInput.value='315';
+ rFreqInput.listeners.input();
+ assert.equal(element('undoAction').hidden,true,'Editing imported band invalidates import Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing imported band clears Undo handler');
+ staleImportUndo();
+ assert.equal(rFreqInput.value,'315','Stale import Undo handler does not overwrite newer band edit');
+
+ // (d) Calibration changes (trim edit and mute toggle) invalidate calibration reset Undo, while unit toggle preserves it.
+ await element('reload').onclick();
+ const trim0Fresh=input('outputProcessing.trim.0');
+ const linearBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle==='gain'&&b.dataset.unitValue==='linear');
+ const dbBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle==='gain'&&b.dataset.unitValue==='db');
+ calResetBtn().listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Undo visible after calibration reset');
+ linearBtn.onclick();
+ assert.equal(element('undoAction').hidden,false,'Switching display unit does not invalidate calibration Undo');
+ dbBtn.onclick();
+ const staleCalUndo=element('undoAction').onclick;
+ trim0Fresh.value='-3';
+ trim0Fresh.listeners.input();
+ assert.equal(element('undoAction').hidden,true,'Editing calibration trim after reset hides stale Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing calibration trim clears Undo handler');
+ staleCalUndo();
+ assert.equal(trim0Fresh.value,'-3','Stale calibration Undo handler does not overwrite newer trim edit');
+ calResetBtn().listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Undo visible after second calibration reset');
+ const muteBtn0=element('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='mute'&&b.dataset.channelIndex==='0');
+ muteBtn0.onclick();
+ assert.equal(element('undoAction').hidden,true,'Toggling calibration mute after reset invalidates stale Undo');
+ assert.equal(element('undoAction').onclick,null,'Toggling calibration mute clears Undo handler');
+
  // 9. ZH localization for plain EQ filter names and disabled Gain note.
  setLanguage('zh');
  await element('reload').onclick();
