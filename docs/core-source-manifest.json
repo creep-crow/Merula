@@ -5042,12 +5042,6 @@
       "sha256": "c667ad045b310a572a72ecf7f26c27b19efc44f03d85df2eece78cc5f8ab8186"
     },
     {
-      "path": "modules/visualization-frontend/schema.json",
-      "sourcePath": "modules/visualization-frontend/schema.json",
-      "sourceSha256": "6e9e4beca51894602a4591fe4f9398694c5793a9546050add0877d55fb16432f",
-      "sha256": "fb5ba2f1379542ee7fdb7134c24643a88a76032805e4b798ae7a76512e1b0260"
-    },
-    {
       "path": "modules/visualization-frontend/serve.py",
       "sourcePath": "modules/visualization-frontend/serve.py",
       "sourceSha256": "7f4a92f881a1f2d060cf30aee0643c1e5f13e57dd6372ddc1efe20cc4cef6e38",
