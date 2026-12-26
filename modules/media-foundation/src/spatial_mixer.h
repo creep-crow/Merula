@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 // Device-independent PCM/metadata kernel. No heap allocation or atomic RMW in
 // its sample loop. The caller owns the frame and the current output buffers.
@@ -144,7 +145,22 @@ struct SpatialMixer {
     return count;
   }
   static double blend(int64_t sample, int64_t at, uint32_t duration) {
-    return duration ? std::clamp(double(sample - at) / duration, 0., 1.) : 1.;
+    if (!duration)
+      return 1.;
+    int64_t elapsed = sample - at;
+    if (elapsed <= 0)
+      return 0.;
+    if (elapsed >= int64_t(duration))
+      return 1.;
+    return double(elapsed) / duration;
+  }
+  static bool isRampConstant(int64_t startSample, int64_t endSample,
+                             int64_t rampAt, uint32_t rampDuration,
+                             double fromVal, double toVal) {
+    if (!rampDuration || fromVal == toVal)
+      return true;
+    return (startSample - rampAt) >= int64_t(rampDuration) ||
+           endSample <= rampAt;
   }
   static std::array<double, 3> positionAt(const Pose &p, int64_t sample) {
     double t = blend(sample, p.at, p.ramp);
@@ -744,6 +760,8 @@ struct SpatialMixer {
               const NspDrcEvent *drcEvents = nullptr,
               uint32_t drcEventCount = 0) {
     beginDrcFrame(f, start, loudness, drcEvents, drcEventCount);
+    constexpr uint32_t kChunkSize = 256;
+    const uint32_t chCount = f.channels;
     uint32_t done = 0;
     while (done < count) {
       uint64_t at = start + sourceOffset + done;
@@ -758,28 +776,158 @@ struct SpatialMixer {
           drcEvents[drcEventCursor].sample_pos > at)
         span = uint32_t(
             std::min<uint64_t>(span, drcEvents[drcEventCursor].sample_pos - at));
-      for (uint32_t ch = 0; ch < f.channels; ch++) {
+
+      for (uint32_t ch = 0; ch < chCount; ch++) {
+        if (!routes[ch].slot->buffer)
+          return false;
+      }
+
+      float *dstBase[maxSignals];
+      const Pose *posePtr[maxSignals];
+      float scales[maxSignals];
+      bool anyScale = false;
+      for (uint32_t ch = 0; ch < chCount; ch++) {
         auto &r = routes[ch];
         auto &s = *r.slot;
-        if (!s.buffer)
-          return false;
         s.usedThisCycle = true;
-        if (r.pose)
+        if (r.pose) {
           r.pose->lastActiveCycle = cycleIndex;
-        const int32_t *src =
-            f.pcm + size_t(sourceOffset + done) * f.channels + ch;
-        float *dst = s.buffer + destination + done;
-        for (uint32_t i = 0; i < span; i++) {
-          float value = src[size_t(i) * f.channels] / 8388608.f;
-          if (r.pose)
-            value *= gainAt(r.pose->value, at + i);
-          if (drcEnabled)
-            value *= drcGainAt(at + i);
-          if (r.scale != 1.f)
-            value *= r.scale;
-          dst[i] += value;
-          nonzero += value != 0;
+          posePtr[ch] = &r.pose->value;
+        } else {
+          posePtr[ch] = nullptr;
         }
+        dstBase[ch] = s.buffer + destination + done;
+        scales[ch] = r.scale;
+        anyScale |= (r.scale != 1.f);
+      }
+
+      double constGain[maxSignals];
+      double rampFrom[maxSignals];
+      double rampDelta[maxSignals];
+      double rampDur[maxSignals];
+      double rampElapsed0[maxSignals];
+      uint8_t poseRamping[maxSignals];
+      double drcBuf[kChunkSize];
+
+      for (uint32_t chunkOffset = 0; chunkOffset < span;
+           chunkOffset += kChunkSize) {
+        const uint32_t chunkLen = std::min(kChunkSize, span - chunkOffset);
+        const int64_t chunkAt = int64_t(at + chunkOffset);
+        const int64_t chunkEnd = chunkAt + int64_t(chunkLen) - 1;
+        const int32_t *srcBase =
+            f.pcm + size_t(sourceOffset + done + chunkOffset) * chCount;
+
+        bool drcConstant = true;
+        double drcScalar = 1.;
+        if (drcEnabled) {
+          drcConstant = isRampConstant(chunkAt, chunkEnd, drcAt, drcRamp,
+                                       drcFromGain, drcGain);
+          if (drcConstant) {
+            drcScalar = drcGainAt(chunkAt);
+          } else {
+            for (uint32_t i = 0; i < chunkLen; i++)
+              drcBuf[i] = drcGainAt(chunkAt + int64_t(i));
+          }
+        }
+
+        bool anyPoseRamp = false;
+        bool anyBoundaryRamp = false;
+        for (uint32_t ch = 0; ch < chCount; ch++) {
+          const Pose *p = posePtr[ch];
+          if (!p || isRampConstant(chunkAt, chunkEnd, p->at, p->ramp,
+                                   p->fromGain, p->gain)) {
+            double g = p ? gainAt(*p, chunkAt) : 1.;
+            poseRamping[ch] = 0;
+            constGain[ch] = g;
+            rampFrom[ch] = g;
+            rampDelta[ch] = 0.;
+            rampDur[ch] = 1.;
+            rampElapsed0[ch] = 0.;
+          } else {
+            poseRamping[ch] = 1;
+            constGain[ch] = 1.;
+            anyPoseRamp = true;
+            if (chunkAt > p->at && chunkEnd - p->at < int64_t(p->ramp)) {
+              rampFrom[ch] = p->fromGain;
+              rampDelta[ch] = p->gain - p->fromGain;
+              rampDur[ch] = double(p->ramp);
+              rampElapsed0[ch] = double(chunkAt - p->at);
+            } else {
+              anyBoundaryRamp = true;
+            }
+          }
+        }
+
+        auto mixChunk = [&](auto hasDrc, auto rampMode, auto hasScale) {
+          constexpr uint32_t kTileSamples = 16;
+          float staged[kTileSamples][maxSignals];
+          uint32_t localNonzero = 0;
+          for (uint32_t tileStart = 0; tileStart < chunkLen;
+               tileStart += kTileSamples) {
+            const uint32_t tileLen =
+                std::min(kTileSamples, chunkLen - tileStart);
+            for (uint32_t ti = 0; ti < tileLen; ti++) {
+              const uint32_t i = tileStart + ti;
+              const int32_t *srcRow = srcBase + size_t(i) * chCount;
+              float *stageRow = staged[ti];
+              double drc = 1.;
+              if constexpr (hasDrc)
+                drc = drcConstant ? drcScalar : drcBuf[i];
+              const double doubleI = double(i);
+              const int64_t sample = chunkAt + int64_t(i);
+              for (uint32_t ch = 0; ch < chCount; ch++) {
+                float value = srcRow[ch] / 8388608.f;
+                if constexpr (rampMode == 0) {
+                  value *= constGain[ch];
+                } else if constexpr (rampMode == 1) {
+                  double t = (rampElapsed0[ch] + doubleI) / rampDur[ch];
+                  value *= rampFrom[ch] + rampDelta[ch] * t;
+                } else {
+                  double g = poseRamping[ch] ? gainAt(*posePtr[ch], sample)
+                                             : constGain[ch];
+                  value *= g;
+                }
+                if constexpr (hasDrc)
+                  value *= drc;
+                if constexpr (hasScale)
+                  value *= scales[ch];
+                stageRow[ch] = value;
+                localNonzero += value != 0;
+              }
+            }
+            const uint32_t dstTileOffset = chunkOffset + tileStart;
+            for (uint32_t ch = 0; ch < chCount; ch++) {
+              float *dst = dstBase[ch] + dstTileOffset;
+              for (uint32_t ti = 0; ti < tileLen; ti++)
+                dst[ti] += staged[ti][ch];
+            }
+          }
+          nonzero += localNonzero;
+        };
+
+        auto dispatchScale = [&](auto hasDrc, auto rampMode) {
+          if (anyScale)
+            mixChunk(hasDrc, rampMode, std::true_type{});
+          else
+            mixChunk(hasDrc, rampMode, std::false_type{});
+        };
+        auto dispatchRamp = [&](auto hasDrc) {
+          if (!anyPoseRamp)
+            dispatchScale(hasDrc, std::integral_constant<int, 0>{});
+          else if (!anyBoundaryRamp)
+            dispatchScale(hasDrc, std::integral_constant<int, 1>{});
+          else
+            dispatchScale(hasDrc, std::integral_constant<int, 2>{});
+        };
+        if (drcEnabled)
+          dispatchRamp(std::true_type{});
+        else
+          dispatchRamp(std::false_type{});
+      }
+
+      for (uint32_t ch = 0; ch < chCount; ch++) {
+        auto &r = routes[ch];
+        auto &s = *r.slot;
         if (s.dynamic) {
           if (r.dynamicPosition) {
             if (s.positionPending && s.pendingPose != r.pose)

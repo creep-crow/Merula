@@ -741,6 +741,118 @@ static void benchmark() {
            "\"kernelSpeedup\":%.3f,\"syntheticKernelOnly\":true}\n",
            channels, oldNs / 3e6, newNs / 3e6, double(oldNs) / newNs);
   }
+  // 160-channel steady (DRC off / DRC on) and active-ramp per-cycle benchmarks.
+  {
+    constexpr uint32_t channels = SpatialMixer::maxSignals;
+    constexpr uint32_t frameSamples = 480;
+    constexpr uint32_t iters = 2000;
+    std::vector<int32_t> pcm(size_t(channels) * frameSamples);
+    uint32_t seed = 42;
+    for (auto &v : pcm) {
+      seed = seed * 1664525 + 1013904223;
+      v = (seed % 17) ? int32_t(seed % 1000001) - 500000 : 0;
+    }
+    std::vector<uint8_t> labels(channels, 24);
+    labels[0] = 3;
+    std::vector<NspObject> objects;
+    objects.reserve(channels - 1);
+    for (uint32_t ch = 1; ch < channels; ch++)
+      objects.push_back({1000 + ch, ch});
+
+    auto bench160 = [&](const char *mode, bool drc, bool activeRamp) {
+      auto mix = std::make_unique<SpatialMixer>();
+      mix->drcEnabled = drc;
+      Buffers buffers;
+      std::vector<NspEvent> initEvents;
+      for (uint32_t ch = 1; ch < channels; ch++) {
+        NspEvent e{};
+        e.id = 1000 + ch;
+        e.sample_pos = 0;
+        e.flags = 1;
+        e.pos[0] = 0.25;
+        e.pos[1] = 0.75;
+        e.pos[2] = 0.1;
+        e.gain_db = -3.f;
+        e.ramp = activeRamp ? 1000000u : 64u;
+        initEvents.push_back(e);
+      }
+      NspFrame initFrame{pcm.data(),
+                         labels.data(),
+                         objects.data(),
+                         initEvents.data(),
+                         0,
+                         48000,
+                         frameSamples,
+                         channels,
+                         uint32_t(objects.size()),
+                         uint32_t(initEvents.size()),
+                         0};
+      NspFrameLoudness initLoud{drc ? 0.75f : 1.f, activeRamp ? 1000000u : 64u,
+                                NSP_DIALOGUE_LEVEL_NONE, 0};
+      auto prepareBuf = [&](SpatialMixer::Slot &s) {
+        s.buffer = buffers.data.data() + size_t(&s - mix->slots.data()) * 4096;
+        memset(s.buffer, 0, frameSamples * 4);
+      };
+      auto noFuture = [](size_t, NspFrame &) { return false; };
+      auto resolve = [&](uint8_t lbl, uint32_t id) {
+        auto *s = mix->slot(key(lbl, id), lbl == 24, lbl);
+        if (s && !s->buffer)
+          prepareBuf(*s);
+        return s;
+      };
+      // Warmup frame 0 (for steady mode, ramp settles by sample 64 < 480).
+      mix->beginCycle();
+      uint64_t nonzero = 0;
+      assert(mix->prepare(initFrame, 0, noFuture, resolve, fixed) ==
+             SpatialMixer::PrepareResult::Ready);
+      uint32_t ev = 0;
+      assert(mix->render(initFrame, 0, ev, 0, frameSamples, 0, nonzero,
+                         &initLoud));
+      mix->finishCycle();
+
+      NspFrame steadyFrame{pcm.data(),
+                           labels.data(),
+                           objects.data(),
+                           nullptr,
+                           0,
+                           48000,
+                           frameSamples,
+                           channels,
+                           uint32_t(objects.size()),
+                           0,
+                           0};
+      NspFrameLoudness steadyLoud{drc ? 0.75f : 1.f, 0, NSP_DIALOGUE_LEVEL_NONE,
+                                  NSP_LOUDNESS_FLAG_DRC_HOLD};
+      uint64_t beforeAlloc = allocations.load();
+      auto begin = clock::now();
+      for (uint32_t it = 1; it <= iters; it++) {
+        uint64_t start = uint64_t(it) * frameSamples;
+        mix->beginCycle();
+        for (uint32_t i = 0; i < mix->slotCount; i++)
+          if (mix->slots[i].inUse)
+            prepareBuf(mix->slots[i]);
+        assert(mix->prepare(steadyFrame, start, noFuture, resolve, fixed) ==
+               SpatialMixer::PrepareResult::Ready);
+        ev = 0;
+        assert(mix->render(steadyFrame, start, ev, 0, frameSamples, 0, nonzero,
+                           &steadyLoud));
+        mix->finishCycle();
+      }
+      auto elapsed = clock::now() - begin;
+      assert(allocations.load() == beforeAlloc);
+      assert(nonzero > 0);
+      double usPerCycle =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed)
+              .count() /
+          (1000.0 * iters);
+      printf("{\"benchmarkSignals\":%u,\"mode\":\"%s\",\"usPerCycle\":%.2f,"
+             "\"iters\":%u,\"kernelHeapAllocations\":0}\n",
+             channels, mode, usPerCycle, iters);
+    };
+    bench160("steady-drc-off", false, false);
+    bench160("steady-drc-on", true, false);
+    bench160("active-ramp-drc-on", true, true);
+  }
 }
 static void churnTest() {
   auto mix = std::make_unique<SpatialMixer>();
@@ -3884,6 +3996,95 @@ static void deferredOamdPrepareTest() {
   puts("{\"case\":\"deferred-oamd-prepare\",\"kernelHeapAllocations\":0,"
        "\"passed\":true}");
 }
+static void renderEdgeCasesTest() {
+  // 1. Mid-span and mid-chunk ramp settling (pose and DRC) + count=1 slip call.
+  {
+    constexpr uint32_t channels = 4, samples = 600;
+    std::vector<int32_t> pcm(size_t(channels) * samples);
+    uint32_t seed = 777;
+    for (auto &v : pcm) {
+      seed = seed * 1664525 + 1013904223;
+      v = (seed % 11) ? int32_t(seed % 2000001) - 1000000 : 0;
+    }
+    uint8_t labels[channels] = {3, 23, 24, 24};
+    NspObject objs[2] = {{501, 2}, {502, 3}};
+    // Pose 501 settles mid-first-chunk (ramp 100); pose 502 settles mid-second-chunk (ramp 300).
+    NspEvent evs[2]{};
+    evs[0].id = 501;
+    evs[0].sample_pos = 0;
+    evs[0].flags = 1;
+    evs[0].pos[0] = 0.5;
+    evs[0].pos[1] = 0.5;
+    evs[0].gain_db = -6.f;
+    evs[0].ramp = 100;
+    evs[1].id = 502;
+    evs[1].sample_pos = 0;
+    evs[1].flags = 1;
+    evs[1].pos[0] = -0.5;
+    evs[1].pos[1] = 0.5;
+    evs[1].gain_db = -12.f;
+    evs[1].ramp = 300;
+    NspDrcEvent drcEvs[2] = {{0, 0.5f, 150u}, {320, 0.9f, 120u}};
+    Frame frame{};
+    frame.start = 0;
+    frame.view = {pcm.data(), labels, objs, evs, 0, 48000, samples, channels,
+                  2,          2,      0};
+    frame.drcEvents = drcEvs;
+    frame.drcEventCount = 2;
+    std::vector<Frame> frames{frame};
+    // Period 1 tests count=1 slip-crossfade path; 600 tests multi-chunk span.
+    differential(frames, 1, "render-edge-count-1-slip", true);
+    differential(frames, 600, "render-edge-mid-span-settle", true);
+  }
+
+  // 2. Null s.buffer early return with zero heap allocations.
+  {
+    constexpr uint32_t channels = 4, samples = 32;
+    std::vector<int32_t> pcm(size_t(channels) * samples, 100000);
+    uint8_t labels[channels] = {0, 1, 2, 3};
+    NspFrame f{pcm.data(), labels, nullptr, nullptr, 0, 48000, samples,
+               channels,   0,      0,       0};
+    auto mix = std::make_unique<SpatialMixer>();
+    Buffers buffers;
+    auto noFuture = [](size_t, NspFrame &) { return false; };
+    auto resolve = [&](uint8_t lbl, uint32_t id) {
+      auto *s = mix->slot(key(lbl, id), false, lbl);
+      if (s && !s->buffer) {
+        s->buffer = buffers.data.data() + size_t(s - mix->slots.data()) * 4096;
+        memset(s->buffer, 0, samples * 4);
+      }
+      return s;
+    };
+    mix->beginCycle();
+    assert(mix->prepare(f, 0, noFuture, resolve, fixed) ==
+           SpatialMixer::PrepareResult::Ready);
+    // Null out the last channel's buffer.
+    mix->routes[channels - 1].slot->buffer = nullptr;
+    uint32_t ev = 0;
+    uint64_t nonzero = 0;
+    uint64_t before = allocations.load();
+    assert(!mix->render(f, 0, ev, 0, samples, 0, nonzero));
+    assert(allocations.load() == before);
+    assert(nonzero == 0);
+  }
+
+  // 3. 160-channel differential test (steady + active ramp + DRC + dual-LFE).
+  {
+    Synthetic full160(SpatialMixer::maxSignals, 64, false, false);
+    for (size_t f = 0; f < full160.frames.size(); f++) {
+      full160.labels[f][1] = 23;
+      full160.objects[f].erase(full160.objects[f].begin());
+      full160.frames[f].view.objects = full160.objects[f].data();
+      full160.frames[f].view.object_count = uint32_t(full160.objects[f].size());
+      full160.frames[f].loudness.drc_gain = (f % 2 == 0) ? 0.6f : 0.95f;
+      full160.frames[f].loudness.drc_ramp_duration = (f % 3 == 0) ? 0u : 40u;
+    }
+    differential(full160.frames, 480, "full-160ch-drc-dual-lfe", true);
+  }
+
+  puts("{\"case\":\"render-edge-cases\",\"kernelHeapAllocations\":0,"
+       "\"passed\":true}");
+}
 static void runAllTests() {
   ringTest();
   churnTest();
@@ -3904,6 +4105,7 @@ static void runAllTests() {
   segmentAndBedPoseResetTest();
   deferredOamdPrepareTest();
   drcConfigResolutionTest();
+  renderEdgeCasesTest();
   for (uint32_t channels : {16u, 32u, 128u})
     for (uint32_t period : {32u, 480u, 4096u}) {
       Synthetic data(channels, 40, true, channels == 16);
