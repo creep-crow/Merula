@@ -39,3 +39,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Material test build failed' }
 if ($LASTEXITCODE -ne 0) { throw "Language test build failed" }
 & "$root/bin/language-test.exe"
 if ($LASTEXITCODE -ne 0) { throw "Language tests failed" }
+& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/nsp_control_test.c" "$root/fluent_menu.c" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$root/bin/nsp-control-test.exe"
+if ($LASTEXITCODE -ne 0) { throw "NSp control test build failed" }
+& "$root/bin/nsp-control-test.exe"
+if ($LASTEXITCODE -ne 0) { throw "NSp control tests failed" }

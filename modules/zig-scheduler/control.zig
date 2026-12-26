@@ -301,33 +301,42 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     if (std.mem.eql(u8, command, "status")) return observe(root, home);
     return error.UnsupportedCommand;
 }
-pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
+pub fn shouldWriteMarkers(command: []const u8, read_only_http: bool) bool {
+    if (read_only_http and std.mem.eql(u8, command, "status")) return false;
+    return true;
+}
+pub fn runObserved(args: []const []const u8, root: []const u8, home: []const u8, read_only_http: bool) !u8 {
     var failure: ?[]const u8 = null;
     const code = action(args, root, home) catch |err| blk: {
         failure = @errorName(err);
         break :blk @as(u8, 20);
     };
     const checked = std.time.timestamp();
-    const marker = try u.join(&.{ home, "hook-status.json" });
-    defer a.free(marker);
     const value = .{ .code = code, .checkedAt = checked, .action = args[1], .scheduler = "zig", .@"error" = failure };
-    try u.writeJson(marker, value);
-    if (code == 20) {
-        const path = try u.join(&.{ home, "last-error.json" });
-        defer a.free(path);
-        try u.writeJson(path, value);
+    if (shouldWriteMarkers(args[1], read_only_http)) {
+        const marker = try u.join(&.{ home, "hook-status.json" });
+        defer a.free(marker);
+        try u.writeJson(marker, value);
+        if (code == 20) {
+            const path = try u.join(&.{ home, "last-error.json" });
+            defer a.free(path);
+            try u.writeJson(path, value);
+        }
+        const ident = u.option(args, "--request-id") orelse "manual";
+        if (std.mem.indexOfAny(u8, ident, "\r\n") != null) return error.InvalidRequestId;
+        const text = try u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\n", .{ code, checked, ident });
+        defer a.free(text);
+        const disk = try u.join(&.{ home, "hook-status.ini" });
+        defer a.free(disk);
+        try u.write(disk, text);
     }
-    const ident = u.option(args, "--request-id") orelse "manual";
-    if (std.mem.indexOfAny(u8, ident, "\r\n") != null) return error.InvalidRequestId;
-    const text = try u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\n", .{ code, checked, ident });
-    defer a.free(text);
-    const disk = try u.join(&.{ home, "hook-status.ini" });
-    defer a.free(disk);
-    try u.write(disk, text);
     const bytes = try u.json(value);
     defer a.free(bytes);
     try std.io.getStdOut().writer().print("{s}\n", .{bytes});
     return code;
+}
+pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
+    return runObserved(args, root, home, false);
 }
 
 test "orphan retirement ignores replacement runtime and requires dead session processes" {
@@ -545,4 +554,30 @@ test "start with omitted module paths confines paths under root and reports raw-
     var failure = try u.load(failure_path);
     defer failure.deinit();
     try std.testing.expectEqualStrings("UntrustedModulePath", try u.string(u.field(failure.value, "error")));
+}
+
+test "read-only HTTP status observation skips hook-status marker flushes while CLI status writes them" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const json_marker = try u.join(&.{ home, "hook-status.json" });
+    defer a.free(json_marker);
+    const ini_marker = try u.join(&.{ home, "hook-status.ini" });
+    defer a.free(ini_marker);
+
+    try std.testing.expect(!shouldWriteMarkers("status", true));
+    try std.testing.expect(shouldWriteMarkers("status", false));
+    try std.testing.expect(shouldWriteMarkers("stop", true));
+    try std.testing.expect(shouldWriteMarkers("start", true));
+
+    const observed = try runObserved(&.{ "scheduler", "status" }, home, home, true);
+    try std.testing.expectEqual(@as(u8, 10), observed);
+    try std.testing.expect(!u.exists(json_marker));
+    try std.testing.expect(!u.exists(ini_marker));
+
+    const cli_code = try run(&.{ "scheduler", "status", "--request-id", "cli-check" }, home, home);
+    try std.testing.expectEqual(@as(u8, 10), cli_code);
+    try std.testing.expect(u.exists(json_marker));
+    try std.testing.expect(u.exists(ini_marker));
 }

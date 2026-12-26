@@ -882,7 +882,7 @@ pub const Controller = struct {
     }
     pub fn status(self: *Controller) ![]u8 {
         try self.tick();
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .sessionState = self.state, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         try self.tick();
@@ -1762,4 +1762,24 @@ test "SocketIO.waitReadable wakes immediately on connect and honors timeout" {
     try std.testing.expect(elapsed_ms < 500);
     const connection = try server.accept();
     connection.stream.close();
+}
+
+test "HTTP status observation returns checkedAt without flushing hook-status markers" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0 };
+    const reply = try controller.status();
+    defer a.free(reply);
+    var parsed = try u.parse(reply);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("idle", try u.string(u.field(parsed.value, "sessionState")));
+    try std.testing.expect((try u.number(u.field(parsed.value, "checkedAt"))) > 0);
+    const json_marker = try u.join(&.{ home, "hook-status.json" });
+    defer a.free(json_marker);
+    const ini_marker = try u.join(&.{ home, "hook-status.ini" });
+    defer a.free(ini_marker);
+    try std.testing.expect(!u.exists(json_marker));
+    try std.testing.expect(!u.exists(ini_marker));
 }
