@@ -32,6 +32,8 @@ pub fn encode(az: f32, el: f32, order: u8) -> [f32; 25] {
 }
 pub fn project(az: f32, el: f32, order: u8) -> f32 {
     let y = encode(az, el, order);
-    // ACN 1 (left), 3 (front), 2 (up) and third-order lateral harmonic.
-    0.25 * y[1] + 0.025 * y[3] + 0.04 * y[2] - 0.02 * y[9]
+    // Keep only lateral (odd-about-median) components.  Front/back and
+    // elevation harmonics belong to the common spectral response and must not
+    // be fed into an interaural level difference.
+    0.25 * y[1] - 0.02 * y[9]
 }

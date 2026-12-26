@@ -1,0 +1,369 @@
+//! Control-thread file access for SOFA and BRIR. Validate before opening, check
+//! the opened handle, and consume it directly. Never pass a filename to a parser.
+
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::Path,
+};
+
+pub const MAX_PROFILE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub enum ProfileKind {
+    Sofa,
+    Brir,
+}
+
+fn unsafe_path() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "Unsafe local profile path")
+}
+
+fn reserved_device(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || matches!(
+        stem.strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
+impl ProfileKind {
+    /// Lexical preflight for both configuration fields, without filesystem I/O.
+    pub fn validate(self, path: &str) -> io::Result<()> {
+        if path.len() > 1024 || !Path::new(path).is_absolute() || path.starts_with("//") {
+            return Err(unsafe_path());
+        }
+        #[cfg(windows)]
+        let relative = match path.as_bytes() {
+            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[3..],
+            _ => return Err(unsafe_path()),
+        };
+        #[cfg(not(windows))]
+        let relative = path;
+        let mut components = relative.split(['/', '\\']);
+        let name = components.next_back().ok_or_else(unsafe_path)?;
+        let extension = match self {
+            Self::Sofa => "sofa",
+            Self::Brir => "wav",
+        };
+        if !name.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.trim_matches([' ', '.']).is_empty() && ext.eq_ignore_ascii_case(extension)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Expected a .{extension} file"),
+            ));
+        }
+        for part in components.chain([name]).filter(|part| !part.is_empty()) {
+            if part.ends_with(['.', ' '])
+                || part.contains([':', '*', '?', '"', '<', '>', '|'])
+                || part.bytes().any(|byte| byte < 32)
+                || reserved_device(part)
+            {
+                return Err(unsafe_path());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(self, path: &str) -> io::Result<Vec<u8>> {
+        self.validate(path)?;
+        read_bounded(open_profile(path)?)
+    }
+}
+
+/// Existing output-processing WAVs also share this size guard, while retaining
+/// their own path rules. Only the original file handle is ever read.
+pub fn read_bounded(file: File) -> io::Result<Vec<u8>> {
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(unsafe_path());
+    }
+    read_sized(file, info.len())
+}
+
+fn read_sized(mut reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
+    if length > MAX_PROFILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File exceeds 128 MiB",
+        ));
+    }
+    // Do not let a growing file cause read_to_end to double the allocation.
+    let len = length as usize;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
+    reader.read_exact(&mut bytes)?;
+    if reader.read(&mut [0])? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File grew while reading",
+        ));
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn open_profile(path: &str) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+
+    if !nsp_profile_windows::is_local_drive(path.as_bytes()[0]) {
+        return Err(unsafe_path());
+    }
+    let mut parts = path[3..].split(['/', '\\']).filter(|s| !s.is_empty());
+    let name = parts.next_back().ok_or_else(unsafe_path)?;
+    let mut expected = String::from(&path[..2]);
+    // Walk from the drive down without following a link at any step, including
+    // directory junctions. Hold ancestors without FILE_SHARE_DELETE until the
+    // file is open and its final name is confirmed.
+    let mut parents = Vec::new();
+    for part in parts {
+        expected.push('\\');
+        expected.push_str(part);
+        let dir = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&expected)?;
+        let info = dir.metadata()?;
+        if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_path());
+        }
+        parents.push(dir);
+    }
+    expected.push('\\');
+    expected.push_str(name);
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&expected)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(unsafe_path());
+    }
+    let actual = nsp_profile_windows::single_link_path(&file)?;
+    if !actual
+        .strip_prefix(r"\\?\")
+        .is_some_and(|p| p.eq_ignore_ascii_case(&expected))
+    {
+        return Err(unsafe_path());
+    }
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_profile(path: &str) -> io::Result<File> {
+    use std::fs;
+    let path = Path::new(path);
+    if fs::canonicalize(path)? != path || !fs::symlink_metadata(path)?.is_file() {
+        return Err(unsafe_path());
+    }
+    let file = File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
+        let expected = fs::symlink_metadata(path)?;
+        if info.nlink() != 1 || info.dev() != expected.dev() || info.ino() != expected.ino() {
+            return Err(unsafe_path());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != path {
+            return Err(unsafe_path());
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    fn working_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("merula-{test}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn profiles_require_the_right_extension_on_a_local_absolute_path() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        for name in [
+            "relative.sofa",
+            r"C:relative.sofa",
+            r"\\server\share\test.sofa",
+            "//server/share/test.sofa",
+            r"\\?\C:\test.sofa",
+            r"\\.\C:\test.sofa",
+        ] {
+            assert!(ProfileKind::Sofa.validate(name).is_err(), "{name}");
+        }
+        for name in [
+            "sub/../file",
+            "sub/./file",
+            "test.bin:stream",
+            "file\0",
+            "NUL",
+            "cOn .profile",
+            "LPT³",
+            "COM1.txt",
+            "AUX/sub",
+            "ends./sub",
+            "ends /sub",
+            "x?/file",
+            "foo*/file",
+            "file\n",
+            "file|",
+            "bad<name",
+            "",
+            "..",
+            " ",
+        ] {
+            for (kind, ext) in [(ProfileKind::Sofa, "sofa"), (ProfileKind::Brir, "wav")] {
+                let path = format!("{root}/{name}.{ext}");
+                assert!(kind.validate(&path).is_err(), "{path}");
+            }
+        }
+        let sofa = format!("{root}/测试 12.SOFA");
+        let brir = format!("{root}/测试 12.WaV");
+        assert!(ProfileKind::Sofa.validate(&sofa).is_ok());
+        assert!(ProfileKind::Brir.validate(&brir).is_ok());
+        assert!(ProfileKind::Sofa.validate(&brir).is_err());
+        assert!(ProfileKind::Brir.validate(&sofa).is_err());
+        assert!(
+            ProfileKind::Sofa
+                .validate(&format!("{root}/{}.sofa", "x".repeat(1024)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn short_reads_and_growth_after_the_length_check_are_rejected() {
+        let source = b"1234".as_slice();
+        assert_eq!(read_sized(source, 4).unwrap(), source);
+        assert_eq!(
+            read_sized(source, 5).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read_sized(source, 3).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(read_sized(source, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn both_profiles_reject_oversized_files_before_decoding() {
+        let dir = working_dir("oversize");
+        for (kind, name) in [(ProfileKind::Sofa, "a.sofa"), (ProfileKind::Brir, "b.wav")] {
+            let path = dir.join(name);
+            File::create(&path)
+                .unwrap()
+                .set_len(MAX_PROFILE_BYTES + 1)
+                .unwrap();
+            let error = kind.read(path.to_str().unwrap()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("128 MiB"));
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn approved_handle_cannot_be_redirected_to_a_different_file() {
+        let dir = working_dir("handle");
+        let file = dir.join("听音室.WAV");
+        let other = dir.join("replacement.wav");
+        fs::write(&file, b"approved").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let name = file.to_str().unwrap();
+        assert_eq!(ProfileKind::Brir.read(name).unwrap(), b"approved");
+        let approved = open_profile(name).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(fs::rename(&other, &file).is_err());
+            assert!(File::options().write(true).open(&file).is_err());
+            fs::remove_file(&other).unwrap();
+        }
+        #[cfg(not(windows))]
+        fs::rename(&other, &file).unwrap();
+        assert_eq!(read_bounded(approved).unwrap(), b"approved");
+        fs::hard_link(&file, &other).unwrap();
+        assert!(ProfileKind::Brir.read(name).is_err());
+        fs::remove_file(&other).unwrap();
+        assert!(ProfileKind::Brir.read(name).is_ok());
+        #[cfg(windows)]
+        let symlink = std::os::windows::fs::symlink_file(&file, &other);
+        #[cfg(unix)]
+        let symlink = std::os::unix::fs::symlink(&file, &other);
+        match symlink {
+            Ok(()) => {
+                assert_eq!(fs::read(&other).unwrap(), fs::read(&file).unwrap());
+                assert!(ProfileKind::Brir.read(other.to_str().unwrap()).is_err());
+                fs::remove_file(other).unwrap();
+            }
+            // Standard Windows accounts without Developer Mode can create
+            // junctions and hard links, but cannot create file symlinks.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("Windows denied creation of the optional file symlink: {e}");
+            }
+            Err(e) => panic!("Failed to create file symlink: {e}"),
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_linked_directory_even_if_target_and_extension_are_local() {
+        let dir = working_dir("junction");
+        let target = dir.join("target");
+        let link = dir.join("linked");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("a.sofa"), b"test").unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Directory junction creation does not require symlink privileges.
+            let status = std::process::Command::new("cmd.exe")
+                .current_dir(&dir)
+                .args(["/d", "/c", "mklink", "/J", "linked", "target"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let read = |parent: &Path| ProfileKind::Sofa.read(parent.join("a.sofa").to_str().unwrap());
+        assert_eq!(read(&target).unwrap(), b"test");
+        assert!(read(&link).is_err());
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        fs::remove_file(target.join("a.sofa")).unwrap();
+        fs::remove_dir(target).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}

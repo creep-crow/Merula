@@ -68,6 +68,8 @@ jobs:
         run: python tools/Check-MarkdownEncoding.py .
       - name: Run release packaging unit tests
         run: python -m unittest discover -s tools/ci -p 'test_*.py' -v
+      - name: Check Croksor ABI exports against the manifest
+        run: python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v
       - name: Run pre-commit hygiene and manifest checks
         run: pre-commit run --all-files
       - name: Verify source manifest unchanged

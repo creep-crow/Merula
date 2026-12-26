@@ -6,8 +6,11 @@ pub mod hoa_bus;
 pub mod hptf;
 pub mod hrtf;
 pub mod metrics;
+mod mixer;
 pub mod pose;
+pub mod profile_file;
 pub mod room;
+mod routing;
 pub mod scene;
 pub mod sofa;
 pub use pose::*;
@@ -66,8 +69,11 @@ pub struct BinauralMetrics {
     pub active_direct_objects: u32,
     pub overflow_hoa_objects: u32,
     pub active_bed_channels: u32,
+    /// Age at a caller-supplied QPC time, zero for untimed or inactive poses.
     pub head_pose_age_us: u64,
     pub mode_xfade_active: bool,
+    /// Prepared frontal profile delay, right minus left. This is not an
+    /// estimator of the ITD of the current (possibly multi-source) programme.
     pub measured_itd_us_front: f32,
     pub measured_ild_db: f32,
     pub measured_ic: f32,
@@ -177,23 +183,21 @@ impl BinauralConfig {
             && (0.0..=24.).contains(&h.drr_front_protect_db)
             && (-24.0..=10.).contains(&h.lfe_gain_db)
             && (-24.0..=10.).contains(&self.brir.lfe_gain_db)
+            && self
+                .brir
+                .decay_trim_s
+                .is_none_or(|t| t.is_finite() && t >= 0.)
     }
 }
-const FADE: usize = 256;
 const HISTORY: usize = 128;
-// Each of the eight simultaneous capture lanes may have 160 objects.
-const MAX_SCENE_OBJECTS: usize = 8 * MAX_DYNAMIC_OBJECTS + 8 * 12;
-fn mode_weights(mode: BinauralMode) -> [f32; 3] {
-    let mut w = [0.; 3];
-    w[mode as usize] = 1.;
-    w
-}
+const MAX_SCENE_OBJECTS: usize = 8 * (MAX_DYNAMIC_OBJECTS + MAX_BED_CHANNELS);
 pub struct BinauralEngine {
     config: BinauralConfig,
     slot: Arc<AtomicHeadPoseSlot>,
     pose: HeadPose,
     profile: Option<sofa::Profile>,
-    voices: Vec<direct_path::Voice>,
+    front_itd_us_per_m: f32,
+    routes: routing::Routes,
     cross: crossfeed::Crossfeed,
     room: room::Room,
     measured: Option<Box<dyn room::MeasuredRoom>>,
@@ -201,12 +205,11 @@ pub struct BinauralEngine {
     spatial: Vec<[f32; 2]>,
     send: Vec<f32>,
     brir: Vec<[f32; 2]>,
-    weights: [f32; 3],
-    start: [f32; 3],
-    fade: usize,
-    meters: [metrics::Weight; 3],
-    powers: [f64; 3],
-    gains: [f32; 3],
+    mixer: mixer::Mixer,
+    cross_alignment: mixer::Alignment,
+    brir_alignment: mixer::Alignment,
+    protect: mixer::Ramp,
+    meter_input: Vec<[f32; 2]>,
     metrics: BinauralMetrics,
 }
 impl BinauralEngine {
@@ -219,7 +222,7 @@ impl BinauralEngine {
     pub fn with_room(
         config: BinauralConfig,
         slot: Arc<AtomicHeadPoseSlot>,
-        measured: Option<Box<dyn room::MeasuredRoom>>,
+        mut measured: Option<Box<dyn room::MeasuredRoom>>,
     ) -> Result<Self, BinauralError> {
         if !config.valid() {
             return Err(BinauralError::InvalidConfig(
@@ -240,14 +243,27 @@ impl BinauralEngine {
             .map(sofa::Profile::load)
             .transpose()?;
         let n = config.block_frames;
+        let front_itd_us_per_m = profile.as_ref().map_or(0., |p| {
+            p.kernel(0., 0., 0.0875).itd * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
+        });
+        let (measured_gain, measured_onset) = if let Some(room) = measured.as_deref_mut() {
+            mixer::calibrate(room, n).ok_or_else(|| {
+                BinauralError::BrirLoadFailed("Silent or non-finite measured room response".into())
+            })?
+        } else {
+            (1., 0)
+        };
         Ok(Self {
             profile,
-            weights: mode_weights(config.mode),
-            start: [0.; 3],
-            fade: 0,
+            front_itd_us_per_m,
+            mixer: mixer::Mixer::new(&config, measured_gain, measured_onset),
+            cross_alignment: mixer::Alignment::new(0),
+            brir_alignment: mixer::Alignment::new(measured_onset),
+            protect: mixer::Ramp::new(config.hybrid.drr_front_protect_db),
+            meter_input: vec![[0.; 2]; n],
             slot,
             pose: HeadPose::default(),
-            voices: vec![direct_path::Voice::default(); 2 * (MAX_SCENE_OBJECTS + MAX_BED_CHANNELS)],
+            routes: routing::Routes::new(),
             room: room::Room::new(&config.hybrid),
             measured,
             config,
@@ -256,40 +272,44 @@ impl BinauralEngine {
             spatial: vec![[0.; 2]; n],
             send: vec![0.; n],
             brir: vec![[0.; 2]; n],
-            meters: Default::default(),
-            powers: [0.; 3],
-            gains: [1.; 3],
             metrics: Default::default(),
         })
     }
     pub fn reset(&mut self) {
-        self.voices.fill(Default::default());
+        self.routes.reset();
         self.room.reset();
         self.cross = Default::default();
         if let Some(r) = &mut self.measured {
             r.reset();
         }
         self.pose = Default::default();
-        self.fade = 0;
-        self.weights = mode_weights(self.config.mode);
+        self.mixer.reset(&self.config);
+        self.cross_alignment.reset();
+        self.brir_alignment.reset();
+        self.protect = mixer::Ramp::new(self.config.hybrid.drr_front_protect_db);
         self.metrics = Default::default();
-        self.meters = Default::default();
-        self.powers = [0.; 3];
-        self.gains = [1.; 3];
     }
-    /// Apply scalar settings only. Profile paths belong to construction.
+
+    /// Apply scalar settings only. Omitted file paths mean keep the prepared
+    /// assets. A different asset requires a new control-thread preparation.
     pub fn update(&mut self, c: &BinauralConfig) -> bool {
         if !c.valid()
             || c.block_frames != self.config.block_frames
             || (c.mode == BinauralMode::MeasuredControlRoomBrir && self.measured.is_none())
+            || (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
+            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
+            || (c.brir.decay_trim_s.is_some()
+                && c.brir.decay_trim_s != self.config.brir.decay_trim_s)
         {
             return false;
         }
-        if self.config.mode != c.mode {
-            self.fade = FADE;
-            self.start = self.weights;
-            self.config.mode = c.mode;
-        }
+        let previously_active = self.mixer.active();
+        self.mixer.update(c);
+        // Cancelling a long room warmup can disable the convolver before
+        // its first nonzero weight. Clear it even without a completed fade.
+        self.retire_inactive(previously_active);
+        self.protect.set(c.hybrid.drr_front_protect_db);
+        self.config.mode = c.mode;
         self.config.equal_loudness_match = c.equal_loudness_match;
         self.config.crossfeed = c.crossfeed.clone();
         self.config.brir.lfe_gain_db = c.brir.lfe_gain_db;
@@ -297,250 +317,290 @@ impl BinauralEngine {
         h.max_direct_objects = c.hybrid.max_direct_objects;
         h.hoa_order = c.hybrid.hoa_order;
         h.head_radius_m = c.hybrid.head_radius_m;
+        h.near_field_dvf = c.hybrid.near_field_dvf;
         h.lfe_gain_db = c.hybrid.lfe_gain_db;
-        h.externalization = c.hybrid.externalization;
         h.drr_front_protect_db = c.hybrid.drr_front_protect_db;
-        if h.room_dims_m != c.hybrid.room_dims_m || h.rt60_mid_s != c.hybrid.rt60_mid_s {
+        if h.room_dims_m != c.hybrid.room_dims_m
+            || h.rt60_mid_s != c.hybrid.rt60_mid_s
+            || h.externalization != c.hybrid.externalization
+        {
+            h.externalization = c.hybrid.externalization;
             h.room_dims_m = c.hybrid.room_dims_m;
             h.rt60_mid_s = c.hybrid.rt60_mid_s;
             self.room.configure(h);
         }
         true
     }
+
     pub fn tail_frames(&self) -> usize {
-        let mut tail = HISTORY;
-        if self.config.hybrid.externalization > 0.
-            && (self.weights[1] > 0. || self.config.mode == BinauralMode::DynamicHybridSpatial)
-        {
-            tail = tail.max(self.room.tail());
+        let [cross, spatial, measured] = self.mixer.active();
+        let mut tail = if cross {
+            self.cross_alignment
+                .tail(self.cross.tail(&self.config.crossfeed))
+        } else {
+            0
+        };
+        if spatial {
+            tail = tail.max(HISTORY).max(self.room.tail());
         }
-        if let Some(r) = &self.measured {
-            tail = tail.max(r.tail_frames());
+        if measured && let Some(r) = &self.measured {
+            tail = tail.max(self.brir_alignment.tail(r.tail_frames()));
         }
         tail
     }
+
     pub fn metrics(&self) -> BinauralMetrics {
         self.metrics
     }
+
+    /// Timestamp outside the DSP core to keep rendering free of clock I/O.
+    pub fn metrics_at(&self, now_qpc_ns: u64) -> BinauralMetrics {
+        let mut m = self.metrics;
+        let ts = self.pose_timestamp_ns();
+        if ts != 0 {
+            m.head_pose_age_us = now_qpc_ns.saturating_sub(ts) / 1000;
+        }
+        m
+    }
+
+    /// QPC timestamp actually consumed for the last valid render. Reading
+    /// the shared slot again here would risk reporting a newer pose.
+    pub fn pose_timestamp_ns(&self) -> u64 {
+        if self.pose.flags & 1 == 0 {
+            0
+        } else {
+            self.pose.timestamp_ns
+        }
+    }
+
+    pub fn is_direct_object(&self, slot_id: u32, generation: u64) -> bool {
+        self.routes.direct(slot_id, generation)
+    }
+
     fn route(
         &mut self,
-        key: (u32, u64),
+        id: u32,
         position: [f64; 3],
         pcm: &[f32],
         gain: f32,
-        direct: bool,
-        pan: Option<f32>,
+        bed: Option<BedChannel>,
+        active: [bool; 3],
     ) {
-        let [az, el, _] = spherical(self.pose.relative(position)).map(|x| x as f32);
-        let h = &self.config.hybrid;
-        let (kernel, taps) = if let Some(profile) = self.profile.as_ref().filter(|_| direct) {
-            (profile.kernel(az, el, h.head_radius_m), hrtf::TAPS)
-        } else {
-            (
-                hrtf::Kernel::synthetic(az, el, h.head_radius_m, (!direct).then_some(h.hoa_order)),
-                2,
-            )
-        };
-        let p = pan.unwrap_or_else(|| {
-            let [a, e, _] = spherical(position);
-            (a.sin() * e.cos()) as f32
-        });
-        let gl = gain * ((1. + p) * 0.5).sqrt();
-        let gr = gain * ((1. - p) * 0.5).sqrt();
-        let send = gain
-            * 10f32.powf(-h.drr_front_protect_db / 20. * (az.cos() * el.cos()).max(0.).powi(4));
-        for ((x, s), v) in pcm.iter().zip(&mut self.stereo).zip(&mut self.send) {
-            s[0] += gl * x;
-            s[1] += gr * x;
-            *v += send * x;
-        }
-        let idx = self
-            .voices
-            .iter()
-            .position(|v| v.key == Some(key))
-            .or_else(|| self.voices.iter().position(|v| v.key.is_none()))
-            .or_else(|| self.voices.iter().position(|v| !v.seen));
-        if let Some(i) = idx {
-            let voice = &mut self.voices[i];
-            if voice.key != Some(key) {
-                *voice = Default::default();
+        let [world_az, world_el, _] = spherical(position);
+        if active[0] || active[2] {
+            let pan = match bed {
+                Some(BedChannel::FrontLeft) => 1.,
+                Some(BedChannel::FrontRight) => -1.,
+                _ => (world_az.sin() * world_el.cos()) as f32,
+            };
+            let gl = gain * ((1. + pan) * 0.5).sqrt();
+            let gr = gain * ((1. - pan) * 0.5).sqrt();
+            for (x, s) in pcm.iter().zip(&mut self.stereo) {
+                s[0] += gl * x;
+                s[1] += gr * x;
             }
-            voice.render(pcm, gain, kernel, taps, &mut self.spatial);
-            voice.key = Some(key);
-            voice.remaining = HISTORY;
-            voice.seen = true;
-            voice.direct = direct;
+        }
+        if !active[1] {
+            return;
+        }
+        let point = if bed.is_some() {
+            self.pose.relative_direction(position)
+        } else {
+            self.pose.relative(position)
+        };
+        let [az, el, _] = spherical(point).map(|x| x as f32);
+        let h = &self.config.hybrid;
+        // Frontal dialogue protection belongs to the scene. Looking away
+        // must not turn up the global room return.
+        let coeff = -0.05 * ((world_az.cos() * world_el.cos()) as f32).max(0.).powi(4);
+        let first = gain * 10f32.powf(coeff * self.protect.value(0));
+        let last = gain * 10f32.powf(coeff * self.protect.value(pcm.len()));
+        let step = (last - first) / pcm.len() as f32;
+        for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
+            *send += (first + step * (i + 1) as f32) * x;
+        }
+        if let Some((v, direct)) = self.routes.voice(id) {
+            let (kernel, taps) = if let Some(profile) = self.profile.as_ref().filter(|_| direct) {
+                (profile.kernel(az, el, h.head_radius_m), hrtf::TAPS)
+            } else {
+                (
+                    hrtf::Kernel::synthetic(
+                        az,
+                        el,
+                        h.head_radius_m,
+                        (!direct).then_some(h.hoa_order),
+                    ),
+                    2,
+                )
+            };
+            v.render(pcm, gain, kernel, taps, &mut self.spatial);
+            v.remaining = HISTORY;
         }
     }
+
+    fn validate<'a>(
+        &mut self,
+        scene: &SceneFrame<'a>,
+        l: &[f32],
+        r: &[f32],
+    ) -> Result<Option<&'a [f32]>, BinauralError> {
+        let n = self.config.block_frames;
+        let length = |got| {
+            if got == n {
+                Ok(())
+            } else {
+                Err(BinauralError::InvalidFrameLength { expected: n, got })
+            }
+        };
+        length(scene.frames)?;
+        length(l.len())?;
+        length(r.len())?;
+        if scene.objects.len() > MAX_SCENE_OBJECTS || scene.beds.len() > MAX_BED_CHANNELS {
+            return Err(BinauralError::InvalidScene);
+        }
+        let check = |pcm: &[f32]| {
+            length(pcm.len())?;
+            if pcm.iter().any(|x| !x.is_finite() || x.abs() > 1e10) {
+                return Err(BinauralError::NonFiniteInput);
+            }
+            Ok(())
+        };
+        self.routes.begin();
+        let mut lfe = scene.lfe;
+        if let Some(x) = lfe {
+            check(x)?;
+        }
+        for b in scene.beds {
+            check(b.pcm)?;
+            if b.channel == BedChannel::LowFrequency {
+                if lfe.replace(b.pcm).is_some() {
+                    return Err(BinauralError::InvalidScene);
+                }
+            } else {
+                self.routes.register(routing::bed_id(b.channel), 0)?;
+            }
+        }
+        for o in scene.objects {
+            check(o.pcm)?;
+            if !o.gain.is_finite()
+                || o.gain.abs() > 1e6
+                || !o.raw_xyz_m.iter().all(|x| x.abs() <= pose::MAX_COORD_M)
+            {
+                return Err(BinauralError::NonFiniteInput);
+            }
+            if o.slot_id >= 1 << 31 {
+                return Err(BinauralError::InvalidScene);
+            }
+            self.routes.register(o.slot_id, o.generation)?;
+        }
+        Ok(lfe)
+    }
+
     pub fn process_block(
         &mut self,
         scene: &SceneFrame<'_>,
         l: &mut [f32],
         r: &mut [f32],
     ) -> Result<(), BinauralError> {
-        let n = self.config.block_frames;
-        for got in [scene.frames, l.len(), r.len()] {
-            if got != n {
-                return Err(BinauralError::InvalidFrameLength { expected: n, got });
-            }
-        }
-        if scene.objects.len() > MAX_SCENE_OBJECTS || scene.beds.len() > MAX_BED_CHANNELS {
-            return Err(BinauralError::InvalidScene);
-        }
-        let check = |pcm: &[f32]| {
-            if pcm.len() != n {
-                return Err(BinauralError::InvalidFrameLength {
-                    expected: n,
-                    got: pcm.len(),
-                });
-            }
-            if pcm.iter().any(|x| !x.is_finite() || x.abs() > 1e10) {
-                return Err(BinauralError::NonFiniteInput);
-            }
-            Ok(())
-        };
-        let mut lfe = scene.lfe;
-        let mut mask = 0;
-        for b in scene.beds {
-            check(b.pcm)?;
-            let bit = b.channel as u32;
-            if mask & bit != 0 {
-                return Err(BinauralError::InvalidScene);
-            }
-            mask |= bit;
-            if b.channel == BedChannel::LowFrequency && lfe.replace(b.pcm).is_some() {
-                return Err(BinauralError::InvalidScene);
-            }
-        }
-        if let Some(x) = lfe {
-            check(x)?;
-        }
-        let mut rank = [(0usize, 0f32); MAX_SCENE_OBJECTS];
-        for (i, o) in scene.objects.iter().enumerate() {
-            check(o.pcm)?;
-            if !o.gain.is_finite()
-                || o.gain.abs() > 1e6
-                || !o.raw_xyz_m.iter().all(|x| x.is_finite())
-            {
-                return Err(BinauralError::NonFiniteInput);
-            }
-            if o.slot_id >= 1 << 31 || scene.objects[..i].iter().any(|x| x.slot_id == o.slot_id) {
-                return Err(BinauralError::InvalidScene);
-            }
-            let distance = spherical(o.raw_xyz_m)[2] as f32;
-            let held = !scene.discontinuity
-                && self
-                    .voices
-                    .iter()
-                    .any(|v| v.direct && v.key == Some((o.slot_id, o.generation)));
-            rank[i] = (
-                i,
-                o.pcm.iter().map(|v| v * v).sum::<f32>()
-                    * o.gain.powi(2)
-                    * (if held { 2. } else { 1. })
-                    / distance.clamp(0.2, 10.),
-            );
-        }
+        let lfe = self.validate(scene, l, r)?;
         if scene.discontinuity {
             self.reset();
         }
         self.pose = self.slot.try_load().unwrap_or(self.pose);
-        self.stereo.fill([0.; 2]);
-        self.spatial.fill([0.; 2]);
-        self.send.fill(0.);
-        for v in &mut self.voices {
-            v.seen = false;
+        let active = self.mixer.active();
+        if active[0] || active[2] {
+            self.stereo.fill([0.; 2]);
         }
-        let rank = &mut rank[..scene.objects.len()];
-        rank.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let direct = rank.len().min(self.config.hybrid.max_direct_objects);
-        for (k, &(i, _)) in rank.iter().enumerate() {
-            let o = scene.objects[i];
-            self.route(
-                (o.slot_id, o.generation),
-                o.raw_xyz_m,
-                o.pcm,
-                o.gain,
-                k < direct,
-                None,
-            );
+        let direct = if active[1] {
+            self.spatial.fill([0.; 2]);
+            self.send.fill(0.);
+            self.routes.commit(
+                scene,
+                self.config.hybrid.max_direct_objects,
+                &mut self.spatial,
+            )
+        } else {
+            0
+        };
+        for o in scene.objects {
+            self.route(o.slot_id, o.raw_xyz_m, o.pcm, o.gain, None, active);
         }
+        let mut beds = 0;
         for b in scene.beds {
-            let pan = match b.channel {
-                BedChannel::LowFrequency => continue,
-                BedChannel::FrontLeft => Some(1.),
-                BedChannel::FrontRight => Some(-1.),
-                _ => None,
-            };
-            self.route(
-                (1 << 31 | b.channel as u32, 0),
-                b.channel.direction(),
-                b.pcm,
-                1.,
-                false,
-                pan,
-            );
-        }
-        for v in &mut self.voices {
-            if !v.seen && v.remaining > 0 {
-                v.drain(&mut self.spatial);
+            if b.channel != BedChannel::LowFrequency {
+                beds += 1;
+                self.route(
+                    routing::bed_id(b.channel),
+                    b.channel.direction(),
+                    b.pcm,
+                    1.,
+                    Some(b.channel),
+                    active,
+                );
             }
         }
-        self.room.add(
-            &self.send,
-            &mut self.spatial,
-            self.config.hybrid.externalization,
-        );
-        if let Some(brir) = &mut self.measured {
+        if active[1] {
+            self.room.add(&self.send, &mut self.spatial);
+        }
+        self.protect.advance(scene.frames);
+        if active[2]
+            && let Some(brir) = &mut self.measured
+        {
             self.brir.copy_from_slice(&self.stereo);
             brir.process(&mut self.brir);
+            self.brir_alignment.process(&mut self.brir);
         }
-        self.cross.process(&mut self.stereo, &self.config.crossfeed);
-        let (ild, ic) = metrics::correlation(&self.spatial);
+        if active[0] {
+            self.cross.process(&mut self.stereo, &self.config.crossfeed);
+            self.cross_alignment.process(&mut self.stereo);
+        }
+        self.mixer.mix(
+            [&self.stereo, &self.spatial, &self.brir],
+            &mut self.meter_input,
+            lfe,
+            l,
+            r,
+        );
+        let (ild, ic) = metrics::correlation(&self.meter_input);
         self.metrics = BinauralMetrics {
             active_direct_objects: direct as u32,
-            overflow_hoa_objects: (rank.len() - direct) as u32,
-            active_bed_channels: mask.count_ones(),
+            overflow_hoa_objects: if active[1] {
+                (scene.objects.len() - direct) as u32
+            } else {
+                0
+            },
+            active_bed_channels: beds,
+            measured_itd_us_front: if active[1] {
+                self.front_itd_us_per_m * self.config.hybrid.head_radius_m
+            } else {
+                0.
+            },
             measured_ild_db: ild,
             measured_ic: ic,
+            mode_xfade_active: self.mixer.fading(),
             ..Default::default()
         };
-        self.mix(l, r, lfe);
+        self.retire_inactive(active);
         Ok(())
     }
-    fn mix(&mut self, l: &mut [f32], r: &mut [f32], lfe: Option<&[f32]>) {
-        let target = mode_weights(self.config.mode);
-        let lfe_gain = 10f32.powf(self.config.hybrid.lfe_gain_db / 20.);
-        let brir_gain = 10f32.powf(self.config.brir.lfe_gain_db / 20.);
-        for i in 0..l.len() {
-            if self.fade > 0 {
-                self.fade -= 1;
-                let a = 0.5 + 0.5 * (std::f32::consts::PI * self.fade as f32 / FADE as f32).cos();
-                self.weights =
-                    std::array::from_fn(|j| self.start[j] + (target[j] - self.start[j]) * a);
-            }
-            let frames = [self.stereo[i], self.spatial[i], self.brir[i]];
-            let bass =
-                lfe.map_or(0., |x| x[i]) * (lfe_gain + (brir_gain - lfe_gain) * self.weights[2]);
-            let mut out = [bass; 2];
-            for (j, x) in frames.into_iter().enumerate() {
-                let e = self.meters[j].energy(x);
-                self.powers[j] += (e - self.powers[j]) / 19200.;
-                let desired = if self.config.equal_loudness_match
-                    && self.powers[j] > 1e-9
-                    && self.powers[0] > 1e-9
-                {
-                    (self.powers[0] / self.powers[j]).sqrt().clamp(0.5, 2.) as f32
-                } else {
-                    1.
-                };
-                self.gains[j] += (desired - self.gains[j]) / 2400.;
-                for (y, x) in out.iter_mut().zip(x) {
-                    *y += x * self.gains[j] * self.weights[j];
-                }
-            }
-            [l[i], r[i]] = out;
+
+    // A stopped engine must not replay old filter memory on reactivation.
+    fn retire_inactive(&mut self, active: [bool; 3]) {
+        let remaining = self.mixer.active();
+        if active[0] && !remaining[0] {
+            self.cross = Default::default();
+            self.cross_alignment.reset();
         }
-        self.metrics.mode_xfade_active = self.fade > 0;
+        if active[1] && !remaining[1] {
+            self.room.reset();
+            self.routes.reset();
+        }
+        if active[2]
+            && !remaining[2]
+            && let Some(brir) = &mut self.measured
+        {
+            brir.reset();
+            self.brir_alignment.reset();
+        }
     }
 }
