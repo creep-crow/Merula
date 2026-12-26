@@ -605,64 +605,57 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
   if(shouldCloseInline)closeSavePresetInline();
  }
 }
-async function activatePreset(name){
- if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
- if((dirty||rawDirty)&&!confirm(t('config.preset.confirmDiscardApply')))return;
+async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRequired=false,onAppliedOrPending,syncUi,reloadPresetName=null}){
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
  const startWriteGen=++writeGeneration;
- const startRevision=loaded.revision;
  clearFieldErrors();
- presetBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
+ setBusy(true);$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
-  const activated=await ensureAuthorizedWrite(presetUrl(name)+'/activate',{method:'POST',body:JSON.stringify({revision:startRevision})});
-  recordActivatedPreset(name);
+  const result=await request();
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   const newerEdits=editGeneration!==startEditGen;
+  if(result.appliedLive||result.pendingLive)onAppliedOrPending?.(result);
   if(!currentRequest){
-   if(activated.appliedLive){
-    setActivePlaybackBaseline(activated.activeConfigurationRevision??activated.revision,activated.config);
+   if(result.appliedLive){
+    setActivePlaybackBaseline(result.activeConfigurationRevision??result.revision,result.config);
     clearPendingPlaybackBaseline();
     transientSoloPending=false;
-    confirmedSoloChannels.clear();
-   }else if(activated.pendingLive){
-    setPendingPlaybackBaseline(activated.pendingConfigurationRevision??activated.revision,activated.config);
+   }else if(result.pendingLive){
+    setPendingPlaybackBaseline(result.pendingConfigurationRevision??result.revision,result.config);
     transientSoloPending=false;
-    confirmedSoloChannels.clear();
     schedulePoll(250);
    }
    return;
   }
-  loaded=activated;
-  if(activated.revision)lastPlaybackRevision=activated.revision;
-  if(activated.appliedLive){
+  loaded=result;
+  if(result.revision)lastPlaybackRevision=result.revision;
+  if(result.appliedLive){
    sessionRunning=true;
-   activeSessionRevision=activated.activeConfigurationRevision??activated.revision;
+   activeSessionRevision=result.activeConfigurationRevision??result.revision;
    pendingSessionRevision=null;
    dspReloadError=null;
-   setActivePlaybackBaseline(activeSessionRevision,activated.config);
+   setActivePlaybackBaseline(activeSessionRevision,result.config);
    clearPendingPlaybackBaseline();
    transientSoloPending=false;
-   confirmedSoloChannels.clear();
-  }else if(activated.pendingLive){
+  }else if(result.pendingLive){
    sessionRunning=true;
-   activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
-   pendingSessionRevision=activated.pendingConfigurationRevision??activated.revision;
+   activeSessionRevision=result.activeConfigurationRevision??activeSessionRevision;
+   pendingSessionRevision=result.pendingConfigurationRevision??result.revision;
    dspReloadError=null;
-   setPendingPlaybackBaseline(pendingSessionRevision,activated.config);
+   setPendingPlaybackBaseline(pendingSessionRevision,result.config);
    transientSoloPending=false;
-   confirmedSoloChannels.clear();
    schedulePoll(250);
-  }else if(activated.requiresRestart||activated.apply==='restart-required'){
+  }else if(handleRestartRequired&&(result.requiresRestart||result.apply==='restart-required')){
    pendingSessionRevision=null;
    dspReloadError=null;
    clearPendingPlaybackBaseline();
    transientSoloPending=false;
-  }else if(activated.dspReloadError){
+  }else if(result.dspReloadError){
    sessionRunning=true;
-   activeSessionRevision=activated.activeConfigurationRevision??activeSessionRevision;
+   activeSessionRevision=result.activeConfigurationRevision??activeSessionRevision;
    pendingSessionRevision=null;
-   dspReloadError=activated.dspReloadError;
+   dspReloadError=result.dspReloadError;
    clearPendingPlaybackBaseline();
    transientSoloPending=false;
   }else{
@@ -672,45 +665,71 @@ async function activatePreset(name){
    transientSoloPending=false;
   }
   if(newerEdits){
-   if(activated.path)$('fileInfo').textContent=t('config.file.existing',{path:activated.path});
+   if(result.path)$('fileInfo').textContent=t('config.file.existing',{path:result.path});
    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
    await loadPresets();
    return;
   }
-  working=prepare(activated.config,'playback');dirty=false;rawDirty=false;editGeneration++;
-  const hadLiveSolo=confirmedSoloChannels.size>0;
-  soloChannels.clear();
-  if(hadLiveSolo&&sessionRunning)soloSyncQueued=true;
-  $('fileInfo').textContent=t('config.file.existing',{path:activated.path});
-  $('rawConfig').value=JSON.stringify(activated.config,null,2);
-  render();
-  selectedPresetName=name;
-  if(activated.appliedLive){
+  working=prepare(result.config,'playback');dirty=false;rawDirty=false;editGeneration++;
+  $('fileInfo').textContent=t('config.file.existing',{path:result.path});
+  $('rawConfig').value=JSON.stringify(result.config,null,2);
+  syncUi();
+  if(result.appliedLive){
    $('dirtyState').dataset.tone='live';
    announceStatus($('dirtyState'),'config.dirty.liveApplied');
-   message(t('config.preset.liveApplied'));
-  }else if(activated.pendingLive){
+   message(t(messages.liveApplied));
+  }else if(result.pendingLive){
    $('dirtyState').dataset.tone='pending';
    announceStatus($('dirtyState'),'config.dirty.livePending');
-   message(t('config.preset.livePending'));
-  }else if(activated.requiresRestart||activated.apply==='restart-required'){
+   message(t(messages.livePending));
+  }else if(handleRestartRequired&&(result.requiresRestart||result.apply==='restart-required')){
    $('dirtyState').dataset.tone='warn';
    announceStatus($('dirtyState'),'config.preset.dirtyRestart');
-   message(t('config.preset.restartRequired'));
-  }else if(activated.dspReloadError){
+   message(t(messages.restartRequired));
+  }else if(result.dspReloadError){
    $('dirtyState').dataset.tone='warn';
    announceStatus($('dirtyState'),'config.dirty.liveFailed');
-   message(t('config.preset.liveFailed',{error:activated.dspReloadError}),true);
+   message(t(messages.liveFailed,{error:result.dspReloadError}),true);
   }else{
    $('dirtyState').dataset.tone='saved';
    announceStatus($('dirtyState'),'config.dirty.savedNextSession');
-   message(t('config.preset.savedOffline'));
+   message(t(messages.savedOffline));
   }
   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
-  await loadPresets(name);
+  await loadPresets(reloadPresetName);
  }catch(error){
   if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
- }finally{presetBusy=false;updateActionButtons();flushQueuedSoloSync();}
+ }finally{setBusy(false);updateActionButtons();flushQueuedSoloSync();}
+}
+async function activatePreset(name){
+ if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
+ if((dirty||rawDirty)&&!confirm(t('config.preset.confirmDiscardApply')))return;
+ const startRevision=loaded.revision;
+ await runLivePlaybackMutation({
+  setBusy:busy=>{presetBusy=busy;},
+  request:async()=>{
+   const activated=await ensureAuthorizedWrite(presetUrl(name)+'/activate',{method:'POST',body:JSON.stringify({revision:startRevision})});
+   recordActivatedPreset(name);
+   return activated;
+  },
+  messages:{
+   liveApplied:'config.preset.liveApplied',
+   livePending:'config.preset.livePending',
+   restartRequired:'config.preset.restartRequired',
+   liveFailed:'config.preset.liveFailed',
+   savedOffline:'config.preset.savedOffline'
+  },
+  handleRestartRequired:true,
+  onAppliedOrPending:()=>{confirmedSoloChannels.clear();},
+  syncUi:()=>{
+   const hadLiveSolo=confirmedSoloChannels.size>0;
+   soloChannels.clear();
+   if(hadLiveSolo&&sessionRunning)soloSyncQueued=true;
+   render();
+   selectedPresetName=name;
+  },
+  reloadPresetName:name
+ });
 }
 async function deleteSelectedPreset(){
  if(!loaded||loading||presetBusy||writeBusy)return;
@@ -2668,95 +2687,26 @@ async function load(next=id){
 }
 async function applyLive(){
  if(id!=='playback'||!loaded||loading||presetBusy||writeBusy)return;
- const startTabGen=tabGeneration;
- const startEditGen=editGeneration;
- const startWriteGen=++writeGeneration;
- clearFieldErrors();
- writeBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
- try{
-  if(rawDirty)throw Error(t('config.error.applyRawFirst'));
-  const config=collect();
-  const soloSnapshot=new Set(soloChannels);
-  const solo=soloSnapshot.size>0?activeSoloArrayFromSet(soloSnapshot,deviceChannels(config).length):undefined;
-  const applied=await ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify(solo?{revision:loaded.revision,config,solo}:{revision:loaded.revision,config})});
-  const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
-  const newerEdits=editGeneration!==startEditGen;
-  if(applied.appliedLive||applied.pendingLive)replaceSet(confirmedSoloChannels,soloSnapshot);
-  if(!currentRequest){
-   if(applied.appliedLive){
-    setActivePlaybackBaseline(applied.activeConfigurationRevision??applied.revision,applied.config);
-    clearPendingPlaybackBaseline();
-    transientSoloPending=false;
-   }else if(applied.pendingLive){
-    setPendingPlaybackBaseline(applied.pendingConfigurationRevision??applied.revision,applied.config);
-    transientSoloPending=false;
-    schedulePoll(250);
-   }
-   return;
-  }
-  loaded=applied;
-  if(applied.revision)lastPlaybackRevision=applied.revision;
-  if(applied.appliedLive){
-   sessionRunning=true;
-   activeSessionRevision=applied.activeConfigurationRevision??applied.revision;
-   pendingSessionRevision=null;
-   dspReloadError=null;
-   setActivePlaybackBaseline(activeSessionRevision,applied.config);
-   clearPendingPlaybackBaseline();
-   transientSoloPending=false;
-  }else if(applied.pendingLive){
-   sessionRunning=true;
-   activeSessionRevision=applied.activeConfigurationRevision??activeSessionRevision;
-   pendingSessionRevision=applied.pendingConfigurationRevision??applied.revision;
-   dspReloadError=null;
-   setPendingPlaybackBaseline(pendingSessionRevision,applied.config);
-   transientSoloPending=false;
-   schedulePoll(250);
-  }else if(applied.dspReloadError){
-   sessionRunning=true;
-   activeSessionRevision=applied.activeConfigurationRevision??activeSessionRevision;
-   pendingSessionRevision=null;
-   dspReloadError=applied.dspReloadError;
-   clearPendingPlaybackBaseline();
-   transientSoloPending=false;
-  }else{
-   pendingSessionRevision=null;
-   dspReloadError=null;
-   clearPendingPlaybackBaseline();
-   transientSoloPending=false;
-  }
-  if(newerEdits){
-   if(applied.path)$('fileInfo').textContent=t('config.file.existing',{path:applied.path});
-   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
-   await loadPresets();
-   return;
-  }
-  working=prepare(applied.config,id);dirty=false;rawDirty=false;editGeneration++;
-  syncUnitInputsFromWorking();
-  $('fileInfo').textContent=t('config.file.existing',{path:applied.path});
-  $('rawConfig').value=JSON.stringify(applied.config,null,2);
-  if(applied.appliedLive){
-   $('dirtyState').dataset.tone='live';
-   announceStatus($('dirtyState'),'config.dirty.liveApplied');
-   message(t('config.result.liveApplied'));
-  }else if(applied.pendingLive){
-   $('dirtyState').dataset.tone='pending';
-   announceStatus($('dirtyState'),'config.dirty.livePending');
-   message(t('config.result.livePending'));
-  }else if(applied.dspReloadError){
-   $('dirtyState').dataset.tone='warn';
-   announceStatus($('dirtyState'),'config.dirty.liveFailed');
-   message(t('config.result.liveFailed',{error:applied.dspReloadError}),true);
-  }else{
-   $('dirtyState').dataset.tone='saved';
-   announceStatus($('dirtyState'),'config.dirty.savedNextSession');
-   message(t('config.result.savedOffline'));
-  }
-  updateSyncStatus();updateCalibrationHighlights();if(lastStatus)renderRuntimeSummary(lastStatus);
-  await loadPresets();
- }catch(error){
-  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
- }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
+ let soloSnapshot=null;
+ await runLivePlaybackMutation({
+  setBusy:busy=>{writeBusy=busy;},
+  request:async()=>{
+   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
+   const config=collect();
+   soloSnapshot=new Set(soloChannels);
+   const solo=soloSnapshot.size>0?activeSoloArrayFromSet(soloSnapshot,deviceChannels(config).length):undefined;
+   return ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify(solo?{revision:loaded.revision,config,solo}:{revision:loaded.revision,config})});
+  },
+  messages:{
+   liveApplied:'config.result.liveApplied',
+   livePending:'config.result.livePending',
+   liveFailed:'config.result.liveFailed',
+   savedOffline:'config.result.savedOffline'
+  },
+  handleRestartRequired:false,
+  onAppliedOrPending:()=>{if(soloSnapshot)replaceSet(confirmedSoloChannels,soloSnapshot);},
+  syncUi:()=>{syncUnitInputsFromWorking();updateCalibrationHighlights();}
+ });
 }
 if($('saveApply'))$('saveApply').onclick=applyLive;
 if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPresetName=$('presetSelect').value;renderPresetBar();});
