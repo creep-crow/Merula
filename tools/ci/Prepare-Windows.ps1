@@ -147,11 +147,12 @@ if($env:GITHUB_ENV) {
 }
 }
 
-if($Stage -in @('All','Rust')) {
 $cargoHome=Get-NormalizedPath $(if(-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)){$env:CARGO_HOME}else{$managedCargoHome})
 $rustupHome=Get-NormalizedPath $(if(-not [string]::IsNullOrWhiteSpace($env:RUSTUP_HOME)){$env:RUSTUP_HOME}else{$managedRustupHome})
 $env:CARGO_HOME=$cargoHome
 $env:RUSTUP_HOME=$rustupHome
+
+if($Stage -in @('All','Rust')) {
 $cargoBin=Get-NormalizedPath (Join-Path $cargoHome 'bin')
 $rustup=Join-Path $cargoBin 'rustup.exe'
 $cargo=Join-Path $cargoBin 'cargo.exe'
@@ -184,28 +185,91 @@ if($rustCached) {
 }
 }
 
+function Invoke-GitProbe([string[]]$Arguments) {
+    $previousErrorAction=$ErrorActionPreference
+    $ErrorActionPreference='Continue'
+    try {
+        $global:LASTEXITCODE=0
+        $output=@(& git @Arguments 2>$null)
+        $exitCode=$LASTEXITCODE
+        $global:LASTEXITCODE=0
+        return @{
+            ExitCode=$exitCode
+            Output=(($output -join "`n").Trim())
+        }
+    } catch {
+        $global:LASTEXITCODE=0
+        return @{
+            ExitCode=1
+            Output=''
+        }
+    } finally {
+        $ErrorActionPreference=$previousErrorAction
+    }
+}
 function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision) {
-    New-Item -ItemType Directory -Force $Path | Out-Null
-    & git -C $Path init -q
-    if ($LASTEXITCODE) { throw 'Dependency init failed' }
-    & git -C $Path remote add origin $Url
-    if ($LASTEXITCODE) { throw 'Dependency remote failed' }
-    & git -C $Path fetch --depth 1 origin $Revision
+    Assert-WorkPath $Path 'source checkout'
+    $normalizedPath=Get-NormalizedPath $Path
+    $isGitRepo=$false
+    if(Test-Path -LiteralPath $normalizedPath) {
+        $gitMarker=Join-Path $normalizedPath '.git'
+        if((Test-Path -LiteralPath $normalizedPath -PathType Container) -and (Test-Path -LiteralPath $gitMarker)) {
+            $insideProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--is-inside-work-tree')
+            if(($insideProbe.ExitCode -eq 0) -and ($insideProbe.Output -eq 'true')) {
+                $isGitRepo=$true
+            }
+        }
+        if($isGitRepo) {
+            $headProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--verify','HEAD')
+            $statusProbe=Invoke-GitProbe @('-C',$normalizedPath,'status','--porcelain')
+            if(($headProbe.ExitCode -eq 0) -and ($headProbe.Output -eq $Revision) -and ($statusProbe.ExitCode -eq 0) -and [string]::IsNullOrWhiteSpace($statusProbe.Output)) {
+                Write-Output "Using cached source checkout: $Path ($Revision)"
+                return
+            }
+        } else {
+            Write-Output "Source checkout is partial or invalid; removing directory: $Path"
+            Remove-Item -LiteralPath $normalizedPath -Recurse -Force
+        }
+    }
+    if(-not $isGitRepo) {
+        New-Item -ItemType Directory -Force $normalizedPath | Out-Null
+        & git -C $normalizedPath init -q
+        if ($LASTEXITCODE) { throw 'Dependency init failed' }
+    }
+    $remoteProbe=Invoke-GitProbe @('-C',$normalizedPath,'remote','get-url','origin')
+    if($remoteProbe.ExitCode -eq 0) {
+        & git -C $normalizedPath remote set-url origin $Url
+        if ($LASTEXITCODE) { throw 'Dependency remote update failed' }
+    } else {
+        & git -C $normalizedPath remote add origin $Url
+        if ($LASTEXITCODE) { throw 'Dependency remote failed' }
+    }
+    & git -C $normalizedPath fetch --depth 1 origin $Revision
     if ($LASTEXITCODE) { throw "Dependency fetch failed: $Url" }
-    & git -C $Path checkout --detach FETCH_HEAD
+    & git -C $normalizedPath checkout --detach --force FETCH_HEAD
     if ($LASTEXITCODE) { throw 'Dependency checkout failed' }
-    if ((& git -C $Path rev-parse HEAD).Trim() -ne $Revision) { throw 'Dependency revision mismatch' }
+    & git -C $normalizedPath clean -fdx -q
+    if ($LASTEXITCODE) { throw 'Dependency clean failed' }
+    if ((& git -C $normalizedPath rev-parse HEAD).Trim() -ne $Revision) { throw 'Dependency revision mismatch' }
+}
+function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Revision,[string]$PatchPath) {
+    Assert-WorkPath $ProductPath 'ROAR product reset'
+    $normalizedProduct=Get-NormalizedPath $ProductPath
+    if(Test-Path -LiteralPath $normalizedProduct) {
+        Remove-Item -LiteralPath $normalizedProduct -Recurse -Force
+    }
+    & git clone --shared --no-checkout $SourceRepo $normalizedProduct
+    if ($LASTEXITCODE) { throw 'ROAR product checkout failed' }
+    & git -C $normalizedProduct checkout --detach $Revision
+    if ($LASTEXITCODE) { throw 'ROAR pin checkout failed' }
+    & git -C $normalizedProduct apply --ignore-space-change $PatchPath
+    if ($LASTEXITCODE) { throw 'ROAR product patch failed' }
 }
 if($Stage -in @('All','Sources')) {
 Checkout-Pinned 'https://github.com/TsudaKageyu/minhook.git' 'work/minhook' 'c3fcafdc10146beb5919319d0683e44e3c30d537'
 Checkout-Pinned 'https://github.com/AOMediaCodec/roar.git' 'work/roar' 'b3051102efaab6a7c44399c9bc9f986a0f822a22'
-& git clone --shared --no-checkout work/roar work/roar-product-1.1
-if ($LASTEXITCODE) { throw 'ROAR product checkout failed' }
-& git -C work/roar-product-1.1 checkout --detach b3051102efaab6a7c44399c9bc9f986a0f822a22
-if ($LASTEXITCODE) { throw 'ROAR pin checkout failed' }
-& git -C work/roar-product-1.1 apply --ignore-space-change "$root/modules/croksor/patches/roar-1.1-validated.patch"
-if ($LASTEXITCODE) { throw 'ROAR product patch failed' }
-$cargo=Join-Path $env:CARGO_HOME 'bin/cargo.exe'
+Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' 'b3051102efaab6a7c44399c9bc9f986a0f822a22' "$root/modules/croksor/patches/roar-1.1-validated.patch"
+$cargo=Get-NormalizedPath (Join-Path $cargoHome 'bin/cargo.exe')
 foreach ($manifest in @('modules/native-receiver/Cargo.toml','modules/croksor/Cargo.toml','modules/lsac-adapter/Cargo.toml','modules/binaural-renderer/Cargo.toml','modules/media-foundation/decoder/Cargo.toml')) {
     $registry=if($manifest -eq 'modules/croksor/Cargo.toml'){@('--config',"$root/tools/aoip/cargo-official-index.toml")}else{@()}
     & $cargo +1.97.1-x86_64-pc-windows-gnullvm @registry fetch --locked --target x86_64-pc-windows-gnullvm --manifest-path $manifest

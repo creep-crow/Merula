@@ -51,6 +51,7 @@ function New-SentinelFile([string]$Path, [string]$Content) {
 
 $savedRustupHome = $env:RUSTUP_HOME
 $savedCargoHome = $env:CARGO_HOME
+$savedPath = $env:PATH
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('nsp-prepare-windows-' + [Guid]::NewGuid().ToString('N'))
 
 try {
@@ -135,10 +136,305 @@ try {
     Assert-PrepareRustThrows $tempRoot $managedRustupDir $customCargoDir @('Refusing to clean unmanaged CARGO_HOME/bin', 'work\rust\cargo\bin') 'Custom external CARGO_HOME must abort before deleting managed RUSTUP_HOME'
     Assert-AllSentinelsIntact 'After managed RUSTUP_HOME + custom external CARGO_HOME rejection'
 
-    Write-Output 'Prepare-Windows.ps1 cleanup boundary regression tests passed.'
+    # 8. Offline Sources helpers: Checkout-Pinned idempotency, remote set-url, dirty reset, partial recovery, and Reset-RoarProduct
+    $tokens = $null
+    $parseErrors = $null
+    $prepareAst = [System.Management.Automation.Language.Parser]::ParseFile($prepareScript, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        throw "Prepare-Windows.ps1 failed to parse: $($parseErrors[0].Message)"
+    }
+    $helperNames = @('Get-NormalizedPath', 'Assert-WorkPath', 'Invoke-GitProbe', 'Checkout-Pinned', 'Reset-RoarProduct')
+    $helperDefs = @{}
+    foreach ($fn in $prepareAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        if ($helperNames -contains $fn.Name) {
+            $helperDefs[$fn.Name] = $fn.Extent.Text
+        }
+    }
+    foreach ($name in $helperNames) {
+        if (-not $helperDefs.ContainsKey($name)) {
+            throw "Expected helper function '$name' in Prepare-Windows.ps1"
+        }
+    }
+
+    function Invoke-GitChecked([string[]]$Arguments, [string]$Message) {
+        $output = & git @Arguments
+        if ($LASTEXITCODE) {
+            throw "$Message (exit $LASTEXITCODE)"
+        }
+        return $output
+    }
+
+    $sourcesRoot = Join-Path $tempRoot 'sources-workspace'
+    New-Item -ItemType Directory -Path (Join-Path $sourcesRoot 'work') -Force | Out-Null
+
+    $upstreamPrimary = Join-Path $tempRoot 'upstream-primary'
+    New-Item -ItemType Directory -Path $upstreamPrimary -Force | Out-Null
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'init', '-q') 'Failed to initialize upstream primary repo'
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'config', 'uploadpack.allowAnySHA1InWant', 'true') 'Failed to enable allowAnySHA1InWant on primary'
+    Set-Content -LiteralPath (Join-Path $upstreamPrimary 'hello.txt') -Value "roar-v1`n" -NoNewline -Encoding Ascii
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'add', 'hello.txt') 'Failed to stage rev1'
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'rev1') 'Failed to commit rev1'
+    $rev1 = (Invoke-GitChecked @('-C', $upstreamPrimary, 'rev-parse', 'HEAD') 'Failed to resolve rev1').Trim()
+
+    Set-Content -LiteralPath (Join-Path $upstreamPrimary 'hello.txt') -Value "roar-v2`n" -NoNewline -Encoding Ascii
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'add', 'hello.txt') 'Failed to stage rev2'
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'rev2') 'Failed to commit rev2'
+    $rev2 = (Invoke-GitChecked @('-C', $upstreamPrimary, 'rev-parse', 'HEAD') 'Failed to resolve rev2').Trim()
+
+    $upstreamMirror = Join-Path $tempRoot 'upstream-mirror'
+    $null = Invoke-GitChecked @('clone', '-q', $upstreamPrimary, $upstreamMirror) 'Failed to clone upstream mirror'
+    $null = Invoke-GitChecked @('-C', $upstreamMirror, 'config', 'uploadpack.allowAnySHA1InWant', 'true') 'Failed to enable allowAnySHA1InWant on mirror'
+
+    function ConvertTo-FileUri([string]$Path) {
+        $full = [IO.Path]::GetFullPath($Path).Replace('\', '/')
+        if ($full.StartsWith('/')) {
+            return "file://$full"
+        }
+        return "file:///$full"
+    }
+
+    $upstreamPrimaryUri = ConvertTo-FileUri $upstreamPrimary
+    $upstreamMirrorUri = ConvertTo-FileUri $upstreamMirror
+
+    $testPatch = Join-Path $tempRoot 'roar-test.patch'
+    $patchText = @(
+        'diff --git a/hello.txt b/hello.txt',
+        '--- a/hello.txt',
+        '+++ b/hello.txt',
+        '@@ -1 +1 @@',
+        '-roar-v1',
+        '+roar-v1-patched',
+        ''
+    ) -join "`n"
+    Set-Content -LiteralPath $testPatch -Value $patchText -NoNewline -Encoding Ascii
+
+    & {
+        $root = (Resolve-Path -LiteralPath $sourcesRoot).Path
+        foreach ($name in $helperNames) {
+            Invoke-Expression $helperDefs[$name]
+        }
+        Push-Location -LiteralPath $root
+        try {
+            $minhookDir = Join-Path $root 'work/minhook'
+            $minhookFile = Join-Path $minhookDir 'hello.txt'
+
+            # 8a. Fresh Checkout-Pinned
+            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read minhook HEAD').Trim() -ne $rev1) {
+                throw 'Fresh Checkout-Pinned did not check out rev1'
+            }
+            Assert-FileContent $minhookFile "roar-v1`n" 'Fresh Checkout-Pinned content mismatch'
+
+            # 8b. Repeat Checkout-Pinned on clean matching checkout
+            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read minhook HEAD on repeat').Trim() -ne $rev1) {
+                throw 'Repeat Checkout-Pinned changed HEAD unexpectedly'
+            }
+            Assert-FileContent $minhookFile "roar-v1`n" 'Repeat Checkout-Pinned content mismatch'
+
+            # 8c. Dirty working tree recovery
+            Set-Content -LiteralPath $minhookFile -Value 'dirty-edit' -NoNewline -Encoding Ascii
+            $untrackedFile = Join-Path $minhookDir 'untracked.txt'
+            New-SentinelFile $untrackedFile 'stale'
+            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            Assert-FileContent $minhookFile "roar-v1`n" 'Dirty Checkout-Pinned did not restore tracked file'
+            if (Test-Path -LiteralPath $untrackedFile) {
+                throw 'Dirty Checkout-Pinned did not clean untracked file'
+            }
+
+            # 8d. Existing origin remote URL update via git remote set-url and revision update
+            Checkout-Pinned $upstreamMirrorUri 'work/minhook' $rev2 | Out-Null
+            if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read updated HEAD').Trim() -ne $rev2) {
+                throw 'Checkout-Pinned did not update to rev2'
+            }
+            Assert-FileContent $minhookFile "roar-v2`n" 'Updated Checkout-Pinned content mismatch'
+            $actualOrigin = (Invoke-GitChecked @('-C', $minhookDir, 'remote', 'get-url', 'origin') 'Failed to read origin URL').Trim()
+            if ($actualOrigin -ne $upstreamMirrorUri) {
+                throw "Expected origin remote '$upstreamMirrorUri', got '$actualOrigin'"
+            }
+
+            # 8e. Recovery from partial non-git directory
+            $roarCheckoutDir = Join-Path $root 'work/roar'
+            $partialMarker = Join-Path $roarCheckoutDir 'partial.txt'
+            New-SentinelFile $partialMarker 'partial-leftover'
+            Checkout-Pinned $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
+            if (Test-Path -LiteralPath $partialMarker) {
+                throw 'Checkout-Pinned did not remove partial non-git directory'
+            }
+            if ((Invoke-GitChecked @('-C', $roarCheckoutDir, 'rev-parse', 'HEAD') 'Failed to read recovered roar HEAD').Trim() -ne $rev1) {
+                throw 'Recovered Checkout-Pinned did not check out rev1'
+            }
+
+            # 8f. Recovery from partial git directory (initialized with stale origin remote, no HEAD)
+            Remove-Item -LiteralPath $roarCheckoutDir -Recurse -Force
+            New-Item -ItemType Directory -Path $roarCheckoutDir -Force | Out-Null
+            $null = Invoke-GitChecked @('-C', $roarCheckoutDir, 'init', '-q') 'Failed to init partial git dir'
+            $null = Invoke-GitChecked @('-C', $roarCheckoutDir, 'remote', 'add', 'origin', 'https://invalid.invalid/stale.git') 'Failed to add stale remote'
+            Checkout-Pinned $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
+            if ((Invoke-GitChecked @('-C', $roarCheckoutDir, 'rev-parse', 'HEAD') 'Failed to read partial-git recovered HEAD').Trim() -ne $rev1) {
+                throw 'Partial-git Checkout-Pinned did not check out rev1'
+            }
+            $recoveredOrigin = (Invoke-GitChecked @('-C', $roarCheckoutDir, 'remote', 'get-url', 'origin') 'Failed to read recovered origin URL').Trim()
+            if ($recoveredOrigin -ne $upstreamPrimaryUri) {
+                throw "Expected recovered origin '$upstreamPrimaryUri', got '$recoveredOrigin'"
+            }
+
+            # 8g. Assert-WorkPath boundary enforcement in Checkout-Pinned
+            foreach ($badPath in @('../escape-checkout', 'work')) {
+                $escapedErr = $null
+                try {
+                    Checkout-Pinned $upstreamPrimaryUri $badPath $rev1 | Out-Null
+                } catch {
+                    $escapedErr = $_.Exception.Message
+                }
+                if (($null -eq $escapedErr) -or ($escapedErr -notlike '*escapes workspace work directory*')) {
+                    throw "Checkout-Pinned must reject path '$badPath', got: $escapedErr"
+                }
+            }
+
+            # 9. Reset-RoarProduct initial + repeat patching and Assert-WorkPath boundary
+            $roarProductDir = Join-Path $root 'work/roar-product-1.1'
+            $roarProductFile = Join-Path $roarProductDir 'hello.txt'
+            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
+            Assert-FileContent $roarProductFile "roar-v1-patched`n" 'Initial Reset-RoarProduct patch content mismatch'
+
+            Set-Content -LiteralPath $roarProductFile -Value 'corrupted-state' -NoNewline -Encoding Ascii
+            $staleProductFile = Join-Path $roarProductDir 'stale.txt'
+            New-SentinelFile $staleProductFile 'stale-roar'
+            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
+            Assert-FileContent $roarProductFile "roar-v1-patched`n" 'Repeat Reset-RoarProduct patch content mismatch'
+            if (Test-Path -LiteralPath $staleProductFile) {
+                throw 'Repeat Reset-RoarProduct did not remove existing work/roar-product-1.1 before re-cloning'
+            }
+
+            $roarEscapeErr = $null
+            try {
+                Reset-RoarProduct 'work/roar' '../escape-roar' $rev1 $testPatch | Out-Null
+            } catch {
+                $roarEscapeErr = $_.Exception.Message
+            }
+            if (($null -eq $roarEscapeErr) -or ($roarEscapeErr -notlike '*escapes workspace work directory*')) {
+                throw "Reset-RoarProduct must reject path '../escape-roar', got: $roarEscapeErr"
+            }
+        } finally {
+            Pop-Location
+        }
+    }
+
+    # 10. Standalone -Stage Sources with CARGO_HOME/RUSTUP_HOME unset and with custom overrides
+    $standaloneRoot = Join-Path $tempRoot 'standalone-sources'
+    New-Item -ItemType Directory -Path (Join-Path $standaloneRoot 'work/minhook/.git') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $standaloneRoot 'work/roar/.git') -Force | Out-Null
+    $shimBinDir = Join-Path $tempRoot 'git-shim'
+    New-Item -ItemType Directory -Path $shimBinDir -Force | Out-Null
+    if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+        $shimScript = @(
+            '@echo off',
+            'echo %* | findstr /C:"--is-inside-work-tree" >nul',
+            'if not errorlevel 1 (',
+            '    echo true',
+            '    exit /b 0',
+            ')',
+            'echo %* | findstr /C:"rev-parse" >nul',
+            'if not errorlevel 1 (',
+            '    echo %* | findstr /I /C:"minhook" >nul',
+            '    if not errorlevel 1 (',
+            '        echo c3fcafdc10146beb5919319d0683e44e3c30d537',
+            '        exit /b 0',
+            '    )',
+            '    echo b3051102efaab6a7c44399c9bc9f986a0f822a22',
+            '    exit /b 0',
+            ')',
+            'exit /b 0',
+            ''
+        ) -join "`r`n"
+        Set-Content -LiteralPath (Join-Path $shimBinDir 'git.cmd') -Value $shimScript -NoNewline -Encoding Ascii
+    } else {
+        $shimScript = @(
+            '#!/bin/sh',
+            'case "$*" in',
+            '  *--is-inside-work-tree*) echo true; exit 0 ;;',
+            '  *rev-parse*)',
+            '    case "$*" in',
+            '      *minhook*) echo c3fcafdc10146beb5919319d0683e44e3c30d537; exit 0 ;;',
+            '      *) echo b3051102efaab6a7c44399c9bc9f986a0f822a22; exit 0 ;;',
+            '    esac',
+            '    ;;',
+            'esac',
+            'exit 0',
+            ''
+        ) -join "`n"
+        $unixShimPath = Join-Path $shimBinDir 'git'
+        Set-Content -LiteralPath $unixShimPath -Value $shimScript -NoNewline -Encoding Ascii
+        & chmod +x $unixShimPath
+    }
+
+    $env:PATH = "$shimBinDir$([IO.Path]::PathSeparator)$savedPath"
+    try {
+        # 10a. CARGO_HOME and RUSTUP_HOME unset
+        $env:CARGO_HOME = $null
+        $env:RUSTUP_HOME = $null
+        $standaloneErr = $null
+        Push-Location
+        try {
+            & $prepareScript -Stage Sources -Root $standaloneRoot | Out-Null
+        } catch {
+            $standaloneErr = $_.Exception.Message
+        } finally {
+            Pop-Location
+        }
+        $expectedManagedCargo = [IO.Path]::GetFullPath((Join-Path $standaloneRoot 'work/rust/cargo'))
+        $expectedManagedRustup = [IO.Path]::GetFullPath((Join-Path $standaloneRoot 'work/rust/rustup'))
+        $expectedManagedCargoExe = [IO.Path]::GetFullPath((Join-Path $expectedManagedCargo 'bin/cargo.exe'))
+        if ($env:CARGO_HOME -ne $expectedManagedCargo) {
+            throw "Standalone -Stage Sources must initialize CARGO_HOME to '$expectedManagedCargo', got '$($env:CARGO_HOME)'"
+        }
+        if ($env:RUSTUP_HOME -ne $expectedManagedRustup) {
+            throw "Standalone -Stage Sources must initialize RUSTUP_HOME to '$expectedManagedRustup', got '$($env:RUSTUP_HOME)'"
+        }
+        if (($null -eq $standaloneErr) -or ($standaloneErr -notlike "*$expectedManagedCargoExe*")) {
+            throw "Standalone -Stage Sources did not resolve cargo.exe from managed CARGO_HOME ('$expectedManagedCargoExe'). Got: $standaloneErr"
+        }
+
+        # 10b. Custom CARGO_HOME and RUSTUP_HOME overrides preserved without cleanup
+        $customSourcesCargo = Join-Path $tempRoot 'custom-sources-cargo'
+        $customSourcesRustup = Join-Path $tempRoot 'custom-sources-rustup'
+        $customSourcesCargoSentinel = Join-Path $customSourcesCargo 'keep.txt'
+        $customSourcesRustupSentinel = Join-Path $customSourcesRustup 'keep.txt'
+        New-SentinelFile $customSourcesCargoSentinel 'cargo-override-ok'
+        New-SentinelFile $customSourcesRustupSentinel 'rustup-override-ok'
+        $env:CARGO_HOME = $customSourcesCargo
+        $env:RUSTUP_HOME = $customSourcesRustup
+        $overrideErr = $null
+        Push-Location
+        try {
+            & $prepareScript -Stage Sources -Root $standaloneRoot | Out-Null
+        } catch {
+            $overrideErr = $_.Exception.Message
+        } finally {
+            Pop-Location
+        }
+        $expectedCustomCargoExe = [IO.Path]::GetFullPath((Join-Path $customSourcesCargo 'bin/cargo.exe'))
+        if ($env:CARGO_HOME -ne [IO.Path]::GetFullPath($customSourcesCargo)) {
+            throw "Standalone -Stage Sources must preserve custom CARGO_HOME '$customSourcesCargo', got '$($env:CARGO_HOME)'"
+        }
+        if ($env:RUSTUP_HOME -ne [IO.Path]::GetFullPath($customSourcesRustup)) {
+            throw "Standalone -Stage Sources must preserve custom RUSTUP_HOME '$customSourcesRustup', got '$($env:RUSTUP_HOME)'"
+        }
+        if (($null -eq $overrideErr) -or ($overrideErr -notlike "*$expectedCustomCargoExe*")) {
+            throw "Standalone -Stage Sources did not resolve cargo.exe from custom CARGO_HOME ('$expectedCustomCargoExe'). Got: $overrideErr"
+        }
+        Assert-FileContent $customSourcesCargoSentinel 'cargo-override-ok' 'Custom CARGO_HOME override must remain intact'
+        Assert-FileContent $customSourcesRustupSentinel 'rustup-override-ok' 'Custom RUSTUP_HOME override must remain intact'
+    } finally {
+        $env:PATH = $savedPath
+    }
+
+    Write-Output 'Prepare-Windows.ps1 cleanup boundary and Sources idempotency regression tests passed.'
 } finally {
     $env:RUSTUP_HOME = $savedRustupHome
     $env:CARGO_HOME = $savedCargoHome
+    $env:PATH = $savedPath
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force
     }
