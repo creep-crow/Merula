@@ -9523,8 +9523,7 @@ impl Processor {
             for (f_idx, output) in tile.chunks_exact_mut(channels).enumerate() {
                 let conv_bypass_cleared = self.config.bypass != 0
                     && self.bypass_mix == 1.0
-                    && self.target_bypass_mix == 1.0
-                    && !tile_has_test;
+                    && self.target_bypass_mix == 1.0;
                 if conv_bypass_cleared {
                     self.clear_convolution_for_full_bypass();
                 } else if self.conv_mix != self.target_conv_mix {
@@ -10142,14 +10141,17 @@ impl Processor {
                         }
                     }
                     let mix = self.bypass_mix;
-                    for ch in 0..channels {
-                        output[ch] =
-                            ((output[ch] as f64) * (1.0 - mix) + (dry[ch] as f64) * mix) as f32;
+                    if mix == 1.0 {
+                        output.copy_from_slice(&dry[..channels]);
+                    } else {
+                        for ch in 0..channels {
+                            output[ch] =
+                                ((output[ch] as f64) * (1.0 - mix) + (dry[ch] as f64) * mix) as f32;
+                        }
                     }
                     if self.config.bypass != 0
                         && self.bypass_mix == 1.0
                         && self.target_bypass_mix == 1.0
-                        && !self.test_gen.is_active_or_ramping()
                     {
                         self.clear_convolution_for_full_bypass();
                     }
@@ -11618,6 +11620,265 @@ mod test_signal_tests {
             peak_of_channel(&exit_buf, CHANNELS, 1),
             0.0,
             "stale in-progress IR swap history leaked on R after bypass exit"
+        );
+        live_conv.reclaim_retired();
+    }
+
+    #[test]
+    fn short_bypass_transition_is_block_size_invariant_and_preserves_bit_exact_dry() {
+        const CHANNELS: usize = 2;
+        const TAPS: usize = 4801;
+        const SHORT_BYPASS_FRAMES: usize = 1920; // 40 ms at 48 kHz
+
+        let mut ir = vec![0.0_f32; TAPS];
+        ir[TAPS - 1] = 1.0;
+
+        // 1) Short 1,920-frame silent bypass after stopping a 1 kHz -20 dBFS left tone with
+        //    limiter + 48-frame lookahead enabled: must return 0.0 for 1x1920, 4x480, 2x960, 6x320,
+        //    and also when soloing R on exit.
+        let run_tone_case = |block_size: usize, solo_r_on_exit: bool| {
+            let bank_initial = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir.as_slice()), Some(ir.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+            let bank_exit = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir.as_slice()), Some(ir.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+
+            let mut cfg = Config {
+                channels: CHANNELS as u32,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling: 0.9,
+                release_ms: 40.0,
+                lookahead_frames: 48,
+                ..Config::default()
+            };
+            let mut proc = Processor::new(cfg).unwrap();
+            let live = proc.attach_live_control();
+            let live_conv = proc.attach_live_convolution();
+            let test_ctrl = proc.attach_test_signal_control();
+            live_conv.publish(Some(Box::new(bank_initial))).unwrap();
+
+            let mut warm = vec![0.0_f32; 512 * CHANNELS];
+            proc.process(&mut warm).unwrap();
+
+            test_ctrl
+                .publish(TestSignalConfig {
+                    active: 1,
+                    waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                    channel: 0,
+                    frequency_hz: 1000.0,
+                    level_dbfs: -20.0,
+                    ..TestSignalConfig::default()
+                })
+                .unwrap();
+            let mut active = vec![0.0_f32; (TAPS + 2400) * CHANNELS];
+            proc.process(&mut active).unwrap();
+            assert!(
+                peak_of_channel(&active[(TAPS + 1200) * CHANNELS..], CHANNELS, 0) > 0.08,
+                "expected active -20 dBFS tone on L"
+            );
+
+            // Publish Stop + bypass and process exactly 1,920 silent frames in `block_size` chunks.
+            test_ctrl.publish(TestSignalConfig::default()).unwrap();
+            cfg.bypass = 1;
+            live.publish(cfg).unwrap();
+            let mut remaining = SHORT_BYPASS_FRAMES;
+            let mut chunk = vec![0.0_f32; block_size * CHANNELS];
+            while remaining > 0 {
+                let n = remaining.min(block_size);
+                let slice = &mut chunk[..n * CHANNELS];
+                slice.fill(0.0);
+                proc.process(slice).unwrap();
+                remaining -= n;
+            }
+
+            // Exit bypass with the same IR and no new test command.
+            cfg.bypass = 0;
+            if solo_r_on_exit {
+                cfg.mute_mask = 1 << 0;
+            }
+            live.publish(cfg).unwrap();
+            live_conv.publish(Some(Box::new(bank_exit))).unwrap();
+
+            let mut after_exit = vec![0.0_f32; (TAPS + 2400) * CHANNELS];
+            for block in after_exit.chunks_mut(480 * CHANNELS) {
+                proc.process(block).unwrap();
+            }
+            assert_eq!(
+                peak_of_channel(&after_exit, CHANNELS, 0),
+                0.0,
+                "short bypass (block_size={block_size}, solo_r={solo_r_on_exit}): stale L tone leaked on exit"
+            );
+            assert_eq!(
+                peak_of_channel(&after_exit, CHANNELS, 1),
+                0.0,
+                "short bypass (block_size={block_size}, solo_r={solo_r_on_exit}): unexpected R output on exit"
+            );
+            live_conv.reclaim_retired();
+        };
+
+        for block_size in [1920, 480, 960, 320] {
+            run_tone_case(block_size, false);
+        }
+        for block_size in [1920, 480] {
+            run_tone_case(block_size, true);
+        }
+
+        // 2) Short 1,920-frame bypass with ordinary 0.15 left-channel program audio + bit-exact
+        //    dry verification once full bypass is reached inside a single call.
+        for block_size in [1920, 480, 960, 320] {
+            let bank = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir.as_slice()), Some(ir.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+            let bank_exit = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir.as_slice()), Some(ir.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+
+            let mut cfg = Config {
+                channels: CHANNELS as u32,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling: 0.9,
+                release_ms: 40.0,
+                lookahead_frames: 48,
+                ..Config::default()
+            };
+            let mut proc = Processor::new(cfg).unwrap();
+            let live = proc.attach_live_control();
+            let live_conv = proc.attach_live_convolution();
+            live_conv.publish(Some(Box::new(bank))).unwrap();
+
+            let mut program = vec![0.0_f32; 6000 * CHANNELS];
+            for frame in program.chunks_exact_mut(CHANNELS) {
+                frame[0] = 0.15;
+                frame[1] = 0.0;
+            }
+            proc.process(&mut program).unwrap();
+            assert!((program[(6000 - 1) * CHANNELS] - 0.15).abs() < 1e-3);
+
+            // Enter bypass with silence for 1,920 frames.
+            cfg.bypass = 1;
+            live.publish(cfg).unwrap();
+            let mut remaining = SHORT_BYPASS_FRAMES;
+            let mut chunk = vec![0.0_f32; block_size * CHANNELS];
+            while remaining > 0 {
+                let n = remaining.min(block_size);
+                let slice = &mut chunk[..n * CHANNELS];
+                slice.fill(0.0);
+                proc.process(slice).unwrap();
+                remaining -= n;
+            }
+
+            // Exit bypass with the same IR on silence: old 0.15 program audio must not return.
+            cfg.bypass = 0;
+            live.publish(cfg).unwrap();
+            live_conv.publish(Some(Box::new(bank_exit))).unwrap();
+            let mut after_exit = vec![0.0_f32; 7200 * CHANNELS];
+            for block in after_exit.chunks_mut(480 * CHANNELS) {
+                proc.process(block).unwrap();
+            }
+            assert_eq!(
+                peak_of_channel(&after_exit, CHANNELS, 0),
+                0.0,
+                "short bypass (block_size={block_size}): old 0.15 program audio reappeared on L"
+            );
+            assert_eq!(
+                peak_of_channel(&after_exit, CHANNELS, 1),
+                0.0,
+                "short bypass (block_size={block_size}): unexpected R output"
+            );
+            live_conv.reclaim_retired();
+        }
+
+        // 3) Single-call bypass entry with non-zero dry audio (including -0.0):
+        //    samples once full bypass is reached (frame >= XFADE_FRAMES) must be bit-exact
+        //    and must not be fed into FIR history.
+        let bank = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir.as_slice()), Some(ir.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let mut cfg = Config {
+            channels: CHANNELS as u32,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.9,
+            release_ms: 40.0,
+            lookahead_frames: 48,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg).unwrap();
+        let live = proc.attach_live_control();
+        let live_conv = proc.attach_live_convolution();
+        live_conv.publish(Some(Box::new(bank))).unwrap();
+
+        let mut warm = vec![0.0_f32; 512 * CHANNELS];
+        proc.process(&mut warm).unwrap();
+
+        cfg.bypass = 1;
+        live.publish(cfg).unwrap();
+        let xfade_frames = XFADE_FRAMES as usize;
+        let mut single_call = vec![0.0_f32; SHORT_BYPASS_FRAMES * CHANNELS];
+        for (i, frame) in single_call.chunks_exact_mut(CHANNELS).enumerate() {
+            if i == xfade_frames + 5 {
+                frame[0] = -0.0_f32;
+                frame[1] = -0.0_f32;
+            } else {
+                frame[0] = ((i as f32) * 0.017).sin() * 0.35;
+                frame[1] = ((i as f32) * 0.031).cos() * 0.25;
+            }
+        }
+        let expected = single_call.clone();
+        proc.process(&mut single_call).unwrap();
+        for idx in (xfade_frames * CHANNELS)..single_call.len() {
+            assert_eq!(
+                single_call[idx].to_bits(),
+                expected[idx].to_bits(),
+                "dry bypass sample at index {idx} was not bit-exact within single transition call"
+            );
+        }
+        // Subsequent full-bypass call must also be bit-exact and leave FIR clean.
+        let mut next_dry = vec![0.0_f32; 480 * CHANNELS];
+        for (i, frame) in next_dry.chunks_exact_mut(CHANNELS).enumerate() {
+            frame[0] = if i == 0 {
+                -0.0_f32
+            } else {
+                ((i as f32) * 0.023).sin() * 0.5
+            };
+            frame[1] = ((i as f32) * 0.019).cos() * 0.4;
+        }
+        let expected_next = next_dry.clone();
+        proc.process(&mut next_dry).unwrap();
+        for idx in 0..next_dry.len() {
+            assert_eq!(
+                next_dry[idx].to_bits(),
+                expected_next[idx].to_bits(),
+                "dry bypass sample at index {idx} was not bit-exact in full-bypass fast path"
+            );
+        }
+        assert!(
+            !proc.conv_dirty,
+            "FIR must not be fed stale audio while full bypass is active"
         );
         live_conv.reclaim_retired();
     }
