@@ -60,6 +60,8 @@ try {
   )
   & $cargoBin @croksorTestArgs
   if($LASTEXITCODE){throw 'Croksor Rust unit tests failed'}
+  & $Python tools/ci/Check-BinauralStack.py --dll (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --llvm-bin $llvmPath
+  if($LASTEXITCODE){throw 'Compiled binaural render chain stack check failed'}
   $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
   $principal=[Security.Principal.WindowsPrincipal]::new($identity)
   if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -146,6 +148,8 @@ try {
   )
   & $cargoBin @binauralTestArgs
   if($LASTEXITCODE){throw 'Offline suite failed: Binaural (modules/binaural-renderer/Cargo.toml)'}
+  & $cargoBin '+1.97.1-x86_64-pc-windows-gnullvm' test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml --target-dir (Join-Path $root 'build/ci-test/profile-windows')
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural Windows profile access'}
  }
 
  if (Test-ShouldRun 'MediaFoundationDecoder') {
