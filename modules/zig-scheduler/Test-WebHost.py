@@ -1099,6 +1099,7 @@ def main():
                     )
                     assert pending["dspReloadError"] is None
                     assert len(mock_state["reloads"]) == 1
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is False
                     pending_status = get("/api/web/status")
                     assert (
                         pending_status["activeConfigurationRevision"]
@@ -1135,6 +1136,7 @@ def main():
                     assert applied["pendingConfigurationRevision"] is None
                     assert applied["soloActive"] is False
                     assert len(mock_state["reloads"]) == 2
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is False
                     assert (
                         get("/api/web/status")["activeConfigurationRevision"]
                         == applied["revision"]
@@ -1190,6 +1192,7 @@ def main():
                         ]
                         == [False] + [True] * 11
                     )
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is True
 
                     mock_state["mode"] = "apply"
                     code, body, _ = request(
@@ -1223,6 +1226,7 @@ def main():
                     assert transient_applied["pendingConfigurationRevision"] is None
                     assert transient_applied["dspReloadError"] is None
                     assert saved_path.read_bytes() == before_transient_bytes
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is True
 
                     code, body, _ = request(
                         "POST",
@@ -1249,6 +1253,7 @@ def main():
                     assert transient_cleared["appliedLive"] is True
                     assert transient_cleared["pendingLive"] is False
                     assert saved_path.read_bytes() == before_transient_bytes
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is True
 
                     mock_state["mode"] = "fail"
                     code, body, _ = request(
@@ -1288,6 +1293,7 @@ def main():
                     assert transient_failed["validationError"] is None
                     assert transient_failed["validationErrorDetail"] is None
                     assert saved_path.read_bytes() == before_transient_bytes
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is True
 
                     # Failed live apply preserves prior activeConfigurationRevision and reports error.
                     mock_state["mode"] = "fail"
@@ -1316,6 +1322,7 @@ def main():
                         == applied["revision"]
                     )
                     assert failed_apply["dspReloadError"] == "NoDspPipelineAvailable"
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is False
                     failed_status = get("/api/web/status")
                     assert (
                         failed_status["activeConfigurationRevision"]
@@ -1836,6 +1843,7 @@ def main():
                     assert activated["validationError"] is None
                     assert activated["validationErrorDetail"] is None
                     assert len(mock_state["reloads"]) == reloads_before + 1
+                    assert mock_state["reloads"][-1]["preserveConvolution"] is False
                     assert backup_path.read_bytes() == before_activate_bytes
                     assert json.loads(saved_path.read_text())["master"] == 0.55
 
