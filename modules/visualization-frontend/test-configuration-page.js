@@ -1372,6 +1372,39 @@ try{
  assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
  assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
  assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
+ // Multichannel FIR Convolution UI, APO Convolution: import, relative-path rejection, and WASAPI LSAC isolation.
+ const convEnable=()=>element('fields').querySelectorAll('button').find(b=>b.dataset?.convEnable==='true');
+ const convField=path=>element('fields').querySelectorAll('input').find(i=>i.dataset?.convField===path);
+ assert.ok(convEnable(),'FIR convolution toggle renders on ASIO');
+ assert.ok(convField('outputProcessing.convolution.gainDb'),'FIR convolution gainDb input renders');
+ assert.ok(convField('outputProcessing.convolution.globalFile'),'FIR convolution globalFile input renders');
+ assert.ok(convField('outputProcessing.convolution.channelFiles.L'),'FIR convolution per-channel L input renders');
+ eqImport().files=[{text:async()=>'Convolution: C:\\RoomCorrection\\714_48k.wav\nFilter 1: ON PK Fc 120 Hz Gain -2.5 dB Q 1.4\nChannel: L\nConvolution: D:/RoomCorrection/L_48k.wav\n'}];
+ await eqImport().listeners.change();
+ assert.equal(convEnable().attrs['aria-checked'],'true','APO Convolution: import enables FIR convolution');
+ assert.equal(convField('outputProcessing.convolution.globalFile').value,'C:\\RoomCorrection\\714_48k.wav');
+ assert.equal(convField('outputProcessing.convolution.channelFiles.L').value,'D:/RoomCorrection/L_48k.wav');
+ convField('outputProcessing.convolution.gainDb').value='-3.5';
+ convField('outputProcessing.convolution.gainDb').listeners.input();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.outputProcessing.convolution.enabled,true);
+ assert.equal(playback.outputProcessing.convolution.gainDb,-3.5);
+ assert.equal(playback.outputProcessing.convolution.globalFile,'C:\\RoomCorrection\\714_48k.wav');
+ assert.equal(playback.outputProcessing.convolution.channelFiles.L,'D:/RoomCorrection/L_48k.wav');
+ // Relative path in FIR convolution globalFile must be flagged invalid and block submit.
+ const prevConvGlobal=playback.outputProcessing.convolution.globalFile;
+ convField('outputProcessing.convolution.globalFile').value='relative/ir.wav';
+ convField('outputProcessing.convolution.globalFile').listeners.input();
+ assert.equal(convField('outputProcessing.convolution.globalFile').attrs['aria-invalid'],'true');
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.outputProcessing.convolution.globalFile,prevConvGlobal,'Relative FIR path is not saved');
+ // Restore valid path and verify WASAPI hides FIR convolution while AoIP shows it.
+ convField('outputProcessing.convolution.globalFile').value=prevConvGlobal;
+ convField('outputProcessing.convolution.globalFile').listeners.input();
+ input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
+ assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
+ input('outputBackend').value='aoip';input('outputBackend').listeners.change();
+ assert.ok(convEnable(),'FIR convolution controls render on AoIP');
  // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, auto-expanding to ±24 dB with y=179.4, not 96 kHz -7.27 dB / y~161.5).
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
@@ -2889,6 +2922,47 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   calLiveApplyMode='applied';
   calDspReloadError=null;
 
+  // 8h. FIR Convolution IR swap during Solo, failed reload without changing mask,
+  // and restoring the original mute mask when Solo is cleared.
+  const convEnableEl=el('fields').querySelectorAll('button').find(n=>n.dataset?.convEnable==='true');
+  const convGlobalEl=el('fields').querySelectorAll('input').find(n=>n.dataset?.convField==='outputProcessing.convolution.globalFile');
+  assert.ok(convEnableEl&&convGlobalEl,'FIR convolution controls present on ASIO calibration page');
+  const origMuteBeforeConvSolo=structuredClone(calCfg.outputProcessing.mute);
+  convEnableEl.listeners.click();
+  convGlobalEl.value='C:\\room\\ir_a.wav';convGlobalEl.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_a.wav','Initial IR A applied live');
+  // Engage Solo on channel 0 (L).
+  soloBtn(0).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(0).attrs['aria-pressed'],'true');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Solo L keeps ch 0 unmuted');
+  assert.equal(activeCalCfg.outputProcessing.mute[1],true,'Solo L mutes ch 1');
+  assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Solo L mutes ch 2');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_a.wav','Solo preserves active IR A');
+  // Swap IR A -> IR B while Solo is active.
+  convGlobalEl.value='C:\\room\\ir_b.wav';convGlobalEl.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(soloBtn(0).attrs['aria-pressed'],'true','Solo stays pressed across IR swap');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Solo mask preserved on ch 0 during IR swap');
+  assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Solo mask preserved on ch 2 during IR swap');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_b.wav','IR B applied live during Solo');
+  assert.deepEqual(calCfg.outputProcessing.mute,origMuteBeforeConvSolo,'Persisted mute mask unchanged by Solo IR swap');
+  // Failed convolution reload during Solo must not change active Solo mask or active IR B.
+  nextCalDspReloadError='ConvolutionFileReadFailed';
+  convGlobalEl.value='C:\\room\\missing.wav';convGlobalEl.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(soloBtn(0).attrs['aria-pressed'],'true','Failed IR reload during Solo keeps Solo button active');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Failed IR reload keeps ch 0 soloed in active DSP');
+  assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Failed IR reload keeps ch 2 muted in active DSP');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_b.wav','Failed IR reload leaves IR B active in DSP');
+  // Clear Solo after failed reload -> restores original mute mask against confirmed IR B baseline (not missing.wav).
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo hides pill');
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,origMuteBeforeConvSolo,'Clear Solo restores original persisted mute mask');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_b.wav','Clear Solo preserves confirmed IR B instead of failed missing.wav');
+
   // 9. ZH localization renders localized headers and Clear Solo label.
   setLanguage('zh');
   await el('playbackTab').onclick();
@@ -3175,7 +3249,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
  el('savePresetInline').hidden=true;
  el('savePresetAs').setAttribute('aria-expanded','false');
  let tsNextPoll=null;
- let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null;
+ let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null,failDspReloadError=null;
  let serverToken='ts-tok-1';
  let bootstrapCalls=0;
  let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[];
@@ -3253,6 +3327,11 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
      return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:rev,pendingConfigurationRevision:pendingRev,dspReloadError:null})};
     }
     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   if(failDspReloadError){
+    const errCode=failDspReloadError;
+    const savedRev='ts-rev-failed-'+liveApplyCalls;
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:savedRev,config:structuredClone(body.config),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:errCode})};
    }
    cfg=body.config;
    rev='ts-rev-live-'+liveApplyCalls;
@@ -3529,6 +3608,56 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(cfg.outputProcessing.bypass,false);
   assert.equal(calCh2Btn.disabled,false,'Row Test button re-enables once global DSP bypass is disabled');
   assert.equal(findHint().hidden,true,'Bypass hint clears once global DSP bypass is disabled');
+
+  // 16. Live speaker test with loaded FIR Convolution IR, live EQ edit while playing,
+  //     and failed IR+bypass reload must keep the tone active and Stop reachable.
+  const convEnableBtn=root.querySelectorAll('button').find(b=>b.dataset?.convEnable==='true');
+  const convGlobalInput=root.querySelectorAll('input').find(i=>i.dataset?.convField==='outputProcessing.convolution.globalFile');
+  assert.ok(convEnableBtn&&convGlobalInput,'FIR Convolution controls coexist with speaker test toolbar on ASIO');
+  convEnableBtn.listeners.click?.();
+  convGlobalInput.value='C:\\IR\\room.wav';
+  convGlobalInput.listeners.input?.();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.convolution?.enabled,true,'FIR Convolution enabled live');
+  assert.equal(cfg.outputProcessing.convolution?.globalFile,'C:\\IR\\room.wav');
+
+  // Start test tone on ch 2 with loaded IR active.
+  await findRowTestBtns()[2].onclick();
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop reachable with loaded IR');
+  assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop reachable with loaded IR');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,'true');
+
+  // Change EQ live while playing test tone with loaded IR -> tone remains active and Stop remains reachable.
+  const eqToggleBtn=root.querySelectorAll('button').find(b=>b.id==='eqEnabledToggle');
+  assert.ok(eqToggleBtn,'Parametric EQ enable control present');
+  eqToggleBtn.listeners.click?.();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.eq?.enabled,true,'EQ applied live while test tone playing');
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after live EQ edit');
+  assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop remains reachable after live EQ edit');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,'true','Test tone remains active after live EQ edit');
+
+  // Failed IR + bypass reload (ConvolutionFileReadFailed) must not mark the tone stopped or disable Stop.
+  failDspReloadError='ConvolutionFileReadFailed';
+  const bypassInput16=root.querySelectorAll('input').find(i=>i.dataset.path==='outputProcessing.bypass');
+  const convGlobal16=root.querySelectorAll('input').find(i=>i.dataset?.convField==='outputProcessing.convolution.globalFile');
+  bypassInput16.checked=true;
+  bypassInput16.listeners.change?.();
+  convGlobal16.value='C:\\IR\\missing.wav';
+  convGlobal16.listeners.input?.();
+  await el('saveApply').onclick();
+  failDspReloadError=null;
+  assert.equal(cfg.outputProcessing.bypass,false,'Failed IR+bypass reload did not commit bypass to active baseline');
+  assert.equal(el('result').dataset.error,'true','Failed IR reload surfaced error feedback');
+  assert.match(el('result').textContent,/ConvolutionFileReadFailed/);
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after failed IR+bypass reload');
+  assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop remains reachable after failed IR+bypass reload');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,'true','Failed IR+bypass reload must not mark playing tone stopped');
+
+  // Explicit Stop still stops the playing tone cleanly.
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,true,'Toolbar Stop cleanly stops tone after failed IR reload');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,undefined);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

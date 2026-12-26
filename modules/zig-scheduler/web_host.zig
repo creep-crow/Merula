@@ -502,6 +502,11 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
                 }
             }
             if (v.outputProcessing) |op| {
+                if (op.convolution) |conv| {
+                    if (!std.math.isFinite(conv.gainDb) or conv.gainDb < -24 or conv.gainDb > 24) {
+                        return .{ .code = code, .field = "outputProcessing.convolution.gainDb", .expected = "-24..24" };
+                    }
+                }
                 if (op.eq) |eq| {
                     if (!std.math.isFinite(eq.preampDb) or eq.preampDb < -24 or eq.preampDb > 24) {
                         return .{ .code = code, .field = "outputProcessing.eq.preampDb", .expected = "-24..24" };
@@ -688,8 +693,12 @@ const LiveReloadResult = struct {
     applied_live: bool = false,
     pending_live: bool = false,
     apply_state: []const u8 = "next-session",
-    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8) !LiveReloadResult {
-        const reloaded = try backend.request(home, "reload-dsp", .{ .playback = next_playback, .revision = new_rev });
+    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
+        const reloaded = try backend.request(home, "reload-dsp", .{
+            .playback = next_playback,
+            .revision = new_rev,
+            .preserveConvolution = preserve_convolution,
+        });
         defer a.free(reloaded);
         const parsed = u.parse(reloaded) catch null;
         const session = if (parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
@@ -905,7 +914,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     if (!parsed.value.persist) {
         if (active_matches_live) {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
-            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
             return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config, suggestions, reload, any_solo));
         }
@@ -914,7 +923,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, reload, any_solo));
     }
@@ -1325,7 +1334,7 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch {
+            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev, false) catch {
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
                 return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, failed_reload, false, true));
             };
