@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "1a9534de95d7e95ca04fec589acad0d2839fdb26eba1399c1e4ad21c48e676b8"
+      "sha256": "ed2b98478075535f9c62eee7aefc82d5e55362a1bb66d80162a566186586c8c2"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -1157,8 +1157,8 @@
       "path": "modules/croksor/src/output/output_pool/aoip_source.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/aoip_source.rs",
       "sourceSha256": "fe295c73fb30ea3d96450aa7fa31787affee072e0b5ddc729c6fcf41fe73f2fb",
-      "sha256": "f4d7fcffd494f18cd413df27996ac2f2d84b2f62e74e2de5eee7704c2d440b80",
-      "bytes": 168144
+      "sha256": "1e8b37d98ccb865b1b20660b758ac482c4b3151144be32163be34a174cab65c1",
+      "bytes": 185120
     },
     {
       "path": "modules/croksor/src/output/output_pool/network.rs",
@@ -1176,13 +1176,13 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "475a2488045d3c37e41d24b6f5b55d4f43697e7397168f8381a21796595f46f9"
+      "sha256": "b09e292f0176364a3794976d54fae7bdff4716919388abf24c0f711c334665d3"
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
       "sourcePath": "modules/croksor/src/render/backend.rs",
       "sourceSha256": "b3c4290b8f26681ea923cd5dc7a11eba37cce7499131979d1eafcaf8c36a7c73",
-      "sha256": "0ef4d9a9151f32a71915b82a8b0c5661216ab1a2fbe6ab4312ba4f5b96e6c891"
+      "sha256": "736f4f58a21607e9a2ecee42ccd834c812c36a21d303ba0597fd44315eb822c4"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -2938,7 +2938,7 @@
       "path": "modules/lsac-adapter/src/lib.rs",
       "sourcePath": "modules/lsac-adapter/src/lib.rs",
       "sourceSha256": "057ad513fd4a39d2b1b7dc15489500227cbdacfe87f7f482719746eca6e10ff7",
-      "sha256": "dfd29ac4467523fe08964be334487c4a6b36b02f805c09238cb5f3be4caf9923"
+      "sha256": "e5278e03bcf32e289d5d8910d88324d6c97d5faa3550bcbb804100b839f3d4f7"
     },
     {
       "path": "modules/lsac-adapter/src/loudness.rs",
@@ -2950,7 +2950,7 @@
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "83d36d6167175eea6d96356ce093e537b68c917bab64eb7c6ae5fad76740f547"
+      "sha256": "af64666f0e58c329f507ee99fd11fe8d7a2655df55b86e1a79d601e24d92c67f"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",
@@ -3736,7 +3736,7 @@
       "path": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourcePath": "modules/media-foundation/decoder/vendor/eac3/src/eac3dec/syncframe.rs",
       "sourceSha256": "17a979b91db249e687e97d22ca47659358cc5c090cdb76b7194a503a174991c1",
-      "sha256": "a55728adc89c286fd140a3441e66087449d324b28dc454753b054b80d1c1c410"
+      "sha256": "b1939670fed3ff7ab4f7d96244e625e96682dc5a997e3bc296b6b0d1f607b199"
     },
     {
       "path": "modules/media-foundation/decoder/vendor/eac3/src/extract.rs",
@@ -5351,13 +5351,13 @@
       "path": "modules/zig-scheduler/output_processing.zig",
       "sourcePath": "modules/zig-scheduler/output_processing.zig",
       "sourceSha256": "197d21fcf1b03ec85f23ce25e6372fb7c83ba069cc48002c51c2c11ab383013b",
-      "sha256": "1ced4fb45ba3b28f565afc7412d7b4475ea9f384c52ffd13977f93178086c1d6"
+      "sha256": "45cbbbf40ff6d8c9b2d4c546cbfae343c2c2990080a043e401278853e102e14d"
     },
     {
       "path": "modules/zig-scheduler/output_processing_config_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_processing_config_tests.zig",
       "sourceSha256": "93690ded7c7b5e276f836adfb162018aca4db0e0e410ce6f275b4ec2b664b457",
-      "sha256": "9e7ae423ce71f3ec398f70a86d836ce2c95a566f9f54ace4c79a5d95ce1562b2"
+      "sha256": "0167bde0469aebf54c7bc41a844f6054b417766d28661b2381a390d78dbbdac0"
     },
     {
       "path": "modules/zig-scheduler/output_route.zig",
