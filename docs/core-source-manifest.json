@@ -4764,7 +4764,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "3f516c25b2e0fb727668b4d9b5490670da57c5c7181b53719b765ba0f3fe521c"
+      "sha256": "cdba63e41f59e7523e9c5109874c1446d84b15b03fef8e5c372c9b6fc4b5b4c2"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -4902,7 +4902,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "6320815738ea7112812aa22d63b25e8845d86443312fcce30f490a75c25cd442",
+      "sha256": "c7e4a6af4a9e7f1ce89bb23d2ddd8949f76b7892c4d20bf60dba025c1ea3284f",
       "adaptations": [
         "Omit private-recording test commands"
       ]
@@ -5035,6 +5035,12 @@
       "sha256": "4ef398f294a2bbee404dc007857688f008c0d6a2644c64164ef677bd7f55fe71"
     },
     {
+      "path": "modules/visualization-frontend/test-render-performance.js",
+      "sourcePath": "modules/visualization-frontend/test-render-performance.js",
+      "sha256": "edf68646b4bd8bdb228daee947e3501868f9731c2cda3a7232a1a390ff046f84",
+      "bytes": 17691
+    },
+    {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourceSha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7",
@@ -5068,7 +5074,7 @@
       "path": "modules/visualization-frontend/test-view-camera.js",
       "sourcePath": "modules/visualization-frontend/test-view-camera.js",
       "sourceSha256": "2c3eb4565b874174aa2444883d5f6316fe13f02ca9fc637a895304f2341d0366",
-      "sha256": "7311317a9cde17720dd8e3b95ade92d2854079fa98408022d72994c17eae6f38"
+      "sha256": "1b10b16aef16a783508d9ba832285656624282e78d0c88f994380f14b7bc4b86"
     },
     {
       "path": "modules/visualization-frontend/test-view-sources.js",
@@ -5110,7 +5116,7 @@
       "path": "modules/visualization-frontend/view-camera.js",
       "sourcePath": "modules/visualization-frontend/view-camera.js",
       "sourceSha256": "5763def0c429af8ed4d6bf8fb7aec4b445ba0ae748c3b05d719f4ca2c7db7b3d",
-      "sha256": "e4f64a4f0e39aad51ad13f7f36f50a982eea961fd7786d0540d76acbc64e61a0"
+      "sha256": "d6921dd46f7c6926935b91acfaf579ec9257504f2b1fa5e14cb349be4be6b448"
     },
     {
       "path": "modules/visualization-frontend/visual-space.js",
