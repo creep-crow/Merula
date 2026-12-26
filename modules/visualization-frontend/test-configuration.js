@@ -4,7 +4,8 @@ import {
  outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
- parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS
+ parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,
+ EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
 const prepared=prepare(original,'playback');
@@ -299,6 +300,41 @@ assert.equal(parsedComma.truncated,0);
 const unsupportedSample='Include: other.txt\nChannel: L\nPreamp: -3 dB\nChannel: UNKNOWN_CH\nGraphicEQ: 25 0; 40 -2\nFilter 1: ON PK Fc 200 Hz Gain -2 dB Q 1';
 const parsedUnsupported=parseEqFilterText(unsupportedSample);
 assert.equal(parsedUnsupported.unsupportedDirectives.length,4);
+// Regression: stacked global Preamp: directives sum in dB with float/-0 normalization, and out-of-range cumulative sums are rejected.
+const stackedPreampSample='Preamp: -4.0 dB\nPreamp: -2.5 dB\nFilter 1: ON NO Fc 60 Hz\nFilter 2: ON NOTCH Fc 120 Hz\nFilter 3: ON NO Fc 1000 Hz Q 8.0\n';
+const parsedStacked=parseEqFilterText(stackedPreampSample);
+assert.equal(parsedStacked.preampDb,-6.5);
+assert.equal(parsedStacked.bands.length,3);
+assert.equal(parsedStacked.skipped,0);
+assert.deepEqual(parsedStacked.unsupportedDirectives,[]);
+assert.deepEqual(parsedStacked.bands[0],{enabled:true,type:'NO',frequencyHz:60,gainDb:0,q:30});
+assert.deepEqual(parsedStacked.bands[1],{enabled:true,type:'NO',frequencyHz:120,gainDb:0,q:30});
+assert.deepEqual(parsedStacked.bands[2],{enabled:true,type:'NO',frequencyHz:1000,gainDb:0,q:8});
+const parsedFloatSum=parseEqFilterText('Preamp: -0.1 dB\nPreamp: -0.2 dB\n');
+assert.equal(parsedFloatSum.preampDb,-0.3);
+assert.deepEqual(parsedFloatSum.unsupportedDirectives,[]);
+const parsedZeroSum=parseEqFilterText('Preamp: -1.5 dB\nPreamp: +1.5 dB\n');
+assert.ok(Object.is(parsedZeroSum.preampDb,0),'Cancelling stacked preamps normalize to +0');
+const parsedNegZero=parseEqFilterText('Preamp: -0 dB\n');
+assert.ok(Object.is(parsedNegZero.preampDb,0),'Negative zero preamp normalizes to +0');
+const parsedBoundarySum=parseEqFilterText('Preamp: 0.1 dB\nPreamp: 0.2 dB\nPreamp: 23.7 dB\n');
+assert.equal(parsedBoundarySum.preampDb,24);
+assert.deepEqual(parsedBoundarySum.unsupportedDirectives,[]);
+const parsedOverflowNeg=parseEqFilterText('Preamp: -15 dB\nPreamp: -12 dB\n');
+assert.equal(parsedOverflowNeg.preampDb,-15);
+assert.deepEqual(parsedOverflowNeg.unsupportedDirectives,['Preamp: -12 dB']);
+const parsedOverflowPos=parseEqFilterText('Preamp: 18 dB\nPreamp: 7 dB\n');
+assert.equal(parsedOverflowPos.preampDb,18);
+assert.deepEqual(parsedOverflowPos.unsupportedDirectives,['Preamp: 7 dB']);
+const parsedGlobalAfterAll=parseEqFilterText('Preamp: -1.5 dB\nChannel: L\nFilter 1: ON PK Fc 200 Hz Gain -2 dB Q 1\nChannel: all\nPreamp: -2.0 dB\n');
+assert.equal(parsedGlobalAfterAll.preampDb,-3.5);
+assert.deepEqual(parsedGlobalAfterAll.unsupportedDirectives,[]);
+const notch58Db=evaluateEqMagnitudeDb([parsedStacked.bands[0]],58,0,DSP_SAMPLE_RATE);
+const notch60Db=evaluateEqMagnitudeDb([parsedStacked.bands[0]],60,0,DSP_SAMPLE_RATE);
+const notch62Db=evaluateEqMagnitudeDb([parsedStacked.bands[0]],62,0,DSP_SAMPLE_RATE);
+assert.ok(Math.abs(notch58Db-(-0.94))<0.05,`Expected ~-0.94 dB at 58 Hz for 60 Hz NO Q=30 at 48 kHz, got ${notch58Db}`);
+assert.ok(notch60Db<-100,`Expected deep notch (<-100 dB) at 60 Hz for 60 Hz NO Q=30 at 48 kHz, got ${notch60Db}`);
+assert.ok(Math.abs(notch62Db-(-1.00))<0.05,`Expected ~-1.00 dB at 62 Hz for 60 Hz NO Q=30 at 48 kHz, got ${notch62Db}`);
 // Regression: filters exceeding EQ_MAX_BANDS (16) are reported as truncated separately from skipped.
 const overLimitLines=Array.from({length:18},(_,i)=>`Filter ${i+1}: ON PK Fc ${100+i*100} Hz Gain -1 dB Q 2`).join('\n');
 const parsedOverLimit=parseEqFilterText(overLimitLines);
@@ -326,4 +362,45 @@ assert.deepEqual(eqFinished.outputProcessing.eq.channelBands,{L:[parsedEq.bands[
 const eqLiveEdited=structuredClone(dspBase);
 eqLiveEdited.outputProcessing.eq={enabled:true,preampDb:-2.0,globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-4,q:3}],channelBands:{R:[{enabled:true,type:'HS',frequencyHz:8000,gainDb:-1.5,q:0.71}]}};
 assert.equal(hasStructuralChanges(dspBase,eqLiveEdited),false);
+// EQ range bounds, path parsing, and cross-scope pure validator matching output_processing.zig
+assert.deepEqual(EQ_BOUNDS,{
+ preampDb:{min:-24,max:24},
+ frequencyHz:{min:10,max:23900},
+ gainDb:{min:-24,max:24},
+ q:{min:0.1,max:30}
+});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.preampDb'),{kind:'preamp',prop:'preampDb'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.globalBands'),{kind:'scope',scope:'Global'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.globalBands.2.frequencyHz'),{kind:'band',scope:'Global',index:2,prop:'frequencyHz'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.channelBands.LFE'),{kind:'scope',scope:'LFE'});
+assert.deepEqual(parseEqFieldPath('outputProcessing.eq.channelBands.LFE.0.q'),{kind:'band',scope:'LFE',index:0,prop:'q'});
+assert.equal(parseEqFieldPath('outputProcessing.trim.0'),null);
+assert.equal(validateEqNumber('preampDb','-24'),-24);
+assert.equal(validateEqNumber('preampDb','24'),24);
+assert.equal(validateEqNumber('frequencyHz','10'),10);
+assert.equal(validateEqNumber('frequencyHz','23900'),23900);
+assert.equal(validateEqNumber('gainDb','-24'),-24);
+assert.equal(validateEqNumber('gainDb','24'),24);
+assert.equal(validateEqNumber('q','0.1'),0.1);
+assert.equal(validateEqNumber('q','30'),30);
+for(const [prop,bad] of [['preampDb','-24.1'],['preampDb','24.1'],['preampDb','-30'],['frequencyHz','9.9'],['frequencyHz','23900.1'],['frequencyHz','30000'],['gainDb','-24.1'],['gainDb','24.1'],['q','0.09'],['q','30.1'],['q','0']]){
+ assert.throws(()=>validateEqNumber(prop,bad),err=>err.code==='InvalidOutputConfig'&&err.eqOutOfRange===true&&err.eqProp===prop,`Expected out-of-range error for ${prop}=${bad}`);
+}
+for(const bad of ['',' ','-','abc',NaN,Infinity]){
+ assert.throws(()=>validateEqNumber('frequencyHz',bad),`Expected invalid numeric error for frequencyHz=${String(bad)}`);
+}
+const invalidEqObj={
+ enabled:true,
+ preampDb:-30,
+ globalBands:[{enabled:true,type:'PK',frequencyHz:1000,gainDb:0,q:1.41}],
+ channelBands:{
+  L:[{enabled:true,type:'PK',frequencyHz:30000,gainDb:0,q:1.41}],
+  LFE:[{enabled:true,type:'PK',frequencyHz:80,gainDb:0,q:45}]
+ }
+};
+const eqErrors=validateEqConfig(invalidEqObj);
+assert.deepEqual(eqErrors.map(e=>e.field),['outputProcessing.eq.preampDb','outputProcessing.eq.channelBands.L.0.frequencyHz','outputProcessing.eq.channelBands.LFE.0.q']);
+assert.deepEqual([...getInvalidEqScopes(invalidEqObj)].sort(),['L','LFE']);
+assert.deepEqual([...getInvalidEqScopes({enabled:true,preampDb:0,globalBands:[],channelBands:{}},undefined,['outputProcessing.eq.globalBands.0.gainDb'])],['Global']);
+assert.ok(Number.isFinite(evaluateEqMagnitudeDb([{enabled:true,type:'PK',frequencyHz:30000,gainDb:-30,q:0}],1000,NaN,DSP_SAMPLE_RATE)),'evaluateEqMagnitudeDb remains resilient on out-of-range/NaN values');
 console.log('PASS parametric EQ REW/APO parser, frequency response evaluator, config round-trip and live-DSP classification');
