@@ -109,62 +109,706 @@ impl MappingPlan {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
 #[inline]
-fn accumulate_span(
+fn has_avx2_fma() -> bool {
+    use std::sync::atomic::AtomicU8;
+    // 0 = unknown, 1 = unavailable, 2 = available
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
+            CACHED.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+#[inline]
+fn runtime_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_avx2_fma()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn mapping_channel_mask(mapping: &[Option<usize>]) -> u16 {
+    let mut mask = 0u16;
+    for &ch in mapping.iter().flatten() {
+        mask |= 1u16 << ch;
+    }
+    mask
+}
+
+#[inline]
+fn compute_non_finite_mask(data: &[f32], channels: usize, frames: usize) -> u16 {
+    let active = &data[..frames * channels];
+    if active.iter().all(|s| s.is_finite()) {
+        return 0;
+    }
+    let all_channels = if channels >= 16 {
+        u16::MAX
+    } else {
+        (1u16 << channels) - 1
+    };
+    let mut mask = 0u16;
+    for frame in active.chunks_exact(channels) {
+        for (c, &s) in frame.iter().enumerate() {
+            if !s.is_finite() {
+                mask |= 1u16 << c;
+            }
+        }
+        if mask == all_channels {
+            break;
+        }
+    }
+    mask
+}
+
+#[inline]
+fn blend_weights_scalar(
+    row0: &[f32; SINC_TAPS],
+    row1: &[f32; SINC_TAPS],
+    alpha: f32,
+    out: &mut [f32; SINC_TAPS],
+) {
+    for i in 0..SINC_TAPS {
+        let w0 = row0[i];
+        out[i] = w0 + alpha * (row1[i] - w0);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn blend_weights_avx2(
+    row0: &[f32; SINC_TAPS],
+    row1: &[f32; SINC_TAPS],
+    alpha: f32,
+    out: &mut [f32; SINC_TAPS],
+) {
+    use std::arch::x86_64::*;
+    const { assert!(SINC_TAPS.is_multiple_of(8)) };
+    let valpha = _mm256_set1_ps(alpha);
+    let p0 = row0.as_ptr();
+    let p1 = row1.as_ptr();
+    let po = out.as_mut_ptr();
+    let mut i = 0usize;
+    while i < SINC_TAPS {
+        // SAFETY: SINC_TAPS is a compile-time multiple of 8 and i + 8 <= SINC_TAPS.
+        unsafe {
+            let v0 = _mm256_loadu_ps(p0.add(i));
+            let v1 = _mm256_loadu_ps(p1.add(i));
+            let diff = _mm256_sub_ps(v1, v0);
+            let res = _mm256_add_ps(v0, _mm256_mul_ps(valpha, diff));
+            _mm256_storeu_ps(po.add(i), res);
+        }
+        i += 8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct Avx2Acc {
+    banks: [[f32; MAX_CHANNELS_PER_FLOW]; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2Acc {
+    #[inline]
+    fn zero() -> Self {
+        Self {
+            banks: [[0.0f32; MAX_CHANNELS_PER_FLOW]; 4],
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn finalize_acc_avx2(
+    plan: &MappingPlan,
+    channels: usize,
+    acc: &Avx2Acc,
+) -> [f32; MAX_CHANNELS_PER_FLOW] {
+    use std::arch::x86_64::*;
+    let mut out = [0.0f32; MAX_CHANNELS_PER_FLOW];
+    // SAFETY: Avx2Acc banks are 32-byte aligned and each bank holds MAX_CHANNELS_PER_FLOW == 8 f32s.
+    unsafe {
+        match *plan {
+            MappingPlan::Contiguous { len: 8, .. } => {
+                let b0 = _mm256_load_ps(acc.banks[0].as_ptr());
+                let b1 = _mm256_load_ps(acc.banks[1].as_ptr());
+                let b2 = _mm256_load_ps(acc.banks[2].as_ptr());
+                let b3 = _mm256_load_ps(acc.banks[3].as_ptr());
+                let sum = _mm256_add_ps(_mm256_add_ps(b0, b1), _mm256_add_ps(b2, b3));
+                _mm256_storeu_ps(out.as_mut_ptr(), sum);
+            }
+            MappingPlan::Contiguous { len: 4, .. } => {
+                let b0 = _mm_load_ps(acc.banks[0].as_ptr());
+                let b1 = _mm_load_ps(acc.banks[1].as_ptr());
+                let b2 = _mm_load_ps(acc.banks[2].as_ptr());
+                let b3 = _mm_load_ps(acc.banks[3].as_ptr());
+                let sum = _mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3));
+                _mm_storeu_ps(out.as_mut_ptr(), sum);
+            }
+            MappingPlan::Contiguous { base: 0, len: 2 } if channels == 2 => {
+                let b0 = _mm256_load_ps(acc.banks[0].as_ptr());
+                let b1 = _mm256_load_ps(acc.banks[1].as_ptr());
+                let sum256 = _mm256_add_ps(b0, b1);
+                let sum128 = _mm_add_ps(
+                    _mm256_castps256_ps128(sum256),
+                    _mm256_extractf128_ps(sum256, 1),
+                );
+                let sum_pairs = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
+                let mut tmp = [0.0f32; 4];
+                _mm_storeu_ps(tmp.as_mut_ptr(), sum_pairs);
+                out[0] = tmp[0];
+                out[1] = tmp[1];
+            }
+            _ => {
+                out = acc.banks[0];
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_span_avx2(
     data: &[f32],
     channels: usize,
     plan: &MappingPlan,
-    row0: &[f32; SINC_TAPS],
-    row1: Option<&[f32; SINC_TAPS]>,
-    alpha: f32,
-    tap_start: usize,
+    weights: &[f32],
+    tap: usize,
+    frame_count: usize,
+    acc: &mut Avx2Acc,
+) {
+    // SAFETY: caller verified AVX2+FMA support; each helper validates slice bounds before loads.
+    unsafe {
+        match *plan {
+            MappingPlan::Contiguous { base, len: 8 } => match channels {
+                8 => accumulate_contig8_strided_avx2::<8>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+                12 => accumulate_contig8_strided_avx2::<12>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+                16 => accumulate_contig8_strided_avx2::<16>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+                _ => accumulate_contig8_strided_avx2::<0>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+            },
+            MappingPlan::Contiguous { base: 0, len: 4 } if channels == 4 => {
+                accumulate_contig4_ch4_avx2(data, weights, tap, frame_count, acc);
+            }
+            MappingPlan::Contiguous { base, len: 4 } => match channels {
+                8 => accumulate_contig4_strided_avx2::<8>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+                12 => accumulate_contig4_strided_avx2::<12>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+                16 => accumulate_contig4_strided_avx2::<16>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+                _ => accumulate_contig4_strided_avx2::<0>(
+                    data,
+                    channels,
+                    base,
+                    weights,
+                    tap,
+                    frame_count,
+                    acc,
+                ),
+            },
+            MappingPlan::Contiguous { base: 0, len: 2 } if channels == 2 => {
+                accumulate_contig2_ch2_avx2(data, weights, tap, frame_count, acc);
+            }
+            MappingPlan::Contiguous { base, len } => {
+                accumulate_contig_fma(
+                    data,
+                    channels,
+                    base,
+                    len,
+                    weights,
+                    frame_count,
+                    &mut acc.banks[0],
+                );
+            }
+            MappingPlan::General { ref pairs, count } => {
+                accumulate_general_fma(
+                    data,
+                    channels,
+                    &pairs[..count],
+                    weights,
+                    frame_count,
+                    &mut acc.banks[0],
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_contig8_strided_avx2<const STRIDE: usize>(
+    data: &[f32],
+    channels: usize,
+    base: usize,
+    weights: &[f32],
+    tap: usize,
+    frame_count: usize,
+    acc: &mut Avx2Acc,
+) {
+    use std::arch::x86_64::*;
+    let stride = if STRIDE == 0 { channels } else { STRIDE };
+    assert!(stride > 0 && base + 8 <= stride);
+    assert!(weights.len() >= frame_count);
+    assert!(
+        frame_count
+            .checked_mul(stride)
+            .is_some_and(|n| n <= data.len())
+    );
+    if frame_count == 0 {
+        return;
+    }
+    let p = data.as_ptr();
+    let w = weights.as_ptr();
+    // SAFETY: bounds checked above; Avx2Acc banks are 32-byte aligned and hold 8 f32s each.
+    unsafe {
+        let mut acc0 = _mm256_load_ps(acc.banks[0].as_ptr());
+        let mut acc1 = _mm256_load_ps(acc.banks[1].as_ptr());
+        let mut acc2 = _mm256_load_ps(acc.banks[2].as_ptr());
+        let mut acc3 = _mm256_load_ps(acc.banks[3].as_ptr());
+        let mut k = 0usize;
+        let p_base = p.add(base);
+        let mut phase = tap & 3;
+        while k < frame_count && phase != 0 {
+            let wk = _mm256_set1_ps(*w.add(k));
+            let vk = _mm256_loadu_ps(p_base.add(k * stride));
+            match phase {
+                1 => acc1 = _mm256_fmadd_ps(vk, wk, acc1),
+                2 => acc2 = _mm256_fmadd_ps(vk, wk, acc2),
+                _ => acc3 = _mm256_fmadd_ps(vk, wk, acc3),
+            }
+            k += 1;
+            phase = (phase + 1) & 3;
+        }
+        while k + 4 <= frame_count {
+            let p0 = p_base.add(k * stride);
+            let w0 = _mm256_set1_ps(*w.add(k));
+            let w1 = _mm256_set1_ps(*w.add(k + 1));
+            let w2 = _mm256_set1_ps(*w.add(k + 2));
+            let w3 = _mm256_set1_ps(*w.add(k + 3));
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0), w0, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(stride)), w1, acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(stride * 2)), w2, acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(stride * 3)), w3, acc3);
+            k += 4;
+        }
+        let mut rem = 0usize;
+        while k < frame_count {
+            let wk = _mm256_set1_ps(*w.add(k));
+            let vk = _mm256_loadu_ps(p_base.add(k * stride));
+            match rem {
+                0 => acc0 = _mm256_fmadd_ps(vk, wk, acc0),
+                1 => acc1 = _mm256_fmadd_ps(vk, wk, acc1),
+                _ => acc2 = _mm256_fmadd_ps(vk, wk, acc2),
+            }
+            k += 1;
+            rem += 1;
+        }
+        _mm256_store_ps(acc.banks[0].as_mut_ptr(), acc0);
+        _mm256_store_ps(acc.banks[1].as_mut_ptr(), acc1);
+        _mm256_store_ps(acc.banks[2].as_mut_ptr(), acc2);
+        _mm256_store_ps(acc.banks[3].as_mut_ptr(), acc3);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_contig4_ch4_avx2(
+    data: &[f32],
+    weights: &[f32],
+    tap: usize,
+    frame_count: usize,
+    acc: &mut Avx2Acc,
+) {
+    use std::arch::x86_64::*;
+    assert!(weights.len() >= frame_count);
+    assert!(frame_count.checked_mul(4).is_some_and(|n| n <= data.len()));
+    if frame_count == 0 {
+        return;
+    }
+    let p = data.as_ptr();
+    let w = weights.as_ptr();
+    // SAFETY: bounds checked above; each 2-frame chunk loads 8 floats = 256 bits.
+    unsafe {
+        let mut a0 = _mm_load_ps(acc.banks[0].as_ptr());
+        let mut a1 = _mm_load_ps(acc.banks[1].as_ptr());
+        let mut a2 = _mm_load_ps(acc.banks[2].as_ptr());
+        let mut a3 = _mm_load_ps(acc.banks[3].as_ptr());
+        let mut k = 0usize;
+        let mut phase = tap & 3;
+        while k < frame_count && phase != 0 {
+            let wk = _mm_set1_ps(*w.add(k));
+            let vk = _mm_loadu_ps(p.add(k * 4));
+            match phase {
+                1 => a1 = _mm_fmadd_ps(vk, wk, a1),
+                2 => a2 = _mm_fmadd_ps(vk, wk, a2),
+                _ => a3 = _mm_fmadd_ps(vk, wk, a3),
+            }
+            k += 1;
+            phase = (phase + 1) & 3;
+        }
+        if k + 4 <= frame_count {
+            let mut acc01 = _mm256_insertf128_ps(_mm256_castps128_ps256(a0), a1, 1);
+            let mut acc23 = _mm256_insertf128_ps(_mm256_castps128_ps256(a2), a3, 1);
+            while k + 4 <= frame_count {
+                let w0 = _mm_set1_ps(*w.add(k));
+                let w1 = _mm_set1_ps(*w.add(k + 1));
+                let w01 = _mm256_insertf128_ps(_mm256_castps128_ps256(w0), w1, 1);
+                acc01 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 4)), w01, acc01);
+
+                let w2 = _mm_set1_ps(*w.add(k + 2));
+                let w3 = _mm_set1_ps(*w.add(k + 3));
+                let w23 = _mm256_insertf128_ps(_mm256_castps128_ps256(w2), w3, 1);
+                acc23 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add((k + 2) * 4)), w23, acc23);
+                k += 4;
+            }
+            a0 = _mm256_castps256_ps128(acc01);
+            a1 = _mm256_extractf128_ps(acc01, 1);
+            a2 = _mm256_castps256_ps128(acc23);
+            a3 = _mm256_extractf128_ps(acc23, 1);
+        }
+        let mut rem = 0usize;
+        while k < frame_count {
+            let wk = _mm_set1_ps(*w.add(k));
+            let vk = _mm_loadu_ps(p.add(k * 4));
+            match rem {
+                0 => a0 = _mm_fmadd_ps(vk, wk, a0),
+                1 => a1 = _mm_fmadd_ps(vk, wk, a1),
+                _ => a2 = _mm_fmadd_ps(vk, wk, a2),
+            }
+            k += 1;
+            rem += 1;
+        }
+        _mm_store_ps(acc.banks[0].as_mut_ptr(), a0);
+        _mm_store_ps(acc.banks[1].as_mut_ptr(), a1);
+        _mm_store_ps(acc.banks[2].as_mut_ptr(), a2);
+        _mm_store_ps(acc.banks[3].as_mut_ptr(), a3);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_contig4_strided_avx2<const STRIDE: usize>(
+    data: &[f32],
+    channels: usize,
+    base: usize,
+    weights: &[f32],
+    tap: usize,
+    frame_count: usize,
+    acc: &mut Avx2Acc,
+) {
+    use std::arch::x86_64::*;
+    let stride = if STRIDE == 0 { channels } else { STRIDE };
+    assert!(stride > 0 && base + 4 <= stride);
+    assert!(weights.len() >= frame_count);
+    assert!(
+        frame_count
+            .checked_mul(stride)
+            .is_some_and(|n| n <= data.len())
+    );
+    if frame_count == 0 {
+        return;
+    }
+    let p = data.as_ptr();
+    let w = weights.as_ptr();
+    // SAFETY: bounds checked above; Avx2Acc banks are 32-byte aligned and hold >= 4 f32s each.
+    unsafe {
+        let mut acc0 = _mm_load_ps(acc.banks[0].as_ptr());
+        let mut acc1 = _mm_load_ps(acc.banks[1].as_ptr());
+        let mut acc2 = _mm_load_ps(acc.banks[2].as_ptr());
+        let mut acc3 = _mm_load_ps(acc.banks[3].as_ptr());
+        let mut k = 0usize;
+        let p_base = p.add(base);
+        let mut phase = tap & 3;
+        while k < frame_count && phase != 0 {
+            let wk = _mm_set1_ps(*w.add(k));
+            let vk = _mm_loadu_ps(p_base.add(k * stride));
+            match phase {
+                1 => acc1 = _mm_fmadd_ps(vk, wk, acc1),
+                2 => acc2 = _mm_fmadd_ps(vk, wk, acc2),
+                _ => acc3 = _mm_fmadd_ps(vk, wk, acc3),
+            }
+            k += 1;
+            phase = (phase + 1) & 3;
+        }
+        while k + 4 <= frame_count {
+            let p0 = p_base.add(k * stride);
+            let w0 = _mm_set1_ps(*w.add(k));
+            let w1 = _mm_set1_ps(*w.add(k + 1));
+            let w2 = _mm_set1_ps(*w.add(k + 2));
+            let w3 = _mm_set1_ps(*w.add(k + 3));
+            acc0 = _mm_fmadd_ps(_mm_loadu_ps(p0), w0, acc0);
+            acc1 = _mm_fmadd_ps(_mm_loadu_ps(p0.add(stride)), w1, acc1);
+            acc2 = _mm_fmadd_ps(_mm_loadu_ps(p0.add(stride * 2)), w2, acc2);
+            acc3 = _mm_fmadd_ps(_mm_loadu_ps(p0.add(stride * 3)), w3, acc3);
+            k += 4;
+        }
+        let mut rem = 0usize;
+        while k < frame_count {
+            let wk = _mm_set1_ps(*w.add(k));
+            let vk = _mm_loadu_ps(p_base.add(k * stride));
+            match rem {
+                0 => acc0 = _mm_fmadd_ps(vk, wk, acc0),
+                1 => acc1 = _mm_fmadd_ps(vk, wk, acc1),
+                _ => acc2 = _mm_fmadd_ps(vk, wk, acc2),
+            }
+            k += 1;
+            rem += 1;
+        }
+        _mm_store_ps(acc.banks[0].as_mut_ptr(), acc0);
+        _mm_store_ps(acc.banks[1].as_mut_ptr(), acc1);
+        _mm_store_ps(acc.banks[2].as_mut_ptr(), acc2);
+        _mm_store_ps(acc.banks[3].as_mut_ptr(), acc3);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_contig2_ch2_avx2(
+    data: &[f32],
+    weights: &[f32],
+    tap: usize,
+    frame_count: usize,
+    acc: &mut Avx2Acc,
+) {
+    use std::arch::x86_64::*;
+    assert!(weights.len() >= frame_count);
+    assert!(frame_count.checked_mul(2).is_some_and(|n| n <= data.len()));
+    if frame_count == 0 {
+        return;
+    }
+    let p = data.as_ptr();
+    let w = weights.as_ptr();
+    // SAFETY: bounds checked above; 4 stereo frames = 8 floats = 256 bits.
+    unsafe {
+        let mut k = 0usize;
+        while k < frame_count && ((tap + k) & 7) != 0 {
+            let lane = (tap + k) & 7;
+            let bank = lane >> 2;
+            let off = (lane & 3) * 2;
+            let wk = *w.add(k);
+            acc.banks[bank][off] = (*p.add(k * 2)).mul_add(wk, acc.banks[bank][off]);
+            acc.banks[bank][off + 1] = (*p.add(k * 2 + 1)).mul_add(wk, acc.banks[bank][off + 1]);
+            k += 1;
+        }
+        if k + 4 <= frame_count {
+            let mut acc0 = _mm256_load_ps(acc.banks[0].as_ptr());
+            let mut acc1 = _mm256_load_ps(acc.banks[1].as_ptr());
+            while k + 8 <= frame_count {
+                let wa = _mm_loadu_ps(w.add(k));
+                let wa_lo = _mm_unpacklo_ps(wa, wa);
+                let wa_hi = _mm_unpackhi_ps(wa, wa);
+                let wa_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wa_lo), wa_hi, 1);
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 2)), wa_256, acc0);
+
+                let wb = _mm_loadu_ps(w.add(k + 4));
+                let wb_lo = _mm_unpacklo_ps(wb, wb);
+                let wb_hi = _mm_unpackhi_ps(wb, wb);
+                let wb_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wb_lo), wb_hi, 1);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add((k + 4) * 2)), wb_256, acc1);
+                k += 8;
+            }
+            if k + 4 <= frame_count {
+                let wa = _mm_loadu_ps(w.add(k));
+                let wa_lo = _mm_unpacklo_ps(wa, wa);
+                let wa_hi = _mm_unpackhi_ps(wa, wa);
+                let wa_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wa_lo), wa_hi, 1);
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 2)), wa_256, acc0);
+                k += 4;
+            }
+            _mm256_store_ps(acc.banks[0].as_mut_ptr(), acc0);
+            _mm256_store_ps(acc.banks[1].as_mut_ptr(), acc1);
+        }
+        while k < frame_count {
+            let lane = (tap + k) & 7;
+            let bank = lane >> 2;
+            let off = (lane & 3) * 2;
+            let wk = *w.add(k);
+            acc.banks[bank][off] = (*p.add(k * 2)).mul_add(wk, acc.banks[bank][off]);
+            acc.banks[bank][off + 1] = (*p.add(k * 2 + 1)).mul_add(wk, acc.banks[bank][off + 1]);
+            k += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_contig_fma(
+    data: &[f32],
+    channels: usize,
+    base: usize,
+    len: usize,
+    weights: &[f32],
     frame_count: usize,
     acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
 ) {
-    let r0 = &row0[tap_start..tap_start + frame_count];
-    match (plan, row1) {
-        (MappingPlan::Contiguous { base, len }, Some(r1_full)) => {
-            let r1 = &r1_full[tap_start..tap_start + frame_count];
-            let base = *base;
-            let len = *len;
+    assert!(channels > 0 && base + len <= channels && len <= MAX_CHANNELS_PER_FLOW);
+    assert!(weights.len() >= frame_count);
+    assert!(
+        frame_count
+            .checked_mul(channels)
+            .is_some_and(|n| n <= data.len())
+    );
+    let acc_slice = &mut acc[..len];
+    for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+        let w = weights[n];
+        let src = &frame[base..base + len];
+        for (dst, &s) in acc_slice.iter_mut().zip(src.iter()) {
+            *dst = w.mul_add(s, *dst);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_general_fma(
+    data: &[f32],
+    channels: usize,
+    active: &[(usize, usize)],
+    weights: &[f32],
+    frame_count: usize,
+    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+) {
+    assert!(channels > 0);
+    assert!(weights.len() >= frame_count);
+    assert!(
+        frame_count
+            .checked_mul(channels)
+            .is_some_and(|n| n <= data.len())
+    );
+    for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+        let w = weights[n];
+        for &(slot, c) in active {
+            acc[slot] = w.mul_add(frame[c], acc[slot]);
+        }
+    }
+}
+
+#[inline]
+fn accumulate_contig_scalar<const LEN: usize>(
+    data: &[f32],
+    channels: usize,
+    base: usize,
+    weights: &[f32],
+    frame_count: usize,
+    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+) {
+    let mut local = [0.0f32; LEN];
+    local.copy_from_slice(&acc[..LEN]);
+    for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
+        let w = weights[n];
+        let src = &frame[base..base + LEN];
+        for c in 0..LEN {
+            local[c] += w * src[c];
+        }
+    }
+    acc[..LEN].copy_from_slice(&local);
+}
+
+#[inline]
+fn accumulate_span_scalar(
+    data: &[f32],
+    channels: usize,
+    plan: &MappingPlan,
+    weights: &[f32],
+    frame_count: usize,
+    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+) {
+    match *plan {
+        MappingPlan::Contiguous { base, len: 8 } => {
+            accumulate_contig_scalar::<8>(data, channels, base, weights, frame_count, acc);
+        }
+        MappingPlan::Contiguous { base, len: 4 } => {
+            accumulate_contig_scalar::<4>(data, channels, base, weights, frame_count, acc);
+        }
+        MappingPlan::Contiguous { base, len: 2 } => {
+            accumulate_contig_scalar::<2>(data, channels, base, weights, frame_count, acc);
+        }
+        MappingPlan::Contiguous { base, len: 1 } => {
+            accumulate_contig_scalar::<1>(data, channels, base, weights, frame_count, acc);
+        }
+        MappingPlan::Contiguous { base, len } => {
             let acc_slice = &mut acc[..len];
             for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
-                let w0 = r0[n];
-                let w = w0 + alpha * (r1[n] - w0);
+                let w = weights[n];
                 let src = &frame[base..base + len];
                 for (dst, &s) in acc_slice.iter_mut().zip(src.iter()) {
                     *dst += w * s;
                 }
             }
         }
-        (MappingPlan::Contiguous { base, len }, None) => {
-            let base = *base;
-            let len = *len;
-            let acc_slice = &mut acc[..len];
+        MappingPlan::General { ref pairs, count } => {
+            let active = &pairs[..count];
             for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
-                let w = r0[n];
-                let src = &frame[base..base + len];
-                for (dst, &s) in acc_slice.iter_mut().zip(src.iter()) {
-                    *dst += w * s;
-                }
-            }
-        }
-        (MappingPlan::General { pairs, count }, Some(r1_full)) => {
-            let r1 = &r1_full[tap_start..tap_start + frame_count];
-            let active = &pairs[..*count];
-            for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
-                let w0 = r0[n];
-                let w = w0 + alpha * (r1[n] - w0);
-                for &(slot, c) in active {
-                    acc[slot] += w * frame[c];
-                }
-            }
-        }
-        (MappingPlan::General { pairs, count }, None) => {
-            let active = &pairs[..*count];
-            for (n, frame) in data.chunks_exact(channels).take(frame_count).enumerate() {
-                let w = r0[n];
+                let w = weights[n];
                 for &(slot, c) in active {
                     acc[slot] += w * frame[c];
                 }
@@ -196,6 +840,7 @@ pub struct Rejected {
 struct Stored {
     first: u64,
     end: u64,
+    non_finite_mask: u16,
     block: Box<Block>,
 }
 #[derive(Clone, Copy)]
@@ -259,6 +904,7 @@ pub struct Source {
     accepted: u64,
     recycled: u64,
     reclaimed_history: Vec<f32>,
+    reclaimed_non_finite: [u16; SINC_HALF_WIDTH],
     reclaimed_end: u64,
     reclaimed_len: usize,
 }
@@ -286,6 +932,7 @@ impl Source {
             accepted: 0,
             recycled: 0,
             reclaimed_history: vec![0.0; SINC_HALF_WIDTH * channels],
+            reclaimed_non_finite: [0; SINC_HALF_WIDTH],
             reclaimed_end: 0,
             reclaimed_len: 0,
         })
@@ -307,6 +954,7 @@ impl Source {
         self.accepted = 0;
         self.recycled = 0;
         self.reclaimed_history.fill(0.0);
+        self.reclaimed_non_finite.fill(0);
         self.reclaimed_end = 0;
         self.reclaimed_len = 0;
     }
@@ -429,12 +1077,14 @@ impl Source {
         if let Some(error) = error {
             return Err(Rejected { error, block });
         }
+        let non_finite_mask = compute_non_finite_mask(&block.data, self.channels, frames);
         self.next_frame = end.unwrap();
         self.tail |= tail;
         self.accepted += 1;
         self.blocks.push_back(Stored {
             first,
             end: self.next_frame,
+            non_finite_mask,
             block,
         });
         // No subscriber: discard that time interval and return storage now.
@@ -494,6 +1144,25 @@ impl Source {
         mapping: &[Option<usize>],
         payload: &mut [u8],
         pad_tail: bool,
+    ) -> Result<Prepared, Error> {
+        self.prepare_s24_resampled_spans_impl(
+            index,
+            spans,
+            mapping,
+            payload,
+            pad_tail,
+            runtime_avx2_fma(),
+        )
+    }
+
+    fn prepare_s24_resampled_spans_impl(
+        &self,
+        index: usize,
+        spans: &[ResampleSpan],
+        mapping: &[Option<usize>],
+        payload: &mut [u8],
+        pad_tail: bool,
+        use_avx2_fma: bool,
     ) -> Result<Prepared, Error> {
         let flow = self
             .flows
@@ -598,34 +1267,29 @@ impl Source {
             return Err(Error::SourceUnavailable);
         }
         // Validate every source and history tap before touching the destination.
+        let mapping_mask = mapping_channel_mask(mapping);
         if min_tap < oldest {
-            for frame in min_tap..oldest {
-                if let Some(hist_frame) = self.history_frame(frame) {
-                    for &channel in mapping.iter().flatten() {
-                        if !hist_frame[channel].is_finite() {
-                            return Err(Error::NonFinite);
-                        }
-                    }
-                }
-            }
+            self.validate_history_finite(min_tap, oldest, mapping_mask)?;
         }
         let check_start = min_tap.max(oldest);
-        let mut hint = 0usize;
-        for frame in check_start..=max_tap {
-            let (b, offset) = self.find_hint(frame, &mut hint)?;
-            for &channel in mapping.iter().flatten() {
-                if !b.data[offset * self.channels + channel].is_finite() {
-                    return Err(Error::NonFinite);
-                }
-            }
-        }
+        let check_start_idx = self
+            .find_block_index(check_start)
+            .ok_or(Error::SourceUnavailable)?;
+        self.validate_blocks_finite(
+            check_start_idx,
+            check_start,
+            max_tap + 1,
+            mapping,
+            mapping_mask,
+        )?;
 
         let table = sinc_table();
         let plan = MappingPlan::new(mapping);
         let mut output = 0;
-        let mut block_hint = 0usize;
+        let mut block_hint = check_start_idx;
         let history_start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
         let mut remaining_valid = valid_frames;
+        let mut blended_weights = [0.0f32; SINC_TAPS];
         for &span in spans {
             if remaining_valid == 0 {
                 break;
@@ -633,22 +1297,49 @@ impl Source {
             let span_valid = span.frames.min(remaining_valid);
             remaining_valid -= span_valid;
             if is_unity_integer_span(span) {
-                let base_frame = span.base_pos as u64;
-                for k in 0..span_valid {
-                    let frame = base_frame + ((span.base_offset + k) as u64);
-                    if block_hint >= self.blocks.len() || self.blocks[block_hint].first > frame {
-                        block_hint = 0;
+                let start_frame = (span.base_pos as u64) + (span.base_offset as u64);
+                let span_end = start_frame + (span_valid as u64);
+                let mut b_idx = self
+                    .find_block_index(start_frame)
+                    .ok_or(Error::SourceUnavailable)?;
+                block_hint = b_idx;
+                let mut frame = start_frame;
+                while frame < span_end {
+                    let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
+                    if frame < stored.first || frame >= stored.end {
+                        return Err(Error::SourceUnavailable);
                     }
-                    let (block, offset) = self.find_hint(frame, &mut block_hint)?;
-                    for &channel in mapping {
-                        let sample =
-                            channel.map_or(0.0, |c| block.data[offset * self.channels + c]);
-                        payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
-                        output += 3;
-                    }
+                    let offset = (frame - stored.first) as usize;
+                    let seg_frames = (span_end.min(stored.end) - frame) as usize;
+                    let slice = &stored.block.data
+                        [offset * self.channels..(offset + seg_frames) * self.channels];
+                    output = self.encode_s24_slice(slice, mapping, &plan, payload, output);
+                    frame += seg_frames as u64;
+                    b_idx += 1;
                 }
                 continue;
             }
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2_fma {
+                // SAFETY: caller verified AVX2+FMA support via runtime_avx2_fma().
+                output = unsafe {
+                    self.render_resampled_span_avx2(
+                        span,
+                        span_valid,
+                        oldest,
+                        history_start,
+                        table,
+                        &plan,
+                        mapping.len(),
+                        &mut blended_weights,
+                        &mut block_hint,
+                        payload,
+                        output,
+                    )?
+                };
+                continue;
+            }
+            let _ = use_avx2_fma;
             for k in 0..span_valid {
                 let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
                 let i = pos.floor() as u64;
@@ -656,16 +1347,22 @@ impl Source {
 
                 let phase_pos = t * (SINC_PHASES as f64);
                 let p_idx = phase_pos as usize;
-                let (row0, row1, alpha) = if p_idx >= SINC_PHASES {
-                    (&table[SINC_PHASES], None, 0.0f32)
+                let weights: &[f32; SINC_TAPS] = if p_idx >= SINC_PHASES {
+                    &table[SINC_PHASES]
                 } else {
                     let a = phase_pos - (p_idx as f64);
                     if a <= 1e-7 {
-                        (&table[p_idx], None, 0.0f32)
+                        &table[p_idx]
                     } else if a >= 1.0 - 1e-7 {
-                        (&table[p_idx + 1], None, 0.0f32)
+                        &table[p_idx + 1]
                     } else {
-                        (&table[p_idx], Some(&table[p_idx + 1]), a as f32)
+                        blend_weights_scalar(
+                            &table[p_idx],
+                            &table[p_idx + 1],
+                            a as f32,
+                            &mut blended_weights,
+                        );
+                        &blended_weights
                     }
                 };
 
@@ -694,14 +1391,11 @@ impl Source {
                         let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
                         let data_start = slot * self.channels;
                         let data_end = (slot + contiguous) * self.channels;
-                        accumulate_span(
+                        accumulate_span_scalar(
                             &self.reclaimed_history[data_start..data_end],
                             self.channels,
                             &plan,
-                            row0,
-                            row1,
-                            alpha,
-                            tap,
+                            &weights[tap..tap + contiguous],
                             contiguous,
                             &mut acc,
                         );
@@ -716,7 +1410,7 @@ impl Source {
                 }
 
                 if block_hint >= self.blocks.len() || self.blocks[block_hint].first > frame {
-                    block_hint = 0;
+                    block_hint = self.find_block_index(frame).unwrap_or(0);
                 }
                 while block_hint < self.blocks.len() && self.blocks[block_hint].end <= frame {
                     block_hint += 1;
@@ -728,14 +1422,11 @@ impl Source {
                     let contiguous = (end_frame.min(stored.end) - frame) as usize;
                     let data_start = offset * self.channels;
                     let data_end = (offset + contiguous) * self.channels;
-                    accumulate_span(
+                    accumulate_span_scalar(
                         &stored.block.data[data_start..data_end],
                         self.channels,
                         &plan,
-                        row0,
-                        row1,
-                        alpha,
-                        tap,
+                        &weights[tap..tap + contiguous],
                         contiguous,
                         &mut acc,
                     );
@@ -769,6 +1460,139 @@ impl Source {
             end,
             payload_bytes: bytes,
         })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn render_resampled_span_avx2(
+        &self,
+        span: ResampleSpan,
+        span_valid: usize,
+        oldest: u64,
+        history_start: u64,
+        table: &[[f32; SINC_TAPS]],
+        plan: &MappingPlan,
+        mapping_len: usize,
+        blended_weights: &mut [f32; SINC_TAPS],
+        block_hint: &mut usize,
+        payload: &mut [u8],
+        mut output: usize,
+    ) -> Result<usize, Error> {
+        for k in 0..span_valid {
+            let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
+            let i = pos.floor() as u64;
+            let t = pos - (i as f64);
+
+            let phase_pos = t * (SINC_PHASES as f64);
+            let p_idx = phase_pos as usize;
+            let weights: &[f32; SINC_TAPS] = if p_idx >= SINC_PHASES {
+                &table[SINC_PHASES]
+            } else {
+                let a = phase_pos - (p_idx as f64);
+                if a <= 1e-7 {
+                    &table[p_idx]
+                } else if a >= 1.0 - 1e-7 {
+                    &table[p_idx + 1]
+                } else {
+                    // SAFETY: inside target_feature(enable = "avx2,fma").
+                    unsafe {
+                        blend_weights_avx2(
+                            &table[p_idx],
+                            &table[p_idx + 1],
+                            a as f32,
+                            blended_weights,
+                        );
+                    }
+                    &*blended_weights
+                }
+            };
+
+            let mut acc = Avx2Acc::zero();
+            let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
+            let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
+                ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
+            } else {
+                0
+            };
+            let end_frame = i
+                .saturating_add(SINC_HALF_WIDTH as u64 + 1)
+                .min(self.next_frame);
+            let mut frame = first_frame;
+
+            if frame < oldest {
+                let hist_limit = end_frame.min(oldest);
+                if frame < history_start {
+                    let skip = (hist_limit.min(history_start) - frame) as usize;
+                    frame += skip as u64;
+                    tap += skip;
+                }
+                let avail_end = hist_limit.min(self.reclaimed_end);
+                while frame < avail_end {
+                    let slot = (frame as usize) % SINC_HALF_WIDTH;
+                    let contiguous = ((avail_end - frame) as usize).min(SINC_HALF_WIDTH - slot);
+                    let data_start = slot * self.channels;
+                    let data_end = (slot + contiguous) * self.channels;
+                    // SAFETY: inside target_feature(enable = "avx2,fma").
+                    unsafe {
+                        accumulate_span_avx2(
+                            &self.reclaimed_history[data_start..data_end],
+                            self.channels,
+                            plan,
+                            &weights[tap..tap + contiguous],
+                            tap,
+                            contiguous,
+                            &mut acc,
+                        );
+                    }
+                    frame += contiguous as u64;
+                    tap += contiguous;
+                }
+                if frame < hist_limit {
+                    let skip = (hist_limit - frame) as usize;
+                    frame += skip as u64;
+                    tap += skip;
+                }
+            }
+
+            if *block_hint >= self.blocks.len() || self.blocks[*block_hint].first > frame {
+                *block_hint = self.find_block_index(frame).unwrap_or(0);
+            }
+            while *block_hint < self.blocks.len() && self.blocks[*block_hint].end <= frame {
+                *block_hint += 1;
+            }
+            let mut b_idx = *block_hint;
+            while frame < end_frame {
+                let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
+                let offset = (frame - stored.first) as usize;
+                let contiguous = (end_frame.min(stored.end) - frame) as usize;
+                let data_start = offset * self.channels;
+                let data_end = (offset + contiguous) * self.channels;
+                // SAFETY: inside target_feature(enable = "avx2,fma").
+                unsafe {
+                    accumulate_span_avx2(
+                        &stored.block.data[data_start..data_end],
+                        self.channels,
+                        plan,
+                        &weights[tap..tap + contiguous],
+                        tap,
+                        contiguous,
+                        &mut acc,
+                    );
+                }
+                frame += contiguous as u64;
+                tap += contiguous;
+                b_idx += 1;
+            }
+
+            // SAFETY: inside target_feature(enable = "avx2,fma").
+            let reduced = unsafe { finalize_acc_avx2(plan, self.channels, &acc) };
+            for &sample in reduced.iter().take(mapping_len) {
+                payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                output += 3;
+            }
+        }
+        Ok(output)
     }
 
     fn prepare(
@@ -812,25 +1636,25 @@ impl Source {
             return Err(Error::SourceUnavailable);
         }
         // Validate the complete source range before touching the destination.
-        for frame in flow.cursor..end {
-            let (b, offset) = self.find(frame)?;
-            for &channel in mapping.iter().flatten() {
-                if !b.data[offset * self.channels + channel].is_finite() {
-                    return Err(Error::NonFinite);
-                }
-            }
-        }
+        let start_idx = self
+            .find_block_index(flow.cursor)
+            .ok_or(Error::SourceUnavailable)?;
+        let mapping_mask = mapping_channel_mask(mapping);
+        self.validate_blocks_finite(start_idx, flow.cursor, end, mapping, mapping_mask)?;
+
+        let plan = MappingPlan::new(mapping);
         let mut output = 0;
-        for frame in flow.cursor..end {
-            let (block, offset) = self.find(frame)?;
-            for &channel in mapping {
-                let sample = channel.map_or(0.0, |c| block.data[offset * self.channels + c]);
-                let value = ((sample as f64).clamp(-1.0, 1.0) * 8_388_608.0)
-                    .round()
-                    .clamp(-8_388_608.0, 8_388_607.0) as i32;
-                payload[output..output + 3].copy_from_slice(&value.to_be_bytes()[1..]);
-                output += 3;
-            }
+        let mut b_idx = start_idx;
+        let mut frame = flow.cursor;
+        while frame < end {
+            let stored = &self.blocks[b_idx];
+            let offset = (frame - stored.first) as usize;
+            let seg_frames = (end.min(stored.end) - frame) as usize;
+            let slice =
+                &stored.block.data[offset * self.channels..(offset + seg_frames) * self.channels];
+            output = self.encode_s24_slice(slice, mapping, &plan, payload, output);
+            frame += seg_frames as u64;
+            b_idx += 1;
         }
         payload[output..bytes].fill(0);
         Ok(Prepared {
@@ -874,38 +1698,114 @@ impl Source {
         self.reclaim();
     }
 
-    fn find(&self, frame: u64) -> Result<(&Block, usize), Error> {
-        self.blocks
-            .iter()
-            .find(|b| b.first <= frame && frame < b.end)
-            .map(|b| (&*b.block, (frame - b.first) as usize))
-            .ok_or(Error::SourceUnavailable)
-    }
-
     #[inline]
-    fn find_hint(&self, frame: u64, hint: &mut usize) -> Result<(&Block, usize), Error> {
-        while let Some(b) = self.blocks.get(*hint) {
-            if frame < b.first {
-                break;
+    fn find_block_index(&self, frame: u64) -> Option<usize> {
+        let (s0, s1) = self.blocks.as_slices();
+        let cmp = |b: &Stored| {
+            if b.end <= frame {
+                std::cmp::Ordering::Less
+            } else if frame < b.first {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
             }
-            if frame < b.end {
-                return Ok((&*b.block, (frame - b.first) as usize));
-            }
-            *hint += 1;
+        };
+        if let Some(last0) = s0.last()
+            && frame < last0.end
+        {
+            return s0.binary_search_by(cmp).ok();
         }
-        self.find(frame)
+        s1.binary_search_by(cmp).ok().map(|idx| s0.len() + idx)
     }
 
     #[inline]
-    fn history_frame(&self, frame: u64) -> Option<&[f32]> {
-        let start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
-        if frame >= start && frame < self.reclaimed_end {
+    fn validate_history_finite(
+        &self,
+        start_frame: u64,
+        end_frame: u64,
+        mapping_mask: u16,
+    ) -> Result<(), Error> {
+        let history_start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
+        let from = start_frame.max(history_start);
+        let to = end_frame.min(self.reclaimed_end);
+        let mut frame = from;
+        while frame < to {
             let slot = (frame as usize) % SINC_HALF_WIDTH;
-            let offset = slot * self.channels;
-            Some(&self.reclaimed_history[offset..offset + self.channels])
-        } else {
-            None
+            let contiguous = ((to - frame) as usize).min(SINC_HALF_WIDTH - slot);
+            for &mask in &self.reclaimed_non_finite[slot..slot + contiguous] {
+                if (mask & mapping_mask) != 0 {
+                    return Err(Error::NonFinite);
+                }
+            }
+            frame += contiguous as u64;
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn validate_blocks_finite(
+        &self,
+        start_idx: usize,
+        start_frame: u64,
+        end_frame: u64,
+        mapping: &[Option<usize>],
+        mapping_mask: u16,
+    ) -> Result<(), Error> {
+        let mut frame = start_frame;
+        let mut b_idx = start_idx;
+        while frame < end_frame {
+            let stored = self.blocks.get(b_idx).ok_or(Error::SourceUnavailable)?;
+            if frame < stored.first || frame >= stored.end {
+                return Err(Error::SourceUnavailable);
+            }
+            let seg_end = end_frame.min(stored.end);
+            if (stored.non_finite_mask & mapping_mask) != 0 {
+                let offset_start = (frame - stored.first) as usize;
+                let offset_end = (seg_end - stored.first) as usize;
+                for offset in offset_start..offset_end {
+                    let base = offset * self.channels;
+                    for &channel in mapping.iter().flatten() {
+                        if !stored.block.data[base + channel].is_finite() {
+                            return Err(Error::NonFinite);
+                        }
+                    }
+                }
+            }
+            frame = seg_end;
+            b_idx += 1;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn encode_s24_slice(
+        &self,
+        slice: &[f32],
+        mapping: &[Option<usize>],
+        plan: &MappingPlan,
+        payload: &mut [u8],
+        mut output: usize,
+    ) -> usize {
+        match *plan {
+            MappingPlan::Contiguous { base, len } => {
+                for frame in slice.chunks_exact(self.channels) {
+                    for &sample in &frame[base..base + len] {
+                        payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                        output += 3;
+                    }
+                }
+            }
+            MappingPlan::General { .. } => {
+                for frame in slice.chunks_exact(self.channels) {
+                    for &channel in mapping {
+                        let sample = channel.map_or(0.0, |c| frame[c]);
+                        payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                        output += 3;
+                    }
+                }
+            }
+        }
+        output
     }
 
     fn save_reclaimed_tail(&mut self, stored: &Stored) {
@@ -933,6 +1833,20 @@ impl Source {
             let dst_end = (slot + chunk) * self.channels;
             self.reclaimed_history[dst_start..dst_end]
                 .copy_from_slice(&stored.block.data[src_start..src_end]);
+            if stored.non_finite_mask == 0 {
+                self.reclaimed_non_finite[slot..slot + chunk].fill(0);
+            } else {
+                for f_off in 0..chunk {
+                    let frame_base = src_start + f_off * self.channels;
+                    let mut mask = 0u16;
+                    for c in 0..self.channels {
+                        if !stored.block.data[frame_base + c].is_finite() {
+                            mask |= 1u16 << c;
+                        }
+                    }
+                    self.reclaimed_non_finite[slot + f_off] = mask;
+                }
+            }
             frame += chunk as u64;
             remaining -= chunk;
         }
@@ -1681,5 +2595,597 @@ mod tests {
 
         assert_eq!(multi_out_2, single_out);
         assert_eq!(s.cursor(f_multi).unwrap(), s.cursor(f_single).unwrap());
+    }
+
+    #[test]
+    fn non_finite_parity_mapped_unmapped_partial_block_and_history() {
+        let (tx, rx) = sync_channel(16);
+        let mut s = Source::new(4, 8).unwrap();
+        let f = s.add_flow(0).unwrap();
+
+        // Block 0 (frames 0..64):
+        // - frame 10 ch 0 = NaN (will be older than H-1=47 when reading at 64.25 -> outside tap window)
+        // - frame 30 ch 2 = +inf (inside reclaimed_history tap window, unmapped for [0, 1], mapped for [2, 3])
+        // - frame 50 ch 1 = NaN (inside reclaimed_history tap window, mapped for [0, 1])
+        let mut blk0 = vec![0.1f32; 64 * 4];
+        blk0[10 * 4] = f32::NAN;
+        blk0[30 * 4 + 2] = f32::INFINITY;
+        blk0[50 * 4 + 1] = f32::NAN;
+        push(&mut s, 0, 64, block(4, blk0, &tx));
+
+        // Block 1 (frames 64..192):
+        // - frame 180 ch 0 = -inf (outside tap window for pos=64.25, 4 frames -> max_tap = 67 + 48 = 115)
+        // - frame 70 ch 3 = NaN (inside tap window, unmapped for [0, 1], mapped for [2, 3])
+        let mut blk1 = vec![0.2f32; 128 * 4];
+        blk1[(180 - 64) * 4] = f32::NEG_INFINITY;
+        blk1[(70 - 64) * 4 + 3] = f32::NAN;
+        push(&mut s, 64, 128, block(4, blk1, &tx));
+
+        // Reclaim block 0 into reclaimed_history by seeking to 64.
+        s.seek(f, 64).unwrap();
+        assert!(rx.try_recv().is_ok());
+
+        // 1. Mapped channel 1 has NaN in reclaimed_history at frame 50 (in window 17..=115) -> NonFinite.
+        let mut out = [0xaa; 4 * 2 * 3];
+        assert_eq!(
+            s.prepare_s24_resampled(f, 64.25, 1.0, 4, &[Some(0), Some(1)], &mut out, false)
+                .err(),
+            Some(Error::NonFinite)
+        );
+        assert_eq!(out, [0xaa; 4 * 2 * 3]);
+
+        // 2. Mapping only channel 0:
+        //    - frame 10 ch 0 NaN is outside reclaimed_history (only 16..64 retained)
+        //    - frame 50 ch 1 NaN and frame 30 ch 2 inf are unmapped
+        //    - frame 70 ch 3 NaN is unmapped
+        //    - frame 180 ch 0 -inf is in blk1 but outside active tap window (17..=115)
+        //    => MUST succeed!
+        let mut out_ch0 = [0u8; 4 * 3];
+        assert!(
+            s.prepare_s24_resampled(f, 64.25, 1.0, 4, &[Some(0)], &mut out_ch0, false)
+                .is_ok()
+        );
+
+        // 3. Unity-rate prepare at frame 64 for 4 frames (64..68):
+        //    - blk1 has ch 0 = -inf at frame 180 (outside 64..68) and ch 3 = NaN at frame 70 (outside 64..68)
+        //    => MUST succeed for all channels!
+        let mut out_unity = [0u8; 4 * 4 * 3];
+        assert!(
+            s.prepare_s24(f, 4, &[Some(0), Some(1), Some(2), Some(3)], &mut out_unity)
+                .is_ok()
+        );
+
+        // 4. Unity-rate prepare covering frame 70 (64..72):
+        //    - ch 3 is NaN at frame 70 -> [0, 1] succeeds, [2, 3] fails with NonFinite without touching payload.
+        let mut out_u01 = [0u8; 8 * 2 * 3];
+        assert!(
+            s.prepare_s24(f, 8, &[Some(0), Some(1)], &mut out_u01)
+                .is_ok()
+        );
+        let mut out_u23 = [0x55; 8 * 2 * 3];
+        assert_eq!(
+            s.prepare_s24(f, 8, &[Some(2), Some(3)], &mut out_u23).err(),
+            Some(Error::NonFinite)
+        );
+        assert_eq!(out_u23, [0x55; 8 * 2 * 3]);
+
+        // 5. Overwriting reclaimed_history with finite blocks clears previous non-finite slot masks.
+        push(&mut s, 192, 128, block(4, vec![0.25; 128 * 4], &tx));
+        push(&mut s, 320, 128, block(4, vec![0.25; 128 * 4], &tx));
+        s.seek(f, 320).unwrap();
+        let mut out_clean = [0u8; 4 * 4 * 3];
+        assert!(
+            s.prepare_s24_resampled(
+                f,
+                320.25,
+                1.0,
+                4,
+                &[Some(0), Some(1), Some(2), Some(3)],
+                &mut out_clean,
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn avx2_fma_matches_scalar_fallback_across_channels_and_mappings() {
+        let decode_i32 = |b: &[u8]| -> i32 {
+            ((b[0] as i32) << 24 | (b[1] as i32) << 16 | (b[2] as i32) << 8) >> 8
+        };
+
+        let cases: &[(usize, &[Option<usize>])] = &[
+            (2, &[Some(0), Some(1)]),
+            (2, &[Some(1), None, Some(0)]),
+            (4, &[Some(0), Some(1), Some(2), Some(3)]),
+            (
+                8,
+                &[
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ],
+            ),
+            (8, &[Some(2), Some(3), Some(4), Some(5)]),
+            (8, &[Some(7), None, Some(3), Some(0), Some(5)]),
+            (
+                12,
+                &[
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ],
+            ),
+            (12, &[Some(8), Some(9), Some(10), Some(11)]),
+            (12, &[Some(11), Some(0), None, Some(6), Some(2), Some(9)]),
+            (
+                16,
+                &[
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ],
+            ),
+            (
+                16,
+                &[
+                    Some(8),
+                    Some(9),
+                    Some(10),
+                    Some(11),
+                    Some(12),
+                    Some(13),
+                    Some(14),
+                    Some(15),
+                ],
+            ),
+            (16, &[Some(4), Some(5), Some(6), Some(7)]),
+            (
+                16,
+                &[
+                    Some(15),
+                    None,
+                    Some(8),
+                    Some(1),
+                    Some(12),
+                    Some(3),
+                    Some(6),
+                    None,
+                ],
+            ),
+        ];
+
+        for &(channels, mapping) in cases {
+            let (tx, rx) = sync_channel(64);
+            let mut s = Source::new(channels, 32).unwrap();
+            let f = s.add_flow(0).unwrap();
+
+            // Push 8 blocks of 64 frames each (512 frames total) with distinct per-channel waves.
+            for b in 0..8usize {
+                let mut data = Vec::with_capacity(64 * channels);
+                for k in 0..64usize {
+                    let frame_idx = b * 64 + k;
+                    for c in 0..channels {
+                        let freq = 400.0 + (c as f64) * 317.0;
+                        let v = (2.0 * std::f64::consts::PI * freq * (frame_idx as f64) / 48_000.0)
+                            .sin() as f32
+                            * 0.5;
+                        data.push(v);
+                    }
+                }
+                push(&mut s, (b * 64) as u64, 64, block(channels, data, &tx));
+            }
+            // Seek to 128 so first 2 blocks are reclaimed into history ring.
+            s.seek(f, 128).unwrap();
+            while rx.try_recv().is_ok() {}
+
+            let frames = 48usize;
+            let bytes = frames * mapping.len() * 3;
+            let spans = [ResampleSpan {
+                base_pos: 128.37,
+                base_offset: 0,
+                step: 1.0 + 100e-6,
+                frames,
+            }];
+
+            let mut out_scalar = vec![0u8; bytes];
+            let mut out_simd = vec![0u8; bytes];
+            s.prepare_s24_resampled_spans_impl(f, &spans, mapping, &mut out_scalar, false, false)
+                .unwrap();
+            s.prepare_s24_resampled_spans_impl(
+                f,
+                &spans,
+                mapping,
+                &mut out_simd,
+                false,
+                runtime_avx2_fma(),
+            )
+            .unwrap();
+
+            let mut max_lsb = 0i32;
+            for i in 0..(frames * mapping.len()) {
+                let a = decode_i32(&out_scalar[i * 3..i * 3 + 3]);
+                let b = decode_i32(&out_simd[i * 3..i * 3 + 3]);
+                let diff = (a - b).abs();
+                max_lsb = max_lsb.max(diff);
+            }
+            let max_norm_err = (max_lsb as f64) / 8_388_608.0;
+            assert!(
+                max_lsb <= 3 && max_norm_err < 1e-6,
+                "channels={channels} mapping={mapping:?}: max_lsb={max_lsb} ({max_norm_err:.3e})"
+            );
+
+            // Also verify unity-rate prepare produces 0 differing bytes against reference quantization.
+            let mut out_unity = vec![0u8; bytes];
+            s.prepare_s24(f, frames, mapping, &mut out_unity).unwrap();
+            let mut ref_unity = Vec::with_capacity(bytes);
+            for k in 0..frames {
+                let frame_idx = 128 + k;
+                for &ch in mapping {
+                    let sample = ch.map_or(0.0f32, |c| {
+                        let freq = 400.0 + (c as f64) * 317.0;
+                        (2.0 * std::f64::consts::PI * freq * (frame_idx as f64) / 48_000.0).sin()
+                            as f32
+                            * 0.5
+                    });
+                    ref_unity.extend_from_slice(&quantize_s24(sample));
+                }
+            }
+            assert_eq!(
+                out_unity, ref_unity,
+                "unity prepare mismatch for channels={channels} mapping={mapping:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resampled_prepare_multichannel_retry_is_bit_identical_after_history_reclamation() {
+        // Exact reviewer regression case: 8-channel identity map, uncommitted packet retried
+        // after another flow advances and reclaims blocks into the 48-frame history ring.
+        {
+            let (tx, rx) = sync_channel(16);
+            let mut s = Source::new(8, 8).unwrap();
+            let flow_a = s.add_flow(0).unwrap();
+            let flow_b = s.add_flow(0).unwrap();
+
+            for blk_idx in 0..8usize {
+                let mut data = Vec::with_capacity(128 * 8);
+                for k in 0..128usize {
+                    let frame = blk_idx * 128 + k;
+                    for ch in 0..8usize {
+                        let sample = 0.5f32
+                            * (std::f64::consts::TAU
+                                * (frame as f64)
+                                * (400.0 + (ch as f64) * 317.0)
+                                / 48_000.0)
+                                .sin() as f32;
+                        data.push(sample);
+                    }
+                }
+                push(&mut s, (blk_idx * 128) as u64, 128, block(8, data, &tx));
+            }
+
+            let mapping: [Option<usize>; 8] = [
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+            ];
+            s.seek(flow_a, 256).unwrap();
+            assert!(rx.try_recv().is_err());
+
+            let mut payload_before = [0u8; 48 * 8 * 3];
+            let p1 = s
+                .prepare_s24_resampled(
+                    flow_a,
+                    256.37,
+                    1.0 + 100e-6,
+                    48,
+                    &mapping,
+                    &mut payload_before,
+                    false,
+                )
+                .unwrap();
+
+            // Advance flow B to 256 to reclaim blocks 0..256 into reclaimed_history.
+            s.seek(flow_b, 256).unwrap();
+            assert!(rx.try_recv().is_ok());
+            assert!(rx.try_recv().is_ok());
+            assert!(rx.try_recv().is_err());
+
+            let mut payload_after = [0u8; 48 * 8 * 3];
+            let p2 = s
+                .prepare_s24_resampled(
+                    flow_a,
+                    256.37,
+                    1.0 + 100e-6,
+                    48,
+                    &mapping,
+                    &mut payload_after,
+                    false,
+                )
+                .unwrap();
+
+            assert_eq!(
+                payload_before, payload_after,
+                "uncommitted 8-channel retry payload must stay bit-identical after history reclamation"
+            );
+            // The first prepared packet remains committable; the second becomes stale afterwards.
+            s.commit(p1).unwrap();
+            assert_eq!(s.commit(p2), Err(Error::StalePacket));
+        }
+
+        // Verify the same uncommitted retry-after-reclamation invariant across all specialized
+        // AVX2/FMA and general channel widths (2ch, 4ch, strided 4ch/8ch, general).
+        let cases: &[(usize, &[Option<usize>])] = &[
+            (2, &[Some(0), Some(1)]),
+            (4, &[Some(0), Some(1), Some(2), Some(3)]),
+            (8, &[Some(2), Some(3), Some(4), Some(5)]),
+            (
+                12,
+                &[
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ],
+            ),
+            (
+                16,
+                &[
+                    Some(8),
+                    Some(9),
+                    Some(10),
+                    Some(11),
+                    Some(12),
+                    Some(13),
+                    Some(14),
+                    Some(15),
+                ],
+            ),
+            (16, &[Some(15), None, Some(8), Some(1), Some(12), Some(3)]),
+        ];
+        for &(channels, mapping) in cases {
+            let (tx, rx) = sync_channel(16);
+            let mut s = Source::new(channels, 8).unwrap();
+            let flow_a = s.add_flow(0).unwrap();
+            let flow_b = s.add_flow(0).unwrap();
+            for blk_idx in 0..8usize {
+                let mut data = Vec::with_capacity(128 * channels);
+                for k in 0..128usize {
+                    let frame = blk_idx * 128 + k;
+                    for ch in 0..channels {
+                        let sample = 0.5f32
+                            * (std::f64::consts::TAU
+                                * (frame as f64)
+                                * (400.0 + (ch as f64) * 317.0)
+                                / 48_000.0)
+                                .sin() as f32;
+                        data.push(sample);
+                    }
+                }
+                push(
+                    &mut s,
+                    (blk_idx * 128) as u64,
+                    128,
+                    block(channels, data, &tx),
+                );
+            }
+            s.seek(flow_a, 256).unwrap();
+            let bytes = 48 * mapping.len() * 3;
+            let mut before = vec![0u8; bytes];
+            let p1 = s
+                .prepare_s24_resampled(
+                    flow_a,
+                    256.37,
+                    1.0 + 100e-6,
+                    48,
+                    mapping,
+                    &mut before,
+                    false,
+                )
+                .unwrap();
+            s.seek(flow_b, 256).unwrap();
+            while rx.try_recv().is_ok() {}
+            let mut after = vec![0u8; bytes];
+            let p2 = s
+                .prepare_s24_resampled(flow_a, 256.37, 1.0 + 100e-6, 48, mapping, &mut after, false)
+                .unwrap();
+            assert_eq!(
+                before, after,
+                "uncommitted retry mismatch after reclamation for channels={channels} mapping={mapping:?}"
+            );
+            s.commit(p1).unwrap();
+            assert_eq!(s.commit(p2), Err(Error::StalePacket));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_asrc_and_unity_prepare() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const CHANNELS: usize = 16;
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 48;
+        const STEP: f64 = 1.0 + 100e-6;
+        const ITERS: usize = 4_000;
+
+        let make_block_data = |base_frame: usize| -> Vec<f32> {
+            let mut data = Vec::with_capacity(BLOCK_FRAMES * CHANNELS);
+            for k in 0..BLOCK_FRAMES {
+                let f = base_frame + k;
+                for c in 0..CHANNELS {
+                    let freq = 500.0 + (c as f64) * 250.0;
+                    data.push(
+                        (2.0 * std::f64::consts::PI * freq * (f as f64) / 48_000.0).sin() as f32
+                            * 0.5,
+                    );
+                }
+            }
+            data
+        };
+
+        let map_lo: [Option<usize>; 8] = [
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+        ];
+        let map_hi: [Option<usize>; 8] = [
+            Some(8),
+            Some(9),
+            Some(10),
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(14),
+            Some(15),
+        ];
+
+        for &flow_count in &[2usize, 4usize] {
+            let (tx, _rx) = sync_channel(64);
+            let mut s = Source::new(CHANNELS, 32).unwrap();
+            let mut flows = Vec::new();
+            for _ in 0..flow_count {
+                flows.push(s.add_flow(0).unwrap());
+            }
+            for b in 0..4usize {
+                push(
+                    &mut s,
+                    (b * BLOCK_FRAMES) as u64,
+                    BLOCK_FRAMES,
+                    block(CHANNELS, make_block_data(b * BLOCK_FRAMES), &tx),
+                );
+            }
+            for &fl in &flows {
+                s.seek(fl, BLOCK_FRAMES as u64).unwrap();
+            }
+
+            let mut payload = [0u8; FPP * 8 * 3];
+            let spans = [ResampleSpan {
+                base_pos: (BLOCK_FRAMES as f64) + 0.37,
+                base_offset: 0,
+                step: STEP,
+                frames: FPP,
+            }];
+
+            // Warmup
+            for _ in 0..200 {
+                for (idx, &fl) in flows.iter().enumerate() {
+                    let m = if idx % 2 == 0 { &map_lo } else { &map_hi };
+                    let p = s
+                        .prepare_s24_resampled_spans_impl(
+                            fl,
+                            &spans,
+                            m,
+                            &mut payload,
+                            false,
+                            runtime_avx2_fma(),
+                        )
+                        .unwrap();
+                    black_box(p.payload_bytes);
+                }
+            }
+
+            let t0 = Instant::now();
+            for _ in 0..ITERS {
+                for (idx, &fl) in flows.iter().enumerate() {
+                    let m = if idx % 2 == 0 { &map_lo } else { &map_hi };
+                    let p = s
+                        .prepare_s24_resampled_spans_impl(fl, &spans, m, &mut payload, false, false)
+                        .unwrap();
+                    black_box(p.payload_bytes);
+                }
+            }
+            let scalar_us = t0.elapsed().as_secs_f64() * 1e6 / (ITERS as f64);
+
+            let t1 = Instant::now();
+            for _ in 0..ITERS {
+                for (idx, &fl) in flows.iter().enumerate() {
+                    let m = if idx % 2 == 0 { &map_lo } else { &map_hi };
+                    let p = s
+                        .prepare_s24_resampled_spans_impl(
+                            fl,
+                            &spans,
+                            m,
+                            &mut payload,
+                            false,
+                            runtime_avx2_fma(),
+                        )
+                        .unwrap();
+                    black_box(p.payload_bytes);
+                }
+            }
+            let avx2_us = t1.elapsed().as_secs_f64() * 1e6 / (ITERS as f64);
+
+            println!(
+                "ASRC 16ch ({flow_count}x8ch, 48fpp): scalar_opt={scalar_us:.2} us/pkt, avx2_fma={avx2_us:.2} us/pkt, simd_vs_opt_scalar={:.2}x",
+                scalar_us / avx2_us
+            );
+        }
+
+        for &depth in &[8usize, 16usize, 32usize] {
+            let (tx, _rx) = sync_channel(64);
+            let mut s = Source::new(CHANNELS, 64).unwrap();
+            let _lagging = s.add_flow(0).unwrap();
+            let f0 = s.add_flow(0).unwrap();
+            let f1 = s.add_flow(0).unwrap();
+            for b in 0..depth {
+                push(
+                    &mut s,
+                    (b * BLOCK_FRAMES) as u64,
+                    BLOCK_FRAMES,
+                    block(CHANNELS, make_block_data(b * BLOCK_FRAMES), &tx),
+                );
+            }
+            // Place active flows near the tail of the queue to stress worst-case lookup.
+            let target_frame = ((depth - 1) * BLOCK_FRAMES) as u64;
+            s.seek(f0, target_frame).unwrap();
+            s.seek(f1, target_frame).unwrap();
+            let mut payload = [0u8; FPP * 8 * 3];
+
+            for _ in 0..500 {
+                let p0 = s.prepare_s24(f0, FPP, &map_lo, &mut payload).unwrap();
+                let p1 = s.prepare_s24(f1, FPP, &map_hi, &mut payload).unwrap();
+                black_box((p0.payload_bytes, p1.payload_bytes));
+            }
+            let t0 = Instant::now();
+            for _ in 0..20_000 {
+                let p0 = s.prepare_s24(f0, FPP, &map_lo, &mut payload).unwrap();
+                let p1 = s.prepare_s24(f1, FPP, &map_hi, &mut payload).unwrap();
+                black_box((p0.payload_bytes, p1.payload_bytes));
+            }
+            let unity_us = t0.elapsed().as_secs_f64() * 1e6 / 20_000.0;
+            println!("Unity 16ch (2x8ch, 48fpp, depth={depth}): {unity_us:.2} us/pkt");
+        }
     }
 }
