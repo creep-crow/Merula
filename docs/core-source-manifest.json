@@ -1096,8 +1096,8 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "39b3eb6350c68c952dc43b3a5043ab3f5a5ec7b202c1f886183acd68beba0a1d",
-      "bytes": 381358
+      "sha256": "4226a0356d59ca6b036bd0663a93c128662c944de6a066a976fa2c315dc4dc9c",
+      "bytes": 439999
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -1183,8 +1183,8 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "911521af48f68ee03e5cb3c67c1549dd5357cf324b578b60cc74b9e159bfdff8",
-      "bytes": 246846
+      "sha256": "024cb8967b774bb8636ee275986e36a33d84d23565ef57284a66cf82929f1c0b",
+      "bytes": 260749
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -4973,8 +4973,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a7d29349960f4b6f845a9566eec071a6a5a1fe9e24a5f4e7b895549fc961a0aa",
-      "bytes": 223882
+      "sha256": "64b0acdc2dad49609a2489d5c85436f3c2f630b1329a0cd09bea58a162201587",
+      "bytes": 253127
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -5239,8 +5239,8 @@
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback_tests.zig",
       "sourceSha256": "656d9edeb76718adf6e248cdde8962aa20bb6d1ddbff014432b367d57c933ea2",
-      "sha256": "86028c8ef9a63647c8b28fd54011dddc303c21a4f814158b8b744ea39aac9ac8",
-      "bytes": 68688
+      "sha256": "ea575aa9bbe6da4eae2d63e7d44b7bbf64a4c27383e2830b3e237884817838c9",
+      "bytes": 76169
     },
     {
       "path": "modules/zig-scheduler/dsp_probe_client.zig",

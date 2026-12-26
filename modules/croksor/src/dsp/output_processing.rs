@@ -9131,6 +9131,33 @@ impl Processor {
         let test_signal_running = self.test_gen.is_active_or_ramping();
         let settled = self.is_settled() && !test_signal_running;
         if self.config.bypass != 0 && self.bypass_mix == 1.0 && !test_signal_running {
+            if self.conv_mix == 0.0 && self.target_conv_mix == 0.0 && self.conv_pending_retire {
+                if let Some(live_conv) = self.live_conv.as_ref() {
+                    if let Some(old_bank) = self.conv.take() {
+                        live_conv.retire(old_bank);
+                    }
+                    if let Some(prev_bank) = self.conv_prev.take() {
+                        live_conv.retire(prev_bank);
+                    }
+                } else {
+                    self.conv = None;
+                    self.conv_prev = None;
+                }
+                self.conv_xfade_left = 0;
+                self.conv_dirty = false;
+                self.conv_pending_retire = false;
+            } else if self.conv_dirty {
+                if let Some(bank) = self.conv.as_mut() {
+                    bank.reset();
+                }
+                if let Some(prev_bank) = self.conv_prev.take()
+                    && let Some(live_conv) = self.live_conv.as_ref()
+                {
+                    live_conv.retire(prev_bank);
+                }
+                self.conv_xfade_left = 0;
+                self.conv_dirty = false;
+            }
             if self.live.is_some() && frames > 0 {
                 let requested = if self.meter.is_some() {
                     crate::limiter_control::gain()
@@ -11067,5 +11094,163 @@ mod test_signal_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_signal_with_loaded_ir_eq_change_and_bypass_without_leak() {
+        const CHANNELS: usize = 12;
+        const TARGET_CH: usize = 2;
+
+        // Multi-tap IR: inverted direct tap (-0.5) plus delayed echo at tap 512 (+0.25).
+        let mut ir = vec![0.0_f32; 513];
+        ir[0] = -0.5;
+        ir[512] = 0.25;
+        let bank_a = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir.as_slice()); CHANNELS],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let bank_a_repeat = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir.as_slice()); CHANNELS],
+            true,
+            0.0,
+        )
+        .unwrap();
+
+        let mut cfg = Config {
+            channels: CHANNELS as u32,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.5,
+            release_ms: 40.0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg).unwrap();
+        let live = proc.attach_live_control();
+        let live_conv = proc.attach_live_convolution();
+        let test_ctrl = proc.attach_test_signal_control();
+        live_conv.publish(Some(Box::new(bank_a))).unwrap();
+
+        // Warm convolution mix to 1.0 on silence.
+        let mut warm = vec![0.0_f32; 512 * CHANNELS];
+        proc.process(&mut warm).unwrap();
+
+        // 1) Start 1 kHz -20 dBFS sine test tone on channel 2 with loaded IR, then stop cleanly.
+        let sine_20db = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: TARGET_CH as u32,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0, // 0.1 linear peak
+            ..TestSignalConfig::default()
+        };
+        test_ctrl.publish(sine_20db).unwrap();
+
+        let mut active_buf = vec![0.0_f32; 2400 * CHANNELS];
+        proc.process(&mut active_buf).unwrap();
+        let baseline_peak = peak_of_channel(&active_buf[1400 * CHANNELS..], CHANNELS, TARGET_CH);
+        assert!(
+            baseline_peak > 0.03 && baseline_peak < 0.09,
+            "convolved -20 dBFS sine should be shaped by multi-tap IR, got peak={baseline_peak}"
+        );
+        for ch in 0..CHANNELS {
+            if ch != TARGET_CH {
+                assert!(
+                    peak_of_channel(&active_buf, CHANNELS, ch) < 1e-6,
+                    "non-target channel {ch} must remain silent while testing ch {TARGET_CH}"
+                );
+            }
+        }
+
+        // Stop test tone and confirm smooth ramp to silence including IR tail.
+        test_ctrl.publish(TestSignalConfig::default()).unwrap();
+        let mut stop_buf = vec![0.0_f32; 3000 * CHANNELS];
+        proc.process(&mut stop_buf).unwrap();
+        for ch in 0..CHANNELS {
+            assert!(
+                peak_of_channel(&stop_buf[2000 * CHANNELS..], CHANNELS, ch) < 1e-6,
+                "stopped test tone + IR tail must settle to silence on ch {ch}"
+            );
+        }
+
+        // 2) Restart test tone and change EQ (+6 dB peak at 1 kHz) live while playing with unchanged IR.
+        test_ctrl.publish(sine_20db).unwrap();
+        let mut restart_buf = vec![0.0_f32; 2400 * CHANNELS];
+        proc.process(&mut restart_buf).unwrap();
+        let pre_eq_peak = peak_of_channel(&restart_buf[1400 * CHANNELS..], CHANNELS, TARGET_CH);
+
+        cfg.eq_enabled = 1;
+        cfg.eq_global_count = 1;
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+        };
+        live.publish(cfg).unwrap();
+        live_conv.publish(Some(Box::new(bank_a_repeat))).unwrap();
+
+        let mut eq_buf = vec![0.0_f32; 2400 * CHANNELS];
+        proc.process(&mut eq_buf).unwrap();
+        let post_eq_peak = peak_of_channel(&eq_buf[1400 * CHANNELS..], CHANNELS, TARGET_CH);
+        assert!(
+            post_eq_peak > pre_eq_peak * 1.6 && post_eq_peak <= 0.5 + 1e-3,
+            "live +6 dB EQ boost while playing with loaded IR should raise peak from {pre_eq_peak} to ~2x, got {post_eq_peak}"
+        );
+        for ch in 0..CHANNELS {
+            if ch != TARGET_CH {
+                assert!(
+                    peak_of_channel(&eq_buf, CHANNELS, ch) < 1e-6,
+                    "EQ change while playing must not leak to non-target ch {ch}"
+                );
+            }
+        }
+
+        // 3) Switch into bypass mid-tone with loaded multi-tap IR + EQ:
+        //    no generated signal leaks in bypass, dry program audio is bit-exact,
+        //    and exiting bypass later neither restarts the tone nor leaks a stale IR echo tail.
+        cfg.bypass = 1;
+        live.publish(cfg).unwrap();
+        let mut bypass_enter = vec![0.0_f32; 2400 * CHANNELS];
+        proc.process(&mut bypass_enter).unwrap();
+        assert!(
+            peak_of_channel(&bypass_enter, CHANNELS, TARGET_CH) <= 0.5 + 1e-3,
+            "entering bypass mid-tone with IR + EQ must stay within ceiling"
+        );
+        for ch in 0..CHANNELS {
+            assert!(
+                peak_of_channel(&bypass_enter[1200 * CHANNELS..], CHANNELS, ch) < 1e-6,
+                "bypassed output must not leak generated signal on ch {ch}"
+            );
+        }
+
+        let mut dry_program = vec![0.37_f32; 512 * CHANNELS];
+        let expected_dry = dry_program.clone();
+        proc.process(&mut dry_program).unwrap();
+        assert_eq!(
+            dry_program, expected_dry,
+            "program audio must remain bit-exact under bypass after stopping tone"
+        );
+
+        // Settle warmed EQ to silence while still in bypass, then exit bypass:
+        // must neither restart the tone nor leak any stale test-tone IR echo tail.
+        let mut quiet_bypass = vec![0.0_f32; 1200 * CHANNELS];
+        proc.process(&mut quiet_bypass).unwrap();
+        cfg.bypass = 0;
+        live.publish(cfg).unwrap();
+        let mut exit_silence = vec![0.0_f32; 2400 * CHANNELS];
+        proc.process(&mut exit_silence).unwrap();
+        for ch in 0..CHANNELS {
+            assert!(
+                peak_of_channel(&exit_silence, CHANNELS, ch) < 1e-6,
+                "exiting bypass must not restart tone or leak stale test-tone IR tail on ch {ch}"
+            );
+        }
+        live_conv.reclaim_retired();
     }
 }

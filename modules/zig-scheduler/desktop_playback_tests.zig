@@ -1423,3 +1423,179 @@ test "live DSP reload preserves loaded IR on transient Solo and Clear when WAV i
     try std.testing.expectEqual(@as(f64, 0.8), p0.last_master);
     try std.testing.expectEqual(@as(f64, 0.8), p1.last_master);
 }
+
+test "live DSP reload failure with bypass and missing WAV leaves pipelines unchanged and does not mark test tone stopped" {
+    const op = @import("output_processing.zig");
+    const MockPipeline = struct {
+        pub const ConvolutionSnapshot = struct {
+            enabled: bool,
+            global_file: ?[]const u8,
+            pub fn deinit(_: *ConvolutionSnapshot) void {}
+        };
+        pub const PreparedLiveReload = struct {
+            owner: *Self,
+            dsp: op.Config,
+            conv_enabled: bool,
+            conv_file: ?[]const u8,
+            has_conv: bool,
+            pub fn commit(self: *PreparedLiveReload) !void {
+                self.owner.dsp_updates += 1;
+                self.owner.last_bypass = self.dsp.bypass;
+                self.owner.last_eq_enabled = self.dsp.eq_enabled;
+                if (self.has_conv) {
+                    self.owner.conv_updates += 1;
+                    self.owner.conv_enabled = self.conv_enabled;
+                    self.owner.last_global_file = self.conv_file;
+                }
+            }
+            pub fn discard(self: *PreparedLiveReload) void {
+                self.owner.discards += 1;
+            }
+        };
+        const Self = @This();
+        dsp_updates: usize = 0,
+        conv_updates: usize = 0,
+        discards: usize = 0,
+        test_signal_stops: usize = 0,
+        last_bypass: bool = false,
+        last_eq_enabled: bool = false,
+        conv_enabled: bool = true,
+        last_global_file: ?[]const u8 = "C:/room/active.wav",
+        missing_file: ?[]const u8 = null,
+        fail_prepare: bool = false,
+
+        pub fn loadConvolutionSnapshot(self: *Self, conv: live_dp.ConvolutionConfig, _: []const []const u8) !ConvolutionSnapshot {
+            if (conv.enabled) {
+                if (conv.globalFile) |gf| {
+                    if (self.missing_file) |mf| {
+                        if (std.mem.eql(u8, gf, mf)) return error.ConvolutionFileReadFailed;
+                    }
+                }
+            }
+            return .{ .enabled = conv.enabled, .global_file = conv.globalFile };
+        }
+        pub fn prepareLiveReload(self: *Self, dsp: op.Config, snapshot: ?*const ConvolutionSnapshot) !PreparedLiveReload {
+            if (self.fail_prepare) return error.OutputDspUpdate;
+            return .{
+                .owner = self,
+                .dsp = dsp,
+                .conv_enabled = if (snapshot) |s| s.enabled else false,
+                .conv_file = if (snapshot) |s| s.global_file else null,
+                .has_conv = snapshot != null,
+            };
+        }
+        pub fn setTestSignal(self: *Self, cfg: op.TestSignalConfig) !void {
+            if (cfg.active == 0) self.test_signal_stops += 1;
+        }
+    };
+
+    const labels = [_][]const u8{ "L", "R" };
+    var p0 = MockPipeline{ .missing_file = "C:/room/missing.wav" };
+    var p1 = MockPipeline{};
+    var pipelines = [_]?*MockPipeline{ &p0, &p1 };
+
+    // Simulate host.zig live reload + bypass-triggered test-signal stop state machine.
+    var dsp_bypassed = false;
+    var test_signal_active = true;
+
+    const applyHostReload = struct {
+        fn run(
+            pipes: []const ?*MockPipeline,
+            req: std.json.Value,
+            bypassed_out: *bool,
+            tone_active_out: *bool,
+        ) !void {
+            try live_dp.applyLiveDspReload(pipes, req, &labels, 2, true);
+            const proc = req.object.get("processing").?;
+            const next_bypass = proc.object.get("bypass").?.bool;
+            bypassed_out.* = next_bypass;
+            if (next_bypass and tone_active_out.*) {
+                const stop_cfg = op.TestSignalConfig{ .active = 0 };
+                for (pipes) |maybe_p| {
+                    if (maybe_p) |pipe| pipe.setTestSignal(stop_cfg) catch {};
+                }
+                tone_active_out.* = false;
+            }
+        }
+    }.run;
+
+    // 1. Failed IR reload requesting bypass=true + EQ + missing WAV must not mutate pipelines or stop the tone.
+    const bad_wav_req =
+        \\{
+        \\  "revision": 30,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": true,
+        \\    "master": 1.0,
+        \\    "limiter": false,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 0,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "eq": { "enabled": true, "preampDb": 0.0, "globalBands": [], "channelBands": [[], []] },
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/missing.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_bad = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bad_wav_req, .{});
+    defer parsed_bad.deinit();
+    try std.testing.expectError(error.ConvolutionFileReadFailed, applyHostReload(&pipelines, parsed_bad.value, &dsp_bypassed, &test_signal_active));
+    try std.testing.expect(!dsp_bypassed);
+    try std.testing.expect(test_signal_active);
+    try std.testing.expectEqual(@as(usize, 0), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 0), p0.test_signal_stops);
+    try std.testing.expectEqual(@as(usize, 0), p1.test_signal_stops);
+    try std.testing.expectEqualStrings("C:/room/active.wav", p0.last_global_file.?);
+
+    // 2. Second-pipeline prepare failure with bypass=true + valid WAV discards p0 and keeps tone active.
+    p1.fail_prepare = true;
+    const valid_bypass_req =
+        \\{
+        \\  "revision": 31,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": true,
+        \\    "master": 1.0,
+        \\    "limiter": false,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 0,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/active.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_valid = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, valid_bypass_req, .{});
+    defer parsed_valid.deinit();
+    try std.testing.expectError(error.OutputDspUpdate, applyHostReload(&pipelines, parsed_valid.value, &dsp_bypassed, &test_signal_active));
+    try std.testing.expect(!dsp_bypassed);
+    try std.testing.expect(test_signal_active);
+    try std.testing.expectEqual(@as(usize, 1), p0.discards);
+    try std.testing.expectEqual(@as(usize, 0), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), p0.test_signal_stops);
+    try std.testing.expectEqual(@as(usize, 0), p1.test_signal_stops);
+
+    // 3. Once both pipelines succeed, bypass commits and stops the playing tone cleanly.
+    p1.fail_prepare = false;
+    try applyHostReload(&pipelines, parsed_valid.value, &dsp_bypassed, &test_signal_active);
+    try std.testing.expect(dsp_bypassed);
+    try std.testing.expect(!test_signal_active);
+    try std.testing.expect(p0.last_bypass and p1.last_bypass);
+    try std.testing.expectEqual(@as(usize, 1), p0.test_signal_stops);
+    try std.testing.expectEqual(@as(usize, 1), p1.test_signal_stops);
+}

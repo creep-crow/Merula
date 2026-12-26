@@ -3249,7 +3249,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
  el('savePresetInline').hidden=true;
  el('savePresetAs').setAttribute('aria-expanded','false');
  let tsNextPoll=null;
- let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null;
+ let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null,failDspReloadError=null;
  let serverToken='ts-tok-1';
  let bootstrapCalls=0;
  let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[];
@@ -3327,6 +3327,11 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
      return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:rev,pendingConfigurationRevision:pendingRev,dspReloadError:null})};
     }
     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   if(failDspReloadError){
+    const errCode=failDspReloadError;
+    const savedRev='ts-rev-failed-'+liveApplyCalls;
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:savedRev,config:structuredClone(body.config),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:errCode})};
    }
    cfg=body.config;
    rev='ts-rev-live-'+liveApplyCalls;
@@ -3603,6 +3608,56 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(cfg.outputProcessing.bypass,false);
   assert.equal(calCh2Btn.disabled,false,'Row Test button re-enables once global DSP bypass is disabled');
   assert.equal(findHint().hidden,true,'Bypass hint clears once global DSP bypass is disabled');
+
+  // 16. Live speaker test with loaded FIR Convolution IR, live EQ edit while playing,
+  //     and failed IR+bypass reload must keep the tone active and Stop reachable.
+  const convEnableBtn=root.querySelectorAll('button').find(b=>b.dataset?.convEnable==='true');
+  const convGlobalInput=root.querySelectorAll('input').find(i=>i.dataset?.convField==='outputProcessing.convolution.globalFile');
+  assert.ok(convEnableBtn&&convGlobalInput,'FIR Convolution controls coexist with speaker test toolbar on ASIO');
+  convEnableBtn.listeners.click?.();
+  convGlobalInput.value='C:\\IR\\room.wav';
+  convGlobalInput.listeners.input?.();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.convolution?.enabled,true,'FIR Convolution enabled live');
+  assert.equal(cfg.outputProcessing.convolution?.globalFile,'C:\\IR\\room.wav');
+
+  // Start test tone on ch 2 with loaded IR active.
+  await findRowTestBtns()[2].onclick();
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop reachable with loaded IR');
+  assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop reachable with loaded IR');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,'true');
+
+  // Change EQ live while playing test tone with loaded IR -> tone remains active and Stop remains reachable.
+  const eqToggleBtn=root.querySelectorAll('button').find(b=>b.id==='eqEnabledToggle');
+  assert.ok(eqToggleBtn,'Parametric EQ enable control present');
+  eqToggleBtn.listeners.click?.();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.eq?.enabled,true,'EQ applied live while test tone playing');
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after live EQ edit');
+  assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop remains reachable after live EQ edit');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,'true','Test tone remains active after live EQ edit');
+
+  // Failed IR + bypass reload (ConvolutionFileReadFailed) must not mark the tone stopped or disable Stop.
+  failDspReloadError='ConvolutionFileReadFailed';
+  const bypassInput16=root.querySelectorAll('input').find(i=>i.dataset.path==='outputProcessing.bypass');
+  const convGlobal16=root.querySelectorAll('input').find(i=>i.dataset?.convField==='outputProcessing.convolution.globalFile');
+  bypassInput16.checked=true;
+  bypassInput16.listeners.change?.();
+  convGlobal16.value='C:\\IR\\missing.wav';
+  convGlobal16.listeners.input?.();
+  await el('saveApply').onclick();
+  failDspReloadError=null;
+  assert.equal(cfg.outputProcessing.bypass,false,'Failed IR+bypass reload did not commit bypass to active baseline');
+  assert.equal(el('result').dataset.error,'true','Failed IR reload surfaced error feedback');
+  assert.match(el('result').textContent,/ConvolutionFileReadFailed/);
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after failed IR+bypass reload');
+  assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop remains reachable after failed IR+bypass reload');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,'true','Failed IR+bypass reload must not mark playing tone stopped');
+
+  // Explicit Stop still stops the playing tone cleanly.
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,true,'Toolbar Stop cleanly stops tone after failed IR reload');
+  assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,undefined);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

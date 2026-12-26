@@ -6007,6 +6007,314 @@ mod source_lease_tests {
     }
 
     #[test]
+    fn running_pipeline_test_signal_with_ir_eq_bypass_and_failed_ir_reload() {
+        use std::ffi::CString;
+
+        struct CaptureState {
+            blocks: AtomicUsize,
+            ch_peaks: Mutex<[f32; 2]>,
+            lr_last: Mutex<[f32; 2]>,
+        }
+        unsafe extern "C" fn capture_publish(
+            ctx: *mut c_void,
+            _first: u64,
+            samples: *const f32,
+            frames: u32,
+            channels: u32,
+            _tail: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let state = unsafe { &*(ctx as *const CaptureState) };
+            let slice = unsafe { slice::from_raw_parts(samples, (frames * channels) as usize) };
+            if frames > 0 && channels >= 2 {
+                let mut peaks = [0.0_f32; 2];
+                for f in 0..(frames as usize) {
+                    let base = f * (channels as usize);
+                    peaks[0] = peaks[0].max(slice[base].abs());
+                    peaks[1] = peaks[1].max(slice[base + 1].abs());
+                }
+                *state.ch_peaks.lock().unwrap() = peaks;
+                let last = (frames as usize - 1) * (channels as usize);
+                *state.lr_last.lock().unwrap() = [slice[last], slice[last + 1]];
+            }
+            state.blocks.fetch_add(1, Ordering::Release);
+            if !token.is_null() {
+                unsafe { release(token) };
+            }
+            0
+        }
+
+        let write_wav = |path: &std::path::Path, tap: f32| {
+            let data_size = 4u32;
+            let mut wav = Vec::with_capacity(44 + data_size as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_size.to_le_bytes());
+            wav.extend_from_slice(&tap.to_le_bytes());
+            std::fs::write(path, wav).unwrap();
+        };
+
+        let make_stereo_bed_packet = |value: f32| {
+            let mut bytes = Vec::with_capacity(2 * (32 + 480 * 4));
+            for ch in 0..2usize {
+                for field in [(ch + 1) as u32, 480, BED_TYPES[ch], 0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for _ in 0..2usize {
+                for _ in 0..480 {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+
+        let pid = std::process::id();
+        let ir_path = std::env::temp_dir().join(format!("nsp_test_signal_ir_{pid}.wav"));
+        let missing_path = std::env::temp_dir().join(format!("nsp_test_signal_missing_{pid}.wav"));
+        let _ = std::fs::remove_file(&missing_path);
+        write_wav(&ir_path, -0.5);
+
+        let p0 = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        let p_bad = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!p0.is_null() && !p_bad.is_null());
+
+        let cap = Box::new(CaptureState {
+            blocks: AtomicUsize::new(0),
+            ch_peaks: Mutex::new([0.0; 2]),
+            lr_last: Mutex::new([0.0; 2]),
+        });
+        let base_dsp = crate::output_processing::Config {
+            channels: 12,
+            sample_rate: 48_000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..crate::output_processing::Config::default()
+        };
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    p0,
+                    &base_dsp,
+                    Some(capture_publish),
+                    (&*cap as *const CaptureState) as *mut c_void,
+                )
+            },
+            0
+        );
+
+        let c_ir = CString::new(ir_path.to_str().unwrap()).unwrap();
+        let conv_cfg = NativeConvolutionConfig {
+            size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+            version: CONVOLUTION_CONFIG_ABI_VERSION,
+            enabled: 1,
+            channel_file_count: 0,
+            gain_db: 0.0,
+            global_file: c_ir.as_ptr(),
+            channel_files: std::ptr::null(),
+        };
+        let mut max_taps = 0u32;
+        let mut snap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_convolution_snapshot_create(&conv_cfg, 12, &mut max_taps, &mut snap) },
+            0
+        );
+        let mut prep: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &base_dsp, snap, &mut prep) },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep) }, 0);
+        unsafe { nsp_convolution_snapshot_destroy(snap) };
+
+        let silent_pkt = make_stereo_bed_packet(0.0);
+        let dry_pkt = make_stereo_bed_packet(0.125);
+        let mut seq = 0u64;
+        let mut push_and_wait = |pkt: &[u8], count: usize| {
+            let target = cap.blocks.load(Ordering::Acquire) + count;
+            for _ in 0..count {
+                assert_eq!(
+                    unsafe { nsp_pipeline_submit(p0, seq, 2, pkt.as_ptr(), pkt.len()) },
+                    0
+                );
+                seq += 1;
+            }
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while cap.blocks.load(Ordering::Acquire) < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for pipeline blocks"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+            (*cap.ch_peaks.lock().unwrap(), *cap.lr_last.lock().unwrap())
+        };
+
+        // Warm writer thread and confirm -0.5 IR is active on bed audio.
+        let (_, warm_last) = push_and_wait(&dry_pkt, 4);
+        assert!((warm_last[0] - (-0.0625)).abs() < 1e-5);
+
+        // 1) Start 1 kHz -20 dBFS sine test tone on ch 0 with loaded -0.5 IR.
+        let sine_cfg = crate::output_processing::TestSignalConfig {
+            active: 1,
+            waveform: crate::output_processing::TEST_SIGNAL_WAVEFORM_SINE,
+            channel: 0,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0,
+            ..crate::output_processing::TestSignalConfig::default()
+        };
+        assert_eq!(unsafe { nsp_pipeline_set_test_signal(p0, &sine_cfg) }, 0);
+        let (tone_peaks, _) = push_and_wait(&silent_pkt, 6);
+        assert!(
+            (tone_peaks[0] - 0.05).abs() < 0.008 && tone_peaks[1] < 1e-5,
+            "convolved -20 dBFS sine through -0.5 IR should peak near 0.05 on ch 0 only: {:?}",
+            tone_peaks
+        );
+
+        // 2) Change EQ (+6 dB peak at 1 kHz) live while tone is playing (preserving loaded IR).
+        let mut eq_dsp = base_dsp;
+        eq_dsp.eq_enabled = 1;
+        eq_dsp.eq_global_count = 1;
+        eq_dsp.eq_global_bands[0] = crate::output_processing::EqBand {
+            enabled: 1,
+            filter_type: crate::output_processing::EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+        };
+        let mut prep_eq: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(p0, &eq_dsp, std::ptr::null(), &mut prep_eq)
+            },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_eq) }, 0);
+        let (eq_peaks, _) = push_and_wait(&silent_pkt, 6);
+        assert!(
+            eq_peaks[0] > tone_peaks[0] * 1.7 && eq_peaks[1] < 1e-5,
+            "live +6 dB EQ while playing must boost convolved tone: before={:?}, after={:?}",
+            tone_peaks,
+            eq_peaks
+        );
+
+        // 3) Failed IR reload (missing WAV -> -101, and second-pipeline prepare failure with bypass=1)
+        //    must not partially update p0 or stop the playing tone.
+        let c_missing = CString::new(missing_path.to_str().unwrap()).unwrap();
+        let bad_conv = NativeConvolutionConfig {
+            size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+            version: CONVOLUTION_CONFIG_ABI_VERSION,
+            enabled: 1,
+            channel_file_count: 0,
+            gain_db: 0.0,
+            global_file: c_missing.as_ptr(),
+            channel_files: std::ptr::null(),
+        };
+        let mut bad_snap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_convolution_snapshot_create(&bad_conv, 12, &mut max_taps, &mut bad_snap) },
+            -101
+        );
+        assert!(bad_snap.is_null());
+
+        let mut bypass_dsp = eq_dsp;
+        bypass_dsp.bypass = 1;
+        let mut prep_p0: *mut c_void = std::ptr::null_mut();
+        let mut prep_pbad: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(p0, &bypass_dsp, std::ptr::null(), &mut prep_p0)
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    p_bad,
+                    &bypass_dsp,
+                    std::ptr::null(),
+                    &mut prep_pbad,
+                )
+            },
+            0
+        );
+        unsafe { nsp_pipeline_discard_output_reload(prep_p0) };
+
+        let (after_fail_peaks, _) = push_and_wait(&silent_pkt, 4);
+        assert!(
+            after_fail_peaks[0] > 0.08 && after_fail_peaks[1] < 1e-5,
+            "failed/discarded IR+bypass reload must leave tone playing and EQ+IR untouched: {:?}",
+            after_fail_peaks
+        );
+
+        // 4) Explicit Stop via nsp_pipeline_set_test_signal(active=0) silences tone cleanly.
+        let stop_cfg = crate::output_processing::TestSignalConfig::default();
+        assert_eq!(unsafe { nsp_pipeline_set_test_signal(p0, &stop_cfg) }, 0);
+        let (stopped_peaks, _) = push_and_wait(&silent_pkt, 6);
+        assert!(
+            stopped_peaks[0] < 1e-5 && stopped_peaks[1] < 1e-5,
+            "explicit stop must silence test tone with loaded IR: {:?}",
+            stopped_peaks
+        );
+
+        // 5) Restart tone, then commit bypass=1 -> tone stops cleanly and dry program passes bit-exact.
+        assert_eq!(unsafe { nsp_pipeline_set_test_signal(p0, &sine_cfg) }, 0);
+        let (restarted_peaks, _) = push_and_wait(&silent_pkt, 6);
+        assert!(restarted_peaks[0] > 0.08);
+
+        let mut prep_bypass: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    p0,
+                    &bypass_dsp,
+                    std::ptr::null(),
+                    &mut prep_bypass,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_bypass) }, 0);
+        let (bypass_silent_peaks, _) = push_and_wait(&silent_pkt, 6);
+        assert!(
+            bypass_silent_peaks[0] < 1e-5 && bypass_silent_peaks[1] < 1e-5,
+            "committed bypass=1 must stop tone without leaking generated signal: {:?}",
+            bypass_silent_peaks
+        );
+        let (_, bypass_dry_last) = push_and_wait(&dry_pkt, 2);
+        assert!(
+            (bypass_dry_last[0] - 0.125).abs() < 1e-6 && (bypass_dry_last[1] - 0.125).abs() < 1e-6,
+            "committed bypass=1 must pass dry program audio bit-exact: {:?}",
+            bypass_dry_last
+        );
+
+        let _ = std::fs::remove_file(&ir_path);
+        let mut report = [0u8; 256];
+        let _ = unsafe { nsp_pipeline_finish(p0, report.as_mut_ptr(), report.len()) };
+        unsafe { nsp_pipeline_destroy(p0) };
+        unsafe { nsp_pipeline_destroy(p_bad) };
+    }
+
+    #[test]
     fn lsac_backend_resets_stage_only_on_full_discontinuities() {
         let taps = 1024usize;
         let peak_tap = 600usize;
