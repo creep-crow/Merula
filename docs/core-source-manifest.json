@@ -358,25 +358,37 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "08b7021225bef54383285154cb64c81d145857402ce55c92d167487a4f6ecca7"
+      "sha256": "c6e25a5ed3ae88a3befcf190cc0401b34a4a7c8cc29543e6ba26a967a6faf0d3"
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "99a94dffe2171479970e0b9971ce9ff763c6726f34f76b24cf56bc70bb82011a"
+      "sha256": "332a9a0a4dd9214beb8af83293d335ee018400a33bebc26096ac554a59d4b6bf"
+    },
+    {
+      "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
+      "sha256": "bc21a7463a306d43d121da7878b4ae91e8166dd13df664671f46f0fb53f96e56",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "docs/binaural/RESEARCH-REPORT.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d5eb83f2e756f4fc966ac60f19f47b2dabdaa425456b604b4d6ec7965fa3ce79"
+      "sha256": "f221f8451f4ec809720bf80aaa492017ad435ec6ff778eebc69e954b528a5dd7"
     },
     {
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "dd2aecededc91c42993cbf8fce83974fb91443af1e637a455f7f0e2cb1741bcc"
+      "sha256": "d1579a0f29ed4bb181b71420c1d94265aa20d4e85386e8a2c8c576e0090b1733"
+    },
+    {
+      "path": "docs/binaural/VALIDATION.md",
+      "sha256": "24d53f8d784e4000c1e352db9bc042a1b9e149351823437e21dcfe13fd6282a2",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "docs/build.md",
