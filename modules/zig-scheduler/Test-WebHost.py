@@ -39,6 +39,237 @@ PRESET_ACTIVATION_RESPONSE_KEYS = PLAYBACK_APPLY_BASE_KEYS | {
 }
 
 
+def check_headphone_errors(request, headers, revision, saved_path):
+    """Saving or applying invalid settings must identify the same field and never write."""
+    sink = {
+        "outputBackend": "wasapi",
+        "wasapi": {
+            "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"
+        },
+    }
+    headphones = {**sink, "renderer": "binaural"}
+    lsac = {"enabled": True, "filterFile": "C:/studio/filter.nbf"}
+    loudness = {
+        "referenceSplDb": 80,
+        "levels": [
+            {"splDb": 30, "lowDb": 4, "highDb": 1},
+            {"splDb": 80, "lowDb": 0, "highDb": 0},
+        ],
+    }
+    original = saved_path.read_bytes()
+
+    def reject(changes, error, field, *, solo=None):
+        payload = {"revision": revision, "config": {**headphones, **changes}}
+        if solo is not None:
+            payload["solo"] = solo
+        for method, endpoint in (
+            ("PUT", "/api/web/config/playback"),
+            ("POST", "/api/web/dsp/apply"),
+        ):
+            if solo is not None and method == "PUT":
+                continue
+            status, body, _ = request(method, endpoint, json.dumps(payload), headers)
+            detail = json.loads(body)
+            assert status == 400 and detail["error"] == error, (changes, status, detail)
+            assert detail["field"] == field and detail["expected"], (changes, detail)
+            assert saved_path.read_bytes() == original
+
+    for field, value in (
+        ("enabled", False),
+        ("hoaOrder", 5),
+        ("headRadiusMm", 123),
+        ("maxDirectObjects", 65),
+        ("externalization", 1.01),
+        ("rt60MidS", 0),
+        ("drrFrontProtectDb", 25),
+        ("lfeGainDb", 12),
+    ):
+        reject(
+            {"binaural": {field: value}}, "InvalidBinauralConfig", f"binaural.{field}"
+        )
+    reject(
+        {"binaural": {"crossfeed": {"itdUs": 460}}},
+        "InvalidBinauralConfig",
+        "binaural.crossfeed.itdUs",
+    )
+    reject(
+        {"binaural": {"roomDimsM": [3, 0, 5]}},
+        "InvalidBinauralConfig",
+        "binaural.roomDimsM.1",
+    )
+    reject({"binaural": {"mode": "brir"}}, "BinauralBrirRequired", "binaural.brirFile")
+    reject(
+        {"binaural": {"headTracking": {"enabled": True}}},
+        "ExternalTrackerUnavailable",
+        "binaural.headTracking.enabled",
+    )
+    reject({"lsac": lsac}, "BinauralConflictsWithLsac", "lsac.enabled")
+    reject(
+        {"notebookFilterFile": "C:/studio/old.nbf"},
+        "BinauralConflictsWithLsac",
+        "notebookFilterFile",
+    )
+    reject(
+        {"notebookVirtualBass": {}}, "BinauralConflictsWithLsac", "notebookVirtualBass"
+    )
+    for field, value in (
+        ("sampleRate", 44100),
+        ("outputBackend", "aoip"),
+        ("outputLayout", "5.1.4"),
+        ("channelOrder", "dvs-speakers"),
+    ):
+        reject({field: value}, "BinauralRequiresStereo48000", field)
+    for field, path in (
+        ("sofaFile", r"\\server\profiles\a.sofa"),
+        ("sofaFile", "D:/studio/wrong.wav"),
+        ("brirFile", "D:/studio/room.wav:stream.wav"),
+        ("brirFile", "relative.wav"),
+    ):
+        reject(
+            {"binaural": {field: path}},
+            "InvalidDesktopPlaybackPath",
+            f"binaural.{field}",
+        )
+    for key, values in (
+        ("trim", [1]),
+        ("delayFrames", [0]),
+        ("mute", [True]),
+        ("invert", [False]),
+    ):
+        reject(
+            {"outputProcessing": {key: values}},
+            "InvalidCalibrationChannelCount",
+            f"outputProcessing.{key}.0",
+        )
+        reject(
+            {"renderer": "roar", "lsac": {**lsac, key: values}},
+            "InvalidCalibrationChannelCount",
+            f"lsac.{key}.0",
+        )
+    reject({}, "InvalidCalibrationChannelCount", "solo.0", solo=[True])
+    reject({"renderer": "roar"}, "WasapiRequiresLsac48000", "renderer")
+    reject(
+        {"renderer": "roar", "lsac": lsac, "sampleRate": 96000},
+        "WasapiRequiresLsac48000",
+        "sampleRate",
+    )
+    reject(
+        {
+            "outputBackend": "asio",
+            "driver": "asio:test",
+            "outputProcessing": {"loudness": loudness},
+        },
+        "LoudnessRequiresWasapi",
+        "outputProcessing.loudness",
+    )
+    reject(
+        {"outputProcessing": {"loudness": {**loudness, "referenceSplDb": 81}}},
+        "InvalidLoudnessProfile",
+        "outputProcessing.loudness",
+    )
+    reject(
+        {"outputProcessing": {"eq": {"channelBands": {"Ls": []}}}},
+        "BinauralRequiresStereoDsp",
+        "outputProcessing.eq.channelBands.Ls",
+    )
+    reject(
+        {"outputProcessing": {"convolution": {"globalFile": "relative.wav"}}},
+        "InvalidDesktopPlaybackPath",
+        "outputProcessing.convolution.globalFile",
+    )
+    reject(
+        {"outputProcessing": {"convolution": {"channelFiles": {"R": "relative.wav"}}}},
+        "InvalidDesktopPlaybackPath",
+        "outputProcessing.convolution.channelFiles.R",
+    )
+    reject(
+        {
+            "outputProcessing": {
+                "convolution": {"channelFiles": {"C": "C:/cal/center.wav"}}
+            }
+        },
+        "BinauralRequiresStereoDsp",
+        "outputProcessing.convolution.channelFiles.C",
+    )
+
+
+def check_headphone_reload(request, headers, saved_path, mock_state, root):
+    """Mode and stereo DSP edits are live. A different profile needs a fresh session."""
+    initial = {
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "renderer": "binaural",
+        "binaural": {"mode": "hybrid", "sofaFile": "D:/studio/current.sofa"},
+    }
+    saved_path.write_text(json.dumps(initial), encoding="utf-8")
+    revision = hashlib.sha256(saved_path.read_bytes()).hexdigest()
+    mock_state.update(
+        session_state="running",
+        mode="apply",
+        active_rev=revision,
+        pending_rev=None,
+        dsp_error=None,
+        playback={
+            **initial,
+            "bridgeDll": str(
+                root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+            ),
+            "asioDll": str(
+                root / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+            ),
+        },
+    )
+    settings = {**initial["binaural"], "mode": "crossfeed", "maxDirectObjects": 32}
+    config = {
+        **initial,
+        "binaural": settings,
+        "outputProcessing": {
+            "trim": [0.9, 0.75],
+            "convolution": {
+                "enabled": True,
+                "channelFiles": {"L": "D:/studio/left.wav"},
+            },
+        },
+    }
+
+    def apply(rev, candidate):
+        status, body, _ = request(
+            "POST",
+            "/api/web/dsp/apply",
+            json.dumps({"revision": rev, "config": candidate}),
+            headers,
+        )
+        return status, json.loads(body)
+
+    prior = len(mock_state["reloads"])
+    status, result = apply(revision, config)
+    assert status == 200 and result["appliedLive"], (status, result)
+    assert result["activeConfigurationRevision"] == result["revision"]
+    sent = mock_state["reloads"][-1]["playback"]
+    assert (
+        sent["binaural"]["mode"] == "crossfeed"
+        and sent["binaural"]["maxDirectObjects"] == 32
+    )
+    assert sent["outputProcessing"]["trim"] == [0.9, 0.75]
+    assert (
+        sent["outputProcessing"]["convolution"]["channelFiles"]["L"]
+        == "D:/studio/left.wav"
+    )
+    snapshot = saved_path.read_bytes()
+    for profile in (
+        {"sofaFile": "D:/studio/new.sofa"},
+        {"brirFile": "C:/studio/new.wav"},
+    ):
+        status, detail = apply(
+            result["revision"], {**config, "binaural": {**settings, **profile}}
+        )
+        assert (
+            status == 409 and detail["error"] == "RestartRequiredForStructuralChange"
+        ), detail
+        assert saved_path.read_bytes() == snapshot
+    assert len(mock_state["reloads"]) == prior + 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
@@ -274,6 +505,10 @@ def main():
                     == 413
                 )
                 checks.append("shared-validation-and-bounded-body-preserve-file")
+                check_headphone_errors(request, headers, saved["revision"], saved_path)
+                checks.append(
+                    "binaural-validation-field-attribution-and-write-isolation"
+                )
                 config["outputProcessing"] = {
                     "bypass": True,
                     "limiter": {"enabled": True, "lookaheadFrames": 96},
@@ -444,6 +679,8 @@ def main():
                         [
                             str(Path(args.host).resolve()),
                             "validate-playback",
+                            "--root",
+                            str(root),
                             "--playback-config",
                             str(config_path),
                         ],
@@ -520,7 +757,7 @@ def main():
                     assert (
                         Path(wasapi_valid["playback"]["wasapi"]["dllPath"]).resolve()
                         == (
-                            Path(args.host).resolve().parents[2]
+                            root
                             / "build/audio-backends/wasapi-exclusive-v1/NSP.WasapiOutput.dll"
                         ).resolve()
                     ), wasapi_valid["playback"]["wasapi"]
@@ -1529,6 +1766,10 @@ def main():
                     checks.append(
                         "wasapi-live-calibration-apply-and-structural-rejection"
                     )
+                    check_headphone_reload(
+                        request, headers, saved_path, mock_state, root
+                    )
+                    checks.append("binaural-live-dsp-and-profile-restart-boundary")
 
                     # Minimal config omitting module paths starts cleanly via control.zig
                     # and reports its first activeConfigurationRevision equal to Web's raw file revision.

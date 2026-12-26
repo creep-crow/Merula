@@ -51,9 +51,14 @@ dependencies = [
 name = "nsp-binaural"
 version = "0.1.0"
 dependencies = [
+ "nsp-profile-windows",
  "rustfft",
  "sofar",
 ]
+
+[[package]]
+name = "nsp-profile-windows"
+version = "0.1.0"
 
 [[package]]
 name = "num-complex"

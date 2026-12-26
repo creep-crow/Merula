@@ -16,6 +16,7 @@ export const EQ_BOUNDS=Object.freeze({
  q:Object.freeze({min:0.1,max:30})
 });
 export const DSP_SAMPLE_RATE=48000;
+const HEADPHONE_CEILING=10**(-1/20);
 export function parseEqFieldPath(path){
  if(typeof path!=='string'||!path.startsWith('outputProcessing.eq.'))return null;
  if(path==='outputProcessing.eq.preampDb')return {kind:'preamp',prop:'preampDb'};
@@ -216,6 +217,43 @@ export function isAbsoluteFilePath(filePath){
  const s=String(filePath??'').trim();
  if(!s)return false;
  return /^[A-Za-z]:[\\/]/.test(s)||s.startsWith('/');
+}
+
+// Lexical preview only. The host still checks the opened file and its size.
+export function isSafeBinauralProfilePath(path,extension){
+ if(typeof path!=='string'||!/^[A-Za-z]:[\\/]/.test(path))return false;
+ if(path.length>1024||new TextEncoder().encode(path).length>1024)return false;
+ const parts=path.slice(2).split(/[\\/]+/).slice(1);
+ const file=parts.at(-1);
+ if(!file||!file.toLowerCase().endsWith(extension)||!file.slice(0,-extension.length).replace(/[. ]/g,''))return false;
+ const device=/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i;
+ return parts.every(part=>!/[. ]$|[\x00-\x1f<>:"|?*]/.test(part)&&!device.test(part.split('.')[0].trimEnd()));
+}
+export function binauralErrors(value){
+ if(value.renderer!=='binaural')return [];
+ const errors=[];
+ function problem(field,code){
+  const error=Error(t(`config.err.${code}`));
+  Object.assign(error,{field,code});
+  errors.push(error);
+ }
+ if(value.sampleRate!==DSP_SAMPLE_RATE)problem('sampleRate','BinauralRequiresStereo48000');
+ if(value.lsac?.enabled)problem('lsac.enabled','BinauralConflictsWithLsac');
+ if(value.outputBackend!=='wasapi'&&value.outputProcessing?.loudness)problem('outputProcessing.loudness','LoudnessRequiresWasapi');
+ for(const path of stereoDspMaps){
+  for(const ch of Object.keys(getPath(value,path)??{})){
+   if(ch!=='L'&&ch!=='R')problem(path+'.'+ch,'BinauralRequiresStereoDsp');
+  }
+ }
+ const settings=value.binaural;
+ if(settings?.headTracking?.enabled)problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
+ for(const [key,suffix] of [['sofaFile','.sofa'],['brirFile','.wav']]){
+  const path=settings?.[key];
+  if(path==null||path===''){
+   if(key==='brirFile'&&settings?.mode==='brir')problem('binaural.brirFile','BinauralBrirRequired');
+  }else if(!isSafeBinauralProfilePath(path,suffix))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
+ }
+ return errors;
 }
 export function parseEqFilterText(text){
  const bands=[];
@@ -419,24 +457,43 @@ function headphoneSettings(settings={}){
 }
 
 // An explicit renderer change migrates channel arrays. Editing raw JSON never does.
-export function switchRenderer(next,previous){
+const stereoDspMaps=['outputProcessing.eq.channelBands','outputProcessing.convolution.channelFiles'];
+export function switchRenderer(next,previous,drafts={}){
  const entering=next.renderer==='binaural';
  if(entering===(previous.renderer==='binaural'))return next;
  const wasapi=next.outputBackend==='wasapi';
+ // Keep renderer-specific settings in this editor only. Never serialize an
+ // inactive speaker map into a two-channel profile, or vice versa.
+ const {outputProcessing,routing,channelOrder,sampleRate,binaural}=next;
+ drafts[entering?'speakers':'headphones']=structuredClone({outputProcessing,routing,channelOrder,sampleRate,binaural});
+ const restore=drafts[entering?'headphones':'speakers'];
  if(entering){
   const layout=next.preservedOutputLayout??next.outputLayout;
   migrateLayout(next,layout,'2.0');
+  for(const path of stereoDspMaps){
+   const map=getPath(next,path);
+   for(const ch of Object.keys(map??{}))if(ch!=='L'&&ch!=='R')delete map[ch];
+  }
+  if(next.outputProcessing.limiter?.ceiling===0.99)next.outputProcessing.limiter.ceiling=HEADPHONE_CEILING;
   if(layout!=='7.1.4')next.preservedOutputLayout=layout;
   next.outputLayout='7.1.4';next.mode=null;next.sampleRate=48000;
   if(next.lsac)next.lsac.enabled=false;
-  next.binaural=headphoneSettings(next.binaural);next.binaural.enabled=true;
+  next.binaural=headphoneSettings(restore?.binaural??next.binaural);next.binaural.enabled=true;
  }else{
   delete next.binaural;
+  delete next.outputProcessing?.loudness;
   const layout=next.preservedOutputLayout??next.outputLayout;
   migrateLayout(next,'2.0',layout);
   if(wasapi){next.outputLayout='7.1.4';next.lsac??={filterFile:''};next.lsac.enabled=true;}
   else delete next.preservedOutputLayout;
  }
+ if(restore){
+  next.outputProcessing=structuredClone(restore.outputProcessing);
+  next.routing=structuredClone(restore.routing);
+  next.channelOrder=restore.channelOrder;
+  if(!entering&&next.outputBackend==='asio')next.sampleRate=restore.sampleRate;
+ }
+ if(next.outputBackend!=='wasapi')delete next.outputProcessing?.loudness;
  return next;
 }
 
@@ -475,7 +532,7 @@ export function prepare(config,id){
   value.outputProcessing.limiter??={};
   for(const limiter of [value.outputProcessing.limiter,value.lsac?.limiter]){
    if(!limiter)continue;
-   limiter.enabled??=true;limiter.ceiling??=0.99;limiter.releaseMs??=50;limiter.lookaheadFrames??=48;
+   limiter.enabled??=true;limiter.ceiling??=headphones&&limiter===value.outputProcessing.limiter?HEADPHONE_CEILING:0.99;limiter.releaseMs??=50;limiter.lookaheadFrames??=48;
   }
   if(value.outputProcessing.eq&&typeof value.outputProcessing.eq==='object'){
    const eq=value.outputProcessing.eq;
@@ -600,7 +657,7 @@ export function finish(value,{preserveInactive=false}={}){
  if(value.wasapiUpmix?.cpuFallbackDll==='')value.wasapiUpmix.cpuFallbackDll=null;
  if(value.renderer==='binaural'){
   value.mode=null;
-  if(value.binaural)for(const key of ['sofaFile','brirFile'])value.binaural[key]=value.binaural[key]?.trim()||null;
+  if(value.binaural)for(const key of ['sofaFile','brirFile'])if(value.binaural[key]==='')value.binaural[key]=null;
   if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}
  }else if(value.renderer==='lira'){value.mode=null;if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}}else value.mode='olr';
  if(!preserveInactive&&value.channelOrder!=='custom'&&value.routing)delete value.routing.sourceChannelIndices;
