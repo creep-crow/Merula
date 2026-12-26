@@ -2357,6 +2357,81 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   ackCalPendingSlot();
   await calNextPoll();
   assert.equal(clearSoloBtn().hidden,true);
+
+  // 8e. Edge case 1: While Save & Apply -6 dB is pending, press Solo 3 and Clear (net no-op),
+  // ack and poll, then press Solo 4. The equal-mask break must not leave soloSyncPromise stuck.
+  byPath('master').value='-6';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsBeforeNoopPending=dspRequests.length;
+  soloBtn(3).onclick();
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending,'Solo 3 + Clear while pending sends no request');
+  ackCalPendingSlot();
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending,'No-op Solo 3 + Clear after ack sends no redundant request');
+  soloBtn(4).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending+1,'Solo 4 after no-op pending drain still dispatches a DSP request');
+  assert.equal(dspRequests[reqsBeforeNoopPending].persist,false);
+  assert.equal(dspRequests[reqsBeforeNoopPending].solo[4],true);
+  assert.ok(Math.abs(dspRequests[reqsBeforeNoopPending].config.master-expectedMinus6Linear)<1e-6);
+
+  // 8f. Edge case 2: Transient Solo returns pendingLive, then fails (NoDspPipelineAvailable) on poll.
+  // DSP retains its original mute mask and UI must revert to the last confirmed mask (empty here).
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'DSP retains original mute mask while transient Solo 4 is pending');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'DSP retains original mute mask after pending Solo 4 fails');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'false','Failed pending transient Solo 4 reverts UI button');
+  assert.equal(clearSoloBtn().hidden,true,'Failed pending transient Solo 4 hides Clear Solo pill');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined,'Failed pending transient Solo 4 clears row dimming');
+
+  // 8g. Edge case 2b: When a confirmed Solo mask ({3}) exists and a pending update ({3,4}) fails,
+  // UI restores {3}; and if a newer user action ({3,4,5}) is in flight, poll preserves it.
+  soloBtn(3).onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  soloBtn(4).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Failed pending Solo 4 restores confirmed Solo 3');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'false','Failed pending Solo 4 clears unconfirmed channel 4');
+  assert.equal(clearSoloBtn().hidden,false);
+  assert.ok(clearSoloBtn().textContent.includes('1'));
+  // Now trigger pending Solo 4, fail it, and issue a newer user action (Solo 5) before poll settles:
+  soloBtn(4).onclick();
+  await flushAsync();
+  failCalPendingSlot('NoDspPipelineAvailable');
+  let releaseNewerSoloGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseNewerSoloGate=resolve;});
+  soloBtn(5).onclick();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Poll preserves newer user action channel 3');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true','Poll preserves newer user action channel 4');
+  assert.equal(soloBtn(5).attrs['aria-pressed'],'true','Poll preserves newer user action channel 5');
+  releaseNewerSoloGate();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  assert.equal(soloBtn(5).attrs['aria-pressed'],'true');
+  assert.equal(activeCalCfg.outputProcessing.mute[5],false,'Newer Solo 5 action applied to DSP');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(clearSoloBtn().hidden,true);
   calLiveApplyMode='applied';
   calDspReloadError=null;
 
