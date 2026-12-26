@@ -2,6 +2,94 @@
   "$comment": "Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.",
   "type": "object",
   "additionalProperties": false,
+  "$defs": {
+    "localProfilePath": {
+      "maxLength": 1024,
+      "pattern": "^[A-Za-z]:[\\\\/]+[^<>:\"|?*\\x00-\\x1f]+$",
+      "not": {
+        "type": "string",
+        "pattern": "[. ][\\\\/]|[\\\\/](?:[Cc][Oo][Nn](?:[Ii][Nn]\\$|[Oo][Uu][Tt]\\$)?|[Aa][Uu][Xx]|[Pp][Rr][Nn]|[Nn][Uu][Ll]|(?:[Cc][Oo][Mm]|[Ll][Pp][Tt])[1-9¹²³]) *(?:[.\\\\/]|$)"
+      },
+      "description": "Absolute local Windows file path, at most 1024 UTF-8 bytes. At load time the native reader also checks the resolved path, file type and 128 MiB size limit."
+    },
+    "stereoCalibration": {
+      "properties": {
+        "trim": { "minItems": 2, "maxItems": 2 },
+        "delayFrames": { "minItems": 2, "maxItems": 2 },
+        "mute": { "minItems": 2, "maxItems": 2 },
+        "invert": { "minItems": 2, "maxItems": 2 }
+      }
+    },
+    "lsacCalibration": {
+      "description": "Two active device channels or complete saved ASIO arrays matching the inactive layout. An omitted preserved layout defaults to 7.1.4.",
+      "oneOf": [
+        {
+          "properties": {
+            "preservedOutputLayout": { "enum": ["7.1.4", null] },
+            "outputProcessing": {
+              "patternProperties": {
+                "^(trim|delayFrames|mute|invert)$": {
+                  "anyOf": [{ "maxItems": 2 }, { "minItems": 12, "maxItems": 12 }]
+                }
+              }
+            }
+          }
+        },
+        {
+          "required": ["preservedOutputLayout"],
+          "properties": {
+            "preservedOutputLayout": { "enum": ["5.1.2"] },
+            "outputProcessing": {
+              "patternProperties": {
+                "^(trim|delayFrames|mute|invert)$": {
+                  "anyOf": [{ "maxItems": 2 }, { "minItems": 8, "maxItems": 8 }]
+                }
+              }
+            }
+          }
+        },
+        {
+          "required": ["preservedOutputLayout"],
+          "properties": {
+            "preservedOutputLayout": { "enum": ["5.1.4", "7.1.2"] },
+            "outputProcessing": {
+              "patternProperties": {
+                "^(trim|delayFrames|mute|invert)$": {
+                  "anyOf": [{ "maxItems": 2 }, { "minItems": 10, "maxItems": 10 }]
+                }
+              }
+            }
+          }
+        },
+        {
+          "required": ["preservedOutputLayout"],
+          "properties": {
+            "preservedOutputLayout": { "enum": ["7.1.6", "9.1.4"] },
+            "outputProcessing": {
+              "patternProperties": {
+                "^(trim|delayFrames|mute|invert)$": {
+                  "anyOf": [{ "maxItems": 2 }, { "minItems": 14, "maxItems": 14 }]
+                }
+              }
+            }
+          }
+        },
+        {
+          "required": ["preservedOutputLayout"],
+          "properties": {
+            "preservedOutputLayout": { "enum": ["9.1.6"] },
+            "outputProcessing": {
+              "patternProperties": {
+                "^(trim|delayFrames|mute|invert)$": {
+                  "anyOf": [{ "maxItems": 2 }, { "minItems": 16, "maxItems": 16 }]
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
   "properties": {
     "notebookVirtualBass": {
       "type": [
@@ -63,11 +151,158 @@
       },
       "description": "Optional pre-DSP PCM side recording and telemetry JSONL archival. Both disabled by default."
     },
+    "binaural": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "crossfeed",
+            "hybrid",
+            "brir"
+          ]
+        },
+        "equalLoudnessMatch": {
+          "type": "boolean"
+        },
+        "sofaFile": {
+          "$ref": "#/$defs/localProfilePath",
+          "type": ["string", "null"],
+          "pattern": "[^\\\\/. ][^\\\\/]*\\.[sS][oO][fF][aA]$"
+        },
+        "brirFile": {
+          "$ref": "#/$defs/localProfilePath",
+          "type": ["string", "null"],
+          "pattern": "[^\\\\/. ][^\\\\/]*\\.[wW][aA][vV]$"
+        },
+        "headRadiusMm": {
+          "type": "number",
+          "minimum": 70,
+          "maximum": 150
+        },
+        "maxDirectObjects": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "hoaOrder": {
+          "enum": [
+            3,
+            4
+          ]
+        },
+        "externalization": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "rt60MidS": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 0.8
+        },
+        "roomDimsM": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 30
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "drrFrontProtectDb": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "lfeGainDb": {
+          "type": "number",
+          "minimum": -24,
+          "maximum": 10
+        },
+        "crossfeed": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "angleDeg": {
+              "type": "number",
+              "minimum": 15,
+              "maximum": 45
+            },
+            "feedDb": {
+              "type": "number",
+              "minimum": -12,
+              "maximum": 0
+            },
+            "lowpassHz": {
+              "type": "number",
+              "minimum": 400,
+              "maximum": 1500
+            },
+            "itdUs": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 400
+            }
+          }
+        },
+        "headTracking": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": false
+            },
+            "source": {
+              "enum": [
+                "none",
+                "osc",
+                "opentrack",
+                "usb-imu"
+              ]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "const": "brir"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "brirFile"
+        ],
+        "properties": {
+          "brirFile": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "renderer": {
       "enum": [
         "roar",
         "olr",
-        "lira"
+        "lira",
+        "binaural"
       ],
       "default": "roar"
     },
@@ -190,7 +425,7 @@
         },
         "trim": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "number",
@@ -201,7 +436,7 @@
         },
         "delayFrames": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "integer",
@@ -212,7 +447,7 @@
         },
         "mute": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "boolean",
@@ -221,7 +456,7 @@
         },
         "invert": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "boolean",
@@ -237,10 +472,10 @@
               "default": true
             },
             "ceiling": {
-              "type": "number",
+              "type": ["number", "null"],
               "exclusiveMinimum": 0,
               "maximum": 1,
-              "default": 0.99
+              "description": "Linear peak ceiling, defaulting to -1 dBTP (0.8912509381337456) for headphones and 0.99 otherwise."
             },
             "releaseMs": {
               "type": "number",
@@ -487,12 +722,12 @@
           "anyOf": [
             {
               "type": "array",
-              "minItems": 8,
+              "minItems": 2,
               "maxItems": 16,
               "items": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 11
+                "maximum": 15
               }
             },
             {
@@ -504,7 +739,7 @@
           "anyOf": [
             {
               "type": "array",
-              "minItems": 8,
+              "minItems": 2,
               "maxItems": 16,
               "items": {
                 "type": "integer",
@@ -574,7 +809,7 @@
         "roar-custom-6dof"
       ],
       "default": "7.1.4",
-      "description": "Height-bearing renderer output geometry. 2.0 is accepted only as a legacy LSAC profile alias. roar-custom-6dof is reserved."
+      "description": "Speaker geometry or compatibility core. Binaural uses 7.1.4, accepts native beds through 8.1.4.4 independently, and outputs stereo. 2.0 is a legacy LSAC alias. roar-custom-6dof is reserved."
     },
     "preservedOutputLayout": {
       "type": [
@@ -656,7 +891,7 @@
           "default": 480
         }
       },
-      "description": "Explicit 44.1/48 kHz stereo render endpoint. periodFrames controls exclusive mode."
+      "description": "Explicit stereo render endpoint. The source DSP runs at 48 kHz. periodFrames controls exclusive mode."
     },
     "aoip": {
       "type": [
@@ -952,7 +1187,7 @@
       "additionalProperties": false
     },
     "wasapiUpmix": {
-      "description": "Joint upmix for ordinary PCM in a unified ROAR OLR 7.1.4 pipeline, regardless of output backend.",
+      "description": "Joint upmix for ordinary PCM in a unified ROAR OLR or binaural pipeline with the 7.1.4 core preset.",
       "type": [
         "object",
         "null"
@@ -1067,6 +1302,182 @@
   "allOf": [
     {
       "if": {
+        "required": [
+          "renderer"
+        ],
+        "properties": {
+          "renderer": {
+            "const": "binaural"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "outputProcessing": {
+            "$ref": "#/$defs/stereoCalibration",
+            "properties": {
+              "limiter": {
+                "properties": {
+                  "ceiling": { "default": 0.8912509381337456 }
+                }
+              },
+              "eq": {
+                "properties": {
+                  "channelBands": { "propertyNames": { "enum": ["L", "R"] } }
+                }
+              },
+              "convolution": {
+                "properties": {
+                  "channelFiles": { "propertyNames": { "enum": ["L", "R"] } }
+                }
+              }
+            }
+          },
+          "routing": {
+            "properties": {
+              "physicalChannels": {
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "sourceChannelIndices": {
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "maximum": 1
+                }
+              }
+            }
+          },
+          "outputBackend": {
+            "enum": [
+              "asio",
+              "wasapi"
+            ]
+          },
+          "sampleRate": {
+            "const": 48000
+          },
+          "outputLayout": {
+            "const": "7.1.4"
+          },
+          "mode": {
+            "type": "null"
+          },
+          "sourcePolicy": {
+            "enum": [
+              "fixed",
+              "unified"
+            ]
+          },
+          "notebookFilterFile": {
+            "type": "null"
+          },
+          "notebookVirtualBass": {
+            "type": "null"
+          },
+          "lsac": {
+            "properties": {
+              "enabled": {
+                "const": false
+              }
+            }
+          },
+          "binaural": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          },
+          "channelOrder": {
+            "enum": [
+              "olr",
+              "custom"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "binaural": {
+            "required": ["enabled"],
+            "properties": { "enabled": { "const": false } }
+          }
+        },
+        "if": {
+          "required": ["outputBackend"],
+          "properties": { "outputBackend": { "const": "wasapi" } }
+        },
+        "then": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/lsacCalibration",
+              "required": ["lsac"],
+              "properties": {
+                "lsac": {
+                  "type": "object",
+                  "required": ["enabled"],
+                  "properties": { "enabled": { "const": true } }
+                },
+                "notebookFilterFile": { "type": "null" },
+                "notebookVirtualBass": { "type": "null" },
+                "outputProcessing": {
+                  "properties": {
+                    "loudness": { "type": "null" }
+                  }
+                }
+              }
+            },
+            {
+              "required": ["notebookFilterFile"],
+              "properties": {
+                "notebookFilterFile": { "type": "string", "minLength": 1 },
+                "lsac": { "type": "null" },
+                "outputProcessing": { "$ref": "#/$defs/stereoCalibration" }
+              }
+            }
+          ]
+        },
+        "else": {
+          "properties": {
+            "notebookFilterFile": { "type": "null" },
+            "notebookVirtualBass": { "type": "null" },
+            "outputProcessing": {
+              "properties": {
+                "trim": { "minItems": 8 },
+                "delayFrames": { "minItems": 8 },
+                "mute": { "minItems": 8 },
+                "invert": { "minItems": 8 }
+              }
+            },
+            "routing": {
+              "properties": {
+                "physicalChannels": { "minItems": 8 },
+                "sourceChannelIndices": { "minItems": 8 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["outputProcessing"],
+        "properties": {
+          "outputProcessing": {
+            "type": "object",
+            "required": ["loudness"],
+            "properties": { "loudness": { "type": "object" } }
+          }
+        }
+      },
+      "then": {
+        "required": ["outputBackend"],
+        "properties": { "outputBackend": { "const": "wasapi" } }
+      }
+    },
+    {
+      "if": {
         "anyOf": [
           { "properties": { "unifiedSlotProfile": { "const": "dtsxHtCompact" } }, "required": ["unifiedSlotProfile"] },
           { "properties": { "unifiedPrimaryPolicy": { "const": "objectCount" } }, "required": ["unifiedPrimaryPolicy"] }
@@ -1085,7 +1496,7 @@
       "then": {
         "properties": {
           "sourceStream": { "const": 0 },
-          "renderer": { "enum": ["roar", "olr"] }
+          "renderer": { "enum": ["roar", "olr", "binaural"] }
         }
       }
     },
@@ -1123,8 +1534,7 @@
         },
         "then": {
           "required": [
-            "wasapi",
-            "outputLayout"
+            "wasapi"
           ],
           "properties": {
             "wasapi": {
@@ -1143,7 +1553,8 @@
               "enum": [
                 "roar",
                 "olr",
-                "lira"
+                "lira",
+                "binaural"
               ]
             },
             "sourcePolicy": {
@@ -1221,12 +1632,12 @@
             "properties": {
               "sourceChannelIndices": {
                 "type": "array",
-                "minItems": 8,
+                "minItems": 2,
                 "maxItems": 16,
                 "items": {
                   "type": "integer",
                   "minimum": 0,
-                  "maximum": 11
+                  "maximum": 15
                 }
               }
             }

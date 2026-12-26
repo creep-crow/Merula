@@ -233,7 +233,19 @@
                 512,
                 1024,
                 2048,
-                4096
+                4096,
+                8192,
+                16384,
+                32768,
+                65536,
+                131072,
+                262144,
+                524288,
+                1297088513,
+                1297088514,
+                1297088515,
+                1297088516,
+                1297088517
               ]
             },
             {
@@ -722,13 +734,13 @@
         "layoutId": {
           "enum": [
             "roar-layout714",
-            "nsp-layout20",
             "nsp-layout512",
             "nsp-layout514",
             "nsp-layout712",
             "nsp-layout716",
             "nsp-layout914",
-            "nsp-layout916"
+            "nsp-layout916",
+            "nsp-layout20"
           ]
         },
         "coordinateSystem": {
@@ -1235,7 +1247,7 @@
             ],
             "additionalProperties": false
           },
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16
         }
       },

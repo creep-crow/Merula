@@ -5,6 +5,7 @@
 #include "../audio-backends/src/sinc_resampler.h"
 #include <array>
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 #include <span>
@@ -20,19 +21,21 @@ struct PcmIngress {
  static constexpr uint64_t kSourceLeaseDiscontinuity=1ULL<<63;
  static constexpr float kFoldHalfPower=0.7071067811865475f;
  static constexpr float kFoldQuarterPower=0.5f;
+ static_assert(PCM_BED_MAX_CHANNELS<=PCM_MAX_CHANNELS);
  struct RoutePlan {
   struct Target { uint8_t outChannel=0; float gain=0.0f; };
   struct InputRoute { uint8_t count=0; Target targets[4]{}; };
   uint32_t outChannels=0;
-  uint32_t outTypes[PCM_BED_MAX_CHANNELS]{};
+  uint32_t outTypes[PCM_MAX_CHANNELS]{};
   InputRoute inputs[PCM_MAX_CHANNELS]{};
   bool folded=false;
  };
  HANDLE mapping=nullptr,event=nullptr,stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);PcmRing*ring=nullptr;
  void*pipeline=nullptr;Submit submit=nullptr;SubmitLeased submitLeased=nullptr;std::thread worker;
  std::atomic<uint64_t>received{0},submitted{0},frames{0},gaps{0},unsupported{0},sanitizedSamples{0},downmixedBlocks{0},backpressureDrops{0};std::atomic<int>error{0};
- std::array<unsigned char,PCM_BED_MAX_CHANNELS*(32+480*4)> packet{};
- std::vector<float> resampleRing=std::vector<float>(RESAMPLE_RING_FRAMES*PCM_BED_MAX_CHANNELS,0.0f);
+ bool preserveBed=false; // Set once before the consumer starts.
+ std::array<unsigned char,PCM_MAX_CHANNELS*(32+480*4)> packet{};
+ std::vector<float> resampleRing=std::vector<float>(RESAMPLE_RING_FRAMES*PCM_MAX_CHANNELS,0.0f);
  int64_t resampleHead=0,resampleTail=0;uint64_t resampleOutFrames=0;
  uint32_t fill=0,channels=0,outChannels=0,mask=0,generation=0,sampleRate=0;uint64_t stream=0,expected=0,lease=0,nextSequence=0;bool discontinuityPending=false;
  std::atomic<uint32_t>browserPid{0},tabId{0},windowId{0},bindingGeneration{0};std::atomic<uint64_t>sourceKeyHi{0},sourceKeyLo{0};
@@ -67,9 +70,33 @@ struct PcmIngress {
    default:return 0;
   }
  }
- static bool build_route(uint32_t channelMask,uint32_t inChannels,RoutePlan& plan){
+ // Windows WAVE speaker masks are not AudioObjectType masks. Preserve BackCenter
+ // at its SDK value, and use Merula PCM tags for the five positions that have
+ // no Windows spatial equivalent (see Croksor scene_ingest::source_channel).
+ static uint32_t extended_bed_type(uint32_t bit){
+  switch(bit){
+   case 0x00040u:return 0x4d500001u; // SPEAKER_FRONT_LEFT_OF_CENTER
+   case 0x00080u:return 0x4d500002u; // SPEAKER_FRONT_RIGHT_OF_CENTER
+   case 0x00100u:return 131072;      // SPEAKER_BACK_CENTER
+   case 0x00800u:return 0x4d500003u; // SPEAKER_TOP_CENTER
+   case 0x02000u:return 0x4d500004u; // SPEAKER_TOP_FRONT_CENTER
+   case 0x10000u:return 0x4d500005u; // SPEAKER_TOP_BACK_CENTER
+   default:return core_bed_type(bit);
+  }
+ }
+ static bool build_route(uint32_t channelMask,uint32_t inChannels,RoutePlan& plan,bool preserve=false){
   plan={};
   if(!inChannels||inChannels>PCM_MAX_CHANNELS||!channelMask||(channelMask&~PCM_SUPPORTED_SPEAKER_MASK)!=0||__builtin_popcount(channelMask)!=static_cast<int>(inChannels))return false;
+  if(preserve){
+   for(uint32_t i=0;i<18;i++){
+    const uint32_t bit=1u<<i;
+    if((channelMask&bit)==0)continue;
+    const uint32_t type=extended_bed_type(bit);
+    if(!type)return false;
+    plan.outTypes[plan.outChannels++]=type;
+   }
+   return plan.outChannels==inChannels;
+  }
   uint32_t outMask=channelMask&kCore714Mask;
   plan.folded=(channelMask&~kCore714Mask)!=0;
   for(uint32_t i=0;i<18;i++){
@@ -150,7 +177,7 @@ struct PcmIngress {
  }
  bool consume(const PcmDescriptor&d,const float*pcm){
   RoutePlan plan{};
-  if(d.size!=sizeof(d)||!rate_supported(d.sampleRate)||!d.frames||d.frames>PCM_MAX_FRAMES||!build_route(d.channelMask,d.channels,plan)){unsupported++;return true;}
+  if(d.size!=sizeof(d)||!rate_supported(d.sampleRate)||!d.frames||d.frames>PCM_MAX_FRAMES||!build_route(d.channelMask,d.channels,plan,preserveBed)){unsupported++;return true;}
   const bool firstPacket=(lease==0);
   const bool sourceChanged=firstPacket||stream!=d.streamId||generation!=d.generation||channels!=d.channels||mask!=d.channelMask||sampleRate!=d.sampleRate;
   if(sourceChanged)lease++;
@@ -159,7 +186,7 @@ struct PcmIngress {
   expected=d.firstSourceFrame+d.frames;
   browserPid=d.browser.browserPid;tabId=d.browser.tabId;windowId=d.browser.windowId;bindingGeneration=d.browser.generation;sourceKeyHi=d.browser.sourceKeyHi;sourceKeyLo=d.browser.sourceKeyLo;
   if(sampleRate==48000){
-   std::array<float,PCM_BED_MAX_CHANNELS> cleanFrame{};
+   std::array<float,PCM_MAX_CHANNELS> cleanFrame{};
    for(uint32_t frame=0;frame<d.frames;frame++){
     fold_frame(pcm+frame*channels,cleanFrame.data(),plan);
     if(!push_output_frame(cleanFrame.data(),plan))return false;
@@ -175,7 +202,7 @@ struct PcmIngress {
    }
    const double step=static_cast<double>(sampleRate)/48000.0;
    const int64_t radius=static_cast<int64_t>(spatial::HighQualitySinc::Radius(step));
-   std::array<float,PCM_BED_MAX_CHANNELS> outFrame{};
+   std::array<float,PCM_MAX_CHANNELS> outFrame{};
    while(true){
     const double position=static_cast<double>(resampleOutFrames)*static_cast<double>(sampleRate)/48000.0;
     if(static_cast<int64_t>(std::floor(position))+radius>=resampleTail)break;
@@ -204,18 +231,31 @@ struct PcmIngress {
  }
  ~PcmIngress(){if(stop)SetEvent(stop);if(worker.joinable())worker.join();if(ring)UnmapViewOfFile(ring);if(mapping)CloseHandle(mapping);if(event)CloseHandle(event);if(stop)CloseHandle(stop);}
 };
-static void*open_ingress(const wchar_t*name,const wchar_t*event,void*pipeline,Submit submit,SubmitLeased leased){
- if(!name||!event||!pipeline||(!submit&&!leased))return nullptr;auto*p=new PcmIngress;p->pipeline=pipeline;p->submit=submit;p->submitLeased=leased;
+static void*open_ingress(const wchar_t*name,const wchar_t*event,void*pipeline,Submit submit,SubmitLeased leased,bool preserve=false) noexcept try {
+ if(!name||!event||!pipeline||(!submit&&!leased))return nullptr;
+ auto owner=std::make_unique<PcmIngress>();
+ auto*p=owner.get();p->pipeline=pipeline;p->submit=submit;p->submitLeased=leased;
+ p->preserveBed=preserve;
  p->mapping=OpenFileMappingW(FILE_MAP_READ|FILE_MAP_WRITE,FALSE,name);p->event=OpenEventW(SYNCHRONIZE,FALSE,event);
- if(!p->mapping||!p->event){delete p;return nullptr;}p->ring=(PcmRing*)MapViewOfFile(p->mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(PcmRing));
- if(!p->ring||p->ring->magic!=PCM_MAGIC||p->ring->version!=PCM_RING_VERSION||p->ring->slots!=PCM_SLOTS||p->ring->slotBytes!=sizeof(PcmSlot)){delete p;return nullptr;}
- p->worker=std::thread([p]{p->run();});return p;
+ if(!p->mapping||!p->event||!p->stop)return nullptr;
+ p->ring=(PcmRing*)MapViewOfFile(p->mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(PcmRing));
+ if(!p->ring||p->ring->magic!=PCM_MAGIC||p->ring->version!=PCM_RING_VERSION||p->ring->slots!=PCM_SLOTS||p->ring->slotBytes!=sizeof(PcmSlot))return nullptr;
+ p->worker=std::thread([p]{p->run();});return owner.release();
+} catch(...) {
+ return nullptr;
 }
 extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open(const wchar_t*name,const wchar_t*event,void*pipeline,Submit submit){
  return open_ingress(name,event,pipeline,submit,nullptr);
 }
 extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open_leased(const wchar_t*name,const wchar_t*event,void*pipeline,SubmitLeased submit){
  return open_ingress(name,event,pipeline,nullptr,submit);
+}
+// Optional entry points. Existing consumers keep the 7.1.4 route and packet ABI.
+extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open_binaural(const wchar_t*name,const wchar_t*event,void*pipeline,Submit submit){
+ return open_ingress(name,event,pipeline,submit,nullptr,true);
+}
+extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open_binaural_leased(const wchar_t*name,const wchar_t*event,void*pipeline,SubmitLeased submit){
+ return open_ingress(name,event,pipeline,nullptr,submit,true);
 }
 extern "C" __declspec(dllexport) void nsp_pcm_ingress_stats(void*ctx,char*out,uint32_t n){if(!ctx||!out)return;auto*p=(PcmIngress*)ctx;snprintf(out,n,"{\"receivedPackets\":%llu,\"submittedBlocks\":%llu,\"submittedFrames\":%llu,\"discontinuities\":%llu,\"unsupported\":%llu,\"sanitizedSamples\":%llu,\"downmixedBlocks\":%llu,\"backpressureDrops\":%llu,\"error\":%d,\"browserPid\":%u,\"tabId\":%u,\"windowId\":%u,\"bindingGeneration\":%u,\"sourceKeyHi\":\"%016llx\",\"sourceKeyLo\":\"%016llx\",\"presentationClockSynchronized\":false,\"outputPolicy\":\"host-configured render input\"}",p->received.load(),p->submitted.load(),p->frames.load(),p->gaps.load(),p->unsupported.load(),p->sanitizedSamples.load(),p->downmixedBlocks.load(),p->backpressureDrops.load(),p->error.load(),p->browserPid.load(),p->tabId.load(),p->windowId.load(),p->bindingGeneration.load(),p->sourceKeyHi.load(),p->sourceKeyLo.load());}
 extern "C" __declspec(dllexport) void nsp_pcm_ingress_close(void*ctx){delete (PcmIngress*)ctx;}

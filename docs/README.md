@@ -8,6 +8,7 @@
 - [Release preparation](release.md)
 - [Windows product build](build.md)
 - [Architecture and validation scope](architecture.md)
+- [Binaural signal path and P0–P3 gates](binaural/ARCHITECTURE.md) · [Validation results](binaural/VALIDATION.md) · [Stitch review workflow](binaural/STITCH-LOOP-GUIDE.md)
 - [FSA, scheduler and playback configuration](scheduler.md)
 - [Telemetry and web visualization](telemetry-visualization.md)
 - [Build automation status](ci.md)

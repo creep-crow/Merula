@@ -14,8 +14,11 @@
     "nsp_packet_create",
     "nsp_packet_destroy",
     "nsp_packet_render",
+    "nsp_pipeline_binaural_capabilities",
+    "nsp_pipeline_binaural_metrics",
     "nsp_pipeline_commit_output_reload",
     "nsp_pipeline_create",
+    "nsp_pipeline_create_binaural_live",
     "nsp_pipeline_create_layout",
     "nsp_pipeline_create_live",
     "nsp_pipeline_create_lsac_live",
@@ -32,6 +35,7 @@
     "nsp_pipeline_progress",
     "nsp_pipeline_request_primary_lane",
     "nsp_pipeline_set_hardware_volume_db",
+    "nsp_pipeline_set_head_pose",
     "nsp_pipeline_set_native_pool_output",
     "nsp_pipeline_set_native_pool_output_v2",
     "nsp_pipeline_set_output_convolution",
@@ -45,6 +49,7 @@
     "nsp_pipeline_telemetry_enable",
     "nsp_pipeline_telemetry_read",
     "nsp_pipeline_unified_stats",
+    "nsp_pipeline_update_binaural_config",
     "nsp_pipeline_update_output_dsp"
   ],
   "featureExports": {

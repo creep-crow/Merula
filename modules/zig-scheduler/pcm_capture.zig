@@ -15,6 +15,21 @@ const Stats = *const fn (?*anyopaque, [*]u8, u32) callconv(.C) void;
 const Submit = *const fn (?*anyopaque, u64, u32, [*]const u8, usize) callconv(.C) c_int;
 const first_pcm_lane = 8;
 const pcm_sources = 8;
+
+// Both DLLs must support the extended speaker tags. An older bridge or
+// ingress DLL continues using the original 7.1.4 packet contract.
+fn supportsExtendedBed(pipeline: *n.Pipeline) bool {
+    const capabilities = pipeline.lib.lookup(*const fn () callconv(.C) u32, "nsp_pipeline_binaural_capabilities") orelse return false;
+    return capabilities() & 1 != 0;
+}
+
+fn ingressEntry(comptime T: type, lib: *std.DynLib, extended: bool, legacy_name: [:0]const u8, extended_name: [:0]const u8) !T {
+    if (extended) {
+        if (lib.lookup(T, extended_name)) |open| return open;
+    }
+    return u.symbol(T, lib, legacy_name);
+}
+
 pub const Session = struct {
     captureLib: std.DynLib,
     ingressLib: std.DynLib,
@@ -44,22 +59,23 @@ pub const Session = struct {
         var ing = try u.library(settings.ingressDll);
         errdefer ing.close();
         const openCap = try u.symbol(*const fn (u32, [*:0]const u16, u32, [*:0]const u16, [*:0]const u16) callconv(.C) ?*anyopaque, &cap, "nsp_pcm_capture_open");
-        const openIng = try u.symbol(*const fn ([*:0]const u16, [*:0]const u16, ?*anyopaque, Submit) callconv(.C) ?*anyopaque, &ing, "nsp_pcm_ingress_open");
         const closeCap = try u.symbol(Close, &cap, "nsp_pcm_capture_close");
         const closeIng = try u.symbol(Close, &ing, "nsp_pcm_ingress_close");
         const cs = try u.symbol(Stats, &cap, "nsp_pcm_capture_stats");
         const is = try u.symbol(Stats, &ing, "nsp_pcm_ingress_stats");
         var pipeline: ?n.Pipeline = null;
         if (shared == null) {
-            const path = try u.join(&.{ out, "pcm-stream/renderer.f32" });
+            const path = try u.join(&.{ out, if (config.binauralEnabled()) "pcm-stream/binaural-stereo.f32" else "pcm-stream/renderer.f32" });
             defer u.a.free(path);
             try std.fs.cwd().makePath(std.fs.path.dirname(path).?);
-            pipeline = if (config.filterFile()) |filter|
+            pipeline = if (config.binauralEnabled()) try n.Pipeline.initBinaural(config.bridgeDll, path, 32, config, false) else if (config.filterFile()) |filter|
                 try n.Pipeline.initNotebookLive(config.bridgeDll, path, 32, scaled, reference, filter, false, config.virtualBass(), lira)
             else
                 try n.Pipeline.initLive(config.bridgeDll, path, 32, scaled, reference, lira, layout, false);
         }
         errdefer if (pipeline) |*owned| owned.close();
+        const extended = config.binauralEnabled() and supportsExtendedBed(shared orelse &pipeline.?);
+        const openIng = try ingressEntry(OpenIngress, &ing, extended, "nsp_pcm_ingress_open", "nsp_pcm_ingress_open_binaural");
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
         const name = try u.fmt("Local\\Merula-PCM-{d}-{s}", .{ u.c.GetCurrentProcessId(), std.fmt.fmtSliceHexLower(&nonce) });
@@ -74,7 +90,7 @@ pub const Session = struct {
         defer u.a.free(endpoint);
         const binding = config.browserBinding();
         const openLeased: ?OpenIngressLeased = if (shared != null)
-            try u.symbol(OpenIngressLeased, &ing, "nsp_pcm_ingress_open_leased")
+            try ingressEntry(OpenIngressLeased, &ing, extended, "nsp_pcm_ingress_open_leased", "nsp_pcm_ingress_open_binaural_leased")
         else
             null;
         const sourceMask: ?SourceMask = if (shared != null)
