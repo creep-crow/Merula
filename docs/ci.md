@@ -9,11 +9,26 @@ repository permissions.
 
 ## Jobs and inputs
 
-A fast Linux workflow (`.github/workflows/lint.yml`) runs on `ubuntu-latest`
-with commit-pinned actions and read-only permissions to enforce `ruff check`,
-`ruff format --check`, `node --check` on `modules/visualization-frontend/*.js`,
-`tools/Check-MarkdownEncoding.py`, `pre-commit run --all-files`, and
-`tools/ci/Verify-Candidate.py` without waiting for the Windows build.
+A fast Linux workflow (`.github/workflows/lint.yml`) runs two parallel jobs on
+`ubuntu-latest` with commit-pinned actions and read-only permissions without
+waiting for the Windows build:
+
+- `lint`: enforces `ruff check`, `ruff format --check`, `node --check` on
+  first-party JavaScript, `tools/Check-MarkdownEncoding.py`, `tools/ci`
+  Python unit tests, `pre-commit run --all-files`, and
+  `tools/ci/Verify-Candidate.py`.
+- `cross-platform-tests`: runs the five zero-dependency cross-platform suites
+  (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`, and
+  `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
+  test:offline` in `modules/visualization-frontend`; and
+  `node --test modules/browser-identity/atomic-file.test.mjs`), then installs
+  cached, pinned `numpy==2.5.4` (matching
+  `modules/lsac-capture/upstreams.lock.json`) and executes all 26 Python test
+  modules in `modules/lsac-capture/tests/` via
+  `PYTHONPATH=modules/lsac-capture python -m unittest discover -s
+  modules/lsac-capture/tests -p 'test_*.py' -v` (skipping only the Windows
+  `WinDLL` mutex ownership test in `modules/lsac-capture/tests/test_rig.py` on
+  non-Windows).
 
 The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook

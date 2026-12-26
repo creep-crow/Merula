@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2545,
-      "sha256": "bffd7cf74fe3501a9aa3cd263cc92e6bbcb703727585ce9cc922cb3dbd0878ef"
+      "bytes": 4577,
+      "sha256": "5a3d4a3156f6f987a9e80c8a77258c65f6184c784e47c9e25e806b2b428905c5"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 11697,
-      "sha256": "1b9a835931db6f68c9db6780aa53b296ae684f985322e6bb591dd509989f5fe6"
+      "bytes": 13142,
+      "sha256": "6103f33a67d46089ca84a256285403e5ac2ef45ff1e04fa449c534f763759771"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -392,7 +392,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "49c566d27a3fc582e83f4ed5ed22257e77ee6297afcdfad70a08af8227b21296",
+      "sha256": "c7d263005b6eb9caf9a024c78e00b08497d86775a363f1c9539a29e6de075ad8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1350,7 +1350,7 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "a3adad81806f48a60d56a06cb8bebc762c060c9509855bc1f872be5c3c25b79f",
+      "sha256": "28a4d87971333752c87b8e011652bc99756c3ac7ce4e0eadb2490f0ca555e759",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3486,7 +3486,7 @@
       "path": "modules/lsac-capture/tests/test_rig.py",
       "sourcePath": "modules/lsac-capture/tests/test_rig.py",
       "sourceSha256": "e5ff977900e97f2dc5c09a039da2274b18d77579964b7df1677c09903a0b36ce",
-      "sha256": "1d7dad5f1ab92f31ebc30ee714c476763c928a9b3063fd6c9be28b91f3d6737a"
+      "sha256": "34c73659f38553315c98b70ed4a793552ea2068f44d4ebac936ddc62be4507d2"
     },
     {
       "path": "modules/lsac-capture/tests/test_scan_analysis.py",
