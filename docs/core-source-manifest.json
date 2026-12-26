@@ -1096,7 +1096,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "85624bdc9ea049f6a22e0df6009fc09b029d52dc02c5c3b14b091b87833078d1"
+      "sha256": "69405a7229a5c9722013c3e2fa57f2656cd3033f9e27c24437b1d3ff4946bbaf"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -4800,7 +4800,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "a9654b5dc9b7218abcdc8a7d89d2cf3fe801996a1369ed75a0c834f5ec0a5061"
+      "sha256": "4bd33de7dacf00c9dd9341273b2aaedc1d531e6d114826df27c1b859555fdef2"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4812,7 +4812,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "6edbebafad2045a3e140708a2c5b0254130e28059a30d91f7fb1b079e210196f"
+      "sha256": "4dc5a38830f173a8932474c1310b1a3d51793fb7250451bd4b99f545ee076cbf"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4836,7 +4836,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ffe1aca75c590ab37849824799a82c96c8f58eb5df7c75669839804475647679"
+      "sha256": "b36be0cc330a42ee5e9e7b9fd8501b0bee217cb9648a0ab93e02445ca6260edd"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4971,8 +4971,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "067b27c3b68139aac677f291aac12172b2d765660d507beeaca9d323d7fceb70",
-      "bytes": 136647
+      "sha256": "73b0f64d645e85cc580eb3d1cea2cffc14b7f9f744f54385e2d258ccd63a4aba",
+      "bytes": 156215
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
