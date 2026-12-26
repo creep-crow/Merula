@@ -42,16 +42,16 @@ VT_CONTAINED = (
     "??_7?$CComContainedObject@VCSpatialCrossProcessServerInputEndpoint@@@ATL@@"
     "6BISpatialAudioProcessBlockRT@@@"
 )
-SYMBOL_URL = "https://msdl.microsoft.com/download/symbols/%s/%s/%s"
+SYMBOL_URL = "https://msdl.microsoft.com/download/symbols/{}/{}/{}"
 PROLOGUE_BYTES = 16
 
 
 def fetch_pdb(guid, age, name, cache_dir):
     os.makedirs(cache_dir, exist_ok=True)
-    path = os.path.join(cache_dir, "%s.pdb" % guid)
+    path = os.path.join(cache_dir, f"{guid}.pdb")
     if os.path.exists(path) and os.path.getsize(path) > 10000:
         return open(path, "rb").read()
-    url = SYMBOL_URL % (name, guid + format(age, "X"), name)
+    url = SYMBOL_URL.format(name, guid + format(age, "X"), name)
     request = urllib.request.Request(
         url, headers={"User-Agent": "Microsoft-Symbol-Server/10.0.0.0"}
     )
@@ -79,13 +79,13 @@ def resolve_addresses(guid, age, name, cache_dir, pdb_bytes=None):
     pdb = pdb_bytes if pdb_bytes is not None else fetch_pdb(guid, age, name, cache_dir)
     stream = pdb_symbols._msf_streams(pdb)
     if pdb_symbols.pdb_identity(pdb, stream)["guid"] != guid:
-        raise layout.LayoutError("PDB GUID does not match image RSDS GUID %s" % guid)
+        raise layout.LayoutError(f"PDB GUID does not match image RSDS GUID {guid}")
     sections = layout.sections_from_pdb(stream)
     publics = pdb_symbols.public_symbols(pdb)
     spec = {"entry": [ENTRY], "primary": [VT_OBJECT], "contained": [VT_CONTAINED]}
     result = layout.address_level(publics, sections, spec)
     if result["missing"]:
-        raise layout.LayoutError("symbols missing: %s" % result["missing"])
+        raise layout.LayoutError(f"symbols missing: {result['missing']}")
     # spec order is entry, primary, contained; the non-entry keys append in order.
     vtables = result["vtableRva"]
     return {
@@ -105,10 +105,7 @@ def profile_problem(profile, key):
     if not isinstance(profile, dict):
         return "profile is not a JSON object"
     if profile.get("symbolKey") != key:
-        return "profile identity %r does not match image RSDS %s" % (
-            profile.get("symbolKey"),
-            key,
-        )
+        return f"profile identity {profile.get('symbolKey')!r} does not match image RSDS {key}"
     capture = profile.get("capture")
     if not isinstance(capture, dict):
         return "profile has no capture section"
@@ -253,8 +250,7 @@ def select_for_image(
         # PDB age than the image's RSDS; the GUID is the build identity.
         if identity["guid"] != guid:
             raise layout.LayoutError(
-                "PDB GUID %s does not match image RSDS GUID %s"
-                % (identity["guid"], guid)
+                f"PDB GUID {identity['guid']} does not match image RSDS GUID {guid}"
             )
     table = (
         load_table(table_path)
@@ -286,10 +282,10 @@ def select_for_image(
         candidates = fingerprint_candidates(table, pe)
         if pick:
             if pick not in table["layouts"]:
-                raise layout.LayoutError("unknown layout %s" % pick)
+                raise layout.LayoutError(f"unknown layout {pick}")
             if pick not in candidates:
                 raise layout.LayoutError(
-                    "layout %s does not match the image prologue" % pick
+                    f"layout {pick} does not match the image prologue"
                 )
             lid, source = pick, "pick"
         elif len(candidates) == 1 and pdb_bytes is None and not verify_pdb:
@@ -310,8 +306,7 @@ def select_for_image(
             if offline and pdb_bytes is None:
                 if ranked:
                     raise layout.LayoutError(
-                        "ambiguous prologue fingerprint (%s); pass --pick or an imported PDB"
-                        % ", ".join(ranked)
+                        f"ambiguous prologue fingerprint ({', '.join(ranked)}); pass --pick or an imported PDB"
                     )
                 raise layout.LayoutError(
                     "no prologue fingerprint match; offline needs an imported PDB or profile"
@@ -349,7 +344,7 @@ def select_for_image(
 
 
 def layout_id(entry_rva, vtables):
-    return "L%X_%s" % (entry_rva, "_".join("%X" % v for v in vtables))
+    return f"L{entry_rva:X}_{'_'.join(f'{v:X}' for v in vtables)}"
 
 
 def load_table(path):
@@ -513,16 +508,12 @@ def main(argv=None):
             finally:
                 if tmp is not None and os.path.exists(tmp):
                     os.unlink(tmp)
-            print(
-                "wrote %s (layout %s%s)"
-                % (
-                    args.out,
-                    profile["layout"],
-                    ", via %s" % profile["identitySource"]
-                    if profile.get("identitySource")
-                    else "",
-                )
+            source_suffix = (
+                f", via {profile['identitySource']}"
+                if profile.get("identitySource")
+                else ""
             )
+            print(f"wrote {args.out} (layout {profile['layout']}{source_suffix})")
         else:
             print(text)
         return 0
@@ -543,11 +534,10 @@ def main(argv=None):
             )
             record_file_version(table["layouts"][lid], file_version(exe))
             print(
-                "OK   %s -> %s%s"
-                % (guid + format(age, "X"), lid, " (existing)" if reused else "")
+                f"OK   {guid + format(age, 'X')} -> {lid}{' (existing)' if reused else ''}"
             )
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-            print("FAIL %s: %s" % (exe, exc))
+            print(f"FAIL {exe}: {exc}")
             failures += 1
     for key in args.rsds:
         try:
@@ -556,28 +546,23 @@ def main(argv=None):
             lid, reused = add_build(
                 table, key, addr["entryRva"], addr["primary"], addr["contained"]
             )
-            print(
-                "OK   %s -> %s%s%s"
-                % (
-                    key,
-                    lid,
-                    " (existing)" if reused else "",
-                    ""
-                    if table["layouts"][lid]["capture"].get("prologue")
-                    else " (no prologue yet)",
-                )
+            reused_note = " (existing)" if reused else ""
+            prologue_note = (
+                ""
+                if table["layouts"][lid]["capture"].get("prologue")
+                else " (no prologue yet)"
             )
+            print(f"OK   {key} -> {lid}{reused_note}{prologue_note}")
         except Exception as exc:  # noqa: BLE001
-            print("FAIL %s: %s" % (key, exc))
+            print(f"FAIL {key}: {exc}")
             failures += 1
 
     print(
-        "layouts=%d members=%d failures=%d"
-        % (len(table["layouts"]), len(table["members"]), failures)
+        f"layouts={len(table['layouts'])} members={len(table['members'])} failures={failures}"
     )
     if not args.dry_run and not failures:
         save_table(args.table, table)
-        print("wrote %s" % args.table)
+        print(f"wrote {args.table}")
     return 1 if failures else 0
 
 

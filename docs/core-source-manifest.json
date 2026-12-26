@@ -5737,25 +5737,25 @@
       "path": "tools/capture-profile/ci_fast_table.py",
       "sourcePath": "tools/capture-profile/ci_fast_table.py",
       "sourceSha256": "a6ccc1b094d47512afdece5f396165a340f847880b4285305cb2ce0f9aa2477f",
-      "sha256": "6d351ebb2c148c8ae91899e6b8b0a98544d7aa06051f9e637e3c0ed41598debc"
+      "sha256": "d6dbdcf94eefd3fc52fa4ea44d1d9614100694675dd004891bd992733b74dbd0"
     },
     {
       "path": "tools/capture-profile/compare_builds.py",
       "sourcePath": "tools/capture-profile/compare_builds.py",
       "sourceSha256": "99afdd551db39656b33fe872c8ffcb9dfc717bb229151b239e7d2300aefa3f09",
-      "sha256": "c5f3658330c6162a17d1b6e36f226799858ef8c3a819035a2b433fc270442e7c"
+      "sha256": "aed9ba4c870f07706680273daf314639a99bacb50dc0994d333a66987ea336c6"
     },
     {
       "path": "tools/capture-profile/extract_images.py",
       "sourcePath": "tools/capture-profile/extract_images.py",
       "sourceSha256": "5f3e7c99a3db42801fd9115b7f8725e2b5887daa925b93bb40760dd13cfe0479",
-      "sha256": "e42ace7c03dbd1fb9c2a3d95ea70440ab7564cd509a1d19afdfc7b39b12909f3"
+      "sha256": "426ad6d3b0e75a5e16b77cf3c68bc6b81cd12aaf005aed2872560af9a9ac3780"
     },
     {
       "path": "tools/capture-profile/gen_pcm_header.py",
       "sourcePath": "tools/capture-profile/gen_pcm_header.py",
       "sourceSha256": "82488a045672b27b37b7d79fe76483311ba8f33a629dda05ed75c59874dd3b93",
-      "sha256": "d62178a2c9f02bdec13398b941cce2c7ec182686babb3fe61cf8c276a47a5dbe"
+      "sha256": "45b8a06bd914fe2149de8497c03096f9eb7442d46f2682497757e9bcc2e81480"
     },
     {
       "path": "tools/capture-profile/layout.py",
@@ -5767,37 +5767,37 @@
       "path": "tools/capture-profile/pdb_symbols.py",
       "sourcePath": "tools/capture-profile/pdb_symbols.py",
       "sourceSha256": "717e895a307b69e030b94eddce47bf4e4cc4392d12b2f7835d27a8599d3ffc48",
-      "sha256": "39ee5bc2c29dff00e544f48360dc5176360c01bd32a6629cbe8b3d562090e747"
+      "sha256": "4cebca46dd734524fea023ffdabf99f1ffb903c0115a0dd5347b9a5c6aea2ae1"
     },
     {
       "path": "tools/capture-profile/resolve.py",
       "sourcePath": "tools/capture-profile/resolve.py",
       "sourceSha256": "f4d2885f2aa2b4ce4cb4989283ad21db8fcd19a60df083545fe78a60591f6981",
-      "sha256": "764a1d89bf3c3d7370035587ec9baf10135dd3ca8cfca7a0e407b8de29d303b0"
+      "sha256": "47454326cb42e3f79f0a6ba5b52d049db0d03e6f6b0217fdc51619b1c33cc6a3"
     },
     {
       "path": "tools/capture-profile/resolve_pcm.py",
       "sourcePath": "tools/capture-profile/resolve_pcm.py",
       "sourceSha256": "fbcdf15a37cef95a297fc7e4b36a5113f6a32075a80bf98c51769930204b8a9c",
-      "sha256": "590c2419e693890ca938495c2e0780b7a66e45ebbf95de562c0b0b9ede046b3e"
+      "sha256": "e7899d3e56390273092665eeae29d05dc9aa858b24d8af153b38c71016692361"
     },
     {
       "path": "tools/capture-profile/test_extract.py",
       "sourcePath": "tools/capture-profile/test_extract.py",
       "sourceSha256": "8e8f3601cd592b834b03d849bdfcc80a8288e3a3a88f9dc0d34e1bd28f0bd9a5",
-      "sha256": "04e78c62e26479e0b8682e755b27e67ba5c4d2201c6db8351b3d17bcc6516984"
+      "sha256": "709b5f319711a7fb7894559eef036813afc74e742364c8323a288f6a0b14d0e8"
     },
     {
       "path": "tools/capture-profile/test_fingerprint.py",
       "sourcePath": "tools/capture-profile/test_fingerprint.py",
       "sourceSha256": "d963dfa8f43c27790fd702fd173d6383393f072430ba15d15c4c1322f6e27db2",
-      "sha256": "356201bec0a935c4807053e493d252858c382656198c0f4ebc8f9e4a46a1e7d1"
+      "sha256": "3e18984e1e16de956dd9aa1514ef07cc533f610e1dba22758067c7edfe5fb0e1"
     },
     {
       "path": "tools/capture-profile/test_resolve.py",
       "sourcePath": "tools/capture-profile/test_resolve.py",
       "sourceSha256": "612be1c7201c3331baa36aab067a33a9d9d26cb50985a461c4d0d9ef775b453c",
-      "sha256": "e29d39d2b8b3ef2071220916e830216cd911de6e6003b84cbb769a09e2578c75"
+      "sha256": "1b9151a8730630e769bd3cdc58f15e5c049b2b011b3b7edeaf5a57bfdb1de9b2"
     },
     {
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
