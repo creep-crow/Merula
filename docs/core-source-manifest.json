@@ -4760,7 +4760,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "c136340139c9ce0631c3d628ced449040ee0bad01ebba219ffe99473bbb56210"
+      "sha256": "094e5da578161961e9047b3c23a817a95c709a2f821feff22f99503f5a94b3a0"
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -5039,7 +5039,7 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "32170ff3fc258516055d5ec25a1a4a42f03e992a38badee46ed69e9cfdb85383",
+      "sha256": "fb43e6c817c5fd798269405dd2cb04cef7703fdbad3264069648218e1e95718b",
       "bytes": 17691
     },
     {
@@ -5106,7 +5106,7 @@
       "path": "modules/visualization-frontend/test-weak-field.js",
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
-      "sha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119"
+      "sha256": "763f8504b0b3a035aac9a729d0f1887a5b7de6bab1e6a46b27df80341704f9c2"
     },
     {
       "path": "modules/visualization-frontend/transient-visual.js",
@@ -5142,7 +5142,7 @@
       "path": "modules/visualization-frontend/weak-field.js",
       "sourcePath": "modules/visualization-frontend/weak-field.js",
       "sourceSha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703",
-      "sha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703"
+      "sha256": "1dabbc7f9715843d59a0787c724ed5e8867c6821d24b2e82b8ac65d6330df885"
     },
     {
       "path": "modules/zig-scheduler/Build.ps1",

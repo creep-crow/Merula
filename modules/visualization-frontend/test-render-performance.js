@@ -7,6 +7,8 @@ import {getLanguage,setLanguage} from './i18n.js';
 const schemaJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/schema.json',import.meta.url),'utf8'));
 const silenceJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/silence.json',import.meta.url),'utf8'));
 const layout714Json=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/layout.json',import.meta.url),'utf8'));
+const capabilitiesJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/capabilities.json',import.meta.url),'utf8'));
+const negotiatedJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/negotiated.json',import.meta.url),'utf8'));
 
 class MockClassList {
   constructor(){this.set=new Set();}
@@ -152,7 +154,7 @@ async function flushMicrotasks(turns=10){
   for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));
 }
 
-async function runHarness({search='',hash=''}={}){
+async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   const previousLanguage=getLanguage();
   setLanguage('en');
   const elements=new Map();
@@ -215,9 +217,17 @@ async function runHarness({search='',hash=''}={}){
   globalThis.matchMedia=()=>({matches:false});
   globalThis.requestAnimationFrame=cb=>{rafCallback=cb;return 1;};
   globalThis.window={addEventListener(){}};
+  const sockets=[];
+  let channelDocQueries=0,channelNodeQueries=0;
+  const origQuerySelector=MockElement.prototype.querySelector;
+  const countChannelNodeQuery=function(selector){
+    if(this.dataset?.channel!==undefined)channelNodeQueries++;
+    return origQuerySelector.call(this,selector);
+  };
   globalThis.WebSocket=class {
     static OPEN=1;
-    constructor(){this.readyState=0;}
+    constructor(url){this.url=String(url);this.readyState=0;this.sent=[];sockets.push(this);}
+    send(data){this.sent.push(data);}
     close(){this.readyState=3;}
   };
   globalThis.fetch=async url=>{
@@ -225,6 +235,8 @@ async function runHarness({search='',hash=''}={}){
     if(s.endsWith('schema.json'))return {ok:true,status:200,json:async()=>structuredClone(schemaJson)};
     if(s.endsWith('fixtures/silence.json'))return {ok:true,status:200,json:async()=>structuredClone(silenceJson)};
     if(s.endsWith('fixtures/layout.json'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+    if(enableLiveSocket&&s.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>structuredClone(capabilitiesJson)};
+    if(enableLiveSocket&&s.includes('/v1/routes/')&&s.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
     return {ok:false,status:404,json:async()=>({})};
   };
   globalThis.document={
@@ -232,7 +244,7 @@ async function runHarness({search='',hash=''}={}){
     fullscreenElement:null,
     documentElement:{lang:'en',dataset:{}},
     getElementById:getEl,
-    createElement:tag=>new MockElement(tag),
+    createElement:tag=>{const el=new MockElement(tag);el.querySelector=countChannelNodeQuery;return el;},
     createTextNode:text=>({nodeValue:String(text)}),
     addEventListener(){},
     querySelector(selector){
@@ -240,7 +252,7 @@ async function runHarness({search='',hash=''}={}){
       if(selector==='.live-dot')return liveDot;
       if(selector==='.scene-panel')return scenePanel;
       const m=selector.match(/^\[data-channel="([^"]+)"\]$/);
-      if(m)return getEl('channels').children.find(ch=>ch?.dataset?.channel===m[1])??getEl(`channel:${m[1]}`);
+      if(m){channelDocQueries++;return getEl('channels').children.find(ch=>ch?.dataset?.channel===m[1])??getEl(`channel:${m[1]}`);}
       return null;
     },
     querySelectorAll(selector){
@@ -301,9 +313,11 @@ async function runHarness({search='',hash=''}={}){
   const totalDomWrites=()=>Object.values(domWrites).reduce((a,b)=>a+b,0);
 
   return {
-    getEl,sceneEl,gl,viewButtons,domWrites,
+    getEl,sceneEl,gl,viewButtons,domWrites,sockets,
     getOcclusionCalls:()=>occlusionCalls,
     resetOcclusionCalls:()=>{occlusionCalls=0;},
+    getChannelQueries:()=>({doc:channelDocQueries,node:channelNodeQueries}),
+    resetChannelQueries:()=>{channelDocQueries=0;channelNodeQueries=0;},
     resetDomWrites,totalDomWrites,tick,cleanup,
   };
 }
@@ -432,6 +446,119 @@ async function runHarness({search='',hash=''}={}){
     h.tick(2600);
     const expectedOrigin=projectViewPoint([0,0,0],{yaw:0,tilt:0,zoom:1},800/600);
     assert(Math.abs(expectedOrigin[0])<1e-9&&Math.abs(expectedOrigin[1])<1e-9,'front view origin projection sanity check');
+  }finally{
+    h.cleanup();
+  }
+}
+
+// Test 4: Channel meter DOM caching avoids querySelector lookups on snapshots and refreshes cleanly on layout switches.
+{
+  const h=await runHarness({enableLiveSocket:true});
+  try{
+    assert.equal(h.sockets.length,1,'live harness opens one WebSocket');
+    const ws=h.sockets[0];
+    ws.readyState=1;
+    ws.onopen();
+    ws.onmessage({data:JSON.stringify(negotiatedJson)});
+    h.resetChannelQueries();
+
+    const makeSnapshot=(seq,sessionId,streamEpoch,objects,channelPeak=0.5)=>{
+      const m=structuredClone(silenceJson);
+      m.routeId='fixture-route';
+      m.sessionId=sessionId;
+      m.streamEpoch=streamEpoch;
+      m.telemetrySeq=seq;
+      m.sourceSequenceRange={start:seq*10,endExclusive:(seq+1)*10};
+      m.audioSampleRange={start:seq*4800,endExclusive:(seq+1)*4800};
+      m.sourceTimeUs=(seq+1)*100000;
+      m.publishedTimeUs=m.sourceTimeUs+1000;
+      for(const name of Object.keys(m.taps)){const tap=m.taps[name];tap.coverage={expectedSamples:4800,validSamples:4800,ratio:1};m.coverage[name]={...tap.coverage};}
+      m.taps['decoded-input'].objects=objects;
+      for(const ch of m.taps['render-ready'].channels){
+        const mean=channelPeak*channelPeak/2;
+        ch.meter={sampleCount:4800,sumSquares:mean*4800,meanSquare:mean,samplePeak:channelPeak,rmsDbfs:10*Math.log10(mean),peakDbfs:20*Math.log10(channelPeak),silent:false,overFullScale:channelPeak>1};
+        ch.validDurationUs=100000;
+      }
+      return m;
+    };
+
+    const makeObj=(sessionId,streamEpoch,slot,generation,db=-48,r=15)=>{
+      const rms=10**(db/20),peak=10**((db+6)/20);
+      return {
+        objectKey:{sessionId,streamEpoch,slot,generation},
+        sourceIdent:100+slot,
+        kind:'dynamic',
+        staticType:null,
+        spatial:{position:[r,0,0],positionValid:true,coordinateSystem:'listener-relative-x-right-y-up-z-back',provenance:'raw',units:'source-unverified',rendererPosition:[1,0,0],rendererTransform:'normalize-x-negz-y'},
+        meter:{sampleCount:4800,sumSquares:rms*rms*4800,meanSquare:rms*rms,samplePeak:peak,rmsDbfs:db,peakDbfs:db+6,silent:false,overFullScale:false},
+        activeDurationUs:100000,
+        applicationName:null,
+        sourceCategory:null,
+      };
+    };
+
+    // Send 10 snapshots with 12 channels and verify ZERO channel querySelector calls.
+    for(let seq=1;seq<=10;seq++){
+      const objs=[
+        makeObj('sess-A',0,1,1,-48,15),
+        makeObj('sess-A',0,2,1,-46,16),
+      ];
+      ws.onmessage({data:JSON.stringify(makeSnapshot(seq,'sess-A',0,objs,seq===5?1.2:0.5))});
+    }
+    const qAfterSnapshots=h.getChannelQueries();
+    assert.equal(qAfterSnapshots.doc,0,'updateUI performs zero document.querySelector([data-channel=...]) calls');
+    assert.equal(qAfterSnapshots.node,0,'updateUI performs zero channel card node.querySelector(...) calls');
+
+    // Verify cached DOM nodes were actually updated (including clip latch from seq===5).
+    const flCard=h.getEl('channels').children.find(c=>c.dataset.channel==='FL');
+    assert(flCard,'FL channel card exists');
+    assert(flCard.classList.contains('clipped'),'cached FL channel card reflects clipped latch');
+
+    // Test 5: Slot eviction on generation bump, weak-echo eviction, scope reset, and layout rebuild.
+    // Bump generation on slot 1 from 1 -> 2: slot 1 gen 1 must be evicted, leaving exactly 2 objects in objectSelect.
+    ws.onmessage({data:JSON.stringify(makeSnapshot(11,'sess-A',0,[
+      makeObj('sess-A',0,1,2,-48,15),
+      makeObj('sess-A',0,2,1,-46,16),
+    ]))});
+    const optsAfterBump=h.getEl('objectSelect').children.slice(1).map(o=>o.value);
+    assert.equal(optsAfterBump.length,2,'generation bump evicts prior slot entry without duplicates');
+    assert(optsAfterBump.some(v=>v.endsWith(':0:1:2')),'new generation 2 for slot 1 is present');
+    assert(!optsAfterBump.some(v=>v.endsWith(':0:1:1')),'old generation 1 for slot 1 was evicted');
+
+    // Drop slot 2 so it enters weakEchoes (it has >=650ms dwell at outer radius), then re-introduce slot 2 with gen 2.
+    ws.onmessage({data:JSON.stringify(makeSnapshot(12,'sess-A',0,[
+      makeObj('sess-A',0,1,2,-48,15),
+    ]))});
+    h.tick(2300);
+    ws.onmessage({data:JSON.stringify(makeSnapshot(13,'sess-A',0,[
+      makeObj('sess-A',0,1,2,-48,15),
+      makeObj('sess-A',0,2,2,-46,16),
+    ]))});
+    const optsAfterReintroduce=h.getEl('objectSelect').children.slice(1).map(o=>o.value);
+    assert.equal(optsAfterReintroduce.length,2,'re-introducing slot 2 with gen 2 keeps exact 2 entries');
+    assert(optsAfterReintroduce.some(v=>v.endsWith(':0:2:2')),'slot 2 gen 2 is active');
+
+    // Scope switch (new sessionId) clears slot index and objects cleanly.
+    ws.onmessage({data:JSON.stringify(makeSnapshot(1,'sess-B',0,[
+      makeObj('sess-B',0,5,1,-45,14),
+    ]))});
+    const optsAfterScope=h.getEl('objectSelect').children.slice(1).map(o=>o.value);
+    assert.equal(optsAfterScope.length,1,'scope reset clears prior session objects and slot indexes');
+    assert(optsAfterScope[0].includes('sess-B')&&optsAfterScope[0].endsWith(':0:5:1'),'new scope object is indexed cleanly');
+
+    // Layout switch rebuilds channelDomById and still performs zero querySelector lookups.
+    const layout51=structuredClone(layout714Json);
+    layout51.layoutRevision='ideal51-v1';
+    layout51.channels=layout51.channels.slice(0,6);
+    ws.onmessage({data:JSON.stringify(layout51)});
+    assert.equal(h.getEl('channels').children.length,6,'layout change rebuilds channel buttons');
+    const snap51=makeSnapshot(2,'sess-B',0,[makeObj('sess-B',0,5,1,-45,14)],0.4);
+    snap51.layoutRevision='ideal51-v1';
+    snap51.taps['render-ready'].channels=snap51.taps['render-ready'].channels.slice(0,6);
+    ws.onmessage({data:JSON.stringify(snap51)});
+    const qAfterLayout=h.getChannelQueries();
+    assert.equal(qAfterLayout.doc,0,'post-layout-change updateUI performs zero document channel queries');
+    assert.equal(qAfterLayout.node,0,'post-layout-change updateUI performs zero node channel queries');
   }finally{
     h.cleanup();
   }
