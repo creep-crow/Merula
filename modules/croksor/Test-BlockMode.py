@@ -6,11 +6,15 @@ import ctypes as C
 import hashlib
 import importlib.util
 import json
-import os
 from pathlib import Path
 import struct
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import (
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    load_croksor_library,
+)
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--reference",
@@ -32,24 +36,12 @@ spec = importlib.util.spec_from_file_location(
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 packets, source = audit.packets()
-search = os.add_dll_directory(str(audit.LLVM))
+search = add_llvm_dll_directory(root=ROOT)
 paths = [args.reference, args.candidate]
-libs = []
-for path in paths:
-    lib = C.CDLL(str(path))
-    lib.nsp_packet_create.argtypes = [C.c_uint32] * 5 + [C.c_double]
-    lib.nsp_packet_create.restype = C.c_void_p
-    lib.nsp_packet_render.argtypes = [
-        C.c_void_p,
-        C.c_uint64,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_size_t,
-        C.c_void_p,
-        C.c_size_t,
-    ]
-    lib.nsp_packet_destroy.argtypes = [C.c_void_p]
-    libs.append(lib)
+libs = [
+    load_croksor_library(path, bind_pipeline=False, require_packet=True)
+    for path in paths
+]
 checks = []
 for frames in [32, 120, 240, 480, 960]:
     for grouped in [0, 1]:
