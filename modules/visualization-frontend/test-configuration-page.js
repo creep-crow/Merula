@@ -2761,6 +2761,47 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   calLiveApplyMode='applied';
   calDspReloadError=null;
 
+  // 8h. FIR Convolution IR swap during Solo, failed reload without changing mask,
+  // and restoring the original mute mask when Solo is cleared.
+  const convEnableEl=el('fields').querySelectorAll('button').find(n=>n.dataset?.convEnable==='true');
+  const convGlobalEl=el('fields').querySelectorAll('input').find(n=>n.dataset?.convField==='outputProcessing.convolution.globalFile');
+  assert.ok(convEnableEl&&convGlobalEl,'FIR convolution controls present on ASIO calibration page');
+  const origMuteBeforeConvSolo=structuredClone(calCfg.outputProcessing.mute);
+  convEnableEl.listeners.click();
+  convGlobalEl.value='C:\\room\\ir_a.wav';convGlobalEl.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_a.wav','Initial IR A applied live');
+  // Engage Solo on channel 0 (L).
+  soloBtn(0).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(0).attrs['aria-pressed'],'true');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Solo L keeps ch 0 unmuted');
+  assert.equal(activeCalCfg.outputProcessing.mute[1],true,'Solo L mutes ch 1');
+  assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Solo L mutes ch 2');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_a.wav','Solo preserves active IR A');
+  // Swap IR A -> IR B while Solo is active.
+  convGlobalEl.value='C:\\room\\ir_b.wav';convGlobalEl.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(soloBtn(0).attrs['aria-pressed'],'true','Solo stays pressed across IR swap');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Solo mask preserved on ch 0 during IR swap');
+  assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Solo mask preserved on ch 2 during IR swap');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_b.wav','IR B applied live during Solo');
+  assert.deepEqual(calCfg.outputProcessing.mute,origMuteBeforeConvSolo,'Persisted mute mask unchanged by Solo IR swap');
+  // Failed convolution reload during Solo must not change active Solo mask or active IR B.
+  nextCalDspReloadError='ConvolutionFileReadFailed';
+  convGlobalEl.value='C:\\room\\missing.wav';convGlobalEl.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(soloBtn(0).attrs['aria-pressed'],'true','Failed IR reload during Solo keeps Solo button active');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Failed IR reload keeps ch 0 soloed in active DSP');
+  assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Failed IR reload keeps ch 2 muted in active DSP');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_b.wav','Failed IR reload leaves IR B active in DSP');
+  // Clear Solo after failed reload -> restores original mute mask against confirmed IR B baseline (not missing.wav).
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo hides pill');
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,origMuteBeforeConvSolo,'Clear Solo restores original persisted mute mask');
+  assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_b.wav','Clear Solo preserves confirmed IR B instead of failed missing.wav');
+
   // 9. ZH localization renders localized headers and Clear Solo label.
   setLanguage('zh');
   await el('playbackTab').onclick();

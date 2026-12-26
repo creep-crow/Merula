@@ -4651,6 +4651,141 @@ mod tests {
     }
 
     #[test]
+    fn live_convolution_ir_swap_during_solo_and_clear_restores_original_mute_mask() {
+        let channels = 4usize;
+        let orig_mute_mask = 1u32 << 1; // R muted
+        let orig_invert_mask = 1u32 << 2; // C inverted
+        let solo_l_mask = (1u32 << 1) | (1u32 << 2) | (1u32 << 3); // Solo L (ch 0)
+
+        let base_cfg = Config {
+            channels: channels as u32,
+            sample_rate: 48_000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            mute_mask: orig_mute_mask,
+            invert_mask: orig_invert_mask,
+            ..Config::default()
+        };
+
+        let mut processor = Processor::new(base_cfg).unwrap();
+        let ir_a = [-1.0_f32];
+        let ir_b = [-0.5_f32];
+        let make_bank = |ir: &[f32]| {
+            let refs = vec![Some(ir); channels];
+            Box::new(crate::convolution::ConvolverBank::from_impulses(&refs, true, 0.0).unwrap())
+        };
+        processor.set_convolution(Some(make_bank(&ir_a))).unwrap();
+        let live_dsp = processor.attach_live_control();
+        let live_conv = processor.attach_live_convolution();
+
+        // Warm with steady +0.5 on all 4 channels.
+        let mut buf = vec![0.5_f32; 512 * channels];
+        processor.process(&mut buf).unwrap();
+        let last = &buf[(512 - 1) * channels..];
+        assert!((last[0] - (-0.5)).abs() < 1e-5, "L initial: {}", last[0]);
+        assert!(last[1].abs() < 1e-6, "R initial muted: {}", last[1]);
+        assert!(
+            (last[2] - 0.5).abs() < 1e-5,
+            "C initial inverted: {}",
+            last[2]
+        );
+        assert!((last[3] - (-0.5)).abs() < 1e-5, "LFE initial: {}", last[3]);
+
+        // Engage Solo on L (ch 0) while keeping IR A unchanged.
+        let solo_cfg = Config {
+            mute_mask: solo_l_mask,
+            ..base_cfg
+        };
+        live_dsp.publish(solo_cfg).unwrap();
+        live_conv.publish(Some(make_bank(&ir_a))).unwrap();
+        let mut solo_warm = vec![0.5_f32; 2560 * channels];
+        processor.process(&mut solo_warm).unwrap();
+        let solo_last = &solo_warm[(2560 - 1) * channels..];
+        assert!(
+            (solo_last[0] - (-0.5)).abs() < 1e-5,
+            "L during Solo: {}",
+            solo_last[0]
+        );
+        for ch in 1..channels {
+            assert!(
+                solo_last[ch].abs() < 1e-6,
+                "ch {ch} muted during Solo: {}",
+                solo_last[ch]
+            );
+        }
+
+        // Swap IR A (-1.0) -> IR B (-0.5) while Solo remains active.
+        live_dsp.publish(solo_cfg).unwrap();
+        live_conv.publish(Some(make_bank(&ir_b))).unwrap();
+        let mut swap_buf = vec![0.5_f32; 512 * channels];
+        processor.process(&mut swap_buf).unwrap();
+        let mut prev_l = -0.5_f32;
+        for f in 0..512 {
+            let l = swap_buf[f * channels];
+            assert!(
+                (-0.501..=-0.249).contains(&l),
+                "L dipped outside [-0.5, -0.25] during Solo IR swap at frame {f}: {l}"
+            );
+            assert!(
+                (l - prev_l).abs() < 0.005,
+                "discontinuity on L during Solo IR swap at frame {f}: {prev_l} -> {l}"
+            );
+            prev_l = l;
+            for ch in 1..channels {
+                assert!(
+                    swap_buf[f * channels + ch].abs() < 1e-6,
+                    "non-solo ch {ch} leaked during Solo IR swap at frame {f}: {}",
+                    swap_buf[f * channels + ch]
+                );
+            }
+        }
+        assert!((swap_buf[(512 - 1) * channels] - (-0.25)).abs() < 1e-5);
+
+        // Clear Solo -> restore original mute_mask (R muted) & invert_mask (C inverted) while keeping IR B.
+        live_dsp.publish(base_cfg).unwrap();
+        live_conv.publish(Some(make_bank(&ir_b))).unwrap();
+        let mut restored_buf = vec![0.5_f32; 2560 * channels];
+        processor.process(&mut restored_buf).unwrap();
+        for f in 0..2560 {
+            // L was unmuted before and after, and IR B is unchanged -> stays steady at -0.25.
+            assert!(
+                (restored_buf[f * channels] - (-0.25)).abs() < 1e-5,
+                "L shifted during Solo clear at frame {f}: {}",
+                restored_buf[f * channels]
+            );
+            // R was muted originally and during Solo -> stays strictly 0.0.
+            assert!(
+                restored_buf[f * channels + 1].abs() < 1e-6,
+                "R unmuted after Solo clear at frame {f}: {}",
+                restored_buf[f * channels + 1]
+            );
+        }
+        let restored_last = &restored_buf[(2560 - 1) * channels..];
+        assert!(
+            (restored_last[0] - (-0.25)).abs() < 1e-5,
+            "L restored: {}",
+            restored_last[0]
+        );
+        assert!(
+            restored_last[1].abs() < 1e-6,
+            "R restored muted: {}",
+            restored_last[1]
+        );
+        assert!(
+            (restored_last[2] - 0.25).abs() < 1e-5,
+            "C restored inverted with IR B: {}",
+            restored_last[2]
+        );
+        assert!(
+            (restored_last[3] - (-0.25)).abs() < 1e-5,
+            "LFE restored unmuted with IR B: {}",
+            restored_last[3]
+        );
+        live_conv.reclaim_retired();
+    }
+
+    #[test]
     fn per_channel_mute_and_invert_flags_prevent_neutral_bypass_and_ramp_smoothly() {
         let mut base = Config {
             channels: 4,

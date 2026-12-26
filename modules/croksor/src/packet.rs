@@ -5399,6 +5399,275 @@ mod source_lease_tests {
     }
 
     #[test]
+    fn two_phase_snapshot_reload_preserves_mute_invert_mask_on_failure_and_restores_after_solo() {
+        use std::ffi::CString;
+
+        struct MultiCapture {
+            blocks: AtomicUsize,
+            ch_last: Mutex<[f32; 4]>,
+        }
+        unsafe extern "C" fn capture_publish(
+            ctx: *mut c_void,
+            _first: u64,
+            samples: *const f32,
+            frames: u32,
+            channels: u32,
+            _tail: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let cap = unsafe { &*(ctx as *const MultiCapture) };
+            let slice = unsafe { slice::from_raw_parts(samples, (frames * channels) as usize) };
+            let last_base = (frames as usize - 1) * channels as usize;
+            let mut guard = cap.ch_last.lock().unwrap();
+            for ch in 0..4 {
+                guard[ch] = slice[last_base + ch];
+            }
+            cap.blocks.fetch_add(1, Ordering::Release);
+            if !token.is_null() {
+                unsafe { release(token) };
+            }
+            0
+        }
+
+        let write_wav = |path: &std::path::Path, tap: f32| {
+            let data_size = 4u32;
+            let mut wav = Vec::with_capacity(44 + data_size as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_size.to_le_bytes());
+            wav.extend_from_slice(&tap.to_le_bytes());
+            std::fs::write(path, wav).unwrap();
+        };
+
+        let make_4ch_bed_packet = |value: f32| {
+            let mut bytes = Vec::with_capacity(4 * (32 + 480 * 4));
+            for ch in 0..4usize {
+                for field in [(ch + 1) as u32, 480, BED_TYPES[ch], 0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for _ in 0..4usize {
+                for _ in 0..480 {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+
+        let make_snapshot = |path: &std::path::Path| -> *mut c_void {
+            let c_path = CString::new(path.to_str().unwrap()).unwrap();
+            let cfg = NativeConvolutionConfig {
+                size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+                version: CONVOLUTION_CONFIG_ABI_VERSION,
+                enabled: 1,
+                channel_file_count: 0,
+                gain_db: 0.0,
+                global_file: c_path.as_ptr(),
+                channel_files: std::ptr::null(),
+            };
+            let mut max_taps = 0u32;
+            let mut snap: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { nsp_convolution_snapshot_create(&cfg, 12, &mut max_taps, &mut snap) },
+                0
+            );
+            assert!(!snap.is_null());
+            snap
+        };
+
+        let pid = std::process::id();
+        let ir_a_path = std::env::temp_dir().join(format!("nsp_solo_conv_a_{pid}.wav"));
+        let ir_b_path = std::env::temp_dir().join(format!("nsp_solo_conv_b_{pid}.wav"));
+        write_wav(&ir_a_path, -1.0);
+        write_wav(&ir_b_path, -0.5);
+
+        let orig_mute_mask = 1u32 << 1; // FR muted
+        let orig_invert_mask = 1u32 << 2; // FC inverted
+        let solo_fl_mask = 0xFFEu32; // Solo FL (ch 0) across 12ch
+
+        let p0 = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        let p_bad = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!p0.is_null() && !p_bad.is_null());
+        let cap0 = Box::new(MultiCapture {
+            blocks: AtomicUsize::new(0),
+            ch_last: Mutex::new([0.0; 4]),
+        });
+        let base_dsp = crate::output_processing::Config {
+            channels: 12,
+            sample_rate: 48_000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            mute_mask: orig_mute_mask,
+            invert_mask: orig_invert_mask,
+            ..crate::output_processing::Config::default()
+        };
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    p0,
+                    &base_dsp,
+                    Some(capture_publish),
+                    (&*cap0 as *const MultiCapture) as *mut c_void,
+                )
+            },
+            0
+        );
+
+        let pkt = make_4ch_bed_packet(0.5);
+        let mut seq = 0u64;
+        let mut push_and_wait = |count: usize| {
+            let target = cap0.blocks.load(Ordering::Acquire) + count;
+            for _ in 0..count {
+                assert_eq!(
+                    unsafe { nsp_pipeline_submit(p0, seq, 4, pkt.as_ptr(), pkt.len()) },
+                    0
+                );
+                seq += 1;
+            }
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while cap0.blocks.load(Ordering::Acquire) < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for pipeline blocks"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+            *cap0.ch_last.lock().unwrap()
+        };
+
+        // 1. Apply Solo FL + IR A (-1.0) via two-phase snapshot reload.
+        let solo_dsp = crate::output_processing::Config {
+            mute_mask: solo_fl_mask,
+            ..base_dsp
+        };
+        let snap_a = make_snapshot(&ir_a_path);
+        let mut prep: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &solo_dsp, snap_a, &mut prep) },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep) }, 0);
+        unsafe { nsp_convolution_snapshot_destroy(snap_a) };
+        let out_solo_a = push_and_wait(6);
+        assert!(
+            (out_solo_a[0] - (-0.5)).abs() < 1e-5,
+            "FL Solo IR A: {:?}",
+            out_solo_a
+        );
+        assert!(
+            out_solo_a[1].abs() < 1e-6 && out_solo_a[2].abs() < 1e-6 && out_solo_a[3].abs() < 1e-6
+        );
+
+        // 2. Failed two-phase reload (p0 prepares new mask + IR B, p_bad fails -> discard p0)
+        // must leave Solo mask and IR A completely unchanged.
+        let bad_dsp = crate::output_processing::Config {
+            mute_mask: 0,
+            invert_mask: 0,
+            ..base_dsp
+        };
+        let snap_b = make_snapshot(&ir_b_path);
+        let mut prep_discard: *mut c_void = std::ptr::null_mut();
+        let mut prep_fail: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &bad_dsp, snap_b, &mut prep_discard) },
+            0
+        );
+        assert_ne!(
+            unsafe { nsp_pipeline_prepare_output_reload(p_bad, &bad_dsp, snap_b, &mut prep_fail) },
+            0
+        );
+        assert!(prep_fail.is_null());
+        unsafe { nsp_pipeline_discard_output_reload(prep_discard) };
+        let out_after_fail = push_and_wait(2);
+        assert!(
+            (out_after_fail[0] - (-0.5)).abs() < 1e-5,
+            "FL mutated on failed reload: {:?}",
+            out_after_fail
+        );
+        assert!(
+            out_after_fail[1].abs() < 1e-6
+                && out_after_fail[2].abs() < 1e-6
+                && out_after_fail[3].abs() < 1e-6
+        );
+
+        // 3. IR swap (IR B = -0.5) during Solo -> FL becomes -0.25, non-solo channels stay muted.
+        let mut prep_swap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &solo_dsp, snap_b, &mut prep_swap) },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_swap) }, 0);
+        let out_solo_b = push_and_wait(3);
+        assert!(
+            (out_solo_b[0] - (-0.25)).abs() < 1e-5,
+            "FL Solo IR B: {:?}",
+            out_solo_b
+        );
+        assert!(
+            out_solo_b[1].abs() < 1e-6 && out_solo_b[2].abs() < 1e-6 && out_solo_b[3].abs() < 1e-6
+        );
+
+        // 4. Clear Solo -> restore original mute_mask (FR muted) and invert_mask (FC inverted) with IR B active.
+        let mut prep_clear: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &base_dsp, snap_b, &mut prep_clear) },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_clear) }, 0);
+        unsafe { nsp_convolution_snapshot_destroy(snap_b) };
+        let out_restored = push_and_wait(6);
+        assert!(
+            (out_restored[0] - (-0.25)).abs() < 1e-5,
+            "FL restored: {:?}",
+            out_restored
+        );
+        assert!(
+            out_restored[1].abs() < 1e-6,
+            "FR restored muted: {:?}",
+            out_restored
+        );
+        assert!(
+            (out_restored[2] - 0.25).abs() < 1e-5,
+            "FC restored inverted with IR B: {:?}",
+            out_restored
+        );
+        assert!(
+            (out_restored[3] - (-0.25)).abs() < 1e-5,
+            "LFE restored with IR B: {:?}",
+            out_restored
+        );
+
+        let _ = std::fs::remove_file(&ir_a_path);
+        let _ = std::fs::remove_file(&ir_b_path);
+        let mut report = [0u8; 256];
+        let _ = unsafe { nsp_pipeline_finish(p0, report.as_mut_ptr(), report.len()) };
+        let _ = unsafe { nsp_pipeline_finish(p_bad, report.as_mut_ptr(), report.len()) };
+        unsafe {
+            nsp_pipeline_destroy(p0);
+            nsp_pipeline_destroy(p_bad);
+        }
+    }
+
+    #[test]
     fn lsac_backend_resets_stage_only_on_full_discontinuities() {
         let taps = 1024usize;
         let peak_tap = 600usize;

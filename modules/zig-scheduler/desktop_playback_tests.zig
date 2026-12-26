@@ -830,6 +830,9 @@ const FakeLivePipeline = struct {
             }
             self.pipeline.dsp_updates += 1;
             self.pipeline.last_master = self.cfg.master;
+            const native_cfg = @import("output_processing.zig").NativeConfig.from(self.cfg);
+            self.pipeline.last_mute_mask = native_cfg.mute_mask;
+            self.pipeline.last_invert_mask = native_cfg.invert_mask;
         }
 
         pub fn discard(self: *PreparedLiveReload) void {
@@ -846,6 +849,8 @@ const FakeLivePipeline = struct {
     prepares: usize = 0,
     discards: usize = 0,
     last_master: f64 = 1.0,
+    last_mute_mask: u32 = 0,
+    last_invert_mask: u32 = 0,
     conv_enabled: bool = true,
     last_global_file: ?[]const u8 = "C:/room/initial.wav",
     missing_file: ?[]const u8 = null,
@@ -1132,4 +1137,157 @@ test "live DSP reload preserves 7.1.4 to stereo WASAPI LSAC device channel count
         ),
     );
     try std.testing.expectEqual(@as(usize, 1), p.dsp_updates);
+}
+
+test "live DSP reload integrates mute and invert masks across Solo IR swap, failed reload, and Solo clear" {
+    const labels = [_][]const u8{ "L", "R", "C", "LFE" };
+    // Initial state: R muted (bit 1), C inverted (bit 2), IR A active.
+    const orig_mute_mask: u32 = 0b0010;
+    const orig_invert_mask: u32 = 0b0100;
+    const solo_l_mask: u32 = 0b1110; // L soloed -> R, C, LFE muted
+
+    var p0 = FakeLivePipeline{
+        .last_mute_mask = orig_mute_mask,
+        .last_invert_mask = orig_invert_mask,
+        .last_global_file = "C:/room/ir_a.wav",
+    };
+    var p1 = FakeLivePipeline{
+        .last_mute_mask = orig_mute_mask,
+        .last_invert_mask = orig_invert_mask,
+        .last_global_file = "C:/room/ir_a.wav",
+    };
+    const pipelines = [_]?*FakeLivePipeline{ &p0, &p1 };
+
+    // 1. IR swap (ir_b.wav) during Solo on L: single shared snapshot, both pipelines get Solo mask + invert + IR B.
+    const solo_swap_json =
+        \\{
+        \\  "revision": 10,
+        \\  "processing": {
+        \\    "channels": 4,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 1.0,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0, 1.0, 1.0],
+        \\    "delayFrames": [0, 0, 0, 0],
+        \\    "mute": [false, true, true, true],
+        \\    "invert": [false, false, true, false],
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/ir_b.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_swap = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, solo_swap_json, .{});
+    defer parsed_swap.deinit();
+    try live_dp.applyLiveDspReload(&pipelines, parsed_swap.value, &labels, 4, true);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p1.conv_validations);
+    try std.testing.expectEqual(solo_l_mask, p0.last_mute_mask);
+    try std.testing.expectEqual(solo_l_mask, p1.last_mute_mask);
+    try std.testing.expectEqual(orig_invert_mask, p0.last_invert_mask);
+    try std.testing.expectEqual(orig_invert_mask, p1.last_invert_mask);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p1.last_global_file.?);
+
+    // 2a. Failed reload (missing WAV on snapshot load) attempting to clear masks must leave masks & IR B untouched.
+    p0.missing_file = "C:/room/missing.wav";
+    const failed_reload_json =
+        \\{
+        \\  "revision": 11,
+        \\  "processing": {
+        \\    "channels": 4,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.5,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0, 1.0, 1.0],
+        \\    "delayFrames": [0, 0, 0, 0],
+        \\    "mute": [false, false, false, false],
+        \\    "invert": [false, false, false, false],
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/missing.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_fail = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, failed_reload_json, .{});
+    defer parsed_fail.deinit();
+    try std.testing.expectError(
+        error.ConvolutionFileReadFailed,
+        live_dp.applyLiveDspReload(&pipelines, parsed_fail.value, &labels, 4, true),
+    );
+    try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 1), p1.dsp_updates);
+    try std.testing.expectEqual(solo_l_mask, p0.last_mute_mask);
+    try std.testing.expectEqual(solo_l_mask, p1.last_mute_mask);
+    try std.testing.expectEqual(orig_invert_mask, p0.last_invert_mask);
+    try std.testing.expectEqual(orig_invert_mask, p1.last_invert_mask);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p1.last_global_file.?);
+
+    // 2b. Failed reload on second pipeline prepare after p0 prepares must discard p0 and keep masks & IR B unchanged.
+    p0.missing_file = null;
+    p1.fail_prepare_err = error.ConvolutionFileReadFailed;
+    try std.testing.expectError(
+        error.ConvolutionFileReadFailed,
+        live_dp.applyLiveDspReload(&pipelines, parsed_fail.value, &labels, 4, true),
+    );
+    try std.testing.expectEqual(@as(usize, 1), p0.discards);
+    try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 1), p1.dsp_updates);
+    try std.testing.expectEqual(solo_l_mask, p0.last_mute_mask);
+    try std.testing.expectEqual(solo_l_mask, p1.last_mute_mask);
+    try std.testing.expectEqual(orig_invert_mask, p0.last_invert_mask);
+    try std.testing.expectEqual(orig_invert_mask, p1.last_invert_mask);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p1.last_global_file.?);
+
+    // 3. Clear Solo: restore original mute mask (R muted) and invert mask (C inverted) while keeping IR B active.
+    p1.fail_prepare_err = null;
+    const clear_solo_json =
+        \\{
+        \\  "revision": 12,
+        \\  "processing": {
+        \\    "channels": 4,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 1.0,
+        \\    "limiter": true,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 48,
+        \\    "trim": [1.0, 1.0, 1.0, 1.0],
+        \\    "delayFrames": [0, 0, 0, 0],
+        \\    "mute": [false, true, false, false],
+        \\    "invert": [false, false, true, false],
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/ir_b.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_clear = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, clear_solo_json, .{});
+    defer parsed_clear.deinit();
+    try live_dp.applyLiveDspReload(&pipelines, parsed_clear.value, &labels, 4, true);
+    try std.testing.expectEqual(@as(usize, 2), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 2), p1.dsp_updates);
+    try std.testing.expectEqual(orig_mute_mask, p0.last_mute_mask);
+    try std.testing.expectEqual(orig_mute_mask, p1.last_mute_mask);
+    try std.testing.expectEqual(orig_invert_mask, p0.last_invert_mask);
+    try std.testing.expectEqual(orig_invert_mask, p1.last_invert_mask);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/ir_b.wav", p1.last_global_file.?);
 }
