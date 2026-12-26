@@ -260,6 +260,40 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     } else null;
     defer if (parsed_cfg) |*p| p.deinit();
 
+    if (err == error.InvalidBinauralConfig or err == error.BinauralBrirRequired or err == error.ExternalTrackerUnavailable or err == error.InvalidDesktopPlaybackPath) {
+        if (parsed_cfg) |p| {
+            if (p.value.binaural) |params| {
+                if (params.validationIssue(p.value.binauralEnabled())) |issue| {
+                    if (issue.err == err) return .{ .code = code, .field = issue.field, .expected = issue.expected };
+                }
+            }
+        }
+        if (err != error.InvalidDesktopPlaybackPath) return .{ .code = code, .field = "binaural", .expected = "Valid binaural settings" };
+    }
+    if (err == error.BinauralConflictsWithLsac) {
+        if (parsed_cfg) |p| {
+            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile", .expected = "null" };
+            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass", .expected = "null" };
+        }
+        return .{ .code = code, .field = "lsac.enabled", .expected = "false" };
+    }
+    if (err == error.BinauralRequiresStereo48000) {
+        if (parsed_cfg) |p| {
+            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend", .expected = "asio | wasapi" };
+            if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
+            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4" };
+        }
+        return .{ .code = code, .field = "channelOrder", .expected = "olr | custom (stereo)" };
+    }
+    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness", .expected = "null unless outputBackend=wasapi" };
+    if (err == error.BinauralRequiresStereoDsp) {
+        const field = if (parsed_cfg) |p| p.value.invalidStereoDspField() else null;
+        return .{ .code = code, .field = field, .expected = "L | R" };
+    }
+    if (err == error.InvalidLoudnessProfile) {
+        const field = if (parsed_cfg != null and parsed_cfg.?.value.lsacEnabled() and parsed_cfg.?.value.lsac != null) "lsac.loudness" else "outputProcessing.loudness";
+        return .{ .code = code, .field = field, .expected = "2..16 increasing SPL levels ending at reference SPL with zero gain" };
+    }
     if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy", .expected = "unified" };
     if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout", .expected = "5.1.2 | 5.1.4 | 7.1.2 | 7.1.4 | 7.1.6 | 9.1.4 | 9.1.6" };
     if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
@@ -276,7 +310,12 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         }
         return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute paths for Joint DLL, model file, and FreeSurround DLL" };
     }
-    if (err == error.InvalidSourcePolicy or err == error.UnifiedInputRequiresRoarStreamZero or err == error.UnifiedInputConflictsWithDedicatedPcm or err == error.WasapiRequiresFixedSource) {
+    if (err == error.UnifiedInputRequiresRoarStreamZero) {
+        if (parsed_cfg) |p| if (p.value.sourceStream != 0) return .{ .code = code, .field = "sourceStream", .expected = "0" };
+        return .{ .code = code, .field = "renderer", .expected = "roar | olr | binaural" };
+    }
+    if (err == error.InvalidSourcePolicy or err == error.UnifiedInputConflictsWithDedicatedPcm or err == error.WasapiRequiresFixedSource) {
+        if (parsed_cfg) |p| if (p.value.binauralEnabled() or std.mem.eql(u8, p.value.outputBackend, "wasapi")) return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | unified" };
         return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | active | unified" };
     }
     if (err == error.InvalidOutputBackend or err == error.PcmOutputRequiresWasapi) return .{ .code = code, .field = "outputBackend", .expected = "asio | aoip | wasapi" };
@@ -285,10 +324,14 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId", .expected = "{0.0.0.00000000}.{GUID}" };
     if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode", .expected = "shared | exclusive" };
     if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "128..1920" };
-    if (err == error.WasapiRequiresLsac48000) return .{ .code = code, .field = "sampleRate", .expected = "48000 with LSAC enabled" };
+    if (err == error.WasapiRequiresLsac48000) {
+        if (parsed_cfg) |p| if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
+        return .{ .code = code, .field = "renderer", .expected = "binaural or LSAC enabled" };
+    }
     if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId", .expected = "Valid WASAPI render endpoint ID distinct from output endpoint" };
     if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled", .expected = "true" };
-    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount or err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
+    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0", .expected = "One source index per output channel" };
+    if (err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
         return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers (7.1.4 only) | custom" };
     }
     if (err == error.InvalidSourceChannel) {
@@ -341,26 +384,8 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         return .{ .code = code, .field = "routing.physicalChannels.0", .expected = "Unique 1-based physical channel per output slot" };
     }
     if (err == error.InvalidCalibrationChannelCount) {
-        if (parsed_cfg) |p| {
-            const v = p.value;
-            if (std.mem.eql(u8, v.outputBackend, "wasapi")) {
-                if (v.lsac) |adapter| {
-                    if (adapter.trim) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.trim.0", .expected = "Calibration channel count must match output layout" };
-                    if (adapter.delayFrames) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.delayFrames.0", .expected = "Calibration channel count must match output layout" };
-                    if (adapter.mute) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.mute.0", .expected = "Calibration channel count must match output layout" };
-                    if (adapter.invert) |arr| if (arr.len != 2) return .{ .code = code, .field = "lsac.invert.0", .expected = "Calibration channel count must match output layout" };
-                }
-                return .{ .code = code, .field = "lsac.trim.0", .expected = "Calibration channel count must match output layout" };
-            }
-            const count = v.channelCount();
-            if (v.outputProcessing) |dsp| {
-                if (dsp.trim) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.trim.0", .expected = "Calibration channel count must match output layout" };
-                if (dsp.delayFrames) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.delayFrames.0", .expected = "Calibration channel count must match output layout" };
-                if (dsp.mute) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.mute.0", .expected = "Calibration channel count must match output layout" };
-                if (dsp.invert) |arr| if (arr.len != count) return .{ .code = code, .field = "outputProcessing.invert.0", .expected = "Calibration channel count must match output layout" };
-            }
-        }
-        return .{ .code = code, .field = "outputProcessing.trim.0", .expected = "Calibration channel count must match output layout" };
+        const field = if (parsed_cfg) |p| p.value.invalidCalibrationField() else null;
+        return .{ .code = code, .field = field, .expected = "Calibration channel count must match output layout" };
     }
     if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode", .expected = "Only valid when renderer=roar" };
     if (err == error.InvalidPositionMapping) {
@@ -449,27 +474,39 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         if (parsed_cfg) |p| {
             const v = p.value;
             if (v.lsacEnabled()) {
-                if (v.filterFile()) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "lsac.filterFile", .expected = "Absolute file path" };
+                if (v.filterFile()) |f| if (!validAbsPath(f)) return .{ .code = code, .field = if (v.lsac == null) "notebookFilterFile" else "lsac.filterFile", .expected = "Absolute file path" };
             }
+            // parseConfined resolves omitted installation paths before validation.
+            // Never blame an empty DLL override for a path supplied by the user.
+            if (v.outputProcessing) |op| if (op.convolution) |conv| {
+                if (conv.globalFile) |f| if (f.len != 0 and !validAbsPath(f))
+                    return .{ .code = code, .field = "outputProcessing.convolution.globalFile", .expected = "Absolute file path" };
+                if (conv.channelFiles) |files| {
+                    inline for (comptime std.meta.fieldNames(playback.ConvolutionChannelFiles)) |name| {
+                        if (@field(files, name)) |f| if (f.len != 0 and !validAbsPath(f))
+                            return .{ .code = code, .field = "outputProcessing.convolution.channelFiles." ++ name, .expected = "Absolute file path" };
+                    }
+                }
+            };
             if (v.wasapiUpmix) |upmix| if (upmix.enabled) {
-                if (upmix.dllPath) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute file path" };
-                if (upmix.modelPath) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.modelPath", .expected = "Absolute file path" };
-                if (upmix.freeSurroundDll) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll", .expected = "Absolute file path" };
+                if (upmix.dllPath) |f| if (f.len != 0 and !validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute file path" };
+                if (upmix.modelPath) |f| if (f.len != 0 and !validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.modelPath", .expected = "Absolute file path" };
+                if (upmix.freeSurroundDll) |f| if (f.len != 0 and !validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll", .expected = "Absolute file path" };
                 if (upmix.cpuFallbackDll) |f| if (!validAbsPath(f)) return .{ .code = code, .field = "wasapiUpmix.cpuFallbackDll", .expected = "Absolute file path" };
             };
             if (std.mem.eql(u8, v.outputBackend, "wasapi")) {
-                if (v.wasapi) |w| if (!validAbsPath(w.dllPath)) return .{ .code = code, .field = "wasapi.dllPath", .expected = "Absolute file path" };
+                if (v.wasapi) |w| if (w.dllPath.len != 0 and !validAbsPath(w.dllPath)) return .{ .code = code, .field = "wasapi.dllPath", .expected = "Absolute file path" };
             } else if (std.mem.eql(u8, v.outputBackend, "asio")) {
-                if (!validAbsPath(v.asioDll)) return .{ .code = code, .field = "asioDll", .expected = "Absolute file path" };
+                if (v.asioDll.len != 0 and !validAbsPath(v.asioDll)) return .{ .code = code, .field = "asioDll", .expected = "Absolute file path" };
             }
             if (v.pcmCapture) |capture| if (capture.enabled) {
-                if (!validAbsPath(capture.captureDll)) return .{ .code = code, .field = "pcmCapture.captureDll", .expected = "Absolute file path" };
-                if (!validAbsPath(capture.ingressDll)) return .{ .code = code, .field = "pcmCapture.ingressDll", .expected = "Absolute file path" };
+                if (capture.captureDll.len != 0 and !validAbsPath(capture.captureDll)) return .{ .code = code, .field = "pcmCapture.captureDll", .expected = "Absolute file path" };
+                if (capture.ingressDll.len != 0 and !validAbsPath(capture.ingressDll)) return .{ .code = code, .field = "pcmCapture.ingressDll", .expected = "Absolute file path" };
             };
-            if (!validAbsPath(v.bridgeDll)) return .{ .code = code, .field = "bridgeDll", .expected = "Absolute file path" };
-            if (std.mem.eql(u8, v.renderer, "lira") and !validAbsPath(v.rendererDll)) return .{ .code = code, .field = "rendererDll", .expected = "Absolute file path" };
+            if (v.bridgeDll.len != 0 and !validAbsPath(v.bridgeDll)) return .{ .code = code, .field = "bridgeDll", .expected = "Absolute file path" };
+            if (v.rendererDll.len != 0 and !validAbsPath(v.rendererDll)) return .{ .code = code, .field = "rendererDll", .expected = "Absolute file path" };
         }
-        return .{ .code = code, .field = "bridgeDll", .expected = "Absolute file path (<= 1024 characters)" };
+        return .{ .code = code, .field = null, .expected = "Absolute local path (at most 1024 UTF-8 bytes)" };
     }
     if (err == error.InvalidOutputConfig) {
         if (parsed_cfg) |p| {
@@ -478,7 +515,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
             const use_lsac = v.lsacEnabled();
             const limiter_prefix = if (use_lsac and v.lsac != null and v.lsac.?.limiter != null) "lsac.limiter" else "outputProcessing.limiter";
             const gain_field = if (use_lsac and v.lsac != null and v.lsac.?.gain != null) "lsac.gain" else "master";
-            const cal_prefix = if (use_lsac) "lsac" else "outputProcessing";
+            const adapter = if (use_lsac) v.lsac else null;
             if (!std.math.isFinite(proc.master) or proc.master < 0 or proc.master > 16) return .{ .code = code, .field = gain_field, .expected = "0..16" };
             if (!std.math.isFinite(proc.ceiling) or proc.ceiling <= 0 or proc.ceiling > 1) {
                 const f = std.fmt.allocPrint(allocator, "{s}.ceiling", .{limiter_prefix}) catch "outputProcessing.limiter.ceiling";
@@ -494,11 +531,13 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
             }
             for (0..proc.channels) |ch| {
                 if (!std.math.isFinite(proc.trim[ch]) or proc.trim[ch] < 0 or proc.trim[ch] > 16) {
-                    const f = std.fmt.allocPrint(allocator, "{s}.trim.{d}", .{ cal_prefix, ch }) catch "outputProcessing.trim.0";
+                    const prefix = if (adapter != null and adapter.?.trim != null) "lsac" else "outputProcessing";
+                    const f = std.fmt.allocPrint(allocator, "{s}.trim.{d}", .{ prefix, ch }) catch "outputProcessing.trim.0";
                     return .{ .code = code, .field = f, .expected = "0..16" };
                 }
                 if (proc.delay_frames[ch] > 48000) {
-                    const f = std.fmt.allocPrint(allocator, "{s}.delayFrames.{d}", .{ cal_prefix, ch }) catch "outputProcessing.delayFrames.0";
+                    const prefix = if (adapter != null and adapter.?.delayFrames != null) "lsac" else "outputProcessing";
+                    const f = std.fmt.allocPrint(allocator, "{s}.delayFrames.{d}", .{ prefix, ch }) catch "outputProcessing.delayFrames.0";
                     return .{ .code = code, .field = f, .expected = "0..48000" };
                 }
             }
@@ -867,7 +906,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     var live_mute_buf: [32]bool = [_]bool{false} ** 32;
     if (parsed.value.solo) |solo| {
         if (solo.len != ch_count) {
-            return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", error.InvalidCalibrationChannelCount, encoded));
+            return sendValidationError(stream, .{ .code = "InvalidCalibrationChannelCount", .field = "solo.0", .expected = "One solo flag per output channel" });
         }
         for (solo) |flag| {
             if (flag) {
