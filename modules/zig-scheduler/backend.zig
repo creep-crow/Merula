@@ -555,6 +555,10 @@ fn validRevisionHex(rev: []const u8) bool {
 fn stripLiveDsp(cfg: Playback) Playback {
     var copy = cfg;
     copy.master = 1;
+    if (copy.binauralEnabled()) {
+        const settings = copy.binaural orelse @import("binaural.zig").Settings{};
+        copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking };
+    }
     if (copy.outputProcessing) |op| {
         copy.outputProcessing = if (op.loudness != null) .{ .loudness = op.loudness } else null;
     }
@@ -1064,6 +1068,7 @@ pub const Controller = struct {
             try u.writeJson(path, .{
                 .revision = revision,
                 .configRevision = config_revision,
+                .binaural = if (next_owner.?.value.binauralEnabled()) next_owner.?.value.binaural orelse @import("binaural.zig").Settings{} else null,
                 .processing = .{
                     .channels = dsp.channels,
                     .sampleRate = dsp.sample_rate,

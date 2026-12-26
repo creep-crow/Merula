@@ -262,7 +262,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
 
     if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy", .expected = "unified" };
     if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout", .expected = "5.1.2 | 5.1.4 | 7.1.2 | 7.1.4 | 7.1.6 | 9.1.4 | 9.1.6" };
-    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer", .expected = "roar | lira" };
+    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
     if (err == error.ConflictingLsacConfig or err == error.LsacFilterRequired or err == error.LsacAdapterRequired) return .{ .code = code, .field = "lsac.filterFile", .expected = "Absolute path to LSAC FIR filter file with WASAPI 7.1.4" };
     if (err == error.LsacRequires714Wasapi) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4 with outputBackend=wasapi" };
     if (err == error.UpmixRequiresUnifiedPcm714) return .{ .code = code, .field = "wasapiUpmix.enabled", .expected = "sourcePolicy=unified, pcmCapture.enabled=true, outputLayout=7.1.4" };
@@ -293,7 +293,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     }
     if (err == error.InvalidSourceChannel) {
         if (parsed_cfg) |p| {
-            const count: usize = if (p.value.lsacEnabled()) 2 else if (p.value.preset()) |pr| pr.labels.len else |_| 12;
+            const count: usize = if (p.value.isStereoDevice()) 2 else if (p.value.preset()) |pr| pr.labels.len else |_| 12;
             if (p.value.routing) |route| {
                 if (route.sourceChannelIndices) |indices| {
                     for (indices, 0..) |idx, i| {
@@ -427,8 +427,8 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     if (err == error.InvalidDesktopPlayback) {
         if (parsed_cfg) |p| {
             const v = p.value;
-            if (!std.mem.eql(u8, v.renderer, "roar") and !std.mem.eql(u8, v.renderer, "olr") and !std.mem.eql(u8, v.renderer, "lira")) {
-                return .{ .code = code, .field = "renderer", .expected = "roar | lira" };
+            if (!std.mem.eql(u8, v.renderer, "roar") and !std.mem.eql(u8, v.renderer, "olr") and !std.mem.eql(u8, v.renderer, "lira") and !v.binauralEnabled()) {
+                return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
             }
             if (std.mem.eql(u8, v.outputBackend, "asio") and (!std.mem.startsWith(u8, v.driver, "asio:") or v.driver.len > 4095 or std.mem.indexOfScalar(u8, v.driver, 0) != null)) {
                 return .{ .code = code, .field = "driver", .expected = "asio:{CLSID}" };

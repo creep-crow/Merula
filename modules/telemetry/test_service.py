@@ -983,22 +983,33 @@ class ServiceTests(unittest.TestCase):
         def send_raw(port, raw_request):
             with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
                 sock.sendall(raw_request.encode("ascii"))
-                chunks = []
-                while True:
+                raw = bytearray()
+                while b"\r\n\r\n" not in raw:
                     chunk = sock.recv(4096)
                     if not chunk:
                         break
-                    chunks.append(chunk)
-            raw = b"".join(chunks)
-            head, _, body = raw.partition(b"\r\n\r\n")
-            lines = head.decode("iso-8859-1").split("\r\n")
-            status = int(lines[0].split(" ", 2)[1])
-            headers = {}
-            for line in lines[1:]:
-                if ":" in line:
-                    k, v = line.split(":", 1)
-                    headers[k.strip().lower()] = v.strip()
-            return status, headers, json.loads(body)
+                    raw.extend(chunk)
+                head_end = raw.find(b"\r\n\r\n")
+                head = bytes(raw[:head_end]) if head_end != -1 else bytes(raw)
+                body = bytearray(raw[head_end + 4 :]) if head_end != -1 else bytearray()
+                lines = head.decode("iso-8859-1").split("\r\n")
+                status = int(lines[0].split(" ", 2)[1])
+                headers = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                content_length = (
+                    int(headers["content-length"])
+                    if "content-length" in headers
+                    else None
+                )
+                while content_length is None or len(body) < content_length:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+            return status, headers, json.loads(bytes(body))
 
         with tempfile.TemporaryDirectory() as observed:
             (Path(observed) / "telemetry-routing.json").write_text(

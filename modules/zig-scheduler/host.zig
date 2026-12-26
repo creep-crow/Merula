@@ -142,6 +142,7 @@ const Bridge = struct {
     renderer_layout: []const u8,
     device_layout: []const u8,
     lsac_enabled: bool,
+    binaural_enabled: bool = false,
     audioSelected: ?usize = null,
     routeRevision: u64 = 0,
     routeError: ?[]const u8 = null,
@@ -255,6 +256,17 @@ const Bridge = struct {
                                         }
                                     } else |err| {
                                         apply_err = err;
+                                    }
+                                    if (apply_err == null and self.binaural_enabled and u.field(parsed.value, "binaural") == .object) {
+                                        const holder = std.json.parseFromValue(@import("binaural.zig").Settings, a, u.field(parsed.value, "binaural"), .{}) catch null;
+                                        if (holder) |settings| {
+                                            defer settings.deinit();
+                                            for (self.dspPipelines[0..self.dspPipelineCount]) |pipeline| {
+                                                pipeline.?.updateBinauralConfig(settings.value) catch |err| {
+                                                    apply_err = err;
+                                                };
+                                            }
+                                        } else apply_err = error.InvalidBinauralConfig;
                                     }
                                     self.dspRevision = revision;
                                     self.dspError = if (apply_err) |err| @errorName(err) else null;
@@ -401,7 +413,7 @@ const Bridge = struct {
         var receiver_status = self.receiver.routeStatus(&receiver_buffer) catch null;
         defer if (receiver_status) |*parsed| parsed.deinit();
         const applied_cfg_rev: ?[]const u8 = if (self.dspAppliedConfigRevisionLen > 0) self.dspAppliedConfigRevisionBuf[0..self.dspAppliedConfigRevisionLen] else null;
-        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = applied_cfg_rev, .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .adapter = if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
+        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = applied_cfg_rev, .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .binauralMetrics = if (self.binaural_enabled and self.dspPipelineCount > 0) self.dspPipelines[0].?.binauralMetrics() catch null else null, .adapter = if (self.binaural_enabled) "Binaural" else if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
     }
     fn jsonFloat(v: u.Value) !f64 {
         return switch (v) {
@@ -563,7 +575,10 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     }
     const output_layout = if (desktop) |settings| (try settings.value.preset()).id else u.option(args, "--output-layout") orelse "7.1.4";
     const preset = @import("layout_presets.zig").get(output_layout) orelse return error.UnsupportedOutputLayout;
-    const output_channels = preset.labels.len;
+    const headphones = if (desktop) |settings| settings.value.binauralEnabled() else false;
+    const stereo = [_][]const u8{ "L", "R" };
+    const render_labels: []const []const u8 = if (headphones) &stereo else preset.labels;
+    const output_channels = render_labels.len;
     const recording = if (desktop) |settings| settings.value.recording else @import("desktop_playback.zig").Recording{ .pcm = u.flag(args, "--record-pcm"), .telemetrySnapshots = u.flag(args, "--archive-telemetry") };
     const dll = if (desktop) |settings| try a.dupe(u8, settings.value.bridgeDll) else if (u.option(args, "--render-bridge-dll")) |path| try a.dupe(u8, path) else try u.join(&.{ root, n.default_render_bridge });
     defer a.free(dll);
@@ -583,6 +598,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const requested_renderer = if (desktop) |settings| settings.value.renderer else u.option(args, "--renderer") orelse "roar";
     const selection = try @import("desktop_playback.zig").select(if (std.mem.eql(u8, requested_renderer, "spatial")) "lira" else requested_renderer, if (desktop) |settings| settings.value.mode else u.option(args, "--renderer-mode"));
     const renderer = selection.backend;
+    if (!headphones and std.mem.eql(u8, renderer, "binaural")) return error.BinauralRequiresDesktopConfig;
     const lira_dll = if (desktop != null and std.mem.eql(u8, renderer, "lira")) desktop.?.value.rendererDll else if (std.mem.eql(u8, renderer, "lira")) u.option(args, "--lira-renderer-dll") orelse u.option(args, "--spatial-renderer-dll") orelse return error.LiraRendererDllRequired else null;
     if (lira_dll != null and (u.option(args, "--position-mode") != null or u.option(args, "--position-reference") != null)) return error.OlrOptionsWithLiraBackend;
     const mapping = if (desktop) |settings| settings.value.positionMapping else null;
@@ -600,7 +616,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     defer a.free(firstPath);
     const notebook_file = if (desktop) |settings| settings.value.filterFile() else null;
     const notebook_bass = if (desktop) |settings| settings.value.virtualBass() else null;
-    pipelines[0] = if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, firstPath, 128, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
+    pipelines[0] = if (headphones) try n.Pipeline.initBinaural(dll, firstPath, 64, desktop.?.value, recording.pcm) else if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, firstPath, 128, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
     initialized_pipelines = 1;
     var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8866", u.option(args, "--origin") orelse "http://127.0.0.1:8865", if (desktop) |settings| settings.value.deviceLayout() else output_layout, out);
     defer telemetry.close();
@@ -613,7 +629,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         try std.fs.cwd().makePath(directory);
         const path = try u.join(&.{ directory, "roar-714.f32" });
         defer a.free(path);
-        pipelines[i] = if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, path, 32, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, path, 8, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
+        pipelines[i] = if (headphones) try n.Pipeline.initBinaural(dll, path, 8, desktop.?.value, recording.pcm) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, path, 32, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, path, 8, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
         initialized_pipelines += 1;
     }
     const pcm_settings = if (desktop) |settings| settings.value.pcmCapture else null;
@@ -636,7 +652,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     var audio_sources = @import("output_layout.zig").identity;
     var audio_physical = audio_sources;
     var audio_labels: [16][]const u8 = [_][]const u8{""} ** 16;
-    @memcpy(audio_labels[0..output_channels], preset.labels);
+    @memcpy(audio_labels[0..output_channels], render_labels);
     var audio_config: ?asio.Backend.Config = null;
     const aoip_path = u.option(args, "--aoip-config");
     const aoip_profile = if (desktop) |settings| (if (std.mem.eql(u8, settings.value.outputBackend, "aoip")) settings.value.aoip else null) else null;
@@ -687,6 +703,11 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const aoip_automatic = if (desktop) |settings| std.mem.eql(u8, settings.value.sourcePolicy, "active") else false;
     var outputRoute: ?@import("output_route.zig").Route = null;
     defer if (outputRoute) |*route| route.deinit();
+    if (headphones and wasapi_profile != null) {
+        if (desktop.?.value.outputProcessing) |op| if (op.convolution) |conv| {
+            if (conv.enabled and conv.hasAnyFile()) _ = try wasapi_pipeline.setOutputConvolution(conv, render_labels);
+        };
+    }
     if (aoip_enabled) {
         if (aoip_path != null and aoip_profile != null) return error.DuplicateOutputBackend;
         for ([_][]const u8{ "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
@@ -705,7 +726,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
                 if (settings.value.outputProcessing) |op| {
                     if (op.convolution) |conv| {
                         if (conv.enabled and conv.hasAnyFile()) {
-                            _ = try pipeline.setOutputConvolution(conv, preset.labels);
+                            _ = try pipeline.setOutputConvolution(conv, render_labels);
                         }
                     }
                 }
@@ -749,7 +770,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if (settings.value.outputProcessing) |op| {
                 if (op.convolution) |conv| {
                     if (conv.enabled and conv.hasAnyFile()) {
-                        _ = pipelines[source].setOutputConvolution(conv, preset.labels) catch |err| {
+                        _ = pipelines[source].setOutputConvolution(conv, render_labels) catch |err| {
                             audio.?.finish();
                             audio.?.destroy();
                             audio = null;
@@ -849,13 +870,13 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .binaural_enabled = headphones, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (desktop) |settings| {
         const dsp_target = try settings.value.liveDspTarget();
         bridge.dspLabels = dsp_target.labels;
         bridge.dspChannels = dsp_target.channels;
     } else {
-        @memcpy(bridge.dspLabels[0..output_channels], preset.labels);
+        @memcpy(bridge.dspLabels[0..output_channels], render_labels);
         bridge.dspChannels = @intCast(output_channels);
     }
     if (aoip_enabled) {
@@ -867,7 +888,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     } else if (wasapi_profile != null) {
         bridge.dspPipelines[0] = wasapi_pipeline;
         bridge.dspPipelineCount = 1;
-        bridge.dspConvolutionSupported = false;
+        bridge.dspConvolutionSupported = headphones;
     } else if (audio != null) {
         bridge.dspPipelines[0] = &pipelines[audio_source];
         bridge.dspPipelineCount = 1;

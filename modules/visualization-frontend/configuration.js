@@ -1,5 +1,5 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -371,7 +371,7 @@ function activeTestChannelSilenceReason(){
  if(soloChannels.size>0)return soloChannels.has(ch)?null:'solo';
  const activeCfg=activePlaybackBaseline??working;
  if(!activeCfg)return null;
- const prefix=activeCfg.outputBackend==='wasapi'?'lsac':'outputProcessing';
+ const prefix=activeCfg.lsac?.enabled?'lsac':'outputProcessing';
  return Boolean(getPath(activeCfg,`${prefix}.mute.${ch}`))?'mute':null;
 }
 function updateTestSignalUi(){
@@ -842,7 +842,7 @@ function renderRuntimeSummary(state){
  const fsaLabel=t(fsa?.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown');
  const modeLabel=formatBackendLabel(activePlayback?.outputBackend);
  const layoutId=activePlayback?.outputLayout;
- const layoutLabel=layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'—';
+ const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'—';
  const rateVal=activePlayback?.sampleRate;
  const rateLabel=Number.isFinite(Number(rateVal))&&Number(rateVal)>0?`${Number(rateVal).toLocaleString('en-US')} Hz`:'—';
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'—';
@@ -1497,7 +1497,11 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
   try{
    let next=collect({preserveInactive:true});
    const backendChanged=path==='outputBackend'&&next.outputBackend!==working.outputBackend;
-   if(backendChanged&&next.outputBackend==='wasapi'){
+   if(path==='renderer')next=switchRenderer(next,working);
+   if(backendChanged&&next.renderer==='binaural'){
+    if(next.outputBackend==='wasapi')next.wasapi??={dllPath:'',endpointId:''};
+    if(next.outputBackend==='aoip'){next.renderer='roar';next=switchRenderer(next,working);}
+   }else if(backendChanged&&next.outputBackend==='wasapi'){
     if(working.outputLayout&&working.outputLayout!=='7.1.4'&&outputLayouts.some(p=>p.id===working.outputLayout))next.preservedOutputLayout=working.outputLayout;
     else delete next.preservedOutputLayout;
     next.outputLayout='7.1.4';next.lsac??={filterFile:''};next.lsac.enabled=true;
@@ -1515,7 +1519,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
     if(next.lsac)next.lsac.enabled=false;
    }
    if(path==='outputLayout'){delete next.preservedOutputLayout;next=migrateLayout(next,working.outputLayout,next.outputLayout);}
-   if(backendChanged||path==='outputLayout'){
+   if(backendChanged||path==='renderer'||path==='outputLayout'){
     const hadSolo=soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0);
     soloChannels.clear();
     if(hadSolo&&sessionRunning)void scheduleSoloSync();
@@ -1624,8 +1628,8 @@ function clearPendingPlaybackBaseline(){
 }
 function preserveNonSoloMute(targetConfig,sourceConfig){
  if(!targetConfig||!sourceConfig)return;
- const useLsac=Boolean(targetConfig.outputBackend==='wasapi'||targetConfig.lsac?.enabled);
- const srcUseLsac=Boolean(sourceConfig.outputBackend==='wasapi'||sourceConfig.lsac?.enabled);
+ const useLsac=Boolean(targetConfig.lsac?.enabled);
+ const srcUseLsac=Boolean(sourceConfig.lsac?.enabled);
  if(useLsac!==srcUseLsac)return;
  if(useLsac){
   if(Array.isArray(sourceConfig.lsac?.mute)&&targetConfig.lsac){
@@ -2098,15 +2102,39 @@ function render(){
   if(wasapiPeriod.value==='')wasapiPeriod.value='480';
   const updateWasapiPeriod=()=>{wasapiPeriod.disabled=wasapiMode.value!=='exclusive';};
   wasapiMode.addEventListener('change',updateWasapiPeriod);updateWasapiPeriod();
-  field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
+  if(working.renderer!=='binaural')field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
  }
  field(body,'sampleRate',t('config.field.sampleRate'));
- field(body,'renderer',t('config.field.renderer'),'text',['roar','lira'],t('config.note.renderer'));
+ field(body,'renderer',t('config.field.renderer'),'text',['roar','lira',{value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}],t('config.note.renderer'));
 
+ if(working.renderer==='binaural'){
+  body=group(t('config.binaural.title'),true);
+  field(body,'binaural.mode',t('config.binaural.mode'),'text',[
+   {value:'crossfeed',label:t('config.binaural.crossfeed')},
+   {value:'hybrid',label:t('config.binaural.hybrid')},
+   {value:'brir',label:t('config.binaural.brir')}
+  ],t('config.binaural.note'));
+  field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
+  const depth=field(body,'binaural.externalization',t('config.binaural.depth'));
+  depth.min='0';depth.max='1';depth.step='0.01';
+  field(body,'binaural.headRadiusMm',t('config.binaural.radius'));
+  field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+  field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
+  field(body,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
+  field(body,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
+  field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
+  field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
+  field(body,'binaural.crossfeed.lowpassHz',t('config.binaural.lowpass'));
+  field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
+  body=group(t('config.binaural.profiles'));
+  field(body,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
+  field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+ }else{
  // 2. Essential: Speaker Layout (without unimplemented 6DoF placeholder)
  body=group(t('config.group.speakerLayout'));
  field(body,'outputLayout',t('config.field.outputLayout'),'text',outputLayouts.map(p=>({value:p.id,label:t('config.runtime.layoutValue',{layout:p.id,count:p.channels.length}),disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),t(working.outputBackend==='wasapi'?'config.note.outputLayoutWasapi':'config.note.outputLayoutDefault'));
 
+ }
  // 3. Essential: Master Volume & Limiter (Live Apply)
  body=group(t('config.group.masterLimiter'),true);
  const masterUnitBar=document.createElement('div');
@@ -2126,14 +2154,14 @@ function render(){
  // 3b. Essential: Parametric EQ (Live Apply)
  renderParametricEq(channelLabels);
 
- // 3c. Multichannel FIR Convolution (ASIO / AoIP only; isolated from WASAPI LSAC)
- if(working.outputBackend!=='wasapi'){
+ // LSAC owns its own filter bank.
+ if(!working.lsac?.enabled){
   renderConvolution(channelLabels);
  }
 
  // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
  const calibrationPanel=disclosure('calibration',t('config.group.calibration',{count:channelLabels.length}),true);
- const calibrationPrefix=working.outputBackend==='wasapi'?'lsac':'outputProcessing';
+ const calibrationPrefix=working.lsac?.enabled?'lsac':'outputProcessing';
  const calUnitBar=document.createElement('div');
  calUnitBar.className='unit-toolbar calibration-toolbar';
  const calUnitLeft=document.createElement('div');
@@ -2302,7 +2330,7 @@ function render(){
   const route=group(t('config.group.routing'),false,routingPanel);
   field(route,'channelOrder',t('config.field.channelOrder'),'text',[
    {value:'olr',label:t('config.option.orderStandard')},
-   {value:'dvs-speakers',label:t('config.option.orderDvs'),disabled:working.outputLayout!=='7.1.4'},
+   {value:'dvs-speakers',label:t('config.option.orderDvs'),disabled:working.renderer==='binaural'||working.outputLayout!=='7.1.4'},
    {value:'custom',label:t('config.option.orderCustom')}
   ],t('config.note.channelOrder'));
   routePreview=document.createElement('p');routePreview.className='route-preview';routePreview.dataset.routePreview='true';routePreview.setAttribute('aria-live','polite');route.parentElement.append(routePreview);
@@ -2376,7 +2404,7 @@ function render(){
  }
  pcmEnabled.addEventListener('change',updatePcmFields);updatePcmFields();
 
- if(working.outputLayout==='7.1.4'&&working.renderer==='roar'){
+ if(working.outputLayout==='7.1.4'&&['roar','binaural'].includes(working.renderer)){
   body=group(t('config.group.pcmUpmix'),false,advancedPanel);
   const upmixEnabled=field(body,'wasapiUpmix.enabled',t('config.field.upmixEnabled'),'checkbox',null,t('config.note.upmixEnabled'));
   const upmixPaths=[
@@ -2412,7 +2440,7 @@ function render(){
   field(body,'lsac.virtualBass.highpassHz',t('config.field.virtualBassHighpass'),'number',null,t('config.note.virtualBassHighpass'));
  }
 
- if(working.renderer!=='lira'){
+ if(working.renderer==='roar'){
   working.positionMapping??={mode:'scaled',reference:1};
   body=group(t('config.group.positionMapping'),false,advancedPanel);
   field(body,'positionMapping.mode',t('config.field.posMode'),'text',['scaled','direction']);
@@ -3928,7 +3956,7 @@ function renderParametricEq(channelLabels){
    }
    const willSwitchScope=parsed.hasChannelDirectives&&touchedScopes.length>0&&!touchedScopes.includes(eqScope);
    if(willSwitchScope&&!validateActiveEqBandFields())return;
-   const willModifyConv=convFileCount>0&&working.outputBackend!=='wasapi';
+   const willModifyConv=convFileCount>0&&!working.lsac?.enabled;
    const eqSnapshot=captureEqSnapshot(willModifyConv);
    let scopeSummary=scopeDisplayLabel(eqScope);
    if(importedCount>0||parsed.preampDb!==null){
@@ -3957,7 +3985,7 @@ function renderParametricEq(channelLabels){
      else state.channelBands[eqScope]=parsed.bands;
     }
    }
-   if(convFileCount>0&&working.outputBackend!=='wasapi'){
+   if(convFileCount>0&&!working.lsac?.enabled){
     working.outputProcessing??={};
     working.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
     const conv=working.outputProcessing.convolution;
@@ -4202,7 +4230,7 @@ function updateRoutePreview(){
  if(!routePreview)return;
  try{
   const value=collect();
-  const channelLabels=layoutFor(value.outputLayout).channels;
+  const channelLabels=deviceChannels(value);
   const source=value.channelOrder==='custom'?value.routing.sourceChannelIndices:value.channelOrder==='olr'?channelLabels.map((_,i)=>i):orders[value.channelOrder];
   const order=source.map(index=>channelLabels[index]??'?').join(' → ');
   const output=source.map((index,slot)=>t('config.route.outputItem',{channel:channelLabels[index]??'?',number:value.routing.physicalChannels[slot]+1})).join(t('config.route.separator'));
