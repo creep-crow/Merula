@@ -3164,3 +3164,374 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
  }
 }
 console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S/Cmd+S shortcut');
+
+// Dedicated contract test for Live Speaker Test Generator toolbar, inline row buttons, session gating, live calibration coexistence, and 403 token-refresh retry.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const tsEls=new Map();
+ const el=id=>{if(!tsEls.has(id))tsEls.set(id,new Element());return tsEls.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ let tsNextPoll=null;
+ let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null;
+ let serverToken='ts-tok-1';
+ let bootstrapCalls=0;
+ let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[];
+ let rev='ts-rev-1';
+ let testState={active:false,waveform:'pink',channel:0,levelDb:-20,frequencyHz:1000,remainingSec:0};
+ let cfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{tsNextPoll=fn;return 1;};
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  const method=options.method??'GET';
+  const hdrs=options.headers??{};
+  const reqToken=hdrs['X-NSP-Token']??'';
+  if(url.endsWith('/bootstrap')){
+   bootstrapCalls++;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};
+  }
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/test-signal/status')&&method==='GET'){
+   statusCalls++;
+   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+   if(failStatusMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalUnavailable'})};
+   if(failStatusMode==='network')throw Error('socket reset');
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
+  }
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+   backend:backendNull?null:(sessionRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}}:{sessionState:'idle',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:null}),
+   activeConfigurationRevision:sessionRunning?rev:null,pendingConfigurationRevision:sessionRunning?pendingRev:null,dspReloadError:null
+  })};
+  if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[],sessionRunning,activeRevision:sessionRunning?rev:null})};
+  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  if(url.endsWith('/test-signal/start')&&method==='POST'){
+   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+   const body=JSON.parse(options.body);
+   startCalls.push(body);
+   testState={running:true,active:true,waveform:body.waveform,channel:body.channel,levelDbfs:body.levelDbfs,frequencyHz:body.frequencyHz??1000,remainingSeconds:60};
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
+  }
+  if(url.endsWith('/test-signal/stop')&&method==='POST'){
+   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+   stopCalls++;
+   if(failStopMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalStopFailed'})};
+   if(failStopMode==='pending'){
+    testState={...testState,active:true,stopPending:true,error:null};
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
+   }
+   if(failStopMode==='network-applied'){
+    testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+    throw Error('connection dropped after stop');
+   }
+   testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
+  }
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+   const body=JSON.parse(options.body);
+   liveApplyCalls++;
+   if(body.persist===false){
+    soloApplyCalls.push(body);
+    if(pendingSoloMode){
+     pendingRev='ts-rev-solo-pending-'+liveApplyCalls;
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:rev,pendingConfigurationRevision:pendingRev,dspReloadError:null})};
+    }
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   cfg=body.config;
+   rev='ts-rev-live-'+liveApplyCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
+  }
+  throw Error(`Unexpected test-signal fixture API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?test-signal-fixture=${Date.now()}`);
+  const root=el('fields');
+  const findToolbar=()=>root.querySelector('.test-signal-toolbar');
+  const findRowTestBtns=()=>root.querySelectorAll('.row-test-btn');
+  const findWaveBtn=wave=>findToolbar().querySelectorAll('button').find(b=>b.dataset.testWaveform===wave);
+  const findStopBtn=()=>findToolbar().querySelector('.test-signal-stop-btn');
+  const findHint=()=>root.querySelector('.test-signal-hint');
+
+  // 1. Toolbar renders with Pink/White/Sine, default -20.0 dBFS, hidden Sine frequency, disabled Stop, and 24 row Test buttons (12 calibration + 12 ASIO routing).
+  assert.ok(findToolbar(),'Test Signal toolbar rendered');
+  assert.equal(findWaveBtn('pink').attrs['aria-pressed'],'true');
+  assert.equal(findWaveBtn('white').attrs['aria-pressed'],'false');
+  assert.equal(findWaveBtn('sine').attrs['aria-pressed'],'false');
+  assert.equal(findToolbar().querySelector('.test-signal-freq').hidden,true,'Sine frequency hidden for pink noise');
+  assert.equal(findToolbar().querySelector('.test-signal-level').querySelector('input').value,'-20.0');
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled when idle');
+  const rowBtnsIdle=findRowTestBtns();
+  assert.equal(rowBtnsIdle.length,24,'12 calibration + 12 ASIO routing inline Test buttons');
+  assert.ok(rowBtnsIdle.every(b=>b.disabled),'All row Test buttons disabled when session is not running');
+  assert.equal(findHint().hidden,false,'Offline session hint visible when no session is running');
+
+  // 2. Session becomes running -> row Test buttons enabled, hint hidden.
+  sessionRunning=true;
+  await tsNextPoll();
+  assert.equal(findHint().hidden,true,'Hint hidden when session is running');
+  assert.ok(findRowTestBtns().every(b=>!b.disabled),'All row Test buttons enabled when session is running');
+
+  // 3. Click Test on channel 2 (C) in Channel Calibration table -> starts pink noise at -20 dBFS, highlights row in BOTH tables, enables Stop.
+  const calCh2Btn=findRowTestBtns().find(b=>b.dataset.testChannel==='2');
+  await calCh2Btn.onclick();
+  assert.equal(startCalls.length,1);
+  assert.deepEqual(startCalls[0],{waveform:'pink',channel:2,levelDbfs:-20,frequencyHz:1000});
+  const activeRows=root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true');
+  assert.equal(activeRows.length,2,'Channel 2 highlighted in both Calibration and ASIO Routing tables');
+  assert.equal(findStopBtn().disabled,false,'Stop button enabled while testing');
+  assert.ok(findToolbar().querySelector('.test-signal-indicator').children[1].textContent.includes('C'));
+
+  // 4. Click Test on channel 4 (SL) in ASIO Device Routing table (second match for channel 4) -> immediate channel switch without Stop.
+  const routingCh4Btn=findRowTestBtns().filter(b=>b.dataset.testChannel==='4')[1];
+  await routingCh4Btn.onclick();
+  assert.equal(startCalls.length,2);
+  assert.equal(startCalls[1].channel,4);
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2);
+
+  // 5. Switch waveform to Sine -> reveals frequency input and updates active test signal.
+  await findWaveBtn('sine').onclick();
+  assert.equal(findToolbar().querySelector('.test-signal-freq').hidden,false,'Sine frequency input visible for sine');
+  assert.equal(startCalls.length,3);
+  assert.equal(startCalls[2].waveform,'sine');
+
+  // 6. Safety ceiling guard: entering -3 dBFS (> -6 dBFS) clamps cleanly to -6.0 dBFS before sending request.
+  const levelInput=findToolbar().querySelector('.test-signal-level').querySelector('input');
+  levelInput.value='-3';
+  await levelInput.listeners.change();
+  assert.equal(startCalls.length,4);
+  assert.equal(startCalls[3].levelDbfs,-6,'Level above -6 dBFS clamped to -6 dBFS safety ceiling');
+  assert.equal(levelInput.value,'-6.0');
+  levelInput.value='-18';
+  await levelInput.listeners.change();
+  assert.equal(startCalls.length,5);
+  assert.equal(startCalls[4].levelDbfs,-18);
+
+  // 7. Live calibration edit & Save & Apply Live works while test signal is running, and persisted playback config has zero test-signal fields.
+  const trimInput=root.querySelectorAll('[data-path]').find(item=>item.dataset.path==='outputProcessing.trim.4');
+  trimInput.value='-3';
+  trimInput.listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(liveApplyCalls,1,'Save & Apply Live succeeded while test signal active');
+  assert.equal('testSignal' in cfg,false,'playback.json must not contain testSignal');
+  assert.equal('test_signal' in cfg,false,'playback.json must not contain test_signal');
+
+  // 8. Mid-session token rotation -> 403 triggers single bootstrap refresh and retry on status & stop.
+  serverToken='ts-tok-2';
+  const bsBeforeStatus=bootstrapCalls;
+  await tsNextPoll();
+  assert.equal(bootstrapCalls,bsBeforeStatus+1,'test-signal/status refreshed token once on 403');
+  assert.ok(statusCalls>=2,'test-signal/status retried with refreshed token');
+
+  // 9. Stop IPC failure (503) must NOT confirm silence or disable Stop; retry after recovery confirms stop.
+  failStopMode='503';
+  failStatusMode='503';
+  const stopBeforeFail=stopCalls;
+  await findStopBtn().onclick();
+  assert.equal(stopCalls,stopBeforeFail+1,'stop request attempted');
+  assert.equal(findStopBtn().disabled,false,'Stop button MUST remain enabled for retry after 503 stop failure');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active row highlights preserved when stop is unconfirmed');
+  assert.equal(el('result').dataset.error,'true','Stop failure surfaced as error');
+  // Even if /status returns backend:null during a transient backend IPC outage, poll must NOT falsely clear active state or disable Stop.
+  backendNull=true;
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,false,'Stop button remains enabled while backend status is unconfirmed');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active state preserved during backend IPC outage');
+  // Backend status recovers and confirms tone is still playing -> Stop stays enabled and no keepalive start is sent after failed stop.
+  backendNull=false;
+  failStatusMode=null;
+  const startsBeforeReconcile=startCalls.length;
+  await tsNextPoll();
+  assert.equal(startCalls.length,startsBeforeReconcile,'Failed stop must not auto-extend lease on poll');
+  assert.equal(findStopBtn().disabled,false,'Stop button stays enabled when reconciled status is still active');
+  // Retry Stop after backend recovers (with mid-session token rotation) -> confirmed silence.
+  failStopMode=null;
+  serverToken='ts-tok-3';
+  const bsBeforeStop=bootstrapCalls;
+  await findStopBtn().onclick();
+  assert.equal(bootstrapCalls,bsBeforeStop+1,'test-signal/stop refreshed token once on 403');
+  assert.equal(stopCalls,stopBeforeFail+2,'Retry Stop succeeded');
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled after verified stop');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0,'Row highlights cleared after verified stop');
+
+  // 10. Transport failure after stop actually took effect on server -> immediate status reconciliation confirms silence.
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  failStopMode='network-applied';
+  await findStopBtn().onclick();
+  failStopMode=null;
+  assert.equal(findStopBtn().disabled,true,'Status reconciliation after transport drop confirmed server-side stop');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0,'Row highlights cleared after reconciled stop');
+
+  // 11. Confirmed absent session (backend.sessionState === 'idle') clears active state and disables Stop.
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  sessionRunning=false;
+  testState={...testState,running:false,active:false,stopPending:false,remainingSeconds:0,error:null};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled when session is confirmed idle');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
+
+  // 12. Delayed host acknowledgement after successful stop request write keeps Stop retryable until host confirms silence.
+  sessionRunning=true;
+  await tsNextPoll();
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  failStopMode='pending';
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,false,'Stop button MUST stay enabled while stopPending awaits host confirmation');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop button stays enabled while stopPending');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active row highlights preserved while stopPending');
+  const startsDuringPending=startCalls.length;
+  await tsNextPoll();
+  assert.equal(startCalls.length,startsDuringPending,'Pending stop must not send keepalive start');
+  assert.equal(findStopBtn().disabled,false,'Stop stays enabled until host status confirms inactive');
+  testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,true,'Stop button disabled once delayed host acknowledgement confirms inactive');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
+
+  // 13. Host apply failure after successful stop request write preserves active state, surfaces error, and allows Retry Stop.
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,false);
+  failStopMode='pending';
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,false);
+  testState={...testState,active:true,stopPending:false,remainingSeconds:55,error:'TestSignalUpdateFailed'};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,false,'Stop button stays enabled after host apply failure');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop button stays enabled after host apply failure');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,2,'Active row highlights preserved after host apply failure');
+  assert.equal(el('result').dataset.error,'true','Host stop apply failure surfaced as error');
+  const startsAfterHostFail=startCalls.length;
+  await tsNextPoll();
+  assert.equal(startCalls.length,startsAfterHostFail,'Host apply failure must not trigger keepalive lease extension');
+  failStopMode=null;
+  await findStopBtn().onclick();
+  assert.equal(findStopBtn().disabled,true,'Retry Stop disables Stop button after host confirms silence');
+  assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
+
+  // 14. Reconcile speaker test controls with per-channel Mute/Invert/Solo, shared calibration row bindings, pending Solo updates, and Stop reachability.
+  const calToggleBtn=(kind,ch)=>root.querySelectorAll('button').find(b=>b.dataset.calToggle===kind&&b.dataset.channelIndex===String(ch));
+  const calCh3Btn=findRowTestBtns()[3];
+  const ch2Row=calCh2Btn.parentElement.parentElement;
+  const ch3Row=calCh3Btn.parentElement.parentElement;
+  assert.equal(calToggleBtn('solo',2).parentElement.parentElement,ch2Row,'Solo toggle and Test button share the same calibration row');
+  assert.equal(calToggleBtn('mute',2).parentElement.parentElement,ch2Row,'Mute toggle and Test button share the same calibration row');
+  assert.equal(calToggleBtn('invert',2).parentElement.parentElement,ch2Row,'Invert toggle and Test button share the same calibration row');
+
+  // Pending Solo on ch 3 (LFE) while testing non-soloed ch 2 (C): shared row attributes coexist, silence hint shown, Stop remains reachable.
+  pendingSoloMode=true;
+  calToggleBtn('solo',3).onclick();
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(ch3Row.dataset.solo,'true','Soloed row has data-solo=true');
+  assert.equal(ch2Row.dataset.soloDimmed,'true','Non-soloed row has data-solo-dimmed=true');
+  await calCh2Btn.onclick();
+  assert.equal(ch2Row.dataset.testing,'true','Shared row keeps data-testing=true alongside data-solo-dimmed=true');
+  assert.equal(ch2Row.dataset.soloDimmed,'true','Starting test signal preserves data-solo-dimmed on shared row');
+  assert.equal(findHint().hidden,false,'Testing a solo-muted channel surfaces silenced-by-Solo hint');
+  assert.match(findHint().textContent,/Solo/i);
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable while Solo is pending');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop remains reachable on a solo-dimmed row');
+  // Confirm pending Solo revision via poll: pending Solo settles cleanly and Stop stays reachable.
+  pendingRev=null;
+  pendingSoloMode=false;
+  await tsNextPoll();
+  assert.equal(calToggleBtn('solo',3).attrs['aria-pressed'],'true','Pending Solo settles as confirmed without disruption from test signal');
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after Solo confirms');
+  assert.equal(calCh2Btn.disabled,false,'Row Stop remains reachable after Solo confirms');
+
+  // Switching test signal to the soloed channel (ch 3) clears the silence hint and keeps both data-solo and data-testing.
+  await calCh3Btn.onclick();
+  assert.equal(ch3Row.dataset.solo,'true','Soloed row retains data-solo=true while testing');
+  assert.equal(ch3Row.dataset.testing,'true','Soloed row sets data-testing=true while testing');
+  assert.equal(findHint().hidden,true,'Testing a soloed channel hides the silence hint');
+  assert.equal(findStopBtn().disabled,false);
+  assert.equal(calCh3Btn.disabled,false);
+
+  // Clear Solo, apply live Mute + Polarity Invert on ch 2, and verify Mute hint & Stop reachability.
+  const clearSoloBtn=root.querySelector('.cal-clear-solo');
+  assert.ok(clearSoloBtn,'Clear Solo button rendered in calibration toolbar');
+  clearSoloBtn.onclick();
+  for(let k=0;k<8;k++)await Promise.resolve();
+  assert.equal(ch2Row.dataset.soloDimmed,undefined,'Clearing Solo removes data-solo-dimmed');
+  calToggleBtn('mute',2).onclick();
+  calToggleBtn('invert',2).onclick();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.mute[2],true,'Live Mute applied to active config');
+  assert.equal(cfg.outputProcessing.invert[2],true,'Live Polarity Invert applied to active config');
+  await calCh2Btn.onclick();
+  assert.equal(findHint().hidden,false,'Testing a muted channel surfaces silenced-by-Mute hint');
+  assert.match(findHint().textContent,/Mute/i);
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable on a muted channel');
+  assert.equal(calCh2Btn.disabled,false,'Row Stop remains reachable on a muted channel');
+  // Unmuting ch 2 while keeping Polarity Invert clears the silence hint; row Stop stops cleanly.
+  calToggleBtn('mute',2).onclick();
+  await el('saveApply').onclick();
+  assert.equal(findHint().hidden,true,'Inverted unmuted channel hides silence hint');
+  await calCh2Btn.onclick();
+  assert.equal(findStopBtn().disabled,true,'Row Stop cleanly stops active test signal');
+  assert.equal(ch2Row.dataset.testing,undefined);
+
+  // 15. Global DSP bypass blocks new test playback, prevents false Mute/Solo silence hints,
+  //     and handles entering bypass mid-tone without claiming silence until host confirms.
+  const bypassCheckbox=root.querySelectorAll('input').find(i=>i.dataset.path==='outputProcessing.bypass');
+  assert.ok(bypassCheckbox,'Global DSP bypass checkbox rendered');
+  // Mute ch 2 and start testing ch 2 (under bypass=false -> Mute silence hint shown).
+  calToggleBtn('mute',2).onclick();
+  await el('saveApply').onclick();
+  await calCh2Btn.onclick();
+  assert.equal(findHint().hidden,false);
+  assert.match(findHint().textContent,/Mute/i,'Muted channel under bypass=false shows Mute silence hint');
+  // Enter global DSP bypass mid-tone while host still reports active=true (unconfirmed silence):
+  bypassCheckbox.checked=true;
+  bypassCheckbox.listeners.change?.();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.bypass,true,'Global DSP bypass applied live');
+  assert.equal(findHint().hidden,false,'Bypass stopping hint shown while awaiting host confirmation');
+  assert.match(findHint().textContent,/Bypass/i,'Hint reflects Global DSP Bypass instead of Mute silence');
+  assert.doesNotMatch(findHint().textContent,/silenced by channel Mute/i,'Must not claim muted silence while global DSP bypass is active');
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains enabled until host confirms silence after bypass entry');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop remains enabled until host confirms silence');
+  assert.equal(calCh3Btn.disabled,true,'Inactive row Test buttons are disabled while global DSP bypass is active');
+  // Once host confirms active=false after bypass entry, UI settles to blocked-by-bypass state.
+  testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,true,'Toolbar Stop disables once host confirms silence');
+  assert.equal(calCh2Btn.disabled,true,'Row Test button disabled while global DSP bypass is active');
+  assert.equal(findHint().hidden,false);
+  assert.match(findHint().textContent,/disable bypass/i,'Idle bypass hint instructs disabling Global DSP Bypass');
+  // Clicking a disabled/blocked start does not issue POST /test-signal/start while bypass is active.
+  const startsWhileBypassed=startCalls.length;
+  await calCh2Btn.onclick();
+  assert.equal(startCalls.length,startsWhileBypassed,'No test-signal/start sent while global DSP bypass is active');
+  // Disable global DSP bypass and unmute ch 2 -> Test controls re-enable cleanly.
+  bypassCheckbox.checked=false;
+  bypassCheckbox.listeners.change?.();
+  calToggleBtn('mute',2).onclick();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.bypass,false);
+  assert.equal(calCh2Btn.disabled,false,'Row Test button re-enables once global DSP bypass is disabled');
+  assert.equal(findHint().hidden,true,'Bypass hint clears once global DSP bypass is disabled');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page live speaker test generator toolbar, inline row buttons, session gating, live apply coexistence, and 403 retry');

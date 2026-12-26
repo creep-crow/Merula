@@ -4,6 +4,16 @@ pub const MAX_EQ_BANDS: usize = 16;
 pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
 pub const MAX_EQ_TAIL_FRAMES: u32 = 96_000;
 pub const CONFIG_ABI_VERSION: u32 = 3;
+pub const TEST_SIGNAL_ABI_VERSION: u32 = 1;
+pub const TEST_SIGNAL_WAVEFORM_PINK: u32 = 0;
+pub const TEST_SIGNAL_WAVEFORM_WHITE: u32 = 1;
+pub const TEST_SIGNAL_WAVEFORM_SINE: u32 = 2;
+pub const TEST_SIGNAL_MIN_FREQ_HZ: f64 = 20.0;
+pub const TEST_SIGNAL_MAX_FREQ_HZ: f64 = 20_000.0;
+pub const TEST_SIGNAL_MIN_LEVEL_DBFS: f64 = -60.0;
+pub const TEST_SIGNAL_MAX_LEVEL_DBFS: f64 = -6.0;
+pub const TEST_SIGNAL_DEFAULT_LEVEL_DBFS: f64 = -20.0;
+pub const TEST_SIGNAL_RAMP_MS: f64 = 20.0;
 
 pub const EQ_FILTER_PK: u32 = 0;
 pub const EQ_FILTER_LS: u32 = 1;
@@ -5820,6 +5830,106 @@ pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config
     Ok(unsafe { std::ptr::read_unaligned(config) })
 }
 
+/// Transient control payload for the in-pipeline speaker test generator.
+/// Separate from `Config` ABI v3 so generator state is never persisted.
+///
+/// The generator is injected **pre-DSP** in `Processor::process` (before per-channel
+/// `effective_trim` (`mute_mask`, `invert_mask`, `trim`), `delay_frames`, parametric EQ,
+/// `master`, and the safety limiter):
+/// - **Muted channel** (`mute_mask` bit set): `effective_trim == 0.0` silences the test
+///   signal on the target channel with no bleed or rerouting to other channels.
+/// - **Polarity-inverted channel** (`invert_mask` bit set): `effective_trim == -trim[ch]`
+///   inverts the test signal 180° at the same calibrated magnitude (`level_dbfs * trim[ch]`).
+/// - **Soloed channels** (ephemeral Solo sets `mute_mask` on non-soloed channels and clears
+///   it on soloed channels): testing a soloed channel plays at its calibrated level
+///   (overriding persisted mute on that channel); testing a non-soloed channel is silenced
+///   without bleeding into soloed channels.
+/// - **Global DSP bypass** (`Config.bypass != 0`): test signal playback is blocked while
+///   bypass is active so normal bit-exact program-audio bypass semantics are preserved.
+///   Entering global bypass mid-tone smoothly fades the test signal out via the wet path
+///   (still honoring `mute_mask`, `trim`, and the limiter) without leaking generated audio
+///   into the dry bypass mix, and restores dry program audio.
+/// - **Safety**: the `-6.0 dBFS` hard generator ceiling is enforced on all generated audio,
+///   and while `Config.bypass == 0` the downstream safety limiter (when enabled) remains
+///   active on generated audio.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TestSignalConfig {
+    pub size: u32,
+    pub version: u32,
+    pub active: u32,
+    pub waveform: u32,
+    pub channel: u32,
+    pub reserved: u32,
+    pub frequency_hz: f64,
+    pub level_dbfs: f64,
+}
+
+impl Default for TestSignalConfig {
+    fn default() -> Self {
+        Self {
+            size: std::mem::size_of::<Self>() as u32,
+            version: TEST_SIGNAL_ABI_VERSION,
+            active: 0,
+            waveform: TEST_SIGNAL_WAVEFORM_PINK,
+            channel: 0,
+            reserved: 0,
+            frequency_hz: 1000.0,
+            level_dbfs: TEST_SIGNAL_DEFAULT_LEVEL_DBFS,
+        }
+    }
+}
+
+impl TestSignalConfig {
+    pub fn validate(&self, max_channels: u32) -> Result<(), String> {
+        if self.size as usize != std::mem::size_of::<Self>()
+            || self.version != TEST_SIGNAL_ABI_VERSION
+        {
+            return Err("Unsupported test signal config ABI".into());
+        }
+        if self.active > 1 {
+            return Err("Invalid test signal active flag".into());
+        }
+        if self.active == 0 {
+            return Ok(());
+        }
+        if self.waveform > TEST_SIGNAL_WAVEFORM_SINE {
+            return Err("Invalid test signal waveform".into());
+        }
+        if max_channels == 0 || self.channel >= max_channels || self.channel >= 32 {
+            return Err("Invalid test signal channel".into());
+        }
+        if !self.frequency_hz.is_finite()
+            || !(TEST_SIGNAL_MIN_FREQ_HZ..=TEST_SIGNAL_MAX_FREQ_HZ).contains(&self.frequency_hz)
+        {
+            return Err("Invalid test signal frequency".into());
+        }
+        if !self.level_dbfs.is_finite()
+            || !(TEST_SIGNAL_MIN_LEVEL_DBFS..=TEST_SIGNAL_MAX_LEVEL_DBFS).contains(&self.level_dbfs)
+        {
+            return Err("Invalid test signal level".into());
+        }
+        Ok(())
+    }
+}
+
+/// Validates the fixed 8-byte `(size, version)` ABI header before copying a
+/// `TestSignalConfig` across a C FFI boundary.
+pub(crate) unsafe fn read_test_signal_checked(
+    config: *const TestSignalConfig,
+) -> Result<TestSignalConfig, String> {
+    if config.is_null() {
+        return Err("Null test signal config".into());
+    }
+    let header = unsafe { std::ptr::read_unaligned(config.cast::<ConfigHeader>()) };
+    if header.size as usize != std::mem::size_of::<TestSignalConfig>()
+        || header.version != TEST_SIGNAL_ABI_VERSION
+    {
+        return Err("Unsupported test signal config ABI".into());
+    }
+    Ok(unsafe { std::ptr::read_unaligned(config) })
+}
+
 const EQ_PREAMP_RAMP_FRAMES: u32 = XFADE_FRAMES;
 const EQ_PARAM_RAMP_FRAMES: u32 = XFADE_FRAMES;
 const EQ_INPLACE_MAX_FREQ_RATIO: f64 = 1.5;
@@ -7262,6 +7372,334 @@ impl LiveControl {
     }
 }
 
+/// Wait-free triple-buffered test signal handoff from control thread to audio thread.
+/// Audio thread never locks, allocates, or deallocates.
+pub struct TestSignalControl {
+    channels: u32,
+    slots: [std::cell::UnsafeCell<TestSignalConfig>; 3],
+    middle: std::sync::atomic::AtomicU8,
+    back: std::sync::Mutex<u8>,
+}
+
+// SAFETY: Access to the three slot indices is strictly partitioned at all times:
+// `back` is owned exclusively by the control thread (serialized by `back` mutex),
+// `front` is owned exclusively by the audio thread (`Processor`), and `middle`
+// is transferred atomically via `middle.swap()`. `TestSignalConfig` is `Copy + Send`.
+unsafe impl Sync for TestSignalControl {}
+unsafe impl Send for TestSignalControl {}
+
+impl TestSignalControl {
+    fn new(channels: u32) -> Self {
+        let initial = TestSignalConfig::default();
+        Self {
+            channels,
+            slots: [
+                std::cell::UnsafeCell::new(initial),
+                std::cell::UnsafeCell::new(initial),
+                std::cell::UnsafeCell::new(initial),
+            ],
+            middle: std::sync::atomic::AtomicU8::new(1),
+            back: std::sync::Mutex::new(2),
+        }
+    }
+
+    pub fn publish(&self, config: TestSignalConfig) -> Result<(), String> {
+        config.validate(self.channels)?;
+        let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = *back as usize;
+        // SAFETY: `idx` is exclusively owned by the control thread while holding `back`.
+        unsafe {
+            *self.slots[idx].get() = config;
+        }
+        let prev = self
+            .middle
+            .swap(LIVE_DIRTY_BIT | *back, std::sync::atomic::Ordering::AcqRel);
+        *back = prev & LIVE_INDEX_MASK;
+        Ok(())
+    }
+
+    #[inline]
+    fn poll(&self, front: &mut u8) -> Option<TestSignalConfig> {
+        if (self.middle.load(std::sync::atomic::Ordering::Acquire) & LIVE_DIRTY_BIT) == 0 {
+            return None;
+        }
+        let prev = self
+            .middle
+            .swap(*front, std::sync::atomic::Ordering::AcqRel);
+        *front = prev & LIVE_INDEX_MASK;
+        // SAFETY: `*front` is now exclusively owned by the audio thread.
+        Some(unsafe { *self.slots[*front as usize].get() })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SignalOscillator {
+    waveform: u32,
+    frequency_hz: f64,
+    rng_state: u64,
+    pink_b: [f64; 7],
+    sine_phase: f64,
+}
+
+impl SignalOscillator {
+    fn new(rng_state: u64) -> Self {
+        Self {
+            waveform: TEST_SIGNAL_WAVEFORM_PINK,
+            frequency_hz: 1000.0,
+            rng_state: rng_state | 1,
+            pink_b: [0.0; 7],
+            sine_phase: 0.0,
+        }
+    }
+
+    #[inline]
+    fn next_white(&mut self) -> f64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        let y = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        // Map top 53 bits to [-1.0, 1.0]
+        let unit = ((y >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+        unit * 2.0 - 1.0
+    }
+
+    #[inline]
+    fn next_raw_sample(&mut self, sample_rate: f64) -> f64 {
+        match self.waveform {
+            TEST_SIGNAL_WAVEFORM_WHITE => self.next_white(),
+            TEST_SIGNAL_WAVEFORM_SINE => {
+                let sample = self.sine_phase.sin();
+                self.sine_phase += std::f64::consts::TAU * self.frequency_hz / sample_rate;
+                if self.sine_phase >= std::f64::consts::TAU {
+                    self.sine_phase -= std::f64::consts::TAU;
+                }
+                sample
+            }
+            _ => {
+                // Paul Kellet's 7-stage IIR pinking filter, peak-clamped to [-1.0, 1.0]
+                // so the -6 dBFS amplitude ceiling is strictly respected.
+                let white = self.next_white();
+                self.pink_b[0] = 0.99886 * self.pink_b[0] + white * 0.0555179;
+                self.pink_b[1] = 0.99332 * self.pink_b[1] + white * 0.0750759;
+                self.pink_b[2] = 0.96900 * self.pink_b[2] + white * 0.1538520;
+                self.pink_b[3] = 0.86650 * self.pink_b[3] + white * 0.3104856;
+                self.pink_b[4] = 0.55000 * self.pink_b[4] + white * 0.5329522;
+                self.pink_b[5] = -0.7616 * self.pink_b[5] - white * 0.0168980;
+                let pink = (self.pink_b[0]
+                    + self.pink_b[1]
+                    + self.pink_b[2]
+                    + self.pink_b[3]
+                    + self.pink_b[4]
+                    + self.pink_b[5]
+                    + self.pink_b[6]
+                    + white * 0.5362)
+                    * 0.11;
+                self.pink_b[6] = white * 0.115926;
+                pink.clamp(-1.0, 1.0)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OutgoingTestSignal {
+    channel: usize,
+    gain: f64,
+    amplitude: f64,
+    osc: SignalOscillator,
+}
+
+/// Real-time-safe in-pipeline signal generator supporting Pink Noise, White Noise,
+/// and Sine Wave with 20 ms linear fade-in, fade-out, and channel-switch ramps.
+struct TestSignalGenerator {
+    sample_rate: f64,
+    ramp_step: f64,
+    active: bool,
+    channel: usize,
+    current_amplitude: f64,
+    target_amplitude: f64,
+    amplitude_step: f64,
+    program_gain: f64,
+    target_program_gain: f64,
+    gen_gain: f64,
+    target_gen_gain: f64,
+    osc: SignalOscillator,
+    outgoing: Option<OutgoingTestSignal>,
+}
+
+impl TestSignalGenerator {
+    fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(1)) as f64;
+        let ramp_frames = (sr * TEST_SIGNAL_RAMP_MS * 0.001).round().max(1.0);
+        let default_amp = 10.0_f64.powf(TEST_SIGNAL_DEFAULT_LEVEL_DBFS / 20.0);
+        Self {
+            sample_rate: sr,
+            ramp_step: 1.0 / ramp_frames,
+            active: false,
+            channel: 0,
+            current_amplitude: default_amp,
+            target_amplitude: default_amp,
+            amplitude_step: 0.0,
+            program_gain: 1.0,
+            target_program_gain: 1.0,
+            gen_gain: 0.0,
+            target_gen_gain: 0.0,
+            osc: SignalOscillator::new(0x9E37_79B9_7F4A_7C15),
+            outgoing: None,
+        }
+    }
+
+    #[inline]
+    fn is_active_or_ramping(&self) -> bool {
+        self.active || self.program_gain < 1.0 || self.gen_gain > 0.0 || self.outgoing.is_some()
+    }
+
+    fn stop(&mut self) {
+        self.active = false;
+        self.target_program_gain = 1.0;
+        self.target_gen_gain = 0.0;
+    }
+
+    fn apply_config(&mut self, cfg: TestSignalConfig, channels: usize) {
+        if cfg.active == 0 {
+            self.stop();
+            return;
+        }
+        let target_ch = (cfg.channel as usize).min(channels.saturating_sub(1));
+        let clamped_db = cfg
+            .level_dbfs
+            .clamp(TEST_SIGNAL_MIN_LEVEL_DBFS, TEST_SIGNAL_MAX_LEVEL_DBFS);
+        let max_amp = 10.0_f64.powf(TEST_SIGNAL_MAX_LEVEL_DBFS / 20.0);
+        let target_amp = 10.0_f64.powf(clamped_db / 20.0).min(max_amp);
+        let target_freq = cfg
+            .frequency_hz
+            .clamp(TEST_SIGNAL_MIN_FREQ_HZ, TEST_SIGNAL_MAX_FREQ_HZ);
+        let target_waveform = cfg.waveform.min(TEST_SIGNAL_WAVEFORM_SINE);
+
+        let was_active = self.active || self.gen_gain > 0.0;
+        if was_active && target_ch != self.channel {
+            self.outgoing = Some(OutgoingTestSignal {
+                channel: self.channel,
+                gain: self.gen_gain,
+                amplitude: self.current_amplitude.min(max_amp),
+                osc: self.osc,
+            });
+            self.channel = target_ch;
+            self.gen_gain = 0.0;
+            self.current_amplitude = target_amp;
+            self.target_amplitude = target_amp;
+            self.amplitude_step = 0.0;
+            let next_seed = self
+                .osc
+                .rng_state
+                .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                .max(1);
+            self.osc = SignalOscillator {
+                waveform: target_waveform,
+                frequency_hz: target_freq,
+                rng_state: next_seed | 1,
+                pink_b: [0.0; 7],
+                sine_phase: 0.0,
+            };
+        } else {
+            self.channel = target_ch;
+            if !was_active {
+                self.current_amplitude = target_amp;
+                self.target_amplitude = target_amp;
+                self.amplitude_step = 0.0;
+                self.osc.sine_phase = 0.0;
+            } else if (target_amp - self.current_amplitude).abs() > f64::EPSILON {
+                self.target_amplitude = target_amp;
+                self.amplitude_step = (target_amp - self.current_amplitude).abs() * self.ramp_step;
+            }
+            self.osc.waveform = target_waveform;
+            self.osc.frequency_hz = target_freq;
+        }
+        self.active = true;
+        self.target_program_gain = 0.0;
+        self.target_gen_gain = 1.0;
+    }
+
+    fn apply_to_buffer(
+        &mut self,
+        samples: &mut [f32],
+        mut dry_out: Option<&mut [f32]>,
+        channels: usize,
+    ) {
+        let step = self.ramp_step;
+        let max_amp = 10.0_f64.powf(TEST_SIGNAL_MAX_LEVEL_DBFS / 20.0);
+        for (f_idx, frame) in samples.chunks_exact_mut(channels).enumerate() {
+            // Advance program audio mute/unmute ramp
+            if self.program_gain != self.target_program_gain {
+                let delta = self.target_program_gain - self.program_gain;
+                if delta.abs() <= step {
+                    self.program_gain = self.target_program_gain;
+                } else {
+                    self.program_gain += delta.clamp(-step, step);
+                }
+            }
+            // Advance active generator ramp
+            if self.gen_gain != self.target_gen_gain {
+                let delta = self.target_gen_gain - self.gen_gain;
+                if delta.abs() <= step {
+                    self.gen_gain = self.target_gen_gain;
+                } else {
+                    self.gen_gain += delta.clamp(-step, step);
+                }
+            }
+            // Advance amplitude ramp
+            if self.current_amplitude != self.target_amplitude {
+                let delta = self.target_amplitude - self.current_amplitude;
+                if delta.abs() <= self.amplitude_step || self.amplitude_step <= 0.0 {
+                    self.current_amplitude = self.target_amplitude;
+                } else {
+                    self.current_amplitude +=
+                        delta.clamp(-self.amplitude_step, self.amplitude_step);
+                }
+            }
+            // Advance outgoing channel fade-out ramp (on channel switch)
+            if let Some(ref mut out) = self.outgoing {
+                if out.gain <= step {
+                    self.outgoing = None;
+                } else {
+                    out.gain -= step;
+                }
+            }
+
+            let amp = self.current_amplitude.min(max_amp);
+            let prog = self.program_gain;
+
+            if prog == 0.0 {
+                frame.fill(0.0);
+            } else if prog < 1.0 {
+                for s in frame.iter_mut() {
+                    *s = (*s as f64 * prog) as f32;
+                }
+            }
+            if let Some(ref mut dry_buf) = dry_out {
+                dry_buf[f_idx * channels..(f_idx + 1) * channels].copy_from_slice(frame);
+            }
+
+            if self.gen_gain > 0.0 && self.channel < channels {
+                let raw = self.osc.next_raw_sample(self.sample_rate);
+                let gen_sample = raw * amp * self.gen_gain;
+                frame[self.channel] = (frame[self.channel] as f64 + gen_sample) as f32;
+            }
+            if let Some(ref mut out) = self.outgoing
+                && out.gain > 0.0
+                && out.channel < channels
+            {
+                let out_raw = out.osc.next_raw_sample(self.sample_rate);
+                let out_amp = out.amplitude.min(max_amp);
+                let out_sample = out_raw * out_amp * out.gain;
+                frame[out.channel] = (frame[out.channel] as f64 + out_sample) as f32;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LiveBufferLimits {
     tp_history_len: usize,
@@ -7347,6 +7785,9 @@ pub struct Processor {
     meter: Option<std::sync::Arc<crate::limiter_control::Meter>>,
     live: Option<std::sync::Arc<LiveControl>>,
     live_front: u8,
+    test_signal: Option<std::sync::Arc<TestSignalControl>>,
+    test_signal_front: u8,
+    test_gen: TestSignalGenerator,
     boost_db: f64,
     boost_linear: f64,
     current_master: f64,
@@ -7377,6 +7818,7 @@ pub struct Processor {
     config: Config,
     eq: Box<EqState>,
     eq_tile: Box<[f64]>,
+    dry_tile: Box<[f32]>,
     delay: Vec<f32>,
     pending: Vec<f32>,
     peaks: Vec<Peak>,
@@ -7417,6 +7859,9 @@ impl Processor {
             meter: None,
             live: None,
             live_front: 0,
+            test_signal: None,
+            test_signal_front: 0,
+            test_gen: TestSignalGenerator::new(config.sample_rate),
             boost_db: 0.,
             boost_linear: 1.,
             current_master: config.master,
@@ -7446,6 +7891,7 @@ impl Processor {
             window_min_envelope: 1.,
             eq: EqState::new(&config),
             eq_tile: vec![0.0_f64; EQ_TILE_FRAMES * channels].into_boxed_slice(),
+            dry_tile: vec![0.0_f32; EQ_TILE_FRAMES * channels].into_boxed_slice(),
             config,
             delay: vec![
                 0.;
@@ -7531,6 +7977,30 @@ impl Processor {
         self.live = Some(std::sync::Arc::clone(&control));
         self.live_front = 0;
         control
+    }
+
+    /// Attaches a wait-free `TestSignalControl` handle for transient speaker
+    /// verification signals without altering persisted `Config` ABI v2.
+    pub fn attach_test_signal_control(&mut self) -> std::sync::Arc<TestSignalControl> {
+        let control = std::sync::Arc::new(TestSignalControl::new(self.config.channels));
+        self.test_signal = Some(std::sync::Arc::clone(&control));
+        self.test_signal_front = 0;
+        control
+    }
+
+    fn poll_test_signal(&mut self) {
+        let Some(control) = self.test_signal.as_ref() else {
+            return;
+        };
+        let Some(next) = control.poll(&mut self.test_signal_front) else {
+            return;
+        };
+        if self.config.bypass != 0 {
+            self.test_gen.stop();
+            return;
+        }
+        let channels = self.channels();
+        self.test_gen.apply_config(next, channels);
     }
 
     fn is_settled(&self) -> bool {
@@ -7715,6 +8185,9 @@ impl Processor {
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
         }
+        if now_bypassed {
+            self.test_gen.stop();
+        }
 
         if next.master != self.current_master {
             self.master_step = ((next.master - self.current_master).abs() / GAIN_RAMP_FRAMES)
@@ -7892,6 +8365,7 @@ impl Processor {
             return Err("Input finished".into());
         }
         self.poll_live_config();
+        self.poll_test_signal();
         let channels = self.channels();
         if !samples.len().is_multiple_of(channels) {
             return Err("Invalid output block".into());
@@ -7900,8 +8374,9 @@ impl Processor {
         if self.frame.checked_add(frames as u64).is_none() {
             return Err("Frame overflow".into());
         }
-        let settled = self.is_settled();
-        if self.config.bypass != 0 && self.bypass_mix == 1.0 {
+        let test_signal_running = self.test_gen.is_active_or_ramping();
+        let settled = self.is_settled() && !test_signal_running;
+        if self.config.bypass != 0 && self.bypass_mix == 1.0 && !test_signal_running {
             if self.live.is_some() && frames > 0 {
                 let requested = if self.meter.is_some() {
                     crate::limiter_control::gain()
@@ -8158,6 +8633,16 @@ impl Processor {
 
         for tile in samples.chunks_mut(EQ_TILE_FRAMES * channels) {
             let tile_frames = tile.len() / channels;
+            let tile_has_test = self.test_gen.is_active_or_ramping();
+            let tile_needs_dry = self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
+            if tile_has_test {
+                let dry_out = if tile_needs_dry {
+                    Some(&mut self.dry_tile[..tile.len()])
+                } else {
+                    None
+                };
+                self.test_gen.apply_to_buffer(tile, dry_out, channels);
+            }
             let steady_eq = self.eq.is_steady_active();
             if steady_eq {
                 let eq_buf = &mut self.eq_tile[..tile_frames * channels];
@@ -8227,7 +8712,13 @@ impl Processor {
                 let crossfading_bypass =
                     self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
                 if crossfading_bypass {
-                    dry[..channels].copy_from_slice(output);
+                    if tile_has_test {
+                        dry[..channels].copy_from_slice(
+                            &self.dry_tile[f_idx * channels..(f_idx + 1) * channels],
+                        );
+                    } else {
+                        dry[..channels].copy_from_slice(output);
+                    }
                 }
                 let mut eq_active = false;
                 let mut boost = 1.0;
@@ -8880,5 +9371,820 @@ pub unsafe extern "C" fn nsp_output_dsp_process(
 pub unsafe extern "C" fn nsp_output_dsp_destroy(handle: *mut std::ffi::c_void) {
     if !handle.is_null() {
         drop(unsafe { Box::from_raw(handle.cast::<Processor>()) });
+    }
+}
+
+#[cfg(test)]
+mod test_signal_tests {
+    use super::*;
+
+    fn rms_of_channel(samples: &[f32], channels: usize, ch: usize) -> f64 {
+        let mut sum = 0.0_f64;
+        let mut count = 0_usize;
+        for frame in samples.chunks_exact(channels) {
+            let v = frame[ch] as f64;
+            sum += v * v;
+            count += 1;
+        }
+        (sum / count.max(1) as f64).sqrt()
+    }
+
+    fn peak_of_channel(samples: &[f32], channels: usize, ch: usize) -> f64 {
+        samples
+            .chunks_exact(channels)
+            .map(|frame| (frame[ch] as f64).abs())
+            .fold(0.0_f64, f64::max)
+    }
+
+    #[test]
+    fn test_signal_validation_enforces_abi_and_safety_ceiling() {
+        let valid = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_PINK,
+            channel: 11,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0,
+            ..TestSignalConfig::default()
+        };
+        assert!(valid.validate(12).is_ok());
+
+        let too_loud = TestSignalConfig {
+            level_dbfs: -5.9,
+            ..valid
+        };
+        assert!(too_loud.validate(12).is_err());
+
+        let too_quiet = TestSignalConfig {
+            level_dbfs: -60.1,
+            ..valid
+        };
+        assert!(too_quiet.validate(12).is_err());
+
+        let bad_channel = TestSignalConfig {
+            channel: 12,
+            ..valid
+        };
+        assert!(bad_channel.validate(12).is_err());
+
+        let bad_freq = TestSignalConfig {
+            frequency_hz: 20_001.0,
+            ..valid
+        };
+        assert!(bad_freq.validate(12).is_err());
+
+        let bad_waveform = TestSignalConfig {
+            waveform: 3,
+            ..valid
+        };
+        assert!(bad_waveform.validate(12).is_err());
+
+        let stop = TestSignalConfig {
+            active: 0,
+            ..TestSignalConfig::default()
+        };
+        assert!(stop.validate(12).is_ok());
+    }
+
+    #[test]
+    fn test_signal_targets_single_channel_and_mutes_program_audio() {
+        let cfg = Config {
+            channels: 12,
+            limiter: 1,
+            ceiling: 0.99,
+            lookahead_frames: 48,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let test_ctrl = processor.attach_test_signal_control();
+
+        // Start 1 kHz sine on channel 2 (Center) at -20 dBFS
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 2,
+                frequency_hz: 1000.0,
+                level_dbfs: -20.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+
+        // Feed 4800 frames (100 ms) of constant DC 0.25 program audio on all 12 channels.
+        let mut buf = vec![0.25_f32; 4800 * 12];
+        processor.process(&mut buf).unwrap();
+
+        // After the 20 ms ramp (960 frames) + 48 lookahead, inspect steady-state tail (frames 2400..4800)
+        let steady = &buf[2400 * 12..];
+        let expected_amp = 10.0_f64.powf(-20.0 / 20.0);
+        let peak_ch2 = peak_of_channel(steady, 12, 2);
+        assert!(
+            (peak_ch2 - expected_amp).abs() < 0.005,
+            "expected sine peak ~{expected_amp}, got {peak_ch2}"
+        );
+        for ch in 0..12 {
+            if ch == 2 {
+                continue;
+            }
+            let peak = peak_of_channel(steady, 12, ch);
+            assert!(
+                peak < 1e-6,
+                "channel {ch} should be silent, got peak {peak}"
+            );
+        }
+
+        // Stop test signal and confirm program audio restores cleanly
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut after_stop = vec![0.25_f32; 4800 * 12];
+        processor.process(&mut after_stop).unwrap();
+        let restored = &after_stop[2400 * 12..];
+        for ch in 0..12 {
+            let peak = peak_of_channel(restored, 12, ch);
+            assert!(
+                (peak - 0.25).abs() < 0.005,
+                "channel {ch} program audio should restore to 0.25, got {peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_signal_pink_and_white_noise_respect_hard_ceiling() {
+        for waveform in [TEST_SIGNAL_WAVEFORM_PINK, TEST_SIGNAL_WAVEFORM_WHITE] {
+            let cfg = Config {
+                channels: 4,
+                limiter: 1,
+                ceiling: 0.99,
+                lookahead_frames: 48,
+                ..Config::default()
+            };
+            let mut processor = Processor::new(cfg).unwrap();
+            let test_ctrl = processor.attach_test_signal_control();
+            test_ctrl
+                .publish(TestSignalConfig {
+                    active: 1,
+                    waveform,
+                    channel: 1,
+                    frequency_hz: 1000.0,
+                    level_dbfs: -6.0,
+                    ..TestSignalConfig::default()
+                })
+                .unwrap();
+
+            let mut buf = vec![0.0_f32; 9600 * 4];
+            processor.process(&mut buf).unwrap();
+            let steady = &buf[2400 * 4..];
+            let ceiling_amp = 10.0_f64.powf(-6.0 / 20.0);
+            let peak = peak_of_channel(steady, 4, 1);
+            let rms = rms_of_channel(steady, 4, 1);
+            assert!(
+                rms > 0.02,
+                "waveform {waveform} produced too little energy: rms={rms}"
+            );
+            assert!(
+                peak <= ceiling_amp + 1e-4,
+                "waveform {waveform} exceeded -6 dBFS ceiling: peak={peak} > {ceiling_amp}"
+            );
+            assert!(peak_of_channel(steady, 4, 0) < 1e-6);
+            assert!(peak_of_channel(steady, 4, 2) < 1e-6);
+            assert!(peak_of_channel(steady, 4, 3) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_signal_channel_switch_and_stop_have_smooth_20ms_ramps() {
+        let cfg = Config {
+            channels: 4,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let test_ctrl = processor.attach_test_signal_control();
+
+        // Start 400 Hz sine at -12 dBFS on channel 0
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 0,
+                frequency_hz: 400.0,
+                level_dbfs: -12.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block1 = vec![0.0_f32; 2400 * 4];
+        processor.process(&mut block1).unwrap();
+
+        // Switch immediately to channel 1
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 1,
+                frequency_hz: 400.0,
+                level_dbfs: -12.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block2 = vec![0.0_f32; 2400 * 4];
+        processor.process(&mut block2).unwrap();
+
+        // Check max adjacent sample step across the switch boundary on ch 0 and ch 1
+        // For a 400 Hz sine at -12 dBFS (amp ~0.251), max natural slope is 2*pi*400/48000 * 0.251 ~= 0.0132
+        let mut combined = Vec::with_capacity(block1.len() + block2.len());
+        combined.extend_from_slice(&block1);
+        combined.extend_from_slice(&block2);
+        for ch in [0_usize, 1_usize] {
+            let mut max_step = 0.0_f64;
+            let frames = combined.len() / 4;
+            for f in 1..frames {
+                let prev = combined[(f - 1) * 4 + ch] as f64;
+                let curr = combined[f * 4 + ch] as f64;
+                max_step = max_step.max((curr - prev).abs());
+            }
+            assert!(
+                max_step < 0.02,
+                "discontinuity detected on channel {ch}: max_step={max_step}"
+            );
+        }
+        // After 20 ms ramp, channel 0 is silent and channel 1 is active
+        let tail = &block2[1200 * 4..];
+        assert!(peak_of_channel(tail, 4, 0) < 1e-6);
+        assert!(peak_of_channel(tail, 4, 1) > 0.2);
+    }
+
+    #[test]
+    fn test_signal_receives_live_trim_and_limiter_protection() {
+        let mut cfg = Config {
+            channels: 2,
+            limiter: 1,
+            ceiling: 0.5,
+            lookahead_frames: 48,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let live = processor.attach_live_control();
+        let test_ctrl = processor.attach_test_signal_control();
+
+        // Start 1 kHz sine at -20 dBFS (amp 0.1) on channel 0
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 0,
+                frequency_hz: 1000.0,
+                level_dbfs: -20.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut buf1 = vec![0.0_f32; 4800 * 2];
+        processor.process(&mut buf1).unwrap();
+        let baseline_peak = peak_of_channel(&buf1[2400 * 2..], 2, 0);
+        assert!((baseline_peak - 0.1).abs() < 0.005);
+
+        // Apply live trim +6 dB (linear 2.0) on channel 0
+        cfg.trim[0] = 2.0;
+        live.publish(cfg).unwrap();
+        let mut buf2 = vec![0.0_f32; 4800 * 2];
+        processor.process(&mut buf2).unwrap();
+        let trimmed_peak = peak_of_channel(&buf2[3600 * 2..], 2, 0);
+        assert!(
+            (trimmed_peak - 0.2).abs() < 0.01,
+            "expected live trim to double peak to ~0.2, got {trimmed_peak}"
+        );
+
+        // Apply extreme live trim (linear 10.0 -> would be 1.0 > ceiling 0.5) and verify limiter clamps
+        cfg.trim[0] = 10.0;
+        live.publish(cfg).unwrap();
+        let mut buf3 = vec![0.0_f32; 4800 * 2];
+        processor.process(&mut buf3).unwrap();
+        let limited_peak = peak_of_channel(&buf3[3600 * 2..], 2, 0);
+        assert!(
+            limited_peak <= 0.505,
+            "safety limiter must clamp active test signal to ceiling 0.5, got {limited_peak}"
+        );
+    }
+
+    #[test]
+    fn test_signal_channel_switch_preserves_outgoing_level_and_generator_state() {
+        let cfg = Config {
+            channels: 2,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut processor = Processor::new(cfg).unwrap();
+        let test_ctrl = processor.attach_test_signal_control();
+
+        // Start L (ch 0) with a 400 Hz sine at -60 dBFS (amp = 0.001)
+        let amp_neg60 = 10.0_f64.powf(-60.0 / 20.0);
+        let amp_neg6 = 10.0_f64.powf(-6.0 / 20.0);
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 0,
+                frequency_hz: 400.0,
+                level_dbfs: -60.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block1 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block1).unwrap();
+        let l_steady_peak = peak_of_channel(&block1[1200 * 2..], 2, 0);
+        assert!(
+            (l_steady_peak - amp_neg60).abs() < 5e-5,
+            "expected L steady peak near -60 dBFS ({amp_neg60}), got {l_steady_peak}"
+        );
+
+        // Switch immediately to R (ch 1) with white noise at -6 dBFS (+54 dB higher)
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_WHITE,
+                channel: 1,
+                frequency_hz: 2000.0,
+                level_dbfs: -6.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block2 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block2).unwrap();
+
+        // Outgoing channel L must stay strictly bounded by its previous -60 dBFS amplitude
+        // throughout the 20 ms fade-out (no +54 dB jump) and preserve continuous sine phase.
+        let l_fade_peak = peak_of_channel(&block2, 2, 0);
+        assert!(
+            l_fade_peak <= amp_neg60 + 1e-5,
+            "outgoing channel L jumped above -60 dBFS during fade-out: peak={l_fade_peak}, limit={amp_neg60}"
+        );
+
+        // Check continuity across the switch boundary on L (400 Hz sine at -60 dBFS max slope ~5.24e-5)
+        let mut max_step_l = 0.0_f64;
+        let last_block1_l = block1[block1.len() - 2] as f64;
+        max_step_l = max_step_l.max((block2[0] as f64 - last_block1_l).abs());
+        for f in 1..(block2.len() / 2) {
+            let prev = block2[(f - 1) * 2] as f64;
+            let curr = block2[f * 2] as f64;
+            max_step_l = max_step_l.max((curr - prev).abs());
+        }
+        assert!(
+            max_step_l < 1e-4,
+            "outgoing channel L had waveform/phase discontinuity during fade-out: max_step={max_step_l}"
+        );
+
+        // After 20 ms fade, L is silent and R has ramped up to -6 dBFS white noise
+        assert!(peak_of_channel(&block2[1200 * 2..], 2, 0) < 1e-6);
+        let r_peak = peak_of_channel(&block2[1200 * 2..], 2, 1);
+        assert!(
+            r_peak > 0.35 && r_peak <= amp_neg6 + 0.005,
+            "incoming channel R did not reach -6 dBFS cleanly: peak={r_peak}"
+        );
+
+        // Also verify pink noise at -60 dBFS -> sine at -6 dBFS bounds outgoing channel peak
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_PINK,
+                channel: 0,
+                frequency_hz: 1000.0,
+                level_dbfs: -60.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block3 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block3).unwrap();
+
+        test_ctrl
+            .publish(TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 1,
+                frequency_hz: 1000.0,
+                level_dbfs: -6.0,
+                ..TestSignalConfig::default()
+            })
+            .unwrap();
+        let mut block4 = vec![0.0_f32; 2400 * 2];
+        processor.process(&mut block4).unwrap();
+        let l_pink_fade_peak = peak_of_channel(&block4, 2, 0);
+        assert!(
+            l_pink_fade_peak <= amp_neg60 + 1e-5,
+            "outgoing pink-noise channel L jumped above -60 dBFS during fade-out: peak={l_pink_fade_peak}"
+        );
+    }
+
+    #[test]
+    fn test_signal_compatible_with_tiled_eq_dsp_path() {
+        let mut cfg = Config {
+            channels: 4,
+            sample_rate: 48000,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            ..Config::default()
+        };
+        cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+        };
+
+        let mut tiled_proc = Processor::new(cfg).unwrap();
+        let tiled_ctrl = tiled_proc.attach_test_signal_control();
+        let mut single_proc = Processor::new(cfg).unwrap();
+        let single_ctrl = single_proc.attach_test_signal_control();
+
+        let start_cfg = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: 0,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0,
+            ..TestSignalConfig::default()
+        };
+        tiled_ctrl.publish(start_cfg).unwrap();
+        single_ctrl.publish(start_cfg).unwrap();
+
+        // Multi-tile block (2400 frames = 37.5 x EQ_TILE_FRAMES) vs single-frame processing
+        let mut tiled_buf = vec![0.15_f32; 2400 * 4];
+        tiled_proc.process(&mut tiled_buf).unwrap();
+        let mut single_buf = vec![0.15_f32; 2400 * 4];
+        for frame in single_buf.chunks_exact_mut(4) {
+            single_proc.process(frame).unwrap();
+        }
+
+        let max_diff = tiled_buf
+            .iter()
+            .zip(&single_buf)
+            .map(|(a, b)| (*a as f64 - *b as f64).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-6,
+            "tiled DSP path diverged from single-frame processing with active test signal: max_diff={max_diff}"
+        );
+
+        // Steady-state 1 kHz sine at -20 dBFS (0.1) boosted by +6 dB peaking EQ (~0.2)
+        let steady = &tiled_buf[1400 * 4..];
+        let peak_ch0 = peak_of_channel(steady, 4, 0);
+        assert!(
+            (peak_ch0 - 0.2).abs() < 0.01,
+            "expected +6 dB tiled EQ boost on 1 kHz test sine (~0.2), got {peak_ch0}"
+        );
+        for ch in 1..4 {
+            assert!(
+                peak_of_channel(steady, 4, ch) < 1e-5,
+                "inactive channel {ch} should stay silent under tiled EQ"
+            );
+        }
+
+        // Switch from -60 dBFS on ch 0 to -6 dBFS on ch 1 through steady-state tiled EQ
+        let quiet_cfg = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: 0,
+            frequency_hz: 1000.0,
+            level_dbfs: -60.0,
+            ..TestSignalConfig::default()
+        };
+        tiled_ctrl.publish(quiet_cfg).unwrap();
+        let mut quiet_buf = vec![0.0_f32; 2400 * 4];
+        tiled_proc.process(&mut quiet_buf).unwrap();
+
+        let loud_switch_cfg = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: 1,
+            frequency_hz: 1000.0,
+            level_dbfs: -6.0,
+            ..TestSignalConfig::default()
+        };
+        tiled_ctrl.publish(loud_switch_cfg).unwrap();
+        let mut switch_buf = vec![0.0_f32; 2400 * 4];
+        tiled_proc.process(&mut switch_buf).unwrap();
+
+        // Outgoing ch 0 at -60 dBFS boosted by +6 dB EQ stays bounded near 0.002 (never jumps toward -6 dBFS)
+        let amp_neg60_plus_6db = 10.0_f64.powf((-60.0 + 6.0) / 20.0);
+        let ch0_fade_peak = peak_of_channel(&switch_buf, 4, 0);
+        assert!(
+            ch0_fade_peak <= amp_neg60_plus_6db + 2e-4,
+            "outgoing ch 0 exceeded -54 dBFS bound under tiled EQ: peak={ch0_fade_peak}"
+        );
+        assert!(peak_of_channel(&switch_buf[1400 * 4..], 4, 0) < 1e-6);
+    }
+
+    #[test]
+    fn test_signal_respects_per_channel_mute_invert_and_solo_mask() {
+        let base_cfg = Config {
+            channels: 4,
+            sample_rate: 48000,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+
+        // 1) Polarity inversion: 1 kHz sine at -20 dBFS (0.1) on ch 0 with invert_mask = 1<<0
+        //    must match exact negation of uninverted reference at the same magnitude.
+        let mut ref_proc = Processor::new(base_cfg).unwrap();
+        let ref_ctrl = ref_proc.attach_test_signal_control();
+        let mut inv_cfg = base_cfg;
+        inv_cfg.invert_mask = 1 << 0;
+        let mut inv_proc = Processor::new(inv_cfg).unwrap();
+        let inv_ctrl = inv_proc.attach_test_signal_control();
+
+        let ch0_sine = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: 0,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0,
+            ..TestSignalConfig::default()
+        };
+        ref_ctrl.publish(ch0_sine).unwrap();
+        inv_ctrl.publish(ch0_sine).unwrap();
+
+        let mut ref_buf = vec![0.0_f32; 2400 * 4];
+        let mut inv_buf = vec![0.0_f32; 2400 * 4];
+        ref_proc.process(&mut ref_buf).unwrap();
+        inv_proc.process(&mut inv_buf).unwrap();
+
+        let ref_steady = &ref_buf[1200 * 4..];
+        let inv_steady = &inv_buf[1200 * 4..];
+        let ref_peak = peak_of_channel(ref_steady, 4, 0);
+        let inv_peak = peak_of_channel(inv_steady, 4, 0);
+        assert!(
+            (ref_peak - 0.1).abs() < 0.005 && (inv_peak - 0.1).abs() < 0.005,
+            "expected -20 dBFS peak ~0.1 on ch 0, got ref={ref_peak} inv={inv_peak}"
+        );
+        let mut max_polarity_err = 0.0_f64;
+        for (r, i) in ref_steady.chunks_exact(4).zip(inv_steady.chunks_exact(4)) {
+            max_polarity_err = max_polarity_err.max((r[0] as f64 + i[0] as f64).abs());
+        }
+        assert!(
+            max_polarity_err < 1e-5,
+            "inverted test signal must be exact 180-degree negation: max_err={max_polarity_err}"
+        );
+        for ch in 1..4 {
+            assert!(peak_of_channel(inv_steady, 4, ch) < 1e-6);
+        }
+
+        // 2) Muted channel: mute_mask = 1<<0 silences ch 0 test signal with zero bleed;
+        //    live unmute restores ch 0 to calibrated level smoothly.
+        let mut muted_cfg = base_cfg;
+        muted_cfg.mute_mask = 1 << 0;
+        let mut proc = Processor::new(muted_cfg).unwrap();
+        let live = proc.attach_live_control();
+        let test_ctrl = proc.attach_test_signal_control();
+        test_ctrl.publish(ch0_sine).unwrap();
+
+        let mut muted_buf = vec![0.2_f32; 2400 * 4];
+        proc.process(&mut muted_buf).unwrap();
+        let muted_tail = &muted_buf[1200 * 4..];
+        for ch in 0..4 {
+            assert!(
+                peak_of_channel(muted_tail, 4, ch) < 1e-6,
+                "muted test channel {ch} should be completely silent"
+            );
+        }
+
+        muted_cfg.mute_mask = 0;
+        live.publish(muted_cfg).unwrap();
+        let mut unmuted_buf = vec![0.2_f32; 4800 * 4];
+        proc.process(&mut unmuted_buf).unwrap();
+        let unmuted_peak = peak_of_channel(&unmuted_buf[3600 * 4..], 4, 0);
+        assert!(
+            (unmuted_peak - 0.1).abs() < 0.005,
+            "unmuting ch 0 should restore -20 dBFS test signal (~0.1), got {unmuted_peak}"
+        );
+        for ch in 1..4 {
+            assert!(peak_of_channel(&unmuted_buf[3600 * 4..], 4, ch) < 1e-6);
+        }
+
+        // 3) Ephemeral Solo on ch 1 (mute_mask sets all non-soloed channels 0, 2, 3 and clears ch 1):
+        //    - Testing non-soloed ch 0 is silenced with zero bleed onto soloed ch 1.
+        //    - Testing soloed ch 1 plays at calibrated level (with trim & invert applied).
+        //    - Clearing Solo restores testing on ch 0.
+        let mut solo_cfg = base_cfg;
+        solo_cfg.mute_mask = (1 << 0) | (1 << 2) | (1 << 3);
+        solo_cfg.invert_mask = 1 << 1;
+        solo_cfg.trim[1] = 1.5;
+        live.publish(solo_cfg).unwrap();
+        let mut solo_muted_test = vec![0.0_f32; 4800 * 4];
+        proc.process(&mut solo_muted_test).unwrap();
+        let solo_muted_tail = &solo_muted_test[3600 * 4..];
+        for ch in 0..4 {
+            assert!(
+                peak_of_channel(solo_muted_tail, 4, ch) < 1e-6,
+                "testing non-soloed ch 0 must not bleed onto channel {ch}"
+            );
+        }
+
+        let ch1_sine = TestSignalConfig {
+            channel: 1,
+            ..ch0_sine
+        };
+        test_ctrl.publish(ch1_sine).unwrap();
+        let mut solo_active_test = vec![0.0_f32; 4800 * 4];
+        proc.process(&mut solo_active_test).unwrap();
+        let solo_active_tail = &solo_active_test[3600 * 4..];
+        let ch1_peak = peak_of_channel(solo_active_tail, 4, 1);
+        assert!(
+            (ch1_peak - 0.15).abs() < 0.01,
+            "soloed ch 1 with trim=1.5 should play at ~0.15, got {ch1_peak}"
+        );
+        for ch in [0, 2, 3] {
+            assert!(
+                peak_of_channel(solo_active_tail, 4, ch) < 1e-6,
+                "non-soloed channel {ch} must stay silent while testing soloed ch 1"
+            );
+        }
+
+        // Clear Solo and switch back to ch 0 -> ch 0 plays at -20 dBFS (~0.1)
+        solo_cfg.mute_mask = 0;
+        live.publish(solo_cfg).unwrap();
+        test_ctrl.publish(ch0_sine).unwrap();
+        let mut cleared_solo_buf = vec![0.0_f32; 4800 * 4];
+        proc.process(&mut cleared_solo_buf).unwrap();
+        let ch0_restored = peak_of_channel(&cleared_solo_buf[3600 * 4..], 4, 0);
+        assert!(
+            (ch0_restored - 0.1).abs() < 0.005,
+            "clearing Solo should restore ch 0 test signal (~0.1), got {ch0_restored}"
+        );
+        for ch in 1..4 {
+            assert!(peak_of_channel(&cleared_solo_buf[3600 * 4..], 4, ch) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_signal_blocked_under_global_bypass_and_stops_cleanly_on_bypass_entry() {
+        const CHANNELS: usize = 12;
+        const TARGET_CH: usize = 2;
+        const SOLO_OTHER_CH: usize = 1;
+        const CEILING: f64 = 0.05;
+
+        let make_cfg = |bypass: u32, mute_mask: u32, with_eq_delay: bool| {
+            let mut cfg = Config {
+                channels: CHANNELS as u32,
+                sample_rate: 48_000,
+                bypass,
+                master: 1.0,
+                limiter: 1,
+                ceiling: CEILING,
+                release_ms: 40.0,
+                lookahead_frames: 0,
+                mute_mask,
+                ..Config::default()
+            };
+            if with_eq_delay {
+                cfg.eq_enabled = 1;
+                cfg.eq_global_count = 1;
+                cfg.eq_global_bands[0] = EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_PK,
+                    frequency_hz: 1000.0,
+                    gain_db: 3.0,
+                    q: 1.0,
+                };
+                cfg.delay_frames[TARGET_CH] = 24;
+            }
+            cfg
+        };
+
+        let sine_20db = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: TARGET_CH as u32,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0, // 0.1 linear amplitude (> 0.05 limiter ceiling)
+            ..TestSignalConfig::default()
+        };
+
+        let non_solo_mask = ((1u32 << CHANNELS) - 1) & !(1u32 << SOLO_OTHER_CH);
+
+        for with_eq_delay in [false, true] {
+            // A) Starting with bypass=1 blocks test playback across normal, muted, and non-soloed
+            //    configurations and preserves bit-exact program audio.
+            for mute_mask in [0u32, 1u32 << TARGET_CH, non_solo_mask] {
+                let cfg = make_cfg(1, mute_mask, with_eq_delay);
+                let mut proc = Processor::new(cfg).unwrap();
+                let test_ctrl = proc.attach_test_signal_control();
+                test_ctrl.publish(sine_20db).unwrap();
+
+                let mut silent = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut silent).unwrap();
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(&silent, CHANNELS, ch) < 1e-6,
+                        "bypass=1 (eq_delay={with_eq_delay}, mute_mask={mute_mask:#x}) must block test tone on ch {ch}"
+                    );
+                }
+
+                // Normal program audio remains bit-exact under bypass=1.
+                let mut program = vec![0.37_f32; 512 * CHANNELS];
+                let expected = program.clone();
+                proc.process(&mut program).unwrap();
+                assert_eq!(
+                    program, expected,
+                    "normal program-audio bypass must stay bit-exact"
+                );
+            }
+
+            // B) Live transition into bypass=1 mid-tone on an unmuted channel:
+            //    - While bypass=0: peak is capped at 0.05 ceiling.
+            //    - Entering bypass=1: peak NEVER exceeds 0.05 (never jumps to 0.1), fades to 0.0
+            //      on silent input, and restores dry program audio after the ramp.
+            //    - Exiting bypass back to 0 does NOT spontaneously restart the tone.
+            {
+                let mut cfg = make_cfg(0, 0, with_eq_delay);
+                let mut proc = Processor::new(cfg).unwrap();
+                let live = proc.attach_live_control();
+                let test_ctrl = proc.attach_test_signal_control();
+                test_ctrl.publish(sine_20db).unwrap();
+
+                let mut active_buf = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut active_buf).unwrap();
+                let active_peak =
+                    peak_of_channel(&active_buf[1200 * CHANNELS..], CHANNELS, TARGET_CH);
+                assert!(
+                    active_peak > 0.04 && active_peak <= CEILING + 1e-3,
+                    "normal active tone (eq_delay={with_eq_delay}) should be limited near 0.05, got {active_peak}"
+                );
+
+                // Enter global DSP bypass mid-tone with silent program input
+                cfg.bypass = 1;
+                live.publish(cfg).unwrap();
+                let mut enter_buf = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut enter_buf).unwrap();
+                let transition_peak = peak_of_channel(&enter_buf, CHANNELS, TARGET_CH);
+                assert!(
+                    transition_peak <= CEILING + 1e-3,
+                    "entering bypass mid-tone (eq_delay={with_eq_delay}) must never leak un-limited 0.1 tone, got {transition_peak}"
+                );
+                let settled_peak =
+                    peak_of_channel(&enter_buf[1200 * CHANNELS..], CHANNELS, TARGET_CH);
+                assert!(
+                    settled_peak < 1e-6,
+                    "tone must be silent after entering bypass (eq_delay={with_eq_delay}), got {settled_peak}"
+                );
+
+                // Program audio is now bit-exact dry passthrough under bypass=1
+                let mut prog_buf = vec![0.42_f32; 512 * CHANNELS];
+                let expected_prog = prog_buf.clone();
+                proc.process(&mut prog_buf).unwrap();
+                assert_eq!(prog_buf, expected_prog);
+
+                // Exiting bypass back to 0 must NOT spontaneously re-enable the stopped test tone
+                cfg.bypass = 0;
+                live.publish(cfg).unwrap();
+                let mut exit_buf = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut exit_buf).unwrap();
+                let exit_tail = &exit_buf[1200 * CHANNELS..];
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(exit_tail, CHANNELS, ch) < 1e-6,
+                        "exiting bypass must not restart stopped test tone on ch {ch}"
+                    );
+                }
+            }
+
+            // C) Live transition into bypass=1 mid-tone on a muted channel and on a non-soloed
+            //    channel (Solo of another channel): peak must remain 0.0 throughout and after
+            //    bypass entry (zero audible leak).
+            for (label, mute_mask) in [("muted", 1u32 << TARGET_CH), ("non-soloed", non_solo_mask)]
+            {
+                let mut cfg = make_cfg(0, mute_mask, with_eq_delay);
+                let mut proc = Processor::new(cfg).unwrap();
+                let live = proc.attach_live_control();
+                let test_ctrl = proc.attach_test_signal_control();
+                test_ctrl.publish(sine_20db).unwrap();
+
+                let mut muted_active = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut muted_active).unwrap();
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(&muted_active, CHANNELS, ch) < 1e-6,
+                        "{label} channel (eq_delay={with_eq_delay}) must be silent before bypass on ch {ch}"
+                    );
+                }
+
+                cfg.bypass = 1;
+                live.publish(cfg).unwrap();
+                let mut muted_bypass = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut muted_bypass).unwrap();
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(&muted_bypass, CHANNELS, ch) < 1e-6,
+                        "{label} channel (eq_delay={with_eq_delay}) must not leak test tone when entering bypass on ch {ch}"
+                    );
+                }
+            }
+        }
     }
 }
