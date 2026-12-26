@@ -151,6 +151,15 @@ const Bridge = struct {
     dspAppliedConfigRevisionBuf: [64]u8 = undefined,
     dspAppliedConfigRevisionLen: usize = 0,
     dspError: ?[]const u8 = null,
+    dspBypassed: bool = false,
+    testSignalRevision: u64 = 0,
+    testSignalActive: bool = false,
+    testSignalWaveform: u32 = 0,
+    testSignalChannel: u32 = 0,
+    testSignalFrequencyHz: f64 = 1000.0,
+    testSignalLevelDbfs: f64 = -20.0,
+    testSignalExpiresAtMs: u64 = 0,
+    testSignalError: ?[]const u8 = null,
     epoch: u64 = 0,
     attached: bool = false,
     forwarded: u64 = 0,
@@ -228,9 +237,11 @@ const Bridge = struct {
                                 if (revision > self.dspRevision) {
                                     const config_rev: ?[]const u8 = u.string(u.field(parsed.value, "configRevision")) catch null;
                                     var apply_err: ?anyerror = null;
+                                    var next_bypass: ?bool = null;
                                     if (self.dspPipelineCount == 0) {
                                         apply_err = error.NoDspPipelineAvailable;
                                     } else if (parseDspConfig(parsed.value)) |cfg| {
+                                        next_bypass = cfg.bypass;
                                         var applied_count: usize = 0;
                                         for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
                                             if (maybe_pipeline) |pipeline| {
@@ -251,6 +262,21 @@ const Bridge = struct {
                                     self.dspError = if (apply_err) |err| @errorName(err) else null;
                                     if (apply_err == null) {
                                         self.dspAppliedRevision = revision;
+                                        if (next_bypass) |bypassed| {
+                                            self.dspBypassed = bypassed;
+                                            if (bypassed and self.testSignalActive) {
+                                                const stop_cfg = @import("output_processing.zig").TestSignalConfig{ .active = 0 };
+                                                for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                                                    if (maybe_pipeline) |pipeline| {
+                                                        pipeline.setTestSignal(stop_cfg) catch {};
+                                                    }
+                                                }
+                                                self.testSignalActive = false;
+                                                self.testSignalExpiresAtMs = 0;
+                                                self.testSignalError = null;
+                                                self.writeTestSignalStatus(now);
+                                            }
+                                        }
                                         if (config_rev) |rev| {
                                             if (rev.len <= self.dspAppliedConfigRevisionBuf.len) {
                                                 @memcpy(self.dspAppliedConfigRevisionBuf[0..rev.len], rev);
@@ -273,6 +299,75 @@ const Bridge = struct {
                                 }
                             } else |_| {}
                         }
+                    }
+                }
+                {
+                    const test_path = try u.join(&.{ self.out, "test-signal-request.json" });
+                    defer a.free(test_path);
+                    if (u.exists(test_path)) {
+                        var request = u.load(test_path) catch null;
+                        defer if (request) |*parsed| parsed.deinit();
+                        if (request) |parsed| {
+                            if (u.number(u.field(parsed.value, "revision"))) |revision| {
+                                if (revision > self.testSignalRevision) {
+                                    var apply_err: ?anyerror = null;
+                                    var next_cfg = @import("output_processing.zig").TestSignalConfig{};
+                                    var lease_seconds: u64 = @import("output_processing.zig").test_signal_default_lease_seconds;
+                                    if (self.dspPipelineCount == 0) {
+                                        apply_err = error.NoDspPipelineAvailable;
+                                    } else if (parseTestSignalRequest(parsed.value)) |req_parsed| {
+                                        next_cfg = req_parsed.config;
+                                        lease_seconds = req_parsed.lease_seconds;
+                                        if (next_cfg.active != 0 and self.dspBypassed) {
+                                            apply_err = error.TestSignalBlockedByBypass;
+                                        } else {
+                                            var applied_count: usize = 0;
+                                            for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                                                if (maybe_pipeline) |pipeline| {
+                                                    pipeline.setTestSignal(next_cfg) catch |err| {
+                                                        apply_err = err;
+                                                        continue;
+                                                    };
+                                                    applied_count += 1;
+                                                }
+                                            }
+                                            if (apply_err == null and applied_count == 0) {
+                                                apply_err = error.NoDspPipelineAvailable;
+                                            }
+                                        }
+                                    } else |err| {
+                                        apply_err = err;
+                                    }
+                                    self.testSignalRevision = revision;
+                                    self.testSignalError = if (apply_err) |err| @errorName(err) else null;
+                                    if (apply_err == null) {
+                                        self.testSignalActive = next_cfg.active != 0;
+                                        if (self.testSignalActive) {
+                                            self.testSignalWaveform = next_cfg.waveform;
+                                            self.testSignalChannel = next_cfg.channel;
+                                            self.testSignalFrequencyHz = next_cfg.frequency_hz;
+                                            self.testSignalLevelDbfs = next_cfg.level_dbfs;
+                                            self.testSignalExpiresAtMs = now + lease_seconds * 1000;
+                                        } else {
+                                            self.testSignalExpiresAtMs = 0;
+                                        }
+                                    }
+                                    self.writeTestSignalStatus(now);
+                                }
+                            } else |_| {}
+                        }
+                    }
+                    if (self.testSignalActive and now >= self.testSignalExpiresAtMs) {
+                        const stop_cfg = @import("output_processing.zig").TestSignalConfig{ .active = 0 };
+                        for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                            if (maybe_pipeline) |pipeline| {
+                                pipeline.setTestSignal(stop_cfg) catch {};
+                            }
+                        }
+                        self.testSignalActive = false;
+                        self.testSignalExpiresAtMs = 0;
+                        self.testSignalError = null;
+                        self.writeTestSignalStatus(now);
                     }
                 }
                 if (next != self.selected) {
@@ -316,6 +411,61 @@ const Bridge = struct {
             .integer => @floatFromInt(v.integer),
             else => error.ExpectedNumber,
         };
+    }
+    const ParsedTestSignalRequest = struct {
+        config: @import("output_processing.zig").TestSignalConfig,
+        lease_seconds: u64,
+    };
+    fn parseTestSignalRequest(v: u.Value) !ParsedTestSignalRequest {
+        const op = @import("output_processing.zig");
+        if (v != .object) return error.InvalidTestSignalConfig;
+        const active = u.yes(u.field(v, "active"));
+        if (!active) {
+            return .{
+                .config = .{ .active = 0 },
+                .lease_seconds = op.test_signal_default_lease_seconds,
+            };
+        }
+        const wf_str = try u.string(u.field(v, "waveform"));
+        const wf = op.TestSignalWaveform.fromName(wf_str) orelse return error.InvalidTestSignalWaveform;
+        const channel = std.math.cast(u32, try u.number(u.field(v, "channel"))) orelse return error.InvalidTestSignalChannel;
+        const freq_val = u.field(v, "frequencyHz");
+        const freq = if (freq_val == .null) 1000.0 else try jsonFloat(freq_val);
+        const level_val = u.field(v, "levelDbfs");
+        const level = if (level_val == .null) op.test_signal_default_level_dbfs else try jsonFloat(level_val);
+        const lease_val = u.field(v, "leaseSeconds");
+        const raw_lease = if (lease_val == .null) op.test_signal_default_lease_seconds else try u.number(lease_val);
+        const lease_seconds = std.math.clamp(raw_lease, 1, op.test_signal_default_lease_seconds);
+        const cfg = op.TestSignalConfig{
+            .active = 1,
+            .waveform = @intFromEnum(wf),
+            .channel = channel,
+            .frequency_hz = freq,
+            .level_dbfs = level,
+        };
+        try cfg.validate(32);
+        return .{ .config = cfg, .lease_seconds = lease_seconds };
+    }
+    fn writeTestSignalStatus(self: *Bridge, now: u64) void {
+        const op = @import("output_processing.zig");
+        const status_path = u.join(&.{ self.out, "test-signal-status.json" }) catch return;
+        defer a.free(status_path);
+        const wf_name: []const u8 = switch (self.testSignalWaveform) {
+            @intFromEnum(op.TestSignalWaveform.white) => "white",
+            @intFromEnum(op.TestSignalWaveform.sine) => "sine",
+            else => "pink",
+        };
+        const remaining_ms: u64 = if (self.testSignalActive and self.testSignalExpiresAtMs > now) self.testSignalExpiresAtMs - now else 0;
+        u.writeJson(status_path, .{
+            .revision = self.testSignalRevision,
+            .active = self.testSignalActive,
+            .waveform = wf_name,
+            .channel = self.testSignalChannel,
+            .frequencyHz = self.testSignalFrequencyHz,
+            .levelDbfs = self.testSignalLevelDbfs,
+            .remainingMs = remaining_ms,
+            .@"error" = self.testSignalError,
+        }) catch {};
     }
     fn parseEqBand(v: u.Value) !@import("output_processing.zig").EqBand {
         if (v != .object) return error.InvalidOutputConfig;
@@ -770,7 +920,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (aoip_enabled) {
         for (pipelines, 0..) |*pipeline, i| {
             bridge.dspPipelines[i] = pipeline;

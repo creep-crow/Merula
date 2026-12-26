@@ -696,15 +696,117 @@ const LiveReloadResult = struct {
         const active_rev: ?[]const u8 = u.string(u.field(session, "activeConfigurationRevision")) catch null;
         const pending_rev: ?[]const u8 = u.string(u.field(session, "pendingConfigurationRevision")) catch null;
         const dsp_err: ?[]const u8 = u.string(u.field(session, "dspReloadError")) catch null;
-        const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, new_rev) else false;
-        const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, new_rev)) else false;
-        const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+        const pending_live = dsp_err == null and (if (pending_rev) |rev| std.mem.eql(u8, rev, new_rev) else false);
+        const applied_live = dsp_err == null and !pending_live and (if (active_rev) |rev| std.mem.eql(u8, rev, new_rev) else false);
+        const apply_state: []const u8 = if (dsp_err != null) "live-failed" else if (pending_live) "live-pending" else if (applied_live) "live-applied" else "next-session";
         return .{ .parsed = parsed, .active_rev = active_rev, .pending_rev = pending_rev, .dsp_err = dsp_err, .applied_live = applied_live, .pending_live = pending_live, .apply_state = apply_state };
     }
     fn deinit(self: *LiveReloadResult) void {
         if (self.parsed) |*value| value.deinit();
     }
 };
+const DspApplyResponse = struct {
+    id: []const u8 = "playback",
+    path: []const u8,
+    exists: bool = true,
+    revision: []const u8,
+    config: u.Value,
+    validationError: ?[]const u8 = null,
+    validationErrorDetail: ?ValidationErrorDetail = null,
+    formDefaults: FormDefaults,
+    apply: []const u8 = "next-session",
+    appliedLive: bool = false,
+    pendingLive: bool = false,
+    activeConfigurationRevision: ?[]const u8 = null,
+    pendingConfigurationRevision: ?[]const u8 = null,
+    dspReloadError: ?[]const u8 = null,
+    soloActive: bool = false,
+};
+const TransientDspApplyResponse = struct {
+    id: []const u8 = "playback",
+    path: []const u8,
+    exists: bool,
+    revision: []const u8,
+    config: u.Value,
+    validationError: ?[]const u8 = null,
+    validationErrorDetail: ?ValidationErrorDetail = null,
+    formDefaults: FormDefaults,
+    apply: []const u8 = "next-session",
+    appliedLive: bool = false,
+    pendingLive: bool = false,
+    activeConfigurationRevision: ?[]const u8 = null,
+    pendingConfigurationRevision: ?[]const u8 = null,
+    dspReloadError: ?[]const u8 = null,
+    transient: bool = true,
+    soloActive: bool = false,
+};
+const PresetActivationResponse = struct {
+    id: []const u8 = "playback",
+    preset: []const u8,
+    path: []const u8,
+    exists: bool = true,
+    revision: []const u8,
+    config: u.Value,
+    validationError: ?[]const u8 = null,
+    validationErrorDetail: ?ValidationErrorDetail = null,
+    formDefaults: FormDefaults,
+    apply: []const u8 = "next-session",
+    appliedLive: bool = false,
+    pendingLive: bool = false,
+    requiresRestart: bool = false,
+    liveCompatible: ?bool = null,
+    activeConfigurationRevision: ?[]const u8 = null,
+    pendingConfigurationRevision: ?[]const u8 = null,
+    dspReloadError: ?[]const u8 = null,
+};
+fn buildDspApplyResponse(path: []const u8, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, solo_active: bool) DspApplyResponse {
+    return .{
+        .path = path,
+        .revision = rev,
+        .config = config,
+        .formDefaults = suggestions,
+        .apply = reload.apply_state,
+        .appliedLive = reload.applied_live,
+        .pendingLive = reload.pending_live,
+        .activeConfigurationRevision = reload.active_rev,
+        .pendingConfigurationRevision = reload.pending_rev,
+        .dspReloadError = reload.dsp_err,
+        .soloActive = solo_active,
+    };
+}
+fn buildTransientDspApplyResponse(path: []const u8, exists: bool, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, solo_active: bool) TransientDspApplyResponse {
+    return .{
+        .path = path,
+        .exists = exists,
+        .revision = rev,
+        .config = config,
+        .formDefaults = suggestions,
+        .apply = reload.apply_state,
+        .appliedLive = reload.applied_live,
+        .pendingLive = reload.pending_live,
+        .activeConfigurationRevision = reload.active_rev,
+        .pendingConfigurationRevision = reload.pending_rev,
+        .dspReloadError = reload.dsp_err,
+        .soloActive = solo_active,
+    };
+}
+fn buildPresetActivationResponse(preset: []const u8, path: []const u8, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, requires_restart: bool, live_compatible: ?bool) PresetActivationResponse {
+    return .{
+        .preset = preset,
+        .path = path,
+        .revision = rev,
+        .config = config,
+        .formDefaults = suggestions,
+        .apply = reload.apply_state,
+        .appliedLive = reload.applied_live,
+        .pendingLive = reload.pending_live,
+        .requiresRestart = requires_restart,
+        .liveCompatible = live_compatible,
+        .activeConfigurationRevision = reload.active_rev,
+        .pendingConfigurationRevision = reload.pending_rev,
+        .dspReloadError = reload.dsp_err,
+    };
+}
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
     const Request = struct { revision: []const u8, config: u.Value };
     var arena = std.heap.ArenaAllocator.init(a);
@@ -805,84 +907,129 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
             var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
-            return send(stream, 200, .{
-                .id = "playback",
-                .path = path,
-                .exists = prior.bytes != null,
-                .revision = parsed.value.revision,
-                .config = parsed.value.config,
-                .validationError = @as(?[]const u8, null),
-                .validationErrorDetail = @as(?ValidationErrorDetail, null),
-                .formDefaults = suggestions,
-                .apply = reload.apply_state,
-                .appliedLive = reload.applied_live,
-                .pendingLive = reload.pending_live,
-                .activeConfigurationRevision = reload.active_rev,
-                .pendingConfigurationRevision = reload.pending_rev,
-                .dspReloadError = reload.dsp_err,
-                .transient = true,
-                .soloActive = any_solo,
-            });
+            return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config, suggestions, reload, any_solo));
         }
-        return send(stream, 200, .{
-            .id = "playback",
-            .path = path,
-            .exists = prior.bytes != null,
-            .revision = parsed.value.revision,
-            .config = parsed.value.config,
-            .validationError = @as(?[]const u8, null),
-            .validationErrorDetail = @as(?ValidationErrorDetail, null),
-            .formDefaults = suggestions,
-            .apply = "next-session",
-            .appliedLive = false,
-            .pendingLive = false,
-            .activeConfigurationRevision = @as(?[]const u8, null),
-            .pendingConfigurationRevision = @as(?[]const u8, null),
-            .dspReloadError = @as(?[]const u8, null),
-            .transient = true,
-            .soloActive = any_solo,
-        });
+        return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config, suggestions, .{}, any_solo));
     }
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
         var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
-        return send(stream, 200, .{
-            .id = "playback",
-            .path = path,
-            .exists = true,
-            .revision = &new_rev,
-            .config = parsed.value.config,
-            .validationError = @as(?[]const u8, null),
-            .validationErrorDetail = @as(?ValidationErrorDetail, null),
-            .formDefaults = suggestions,
-            .apply = reload.apply_state,
-            .appliedLive = reload.applied_live,
-            .pendingLive = reload.pending_live,
-            .activeConfigurationRevision = reload.active_rev,
-            .pendingConfigurationRevision = reload.pending_rev,
-            .dspReloadError = reload.dsp_err,
-            .soloActive = any_solo,
+        return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, reload, any_solo));
+    }
+    try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, .{}, any_solo));
+}
+fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    const op = @import("output_processing.zig");
+    const Request = struct {
+        waveform: []const u8 = "pink",
+        channel: u32,
+        frequencyHz: f64 = 1000.0,
+        levelDbfs: f64 = op.test_signal_default_level_dbfs,
+    };
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalConfig",
+            .field = @as(?[]const u8, null),
+            .expected = "JSON object with waveform (pink|white|sine), channel (0..31), frequencyHz (20..20000), levelDbfs (-60..-6)",
+        });
+    };
+    defer parsed.deinit();
+    const wf = op.TestSignalWaveform.fromName(parsed.value.waveform) orelse {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalWaveform",
+            .field = "waveform",
+            .expected = "pink | white | sine",
+        });
+    };
+    if (!std.math.isFinite(parsed.value.frequencyHz) or parsed.value.frequencyHz < op.test_signal_min_freq_hz or parsed.value.frequencyHz > op.test_signal_max_freq_hz) {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalFrequency",
+            .field = "frequencyHz",
+            .expected = "20..20000",
         });
     }
-    try send(stream, 200, .{
-        .id = "playback",
-        .path = path,
-        .exists = true,
-        .revision = &new_rev,
-        .config = parsed.value.config,
-        .validationError = @as(?[]const u8, null),
-        .validationErrorDetail = @as(?ValidationErrorDetail, null),
-        .formDefaults = suggestions,
-        .apply = "next-session",
-        .appliedLive = false,
-        .pendingLive = false,
-        .activeConfigurationRevision = @as(?[]const u8, null),
-        .pendingConfigurationRevision = @as(?[]const u8, null),
-        .dspReloadError = @as(?[]const u8, null),
-        .soloActive = any_solo,
+    if (!std.math.isFinite(parsed.value.levelDbfs) or parsed.value.levelDbfs < op.test_signal_min_level_dbfs or parsed.value.levelDbfs > op.test_signal_max_level_dbfs) {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalLevel",
+            .field = "levelDbfs",
+            .expected = "-60..-6",
+        });
+    }
+    var backend_status = BackendStatus.query(ctx.home);
+    defer backend_status.deinit();
+    if (!backend_status.running) {
+        return send(stream, 409, .{ .@"error" = "SessionNotRunning" });
+    }
+    if (backend_status.active_playback) |active| {
+        if (active.value.processingConfig().bypass) {
+            return send(stream, 409, .{ .@"error" = "TestSignalBlockedByBypass" });
+        }
+    }
+    const max_channels: u32 = if (backend_status.active_playback) |active| active.value.processingConfig().channels else 32;
+    if (parsed.value.channel >= max_channels or parsed.value.channel >= 32) {
+        return send(stream, 400, .{
+            .@"error" = "InvalidTestSignalChannel",
+            .field = "channel",
+            .expected = "0..(channelCount-1)",
+        });
+    }
+    const reply = backend.request(ctx.home, "test-signal-start", .{
+        .waveform = wf.toName(),
+        .channel = parsed.value.channel,
+        .frequencyHz = parsed.value.frequencyHz,
+        .levelDbfs = parsed.value.levelDbfs,
+    }) catch return send(stream, 409, .{ .@"error" = "TestSignalUnavailable" });
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+}
+fn sendInactiveTestSignal(stream: std.net.Stream) !void {
+    const op = @import("output_processing.zig");
+    return send(stream, 200, .{
+        .active = false,
+        .running = false,
+        .stopPending = false,
+        .channelCount = @as(u32, 0),
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .frequencyHz = @as(f64, 1000.0),
+        .levelDbfs = op.test_signal_default_level_dbfs,
+        .remainingSeconds = @as(u64, 0),
+        .leaseSeconds = op.test_signal_default_lease_seconds,
+        .@"error" = @as(?[]const u8, null),
     });
+}
+fn sessionConfirmedAbsent(home: []const u8) bool {
+    const reply = backend.request(home, "status", .{}) catch |err| {
+        return err == error.FileNotFound;
+    };
+    defer a.free(reply);
+    var observed = u.parse(reply) catch return false;
+    defer observed.deinit();
+    const state = u.string(u.field(observed.value, "sessionState")) catch return false;
+    if (state.len == 0) return false;
+    return !std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting");
+}
+fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
+    const reply = backend.request(ctx.home, "test-signal-stop", .{}) catch |err| {
+        if (err == error.FileNotFound or sessionConfirmedAbsent(ctx.home)) {
+            return sendInactiveTestSignal(stream);
+        }
+        return send(stream, 503, .{ .@"error" = "TestSignalStopFailed" });
+    };
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
+}
+fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
+    const reply = backend.request(ctx.home, "test-signal-status", .{}) catch |err| {
+        if (err == error.FileNotFound) {
+            return sendInactiveTestSignal(stream);
+        }
+        return send(stream, 503, .{ .@"error" = "TestSignalUnavailable" });
+    };
+    defer a.free(reply);
+    try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn presetsDir(ctx: Context) ![]u8 {
     return u.join(&.{ ctx.home, "presets" });
@@ -1179,86 +1326,16 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
             var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch {
-                return send(stream, 200, .{
-                    .id = "playback",
-                    .preset = name,
-                    .path = path,
-                    .exists = true,
-                    .revision = &new_rev,
-                    .config = preset_json.value,
-                    .validationError = @as(?[]const u8, null),
-                    .validationErrorDetail = @as(?ValidationErrorDetail, null),
-                    .formDefaults = suggestions,
-                    .apply = "live-failed",
-                    .appliedLive = false,
-                    .pendingLive = false,
-                    .requiresRestart = false,
-                    .liveCompatible = @as(?bool, true),
-                    .activeConfigurationRevision = backend_status.active_revision,
-                    .pendingConfigurationRevision = @as(?[]const u8, null),
-                    .dspReloadError = @as(?[]const u8, "DspReloadFailed"),
-                });
+                const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
+                return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, failed_reload, false, true));
             };
             defer reload.deinit();
-            return send(stream, 200, .{
-                .id = "playback",
-                .preset = name,
-                .path = path,
-                .exists = true,
-                .revision = &new_rev,
-                .config = preset_json.value,
-                .validationError = @as(?[]const u8, null),
-                .validationErrorDetail = @as(?ValidationErrorDetail, null),
-                .formDefaults = suggestions,
-                .apply = reload.apply_state,
-                .appliedLive = reload.applied_live,
-                .pendingLive = reload.pending_live,
-                .requiresRestart = false,
-                .liveCompatible = @as(?bool, true),
-                .activeConfigurationRevision = reload.active_rev,
-                .pendingConfigurationRevision = reload.pending_rev,
-                .dspReloadError = reload.dsp_err,
-            });
+            return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, reload, false, true));
         }
-        return send(stream, 200, .{
-            .id = "playback",
-            .preset = name,
-            .path = path,
-            .exists = true,
-            .revision = &new_rev,
-            .config = preset_json.value,
-            .validationError = @as(?[]const u8, null),
-            .validationErrorDetail = @as(?ValidationErrorDetail, null),
-            .formDefaults = suggestions,
-            .apply = "restart-required",
-            .appliedLive = false,
-            .pendingLive = false,
-            .requiresRestart = true,
-            .liveCompatible = @as(?bool, false),
-            .activeConfigurationRevision = backend_status.active_revision,
-            .pendingConfigurationRevision = @as(?[]const u8, null),
-            .dspReloadError = @as(?[]const u8, null),
-        });
+        const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
+        return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, restart_reload, true, false));
     }
-    try send(stream, 200, .{
-        .id = "playback",
-        .preset = name,
-        .path = path,
-        .exists = true,
-        .revision = &new_rev,
-        .config = preset_json.value,
-        .validationError = @as(?[]const u8, null),
-        .validationErrorDetail = @as(?ValidationErrorDetail, null),
-        .formDefaults = suggestions,
-        .apply = "next-session",
-        .appliedLive = false,
-        .pendingLive = false,
-        .requiresRestart = false,
-        .liveCompatible = @as(?bool, null),
-        .activeConfigurationRevision = @as(?[]const u8, null),
-        .pendingConfigurationRevision = @as(?[]const u8, null),
-        .dspReloadError = @as(?[]const u8, null),
-    });
+    try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, .{}, false, null));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
@@ -1498,6 +1575,10 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
             if (std.mem.eql(u8, path, "/api/web/endpoints")) return endpoints(stream);
+            if (std.mem.eql(u8, path, "/api/web/test-signal/status")) {
+                if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
+                return testSignalStatus(ctx, stream);
+            }
             if (std.mem.startsWith(u8, path, "/api/web/config/")) return getConfig(ctx, path[16..], stream);
             if (presets.parseRoute(path)) |preset_route| {
                 switch (preset_route) {
@@ -1522,16 +1603,22 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const preset_route = presets.parseRoute(path);
     const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
     const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
+    const is_test_signal_start = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/start");
+    const is_test_signal_stop = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/stop");
     const is_put_preset = std.mem.eql(u8, method, "PUT") and preset_route != null and preset_route.? == .item;
     const is_delete_preset = std.mem.eql(u8, method, "DELETE") and preset_route != null and preset_route.? == .item;
     const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
-    if (!is_put_config and !is_apply_dsp and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-    const allow_empty_body = is_delete_preset;
+    const allow_empty_body = is_delete_preset or is_test_signal_stop;
     if ((!allow_empty_body and size == 0) or size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     const body = try http_request.readBodyInto(&io, &buffer, head, size);
     if (is_apply_dsp) {
         try applyDsp(ctx, body, stream);
+    } else if (is_test_signal_start) {
+        try testSignalStart(ctx, body, stream);
+    } else if (is_test_signal_stop) {
+        try testSignalStop(ctx, stream);
     } else if (is_put_preset) {
         try putPreset(ctx, preset_route.?.item, body, stream);
     } else if (is_delete_preset) {
