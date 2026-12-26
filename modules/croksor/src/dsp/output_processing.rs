@@ -3,7 +3,7 @@
 pub const MAX_EQ_BANDS: usize = 16;
 pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
 pub const MAX_EQ_TAIL_FRAMES: u32 = 96_000;
-pub const CONFIG_ABI_VERSION: u32 = 2;
+pub const CONFIG_ABI_VERSION: u32 = 3;
 
 pub const EQ_FILTER_PK: u32 = 0;
 pub const EQ_FILTER_LS: u32 = 1;
@@ -92,6 +92,8 @@ pub struct Config {
     pub eq_global_bands: [EqBand; MAX_EQ_BANDS],
     pub eq_channel_counts: [u32; 32],
     pub eq_channel_bands: [[EqBand; MAX_EQ_BANDS]; 32],
+    pub mute_mask: u32,
+    pub invert_mask: u32,
 }
 
 #[cfg(test)]
@@ -198,17 +200,17 @@ mod tests {
     }
     #[test]
     fn configuration_rejected_before_large_allocations() {
-        assert_eq!(std::mem::size_of::<Config>(), 17480);
+        assert_eq!(std::mem::size_of::<Config>(), 17488);
         assert!(
             Processor::new(Config {
-                version: 1,
+                version: 2,
                 ..Config::default()
             })
             .is_err()
         );
         assert!(
             Processor::new(Config {
-                version: 3,
+                version: 4,
                 ..Config::default()
             })
             .is_err()
@@ -2245,6 +2247,579 @@ mod tests {
     }
 
     #[test]
+    fn live_limiter_disable_scales_and_crossfades_previous_tap_on_hot_1khz_and_750hz() {
+        let amp = 10f64.powf(3.0 / 20.0); // +3 dBFS (~1.412538)
+        let ceiling = 0.99_f64;
+        let channels = 2_usize;
+
+        // Positive lookahead (48) and zero lookahead (0) across peak and zero-crossing phases.
+        for &lookahead_frames in &[48_u32, 0_u32] {
+            for (phase_label, phase_rad) in [
+                ("1khz_peak", std::f64::consts::FRAC_PI_2),
+                ("1khz_zero", 0.0_f64),
+            ] {
+                let label = format!("la{lookahead_frames}_{phase_label}");
+                let cfg = Config {
+                    channels: channels as u32,
+                    bypass: 0,
+                    master: 1.0,
+                    limiter: 1,
+                    ceiling,
+                    lookahead_frames,
+                    release_ms: 50.0,
+                    ..Config::default()
+                };
+                let mut p = Processor::new(cfg).unwrap();
+                let live = p.attach_live_control();
+
+                let warm_frames = 480; // exact 10 cycles of 1 kHz
+                let mut warm = hot_sine_block(0, warm_frames, channels, 1000.0, amp, phase_rad);
+                p.process(&mut warm).unwrap();
+                let pre_last = warm[(warm_frames - 1) * channels] as f64;
+                assert!(
+                    p.envelope < 0.8,
+                    "{label}: expected active gain reduction before disable, got envelope={}",
+                    p.envelope
+                );
+
+                let mut next = cfg;
+                next.limiter = 0;
+                live.publish(next).unwrap();
+
+                let post_frames = 512;
+                let mut post =
+                    hot_sine_block(warm_frames, post_frames, channels, 1000.0, amp, phase_rad);
+                p.process(&mut post).unwrap();
+
+                // Stitch last 2 warmup frames + post frames to measure curvature across boundary.
+                let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+                stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+                stitched.extend_from_slice(&post);
+                let d2 = max_abs_d2_ch0(&stitched, channels);
+                assert!(
+                    d2 < 0.035,
+                    "{label}: excessive curvature across limiter disable (max |d2|={d2:.6})"
+                );
+
+                // Frame-0 step must stay close to the attenuated sine's natural step.
+                let natural_attenuated_step = (warm[(warm_frames - 1) * channels] as f64
+                    - warm[(warm_frames - 2) * channels] as f64)
+                    .abs();
+                let frame0_step = (post[0] as f64 - pre_last).abs();
+                assert!(
+                    (frame0_step - natural_attenuated_step).abs() < 0.035,
+                    "{label}: frame-0 step too large: step={frame0_step:.6}, prev_step={natural_attenuated_step:.6}"
+                );
+
+                // Post-crossfade output must recover full unscaled peak (~+3 dBFS).
+                let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                    .iter()
+                    .map(|x| (*x as f64).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    (post_xfade_peak - amp).abs() < 1e-3,
+                    "{label}: post-crossfade peak {post_xfade_peak:.6} did not recover unscaled amp {amp:.6}"
+                );
+                assert_eq!(p.lookahead_xfade_left, 0);
+                assert_eq!(p.envelope, 1.0);
+                assert_eq!(p.release_gain, 1.0);
+            }
+        }
+
+        // 750 Hz quadrature sine: period = 64 frames, lookahead = 48 frames (270 deg quadrature).
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 512; // exact 8 cycles of 750 Hz
+            let mut warm = hot_sine_block(0, warm_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut warm).unwrap();
+
+            let mut next = cfg;
+            next.limiter = 0;
+            live.publish(next).unwrap();
+
+            let post_frames = 512;
+            let mut post = hot_sine_block(warm_frames, post_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut post).unwrap();
+
+            let mut stitched = Vec::with_capacity((2 + post_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&post);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "750hz_quadrature_disable: excessive curvature across limiter disable (max |d2|={d2:.6})"
+            );
+
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                (post_xfade_peak - amp).abs() < 1e-3,
+                "750hz_quadrature_disable: post-crossfade peak {post_xfade_peak:.6} did not recover unscaled amp {amp:.6}"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+            assert_eq!(p.envelope, 1.0);
+        }
+
+        // Mid-crossfade rapid toggle in both directions (1 -> 0 -> 1 and 0 -> 1 -> 0) on constant
+        // input (ceiling 0.5, input 1.0) and hot +3 dBFS 1 kHz sine for both lookahead 48 and 0.
+        for &lookahead_frames in &[48_u32, 0_u32] {
+            let dc_ceiling = 0.5_f64;
+            let expected_step = (1.0 - dc_ceiling) / XFADE_FRAMES as f64;
+            let half_xfade = (XFADE_FRAMES / 2) as usize;
+
+            // 1 -> 0 -> 1 on constant 1.0 input.
+            {
+                let cfg = Config {
+                    channels: channels as u32,
+                    bypass: 0,
+                    master: 1.0,
+                    limiter: 1,
+                    ceiling: dc_ceiling,
+                    lookahead_frames,
+                    release_ms: 50.0,
+                    ..Config::default()
+                };
+                let mut p = Processor::new(cfg).unwrap();
+                let live = p.attach_live_control();
+
+                let warm_frames = 512;
+                let mut warm = vec![1.0_f32; warm_frames * channels];
+                p.process(&mut warm).unwrap();
+                let settled_pre = warm[(warm_frames - 1) * channels] as f64;
+                assert!(
+                    (settled_pre - dc_ceiling).abs() < 1e-4,
+                    "dc_1_0_1_la{lookahead_frames}: expected settled output {dc_ceiling}, got {settled_pre:.6}"
+                );
+
+                let mut disabled = cfg;
+                disabled.limiter = 0;
+                live.publish(disabled).unwrap();
+
+                let mut mid = vec![1.0_f32; half_xfade * channels];
+                p.process(&mut mid).unwrap();
+                assert_eq!(p.lookahead_xfade_left, XFADE_FRAMES / 2);
+                let mid_last = mid[(half_xfade - 1) * channels] as f64;
+                assert!(
+                    (mid_last - 0.75).abs() < 1e-4,
+                    "dc_1_0_1_la{lookahead_frames}: expected mid-fade output 0.75, got {mid_last:.6}"
+                );
+
+                live.publish(cfg).unwrap();
+                let recover_frames = 256;
+                let mut recover = vec![1.0_f32; recover_frames * channels];
+                p.process(&mut recover).unwrap();
+
+                let boundary_step = (recover[0] as f64 - mid_last).abs();
+                assert!(
+                    (boundary_step - expected_step).abs() < 1e-4,
+                    "dc_1_0_1_la{lookahead_frames}: reversal boundary step {boundary_step:.6} != expected {expected_step:.6} (mid_last={mid_last:.6}, next={:.6})",
+                    recover[0]
+                );
+                let expected_first_recover = 0.75 - expected_step; // 0.748046875
+                assert!(
+                    (recover[0] as f64 - expected_first_recover).abs() < 1e-4,
+                    "dc_1_0_1_la{lookahead_frames}: expected first reversed sample {expected_first_recover:.9}, got {:.9}",
+                    recover[0]
+                );
+
+                let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+                stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+                stitched.extend_from_slice(&mid);
+                stitched.extend_from_slice(&recover);
+                for w in stitched
+                    .chunks_exact(channels)
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                {
+                    let step = (w[1][0] as f64 - w[0][0] as f64).abs();
+                    assert!(
+                        step <= expected_step + 1e-4,
+                        "dc_1_0_1_la{lookahead_frames}: excessive sample step {step:.6} > {expected_step:.6}"
+                    );
+                }
+
+                let settled_post = recover[(recover_frames - 1) * channels] as f64;
+                assert!(
+                    (settled_post - dc_ceiling).abs() < 1e-4,
+                    "dc_1_0_1_la{lookahead_frames}: expected recovered output {dc_ceiling}, got {settled_post:.6}"
+                );
+                assert_eq!(p.lookahead_xfade_left, 0);
+            }
+
+            // 0 -> 1 -> 0 on constant 1.0 input.
+            {
+                let mut disabled = Config {
+                    channels: channels as u32,
+                    bypass: 0,
+                    master: 1.0,
+                    limiter: 0,
+                    ceiling: dc_ceiling,
+                    lookahead_frames,
+                    release_ms: 50.0,
+                    ..Config::default()
+                };
+                let mut p = Processor::new(disabled).unwrap();
+                let live = p.attach_live_control();
+
+                let warm_frames = 512;
+                let mut warm = vec![1.0_f32; warm_frames * channels];
+                p.process(&mut warm).unwrap();
+                assert!(
+                    (warm[(warm_frames - 1) * channels] as f64 - 1.0).abs() < 1e-6,
+                    "dc_0_1_0_la{lookahead_frames}: expected dry warmup 1.0"
+                );
+
+                let mut enabled = disabled;
+                enabled.limiter = 1;
+                live.publish(enabled).unwrap();
+
+                let mut mid = vec![1.0_f32; half_xfade * channels];
+                p.process(&mut mid).unwrap();
+                assert_eq!(p.lookahead_xfade_left, XFADE_FRAMES / 2);
+                let mid_last = mid[(half_xfade - 1) * channels] as f64;
+                assert!(
+                    (mid_last - 0.75).abs() < 1e-4,
+                    "dc_0_1_0_la{lookahead_frames}: expected mid-fade output 0.75, got {mid_last:.6}"
+                );
+
+                disabled.limiter = 0;
+                live.publish(disabled).unwrap();
+                let recover_frames = 256;
+                let mut recover = vec![1.0_f32; recover_frames * channels];
+                p.process(&mut recover).unwrap();
+
+                let boundary_step = (recover[0] as f64 - mid_last).abs();
+                assert!(
+                    (boundary_step - expected_step).abs() < 1e-4,
+                    "dc_0_1_0_la{lookahead_frames}: reversal boundary step {boundary_step:.6} != expected {expected_step:.6} (mid_last={mid_last:.6}, next={:.6})",
+                    recover[0]
+                );
+
+                let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+                stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+                stitched.extend_from_slice(&mid);
+                stitched.extend_from_slice(&recover);
+                for w in stitched
+                    .chunks_exact(channels)
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                {
+                    let step = (w[1][0] as f64 - w[0][0] as f64).abs();
+                    assert!(
+                        step <= expected_step + 1e-4,
+                        "dc_0_1_0_la{lookahead_frames}: excessive sample step {step:.6} > {expected_step:.6}"
+                    );
+                }
+
+                let settled_post = recover[(recover_frames - 1) * channels] as f64;
+                assert!(
+                    (settled_post - 1.0).abs() < 1e-4,
+                    "dc_0_1_0_la{lookahead_frames}: expected recovered dry output 1.0, got {settled_post:.6}"
+                );
+                assert_eq!(p.lookahead_xfade_left, 0);
+                assert_eq!(p.envelope, 1.0);
+                assert_eq!(p.release_gain, 1.0);
+            }
+
+            // 1 -> 0 -> 1 on hot +3 dBFS 1 kHz sine.
+            {
+                let cfg = Config {
+                    channels: channels as u32,
+                    bypass: 0,
+                    master: 1.0,
+                    limiter: 1,
+                    ceiling,
+                    lookahead_frames,
+                    release_ms: 50.0,
+                    ..Config::default()
+                };
+                let mut p = Processor::new(cfg).unwrap();
+                let live = p.attach_live_control();
+
+                let warm_frames = 480;
+                let mut warm = hot_sine_block(
+                    0,
+                    warm_frames,
+                    channels,
+                    1000.0,
+                    amp,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                p.process(&mut warm).unwrap();
+
+                let mut disabled = cfg;
+                disabled.limiter = 0;
+                live.publish(disabled).unwrap();
+
+                let mut mid = hot_sine_block(
+                    warm_frames,
+                    half_xfade,
+                    channels,
+                    1000.0,
+                    amp,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                p.process(&mut mid).unwrap();
+                assert_eq!(p.lookahead_xfade_left, XFADE_FRAMES / 2);
+                let mid_prev_step = (mid[(half_xfade - 1) * channels] as f64
+                    - mid[(half_xfade - 2) * channels] as f64)
+                    .abs();
+                let mid_last = mid[(half_xfade - 1) * channels] as f64;
+
+                live.publish(cfg).unwrap();
+                let recover_frames = 512;
+                let mut recover = hot_sine_block(
+                    warm_frames + half_xfade,
+                    recover_frames,
+                    channels,
+                    1000.0,
+                    amp,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                p.process(&mut recover).unwrap();
+
+                assert!(mid.iter().all(|x| x.is_finite()));
+                assert!(recover.iter().all(|x| x.is_finite()));
+
+                let boundary_step = (recover[0] as f64 - mid_last).abs();
+                assert!(
+                    (boundary_step - mid_prev_step).abs() < 0.035,
+                    "mid_xfade_1_0_1_la{lookahead_frames}: boundary step jump: step={boundary_step:.6}, prev_step={mid_prev_step:.6}"
+                );
+
+                let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+                stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+                stitched.extend_from_slice(&mid);
+                stitched.extend_from_slice(&recover);
+                let d2 = max_abs_d2_ch0(&stitched, channels);
+                assert!(
+                    d2 < 0.035,
+                    "mid_xfade_1_0_1_la{lookahead_frames}: excessive curvature across reversal (max |d2|={d2:.6})"
+                );
+
+                let settled_peak = recover[XFADE_FRAMES as usize * channels..]
+                    .iter()
+                    .map(|x| (*x as f64).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    settled_peak <= ceiling + 1e-4,
+                    "mid_xfade_1_0_1_la{lookahead_frames}: settled peak {settled_peak:.6} exceeded ceiling {ceiling}"
+                );
+                assert_eq!(p.lookahead_xfade_left, 0);
+            }
+
+            // 0 -> 1 -> 0 on hot +3 dBFS 1 kHz sine.
+            {
+                let disabled = Config {
+                    channels: channels as u32,
+                    bypass: 0,
+                    master: 1.0,
+                    limiter: 0,
+                    ceiling,
+                    lookahead_frames,
+                    release_ms: 50.0,
+                    ..Config::default()
+                };
+                let mut p = Processor::new(disabled).unwrap();
+                let live = p.attach_live_control();
+
+                let warm_frames = 480;
+                let mut warm = hot_sine_block(
+                    0,
+                    warm_frames,
+                    channels,
+                    1000.0,
+                    amp,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                p.process(&mut warm).unwrap();
+
+                let mut enabled = disabled;
+                enabled.limiter = 1;
+                live.publish(enabled).unwrap();
+
+                let mut mid = hot_sine_block(
+                    warm_frames,
+                    half_xfade,
+                    channels,
+                    1000.0,
+                    amp,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                p.process(&mut mid).unwrap();
+                assert_eq!(p.lookahead_xfade_left, XFADE_FRAMES / 2);
+                let mid_prev_step = (mid[(half_xfade - 1) * channels] as f64
+                    - mid[(half_xfade - 2) * channels] as f64)
+                    .abs();
+                let mid_last = mid[(half_xfade - 1) * channels] as f64;
+
+                live.publish(disabled).unwrap();
+                let recover_frames = 512;
+                let mut recover = hot_sine_block(
+                    warm_frames + half_xfade,
+                    recover_frames,
+                    channels,
+                    1000.0,
+                    amp,
+                    std::f64::consts::FRAC_PI_2,
+                );
+                p.process(&mut recover).unwrap();
+
+                assert!(mid.iter().all(|x| x.is_finite()));
+                assert!(recover.iter().all(|x| x.is_finite()));
+
+                let boundary_step = (recover[0] as f64 - mid_last).abs();
+                assert!(
+                    (boundary_step - mid_prev_step).abs() < 0.035,
+                    "mid_xfade_0_1_0_la{lookahead_frames}: boundary step jump: step={boundary_step:.6}, prev_step={mid_prev_step:.6}"
+                );
+
+                let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+                stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+                stitched.extend_from_slice(&mid);
+                stitched.extend_from_slice(&recover);
+                let d2 = max_abs_d2_ch0(&stitched, channels);
+                assert!(
+                    d2 < 0.035,
+                    "mid_xfade_0_1_0_la{lookahead_frames}: excessive curvature across reversal (max |d2|={d2:.6})"
+                );
+
+                let post_xfade_peak = recover[XFADE_FRAMES as usize * channels..]
+                    .iter()
+                    .map(|x| (*x as f64).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    (post_xfade_peak - amp).abs() < 1e-3,
+                    "mid_xfade_0_1_0_la{lookahead_frames}: post-crossfade peak {post_xfade_peak:.6} did not recover unscaled amp {amp:.6}"
+                );
+                assert_eq!(p.lookahead_xfade_left, 0);
+                assert_eq!(p.envelope, 1.0);
+                assert_eq!(p.release_gain, 1.0);
+            }
+        }
+
+        // 750 Hz quadrature sine (270 deg lookahead phase shift) rapid toggle in both directions
+        // verifies nonzero lookahead history and old gain retention across reversal.
+        for &(initial_limiter, toggled_limiter, label) in &[
+            (1_u32, 0_u32, "750hz_mid_xfade_1_0_1"),
+            (0_u32, 1_u32, "750hz_mid_xfade_0_1_0"),
+        ] {
+            let initial_cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: initial_limiter,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(initial_cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let warm_frames = 512;
+            let mut warm = hot_sine_block(0, warm_frames, channels, 750.0, amp, 0.0);
+            p.process(&mut warm).unwrap();
+
+            let mut toggled_cfg = initial_cfg;
+            toggled_cfg.limiter = toggled_limiter;
+            live.publish(toggled_cfg).unwrap();
+
+            let half_xfade = (XFADE_FRAMES / 2) as usize;
+            let mut mid = hot_sine_block(warm_frames, half_xfade, channels, 750.0, amp, 0.0);
+            p.process(&mut mid).unwrap();
+            assert_eq!(p.lookahead_xfade_left, XFADE_FRAMES / 2);
+            let mid_prev_step = (mid[(half_xfade - 1) * channels] as f64
+                - mid[(half_xfade - 2) * channels] as f64)
+                .abs();
+            let mid_last = mid[(half_xfade - 1) * channels] as f64;
+
+            live.publish(initial_cfg).unwrap();
+            let recover_frames = 512;
+            let mut recover = hot_sine_block(
+                warm_frames + half_xfade,
+                recover_frames,
+                channels,
+                750.0,
+                amp,
+                0.0,
+            );
+            p.process(&mut recover).unwrap();
+
+            let boundary_step = (recover[0] as f64 - mid_last).abs();
+            assert!(
+                (boundary_step - mid_prev_step).abs() < 0.035,
+                "{label}: boundary step jump: step={boundary_step:.6}, prev_step={mid_prev_step:.6}"
+            );
+
+            let mut stitched = Vec::with_capacity((2 + half_xfade + recover_frames) * channels);
+            stitched.extend_from_slice(&warm[(warm_frames - 2) * channels..]);
+            stitched.extend_from_slice(&mid);
+            stitched.extend_from_slice(&recover);
+            let d2 = max_abs_d2_ch0(&stitched, channels);
+            assert!(
+                d2 < 0.035,
+                "{label}: excessive curvature across reversal (max |d2|={d2:.6})"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+
+        // Disabling a positive-lookahead limiter before pending_valid_frames reaches prev_lookahead
+        // must fade in cleanly without ring buffer index underflow.
+        {
+            let cfg = Config {
+                channels: channels as u32,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling,
+                lookahead_frames: 48,
+                release_ms: 50.0,
+                ..Config::default()
+            };
+            let mut p = Processor::new(cfg).unwrap();
+            let live = p.attach_live_control();
+
+            let short_warm = 16; // < lookahead_frames (48)
+            let mut warm = hot_sine_block(0, short_warm, channels, 1000.0, amp, 0.0);
+            p.process(&mut warm).unwrap();
+
+            let mut disabled = cfg;
+            disabled.limiter = 0;
+            live.publish(disabled).unwrap();
+
+            let post_frames = 512;
+            let mut post = hot_sine_block(short_warm, post_frames, channels, 1000.0, amp, 0.0);
+            p.process(&mut post).unwrap();
+            assert!(post.iter().all(|x| x.is_finite()));
+
+            let post_xfade_peak = post[XFADE_FRAMES as usize * channels..]
+                .iter()
+                .map(|x| (*x as f64).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                (post_xfade_peak - amp).abs() < 1e-3,
+                "unprimed_disable: post-crossfade peak {post_xfade_peak:.6} did not recover unscaled amp {amp:.6}"
+            );
+            assert_eq!(p.lookahead_xfade_left, 0);
+        }
+    }
+
+    #[test]
     fn live_bypass_exit_and_mid_crossfade_toggle_stay_smooth_and_ceiling_compliant_on_hot_1khz() {
         let amp = 10f64.powf(3.0 / 20.0); // +3 dBFS
         let ceiling = 0.99_f64;
@@ -3606,14 +4181,205 @@ mod tests {
         assert!(unsafe { read_config_checked(wrong_ver_ptr) }.is_err());
         assert!(unsafe { nsp_output_dsp_create(wrong_ver_ptr) }.is_null());
 
+        let legacy_v2_header: [u32; 2] = [17480, 2];
+        let legacy_v2_ptr = legacy_v2_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(legacy_v2_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(legacy_v2_ptr) }.is_null());
+
         assert!(unsafe { read_config_checked(std::ptr::null()) }.is_err());
 
-        // Valid v2 Config is accepted and constructs a working processor.
+        // Valid v3 Config is accepted and constructs a working processor.
         let valid = Config::default();
         assert!(unsafe { read_config_checked(&valid) }.is_ok());
         let handle = unsafe { nsp_output_dsp_create(&valid) };
         assert!(!handle.is_null());
         unsafe { nsp_output_dsp_destroy(handle) };
+    }
+
+    #[test]
+    fn per_channel_mute_and_invert_flags_prevent_neutral_bypass_and_ramp_smoothly() {
+        let mut base = Config {
+            channels: 4,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        assert!(base.neutral());
+
+        base.mute_mask = 1 << 1;
+        assert!(!base.neutral());
+        base.mute_mask = 0;
+        base.invert_mask = 1 << 2;
+        assert!(!base.neutral());
+        base.invert_mask = 0;
+        assert!(base.neutral());
+
+        // Steady-state mute and polarity inversion preserve positive trim values.
+        let mut cfg = Config {
+            channels: 4,
+            limiter: 0,
+            lookahead_frames: 0,
+            mute_mask: (1 << 1) | (1 << 3),
+            invert_mask: (1 << 2) | (1 << 3),
+            ..Config::default()
+        };
+        cfg.trim[0] = 0.8;
+        cfg.trim[1] = 0.7;
+        cfg.trim[2] = 0.6;
+        cfg.trim[3] = 0.5;
+        assert!(cfg.validate().is_ok());
+        let mut proc = Processor::new(cfg).unwrap();
+        let mut pcm = [1.0_f32, 1.0, 1.0, 1.0];
+        proc.process(&mut pcm).unwrap();
+        assert!((pcm[0] - 0.8).abs() < 1e-6);
+        assert_eq!(pcm[1], 0.0);
+        assert!((pcm[2] + 0.6).abs() < 1e-6);
+        assert_eq!(pcm[3], 0.0);
+
+        // Live transitions ramp smoothly without clicks when toggling mute and polarity invert.
+        let mut live_cfg = Config {
+            channels: 2,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        live_cfg.trim[0] = 0.5;
+        live_cfg.trim[1] = 0.5;
+        let mut live_proc = Processor::new(live_cfg).unwrap();
+        let control = live_proc.attach_live_control();
+
+        let mut next = live_cfg;
+        next.mute_mask = 1 << 0;
+        next.invert_mask = 1 << 1;
+        control.publish(next).unwrap();
+
+        let mut prev_ch0 = 0.5_f32;
+        let mut prev_ch1 = 0.5_f32;
+        let mut max_step_ch0 = 0.0_f32;
+        let mut max_step_ch1 = 0.0_f32;
+        let frames = (GAIN_RAMP_FRAMES as usize) + 32;
+        let mut buf = vec![1.0_f32; frames * 2];
+        live_proc.process(&mut buf).unwrap();
+        for f in 0..frames {
+            let s0 = buf[f * 2];
+            let s1 = buf[f * 2 + 1];
+            max_step_ch0 = max_step_ch0.max((s0 - prev_ch0).abs());
+            max_step_ch1 = max_step_ch1.max((s1 - prev_ch1).abs());
+            prev_ch0 = s0;
+            prev_ch1 = s1;
+        }
+        assert!(
+            max_step_ch0 < 0.01,
+            "mute ramp step too large: {max_step_ch0}"
+        );
+        assert!(
+            max_step_ch1 < 0.01,
+            "invert ramp step too large: {max_step_ch1}"
+        );
+        assert!(
+            prev_ch0.abs() < 1e-6,
+            "muted channel should settle at 0, got {prev_ch0}"
+        );
+        assert!(
+            (prev_ch1 + 0.5).abs() < 1e-6,
+            "inverted channel should settle at -0.5, got {prev_ch1}"
+        );
+
+        // Unmute ch0 while keeping trim[0] == 0.5 and clear invert on ch1.
+        control.publish(live_cfg).unwrap();
+        let mut restore = vec![1.0_f32; frames * 2];
+        live_proc.process(&mut restore).unwrap();
+        let last = (frames - 1) * 2;
+        assert!((restore[last] - 0.5).abs() < 1e-6);
+        assert!((restore[last + 1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mute_and_polarity_apply_across_steady_eq_and_transitioning_delay_paths() {
+        let channels = 4usize;
+        let mut steady_cfg = Config {
+            channels: channels as u32,
+            sample_rate: 48000,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            mute_mask: 1 << 1,
+            invert_mask: 1 << 2,
+            ..Config::default()
+        };
+        // 0 dB peaking filter keeps DC unity gain while exercising the tiled steady_eq path.
+        steady_cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        };
+        steady_cfg.trim[0] = 0.8;
+        steady_cfg.trim[1] = 0.7;
+        steady_cfg.trim[2] = 0.6;
+        steady_cfg.trim[3] = 0.5;
+
+        let mut proc = Processor::new(steady_cfg).unwrap();
+        let control = proc.attach_live_control();
+        let frames = (GAIN_RAMP_FRAMES as usize) + 64;
+
+        // 1) Steady-state tiled EQ path (gains_settled == true)
+        let mut steady_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut steady_buf).unwrap();
+        let last = (frames - 1) * channels;
+        assert!((steady_buf[last] - 0.8).abs() < 1e-5);
+        assert!(steady_buf[last + 1].abs() < 1e-6);
+        assert!((steady_buf[last + 2] + 0.6).abs() < 1e-5);
+        assert!((steady_buf[last + 3] - 0.5).abs() < 1e-5);
+
+        // 2) Steady EQ with live mute/invert ramp (gains_settled == false)
+        let mut ramp_cfg = steady_cfg;
+        ramp_cfg.mute_mask = 1 << 0;
+        ramp_cfg.invert_mask = 1 << 3;
+        control.publish(ramp_cfg).unwrap();
+        let mut ramp_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut ramp_buf).unwrap();
+        assert!(ramp_buf[last].abs() < 1e-6);
+        assert!((ramp_buf[last + 1] - 0.7).abs() < 1e-5);
+        assert!((ramp_buf[last + 2] - 0.6).abs() < 1e-5);
+        assert!((ramp_buf[last + 3] + 0.5).abs() < 1e-5);
+
+        // 3) Transitioning in-place EQ retune + delay ring path (!steady_eq && use_delay_ring)
+        let mut xfade_delay_cfg = ramp_cfg;
+        xfade_delay_cfg.eq_global_bands[0].frequency_hz = 2000.0;
+        xfade_delay_cfg.delay_frames[0] = 4;
+        xfade_delay_cfg.delay_frames[1] = 2;
+        xfade_delay_cfg.mute_mask = 1 << 2;
+        xfade_delay_cfg.invert_mask = 1 << 1;
+        control.publish(xfade_delay_cfg).unwrap();
+        let mut xfade_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut xfade_buf).unwrap();
+        assert!((xfade_buf[last] - 0.8).abs() < 1e-5);
+        assert!((xfade_buf[last + 1] + 0.7).abs() < 1e-5);
+        assert!(xfade_buf[last + 2].abs() < 1e-6);
+        assert!((xfade_buf[last + 3] - 0.5).abs() < 1e-5);
+
+        // 4) Structural EQ crossfade (add a second 0 dB peaking band) + mute/invert change
+        let mut struct_cfg = xfade_delay_cfg;
+        struct_cfg.eq_global_count = 2;
+        struct_cfg.eq_global_bands[1] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 4000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        };
+        struct_cfg.mute_mask = 1 << 3;
+        struct_cfg.invert_mask = 1 << 0;
+        control.publish(struct_cfg).unwrap();
+        let mut struct_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut struct_buf).unwrap();
+        assert!((struct_buf[last] + 0.8).abs() < 1e-5);
+        assert!((struct_buf[last + 1] - 0.7).abs() < 1e-5);
+        assert!((struct_buf[last + 2] - 0.6).abs() < 1e-5);
+        assert!(struct_buf[last + 3].abs() < 1e-6);
     }
 
     #[test]
@@ -4866,6 +5632,8 @@ impl Default for Config {
             eq_global_bands: [EqBand::default(); MAX_EQ_BANDS],
             eq_channel_counts: [0; 32],
             eq_channel_bands: [[EqBand::default(); MAX_EQ_BANDS]; 32],
+            mute_mask: 0,
+            invert_mask: 0,
         }
     }
 }
@@ -5000,11 +5768,34 @@ impl Config {
         }
         self.eq_bank_tail_frames()
     }
+    #[inline]
+    pub fn is_muted(&self, ch: usize) -> bool {
+        ch < 32 && (self.mute_mask & (1u32 << ch)) != 0
+    }
+    #[inline]
+    pub fn is_inverted(&self, ch: usize) -> bool {
+        ch < 32 && (self.invert_mask & (1u32 << ch)) != 0
+    }
+    #[inline]
+    pub fn effective_trim(&self, ch: usize) -> f64 {
+        if self.is_muted(ch) {
+            0.0
+        } else if self.is_inverted(ch) {
+            -self.trim[ch]
+        } else {
+            self.trim[ch]
+        }
+    }
     pub fn neutral(&self) -> bool {
         self.master == 1.
             && self.limiter == 0
             && !self.eq_active()
-            && (0..self.channels as usize).all(|c| self.trim[c] == 1. && self.delay_frames[c] == 0)
+            && (0..self.channels as usize).all(|c| {
+                self.trim[c] == 1.
+                    && self.delay_frames[c] == 0
+                    && !self.is_muted(c)
+                    && !self.is_inverted(c)
+            })
     }
 }
 
@@ -5015,7 +5806,7 @@ struct ConfigHeader {
     version: u32,
 }
 
-/// Validates the fixed 8-byte `(size, version)` ABI header before copying a v2
+/// Validates the fixed 8-byte `(size, version)` ABI header before copying a v3
 /// `Config` across a C FFI boundary.
 pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config, String> {
     if config.is_null() {
@@ -6569,6 +7360,8 @@ pub struct Processor {
     delay_valid_frames: u64,
     prev_lookahead: u32,
     prev_limiter_active: bool,
+    prev_limiter_envelope: f64,
+    prev_limiter_ceiling: f64,
     lookahead_xfade_left: u32,
     pending_valid_frames: u64,
     serial_pending_valid_frames: u64,
@@ -6616,6 +7409,10 @@ impl Processor {
         let channels = config.channels as usize;
         let derived = DerivedOutputParams::from_config(&config, None);
         let bypass_mix = if config.bypass != 0 { 1.0 } else { 0.0 };
+        let mut current_trim = config.trim;
+        for (ch, slot) in current_trim.iter_mut().enumerate().take(channels) {
+            *slot = config.effective_trim(ch);
+        }
         Ok(Self {
             meter: None,
             live: None,
@@ -6624,7 +7421,7 @@ impl Processor {
             boost_linear: 1.,
             current_master: config.master,
             master_step: 0.,
-            current_trim: config.trim,
+            current_trim,
             trim_step: [0.; 32],
             bypass_mix,
             target_bypass_mix: bypass_mix,
@@ -6633,6 +7430,8 @@ impl Processor {
             delay_valid_frames: 0,
             prev_lookahead: derived.lookahead,
             prev_limiter_active: derived.limiter_active,
+            prev_limiter_envelope: 1.0,
+            prev_limiter_ceiling: config.ceiling,
             lookahead_xfade_left: 0,
             pending_valid_frames: 0,
             serial_pending_valid_frames: 0,
@@ -6745,7 +7544,7 @@ impl Processor {
         }
         let channels = self.channels();
         for ch in 0..channels {
-            if self.current_trim[ch] != self.config.trim[ch] {
+            if self.current_trim[ch] != self.config.effective_trim(ch) {
                 return false;
             }
         }
@@ -6820,6 +7619,7 @@ impl Processor {
         let replay_frames =
             max_avail.min(derived.peak_window as usize + smooth_len.max(1) + tp_warm);
         let start_frame = self.frame - replay_frames as u64;
+        let warm_end = start_frame + tp_warm.min(replay_frames.saturating_sub(1)) as u64;
         for f in start_frame..self.frame {
             let read = (f % pending_len as u64) as usize * channels;
             let peak = if derived.use_true_peak {
@@ -6836,6 +7636,9 @@ impl Processor {
                     .map(|&x| (x as f64).abs())
                     .fold(0.0_f64, f64::max)
             };
+            if f < warm_end {
+                continue;
+            }
             let oldest = f.saturating_sub(derived.peak_window as u64);
             while self.peak_count > 0 && self.peaks[self.peak_head].index < oldest {
                 self.peak_head = (self.peak_head + 1) % self.peaks.len();
@@ -6918,8 +7721,9 @@ impl Processor {
                 .max(1.0 / GAIN_RAMP_FRAMES);
         }
         for ch in 0..channels {
-            if next.trim[ch] != self.current_trim[ch] {
-                self.trim_step[ch] = ((next.trim[ch] - self.current_trim[ch]).abs()
+            let target_trim = next.effective_trim(ch);
+            if target_trim != self.current_trim[ch] {
+                self.trim_step[ch] = ((target_trim - self.current_trim[ch]).abs()
                     / GAIN_RAMP_FRAMES)
                     .max(1.0 / GAIN_RAMP_FRAMES);
             }
@@ -6977,26 +7781,67 @@ impl Processor {
             || derived.peak_window != self.peak_window
             || derived.smooth_len != self.smooth_len
         {
+            let mut preserve_release_gain = wet_limiter_was_running && next.limiter != 0;
             if !now_bypassed && holding_full_bypass {
                 // Exiting full bypass: bypass_mix holds dry until delay and pending are primed,
                 // then crossfades directly to the primed wet tap without a redundant lookahead xfade.
                 self.prev_lookahead = derived.lookahead;
                 self.prev_limiter_active = derived.limiter_active;
+                self.prev_limiter_envelope = 1.0;
+                self.prev_limiter_ceiling = next.ceiling;
                 self.lookahead_xfade_left = 0;
             } else {
+                let next_wet_limiter_active = next.limiter != 0;
                 let still_deferring_la = self.lookahead_xfade_left == XFADE_FRAMES
                     && self.pending_valid_frames < self.lookahead as u64;
-                if !still_deferring_la {
-                    self.prev_lookahead = self.lookahead;
-                    self.prev_limiter_active = wet_limiter_was_running;
+                let reversing_la_xfade = self.lookahead_xfade_left > 0
+                    && derived.lookahead == self.prev_lookahead
+                    && next_wet_limiter_active == self.prev_limiter_active;
+                if reversing_la_xfade {
+                    if self.prev_limiter_active && !wet_limiter_was_running && next.limiter != 0 {
+                        self.release_gain = self.prev_limiter_envelope.clamp(0.0, 1.0);
+                        preserve_release_gain = true;
+                    }
+                    self.lookahead_xfade_left = XFADE_FRAMES - self.lookahead_xfade_left;
+                    if self.lookahead_xfade_left == 0 {
+                        self.prev_lookahead = derived.lookahead;
+                        self.prev_limiter_active = next_wet_limiter_active;
+                        self.prev_limiter_envelope = 1.0;
+                        self.prev_limiter_ceiling = next.ceiling;
+                    } else {
+                        self.prev_lookahead = self.lookahead;
+                        self.prev_limiter_active = wet_limiter_was_running;
+                        if wet_limiter_was_running {
+                            self.prev_limiter_envelope = self.envelope.clamp(0.0, 1.0);
+                            self.prev_limiter_ceiling = self.config.ceiling;
+                        } else {
+                            self.prev_limiter_envelope = 1.0;
+                            self.prev_limiter_ceiling = next.ceiling;
+                        }
+                    }
+                } else {
+                    if !still_deferring_la {
+                        self.prev_lookahead = self.lookahead;
+                        self.prev_limiter_active = wet_limiter_was_running;
+                        if wet_limiter_was_running {
+                            self.prev_limiter_envelope = self.envelope.clamp(0.0, 1.0);
+                            self.prev_limiter_ceiling = self.config.ceiling;
+                        } else {
+                            self.prev_limiter_envelope = 1.0;
+                            self.prev_limiter_ceiling = next.ceiling;
+                        }
+                    } else if self.prev_limiter_active && wet_limiter_was_running {
+                        self.prev_limiter_envelope = self.envelope.clamp(0.0, 1.0);
+                        self.prev_limiter_ceiling = self.config.ceiling;
+                    }
+                    self.lookahead_xfade_left = XFADE_FRAMES;
                 }
-                self.lookahead_xfade_left = XFADE_FRAMES;
             }
             self.prime_limiter_state_from_pending(
                 derived,
                 next.ceiling,
                 holding_full_bypass,
-                wet_limiter_was_running && next.limiter != 0,
+                preserve_release_gain,
             );
         }
 
@@ -7117,10 +7962,11 @@ impl Processor {
                         let base = delay_write * channels;
                         delay_ready = self.delay_valid_frames >= bypass_max_delay as u64;
                         for (ch, &s) in frame.iter().enumerate() {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            let target_trim = self.config.effective_trim(ch);
+                            if self.current_trim[ch] != target_trim {
+                                let delta = target_trim - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim;
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7162,10 +8008,11 @@ impl Processor {
                     } else {
                         delay_ready = true;
                         for (ch, &s) in frame.iter().enumerate() {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            let target_trim = self.config.effective_trim(ch);
+                            if self.current_trim[ch] != target_trim {
+                                let delta = target_trim - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim;
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7223,7 +8070,10 @@ impl Processor {
         let max_master = self.current_master.max(self.config.master);
         let mut max_gain = [0.0_f64; 32];
         for (ch, slot) in max_gain.iter_mut().enumerate().take(channels) {
-            *slot = max_master * self.current_trim[ch].max(self.config.trim[ch]);
+            *slot = max_master
+                * self.current_trim[ch]
+                    .abs()
+                    .max(self.config.effective_trim(ch).abs());
         }
         let max_gain = &max_gain[..channels];
         for frame in samples.chunks_exact(channels) {
@@ -7300,6 +8150,10 @@ impl Processor {
             || (self.config.limiter == 0 && self.meter.is_some());
         let peaks_len = self.peaks.len();
         let bypass_step = 1.0 / XFADE_FRAMES as f64;
+        let mut target_trim = [0.0_f64; 32];
+        for (ch, slot) in target_trim.iter_mut().enumerate().take(channels) {
+            *slot = self.config.effective_trim(ch);
+        }
         let mut tile_boost_db = [0.0_f64; EQ_TILE_FRAMES];
 
         for tile in samples.chunks_mut(EQ_TILE_FRAMES * channels) {
@@ -7309,7 +8163,7 @@ impl Processor {
                 let eq_buf = &mut self.eq_tile[..tile_frames * channels];
                 let gains_settled = self.boost_db == target_boost
                     && self.current_master == self.config.master
-                    && self.current_trim[..channels] == self.config.trim[..channels];
+                    && self.current_trim[..channels] == target_trim[..channels];
                 if gains_settled {
                     let mut ch_gain = [0.0_f64; 32];
                     for (slot, &trim) in ch_gain[..channels]
@@ -7351,10 +8205,10 @@ impl Processor {
                         }
                         let boost = self.boost_linear;
                         for ch in 0..channels {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            if self.current_trim[ch] != target_trim[ch] {
+                                let delta = target_trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim[ch];
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7418,10 +8272,10 @@ impl Processor {
                         }
                     } else {
                         for ch in 0..channels {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            if self.current_trim[ch] != target_trim[ch] {
+                                let delta = target_trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim[ch];
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7473,10 +8327,10 @@ impl Processor {
                             .zip(&mut self.delay[write_base..write_base + channels])
                             .enumerate()
                         {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            if self.current_trim[ch] != target_trim[ch] {
+                                let delta = target_trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim[ch];
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7580,23 +8434,43 @@ impl Processor {
                     1.0
                 };
                 if self.config.limiter == 0 {
-                    if la_xfade_active && use_pending_ring && self.prev_lookahead > 0 {
-                        let prev_la = self.prev_lookahead as u64;
-                        if self.pending_valid_frames >= prev_la {
-                            let old_read = Self::ring_sub(
-                                pending_write,
-                                self.prev_lookahead as usize,
-                                pending_len,
-                            ) * channels;
-                            for ch in 0..channels {
-                                let old_s = self.pending[old_read + ch] as f64;
-                                let new_s = aligned[ch] as f64;
-                                output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
-                            }
-                        } else {
-                            for ch in 0..channels {
-                                output[ch] = (aligned[ch] as f64 * la_t) as f32;
-                            }
+                    if la_xfade_active {
+                        let old_tap = {
+                            let slice = if self.prev_lookahead == 0 {
+                                Some(&aligned[..channels])
+                            } else if use_pending_ring
+                                && self.pending_valid_frames >= self.prev_lookahead as u64
+                            {
+                                let old_read = Self::ring_sub(
+                                    pending_write,
+                                    self.prev_lookahead as usize,
+                                    pending_len,
+                                ) * channels;
+                                Some(&self.pending[old_read..old_read + channels])
+                            } else {
+                                None
+                            };
+                            slice.map(|s| {
+                                let old_env = if self.prev_limiter_active {
+                                    let old_peak =
+                                        s.iter().map(|x| (*x as f64).abs()).fold(0f64, f64::max);
+                                    self.prev_limiter_envelope.min(
+                                        self.prev_limiter_ceiling
+                                            / old_peak.max(self.prev_limiter_ceiling),
+                                    )
+                                } else {
+                                    1.0
+                                };
+                                (s, old_env)
+                            })
+                        };
+                        for ch in 0..channels {
+                            let new_s = aligned[ch] as f64;
+                            let old_s = match old_tap {
+                                Some((slice, old_env)) => slice[ch] as f64 * old_env,
+                                None => 0.0,
+                            };
+                            output[ch] = (old_s * (1.0 - la_t) + new_s * la_t) as f32;
                         }
                     } else {
                         output.copy_from_slice(&aligned[..channels]);
@@ -7857,6 +8731,8 @@ impl Processor {
                         self.lookahead_xfade_left = 0;
                         self.prev_lookahead = self.lookahead;
                         self.prev_limiter_active = false;
+                        self.prev_limiter_envelope = 1.0;
+                        self.prev_limiter_ceiling = self.config.ceiling;
                         self.reprime_pending_on_dry = false;
                     }
                 }

@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 
-DSP_APPLY_RESPONSE_KEYS = {
+PLAYBACK_APPLY_BASE_KEYS = {
     "id",
     "path",
     "exists",
@@ -29,7 +29,8 @@ DSP_APPLY_RESPONSE_KEYS = {
     "pendingConfigurationRevision",
     "dspReloadError",
 }
-PRESET_ACTIVATION_RESPONSE_KEYS = DSP_APPLY_RESPONSE_KEYS | {
+DSP_APPLY_RESPONSE_KEYS = PLAYBACK_APPLY_BASE_KEYS | {"soloActive"}
+PRESET_ACTIVATION_RESPONSE_KEYS = PLAYBACK_APPLY_BASE_KEYS | {
     "preset",
     "requiresRestart",
     "liveCompatible",

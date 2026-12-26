@@ -1004,6 +1004,8 @@ try{
  assert.equal(element('dirtyState').textContent,'Saved; applies on next session start');
  assert.equal(element('result').dataset.error,'false');
  assert.equal(element('result').textContent,'Preset saved to playback.json; applies on next session start.');
+ assert.equal(element('presetFeedback').dataset.tone,'live');
+ assert.equal(element('presetFeedback').textContent,element('result').textContent);
  sessionState='running';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  // Stale pendingLive activation after tab switch still records activated preset and schedules a poll.
  let releasePendingTabGate;
@@ -1017,14 +1019,16 @@ try{
  await stalePendingTabPromise;
  assert.equal(activeTimers.size,1,'Stale pendingLive response after tab switch must still schedule a poll');
  assert.equal(element('presetBar').hidden,true);
+ assert.equal(element('presetFeedback').textContent,'','Stale preset activation after tab switch must not repopulate #presetFeedback');
  presetActivateMode='applied';
  await element('playbackTab').onclick();
  assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'),'recordActivatedPreset must still run even when switching tabs mid-request');
- // applyLive with rawDirty surfaces applyRawFirst error and resets writeBusy.
+ // applyLive with rawDirty surfaces applyRawFirst error and resets writeBusy without leaking into #presetFeedback.
  element('rawConfig').value='{"unsavedLive":true}';element('rawConfig').listeners.input();
  await element('saveApply').onclick();
  assert.equal(element('result').dataset.error,'true');
  assert.equal(element('result').textContent,'Apply your JSON edits to the form before saving.');
+ assert.equal(element('presetFeedback').textContent,'','applyLive validation error must remain global and not populate #presetFeedback');
  assert.equal(element('saveApply').disabled,false);
  await element('reload').onclick();
  element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
@@ -2197,3 +2201,805 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
  }
 }
 console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');
+
+// Per-channel Mute (M), Polarity Invert (Ø), and ephemeral Solo (S) auditioning contract tests.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const calElements=new Map();
+ const el=id=>{if(!calElements.has(id))calElements.set(id,new Element());return calElements.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ let calRev='cal-rev-1';
+ let calActiveRev=calRev;
+ let calPendingRev=null;
+ let calPendingSlot=null;
+ let calDspReloadError=null;
+ let calLiveApplyMode='applied';
+ let calRunning=true;
+ let calNextPoll=null;
+ let holdNextCalDsp=null;
+ let nextCalDspHttpError=null;
+ let nextCalDspReloadError=null;
+ const applySoloMaskToPlayback=(cfg,solo)=>{
+  const live=structuredClone(cfg);
+  if(Array.isArray(solo)&&solo.some(Boolean)){
+   if(live.outputBackend==='wasapi'||live.lsac?.enabled){
+    live.lsac??={};
+    live.lsac.mute=solo.map(flag=>!flag);
+   }else{
+    live.outputProcessing??={};
+    live.outputProcessing.mute=solo.map(flag=>!flag);
+   }
+  }
+  return live;
+ };
+ const ackCalPendingSlot=()=>{
+  if(!calPendingSlot)return;
+  activeCalCfg=structuredClone(calPendingSlot.playback);
+  calActiveRev=calPendingSlot.revision;
+  calPendingSlot=null;
+  calPendingRev=null;
+  calDspReloadError=null;
+ };
+ const failCalPendingSlot=(err='NoDspPipelineAvailable')=>{
+  calPendingSlot=null;
+  calPendingRev=null;
+  calDspReloadError=err;
+ };
+ const dspRequests=[];
+ const savedPuts=[];
+ const savedPresets=new Map();
+ let calCfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{
+   bypass:false,
+   trim:[1,1,0.912,1,1,1,1,1,1,1,1,1],
+   delayFrames:Array(12).fill(0),
+   mute:Array(12).fill(false),
+   invert:Array(12).fill(false),
+   limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}
+  },
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ let activeCalCfg=structuredClone(calCfg);
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{calNextPoll=fn;return 1;};
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  if(url.endsWith('/bootstrap'))return {ok:true,json:async()=>({token:'cal-tok'})};
+  if(url.endsWith('/drivers'))return {ok:true,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
+  if(url.endsWith('/status'))return {ok:true,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(activeCalCfg)}}:null,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
+  if(url.endsWith('/config/playback')){
+   if(options.method==='PUT'){
+    const req=JSON.parse(options.body);
+    savedPuts.push(structuredClone(req));
+    calCfg=structuredClone(req.config);
+    calRev='cal-rev-put-'+savedPuts.length;
+   }
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults})};
+  }
+  if(url.endsWith('/config/backend')){
+   return {ok:true,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'cal-backend-rev',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}})};
+  }
+  if(url.endsWith('/dsp/apply')){
+   const req=JSON.parse(options.body);
+   dspRequests.push(structuredClone(req));
+   if(holdNextCalDsp){const gate=holdNextCalDsp;holdNextCalDsp=null;await gate;}
+   if(nextCalDspHttpError){
+    const err=nextCalDspHttpError;nextCalDspHttpError=null;
+    return {ok:false,status:err.status??500,json:async()=>({error:err.code??'DspReloadFailed'})};
+   }
+   if(nextCalDspReloadError){
+    const reloadErr=nextCalDspReloadError;nextCalDspReloadError=null;
+    return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:null,dspReloadError:reloadErr})};
+   }
+   const livePlayback=applySoloMaskToPlayback(req.config,req.solo);
+   if(req.persist!==false){
+    calCfg=structuredClone(req.config);
+    calRev='cal-rev-live-'+dspRequests.length;
+    if(calRunning&&calLiveApplyMode==='pending'){
+     calPendingSlot={revision:calRev,playback:livePlayback};
+     calPendingRev=calRev;
+     calDspReloadError=null;
+     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+    }
+    activeCalCfg=livePlayback;
+    calActiveRev=calRev;
+    calPendingSlot=null;
+    calPendingRev=null;
+    calDspReloadError=null;
+   }else if(calRunning){
+    const liveRev=calActiveRev??req.revision;
+    if(calLiveApplyMode==='pending'){
+     // Real single pending slot semantics: any reload-dsp replaces pending_playback_owner.
+     calPendingSlot={revision:liveRev,playback:livePlayback};
+     calPendingRev=liveRev;
+     calDspReloadError=null;
+     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+    }
+    activeCalCfg=livePlayback;
+    calPendingSlot=null;
+    calPendingRev=null;
+    calDspReloadError=null;
+   }
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
+  }
+  if(url.endsWith('/presets'))return {ok:true,json:async()=>({presets:[...savedPresets.keys()].map(name=>({name,revision:'p-1',modifiedMs:1,active:false,liveCompatible:true,valid:true})),sessionRunning:calRunning,activeRevision:calRev})};
+  if(url.includes('/presets/')&&options.method==='PUT'){
+   const name=decodeURIComponent(url.slice(url.indexOf('/presets/')+'/presets/'.length));
+   const req=JSON.parse(options.body);
+   savedPresets.set(name,structuredClone(req.config));
+   return {ok:true,json:async()=>({name,path:`D:/presets/${name}.json`,revision:'p-1',modifiedMs:1,config:structuredClone(req.config)})};
+  }
+  throw Error('Unexpected cal API '+url);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+'?cal-controls='+Date.now());
+  const byPath=path=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===path);
+  const soloBtn=index=>el('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='solo'&&b.dataset.channelIndex===String(index));
+  const clearSoloBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.clearSolo==='true');
+  const eqToggle=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqToggle==='true');
+  const eqPreamp=()=>el('fields').querySelectorAll('input').find(i=>i.dataset.eqPreamp==='true');
+  const eqAdd=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+  const flushAsync=async()=>{for(let k=0;k<12;k++)await Promise.resolve();};
+  const trimC=byPath('outputProcessing.trim.2');
+  const muteC=byPath('outputProcessing.mute.2');
+  const invLfe=byPath('outputProcessing.invert.3');
+  assert.ok(muteC,'Mute button rendered for C channel');
+  assert.ok(invLfe,'Polarity Invert button rendered for LFE channel');
+  assert.ok(soloBtn(3),'Solo button rendered for LFE channel');
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden when no solo active');
+
+  // 1. Non-destructive Mute on C preserves exact trim[2] (0.912) and persists mute[2] = true.
+  const trimValueBeforeMute=trimC.value;
+  muteC.onclick();
+  assert.equal(muteC.attrs['aria-pressed'],'true');
+  assert.equal(trimC.value,trimValueBeforeMute,'Muting C preserves displayed trim value');
+  invLfe.onclick();
+  assert.equal(invLfe.attrs['aria-pressed'],'true');
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(savedPuts.length,1);
+  assert.equal(calCfg.outputProcessing.mute[2],true,'Saved mute[2] is true');
+  assert.equal(calCfg.outputProcessing.trim[2],0.912,'Saved trim[2] is preserved losslessly');
+  assert.equal(calCfg.outputProcessing.invert[3],true,'Saved invert[3] is true');
+  assert.equal(calCfg.outputProcessing.trim[3],1,'Saved trim[3] remains positive');
+  assert.equal(calCfg.solo,undefined,'solo is never persisted to playback.json');
+
+  // 2. Ephemeral Solo on LFE sends live-only persist:false without mutating saved mute or marking dirty.
+  const revBeforeSolo=calRev;
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(clearSoloBtn().hidden,false,'Clear Solo pill visible when solo is active');
+  assert.ok(clearSoloBtn().textContent.includes('1'),'Clear Solo pill shows active count');
+  assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Soloed row marked data-solo=true');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-soloed row dimmed');
+  assert.equal(dspRequests.length,1);
+  assert.equal(dspRequests[0].persist,false,'Solo uses ephemeral persist:false live reload');
+  assert.equal(dspRequests[0].solo[3],true,'Solo mask marks LFE active');
+  assert.equal(dspRequests[0].solo[0],false,'Solo mask leaves L inactive');
+  assert.equal(calRev,revBeforeSolo,'Ephemeral solo does not bump persisted revision');
+  assert.deepEqual(calCfg.outputProcessing.mute,[false,false,true,false,false,false,false,false,false,false,false,false],'Ephemeral solo does not overwrite saved mute flags');
+
+  // 3. Saving a preset while Solo is active must NOT persist solo into the preset.
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='CalPreset';
+  await el('confirmSavePreset').onclick();
+  const presetCfg=savedPresets.get('CalPreset');
+  assert.ok(presetCfg,'Preset saved');
+  assert.equal(presetCfg.outputProcessing.mute[2],true,'Preset preserves saved mute');
+  assert.equal(presetCfg.outputProcessing.invert[3],true,'Preset preserves saved invert');
+  assert.equal(presetCfg.outputProcessing.solo,undefined,'Preset never contains solo');
+  assert.equal(presetCfg.solo,undefined,'Preset top-level never contains solo');
+
+  // 4. Clear Solo restores normal auditioning via persist:false and hides the pill.
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden after clearing');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined);
+  assert.equal(dspRequests.length,2);
+  assert.equal(dspRequests[1].persist,false);
+  assert.equal(dspRequests[1].solo,null);
+
+  // 5. Rapid toggle/clear before awaiting first request serializes and delivers the final cleared mask.
+  let releaseRapidGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseRapidGate=resolve;});
+  const reqsBeforeRapid=dspRequests.length;
+  soloBtn(3).onclick();
+  clearSoloBtn().onclick();
+  releaseRapidGate();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeRapid+2,'Rapid solo + immediate clear sends both first mask and final cleared mask');
+  assert.equal(dspRequests[reqsBeforeRapid].persist,false);
+  assert.equal(dspRequests[reqsBeforeRapid].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeRapid+1].persist,false);
+  assert.equal(dspRequests[reqsBeforeRapid+1].solo,null);
+  assert.equal(clearSoloBtn().hidden,true);
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+
+  // 5b. Multiple rapid toggles while a request is in flight coalesce to the latest requested mask.
+  let releaseCoalesceGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseCoalesceGate=resolve;});
+  const reqsBeforeCoalesce=dspRequests.length;
+  soloBtn(3).onclick();
+  soloBtn(4).onclick();
+  soloBtn(5).onclick();
+  soloBtn(4).onclick();
+  releaseCoalesceGate();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeCoalesce+2,'Rapid toggles coalesce intermediate states into a single follow-up request');
+  assert.equal(dspRequests[reqsBeforeCoalesce+1].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeCoalesce+1].solo[4],false);
+  assert.equal(dspRequests[reqsBeforeCoalesce+1].solo[5],true);
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 6. Failed Solo request (HTTP error) reconciles UI back to confirmed (cleared) DSP state.
+  nextCalDspHttpError={status:500,code:'DspReloadFailed'};
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(el('result').dataset.error,'true','Failed solo request reports error');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false','Failed solo reverts button pressed state');
+  assert.equal(clearSoloBtn().hidden,true,'Failed solo keeps Clear Solo hidden');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined,'Failed solo does not leave rows dimmed');
+
+  // 6b. Failed Clear Solo request (dspReloadError) reconciles UI back to confirmed soloed state.
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(clearSoloBtn().hidden,false);
+  nextCalDspReloadError='NoDspPipelineAvailable';
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(el('result').dataset.error,'true','Failed Clear Solo reports dspReloadError');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Failed Clear Solo keeps LFE shown as soloed');
+  assert.equal(clearSoloBtn().hidden,false,'Failed Clear Solo keeps Clear Solo pill visible');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Failed Clear Solo keeps non-solo rows dimmed');
+  // Retry Clear Solo succeeds once backend recovers.
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+
+  // 7. Dirty-config isolation: Solo sends active configuration, never unsaved gain/trim/EQ edits from collect().
+  const reqsBeforeDirty=dspRequests.length;
+  byPath('master').value='-6';byPath('master').listeners.input();
+  byPath('outputProcessing.trim.0').value='-3';byPath('outputProcessing.trim.0').listeners.input();
+  eqToggle().listeners.click();
+  eqPreamp().value='-4';eqPreamp().listeners.input();
+  eqAdd().listeners.click();
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Form has unsaved gain and EQ edits');
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDirty+1);
+  assert.equal(dspRequests[reqsBeforeDirty].persist,false);
+  assert.equal(dspRequests[reqsBeforeDirty].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeDirty].config.master,1,'Solo does not apply unsaved master gain edit');
+  assert.equal(dspRequests[reqsBeforeDirty].config.outputProcessing.trim[0],1,'Solo does not apply unsaved trim edit');
+  assert.equal(dspRequests[reqsBeforeDirty].config.outputProcessing.eq,undefined,'Solo does not apply unsaved EQ edits');
+  assert.equal(byPath('master').value,'-6','Unsaved master edit remains intact in form');
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Dirty state remains unsaved after transient solo');
+  // Even with an invalid unsaved EQ band field (which would make collect() throw), Clear Solo still succeeds against active config.
+  const dirtyEqFreq=el('fields').querySelectorAll('input').find(i=>i.dataset.eqProp==='frequencyHz');
+  dirtyEqFreq.value='';dirtyEqFreq.listeners.input();
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDirty+2);
+  assert.equal(dspRequests[reqsBeforeDirty+1].solo,null);
+  assert.equal(dspRequests[reqsBeforeDirty+1].config.master,1);
+  assert.equal(clearSoloBtn().hidden,true);
+  // Reload cleanly to discard dirty edits before tab-switch checks.
+  await el('reload').onclick();
+
+  // 8. Tab switch while Solo is active clears live mask on backend before/during switching tabs.
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  const reqsBeforeTabSwitch=dspRequests.length;
+  await el('backendTab').onclick();
+  assert.equal(dspRequests.length,reqsBeforeTabSwitch+1,'Switching to Backend tab sends live solo clear');
+  assert.equal(dspRequests[reqsBeforeTabSwitch].persist,false);
+  assert.equal(dspRequests[reqsBeforeTabSwitch].solo,null);
+  assert.equal(dspRequests[reqsBeforeTabSwitch].config.outputBackend,'asio','Tab-switch clear sends against active playback config');
+  assert.ok(byPath('fullTiming'),'Backend tab rendered');
+  await el('playbackTab').onclick();
+  assert.equal(clearSoloBtn().hidden,true,'Returning to Playback tab reflects cleared solo');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+
+  // 8b. Tab switch while a Solo request is still in flight drains and clears the live mask.
+  let releaseTabSoloGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseTabSoloGate=resolve;});
+  const reqsBeforeInFlightTab=dspRequests.length;
+  soloBtn(3).onclick();
+  const tabSwitchPromise=el('backendTab').onclick();
+  releaseTabSoloGate();
+  await tabSwitchPromise;
+  assert.equal(dspRequests.length,reqsBeforeInFlightTab+2,'In-flight solo + immediate tab switch sends solo then clear');
+  assert.equal(dspRequests[reqsBeforeInFlightTab].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeInFlightTab+1].solo,null);
+  await el('playbackTab').onclick();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 8c. If clearing live solo fails during tab switch, returning to Playback tab reconciles UI to still-active DSP solo.
+  soloBtn(3).onclick();
+  await flushAsync();
+  nextCalDspHttpError={status:500,code:'DspReloadFailed'};
+  await el('backendTab').onclick();
+  assert.ok(byPath('fullTiming'),'Backend tab still opens even if solo clear fails');
+  await el('playbackTab').onclick();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Returning to Playback tab reconciles UI to still-active DSP solo');
+  assert.equal(clearSoloBtn().hidden,false,'Clear Solo pill remains visible so user can retry');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 8d. Real single pending slot semantics: defer/coalesce Solo while a persistent DSP apply is pending,
+  // then apply the latest mask to the confirmed configuration (and on failed persistent apply, to the prior confirmed baseline).
+  const expectedMinus6Linear=10**(-6/20);
+  const expectedMinus3Linear=10**(-3/20);
+  const persistedMuteBeforePending=[false,false,true,false,false,false,false,false,false,false,false,false];
+  assert.equal(activeCalCfg.master,1,'Initial confirmed baseline starts at master=1');
+  calLiveApplyMode='pending';
+  byPath('master').value='-6';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('dirtyState').dataset.tone,'pending','Save & Apply returns pendingLive');
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const pendingMinus6Rev=calPendingRev;
+  assert.ok(pendingMinus6Rev&&pendingMinus6Rev!==calActiveRev);
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus6Linear)<1e-6,'Pending slot holds -6 dB persistent apply');
+  // While still pending, multiple Solo toggles must defer & coalesce without sending reload-dsp or replacing pending_playback_owner.
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsWhilePending=dspRequests.length;
+  soloBtn(3).onclick();
+  soloBtn(4).onclick();
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsWhilePending,'Solo requests are deferred while persistent apply is pending');
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus6Linear)<1e-6,'Single pending slot still holds -6 dB persistent apply untouched');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true','UI reflects latest requested Solo channel while deferred');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+  // Now backend acknowledges the pending -6 dB slot; /status confirms it and flushes the single coalesced Solo mask against -6 dB.
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus6Rev);
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6,'Acknowledged persistent apply activates -6 dB master');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsWhilePending+1,'Exactly one coalesced Solo request flushes after persistent confirmation');
+  assert.equal(dspRequests[reqsWhilePending].persist,false);
+  assert.equal(dspRequests[reqsWhilePending].solo[4],true,'Flushed Solo carries latest coalesced channel 4');
+  assert.equal(dspRequests[reqsWhilePending].solo[3],false,'Intermediate channel 3 toggle was coalesced away');
+  assert.ok(Math.abs(dspRequests[reqsWhilePending].config.master-expectedMinus6Linear)<1e-6,'Flushed Solo applies against confirmed -6 dB master (~0.501187)');
+  assert.deepEqual(dspRequests[reqsWhilePending].config.outputProcessing.mute,persistedMuteBeforePending,'Flushed Solo preserves persisted mute array');
+  // Acknowledge the transient Solo pending slot and confirm via /status: master stays -6 dB and solo mask is active.
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus6Rev,'Transient Solo keeps active revision at confirmed -6 dB revision');
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6,'Active DSP master stays -6 dB after Solo ack');
+  assert.equal(activeCalCfg.outputProcessing.mute[4],false,'Channel 4 is unmuted by Solo');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],true,'Non-solo channel 0 is muted by Solo');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  // Pending -3 dB Save & Apply while Solo is active, followed by Clear Solo while pending:
+  // Clear Solo defers until -3 dB confirms, then clears without folding the temporary Solo mask into persisted settings or baseline.
+  byPath('master').value='-3';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  const pendingMinus3Rev=calPendingRev;
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsBeforeDeferredClear=dspRequests.length;
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDeferredClear,'Clear Solo is deferred while -3 dB persistent apply is pending');
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus3Linear)<1e-6,'Pending slot still holds -3 dB persistent apply');
+  ackCalPendingSlot();
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6);
+  assert.equal(activeCalCfg.outputProcessing.mute[4],false,'Confirmed -3 dB initially carries active Solo mask');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],true);
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDeferredClear+1,'Deferred Clear Solo flushes once -3 dB confirms');
+  assert.equal(dspRequests[reqsBeforeDeferredClear].persist,false);
+  assert.equal(dspRequests[reqsBeforeDeferredClear].solo,null);
+  assert.ok(Math.abs(dspRequests[reqsBeforeDeferredClear].config.master-expectedMinus3Linear)<1e-6,'Deferred Clear Solo keeps confirmed -3 dB master');
+  assert.deepEqual(dspRequests[reqsBeforeDeferredClear].config.outputProcessing.mute,persistedMuteBeforePending,'Deferred Clear Solo restores persisted mute flags without folding temporary Solo mask');
+  assert.deepEqual(calCfg.outputProcessing.mute,persistedMuteBeforePending,'Persisted playback.json mute flags remain unpolluted by Solo');
+  assert.equal(calCfg.solo,undefined,'Persisted playback.json never stores solo');
+  ackCalPendingSlot();
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6);
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'Active DSP restores persisted mute flags after Clear Solo ack');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  // Failed persistent apply (-12 dB) with Solo toggled while pending:
+  // Solo defers while -12 dB is pending; once -12 dB fails, Solo flushes against the prior confirmed -3 dB baseline
+  // and never promotes the failed -12 dB revision to activeConfigurationRevision.
+  byPath('master').value='-12';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  const pendingMinus12Rev=calPendingRev;
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  assert.notEqual(pendingMinus12Rev,calActiveRev);
+  const reqsBeforeFailedPendingSolo=dspRequests.length;
+  soloBtn(3).onclick();
+  soloBtn(5).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeFailedPendingSolo,'Solo is deferred while -12 dB persistent apply is pending');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeFailedPendingSolo+1,'Deferred Solo flushes after failed persistent apply settles');
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].persist,false);
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].solo[5],true);
+  assert.ok(Math.abs(dspRequests[reqsBeforeFailedPendingSolo].config.master-expectedMinus3Linear)<1e-6,'Solo after failed persistent apply uses prior confirmed -3 dB baseline instead of failed -12 dB');
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus3Rev,'Transient Solo after failed persistent apply does not promote failed -12 dB revision');
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6,'Active DSP remains at -3 dB with Solo applied');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'drift','Session remains in drift state because failed -12 dB disk revision is not active');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 8e. Edge case 1: While Save & Apply -6 dB is pending, press Solo 3 and Clear (net no-op),
+  // ack and poll, then press Solo 4. The equal-mask break must not leave soloSyncPromise stuck.
+  byPath('master').value='-6';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsBeforeNoopPending=dspRequests.length;
+  soloBtn(3).onclick();
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending,'Solo 3 + Clear while pending sends no request');
+  ackCalPendingSlot();
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending,'No-op Solo 3 + Clear after ack sends no redundant request');
+  soloBtn(4).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending+1,'Solo 4 after no-op pending drain still dispatches a DSP request');
+  assert.equal(dspRequests[reqsBeforeNoopPending].persist,false);
+  assert.equal(dspRequests[reqsBeforeNoopPending].solo[4],true);
+  assert.ok(Math.abs(dspRequests[reqsBeforeNoopPending].config.master-expectedMinus6Linear)<1e-6);
+
+  // 8f. Edge case 2: Transient Solo returns pendingLive, then fails (NoDspPipelineAvailable) on poll.
+  // DSP retains its original mute mask and UI must revert to the last confirmed mask (empty here).
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'DSP retains original mute mask while transient Solo 4 is pending');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'DSP retains original mute mask after pending Solo 4 fails');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'false','Failed pending transient Solo 4 reverts UI button');
+  assert.equal(clearSoloBtn().hidden,true,'Failed pending transient Solo 4 hides Clear Solo pill');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined,'Failed pending transient Solo 4 clears row dimming');
+
+  // 8g. Edge case 2b: When a confirmed Solo mask ({3}) exists and a pending update ({3,4}) fails,
+  // UI restores {3}; and if a newer user action ({3,4,5}) is in flight, poll preserves it.
+  soloBtn(3).onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  soloBtn(4).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Failed pending Solo 4 restores confirmed Solo 3');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'false','Failed pending Solo 4 clears unconfirmed channel 4');
+  assert.equal(clearSoloBtn().hidden,false);
+  assert.ok(clearSoloBtn().textContent.includes('1'));
+  // Now trigger pending Solo 4, fail it, and issue a newer user action (Solo 5) before poll settles:
+  soloBtn(4).onclick();
+  await flushAsync();
+  failCalPendingSlot('NoDspPipelineAvailable');
+  let releaseNewerSoloGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseNewerSoloGate=resolve;});
+  soloBtn(5).onclick();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Poll preserves newer user action channel 3');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true','Poll preserves newer user action channel 4');
+  assert.equal(soloBtn(5).attrs['aria-pressed'],'true','Poll preserves newer user action channel 5');
+  releaseNewerSoloGate();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  assert.equal(soloBtn(5).attrs['aria-pressed'],'true');
+  assert.equal(activeCalCfg.outputProcessing.mute[5],false,'Newer Solo 5 action applied to DSP');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(clearSoloBtn().hidden,true);
+  calLiveApplyMode='applied';
+  calDspReloadError=null;
+
+  // 9. ZH localization renders localized headers and Clear Solo label.
+  setLanguage('zh');
+  await el('playbackTab').onclick();
+  const headers=el('fields').querySelectorAll('th').map(h=>h.textContent);
+  assert.ok(headers.includes('静音'),'ZH Mute header rendered');
+  assert.ok(headers.includes('独奏'),'ZH Solo header rendered');
+  assert.ok(headers.includes('极性'),'ZH Polarity header rendered');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø), ephemeral Solo (S), Clear Solo, preset isolation, and EN/ZH labels');
+
+// Sticky live-action dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S / Cmd+S shortcut.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const dockElements=new Map();
+ const el=id=>{if(!dockElements.has(id))dockElements.set(id,new Element());return dockElements.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ const winListeners={};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={
+  addEventListener(type,fn){
+   const prev=winListeners[type];
+   winListeners[type]=prev?(...args)=>{prev(...args);return fn(...args);}:fn;
+  },
+  removeEventListener(){}
+ };
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=()=>1;
+ globalThis.clearTimeout=()=>{};
+ let dockRev='dock-rev-1';
+ let dockLiveApplies=0;
+ let dockPlaybackSaves=0;
+ let dockBackendSaves=0;
+ let dockPresetActivateMode='applied';
+ let holdNextDockLiveApply=null;
+ let dockCfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ let dockBackendCfg={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
+ const dockPresets=new Map();
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ globalThis.fetch=async(url,options={})=>{
+  const method=options.method??'GET';
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'dock-tok'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',config:structuredClone(dockBackendCfg),session:{endpoint:'ep',playback:structuredClone(dockCfg)}},activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults})};
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   dockPlaybackSaves++;
+   dockCfg=body.config;
+   dockRev='dock-rev-put-'+dockPlaybackSaves;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults})};
+  }
+  if(url.endsWith('/config/backend')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-1',config:structuredClone(dockBackendCfg)})};
+  if(url.endsWith('/config/backend')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   dockBackendSaves++;
+   dockBackendCfg=body.config;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-'+(dockBackendSaves+1),config:structuredClone(dockBackendCfg)})};
+  }
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   if(holdNextDockLiveApply){const gate=holdNextDockLiveApply;holdNextDockLiveApply=null;await gate;}
+   dockLiveApplies++;
+   dockCfg=body.config;
+   dockRev='dock-rev-live-'+dockLiveApplies;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  }
+  if(url.endsWith('/presets')&&method==='GET'){
+   const list=[...dockPresets.entries()].map(([name,entry])=>({name,revision:entry.revision,modifiedMs:1,active:entry.revision===dockRev,liveCompatible:!hasStructuralChanges(dockCfg,entry.config),valid:true}));
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:list,sessionRunning:true,activeRevision:dockRev})};
+  }
+  if(url.includes('/presets/')){
+   const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
+   const isActivate=after.endsWith('/activate');
+   const name=decodeURIComponent(isActivate?after.slice(0,-'/activate'.length):after);
+   if(isActivate&&method==='POST'){
+    const entry=dockPresets.get(name);
+    dockCfg=structuredClone(entry.config);
+    dockRev=entry.revision;
+    if(dockPresetActivateMode==='pending'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-pending',appliedLive:false,pendingLive:true,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:dockRev,dspReloadError:null})};
+    }
+    if(dockPresetActivateMode==='restart'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+    }
+    if(dockPresetActivateMode==='failed'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-failed',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:'NoDspPipelineAvailable'})};
+    }
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
+   }
+   if(method==='PUT'){
+    const body=JSON.parse(options.body);
+    const presetRev='dock-preset-rev-'+(dockPresets.size+1);
+    dockPresets.set(name,{config:structuredClone(body.config),revision:presetRev});
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:presetRev,modifiedMs:1,config:structuredClone(body.config)})};
+   }
+   if(method==='DELETE'){
+    dockPresets.delete(name);
+    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({deleted:true,name})};
+   }
+   const entry=dockPresets.get(name);
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:entry.revision,modifiedMs:1,config:structuredClone(entry.config)})};
+  }
+  throw Error(`Unexpected dock-fixture API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?dock-fixture=${Date.now()}`);
+  const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+  const eqFeedback=()=>el('fields').querySelector('.eq-feedback');
+  const eqAddBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+  const eqImportFile=()=>el('fields').querySelectorAll('input').find(i=>i.id==='eqImportFile');
+  const eqToggle=()=>el('fields').querySelectorAll('button').find(b=>b.id==='eqEnabledToggle');
+
+  // 1. Preset inline feedback mirrors save, activate (live/warn/error), export, and delete without overwriting #presetHint.
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='   ';
+  await el('confirmSavePreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'error','Empty preset name shows error tone in #presetFeedback');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on empty preset name');
+
+  // Typing clears stale preset feedback.
+  el('presetNameInput').value='Studio Ref';
+  el('presetNameInput').listeners.input();
+  assert.equal(el('presetFeedback').textContent,'','Typing in #presetNameInput clears stale #presetFeedback');
+
+  await el('confirmSavePreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','savePreset sets live tone in #presetFeedback');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on savePreset');
+  assert.ok(el('presetHint').textContent.length>0,'#presetHint retains static compatibility text');
+  const hintTextBeforeActivate=el('presetHint').textContent;
+
+  el('presetSelect').value='Studio Ref';
+  el('presetSelect').listeners.change();
+  assert.equal(el('presetFeedback').textContent,'','Changing #presetSelect clears stale #presetFeedback');
+
+  dockPresetActivateMode='applied';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','activatePreset (appliedLive) sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on activatePreset');
+  assert.equal(el('presetHint').textContent,hintTextBeforeActivate,'activatePreset does not overwrite #presetHint');
+
+  dockPresetActivateMode='pending';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','activatePreset (pendingLive) sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on pending activatePreset');
+
+  dockPresetActivateMode='restart';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'warn','activatePreset (restartRequired) sets warn tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on restart-required activatePreset');
+
+  dockPresetActivateMode='failed';
+  await el('applyPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'error','activatePreset (dspReloadError) sets error tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on failed activatePreset');
+
+  await el('exportPreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','exportSelectedPreset sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on exportSelectedPreset');
+
+  await el('deletePreset').onclick();
+  assert.equal(el('presetFeedback').dataset.tone,'live','deleteSelectedPreset sets live tone');
+  assert.equal(el('presetFeedback').textContent,el('result').textContent,'#presetFeedback mirrors #result on deleteSelectedPreset');
+
+  // 2. Parametric EQ inline feedback mirrors REW/APO imports (clean, warning, rejected) and 16-band limit error.
+  assert.ok(eqFeedback(),'Parametric EQ renders dedicated .eq-feedback element');
+  assert.equal(eqFeedback().id,'eqFeedback','EQ feedback element has id eqFeedback');
+  assert.equal(eqFeedback().attrs.role,undefined,'#eqFeedback omits role="status" to prevent duplicate screen-reader announcements');
+  assert.equal(eqFeedback().attrs['aria-live'],undefined,'#eqFeedback omits aria-live to prevent duplicate screen-reader announcements');
+
+  // Clean import -> live tone.
+  eqImportFile().files=[{name:'clean.txt',text:async()=>'Preamp: -2.0 dB\nFilter 1: ON PK Fc 100 Hz Gain 3.0 dB Q 1.41\n'}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqFeedback().dataset.tone,'live','Clean REW/APO import sets live tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on clean EQ import');
+
+  // Import with skipped line -> warn tone.
+  eqImportFile().files=[{name:'warn.txt',text:async()=>'Filter 1: ON PK Fc 250 Hz Gain -2.0 dB Q 1.2\nFilter 2: ON BADTYPE Fc 500 Hz Gain 1.0 dB Q 1.0\n'}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqFeedback().dataset.tone,'warn','REW/APO import with skipped lines sets warn tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on warning EQ import');
+
+  // Unsupported directive -> error tone.
+  eqImportFile().files=[{name:'bad.txt',text:async()=>'Include: other.txt\nFilter 1: ON PK Fc 100 Hz Gain 2 dB Q 1.0\n'}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqFeedback().dataset.tone,'error','Unsupported REW/APO directive sets error tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on rejected EQ import');
+
+  // Editing EQ clears stale #eqFeedback.
+  eqToggle().listeners.click();
+  assert.equal(eqFeedback().textContent,'','Toggling EQ clears stale #eqFeedback');
+
+  // 16-band limit error -> error tone in both #result and #eqFeedback.
+  const sixteenBands=Array.from({length:16},(_,i)=>`Filter ${i+1}: ON PK Fc ${60+i*100} Hz Gain 1.0 dB Q 1.41`).join('\n');
+  eqImportFile().files=[{name:'full16.txt',text:async()=>sixteenBands}];
+  await eqImportFile().listeners.change();
+  assert.equal(eqAddBtn().disabled,true,'Add Band button disabled at 16 bands');
+  eqAddBtn().listeners.click();
+  assert.equal(eqFeedback().dataset.tone,'error','16-band limit error sets error tone in #eqFeedback');
+  assert.equal(eqFeedback().textContent,el('result').textContent,'#eqFeedback mirrors #result on 16-band limit error');
+
+  // 3. Ctrl+S / Cmd+S keyboard shortcut invokes applyLive on playback tab when live-compatible,
+  //    updating #result globally without leaking into #presetFeedback or #eqFeedback.
+  el('presetSelect').listeners.change();
+  eqToggle().listeners.click();
+  assert.equal(el('presetFeedback').textContent,'','#presetFeedback cleared before applyLive');
+  assert.equal(eqFeedback().textContent,'','#eqFeedback cleared before applyLive');
+  let prevented=false;
+  const liveBeforeCtrlS=dockLiveApplies;
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
+  assert.equal(prevented,true,'Ctrl+S calls preventDefault()');
+  assert.equal(dockLiveApplies,liveBeforeCtrlS+1,'Ctrl+S invokes applyLive when Save & Apply Live is enabled');
+  assert.equal(el('result').dataset.error,'false','applyLive updates #result with success');
+  assert.equal(el('presetFeedback').textContent,'','applyLive does not populate #presetFeedback');
+  assert.equal(eqFeedback().textContent,'','applyLive does not populate #eqFeedback');
+
+  // Stale applyLive response when newer edits arrive mid-request preserves dirty state and does not clobber #result or #presetFeedback.
+  let releaseDockLiveGate;
+  holdNextDockLiveApply=new Promise(resolve=>{releaseDockLiveGate=resolve;});
+  const resultBeforeStaleLive=el('result').textContent;
+  const staleLivePromise=el('saveApply').onclick();
+  find('master').value='-6';find('master').listeners.input();
+  assert.equal(el('dirtyState').dataset.tone,'dirty','New edit mid-request marks form dirty');
+  releaseDockLiveGate();
+  await staleLivePromise;
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Stale applyLive response preserves dirty state after newer edit');
+  assert.equal(el('result').textContent,resultBeforeStaleLive,'Stale applyLive response does not clobber #result');
+  assert.equal(el('presetFeedback').textContent,'','Stale applyLive response does not populate #presetFeedback');
+
+  // Cmd+S also invokes applyLive.
+  find('master').value='-3';find('master').listeners.input();
+  prevented=false;
+  const liveBeforeCmdS=dockLiveApplies;
+  await winListeners.keydown({ctrlKey:false,metaKey:true,altKey:false,shiftKey:false,key:'S',preventDefault(){prevented=true;}});
+  assert.equal(prevented,true,'Cmd+S calls preventDefault()');
+  assert.equal(dockLiveApplies,liveBeforeCmdS+1,'Cmd+S invokes applyLive when Save & Apply Live is enabled');
+
+  // When structural change disables Save & Apply Live, Ctrl+S falls back to Save Only.
+  find('sampleRate').value='96000';find('sampleRate').listeners.input();find('sampleRate').listeners.change();
+  assert.equal(el('saveApply').disabled,true,'Structural change disables #saveApply');
+  const savesBeforeStructuralCtrlS=dockPlaybackSaves;
+  const liveBeforeStructuralCtrlS=dockLiveApplies;
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  assert.equal(dockLiveApplies,liveBeforeStructuralCtrlS,'Ctrl+S does not invoke applyLive when #saveApply is disabled');
+  assert.equal(dockPlaybackSaves,savesBeforeStructuralCtrlS+1,'Ctrl+S falls back to Save Only when live apply is unavailable');
+
+  // 4. Switching tabs clears stale inline preset/EQ feedback and Ctrl+S saves backend tab.
+  await el('exportPreset').onclick();
+  assert.ok(el('presetFeedback').textContent.length>0,'#presetFeedback populated before tab switch');
+  await el('backendTab').onclick();
+  assert.equal(el('presetFeedback').textContent,'','Switching to backend tab clears stale #presetFeedback');
+  const backendSavesBeforeCtrlS=dockBackendSaves;
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  assert.equal(dockBackendSaves,backendSavesBeforeCtrlS+1,'Ctrl+S saves backend tab via Save Only');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S/Cmd+S shortcut');
