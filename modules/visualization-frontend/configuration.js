@@ -1534,6 +1534,14 @@ function formatSignedDb(db){
  const normalized=Math.abs(val)<0.05?0:val;
  return `${normalized>0?'+':''}${normalized.toFixed(1)}`;
 }
+function formatEqFreq(hz){
+ const val=Number.isFinite(Number(hz))?Number(hz):1000;
+ if(val>=1000){
+  const khz=Number((val/1000).toFixed(val>=10000?1:2));
+  return `${khz} kHz`;
+ }
+ return `${Number(val.toFixed(1))} Hz`;
+}
 function renderParametricEq(channelLabels){
  if(eqScope!=='Global'&&!channelLabels.includes(eqScope))eqScope='Global';
  const eqBody=group(t('config.group.eq'),true);
@@ -1631,7 +1639,7 @@ function renderParametricEq(channelLabels){
  }
  function syncScopeErrorIndicators(extraInvalidFields=[]){
   const mountedInvalid=Array.from(tableWrap.querySelectorAll('input')).concat(Array.from(tableWrap.querySelectorAll('select')))
-   .filter(item=>Boolean(item.dataset?.eqField)&&isAriaInvalid(item))
+   .filter(item=>!item.disabled&&Boolean(item.dataset?.eqField)&&isAriaInvalid(item))
    .map(item=>item.dataset.eqField);
   const invalidScopes=getInvalidEqScopes(working.outputProcessing?.eq,channelLabels,[...mountedInvalid,...(extraInvalidFields??[])]);
   for(const pill of scopePills){
@@ -1776,11 +1784,17 @@ function renderParametricEq(channelLabels){
  scaleGroup.className='eq-scale-toggle';
  scaleGroup.setAttribute('role','group');
  scaleGroup.setAttribute('aria-label',t('config.eq.scaleAria'));
+ const scaleAutoBtn=document.createElement('button');
+ scaleAutoBtn.type='button';
+ scaleAutoBtn.className='eq-scale-btn';
+ scaleAutoBtn.dataset.eqScale='auto';
+ scaleAutoBtn.setAttribute('aria-pressed','true');
+ scaleAutoBtn.textContent=t('config.eq.scaleAuto');
  const scale15Btn=document.createElement('button');
  scale15Btn.type='button';
  scale15Btn.className='eq-scale-btn';
  scale15Btn.dataset.eqScale='15';
- scale15Btn.setAttribute('aria-pressed','true');
+ scale15Btn.setAttribute('aria-pressed','false');
  scale15Btn.textContent=t('config.eq.scale15');
  const scale24Btn=document.createElement('button');
  scale24Btn.type='button';
@@ -1788,6 +1802,11 @@ function renderParametricEq(channelLabels){
  scale24Btn.dataset.eqScale='24';
  scale24Btn.setAttribute('aria-pressed','false');
  scale24Btn.textContent=t('config.eq.scale24');
+ const scaleButtons=[scaleAutoBtn,scale15Btn,scale24Btn];
+ scaleAutoBtn.addEventListener('click',()=>{
+  eqGraphScaleMode='auto';
+  drawGraph();
+ });
  scale15Btn.addEventListener('click',()=>{
   eqGraphScaleMode='15';
   drawGraph();
@@ -1796,10 +1815,39 @@ function renderParametricEq(channelLabels){
   eqGraphScaleMode='24';
   drawGraph();
  });
- scaleGroup.append(scale15Btn,scale24Btn);
+ scaleGroup.append(scaleAutoBtn,scale15Btn,scale24Btn);
  graphHeader.append(legendEl,scaleGroup);
  const svg=svgEl('svg',{class:'eq-graph-svg',viewBox:'0 0 920 240',role:'img','aria-label':t('config.eq.graphAria')});
- graphWrap.append(graphHeader,svg);
+ const scaleNotice=document.createElement('div');
+ scaleNotice.className='eq-scale-notice';
+ scaleNotice.dataset.eqScaleNotice='true';
+ scaleNotice.hidden=true;
+ const scaleNoticeText=document.createElement('span');
+ scaleNoticeText.className='eq-scale-notice-text';
+ scaleNoticeText.textContent=t('config.eq.scaleNoticeClipped');
+ const scaleNoticeActions=document.createElement('div');
+ scaleNoticeActions.className='eq-scale-notice-actions';
+ const scaleNotice24Btn=document.createElement('button');
+ scaleNotice24Btn.type='button';
+ scaleNotice24Btn.className='eq-scale-notice-btn';
+ scaleNotice24Btn.dataset.eqScaleAction='24';
+ scaleNotice24Btn.textContent=t('config.eq.scaleNoticeSwitch24');
+ scaleNotice24Btn.addEventListener('click',()=>{
+  eqGraphScaleMode='24';
+  drawGraph();
+ });
+ const scaleNoticeAutoBtn=document.createElement('button');
+ scaleNoticeAutoBtn.type='button';
+ scaleNoticeAutoBtn.className='eq-scale-notice-btn';
+ scaleNoticeAutoBtn.dataset.eqScaleAction='auto';
+ scaleNoticeAutoBtn.textContent=t('config.eq.scaleNoticeSwitchAuto');
+ scaleNoticeAutoBtn.addEventListener('click',()=>{
+  eqGraphScaleMode='auto';
+  drawGraph();
+ });
+ scaleNoticeActions.append(scaleNotice24Btn,scaleNoticeAutoBtn);
+ scaleNotice.append(scaleNoticeText,scaleNoticeActions);
+ graphWrap.append(graphHeader,svg,scaleNotice);
  eqBody.append(graphWrap);
 
  // Band table container
@@ -1811,7 +1859,13 @@ function renderParametricEq(channelLabels){
  const statusEl=document.createElement('p');
  statusEl.className='eq-status';
  statusEl.id='eqStatusText';
- eqBody.append(statusEl);
+ const eqLiveStatusEl=document.createElement('span');
+ eqLiveStatusEl.id='eqLiveStatus';
+ eqLiveStatusEl.className='sr-only';
+ eqLiveStatusEl.dataset.eqLiveStatus='true';
+ eqLiveStatusEl.setAttribute('role','status');
+ eqLiveStatusEl.setAttribute('aria-live','polite');
+ eqBody.append(statusEl,eqLiveStatusEl);
 
  const svgViewW=920,svgViewH=240;
  const plotX0=48,plotX1=900,plotW=plotX1-plotX0;
@@ -1819,6 +1873,26 @@ function renderParametricEq(channelLabels){
  const logMin=Math.log10(20),logMax=Math.log10(20000);
  let activeScaleDb=15;
  let activeDragBandIndex=null;
+ let activeKeyboardBandIndex=null;
+ let pendingFocusBandIndex=null;
+ let restoringHandleFocus=false;
+ function syncBandInputsFromGraph(idx,target,{updateFreq=true,updateGain=true}={}){
+  const fInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
+  const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
+  if(updateFreq&&fInput){
+   fInput.value=String(target.frequencyHz);
+   if(!fInput.disabled){
+    try{validateEqNumber('frequencyHz',fInput.value);clearFieldError(fInput);}catch{}
+   }
+  }
+  if(updateGain&&gInput){
+   gInput.value=String(target.gainDb);
+   if(!gInput.disabled){
+    try{validateEqNumber('gainDb',gInput.value);clearFieldError(gInput);}catch{}
+   }
+  }
+  syncScopeErrorIndicators();
+ }
  const freqToX=hz=>plotX0+plotW*((Math.log10(Math.min(20000,Math.max(20,hz)))-logMin)/(logMax-logMin));
  const xToFreq=x=>20*10**(((Math.min(plotX1,Math.max(plotX0,x))-plotX0)/plotW)*(logMax-logMin));
  const dbToY=(db,scaleDb=activeScaleDb)=>plotMidY-(Math.min(scaleDb,Math.max(-scaleDb,db))/scaleDb)*plotHalfH;
@@ -1889,11 +1963,23 @@ function renderParametricEq(channelLabels){
   const effectiveSamples=[];
   const channelSamples=[];
   let exceeds14Db=Math.abs(curPreamp)>14;
+  let clipTop=curPreamp>15;
+  let clipBottom=curPreamp<-15;
   for(const band of effectiveBands){
    if(!band||band.enabled===false)continue;
-   if(eqBandUsesGain(band.type)&&Math.abs(Number(band.gainDb)||0)>14){
-    exceeds14Db=true;
-    break;
+   if(eqBandUsesGain(band.type)){
+    const gDb=Number(band.gainDb)||0;
+    if(Math.abs(gDb)>14)exceeds14Db=true;
+    if(gDb>15)clipTop=true;
+    if(gDb<-15)clipBottom=true;
+   }
+  }
+  for(const band of bands){
+   if(!band||band.enabled===false||!eqBandUsesGain(band.type))continue;
+   const gDb=Number(band.gainDb);
+   if(Number.isFinite(gDb)){
+    if(gDb>15)clipTop=true;
+    if(gDb<-15)clipBottom=true;
    }
   }
   for(let i=0;i<=steps;i++){
@@ -1901,17 +1987,45 @@ function renderParametricEq(channelLabels){
    const effDb=evaluateEqMagnitudeDb(effectiveBands,hz,curPreamp,sr);
    effectiveSamples.push([hz,effDb]);
    if(Math.abs(effDb)>14)exceeds14Db=true;
+   if(effDb>15)clipTop=true;
+   if(effDb<-15)clipBottom=true;
    if(isChannelScope){
     const chDb=evaluateEqMagnitudeDb(bands,hz,0,sr);
     channelSamples.push([hz,chDb]);
     if(Math.abs(chDb)>14)exceeds14Db=true;
+    if(chDb>15)clipTop=true;
+    if(chDb<-15)clipBottom=true;
    }
   }
 
   activeScaleDb=eqGraphScaleMode==='24'?24:(eqGraphScaleMode==='15'?15:(exceeds14Db?24:15));
-  scale15Btn.setAttribute('aria-pressed',String(activeScaleDb===15));
-  scale24Btn.setAttribute('aria-pressed',String(activeScaleDb===24));
+  scaleAutoBtn.textContent=t('config.eq.scaleAuto');
+  syncToggleGroup(scaleButtons,button=>button.dataset.eqScale===eqGraphScaleMode);
   svg.setAttribute('data-scale-db',String(activeScaleDb));
+  svg.setAttribute('data-scale-mode',eqGraphScaleMode);
+  const manualClipTop=eqGraphScaleMode==='15'&&clipTop;
+  const manualClipBottom=eqGraphScaleMode==='15'&&clipBottom;
+  const hasManualClip=manualClipTop||manualClipBottom;
+  if(hasManualClip){
+   svg.setAttribute('data-off-scale',manualClipTop&&manualClipBottom?'both':(manualClipTop?'top':'bottom'));
+  }else{
+   svg.removeAttribute?.('data-off-scale');
+   if(svg.attrs)delete svg.attrs['data-off-scale'];
+  }
+  scaleNotice.hidden=!hasManualClip;
+  scaleNoticeText.textContent=t('config.eq.scaleNoticeClipped');
+  scaleNotice24Btn.textContent=t('config.eq.scaleNoticeSwitch24');
+  scaleNoticeAutoBtn.textContent=t('config.eq.scaleNoticeSwitchAuto');
+
+  let restoreBandIndex=pendingFocusBandIndex;
+  if(restoreBandIndex===null){
+   const activeEl=document.activeElement;
+   const activeIdx=activeEl?.dataset?.bandIndex??activeEl?.getAttribute?.('data-band-index')??activeEl?.attrs?.['data-band-index'];
+   if(activeIdx!==undefined&&activeIdx!==null&&svg.contains?.(activeEl)){
+    restoreBandIndex=Number(activeIdx);
+   }
+  }
+  pendingFocusBandIndex=null;
 
   legendEl.replaceChildren();
   appendLegendItem(
@@ -1934,7 +2048,12 @@ function renderParametricEq(channelLabels){
    'preamp'
   );
 
-  svg.replaceChildren();
+  restoringHandleFocus=restoreBandIndex!==null;
+  try{
+   svg.replaceChildren();
+  }finally{
+   restoringHandleFocus=false;
+  }
 
   const defs=svgEl('defs');
   const grad=svgEl('linearGradient',{id:'eqCurveFill',x1:'0',x2:'0',y1:'0',y2:'1'});
@@ -2008,6 +2127,34 @@ function renderParametricEq(channelLabels){
    svgEl('path',{'data-eq-curve':'effective',d:linePath,fill:'none',stroke:curEq?.enabled?'#57f1db':'#6d8085','stroke-width':'2.2','stroke-linecap':'round'})
   );
 
+  // Off-scale clipping indicators when manual ±15 dB scale clips response, preamp, or handles
+  if(manualClipTop){
+   const topG=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':'top','pointer-events':'none'});
+   topG.append(
+    svgEl('line',{x1:plotX0,x2:plotX1,y1:plotY0,y2:plotY0,stroke:'#f6c96b','stroke-width':'2','stroke-dasharray':'4 3'}),
+    svgEl('rect',{x:(plotX1-76).toFixed(1),y:(plotY0+3).toFixed(1),width:'74',height:'18',rx:'4',fill:'#171c1f',stroke:'#f6c96b','stroke-width':'1'}),
+    (()=>{
+     const txt=svgEl('text',{x:(plotX1-39).toFixed(1),y:(plotY0+15.5).toFixed(1),fill:'#f6c96b','font-size':'10','font-family':'Consolas, monospace','font-weight':'600','text-anchor':'middle'});
+     txt.textContent=`▲ ${t('config.eq.offScaleTop')}`;
+     return txt;
+    })()
+   );
+   svg.append(topG);
+  }
+  if(manualClipBottom){
+   const botG=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':'bottom','pointer-events':'none'});
+   botG.append(
+    svgEl('line',{x1:plotX0,x2:plotX1,y1:plotY1,y2:plotY1,stroke:'#f6c96b','stroke-width':'2','stroke-dasharray':'4 3'}),
+    svgEl('rect',{x:(plotX1-76).toFixed(1),y:(plotY1-21).toFixed(1),width:'74',height:'18',rx:'4',fill:'#171c1f',stroke:'#f6c96b','stroke-width':'1'}),
+    (()=>{
+     const txt=svgEl('text',{x:(plotX1-39).toFixed(1),y:(plotY1-8.5).toFixed(1),fill:'#f6c96b','font-size':'10','font-family':'Consolas, monospace','font-weight':'600','text-anchor':'middle'});
+     txt.textContent=`▼ ${t('config.eq.offScaleBottom')}`;
+     return txt;
+    })()
+   );
+   svg.append(botG);
+  }
+
   // Vertical connector stems from each handle to the effective composite curve
   const stemGroup=svgEl('g',{class:'eq-band-stems',stroke:'#bacac5','stroke-dasharray':'2 3','stroke-width':'1'});
   const handleMeta=bands.map((band,idx)=>{
@@ -2019,6 +2166,7 @@ function renderParametricEq(channelLabels){
     ||!Number.isFinite(Number(band.gainDb))||Number(band.gainDb)<EQ_BOUNDS.gainDb.min||Number(band.gainDb)>EQ_BOUNDS.gainDb.max
     ||!Number.isFinite(Number(band.q))||Number(band.q)<EQ_BOUNDS.q.min||Number(band.q)>EQ_BOUNDS.q.max;
    const handleDb=usesGain?(Number.isFinite(Number(band.gainDb))?Number(band.gainDb):0):0;
+   const handleOffScale=eqGraphScaleMode==='15'&&usesGain&&band.enabled!==false?(handleDb>15?'top':(handleDb<-15?'bottom':null)):null;
    const hx=freqToX(safeFreq);
    const hy=dbToY(handleDb);
    const curveY=dbToY(evaluateEqMagnitudeDb(effectiveBands,clampedFreq,curPreamp,sr));
@@ -2033,19 +2181,31 @@ function renderParametricEq(channelLabels){
      'stroke-opacity':band.enabled!==false?'0.7':'0.35'
     }));
    }
-   return {band,idx,usesGain,bandOutOfRange,hx,hy};
+   return {band,idx,usesGain,bandOutOfRange,safeFreq,clampedFreq,handleDb,handleOffScale,hx,hy};
   });
   svg.append(stemGroup);
 
   // Band handles anchored to individual gain (or 0 dB for non-gain filters)
-  handleMeta.forEach(({band,idx,usesGain,bandOutOfRange,hx,hy})=>{
-   const isActive=activeDragBandIndex===idx;
-   const g=svgEl('g',{
+  handleMeta.forEach(({band,idx,usesGain,bandOutOfRange,safeFreq,clampedFreq,handleDb,handleOffScale,hx,hy})=>{
+   const isActive=activeDragBandIndex===idx||activeKeyboardBandIndex===idx;
+   const valueText=usesGain
+    ?t('config.eq.handleValueGain',{freq:formatEqFreq(safeFreq),gain:formatSignedDb(handleDb)})
+    :t('config.eq.handleValueNoGain',{freq:formatEqFreq(safeFreq)});
+   const handleAttrs={
     class:usesGain?'eq-band-handle':'eq-band-handle eq-band-handle-nogain',
     transform:`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`,
     'data-band-index':String(idx),
-    'data-band-uses-gain':String(usesGain)
-   });
+    'data-band-uses-gain':String(usesGain),
+    tabindex:'0',
+    role:'slider',
+    'aria-label':t('config.eq.handleAria',{index:idx+1,type:band.type}),
+    'aria-valuetext':valueText,
+    'aria-valuemin':String(EQ_BOUNDS.frequencyHz.min),
+    'aria-valuemax':String(EQ_BOUNDS.frequencyHz.max),
+    'aria-valuenow':String(Math.round(clampedFreq*10)/10)
+   };
+   if(handleOffScale)handleAttrs['data-off-scale']=handleOffScale;
+   const g=svgEl('g',handleAttrs);
    if(isActive){
     g.append(svgEl('circle',{r:'13',fill:'#2dd4bf','fill-opacity':'0.2'}));
    }
@@ -2054,12 +2214,12 @@ function renderParametricEq(channelLabels){
      svgEl('circle',{
       r:'10',
       fill:(!bandOutOfRange&&isActive)?'#2dd4bf':'#181c1f',
-      stroke:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#4fdbc8':'#6d8085')),
+      stroke:bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(isActive?'#57f1db':(band.enabled!==false?'#4fdbc8':'#6d8085'))),
       'stroke-width':isActive?'2':'1.5'
      }),
      (()=>{
       const tEl=svgEl('text',{
-       fill:bandOutOfRange?'#ffb4ab':(isActive?'#00201c':(band.enabled!==false?'#e0e3e7':'#8fa4aa')),
+       fill:bandOutOfRange?'#ffb4ab':(isActive?'#00201c':(handleOffScale?'#f6c96b':(band.enabled!==false?'#e0e3e7':'#8fa4aa'))),
        'font-size':'11',
        'font-family':'Consolas, monospace',
        'font-weight':isActive?'700':'600',
@@ -2124,18 +2284,16 @@ function renderParametricEq(channelLabels){
       const nextFreq=Math.round(xToFreq(anchorFreqX+dx)*10)/10;
       target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
      }
-     if(eqBandUsesGain(target.type)){
+     const bandUsesGain=eqBandUsesGain(target.type);
+     if(bandUsesGain){
       const pointerDb=yToDb(pt.y,activeScaleDb);
       const nextGain=Math.round(Math.min(24,Math.max(-24,anchorGainDb+(pointerDb-anchorPointerDb)))*10)/10;
       target.gainDb=nextGain;
      }
-     const fInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
-     const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
-     if(fInput)fInput.value=String(target.frequencyHz);
-     if(gInput)gInput.value=String(target.gainDb);
+     syncBandInputsFromGraph(idx,target,{updateFreq:true,updateGain:bandUsesGain});
      const prevScale=activeScaleDb;
      drawGraph();
-     if(activeScaleDb!==prevScale&&eqBandUsesGain(target.type)){
+     if(activeScaleDb!==prevScale&&bandUsesGain){
       anchorGainDb=target.gainDb;
       anchorPointerDb=yToDb(pt.y,activeScaleDb);
      }
@@ -2152,6 +2310,7 @@ function renderParametricEq(channelLabels){
       try{svg.releasePointerCapture(pointerId);}catch{}
      }
      activeDragBandIndex=null;
+     syncScopeErrorIndicators();
      drawGraph();
      updateActionButtons();
     };
@@ -2160,8 +2319,119 @@ function renderParametricEq(channelLabels){
     window.addEventListener?.('pointercancel',finishDrag);
     svg.addEventListener?.('lostpointercapture',finishDrag);
    });
+   g.addEventListener('keydown',event=>{
+    const key=event?.key;
+    if(key!=='ArrowLeft'&&key!=='ArrowRight'&&key!=='ArrowUp'&&key!=='ArrowDown')return;
+    event.preventDefault?.();
+    const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+    if(!target)return;
+    const bandUsesGain=eqBandUsesGain(target.type);
+    const fine=Boolean(event.shiftKey);
+    const isHorizontal=key==='ArrowLeft'||key==='ArrowRight';
+    if(isHorizontal){
+     const curFreq=Number.isFinite(Number(target.frequencyHz))
+      ?Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,Number(target.frequencyHz)))
+      :1000;
+     const deltaLog=(key==='ArrowRight'?1:-1)*(fine?0.004:0.02);
+     let nextFreq=Math.round((curFreq*(10**deltaLog))*10)/10;
+     if(key==='ArrowRight'&&nextFreq<=curFreq&&curFreq<EQ_BOUNDS.frequencyHz.max){
+      nextFreq=Math.round((curFreq+0.1)*10)/10;
+     }else if(key==='ArrowLeft'&&nextFreq>=curFreq&&curFreq>EQ_BOUNDS.frequencyHz.min){
+      nextFreq=Math.round((curFreq-0.1)*10)/10;
+     }
+     target.frequencyHz=Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,nextFreq));
+    }else if(bandUsesGain){
+     const curGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
+     const deltaDb=(key==='ArrowUp'?1:-1)*(fine?0.1:0.5);
+     target.gainDb=Math.round(Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,curGain+deltaDb))*10)/10;
+    }else{
+     return;
+    }
+    syncBandInputsFromGraph(idx,target,{updateFreq:isHorizontal,updateGain:!isHorizontal&&bandUsesGain});
+    activeKeyboardBandIndex=idx;
+    pendingFocusBandIndex=idx;
+    drawGraph();
+    markDirty();
+    updateActionButtons();
+    if(bandUsesGain){
+     announceStatus(eqLiveStatusEl,'config.eq.handleAnnounceGain',{
+      index:idx+1,
+      freq:formatEqFreq(target.frequencyHz),
+      gain:formatSignedDb(target.gainDb)
+     });
+    }else{
+     announceStatus(eqLiveStatusEl,'config.eq.handleAnnounceNoGain',{
+      index:idx+1,
+      type:target.type,
+      freq:formatEqFreq(target.frequencyHz)
+     });
+    }
+   });
+   g.addEventListener('blur',()=>{
+    if(restoringHandleFocus)return;
+    if(activeKeyboardBandIndex===idx){
+     activeKeyboardBandIndex=null;
+     drawGraph();
+    }
+   });
    svg.append(g);
   });
+
+  // Live frequency & gain readout pill during pointer drag or keyboard adjustment
+  const activeReadoutBandIndex=activeDragBandIndex!==null?activeDragBandIndex:activeKeyboardBandIndex;
+  const activeMeta=activeReadoutBandIndex!==null?handleMeta[activeReadoutBandIndex]:null;
+  if(activeMeta){
+   const readoutText=activeMeta.usesGain
+    ?t('config.eq.readoutGain',{index:activeMeta.idx+1,freq:formatEqFreq(activeMeta.safeFreq),gain:formatSignedDb(activeMeta.handleDb)})
+    :t('config.eq.readoutNoGain',{index:activeMeta.idx+1,type:activeMeta.band.type,freq:formatEqFreq(activeMeta.safeFreq)});
+   const pillH=22;
+   const pillW=Math.max(116,Math.min(220,Math.round(readoutText.length*6.8+18)));
+   const preferredY=activeMeta.hy-14-pillH>=plotY0+2?activeMeta.hy-14-pillH:activeMeta.hy+14;
+   const pillX=Math.min(plotX1-pillW-2,Math.max(plotX0+2,activeMeta.hx-pillW/2));
+   const pillY=Math.min(plotY1-pillH-2,Math.max(plotY0+2,preferredY));
+   const readoutG=svgEl('g',{
+    class:'eq-drag-readout',
+    'data-eq-readout':'true',
+    'data-band-index':String(activeMeta.idx),
+    'pointer-events':'none'
+   });
+   readoutG.append(
+    svgEl('rect',{
+     x:pillX.toFixed(1),
+     y:pillY.toFixed(1),
+     width:String(pillW),
+     height:String(pillH),
+     rx:'4',
+     fill:'#171c1f',
+     stroke:'#4fd1a5',
+     'stroke-width':'1.2'
+    }),
+    (()=>{
+     const txt=svgEl('text',{
+      x:(pillX+pillW/2).toFixed(1),
+      y:(pillY+14.5).toFixed(1),
+      fill:'#e0e3e7',
+      'font-size':'11',
+      'font-family':'Consolas, monospace',
+      'font-weight':'600',
+      'text-anchor':'middle'
+     });
+     txt.textContent=readoutText;
+     return txt;
+    })()
+   );
+   svg.append(readoutG);
+  }
+
+  if(restoreBandIndex!==null&&Number.isInteger(restoreBandIndex)){
+   const nextHandle=Array.from(svg.querySelectorAll('.eq-band-handle')).find(
+    el=>(el.getAttribute?.('data-band-index')??el.attrs?.['data-band-index'])===String(restoreBandIndex)
+   );
+   if(nextHandle){
+    restoringHandleFocus=true;
+    try{nextHandle.focus?.();}finally{restoringHandleFocus=false;}
+   }
+  }
 
   const activeCount=bands.filter(b=>b.enabled!==false).length;
   statusEl.textContent=t('config.eq.statusSummary',{count:activeCount,scope:scopeDisplayLabel(eqScope)});
@@ -2169,6 +2439,9 @@ function renderParametricEq(channelLabels){
  }
 
  function renderBandTable(){
+  activeDragBandIndex=null;
+  activeKeyboardBandIndex=null;
+  pendingFocusBandIndex=null;
   tableWrap.replaceChildren();
   const curEq=working.outputProcessing?.eq??null;
   const bands=getEqBandsForScope(curEq,eqScope,false);
@@ -2314,9 +2587,16 @@ function renderParametricEq(channelLabels){
     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
     if(target){
      target.type=sel.value;
-     gainIn.disabled=!usesGain(target.type);
-     if(!usesGain(target.type)){target.gainDb=0;gainIn.value='0';}
+     clearFieldError(sel);
+     const bandUsesGain=usesGain(target.type);
+     gainIn.disabled=!bandUsesGain;
+     if(!bandUsesGain){
+      target.gainDb=0;
+      gainIn.value='0';
+      clearFieldError(gainIn);
+     }
     }
+    syncScopeErrorIndicators();
     drawGraph();markDirty();updateActionButtons();
    });
    const bindNum=(input,prop)=>{
