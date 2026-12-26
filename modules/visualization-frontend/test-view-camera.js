@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
+import {createViewProjector,projectViewPoint,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 
 const start={yaw:.72,tilt:.38,zoom:1.1,toiletHeight:.27};
 assert(dragView(start,50,0).yaw<start.yaw,'right drag reverses yaw');
@@ -85,4 +85,28 @@ assert(zoomOutMinus.zoom<start.zoom&&zoomOutMinus.zoom===zoomOutUnderscore.zoom,
 assert.equal(keyboardZoomView({zoom:1.8},'+').zoom,1.8,'zoom in clamps at 1.8');
 assert.equal(keyboardZoomView({zoom:.05},'-').zoom,.05,'zoom out clamps at 0.05');
 assert.equal(keyboardZoomView(start,'0'),null,'non-zoom key returns null from keyboardZoomView');
+// Frame-scoped projector matches projectViewPoint within floating-point tolerance across angles, zoom levels, and aspects.
+const samplePoints=[[0,0,0],[1,0,0],[-1.5,.75,-2.2],[.4,-1.1,1.8],[2.5,1.2,-3.4],[-.05,-.02,.03]];
+const out=[0,0,0],xyzOut=[0,0,0];
+for(const yaw of [-Math.PI,-1.1,-.28,0,.72,Math.PI/2,Math.PI]){
+  for(const tilt of [-Math.PI/2,-.45,0,.36,Math.PI/2]){
+    for(const zoom of [.05,.5,1,1.8]){
+      for(const aspect of [.05,.75,1,1.5,16/9]){
+        const view={yaw,tilt,zoom};
+        const project=createViewProjector(view,aspect);
+        for(const p of samplePoints){
+          const expected=projectViewPoint(p,view,aspect);
+          const actual=project(p);
+          project.into(p,out);
+          project.xyz(p[0],p[1],p[2],xyzOut);
+          for(let i=0;i<3;i++){
+            assert(Math.abs(actual[i]-expected[i])<1e-12,`createViewProjector(p)[${i}] matches projectViewPoint`);
+            assert(Math.abs(out[i]-expected[i])<1e-12,`createViewProjector.into(p,out)[${i}] matches projectViewPoint`);
+            assert(Math.abs(xyzOut[i]-expected[i])<1e-12,`createViewProjector.xyz(...)[${i}] matches projectViewPoint`);
+          }
+        }
+      }
+    }
+  }
+}
 console.log('view camera tests passed');
