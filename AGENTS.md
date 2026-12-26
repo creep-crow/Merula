@@ -42,8 +42,9 @@ pre-commit run --hook-stage manual --all-files
 
 ## Fast Static Checks (Linux CI: `.github/workflows/lint.yml`)
 
-Every push and pull request to `main` or `alphadev` runs these strict check-only
-commands on `ubuntu-latest`:
+Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
+push and manual dispatch of `.github/workflows/windows-release.yml` via
+`workflow_call`—runs these strict check-only commands on `ubuntu-latest`:
 
 ```bash
 ruff check tools modules
@@ -66,7 +67,7 @@ To auto-format first-party Python files locally before committing:
 ruff format tools modules
 ```
 
-## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`)
+## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`, `.github/workflows/windows-release.yml`)
 
 After bootstrapping pinned toolchains with `./tools/ci/Prepare-Windows.ps1 -Stage All`,
 Windows CI runs strict check-only native linting via `./tools/ci/Lint-Windows.ps1`:
