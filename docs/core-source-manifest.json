@@ -1096,7 +1096,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "9b42a4044a50f4fb3113d9c70f822806d89a8377ddd739b9f678b201732c64c3"
+      "sha256": "85624bdc9ea049f6a22e0df6009fc09b029d52dc02c5c3b14b091b87833078d1"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -4812,7 +4812,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "82512c2a5d1c7fb76730522ae53901bb052e84ac44e1041df229c02c0e48bf0b"
+      "sha256": "6edbebafad2045a3e140708a2c5b0254130e28059a30d91f7fb1b079e210196f"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4971,8 +4971,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "74dea255dfb86573d5f92ba179c798bbba4cce7fc841198aee3a93133a3d5210",
-      "bytes": 134539
+      "sha256": "067b27c3b68139aac677f291aac12172b2d765660d507beeaca9d323d7fceb70",
+      "bytes": 136647
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
