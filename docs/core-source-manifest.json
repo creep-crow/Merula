@@ -1090,7 +1090,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "15241443615ff705d4f0b70ee5ef376422a409295b0ab20b111289a7fb430be8"
+      "sha256": "700472f125fec3f55baa80581433e75b208c1cd2188fbc7df5fd0dbec0e636e1"
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -1150,15 +1150,15 @@
       "path": "modules/croksor/src/output/output_pool/aoip.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/aoip.rs",
       "sourceSha256": "2a262b48b6942ea29ca01a87a2b938faa0d4f2a8f21d4d48bc84653e45d2510e",
-      "sha256": "bd76d8efad346d88564de5f0e4da951e9bf634fd885514d4e56d893e6ed1d1f1",
+      "sha256": "0a002165eed4d143e055a55d281727e465eb9e39d167766c2914b02964f1dd33",
       "bytes": 41291
     },
     {
       "path": "modules/croksor/src/output/output_pool/aoip_source.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/aoip_source.rs",
       "sourceSha256": "fe295c73fb30ea3d96450aa7fa31787affee072e0b5ddc729c6fcf41fe73f2fb",
-      "sha256": "1e8b37d98ccb865b1b20660b758ac482c4b3151144be32163be34a174cab65c1",
-      "bytes": 185120
+      "sha256": "b52bce2a304400c601cdf4817956861d990a66ff49ef6cdc113d1650ced67902",
+      "bytes": 189555
     },
     {
       "path": "modules/croksor/src/output/output_pool/network.rs",
@@ -2120,7 +2120,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/flows_tx.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/flows_tx.rs",
       "sourceSha256": "bf6f9e58164b02413e1d5014c828177bc5624c4b3cbfaea1c2af568a32b39b4b",
-      "sha256": "f862012236c6e12379b23dfa0995c38f2b05a5deae8c3b60bf87c6d8fd4198bb",
+      "sha256": "789821805c1edc54267655f7b21159e1629675d9fdc993e96c25658fa85fc8cc",
       "bytes": 57933
     },
     {
@@ -2139,7 +2139,7 @@
       "path": "modules/inferno-windows/inferno_aoip/src/device_server/mod.rs",
       "sourcePath": "modules/inferno-windows/inferno_aoip/src/device_server/mod.rs",
       "sourceSha256": "55c2558b1c400cd1026703036286ad831d449056c2803802a1a0d567a4b153ee",
-      "sha256": "88d71d7e03814446d127e1113a4f6dcfd499d2f8ebfa294f24895abf89df98e2",
+      "sha256": "a6ceb08dea0b850e0e9f4bdd17cf883f438f12d496ecc67a521cdb0ad2f5b902",
       "bytes": 17256
     },
     {
@@ -4794,7 +4794,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "fdcd5d8b2b0774edc38c0746e62e59d1edc565faacfd8f0e6313864abd0f06b7"
+      "sha256": "5c57074b7557c83984a49edaab2001671fd936d579a4b8ae627e104d515caa3a"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4806,7 +4806,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "8c7f598364a25141f5bf17c96b4127c71c12896299d45b1d1c2be504bbc70b7e"
+      "sha256": "cf51aeabe3ad764707b5749ca91630166c19d9ec3c4b2b1ba09f71cd9883d869"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4830,7 +4830,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "0e20c6c879c428ac95867237de056009db22c3e163573c339460c5da3cdb838e"
+      "sha256": "1a5ec364af84760badde8d60d8df4ea4306f62bf0a6ec2911cc79c9c816c8e2a"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4965,7 +4965,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "64aae50948d1f98feff93cfe0487f06f263f59f38bfefdef4470bdf9f026600f",
+      "sha256": "7a3fe4f2fec13c5d0b85bb5e31d373be673fa0cd9bd6d20df92768e952f2468f",
       "bytes": 65691
     },
     {
