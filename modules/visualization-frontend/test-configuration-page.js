@@ -1394,16 +1394,29 @@ try{
  const [lastX,lastY]=lastCoord.split(',').map(Number);
  assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
  assert.ok(Math.abs(lastY-179.4)<=0.2,`20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB on ±24 dB scale => y~179.4, got ${lastY})`);
- // Locking ±15 dB clamps the -16.01 dB point to the bottom border (y=212).
+ // Locking ±15 dB clamps the -16.01 dB point to the bottom border (y=212) and shows off-scale feedback until Auto or ±24 dB is selected.
+ const scaleAutoBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='auto');
  const scale15Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='15');
  const scale24Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='24');
- assert.equal(scale24Btn.attrs['aria-pressed'],'true');
+ assert.ok(scaleAutoBtn,'Auto scale button renders alongside ±15 dB and ±24 dB');
+ assert.equal(scaleAutoBtn.attrs['aria-pressed'],'true');
+ assert.equal(scale15Btn.attrs['aria-pressed'],'false');
+ assert.equal(scale24Btn.attrs['aria-pressed'],'false');
  scale15Btn.listeners.click();
  assert.equal(eqSvg.attrs['data-scale-db'],'15','Explicit ±15 dB lock overrides auto-expansion');
+ assert.equal(scaleAutoBtn.attrs['aria-pressed'],'false');
  assert.equal(scale15Btn.attrs['aria-pressed'],'true');
+ assert.equal(eqSvg.attrs['data-off-scale'],'bottom','Manual ±15 dB flags bottom off-scale clipping');
+ assert.ok(eqSvg.querySelector('[data-eq-off-scale="bottom"]'),'Bottom off-scale indicator renders in SVG');
+ const scaleNoticeEl=element('fields').querySelector('[data-eq-scale-notice="true"]');
+ assert.ok(scaleNoticeEl&&scaleNoticeEl.hidden===false,'Compact off-scale notice becomes visible when ±15 dB clips');
  const lockedPath=eqSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
  const [,lockedLastY]=lockedPath.attrs.d.trim().split(/\s+/).at(-1).split(',').map(Number);
  assert.equal(lockedLastY,212,'Explicit ±15 dB lock clamps -16.01 dB to bottom border y=212');
+ scaleAutoBtn.listeners.click();
+ assert.equal(scaleAutoBtn.attrs['aria-pressed'],'true','Clicking Auto restores auto scale mode');
+ assert.equal(eqSvg.attrs['data-scale-db'],'24','Auto restores ±24 dB when response exceeds ±14 dB');
+ assert.equal(scaleNoticeEl.hidden,true,'Auto hides off-scale clipping notice');
  // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
@@ -1569,7 +1582,8 @@ try{
    const scaleBtn=val=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale===String(val));
    const legendItems=()=>element('fields').querySelectorAll('.eq-legend-item');
    assert.equal(graphSvg().attrs['data-scale-db'],'15','Graph defaults to ±15 dB within ±14 dB range');
-   assert.equal(scaleBtn(15).attrs['aria-pressed'],'true');
+   assert.equal(scaleBtn('auto').attrs['aria-pressed'],'true');
+   assert.equal(scaleBtn(15).attrs['aria-pressed'],'false');
    assert.equal(scaleBtn(24).attrs['aria-pressed'],'false');
    const yLabelTexts15=graphSvg().querySelectorAll('text').map(n=>n.textContent);
    assert.ok(yLabelTexts15.includes('+15')&&yLabelTexts15.includes('-15')&&!yLabelTexts15.includes('+24'),'±15 dB gridlines render ±15, ±10, ±5, 0');
@@ -1777,6 +1791,153 @@ try{
    eqScopeBtn('L').listeners.click();
    const zhLegendText=legendItems().map(i=>i.querySelectorAll('span')[1].textContent);
    assert.deepEqual(zhLegendText,['生效曲线（全局 + L + 前置增益）','L 声道频段','前置增益 (-6.0 dB)'],'ZH per-channel legend renders localized labels');
+   assert.equal(scaleBtn('auto').textContent,'自动','ZH Auto scale button renders localized label');
+   setLanguage('en');
+
+   // 10. Off-scale top+bottom indicators during manual ±15 dB scaling and one-click notice actions (±24 dB & Auto).
+   const gainIn0=element('fields').querySelector('[data-eq-row="0"][data-eq-prop="gainDb"]');
+   const gainIn2=element('fields').querySelector('[data-eq-row="2"][data-eq-prop="gainDb"]');
+   gainIn0.value='18';gainIn0.listeners.input();
+   gainIn2.value='-18';gainIn2.listeners.input();
+   scaleBtn(15).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'15');
+   assert.equal(lSvg.attrs['data-off-scale'],'both','Top and bottom clipping detected together');
+   assert.ok(lSvg.querySelector('[data-eq-off-scale="top"]'),'Top off-scale SVG indicator renders');
+   assert.ok(lSvg.querySelector('[data-eq-off-scale="bottom"]'),'Bottom off-scale SVG indicator renders');
+   const notice=element('fields').querySelector('[data-eq-scale-notice="true"]');
+   assert.ok(notice&&notice.hidden===false,'Off-scale notice is visible');
+   notice.querySelector('[data-eq-scale-action="24"]').listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'24','Notice ±24 dB button switches scale to ±24 dB');
+   assert.equal(scaleBtn(24).attrs['aria-pressed'],'true');
+   assert.equal(notice.hidden,true,'Notice hides after switching to ±24 dB');
+   scaleBtn(15).listeners.click();
+   assert.equal(notice.hidden,false,'Re-selecting ±15 dB re-shows off-scale notice');
+   notice.querySelector('[data-eq-scale-action="auto"]').listeners.click();
+   assert.equal(scaleBtn('auto').attrs['aria-pressed'],'true','Notice Auto button restores auto mode');
+   assert.equal(lSvg.attrs['data-scale-db'],'24','Auto selects ±24 dB for ±18 dB bands');
+   assert.equal(notice.hidden,true,'Notice hides in Auto mode');
+   gainIn0.value='3';gainIn0.listeners.input();
+   gainIn2.value='-5';gainIn2.listeners.input();
+
+   // 11. Live drag readout pill stays inside plot bounds (plotX0..plotX1, plotY0..plotY1) and clears on pointerup.
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:920,height:240});
+   const dragHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [dh0X,dh0Y]=parseTransform(dragHandle0);
+   dragHandle0.listeners.pointerdown({clientX:dh0X,clientY:dh0Y,pointerId:20,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:48,clientY:16});
+   const readoutDuringDrag=lSvg.querySelector('[data-eq-readout="true"]');
+   assert.ok(readoutDuringDrag,'Live readout pill renders during pointer drag');
+   const readoutRect=readoutDuringDrag.querySelector('rect');
+   const rx=Number(readoutRect.attrs.x),ry=Number(readoutRect.attrs.y),rw=Number(readoutRect.attrs.width),rh=Number(readoutRect.attrs.height);
+   assert.ok(rx>=48&&rx+rw<=900,`Readout pill x [${rx}, ${rx+rw}] stays within plotX0..plotX1 (48..900)`);
+   assert.ok(ry>=16&&ry+rh<=212,`Readout pill y [${ry}, ${ry+rh}] stays within plotY0..plotY1 (16..212)`);
+   assert.ok(readoutDuringDrag.querySelector('text').textContent.includes('dB'),'Readout pill shows gain dB for PK band');
+   dispatchWindow('pointerup',{});
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Live readout pill clears after pointerup');
+
+   // 12. Dragging an invalid frequency or gain back into range clears aria-invalid, hides .eq-band-error-row, and hides .eq-scope-error-dot.
+   freqInput0().value='30000';freqInput0().listeners.input();
+   gainInput0().value='30';gainInput0().listeners.input();
+   const errRow0=element('fields').querySelectorAll('tr').find(r=>r.dataset.eqErrorRow==='0');
+   assert.equal(freqInput0().attrs['aria-invalid'],'true');
+   assert.equal(gainInput0().attrs['aria-invalid'],'true');
+   assert.equal(errRow0.hidden,false);
+   assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,false);
+   const invalidHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [invX,invY]=parseTransform(invalidHandle0);
+   invalidHandle0.listeners.pointerdown({clientX:invX,clientY:invY,pointerId:21,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:invX-120,clientY:114});
+   assert.equal(freqInput0().attrs['aria-invalid'],undefined,'Dragging invalid frequency into range clears aria-invalid');
+   assert.equal(gainInput0().attrs['aria-invalid'],undefined,'Dragging invalid gain into range clears aria-invalid');
+   assert.equal(errRow0.hidden,true,'Dragging invalid band into range hides .eq-band-error-row');
+   assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,true,'Dragging invalid band into range hides .eq-scope-error-dot');
+   dispatchWindow('pointerup',{});
+
+   // 13. Switching an invalid gain band to LP, HP, NO, or AP disables gain, resets to 0, and clears all error indicators.
+   const typeSel0=element('fields').querySelector('[data-eq-row="0"][data-eq-prop="type"]');
+   for(const nonGainType of ['LP','HP','NO','AP']){
+    typeSel0.value='PK';typeSel0.listeners.change();
+    gainInput0().value='30';gainInput0().listeners.input();
+    assert.equal(gainInput0().attrs['aria-invalid'],'true',`Precondition: gain invalid before switching to ${nonGainType}`);
+    assert.equal(errRow0.hidden,false);
+    assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,false);
+    typeSel0.value=nonGainType;typeSel0.listeners.change();
+    assert.equal(gainInput0().disabled,true,`Switching to ${nonGainType} disables gain cell`);
+    assert.equal(gainInput0().value,'0',`Switching to ${nonGainType} resets gain to 0`);
+    assert.equal(gainInput0().attrs['aria-invalid'],undefined,`Switching to ${nonGainType} clears aria-invalid`);
+    assert.equal(errRow0.hidden,true,`Switching to ${nonGainType} hides .eq-band-error-row`);
+    assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,true,`Switching to ${nonGainType} hides .eq-scope-error-dot`);
+   }
+   typeSel0.value='PK';typeSel0.listeners.change();
+   freqInput0().value='1000';freqInput0().listeners.input();
+   gainInput0().value='2';gainInput0().listeners.input();
+
+   // 14. Keyboard handle accessibility: attributes, arrow nudging (+ Shift fine steps), live readout, focus restoration, and announceStatus.
+   const kbHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   assert.equal(kbHandle0.attrs.tabindex,'0','Band handle is keyboard focusable');
+   assert.equal(kbHandle0.attrs.role,'slider','Band handle exposes role="slider"');
+   assert.ok(kbHandle0.attrs['aria-label'].includes('Band 1')&&kbHandle0.attrs['aria-label'].includes('PK'),'Band handle has localized aria-label');
+   assert.ok(kbHandle0.attrs['aria-valuetext'].includes('1 kHz')&&kbHandle0.attrs['aria-valuetext'].includes('+2.0 dB'),'Band handle exposes frequency and gain in aria-valuetext');
+   focusedElement=null;
+   kbHandle0.listeners.keydown({key:'ArrowRight',shiftKey:false,preventDefault(){}});
+   const freqAfterRight=Number(freqInput0().value);
+   assert.ok(freqAfterRight>1000,'ArrowRight increases frequency on log scale');
+   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus is restored to band 0 handle after drawGraph redraw');
+   const kbReadout=lSvg.querySelector('[data-eq-readout="true"]');
+   assert.ok(kbReadout,'Live readout pill renders during keyboard nudging');
+   const liveStatusEl=element('fields').querySelector('[data-eq-live-status="true"]');
+   assert.ok(liveStatusEl&&liveStatusEl.attrs.role==='status'&&liveStatusEl.attrs['aria-live']==='polite','EQ live status region uses role="status" and aria-live="polite"');
+   assert.ok(liveStatusEl.textContent.includes('Band 1'),'Keyboard nudging announces concise update via announceStatus');
+
+   // Shift+ArrowRight applies a smaller fine step than normal ArrowRight.
+   const freqBeforeFine=Number(freqInput0().value);
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowRight',shiftKey:true,preventDefault(){}});
+   const fineDelta=Number(freqInput0().value)-freqBeforeFine;
+   assert.ok(fineDelta>0&&fineDelta<freqAfterRight-1000,'Shift+ArrowRight applies finer log-frequency step');
+
+   // ArrowUp and Shift+ArrowDown adjust gain by +0.5 dB and -0.1 dB.
+   const eqFeedbackSlot=element('fields').querySelector('.eq-feedback');
+   assert.ok(eqFeedbackSlot,'Scoped EQ feedback slot from #126 remains mounted');
+   eqFeedbackSlot.textContent='Saved live';
+   eqFeedbackSlot.dataset.tone='live';
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowUp',shiftKey:false,preventDefault(){}});
+   assert.equal(gainInput0().value,'2.5','ArrowUp increases gain by 0.5 dB');
+   assert.equal(eqFeedbackSlot.textContent,'','Keyboard arrow adjustment clears stale scoped EQ feedback');
+   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus stays on band 0 handle after ArrowUp');
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowDown',shiftKey:true,preventDefault(){}});
+   assert.equal(gainInput0().value,'2.4','Shift+ArrowDown decreases gain by 0.1 dB');
+
+   // Blurring a gain-enabled handle after keyboard edit clears readout & highlight in place without replacing adjacent handle nodes.
+   const handlesBeforeGainBlur=lSvg.querySelectorAll('.eq-band-handle');
+   const activeGainHandle=handlesBeforeGainBlur[0];
+   assert.equal(activeGainHandle.querySelectorAll('circle').length,2,'Active gain handle renders outer halo circle plus main circle');
+   activeGainHandle.listeners.blur();
+   const handlesAfterGainBlur=lSvg.querySelectorAll('.eq-band-handle');
+   assert.equal(handlesAfterGainBlur.length,handlesBeforeGainBlur.length,'Handle count stays unchanged on blur');
+   handlesBeforeGainBlur.forEach((node,index)=>assert.equal(handlesAfterGainBlur[index],node,`Blurring band 0 handle preserves DOM identity of handle ${index}`));
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring gain handle hides keyboard readout pill in place');
+   assert.equal(activeGainHandle.querySelectorAll('circle').length,1,'Blurring gain handle removes active halo circle in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs.fill,'#181c1f','Blurring gain handle restores inactive fill in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs['stroke-width'],'1.5','Blurring gain handle restores inactive stroke-width in place');
+   assert.equal(activeGainHandle.querySelector('text').attrs['font-weight'],'600','Blurring gain handle restores inactive label weight in place');
+
+   // ArrowUp on non-gain AP handle (band 3) does not alter gainDb; ArrowLeft adjusts frequency and updates ZH announcement.
+   const apHandle=lSvg.querySelectorAll('.eq-band-handle')[3];
+   const apFreqBefore=Number(lpFreqInput().value);
+   apHandle.listeners.keydown({key:'ArrowUp',shiftKey:false,preventDefault(){}});
+   assert.equal(lpGainInput().value,'0','ArrowUp does not change gain on non-gain AP band');
+   setLanguage('zh');
+   apHandle.listeners.keydown({key:'ArrowRight',shiftKey:false,preventDefault(){}});
+   assert.ok(Number(lpFreqInput().value)>apFreqBefore,'ArrowRight increases frequency on non-gain AP band');
+   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='3','Focus stays on band 3 handle after ArrowRight');
+   assert.ok(liveStatusEl.textContent.includes('第 4 频段')&&liveStatusEl.textContent.includes('AP'),'ZH keyboard announcement localizes non-gain band update');
+   const handlesBeforeApBlur=lSvg.querySelectorAll('.eq-band-handle');
+   handlesBeforeApBlur[3].listeners.blur();
+   const handlesAfterApBlur=lSvg.querySelectorAll('.eq-band-handle');
+   handlesBeforeApBlur.forEach((node,index)=>assert.equal(handlesAfterApBlur[index],node,`Blurring non-gain handle preserves DOM identity of handle ${index}`));
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring handle hides keyboard readout pill');
+   assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
+   assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'#bccac1','Blurring non-gain handle restores inactive stroke in place');
    setLanguage('en');
   }finally{
    globalThis.window=prevWin;
@@ -2360,6 +2521,546 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
  }
 }
 console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');
+
+// Per-channel Mute (M), Polarity Invert (Ø), and ephemeral Solo (S) auditioning contract tests.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const calElements=new Map();
+ const el=id=>{if(!calElements.has(id))calElements.set(id,new Element());return calElements.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ let calRev='cal-rev-1';
+ let calActiveRev=calRev;
+ let calPendingRev=null;
+ let calPendingSlot=null;
+ let calDspReloadError=null;
+ let calLiveApplyMode='applied';
+ let calRunning=true;
+ let calNextPoll=null;
+ let holdNextCalDsp=null;
+ let nextCalDspHttpError=null;
+ let nextCalDspReloadError=null;
+ const applySoloMaskToPlayback=(cfg,solo)=>{
+  const live=structuredClone(cfg);
+  if(Array.isArray(solo)&&solo.some(Boolean)){
+   if(live.outputBackend==='wasapi'||live.lsac?.enabled){
+    live.lsac??={};
+    live.lsac.mute=solo.map(flag=>!flag);
+   }else{
+    live.outputProcessing??={};
+    live.outputProcessing.mute=solo.map(flag=>!flag);
+   }
+  }
+  return live;
+ };
+ const ackCalPendingSlot=()=>{
+  if(!calPendingSlot)return;
+  activeCalCfg=structuredClone(calPendingSlot.playback);
+  calActiveRev=calPendingSlot.revision;
+  calPendingSlot=null;
+  calPendingRev=null;
+  calDspReloadError=null;
+ };
+ const failCalPendingSlot=(err='NoDspPipelineAvailable')=>{
+  calPendingSlot=null;
+  calPendingRev=null;
+  calDspReloadError=err;
+ };
+ const dspRequests=[];
+ const savedPuts=[];
+ const savedPresets=new Map();
+ let calCfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{
+   bypass:false,
+   trim:[1,1,0.912,1,1,1,1,1,1,1,1,1],
+   delayFrames:Array(12).fill(0),
+   mute:Array(12).fill(false),
+   invert:Array(12).fill(false),
+   limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}
+  },
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ let activeCalCfg=structuredClone(calCfg);
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.confirm=()=>true;
+ globalThis.setTimeout=fn=>{calNextPoll=fn;return 1;};
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  if(url.endsWith('/bootstrap'))return {ok:true,json:async()=>({token:'cal-tok'})};
+  if(url.endsWith('/drivers'))return {ok:true,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
+  if(url.endsWith('/status'))return {ok:true,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(activeCalCfg)}}:null,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
+  if(url.endsWith('/config/playback')){
+   if(options.method==='PUT'){
+    const req=JSON.parse(options.body);
+    savedPuts.push(structuredClone(req));
+    calCfg=structuredClone(req.config);
+    calRev='cal-rev-put-'+savedPuts.length;
+   }
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults})};
+  }
+  if(url.endsWith('/config/backend')){
+   return {ok:true,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'cal-backend-rev',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}})};
+  }
+  if(url.endsWith('/dsp/apply')){
+   const req=JSON.parse(options.body);
+   dspRequests.push(structuredClone(req));
+   if(holdNextCalDsp){const gate=holdNextCalDsp;holdNextCalDsp=null;await gate;}
+   if(nextCalDspHttpError){
+    const err=nextCalDspHttpError;nextCalDspHttpError=null;
+    return {ok:false,status:err.status??500,json:async()=>({error:err.code??'DspReloadFailed'})};
+   }
+   if(nextCalDspReloadError){
+    const reloadErr=nextCalDspReloadError;nextCalDspReloadError=null;
+    return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:null,dspReloadError:reloadErr})};
+   }
+   const livePlayback=applySoloMaskToPlayback(req.config,req.solo);
+   if(req.persist!==false){
+    calCfg=structuredClone(req.config);
+    calRev='cal-rev-live-'+dspRequests.length;
+    if(calRunning&&calLiveApplyMode==='pending'){
+     calPendingSlot={revision:calRev,playback:livePlayback};
+     calPendingRev=calRev;
+     calDspReloadError=null;
+     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+    }
+    activeCalCfg=livePlayback;
+    calActiveRev=calRev;
+    calPendingSlot=null;
+    calPendingRev=null;
+    calDspReloadError=null;
+   }else if(calRunning){
+    const liveRev=calActiveRev??req.revision;
+    if(calLiveApplyMode==='pending'){
+     // Real single pending slot semantics: any reload-dsp replaces pending_playback_owner.
+     calPendingSlot={revision:liveRev,playback:livePlayback};
+     calPendingRev=liveRev;
+     calDspReloadError=null;
+     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+    }
+    activeCalCfg=livePlayback;
+    calPendingSlot=null;
+    calPendingRev=null;
+    calDspReloadError=null;
+   }
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
+  }
+  if(url.endsWith('/presets'))return {ok:true,json:async()=>({presets:[...savedPresets.keys()].map(name=>({name,revision:'p-1',modifiedMs:1,active:false,liveCompatible:true,valid:true})),sessionRunning:calRunning,activeRevision:calRev})};
+  if(url.includes('/presets/')&&options.method==='PUT'){
+   const name=decodeURIComponent(url.slice(url.indexOf('/presets/')+'/presets/'.length));
+   const req=JSON.parse(options.body);
+   savedPresets.set(name,structuredClone(req.config));
+   return {ok:true,json:async()=>({name,path:`D:/presets/${name}.json`,revision:'p-1',modifiedMs:1,config:structuredClone(req.config)})};
+  }
+  throw Error('Unexpected cal API '+url);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+'?cal-controls='+Date.now());
+  const byPath=path=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===path);
+  const soloBtn=index=>el('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='solo'&&b.dataset.channelIndex===String(index));
+  const clearSoloBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.clearSolo==='true');
+  const eqToggle=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqToggle==='true');
+  const eqPreamp=()=>el('fields').querySelectorAll('input').find(i=>i.dataset.eqPreamp==='true');
+  const eqAdd=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
+  const flushAsync=async()=>{for(let k=0;k<12;k++)await Promise.resolve();};
+  const trimC=byPath('outputProcessing.trim.2');
+  const muteC=byPath('outputProcessing.mute.2');
+  const invLfe=byPath('outputProcessing.invert.3');
+  assert.ok(muteC,'Mute button rendered for C channel');
+  assert.ok(invLfe,'Polarity Invert button rendered for LFE channel');
+  assert.ok(soloBtn(3),'Solo button rendered for LFE channel');
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden when no solo active');
+
+  // 1. Non-destructive Mute on C preserves exact trim[2] (0.912) and persists mute[2] = true.
+  const trimValueBeforeMute=trimC.value;
+  muteC.onclick();
+  assert.equal(muteC.attrs['aria-pressed'],'true');
+  assert.equal(trimC.value,trimValueBeforeMute,'Muting C preserves displayed trim value');
+  invLfe.onclick();
+  assert.equal(invLfe.attrs['aria-pressed'],'true');
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(savedPuts.length,1);
+  assert.equal(calCfg.outputProcessing.mute[2],true,'Saved mute[2] is true');
+  assert.equal(calCfg.outputProcessing.trim[2],0.912,'Saved trim[2] is preserved losslessly');
+  assert.equal(calCfg.outputProcessing.invert[3],true,'Saved invert[3] is true');
+  assert.equal(calCfg.outputProcessing.trim[3],1,'Saved trim[3] remains positive');
+  assert.equal(calCfg.solo,undefined,'solo is never persisted to playback.json');
+
+  // 2. Ephemeral Solo on LFE sends live-only persist:false without mutating saved mute or marking dirty.
+  const revBeforeSolo=calRev;
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(clearSoloBtn().hidden,false,'Clear Solo pill visible when solo is active');
+  assert.ok(clearSoloBtn().textContent.includes('1'),'Clear Solo pill shows active count');
+  assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Soloed row marked data-solo=true');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-soloed row dimmed');
+  assert.equal(dspRequests.length,1);
+  assert.equal(dspRequests[0].persist,false,'Solo uses ephemeral persist:false live reload');
+  assert.equal(dspRequests[0].solo[3],true,'Solo mask marks LFE active');
+  assert.equal(dspRequests[0].solo[0],false,'Solo mask leaves L inactive');
+  assert.equal(calRev,revBeforeSolo,'Ephemeral solo does not bump persisted revision');
+  assert.deepEqual(calCfg.outputProcessing.mute,[false,false,true,false,false,false,false,false,false,false,false,false],'Ephemeral solo does not overwrite saved mute flags');
+
+  // 3. Saving a preset while Solo is active must NOT persist solo into the preset.
+  el('savePresetAs').onclick();
+  el('presetNameInput').value='CalPreset';
+  await el('confirmSavePreset').onclick();
+  const presetCfg=savedPresets.get('CalPreset');
+  assert.ok(presetCfg,'Preset saved');
+  assert.equal(presetCfg.outputProcessing.mute[2],true,'Preset preserves saved mute');
+  assert.equal(presetCfg.outputProcessing.invert[3],true,'Preset preserves saved invert');
+  assert.equal(presetCfg.outputProcessing.solo,undefined,'Preset never contains solo');
+  assert.equal(presetCfg.solo,undefined,'Preset top-level never contains solo');
+
+  // 4. Clear Solo restores normal auditioning via persist:false and hides the pill.
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden after clearing');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined);
+  assert.equal(dspRequests.length,2);
+  assert.equal(dspRequests[1].persist,false);
+  assert.equal(dspRequests[1].solo,null);
+
+  // 5. Rapid toggle/clear before awaiting first request serializes and delivers the final cleared mask.
+  let releaseRapidGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseRapidGate=resolve;});
+  const reqsBeforeRapid=dspRequests.length;
+  soloBtn(3).onclick();
+  clearSoloBtn().onclick();
+  releaseRapidGate();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeRapid+2,'Rapid solo + immediate clear sends both first mask and final cleared mask');
+  assert.equal(dspRequests[reqsBeforeRapid].persist,false);
+  assert.equal(dspRequests[reqsBeforeRapid].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeRapid+1].persist,false);
+  assert.equal(dspRequests[reqsBeforeRapid+1].solo,null);
+  assert.equal(clearSoloBtn().hidden,true);
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+
+  // 5b. Multiple rapid toggles while a request is in flight coalesce to the latest requested mask.
+  let releaseCoalesceGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseCoalesceGate=resolve;});
+  const reqsBeforeCoalesce=dspRequests.length;
+  soloBtn(3).onclick();
+  soloBtn(4).onclick();
+  soloBtn(5).onclick();
+  soloBtn(4).onclick();
+  releaseCoalesceGate();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeCoalesce+2,'Rapid toggles coalesce intermediate states into a single follow-up request');
+  assert.equal(dspRequests[reqsBeforeCoalesce+1].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeCoalesce+1].solo[4],false);
+  assert.equal(dspRequests[reqsBeforeCoalesce+1].solo[5],true);
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 6. Failed Solo request (HTTP error) reconciles UI back to confirmed (cleared) DSP state.
+  nextCalDspHttpError={status:500,code:'DspReloadFailed'};
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(el('result').dataset.error,'true','Failed solo request reports error');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false','Failed solo reverts button pressed state');
+  assert.equal(clearSoloBtn().hidden,true,'Failed solo keeps Clear Solo hidden');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined,'Failed solo does not leave rows dimmed');
+
+  // 6b. Failed Clear Solo request (dspReloadError) reconciles UI back to confirmed soloed state.
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(clearSoloBtn().hidden,false);
+  nextCalDspReloadError='NoDspPipelineAvailable';
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(el('result').dataset.error,'true','Failed Clear Solo reports dspReloadError');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Failed Clear Solo keeps LFE shown as soloed');
+  assert.equal(clearSoloBtn().hidden,false,'Failed Clear Solo keeps Clear Solo pill visible');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Failed Clear Solo keeps non-solo rows dimmed');
+  // Retry Clear Solo succeeds once backend recovers.
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+
+  // 7. Dirty-config isolation: Solo sends active configuration, never unsaved gain/trim/EQ edits from collect().
+  const reqsBeforeDirty=dspRequests.length;
+  byPath('master').value='-6';byPath('master').listeners.input();
+  byPath('outputProcessing.trim.0').value='-3';byPath('outputProcessing.trim.0').listeners.input();
+  eqToggle().listeners.click();
+  eqPreamp().value='-4';eqPreamp().listeners.input();
+  eqAdd().listeners.click();
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Form has unsaved gain and EQ edits');
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDirty+1);
+  assert.equal(dspRequests[reqsBeforeDirty].persist,false);
+  assert.equal(dspRequests[reqsBeforeDirty].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeDirty].config.master,1,'Solo does not apply unsaved master gain edit');
+  assert.equal(dspRequests[reqsBeforeDirty].config.outputProcessing.trim[0],1,'Solo does not apply unsaved trim edit');
+  assert.equal(dspRequests[reqsBeforeDirty].config.outputProcessing.eq,undefined,'Solo does not apply unsaved EQ edits');
+  assert.equal(byPath('master').value,'-6','Unsaved master edit remains intact in form');
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Dirty state remains unsaved after transient solo');
+  // Even with an invalid unsaved EQ band field (which would make collect() throw), Clear Solo still succeeds against active config.
+  const dirtyEqFreq=el('fields').querySelectorAll('input').find(i=>i.dataset.eqProp==='frequencyHz');
+  dirtyEqFreq.value='';dirtyEqFreq.listeners.input();
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDirty+2);
+  assert.equal(dspRequests[reqsBeforeDirty+1].solo,null);
+  assert.equal(dspRequests[reqsBeforeDirty+1].config.master,1);
+  assert.equal(clearSoloBtn().hidden,true);
+  // Reload cleanly to discard dirty edits before tab-switch checks.
+  await el('reload').onclick();
+
+  // 8. Tab switch while Solo is active clears live mask on backend before/during switching tabs.
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  const reqsBeforeTabSwitch=dspRequests.length;
+  await el('backendTab').onclick();
+  assert.equal(dspRequests.length,reqsBeforeTabSwitch+1,'Switching to Backend tab sends live solo clear');
+  assert.equal(dspRequests[reqsBeforeTabSwitch].persist,false);
+  assert.equal(dspRequests[reqsBeforeTabSwitch].solo,null);
+  assert.equal(dspRequests[reqsBeforeTabSwitch].config.outputBackend,'asio','Tab-switch clear sends against active playback config');
+  assert.ok(byPath('fullTiming'),'Backend tab rendered');
+  await el('playbackTab').onclick();
+  assert.equal(clearSoloBtn().hidden,true,'Returning to Playback tab reflects cleared solo');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+
+  // 8b. Tab switch while a Solo request is still in flight drains and clears the live mask.
+  let releaseTabSoloGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseTabSoloGate=resolve;});
+  const reqsBeforeInFlightTab=dspRequests.length;
+  soloBtn(3).onclick();
+  const tabSwitchPromise=el('backendTab').onclick();
+  releaseTabSoloGate();
+  await tabSwitchPromise;
+  assert.equal(dspRequests.length,reqsBeforeInFlightTab+2,'In-flight solo + immediate tab switch sends solo then clear');
+  assert.equal(dspRequests[reqsBeforeInFlightTab].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeInFlightTab+1].solo,null);
+  await el('playbackTab').onclick();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 8c. If clearing live solo fails during tab switch, returning to Playback tab reconciles UI to still-active DSP solo.
+  soloBtn(3).onclick();
+  await flushAsync();
+  nextCalDspHttpError={status:500,code:'DspReloadFailed'};
+  await el('backendTab').onclick();
+  assert.ok(byPath('fullTiming'),'Backend tab still opens even if solo clear fails');
+  await el('playbackTab').onclick();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Returning to Playback tab reconciles UI to still-active DSP solo');
+  assert.equal(clearSoloBtn().hidden,false,'Clear Solo pill remains visible so user can retry');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 8d. Real single pending slot semantics: defer/coalesce Solo while a persistent DSP apply is pending,
+  // then apply the latest mask to the confirmed configuration (and on failed persistent apply, to the prior confirmed baseline).
+  const expectedMinus6Linear=10**(-6/20);
+  const expectedMinus3Linear=10**(-3/20);
+  const persistedMuteBeforePending=[false,false,true,false,false,false,false,false,false,false,false,false];
+  assert.equal(activeCalCfg.master,1,'Initial confirmed baseline starts at master=1');
+  calLiveApplyMode='pending';
+  byPath('master').value='-6';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('dirtyState').dataset.tone,'pending','Save & Apply returns pendingLive');
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const pendingMinus6Rev=calPendingRev;
+  assert.ok(pendingMinus6Rev&&pendingMinus6Rev!==calActiveRev);
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus6Linear)<1e-6,'Pending slot holds -6 dB persistent apply');
+  // While still pending, multiple Solo toggles must defer & coalesce without sending reload-dsp or replacing pending_playback_owner.
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsWhilePending=dspRequests.length;
+  soloBtn(3).onclick();
+  soloBtn(4).onclick();
+  soloBtn(3).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsWhilePending,'Solo requests are deferred while persistent apply is pending');
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus6Linear)<1e-6,'Single pending slot still holds -6 dB persistent apply untouched');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true','UI reflects latest requested Solo channel while deferred');
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
+  // Now backend acknowledges the pending -6 dB slot; /status confirms it and flushes the single coalesced Solo mask against -6 dB.
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus6Rev);
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6,'Acknowledged persistent apply activates -6 dB master');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsWhilePending+1,'Exactly one coalesced Solo request flushes after persistent confirmation');
+  assert.equal(dspRequests[reqsWhilePending].persist,false);
+  assert.equal(dspRequests[reqsWhilePending].solo[4],true,'Flushed Solo carries latest coalesced channel 4');
+  assert.equal(dspRequests[reqsWhilePending].solo[3],false,'Intermediate channel 3 toggle was coalesced away');
+  assert.ok(Math.abs(dspRequests[reqsWhilePending].config.master-expectedMinus6Linear)<1e-6,'Flushed Solo applies against confirmed -6 dB master (~0.501187)');
+  assert.deepEqual(dspRequests[reqsWhilePending].config.outputProcessing.mute,persistedMuteBeforePending,'Flushed Solo preserves persisted mute array');
+  // Acknowledge the transient Solo pending slot and confirm via /status: master stays -6 dB and solo mask is active.
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus6Rev,'Transient Solo keeps active revision at confirmed -6 dB revision');
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus6Linear)<1e-6,'Active DSP master stays -6 dB after Solo ack');
+  assert.equal(activeCalCfg.outputProcessing.mute[4],false,'Channel 4 is unmuted by Solo');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],true,'Non-solo channel 0 is muted by Solo');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  // Pending -3 dB Save & Apply while Solo is active, followed by Clear Solo while pending:
+  // Clear Solo defers until -3 dB confirms, then clears without folding the temporary Solo mask into persisted settings or baseline.
+  byPath('master').value='-3';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  const pendingMinus3Rev=calPendingRev;
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsBeforeDeferredClear=dspRequests.length;
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDeferredClear,'Clear Solo is deferred while -3 dB persistent apply is pending');
+  assert.ok(calPendingSlot&&Math.abs(calPendingSlot.playback.master-expectedMinus3Linear)<1e-6,'Pending slot still holds -3 dB persistent apply');
+  ackCalPendingSlot();
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6);
+  assert.equal(activeCalCfg.outputProcessing.mute[4],false,'Confirmed -3 dB initially carries active Solo mask');
+  assert.equal(activeCalCfg.outputProcessing.mute[0],true);
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeDeferredClear+1,'Deferred Clear Solo flushes once -3 dB confirms');
+  assert.equal(dspRequests[reqsBeforeDeferredClear].persist,false);
+  assert.equal(dspRequests[reqsBeforeDeferredClear].solo,null);
+  assert.ok(Math.abs(dspRequests[reqsBeforeDeferredClear].config.master-expectedMinus3Linear)<1e-6,'Deferred Clear Solo keeps confirmed -3 dB master');
+  assert.deepEqual(dspRequests[reqsBeforeDeferredClear].config.outputProcessing.mute,persistedMuteBeforePending,'Deferred Clear Solo restores persisted mute flags without folding temporary Solo mask');
+  assert.deepEqual(calCfg.outputProcessing.mute,persistedMuteBeforePending,'Persisted playback.json mute flags remain unpolluted by Solo');
+  assert.equal(calCfg.solo,undefined,'Persisted playback.json never stores solo');
+  ackCalPendingSlot();
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6);
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'Active DSP restores persisted mute flags after Clear Solo ack');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'synced');
+  // Failed persistent apply (-12 dB) with Solo toggled while pending:
+  // Solo defers while -12 dB is pending; once -12 dB fails, Solo flushes against the prior confirmed -3 dB baseline
+  // and never promotes the failed -12 dB revision to activeConfigurationRevision.
+  byPath('master').value='-12';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  const pendingMinus12Rev=calPendingRev;
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  assert.notEqual(pendingMinus12Rev,calActiveRev);
+  const reqsBeforeFailedPendingSolo=dspRequests.length;
+  soloBtn(3).onclick();
+  soloBtn(5).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeFailedPendingSolo,'Solo is deferred while -12 dB persistent apply is pending');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeFailedPendingSolo+1,'Deferred Solo flushes after failed persistent apply settles');
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].persist,false);
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].solo[3],true);
+  assert.equal(dspRequests[reqsBeforeFailedPendingSolo].solo[5],true);
+  assert.ok(Math.abs(dspRequests[reqsBeforeFailedPendingSolo].config.master-expectedMinus3Linear)<1e-6,'Solo after failed persistent apply uses prior confirmed -3 dB baseline instead of failed -12 dB');
+  ackCalPendingSlot();
+  assert.equal(calActiveRev,pendingMinus3Rev,'Transient Solo after failed persistent apply does not promote failed -12 dB revision');
+  assert.ok(Math.abs(activeCalCfg.master-expectedMinus3Linear)<1e-6,'Active DSP remains at -3 dB with Solo applied');
+  await calNextPoll();
+  assert.equal(el('sessionRevision').dataset.state,'drift','Session remains in drift state because failed -12 dB disk revision is not active');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(clearSoloBtn().hidden,true);
+
+  // 8e. Edge case 1: While Save & Apply -6 dB is pending, press Solo 3 and Clear (net no-op),
+  // ack and poll, then press Solo 4. The equal-mask break must not leave soloSyncPromise stuck.
+  byPath('master').value='-6';byPath('master').listeners.input();
+  await el('saveApply').onclick();
+  assert.equal(el('sessionRevision').dataset.state,'pending');
+  const reqsBeforeNoopPending=dspRequests.length;
+  soloBtn(3).onclick();
+  clearSoloBtn().onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending,'Solo 3 + Clear while pending sends no request');
+  ackCalPendingSlot();
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending,'No-op Solo 3 + Clear after ack sends no redundant request');
+  soloBtn(4).onclick();
+  await flushAsync();
+  assert.equal(dspRequests.length,reqsBeforeNoopPending+1,'Solo 4 after no-op pending drain still dispatches a DSP request');
+  assert.equal(dspRequests[reqsBeforeNoopPending].persist,false);
+  assert.equal(dspRequests[reqsBeforeNoopPending].solo[4],true);
+  assert.ok(Math.abs(dspRequests[reqsBeforeNoopPending].config.master-expectedMinus6Linear)<1e-6);
+
+  // 8f. Edge case 2: Transient Solo returns pendingLive, then fails (NoDspPipelineAvailable) on poll.
+  // DSP retains its original mute mask and UI must revert to the last confirmed mask (empty here).
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'DSP retains original mute mask while transient Solo 4 is pending');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.deepEqual(activeCalCfg.outputProcessing.mute,persistedMuteBeforePending,'DSP retains original mute mask after pending Solo 4 fails');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'false','Failed pending transient Solo 4 reverts UI button');
+  assert.equal(clearSoloBtn().hidden,true,'Failed pending transient Solo 4 hides Clear Solo pill');
+  assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined,'Failed pending transient Solo 4 clears row dimming');
+
+  // 8g. Edge case 2b: When a confirmed Solo mask ({3}) exists and a pending update ({3,4}) fails,
+  // UI restores {3}; and if a newer user action ({3,4,5}) is in flight, poll preserves it.
+  soloBtn(3).onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  soloBtn(4).onclick();
+  await flushAsync();
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  failCalPendingSlot('NoDspPipelineAvailable');
+  await calNextPoll();
+  await flushAsync();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Failed pending Solo 4 restores confirmed Solo 3');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'false','Failed pending Solo 4 clears unconfirmed channel 4');
+  assert.equal(clearSoloBtn().hidden,false);
+  assert.ok(clearSoloBtn().textContent.includes('1'));
+  // Now trigger pending Solo 4, fail it, and issue a newer user action (Solo 5) before poll settles:
+  soloBtn(4).onclick();
+  await flushAsync();
+  failCalPendingSlot('NoDspPipelineAvailable');
+  let releaseNewerSoloGate;
+  holdNextCalDsp=new Promise(resolve=>{releaseNewerSoloGate=resolve;});
+  soloBtn(5).onclick();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Poll preserves newer user action channel 3');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true','Poll preserves newer user action channel 4');
+  assert.equal(soloBtn(5).attrs['aria-pressed'],'true','Poll preserves newer user action channel 5');
+  releaseNewerSoloGate();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(soloBtn(3).attrs['aria-pressed'],'true');
+  assert.equal(soloBtn(4).attrs['aria-pressed'],'true');
+  assert.equal(soloBtn(5).attrs['aria-pressed'],'true');
+  assert.equal(activeCalCfg.outputProcessing.mute[5],false,'Newer Solo 5 action applied to DSP');
+  clearSoloBtn().onclick();
+  await flushAsync();
+  ackCalPendingSlot();
+  await calNextPoll();
+  assert.equal(clearSoloBtn().hidden,true);
+  calLiveApplyMode='applied';
+  calDspReloadError=null;
+
+  // 9. ZH localization renders localized headers and Clear Solo label.
+  setLanguage('zh');
+  await el('playbackTab').onclick();
+  const headers=el('fields').querySelectorAll('th').map(h=>h.textContent);
+  assert.ok(headers.includes('静音'),'ZH Mute header rendered');
+  assert.ok(headers.includes('独奏'),'ZH Solo header rendered');
+  assert.ok(headers.includes('极性'),'ZH Polarity header rendered');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø), ephemeral Solo (S), Clear Solo, preset isolation, and EN/ZH labels');
 
 // Sticky live-action dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S / Cmd+S shortcut.
 {
