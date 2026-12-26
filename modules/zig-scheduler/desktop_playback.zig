@@ -210,6 +210,8 @@ pub const OutputProcessing = struct {
     // Always renderer-standard order, before device routing; source is 48 kHz.
     trim: ?[]const f64 = null,
     delayFrames: ?[]const u32 = null,
+    mute: ?[]const bool = null,
+    invert: ?[]const bool = null,
     limiter: Limiter = .{},
     loudness: ?Loudness = null,
     eq: ?EqConfig = null,
@@ -239,6 +241,8 @@ pub const Lsac = struct {
     limiter: ?Limiter = null,
     trim: ?[]const f64 = null,
     delayFrames: ?[]const u32 = null,
+    mute: ?[]const bool = null,
+    invert: ?[]const bool = null,
 };
 pub const NotebookBass = struct { enabled: bool = false, amount: f64 = 0.18, highpassHz: f64 = 130 };
 // Backend identity and backend-specific mode are separate. Legacy `olr` is
@@ -335,6 +339,8 @@ pub const Config = struct {
         if (lsac_enabled) {
             const trim = if (adapter) |profile| profile.trim else null;
             const delay_frames = if (adapter) |profile| profile.delayFrames else null;
+            const mute = if (adapter) |profile| profile.mute else null;
+            const invert = if (adapter) |profile| profile.invert else null;
             if (trim) |values| {
                 @memcpy(result.trim[0..count], values);
             } else if (supplied.trim) |values| {
@@ -345,9 +351,21 @@ pub const Config = struct {
             } else if (supplied.delayFrames) |values| {
                 if (values.len == count) @memcpy(result.delay_frames[0..count], values);
             }
+            if (mute) |values| {
+                @memcpy(result.mute[0..count], values);
+            } else if (supplied.mute) |values| {
+                if (values.len == count) @memcpy(result.mute[0..count], values);
+            }
+            if (invert) |values| {
+                @memcpy(result.invert[0..count], values);
+            } else if (supplied.invert) |values| {
+                if (values.len == count) @memcpy(result.invert[0..count], values);
+            }
         } else {
             if (supplied.trim) |values| @memcpy(result.trim[0..count], values);
             if (supplied.delayFrames) |values| @memcpy(result.delay_frames[0..count], values);
+            if (supplied.mute) |values| @memcpy(result.mute[0..count], values);
+            if (supplied.invert) |values| @memcpy(result.invert[0..count], values);
         }
         if (supplied.eq) |eq| {
             result.eq_enabled = eq.enabled;
@@ -602,11 +620,15 @@ pub const Config = struct {
         if (self.lsac) |adapter| {
             if (adapter.trim) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
             if (adapter.delayFrames) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
+            if (adapter.mute) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
+            if (adapter.invert) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
         }
         if (!wasapi) {
             if (self.outputProcessing) |dsp| {
                 if (dsp.trim) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
                 if (dsp.delayFrames) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
+                if (dsp.mute) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
+                if (dsp.invert) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
             }
         }
         if (self.sourceStream > 3 or self.bufferFrames > 65536 or !std.math.isFinite(self.sampleRate) or self.sampleRate < 8000 or self.sampleRate > 384000 or
@@ -825,6 +847,22 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
     const delays = jsonField(proc_val, "delayFrames");
     if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
     for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try jsonInt(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
+    const mutes = jsonField(proc_val, "mute");
+    if (mutes != .null) {
+        if (mutes != .array or mutes.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+        for (0..cfg.channels) |ch| {
+            if (mutes.array.items[ch] != .bool) return error.InvalidOutputConfig;
+            cfg.mute[ch] = mutes.array.items[ch].bool;
+        }
+    }
+    const inverts = jsonField(proc_val, "invert");
+    if (inverts != .null) {
+        if (inverts != .array or inverts.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+        for (0..cfg.channels) |ch| {
+            if (inverts.array.items[ch] != .bool) return error.InvalidOutputConfig;
+            cfg.invert[ch] = inverts.array.items[ch].bool;
+        }
+    }
     const eq_val = jsonField(proc_val, "eq");
     if (eq_val != .null) {
         if (eq_val != .object) return error.InvalidOutputConfig;
