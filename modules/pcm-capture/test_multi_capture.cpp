@@ -2,6 +2,8 @@
 // Exercise the real producer with queues owned by this test process.
 #include "pcm_capture.cpp"
 #include <cassert>
+#include <deque>
+#include <memory>
 
 struct OwnedQueue {
     std::array<unsigned char, 0x200> object{};
@@ -266,7 +268,8 @@ static void test_session_notification_com() {
 int main() {
     test_roster();
     test_session_notification_com();
-    PcmCapture capture;
+    auto captureOwner = std::make_unique<PcmCapture>();
+    auto& capture = *captureOwner;
     capture.multi = true;
     capture.process = GetCurrentProcess();
     capture.host = GetCurrentProcessId();
@@ -282,15 +285,13 @@ int main() {
     assert(nsp_pcm_capture_source_mask(&capture) == 15);
     assert(nsp_pcm_capture_activate_source(&capture, 4) == -1);
 
-    std::array<OwnedQueue, 9> sources{
-        OwnedQueue(capture.inputVtable), OwnedQueue(capture.inputVtable), OwnedQueue(capture.inputVtable),
-        OwnedQueue(capture.inputVtable), OwnedQueue(capture.inputVtable), OwnedQueue(capture.inputVtable),
-        OwnedQueue(capture.inputVtable), OwnedQueue(capture.inputVtable), OwnedQueue(capture.inputVtable)};
+    std::deque<OwnedQueue> sources;
+    for (uint32_t lane = 0; lane < 9; ++lane) sources.emplace_back(capture.inputVtable);
     std::vector<QueueInfo> candidates;
     for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) candidates.push_back(sources[lane].info);
     capture.select_sources(candidates);
     std::array<PcmCapture::ReaderState, PCM_SOURCE_LIMIT> cursors{};
-    std::array<float, 16384> scratch{};
+    std::vector<float> scratch(16384, 0.0f);
     auto poll = [&](uint32_t lane) {
         capture.capture_one(lane, capture.pool.slots[lane], capture.queues[lane], cursors[lane], scratch.data());
     };
@@ -416,7 +417,8 @@ int main() {
 
     // Verify QueueProbe::inspect() accepts mono IEEE float, 44.1/48/96 kHz, 1..16ch, and rejects invalid headers.
     {
-        OwnedQueue probeQueue(capture.inputVtable);
+        auto probeQueueOwner = std::make_unique<OwnedQueue>(capture.inputVtable);
+        auto& probeQueue = *probeQueueOwner;
         const std::set<DWORD> allowed{GetCurrentProcessId()};
         QueueInfo inspected{};
 
@@ -503,6 +505,7 @@ int main() {
         const uint64_t packetsBeforeSwitch2 = capture.transports[1].packets.load();
         q.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
         assert(!capture.same_queue(capture.queues[1]));
+        cursors[1].lastValidatedNs = pcm_qpc_ns();
         const uint64_t readsBeforeIdleSwitch = capture.readCalls.load();
         poll(1);
         assert(capture.readCalls.load() - readsBeforeIdleSwitch <= 1);
@@ -559,7 +562,8 @@ int main() {
     // Verify ReadProcessMemory syscall budgets on primed idle, primed non-APPX active
     // (non-wrapping and wrapping), and 1,000 simulated 8-lane idle ticks.
     {
-        PcmCapture perf;
+        auto perfOwner = std::make_unique<PcmCapture>();
+        auto& perf = *perfOwner;
         perf.multi = true;
         perf.process = GetCurrentProcess();
         perf.host = GetCurrentProcessId();
@@ -568,17 +572,15 @@ int main() {
         perf.baseName = L"Local\\Merula-Perf-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
         perf.baseEvent = perf.baseName + L"-event";
 
-        std::array<OwnedQueue, PCM_SOURCE_LIMIT> lanes{
-            OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable),
-            OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable),
-            OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable)};
+        std::deque<OwnedQueue> lanes;
         std::vector<QueueInfo> perfCandidates;
         for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+            lanes.emplace_back(perf.inputVtable);
             perfCandidates.push_back(lanes[lane].info);
         }
         perf.select_sources(perfCandidates);
         std::array<PcmCapture::ReaderState, PCM_SOURCE_LIMIT> perfCursors{};
-        std::array<float, 16384> perfScratch{};
+        std::vector<float> perfScratch(16384, 0.0f);
         for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
             assert(nsp_pcm_capture_activate_source(&perf, lane) == 0);
             perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
@@ -586,6 +588,7 @@ int main() {
         }
 
         // Primed idle tick must issue at most 1 ReadProcessMemory call.
+        perfCursors[0].lastValidatedNs = pcm_qpc_ns();
         const uint64_t idleBefore = perf.readCalls.load();
         perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
         assert(perf.readCalls.load() - idleBefore <= 1);
@@ -635,7 +638,8 @@ int main() {
 
     // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState caching.
     {
-        BrowserIdentityReader reader;
+        auto readerOwner = std::make_unique<BrowserIdentityReader>();
+        auto& reader = *readerOwner;
         // Unstarted reader returns empty immediately.
         assert(!reader.active());
         const auto emptyTag = reader.lookup(1, 2, 3, 4, 5);
@@ -686,7 +690,8 @@ int main() {
 
     // Verify ReaderState browser-identity caching inside capture_one.
     {
-        PcmCapture tagged;
+        auto taggedOwner = std::make_unique<PcmCapture>();
+        auto& tagged = *taggedOwner;
         tagged.multi = false;
         tagged.process = GetCurrentProcess();
         tagged.host = GetCurrentProcessId();
@@ -697,7 +702,8 @@ int main() {
         assert(tagged.prepare(0));
         assert(nsp_pcm_capture_activate_source(&tagged, 0) == 0);
 
-        OwnedQueue q(tagged.inputVtable);
+        auto qOwner = std::make_unique<OwnedQueue>(tagged.inputVtable);
+        auto& q = *qOwner;
         tagged.select_sources({q.info});
         tagged.browserIdentity.started.store(true, std::memory_order_release);
 
@@ -712,12 +718,13 @@ int main() {
         tagged.browserIdentity.publish_snapshot(&rec, 1);
 
         PcmCapture::ReaderState rs{};
-        std::array<float, 16384> buf{};
+        std::vector<float> buf(16384, 0.0f);
         tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
         assert(rs.ready && rs.tagCached && rs.tag.tabId == 19 && rs.tagSnapshotGen == 1 && rs.tagValidatedQpcNs == rec.validatedQpcNs);
         const uint32_t gen1 = rs.generation;
 
         // Second idle poll reuses cached tag without bumping generation and uses <= 1 readCall.
+        rs.lastValidatedNs = pcm_qpc_ns();
         const uint64_t rBefore = tagged.readCalls.load();
         tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
         assert(tagged.readCalls.load() - rBefore <= 1);
