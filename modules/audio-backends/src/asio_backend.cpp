@@ -228,7 +228,7 @@ struct AsioRenderer::Impl {
             ASIOChannelInfo info{}; info.channel = physical;
             Check(driver->api->getChannelInfo(&info), "getChannelInfo");
             types[i] = info.type; bytes[i] = AsioSampleBytes(info.type);
-            writers[i] = ResolveAsioChannelWriter(info.type, !config.legacyOutputClamp);
+            writers[i] = ResolveAsioChannelWriter(info.type);
         }
         Check(driver->api->getSampleRate(&rate), "getSampleRate");
         const double signaledRate = pendingRate.exchange(0.0, std::memory_order_acq_rel);

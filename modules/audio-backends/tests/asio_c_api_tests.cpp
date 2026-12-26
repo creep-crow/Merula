@@ -271,11 +271,9 @@ int main(){
         Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close rejected faulted device");
         Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"Reopen after faulted close failed");
         float floating{};std::int16_t integer{};
-        spatial::WriteAsioSample(&floating,ASIOSTFloat32LSB,2.5,true);
-        Expect(floating==2.5f,"Float format silently limited output");
         spatial::WriteAsioSample(&floating,ASIOSTFloat32LSB,2.5);
-        Expect(floating==1.f,"Legacy format behavior changed");
-        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true);
+        Expect(floating==2.5f,"Float format silently limited output");
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5);
         Expect(integer==32767,"Integer format did not saturate");
         // Verify AsioPcmRing::PopBatch() wrap-around, partial reads, and position fidelity.
         {
@@ -348,26 +346,34 @@ int main(){
             for (std::size_t f = 0; f < nFrames; ++f) interleaved[f * kStride + kChan] = testSamples[f];
             for (long fmt : kAllAsioFormats) {
                 const int sampleBytes = spatial::AsioSampleBytes(fmt);
-                for (bool preserveFloat : {false, true}) {
-                    const auto writer = spatial::ResolveAsioChannelWriter(fmt, preserveFloat);
-                    Expect(writer != nullptr, "ResolveAsioChannelWriter returned null");
-                    for (bool useDither : {false, true}) {
-                        std::vector<unsigned char> expected(nFrames * static_cast<std::size_t>(sampleBytes), 0xA5);
-                        std::vector<unsigned char> actual(nFrames * static_cast<std::size_t>(sampleBytes), 0x5A);
-                        std::uint64_t expDither = spatial::TpdfChannelSeed(3);
-                        std::uint64_t actDither = spatial::TpdfChannelSeed(3);
-                        for (std::size_t f = 0; f < nFrames; ++f) {
-                            spatial::WriteAsioSample(
-                                expected.data() + f * static_cast<std::size_t>(sampleBytes),
-                                fmt, interleaved[f * kStride + kChan], preserveFloat,
-                                useDither ? &expDither : nullptr);
-                        }
-                        writer(actual.data(), interleaved.data() + kChan, kStride, nFrames,
-                               useDither ? &actDither : nullptr);
-                        Expect(expected == actual, "ResolveAsioChannelWriter byte parity mismatch");
-                        Expect(expDither == actDither, "ResolveAsioChannelWriter dither state mismatch");
+                const auto writer = spatial::ResolveAsioChannelWriter(fmt);
+                Expect(writer != nullptr, "ResolveAsioChannelWriter returned null");
+                for (bool useDither : {false, true}) {
+                    std::vector<unsigned char> expected(nFrames * static_cast<std::size_t>(sampleBytes), 0xA5);
+                    std::vector<unsigned char> actual(nFrames * static_cast<std::size_t>(sampleBytes), 0x5A);
+                    std::uint64_t expDither = spatial::TpdfChannelSeed(3);
+                    std::uint64_t actDither = spatial::TpdfChannelSeed(3);
+                    for (std::size_t f = 0; f < nFrames; ++f) {
+                        spatial::WriteAsioSample(
+                            expected.data() + f * static_cast<std::size_t>(sampleBytes),
+                            fmt, interleaved[f * kStride + kChan],
+                            useDither ? &expDither : nullptr);
                     }
+                    writer(actual.data(), interleaved.data() + kChan, kStride, nFrames,
+                           useDither ? &actDither : nullptr);
+                    Expect(expected == actual, "ResolveAsioChannelWriter byte parity mismatch");
+                    Expect(expDither == actDither, "ResolveAsioChannelWriter dither state mismatch");
                 }
+            }
+            // Verify specialized float writers preserve headroom above +/-1.0.
+            {
+                const float headroom[2] = {-2.5f, 2.5f};
+                float f32Out[2]{};
+                double f64Out[2]{};
+                spatial::ResolveAsioChannelWriter(ASIOSTFloat32LSB)(f32Out, headroom, 1, 2, nullptr);
+                Expect(f32Out[0] == -2.5f && f32Out[1] == 2.5f, "Float32LSB writer did not preserve headroom");
+                spatial::ResolveAsioChannelWriter(ASIOSTFloat64LSB)(f64Out, headroom, 1, 2, nullptr);
+                Expect(f64Out[0] == -2.5 && f64Out[1] == 2.5, "Float64LSB writer did not preserve headroom");
             }
         }
         LogStage("asio-c-api", "stage 5/8: prime/hold signal tests, concurrent start-then-prime handoff, and 16-bit hold silence");
@@ -700,13 +706,13 @@ int main(){
         // 16-bit TPDF dither: saturation, idle silence, -80 dBFS harmonic suppression, -98 dBFS tone recovery.
         std::uint64_t dither=spatial::TpdfChannelSeed(0);
         for(int i=0;i<1024;++i){
-            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true,&dither);
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,&dither);
             Expect(integer==32767,"Dithered Int16 positive saturation failed");
-            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,true,&dither);
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,&dither);
             Expect(integer==-32768,"Dithered Int16 negative saturation failed");
         }
         integer=12345;
-        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,true,nullptr);
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,nullptr);
         Expect(integer==0,"Idle silence was not exact zero");
         constexpr double sampleRate=48000.0;
         constexpr std::size_t toneFrames=48000;
@@ -727,7 +733,7 @@ int main(){
             for(std::size_t n=0;n<toneFrames;++n){
                 const double x=amp80*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
                 std::int16_t q=0;
-                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,&state);
                 dithered[n]=static_cast<double>(q)/32768.0;
             }
             const double f1=measureBinDbfs(dithered,997.0);
@@ -745,9 +751,9 @@ int main(){
             for(std::size_t n=0;n<toneFrames;++n){
                 const double x=amp98*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
                 std::int16_t raw=0,q=0;
-                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,true,nullptr);
+                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,nullptr);
                 if(raw!=0)unditheredNonZero=true;
-                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,&state);
                 dithered[n]=static_cast<double>(q)/32768.0;
             }
             Expect(!unditheredNonZero,"Undithered -98 dBFS baseline was expected to quantize to zero");

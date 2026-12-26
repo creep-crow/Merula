@@ -19,12 +19,11 @@ int AsioSampleBytes(long type) {
     default: throw std::runtime_error("ASIO：不支持此采样格式（DSD 不是 PCM）。");
     }
 }
-void WriteAsioSample(void* destination, long type, double value, bool preserveFloat,
+void WriteAsioSample(void* destination, long type, double value,
                      std::uint64_t* ditherState) noexcept {
     if (!std::isfinite(value)) value = 0;
     const bool little = type >= 16;
     const long base = little ? type - 16 : type;
-    if (!preserveFloat && (base == 3 || base == 4)) value = std::clamp(value, -1.0, 1.0);
     int bytes = 4;
     std::uint64_t bits = 0;
     if (base == 3) bits = std::bit_cast<std::uint32_t>(static_cast<float>(value));
@@ -64,18 +63,17 @@ inline std::int64_t RoundAwayFromZero(double x) noexcept {
 
 void WriteNoopChannel(void*, const float*, std::size_t, std::size_t, std::uint64_t*) noexcept {}
 
-template <long Type, bool PreserveFloat, int Bytes>
+template <long Type, int Bytes>
 void WriteFallbackChannel(void* destination, const float* source,
                           std::size_t sourceStride, std::size_t frames,
                           std::uint64_t* ditherState) noexcept {
     auto* dst = static_cast<unsigned char*>(destination);
     for (std::size_t f = 0; f < frames; ++f) {
         WriteAsioSample(dst + f * static_cast<std::size_t>(Bytes), Type,
-                        source[f * sourceStride], PreserveFloat, ditherState);
+                        source[f * sourceStride], ditherState);
     }
 }
 
-template <bool PreserveFloat>
 void WriteFloat32LsbChannel(void* destination, const float* source,
                             std::size_t sourceStride, std::size_t frames,
                             std::uint64_t*) noexcept {
@@ -83,14 +81,10 @@ void WriteFloat32LsbChannel(void* destination, const float* source,
     for (std::size_t f = 0; f < frames; ++f) {
         float v = source[f * sourceStride];
         if (!std::isfinite(v)) v = 0.0f;
-        if constexpr (!PreserveFloat) {
-            v = std::clamp(v, -1.0f, 1.0f);
-        }
         std::memcpy(dst + f * 4, &v, sizeof(v));
     }
 }
 
-template <bool PreserveFloat>
 void WriteFloat64LsbChannel(void* destination, const float* source,
                             std::size_t sourceStride, std::size_t frames,
                             std::uint64_t*) noexcept {
@@ -98,9 +92,6 @@ void WriteFloat64LsbChannel(void* destination, const float* source,
     for (std::size_t f = 0; f < frames; ++f) {
         double v = static_cast<double>(source[f * sourceStride]);
         if (!std::isfinite(v)) v = 0.0;
-        if constexpr (!PreserveFloat) {
-            v = std::clamp(v, -1.0, 1.0);
-        }
         std::memcpy(dst + f * 8, &v, sizeof(v));
     }
 }
@@ -169,14 +160,14 @@ void WriteIntLsbChannel(void* destination, const float* source,
 }
 }  // namespace
 
-AsioChannelWriter ResolveAsioChannelWriter(long type, bool preserveFloat) noexcept {
+AsioChannelWriter ResolveAsioChannelWriter(long type) noexcept {
     if constexpr (std::endian::native == std::endian::little) {
         switch (type) {
         case 16: return &WriteIntLsbChannel<16, 2>;
         case 17: return &WriteIntLsbChannel<24, 3>;
         case 18: return &WriteIntLsbChannel<32, 4>;
-        case 19: return preserveFloat ? &WriteFloat32LsbChannel<true> : &WriteFloat32LsbChannel<false>;
-        case 20: return preserveFloat ? &WriteFloat64LsbChannel<true> : &WriteFloat64LsbChannel<false>;
+        case 19: return &WriteFloat32LsbChannel;
+        case 20: return &WriteFloat64LsbChannel;
         case 24: return &WriteIntLsbChannel<16, 4>;
         case 25: return &WriteIntLsbChannel<18, 4>;
         case 26: return &WriteIntLsbChannel<20, 4>;
@@ -185,28 +176,28 @@ AsioChannelWriter ResolveAsioChannelWriter(long type, bool preserveFloat) noexce
         }
     } else {
         switch (type) {
-        case 16: return &WriteFallbackChannel<16, false, 2>;
-        case 17: return &WriteFallbackChannel<17, false, 3>;
-        case 18: return &WriteFallbackChannel<18, false, 4>;
-        case 19: return preserveFloat ? &WriteFallbackChannel<19, true, 4> : &WriteFallbackChannel<19, false, 4>;
-        case 20: return preserveFloat ? &WriteFallbackChannel<20, true, 8> : &WriteFallbackChannel<20, false, 8>;
-        case 24: return &WriteFallbackChannel<24, false, 4>;
-        case 25: return &WriteFallbackChannel<25, false, 4>;
-        case 26: return &WriteFallbackChannel<26, false, 4>;
-        case 27: return &WriteFallbackChannel<27, false, 4>;
+        case 16: return &WriteFallbackChannel<16, 2>;
+        case 17: return &WriteFallbackChannel<17, 3>;
+        case 18: return &WriteFallbackChannel<18, 4>;
+        case 19: return &WriteFallbackChannel<19, 4>;
+        case 20: return &WriteFallbackChannel<20, 8>;
+        case 24: return &WriteFallbackChannel<24, 4>;
+        case 25: return &WriteFallbackChannel<25, 4>;
+        case 26: return &WriteFallbackChannel<26, 4>;
+        case 27: return &WriteFallbackChannel<27, 4>;
         default: break;
         }
     }
     switch (type) {
-    case 0: return &WriteFallbackChannel<0, false, 2>;
-    case 1: return &WriteFallbackChannel<1, false, 3>;
-    case 2: return &WriteFallbackChannel<2, false, 4>;
-    case 3: return preserveFloat ? &WriteFallbackChannel<3, true, 4> : &WriteFallbackChannel<3, false, 4>;
-    case 4: return preserveFloat ? &WriteFallbackChannel<4, true, 8> : &WriteFallbackChannel<4, false, 8>;
-    case 8: return &WriteFallbackChannel<8, false, 4>;
-    case 9: return &WriteFallbackChannel<9, false, 4>;
-    case 10: return &WriteFallbackChannel<10, false, 4>;
-    case 11: return &WriteFallbackChannel<11, false, 4>;
+    case 0: return &WriteFallbackChannel<0, 2>;
+    case 1: return &WriteFallbackChannel<1, 3>;
+    case 2: return &WriteFallbackChannel<2, 4>;
+    case 3: return &WriteFallbackChannel<3, 4>;
+    case 4: return &WriteFallbackChannel<4, 8>;
+    case 8: return &WriteFallbackChannel<8, 4>;
+    case 9: return &WriteFallbackChannel<9, 4>;
+    case 10: return &WriteFallbackChannel<10, 4>;
+    case 11: return &WriteFallbackChannel<11, 4>;
     default: return &WriteNoopChannel;
     }
 }
