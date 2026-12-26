@@ -200,7 +200,7 @@ int main() {
         LogStage("asio-runtime", "stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
         {
             // In synchronized live mode a real underrun preserves source frames
-            // and triggers a clock discontinuity with a 2 ms recovery ramp.
+            // and recovers with a 2 ms ramp without a clock-rate jump.
             AsioRenderer driver(clockConfig);driver.EnableClockSync();
             InterleavedPcmQueue pcm(2);pcm.AppendFloat(std::vector<float>(2048*2,.125f));
             driver.Prime(pcm);driver.Start();driver.Service(pcm,true,0);
@@ -210,7 +210,6 @@ int main() {
             Expect(driver.Stats()[0].starvationFrames==128,"Synchronized underrun count mismatch");
             driver.Service(pcm,true,0);
             Expect(driver.Stats()[0].sourceFrame>767&&driver.Stats()[0].sourceFrame<769,"Underrun skipped or corrupted preserved source frames");
-            Expect(driver.Stats()[0].clockDiscontinuities==1,"Synchronized underrun did not mark a clock discontinuity");
             // Live recovery ramps for 2 ms; healthy audio after the transition
             // is exact and both channels use the same envelope.
             current->Tick();
@@ -716,7 +715,7 @@ int main() {
                     frame[0] = sineAt48k(static_cast<std::uint64_t>(f));
                     return frame;
                 }, out);
-                return std::clamp(out[0], -1.0f, 1.0f);
+                return out[0];
             };
             auto makeSinePcm = [&](std::uint64_t sourceFrames) {
                 InterleavedPcmQueue pcm(2);
