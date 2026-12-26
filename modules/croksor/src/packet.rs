@@ -1361,6 +1361,7 @@ struct Pipeline {
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
     live_dsp: Arc<Mutex<Option<Arc<crate::output_processing::LiveControl>>>>,
     live_conv: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
+    test_signal: Arc<Mutex<Option<Arc<crate::output_processing::TestSignalControl>>>>,
     #[cfg(feature = "aoip-output")]
     aoip: Option<Arc<crate::output_pool::aoip_source::Metrics>>,
     telemetry: Arc<telemetry::Control>,
@@ -2049,6 +2050,7 @@ impl Pipeline {
             pool_sink,
             live_dsp: Arc::new(Mutex::new(None)),
             live_conv: Arc::new(Mutex::new(None)),
+            test_signal: Arc::new(Mutex::new(None)),
             #[cfg(feature = "aoip-output")]
             aoip: None,
             telemetry,
@@ -2335,6 +2337,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         processor.enable_live_control(p.unified);
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
+        let test_signal = processor.attach_test_signal_control();
         if p.unified
             && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
         {
@@ -2342,6 +2345,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         }
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
+        *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq,
             process: None,
@@ -2773,6 +2777,31 @@ pub unsafe extern "C" fn nsp_pipeline_discard_output_reload(prepared: *mut c_voi
         }
     }
 }
+
+/// Control caller only: validates and pushes a transient speaker test signal
+/// command to the running output pool processor without blocking the audio thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_set_test_signal(
+    p: *mut c_void,
+    config: *const crate::output_processing::TestSignalConfig,
+) -> i32 {
+    status(|| {
+        if p.is_null() || config.is_null() {
+            return err("Null test signal configuration");
+        }
+        let p = unsafe { &*(p as *const Pipeline) };
+        let cfg = unsafe { crate::output_processing::read_test_signal_checked(config) }?;
+        cfg.validate(p.layout.channels as u32)?;
+        let control = p
+            .test_signal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "Output DSP not configured".to_string())?;
+        control.publish(cfg)
+    })
+}
 /// Experimental native network destination; configure before any input submit.
 /// Both configurations are copied during this call; no PCM crosses this ABI.
 #[cfg(feature = "aoip-output")]
@@ -2806,10 +2835,12 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
+        let test_signal = processor.attach_test_signal_control();
         let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
+        *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process: None,
@@ -2848,6 +2879,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
+        let test_signal = processor.attach_test_signal_control();
         let output = unsafe {
             crate::output_pool::aoip::RoutedOutput::attach(
                 route,
@@ -2859,6 +2891,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
+        *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
             process: None,

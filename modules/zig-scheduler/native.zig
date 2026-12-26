@@ -539,6 +539,12 @@ pub const Pipeline = struct {
         if (rc != 0) return mapConvolutionError(rc);
         return max_taps;
     }
+    pub fn setTestSignal(self: *Pipeline, config: @import("output_processing.zig").TestSignalConfig) !void {
+        const TestSignalConfig = @import("output_processing.zig").TestSignalConfig;
+        const SetTestSignal = *const fn (?*anyopaque, *const TestSignalConfig) callconv(.C) c_int;
+        const set_fn = try u.symbol(SetTestSignal, &self.lib, "nsp_pipeline_set_test_signal");
+        if (set_fn(self.handle, &config) != 0) return error.TestSignalUpdate;
+    }
     pub fn finish(self: *Pipeline) !std.json.Parsed(u.Value) {
         const size = self.finishFn(self.handle, null, 0);
         if (size == 0 or size > 1024 * 1024) return error.PipelineFinish;
