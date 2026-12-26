@@ -133,8 +133,9 @@ fn vq_row(hebap: usize, code: usize) -> Option<&'static [i32; 6]> {
 /// allocation run with the high-efficiency bap table.
 ///
 /// Mirrors FFmpeg `ff_eac3_decode_transform_coeffs_aht_ch`, except that
-/// `hebap == 0` bins stay zero instead of being dither noise — consistent with
-/// the non-AHT mantissa path in this decoder, which also skips dithering.
+/// `hebap == 0` pre-mantissas stay zero here so `extract_aht_coeffs` and
+/// `apply_standard_coupling` can inject per-block, per-channel ATSC A/52
+/// §7.3.4 dither when `dithflag` is enabled.
 pub(super) fn decode_pre_mantissas(
     reader: &mut BitReader<'_>,
     hebap: &[u8],
@@ -209,9 +210,9 @@ pub(super) fn decode_pre_mantissas(
         };
         let pre = &mut pre_mantissas[bin];
         if bap == 0 {
-            // Zero-bit mantissas: the reference decoder injects dither noise
-            // here; this decoder deliberately leaves them silent (see the
-            // non-AHT bap==0 path).
+            // Zero-bit mantissas: leave pre-mantissas at zero so
+            // `extract_aht_coeffs` and `apply_standard_coupling` inject
+            // per-block, per-channel ATSC A/52 §7.3.4 dither.
             *pre = [0; 6];
         } else if bap < 8 {
             // Vector quantization: one codebook index covers all six blocks.

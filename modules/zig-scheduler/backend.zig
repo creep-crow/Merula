@@ -477,6 +477,8 @@ fn stripLiveDsp(cfg: Playback) Playback {
         lsac.limiter = null;
         lsac.trim = null;
         lsac.delayFrames = null;
+        lsac.mute = null;
+        lsac.invert = null;
     }
     return copy;
 }
@@ -984,6 +986,8 @@ pub const Controller = struct {
                     .lookaheadFrames = dsp.lookahead_frames,
                     .trim = dsp.trim[0..dsp.channels],
                     .delayFrames = dsp.delay_frames[0..dsp.channels],
+                    .mute = dsp.mute[0..dsp.channels],
+                    .invert = dsp.invert[0..dsp.channels],
                     .eq = .{
                         .enabled = dsp.eq_enabled,
                         .preampDb = dsp.eq_preamp_db,
