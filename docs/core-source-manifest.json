@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "28d62e71a7c7fd0dd47414bcea24725d56d42ea10cf55abbcb069ffabb44fd87",
+      "sha256": "39dc02752303af25c07d96f04ac431e0999c3cf28959b2b99bb13f148c957ceb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5892,12 +5892,6 @@
       "sha256": "08443432d969f6481a1d4e40327a24a1fd481c2d41753286a373caa2f626f634"
     },
     {
-      "path": "tools/endpoint-probe/Host-Priority.py",
-      "sourcePath": "tools/endpoint-probe/Host-Priority.py",
-      "sourceSha256": "e82ffec5755219cad795c67d2db9445d5a0cf1f567088b38bb65c297e7ec20a4",
-      "sha256": "171622c51f97236745b72a47ac687470bbc27faaa3e32d4c6cba0f1aa0eb6a82"
-    },
-    {
       "path": "tools/endpoint-probe/Multi-Stream.py",
       "sourcePath": "tools/endpoint-probe/Multi-Stream.py",
       "sourceSha256": "6d342055670a58f74dda0169f4d96a20b47aeb0076a2150fb556578d5d089b04",
@@ -5919,19 +5913,13 @@
       "path": "tools/endpoint-probe/Native-Roar.py",
       "sourcePath": "tools/endpoint-probe/Native-Roar.py",
       "sourceSha256": "8c10e63944664c60227f1f94f8d7646127acded283b718ee07c9f9e1c37551ba",
-      "sha256": "b59cd453ec9ff484e68d1209df8d6cc70a20de55079eaf7f70b1d716c0baaf0f"
+      "sha256": "a2a9e8d61e37df1f26f66472a8d3f0db3a276839f11f1dc5f715b15838ef9e09"
     },
     {
       "path": "tools/endpoint-probe/Native-Send.py",
       "sourcePath": "tools/endpoint-probe/Native-Send.py",
       "sourceSha256": "b7a1136771cfa70e05c1bf1dac7f02b7f878d029c295d2e838052b06cac6c697",
       "sha256": "bdb0dc19f47228541d78888a54f63f06ecf22cd144aadd4274f97b6bc3ee79a6"
-    },
-    {
-      "path": "tools/endpoint-probe/Packet-Descriptor.py",
-      "sourcePath": "tools/endpoint-probe/Packet-Descriptor.py",
-      "sourceSha256": "55c7c53a838f8445d3a5159cbeb044de13bb6400e1b365375bf55e2287120dbd",
-      "sha256": "d66a50f9023022b1839dc30a7985d4af863f78248132ba868a50f4666484cc87"
     },
     {
       "path": "tools/endpoint-probe/Read-WasapiTrace.cpp",
@@ -5950,18 +5938,6 @@
       "sourcePath": "tools/endpoint-probe/Set-RenderEndpointEnabled.c",
       "sourceSha256": "bcce7a74060fc51cab53eb564d0715ed6deb0e56e4504dbfe093d44b357b96c0",
       "sha256": "bcce7a74060fc51cab53eb564d0715ed6deb0e56e4504dbfe093d44b357b96c0"
-    },
-    {
-      "path": "tools/endpoint-probe/Stage-Timing.py",
-      "sourcePath": "tools/endpoint-probe/Stage-Timing.py",
-      "sourceSha256": "ce6eaf44586a172d8ffff7a3fc37542e691f27c2507fb81c322a464b59db8e50",
-      "sha256": "f64790241b7d2bca9d4e4525a9014391dcdf38b51414e7b191b377c9cbc2ee4e"
-    },
-    {
-      "path": "tools/endpoint-probe/Tail-Trace.py",
-      "sourcePath": "tools/endpoint-probe/Tail-Trace.py",
-      "sourceSha256": "6696c4a1a91f3dd1785ec048da328900ba68827a405bbd0f35fe243c6ec5b1f1",
-      "sha256": "9bacbcdf26a28ee0b44c1f2bb12ed2610f3f66670547e06c81499918762e5a1f"
     },
     {
       "path": "tools/endpoint-probe/Test-MultiStream.py",
