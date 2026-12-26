@@ -2946,7 +2946,7 @@
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "04f79188bee59691a9c4630797c7db5d8349d0279d13928b8a627aa471af01ce"
+      "sha256": "e65e10d98d202290b6b205bb37f6e05e9aba05ed1a06c290bf494fa296c3ae50"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",

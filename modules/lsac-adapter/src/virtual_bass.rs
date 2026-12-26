@@ -2,8 +2,11 @@
 //! Conservative subband missing-fundamental prototype, BEFORE spatial FIR.
 //! Not a low-shelf boost. Separate subbands reduce (do not eliminate) IMD.
 
+const CHANNELS: usize = 12;
 const SAMPLE_RATE: f64 = 48_000.0;
 const ENV_FLOOR: f64 = 1e-7;
+/// Precomputed 80 ms envelope decay factor: `(-1.0_f64 / (0.080 * SAMPLE_RATE)).exp()`.
+const ENV_DECAY: f64 = 0.999_739_617_238_810_2;
 /// Matches the harmonic filterbank group delay near the 200 Hz overlap region (~3.65 ms < 7 ms).
 const DRY_DELAY_FRAMES: usize = 175;
 const LFE_HARMONIC_GAIN: f64 = 2.0;
@@ -11,13 +14,14 @@ const LFE_HARMONIC_GAIN: f64 = 2.0;
 /// midrange tones (>= 300 Hz) stay below 0.1% THD without ducking sub-bass.
 const PRE_LP_HZ: f64 = 88.0;
 
-#[derive(Clone, Copy, Default)]
-struct Biquad {
+#[derive(Clone, Copy)]
+struct BiquadBank12 {
     b: [f64; 3],
     a: [f64; 2],
-    z: [f64; 2],
+    z0: [f64; CHANNELS],
+    z1: [f64; CHANNELS],
 }
-impl Biquad {
+impl BiquadBank12 {
     fn new(hz: f64, high: bool) -> Self {
         let w = 2. * std::f64::consts::PI * hz / SAMPLE_RATE;
         let c = w.cos();
@@ -31,96 +35,79 @@ impl Biquad {
         Self {
             b: b.map(|v| v / den),
             a: [-2. * c / den, (1. - a) / den],
-            z: [0.; 2],
+            z0: [0.; CHANNELS],
+            z1: [0.; CHANNELS],
         }
     }
-    fn run(&mut self, x: f64) -> f64 {
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
+    #[inline(always)]
+    fn run(&mut self, x: [f64; CHANNELS]) -> [f64; CHANNELS] {
+        let mut y = [0.; CHANNELS];
+        let b0 = self.b[0];
+        let b1 = self.b[1];
+        let b2 = self.b[2];
+        let a0 = self.a[0];
+        let a1 = self.a[1];
+        for c in 0..CHANNELS {
+            let xc = x[c];
+            let yc = b0 * xc + self.z0[c];
+            self.z0[c] = b1 * xc - a0 * yc + self.z1[c];
+            self.z1[c] = b2 * xc - a1 * yc;
+            y[c] = yc;
+        }
         y
     }
     fn reset(&mut self) {
-        self.z = [0.; 2];
+        self.z0 = [0.; CHANNELS];
+        self.z1 = [0.; CHANNELS];
     }
 }
 
-struct Band {
-    hp: Biquad,
-    lp: [Biquad; 2],
-    envelope: f64,
-    dc: Biquad,
+struct BandBank12 {
+    hp: BiquadBank12,
+    lp: [BiquadBank12; 2],
+    envelope: [f64; CHANNELS],
+    dc: BiquadBank12,
 }
-impl Band {
+impl BandBank12 {
     fn new(lo: f64, hi: f64, dc_hz: f64) -> Self {
         Self {
-            hp: Biquad::new(lo, true),
-            lp: [Biquad::new(hi, false); 2],
-            envelope: 0.,
-            dc: Biquad::new(dc_hz, true),
+            hp: BiquadBank12::new(lo, true),
+            lp: [BiquadBank12::new(hi, false); 2],
+            envelope: [0.; CHANNELS],
+            dc: BiquadBank12::new(dc_hz, true),
         }
     }
-    fn harmonic(&mut self, x: f64) -> f64 {
+    #[inline(always)]
+    fn harmonic(&mut self, x: [f64; CHANNELS]) -> [f64; CHANNELS] {
         let x = self.hp.run(x);
         let x = self.lp[0].run(x);
         let x = self.lp[1].run(x);
-        self.envelope = x
-            .abs()
-            .max(self.envelope * (-1f64 / (0.080 * SAMPLE_RATE)).exp());
-        if self.envelope < ENV_FLOOR {
-            return self.dc.run(0.);
+        let mut synth = [0.; CHANNELS];
+        for c in 0..CHANNELS {
+            let xc = x[c];
+            let env = xc.abs().max(self.envelope[c] * ENV_DECAY);
+            self.envelope[c] = env;
+            let active = env >= ENV_FLOOR;
+            let denom = env.max(ENV_FLOOR);
+            let u = (xc / denom).clamp(-1., 1.);
+            let u2 = u * u;
+            let u3 = u2 * u;
+            let u4 = u2 * u2;
+            let second = 2. * u2 - 1.;
+            let third = 4. * u3 - 3. * u;
+            let fourth = 8. * u4 - 8. * u2 + 1.;
+            let h = env * (0.40 * second + 0.38 * third + 0.22 * fourth);
+            synth[c] = if active { h } else { 0. };
         }
-        let u = (x / self.envelope.max(ENV_FLOOR)).clamp(-1., 1.);
-        let second = 2. * u * u - 1.;
-        let third = 4. * u * u * u - 3. * u;
-        let fourth = 8. * u.powi(4) - 8. * u * u + 1.;
-        self.dc
-            .run(self.envelope * (0.40 * second + 0.38 * third + 0.22 * fourth))
+        self.dc.run(synth)
     }
     fn reset(&mut self) {
         self.hp.reset();
         for bq in &mut self.lp {
             bq.reset();
         }
-        self.envelope = 0.;
+        self.envelope = [0.; CHANNELS];
         self.dc.reset();
-    }
-}
-
-struct Channel {
-    pre_lp: [Biquad; 2],
-    bands: [Band; 4],
-    hp: [Biquad; 2],
-    shape: Biquad,
-    delay: Vec<f64>,
-    delay_pos: usize,
-}
-impl Channel {
-    fn delay_dry(&mut self, dry: f64) -> f64 {
-        if self.delay.is_empty() {
-            return dry;
-        }
-        let out = self.delay[self.delay_pos];
-        self.delay[self.delay_pos] = dry;
-        self.delay_pos += 1;
-        if self.delay_pos == self.delay.len() {
-            self.delay_pos = 0;
-        }
-        out
-    }
-    fn reset(&mut self) {
-        for bq in &mut self.pre_lp {
-            bq.reset();
-        }
-        for band in &mut self.bands {
-            band.reset();
-        }
-        for bq in &mut self.hp {
-            bq.reset();
-        }
-        self.shape.reset();
-        self.delay.fill(0.);
-        self.delay_pos = 0;
     }
 }
 
@@ -134,15 +121,18 @@ impl Channel {
 /// `VirtualBass` or `Stage` standalone, or with downstream limiting disabled/bypassed, must manage
 /// output headroom externally.
 pub struct VirtualBass {
-    channels: Vec<Channel>,
+    pre_lp: [BiquadBank12; 2],
+    bands: [BandBank12; 4],
+    hp: [BiquadBank12; 2],
+    shape: BiquadBank12,
+    delay: Vec<[f64; CHANNELS]>,
+    delay_pos: usize,
     amount: f64,
     protect: bool,
     latency: usize,
-    lfe_harmonics: Vec<f64>,
-    center_sum: Vec<f64>,
 }
 impl VirtualBass {
-    pub fn new(n: usize, amount: f64, highpass: f64) -> Result<Self, String> {
+    pub fn new(_n: usize, amount: f64, highpass: f64) -> Result<Self, String> {
         if !amount.is_finite()
             || !(0.0..=0.5).contains(&amount)
             || !highpass.is_finite()
@@ -154,26 +144,20 @@ impl VirtualBass {
         let dc_hz = if protect { highpass } else { 20.0 };
         let latency = if amount == 0. { 0 } else { DRY_DELAY_FRAMES };
         Ok(Self {
+            pre_lp: [BiquadBank12::new(PRE_LP_HZ, false); 2],
+            bands: [
+                BandBank12::new(30., 55., dc_hz),
+                BandBank12::new(55., 85., dc_hz),
+                BandBank12::new(85., 130., dc_hz),
+                BandBank12::new(130., 190., dc_hz),
+            ],
+            hp: [BiquadBank12::new(highpass.max(80.), true); 2],
+            shape: BiquadBank12::new(900., false),
+            delay: vec![[0.; CHANNELS]; latency],
+            delay_pos: 0,
             amount,
             protect,
             latency,
-            channels: (0..12)
-                .map(|_| Channel {
-                    pre_lp: [Biquad::new(PRE_LP_HZ, false); 2],
-                    bands: [
-                        Band::new(30., 55., dc_hz),
-                        Band::new(55., 85., dc_hz),
-                        Band::new(85., 130., dc_hz),
-                        Band::new(130., 190., dc_hz),
-                    ],
-                    hp: [Biquad::new(highpass.max(80.), true); 2],
-                    shape: Biquad::new(900., false),
-                    delay: vec![0.; latency],
-                    delay_pos: 0,
-                })
-                .collect(),
-            lfe_harmonics: vec![0.; n],
-            center_sum: vec![0.; n],
         })
     }
 
@@ -182,62 +166,104 @@ impl VirtualBass {
     }
 
     pub fn reset(&mut self) {
-        for channel in &mut self.channels {
-            channel.reset();
+        for bq in &mut self.pre_lp {
+            bq.reset();
         }
-        self.lfe_harmonics.fill(0.);
-        self.center_sum.fill(0.);
+        for band in &mut self.bands {
+            band.reset();
+        }
+        for bq in &mut self.hp {
+            bq.reset();
+        }
+        self.shape.reset();
+        self.delay.fill([0.; CHANNELS]);
+        self.delay_pos = 0;
+    }
+
+    fn process_protect_only(&mut self, pcm: &mut [f32], n: usize) {
+        let mut chunks = pcm[..CHANNELS * n].chunks_exact_mut(n);
+        let planes: [&mut [f32]; CHANNELS] = std::array::from_fn(|_| chunks.next().unwrap());
+        for i in 0..n {
+            let mut x = [0.; CHANNELS];
+            for c in 0..CHANNELS {
+                x[c] = planes[c][i] as f64;
+            }
+            let y = self.hp[0].run(x);
+            let y = self.hp[1].run(y);
+            for c in 0..CHANNELS {
+                planes[c][i] = y[c] as f32;
+            }
+        }
+    }
+
+    fn process_harmonics<const PROTECT: bool>(&mut self, pcm: &mut [f32], n: usize) {
+        let mut chunks = pcm[..CHANNELS * n].chunks_exact_mut(n);
+        let planes: [&mut [f32]; CHANNELS] = std::array::from_fn(|_| chunks.next().unwrap());
+        let amount = self.amount;
+        let delay = &mut self.delay[..DRY_DELAY_FRAMES];
+        let mut delay_pos = self.delay_pos;
+
+        for i in 0..n {
+            let mut x = [0.; CHANNELS];
+            for c in 0..CHANNELS {
+                x[c] = planes[c][i] as f64;
+            }
+
+            let pre = self.pre_lp[0].run(x);
+            let pre = self.pre_lp[1].run(pre);
+            let h0 = self.bands[0].harmonic(pre);
+            let h1 = self.bands[1].harmonic(pre);
+            let h2 = self.bands[2].harmonic(pre);
+            let h3 = self.bands[3].harmonic(pre);
+            let mut sum = [0.; CHANNELS];
+            for c in 0..CHANNELS {
+                sum[c] = h0[c] + h1[c] + h2[c] + h3[c];
+            }
+            let shaped = self.shape.run(sum);
+            let mut h = [0.; CHANNELS];
+            for c in 0..CHANNELS {
+                h[c] = shaped[c] * amount;
+            }
+
+            let dry_in = if PROTECT {
+                let protected = self.hp[0].run(x);
+                self.hp[1].run(protected)
+            } else {
+                x
+            };
+            let dry = delay[delay_pos];
+            delay[delay_pos] = dry_in;
+            delay_pos += 1;
+            if delay_pos == DRY_DELAY_FRAMES {
+                delay_pos = 0;
+            }
+
+            // LFE FIR is lowpassed. Route only its synthesized upper harmonics to
+            // the virtual CENTER before spatial convolution, not after it.
+            let lfe_h = h[3] * LFE_HARMONIC_GAIN;
+            let mut out = [0.; CHANNELS];
+            for c in 0..CHANNELS {
+                out[c] = dry[c] + h[c];
+            }
+            out[2] += lfe_h;
+            out[3] = dry[3];
+            for c in 0..CHANNELS {
+                planes[c][i] = out[c] as f32;
+            }
+        }
+        self.delay_pos = delay_pos;
     }
 
     pub fn process(&mut self, pcm: &mut [f32], n: usize) {
-        if self.amount == 0. && !self.protect {
+        if n == 0 || (self.amount == 0. && !self.protect) {
             return;
         }
-        self.lfe_harmonics.fill(0.);
-        for c in 0..12 {
-            let channel = &mut self.channels[c];
-            for i in 0..n {
-                let x = pcm[c * n + i] as f64;
-                let h = if self.amount == 0. {
-                    0.
-                } else {
-                    let pre = channel.pre_lp[0].run(x);
-                    let pre = channel.pre_lp[1].run(pre);
-                    channel.shape.run(
-                        channel
-                            .bands
-                            .iter_mut()
-                            .map(|b| b.harmonic(pre))
-                            .sum::<f64>(),
-                    ) * self.amount
-                };
-                let dry = if self.protect {
-                    let protected = channel.hp[0].run(x);
-                    channel.hp[1].run(protected)
-                } else {
-                    x
-                };
-                let dry = channel.delay_dry(dry);
-                if c == 3 {
-                    self.lfe_harmonics[i] = h * LFE_HARMONIC_GAIN;
-                    pcm[c * n + i] = dry as f32;
-                } else if c == 2 {
-                    if self.amount == 0. {
-                        pcm[c * n + i] = dry as f32;
-                    } else {
-                        self.center_sum[i] = dry + h;
-                    }
-                } else {
-                    pcm[c * n + i] = (dry + h) as f32;
-                }
-            }
-        }
-        // LFE FIR is lowpassed. Route only its synthesized upper harmonics to
-        // the virtual CENTER before spatial convolution, not after it.
-        if self.amount != 0. {
-            for i in 0..n {
-                pcm[2 * n + i] = (self.center_sum[i] + self.lfe_harmonics[i]) as f32;
-            }
+        assert!(pcm.len() >= CHANNELS * n);
+        match (self.amount != 0., self.protect) {
+            (false, false) => {}
+            (false, true) => self.process_protect_only(pcm, n),
+            (true, false) => self.process_harmonics::<false>(pcm, n),
+            (true, true) => self.process_harmonics::<true>(pcm, n),
         }
     }
 }
@@ -587,5 +613,257 @@ mod tests {
             active > 0 && active < 336,
             "latency {active} frames must be > 0 and < 7 ms (336 frames)"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    struct ScalarBiquad {
+        b: [f64; 3],
+        a: [f64; 2],
+        z: [f64; 2],
+    }
+    impl ScalarBiquad {
+        fn new(hz: f64, high: bool) -> Self {
+            let w = 2. * std::f64::consts::PI * hz / SAMPLE_RATE;
+            let c = w.cos();
+            let a = w.sin() / 2f64.sqrt();
+            let den = 1. + a;
+            let b = if high {
+                [(1. + c) / 2., -(1. + c), (1. + c) / 2.]
+            } else {
+                [(1. - c) / 2., 1. - c, (1. - c) / 2.]
+            };
+            Self {
+                b: b.map(|v| v / den),
+                a: [-2. * c / den, (1. - a) / den],
+                z: [0.; 2],
+            }
+        }
+        fn run(&mut self, x: f64) -> f64 {
+            let y = self.b[0] * x + self.z[0];
+            self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+            self.z[1] = self.b[2] * x - self.a[1] * y;
+            y
+        }
+    }
+
+    struct ScalarBand {
+        hp: ScalarBiquad,
+        lp: [ScalarBiquad; 2],
+        envelope: f64,
+        dc: ScalarBiquad,
+    }
+    impl ScalarBand {
+        fn new(lo: f64, hi: f64, dc_hz: f64) -> Self {
+            Self {
+                hp: ScalarBiquad::new(lo, true),
+                lp: [ScalarBiquad::new(hi, false); 2],
+                envelope: 0.,
+                dc: ScalarBiquad::new(dc_hz, true),
+            }
+        }
+        fn harmonic(&mut self, x: f64) -> f64 {
+            let x = self.hp.run(x);
+            let x = self.lp[0].run(x);
+            let x = self.lp[1].run(x);
+            self.envelope = x
+                .abs()
+                .max(self.envelope * (-1f64 / (0.080 * SAMPLE_RATE)).exp());
+            if self.envelope < ENV_FLOOR {
+                return self.dc.run(0.);
+            }
+            let u = (x / self.envelope.max(ENV_FLOOR)).clamp(-1., 1.);
+            let second = 2. * u * u - 1.;
+            let third = 4. * u * u * u - 3. * u;
+            let fourth = 8. * u.powi(4) - 8. * u * u + 1.;
+            self.dc
+                .run(self.envelope * (0.40 * second + 0.38 * third + 0.22 * fourth))
+        }
+    }
+
+    struct ScalarChannel {
+        pre_lp: [ScalarBiquad; 2],
+        bands: [ScalarBand; 4],
+        hp: [ScalarBiquad; 2],
+        shape: ScalarBiquad,
+        delay: Vec<f64>,
+        delay_pos: usize,
+    }
+    impl ScalarChannel {
+        fn delay_dry(&mut self, dry: f64) -> f64 {
+            if self.delay.is_empty() {
+                return dry;
+            }
+            let out = self.delay[self.delay_pos];
+            self.delay[self.delay_pos] = dry;
+            self.delay_pos += 1;
+            if self.delay_pos == self.delay.len() {
+                self.delay_pos = 0;
+            }
+            out
+        }
+    }
+
+    struct ScalarReferenceVirtualBass {
+        channels: Vec<ScalarChannel>,
+        amount: f64,
+        protect: bool,
+        lfe_harmonics: Vec<f64>,
+        center_sum: Vec<f64>,
+    }
+    impl ScalarReferenceVirtualBass {
+        fn new(n: usize, amount: f64, highpass: f64) -> Self {
+            let protect = highpass != 0.;
+            let dc_hz = if protect { highpass } else { 20.0 };
+            let latency = if amount == 0. { 0 } else { DRY_DELAY_FRAMES };
+            Self {
+                channels: (0..CHANNELS)
+                    .map(|_| ScalarChannel {
+                        pre_lp: [ScalarBiquad::new(PRE_LP_HZ, false); 2],
+                        bands: [
+                            ScalarBand::new(30., 55., dc_hz),
+                            ScalarBand::new(55., 85., dc_hz),
+                            ScalarBand::new(85., 130., dc_hz),
+                            ScalarBand::new(130., 190., dc_hz),
+                        ],
+                        hp: [ScalarBiquad::new(highpass.max(80.), true); 2],
+                        shape: ScalarBiquad::new(900., false),
+                        delay: vec![0.; latency],
+                        delay_pos: 0,
+                    })
+                    .collect(),
+                amount,
+                protect,
+                lfe_harmonics: vec![0.; n],
+                center_sum: vec![0.; n],
+            }
+        }
+        fn process(&mut self, pcm: &mut [f32], n: usize) {
+            if self.amount == 0. && !self.protect {
+                return;
+            }
+            self.lfe_harmonics.fill(0.);
+            for c in 0..CHANNELS {
+                let channel = &mut self.channels[c];
+                for i in 0..n {
+                    let x = pcm[c * n + i] as f64;
+                    let h = if self.amount == 0. {
+                        0.
+                    } else {
+                        let pre = channel.pre_lp[0].run(x);
+                        let pre = channel.pre_lp[1].run(pre);
+                        channel.shape.run(
+                            channel
+                                .bands
+                                .iter_mut()
+                                .map(|b| b.harmonic(pre))
+                                .sum::<f64>(),
+                        ) * self.amount
+                    };
+                    let dry = if self.protect {
+                        let protected = channel.hp[0].run(x);
+                        channel.hp[1].run(protected)
+                    } else {
+                        x
+                    };
+                    let dry = channel.delay_dry(dry);
+                    if c == 3 {
+                        self.lfe_harmonics[i] = h * LFE_HARMONIC_GAIN;
+                        pcm[c * n + i] = dry as f32;
+                    } else if c == 2 {
+                        if self.amount == 0. {
+                            pcm[c * n + i] = dry as f32;
+                        } else {
+                            self.center_sum[i] = dry + h;
+                        }
+                    } else {
+                        pcm[c * n + i] = (dry + h) as f32;
+                    }
+                }
+            }
+            if self.amount != 0. {
+                for i in 0..n {
+                    pcm[2 * n + i] = (self.center_sum[i] + self.lfe_harmonics[i]) as f32;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soa_matches_scalar_reference_across_all_four_modes() {
+        assert!(
+            (ENV_DECAY - (-1f64 / (0.080 * SAMPLE_RATE)).exp()).abs() < 1e-15,
+            "ENV_DECAY constant drifted from runtime exp()"
+        );
+
+        let n = 480;
+        let silent_channels = [4usize, 9, 11];
+        let modes = [
+            ("bypass", 0.0, 0.0),
+            ("protect-only", 0.0, 100.0),
+            ("harmonics-only", 0.25, 0.0),
+            ("full", 0.25, 100.0),
+        ];
+
+        for (label, amount, highpass) in modes {
+            let mut soa = VirtualBass::new(n, amount, highpass).unwrap();
+            let mut reference = ScalarReferenceVirtualBass::new(n, amount, highpass);
+            let mut max_abs_diff = 0.0_f64;
+
+            for block in 0..12 {
+                let mut pcm_soa = vec![0.0_f32; CHANNELS * n];
+                for c in 0..CHANNELS {
+                    if silent_channels.contains(&c) {
+                        continue;
+                    }
+                    let freq = 42.0 + (c as f64) * 19.0;
+                    for i in 0..n {
+                        let sample_idx = block * n + i;
+                        let t = sample_idx as f64 / SAMPLE_RATE;
+                        let s = if label == "bypass" && i % 11 == 0 {
+                            -0.0_f32
+                        } else {
+                            (0.35 * (2.0 * std::f64::consts::PI * freq * t).sin()
+                                + 0.15 * (2.0 * std::f64::consts::PI * (freq * 2.3) * t).cos())
+                                as f32
+                        };
+                        pcm_soa[c * n + i] = s;
+                    }
+                }
+                let mut pcm_ref = pcm_soa.clone();
+                let orig_bits: Vec<u32> = pcm_soa.iter().map(|v| v.to_bits()).collect();
+
+                soa.process(&mut pcm_soa, n);
+                reference.process(&mut pcm_ref, n);
+
+                if label == "bypass" {
+                    assert_eq!(
+                        pcm_soa.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        orig_bits,
+                        "bypass mode must be bit-exact (including -0.0)"
+                    );
+                }
+
+                for &sc in &silent_channels {
+                    for i in 0..n {
+                        let v = pcm_soa[sc * n + i];
+                        assert!(
+                            v == 0.0 && v.to_bits() == 0.0_f32.to_bits(),
+                            "{label}: silent channel {sc} at frame {i} was {v:?} (bits={:#x})",
+                            v.to_bits()
+                        );
+                    }
+                }
+
+                for (idx, (&a, &b)) in pcm_soa.iter().zip(&pcm_ref).enumerate() {
+                    assert!(a.is_finite(), "{label}: non-finite SoA output at {idx}");
+                    max_abs_diff = max_abs_diff.max((a as f64 - b as f64).abs());
+                }
+            }
+
+            assert!(
+                max_abs_diff < 1e-6,
+                "{label}: SoA vs scalar max_abs_diff {max_abs_diff:.3e} >= 1e-6"
+            );
+        }
     }
 }
