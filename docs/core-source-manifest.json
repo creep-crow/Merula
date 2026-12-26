@@ -386,7 +386,7 @@
     },
     {
       "path": "docs/binaural/VALIDATION.md",
-      "sha256": "24d53f8d784e4000c1e352db9bc042a1b9e149351823437e21dcfe13fd6282a2",
+      "sha256": "75162cf5cdd82df0bdd0bb3e95b3aa3253c077eac91ca06e2a969dee562b55d4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1435,6 +1435,12 @@
     {
       "path": "modules/croksor/test_abi_exports.py",
       "sha256": "761490dd9dcea8c460f9a431d29d60c68be84eb27c189e0db67c5d69e8d8831c",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/croksor/test_binaural_output.py",
+      "sha256": "31eea66deba78e2f22e64b00c6c2d997c004d0cddaaf326cd9426334a64f8509",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

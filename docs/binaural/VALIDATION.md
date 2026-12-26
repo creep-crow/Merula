@@ -4,19 +4,73 @@
 
 | 阶段 | 本次状态 | 证据范围 |
 |---|---|---|
-| P0 | NOT READY | 双耳核心已通过针对性测量。完整 Windows 产品、全套回归、栈和清单待同版复核。 |
+| P0 | 本地工程回归通过 | 产品构建、全套隔离回归、静态检查与清单通过。下列外部依赖警告、受限用例和测量边界单列。远程结果以对应提交的 Actions 记录为准。 |
 | P1 | NOT READY | 需要在 P0 后检查真实数据、Path A、Path B 和 G1–G5。 |
 | P2 | NOT READY | 需要动态房间、多通道 BRIR、头追和端点实测。 |
 | P3 | NOT READY | 需要个性化、五次佩戴校准、可访问性和受控盲听。 |
 
-## P0 初次复测
+## P0 · 基础可靠性
 
-Windows x64，Rust `1.97.1-x86_64-pc-windows-gnullvm`。仅在内存或临时目录使用静默夹具。未播放音频，未切换设备。
+复测实现为 `705a09640eb9c73c0de01dc00a9e7dcb350e4d8a`。新增的 [DLL 回归](../../modules/croksor/test_binaural_output.py)直接加载同版产品，测试时使用内存接收器。Windows x64，Rust `1.97.1-x86_64-pc-windows-gnullvm`，Zig 0.13.0。未播放声音，未切换设备。
 
-- `modules/binaural-renderer/tests/phase0_contracts.rs` 的 T1–T9 已改用独立参考，包含带符号的错位脉冲、跨块尾音、单帧换代、极端坐标后的正常帧、SNR 与扫频、集成响度和分配计数。合成六方向 SOFA 的时差由 14 样点脉冲偏移与 1.5 样点元数据共同给出。
-- 48 kHz、480 帧下，T8 三模式同源非相关粉噪的静态标定前后，最大响度差由 0.566 LU 降至 0.289 LU。该测量使用已知的交叉回声矩阵，实际用户的 BRIR 仍需单独测量。T9 在 1,000 块压力测试中统计到 0 次堆分配和 0 次释放。分配计数不测互斥锁等待。
-- 160 个动态对象与 17 个 Windows 床声道可由多个输入合并。单个原始捕获包仍限 160 条记录。17 个床声道包含 16 个方向和 1 个独立低频通道。PCM 另外保留 5 个独立位置。
-- 热重载应在控制线程先完成全部校验，再发布参数。失败时保留上一份配置。渲染与输出写入各自在块边界取用，排队的历史音频可能晚于新配置送达设备。
+| 检查 | 观察结果 |
+|---|---|
+| 静态与源清单 | Ruff 检查与格式、61 个 JS/MJS 语法、Markdown 编码、18 项工具测试、10 项 ABI 测试、默认及手动钩子通过。1,010 个清单项，零问题。 |
+| Windows lint | 6 个 Rust 目标、Zig 与 PowerShell 通过。项目代码按 `-D warnings` 检查。上游 `aom-roar` 仍输出 4 条未使用代码警告。 |
+| 产品 | `Build-Product.ps1 -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi` 与 480 帧 half-hop FreeSurround 构建成功。原生接收器 25 项通过，启用 AoIP 的 Croksor 库 307 项通过、2 项忽略。产品 DLL 的 SHA-256 为 `39939068cbfe1e0e4823821f6c99035b8304b52427f7ef878505a7dec37dbd4b`。 |
+| 隔离契约 | 非 AoIP 的 Croksor 库 300 项通过、2 项忽略，双耳 61 项，LSAC 16 项，媒体解码 16 + 70 项通过。Zig 设备工作线程提供模拟 DLL 后 15 项通过。调度器 24 项通过，1 项需提升权限的 ACL 用例在本地跳过。 |
+| 完整回归 | `Test-Candidate.ps1 -Suite All` 退出码为 0。模拟 WASAPI、ASIO、SRC、捕获恢复、空间渲染、FreeSurround、WebHost 和打包契约均通过。Python 回归含管线 58、遥测 46、Croksor 17、EDID 15、可视化契约 16 项。前端 24 个离线脚本与浏览器标识原子写入通过。 |
+
+以上不同构建会重复覆盖同一行为，不将计数相加。Croksor 两个忽略项为独立网络性能基准，以及需要 Joint 运行库、模型和滤波器的回退测试。构建还包含上游或测试夹具诊断，不将构建通过写成所有依赖零警告。审计所列的 Windows 失败来自[旧版本构建](https://github.com/creep-crow/Merula/actions/runs/52015020710)的两项导出计数断言，原来的 10 项为整个 Croksor Python 套件。
+
+### 1. 场景和输出
+
+- 160 个动态对象与 17 个 Windows 床声道可由多个输入合并。单个原始捕获包仍限 160 条记录。17 个床声道包含 16 个方向和 1 个独立低频通道。PCM 另外保留 5 个位置。缺失的未知位跳过后，接收器会在动态对象换槽时补回其有效坐标。新来源、租约或对象不能继承前一对象的位置。
+- [T1–T9](../../modules/binaural-renderer/tests/phase0_contracts.rs) 共 24 项，另有 20 项库测试、12 项[滤波器测试](../../modules/binaural-renderer/tests/filters.rs)和 5 项[模式对齐测试](../../modules/binaural-renderer/tests/mode_alignment.rs)。覆盖带符号的错位脉冲、跨块尾音、单帧换代、极端坐标后的正常帧、THD、扫频、响度和分配计数。六方向 SOFA 为合成夹具，14 样点脉冲偏移与 1.5 样点元数据共同给出耳间时差。对称参考的中矢面 ILD 小于 0.01 dB，不能要求真人耳形严格对称。
+- 在 48 kHz、480 帧、同源非相关粉噪下，T8 三模式依次测得 −27.184、−26.781、−26.619 LUFS。启用静态匹配后依次为 −27.184、−26.927、−26.966 LUFS，最大差由 0.566 LU 降至 **0.257 LU**。该试验使用已知交叉回声矩阵，实际用户的 BRIR 需单独测量。P0 保留输出卷积器的 L1 和长度约束。密集长尾及多方位房间留在 P2。
+- 三模式的非 LFE 信号以头中心 48 帧为公共时间参考。首次启用前置静音更长的房间时，原路径保持到房间预热完成，再做 960 帧等功率切换。检查中途撤销、再启用、同相叠加与反相凹陷。离散 LFE 在混合末端加入一次，不随淡化权重相加而翻倍。
+- 复现了限幅器从 480 帧前瞻热切到 48 帧时，旧抽头在 0 ms 释放下越过 −1 dBTP、达到 +1.46 dBTP 的问题。修正后用 12 kHz、幅度 0.84 的 180 帧同相突发，检查前瞻 480 → 48/96/240/480 帧、释放 0/1/50 ms、输入起点 0/432 两档共 **24 组**。首帧、左右声道、排空长度和 BS.1770 附录 2 的 4× 重建均通过。原始起点下最差 −1.224 dBTP，补偿渲染延迟后正好落在淡出首帧的 9 组变更为 −1.342 dBTP。此处测点在设备 SRC 前。未覆盖任意节目、禁用限幅器或全链路 G7。
+
+### 2. 接口与实时性
+
+- [符号清单](../../modules/croksor/abi-exports.json)、Rust、Zig 查找和产品 DLL 对齐。47 个核心导出，含 AoIP 的产品为 57 个。比审计快照多一个能力查询，旧 DLL 缺少时不使用联合重载或扩展床。四个双耳操作覆盖空指针、尺寸、配置失败及异常隔离。调用方仍须提供有效内存和活句柄。
+- 先在控制线程验证并准备全部改动，再提交同一版本的 DSP、卷积和双耳参数。准备失败时保留上一份配置。渲染和输出写入各自在块边界取用，已排队的音频会产生时间差。回归覆盖连续保存、失败后恢复、会话状态文件写入失败、启动失败、无输入关机和小池长尾排空。
+- T9 在 1,000 块满场、头姿、模式和配置压力测试中统计到渲染核心 **0 次堆分配、0 次释放**。该计数不测互斥锁等待。管线还有队列等待、首次输出绑定和结束排空，不能据此宣称整条管线无锁。
+- [静态栈检查](../../tools/ci/Check-BinauralStack.py)读取 x64 发布 DLL 的符号、反汇编和 PE 展开信息。旧版仅一个解码帧已达 20,560 B。新构建中，含线程入口与项目工作函数的普通入口最长同时存活链为 **9,216 B**，统一入口为 **9,728 B**，均低于 16,384 B。仅 `process_block` 及其被调函数为 1,952 B。测量不包括入口轮询、独立写入线程、外部运行库、系统或 FFT 帧。这些数值适用于本次编译的已追踪路径，不能代替整线程运行时水位。
+
+### 3. P0 计时基线
+
+Intel Core Ultra X7 358H，Windows x64，进程固定逻辑处理器 2，单渲染线程。用 [measure_spatial](../../modules/binaural-renderer/examples/measure_spatial.rs) 的 release 构建，48 kHz、480 帧、K=16、160 对象与 17 床，关闭房间。预热 256 块，每组计时 2,000 块。只对 `process_block` 计墙钟时间，输入生成和姿态发布在计时区间外。P0 使用双抽头对称参考及逐源投影，阶数参数没有形成真实 16/25 路解码开销。移动组每次出现 766 次对象路由标志变化。
+
+| 首轮工况 | 均值 ms | P50 | P95 | P99 | P99.9 | 最大 ms | ≥2 ms | ≥10 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 3 阶参数，静止 | 1.046 | 1.010 | 1.098 | 1.270 | 2.277 | 42.428 | 4 | 1 |
+| 3 阶参数，移动 | 1.058 | 1.018 | 1.120 | 1.496 | 5.344 | 24.625 | 12 | 2 |
+| 3 阶参数，移动与转头 | 1.057 | 1.024 | 1.181 | 1.689 | 2.933 | 5.401 | 13 | 0 |
+| 4 阶参数，静止 | 1.045 | 1.020 | 1.133 | 1.505 | 2.969 | 3.408 | 8 | 0 |
+| 4 阶参数，移动 | 1.097 | 1.018 | 1.190 | 3.070 | 3.724 | 19.374 | 50 | 2 |
+| 4 阶参数，移动与转头 | 1.053 | 1.021 | 1.117 | 1.394 | 3.297 | 16.076 | 14 | 1 |
+
+两轮均有并发负载。首轮 12,000 块中 101 块达到 2 ms，6 块达到 10 ms。第二轮均值为 1.063–1.320 ms，216 块达到 2 ms，40 块达到 10 ms，最慢为 52.441 ms。计时受调度和并发任务影响，保留全部离群块。两轮均不能证明 P1 的逐块时限。
+
+### 4. 复现
+
+按[工程交接 §5](./FOUNDATION-HANDOFF.md)运行全部检查。以下命令重放模拟驱动、真实 DLL 的内存输出及基准。固定处理器时在独立 PowerShell 进程内设置亲和性，只影响该会话和其子进程。
+
+```powershell
+python tools/asio-output/Test-ControlWorker.py
+$env:NSP_ASIO_CONTROL_TEST_DLL = (Resolve-Path build/dev16-n05-control/NSP.AsioOutput.Fake.dll).Path
+python -m unittest discover -s modules/croksor -p test_binaural_output.py -v
+cargo +1.97.1-x86_64-pc-windows-gnullvm build --release --locked --offline --manifest-path modules/binaural-renderer/Cargo.toml --target-dir build/ci-test/spatial-measure --example measure_spatial
+$process = [System.Diagnostics.Process]::GetCurrentProcess()
+$process.ProcessorAffinity = [IntPtr]4
+$exe = 'build/ci-test/spatial-measure/release/examples/measure_spatial.exe'
+foreach ($order in 3,4) {
+    & $exe --blocks 2000 --order $order --direct 16 --static --fixed-head
+    & $exe --blocks 2000 --order $order --direct 16 --fixed-head
+    & $exe --blocks 2000 --order $order --direct 16
+}
+```
 
 ## 证据边界
 
