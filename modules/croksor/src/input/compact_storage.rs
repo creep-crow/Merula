@@ -7,7 +7,9 @@
 
 pub(crate) const LANES: usize = 8;
 pub(crate) const INITIAL_LANES: usize = 4;
-pub(crate) const BED_CHANNELS: usize = 12;
+// Keep the two stereo aliases separate until mixing so the raw tap still
+// carries each source plane, even when FrontLeft/Right are also present.
+pub(crate) const BED_CHANNELS: usize = nsp_binaural::MAX_BED_CHANNELS + 2;
 pub(crate) const OBJECTS: usize = 64;
 const SOURCE_SLOTS: usize = crate::capture_input::MAX_OBJECTS;
 
@@ -112,7 +114,7 @@ impl CompactStorage {
             leases: [[LaneLease::default(); LANES]; 2],
             beds: initial_lanes(),
             pcm: initial_lanes(),
-            mixed_bed: vec![0.; BED_CHANNELS * frames].into_boxed_slice(),
+            mixed_bed: vec![0.; nsp_binaural::MAX_BED_CHANNELS * frames].into_boxed_slice(),
             object_samples: vec![0.; OBJECTS * frames].into_boxed_slice(),
             objects: [None; OBJECTS],
             lookup: [[0; SOURCE_SLOTS]; LANES],
@@ -352,7 +354,7 @@ mod tests {
                     .install_lane(PreparedLane::new(kind, 4, 480).unwrap())
                     .is_ok()
             );
-            assert_eq!(storage.lane_mut(kind, 4).unwrap().len(), 12 * 480);
+            assert_eq!(storage.lane_mut(kind, 4).unwrap().len(), BED_CHANNELS * 480);
             assert!(storage.lane_mut(kind, 5).is_none());
             assert!(
                 storage
