@@ -470,10 +470,12 @@ int main() {
         assert(capture.transports[1].ring->blocks[idx1].descriptor.channelMask == 0x3u);
         InterlockedExchange(&capture.transports[1].ring->blocks[idx1].ready, 0);
 
-        // Switch in-place to 48 kHz 5.1 at the exact same q.base address.
+        // Switch 1 (active): switch in-place to 48 kHz 5.1 at the exact same q.base address
+        // and advance the cursor. Post-copy/alignment validation must retire immediately without publishing.
         const uint64_t packetsBeforeSwitch1 = capture.transports[1].packets.load();
         q.write_object_and_stat(48000, 6, 0x3fu, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
         assert(!capture.same_queue(capture.queues[1]));
+        q.control[2] += 480 * 24;
         poll(1);
         assert(!capture.pool.slots[1].active);
         assert(capture.transports[1].packets.load() == packetsBeforeSwitch1);
@@ -495,11 +497,18 @@ int main() {
         assert(capture.transports[1].ring->blocks[idx2].descriptor.channelMask == 0x3fu);
         InterlockedExchange(&capture.transports[1].ring->blocks[idx2].ready, 0);
 
-        // Switch in-place back to 44.1 kHz mono (plain IEEE float -> mask 0x4).
+        // Switch 2 (50 ms idle): switch in-place back to 44.1 kHz mono without advancing cursor.
+        // An immediate idle poll reads only the cursor (<= 1 call); once 50 ms elapses, revalidation retires it.
         const uint64_t lease2 = capture.pool.slots[1].lease;
         const uint64_t packetsBeforeSwitch2 = capture.transports[1].packets.load();
         q.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
         assert(!capture.same_queue(capture.queues[1]));
+        const uint64_t readsBeforeIdleSwitch = capture.readCalls.load();
+        poll(1);
+        assert(capture.readCalls.load() - readsBeforeIdleSwitch <= 1);
+        assert(capture.transports[1].packets.load() == packetsBeforeSwitch2);
+        cursors[1].lastValidatedNs = cursors[1].lastValidatedNs >= PcmCapture::idleRevalidateNs
+            ? cursors[1].lastValidatedNs - PcmCapture::idleRevalidateNs : 0;
         poll(1);
         assert(!capture.pool.slots[1].active);
         assert(capture.transports[1].packets.load() == packetsBeforeSwitch2);
@@ -517,15 +526,18 @@ int main() {
     assert(strstr(stats, "\"capacityMisses\":1"));
     assert(strstr(stats, "\"slot\":7"));
 
-    // Verify reader retirement signals discovery wake event and wakeFlags.
+    // Verify reader retirement signals discovery wake event and wakeFlags and bumps rosterVersion.
     capture.wakeFlags.store(PCM_WAKE_NONE);
     ResetEvent(capture.wake);
     const auto wakeLease = capture.pool.slots[0].lease;
+    const uint64_t rosterBeforeRetire = capture.rosterVersion.load();
     capture.retire(0, wakeLease);
+    assert(capture.rosterVersion.load() == rosterBeforeRetire + 1);
     assert((capture.wakeFlags.load() & PCM_WAKE_SLOT_RETIRED) != 0);
     assert(WaitForSingleObject(capture.wake, 0) == WAIT_OBJECT_0);
 
-    // Verify lightweight sync_and_expire expires idle slots after PCM_SOURCE_IDLE_NS.
+    // Verify lightweight sync_and_expire expires idle slots after PCM_SOURCE_IDLE_NS
+    // and only bumps rosterVersion when slots actually expire.
     const uint64_t expireBase = pcm_qpc_ns();
     {
         std::lock_guard guard(capture.lock);
@@ -536,10 +548,188 @@ int main() {
             }
         }
     }
+    const uint64_t rosterBeforeHealthy = capture.rosterVersion.load();
     const auto stillHealthy = capture.sync_and_expire(expireBase + PCM_SOURCE_IDLE_NS - 1);
     assert(stillHealthy.activeSlots > 0 && stillHealthy.expiredCount == 0);
+    assert(capture.rosterVersion.load() == rosterBeforeHealthy);
     const auto expiredAll = capture.sync_and_expire(expireBase + PCM_SOURCE_IDLE_NS);
     assert(expiredAll.activeSlots == 0 && expiredAll.expiredCount == stillHealthy.activeSlots);
+    assert(capture.rosterVersion.load() == rosterBeforeHealthy + 1);
+
+    // Verify ReadProcessMemory syscall budgets on primed idle, primed non-APPX active
+    // (non-wrapping and wrapping), and 1,000 simulated 8-lane idle ticks.
+    {
+        PcmCapture perf;
+        perf.multi = true;
+        perf.process = GetCurrentProcess();
+        perf.host = GetCurrentProcessId();
+        perf.image = capture.image;
+        perf.inputVtable = capture.inputVtable;
+        perf.baseName = L"Local\\Merula-Perf-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
+        perf.baseEvent = perf.baseName + L"-event";
+
+        std::array<OwnedQueue, PCM_SOURCE_LIMIT> lanes{
+            OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable),
+            OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable),
+            OwnedQueue(perf.inputVtable), OwnedQueue(perf.inputVtable)};
+        std::vector<QueueInfo> perfCandidates;
+        for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+            perfCandidates.push_back(lanes[lane].info);
+        }
+        perf.select_sources(perfCandidates);
+        std::array<PcmCapture::ReaderState, PCM_SOURCE_LIMIT> perfCursors{};
+        std::array<float, 16384> perfScratch{};
+        for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+            assert(nsp_pcm_capture_activate_source(&perf, lane) == 0);
+            perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
+            assert(perfCursors[lane].ready);
+        }
+
+        // Primed idle tick must issue at most 1 ReadProcessMemory call.
+        const uint64_t idleBefore = perf.readCalls.load();
+        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
+        assert(perf.readCalls.load() - idleBefore <= 1);
+
+        // Primed non-APPX active tick (non-wrapping) must issue at most 7 calls (expected 6).
+        lanes[0].append(0.75f, 480);
+        const uint64_t activeBefore = perf.readCalls.load();
+        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
+        const uint64_t activeCalls = perf.readCalls.load() - activeBefore;
+        assert(activeCalls <= 7);
+        assert(perf.transports[0].packets.load() == 1);
+        InterlockedExchange(&perf.transports[0].ring->blocks[0].ready, 0);
+
+        // Primed non-APPX active tick (wrapping around ring end) must issue at most 7 calls (expected 7).
+        const uint64_t nearEnd = lanes[0].info.capacity - 480 * lanes[0].info.align + 16;
+        lanes[0].control[2] = nearEnd;
+        perfCursors[0].local = nearEnd;
+        lanes[0].append(0.5f, 480);
+        const uint64_t wrapBefore = perf.readCalls.load();
+        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
+        const uint64_t wrapCalls = perf.readCalls.load() - wrapBefore;
+        assert(wrapCalls <= 7);
+        assert(perf.transports[0].packets.load() == 2);
+        InterlockedExchange(&perf.transports[0].ring->blocks[1].ready, 0);
+
+        // 1,000 simulated 8-lane idle ticks (1 ms cadence): ~8,480 readCalls and 0 steady-state roster locks.
+        const uint64_t seenVersion = perf.rosterVersion.load(std::memory_order_acquire);
+        uint64_t steadyLocks = 0;
+        const uint64_t simBefore = perf.readCalls.load();
+        for (uint32_t tick = 0; tick < 1000; ++tick) {
+            if (perf.rosterVersion.load(std::memory_order_acquire) != seenVersion) ++steadyLocks;
+            for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+                if (perfCursors[lane].lastValidatedNs >= 1000000ULL)
+                    perfCursors[lane].lastValidatedNs -= 1000000ULL;
+                perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
+            }
+        }
+        const uint64_t simReads = perf.readCalls.load() - simBefore;
+        assert(steadyLocks == 0);
+        assert(simReads >= 8000 && simReads <= 9000);
+        printf("PCM 1000x8 idle simulation: readCalls=%llu, steadyRosterLocks=%llu (activeCalls=%llu, wrapCalls=%llu)\n",
+               static_cast<unsigned long long>(simReads),
+               static_cast<unsigned long long>(steadyLocks),
+               static_cast<unsigned long long>(activeCalls),
+               static_cast<unsigned long long>(wrapCalls));
+    }
+
+    // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState caching.
+    {
+        BrowserIdentityReader reader;
+        // Unstarted reader returns empty immediately.
+        assert(!reader.active());
+        const auto emptyTag = reader.lookup(1, 2, 3, 4, 5);
+        assert(emptyTag.tabId == 0 && emptyTag.browserPid == 0);
+
+        reader.started.store(true, std::memory_order_release);
+        const uint64_t now = pcm_qpc_ns();
+        BrowserIdentityRecord rec{};
+        rec.hostPid = 100;
+        rec.sourcePid = 200;
+        rec.queue = 0x1000;
+        rec.mapping = 0x2000;
+        rec.control = 0x3000;
+        rec.validatedQpcNs = now;
+        rec.tag = {0x11, 0x22, 300, 42, 7, 1};
+        reader.publish_snapshot(&rec, 1);
+
+        uint64_t validated = 0, snapGen = 0;
+        auto foundTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
+        assert(foundTag.tabId == 42 && foundTag.browserPid == 300 && validated == now && snapGen == 1);
+
+        // Expired record returns empty.
+        auto expiredTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + reader.leaseNs + 1, validated, snapGen);
+        assert(expiredTag.tabId == 0);
+
+        // Ambiguous duplicate records return empty.
+        BrowserIdentityRecord dup[2]{rec, rec};
+        reader.publish_snapshot(dup, 2);
+        auto ambigTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
+        assert(ambigTag.tabId == 0 && snapGen == 2);
+
+        // Concurrent writer wrapping the 4-slot ring while readers look up concurrently.
+        std::atomic<bool> done{false};
+        std::thread writer([&] {
+            for (uint32_t i = 0; i < 2000; ++i) {
+                rec.validatedQpcNs = pcm_qpc_ns();
+                rec.tag.generation = i + 1;
+                reader.publish_snapshot(&rec, 1);
+            }
+            done.store(true, std::memory_order_release);
+        });
+        while (!done.load(std::memory_order_acquire)) {
+            auto t = reader.lookup(100, 200, 0x1000, 0x2000, 0x3000);
+            assert(t.tabId == 0 || (t.tabId == 42 && t.browserPid == 300));
+        }
+        writer.join();
+    }
+
+    // Verify ReaderState browser-identity caching inside capture_one.
+    {
+        PcmCapture tagged;
+        tagged.multi = false;
+        tagged.process = GetCurrentProcess();
+        tagged.host = GetCurrentProcessId();
+        tagged.image = capture.image;
+        tagged.inputVtable = capture.inputVtable;
+        tagged.baseName = L"Local\\Merula-Tag-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
+        tagged.baseEvent = tagged.baseName + L"-event";
+        assert(tagged.prepare(0));
+        assert(nsp_pcm_capture_activate_source(&tagged, 0) == 0);
+
+        OwnedQueue q(tagged.inputVtable);
+        tagged.select_sources({q.info});
+        tagged.browserIdentity.started.store(true, std::memory_order_release);
+
+        BrowserIdentityRecord rec{};
+        rec.hostPid = tagged.host;
+        rec.sourcePid = q.info.pid;
+        rec.queue = q.info.base;
+        rec.mapping = q.info.mapping;
+        rec.control = q.info.control;
+        rec.validatedQpcNs = pcm_qpc_ns();
+        rec.tag = {0xaa, 0xbb, 777, 19, 3, 1};
+        tagged.browserIdentity.publish_snapshot(&rec, 1);
+
+        PcmCapture::ReaderState rs{};
+        std::array<float, 16384> buf{};
+        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
+        assert(rs.ready && rs.tagCached && rs.tag.tabId == 19 && rs.tagSnapshotGen == 1 && rs.tagValidatedQpcNs == rec.validatedQpcNs);
+        const uint32_t gen1 = rs.generation;
+
+        // Second idle poll reuses cached tag without bumping generation and uses <= 1 readCall.
+        const uint64_t rBefore = tagged.readCalls.load();
+        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
+        assert(tagged.readCalls.load() - rBefore <= 1);
+        assert(rs.generation == gen1 && rs.tag.tabId == 19);
+
+        // Publishing a new snapshot with an updated tag generation refreshes ReaderState and bumps generation.
+        rec.validatedQpcNs = pcm_qpc_ns();
+        rec.tag.generation = 2;
+        tagged.browserIdentity.publish_snapshot(&rec, 1);
+        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
+        assert(rs.generation == gen1 + 1 && rs.tag.generation == 2 && rs.tagSnapshotGen == 2);
+    }
 
     puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and independent samples passed");
 }
