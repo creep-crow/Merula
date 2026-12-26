@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 11697,
-      "sha256": "1b9a835931db6f68c9db6780aa53b296ae684f985322e6bb591dd509989f5fe6"
+      "sha256": "8881cd55a071149534fda3ce65c7fe72b14cc54a0bc097550ebb41b594602480"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -5268,7 +5268,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "12bfecf5846ddab75350956fd3c8fb0e3a640becbe65715eba055a98b776a6c1"
+      "sha256": "343b54165136f794153d4f052610f45372c291f491a22c01f0f26c53ba8aa538"
     },
     {
       "path": "modules/zig-scheduler/README.md",
