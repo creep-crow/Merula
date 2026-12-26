@@ -199,8 +199,8 @@ int main() {
         Expect(clockRun(true)==0,"sample-clock pacing still starves");
         LogStage("asio-runtime", "stage 4/10: synchronized underrun and HQ ASIO 44.1/48/96/192 kHz EOF/reset");
         {
-            // In synchronized live mode a real underrun is elapsed output
-            // time, not permission to play old source samples late afterwards.
+            // In synchronized live mode a real underrun preserves source frames
+            // and triggers a clock discontinuity with a 2 ms recovery ramp.
             AsioRenderer driver(clockConfig);driver.EnableClockSync();
             InterleavedPcmQueue pcm(2);pcm.AppendFloat(std::vector<float>(2048*2,.125f));
             driver.Prime(pcm);driver.Start();driver.Service(pcm,true,0);
@@ -209,7 +209,8 @@ int main() {
             current->Tick();
             Expect(driver.Stats()[0].starvationFrames==128,"Synchronized underrun count mismatch");
             driver.Service(pcm,true,0);
-            Expect(driver.Stats()[0].sourceFrame>895&&driver.Stats()[0].sourceFrame<897,"Missing output time was replayed as stale PCM");
+            Expect(driver.Stats()[0].sourceFrame>767&&driver.Stats()[0].sourceFrame<769,"Underrun skipped or corrupted preserved source frames");
+            Expect(driver.Stats()[0].clockDiscontinuities==1,"Synchronized underrun did not mark a clock discontinuity");
             // Live recovery ramps for 2 ms; healthy audio after the transition
             // is exact and both channels use the same envelope.
             current->Tick();
@@ -254,7 +255,7 @@ int main() {
             resetCfg.name=L"ResetRampCheck";resetCfg.endpointFilter=L"asio:test";
             resetCfg.sourceChannels=2;resetCfg.sourceChannelIndices={0,1};resetCfg.physicalChannels={0,1};
             resetCfg.asioSampleRate=48000;resetCfg.asioBufferFrames=128;
-            resetCfg.reopenOnReset=true;resetCfg.legacyOutputClamp=false;
+            resetCfg.reopenOnReset=true;
             AsioRenderer driver(resetCfg);
             InterleavedPcmQueue pcm(2);
             std::vector<float> dc(4096*2);
@@ -431,7 +432,7 @@ int main() {
         }
         // Synthetic-signal AsioRenderer matrix: 1 kHz sine and linear ramp,
         // 48 kHz and 96 kHz, 64/128/256 buffer frames, full (50.67 ms) and
-        // partial (half-buffer) underruns with advanceOnStarvation = false.
+        // partial (half-buffer) underruns.
         LogStage("asio-runtime", "stage 6/10: starvation clock-servo matrix (24 cells)");
         {
             constexpr double kTwoPi=6.28318530717958647692;
@@ -441,7 +442,7 @@ int main() {
                 cfg.name=L"Starvation recovery";cfg.endpointFilter=L"asio:test";
                 cfg.sourceChannels=2;cfg.sourceChannelIndices={0,1};cfg.physicalChannels={0,1};
                 cfg.asioBufferFrames=bufFrames;cfg.asioSampleRate=rate;
-                cfg.reopenOnReset=false;cfg.legacyOutputClamp=false;cfg.advanceOnStarvation=false;
+                cfg.reopenOnReset=false;
                 AsioRenderer driver(cfg);driver.EnableClockSync(true);
                 InterleavedPcmQueue pcm(2);
                 const auto sampleValue=[&](double framePos)->double{
@@ -585,7 +586,7 @@ int main() {
                 cfg.name=L"Stall reset recovery";cfg.endpointFilter=L"asio:test";
                 cfg.sourceChannels=2;cfg.sourceChannelIndices={0,1};cfg.physicalChannels={0,1};
                 cfg.asioBufferFrames=curBuf;cfg.asioSampleRate=curRate;
-                cfg.reopenOnReset=true;cfg.legacyOutputClamp=false;cfg.advanceOnStarvation=false;
+                cfg.reopenOnReset=true;
                 AsioRenderer driver(cfg);driver.EnableClockSync(true);
                 InterleavedPcmQueue pcm(2);
                 const auto sampleValue=[&](double framePos)->double{
@@ -624,7 +625,7 @@ int main() {
                     tick();
                 }
                 Expect(driver.Stats()[0].starvationFrames==0&&driver.Stats()[0].clockDiscontinuities==0,"Stall-reset clean drain failed");
-                // Induce a starvation stall while advanceOnStarvation == false.
+                // Induce a starvation stall.
                 for(unsigned i=0;i<6;++i){
                     tick();
                     if(serviceDuringStall&&i<4)driver.Service(pcm,true,0);
@@ -933,8 +934,7 @@ int main() {
                 cfg.asioSampleRate = rate;
                 cfg.asioBufferFrames = bufFrames;
                 cfg.reopenOnReset = true;
-                cfg.advanceOnStarvation = true;
-                // 4a. Started device with clockSync + advanceOnStarvation: reset raised during Prime.
+                // 4a. Started device with clockSync: reset raised during Prime.
                 {
                     AsioRenderer dev(cfg);
                     dev.EnableClockSync(true);
@@ -1357,7 +1357,7 @@ int main() {
             preferred = bufFrames;
             driverRate = rate;
             allow48k = true;
-            for (bool advanceOnStarvation : {false, true}) {
+            for (bool countStarvation : {true, false}) {
                 std::uint64_t simClockNs = 1'000'000'000ULL;
                 const auto tick = [&]() {
                     simClockNs += stepNs;
@@ -1373,8 +1373,6 @@ int main() {
                 cfg.asioSampleRate = rate;
                 cfg.asioBufferFrames = bufFrames;
                 cfg.reopenOnReset = false;
-                cfg.legacyOutputClamp = false;
-                cfg.advanceOnStarvation = advanceOnStarvation;
                 AsioRenderer dev(cfg);
                 dev.EnableClockSync(true);
 
@@ -1412,7 +1410,7 @@ int main() {
                 for (unsigned i = 0; i < warmupTicks; ++i) {
                     tick();
                     appendTo(static_cast<std::uint64_t>(std::ceil(dev.Stats()[0].sourceFrame + double(bufFrames))) + 144);
-                    dev.Service(pcm, !advanceOnStarvation, 0);
+                    dev.Service(pcm, countStarvation, 0);
                     const auto st = dev.Stats()[0];
                     Expect(std::abs(st.resampleAdjustmentPpm) <= 50.0, "Post-pre-prime servo exceeded 50 ppm");
                 }
@@ -1425,7 +1423,7 @@ int main() {
                 // 2. Held silence (held): 19 callbacks (50.67 ms) must not re-anchor or starve.
                 dev.Hold(true);
                 for (unsigned i = 0; i < 19; ++i) {
-                    dev.Service(pcm, !advanceOnStarvation, 0);
+                    dev.Service(pcm, countStarvation, 0);
                     tick();
                 }
                 {
@@ -1437,25 +1435,23 @@ int main() {
                 for (unsigned i = 0; i < warmupTicks; ++i) {
                     tick();
                     appendTo(static_cast<std::uint64_t>(std::ceil(dev.Stats()[0].sourceFrame + double(bufFrames))) + 144);
-                    dev.Service(pcm, !advanceOnStarvation, 0);
+                    dev.Service(pcm, countStarvation, 0);
                     const auto st = dev.Stats()[0];
                     Expect(std::abs(st.resampleAdjustmentPpm) <= 50.0, "Post-hold servo exceeded 50 ppm");
                 }
                 Expect(dev.Stats()[0].clockDiscontinuities == 0, "Hold/resume triggered unexpected discontinuity");
 
-                // 3. Real starvation without position advance:
-                //    - advanceOnStarvation=false with countStarvation=true
-                //    - advanceOnStarvation=true with countStarvation=false
+                // 3. Real starvation without position advance (countStarvation=true and false):
                 for (unsigned i = 0; i < 3; ++i) {
-                    dev.Service(pcm, !advanceOnStarvation, 0);
+                    dev.Service(pcm, countStarvation, 0);
                     tick();
                 }
                 for (unsigned i = 0; i < 19; ++i) {
-                    dev.Service(pcm, !advanceOnStarvation, 0);
+                    dev.Service(pcm, countStarvation, 0);
                     tick();
                 }
                 const auto starvedCount = dev.Stats()[0].starvationFrames;
-                if (!advanceOnStarvation) {
+                if (countStarvation) {
                     Expect(starvedCount > 0, "Real starvation with countStarvation=true did not record starvation");
                 } else {
                     Expect(starvedCount == 0, "Real starvation with countStarvation=false recorded starvation");
@@ -1466,7 +1462,7 @@ int main() {
                 double maxPpm = 0.0;
                 for (unsigned i = 0; i < recoverTicks; ++i) {
                     appendTo(static_cast<std::uint64_t>(std::ceil(dev.Stats()[0].sourceFrame)) + static_cast<std::uint64_t>(bufFrames * 4) + 144);
-                    dev.Service(pcm, !advanceOnStarvation, 0);
+                    dev.Service(pcm, countStarvation, 0);
                     tick();
                     const auto st = dev.Stats()[0];
                     maxPpm = std::max(maxPpm, std::abs(st.resampleAdjustmentPpm));
@@ -1499,7 +1495,6 @@ int main() {
             fixedCfg.asioSampleRate = 48000.0;
             fixedCfg.asioBufferFrames = 128;
             fixedCfg.reopenOnReset = false;
-            fixedCfg.legacyOutputClamp = false;
 
             const unsigned rampLength = 96; // 2 ms at 48 kHz
             const float levelL = 0.5f;
