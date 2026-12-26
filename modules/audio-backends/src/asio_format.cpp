@@ -55,6 +55,161 @@ void WriteAsioSample(void* destination, long type, double value, bool preserveFl
         target[little ? i : bytes - 1 - i] = static_cast<unsigned char>(bits >> (8 * i));
     }
 }
+namespace {
+inline std::int64_t RoundAwayFromZero(double x) noexcept {
+    const auto t = static_cast<std::int64_t>(x);
+    const double frac = x - static_cast<double>(t);
+    return t + static_cast<std::int64_t>(frac >= 0.5) - static_cast<std::int64_t>(frac <= -0.5);
+}
+
+void WriteNoopChannel(void*, const float*, std::size_t, std::size_t, std::uint64_t*) noexcept {}
+
+template <long Type, bool PreserveFloat, int Bytes>
+void WriteFallbackChannel(void* destination, const float* source,
+                          std::size_t sourceStride, std::size_t frames,
+                          std::uint64_t* ditherState) noexcept {
+    auto* dst = static_cast<unsigned char*>(destination);
+    for (std::size_t f = 0; f < frames; ++f) {
+        WriteAsioSample(dst + f * static_cast<std::size_t>(Bytes), Type,
+                        source[f * sourceStride], PreserveFloat, ditherState);
+    }
+}
+
+template <bool PreserveFloat>
+void WriteFloat32LsbChannel(void* destination, const float* source,
+                            std::size_t sourceStride, std::size_t frames,
+                            std::uint64_t*) noexcept {
+    auto* dst = static_cast<unsigned char*>(destination);
+    for (std::size_t f = 0; f < frames; ++f) {
+        float v = source[f * sourceStride];
+        if (!std::isfinite(v)) v = 0.0f;
+        if constexpr (!PreserveFloat) {
+            v = std::clamp(v, -1.0f, 1.0f);
+        }
+        std::memcpy(dst + f * 4, &v, sizeof(v));
+    }
+}
+
+template <bool PreserveFloat>
+void WriteFloat64LsbChannel(void* destination, const float* source,
+                            std::size_t sourceStride, std::size_t frames,
+                            std::uint64_t*) noexcept {
+    auto* dst = static_cast<unsigned char*>(destination);
+    for (std::size_t f = 0; f < frames; ++f) {
+        double v = static_cast<double>(source[f * sourceStride]);
+        if (!std::isfinite(v)) v = 0.0;
+        if constexpr (!PreserveFloat) {
+            v = std::clamp(v, -1.0, 1.0);
+        }
+        std::memcpy(dst + f * 8, &v, sizeof(v));
+    }
+}
+
+template <int ValidBits, int Bytes>
+void WriteIntLsbChannel(void* destination, const float* source,
+                        std::size_t sourceStride, std::size_t frames,
+                        std::uint64_t* ditherState) noexcept {
+    constexpr double kScale = static_cast<double>(1ULL << (ValidBits - 1));
+    constexpr std::int64_t kMin = -static_cast<std::int64_t>(1ULL << (ValidBits - 1));
+    constexpr std::int64_t kMax = static_cast<std::int64_t>((1ULL << (ValidBits - 1)) - 1ULL);
+    auto* dst = static_cast<unsigned char*>(destination);
+
+    auto storeSample = [](unsigned char* outPtr, std::int64_t q) noexcept {
+        if constexpr (Bytes == 2) {
+            const auto v = static_cast<std::int16_t>(q);
+            std::memcpy(outPtr, &v, sizeof(v));
+        } else if constexpr (Bytes == 3) {
+            const auto bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(q));
+            outPtr[0] = static_cast<unsigned char>(bits);
+            outPtr[1] = static_cast<unsigned char>(bits >> 8);
+            outPtr[2] = static_cast<unsigned char>(bits >> 16);
+        } else {
+            const auto v = static_cast<std::int32_t>(q);
+            std::memcpy(outPtr, &v, sizeof(v));
+        }
+    };
+
+    if constexpr (ValidBits == 16) {
+        if (ditherState != nullptr) {
+            if (frames == 0) return;
+            constexpr std::uint64_t kMul = 0x2545F4914F6CDD1DULL;
+            constexpr double kInv2Pow32 = 1.0 / 4294967296.0;
+            std::uint64_t state = *ditherState ? *ditherState : kMul;
+            for (std::size_t f = 0; f < frames; ++f) {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                const std::uint64_t r1 = (state * kMul) >> 32;
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                const std::uint64_t r2 = (state * kMul) >> 32;
+                const double dither = static_cast<double>(
+                    static_cast<std::int64_t>(r1) - static_cast<std::int64_t>(r2)) * kInv2Pow32;
+                double v = static_cast<double>(source[f * sourceStride]);
+                if (!std::isfinite(v)) v = 0.0;
+                v = std::clamp(v, -2.0, 2.0);
+                const double scaled = v * kScale + dither;
+                const std::int64_t q = std::clamp(RoundAwayFromZero(scaled), kMin, kMax);
+                storeSample(dst + f * static_cast<std::size_t>(Bytes), q);
+            }
+            *ditherState = state;
+            return;
+        }
+    }
+
+    for (std::size_t f = 0; f < frames; ++f) {
+        double v = static_cast<double>(source[f * sourceStride]);
+        if (!std::isfinite(v)) v = 0.0;
+        v = std::clamp(v, -2.0, 2.0);
+        const double scaled = v * kScale;
+        const std::int64_t q = std::clamp(RoundAwayFromZero(scaled), kMin, kMax);
+        storeSample(dst + f * static_cast<std::size_t>(Bytes), q);
+    }
+}
+}  // namespace
+
+AsioChannelWriter ResolveAsioChannelWriter(long type, bool preserveFloat) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        switch (type) {
+        case 16: return &WriteIntLsbChannel<16, 2>;
+        case 17: return &WriteIntLsbChannel<24, 3>;
+        case 18: return &WriteIntLsbChannel<32, 4>;
+        case 19: return preserveFloat ? &WriteFloat32LsbChannel<true> : &WriteFloat32LsbChannel<false>;
+        case 20: return preserveFloat ? &WriteFloat64LsbChannel<true> : &WriteFloat64LsbChannel<false>;
+        case 24: return &WriteIntLsbChannel<16, 4>;
+        case 25: return &WriteIntLsbChannel<18, 4>;
+        case 26: return &WriteIntLsbChannel<20, 4>;
+        case 27: return &WriteIntLsbChannel<24, 4>;
+        default: break;
+        }
+    } else {
+        switch (type) {
+        case 16: return &WriteFallbackChannel<16, false, 2>;
+        case 17: return &WriteFallbackChannel<17, false, 3>;
+        case 18: return &WriteFallbackChannel<18, false, 4>;
+        case 19: return preserveFloat ? &WriteFallbackChannel<19, true, 4> : &WriteFallbackChannel<19, false, 4>;
+        case 20: return preserveFloat ? &WriteFallbackChannel<20, true, 8> : &WriteFallbackChannel<20, false, 8>;
+        case 24: return &WriteFallbackChannel<24, false, 4>;
+        case 25: return &WriteFallbackChannel<25, false, 4>;
+        case 26: return &WriteFallbackChannel<26, false, 4>;
+        case 27: return &WriteFallbackChannel<27, false, 4>;
+        default: break;
+        }
+    }
+    switch (type) {
+    case 0: return &WriteFallbackChannel<0, false, 2>;
+    case 1: return &WriteFallbackChannel<1, false, 3>;
+    case 2: return &WriteFallbackChannel<2, false, 4>;
+    case 3: return preserveFloat ? &WriteFallbackChannel<3, true, 4> : &WriteFallbackChannel<3, false, 4>;
+    case 4: return preserveFloat ? &WriteFallbackChannel<4, true, 8> : &WriteFallbackChannel<4, false, 8>;
+    case 8: return &WriteFallbackChannel<8, false, 4>;
+    case 9: return &WriteFallbackChannel<9, false, 4>;
+    case 10: return &WriteFallbackChannel<10, false, 4>;
+    case 11: return &WriteFallbackChannel<11, false, 4>;
+    default: return &WriteNoopChannel;
+    }
+}
 long SelectAsioBuffer(long minimum, long maximum, long preferred, long granularity,
                       long requested) {
     if (minimum <= 0 || maximum < minimum || maximum > 262144 || granularity < -1)
@@ -96,5 +251,24 @@ bool AsioPcmRing::Pop(float* frame, double& position) noexcept {
     position = positions_[r % capacity_];
     read_.store(r + 1, std::memory_order_release);
     return true;
+}
+std::size_t AsioPcmRing::PopBatch(float* frames, double* positions, std::size_t maxFrames) noexcept {
+    if (maxFrames == 0) return 0;
+    const auto r = read_.load(std::memory_order_relaxed);
+    const auto w = write_.load(std::memory_order_acquire);
+    const auto available = w - r;
+    if (available == 0) return 0;
+    const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(available, maxFrames));
+    const std::size_t start = static_cast<std::size_t>(r % capacity_);
+    const std::size_t first = std::min(count, capacity_ - start);
+    std::memcpy(frames, samples_.data() + start * channels_, first * channels_ * sizeof(float));
+    if (positions) std::memcpy(positions, positions_.data() + start, first * sizeof(double));
+    if (first < count) {
+        const std::size_t second = count - first;
+        std::memcpy(frames + first * channels_, samples_.data(), second * channels_ * sizeof(float));
+        if (positions) std::memcpy(positions + first, positions_.data(), second * sizeof(double));
+    }
+    read_.store(r + count, std::memory_order_release);
+    return count;
 }
 }

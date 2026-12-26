@@ -11,6 +11,10 @@ namespace spatial {
 int AsioSampleBytes(long type);
 void WriteAsioSample(void* destination, long type, double sample, bool preserveFloat=false,
                      std::uint64_t* ditherState=nullptr) noexcept;
+using AsioChannelWriter = void (*)(void* destination, const float* source,
+                                   std::size_t sourceStride, std::size_t frames,
+                                   std::uint64_t* ditherState) noexcept;
+AsioChannelWriter ResolveAsioChannelWriter(long type, bool preserveFloat = false) noexcept;
 long SelectAsioBuffer(long minimum, long maximum, long preferred, long granularity,
                       long requested);
 
@@ -23,6 +27,7 @@ public:
     std::uint64_t Free() const noexcept;
     bool Push(const float* frame, double sourcePosition) noexcept;
     bool Pop(float* frame, double& sourcePosition) noexcept;
+    std::size_t PopBatch(float* frames, double* positions, std::size_t maxFrames) noexcept;
 private:
     std::size_t capacity_, channels_;
     std::vector<float> samples_;
