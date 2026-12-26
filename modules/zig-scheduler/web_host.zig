@@ -696,9 +696,9 @@ const LiveReloadResult = struct {
         const active_rev: ?[]const u8 = u.string(u.field(session, "activeConfigurationRevision")) catch null;
         const pending_rev: ?[]const u8 = u.string(u.field(session, "pendingConfigurationRevision")) catch null;
         const dsp_err: ?[]const u8 = u.string(u.field(session, "dspReloadError")) catch null;
-        const applied_live = if (active_rev) |rev| std.mem.eql(u8, rev, new_rev) else false;
-        const pending_live = if (pending_rev) |rev| (!applied_live and std.mem.eql(u8, rev, new_rev)) else false;
-        const apply_state: []const u8 = if (applied_live) "live-applied" else if (pending_live) "live-pending" else if (dsp_err != null) "live-failed" else "next-session";
+        const pending_live = dsp_err == null and (if (pending_rev) |rev| std.mem.eql(u8, rev, new_rev) else false);
+        const applied_live = dsp_err == null and !pending_live and (if (active_rev) |rev| std.mem.eql(u8, rev, new_rev) else false);
+        const apply_state: []const u8 = if (dsp_err != null) "live-failed" else if (pending_live) "live-pending" else if (applied_live) "live-applied" else "next-session";
         return .{ .parsed = parsed, .active_rev = active_rev, .pending_rev = pending_rev, .dsp_err = dsp_err, .applied_live = applied_live, .pending_live = pending_live, .apply_state = apply_state };
     }
     fn deinit(self: *LiveReloadResult) void {

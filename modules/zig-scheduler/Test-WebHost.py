@@ -30,6 +30,7 @@ PLAYBACK_APPLY_BASE_KEYS = {
     "dspReloadError",
 }
 DSP_APPLY_RESPONSE_KEYS = PLAYBACK_APPLY_BASE_KEYS | {"soloActive"}
+TRANSIENT_DSP_APPLY_RESPONSE_KEYS = DSP_APPLY_RESPONSE_KEYS | {"transient"}
 PRESET_ACTIVATION_RESPONSE_KEYS = PLAYBACK_APPLY_BASE_KEYS | {
     "preset",
     "requiresRestart",
@@ -849,9 +850,44 @@ def main():
                     and offline_apply["dspReloadError"] is None
                     and offline_apply["validationError"] is None
                     and offline_apply["validationErrorDetail"] is None
+                    and offline_apply["soloActive"] is False
                     and offline_apply["config"]["master"] == 0.8
                 )
                 assert not (home / "runtime.json").exists()
+                before_offline_transient = saved_path.read_bytes()
+                code, body, _ = request(
+                    "POST",
+                    "/api/web/dsp/apply",
+                    json.dumps(
+                        {
+                            "revision": offline_apply["revision"],
+                            "config": {**offline_apply["config"], "master": 0.72},
+                            "solo": [True] + [False] * 11,
+                            "persist": False,
+                        }
+                    ),
+                    headers,
+                )
+                assert code == 200, (code, body)
+                offline_transient = json.loads(body)
+                assert (
+                    set(offline_transient.keys()) == TRANSIENT_DSP_APPLY_RESPONSE_KEYS
+                ), sorted(offline_transient.keys())
+                assert (
+                    offline_transient["transient"] is True
+                    and offline_transient["soloActive"] is True
+                    and offline_transient["exists"] is True
+                    and offline_transient["revision"] == offline_apply["revision"]
+                    and offline_transient["apply"] == "next-session"
+                    and offline_transient["appliedLive"] is False
+                    and offline_transient["pendingLive"] is False
+                    and offline_transient["activeConfigurationRevision"] is None
+                    and offline_transient["pendingConfigurationRevision"] is None
+                    and offline_transient["dspReloadError"] is None
+                    and offline_transient["validationError"] is None
+                    and offline_transient["validationErrorDetail"] is None
+                )
+                assert saved_path.read_bytes() == before_offline_transient
                 checks.append("dsp-apply-auth-conflict-and-offline-fallback")
 
                 # Mock running backend to verify pending, failed, consecutive, and
@@ -1097,11 +1133,161 @@ def main():
                     assert applied["pendingLive"] is False
                     assert applied["activeConfigurationRevision"] == applied["revision"]
                     assert applied["pendingConfigurationRevision"] is None
+                    assert applied["soloActive"] is False
                     assert len(mock_state["reloads"]) == 2
                     assert (
                         get("/api/web/status")["activeConfigurationRevision"]
                         == applied["revision"]
                     )
+
+                    # Ephemeral Solo (persist: false) must preserve playback.json and report
+                    # exact transient response keys across pending, applied, cleared, and failed reloads.
+                    before_transient_bytes = saved_path.read_bytes()
+                    reloads_before_transient = len(mock_state["reloads"])
+                    mock_state["mode"] = "pending"
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": applied["revision"],
+                                "config": live_cfg_v2,
+                                "solo": [True] + [False] * 11,
+                                "persist": False,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    transient_pending = json.loads(body)
+                    assert (
+                        set(transient_pending.keys())
+                        == TRANSIENT_DSP_APPLY_RESPONSE_KEYS
+                    ), sorted(transient_pending.keys())
+                    assert transient_pending["transient"] is True
+                    assert transient_pending["soloActive"] is True
+                    assert transient_pending["exists"] is True
+                    assert transient_pending["revision"] == applied["revision"]
+                    assert transient_pending["apply"] == "live-pending"
+                    assert transient_pending["appliedLive"] is False
+                    assert transient_pending["pendingLive"] is True
+                    assert (
+                        transient_pending["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    assert (
+                        transient_pending["pendingConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    assert transient_pending["dspReloadError"] is None
+                    assert transient_pending["validationError"] is None
+                    assert transient_pending["validationErrorDetail"] is None
+                    assert saved_path.read_bytes() == before_transient_bytes
+                    assert len(mock_state["reloads"]) == reloads_before_transient + 1
+                    assert (
+                        mock_state["reloads"][-1]["playback"]["outputProcessing"][
+                            "mute"
+                        ]
+                        == [False] + [True] * 11
+                    )
+
+                    mock_state["mode"] = "apply"
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": applied["revision"],
+                                "config": live_cfg_v2,
+                                "solo": [True] + [False] * 11,
+                                "persist": False,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    transient_applied = json.loads(body)
+                    assert (
+                        set(transient_applied.keys())
+                        == TRANSIENT_DSP_APPLY_RESPONSE_KEYS
+                    ), sorted(transient_applied.keys())
+                    assert transient_applied["transient"] is True
+                    assert transient_applied["soloActive"] is True
+                    assert transient_applied["apply"] == "live-applied"
+                    assert transient_applied["appliedLive"] is True
+                    assert transient_applied["pendingLive"] is False
+                    assert (
+                        transient_applied["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    assert transient_applied["pendingConfigurationRevision"] is None
+                    assert transient_applied["dspReloadError"] is None
+                    assert saved_path.read_bytes() == before_transient_bytes
+
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": applied["revision"],
+                                "config": live_cfg_v2,
+                                "solo": [False] * 12,
+                                "persist": False,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    transient_cleared = json.loads(body)
+                    assert (
+                        set(transient_cleared.keys())
+                        == TRANSIENT_DSP_APPLY_RESPONSE_KEYS
+                    ), sorted(transient_cleared.keys())
+                    assert transient_cleared["transient"] is True
+                    assert transient_cleared["soloActive"] is False
+                    assert transient_cleared["apply"] == "live-applied"
+                    assert transient_cleared["appliedLive"] is True
+                    assert transient_cleared["pendingLive"] is False
+                    assert saved_path.read_bytes() == before_transient_bytes
+
+                    mock_state["mode"] = "fail"
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/dsp/apply",
+                        json.dumps(
+                            {
+                                "revision": applied["revision"],
+                                "config": live_cfg_v2,
+                                "solo": [False, True] + [False] * 10,
+                                "persist": False,
+                            }
+                        ),
+                        headers,
+                    )
+                    assert code == 200, (code, body)
+                    transient_failed = json.loads(body)
+                    assert (
+                        set(transient_failed.keys())
+                        == TRANSIENT_DSP_APPLY_RESPONSE_KEYS
+                    ), sorted(transient_failed.keys())
+                    assert transient_failed["transient"] is True
+                    assert transient_failed["soloActive"] is True
+                    assert transient_failed["exists"] is True
+                    assert transient_failed["revision"] == applied["revision"]
+                    assert transient_failed["apply"] == "live-failed"
+                    assert transient_failed["appliedLive"] is False
+                    assert transient_failed["pendingLive"] is False
+                    assert (
+                        transient_failed["activeConfigurationRevision"]
+                        == applied["revision"]
+                    )
+                    assert transient_failed["pendingConfigurationRevision"] is None
+                    assert (
+                        transient_failed["dspReloadError"] == "NoDspPipelineAvailable"
+                    )
+                    assert transient_failed["validationError"] is None
+                    assert transient_failed["validationErrorDetail"] is None
+                    assert saved_path.read_bytes() == before_transient_bytes
 
                     # Failed live apply preserves prior activeConfigurationRevision and reports error.
                     mock_state["mode"] = "fail"
