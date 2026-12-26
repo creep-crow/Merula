@@ -226,6 +226,11 @@
 .eq-band-handle{cursor:grab}
 .eq-band-handle:active{cursor:grabbing}
 .eq-band-handle-nogain{cursor:ew-resize}
+.eq-scale-notice{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:7px 10px;border:1px solid #5a4b32;border-radius:6px;background:#171c1f;color:#f6c96b;font-size:12px;line-height:1.4}
+.eq-scale-notice-text{flex:1 1 220px;min-width:0}
+.eq-scale-notice-actions{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
+.configuration button.eq-scale-notice-btn{padding:3px 9px;font-size:11px;line-height:1.35;border-color:#5a4b32;background:#1b2023;color:#f6c96b}
+.configuration button.eq-scale-notice-btn:hover:not(:disabled){background:#262b2e;border-color:#f6c96b;color:#ffd98a}
 .eq-table-wrap{overflow:auto;border:1px solid #2b3835;border-radius:8px;background:#0f1417}
 .eq-band-table{width:100%;border-collapse:collapse;min-width:560px}
 .eq-band-table th,.eq-band-table td{padding:8px 10px;border-bottom:1px solid #222d2b;text-align:left;vertical-align:middle}
@@ -249,5 +254,5 @@
 .eq-feedback[data-tone=live]{border-color:rgba(79,209,165,.4);background:rgba(79,209,165,.1)}
 .eq-feedback[data-tone=warn]{border-color:rgba(246,201,107,.4);background:rgba(246,201,107,.1)}
 .eq-feedback[data-tone=error]{border-color:rgba(255,180,171,.45);background:rgba(255,180,171,.1)}
-@media(forced-colors:active){.configuration [aria-invalid=true],.eq-preamp-box[data-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.eq-scope-error-dot{background:Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true],.configuration button.cal-toggle[aria-pressed=true],.configuration button.eq-scale-btn[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}.config-dock{border-top-color:ButtonBorder}.eq-feedback{border-color:ButtonBorder}}
+@media(forced-colors:active){.configuration [aria-invalid=true],.eq-preamp-box[data-invalid=true]{border-color:Mark!important;outline:2px solid Mark}.eq-scope-error-dot{background:Mark}.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}.config-tabs button[aria-pressed=true]{border-bottom-color:Highlight}.configuration .unit-toggle[aria-pressed=true],.configuration button.cal-toggle[aria-pressed=true],.configuration button.eq-scale-btn[aria-pressed=true]{outline:2px solid Highlight;outline-offset:-2px}.eq-scale-notice{border-color:Mark}.config-dock{border-top-color:ButtonBorder}.eq-feedback{border-color:ButtonBorder}}
 @media(max-width:720px){.config-fields{grid-template-columns:1fr}.configuration main{padding:16px}.configuration header{padding:16px;gap:14px}.config-status,.config-editor{padding:16px}.config-actions{flex-direction:column;align-items:flex-start}.config-dock{margin:16px -16px 0;padding:10px 16px;max-height:40vh;overflow-y:auto}.config-dock .config-actions{gap:8px}.config-dock .config-actions-buttons{width:100%;gap:8px}.config-dock .config-actions-buttons button{flex:1 1 auto;padding:7px 10px;font-size:12px}.config-dock #result{margin-top:4px;font-size:11px}}

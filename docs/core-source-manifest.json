@@ -4794,7 +4794,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "cfca9df3cc7900152a603ff995a0e2db7c38aa3abeba4e6c54af126c7bfc8d5c"
+      "sha256": "bfa542b200945c033569d5b7e6a6049574cd6ff65a29e130da4c4acd7d56f4c4"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -4806,7 +4806,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "220fbe1516524e570ec75edaeafa832945f32d76278c60b4c5c63630600f7175"
+      "sha256": "537ba559e1c2702365d01d69e7c440e8c36907d6c12a90adad288fe7461829ff"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -4830,7 +4830,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "0455a8ed3bbd4125b62eddfdd208531dd0c78181ecf995a3ee8efc4743184443"
+      "sha256": "c1f5d0b2a3594ceb225af69431095ba9b5fb8c28232fce136afa45bd7e22aff1"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -4953,7 +4953,7 @@
       "path": "modules/visualization-frontend/test-a11y.js",
       "sourcePath": "modules/visualization-frontend/test-a11y.js",
       "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
-      "sha256": "1a5ef9c67c10a9dad17cca916f047abd64e330f3b84469b6a98c91169245766c"
+      "sha256": "db03107830dc01d6d20c2f5330850bcf61014dbdc9179faf05ded2603ce6a6f6"
     },
     {
       "path": "modules/visualization-frontend/test-cloud-field.js",
@@ -4965,7 +4965,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "a275d2a3309ed6f9687e0131cc934215dafc7a3d1ed2118bad1cb84e9a372eec",
+      "sha256": "3f5168ded1b1c2f5f170d35210271fba4061befec68a8a6adbc485cd38a1f120",
       "bytes": 65691
     },
     {
