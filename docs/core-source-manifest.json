@@ -1096,8 +1096,8 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "4226a0356d59ca6b036bd0663a93c128662c944de6a066a976fa2c315dc4dc9c",
-      "bytes": 439999
+      "sha256": "20c4982882d61cebcce47b2138f6c35ee43bbacfc0cfac12319819308ffc138a",
+      "bytes": 454824
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",

@@ -8774,6 +8774,62 @@ impl Processor {
         }
     }
 
+    /// Clears stale FIR convolution history and settles any in-progress bank swap
+    /// or fade while the wet path is completely inaudible under full bypass.
+    /// Wait-free and allocation-free on the audio thread.
+    fn clear_convolution_for_full_bypass(&mut self) {
+        for _ in 0..2 {
+            if self.conv_mix != self.target_conv_mix {
+                self.conv_mix = self.target_conv_mix;
+            }
+            if self.target_conv_mix == 0.0 {
+                if let Some(live_conv) = self.live_conv.as_ref() {
+                    if let Some(old_bank) = self.conv.take() {
+                        live_conv.retire(old_bank);
+                    }
+                    if let Some(prev_bank) = self.conv_prev.take() {
+                        live_conv.retire(prev_bank);
+                    }
+                } else {
+                    self.conv = None;
+                    self.conv_prev = None;
+                }
+                self.conv_xfade_left = 0;
+                self.conv_dirty = false;
+                self.conv_pending_retire = false;
+                return;
+            }
+            let had_swap = self.conv_xfade_left > 0 || self.conv_prev.is_some();
+            if had_swap {
+                if let Some(prev_bank) = self.conv_prev.take()
+                    && let Some(live_conv) = self.live_conv.as_ref()
+                {
+                    live_conv.retire(prev_bank);
+                }
+                self.conv_xfade_left = 0;
+            }
+            if self.conv_dirty {
+                if let Some(bank) = self.conv.as_mut() {
+                    bank.reset();
+                }
+                self.conv_dirty = false;
+            }
+            if had_swap && !self.finishing {
+                // Drain any bank coalesced in `live_conv.pending` while the swap was in flight.
+                self.poll_live_convolution();
+                if self.conv_mix != self.target_conv_mix
+                    || self.conv_xfade_left > 0
+                    || self.conv_prev.is_some()
+                    || (self.target_conv_mix == 0.0
+                        && (self.conv.is_some() || self.conv_pending_retire))
+                {
+                    continue;
+                }
+            }
+            return;
+        }
+    }
+
     fn poll_live_config(&mut self) {
         self.poll_live_convolution();
         let Some(live) = self.live.as_ref() else {
@@ -9131,33 +9187,7 @@ impl Processor {
         let test_signal_running = self.test_gen.is_active_or_ramping();
         let settled = self.is_settled() && !test_signal_running;
         if self.config.bypass != 0 && self.bypass_mix == 1.0 && !test_signal_running {
-            if self.conv_mix == 0.0 && self.target_conv_mix == 0.0 && self.conv_pending_retire {
-                if let Some(live_conv) = self.live_conv.as_ref() {
-                    if let Some(old_bank) = self.conv.take() {
-                        live_conv.retire(old_bank);
-                    }
-                    if let Some(prev_bank) = self.conv_prev.take() {
-                        live_conv.retire(prev_bank);
-                    }
-                } else {
-                    self.conv = None;
-                    self.conv_prev = None;
-                }
-                self.conv_xfade_left = 0;
-                self.conv_dirty = false;
-                self.conv_pending_retire = false;
-            } else if self.conv_dirty {
-                if let Some(bank) = self.conv.as_mut() {
-                    bank.reset();
-                }
-                if let Some(prev_bank) = self.conv_prev.take()
-                    && let Some(live_conv) = self.live_conv.as_ref()
-                {
-                    live_conv.retire(prev_bank);
-                }
-                self.conv_xfade_left = 0;
-                self.conv_dirty = false;
-            }
+            self.clear_convolution_for_full_bypass();
             if self.live.is_some() && frames > 0 {
                 let requested = if self.meter.is_some() {
                     crate::limiter_control::gain()
@@ -9491,7 +9521,13 @@ impl Processor {
             }
 
             for (f_idx, output) in tile.chunks_exact_mut(channels).enumerate() {
-                if self.conv_mix != self.target_conv_mix {
+                let conv_bypass_cleared = self.config.bypass != 0
+                    && self.bypass_mix == 1.0
+                    && self.target_bypass_mix == 1.0
+                    && !tile_has_test;
+                if conv_bypass_cleared {
+                    self.clear_convolution_for_full_bypass();
+                } else if self.conv_mix != self.target_conv_mix {
                     let delta = self.target_conv_mix - self.conv_mix;
                     if delta.abs() <= conv_step {
                         self.conv_mix = self.target_conv_mix;
@@ -9499,8 +9535,9 @@ impl Processor {
                         self.conv_mix += delta.clamp(-conv_step, conv_step);
                     }
                 }
-                let conv_active =
-                    self.conv.is_some() && (self.conv_mix > 0.0 || self.target_conv_mix > 0.0);
+                let conv_active = !conv_bypass_cleared
+                    && self.conv.is_some()
+                    && (self.conv_mix > 0.0 || self.target_conv_mix > 0.0);
                 let conv_swap_active =
                     conv_active && self.conv_xfade_left > 0 && self.conv_prev.is_some();
                 let conv_xfade_t = if conv_swap_active {
@@ -10108,6 +10145,13 @@ impl Processor {
                     for ch in 0..channels {
                         output[ch] =
                             ((output[ch] as f64) * (1.0 - mix) + (dry[ch] as f64) * mix) as f32;
+                    }
+                    if self.config.bypass != 0
+                        && self.bypass_mix == 1.0
+                        && self.target_bypass_mix == 1.0
+                        && !self.test_gen.is_active_or_ramping()
+                    {
+                        self.clear_convolution_for_full_bypass();
                     }
                     if self.reprime_pending_on_dry
                         && self.bypass_mix == 1.0
@@ -11251,6 +11295,330 @@ mod test_signal_tests {
                 "exiting bypass must not restart tone or leak stale test-tone IR tail on ch {ch}"
             );
         }
+        live_conv.reclaim_retired();
+    }
+
+    #[test]
+    fn bypass_exit_with_multi_tap_ir_is_block_size_invariant_and_silent() {
+        const CHANNELS: usize = 2;
+        const BYPASS_FRAMES: usize = 96_000;
+
+        let make_delay_ir = |taps: usize| -> Vec<f32> {
+            let mut ir = vec![0.0_f32; taps];
+            ir[taps - 1] = 1.0;
+            ir
+        };
+
+        let run_case = |taps: usize,
+                        limiter: u32,
+                        lookahead_frames: u32,
+                        block_size: usize,
+                        solo_r_on_exit: bool| {
+            let ir = make_delay_ir(taps);
+            let bank_initial = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir.as_slice()), Some(ir.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+            let bank_same_on_exit = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir.as_slice()), Some(ir.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+
+            let mut cfg = Config {
+                channels: CHANNELS as u32,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 1.0,
+                limiter,
+                ceiling: 0.9,
+                release_ms: 40.0,
+                lookahead_frames,
+                ..Config::default()
+            };
+            let mut proc = Processor::new(cfg).unwrap();
+            let live = proc.attach_live_control();
+            let live_conv = proc.attach_live_convolution();
+            let test_ctrl = proc.attach_test_signal_control();
+            live_conv.publish(Some(Box::new(bank_initial))).unwrap();
+
+            // Warm convolution mix to 1.0 on silence.
+            let mut warm = vec![0.0_f32; 512 * CHANNELS];
+            proc.process(&mut warm).unwrap();
+
+            // Start 1 kHz -20 dBFS sine tone on Left (channel 0) and fill the IR delay line.
+            let sine_20db = TestSignalConfig {
+                active: 1,
+                waveform: TEST_SIGNAL_WAVEFORM_SINE,
+                channel: 0,
+                frequency_hz: 1000.0,
+                level_dbfs: -20.0,
+                ..TestSignalConfig::default()
+            };
+            test_ctrl.publish(sine_20db).unwrap();
+            let active_frames = (taps + 2400).min(72_000);
+            let mut active = vec![0.0_f32; active_frames * CHANNELS];
+            proc.process(&mut active).unwrap();
+            let tail_start = active_frames.saturating_sub(1200) * CHANNELS;
+            let active_peak_l = peak_of_channel(&active[tail_start..], CHANNELS, 0);
+            assert!(
+                active_peak_l > 0.08,
+                "expected -20 dBFS tone on L through {taps}-tap IR, got {active_peak_l}"
+            );
+
+            // Stop tone and enable bypass, then process 96,000 frames of silence in `block_size` chunks.
+            test_ctrl.publish(TestSignalConfig::default()).unwrap();
+            cfg.bypass = 1;
+            live.publish(cfg).unwrap();
+            let mut remaining = BYPASS_FRAMES;
+            let mut chunk = vec![0.0_f32; block_size * CHANNELS];
+            while remaining > 0 {
+                let n = remaining.min(block_size);
+                let slice = &mut chunk[..n * CHANNELS];
+                slice.fill(0.0);
+                proc.process(slice).unwrap();
+                remaining -= n;
+            }
+
+            // Exit bypass with the same IR and NO new test-signal command.
+            cfg.bypass = 0;
+            if solo_r_on_exit {
+                cfg.mute_mask = 1 << 0; // Solo R (mute L)
+            }
+            live.publish(cfg).unwrap();
+            live_conv
+                .publish(Some(Box::new(bank_same_on_exit)))
+                .unwrap();
+
+            let check_frames = taps + 2400;
+            let mut after_exit = vec![0.0_f32; check_frames * CHANNELS];
+            for block in after_exit.chunks_mut(480 * CHANNELS) {
+                proc.process(block).unwrap();
+            }
+            let peak_l = peak_of_channel(&after_exit, CHANNELS, 0);
+            let peak_r = peak_of_channel(&after_exit, CHANNELS, 1);
+            assert_eq!(
+                peak_l, 0.0,
+                "taps={taps} limiter={limiter} la={lookahead_frames} block={block_size} solo_r={solo_r_on_exit}: L replayed stale tone peak={peak_l}"
+            );
+            assert_eq!(
+                peak_r, 0.0,
+                "taps={taps} limiter={limiter} la={lookahead_frames} block={block_size} solo_r={solo_r_on_exit}: R leaked peak={peak_r}"
+            );
+            live_conv.reclaim_retired();
+        };
+
+        // 4,801-tap IR, limiter & lookahead off: block-size invariance (480, 96, single 96,000).
+        for block_size in [480, 96, BYPASS_FRAMES] {
+            run_case(4801, 0, 0, block_size, false);
+        }
+        // 65,536-tap IR, limiter & lookahead off: 480-frame blocks vs single 96,000-frame call.
+        for block_size in [480, BYPASS_FRAMES] {
+            run_case(65_536, 0, 0, block_size, false);
+        }
+        // Control cases: 48-frame lookahead + limiter enabled, plus Soloing R on bypass exit.
+        for block_size in [480, BYPASS_FRAMES] {
+            run_case(4801, 1, 48, block_size, false);
+        }
+        run_case(4801, 1, 48, 480, true);
+        run_case(4801, 0, 0, 480, true);
+    }
+
+    #[test]
+    fn bypass_exit_clears_ordinary_program_audio_and_in_progress_ir_swap_without_altering_dry() {
+        const CHANNELS: usize = 2;
+        const TAPS: usize = 4801;
+        const BYPASS_FRAMES: usize = 96_000;
+
+        let mut ir_a = vec![0.0_f32; TAPS];
+        ir_a[TAPS - 1] = 1.0;
+        let mut ir_b = vec![0.0_f32; TAPS];
+        ir_b[TAPS - 1] = -0.5;
+        let mut ir_c = vec![0.0_f32; TAPS];
+        ir_c[TAPS - 1] = 0.25;
+
+        // 1) Ordinary 0.15 left-channel program audio with 48-frame lookahead + limiter enabled,
+        //    followed by silence on bypass entry in 480-frame blocks vs single 96,000-frame call.
+        for block_size in [480, BYPASS_FRAMES] {
+            let bank = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir_a.as_slice()), Some(ir_a.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+            let bank_exit = crate::convolution::ConvolverBank::from_impulses(
+                &[Some(ir_a.as_slice()), Some(ir_a.as_slice())],
+                true,
+                0.0,
+            )
+            .unwrap();
+
+            let mut cfg = Config {
+                channels: CHANNELS as u32,
+                sample_rate: 48_000,
+                bypass: 0,
+                master: 1.0,
+                limiter: 1,
+                ceiling: 0.9,
+                release_ms: 40.0,
+                lookahead_frames: 48,
+                ..Config::default()
+            };
+            let mut proc = Processor::new(cfg).unwrap();
+            let live = proc.attach_live_control();
+            let live_conv = proc.attach_live_convolution();
+            live_conv.publish(Some(Box::new(bank))).unwrap();
+
+            // Feed ordinary 0.15 left-channel program audio to fill the 4,801-tap IR.
+            let mut program = vec![0.0_f32; 6000 * CHANNELS];
+            for frame in program.chunks_exact_mut(CHANNELS) {
+                frame[0] = 0.15;
+                frame[1] = 0.0;
+            }
+            proc.process(&mut program).unwrap();
+            let settled_l = program[(6000 - 1) * CHANNELS];
+            assert!(
+                (settled_l - 0.15).abs() < 1e-3,
+                "expected 0.15 settled L output, got {settled_l}"
+            );
+
+            // Enter bypass with silence for 96,000 frames.
+            cfg.bypass = 1;
+            live.publish(cfg).unwrap();
+            let mut remaining = BYPASS_FRAMES;
+            let mut chunk = vec![0.0_f32; block_size * CHANNELS];
+            while remaining > 0 {
+                let n = remaining.min(block_size);
+                let slice = &mut chunk[..n * CHANNELS];
+                slice.fill(0.0);
+                proc.process(slice).unwrap();
+                remaining -= n;
+            }
+
+            // Exit bypass with the same IR on silence: old 0.15 audio must not reappear (including frames 48..=4367).
+            cfg.bypass = 0;
+            live.publish(cfg).unwrap();
+            live_conv.publish(Some(Box::new(bank_exit))).unwrap();
+            let mut after_exit = vec![0.0_f32; 7200 * CHANNELS];
+            for block in after_exit.chunks_mut(480 * CHANNELS) {
+                proc.process(block).unwrap();
+            }
+            assert_eq!(
+                peak_of_channel(&after_exit, CHANNELS, 0),
+                0.0,
+                "block_size={block_size}: ordinary program audio reappeared on L after bypass exit"
+            );
+            assert_eq!(
+                peak_of_channel(&after_exit, CHANNELS, 1),
+                0.0,
+                "block_size={block_size}: unexpected R output after bypass exit"
+            );
+            live_conv.reclaim_retired();
+        }
+
+        // 2) In-progress bank swap (IR A -> IR B) with coalesced IR C entering full bypass:
+        //    dry program audio during bypass stays bit-exact, conv_prev is retired, and bypass exit is silent.
+        let bank_a = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_a.as_slice()), Some(ir_a.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let bank_b = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_b.as_slice()), Some(ir_b.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let bank_c = crate::convolution::ConvolverBank::from_impulses(
+            &[Some(ir_c.as_slice()), Some(ir_c.as_slice())],
+            true,
+            0.0,
+        )
+        .unwrap();
+        let bank_c_fingerprint = bank_c.fingerprint();
+
+        let mut cfg = Config {
+            channels: CHANNELS as u32,
+            sample_rate: 48_000,
+            bypass: 0,
+            master: 1.0,
+            limiter: 1,
+            ceiling: 0.9,
+            release_ms: 40.0,
+            lookahead_frames: 48,
+            ..Config::default()
+        };
+        let mut proc = Processor::new(cfg).unwrap();
+        let live = proc.attach_live_control();
+        let live_conv = proc.attach_live_convolution();
+        live_conv.publish(Some(Box::new(bank_a))).unwrap();
+
+        let mut program = vec![0.0_f32; 6000 * CHANNELS];
+        for frame in program.chunks_exact_mut(CHANNELS) {
+            frame[0] = 0.2;
+            frame[1] = -0.1;
+        }
+        proc.process(&mut program).unwrap();
+
+        // Start swap A -> B, advance 64 frames (mid-swap), then coalesce IR C while entering bypass.
+        live_conv.publish(Some(Box::new(bank_b))).unwrap();
+        let mut mid_swap = vec![0.2_f32; 64 * CHANNELS];
+        proc.process(&mut mid_swap).unwrap();
+        assert!(proc.conv_xfade_left > 0 && proc.conv_prev.is_some());
+
+        live_conv.publish(Some(Box::new(bank_c))).unwrap();
+        cfg.bypass = 1;
+        live.publish(cfg).unwrap();
+
+        // Transition into full bypass on silence.
+        let mut enter_bypass = vec![0.0_f32; 480 * CHANNELS];
+        proc.process(&mut enter_bypass).unwrap();
+        assert_eq!(proc.conv_xfade_left, 0);
+        assert!(proc.conv_prev.is_none());
+        assert_eq!(
+            proc.conv.as_ref().map(|b| b.fingerprint()),
+            Some(bank_c_fingerprint),
+            "coalesced IR C should settle cleanly under full bypass"
+        );
+
+        // Dry program samples during full bypass must remain bit-exact.
+        let mut dry_prog = vec![0.0_f32; 480 * CHANNELS];
+        for (i, frame) in dry_prog.chunks_exact_mut(CHANNELS).enumerate() {
+            frame[0] = ((i as f32) * 0.013).sin() * 0.4;
+            frame[1] = ((i as f32) * 0.029).cos() * 0.3;
+        }
+        let expected_dry = dry_prog.clone();
+        proc.process(&mut dry_prog).unwrap();
+        assert_eq!(
+            dry_prog, expected_dry,
+            "dry program samples must be bit-exact during full bypass"
+        );
+
+        // Flush lookahead pending ring with silence during bypass, then exit bypass: must be silent.
+        for _ in 0..4 {
+            let mut quiet = vec![0.0_f32; 480 * CHANNELS];
+            proc.process(&mut quiet).unwrap();
+        }
+        cfg.bypass = 0;
+        live.publish(cfg).unwrap();
+        let mut exit_buf = vec![0.0_f32; 6000 * CHANNELS];
+        for block in exit_buf.chunks_mut(480 * CHANNELS) {
+            proc.process(block).unwrap();
+        }
+        assert_eq!(
+            peak_of_channel(&exit_buf, CHANNELS, 0),
+            0.0,
+            "stale in-progress IR swap history leaked on L after bypass exit"
+        );
+        assert_eq!(
+            peak_of_channel(&exit_buf, CHANNELS, 1),
+            0.0,
+            "stale in-progress IR swap history leaked on R after bypass exit"
+        );
         live_conv.reclaim_retired();
     }
 }
