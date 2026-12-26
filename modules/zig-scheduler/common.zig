@@ -45,7 +45,7 @@ pub fn yes(v: Value) bool {
 pub fn json(value: anytype) ![]u8 {
     return std.json.stringifyAlloc(a, value, .{});
 }
-pub fn write(path: []const u8, bytes: []const u8) !void {
+fn writeAtomic(path: []const u8, bytes: []const u8, comptime durable: bool) !void {
     if (std.fs.path.dirname(path)) |parent| try std.fs.cwd().makePath(parent);
     var nonce: [8]u8 = undefined;
     std.crypto.random.bytes(&nonce);
@@ -55,7 +55,7 @@ pub fn write(path: []const u8, bytes: []const u8) !void {
     {
         errdefer file.close();
         try file.writeAll(bytes);
-        try file.sync();
+        if (durable) try file.sync();
     }
     file.close();
     errdefer std.fs.cwd().deleteFile(tmp) catch {};
@@ -63,13 +63,62 @@ pub fn write(path: []const u8, bytes: []const u8) !void {
     defer a.free(from);
     const to = try wide(path);
     defer a.free(to);
-    if (c.MoveFileExW(from.ptr, to.ptr, c.MOVEFILE_REPLACE_EXISTING | c.MOVEFILE_WRITE_THROUGH) == 0) return error.AtomicReplaceFailed;
+    const flags: c.DWORD = if (durable) c.MOVEFILE_REPLACE_EXISTING | c.MOVEFILE_WRITE_THROUGH else c.MOVEFILE_REPLACE_EXISTING;
+    if (c.MoveFileExW(from.ptr, to.ptr, flags) == 0) return error.AtomicReplaceFailed;
+}
+pub fn write(path: []const u8, bytes: []const u8) !void {
+    try writeAtomic(path, bytes, true);
 }
 pub fn writeJson(path: []const u8, value: anytype) !void {
     const bytes = try json(value);
     defer a.free(bytes);
     try write(path, bytes);
 }
+pub fn writeAtomicNoSync(path: []const u8, bytes: []const u8) !void {
+    try writeAtomic(path, bytes, false);
+}
+pub fn writeJsonNoSync(path: []const u8, value: anytype) !void {
+    const bytes = try json(value);
+    defer a.free(bytes);
+    try writeAtomicNoSync(path, bytes);
+}
+pub const FileStamp = struct {
+    mtime: i128,
+    size: u64,
+
+    pub fn eql(self: FileStamp, other: FileStamp) bool {
+        return self.mtime == other.mtime and self.size == other.size;
+    }
+};
+pub const FilePollCache = struct {
+    last_stamp: ?FileStamp = null,
+
+    pub const Status = union(enum) {
+        missing,
+        unchanged,
+        changed: FileStamp,
+    };
+
+    pub fn reset(self: *FilePollCache) void {
+        self.last_stamp = null;
+    }
+
+    pub fn check(self: *FilePollCache, path: []const u8) Status {
+        const stat = std.fs.cwd().statFile(path) catch {
+            self.last_stamp = null;
+            return .missing;
+        };
+        const stamp = FileStamp{ .mtime = stat.mtime, .size = stat.size };
+        if (self.last_stamp) |cached| {
+            if (cached.eql(stamp)) return .unchanged;
+        }
+        return .{ .changed = stamp };
+    }
+
+    pub fn commit(self: *FilePollCache, stamp: FileStamp) void {
+        self.last_stamp = stamp;
+    }
+};
 pub fn load(path: []const u8) !std.json.Parsed(Value) {
     const bytes = try read(path);
     defer a.free(bytes);
