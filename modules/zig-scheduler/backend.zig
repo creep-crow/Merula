@@ -1260,7 +1260,9 @@ fn telemetryLive(port: u16) bool {
     const stream = std.net.tcpConnectToAddress(address) catch return false;
     defer stream.close();
     var io = SocketIO.init(stream, 300) catch return false;
-    io.writer().writeAll("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch return false;
+    const request_head = u.fmt("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port}) catch return false;
+    defer a.free(request_head);
+    io.writer().writeAll(request_head) catch return false;
     var prefix: [12]u8 = undefined;
     io.reader().readNoEof(&prefix) catch return false;
     return std.mem.eql(u8, &prefix, "HTTP/1.1 200") or std.mem.eql(u8, &prefix, "HTTP/1.0 200");
@@ -1295,22 +1297,49 @@ pub fn staticFile(root: []const u8, path: []const u8) !struct { body: []u8, mime
     const mime = if (std.mem.eql(u8, ext, ".html")) "text/html; charset=utf-8" else if (std.mem.eql(u8, ext, ".js")) "text/javascript; charset=utf-8" else if (std.mem.eql(u8, ext, ".css")) "text/css; charset=utf-8" else if (std.mem.eql(u8, ext, ".json")) "application/json" else if (std.mem.eql(u8, ext, ".svg")) "image/svg+xml" else "application/octet-stream";
     return .{ .body = try u.read(file), .mime = mime };
 }
-fn handle(controller: *Controller, stream: std.net.Stream, token: []const u8) !bool {
+fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8) !bool {
     var io = try SocketIO.init(stream, http_request.default_timeout_ms);
     var buffer: [12288]u8 = undefined;
     const head = try http_request.readHead(&io, &buffer);
     const method = head.method;
     const path = head.path;
+    if (path.len == 0 or path[0] != '/') return error.BadRequest;
+    const authority = try u.fmt("127.0.0.1:{d}", .{port});
+    defer a.free(authority);
+    const origin_expected = try u.fmt("http://{s}", .{authority});
+    defer a.free(origin_expected);
+    var host_ok = false;
+    var host_seen = false;
+    var origin_ok = true;
     var authorized = false;
     var origin = false;
     var size: usize = 0;
+    var length_seen = false;
     const expected = try u.fmt("Bearer {s}", .{token});
     defer a.free(expected);
     var headers = head.headers();
     while (headers.next()) |header| {
+        if (header.is("Host")) {
+            if (host_seen) return error.BadRequest;
+            host_seen = true;
+            host_ok = std.mem.eql(u8, header.value, authority);
+        }
         if (header.is("Authorization")) authorized = std.mem.eql(u8, header.value, expected);
-        if (header.is("Origin")) origin = true;
-        if (header.is("Content-Length")) size = try std.fmt.parseInt(usize, header.value, 10);
+        if (header.is("Origin")) {
+            origin = true;
+            origin_ok = origin_ok and std.mem.eql(u8, header.value, origin_expected);
+        }
+        if (header.is("Sec-Fetch-Site") and std.ascii.eqlIgnoreCase(header.value, "cross-site")) origin_ok = false;
+        if (header.is("Transfer-Encoding")) return error.BadRequest;
+        if (header.is("Content-Length")) {
+            if (length_seen) return error.BadRequest;
+            length_seen = true;
+            size = try std.fmt.parseInt(usize, header.value, 10);
+        }
+    }
+    if (!host_ok or !origin_ok) {
+        try sendResponse(stream, 403, "application/json", "{\"error\":\"origin-rejected\"}");
+        return false;
     }
     if (std.mem.eql(u8, method, "GET")) {
         if (std.mem.eql(u8, path, "/api/backend/status")) {
@@ -1378,7 +1407,13 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             continue;
         };
         defer connection.stream.close();
-        if (handle(&controller, connection.stream, token) catch false) break;
+        const should_exit = handle(&controller, connection.stream, controller.port, token) catch |err| blk: {
+            if (err == error.BadRequest) {
+                sendResponse(connection.stream, 400, "application/json", "{\"error\":\"bad-request\"}") catch {};
+            }
+            break :blk false;
+        };
+        if (should_exit) break;
     }
 }
 const RuntimeEndpoint = struct {
@@ -1467,7 +1502,7 @@ fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []
     const stream = try std.net.tcpConnectToAddress(try std.net.Address.parseIp4("127.0.0.1", port));
     defer stream.close();
     var io = try SocketIO.init(stream, 2000);
-    const message = try u.fmt("POST /api/backend/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ action, token, body.len, body });
+    const message = try u.fmt("POST /api/backend/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ action, port, token, body.len, body });
     defer a.free(message);
     try io.writer().writeAll(message);
     const reply = try io.reader().readAllAlloc(a, 1024 * 1024);
@@ -1588,7 +1623,7 @@ test "replacement backend retires an orphan and repeated recovery has consistent
                     continue;
                 };
                 defer connection.stream.close();
-                _ = handle(manager, connection.stream, "owned-test") catch {};
+                _ = handle(manager, connection.stream, listener.listen_address.getPort(), "owned-test") catch {};
             }
         }
     };
@@ -1652,7 +1687,9 @@ test "telemetryLive queries /v1/status and maps 200 and 404" {
                 var io = SocketIO.init(connection.stream, 2000) catch return;
                 var req: [256]u8 = undefined;
                 const count = io.read(&req) catch return;
-                if (std.mem.startsWith(u8, req[0..count], "GET /v1/status HTTP/1.1\r\n")) {
+                const expected_head = u.fmt("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n", .{listener.listen_address.getPort()}) catch return;
+                defer a.free(expected_head);
+                if (std.mem.startsWith(u8, req[0..count], expected_head)) {
                     _ = seen.fetchAdd(1, .release);
                 }
                 io.writer().writeAll(reply) catch return;
@@ -1692,7 +1729,7 @@ test "runtime.json cache parses once and reloads on token or port change" {
                     continue;
                 };
                 defer connection.stream.close();
-                _ = handle(manager, connection.stream, all_tokens[idx.load(.acquire)]) catch {};
+                _ = handle(manager, connection.stream, listener.listen_address.getPort(), all_tokens[idx.load(.acquire)]) catch {};
             }
         }
     };
@@ -1762,4 +1799,83 @@ test "SocketIO.waitReadable wakes immediately on connect and honors timeout" {
     try std.testing.expect(elapsed_ms < 500);
     const connection = try server.accept();
     connection.stream.close();
+}
+
+test "handle enforces loopback Host, Origin, and Sec-Fetch-Site validation" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = port, .telemetryPort = 0 };
+    const Client = struct {
+        fn send(address: std.net.Address, payload: []const u8, out: []u8, out_len: *usize) void {
+            const stream = std.net.tcpConnectToAddress(address) catch return;
+            defer stream.close();
+            var io = SocketIO.init(stream, 2000) catch return;
+            io.writer().writeAll(payload) catch return;
+            var total: usize = 0;
+            while (total < out.len) {
+                const count = io.read(out[total..]) catch break;
+                if (count == 0) break;
+                total += count;
+            }
+            out_len.* = total;
+        }
+    };
+    const valid_get = try u.fmt("GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port});
+    defer a.free(valid_get);
+    const rebind_get = try u.fmt("GET /api/backend/status HTTP/1.1\r\nHost: rebind.example:{d}\r\nConnection: close\r\n\r\n", .{port});
+    defer a.free(rebind_get);
+    const missing_host_get = "GET /api/backend/status HTTP/1.1\r\nConnection: close\r\n\r\n";
+    const duplicate_host_get = try u.fmt("GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{ port, port });
+    defer a.free(duplicate_host_get);
+    const bad_origin_get = try u.fmt("GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n", .{port});
+    defer a.free(bad_origin_get);
+    const cross_site_get = try u.fmt("GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n", .{port});
+    defer a.free(cross_site_get);
+    const post_with_origin = try u.fmt("POST /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:{d}\r\nAuthorization: Bearer secret-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", .{ port, port });
+    defer a.free(post_with_origin);
+
+    const Case = struct {
+        payload: []const u8,
+        expect_bad_request: bool,
+        expected_prefix: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .payload = valid_get, .expect_bad_request = false, .expected_prefix = "HTTP/1.1 200 " },
+        .{ .payload = rebind_get, .expect_bad_request = false, .expected_prefix = "HTTP/1.1 403 " },
+        .{ .payload = missing_host_get, .expect_bad_request = false, .expected_prefix = "HTTP/1.1 403 " },
+        .{ .payload = duplicate_host_get, .expect_bad_request = true, .expected_prefix = "" },
+        .{ .payload = bad_origin_get, .expect_bad_request = false, .expected_prefix = "HTTP/1.1 403 " },
+        .{ .payload = cross_site_get, .expect_bad_request = false, .expected_prefix = "HTTP/1.1 403 " },
+        .{ .payload = post_with_origin, .expect_bad_request = false, .expected_prefix = "HTTP/1.1 403 " },
+    };
+    for (cases) |case| {
+        var reply_buf: [4096]u8 = undefined;
+        var reply_len: usize = 0;
+        const thread = try std.Thread.spawn(.{}, Client.send, .{ server.listen_address, case.payload, reply_buf[0..], &reply_len });
+        const connection = while (true) {
+            const accepted = server.accept() catch |err| {
+                if (err != error.WouldBlock) {
+                    thread.join();
+                    return err;
+                }
+                _ = try SocketIO.waitReadable(server.stream, 50);
+                continue;
+            };
+            break accepted;
+        };
+        const result = handle(&controller, connection.stream, port, "secret-token");
+        connection.stream.close();
+        thread.join();
+        if (case.expect_bad_request) {
+            try std.testing.expectError(error.BadRequest, result);
+        } else {
+            try std.testing.expectEqual(false, try result);
+            try std.testing.expect(std.mem.startsWith(u8, reply_buf[0..reply_len], case.expected_prefix));
+        }
+    }
 }
