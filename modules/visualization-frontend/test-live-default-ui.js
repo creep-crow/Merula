@@ -2,14 +2,13 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {getLanguage,setLanguage} from './i18n.js';
+import {MockClassList,MockElement,flushMicrotasks,runAppHarness} from './test-app-harness.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');
 const webHostZig=readFileSync(new URL('../zig-scheduler/web_host.zig',import.meta.url),'utf8');
 const backendZig=readFileSync(new URL('../zig-scheduler/backend.zig',import.meta.url),'utf8');
 
-const schemaJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/schema.json',import.meta.url),'utf8'));
 const silenceJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/silence.json',import.meta.url),'utf8'));
 const overFullScaleJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/over-full-scale.json',import.meta.url),'utf8'));
 const historyPartial600Json=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/history-partial-600.json',import.meta.url),'utf8'));
@@ -58,112 +57,13 @@ const staticCheckPos=webHostZig.indexOf('backend.staticFile(ctx.root, staticRout
 assert.ok(apiCheckPos>0&&staticCheckPos>apiCheckPos,'API routes are matched before staticRoutePath strips query strings');
 
 // 3. Behavioral harness executing real app.js startup, replay probing, edit-endpoint, and generation races.
-class MockClassList {
-  constructor(){this.set=new Set();}
-  add(...names){for(const n of names)this.set.add(n);}
-  remove(...names){for(const n of names)this.set.delete(n);}
-  toggle(name,force){if(force===undefined){if(this.set.has(name)){this.set.delete(name);return false;}this.set.add(name);return true;}if(force)this.set.add(name);else this.set.delete(name);return Boolean(force);}
-  contains(name){return this.set.has(name);}
-}
-class MockElement {
-  constructor(tag='div',id=''){
-    this.tagName=tag.toUpperCase();
-    this.id=id;
-    this.className='';
-    this.classList=new MockClassList();
-    this.dataset={};
-    this.style={};
-    this.attrs={};
-    this.children=[];
-    this.listeners={};
-    this.textContent='';
-    this.value='';
-    this.hidden=false;
-    this.checked=false;
-    this.open=false;
-    this.focused=false;
-    this.selected=false;
-    this.clientWidth=800;
-    this.clientHeight=600;
-    this.width=800;
-    this.height=600;
-  }
-  append(...nodes){for(const n of nodes)this.children.push(n);}
-  replaceChildren(...nodes){this.children=[...nodes];}
-  setAttribute(k,v){this.attrs[k]=String(v);}
-  getAttribute(k){return this.attrs[k]??null;}
-  addEventListener(type,fn){(this.listeners[type]??=[]).push(fn);}
-  dispatch(type,event={}){
-    const ev={target:this,preventDefault(){},...event};
-    const handler=this[`on${type}`];
-    if(typeof handler==='function')handler(ev);
-    for(const fn of this.listeners[type]??[])fn(ev);
-  }
-  click(){this.dispatch('click');}
-  focus(){this.focused=true;}
-  select(){this.selected=true;}
-  getContext(){return null;}
-  querySelector(selector){
-    if(selector.startsWith('.')){
-      const cls=selector.slice(1);
-      const find=node=>{
-        for(const child of node.children??[]){
-          if(typeof child==='object'&&child){
-            const classes=(child.className||'').split(/\s+/).filter(Boolean);
-            if(classes.includes(cls)||child.classList?.contains(cls))return child;
-            const nested=find(child);
-            if(nested)return nested;
-          }
-        }
-        return null;
-      };
-      const found=find(this);
-      if(found)return found;
-    }
-    if(selector==='.meter-fill')return this._meterFill??(this._meterFill=new MockElement('div'));
-    if(selector==='.value')return this._valueNode??(this._valueNode=new MockElement('div'));
-    return null;
-  }
-  querySelectorAll(){return [];}
-}
-
 function deferred(){
   let resolve,reject;
   const promise=new Promise((res,rej)=>{resolve=res;reject=rej;});
   return {promise,resolve,reject};
 }
 
-async function flushMicrotasks(turns=10){
-  for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));
-}
-
-let sessionCounter=0;
 async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true,onSocket=null,locale='zh'}){
-  const previousLanguage=getLanguage();
-  setLanguage(locale);
-  const elements=new Map();
-  const getEl=id=>{
-    if(!elements.has(id))elements.set(id,new MockElement('div',id));
-    return elements.get(id);
-  };
-  // Seed initial HTML defaults matching index.html.
-  getEl('endpoint').value='ws://127.0.0.1:8866/v1/telemetry';
-  getEl('connection').hidden=true;
-  getEl('navigationControls').hidden=true;
-  getEl('loadReplay').hidden=true;
-  getEl('replayBar').hidden=true;
-  getEl('signalPath').hidden=true;
-  getEl('signalPathDiagnostics').open=false;
-  getEl('connect').textContent='连接';
-  const sourceTag=new MockElement('div');
-  const liveDot=new MockElement('span');
-  const scenePanel=new MockElement('div');
-  const modeButtons=[new MockElement('button'),new MockElement('button')];
-  modeButtons[0].dataset.mode='navigation';
-  modeButtons[1].dataset.mode='spectrum';
-  const viewButtons=['oblique','front','top','left'].map(v=>{const b=new MockElement('button');b.dataset.view=v;return b;});
-  const windowButtons=[0,600,3600].map(w=>{const b=new MockElement('button');b.dataset.window=String(w);return b;});
-
   const sockets=[];
   class MockWebSocket {
     static CONNECTING=0;
@@ -190,90 +90,39 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     close(){this.closed=true;this.readyState=MockWebSocket.CLOSED;}
   }
 
-  const storage=new Map();
-  const prior={
-    document:globalThis.document,
-    window:globalThis.window,
-    location:globalThis.location,
-    localStorage:globalThis.localStorage,
-    matchMedia:globalThis.matchMedia,
-    requestAnimationFrame:globalThis.requestAnimationFrame,
-    WebSocket:globalThis.WebSocket,
-    fetch:globalThis.fetch,
-    setTimeout:globalThis.setTimeout,
-    clearTimeout:globalThis.clearTimeout,
-    setInterval:globalThis.setInterval,
-    clearInterval:globalThis.clearInterval,
-    Element:globalThis.Element,
-  };
   const timers=new Map();
   const scheduledDelays=[];
   const noticeHistory=[];
   const offlineClassHistory=[];
-  const noticeEl=getEl('notice');
-  let noticeText='';
-  Object.defineProperty(noticeEl,'textContent',{
-    get(){return noticeText;},
-    set(v){noticeText=String(v);noticeHistory.push(noticeText);},
-    configurable:true,
-  });
-  const liveBarEl=getEl('liveBar');
-  const origToggle=liveBarEl.classList.toggle.bind(liveBarEl.classList);
-  liveBarEl.classList.toggle=(name,force)=>{
-    const res=origToggle(name,force);
-    if(name==='offline')offlineClassHistory.push(res);
-    return res;
-  };
-  globalThis.Element=MockElement;
-  globalThis.location={search,hash};
-  globalThis.localStorage={
-    getItem:k=>storage.has(k)?storage.get(k):null,
-    setItem:(k,v)=>{storage.set(k,String(v));},
-  };
-  globalThis.matchMedia=()=>({matches:false});
-  globalThis.requestAnimationFrame=()=>0;
-  globalThis.window={addEventListener(){}};
-  globalThis.document={
-    hidden:false,
-    fullscreenElement:null,
-    documentElement:{lang:locale==='zh'?'zh-CN':'en',dataset:{}},
-    getElementById:getEl,
-    createElement:tag=>new MockElement(tag),
-    createTextNode:text=>({nodeValue:String(text)}),
-    addEventListener(){},
-    querySelector(selector){
-      if(selector==='.source-tag')return sourceTag;
-      if(selector==='.live-dot')return liveDot;
-      if(selector==='.scene-panel')return scenePanel;
-      const m=selector.match(/^\[data-channel="([^"]+)"\]$/);
-      if(m)return getEl('channels').children.find(ch=>ch?.dataset?.channel===m[1])??getEl(`channel:${m[1]}`);
-      return null;
-    },
-    querySelectorAll(selector){
-      if(selector==='[data-mode]')return modeButtons;
-      if(selector==='[data-view]')return viewButtons;
-      if(selector==='[data-window]')return windowButtons;
-      return [];
-    },
-  };
-  globalThis.WebSocket=MockWebSocket;
-  globalThis.setTimeout=(fn,delay=0)=>{const id=Symbol('timeout');timers.set(id,{fn,delay});scheduledDelays.push(delay);return id;};
-  globalThis.clearTimeout=(id)=>{timers.delete(id);};
-  globalThis.setInterval=(fn)=>{const id=Symbol('interval');return id;};
-  globalThis.clearInterval=()=>{};
-  globalThis.fetch=async(input,init={})=>{
-    const url=String(input);
-    const method=(init.method||'GET').toUpperCase();
-    if(url==='/contracts/visualization/v0/schema.json')return {ok:true,status:200,json:async()=>structuredClone(schemaJson)};
-    if(url==='/contracts/visualization/v0/fixtures/silence.json')return {ok:true,status:200,json:async()=>structuredClone(silenceJson)};
-    if(url==='/contracts/visualization/v0/fixtures/layout.json')return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
-    return fetchHandler(url,method,init);
-  };
 
-  const cleanup=()=>{
-    setLanguage(previousLanguage);
-    Object.assign(globalThis,prior);
-  };
+  const session=await runAppHarness({
+    search,
+    hash,
+    locale,
+    fetchHandler,
+    WebSocket:MockWebSocket,
+    beforeImport({getEl}){
+      const noticeEl=getEl('notice');
+      let noticeText='';
+      Object.defineProperty(noticeEl,'textContent',{
+        get(){return noticeText;},
+        set(v){noticeText=String(v);noticeHistory.push(noticeText);},
+        configurable:true,
+      });
+      const liveBarEl=getEl('liveBar');
+      const origToggle=liveBarEl.classList.toggle.bind(liveBarEl.classList);
+      liveBarEl.classList.toggle=(name,force)=>{
+        const res=origToggle(name,force);
+        if(name==='offline')offlineClassHistory.push(res);
+        return res;
+      };
+      globalThis.setTimeout=(fn,delay=0)=>{const id=Symbol('timeout');timers.set(id,{fn,delay});scheduledDelays.push(delay);return id;};
+      globalThis.clearTimeout=(id)=>{timers.delete(id);};
+      globalThis.setInterval=()=>{const id=Symbol('interval');return id;};
+      globalThis.clearInterval=()=>{};
+    },
+  });
+
   const fireNextTimeout=async()=>{
     const next=timers.entries().next();
     if(next.done)return false;
@@ -284,9 +133,17 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     return true;
   };
 
-  await import(new URL('./app.js',import.meta.url).href+`?test=${++sessionCounter}-${Date.now()}`);
-  await flushMicrotasks();
-  return {getEl,sockets,windowButtons,cleanup,timers,scheduledDelays,noticeHistory,offlineClassHistory,fireNextTimeout};
+  return {
+    getEl:session.getEl,
+    sockets,
+    windowButtons:session.windowButtons,
+    cleanup:session.cleanup,
+    timers,
+    scheduledDelays,
+    noticeHistory,
+    offlineClassHistory,
+    fireNextTimeout,
+  };
 }
 
 function makeCaps(routeId){
