@@ -3,7 +3,7 @@
 pub const MAX_EQ_BANDS: usize = 16;
 pub const MAX_EQ_STAGES_PER_CHANNEL: usize = MAX_EQ_BANDS * 2;
 pub const MAX_EQ_TAIL_FRAMES: u32 = 96_000;
-pub const CONFIG_ABI_VERSION: u32 = 2;
+pub const CONFIG_ABI_VERSION: u32 = 3;
 
 pub const EQ_FILTER_PK: u32 = 0;
 pub const EQ_FILTER_LS: u32 = 1;
@@ -92,6 +92,8 @@ pub struct Config {
     pub eq_global_bands: [EqBand; MAX_EQ_BANDS],
     pub eq_channel_counts: [u32; 32],
     pub eq_channel_bands: [[EqBand; MAX_EQ_BANDS]; 32],
+    pub mute_mask: u32,
+    pub invert_mask: u32,
 }
 
 #[cfg(test)]
@@ -198,17 +200,17 @@ mod tests {
     }
     #[test]
     fn configuration_rejected_before_large_allocations() {
-        assert_eq!(std::mem::size_of::<Config>(), 17480);
+        assert_eq!(std::mem::size_of::<Config>(), 17488);
         assert!(
             Processor::new(Config {
-                version: 1,
+                version: 2,
                 ..Config::default()
             })
             .is_err()
         );
         assert!(
             Processor::new(Config {
-                version: 3,
+                version: 4,
                 ..Config::default()
             })
             .is_err()
@@ -4179,14 +4181,205 @@ mod tests {
         assert!(unsafe { read_config_checked(wrong_ver_ptr) }.is_err());
         assert!(unsafe { nsp_output_dsp_create(wrong_ver_ptr) }.is_null());
 
+        let legacy_v2_header: [u32; 2] = [17480, 2];
+        let legacy_v2_ptr = legacy_v2_header.as_ptr().cast::<Config>();
+        assert!(unsafe { read_config_checked(legacy_v2_ptr) }.is_err());
+        assert!(unsafe { nsp_output_dsp_create(legacy_v2_ptr) }.is_null());
+
         assert!(unsafe { read_config_checked(std::ptr::null()) }.is_err());
 
-        // Valid v2 Config is accepted and constructs a working processor.
+        // Valid v3 Config is accepted and constructs a working processor.
         let valid = Config::default();
         assert!(unsafe { read_config_checked(&valid) }.is_ok());
         let handle = unsafe { nsp_output_dsp_create(&valid) };
         assert!(!handle.is_null());
         unsafe { nsp_output_dsp_destroy(handle) };
+    }
+
+    #[test]
+    fn per_channel_mute_and_invert_flags_prevent_neutral_bypass_and_ramp_smoothly() {
+        let mut base = Config {
+            channels: 4,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        assert!(base.neutral());
+
+        base.mute_mask = 1 << 1;
+        assert!(!base.neutral());
+        base.mute_mask = 0;
+        base.invert_mask = 1 << 2;
+        assert!(!base.neutral());
+        base.invert_mask = 0;
+        assert!(base.neutral());
+
+        // Steady-state mute and polarity inversion preserve positive trim values.
+        let mut cfg = Config {
+            channels: 4,
+            limiter: 0,
+            lookahead_frames: 0,
+            mute_mask: (1 << 1) | (1 << 3),
+            invert_mask: (1 << 2) | (1 << 3),
+            ..Config::default()
+        };
+        cfg.trim[0] = 0.8;
+        cfg.trim[1] = 0.7;
+        cfg.trim[2] = 0.6;
+        cfg.trim[3] = 0.5;
+        assert!(cfg.validate().is_ok());
+        let mut proc = Processor::new(cfg).unwrap();
+        let mut pcm = [1.0_f32, 1.0, 1.0, 1.0];
+        proc.process(&mut pcm).unwrap();
+        assert!((pcm[0] - 0.8).abs() < 1e-6);
+        assert_eq!(pcm[1], 0.0);
+        assert!((pcm[2] + 0.6).abs() < 1e-6);
+        assert_eq!(pcm[3], 0.0);
+
+        // Live transitions ramp smoothly without clicks when toggling mute and polarity invert.
+        let mut live_cfg = Config {
+            channels: 2,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        live_cfg.trim[0] = 0.5;
+        live_cfg.trim[1] = 0.5;
+        let mut live_proc = Processor::new(live_cfg).unwrap();
+        let control = live_proc.attach_live_control();
+
+        let mut next = live_cfg;
+        next.mute_mask = 1 << 0;
+        next.invert_mask = 1 << 1;
+        control.publish(next).unwrap();
+
+        let mut prev_ch0 = 0.5_f32;
+        let mut prev_ch1 = 0.5_f32;
+        let mut max_step_ch0 = 0.0_f32;
+        let mut max_step_ch1 = 0.0_f32;
+        let frames = (GAIN_RAMP_FRAMES as usize) + 32;
+        let mut buf = vec![1.0_f32; frames * 2];
+        live_proc.process(&mut buf).unwrap();
+        for f in 0..frames {
+            let s0 = buf[f * 2];
+            let s1 = buf[f * 2 + 1];
+            max_step_ch0 = max_step_ch0.max((s0 - prev_ch0).abs());
+            max_step_ch1 = max_step_ch1.max((s1 - prev_ch1).abs());
+            prev_ch0 = s0;
+            prev_ch1 = s1;
+        }
+        assert!(
+            max_step_ch0 < 0.01,
+            "mute ramp step too large: {max_step_ch0}"
+        );
+        assert!(
+            max_step_ch1 < 0.01,
+            "invert ramp step too large: {max_step_ch1}"
+        );
+        assert!(
+            prev_ch0.abs() < 1e-6,
+            "muted channel should settle at 0, got {prev_ch0}"
+        );
+        assert!(
+            (prev_ch1 + 0.5).abs() < 1e-6,
+            "inverted channel should settle at -0.5, got {prev_ch1}"
+        );
+
+        // Unmute ch0 while keeping trim[0] == 0.5 and clear invert on ch1.
+        control.publish(live_cfg).unwrap();
+        let mut restore = vec![1.0_f32; frames * 2];
+        live_proc.process(&mut restore).unwrap();
+        let last = (frames - 1) * 2;
+        assert!((restore[last] - 0.5).abs() < 1e-6);
+        assert!((restore[last + 1] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mute_and_polarity_apply_across_steady_eq_and_transitioning_delay_paths() {
+        let channels = 4usize;
+        let mut steady_cfg = Config {
+            channels: channels as u32,
+            sample_rate: 48000,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_global_count: 1,
+            mute_mask: 1 << 1,
+            invert_mask: 1 << 2,
+            ..Config::default()
+        };
+        // 0 dB peaking filter keeps DC unity gain while exercising the tiled steady_eq path.
+        steady_cfg.eq_global_bands[0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        };
+        steady_cfg.trim[0] = 0.8;
+        steady_cfg.trim[1] = 0.7;
+        steady_cfg.trim[2] = 0.6;
+        steady_cfg.trim[3] = 0.5;
+
+        let mut proc = Processor::new(steady_cfg).unwrap();
+        let control = proc.attach_live_control();
+        let frames = (GAIN_RAMP_FRAMES as usize) + 64;
+
+        // 1) Steady-state tiled EQ path (gains_settled == true)
+        let mut steady_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut steady_buf).unwrap();
+        let last = (frames - 1) * channels;
+        assert!((steady_buf[last] - 0.8).abs() < 1e-5);
+        assert!(steady_buf[last + 1].abs() < 1e-6);
+        assert!((steady_buf[last + 2] + 0.6).abs() < 1e-5);
+        assert!((steady_buf[last + 3] - 0.5).abs() < 1e-5);
+
+        // 2) Steady EQ with live mute/invert ramp (gains_settled == false)
+        let mut ramp_cfg = steady_cfg;
+        ramp_cfg.mute_mask = 1 << 0;
+        ramp_cfg.invert_mask = 1 << 3;
+        control.publish(ramp_cfg).unwrap();
+        let mut ramp_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut ramp_buf).unwrap();
+        assert!(ramp_buf[last].abs() < 1e-6);
+        assert!((ramp_buf[last + 1] - 0.7).abs() < 1e-5);
+        assert!((ramp_buf[last + 2] - 0.6).abs() < 1e-5);
+        assert!((ramp_buf[last + 3] + 0.5).abs() < 1e-5);
+
+        // 3) Transitioning in-place EQ retune + delay ring path (!steady_eq && use_delay_ring)
+        let mut xfade_delay_cfg = ramp_cfg;
+        xfade_delay_cfg.eq_global_bands[0].frequency_hz = 2000.0;
+        xfade_delay_cfg.delay_frames[0] = 4;
+        xfade_delay_cfg.delay_frames[1] = 2;
+        xfade_delay_cfg.mute_mask = 1 << 2;
+        xfade_delay_cfg.invert_mask = 1 << 1;
+        control.publish(xfade_delay_cfg).unwrap();
+        let mut xfade_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut xfade_buf).unwrap();
+        assert!((xfade_buf[last] - 0.8).abs() < 1e-5);
+        assert!((xfade_buf[last + 1] + 0.7).abs() < 1e-5);
+        assert!(xfade_buf[last + 2].abs() < 1e-6);
+        assert!((xfade_buf[last + 3] - 0.5).abs() < 1e-5);
+
+        // 4) Structural EQ crossfade (add a second 0 dB peaking band) + mute/invert change
+        let mut struct_cfg = xfade_delay_cfg;
+        struct_cfg.eq_global_count = 2;
+        struct_cfg.eq_global_bands[1] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 4000.0,
+            gain_db: 0.0,
+            q: 1.0,
+        };
+        struct_cfg.mute_mask = 1 << 3;
+        struct_cfg.invert_mask = 1 << 0;
+        control.publish(struct_cfg).unwrap();
+        let mut struct_buf = vec![1.0_f32; frames * channels];
+        proc.process(&mut struct_buf).unwrap();
+        assert!((struct_buf[last] + 0.8).abs() < 1e-5);
+        assert!((struct_buf[last + 1] - 0.7).abs() < 1e-5);
+        assert!((struct_buf[last + 2] - 0.6).abs() < 1e-5);
+        assert!(struct_buf[last + 3].abs() < 1e-6);
     }
 
     #[test]
@@ -5439,6 +5632,8 @@ impl Default for Config {
             eq_global_bands: [EqBand::default(); MAX_EQ_BANDS],
             eq_channel_counts: [0; 32],
             eq_channel_bands: [[EqBand::default(); MAX_EQ_BANDS]; 32],
+            mute_mask: 0,
+            invert_mask: 0,
         }
     }
 }
@@ -5573,11 +5768,34 @@ impl Config {
         }
         self.eq_bank_tail_frames()
     }
+    #[inline]
+    pub fn is_muted(&self, ch: usize) -> bool {
+        ch < 32 && (self.mute_mask & (1u32 << ch)) != 0
+    }
+    #[inline]
+    pub fn is_inverted(&self, ch: usize) -> bool {
+        ch < 32 && (self.invert_mask & (1u32 << ch)) != 0
+    }
+    #[inline]
+    pub fn effective_trim(&self, ch: usize) -> f64 {
+        if self.is_muted(ch) {
+            0.0
+        } else if self.is_inverted(ch) {
+            -self.trim[ch]
+        } else {
+            self.trim[ch]
+        }
+    }
     pub fn neutral(&self) -> bool {
         self.master == 1.
             && self.limiter == 0
             && !self.eq_active()
-            && (0..self.channels as usize).all(|c| self.trim[c] == 1. && self.delay_frames[c] == 0)
+            && (0..self.channels as usize).all(|c| {
+                self.trim[c] == 1.
+                    && self.delay_frames[c] == 0
+                    && !self.is_muted(c)
+                    && !self.is_inverted(c)
+            })
     }
 }
 
@@ -5588,7 +5806,7 @@ struct ConfigHeader {
     version: u32,
 }
 
-/// Validates the fixed 8-byte `(size, version)` ABI header before copying a v2
+/// Validates the fixed 8-byte `(size, version)` ABI header before copying a v3
 /// `Config` across a C FFI boundary.
 pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config, String> {
     if config.is_null() {
@@ -7191,6 +7409,10 @@ impl Processor {
         let channels = config.channels as usize;
         let derived = DerivedOutputParams::from_config(&config, None);
         let bypass_mix = if config.bypass != 0 { 1.0 } else { 0.0 };
+        let mut current_trim = config.trim;
+        for (ch, slot) in current_trim.iter_mut().enumerate().take(channels) {
+            *slot = config.effective_trim(ch);
+        }
         Ok(Self {
             meter: None,
             live: None,
@@ -7199,7 +7421,7 @@ impl Processor {
             boost_linear: 1.,
             current_master: config.master,
             master_step: 0.,
-            current_trim: config.trim,
+            current_trim,
             trim_step: [0.; 32],
             bypass_mix,
             target_bypass_mix: bypass_mix,
@@ -7322,7 +7544,7 @@ impl Processor {
         }
         let channels = self.channels();
         for ch in 0..channels {
-            if self.current_trim[ch] != self.config.trim[ch] {
+            if self.current_trim[ch] != self.config.effective_trim(ch) {
                 return false;
             }
         }
@@ -7499,8 +7721,9 @@ impl Processor {
                 .max(1.0 / GAIN_RAMP_FRAMES);
         }
         for ch in 0..channels {
-            if next.trim[ch] != self.current_trim[ch] {
-                self.trim_step[ch] = ((next.trim[ch] - self.current_trim[ch]).abs()
+            let target_trim = next.effective_trim(ch);
+            if target_trim != self.current_trim[ch] {
+                self.trim_step[ch] = ((target_trim - self.current_trim[ch]).abs()
                     / GAIN_RAMP_FRAMES)
                     .max(1.0 / GAIN_RAMP_FRAMES);
             }
@@ -7739,10 +7962,11 @@ impl Processor {
                         let base = delay_write * channels;
                         delay_ready = self.delay_valid_frames >= bypass_max_delay as u64;
                         for (ch, &s) in frame.iter().enumerate() {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            let target_trim = self.config.effective_trim(ch);
+                            if self.current_trim[ch] != target_trim {
+                                let delta = target_trim - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim;
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7784,10 +8008,11 @@ impl Processor {
                     } else {
                         delay_ready = true;
                         for (ch, &s) in frame.iter().enumerate() {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            let target_trim = self.config.effective_trim(ch);
+                            if self.current_trim[ch] != target_trim {
+                                let delta = target_trim - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim;
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -7845,7 +8070,10 @@ impl Processor {
         let max_master = self.current_master.max(self.config.master);
         let mut max_gain = [0.0_f64; 32];
         for (ch, slot) in max_gain.iter_mut().enumerate().take(channels) {
-            *slot = max_master * self.current_trim[ch].max(self.config.trim[ch]);
+            *slot = max_master
+                * self.current_trim[ch]
+                    .abs()
+                    .max(self.config.effective_trim(ch).abs());
         }
         let max_gain = &max_gain[..channels];
         for frame in samples.chunks_exact(channels) {
@@ -7922,6 +8150,10 @@ impl Processor {
             || (self.config.limiter == 0 && self.meter.is_some());
         let peaks_len = self.peaks.len();
         let bypass_step = 1.0 / XFADE_FRAMES as f64;
+        let mut target_trim = [0.0_f64; 32];
+        for (ch, slot) in target_trim.iter_mut().enumerate().take(channels) {
+            *slot = self.config.effective_trim(ch);
+        }
         let mut tile_boost_db = [0.0_f64; EQ_TILE_FRAMES];
 
         for tile in samples.chunks_mut(EQ_TILE_FRAMES * channels) {
@@ -7931,7 +8163,7 @@ impl Processor {
                 let eq_buf = &mut self.eq_tile[..tile_frames * channels];
                 let gains_settled = self.boost_db == target_boost
                     && self.current_master == self.config.master
-                    && self.current_trim[..channels] == self.config.trim[..channels];
+                    && self.current_trim[..channels] == target_trim[..channels];
                 if gains_settled {
                     let mut ch_gain = [0.0_f64; 32];
                     for (slot, &trim) in ch_gain[..channels]
@@ -7973,10 +8205,10 @@ impl Processor {
                         }
                         let boost = self.boost_linear;
                         for ch in 0..channels {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            if self.current_trim[ch] != target_trim[ch] {
+                                let delta = target_trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim[ch];
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -8040,10 +8272,10 @@ impl Processor {
                         }
                     } else {
                         for ch in 0..channels {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            if self.current_trim[ch] != target_trim[ch] {
+                                let delta = target_trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim[ch];
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
@@ -8095,10 +8327,10 @@ impl Processor {
                             .zip(&mut self.delay[write_base..write_base + channels])
                             .enumerate()
                         {
-                            if self.current_trim[ch] != self.config.trim[ch] {
-                                let delta = self.config.trim[ch] - self.current_trim[ch];
+                            if self.current_trim[ch] != target_trim[ch] {
+                                let delta = target_trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = self.config.trim[ch];
+                                    self.current_trim[ch] = target_trim[ch];
                                 } else {
                                     self.current_trim[ch] +=
                                         delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
