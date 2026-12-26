@@ -4604,28 +4604,10 @@
       "sha256": "d84c17366a0167b7876ec208cf7e1a37a958dbb59f623449c23dbdda5b5c9b3e"
     },
     {
-      "path": "modules/semantic-separator/Build-Npu.ps1",
-      "sourcePath": "modules/semantic-separator/Build-Npu.ps1",
-      "sourceSha256": "464bfba2a11992dc60e08ed5166c962c116cd2bc60c514c49e3db25081f1cf30",
-      "sha256": "22f12672f0d63bae77fffbc3abe66d6c23300e585d2555da02d197225da31c43"
-    },
-    {
-      "path": "modules/semantic-separator/Build.ps1",
-      "sourcePath": "modules/semantic-separator/Build.ps1",
-      "sourceSha256": "2e331e66a2bda90cb5563fe5945ca0ebe26ce0ea0fcde22158275eab640cc1f0",
-      "sha256": "45239daf8f3a6d17a3d1f6098178fcfdb0871ba954ebd12f4698eb0e235e7275"
-    },
-    {
       "path": "modules/semantic-separator/README.md",
-      "sha256": "1a200582a9598ad4b124ac553a7e471895171188d2af2606bd5bf029a89b62c5",
+      "sha256": "4bac23362c999e32eaf806684184f72e1b015ec40dd9506ef0455dd2f4ab4234",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
-    },
-    {
-      "path": "modules/semantic-separator/fs_residual_export.cpp",
-      "sourcePath": "modules/semantic-separator/fs_residual_export.cpp",
-      "sourceSha256": "7ccd6e69a5d1f9b696792aeff673cd1cd51699ed1f1388048680eb05f53649ce",
-      "sha256": "7ccd6e69a5d1f9b696792aeff673cd1cd51699ed1f1388048680eb05f53649ce"
     },
     {
       "path": "modules/semantic-separator/joint_deadline_probe.cpp",
@@ -4646,28 +4628,10 @@
       "sha256": "e095476fbd7ca99a76f856ad35a355d3a1d08f9cad68fb3679d713120127653b"
     },
     {
-      "path": "modules/semantic-separator/model_probe.cpp",
-      "sourcePath": "modules/semantic-separator/model_probe.cpp",
-      "sourceSha256": "2fa91dc82269831d7b4148b461208cef5335a0e38b2e06572fce3fd2bec7fac8",
-      "sha256": "2fa91dc82269831d7b4148b461208cef5335a0e38b2e06572fce3fd2bec7fac8"
-    },
-    {
-      "path": "modules/semantic-separator/model_render_probe.cpp",
-      "sourcePath": "modules/semantic-separator/model_render_probe.cpp",
-      "sourceSha256": "f6c970d2f6a04c0e88a4d11ed455fbb2b53ee2c21087302f16ce89dcb6529d33",
-      "sha256": "f6c970d2f6a04c0e88a4d11ed455fbb2b53ee2c21087302f16ce89dcb6529d33"
-    },
-    {
       "path": "modules/semantic-separator/shared_model_probe.cpp",
       "sourcePath": "modules/semantic-separator/shared_model_probe.cpp",
       "sourceSha256": "668509fd9be4f96a00b8da6e25f32e2c0e1622c777fbc8d4fe14d125084f7266",
       "sha256": "668509fd9be4f96a00b8da6e25f32e2c0e1622c777fbc8d4fe14d125084f7266"
-    },
-    {
-      "path": "modules/semantic-separator/stream_probe.cpp",
-      "sourcePath": "modules/semantic-separator/stream_probe.cpp",
-      "sourceSha256": "96d046e5b20d58804e1441c251fba728d6bf1d3fe77c2d3b7506e90a8627eb17",
-      "sha256": "96d046e5b20d58804e1441c251fba728d6bf1d3fe77c2d3b7506e90a8627eb17"
     },
     {
       "path": "modules/semantic-separator/vendor/STEMGENRT-LICENSE.md",
@@ -4691,25 +4655,19 @@
       "path": "modules/semantic-separator/vocal_model.h",
       "sourcePath": "modules/semantic-separator/vocal_model.h",
       "sourceSha256": "7988f647030f93c0a9fe556c8878dade428484535ab37802010a71b201d17ba2",
-      "sha256": "7988f647030f93c0a9fe556c8878dade428484535ab37802010a71b201d17ba2"
+      "sha256": "8e4d2971f3b1179e9de88b4a641bf6d96280777d4aa93698b8fa7932fad2a57f"
     },
     {
       "path": "modules/semantic-separator/vocal_model_openvino.h",
       "sourcePath": "modules/semantic-separator/vocal_model_openvino.h",
       "sourceSha256": "e6793ddd0c53f1633fc8dd4db6e2fef9b6803b1b78798f66788d77d1121ac22a",
-      "sha256": "e6793ddd0c53f1633fc8dd4db6e2fef9b6803b1b78798f66788d77d1121ac22a"
+      "sha256": "e66192fd10446c320c0e07823c63b59ddda89abdac35936fe809bdcffa9d30a1"
     },
     {
       "path": "modules/semantic-separator/vocal_model_shared_npu.h",
       "sourcePath": "modules/semantic-separator/vocal_model_shared_npu.h",
       "sourceSha256": "f04bc192bd83954b5e3f54a199ed0837df64bc8e8c70f20bc490486455c1b922",
       "sha256": "f04bc192bd83954b5e3f54a199ed0837df64bc8e8c70f20bc490486455c1b922"
-    },
-    {
-      "path": "modules/semantic-separator/vocal_separator.cpp",
-      "sourcePath": "modules/semantic-separator/vocal_separator.cpp",
-      "sourceSha256": "464c6f510a7939cffe5b017a6e1e92e182da0ac6e3dc09cc2219c9b04c97eaf8",
-      "sha256": "464c6f510a7939cffe5b017a6e1e92e182da0ac6e3dc09cc2219c9b04c97eaf8"
     },
     {
       "path": "modules/telemetry/Build-Meter.ps1",

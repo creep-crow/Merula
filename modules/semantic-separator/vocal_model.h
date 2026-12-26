@@ -31,14 +31,8 @@ inline HMODULE initializeVocalOrt(){
    auto directory=std::filesystem::path(path).parent_path();
    std::ifstream pointer(directory/L"runtime-path.txt");std::string external;
    if(std::getline(pointer,external)&&!external.empty())directory=std::filesystem::u8path(external);
-   std::wstring filename=(directory/
-#if defined(NSP_JOINT_DIRECTML) || defined(NSP_JOINT_ORT_CPU)
-    L"onnxruntime.dll").wstring();
+   std::wstring filename=(directory/L"onnxruntime.dll").wstring();
    constexpr const char* version="1.24.4";
-#else
-    L"NSP.VocalOrt126.dll").wstring();
-   constexpr const char* version="1.26.0";
-#endif
    module=LoadLibraryExW(filename.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);if(!module)throw std::runtime_error("Private ORT load failed");
    auto get=reinterpret_cast<const OrtApiBase*(ORT_API_CALL*)()>(GetProcAddress(module,"OrtGetApiBase"));
    unsigned major=0,minor=0,patch=0,minMajor=0,minMinor=0,minPatch=0;
