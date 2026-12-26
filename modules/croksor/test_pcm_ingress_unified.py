@@ -5,6 +5,8 @@ Exercises synthetic 14-channel (9.1.6-14ch, 0x2d6ff) and 16-channel (9.1.6-16ch,
 (`nsp_pcm_ingress_open_leased`), and `nsp_croksor.dll` (`nsp_pipeline_create_unified_v3`
 + `nsp_pipeline_submit_input_leased`), followed by an unsupported speaker mask and
 subsequent stereo PCM audio to verify uninterrupted rendering.
+The optional binaural route tests otherwise silent beds with a single
+PCM-only speaker active, including a height centre. No device is opened.
 """
 
 from __future__ import annotations
@@ -35,6 +37,29 @@ PCM_SLOTS = 16
 PCM_MAX_CHANNELS = 16
 PCM_MAX_FRAMES = 4096
 PCM_LANE_0 = 8
+
+
+class NativeBinauralConfig(ctypes.Structure):
+    _fields_ = [
+        ("size", ctypes.c_uint32),
+        ("version", ctypes.c_uint32),
+        ("mode", ctypes.c_uint32),
+        ("match_loudness", ctypes.c_uint32),
+        ("max_direct", ctypes.c_uint32),
+        ("order", ctypes.c_uint32),
+        ("radius_mm", ctypes.c_float),
+        ("externalization", ctypes.c_float),
+        ("rt60", ctypes.c_float),
+        ("dimensions", ctypes.c_float * 3),
+        ("front_db", ctypes.c_float),
+        ("lfe_db", ctypes.c_float),
+        ("angle", ctypes.c_float),
+        ("feed", ctypes.c_float),
+        ("cutoff", ctypes.c_float),
+        ("delay_us", ctypes.c_float),
+        ("sofa", ctypes.c_char_p),
+        ("brir", ctypes.c_char_p),
+    ]
 
 
 class BrowserIdentityTag(ctypes.Structure):
@@ -96,14 +121,17 @@ def _wait_until(predicate, timeout_s: float = 5.0) -> bool:
     return predicate()
 
 
-def _build_tone_buffer(channels: int, first_frame: int, amplitude: float):
+def _build_tone_buffer(
+    channels: int, first_frame: int, amplitude: float, active_channel: int | None = None
+):
     buf = (ctypes.c_float * (480 * channels))()
     for frame in range(480):
         phase = 2.0 * math.pi * 440.0 * (first_frame + frame) / 48000.0
         val = amplitude * math.sin(phase)
         base = frame * channels
         for ch in range(channels):
-            buf[base + ch] = val
+            if active_channel is None or ch == active_channel:
+                buf[base + ch] = val
     return buf
 
 
@@ -112,7 +140,14 @@ def _build_tone_buffer(channels: int, first_frame: int, amplitude: float):
     "Requires built Windows NSP.PcmIngress.dll and nsp_croksor.dll",
 )
 class PcmIngressUnifiedRenderTests(unittest.TestCase):
-    def _run_unified_session(self, out_name: str, scenario) -> tuple[dict, bytes]:
+    def _run_unified_session(
+        self,
+        out_name: str,
+        scenario,
+        *,
+        binaural: bool = False,
+        active_channel: int | None = None,
+    ) -> tuple[dict, bytes]:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateFileMappingW.argtypes = [
             ctypes.c_void_p,
@@ -147,13 +182,18 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
         ingress_lib = ctypes.CDLL(str(INGRESS_DLL))
         croksor_lib = load_croksor_library(CROKSOR_DLL, bind_packet=False)
 
-        ingress_lib.nsp_pcm_ingress_open_leased.argtypes = [
+        open_ingress = (
+            ingress_lib.nsp_pcm_ingress_open_binaural_leased
+            if binaural
+            else ingress_lib.nsp_pcm_ingress_open_leased
+        )
+        open_ingress.argtypes = [
             ctypes.c_wchar_p,
             ctypes.c_wchar_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
         ]
-        ingress_lib.nsp_pcm_ingress_open_leased.restype = ctypes.c_void_p
+        open_ingress.restype = ctypes.c_void_p
         ingress_lib.nsp_pcm_ingress_stats.argtypes = [
             ctypes.c_void_p,
             ctypes.c_char_p,
@@ -168,20 +208,61 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / out_name
-            pipeline = croksor_lib.nsp_pipeline_create_unified_v3(
-                64,
-                0,
-                1.0,
-                None,
-                str(out_path).encode("utf-8"),
-                1,
-                0,
-                0.0,
-                80.0,
-                714,
-                None,
-                1,  # compact unified profile
-            )
+            if binaural:
+                capabilities = croksor_lib.nsp_pipeline_binaural_capabilities
+                capabilities.argtypes = []
+                capabilities.restype = ctypes.c_uint32
+                self.assertTrue(capabilities() & 1)
+                create = croksor_lib.nsp_pipeline_create_binaural_live
+                create.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.c_char_p,
+                    ctypes.c_uint32,
+                    ctypes.POINTER(NativeBinauralConfig),
+                    ctypes.c_uint32,
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                ]
+                create.restype = ctypes.c_void_p
+                config = NativeBinauralConfig(
+                    size=ctypes.sizeof(NativeBinauralConfig),
+                    version=1,
+                    mode=1,
+                    max_direct=16,
+                    order=3,
+                    radius_mm=87.5,
+                    rt60=0.28,
+                    dimensions=(4.2, 5.0, 2.8),
+                    front_db=3.0,
+                    angle=30.0,
+                    feed=-4.5,
+                    cutoff=700.0,
+                    delay_us=220.0,
+                )
+                pipeline = create(
+                    64,
+                    str(out_path).encode("utf-8"),
+                    1,
+                    ctypes.byref(config),
+                    1,
+                    1,
+                    None,
+                )
+            else:
+                pipeline = croksor_lib.nsp_pipeline_create_unified_v3(
+                    64,
+                    0,
+                    1.0,
+                    None,
+                    str(out_path).encode("utf-8"),
+                    1,
+                    0,
+                    0.0,
+                    80.0,
+                    714,
+                    None,
+                    1,  # compact unified profile
+                )
             self.assertTrue(pipeline)
 
             mapping_name = (
@@ -214,7 +295,7 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
 
                 lane_handle = croksor_lib.nsp_pipeline_input(pipeline, PCM_LANE_0)
                 self.assertTrue(lane_handle)
-                ingress = ingress_lib.nsp_pcm_ingress_open_leased(
+                ingress = open_ingress(
                     mapping_name, event_name, lane_handle, submit_leased_addr
                 )
                 self.assertTrue(ingress)
@@ -269,7 +350,9 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
                     desc.frames = 480
                     desc.streamId = 100
                     desc.firstSourceFrame = first_frame
-                    tone = _build_tone_buffer(channels, first_frame, amplitude)
+                    tone = _build_tone_buffer(
+                        channels, first_frame, amplitude, active_channel
+                    )
                     ctypes.memmove(slot.pcm, tone, ctypes.sizeof(tone))
                     slot_index += 1
                     return slot
@@ -408,6 +491,49 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
         samples = struct.unpack(f"<{len(pcm_bytes) // 4}f", pcm_bytes)
         self.assertTrue(all(math.isfinite(s) for s in samples))
         self.assertTrue(any(abs(s) > 1e-4 for s in samples))
+
+    def test_binaural_keeps_pcm_only_speakers_through_the_compact_bridge(self) -> None:
+        def scenario(
+            _publish_block,
+            publish_burst,
+            read_ingress_stats,
+            read_unified_stats,
+            wait_for,
+        ) -> None:
+            publish_burst(
+                [(1, 48000, channels, mask, block * 480, 0.1) for block in range(4)]
+            )
+            wait_for(
+                "binaural compact PCM render",
+                lambda: read_unified_stats()["pcmBlocks"] >= 4,
+            )
+            ingress = read_ingress_stats()
+            self.assertEqual(ingress["error"], 0, ingress)
+            self.assertEqual(ingress["downmixedBlocks"], 0, ingress)
+            self.assertEqual(ingress["submittedBlocks"], 4, ingress)
+            self.assertFalse(read_unified_stats()["rendererFailed"])
+
+        for channels, mask, active in [
+            (14, 0x2D6FF, 6),  # front left of centre
+            (16, 0x3F6FF, 14),  # top back centre
+        ]:
+            with self.subTest(channels=channels, active_channel=active):
+                report, pcm = self._run_unified_session(
+                    f"binaural-{channels}.f32",
+                    scenario,
+                    binaural=True,
+                    active_channel=active,
+                )
+                self.assertTrue(report["passed"], report)
+                self.assertEqual(report["renderer"], "binaural")
+                self.assertEqual(report["outputChannels"], 2)
+                self.assertEqual(report["mapping"]["maxStatic"], channels)
+                self.assertEqual(report["inputPacketsConsumed"], 4)
+                self.assertGreaterEqual(len(pcm), 4 * 480 * 2 * 4)
+                samples = struct.unpack(f"<{len(pcm) // 4}f", pcm)
+                self.assertTrue(all(math.isfinite(s) for s in samples))
+                for ear in (0, 1):
+                    self.assertGreater(max(map(abs, samples[ear::2])), 1e-5)
 
     def test_rapid_source_switch_discards_unrendered_previous_generation(self) -> None:
         def scenario(

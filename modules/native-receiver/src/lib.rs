@@ -19,7 +19,8 @@ const CAP: usize = if cfg!(feature = "phase-probe") {
     16
 };
 const HEADER: usize = 8192;
-const PAYLOAD: usize = 160 * (32 + 4096 * 4);
+const MAX_RECORDS: usize = 160;
+const PAYLOAD: usize = MAX_RECORDS * (32 + 4096 * 4);
 const SLOT: usize = 12 + HEADER + PAYLOAD;
 const RING: usize = 16 + CAP * SLOT;
 // Control-thread diagnostic: high 32 bits = stage, low 32 = OS error.
@@ -156,6 +157,13 @@ fn is_supported_object_type(typ: u32) -> bool {
     typ == 1 || (typ.is_power_of_two() && (2..=524_288).contains(&typ))
 }
 
+#[derive(Clone, Copy)]
+struct DynamicPosition {
+    ident: u32,
+    xyz: [u8; 12],
+    output_slot: usize,
+}
+
 struct PriorityRoutes {
     pipelines: [usize; 16],
     count: usize,
@@ -173,6 +181,9 @@ struct PriorityRoutes {
     filtered_payload: Vec<u8>,
     filtered_count: u32,
     use_filtered: bool,
+    // Indexed by route and physical capture slot, before unsupported records
+    // are removed. Each vector is bounded by validate() and allocated at start.
+    positions: Vec<Vec<Option<DynamicPosition>>>,
 }
 impl PriorityRoutes {
     fn new(pipelines: [usize; 16], count: usize, timeout_ns: u64) -> Self {
@@ -193,6 +204,9 @@ impl PriorityRoutes {
             filtered_payload: Vec::with_capacity(PAYLOAD),
             filtered_count: 0,
             use_filtered: false,
+            positions: (0..count)
+                .map(|_| Vec::with_capacity(MAX_RECORDS))
+                .collect(),
         }
     }
     fn submitted_payload<'a>(&'a self, d: &Descriptor, payload: &'a [u8]) -> (u32, &'a [u8]) {
@@ -294,6 +308,9 @@ impl PriorityRoutes {
             return Ok(None);
         };
         let old = self.routes[slot];
+        if existing.is_none() || old.is_restart(d) {
+            self.positions[slot].clear();
+        }
         let source_restarted = self.allow_recycling && existing.is_some() && old.is_restart(d);
         if existing.is_none() || source_restarted {
             if let Some(previous) = old.block {
@@ -346,6 +363,9 @@ impl PriorityRoutes {
         route.last_ns = d.capture_qpc_ns;
         route.dynamic_objects = dynamic_objects;
         route.ever_dynamic |= dynamic;
+        if !dynamic {
+            self.positions[slot].clear();
+        }
         if !self.submit_all && !route.ever_dynamic && other_dynamic {
             route.filtered += 1;
             return Ok(Some((slot, false)));
@@ -379,6 +399,9 @@ impl PriorityRoutes {
             self.filtered_count = supported_objects;
             self.use_filtered = true;
         }
+        if dynamic {
+            self.track_positions(slot, d.count, payload);
+        }
         let route = &mut self.routes[slot];
         if route
             .last_accepted
@@ -390,6 +413,64 @@ impl PriorityRoutes {
         }
         route.last_accepted = Some(d.sequence);
         Ok(Some((slot, true)))
+    }
+
+    // A position is a delta, not a value sent on every capture. Croksor tracks
+    // it by submitted slot. Removing or restoring a preceding record moves the
+    // object to a fresh slot, so replay the last matching update exactly there.
+    fn track_positions(&mut self, slot: usize, count: u32, payload: &[u8]) {
+        let positions = &mut self.positions[slot];
+        positions.resize(count as usize, None);
+        let props = payload[..count as usize * 32].as_chunks::<32>().0;
+        let mut output_slot = 0;
+        for (position, prop) in positions.iter_mut().zip(props) {
+            let typ = u32::from_le_bytes(prop[8..12].try_into().unwrap());
+            if typ != 1 {
+                *position = None;
+                output_slot += usize::from(is_supported_object_type(typ));
+                continue;
+            }
+            let ident = u32::from_le_bytes(prop[..4].try_into().unwrap());
+            let flags = u32::from_le_bytes(prop[12..16].try_into().unwrap());
+            // Never hide malformed coordinates from the downstream validator
+            // or propagate them into a later valid packet after a queue drop.
+            let finite_xyz = || {
+                prop[16..28]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|v| f32::from_le_bytes(*v).is_finite())
+            };
+            if flags & 4 != 0 {
+                *position = finite_xyz().then_some(DynamicPosition {
+                    ident,
+                    xyz: prop[16..28].try_into().unwrap(),
+                    output_slot,
+                });
+            } else if flags & 1 != 0 || position.is_some_and(|old| old.ident != ident) {
+                *position = None;
+            } else if let Some(old) = position
+                && old.output_slot != output_slot
+                && finite_xyz()
+            {
+                // On expansion the packet is otherwise borrowed. Copy to the
+                // existing scratch only when an actual update needs patching.
+                if !self.use_filtered {
+                    self.filtered_payload.clear();
+                    self.filtered_payload.extend_from_slice(payload);
+                    self.filtered_count = count;
+                    self.use_filtered = true;
+                }
+                let at = output_slot * 32;
+                self.filtered_payload[at + 12..at + 16].copy_from_slice(&(flags | 4).to_le_bytes());
+                self.filtered_payload[at + 16..at + 28].copy_from_slice(&old.xyz);
+                old.output_slot = output_slot;
+            }
+            if flags & 8 != 0 {
+                *position = None;
+            }
+            output_slot += 1;
+        }
     }
 }
 #[link(name = "avrt")]
@@ -526,7 +607,9 @@ fn validate(
         .strip_prefix("0x")
         .and_then(|v| u64::from_str_radix(v, 16).ok())
         .ok_or("Invalid block")?;
-    if !(1..=160).contains(&d.count) || bytes != d.count as usize * (32 + frames as usize * 4) {
+    if !(1..=MAX_RECORDS as u32).contains(&d.count)
+        || bytes != d.count as usize * (32 + frames as usize * 4)
+    {
         return Err("Invalid payload length/count");
     }
     match (&d.frames_uniform, &d.frames) {
@@ -816,10 +899,14 @@ fn run(
                             .live
                             .backpressure_drops
                             .fetch_add(1, Ordering::Relaxed);
-                        if matches!(submit, Submission::Leased(_))
-                            && let Some(slot) = route_slot
-                        {
-                            routes.routes[slot].discontinuity_pending = true;
+                        if let Some(slot) = route_slot {
+                            // A dropped move or update never reached the renderer.
+                            for position in routes.positions[slot].iter_mut().flatten() {
+                                position.output_slot = usize::MAX;
+                            }
+                            if matches!(submit, Submission::Leased(_)) {
+                                routes.routes[slot].discontinuity_pending = true;
+                            }
                         }
                     }
                     stats.block = Some(block);
@@ -2282,6 +2369,106 @@ mod tests {
             );
             assert_eq!(sample, (i as f32 + 1.0) * 0.01);
         }
+    }
+
+    #[test]
+    fn filtering_a_prefix_replays_the_moved_objects_position_in_both_directions() {
+        let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
+        let position = [-0.125f32, -0.75, 2.0].map(f32::to_le_bytes).concat();
+        for (seq, (prefix, flags, expected_flags)) in [
+            (2u32, 4u32, 4u32),
+            (1 << 20, 0, 4),
+            (1 << 20, 0, 0),
+            (2, 0, 4),
+            (2, 0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let d = Descriptor {
+                block: "0x123",
+                sequence: seq as u64,
+                count: 2,
+                frames_uniform: Some(1),
+                frames: None,
+                capture_qpc_ns: 1,
+                copy_done_qpc_ns: 2,
+                send_qpc_ns: 3,
+            };
+            let mut payload = [0u8; 72];
+            for (i, typ) in [prefix, 1].into_iter().enumerate() {
+                let property = &mut payload[i * 32..(i + 1) * 32];
+                property[..4].copy_from_slice(&(10 + i as u32).to_le_bytes());
+                property[4..8].copy_from_slice(&1u32.to_le_bytes());
+                property[8..12].copy_from_slice(&typ.to_le_bytes());
+            }
+            payload[44..48].copy_from_slice(&flags.to_le_bytes());
+            if flags & 4 != 0 {
+                payload[48..60].copy_from_slice(&position);
+            }
+            payload[68..].copy_from_slice(&0.5f32.to_le_bytes());
+            assert_eq!(routes.select(&d, &payload, 1).unwrap(), Some((0, true)));
+            let (count, out) = routes.submitted_payload(&d, &payload);
+            assert_eq!(count, if prefix == 2 { 2 } else { 1 });
+            let offset = (count as usize - 1) * 32;
+            let p = &out[offset..offset + 32];
+            assert_eq!(p[..4], 11u32.to_le_bytes());
+            assert_eq!(p[12..16], expected_flags.to_le_bytes(), "frame {seq}");
+            if expected_flags & 4 != 0 {
+                assert_eq!(&p[16..28], position.as_slice());
+            }
+            assert_eq!(out[out.len() - 4..], 0.5f32.to_le_bytes());
+            if seq == 0 || seq == 4 {
+                assert_eq!(out.as_ptr(), payload.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn replay_does_not_cross_object_lifetimes_routes_or_invalid_coordinates() {
+        let mut routes = PriorityRoutes::new([1; 16], 2, 10);
+        routes.submit_all = true;
+        routes.allow_recycling = true;
+        let mut send = |block, sequence, time, prefix: u32, ident: u32, flags: u32, x: f32| {
+            let d = Descriptor {
+                block,
+                sequence,
+                count: 2,
+                frames_uniform: Some(1),
+                frames: None,
+                capture_qpc_ns: time,
+                copy_done_qpc_ns: time,
+                send_qpc_ns: time,
+            };
+            let mut payload = [0u8; 72];
+            payload[4..8].copy_from_slice(&1u32.to_le_bytes());
+            payload[8..12].copy_from_slice(&prefix.to_le_bytes());
+            payload[32..36].copy_from_slice(&ident.to_le_bytes());
+            payload[36..40].copy_from_slice(&1u32.to_le_bytes());
+            payload[40..44].copy_from_slice(&1u32.to_le_bytes());
+            payload[44..48].copy_from_slice(&flags.to_le_bytes());
+            payload[48..52].copy_from_slice(&x.to_le_bytes());
+            assert!(routes.select(&d, &payload, 1).unwrap().unwrap().1);
+            let (count, out) = routes.submitted_payload(&d, &payload);
+            let offset = (count as usize - 1) * 32;
+            let prop = &out[offset..offset + 32];
+            assert_eq!(prop[12..16], flags.to_le_bytes());
+            assert_eq!(prop[16..20], x.to_le_bytes());
+        };
+        let unknown = 1 << 20;
+        send("0x1", 0, 1, 2, 1, 4, -0.25);
+        send("0x2", 0, 2, unknown, 1, 0, 0.); // another route
+        send("0x1", 1, 3, unknown, 1, 1, 0.); // new object with reused ID
+        send("0x1", 2, 4, 2, 1, 4, -0.5);
+        send("0x1", 3, 5, unknown, 2, 0, 0.); // changed ID
+        send("0x1", 4, 6, 2, 2, 4 | 8, 0.25);
+        send("0x1", 5, 7, unknown, 2, 0, 0.); // end of stream
+        send("0x1", 6, 8, 2, 2, 4, -0.75);
+        send("0x1", 7, 9, unknown, 2, 0, f32::NAN);
+        send("0x1", 0, 10, unknown, 2, 0, 0.); // same-address restart
+        send("0x1", 1, 11, 2, 2, 4, 0.75);
+        send("0x2", 1, 12, 2, 2, 4, 1.);
+        send("0x3", 0, 25, unknown, 2, 0, 0.); // recycled route
     }
 
     #[test]

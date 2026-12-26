@@ -17,6 +17,8 @@ class TelemetryService:
         origins=("http://127.0.0.1:8865", "http://localhost:8865"),
         debug=False,
         http_port=8866,
+        output_layout="7.1.4",
+        observed_dir=None,
     ):
         ctx = multiprocessing.get_context("spawn")
         self.connection, child = ctx.Pipe()
@@ -24,6 +26,7 @@ class TelemetryService:
         self.process = ctx.Process(
             target=run,
             args=(child, self.secret, tuple(origins), debug, http_port),
+            kwargs=dict(output_layout=output_layout, observed_dir=observed_dir),
             daemon=True,
         )
         self.process.start()
