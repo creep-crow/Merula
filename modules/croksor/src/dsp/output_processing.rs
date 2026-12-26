@@ -5844,8 +5844,14 @@ pub(crate) unsafe fn read_config_checked(config: *const Config) -> Result<Config
 ///   it on soloed channels): testing a soloed channel plays at its calibrated level
 ///   (overriding persisted mute on that channel); testing a non-soloed channel is silenced
 ///   without bleeding into soloed channels.
-/// - **Safety**: the `-6.0 dBFS` hard generator ceiling and downstream safety limiter
-///   remain active at all times.
+/// - **Global DSP bypass** (`Config.bypass != 0`): test signal playback is blocked while
+///   bypass is active so normal bit-exact program-audio bypass semantics are preserved.
+///   Entering global bypass mid-tone smoothly fades the test signal out via the wet path
+///   (still honoring `mute_mask`, `trim`, and the limiter) without leaking generated audio
+///   into the dry bypass mix, and restores dry program audio.
+/// - **Safety**: the `-6.0 dBFS` hard generator ceiling is enforced on all generated audio,
+///   and while `Config.bypass == 0` the downstream safety limiter (when enabled) remains
+///   active on generated audio.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TestSignalConfig {
@@ -7550,11 +7556,15 @@ impl TestSignalGenerator {
         self.active || self.program_gain < 1.0 || self.gen_gain > 0.0 || self.outgoing.is_some()
     }
 
+    fn stop(&mut self) {
+        self.active = false;
+        self.target_program_gain = 1.0;
+        self.target_gen_gain = 0.0;
+    }
+
     fn apply_config(&mut self, cfg: TestSignalConfig, channels: usize) {
         if cfg.active == 0 {
-            self.active = false;
-            self.target_program_gain = 1.0;
-            self.target_gen_gain = 0.0;
+            self.stop();
             return;
         }
         let target_ch = (cfg.channel as usize).min(channels.saturating_sub(1));
@@ -7612,10 +7622,15 @@ impl TestSignalGenerator {
         self.target_gen_gain = 1.0;
     }
 
-    fn apply_to_buffer(&mut self, samples: &mut [f32], channels: usize) {
+    fn apply_to_buffer(
+        &mut self,
+        samples: &mut [f32],
+        mut dry_out: Option<&mut [f32]>,
+        channels: usize,
+    ) {
         let step = self.ramp_step;
         let max_amp = 10.0_f64.powf(TEST_SIGNAL_MAX_LEVEL_DBFS / 20.0);
-        for frame in samples.chunks_exact_mut(channels) {
+        for (f_idx, frame) in samples.chunks_exact_mut(channels).enumerate() {
             // Advance program audio mute/unmute ramp
             if self.program_gain != self.target_program_gain {
                 let delta = self.target_program_gain - self.program_gain;
@@ -7662,6 +7677,9 @@ impl TestSignalGenerator {
                 for s in frame.iter_mut() {
                     *s = (*s as f64 * prog) as f32;
                 }
+            }
+            if let Some(ref mut dry_buf) = dry_out {
+                dry_buf[f_idx * channels..(f_idx + 1) * channels].copy_from_slice(frame);
             }
 
             if self.gen_gain > 0.0 && self.channel < channels {
@@ -7800,6 +7818,7 @@ pub struct Processor {
     config: Config,
     eq: Box<EqState>,
     eq_tile: Box<[f64]>,
+    dry_tile: Box<[f32]>,
     delay: Vec<f32>,
     pending: Vec<f32>,
     peaks: Vec<Peak>,
@@ -7872,6 +7891,7 @@ impl Processor {
             window_min_envelope: 1.,
             eq: EqState::new(&config),
             eq_tile: vec![0.0_f64; EQ_TILE_FRAMES * channels].into_boxed_slice(),
+            dry_tile: vec![0.0_f32; EQ_TILE_FRAMES * channels].into_boxed_slice(),
             config,
             delay: vec![
                 0.;
@@ -7975,6 +7995,10 @@ impl Processor {
         let Some(next) = control.poll(&mut self.test_signal_front) else {
             return;
         };
+        if self.config.bypass != 0 {
+            self.test_gen.stop();
+            return;
+        }
         let channels = self.channels();
         self.test_gen.apply_config(next, channels);
     }
@@ -8160,6 +8184,9 @@ impl Processor {
         );
         if was_bypassed != now_bypassed {
             self.target_bypass_mix = if now_bypassed { 1.0 } else { 0.0 };
+        }
+        if now_bypassed {
+            self.test_gen.stop();
         }
 
         if next.master != self.current_master {
@@ -8532,9 +8559,6 @@ impl Processor {
                 }
             }
         }
-        if test_signal_running && frames > 0 {
-            self.test_gen.apply_to_buffer(samples, channels);
-        }
         self.has_input |= frames > 0;
         self.process_unchecked(samples);
         Ok(())
@@ -8609,6 +8633,16 @@ impl Processor {
 
         for tile in samples.chunks_mut(EQ_TILE_FRAMES * channels) {
             let tile_frames = tile.len() / channels;
+            let tile_has_test = self.test_gen.is_active_or_ramping();
+            let tile_needs_dry = self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
+            if tile_has_test {
+                let dry_out = if tile_needs_dry {
+                    Some(&mut self.dry_tile[..tile.len()])
+                } else {
+                    None
+                };
+                self.test_gen.apply_to_buffer(tile, dry_out, channels);
+            }
             let steady_eq = self.eq.is_steady_active();
             if steady_eq {
                 let eq_buf = &mut self.eq_tile[..tile_frames * channels];
@@ -8678,7 +8712,13 @@ impl Processor {
                 let crossfading_bypass =
                     self.bypass_mix != self.target_bypass_mix || self.bypass_mix > 0.0;
                 if crossfading_bypass {
-                    dry[..channels].copy_from_slice(output);
+                    if tile_has_test {
+                        dry[..channels].copy_from_slice(
+                            &self.dry_tile[f_idx * channels..(f_idx + 1) * channels],
+                        );
+                    } else {
+                        dry[..channels].copy_from_slice(output);
+                    }
                 }
                 let mut eq_active = false;
                 let mut boost = 1.0;
@@ -9979,6 +10019,172 @@ mod test_signal_tests {
         );
         for ch in 1..4 {
             assert!(peak_of_channel(&cleared_solo_buf[3600 * 4..], 4, ch) < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_signal_blocked_under_global_bypass_and_stops_cleanly_on_bypass_entry() {
+        const CHANNELS: usize = 12;
+        const TARGET_CH: usize = 2;
+        const SOLO_OTHER_CH: usize = 1;
+        const CEILING: f64 = 0.05;
+
+        let make_cfg = |bypass: u32, mute_mask: u32, with_eq_delay: bool| {
+            let mut cfg = Config {
+                channels: CHANNELS as u32,
+                sample_rate: 48_000,
+                bypass,
+                master: 1.0,
+                limiter: 1,
+                ceiling: CEILING,
+                release_ms: 40.0,
+                lookahead_frames: 0,
+                mute_mask,
+                ..Config::default()
+            };
+            if with_eq_delay {
+                cfg.eq_enabled = 1;
+                cfg.eq_global_count = 1;
+                cfg.eq_global_bands[0] = EqBand {
+                    enabled: 1,
+                    filter_type: EQ_FILTER_PK,
+                    frequency_hz: 1000.0,
+                    gain_db: 3.0,
+                    q: 1.0,
+                };
+                cfg.delay_frames[TARGET_CH] = 24;
+            }
+            cfg
+        };
+
+        let sine_20db = TestSignalConfig {
+            active: 1,
+            waveform: TEST_SIGNAL_WAVEFORM_SINE,
+            channel: TARGET_CH as u32,
+            frequency_hz: 1000.0,
+            level_dbfs: -20.0, // 0.1 linear amplitude (> 0.05 limiter ceiling)
+            ..TestSignalConfig::default()
+        };
+
+        let non_solo_mask = ((1u32 << CHANNELS) - 1) & !(1u32 << SOLO_OTHER_CH);
+
+        for with_eq_delay in [false, true] {
+            // A) Starting with bypass=1 blocks test playback across normal, muted, and non-soloed
+            //    configurations and preserves bit-exact program audio.
+            for mute_mask in [0u32, 1u32 << TARGET_CH, non_solo_mask] {
+                let cfg = make_cfg(1, mute_mask, with_eq_delay);
+                let mut proc = Processor::new(cfg).unwrap();
+                let test_ctrl = proc.attach_test_signal_control();
+                test_ctrl.publish(sine_20db).unwrap();
+
+                let mut silent = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut silent).unwrap();
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(&silent, CHANNELS, ch) < 1e-6,
+                        "bypass=1 (eq_delay={with_eq_delay}, mute_mask={mute_mask:#x}) must block test tone on ch {ch}"
+                    );
+                }
+
+                // Normal program audio remains bit-exact under bypass=1.
+                let mut program = vec![0.37_f32; 512 * CHANNELS];
+                let expected = program.clone();
+                proc.process(&mut program).unwrap();
+                assert_eq!(
+                    program, expected,
+                    "normal program-audio bypass must stay bit-exact"
+                );
+            }
+
+            // B) Live transition into bypass=1 mid-tone on an unmuted channel:
+            //    - While bypass=0: peak is capped at 0.05 ceiling.
+            //    - Entering bypass=1: peak NEVER exceeds 0.05 (never jumps to 0.1), fades to 0.0
+            //      on silent input, and restores dry program audio after the ramp.
+            //    - Exiting bypass back to 0 does NOT spontaneously restart the tone.
+            {
+                let mut cfg = make_cfg(0, 0, with_eq_delay);
+                let mut proc = Processor::new(cfg).unwrap();
+                let live = proc.attach_live_control();
+                let test_ctrl = proc.attach_test_signal_control();
+                test_ctrl.publish(sine_20db).unwrap();
+
+                let mut active_buf = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut active_buf).unwrap();
+                let active_peak =
+                    peak_of_channel(&active_buf[1200 * CHANNELS..], CHANNELS, TARGET_CH);
+                assert!(
+                    active_peak > 0.04 && active_peak <= CEILING + 1e-3,
+                    "normal active tone (eq_delay={with_eq_delay}) should be limited near 0.05, got {active_peak}"
+                );
+
+                // Enter global DSP bypass mid-tone with silent program input
+                cfg.bypass = 1;
+                live.publish(cfg).unwrap();
+                let mut enter_buf = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut enter_buf).unwrap();
+                let transition_peak = peak_of_channel(&enter_buf, CHANNELS, TARGET_CH);
+                assert!(
+                    transition_peak <= CEILING + 1e-3,
+                    "entering bypass mid-tone (eq_delay={with_eq_delay}) must never leak un-limited 0.1 tone, got {transition_peak}"
+                );
+                let settled_peak =
+                    peak_of_channel(&enter_buf[1200 * CHANNELS..], CHANNELS, TARGET_CH);
+                assert!(
+                    settled_peak < 1e-6,
+                    "tone must be silent after entering bypass (eq_delay={with_eq_delay}), got {settled_peak}"
+                );
+
+                // Program audio is now bit-exact dry passthrough under bypass=1
+                let mut prog_buf = vec![0.42_f32; 512 * CHANNELS];
+                let expected_prog = prog_buf.clone();
+                proc.process(&mut prog_buf).unwrap();
+                assert_eq!(prog_buf, expected_prog);
+
+                // Exiting bypass back to 0 must NOT spontaneously re-enable the stopped test tone
+                cfg.bypass = 0;
+                live.publish(cfg).unwrap();
+                let mut exit_buf = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut exit_buf).unwrap();
+                let exit_tail = &exit_buf[1200 * CHANNELS..];
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(exit_tail, CHANNELS, ch) < 1e-6,
+                        "exiting bypass must not restart stopped test tone on ch {ch}"
+                    );
+                }
+            }
+
+            // C) Live transition into bypass=1 mid-tone on a muted channel and on a non-soloed
+            //    channel (Solo of another channel): peak must remain 0.0 throughout and after
+            //    bypass entry (zero audible leak).
+            for (label, mute_mask) in [("muted", 1u32 << TARGET_CH), ("non-soloed", non_solo_mask)]
+            {
+                let mut cfg = make_cfg(0, mute_mask, with_eq_delay);
+                let mut proc = Processor::new(cfg).unwrap();
+                let live = proc.attach_live_control();
+                let test_ctrl = proc.attach_test_signal_control();
+                test_ctrl.publish(sine_20db).unwrap();
+
+                let mut muted_active = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut muted_active).unwrap();
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(&muted_active, CHANNELS, ch) < 1e-6,
+                        "{label} channel (eq_delay={with_eq_delay}) must be silent before bypass on ch {ch}"
+                    );
+                }
+
+                cfg.bypass = 1;
+                live.publish(cfg).unwrap();
+                let mut muted_bypass = vec![0.0_f32; 2400 * CHANNELS];
+                proc.process(&mut muted_bypass).unwrap();
+                for ch in 0..CHANNELS {
+                    assert!(
+                        peak_of_channel(&muted_bypass, CHANNELS, ch) < 1e-6,
+                        "{label} channel (eq_delay={with_eq_delay}) must not leak test tone when entering bypass on ch {ch}"
+                    );
+                }
+            }
         }
     }
 }

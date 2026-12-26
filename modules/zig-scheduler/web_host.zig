@@ -926,6 +926,11 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
     if (!backend_status.running) {
         return send(stream, 409, .{ .@"error" = "SessionNotRunning" });
     }
+    if (backend_status.active_playback) |active| {
+        if (active.value.processingConfig().bypass) {
+            return send(stream, 409, .{ .@"error" = "TestSignalBlockedByBypass" });
+        }
+    }
     const max_channels: u32 = if (backend_status.active_playback) |active| active.value.processingConfig().channels else 32;
     if (parsed.value.channel >= max_channels or parsed.value.channel >= 32) {
         return send(stream, 400, .{

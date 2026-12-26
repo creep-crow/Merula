@@ -792,6 +792,7 @@ const en = Object.freeze({
   'config.err.SessionNotRunning': 'No active playback session is running. Start a session in FSA before running a speaker test signal.',
   'config.err.TestSignalUnavailable': 'The running pipeline could not accept the speaker test signal command.',
   'config.err.TestSignalStopFailed': 'Could not confirm that the speaker test signal stopped. Retry Stop or wait for the lease to expire.',
+  'config.err.TestSignalBlockedByBypass': 'Speaker test signal is unavailable while Global DSP Bypass is active. Disable bypass first.',
   'config.err.InvalidTestSignalConfig': 'Invalid speaker test signal parameters.',
   'config.err.InvalidTestSignalWaveform': 'Unsupported test signal waveform. Choose Pink Noise, White Noise, or Sine Wave.',
   'config.err.InvalidTestSignalChannel': 'Selected test signal channel is outside the active speaker layout.',
@@ -819,6 +820,8 @@ const en = Object.freeze({
   'config.testSignal.testChannelAria': 'Test {channel} speaker',
   'config.testSignal.stopChannelAria': 'Stop testing {channel} speaker',
   'config.testSignal.sessionRequiredHint': 'Start an active playback session in FSA to enable live speaker testing.',
+  'config.testSignal.bypassBlockedHint': 'Global DSP Bypass is active; disable bypass to enable live speaker testing.',
+  'config.testSignal.bypassStoppingHint': 'Global DSP Bypass is active; stopping speaker test signal. Stop remains active until confirmed.',
   'config.testSignal.silencedBySoloHint': 'Testing {channel} is silenced by active Solo. Clear Solo or solo {channel} to hear it; Stop remains active.',
   'config.testSignal.silencedByMuteHint': 'Testing {channel} is silenced by channel Mute. Unmute {channel} to hear it; Stop remains active.',
 
@@ -1653,6 +1656,7 @@ const zh = Object.freeze({
   'config.err.SessionNotRunning': '当前没有运行中的播放会话。请先在 FSA 中启动会话后再运行扬声器测试信号。',
   'config.err.TestSignalUnavailable': '运行中的音频管线暂时无法接收扬声器测试信号命令。',
   'config.err.TestSignalStopFailed': '无法确认扬声器测试信号已停止，请重试“停止”或等待租约自动到期。',
+  'config.err.TestSignalBlockedByBypass': '全局 DSP 旁路启用时无法播放扬声器测试信号，请先关闭旁路。',
   'config.err.InvalidTestSignalConfig': '扬声器测试信号参数无效。',
   'config.err.InvalidTestSignalWaveform': '不支持的测试信号波形，请选择粉红噪声、白噪声或正弦波。',
   'config.err.InvalidTestSignalChannel': '所选测试声道超出了当前有效扬声器布局范围。',
@@ -1680,6 +1684,8 @@ const zh = Object.freeze({
   'config.testSignal.testChannelAria': '测试 {channel} 扬声器',
   'config.testSignal.stopChannelAria': '停止测试 {channel} 扬声器',
   'config.testSignal.sessionRequiredHint': '请先在 FSA 中启动播放会话以启用实时扬声器测试。',
+  'config.testSignal.bypassBlockedHint': '全局 DSP 旁路已启用；请先关闭旁路以启用实时扬声器测试。',
+  'config.testSignal.bypassStoppingHint': '全局 DSP 旁路已启用，正在停止扬声器测试信号；在确认静音前“停止”按钮保持可用。',
   'config.testSignal.silencedBySoloHint': '当前独奏已将测试通道 {channel} 静音。请清除独奏或独奏 {channel} 以听到测试音；“停止”按钮仍可随时操作。',
   'config.testSignal.silencedByMuteHint': '测试通道 {channel} 当前已静音。请取消静音 {channel} 以听到测试音；“停止”按钮仍可随时操作。',
 

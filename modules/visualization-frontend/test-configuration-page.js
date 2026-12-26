@@ -3327,6 +3327,47 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   await calCh2Btn.onclick();
   assert.equal(findStopBtn().disabled,true,'Row Stop cleanly stops active test signal');
   assert.equal(ch2Row.dataset.testing,undefined);
+
+  // 15. Global DSP bypass blocks new test playback, prevents false Mute/Solo silence hints,
+  //     and handles entering bypass mid-tone without claiming silence until host confirms.
+  const bypassCheckbox=root.querySelectorAll('input').find(i=>i.dataset.path==='outputProcessing.bypass');
+  assert.ok(bypassCheckbox,'Global DSP bypass checkbox rendered');
+  // Mute ch 2 and start testing ch 2 (under bypass=false -> Mute silence hint shown).
+  calToggleBtn('mute',2).onclick();
+  await el('saveApply').onclick();
+  await calCh2Btn.onclick();
+  assert.equal(findHint().hidden,false);
+  assert.match(findHint().textContent,/Mute/i,'Muted channel under bypass=false shows Mute silence hint');
+  // Enter global DSP bypass mid-tone while host still reports active=true (unconfirmed silence):
+  bypassCheckbox.checked=true;
+  bypassCheckbox.listeners.change?.();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.bypass,true,'Global DSP bypass applied live');
+  assert.equal(findHint().hidden,false,'Bypass stopping hint shown while awaiting host confirmation');
+  assert.match(findHint().textContent,/Bypass/i,'Hint reflects Global DSP Bypass instead of Mute silence');
+  assert.doesNotMatch(findHint().textContent,/silenced by channel Mute/i,'Must not claim muted silence while global DSP bypass is active');
+  assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains enabled until host confirms silence after bypass entry');
+  assert.equal(calCh2Btn.disabled,false,'Active row Stop remains enabled until host confirms silence');
+  assert.equal(calCh3Btn.disabled,true,'Inactive row Test buttons are disabled while global DSP bypass is active');
+  // Once host confirms active=false after bypass entry, UI settles to blocked-by-bypass state.
+  testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+  await tsNextPoll();
+  assert.equal(findStopBtn().disabled,true,'Toolbar Stop disables once host confirms silence');
+  assert.equal(calCh2Btn.disabled,true,'Row Test button disabled while global DSP bypass is active');
+  assert.equal(findHint().hidden,false);
+  assert.match(findHint().textContent,/disable bypass/i,'Idle bypass hint instructs disabling Global DSP Bypass');
+  // Clicking a disabled/blocked start does not issue POST /test-signal/start while bypass is active.
+  const startsWhileBypassed=startCalls.length;
+  await calCh2Btn.onclick();
+  assert.equal(startCalls.length,startsWhileBypassed,'No test-signal/start sent while global DSP bypass is active');
+  // Disable global DSP bypass and unmute ch 2 -> Test controls re-enable cleanly.
+  bypassCheckbox.checked=false;
+  bypassCheckbox.listeners.change?.();
+  calToggleBtn('mute',2).onclick();
+  await el('saveApply').onclick();
+  assert.equal(cfg.outputProcessing.bypass,false);
+  assert.equal(calCh2Btn.disabled,false,'Row Test button re-enables once global DSP bypass is disabled');
+  assert.equal(findHint().hidden,true,'Bypass hint clears once global DSP bypass is disabled');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

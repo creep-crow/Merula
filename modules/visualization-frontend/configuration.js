@@ -99,6 +99,7 @@ const errorGuidance={
  SessionNotRunning:{field:null,key:'config.err.SessionNotRunning'},
  TestSignalUnavailable:{field:null,key:'config.err.TestSignalUnavailable'},
  TestSignalStopFailed:{field:null,key:'config.err.TestSignalStopFailed'},
+ TestSignalBlockedByBypass:{field:'outputProcessing.bypass',key:'config.err.TestSignalBlockedByBypass'},
  InvalidTestSignalConfig:{field:null,key:'config.err.InvalidTestSignalConfig'},
  InvalidTestSignalWaveform:{field:null,key:'config.err.InvalidTestSignalWaveform'},
  InvalidTestSignalChannel:{field:null,key:'config.err.InvalidTestSignalChannel'},
@@ -328,8 +329,13 @@ function activeTestChannelLabel(){
  const labels=working&&id==='playback'?deviceChannels(working):[];
  return labels[testSignal.channel]??`Ch ${testSignal.channel+1}`;
 }
+function isActiveDspBypassed(){
+ if(id!=='playback')return false;
+ const activeCfg=activePlaybackBaseline??working;
+ return Boolean(activeCfg?.outputProcessing?.bypass);
+}
 function activeTestChannelSilenceReason(){
- if(!testSignal.active||testSignal.channel==null||id!=='playback')return null;
+ if(!testSignal.active||testSignal.channel==null||id!=='playback'||isActiveDspBypassed())return null;
  const ch=testSignal.channel;
  if(soloChannels.size>0)return soloChannels.has(ch)?null:'solo';
  const activeCfg=activePlaybackBaseline??working;
@@ -338,7 +344,9 @@ function activeTestChannelSilenceReason(){
  return Boolean(getPath(activeCfg,`${prefix}.mute.${ch}`))?'mute':null;
 }
 function updateTestSignalUi(){
- const canRun=Boolean(sessionRunning&&hostConnected&&id==='playback');
+ const sessionReady=Boolean(sessionRunning&&hostConnected&&id==='playback');
+ const dspBypassed=isActiveDspBypassed();
+ const canRun=Boolean(sessionReady&&!dspBypassed);
  syncToggleGroup(testSignalUi.waveButtons,btn=>btn.dataset.testWaveform===testSignal.waveform);
  if(testSignalUi.freqWrap)testSignalUi.freqWrap.hidden=testSignal.waveform!=='sine';
  if(testSignalUi.indicator){
@@ -359,9 +367,12 @@ function updateTestSignalUi(){
   testSignalUi.stopBtn.disabled=!(testSignal.active||testSignal.stopPending||testSignal.needsReconcile)||testSignal.busy;
  }
  if(testSignalUi.hintEl){
-  if(!canRun){
+  if(!sessionReady){
    testSignalUi.hintEl.hidden=false;
    testSignalUi.hintEl.textContent=t('config.testSignal.sessionRequiredHint');
+  }else if(dspBypassed){
+   testSignalUi.hintEl.hidden=false;
+   testSignalUi.hintEl.textContent=t((testSignal.active||testSignal.stopPending||testSignal.needsReconcile)?'config.testSignal.bypassStoppingHint':'config.testSignal.bypassBlockedHint');
   }else{
    const silenceReason=activeTestChannelSilenceReason();
    if(silenceReason==='solo'){
@@ -391,7 +402,7 @@ function updateTestSignalUi(){
  }
 }
 async function startTestSignal(channelIndex,{silent=false}={}){
- if(!sessionRunning){updateTestSignalUi();return;}
+ if(!sessionRunning||isActiveDspBypassed()){updateTestSignalUi();return;}
  const level=parsedTestSignalLevel();
  if(level==null){message(t('config.err.InvalidTestSignalLevel'),true);return;}
  const freq=parsedTestSignalFreq();
@@ -419,7 +430,7 @@ async function startTestSignal(channelIndex,{silent=false}={}){
   if(!silent)applyValidationError(error);
   if(error?.code==='SessionNotRunning'){
    clearTestSignalState();
-  }else if(error?.offline||(typeof error?.status==='number'&&error.status>=500)){
+  }else if(error?.code==='TestSignalBlockedByBypass'||error?.offline||(typeof error?.status==='number'&&error.status>=500)){
    testSignal.needsReconcile=true;
    await reconcileTestSignalStatus();
   }
@@ -1144,6 +1155,12 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
    message(t(messages.savedOffline),false,{scope:feedbackScope,tone:'live'});
   }
   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+  if((result.appliedLive||result.pendingLive)&&Boolean(result.config?.outputProcessing?.bypass)&&(testSignal.active||testSignal.stopPending)){
+   testSignal.needsReconcile=true;
+   updateTestSignalUi();
+   if(result.appliedLive)await reconcileTestSignalStatus();
+   else schedulePoll(250);
+  }
   await loadPresets(reloadPresetName);
  }catch(error){
   if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error,{scope:feedbackScope});
@@ -3703,7 +3720,7 @@ async function poll(){
   renderRuntimeSummary(state);updateSyncStatus();updateCalibrationHighlights();updateActionButtons();updateTestSignalUi();
   flushQueuedSoloSync();
   if((testSignal.active||testSignal.stopPending||testSignal.needsReconcile)&&!testSignal.busy&&id==='playback'){
-   if(sessionRunning&&testSignal.active&&!testSignal.stopFailed&&!testSignal.stopPending&&!testSignal.needsReconcile&&Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
+   if(sessionRunning&&!isActiveDspBypassed()&&testSignal.active&&!testSignal.stopFailed&&!testSignal.stopPending&&!testSignal.needsReconcile&&Date.now()-testSignal.lastLeaseRefreshMs>=TEST_SIGNAL_KEEPALIVE_MS&&testSignal.channel!=null){
     await startTestSignal(testSignal.channel,{silent:true});
    }else{
     await reconcileTestSignalStatus();

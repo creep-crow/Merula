@@ -151,6 +151,7 @@ const Bridge = struct {
     dspAppliedConfigRevisionBuf: [64]u8 = undefined,
     dspAppliedConfigRevisionLen: usize = 0,
     dspError: ?[]const u8 = null,
+    dspBypassed: bool = false,
     testSignalRevision: u64 = 0,
     testSignalActive: bool = false,
     testSignalWaveform: u32 = 0,
@@ -236,9 +237,11 @@ const Bridge = struct {
                                 if (revision > self.dspRevision) {
                                     const config_rev: ?[]const u8 = u.string(u.field(parsed.value, "configRevision")) catch null;
                                     var apply_err: ?anyerror = null;
+                                    var next_bypass: ?bool = null;
                                     if (self.dspPipelineCount == 0) {
                                         apply_err = error.NoDspPipelineAvailable;
                                     } else if (parseDspConfig(parsed.value)) |cfg| {
+                                        next_bypass = cfg.bypass;
                                         var applied_count: usize = 0;
                                         for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
                                             if (maybe_pipeline) |pipeline| {
@@ -259,6 +262,21 @@ const Bridge = struct {
                                     self.dspError = if (apply_err) |err| @errorName(err) else null;
                                     if (apply_err == null) {
                                         self.dspAppliedRevision = revision;
+                                        if (next_bypass) |bypassed| {
+                                            self.dspBypassed = bypassed;
+                                            if (bypassed and self.testSignalActive) {
+                                                const stop_cfg = @import("output_processing.zig").TestSignalConfig{ .active = 0 };
+                                                for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                                                    if (maybe_pipeline) |pipeline| {
+                                                        pipeline.setTestSignal(stop_cfg) catch {};
+                                                    }
+                                                }
+                                                self.testSignalActive = false;
+                                                self.testSignalExpiresAtMs = 0;
+                                                self.testSignalError = null;
+                                                self.writeTestSignalStatus(now);
+                                            }
+                                        }
                                         if (config_rev) |rev| {
                                             if (rev.len <= self.dspAppliedConfigRevisionBuf.len) {
                                                 @memcpy(self.dspAppliedConfigRevisionBuf[0..rev.len], rev);
@@ -300,18 +318,22 @@ const Bridge = struct {
                                     } else if (parseTestSignalRequest(parsed.value)) |req_parsed| {
                                         next_cfg = req_parsed.config;
                                         lease_seconds = req_parsed.lease_seconds;
-                                        var applied_count: usize = 0;
-                                        for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
-                                            if (maybe_pipeline) |pipeline| {
-                                                pipeline.setTestSignal(next_cfg) catch |err| {
-                                                    apply_err = err;
-                                                    continue;
-                                                };
-                                                applied_count += 1;
+                                        if (next_cfg.active != 0 and self.dspBypassed) {
+                                            apply_err = error.TestSignalBlockedByBypass;
+                                        } else {
+                                            var applied_count: usize = 0;
+                                            for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                                                if (maybe_pipeline) |pipeline| {
+                                                    pipeline.setTestSignal(next_cfg) catch |err| {
+                                                        apply_err = err;
+                                                        continue;
+                                                    };
+                                                    applied_count += 1;
+                                                }
                                             }
-                                        }
-                                        if (apply_err == null and applied_count == 0) {
-                                            apply_err = error.NoDspPipelineAvailable;
+                                            if (apply_err == null and applied_count == 0) {
+                                                apply_err = error.NoDspPipelineAvailable;
+                                            }
                                         }
                                     } else |err| {
                                         apply_err = err;
@@ -898,7 +920,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (aoip_enabled) {
         for (pipelines, 0..) |*pipeline, i| {
             bridge.dspPipelines[i] = pipeline;

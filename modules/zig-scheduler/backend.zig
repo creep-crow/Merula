@@ -450,6 +450,23 @@ test "test-signal-stop awaits matching host revision across delayed ack, host ap
     }
 }
 
+test "test-signal-start rejects when global DSP bypass is active and keeps stop until host confirms bypass" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "ts-bypass-test" });
+    defer a.free(output);
+
+    const bypassed_playback = Playback{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:{00000000-0000-0000-0000-000000000000}", .master = 1.0, .outputProcessing = .{ .bypass = true } };
+
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "ts-bypass-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = bypassed_playback } };
+
+    var start_req = try u.parse("{\"waveform\":\"sine\",\"channel\":2,\"frequencyHz\":1000,\"levelDbfs\":-20}");
+    defer start_req.deinit();
+    try std.testing.expectError(error.TestSignalBlockedByBypass, controller.command("test-signal-start", start_req.value));
+}
+
 const Playback = @import("desktop_playback.zig").Config;
 
 pub fn sha256Hex(bytes: []const u8) [64]u8 {
@@ -737,6 +754,8 @@ pub const Controller = struct {
                         if (u.string(u.field(parsed.value, "error"))) |err_msg| {
                             self.test_signal_error = if (std.mem.eql(u8, err_msg, "NoDspPipelineAvailable"))
                                 "NoDspPipelineAvailable"
+                            else if (std.mem.eql(u8, err_msg, "TestSignalBlockedByBypass"))
+                                "TestSignalBlockedByBypass"
                             else
                                 "TestSignalUpdateFailed";
                         } else |_| {
@@ -1008,7 +1027,9 @@ pub const Controller = struct {
             const session = self.session orelse return error.SessionNotRunning;
             if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
             const active_playback = session.playback orelse return error.TestSignalUnavailable;
-            const max_channels = active_playback.processingConfig().channels;
+            const active_processing = active_playback.processingConfig();
+            if (active_processing.bypass) return error.TestSignalBlockedByBypass;
+            const max_channels = active_processing.channels;
             const wf_val = u.field(value, "waveform");
             const wf_str = if (wf_val == .null) "pink" else try u.string(wf_val);
             const wf = op.TestSignalWaveform.fromName(wf_str) orelse return error.InvalidTestSignalWaveform;

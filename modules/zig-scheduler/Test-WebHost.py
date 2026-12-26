@@ -1799,6 +1799,29 @@ def main():
                         "POST", "/api/web/test-signal/stop", "{}", headers
                     )
                     assert code == 200 and json.loads(body)["active"] is False
+                    # Global DSP bypass blocks starting a test signal with HTTP 409 TestSignalBlockedByBypass.
+                    prev_bypass = (
+                        mock_state["playback"]
+                        .setdefault("outputProcessing", {})
+                        .get("bypass", False)
+                    )
+                    mock_state["playback"]["outputProcessing"]["bypass"] = True
+                    code, body, _ = request(
+                        "POST",
+                        "/api/web/test-signal/start",
+                        json.dumps(
+                            {
+                                "waveform": "sine",
+                                "channel": 2,
+                                "frequencyHz": 1000,
+                                "levelDbfs": -20.0,
+                            }
+                        ),
+                        headers,
+                    )
+                    mock_state["playback"]["outputProcessing"]["bypass"] = prev_bypass
+                    assert code == 409
+                    assert json.loads(body)["error"] == "TestSignalBlockedByBypass"
                     assert saved_path.read_text(encoding="utf-8") == saved_before_test
                     checks.append("test-signal-routes-auth-and-transient-isolation")
                 finally:
