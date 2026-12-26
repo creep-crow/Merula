@@ -2459,11 +2459,335 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
   expect(rtAllocs == 0, "Expected zero RT allocations in skewed drain-resume test");
 }
 
+size_t countTrailingExactZeroFrames(const std::vector<float>& interleaved) {
+  size_t zeros = 0;
+  const size_t totalFrames = interleaved.size() / 2;
+  for (size_t i = totalFrames; i > 0; --i) {
+    if (interleaved[(i - 1) * 2] == 0.0f && interleaved[(i - 1) * 2 + 1] == 0.0f) {
+      ++zeros;
+    } else {
+      break;
+    }
+  }
+  return zeros;
+}
+
+// Regression: shared-mode endpoints with bufferFrames > prerollFrames must cap GetBuffer to prerollFrames
+// before Start(), after Start() (including 5 ms poll timeouts), and across AUDCLNT_E_DEVICE_INVALIDATED recovery.
+void testOversizedSharedBufferPrerollAndRecovery(uint32_t bufferFrames, uint32_t requestedPeriodFrames,
+                                                 uint32_t enginePeriodFrames) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = enginePeriodFrames;
+  cfg.bufferFrames = bufferFrames;
+  cfg.skewPpm = 0.0;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, requestedPeriodFrames);
+  expect(ctx != nullptr, "open_v2 failed for oversized shared buffer=" + std::to_string(bufferFrames));
+
+  const uint32_t expectedEffectivePeriod = (std::max)(requestedPeriodFrames, enginePeriodFrames);
+  const uint32_t expectedPreroll = (std::min)(bufferFrames, expectedEffectivePeriod * 2U);
+
+  const std::string openStats = getStatsJson(ctx);
+  const double expectedPeriodMs = static_cast<double>(enginePeriodFrames) * 1000.0 / 48000.0;
+  expect(parseJsonUint64(openStats, "deviceBufferFrames") == bufferFrames,
+         "Unexpected deviceBufferFrames in oversized shared test");
+  expect(std::fabs(parseJsonDouble(openStats, "devicePeriodMs") - expectedPeriodMs) < 0.05,
+         "Expected shared-mode devicePeriodMs to reflect GetDevicePeriod");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+
+  // Publish 3 engine periods (1440 frames) so renderRing has ~1296 frames (>= 960 preroll, < 1440/2048 capacity).
+  for (int i = 0; i < 3; ++i) {
+    fillSineBlock(block, srcFrame, enginePeriodFrames);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), enginePeriodFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "initial publish failed in oversized shared test");
+    srcFrame += enginePeriodFrames;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
+         "Oversized shared device did not start");
+
+  // Wait past multiple 5 ms shared-mode poll timeouts with simPeriodBudget == 0 to verify padding >= targetFillFrames
+  // cleanly skips GetBuffer without over-requesting beyond prerollFrames.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  const std::string startStats = getStatsJson(ctx);
+  const uint64_t startWritten = parseJsonUint64(startStats, "writtenFrames");
+  const uint64_t startSilence = parseJsonUint64(startStats, "silenceFrames");
+  const uint64_t startResets = parseJsonUint64(startStats, "clockResets");
+  const uint64_t startReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+  size_t startCapturedFrames = 0;
+  size_t startTrailingZeros = 0;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    startCapturedFrames = cfg.capturedPcm.size() / 2;
+    startTrailingZeros = countTrailingExactZeroFrames(cfg.capturedPcm);
+  }
+  expect(startReleases == 1, "Expected exactly 1 pre-start ReleaseBuffer call before first period wake");
+  expect(startWritten == expectedPreroll, "Expected initial shared write to equal prerollFrames");
+  expect(startCapturedFrames == expectedPreroll, "Expected captured startup PCM length to equal prerollFrames");
+  expect(startSilence == 0, "Expected zero startup silenceFrames on oversized shared buffer");
+  expect(startTrailingZeros == 0, "Expected zero trailing exact-zero frames on oversized shared startup");
+  expect(startResets == 0, "Expected zero clockResets (clockAnchored intact) on oversized shared startup");
+
+  // Run 20 steady simulated periods and verify zero silence and stable clock servo tracking.
+  uint64_t completed = 0;
+  for (uint64_t p = 0; p < 20; ++p) {
+    fillSineBlock(block, srcFrame, enginePeriodFrames);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), enginePeriodFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "steady publish failed in oversized shared test");
+    srcFrame += enginePeriodFrames;
+
+    const uint64_t targetConsumed = cfg.resamplerPublishedBlocks.load(std::memory_order_acquire);
+    const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) < targetConsumed &&
+           std::chrono::steady_clock::now() < idleDeadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= targetConsumed,
+           "Timed out waiting for resampler to ingest steady block in oversized shared test");
+
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < completed + 1 ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1) &&
+           std::chrono::steady_clock::now() < periodDeadline) {
+      std::this_thread::yield();
+    }
+    ++completed;
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= completed &&
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1,
+           "Timed out waiting for steady period in oversized shared test");
+  }
+
+  const std::string steadyStats = getStatsJson(ctx);
+  expect(parseJsonUint64(steadyStats, "silenceFrames") == 0,
+         "Expected silenceFrames == 0 during steady oversized shared playback");
+  expect(parseJsonUint64(steadyStats, "clockResets") == 0,
+         "Expected clockResets == 0 during steady oversized shared playback");
+  expect(std::fabs(parseJsonDouble(steadyStats, "clockPhaseMs")) <= 2.0,
+         "Expected clockPhaseMs within +/-2.0 ms on oversized shared buffer");
+
+  // Inject AUDCLNT_E_DEVICE_INVALIDATED and verify recovery also starts with zero silenceFrames.
+  const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
+  const uint64_t releasesBefore = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+  cfg.injectPaddingError.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
+  cfg.grantSimPeriods(1);
+  ++completed;
+
+  const auto recoverDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((cfg.openCount.load(std::memory_order_acquire) <= opensBefore || nsp_wasapi_state(ctx) != 1) &&
+         std::chrono::steady_clock::now() < recoverDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.openCount.load(std::memory_order_acquire) > opensBefore && nsp_wasapi_state(ctx) == 1,
+         "Oversized shared buffer did not recover from AUDCLNT_E_DEVICE_INVALIDATED");
+
+  // Publish 3 engine periods post-recovery so preroll triggers with avail < bufferFrames again.
+  for (int i = 0; i < 3; ++i) {
+    fillSineBlock(block, srcFrame, enginePeriodFrames);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), enginePeriodFrames, 2, 0, &tokens, releaseCallback) == 0,
+           "post-recovery publish failed in oversized shared test");
+    srcFrame += enginePeriodFrames;
+  }
+
+  const auto postRecoverDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) <= releasesBefore) &&
+         std::chrono::steady_clock::now() < postRecoverDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) > releasesBefore,
+         "Oversized shared device did not restart after recovery");
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t finalSilence = parseJsonUint64(finalStats, "silenceFrames");
+  const uint64_t finalRecoveries = parseJsonUint64(finalStats, "recoveries");
+  const uint64_t finalOverflow = parseJsonUint64(finalStats, "overflow");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  size_t finalTrailingZeros = 0;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    finalTrailingZeros = countTrailingExactZeroFrames(cfg.capturedPcm);
+  }
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[Oversized Shared buf=" << bufferFrames << " reqPeriod=" << requestedPeriodFrames
+            << " engPeriod=" << enginePeriodFrames << "] preroll=" << expectedPreroll
+            << " silence=" << finalSilence << " recoveries=" << finalRecoveries
+            << " trailingZeros=" << finalTrailingZeros << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(finalRecoveries >= 1, "Expected recoveries >= 1 in oversized shared recovery test");
+  expect(finalSilence == 0, "Expected silenceFrames == 0 across oversized shared recovery");
+  expect(finalTrailingZeros == 0, "Expected zero trailing exact-zero frames after oversized shared recovery");
+  expect(finalOverflow == 0, "Expected zero overflow in oversized shared test");
+  expect(rtAllocs == 0, "Expected zero RT allocations in oversized shared test");
+}
+
+// Regression: draining before Start() with avail < prerollFrames on an oversized shared buffer writes
+// only the queued real frames with zero trailing silence and zero clockGapEpoch / clockResets bump.
+void testOversizedSharedBufferDrainBeforeStart() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 480;
+  cfg.bufferFrames = 2048;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 480);
+  expect(ctx != nullptr, "open_v2 failed for oversized shared drain-before-start test");
+
+  constexpr uint32_t kShortFrames = 128;
+  TokenCounter tokens;
+  std::vector<float> block;
+  fillSineBlock(block, 0, kShortFrames);
+  expect(nsp_wasapi_publish(ctx, 0, block.data(), kShortFrames, 2, 0, &tokens, releaseCallback) == 0,
+         "short publish failed in oversized shared drain-before-start test");
+
+  const int drainRc = nsp_wasapi_drain(ctx, 1000);
+  const std::string stats = getStatsJson(ctx);
+  const uint64_t received = parseJsonUint64(stats, "receivedFrames");
+  const uint64_t written = parseJsonUint64(stats, "writtenFrames");
+  const uint64_t silence = parseJsonUint64(stats, "silenceFrames");
+  const uint64_t clockResets = parseJsonUint64(stats, "clockResets");
+
+  size_t capturedFrames = 0;
+  size_t trailingZeros = 0;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    capturedFrames = cfg.capturedPcm.size() / 2;
+    trailingZeros = countTrailingExactZeroFrames(cfg.capturedPcm);
+  }
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[Oversized Shared Drain-Before-Start] rc=" << drainRc << " received=" << received
+            << " written=" << written << " captured=" << capturedFrames
+            << " silence=" << silence << " trailingZeros=" << trailingZeros
+            << " clockResets=" << clockResets << "\n";
+
+  expect(drainRc == 0, "nsp_wasapi_drain failed on oversized shared short stream");
+  expect(received == kShortFrames, "Expected receivedFrames == 128");
+  expect(written == kShortFrames, "Expected writtenFrames == 128");
+  expect(capturedFrames == kShortFrames, "Expected ReleaseBuffer to receive only 128 queued frames (no silence padding)");
+  expect(silence == 0, "Expected silenceFrames == 0 on drain-before-start");
+  expect(trailingZeros == 0, "Expected zero trailing exact-zero frames on drain-before-start");
+  expect(clockResets == 0, "Expected clockResets == 0 on drain-before-start");
+}
+
+// Control test: exclusive-mode endpoints continue writing full capacity (1 period) per wake with zero silence.
+void testExclusiveControlFullCapacityWrite() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 128;
+  cfg.bufferFrames = 128;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 1, 128);
+  expect(ctx != nullptr, "open_v2 failed for exclusive control test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  uint64_t srcFrame = 0;
+  for (int i = 0; i < 4; ++i) {
+    fillSineBlock(block, srcFrame, 128);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 128, 2, 0, &tokens, releaseCallback) == 0,
+           "exclusive control preroll publish failed");
+    srcFrame += 128;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire) &&
+             cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
+         "Exclusive control device did not start");
+
+  for (uint64_t p = 0; p < 20; ++p) {
+    fillSineBlock(block, srcFrame, 128);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 128, 2, 0, &tokens, releaseCallback) == 0,
+           "exclusive control steady publish failed");
+    srcFrame += 128;
+
+    const uint64_t targetConsumed = cfg.resamplerPublishedBlocks.load(std::memory_order_acquire);
+    const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) < targetConsumed &&
+           std::chrono::steady_clock::now() < idleDeadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= targetConsumed,
+           "Timed out waiting for resampler to ingest exclusive control block");
+
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1) &&
+           std::chrono::steady_clock::now() < periodDeadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1 &&
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1,
+           "Timed out waiting for exclusive control period");
+  }
+
+  const std::string stats = getStatsJson(ctx);
+  const uint64_t written = parseJsonUint64(stats, "writtenFrames");
+  const uint64_t silence = parseJsonUint64(stats, "silenceFrames");
+  const uint64_t clockResets = parseJsonUint64(stats, "clockResets");
+  const uint64_t overflow = parseJsonUint64(stats, "overflow");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  size_t capturedFrames = 0;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    capturedFrames = cfg.capturedPcm.size() / 2;
+  }
+  nsp_wasapi_close(ctx);
+
+  std::cout << "[Exclusive Control 128] written=" << written << " captured=" << capturedFrames
+            << " silence=" << silence << " clockResets=" << clockResets << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(written == 21 * 128, "Expected exclusive control to write full 128-frame capacity per wake");
+  expect(capturedFrames == 21 * 128, "Expected exclusive control captured frames to equal 21 * 128");
+  expect(silence == 0, "Expected silenceFrames == 0 in exclusive control test");
+  expect(clockResets == 0, "Expected clockResets == 0 in exclusive control test");
+  expect(overflow == 0, "Expected overflow == 0 in exclusive control test");
+  expect(rtAllocs == 0, "Expected zero RT allocations in exclusive control test");
+}
+
 }  // namespace
 
 int main() {
   expect(nsp_wasapi_abi_version() == 1, "ABI version must remain 1");
   testPeriodBoundsAndUnsupportedFormat();
+  testOversizedSharedBufferPrerollAndRecovery(1440, 480, 480);
+  testOversizedSharedBufferPrerollAndRecovery(2048, 480, 480);
+  testOversizedSharedBufferPrerollAndRecovery(1440, 128, 480);
+  testOversizedSharedBufferDrainBeforeStart();
+  testExclusiveControlFullCapacityWrite();
   testGapSilenceHeadroomPreservesUnreadAudio();
   testUnityBypass48kHz();
   testUnityBypassToSincTransitionMinimalPrefill(100.0);
