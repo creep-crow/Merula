@@ -417,6 +417,27 @@ impl ChannelConvolver {
     }
 
     #[inline]
+    #[allow(dead_code)]
+    fn clone_fresh(&self) -> Self {
+        Self {
+            active: self.active,
+            taps: self.taps,
+            head_taps: self.head_taps,
+            head_len: self.head_len,
+            head_ring: [0.0; PART_SIZE],
+            head_pos: 0,
+            num_fft_parts: self.num_fft_parts,
+            part_spectra: self.part_spectra.clone(),
+            fdl: vec![Complex32::default(); self.num_fft_parts * HALF_BINS],
+            fdl_pos: 0,
+            prev_block: [0.0; PART_SIZE],
+            curr_block: [0.0; PART_SIZE],
+            block_pos: 0,
+            fft_tail_out: [0.0; PART_SIZE],
+        }
+    }
+
+    #[inline]
     fn reset(&mut self) {
         self.head_ring.fill(0.0);
         self.head_pos = 0;
@@ -767,6 +788,27 @@ impl ConvolverBank {
         }
 
         Self::from_impulses(&impulse_refs, enabled, gain_db)
+    }
+
+    /// Control thread only: clones immutable IR spectra and FFT plans into a fresh
+    /// zero-state `ConvolverBank` so multiple pipelines can prepare from one loaded snapshot.
+    #[allow(dead_code)]
+    pub fn clone_fresh(&self) -> Self {
+        Self {
+            channels: self
+                .channels
+                .iter()
+                .map(ChannelConvolver::clone_fresh)
+                .collect(),
+            fft: std::sync::Arc::clone(&self.fft),
+            ifft: std::sync::Arc::clone(&self.ifft),
+            fft_buf: Box::new([Complex32::default(); FFT_SIZE]),
+            accum: Box::new([Complex32::default(); HALF_BINS]),
+            scratch: vec![Complex32::default(); self.scratch.len()],
+            enabled: self.enabled,
+            max_taps: self.max_taps,
+            fingerprint: self.fingerprint,
+        }
     }
 
     #[inline]

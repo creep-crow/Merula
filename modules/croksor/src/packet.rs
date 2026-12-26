@@ -2587,6 +2587,192 @@ pub unsafe extern "C" fn nsp_convolution_validate(
         Err(e) => e.code,
     }
 }
+
+struct ConvolutionSnapshot {
+    channels: usize,
+    bank: Option<Box<crate::convolution::ConvolverBank>>,
+}
+
+struct PreparedConvReload {
+    pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
+    live_conv: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
+    bank: Option<Box<crate::convolution::ConvolverBank>>,
+}
+
+struct PreparedOutputReload {
+    live_dsp: Arc<crate::output_processing::LiveControl>,
+    dsp_config: crate::output_processing::Config,
+    conv: Option<PreparedConvReload>,
+}
+
+/// Control caller only: reads and validates WAV impulse responses once into an immutable
+/// snapshot handle that can prepare multiple output pipelines without re-reading disk files.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_convolution_snapshot_create(
+    config: *const NativeConvolutionConfig,
+    channels: u32,
+    out_max_taps: *mut u32,
+    out_snapshot: *mut *mut c_void,
+) -> i32 {
+    if config.is_null()
+        || out_snapshot.is_null()
+        || channels == 0
+        || channels as usize > crate::convolution::MAX_CONVOLUTION_CHANNELS
+    {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    let bank = match unsafe { build_convolution_bank(config, channels as usize) } {
+        Ok(bank) => bank,
+        Err(e) => return e.code,
+    };
+    let max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32);
+    let snapshot = Box::new(ConvolutionSnapshot {
+        channels: channels as usize,
+        bank,
+    });
+    if !out_max_taps.is_null() {
+        unsafe { *out_max_taps = max_taps };
+    }
+    unsafe { *out_snapshot = Box::into_raw(snapshot).cast() };
+    0
+}
+
+/// Control caller only: destroys a snapshot created by `nsp_convolution_snapshot_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_convolution_snapshot_destroy(snapshot: *mut c_void) {
+    if !snapshot.is_null() {
+        unsafe {
+            drop(Box::from_raw(snapshot.cast::<ConvolutionSnapshot>()));
+        }
+    }
+}
+
+/// Control caller only: validates and prepares a live output DSP + optional convolution
+/// reload for one pipeline without publishing any change yet.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_prepare_output_reload(
+    p: *mut c_void,
+    dsp_config: *const crate::output_processing::Config,
+    conv_snapshot: *const c_void,
+    out_prepared: *mut *mut c_void,
+) -> i32 {
+    if p.is_null() || dsp_config.is_null() || out_prepared.is_null() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    let p = unsafe { &*(p as *const Pipeline) };
+    let cfg = match unsafe { crate::output_processing::read_config_checked(dsp_config) } {
+        Ok(cfg) => cfg,
+        Err(_) => return crate::convolution::ERR_INVALID_ARG,
+    };
+    if cfg.validate().is_err() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    if cfg.channels as usize != p.layout.channels {
+        return crate::convolution::ERR_CHANNEL_MISMATCH;
+    }
+    let Some(live_dsp) = p
+        .live_dsp
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned()
+    else {
+        return -1;
+    };
+
+    let conv = if !conv_snapshot.is_null() {
+        if p.notebook_post {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
+        let snapshot = unsafe { &*(conv_snapshot.cast::<ConvolutionSnapshot>()) };
+        if snapshot.channels != p.layout.channels {
+            return crate::convolution::ERR_CHANNEL_MISMATCH;
+        }
+        let has_pool_native = p
+            .pool_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|sink| sink.native.is_some());
+        let has_live_conv = p
+            .live_conv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_pool_native && !has_live_conv {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
+        let bank = snapshot.bank.as_ref().map(|b| Box::new(b.clone_fresh()));
+        Some(PreparedConvReload {
+            pool_sink: Arc::clone(&p.pool_sink),
+            live_conv: Arc::clone(&p.live_conv),
+            bank,
+        })
+    } else {
+        None
+    };
+
+    let prepared = Box::new(PreparedOutputReload {
+        live_dsp,
+        dsp_config: cfg,
+        conv,
+    });
+    unsafe { *out_prepared = Box::into_raw(prepared).cast() };
+    0
+}
+
+/// Control caller only: commits and consumes a prepared reload returned by
+/// `nsp_pipeline_prepare_output_reload`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_commit_output_reload(prepared: *mut c_void) -> i32 {
+    if prepared.is_null() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    let prepared = unsafe { Box::from_raw(prepared.cast::<PreparedOutputReload>()) };
+    if let Some(conv) = prepared.conv {
+        let mut applied_direct = false;
+        let mut bank = conv.bank;
+        {
+            let mut pool = conv.pool_sink.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sink) = pool.as_mut()
+                && let Some(processor) = sink.native.as_mut()
+            {
+                if let Err(e) = processor.set_convolution(bank.take()) {
+                    return e.code;
+                }
+                applied_direct = true;
+            }
+        }
+        if !applied_direct {
+            let live_conv = conv
+                .live_conv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned();
+            let Some(live_conv) = live_conv else {
+                return crate::convolution::ERR_INVALID_ARG;
+            };
+            if let Err(e) = live_conv.publish(bank) {
+                return e.code;
+            }
+        }
+    }
+    if prepared.live_dsp.publish(prepared.dsp_config).is_err() {
+        return -1;
+    }
+    0
+}
+
+/// Control caller only: discards a prepared reload without publishing any change.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_pipeline_discard_output_reload(prepared: *mut c_void) {
+    if !prepared.is_null() {
+        unsafe {
+            drop(Box::from_raw(prepared.cast::<PreparedOutputReload>()));
+        }
+    }
+}
 /// Experimental native network destination; configure before any input submit.
 /// Both configurations are copied during this call; no PCM crosses this ABI.
 #[cfg(feature = "aoip-output")]
@@ -4971,6 +5157,245 @@ mod source_lease_tests {
         unsafe { nsp_pipeline_destroy(pipeline) };
         let _ = std::fs::remove_file(ir_neg1_path);
         let _ = std::fs::remove_file(ir_neg05_path);
+    }
+
+    #[test]
+    fn two_phase_snapshot_reload_prepares_all_pipelines_from_one_snapshot_and_rolls_back_on_failure()
+     {
+        fn write_mono_f32_wav(path: &std::path::Path, taps: &[f32]) {
+            let data_bytes = (taps.len() * 4) as u32;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for &s in taps {
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(path, wav).unwrap();
+        }
+
+        struct Capture {
+            fl_samples: Mutex<Vec<f32>>,
+            blocks: AtomicUsize,
+        }
+
+        unsafe extern "C" fn capture_publish(
+            ctx: *mut c_void,
+            _first: u64,
+            pcm: *const f32,
+            frames: u32,
+            channels: u32,
+            _tail: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let cap = unsafe { &*(ctx as *const Capture) };
+            let ch = channels as usize;
+            let n = frames as usize;
+            let data = unsafe { slice::from_raw_parts(pcm, n * ch) };
+            {
+                let mut fl = cap.fl_samples.lock().unwrap();
+                for f in 0..n {
+                    fl.push(data[f * ch]);
+                }
+            }
+            cap.blocks.fetch_add(1, Ordering::Release);
+            if !token.is_null() {
+                unsafe { release(token) };
+            }
+            0
+        }
+
+        let pid = std::process::id();
+        let ir_path = std::env::temp_dir().join(format!("nsp_croksor_snapshot_ir_{pid}.wav"));
+        write_mono_f32_wav(&ir_path, &[-1.0_f32]);
+        let ir_c = std::ffi::CString::new(ir_path.to_str().unwrap()).unwrap();
+
+        let cap0 = Box::new(Capture {
+            fl_samples: Mutex::new(Vec::new()),
+            blocks: AtomicUsize::new(0),
+        });
+        let cap1 = Box::new(Capture {
+            fl_samples: Mutex::new(Vec::new()),
+            blocks: AtomicUsize::new(0),
+        });
+        let p0 = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        let p1 = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        // p_unconfigured has no native pool output attached so prepare must fail on it.
+        let p_unconfigured = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!p0.is_null() && !p1.is_null() && !p_unconfigured.is_null());
+
+        let initial_dsp = crate::output_processing::Config {
+            channels: 12,
+            sample_rate: 48_000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..crate::output_processing::Config::default()
+        };
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    p0,
+                    &initial_dsp,
+                    Some(capture_publish),
+                    (&*cap0 as *const Capture) as *mut c_void,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    p1,
+                    &initial_dsp,
+                    Some(capture_publish),
+                    (&*cap1 as *const Capture) as *mut c_void,
+                )
+            },
+            0
+        );
+
+        // Load a single snapshot from disk, then immediately delete the WAV file so any
+        // per-pipeline re-read would fail.
+        let conv_cfg = NativeConvolutionConfig {
+            size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+            version: CONVOLUTION_CONFIG_ABI_VERSION,
+            enabled: 1,
+            channel_file_count: 0,
+            gain_db: 0.0,
+            global_file: ir_c.as_ptr(),
+            channel_files: std::ptr::null(),
+        };
+        let mut max_taps = 0u32;
+        let mut snapshot: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_convolution_snapshot_create(&conv_cfg, 12, &mut max_taps, &mut snapshot) },
+            0
+        );
+        assert_eq!(max_taps, 1);
+        assert!(!snapshot.is_null());
+        std::fs::remove_file(&ir_path).unwrap();
+
+        let next_dsp = crate::output_processing::Config {
+            master: 0.5,
+            ..initial_dsp
+        };
+
+        // Phase A: p0 prepares cleanly, p_unconfigured fails -> discard p0 and verify p0 stays at master=1.0, dry.
+        let mut prep0: *mut c_void = std::ptr::null_mut();
+        let mut prep_bad: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &next_dsp, snapshot, &mut prep0) },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    p_unconfigured,
+                    &next_dsp,
+                    snapshot,
+                    &mut prep_bad,
+                )
+            },
+            0
+        );
+        assert!(prep_bad.is_null());
+        unsafe { nsp_pipeline_discard_output_reload(prep0) };
+
+        let pkt = make_bed_packet(0.5);
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(p0, 0, 1, pkt.as_ptr(), pkt.len()) },
+            0
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while cap0.blocks.load(Ordering::Acquire) < 1 {
+            assert!(Instant::now() < deadline, "timed out waiting for p0 block");
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        {
+            let fl = cap0.fl_samples.lock().unwrap();
+            assert!(
+                (fl[479] - 0.5).abs() < 1e-5,
+                "p0 mutated after discard: {}",
+                fl[479]
+            );
+        }
+
+        // Phase B: prepare both p0 and p1 from the SAME snapshot (with WAV already deleted) and commit both.
+        let mut prep_ok0: *mut c_void = std::ptr::null_mut();
+        let mut prep_ok1: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p0, &next_dsp, snapshot, &mut prep_ok0) },
+            0
+        );
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p1, &next_dsp, snapshot, &mut prep_ok1) },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_ok0) }, 0);
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_ok1) }, 0);
+        unsafe { nsp_convolution_snapshot_destroy(snapshot) };
+
+        for seq in 1..=6u64 {
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(p0, seq, 1, pkt.as_ptr(), pkt.len()) },
+                0
+            );
+            assert_eq!(
+                unsafe { nsp_pipeline_submit(p1, seq - 1, 1, pkt.as_ptr(), pkt.len()) },
+                0
+            );
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while cap0.blocks.load(Ordering::Acquire) < 7 || cap1.blocks.load(Ordering::Acquire) < 6 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for committed blocks"
+            );
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+        {
+            let fl0 = cap0.fl_samples.lock().unwrap();
+            let fl1 = cap1.fl_samples.lock().unwrap();
+            // Settled output: 0.5 input * 0.5 master * (-1.0 IR) = -0.25 on both pipelines.
+            assert!(
+                (fl0[fl0.len() - 1] - (-0.25)).abs() < 1e-5,
+                "p0 did not settle to -0.25: {}",
+                fl0[fl0.len() - 1]
+            );
+            assert!(
+                (fl1[fl1.len() - 1] - (-0.25)).abs() < 1e-5,
+                "p1 did not settle to -0.25: {}",
+                fl1[fl1.len() - 1]
+            );
+        }
+
+        let mut report = [0u8; 256];
+        let _ = unsafe { nsp_pipeline_finish(p0, report.as_mut_ptr(), report.len()) };
+        let _ = unsafe { nsp_pipeline_finish(p1, report.as_mut_ptr(), report.len()) };
+        let _ = unsafe { nsp_pipeline_finish(p_unconfigured, report.as_mut_ptr(), report.len()) };
+        unsafe {
+            nsp_pipeline_destroy(p0);
+            nsp_pipeline_destroy(p1);
+            nsp_pipeline_destroy(p_unconfigured);
+        }
     }
 
     #[test]

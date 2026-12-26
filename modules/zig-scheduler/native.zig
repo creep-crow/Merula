@@ -358,6 +358,107 @@ pub const Pipeline = struct {
             else => error.OutputConvolutionUpdate,
         };
     }
+    pub const ConvolutionSnapshot = struct {
+        handle: ?*anyopaque,
+        destroy_fn: *const fn (?*anyopaque) callconv(.C) void,
+        max_taps: u32,
+
+        pub fn deinit(self: *ConvolutionSnapshot) void {
+            if (self.handle) |h| {
+                self.handle = null;
+                self.destroy_fn(h);
+            }
+        }
+    };
+    pub const PreparedLiveReload = struct {
+        handle: ?*anyopaque,
+        commit_fn: *const fn (?*anyopaque) callconv(.C) c_int,
+        discard_fn: *const fn (?*anyopaque) callconv(.C) void,
+
+        pub fn commit(self: *PreparedLiveReload) !void {
+            const h = self.handle orelse return error.OutputDspUpdate;
+            self.handle = null;
+            const rc = self.commit_fn(h);
+            if (rc != 0) return mapConvolutionError(rc);
+        }
+
+        pub fn discard(self: *PreparedLiveReload) void {
+            if (self.handle) |h| {
+                self.handle = null;
+                self.discard_fn(h);
+            }
+        }
+    };
+    pub fn loadConvolutionSnapshot(
+        self: *Pipeline,
+        conv: @import("desktop_playback.zig").ConvolutionConfig,
+        labels: []const []const u8,
+    ) !ConvolutionSnapshot {
+        const CreateSnap = *const fn (*const NativeConvolutionConfig, u32, ?*u32, *?*anyopaque) callconv(.C) c_int;
+        const DestroySnap = *const fn (?*anyopaque) callconv(.C) void;
+        const create_snap = try u.symbol(CreateSnap, &self.lib, "nsp_convolution_snapshot_create");
+        const destroy_snap = try u.symbol(DestroySnap, &self.lib, "nsp_convolution_snapshot_destroy");
+        const global_z = if (conv.globalFile) |path|
+            (if (path.len > 0) try a.dupeZ(u8, path) else null)
+        else
+            null;
+        defer if (global_z) |z| a.free(z);
+
+        var ch_z_owned: [32]?[:0]u8 = [_]?[:0]u8{null} ** 32;
+        defer for (ch_z_owned) |maybe_z| if (maybe_z) |z| a.free(z);
+        var ch_ptrs: [32]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 32;
+        const count = @min(labels.len, 32);
+        if (conv.channelFiles) |ch_files| {
+            for (0..count) |i| {
+                if (ch_files.get(labels[i])) |path| {
+                    if (path.len > 0) {
+                        const z = try a.dupeZ(u8, path);
+                        ch_z_owned[i] = z;
+                        ch_ptrs[i] = z.ptr;
+                    }
+                }
+            }
+        }
+        const native_cfg = NativeConvolutionConfig{
+            .enabled = @intFromBool(conv.enabled),
+            .channel_file_count = @intCast(count),
+            .gain_db = conv.gainDb,
+            .global_file = if (global_z) |z| z.ptr else null,
+            .channel_files = if (count > 0) &ch_ptrs else null,
+        };
+        var max_taps: u32 = 0;
+        var handle: ?*anyopaque = null;
+        const rc = create_snap(&native_cfg, @intCast(count), &max_taps, &handle);
+        if (rc != 0) return mapConvolutionError(rc);
+        return .{
+            .handle = handle,
+            .destroy_fn = destroy_snap,
+            .max_taps = max_taps,
+        };
+    }
+    pub fn prepareLiveReload(
+        self: *Pipeline,
+        processing: @import("output_processing.zig").Config,
+        conv_snapshot: ?*const ConvolutionSnapshot,
+    ) !PreparedLiveReload {
+        const Config = @import("output_processing.zig").NativeConfig;
+        const Prepare = *const fn (?*anyopaque, *const Config, ?*const anyopaque, *?*anyopaque) callconv(.C) c_int;
+        const Commit = *const fn (?*anyopaque) callconv(.C) c_int;
+        const Discard = *const fn (?*anyopaque) callconv(.C) void;
+        const prepare_fn = try u.symbol(Prepare, &self.lib, "nsp_pipeline_prepare_output_reload");
+        const commit_fn = try u.symbol(Commit, &self.lib, "nsp_pipeline_commit_output_reload");
+        const discard_fn = try u.symbol(Discard, &self.lib, "nsp_pipeline_discard_output_reload");
+        const config = Config.from(processing);
+        const snap_handle: ?*const anyopaque = if (conv_snapshot) |snap| snap.handle else null;
+        var prepared_handle: ?*anyopaque = null;
+        const rc = prepare_fn(self.handle, &config, snap_handle, &prepared_handle);
+        if (rc != 0) return mapConvolutionError(rc);
+        return .{
+            .handle = prepared_handle,
+            .commit_fn = commit_fn,
+            .discard_fn = discard_fn,
+        };
+    }
     pub fn validateOutputConvolution(
         self: *Pipeline,
         conv: @import("desktop_playback.zig").ConvolutionConfig,

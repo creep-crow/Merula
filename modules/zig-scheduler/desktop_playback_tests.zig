@@ -787,19 +787,60 @@ test "multichannel FIR convolution validates paths and gain while staying isolat
 const live_dp = @import("desktop_playback.zig");
 
 const FakeLivePipeline = struct {
+    pub const ConvolutionSnapshot = struct {
+        enabled: bool,
+        global_file: ?[]const u8,
+        deinited: bool = false,
+
+        pub fn deinit(self: *ConvolutionSnapshot) void {
+            self.deinited = true;
+        }
+    };
+
+    pub const PreparedLiveReload = struct {
+        pipeline: *FakeLivePipeline,
+        cfg: @import("output_processing.zig").Config,
+        has_conv: bool,
+        conv_enabled: bool,
+        global_file: ?[]const u8,
+        consumed: bool = false,
+
+        pub fn commit(self: *PreparedLiveReload) !void {
+            if (self.consumed) return error.OutputDspUpdate;
+            self.consumed = true;
+            if (self.has_conv) {
+                self.pipeline.conv_updates += 1;
+                self.pipeline.conv_enabled = self.conv_enabled;
+                self.pipeline.last_global_file = self.global_file;
+            }
+            self.pipeline.dsp_updates += 1;
+            self.pipeline.last_master = self.cfg.master;
+        }
+
+        pub fn discard(self: *PreparedLiveReload) void {
+            if (!self.consumed) {
+                self.consumed = true;
+                self.pipeline.discards += 1;
+            }
+        }
+    };
+
     dsp_updates: usize = 0,
     conv_validations: usize = 0,
     conv_updates: usize = 0,
+    prepares: usize = 0,
+    discards: usize = 0,
     last_master: f64 = 1.0,
     conv_enabled: bool = true,
     last_global_file: ?[]const u8 = "C:/room/initial.wav",
     missing_file: ?[]const u8 = null,
+    fail_prepare_err: ?anyerror = null,
 
-    pub fn validateOutputConvolution(
+    pub fn loadConvolutionSnapshot(
         self: *FakeLivePipeline,
         conv: live_dp.ConvolutionConfig,
         labels: []const []const u8,
-    ) !u32 {
+    ) !ConvolutionSnapshot {
         _ = labels;
         self.conv_validations += 1;
         if (conv.enabled) {
@@ -811,33 +852,26 @@ const FakeLivePipeline = struct {
                 }
             }
         }
-        return if (conv.enabled and conv.hasAnyFile()) 1024 else 0;
+        return .{
+            .enabled = conv.enabled,
+            .global_file = conv.globalFile,
+        };
     }
 
-    pub fn setOutputConvolution(
+    pub fn prepareLiveReload(
         self: *FakeLivePipeline,
-        conv: live_dp.ConvolutionConfig,
-        labels: []const []const u8,
-    ) !u32 {
-        _ = labels;
-        if (conv.enabled) {
-            if (conv.globalFile) |path| {
-                if (self.missing_file) |missing| {
-                    if (std.mem.eql(u8, path, missing)) {
-                        return error.ConvolutionFileReadFailed;
-                    }
-                }
-            }
-        }
-        self.conv_updates += 1;
-        self.conv_enabled = conv.enabled;
-        self.last_global_file = conv.globalFile;
-        return if (conv.enabled and conv.hasAnyFile()) 1024 else 0;
-    }
-
-    pub fn updateOutputDsp(self: *FakeLivePipeline, cfg: @import("output_processing.zig").Config) !void {
-        self.dsp_updates += 1;
-        self.last_master = cfg.master;
+        cfg: @import("output_processing.zig").Config,
+        conv_snapshot: ?*const ConvolutionSnapshot,
+    ) !PreparedLiveReload {
+        self.prepares += 1;
+        if (self.fail_prepare_err) |err| return err;
+        return .{
+            .pipeline = self,
+            .cfg = cfg,
+            .has_conv = conv_snapshot != null,
+            .conv_enabled = if (conv_snapshot) |snap| snap.enabled else self.conv_enabled,
+            .global_file = if (conv_snapshot) |snap| snap.global_file else self.last_global_file,
+        };
     }
 };
 
@@ -877,13 +911,58 @@ test "live DSP reload rejects missing WAV before publishing master gain" {
         live_dp.applyLiveDspReload(&pipelines, parsed.value, &labels, 2, true),
     );
     // Neither pipeline should have published the new master gain or mutated convolution.
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p1.conv_validations);
     try std.testing.expectEqual(@as(usize, 0), p0.dsp_updates);
     try std.testing.expectEqual(@as(usize, 0), p1.dsp_updates);
     try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
     try std.testing.expectEqual(@as(usize, 0), p1.conv_updates);
     try std.testing.expectEqual(@as(f64, 1.0), p0.last_master);
+    try std.testing.expectEqual(@as(f64, 1.0), p1.last_master);
     try std.testing.expect(p0.conv_enabled);
+    try std.testing.expect(p1.conv_enabled);
     try std.testing.expectEqualStrings("C:/room/initial.wav", p0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/initial.wav", p1.last_global_file.?);
+
+    // Second-pipeline failure after p0 prepares from the shared snapshot must leave BOTH unchanged.
+    var s0 = FakeLivePipeline{};
+    var s1 = FakeLivePipeline{ .fail_prepare_err = error.ConvolutionFileReadFailed };
+    const split_pipelines = [_]?*FakeLivePipeline{ &s0, &s1 };
+    try std.testing.expectError(
+        error.ConvolutionFileReadFailed,
+        live_dp.applyLiveDspReload(&split_pipelines, parsed.value, &labels, 2, true),
+    );
+    try std.testing.expectEqual(@as(usize, 1), s0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), s1.conv_validations);
+    try std.testing.expectEqual(@as(usize, 1), s0.prepares);
+    try std.testing.expectEqual(@as(usize, 1), s1.prepares);
+    try std.testing.expectEqual(@as(usize, 1), s0.discards);
+    try std.testing.expectEqual(@as(usize, 0), s0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), s1.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 0), s0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 0), s1.conv_updates);
+    try std.testing.expectEqual(@as(f64, 1.0), s0.last_master);
+    try std.testing.expectEqual(@as(f64, 1.0), s1.last_master);
+    try std.testing.expect(s0.conv_enabled);
+    try std.testing.expect(s1.conv_enabled);
+    try std.testing.expectEqualStrings("C:/room/initial.wav", s0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/initial.wav", s1.last_global_file.?);
+
+    // When both pipelines succeed, the snapshot is loaded once and committed to both atomically.
+    var ok0 = FakeLivePipeline{};
+    var ok1 = FakeLivePipeline{};
+    const ok_pipelines = [_]?*FakeLivePipeline{ &ok0, &ok1 };
+    try live_dp.applyLiveDspReload(&ok_pipelines, parsed.value, &labels, 2, true);
+    try std.testing.expectEqual(@as(usize, 1), ok0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), ok1.conv_validations);
+    try std.testing.expectEqual(@as(usize, 1), ok0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 1), ok1.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 1), ok0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), ok1.conv_updates);
+    try std.testing.expectEqual(@as(f64, 0.5), ok0.last_master);
+    try std.testing.expectEqual(@as(f64, 0.5), ok1.last_master);
+    try std.testing.expectEqualStrings("C:/room/missing.wav", ok0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/missing.wav", ok1.last_global_file.?);
 }
 
 test "live DSP reload applies explicit bypass for legacy preset missing convolution section" {

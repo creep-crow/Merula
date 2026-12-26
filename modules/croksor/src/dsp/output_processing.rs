@@ -3763,6 +3763,88 @@ mod tests {
         }
         live_conv.reclaim_retired();
     }
+
+    #[test]
+    fn live_convolution_mid_disable_finish_caps_tail_at_remaining_audible_fade() {
+        let cfg = Config {
+            channels: 1,
+            sample_rate: 48_000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            ..Config::default()
+        };
+        let mut ir = vec![0.0_f32; 65_536];
+        ir[0] = 1.0;
+        ir[32] = 0.2;
+        ir[160] = 0.5;
+        ir[65_535] = 0.3;
+
+        let mut processor = Processor::new(cfg).unwrap();
+        let bank =
+            crate::convolution::ConvolverBank::from_impulses(&[Some(&ir)], true, 0.0).unwrap();
+        processor.set_convolution(Some(Box::new(bank))).unwrap();
+        let live_conv = processor.attach_live_convolution();
+
+        // Feed a final 0.5 impulse, disable convolution, process 64 silent frames, and finish.
+        let mut impulse = [0.5_f32];
+        processor.process(&mut impulse).unwrap();
+        assert!((impulse[0] - 0.5).abs() < 1e-6);
+
+        live_conv.publish(None).unwrap();
+        let mut silence = vec![0.0_f32; 64];
+        processor.process(&mut silence).unwrap();
+
+        processor.finish();
+        let mut drained = Vec::new();
+        let mut chunk = vec![0.0_f32; 64];
+        loop {
+            let n = processor.drain(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            drained.extend_from_slice(&chunk[..n]);
+        }
+
+        // Remaining audible fade is (256 - 64) - 1 = 191 frames (the 192nd step lands on 0.0).
+        let expected_frames = (XFADE_FRAMES - 64 - 1) as usize;
+        assert_eq!(
+            drained.len(),
+            expected_frames,
+            "expected mid-disable finish to cap tail at {expected_frames} audible fade frames, got {}",
+            drained.len()
+        );
+        // Tap 160 arrives at drain index 95 (64 + 95 + 1 = 160) with conv_mix = 96 / 256.
+        let expected_tap160 = 0.5_f32 * 0.5_f32 * (96.0_f32 / XFADE_FRAMES as f32);
+        assert!(
+            (drained[95] - expected_tap160).abs() < 1e-5,
+            "expected audible tap 160 at drain index 95 ({expected_tap160}), got {}",
+            drained[95]
+        );
+        let last_nonzero = drained
+            .iter()
+            .rposition(|&s| s.abs() > 1e-7)
+            .expect("expected audible tap 160 in drained tail");
+        assert_eq!(last_nonzero, 95);
+        assert_eq!(processor.drain(&mut chunk).unwrap(), 0);
+        live_conv.reclaim_retired();
+
+        // Boundary check: after 255 silent frames (conv_mix == 1/256), the next step lands on 0.0
+        // so finish() must report 0 audible frames.
+        let mut boundary = Processor::new(cfg).unwrap();
+        let bank2 =
+            crate::convolution::ConvolverBank::from_impulses(&[Some(&ir)], true, 0.0).unwrap();
+        boundary.set_convolution(Some(Box::new(bank2))).unwrap();
+        let live_conv2 = boundary.attach_live_convolution();
+        let mut imp2 = [0.5_f32];
+        boundary.process(&mut imp2).unwrap();
+        live_conv2.publish(None).unwrap();
+        let mut silence255 = vec![0.0_f32; (XFADE_FRAMES - 1) as usize];
+        boundary.process(&mut silence255).unwrap();
+        boundary.finish();
+        assert_eq!(boundary.drain(&mut chunk).unwrap(), 0);
+        live_conv2.reclaim_retired();
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -4850,7 +4932,7 @@ impl Processor {
             return 0;
         }
         let main_tail = self.conv.as_ref().map_or(0, |b| b.tail_frames());
-        if self.conv_xfade_left > 0 {
+        let tail = if self.conv_xfade_left > 0 {
             let prev_tail = self
                 .conv_prev
                 .as_ref()
@@ -4859,6 +4941,15 @@ impl Processor {
             main_tail.max(prev_tail)
         } else {
             main_tail
+        };
+        if self.target_conv_mix == 0.0 {
+            // `process_unchecked` decrements `conv_mix` by `1 / XFADE_FRAMES` before mixing
+            // each frame, so the step that lands on `0.0` is already silent.
+            let audible_fade_frames =
+                ((self.conv_mix * XFADE_FRAMES as f64).ceil() as u32).saturating_sub(1);
+            tail.min(audible_fade_frames)
+        } else {
+            tail
         }
     }
 

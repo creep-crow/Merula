@@ -893,10 +893,11 @@ pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig 
     return conv;
 }
 
-/// Prepares and validates the complete live DSP + convolution reload request before
-/// publishing any change to any pipeline. On convolution-capable backends (ASIO/AoIP),
-/// an omitted or disabled `convolution` section applies an explicit bypass so legacy
-/// presets never leave a previously loaded IR active.
+/// Prepares all pipelines from a single convolution snapshot before committing any
+/// change. If loading the snapshot or preparing any pipeline fails, all prepared
+/// updates are discarded and every pipeline remains unchanged. On convolution-capable
+/// backends (ASIO/AoIP), an omitted or disabled `convolution` section applies an
+/// explicit bypass so legacy presets never leave a previously loaded IR active.
 pub fn applyLiveDspReload(
     pipelines: anytype,
     request_val: std.json.Value,
@@ -911,7 +912,7 @@ pub fn applyLiveDspReload(
             break;
         }
     }
-    const validator = first_pipeline orelse return error.NoDspPipelineAvailable;
+    const loader = first_pipeline orelse return error.NoDspPipelineAvailable;
 
     const cfg = try parseLiveDspConfig(request_val);
     if (expected_channels > 0 and cfg.channels != expected_channels) {
@@ -921,23 +922,39 @@ pub fn applyLiveDspReload(
         return error.InvalidOutputConfig;
     }
 
-    var effective_conv: ?ConvolutionConfig = null;
+    const PipelineType = @typeInfo(@TypeOf(loader)).Pointer.child;
+    const SnapshotType = PipelineType.ConvolutionSnapshot;
+    const PreparedType = PipelineType.PreparedLiveReload;
+
+    var conv_snapshot: ?SnapshotType = null;
+    defer if (conv_snapshot) |*snap| snap.deinit();
     if (convolution_supported) {
         const parsed_conv = try parseLiveConvolutionConfig(request_val);
         const conv = if (parsed_conv) |c|
             (if (c.enabled) c else ConvolutionConfig{ .enabled = false })
         else
             ConvolutionConfig{ .enabled = false };
-        _ = try validator.validateOutputConvolution(conv, labels[0..cfg.channels]);
-        effective_conv = conv;
+        conv_snapshot = try loader.loadConvolutionSnapshot(conv, labels[0..cfg.channels]);
     }
 
+    var prepared: [32]PreparedType = undefined;
+    var prepared_count: usize = 0;
+    errdefer {
+        for (prepared[0..prepared_count]) |*entry| {
+            entry.discard();
+        }
+    }
+
+    const snap_ptr: ?*const SnapshotType = if (conv_snapshot) |*snap| snap else null;
     for (pipelines) |maybe_pipeline| {
         if (maybe_pipeline) |pipeline| {
-            if (effective_conv) |conv| {
-                _ = try pipeline.setOutputConvolution(conv, labels[0..cfg.channels]);
-            }
-            try pipeline.updateOutputDsp(cfg);
+            if (prepared_count >= prepared.len) return error.InvalidOutputConfig;
+            prepared[prepared_count] = try pipeline.prepareLiveReload(cfg, snap_ptr);
+            prepared_count += 1;
         }
+    }
+
+    for (prepared[0..prepared_count]) |*entry| {
+        try entry.commit();
     }
 }
