@@ -182,32 +182,26 @@ impl VirtualBass {
 
     fn process_protect_only(&mut self, pcm: &mut [f32], n: usize) {
         let mut chunks = pcm[..CHANNELS * n].chunks_exact_mut(n);
-        let planes: [&mut [f32]; CHANNELS] = std::array::from_fn(|_| chunks.next().unwrap());
+        let mut planes: [&mut [f32]; CHANNELS] = std::array::from_fn(|_| chunks.next().unwrap());
         for i in 0..n {
-            let mut x = [0.; CHANNELS];
-            for c in 0..CHANNELS {
-                x[c] = planes[c][i] as f64;
-            }
+            let x = std::array::from_fn(|c| planes[c][i] as f64);
             let y = self.hp[0].run(x);
             let y = self.hp[1].run(y);
-            for c in 0..CHANNELS {
-                planes[c][i] = y[c] as f32;
+            for (plane, &sample) in planes.iter_mut().zip(&y) {
+                plane[i] = sample as f32;
             }
         }
     }
 
     fn process_harmonics<const PROTECT: bool>(&mut self, pcm: &mut [f32], n: usize) {
         let mut chunks = pcm[..CHANNELS * n].chunks_exact_mut(n);
-        let planes: [&mut [f32]; CHANNELS] = std::array::from_fn(|_| chunks.next().unwrap());
+        let mut planes: [&mut [f32]; CHANNELS] = std::array::from_fn(|_| chunks.next().unwrap());
         let amount = self.amount;
         let delay = &mut self.delay[..DRY_DELAY_FRAMES];
         let mut delay_pos = self.delay_pos;
 
         for i in 0..n {
-            let mut x = [0.; CHANNELS];
-            for c in 0..CHANNELS {
-                x[c] = planes[c][i] as f64;
-            }
+            let x = std::array::from_fn(|c| planes[c][i] as f64);
 
             let pre = self.pre_lp[0].run(x);
             let pre = self.pre_lp[1].run(pre);
@@ -247,8 +241,8 @@ impl VirtualBass {
             }
             out[2] += lfe_h;
             out[3] = dry[3];
-            for c in 0..CHANNELS {
-                planes[c][i] = out[c] as f32;
+            for (plane, &sample) in planes.iter_mut().zip(&out) {
+                plane[i] = sample as f32;
             }
         }
         self.delay_pos = delay_pos;
