@@ -21,7 +21,7 @@ let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefr
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
-let eqScope='Global',eqGraphScaleMode='auto',eqController=null;
+let eqScope='Global',eqGraphScaleMode='auto',eqFeedbackEl=null,eqController=null;
 const soloChannels=new Set();
 const confirmedSoloChannels=new Set();
 let pendingSoloChannels=null;
@@ -92,7 +92,38 @@ const errorGuidance={
  WriteAuthorizationRequired:{field:null,key:'config.err.WriteAuthorizationRequired'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
-function message(text,error=false){$('result').textContent=text;$('result').dataset.error=String(error);}
+function feedbackSlotForScope(scope){
+ if(scope==='preset')return $('presetFeedback');
+ if(scope==='eq')return eqFeedbackEl??$('eqFeedback');
+ return null;
+}
+function clearScopedFeedback(scope='all'){
+ const scopes=scope==='all'?['preset','eq']:[scope];
+ for(const item of scopes){
+  const slot=feedbackSlotForScope(item);
+  if(!slot)continue;
+  slot.textContent='';
+  if(slot.dataset)slot.dataset.tone='';
+ }
+}
+function message(text,error=false,options={}){
+ const result=$('result');
+ if(result){
+  result.textContent=text;
+  result.dataset.error=String(error);
+ }
+ const scope=options?.scope??'global';
+ if(scope==='preset'||scope==='eq'){
+  const slot=feedbackSlotForScope(scope);
+  if(slot){
+   slot.textContent=text;
+   if(slot.dataset){
+    const tone=options?.tone??(text?(error?'error':'live'):'');
+    slot.dataset.tone=tone;
+   }
+  }
+ }
+}
 function markDirty(){editGeneration++;dirty=true;$('dirtyState').dataset.tone='dirty';announceStatus($('dirtyState'),'config.dirty.unsaved');updateActionButtons();}
 async function api(path,options={}){
  let response;
@@ -275,7 +306,7 @@ function expandAncestors(node){
   cur=cur.parentElement;
  }
 }
-function applyValidationError(detail){
+function applyValidationError(detail,options={}){
  clearFieldErrors();
  const code=detail?.code??detail?.message??'InvalidConfig';
  const guide=errorGuidance[code];
@@ -285,7 +316,7 @@ function applyValidationError(detail){
  const eqInfo=parseEqFieldPath(targetPath);
  const eqText=eqInfo?formatEqValidationMessage({...detail,code,field:targetPath},baseText):null;
  const fullText=eqText??(guide?baseText+(detail?.expected&&!baseText.includes(detail.expected)?expectedText:''):baseText+expectedText);
- message(fullText,true);
+ message(fullText,true,options);
  if(code==='InvalidJson'||code==='SyntaxError'||code==='UnknownField'){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
@@ -576,7 +607,7 @@ async function loadPresets(preferredName=null){
 async function savePreset(name,configOverride=null,successKey='config.preset.saved',{overwrite=false,allowConfirmOverwrite=false}={}){
  if(!loaded||loading||presetBusy||writeBusy)return false;
  const trimmed=String(name??'').trim();
- if(!trimmed){message(t('config.preset.nameRequired'),true);return false;}
+ if(!trimmed){message(t('config.preset.nameRequired'),true,{scope:'preset'});return false;}
  clearFieldErrors();
  presetBusy=true;renderPresetBar();
  let shouldCloseInline=false;
@@ -596,17 +627,17 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
   }
   shouldCloseInline=true;
   await loadPresets(saved.name??trimmed);
-  message(t(successKey),false);
+  message(t(successKey),false,{scope:'preset',tone:'live'});
   return true;
  }catch(error){
-  applyValidationError(error);
+  applyValidationError(error,{scope:'preset'});
   return false;
  }finally{
   presetBusy=false;renderPresetBar();
   if(shouldCloseInline)closeSavePresetInline();
  }
 }
-async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRequired=false,onAppliedOrPending,syncUi,reloadPresetName=null}){
+async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRequired=false,onAppliedOrPending,syncUi,reloadPresetName=null,feedbackScope='global'}){
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
  const startWriteGen=++writeGeneration;
@@ -683,28 +714,28 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
   if(result.appliedLive){
    $('dirtyState').dataset.tone='live';
    announceStatus($('dirtyState'),'config.dirty.liveApplied');
-   message(t(messages.liveApplied));
+   message(t(messages.liveApplied),false,{scope:feedbackScope,tone:'live'});
   }else if(result.pendingLive){
    $('dirtyState').dataset.tone='pending';
    announceStatus($('dirtyState'),'config.dirty.livePending');
-   message(t(messages.livePending));
+   message(t(messages.livePending),false,{scope:feedbackScope,tone:'live'});
   }else if(handleRestartRequired&&(result.requiresRestart||result.apply==='restart-required')){
    $('dirtyState').dataset.tone='warn';
    announceStatus($('dirtyState'),'config.preset.dirtyRestart');
-   message(t(messages.restartRequired));
+   message(t(messages.restartRequired),false,{scope:feedbackScope,tone:'warn'});
   }else if(result.dspReloadError){
    $('dirtyState').dataset.tone='warn';
    announceStatus($('dirtyState'),'config.dirty.liveFailed');
-   message(t(messages.liveFailed,{error:result.dspReloadError}),true);
+   message(t(messages.liveFailed,{error:result.dspReloadError}),true,{scope:feedbackScope,tone:'error'});
   }else{
    $('dirtyState').dataset.tone='saved';
    announceStatus($('dirtyState'),'config.dirty.savedNextSession');
-   message(t(messages.savedOffline));
+   message(t(messages.savedOffline),false,{scope:feedbackScope,tone:'live'});
   }
   updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
   await loadPresets(reloadPresetName);
  }catch(error){
-  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
+  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error,{scope:feedbackScope});
  }finally{setBusy(false);updateActionButtons();flushQueuedSoloSync();}
 }
 async function activatePreset(name){
@@ -734,6 +765,7 @@ async function activatePreset(name){
     pendingSoloChannels=new Set();
    }
   },
+  feedbackScope:'preset',
   syncUi:()=>{
    const hadLiveSolo=confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0);
    soloChannels.clear();
@@ -756,9 +788,9 @@ async function deleteSelectedPreset(){
   if(previousPresetName===sel.name)previousPresetName=null;
   if(selectedPresetName===sel.name)selectedPresetName='';
   await loadPresets();
-  message(t('config.preset.deleted'),false);
+  message(t('config.preset.deleted'),false,{scope:'preset',tone:'live'});
  }catch(error){
-  applyValidationError(error);
+  applyValidationError(error,{scope:'preset'});
  }finally{presetBusy=false;renderPresetBar();}
 }
 async function exportSelectedPreset(){
@@ -784,9 +816,9 @@ async function exportSelectedPreset(){
    link.click?.();
    URL.revokeObjectURL?.(url);
   }
-  message(t('config.preset.exported'),false);
+  message(t('config.preset.exported'),false,{scope:'preset',tone:'live'});
  }catch(error){
-  applyValidationError(error);
+  applyValidationError(error,{scope:'preset'});
  }
 }
 async function importPresetFile(file){
@@ -798,7 +830,7 @@ async function importPresetFile(file){
   const baseName=String(file.name??'imported-preset').replace(/\.json$/i,'').trim()||'imported-preset';
   await savePreset(baseName,parsed,'config.preset.imported',{overwrite:false,allowConfirmOverwrite:true});
  }catch(error){
-  applyValidationError(error);
+  applyValidationError(error,{scope:'preset'});
  }
 }
 function formatUnitValue(unitKind,rawValue){
@@ -1575,7 +1607,7 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  return input;
 }
 function render(){
- routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;$('fields').replaceChildren();if(!working)return;
+ routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;$('fields').replaceChildren();if(!working)return;
  if(id==='backend'){
   const body=group(t('config.group.backendDefaults'));
   field(body,'version',t('config.field.version'),'integer');
@@ -2083,7 +2115,7 @@ function renderParametricEq(channelLabels){
    try{validateEqNumber('preampDb',preampInput.value);}catch{invalidFields.push(preampInput.dataset.eqField);}
   }
   first.invalidFields=invalidFields;
-  applyValidationError(first);
+  applyValidationError(first,{scope:'eq'});
   return false;
  }
  for(const scope of scopes){
@@ -2103,6 +2135,7 @@ function renderParametricEq(channelLabels){
   pill.addEventListener('click',()=>{
    if(scope===eqScope)return;
    if(!validateActiveEqBandFields())return;
+   clearScopedFeedback('eq');
    eqScope=scope;
    syncScopePills();
    renderBandTable();
@@ -2155,11 +2188,18 @@ function renderParametricEq(channelLabels){
  tableWrap.className='eq-table-wrap';
  eqBody.append(tableWrap);
 
- // Status summary line
+ // Status summary line and scoped inline feedback
+ const eqFooter=document.createElement('div');
+ eqFooter.className='eq-footer';
  const statusEl=document.createElement('p');
  statusEl.className='eq-status';
  statusEl.id='eqStatusText';
- eqBody.append(statusEl);
+ const feedbackEl=document.createElement('p');
+ feedbackEl.className='inline-feedback eq-feedback';
+ feedbackEl.id='eqFeedback';
+ eqFeedbackEl=feedbackEl;
+ eqFooter.append(statusEl,feedbackEl);
+ eqBody.append(eqFooter);
 
  const svgViewW=920,svgViewH=240;
  const plotX0=48,plotX1=900,plotW=plotX1-plotX0;
@@ -2481,6 +2521,7 @@ function renderParametricEq(channelLabels){
      const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
      if(fInput)fInput.value=String(target.frequencyHz);
      if(gInput)gInput.value=String(target.gainDb);
+     clearScopedFeedback('eq');
      const prevScale=activeScaleDb;
      drawGraph();
      if(activeScaleDb!==prevScale&&eqBandUsesGain(target.type)){
@@ -2565,6 +2606,7 @@ function renderParametricEq(channelLabels){
    cb.dataset.eqProp='enabled';
    cb.setAttribute('aria-label',t('config.eq.bandEnabledAria',{index:idx+1}));
    cb.addEventListener('change',()=>{
+    clearScopedFeedback('eq');
     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
     if(target)target.enabled=cb.checked;
     drawGraph();markDirty();updateActionButtons();
@@ -2651,6 +2693,7 @@ function renderParametricEq(channelLabels){
    delBtn.setAttribute('aria-label',t('config.eq.deleteBandAria',{index:idx+1}));
    delBtn.textContent='×';
    delBtn.addEventListener('click',()=>{
+    clearScopedFeedback('eq');
     const list=getEqBandsForScope(ensureEqState(),eqScope,true);
     list.splice(idx,1);
     renderBandTable();markDirty();updateActionButtons();
@@ -2659,6 +2702,7 @@ function renderParametricEq(channelLabels){
    tr.append(tdDel);
 
    sel.addEventListener('change',()=>{
+    clearScopedFeedback('eq');
     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
     if(target){
      target.type=sel.value;
@@ -2670,6 +2714,7 @@ function renderParametricEq(channelLabels){
    const bindNum=(input,prop)=>{
     input.addEventListener('input',()=>{
      clearFieldError(input);
+     clearScopedFeedback('eq');
      const trimmed=input.value.trim();
      if(isIntermediateNumeric(trimmed)){
       input.setAttribute('aria-invalid','true');
@@ -2741,6 +2786,7 @@ function renderParametricEq(channelLabels){
   showEqErrorForInput(preampInput,errId,errMsg);
  };
  toggleBtn.addEventListener('click',()=>{
+  clearScopedFeedback('eq');
   const state=ensureEqState();
   state.enabled=!state.enabled;
   toggleBtn.setAttribute('aria-checked',String(state.enabled));
@@ -2748,6 +2794,7 @@ function renderParametricEq(channelLabels){
  });
  preampInput.addEventListener('input',()=>{
   clearFieldError(preampInput);
+  clearScopedFeedback('eq');
   const trimmed=preampInput.value.trim();
   if(isIntermediatePreamp(trimmed)){
    preampInput.setAttribute('aria-invalid','true');
@@ -2781,9 +2828,10 @@ function renderParametricEq(channelLabels){
   const state=ensureEqState();
   const list=getEqBandsForScope(state,eqScope,true);
   if(list.length>=EQ_MAX_BANDS){
-   message(t('config.eq.maxBandsReached',{scope:scopeDisplayLabel(eqScope)}),true);
+   message(t('config.eq.maxBandsReached',{scope:scopeDisplayLabel(eqScope)}),true,{scope:'eq'});
    return;
   }
+  clearScopedFeedback('eq');
   state.enabled=true;
   toggleBtn.setAttribute('aria-checked','true');
   list.push({enabled:true,type:'PK',frequencyHz:1000,gainDb:0,q:1.41});
@@ -2798,14 +2846,14 @@ function renderParametricEq(channelLabels){
    const text=typeof file.text==='function'?await file.text():String(file.content??'');
    const parsed=parseEqFilterText(text);
    if(parsed.unsupportedDirectives.length>0){
-    message(t('config.eq.importUnsupported',{directives:parsed.unsupportedDirectives.join(', ')}),true);
+    message(t('config.eq.importUnsupported',{directives:parsed.unsupportedDirectives.join(', ')}),true,{scope:'eq'});
     return;
    }
    const importedChannelKeys=Object.keys(parsed.channelBands);
    if(parsed.hasChannelDirectives){
     const unknownChannels=importedChannelKeys.filter(ch=>!channelLabels.includes(ch));
     if(unknownChannels.length>0){
-     message(t('config.eq.importUnknownChannel',{channels:unknownChannels.join(', ')}),true);
+     message(t('config.eq.importUnknownChannel',{channels:unknownChannels.join(', ')}),true,{scope:'eq'});
      return;
     }
    }
@@ -2817,7 +2865,8 @@ function renderParametricEq(channelLabels){
      parsed.skipped>0
       ?t('config.eq.importEmptySkipped',{skipped:parsed.skipped})
       :t('config.eq.importEmpty'),
-     true
+     true,
+     {scope:'eq'}
     );
     return;
    }
@@ -2866,9 +2915,9 @@ function renderParametricEq(channelLabels){
    const baseMsg=parsed.preampDb!==null
     ?t('config.eq.importedWithPreamp',{count:importedCount,preamp:parsed.preampDb,scope:scopeSummary})
     :t('config.eq.imported',{count:importedCount,scope:scopeSummary});
-   message(baseMsg+suffix,false);
+   message(baseMsg+suffix,false,{scope:'eq',tone:warningParts.length>0?'warn':'live'});
   }catch(error){
-   applyValidationError(error);
+   applyValidationError(error,{scope:'eq'});
   }
  });
 
@@ -2963,6 +3012,7 @@ async function load(next=id){
  if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
  const shouldClearSolo=id==='playback'&&sessionRunning&&(soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0)||soloSyncInFlight);
  const transitionContext=shouldClearSolo?{revision:activeSoloRevision(),config:activeSoloBaseConfig()}:null;
+ clearScopedFeedback('all');
  tabGeneration++;editGeneration++;writeGeneration++;loading=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;
  try{
   if(shouldClearSolo){
@@ -3022,11 +3072,12 @@ async function applyLive(){
  });
 }
 if($('saveApply'))$('saveApply').onclick=applyLive;
-if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{selectedPresetName=$('presetSelect').value;renderPresetBar();});
+if($('presetSelect'))$('presetSelect').addEventListener('change',()=>{clearScopedFeedback('preset');selectedPresetName=$('presetSelect').value;renderPresetBar();});
 if($('applyPreset'))$('applyPreset').onclick=()=>activatePreset(selectedPresetName);
 if($('abTogglePreset'))$('abTogglePreset').onclick=()=>{if(previousPresetName&&previousPresetName!==activePresetName)return activatePreset(previousPresetName);};
 if($('savePresetAs'))$('savePresetAs').onclick=()=>{
  if(!loaded||!working)return;
+ clearScopedFeedback('preset');
  const inline=$('savePresetInline');
  if(!inline)return;
  inline.hidden=false;
@@ -3036,14 +3087,17 @@ if($('savePresetAs'))$('savePresetAs').onclick=()=>{
 };
 if($('cancelSavePreset'))$('cancelSavePreset').onclick=closeSavePresetInline;
 if($('confirmSavePreset'))$('confirmSavePreset').onclick=()=>savePreset($('presetNameInput')?.value??'',null,'config.preset.saved',{overwrite:false,allowConfirmOverwrite:true});
-if($('presetNameInput'))$('presetNameInput').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();savePreset($('presetNameInput').value,null,'config.preset.saved',{overwrite:false,allowConfirmOverwrite:true});}else if(event.key==='Escape'){closeSavePresetInline();}});
+if($('presetNameInput')){
+ $('presetNameInput').addEventListener('input',()=>{clearScopedFeedback('preset');});
+ $('presetNameInput').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();savePreset($('presetNameInput').value,null,'config.preset.saved',{overwrite:false,allowConfirmOverwrite:true});}else if(event.key==='Escape'){closeSavePresetInline();}});
+}
 if($('overwritePreset'))$('overwritePreset').onclick=()=>{if(selectedPresetName)return savePreset(selectedPresetName,null,'config.preset.overwritten',{overwrite:true});};
 if($('deletePreset'))$('deletePreset').onclick=deleteSelectedPreset;
 if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
-if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded)return;const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
+if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded)return;clearScopedFeedback('preset');const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
-$('configForm').addEventListener('submit',async event=>{
- event.preventDefault();if(loading||presetBusy||writeBusy||!loaded)return;
+async function saveConfig(){
+ if(loading||presetBusy||writeBusy||!loaded)return;
  const targetId=id;
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
@@ -3067,6 +3121,24 @@ $('configForm').addEventListener('submit',async event=>{
  }catch(error){
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
  }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
+}
+$('configForm').addEventListener('submit',event=>{
+ event.preventDefault();
+ return saveConfig();
+});
+window.addEventListener('keydown',event=>{
+ if(!(event.ctrlKey||event.metaKey)||event.altKey||event.shiftKey)return;
+ if(String(event.key??'').toLowerCase()!=='s')return;
+ event.preventDefault?.();
+ if(!loaded||loading||presetBusy||writeBusy)return;
+ const saveApplyBtn=$('saveApply');
+ if(id==='playback'&&saveApplyBtn&&!saveApplyBtn.hidden&&!saveApplyBtn.disabled){
+  return applyLive();
+ }
+ const saveBtn=$('save');
+ if(saveBtn&&!saveBtn.disabled){
+  return saveConfig();
+ }
 });
 $('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
