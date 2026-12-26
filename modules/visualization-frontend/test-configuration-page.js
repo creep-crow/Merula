@@ -1394,16 +1394,29 @@ try{
  const [lastX,lastY]=lastCoord.split(',').map(Number);
  assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
  assert.ok(Math.abs(lastY-179.4)<=0.2,`20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB on ±24 dB scale => y~179.4, got ${lastY})`);
- // Locking ±15 dB clamps the -16.01 dB point to the bottom border (y=212).
+ // Locking ±15 dB clamps the -16.01 dB point to the bottom border (y=212) and shows off-scale feedback until Auto or ±24 dB is selected.
+ const scaleAutoBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='auto');
  const scale15Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='15');
  const scale24Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='24');
- assert.equal(scale24Btn.attrs['aria-pressed'],'true');
+ assert.ok(scaleAutoBtn,'Auto scale button renders alongside ±15 dB and ±24 dB');
+ assert.equal(scaleAutoBtn.attrs['aria-pressed'],'true');
+ assert.equal(scale15Btn.attrs['aria-pressed'],'false');
+ assert.equal(scale24Btn.attrs['aria-pressed'],'false');
  scale15Btn.listeners.click();
  assert.equal(eqSvg.attrs['data-scale-db'],'15','Explicit ±15 dB lock overrides auto-expansion');
+ assert.equal(scaleAutoBtn.attrs['aria-pressed'],'false');
  assert.equal(scale15Btn.attrs['aria-pressed'],'true');
+ assert.equal(eqSvg.attrs['data-off-scale'],'bottom','Manual ±15 dB flags bottom off-scale clipping');
+ assert.ok(eqSvg.querySelector('[data-eq-off-scale="bottom"]'),'Bottom off-scale indicator renders in SVG');
+ const scaleNoticeEl=element('fields').querySelector('[data-eq-scale-notice="true"]');
+ assert.ok(scaleNoticeEl&&scaleNoticeEl.hidden===false,'Compact off-scale notice becomes visible when ±15 dB clips');
  const lockedPath=eqSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
  const [,lockedLastY]=lockedPath.attrs.d.trim().split(/\s+/).at(-1).split(',').map(Number);
  assert.equal(lockedLastY,212,'Explicit ±15 dB lock clamps -16.01 dB to bottom border y=212');
+ scaleAutoBtn.listeners.click();
+ assert.equal(scaleAutoBtn.attrs['aria-pressed'],'true','Clicking Auto restores auto scale mode');
+ assert.equal(eqSvg.attrs['data-scale-db'],'24','Auto restores ±24 dB when response exceeds ±14 dB');
+ assert.equal(scaleNoticeEl.hidden,true,'Auto hides off-scale clipping notice');
  // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
@@ -1569,7 +1582,8 @@ try{
    const scaleBtn=val=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale===String(val));
    const legendItems=()=>element('fields').querySelectorAll('.eq-legend-item');
    assert.equal(graphSvg().attrs['data-scale-db'],'15','Graph defaults to ±15 dB within ±14 dB range');
-   assert.equal(scaleBtn(15).attrs['aria-pressed'],'true');
+   assert.equal(scaleBtn('auto').attrs['aria-pressed'],'true');
+   assert.equal(scaleBtn(15).attrs['aria-pressed'],'false');
    assert.equal(scaleBtn(24).attrs['aria-pressed'],'false');
    const yLabelTexts15=graphSvg().querySelectorAll('text').map(n=>n.textContent);
    assert.ok(yLabelTexts15.includes('+15')&&yLabelTexts15.includes('-15')&&!yLabelTexts15.includes('+24'),'±15 dB gridlines render ±15, ±10, ±5, 0');
@@ -1777,6 +1791,153 @@ try{
    eqScopeBtn('L').listeners.click();
    const zhLegendText=legendItems().map(i=>i.querySelectorAll('span')[1].textContent);
    assert.deepEqual(zhLegendText,['生效曲线（全局 + L + 前置增益）','L 声道频段','前置增益 (-6.0 dB)'],'ZH per-channel legend renders localized labels');
+   assert.equal(scaleBtn('auto').textContent,'自动','ZH Auto scale button renders localized label');
+   setLanguage('en');
+
+   // 10. Off-scale top+bottom indicators during manual ±15 dB scaling and one-click notice actions (±24 dB & Auto).
+   const gainIn0=element('fields').querySelector('[data-eq-row="0"][data-eq-prop="gainDb"]');
+   const gainIn2=element('fields').querySelector('[data-eq-row="2"][data-eq-prop="gainDb"]');
+   gainIn0.value='18';gainIn0.listeners.input();
+   gainIn2.value='-18';gainIn2.listeners.input();
+   scaleBtn(15).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'15');
+   assert.equal(lSvg.attrs['data-off-scale'],'both','Top and bottom clipping detected together');
+   assert.ok(lSvg.querySelector('[data-eq-off-scale="top"]'),'Top off-scale SVG indicator renders');
+   assert.ok(lSvg.querySelector('[data-eq-off-scale="bottom"]'),'Bottom off-scale SVG indicator renders');
+   const notice=element('fields').querySelector('[data-eq-scale-notice="true"]');
+   assert.ok(notice&&notice.hidden===false,'Off-scale notice is visible');
+   notice.querySelector('[data-eq-scale-action="24"]').listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'24','Notice ±24 dB button switches scale to ±24 dB');
+   assert.equal(scaleBtn(24).attrs['aria-pressed'],'true');
+   assert.equal(notice.hidden,true,'Notice hides after switching to ±24 dB');
+   scaleBtn(15).listeners.click();
+   assert.equal(notice.hidden,false,'Re-selecting ±15 dB re-shows off-scale notice');
+   notice.querySelector('[data-eq-scale-action="auto"]').listeners.click();
+   assert.equal(scaleBtn('auto').attrs['aria-pressed'],'true','Notice Auto button restores auto mode');
+   assert.equal(lSvg.attrs['data-scale-db'],'24','Auto selects ±24 dB for ±18 dB bands');
+   assert.equal(notice.hidden,true,'Notice hides in Auto mode');
+   gainIn0.value='3';gainIn0.listeners.input();
+   gainIn2.value='-5';gainIn2.listeners.input();
+
+   // 11. Live drag readout pill stays inside plot bounds (plotX0..plotX1, plotY0..plotY1) and clears on pointerup.
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:920,height:240});
+   const dragHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [dh0X,dh0Y]=parseTransform(dragHandle0);
+   dragHandle0.listeners.pointerdown({clientX:dh0X,clientY:dh0Y,pointerId:20,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:48,clientY:16});
+   const readoutDuringDrag=lSvg.querySelector('[data-eq-readout="true"]');
+   assert.ok(readoutDuringDrag,'Live readout pill renders during pointer drag');
+   const readoutRect=readoutDuringDrag.querySelector('rect');
+   const rx=Number(readoutRect.attrs.x),ry=Number(readoutRect.attrs.y),rw=Number(readoutRect.attrs.width),rh=Number(readoutRect.attrs.height);
+   assert.ok(rx>=48&&rx+rw<=900,`Readout pill x [${rx}, ${rx+rw}] stays within plotX0..plotX1 (48..900)`);
+   assert.ok(ry>=16&&ry+rh<=212,`Readout pill y [${ry}, ${ry+rh}] stays within plotY0..plotY1 (16..212)`);
+   assert.ok(readoutDuringDrag.querySelector('text').textContent.includes('dB'),'Readout pill shows gain dB for PK band');
+   dispatchWindow('pointerup',{});
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Live readout pill clears after pointerup');
+
+   // 12. Dragging an invalid frequency or gain back into range clears aria-invalid, hides .eq-band-error-row, and hides .eq-scope-error-dot.
+   freqInput0().value='30000';freqInput0().listeners.input();
+   gainInput0().value='30';gainInput0().listeners.input();
+   const errRow0=element('fields').querySelectorAll('tr').find(r=>r.dataset.eqErrorRow==='0');
+   assert.equal(freqInput0().attrs['aria-invalid'],'true');
+   assert.equal(gainInput0().attrs['aria-invalid'],'true');
+   assert.equal(errRow0.hidden,false);
+   assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,false);
+   const invalidHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [invX,invY]=parseTransform(invalidHandle0);
+   invalidHandle0.listeners.pointerdown({clientX:invX,clientY:invY,pointerId:21,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:invX-120,clientY:114});
+   assert.equal(freqInput0().attrs['aria-invalid'],undefined,'Dragging invalid frequency into range clears aria-invalid');
+   assert.equal(gainInput0().attrs['aria-invalid'],undefined,'Dragging invalid gain into range clears aria-invalid');
+   assert.equal(errRow0.hidden,true,'Dragging invalid band into range hides .eq-band-error-row');
+   assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,true,'Dragging invalid band into range hides .eq-scope-error-dot');
+   dispatchWindow('pointerup',{});
+
+   // 13. Switching an invalid gain band to LP, HP, NO, or AP disables gain, resets to 0, and clears all error indicators.
+   const typeSel0=element('fields').querySelector('[data-eq-row="0"][data-eq-prop="type"]');
+   for(const nonGainType of ['LP','HP','NO','AP']){
+    typeSel0.value='PK';typeSel0.listeners.change();
+    gainInput0().value='30';gainInput0().listeners.input();
+    assert.equal(gainInput0().attrs['aria-invalid'],'true',`Precondition: gain invalid before switching to ${nonGainType}`);
+    assert.equal(errRow0.hidden,false);
+    assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,false);
+    typeSel0.value=nonGainType;typeSel0.listeners.change();
+    assert.equal(gainInput0().disabled,true,`Switching to ${nonGainType} disables gain cell`);
+    assert.equal(gainInput0().value,'0',`Switching to ${nonGainType} resets gain to 0`);
+    assert.equal(gainInput0().attrs['aria-invalid'],undefined,`Switching to ${nonGainType} clears aria-invalid`);
+    assert.equal(errRow0.hidden,true,`Switching to ${nonGainType} hides .eq-band-error-row`);
+    assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,true,`Switching to ${nonGainType} hides .eq-scope-error-dot`);
+   }
+   typeSel0.value='PK';typeSel0.listeners.change();
+   freqInput0().value='1000';freqInput0().listeners.input();
+   gainInput0().value='2';gainInput0().listeners.input();
+
+   // 14. Keyboard handle accessibility: attributes, arrow nudging (+ Shift fine steps), live readout, focus restoration, and announceStatus.
+   const kbHandle0=lSvg.querySelectorAll('.eq-band-handle')[0];
+   assert.equal(kbHandle0.attrs.tabindex,'0','Band handle is keyboard focusable');
+   assert.equal(kbHandle0.attrs.role,'slider','Band handle exposes role="slider"');
+   assert.ok(kbHandle0.attrs['aria-label'].includes('Band 1')&&kbHandle0.attrs['aria-label'].includes('PK'),'Band handle has localized aria-label');
+   assert.ok(kbHandle0.attrs['aria-valuetext'].includes('1 kHz')&&kbHandle0.attrs['aria-valuetext'].includes('+2.0 dB'),'Band handle exposes frequency and gain in aria-valuetext');
+   focusedElement=null;
+   kbHandle0.listeners.keydown({key:'ArrowRight',shiftKey:false,preventDefault(){}});
+   const freqAfterRight=Number(freqInput0().value);
+   assert.ok(freqAfterRight>1000,'ArrowRight increases frequency on log scale');
+   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus is restored to band 0 handle after drawGraph redraw');
+   const kbReadout=lSvg.querySelector('[data-eq-readout="true"]');
+   assert.ok(kbReadout,'Live readout pill renders during keyboard nudging');
+   const liveStatusEl=element('fields').querySelector('[data-eq-live-status="true"]');
+   assert.ok(liveStatusEl&&liveStatusEl.attrs.role==='status'&&liveStatusEl.attrs['aria-live']==='polite','EQ live status region uses role="status" and aria-live="polite"');
+   assert.ok(liveStatusEl.textContent.includes('Band 1'),'Keyboard nudging announces concise update via announceStatus');
+
+   // Shift+ArrowRight applies a smaller fine step than normal ArrowRight.
+   const freqBeforeFine=Number(freqInput0().value);
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowRight',shiftKey:true,preventDefault(){}});
+   const fineDelta=Number(freqInput0().value)-freqBeforeFine;
+   assert.ok(fineDelta>0&&fineDelta<freqAfterRight-1000,'Shift+ArrowRight applies finer log-frequency step');
+
+   // ArrowUp and Shift+ArrowDown adjust gain by +0.5 dB and -0.1 dB.
+   const eqFeedbackSlot=element('fields').querySelector('.eq-feedback');
+   assert.ok(eqFeedbackSlot,'Scoped EQ feedback slot from #126 remains mounted');
+   eqFeedbackSlot.textContent='Saved live';
+   eqFeedbackSlot.dataset.tone='live';
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowUp',shiftKey:false,preventDefault(){}});
+   assert.equal(gainInput0().value,'2.5','ArrowUp increases gain by 0.5 dB');
+   assert.equal(eqFeedbackSlot.textContent,'','Keyboard arrow adjustment clears stale scoped EQ feedback');
+   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus stays on band 0 handle after ArrowUp');
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowDown',shiftKey:true,preventDefault(){}});
+   assert.equal(gainInput0().value,'2.4','Shift+ArrowDown decreases gain by 0.1 dB');
+
+   // Blurring a gain-enabled handle after keyboard edit clears readout & highlight in place without replacing adjacent handle nodes.
+   const handlesBeforeGainBlur=lSvg.querySelectorAll('.eq-band-handle');
+   const activeGainHandle=handlesBeforeGainBlur[0];
+   assert.equal(activeGainHandle.querySelectorAll('circle').length,2,'Active gain handle renders outer halo circle plus main circle');
+   activeGainHandle.listeners.blur();
+   const handlesAfterGainBlur=lSvg.querySelectorAll('.eq-band-handle');
+   assert.equal(handlesAfterGainBlur.length,handlesBeforeGainBlur.length,'Handle count stays unchanged on blur');
+   handlesBeforeGainBlur.forEach((node,index)=>assert.equal(handlesAfterGainBlur[index],node,`Blurring band 0 handle preserves DOM identity of handle ${index}`));
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring gain handle hides keyboard readout pill in place');
+   assert.equal(activeGainHandle.querySelectorAll('circle').length,1,'Blurring gain handle removes active halo circle in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs.fill,'#181c1f','Blurring gain handle restores inactive fill in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs['stroke-width'],'1.5','Blurring gain handle restores inactive stroke-width in place');
+   assert.equal(activeGainHandle.querySelector('text').attrs['font-weight'],'600','Blurring gain handle restores inactive label weight in place');
+
+   // ArrowUp on non-gain AP handle (band 3) does not alter gainDb; ArrowLeft adjusts frequency and updates ZH announcement.
+   const apHandle=lSvg.querySelectorAll('.eq-band-handle')[3];
+   const apFreqBefore=Number(lpFreqInput().value);
+   apHandle.listeners.keydown({key:'ArrowUp',shiftKey:false,preventDefault(){}});
+   assert.equal(lpGainInput().value,'0','ArrowUp does not change gain on non-gain AP band');
+   setLanguage('zh');
+   apHandle.listeners.keydown({key:'ArrowRight',shiftKey:false,preventDefault(){}});
+   assert.ok(Number(lpFreqInput().value)>apFreqBefore,'ArrowRight increases frequency on non-gain AP band');
+   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='3','Focus stays on band 3 handle after ArrowRight');
+   assert.ok(liveStatusEl.textContent.includes('第 4 频段')&&liveStatusEl.textContent.includes('AP'),'ZH keyboard announcement localizes non-gain band update');
+   const handlesBeforeApBlur=lSvg.querySelectorAll('.eq-band-handle');
+   handlesBeforeApBlur[3].listeners.blur();
+   const handlesAfterApBlur=lSvg.querySelectorAll('.eq-band-handle');
+   handlesBeforeApBlur.forEach((node,index)=>assert.equal(handlesAfterApBlur[index],node,`Blurring non-gain handle preserves DOM identity of handle ${index}`));
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring handle hides keyboard readout pill');
+   assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
+   assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'#bccac1','Blurring non-gain handle restores inactive stroke in place');
    setLanguage('en');
   }finally{
    globalThis.window=prevWin;
