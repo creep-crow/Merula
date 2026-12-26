@@ -7,26 +7,10 @@ All sample analysis and lifecycle/event aggregation live in the service process.
 from collections import OrderedDict
 import math
 import struct
-from engine import Engine, HEADER, meter, cov, contract
+from engine import Engine, HEADER, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
-
-
-def spatial(raw):
-    r = math.sqrt(sum(v * v for v in raw)) if raw is not None else 0
-    s = 1 / r if r else 1
-    return dict(
-        position=raw,
-        positionValid=raw is not None,
-        coordinateSystem="listener-relative-x-right-y-up-z-back",
-        provenance="raw",
-        units="source-unverified",
-        rendererPosition=[raw[0] * s, -raw[2] * s, raw[1] * s]
-        if raw is not None
-        else None,
-        rendererTransform="normalize-x-negz-y",
-    )
 
 
 class SoundscapeEngine(Engine):
@@ -214,7 +198,7 @@ class SoundscapeEngine(Engine):
                         slot=row["slot"],
                         generation=row["gen"],
                     )
-                    position = spatial(row["position"])
+                    position = contract.build_spatial(row["position"])
                     for kind in (["onset"] if onset else []) + (
                         ["ended"] if ended else []
                     ):
@@ -260,8 +244,8 @@ class SoundscapeEngine(Engine):
                     sourceIdent=row["ident"],
                     kind="dynamic" if row["typ"] == 1 else "static",
                     staticType=None if row["typ"] == 1 else row["typ"],
-                    spatial=spatial(row["position"]),
-                    meter=meter(t["n"], t["energy"], t["peak"]),
+                    spatial=contract.build_spatial(row["position"]),
+                    meter=contract.build_meter(t["n"], t["energy"], t["peak"]),
                     activeDurationUs=(frames[-1][0] - created + 1) * 10000,
                     applicationName=None,
                     sourceCategory=None,
@@ -269,7 +253,7 @@ class SoundscapeEngine(Engine):
             )
         tap = dict(
             quality="live" if complete else "gap" if frames else "disconnected",
-            coverage=cov(n, expected),
+            coverage=contract.build_coverage(n, expected),
             droppedBlocks=(expected - n) // 480,
             snapshotComplete=complete,
             gainMode=mode,

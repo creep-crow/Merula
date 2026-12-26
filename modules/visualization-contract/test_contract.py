@@ -5,6 +5,10 @@ import unittest
 
 from contract import (
     SCHEMA,
+    build_coverage,
+    build_layout_channels,
+    build_meter,
+    build_spatial,
     validate,
     validate_stream,
     check_meter,
@@ -210,6 +214,36 @@ class ContractTests(unittest.TestCase):
         validate(m)
         m["taps"]["decoded-input"]["objects"].append(object_item(0))
         self.reject(m)
+
+    def test_shared_payload_builders(self):
+        check_meter(build_meter())
+        check_meter(build_meter(480, 480 * 0.25, 0.5))
+        self.assertEqual(build_coverage(0, 0)["ratio"], 0)
+        self.assertEqual(build_coverage(240, 480)["ratio"], 0.5)
+        check_position(build_spatial(None))
+        check_position(build_spatial([0, 0, -2]))
+
+        extended = build_layout_channels(["FL", "LFE", "FWL", "FWR", "TML", "TMR"])
+        by_id = {row["channelId"]: row for row in extended}
+        self.assertIsNone(by_id["LFE"]["direction"])
+        self.assertIsNone(by_id["FWL"]["staticType"])
+        self.assertAlmostEqual(
+            by_id["FWL"]["direction"][0], -math.sin(math.radians(60))
+        )
+        self.assertAlmostEqual(by_id["TML"]["direction"][1], math.sin(math.radians(45)))
+
+        surround_51 = {
+            row["channelId"]: row
+            for row in build_layout_channels(
+                ["FL", "FR", "C", "LFE", "SL", "SR"], "5.1"
+            )
+        }
+        self.assertAlmostEqual(
+            surround_51["SL"]["direction"][0], math.sin(math.radians(-110))
+        )
+        self.assertAlmostEqual(
+            surround_51["SR"]["direction"][2], -math.cos(math.radians(110))
+        )
 
 
 if __name__ == "__main__":

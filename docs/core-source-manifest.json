@@ -4745,7 +4745,7 @@
       "path": "modules/telemetry/engine.py",
       "sourcePath": "modules/telemetry/engine.py",
       "sourceSha256": "656854e8822bfc44c157a4a1f5cd2454e4ab892b2dd6bb66c908dd33108b6be7",
-      "sha256": "ff36a6c0baf082055092718dc626a0d34a41a53fb36a19d0a2a98741d68cb2fc"
+      "sha256": "c7ed8e6a1bcc09b2965df68cfc6f689f684fd1c9798be3a44e1189e63e7d2c2a"
     },
     {
       "path": "modules/telemetry/layout_presets.py",
@@ -4781,7 +4781,7 @@
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "66d382703cbec482d3d5ef1d1131c7a27b72f3b61cfb9c7cf02300d68aaf807c"
+      "sha256": "5c9a44837bddca10f644adbc5aa36a572659de58372823d97fd83150583e1356"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4838,13 +4838,13 @@
       "path": "modules/visualization-contract/contract.py",
       "sourcePath": "modules/visualization-contract/contract.py",
       "sourceSha256": "69139d8b4d9a9bb0353fae0c180ca47a19e260608edca301649d88f1b8e1d7ea",
-      "sha256": "25f5e915caf65890811342c5434dd76b39a9438f14263b9c7f7ec5a5661a74b2"
+      "sha256": "e883f45a22d5b6c379eefa84af510e0336294f7746282b8d8536ad5991aea3d5"
     },
     {
       "path": "modules/visualization-contract/fixtures.py",
       "sourcePath": "modules/visualization-contract/fixtures.py",
       "sourceSha256": "007c1dde455b2a94bdf609328e4a9e640c5cb4f2c5fd51eaf5b2cca90a61c55b",
-      "sha256": "a7a9643b55ffbc8d3d7313a3f13d6f6016cdf88cfebc718bc7e180960b20f8f4"
+      "sha256": "8bd2a0b25f2446ecc8f3adf9e75abfae7e2242bdc4aad0bc38c94e41da4552cc"
     },
     {
       "path": "modules/visualization-contract/measure_payload.py",
@@ -4862,7 +4862,7 @@
       "path": "modules/visualization-contract/test_contract.py",
       "sourcePath": "modules/visualization-contract/test_contract.py",
       "sourceSha256": "0740caa1fcf8fa824c25cbd976aea3e48361c36a4cbc05f82d6ec5430e7bf525",
-      "sha256": "284ca3444022ca553ce61f684b2cb12d47e02e3791a3789dec49249d450a4e7c"
+      "sha256": "164f099789bb4e8701c91063910aff2b38d60e42e353f148215e06aabba6babc"
     },
     {
       "path": "modules/visualization-frontend/README.md",
