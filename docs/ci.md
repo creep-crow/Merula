@@ -10,10 +10,13 @@ repository permissions.
 ## Jobs and inputs
 
 A fast Linux workflow (`.github/workflows/lint.yml`) runs on `ubuntu-latest`
-with commit-pinned actions and read-only permissions to enforce `ruff check`,
-`ruff format --check`, `node --check` on `modules/visualization-frontend/*.js`,
-`tools/Check-MarkdownEncoding.py`, `pre-commit run --all-files`, and
-`tools/ci/Verify-Candidate.py` without waiting for the Windows build.
+with commit-pinned actions and read-only permissions to run `tools/ci` unit
+tests (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), validate
+`.github/workflows/*.yml` with `actionlint`, and run `pre-commit run --all-files`
+(enforcing file hygiene, `ruff check`, `ruff format --check`,
+`tools/Check-MarkdownEncoding.py`, `js-syntax-check` via `node --check` on
+first-party `.js`/`.mjs` files, and `tools/ci/Verify-Candidate.py`) without
+waiting for the Windows build.
 
 The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
