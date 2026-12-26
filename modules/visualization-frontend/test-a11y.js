@@ -77,6 +77,21 @@ assert.equal(mockA.attrs['aria-pressed'],'false');
 assert.equal(mockB.className,'active');
 assert.equal(mockB.attrs['aria-pressed'],'true');
 
+const mockAuto=new MockElement('button');
+const mock15=new MockElement('button');
+const mock24=new MockElement('button');
+mockAuto.dataset={eqScale:'auto'};
+mock15.dataset={eqScale:'15'};
+mock24.dataset={eqScale:'24'};
+syncToggleGroup([mockAuto,mock15,mock24],button=>button.dataset.eqScale==='auto');
+assert.equal(mockAuto.attrs['aria-pressed'],'true');
+assert.equal(mock15.attrs['aria-pressed'],'false');
+assert.equal(mock24.attrs['aria-pressed'],'false');
+syncToggleGroup([mockAuto,mock15,mock24],button=>button.dataset.eqScale==='15');
+assert.equal(mockAuto.attrs['aria-pressed'],'false');
+assert.equal(mock15.attrs['aria-pressed'],'true');
+assert.equal(mock24.attrs['aria-pressed'],'false');
+
 const realBtn=new ClassListElement();
 syncToggleButton(realBtn,true,'selected');
 assert.equal(realBtn.classList.contains('selected'),true);
