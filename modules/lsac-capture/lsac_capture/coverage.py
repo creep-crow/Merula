@@ -663,8 +663,16 @@ def serve(observer, port, closed_idle_seconds=60):
     html = Path(__file__).with_name("coverage.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
+        def local_host(self):
+            return self.headers.get("Host") in (
+                "127.0.0.1:" + str(self.server.server_port),
+                "localhost:" + str(self.server.server_port),
+            )
+
         def do_POST(self):
-            if self.headers.get("Origin") != "http://" + self.headers.get("Host", ""):
+            if not self.local_host() or self.headers.get(
+                "Origin"
+            ) != "http://" + self.headers.get("Host", ""):
                 self.send_error(403)
                 return
             if self.path not in ("/scan/start", "/scan/stop"):
@@ -683,11 +691,15 @@ def serve(observer, port, closed_idle_seconds=60):
                 status = 409
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
+            if not self.local_host():
+                self.send_error(403)
+                return
             if self.path == "/state.json":
                 body = json.dumps(observer.snapshot(), allow_nan=False).encode()
                 content_type = "application/json"
@@ -699,6 +711,7 @@ def serve(observer, port, closed_idle_seconds=60):
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
