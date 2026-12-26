@@ -1639,6 +1639,38 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         try putConfig(ctx, path[16..], body, stream);
     }
 }
+const web_worker_threads: u32 = 8;
+const web_max_active_connections: usize = 32;
+
+fn sendBusy(stream: std.net.Stream) void {
+    var io = SocketIO.init(stream, 50) catch return;
+    const body = "{\"error\":\"ServerBusy\"}";
+    io.writer().writeAll(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n" ++ body,
+    ) catch {};
+}
+
+fn handleConnection(ctx: Context, stream: std.net.Stream, active_connections: *std.atomic.Value(usize)) void {
+    defer _ = active_connections.fetchSub(1, .acq_rel);
+    defer stream.close();
+    handle(ctx, stream) catch |err| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, null)) catch {};
+    };
+    // An unread rejected body followed by closesocket can turn the reply
+    // into a TCP reset on Windows. Half-close and drain within fixed bounds.
+    _ = u.c.shutdown(@intFromPtr(stream.handle), u.c.SD_SEND);
+    var drain = SocketIO.init(stream, 100) catch return;
+    var discarded: usize = 0;
+    var discard: [4096]u8 = undefined;
+    while (discarded < 131072) {
+        const count = drain.read(&discard) catch break;
+        if (count == 0) break;
+        discarded += count;
+    }
+}
+
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     var process_token: c.HANDLE = null;
     if (c.OpenProcessToken(c.GetCurrentProcess(), c.TOKEN_QUERY, &process_token) == 0) return error.TokenUnavailable;
@@ -1662,6 +1694,10 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer if (process != null) {
         _ = c.CloseHandle(process);
     };
+    var active_connections = std.atomic.Value(usize).init(0);
+    var pool: std.Thread.Pool = undefined;
+    try pool.init(.{ .allocator = a, .n_jobs = web_worker_threads });
+    defer pool.deinit();
     const address = try std.net.Address.parseIp4("127.0.0.1", port);
     const bind_deadline = c.GetTickCount64() + 3000;
     var server = while (true) {
@@ -1683,22 +1719,16 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             _ = try SocketIO.waitReadable(server.stream, 50);
             continue;
         };
-        defer connection.stream.close();
-        handle(ctx, connection.stream) catch |err| {
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            sendValidationError(connection.stream, describeValidationError(arena.allocator(), "playback", err, null)) catch {};
-        };
-        // An unread rejected body followed by closesocket can turn the reply
-        // into a TCP reset on Windows. Half-close and drain within fixed bounds.
-        _ = u.c.shutdown(@intFromPtr(connection.stream.handle), u.c.SD_SEND);
-        var drain = SocketIO.init(connection.stream, 100) catch continue;
-        var discarded: usize = 0;
-        var discard: [4096]u8 = undefined;
-        while (discarded < 131072) {
-            const count = drain.read(&discard) catch break;
-            if (count == 0) break;
-            discarded += count;
+        if (active_connections.fetchAdd(1, .acq_rel) >= web_max_active_connections) {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            sendBusy(connection.stream);
+            connection.stream.close();
+            continue;
         }
+        pool.spawn(handleConnection, .{ ctx, connection.stream, &active_connections }) catch {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            sendBusy(connection.stream);
+            connection.stream.close();
+        };
     }
 }

@@ -662,6 +662,62 @@ try {
                 cli(home, "request", "--action", "exit")
                 host.wait(timeout=5)
 
+    def test_concurrent_backend_requests_and_stalled_telemetry_do_not_block(self):
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="zig-backend-concurrency-"
+        ) as temp:
+            home = Path(temp)
+            with socket.socket() as stalled_telemetry:
+                stalled_telemetry.bind(("127.0.0.1", 0))
+                stalled_telemetry.listen(4)
+                stalled_port = stalled_telemetry.getsockname()[1]
+                host = subprocess.Popen(
+                    [
+                        str(EXE),
+                        "serve",
+                        "--root",
+                        str(ROOT),
+                        "--home",
+                        temp,
+                        "--port",
+                        "0",
+                        "--telemetry-port",
+                        str(stalled_port),
+                        "--python",
+                        sys.executable,
+                    ],
+                    **FLAGS,
+                )
+                try:
+                    runtime = wait_for(
+                        lambda: json.loads((home / "runtime.json").read_text()), host
+                    )
+                    with socket.create_connection(
+                        ("127.0.0.1", runtime["port"]), timeout=2
+                    ) as held:
+                        held.sendall(
+                            b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        )
+                        time.sleep(0.05)
+                        for _ in range(5):
+                            started = time.monotonic()
+                            with urlopen(
+                                runtime["url"] + "/api/backend/status", timeout=2
+                            ) as reply:
+                                payload = json.load(reply)
+                            elapsed = time.monotonic() - started
+                            self.assertEqual(payload["sessionState"], "idle")
+                            self.assertEqual(payload["dataState"], "disconnected")
+                            self.assertLess(
+                                elapsed,
+                                0.1,
+                                f"GET /api/backend/status took {elapsed * 1000:.1f} ms while another connection was held",
+                            )
+                finally:
+                    exit_result = cli(home, "request", "--action", "exit")
+                    self.assertEqual(exit_result.returncode, 0, exit_result.stderr)
+                    self.assertEqual(host.wait(timeout=5), 0)
+
     def test_control_client_times_out_when_server_never_replies(self):
         with tempfile.TemporaryDirectory(
             dir=ROOT / "build", prefix="zig-client-timeout-"
