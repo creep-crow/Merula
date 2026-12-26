@@ -11,12 +11,14 @@ repository permissions.
 
 A fast Linux workflow (`.github/workflows/lint.yml`) runs on `ubuntu-latest`
 with commit-pinned actions and read-only permissions to run `tools/ci` unit
-tests (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), validate
-`.github/workflows/*.yml` with `actionlint`, and run `pre-commit run --all-files`
-(enforcing file hygiene, `ruff check`, `ruff format --check`,
-`tools/Check-MarkdownEncoding.py`, `js-syntax-check` via `node --check` on
-first-party `.js`/`.mjs` files, and `tools/ci/Verify-Candidate.py`) without
-waiting for the Windows build.
+tests (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), Croksor
+ABI export tests
+(`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
+validate `.github/workflows/*.yml` with `actionlint`, and run
+`pre-commit run --all-files` (enforcing file hygiene, `ruff check`,
+`ruff format --check`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check`
+via `node --check` on first-party `.js`/`.mjs` files, and
+`tools/ci/Verify-Candidate.py`) without waiting for the Windows build.
 
 The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
@@ -27,6 +29,14 @@ on the first-party Cargo manifests, `zig fmt --check` on
 `modules/zig-scheduler`, and PowerShell syntax checks on first-party `.ps1`
 scripts. Builds then use their prepared offline cache. Local equivalents for
 every CI check are documented in [AGENTS.md](../AGENTS.md).
+
+The Windows build and release jobs use `jsonschema==4.26.0` for the same
+playback fixtures tested by the scheduler. The Binaural suite runs offline
+renderer and profile tests. Core also reads the unstripped x64 Croksor DLL
+with LLVM to check the combined first-party render stack against 16 KiB.
+This static estimate includes the thread wrapper and render worker. It
+excludes OS, runtime and external FFT frames, ingress polling and the separate
+writer. See the [phase evidence](binaural/VALIDATION.md) for measured scope.
 
 The job builds the core product, MFT, PCM, browser backend and WASAPI, then
 FreeSurround 480/240. During `tools/Build-Product.ps1`, it executes the offline

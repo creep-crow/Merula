@@ -1,4 +1,4 @@
-# Merula Binaural Spatial Engine — Stitch Loop & Master Skill Guide
+# Merula Binaural Spatial Engine — Stitch Loops, Skills and sources
 
 > **Target Repository**: `creep-crow/Merula` (`Apache-2.0`, Repo ID `a5c30d0e-95e7-4ece-9cfa-15d305fdbbf1`)
 > **Dedicated Stitch Workspace**: `4d0ccbd6-7588-4d62-97b1-4ef01c1df141` (`displayName: "merula"`)
@@ -27,6 +27,28 @@ Merula's binaural autonomous research and auditing loops live in a **dedicated s
 
 All four project loops are scoped to **`creep-crow/Merula` only**, pinned to `autonomyLevel: "CREATE_SUGGESTIONS"`, grouped under `Binaural Spatial Engine` (`9975666b-e744-4b7b-8526-f13bd836d3de`), and governed by `merula-binaural-architecture`. One domain Loop is primary in each implementation phase. The integration Loop controls the gate and never becomes a second domain owner.
 
+### Associated skills and sources
+
+Each project Loop has two native associations in [Stitch Skills](https://stitch.google.com/loop/creep-crow/merula/skills). The shared `merula-binaural-architecture` skill applies to all four. Each dedicated skill applies to exactly one Loop. Follow a Loop link below to inspect its **Skills** tab.
+
+| Loop | Dedicated skill | Evidence to hand off |
+|---|---|---|
+| [Loop 1 · zpm0_WtiI6Y](https://stitch.google.com/loop/creep-crow/merula/loops/hybrid-binaural-spatial-rendering-localization-accuracy-for-creep-crowmerula-only?loopTab=skills) | `merula-binaural-spatial` | Scene, SOFA, spatial impulses and motion. T1–T5, T6 spatial and G1–G5. |
+| [Loop 2 · HqZTNO6vfrA](https://stitch.google.com/loop/creep-crow/merula/loops/dynamic-externalization-room-alignment-low-latency-head-tracking-for-creep-crowmerula?loopTab=skills) | `merula-binaural-room-tracking` | Modes, pose and room response. T6 tail, T8 mode switches, T9 handoff and G6–G8. |
+| [Loop 3 · RKawVBD_8hk](https://stitch.google.com/loop/creep-crow/merula/loops/hrtf-personalization-robust-hptf-calibration-binaural-ux-for-creep-crowmerula?loopTab=skills) | `merula-binaural-calibration-ux` | Profiles, calibration and accessibility. T7, T8 output, G5, G7 and G9. |
+| [Loop 4 · IVUmqCctgM0](https://stitch.google.com/loop/creep-crow/merula/loops/cross-layer-binaural-integration-and-phase-gate-readiness-for-creep-crowmerula-only?loopTab=skills) | `merula-binaural-phase-gates` | Phase exits, including T1–T9 and G1–G9 coverage, legacy paths and unresolved evidence. |
+
+[Context → Files](https://stitch.google.com/loop/creep-crow/merula/context?contextTab=files) contains a copy of each source. The Loop descriptions and skills identify both the Context records and repository paths. Compare the relevant sections at the reviewed revision and cite the copy used. Distinguish roadmap targets, measured results and missing evidence. Use the live associations for routing when an earlier guide snapshot differs.
+
+| Repository file | Stitch Context ID | Use |
+|---|---|---|
+| [RESEARCH-REPORT.md](./RESEARCH-REPORT.md) | `4ecdd623-00a0-4ceb-9bca-d3b687b22c5d` | Research evidence, licensing and unresolved claims |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | `ca54e6ac-d58b-4279-b16b-06829495afb1` | Signal path, G1–G9 and listening protocol |
+| [FOUNDATION-HANDOFF.md](./FOUNDATION-HANDOFF.md) | `89722972-420f-497b-b855-27381f978a64` | Phase exits, integration points and T1–T9 |
+| [STITCH-LOOP-GUIDE.md](./STITCH-LOOP-GUIDE.md) | `ce883690-0616-4c77-8b9e-08f15c52f274` | Ownership, associations and reporting |
+| [PHASE0-AUDIT-AND-SOTA-UPGRADE.md](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md) | `daa4aa9f-1b2f-4e18-b351-29a462003047` | Historical failures, §4 phase upgrades and §6 open questions |
+| [VALIDATION.md](./VALIDATION.md) | `4a781b0f-458c-4f05-a1e0-8f7b42046dbc` | Current build evidence and missing measurements |
+
 ### Summary Matrix
 
 | # | Loop ID | Phase role | Exclusive scope | Handoff |
@@ -36,170 +58,247 @@ All four project loops are scoped to **`creep-crow/Merula` only**, pinned to `au
 | **Loop 3** | `RKawVBD_8hk` | **Phase 3 primary** | L0/L1 HpTF, min-phase inversion, HRTF selection, user-facing `.sofa` profiles, 2-channel WASAPI/ASIO calibration, and Observatory diagnostics. | Handoff calibration schemas and fixtures, output compatibility, selection evidence, and accessibility results. Core SOFA parsing stays with Loop 1. |
 | **Loop 4** | `IVUmqCctgM0` | **All phase gates** | Cross-layer phase selection, handoff integrity, evidence completeness, compatibility, manifest, licensing, and release readiness. | Consumes the three domain reports and emits one `PASS`, `BLOCKED`, or `NOT READY` state per phase. |
 
-### Verbatim Loop Definitions (Live in Stitch)
+### Loop definitions
 
 #### Loop 1 — `zpm0_WtiI6Y`
-- **Resource Name**: `workspaces/4d0ccbd6-7588-4d62-97b1-4ef01c1df141/goals/zpm0_WtiI6Y`
-- **Autonomy Level**: `CREATE_SUGGESTIONS`
-- **Group ID**: `9975666b-e744-4b7b-8526-f13bd836d3de`
-- **Objective (Immutable)**:
-  > Hybrid Binaural Spatial Rendering & Localization Accuracy for creep-crow/Merula only. Preserve unquantized 3D object coordinates, low-frequency ITD, spectral DTF accuracy, and LFE isolation through hybrid direct-object and Ambisonic binaural rendering.
-- **Description**:
-  > Only creep-crow/Merula. Use skill merula-binaural-architecture. Operate as the primary owner only for Phase 1 and as a contract reviewer in Phases 0, 2, and 3. Phase 0 validates the renderer-agnostic SceneFrame and DecodedBlock contracts, raw [f64; 3] object and bed/LFE preservation, core SOFA metadata and Data.Delay parsing, HrtfProvider boundaries, and Path A/B offline fixtures. Phase 1 owns Path A discrete-object DTF and ITD, near-field DVF, SUpDEq/MC-TA spherical upsampling, Path B AmbiX MagLS/BiMagLS covariance decoding, coordinate conventions, and the strict LFE bypass. Phases 2 and 3 review only the spatial handoff and regression surface. Produce canonical handoff artifacts for Loop 2, Loop 3, and the integration gate: a validated SceneFrame contract, an HRTF/SOFA core report, an HOA convention report, and quantitative offline fixtures. Keep core SOFA parsing and DTF/ITD primitives here. Do not own room, BRIR, crossfeed, head-tracker transport, HpTF calibration, user-facing profile import, 2-channel UI, or CI implementation. Verify silently with exact sample rate, block size, tolerances, license provenance, and no hardware playback. Every suggestion must name the phase, symbol or path, input and output contract, expected and observed numbers, and next handoff. Deduplicate against existing insights before suggesting. Leave hot-loop optimization to nglBG4B3Nzw, CI/CD to iJjwPfunopU, security to MQx8vG4FG1E, and code health to 81nxX-ifaYY.
+
+- Immutable objective — Hybrid Binaural Spatial Rendering & Localization Accuracy for creep-crow/Merula only. Preserve unquantized 3D object coordinates, low-frequency ITD, spectral DTF accuracy, and LFE isolation through hybrid direct-object and Ambisonic binaural rendering.
+- Dedicated skill — `merula-binaural-spatial`
+
+Only creep-crow/Merula. Use merula-binaural-spatial with merula-binaural-architecture. Read docs/binaural/ and matching Context records (STITCH-LOOP-GUIDE.md ce883690-0616-4c77-8b9e-08f15c52f274, FOUNDATION-HANDOFF.md 89722972-420f-497b-b855-27381f978a64, RESEARCH-REPORT.md 4ecdd623-00a0-4ceb-9bca-d3b687b22c5d, ARCHITECTURE.md ca54e6ac-d58b-4279-b16b-06829495afb1, PHASE0-AUDIT-AND-SOTA-UPGRADE.md daa4aa9f-1b2f-4e18-b351-29a462003047, VALIDATION.md 4a781b0f-458c-4f05-a1e0-8f7b42046dbc). Audit §4.2, T1–T6, G1–G5. Own the dry A/B renderer, SOFA, fractional ITD, DVF, HOA, covariances and motion. Check 160 objects plus 17 beds in under 2 ms per 480 frames. Verify at the checked repository SHA and use VALIDATION.md for evidence. Respect phase dependencies. Review only consumed interfaces outside the active phase. Record commands, fixture, threshold, observed result, blockers and next owner. Deduplicate by root cause. Silent offline tests and suggestions only. Never play through hardware.
 
 #### Loop 2 — `HqZTNO6vfrA`
-- **Resource Name**: `workspaces/4d0ccbd6-7588-4d62-97b1-4ef01c1df141/goals/HqZTNO6vfrA`
-- **Autonomy Level**: `CREATE_SUGGESTIONS`
-- **Group ID**: `9975666b-e744-4b7b-8526-f13bd836d3de`
-- **Objective (Immutable)**:
-  > Dynamic Externalization, Room Alignment & Low-Latency Head Tracking for creep-crow/Merula only. Deliver credible out-of-head localization, real-room acoustic alignment, equal-loudness three-mode monitoring, and lock-free sub-20 ms head tracking without comb-filter coloration or double spatialization.
-- **Description**:
-  > Only creep-crow/Merula. Use skill merula-binaural-architecture. Operate as the primary owner only for Phase 2 and as a contract reviewer in Phases 0, 1, and 3. Phase 0 defines the room, mode-switch, loudness, and head-pose contracts and their deterministic fixtures. Phase 1 reviews only the direct-object and HOA handoff from Loop zpm0\_WtiI6Y. Phase 2 owns Path C externalization, Reference Crossfeed, Dynamic Hybrid Spatial and Measured Control Room BRIR mode behavior, real-room RDE alignment, physical SDN early reflections, FDN or Dark Velvet Noise late tail, the lock-free 400 Hz 3DoF/6DoF tracker transport, motion-to-sound latency, and Windows Sonic or Dolby Access double-spatialization detection. Phase 3 reviews only the contract consumed by the calibration and Observatory surfaces. Produce canonical handoff artifacts for Loop 3 and the integration gate: RoomProfile and mode contracts, HeadPoseSlot timing evidence, deterministic pose traces, EDC/IC(f) measurements, and loudness parity results. Keep core SOFA parsing, direct-object and HOA primitives in Loop zpm0\_WtiI6Y. Keep HpTF calibration, user-facing profile import, 2-channel UI, and head-pose diagnostics in Loop RKawVBD\_8hk. Verify silently with exact fixture parameters, zero audio-thread allocations or locks, no hardware playback, and explicit expected versus observed values. Every suggestion must name the phase, symbol or path, contract, next handoff, and blocker status. Deduplicate before suggesting. Leave hot-loop optimization to nglBG4B3Nzw, CI/CD to iJjwPfunopU, security to MQx8vG4FG1E, and code health to 81nxX-ifaYY.
+
+- Immutable objective — Dynamic Externalization, Room Alignment & Low-Latency Head Tracking for creep-crow/Merula only. Deliver credible out-of-head localization, real-room acoustic alignment, equal-loudness three-mode monitoring, and lock-free sub-20 ms head tracking without comb-filter coloration or double spatialization.
+- Dedicated skill — `merula-binaural-room-tracking`
+
+Only creep-crow/Merula. Use merula-binaural-room-tracking with merula-binaural-architecture. Read docs/binaural/ and matching Context records (STITCH-LOOP-GUIDE.md ce883690-0616-4c77-8b9e-08f15c52f274, FOUNDATION-HANDOFF.md 89722972-420f-497b-b855-27381f978a64, RESEARCH-REPORT.md 4ecdd623-00a0-4ceb-9bca-d3b687b22c5d, ARCHITECTURE.md ca54e6ac-d58b-4279-b16b-06829495afb1, PHASE0-AUDIT-AND-SOTA-UPGRADE.md daa4aa9f-1b2f-4e18-b351-29a462003047, VALIDATION.md 4a781b0f-458c-4f05-a1e0-8f7b42046dbc). Audit §4.3, T6/T8/T9, G6–G8. Own world-space DRR, six-wall SDN, 8–16 line FDN and DVN, 64/512/4096 BRIR, 400 Hz pose and endpoint checks. Require motion-to-sound below 15 ms. Verify at the checked repository SHA and use VALIDATION.md for evidence. Respect phase dependencies. Review only consumed interfaces outside the active phase. Record commands, fixture, threshold, observed result, blockers and next owner. Deduplicate by root cause. Silent offline tests and suggestions only. Never play through hardware.
 
 #### Loop 3 — `RKawVBD_8hk`
-- **Resource Name**: `workspaces/4d0ccbd6-7588-4d62-97b1-4ef01c1df141/goals/RKawVBD_8hk`
-- **Autonomy Level**: `CREATE_SUGGESTIONS`
-- **Group ID**: `9975666b-e744-4b7b-8526-f13bd836d3de`
-- **Objective (Immutable)**:
-  > HRTF Personalization, Robust HpTF Calibration & Binaural UX for creep-crow/Merula only. Deliver seating-robust minimum-phase headphone calibration, evidence-based multi-human HRTF personalization, open SOFA import, 2-channel WASAPI Exclusive and ASIO output calibration, and live WebGL2 binaural diagnostics.
-- **Description**:
-  > Only creep-crow/Merula. Use skill merula-binaural-architecture. Operate as the primary owner only for Phase 3 and as a contract reviewer in Phases 0, 1, and 2. Phase 0 defines and checks the 2-channel outputProcessing, calibration-state, and Observatory data contracts without weakening legacy renderer behavior. Phase 1 reviews the DTF-to-HpTF boundary and verifies that personalization cannot alter Loop zpm0\_WtiI6Y core spatial primitives. Phase 2 consumes the room, mode, and head-pose contracts from Loop HqZTNO6vfrA and verifies diagnostics without owning tracker transport. Phase 3 owns L0/L1 seating-robust HpTF calibration, minimum-phase zero-pre-echo inversion, multi-human Bayesian HRTF selection, user-facing .sofa profile import and validation, 2-channel WASAPI Exclusive and ASIO calibration, and Observatory WebGL2 ITD/ILD/IC/SE diagnostics. Core AES69 SOFA parsing remains in Loop zpm0\_WtiI6Y. Produce canonical handoff artifacts for the integration gate: calibration profile schemas, min-phase and boost-cap fixtures, selection evidence, outputProcessing compatibility results, and i18n/accessibility test results. Verify silently with exact fixture parameters, schema and ABI contracts, offline JS tests, no hardware playback, and explicit expected versus observed values. Every suggestion must name the phase, symbol or path, contract, next handoff, and blocker status. Deduplicate before suggesting. Leave generic UI to YJrLfbb2W0k, CI/CD to iJjwPfunopU, performance-only work to nglBG4B3Nzw, security to MQx8vG4FG1E, and code health to 81nxX-ifaYY.
+
+- Immutable objective — HRTF Personalization, Robust HpTF Calibration & Binaural UX for creep-crow/Merula only. Deliver seating-robust minimum-phase headphone calibration, evidence-based multi-human HRTF personalization, open SOFA import, 2-channel WASAPI Exclusive and ASIO output calibration, and live WebGL2 binaural diagnostics.
+- Dedicated skill — `merula-binaural-calibration-ux`
+
+Only creep-crow/Merula. Use merula-binaural-calibration-ux with merula-binaural-architecture. Read docs/binaural/ and matching Context records (STITCH-LOOP-GUIDE.md ce883690-0616-4c77-8b9e-08f15c52f274, FOUNDATION-HANDOFF.md 89722972-420f-497b-b855-27381f978a64, RESEARCH-REPORT.md 4ecdd623-00a0-4ceb-9bca-d3b687b22c5d, ARCHITECTURE.md ca54e6ac-d58b-4279-b16b-06829495afb1, PHASE0-AUDIT-AND-SOTA-UPGRADE.md daa4aa9f-1b2f-4e18-b351-29a462003047, VALIDATION.md 4a781b0f-458c-4f05-a1e0-8f7b42046dbc). Audit §4.4, T7–T8, G5/G7/G9. Own five-fit HpTF, 6–8 comparisons, 10 Hz Binaspect with −35 dBFS gating, stereo controls, EN/ZH accessibility and listening evidence. Verify at the checked repository SHA and use VALIDATION.md for evidence. Respect phase dependencies. Review only consumed interfaces outside the active phase. Record commands, fixture, threshold, observed result, blockers and next owner. Deduplicate by root cause. Silent offline tests and suggestions only. Never play through hardware.
 
 #### Loop 4 — `IVUmqCctgM0`
-- **Resource Name**: `workspaces/4d0ccbd6-7588-4d62-97b1-4ef01c1df141/goals/IVUmqCctgM0`
-- **Autonomy Level**: `CREATE_SUGGESTIONS`
-- **Group ID**: `9975666b-e744-4b7b-8526-f13bd836d3de`
-- **Objective (Immutable)**:
-  > Cross-Layer Binaural Integration and Phase-Gate Readiness for creep-crow/Merula only.
-- **Description**:
-  > Only creep-crow/Merula. Use skill merula-binaural-architecture. Own cross-layer phase gates, handoff integrity, and release readiness. This is a coordination and evidence loop, not an alternate DSP, UI, CI, security, performance, or code-health owner. Read RESEARCH-REPORT.md, ARCHITECTURE.md, FOUNDATION-HANDOFF.md, STITCH-LOOP-GUIDE.md, the current git revision, and active Stitch insights. Determine the active phase from the handoff roadmap and changed paths. For Phase 0, gate crate/API creation, SceneIngest and Backend::Binaural seams, schema and Zig scheduler wiring, frontend contracts, offline tests, backward compatibility, licensing, and the source manifest. For Phase 1, gate Loop zpm0\_WtiI6Y outputs and their consumers. For Phase 2, gate Loop HqZTNO6vfrA room, mode, head-tracker, latency, and output-processing handoffs. For Phase 3, gate Loop RKawVBD\_8hk calibration, profile, UX, accessibility, and diagnostics handoffs. At each gate require exact commands, fixture parameters, expected and observed values, changed paths, owner, blockers, and the next gate. Check that dependent-phase work is not proposed while an earlier hard exit gate is blocked. Check silent offline verification, zero audio-thread allocation or locks, Apache-2.0 provenance, legacy compatibility, docs encoding, and docs/core-source-manifest.json coverage. Deduplicate open, resolved, and dismissed insights. Report exactly one gate state per phase as PASS, BLOCKED, or NOT READY and suggest only the smallest next action. Leave domain details to zpm0\_WtiI6Y, HqZTNO6vfrA, and RKawVBD\_8hk, CI implementation to iJjwPfunopU, security to MQx8vG4FG1E, performance-only work to nglBG4B3Nzw, and code health to 81nxX-ifaYY.
 
-### Untouched Workspace Starter Loops (Coexisting in `4d0ccbd6-7588-4d62-97b1-4ef01c1df141`)
+- Immutable objective — Cross-Layer Binaural Integration and Phase-Gate Readiness for creep-crow/Merula only.
+- Dedicated skill — `merula-binaural-phase-gates`
 
-| Loop ID | Template | Title | Handoff Role |
-|---|---|---|---|
-| `iJjwPfunopU` | `cicd-best-practices` | Strengthen CI/CD Best Practices | CI workflows, pre-commit hooks, release artifacts |
-| `YJrLfbb2W0k` | `product-excellence` | Maintain Product Excellence | General non-binaural UI/UX polish & product ergonomics |
-| `MQx8vG4FG1E` | `security-hardening` | Harden Application Security | Supply chain, secrets, untrusted input/parser hardening |
-| `nglBG4B3Nzw` | `performance-optimization` | Optimize System Performance | Pure hot-path SIMD/allocation/latency micro-optimization |
-| `81nxX-ifaYY` | `code-health` | Improve Code Health | Dead code removal, deduplication, API deprecation |
+Only creep-crow/Merula. Use merula-binaural-phase-gates with merula-binaural-architecture. Read docs/binaural/ and matching Context records (STITCH-LOOP-GUIDE.md ce883690-0616-4c77-8b9e-08f15c52f274, FOUNDATION-HANDOFF.md 89722972-420f-497b-b855-27381f978a64, RESEARCH-REPORT.md 4ecdd623-00a0-4ceb-9bca-d3b687b22c5d, ARCHITECTURE.md ca54e6ac-d58b-4279-b16b-06829495afb1, PHASE0-AUDIT-AND-SOTA-UPGRADE.md daa4aa9f-1b2f-4e18-b351-29a462003047, VALIDATION.md 4a781b0f-458c-4f05-a1e0-8f7b42046dbc). Audit §§4.1, 4.5 and 6. Own P0 and all exits. Check ABI, 17 beds, PCM, finite state, hot stack below 16 KiB, reload failures, profile handles, stereo validation, legacy paths, rights, lint, suite All and manifest. Verify at the checked repository SHA and use VALIDATION.md for evidence. Respect phase dependencies. Review only consumed interfaces outside the active phase. Record commands, fixture, threshold, observed result, blockers and next owner. Deduplicate by root cause. Silent offline tests and suggestions only. Never play through hardware.
 
----
+The other workspace Loops retain their original settings. The four project Loops share the workspace, group and autonomy level listed above.
 
-## 3. Master Workspace Skill (`merula-binaural-architecture`)
+## 3. Workspace skills
 
-- **Resource Name**: `workspaces/4d0ccbd6-7588-4d62-97b1-4ef01c1df141/skills/merula-binaural-architecture`
-- **Status**: Custom (`isSystemDefault: false`, `isReadOnly: false`)
-- **Description**: `Authoritative architecture, psychoacoustic invariants, Apache-2.0 licensing redlines, codebase seams, phase gates, handoff contracts, and offline verification rules for the four Merula Binaural Loops in creep-crow/Merula.`
+The following blocks mirror the shared skill and four dedicated skills. Use each heading as the skill ID. Compare the text after normalizing LF and surrounding blank lines.
 
-### Verbatim Live Skill Content
+### `merula-binaural-architecture`
+
+Use for the four creep-crow/Merula binaural Loops. Compare all six sources, select the dedicated skill, and check phased DSP, licensing and silent offline evidence.
 
 ````markdown
-# Merula Next-Generation Binaural Spatial Audio Architecture
+# Merula binaural architecture and gates
 
-Apply this skill **only** to the four Merula Binaural Spatial Engine Loops in `creep-crow/Merula` (workspace `4d0ccbd6-7588-4d62-97b1-4ef01c1df141`, priority group `9975666b-e744-4b7b-8526-f13bd836d3de`). If none of those four loops is active, skip this skill.
+Apply to the four project Loops in the Binaural Spatial Engine group only. Keep their immutable objectives and CREATE_SUGGESTIONS scope. The integration reviewer checks the phase exits. The domain reviewer owns the corresponding signal path.
 
-## 1. Loop Ownership, Phase Roles & Non-Overlapping Handoff Matrix
+## Sources and scope
 
-The four project loops share one active phase from `FOUNDATION-HANDOFF.md`. One domain loop is primary in each implementation phase. The other domain loops review only consumed contracts. The integration loop decides gates and never implements DSP, UI, CI, security, performance, or code-health changes.
+Read the following six Context records, compare the repository files at the checked SHA and cite the relevant sections. Audit §4.1–4.5 assigns the work and §6 records open questions. Architecture §§2–8 sets the current gates. Handoff §§1–5 maps the interfaces, T1–T9 and commands. The research report is background and the audit describes a historical checkout. Read VALIDATION.md as evidence for the identified build only. A stale or conflicting source needs a new measurement.
 
-| Loop ID | Primary phase | Exclusive ownership | Handoff |
-|---|---|---|---|
-| `zpm0_WtiI6Y` | P1 | `SceneIngest` and `SceneFrame` fidelity, core AES69 SOFA and `Data.Delay`, Path A DTF/ITD and DVF, Path B AmbiX MagLS/BiMagLS, coordinates, and LFE bypass. | `SceneFrame`, HRTF/SOFA report, HOA report, and offline fixtures. |
-| `HqZTNO6vfrA` | P2 | Path C, Crossfeed, three modes, RDE, SDN, FDN/DVN, 400 Hz head tracking, latency, and OS double-spatialization detection. | `RoomProfile`, mode/loudness contracts, pose timing, traces, and EDC/IC(f). |
-| `RKawVBD_8hk` | P3 | L0/L1 HpTF, min-phase inversion, HRTF selection, user-facing `.sofa` profiles, 2-channel WASAPI/ASIO calibration, and Observatory diagnostics. | Calibration schemas and fixtures, output compatibility, selection evidence, and accessibility results. Core SOFA parsing stays with `zpm0_WtiI6Y`. |
-| `IVUmqCctgM0` | All gates | Phase selection, handoff integrity, evidence completeness, compatibility, manifest, licensing, and release readiness. | One `PASS`, `BLOCKED`, or `NOT READY` state per phase and the smallest next action. |
+- `docs/binaural/STITCH-LOOP-GUIDE.md` — Context `ce883690-0616-4c77-8b9e-08f15c52f274`
+- `docs/binaural/FOUNDATION-HANDOFF.md` — Context `89722972-420f-497b-b855-27381f978a64`
+- `docs/binaural/RESEARCH-REPORT.md` — Context `4ecdd623-00a0-4ceb-9bca-d3b687b22c5d`
+- `docs/binaural/ARCHITECTURE.md` — Context `ca54e6ac-d58b-4279-b16b-06829495afb1`
+- `docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md` — Context `daa4aa9f-1b2f-4e18-b351-29a462003047`
+- `docs/binaural/VALIDATION.md` — Context `4a781b0f-458c-4f05-a1e0-8f7b42046dbc`
 
-### 1.1 Phase-Gated Development Workflow
+Work only in `creep-crow/Merula`, use silent offline tests, and issue suggestions only. Never play audio, deploy builds or change devices, services or defaults. Review the earliest unverified exit first. Outside your active phase, check interfaces and regressions only. When asked to audit a P1 candidate after P0, verify P1 and its handoff even when release-only listening evidence is pending. Do not advance a blocked predecessor.
 
-1. **Select one phase.** The integration loop reads the roadmap and changed paths. Work outside the active phase is review-only. Unknown phase means `NOT READY` with Phase 0 as the next gate.
-2. **P0 Foundation.** All domain loops review public contracts and fixtures. The gate checks crate/API, `SceneIngest`, `Backend::Binaural`, schema/Zig/frontend wiring, legacy compatibility, licensing, manifest coverage, and the offline suite.
-3. **P1 Core spatial.** Loop `zpm0_WtiI6Y` is primary. The gate requires ITD, DTF, HOA, SOFA, trajectory, and LFE evidence before P2 work advances.
-4. **P2 Externalization.** Loop `HqZTNO6vfrA` is primary. The gate requires EDC, IC(f), non-diotic reflections, loudness, latency, and zero audio-thread lock/allocation evidence before P3 work advances.
-5. **P3 Personalization and UX.** Loop `RKawVBD_8hk` is primary. The gate requires min-phase, boost-cap, profile schema, 2-channel output, accessibility, and diagnostics evidence.
-6. **Release close.** The integration loop rechecks all hard exits and records revision and commands. A blocked gate permits interface review only, not dependent feature proposals.
+## Shared checks
 
-Every handoff names producer, consumer, schema or symbol, fixture, command, expected result, observed result, and blocker status. Domain loops suggest only within their ownership. The integration loop suggests only the smallest cross-layer action needed for the next gate.
+Compare test results with an independent oracle. Record the revision, owner, affected files and symbols, command, fixture, input and output contract, rate, channel order, block size, seed, tolerance, observed value and next handoff. State whether a result is measured, simulated or missing. Separate reproducible failures from listening claims. Search existing open, resolved and dismissed insights by root cause. Do not duplicate earlier diagnoses or treat future plans as current defects.
 
-## 2. Flagship 3-Mode Product Mission & Why Merula Surpasses Existing Systems
+## Owners
 
-Merula targets an **all-round flagship Windows spatial binaural engine** with **instant `ITU-R BS.1770-5` loudness-matched 3-mode A/B switching**:
-1. **Mode 1 — Reference Crossfeed**: CanOpener-grade zero-room-IR transparent crossfeed for zero-coloration stereo/mastering checks.
-2. **Mode 2 — Dynamic Hybrid Spatial**: Unquantized 160-object Windows 3D spatial stream (games, Dolby Atmos media via MFT, upmixed PCM) rendered through Hybrid Path A (direct foreground objects) + Path B (3OA/4OA MagLS/BiMagLS bed/overflow) + Path C (physical SDN/FDN room aligned to listener room RDE) + 400 Hz 3DoF/6DoF head tracking.
-3. **Mode 3 — Measured BRIR Control Room**: Impulcifer / Smyth A16-grade personal control-room BRIR WAV / `SingleRoomMIMOSRIR` SOFA 2.1 playback with optional head-tracking and seating-robust minimum-phase HpTF calibration.
+- `zpm0_WtiI6Y` → `merula-binaural-spatial`. Audit §4.2, T1–T6, G1–G5. Own the dry A/B renderer, SOFA, fractional ITD, DVF, HOA, covariances and motion. Check 160 objects plus 17 beds in under 2 ms per 480 frames.
+- `HqZTNO6vfrA` → `merula-binaural-room-tracking`. Audit §4.3, T6/T8/T9, G6–G8. Own world-space DRR, six-wall SDN, 8–16 line FDN and DVN, 64/512/4096 BRIR, 400 Hz pose and endpoint checks. Require motion-to-sound below 15 ms.
+- `RKawVBD_8hk` → `merula-binaural-calibration-ux`. Audit §4.4, T7–T8, G5/G7/G9. Own five-fit HpTF, 6–8 comparisons, 10 Hz Binaspect with −35 dBFS gating, stereo controls, EN/ZH accessibility and listening evidence.
+- `IVUmqCctgM0` → `merula-binaural-phase-gates`. Audit §§4.1, 4.5 and 6. Own P0 and all exits. Check ABI, 17 beds, PCM, finite state, hot stack below 16 KiB, reload failures, profile handles, stereo validation, legacy paths, rights, lint, suite All and manifest.
 
-### Concrete Deficiencies Surpassed Across All Four Market Camps
-- **OS/Platform Closed Loops (Apple Spatial Audio, Windows Spatial Sound / Dolby Access, Sony 360VME)**: Apple locks out Windows, `.sofa`, and third-party headphones and risks iOS double-spatialization; Dolby Access consumer PHRTF shut down 2025-07-01 and SoundID Tools is authoring-only; Windows Spatial Sound renders only an ideal sphere (no distance/occlusion/reflections) and traditional APOs (SFX/MFX/EFX) cannot see raw 3D object coordinates; Sony 360VME locks 5 Sony headphone models behind dual fees and warns of static-listening motion sickness. **Merula captures raw 160-object `[f64; 3]` streams before speaker collapse and stays 100% open and offline.**
-- **Commercial Virtual Monitoring (Smyth A16, Genelec Aural ID, dearVR, Waves Nx, Slate VSX, Sonarworks VM, APL Virtuoso, CanOpener)**: Dear Reality is discontinued/frozen (License Manager retired 2025-07-31); Sonarworks VM requires always-on internet; Genelec Aural ID lacks a DAW plugin and delayed Windows virtual audio; Slate VSX requires proprietary headphones; DAW master-bus plugins risk printing binaural processing into renders and never receive OS 3D objects. **Merula runs system-wide at WASAPI Exclusive `2.67 ms` / ASIO 2ch with zero cloud DRM and full open `.sofa`/BRIR interop.**
-- **Windows Open-Source BRIR Chain (HeSuVi, Impulcifer, Equalizer APO)**: Trapped in static 7.1 speaker grids with fragile APO hooks, zero height/object metadata, and no head tracking (images collapse on head turn). **Merula keeps Impulcifer BRIR compatibility while elevating native 3D objects + 400 Hz tracking.**
-- **Open-Source SDKs & Built-in `aom-roar` OBR**: Merula's pinned `aom-roar` (`b3051102`, upstream `v1.2.1`) `ObrImpl` has **no discrete object HRIR bypass** (forces every `ChannelBased` and `ObjectBased` input into fixed 3OA, hitting the `1.87 kHz` aliasing wall), **no `.sofa` loader or personalization** (3 hardcoded KU100 Rice-compressed profiles), **no dynamic room/SDN/FDN/RDE**, **no near-field DVF** (only omni collapse at `d < 0.1`), **no HpTF**, and **no 6DoF**. Treat `aom-roar` OBR strictly as an optional baseline reference, never the target ceiling.
+## Contracts that survive every phase
 
-## 3. Hard Mathematical, Psychoacoustic & Real-Time Invariants
+- At P0 keep raw Windows XYZ, preserve source leases, generations, gain applied once, 17 native bed identities plus distinct PCM metadata, input telemetry and strict LFE bypass. Separate the stereo output from a 7.1.4 input preset. Keep speaker paths, LSAC, compact mode, WASAPI and ASIO usable. Require same-handle file checks, all-or-nothing reload on failure, no hot-path allocation, deallocation, wait or I/O, static hot chain below 16 KiB and cross-layer negative tests.
+- At P1 require real, labelled SOFA axes, normalized receiver order, scaled delays, solid-angle DTF, regularized SUpDEq/MCA, continuous fractional ITD and a first-order near-field shelf. Keep direct objects separate from real 16/25-channel AmbiX beds and overflow. Check order-aware MagLS-PC and ear-aligned BiMagLS, Hermitian covariance and signed real DC/Nyquist. Never collapse spatial bass. Require ≥50 ms hysteresis, 32–64 ms migration, <0.05 sample alignment, G1–G5 and <2 ms single-core for 160+17 at 48 kHz / 480 frames.
+- At P2 require complementary M/S, three equal-loudness monitoring modes, six-wall physical reflections, 8–16 line FDN/DVN, multichannel 64/512/4096 NUPOLS, sub-block 400 Hz pose integration, Win11 endpoint detection, G6–G8 and measured motion-to-sound <15 ms.
+- At P3 require seating-robust minimum-phase HpTF, calibrated stereo output, licensed human profiles, six to eight Bayesian comparisons, −35 dBFS Binaspect gating, 10 Hz pose and sound-field displays, bilingual accessibility, G5/G7/G9 and listening evidence.
+- Require per-file licensing and provenance for every data asset and dependency. Old SADIE mirrors may be non-commercial. Keep NC, SA, unresolved SONICOM copies, GPL or EUPL code outside the Apache-2.0 core. Do not use AOM OBR as the production renderer. Keep neural inference offline. Respect the vendored exclusions and .patch files in AGENTS.md.
+- Keep CI implementation, generic security, speed-only or unrelated code-health work with the relevant workspace reviewers. For each phase report one of PASS, BLOCKED or NOT READY. PASS requires evidence for every applicable exit and its predecessors. BLOCKED needs a reproduced failed exit. NOT READY covers missing evidence. Distinguish engineering gate results and release conditions.
+````
 
-1. **Spatial Aliasing Ceiling**: Order-$N$ HOA aliases above $f_{\text{alias}} = N \cdot 624\text{ Hz}$ (`3OA = 1872 Hz`, `4OA = 2496 Hz`). Keep top-$K$ dynamic, foreground, near-field, dialogue, and transient objects on **Path A (discrete HRIR/ITD)**; route beds and diffuse/overflow far-field objects to **Path B (3OA/4OA AmbiX MagLS/BiMagLS + diffuse-field covariance constraint)** for an $O((N+1)^2)$ CPU cap.
-2. **SH Convention & Coordinate Discipline**: Standardize internally on **AmbiX (`ACN` + `SN3D`)**, azimuth `0 deg` front, `+left` (CCW), elevation `+up`. Enforce explicit $c_{nm}^{\text{N3D}} = \sqrt{2n+1}\,c_{nm}^{\text{SN3D}}$ at any MPEG-H / N3D boundary; never silently mix `SN3D`, `N3D`, or `FuMa`. Preserve raw `ISpatialAudioClient` `[f64; 3]` radius and negative height in `SceneIngest` before mapping to listener coordinates with verified `z-x-y` quaternion rotation.
-3. **Low-Frequency Fine-Structure ITD Down to `31.5 Hz`**: Per `Năstasă (2022)` (`acoustics-kb ID=187`), binaural headphone listeners reliably localize 1-octave pink noise down to `31.5 Hz` via fine-structure ITD/IPD (`MAITD ≈ 50-77 µs`, `MAA <= 10 deg`). **Never mono-sum spatialized objects or HOA below `120-200 Hz`.** Target **`< 20 µs` ITD precision across `31.5-1500 Hz`** using decoupled minimum-phase HRIR + head-width scalable Kuhn/Aaronson-Hartmann ITD with Lagrange/Thiran/Farrow fractional delay.
-4. **Zero-Comb Motion & Spherical Upsampling**: Factor $H(\Omega,\omega) \approx H_{\min}(\Omega,\omega)\,e^{-j\omega\tau(\Omega)}$ before spherical barycentric/SH interpolation so moving trajectories never produce HF comb notches or zipper artifacts. Upsample sparse HRTF grids offline/at load via **SUpDEq / MC-TA** (or one-step Tikhonov/TSVD regularization on open bottom-cone grids to prevent `cond(Y) ~ 1e5` blow-up). For `d < 1.0 m`, apply Spagnol (2017) low-order parametric DVF biquads to synthesize near-field ILD enhancement without corrupting ITD.
-5. **Strict LFE Non-Spatial Bypass**: Discrete `.1` LFE carries zero directional HRIR/BRIR/SDN/FDN processing and weight `G_LFE = 0` in `ITU-R BS.1770-5` loudness calculation (side surrounds `60-120 deg, |el| < 30 deg` use `G_i = 1.41`; rear surrounds and heights `|el| >= 30 deg` use `G_i = 1.00`).
-6. **Externalization Physics (Path C 3-Track Split)**:
-   - **Direct track**: Preserve `>= 1 ERB` spectral detail (`Hassager et al. 2016`) and apply spherical frontal attenuation (`arXiv:2612.06005`) to protect frontal dialogue DRR.
-   - **Early reflections (`0-50 ms`)**: Object/virtual-speaker-driven 1st-order physical **SDN** (De Sena 2015) generating **binaural, non-diotic** short-term ILD/IC fluctuations (`Best et al. 2020`; `Catic et al. 2015` — essential for `0 deg` frontal externalization).
-   - **Late diffuse tail (`> 30-60 ms` small-room mixing time, `Neidhardt et al. 2022`)**: 4-8 delay-line colorless optimized FDN (Dal Santo 2025) or Dark Velvet Noise (Fagerström 2024) matching natural diffuse-field interaural coherence $\mathrm{IC}(f) \approx \mathrm{sinc}(2\pi f d_{\text{ear}}/c)$ with seamless Schroeder EDC across $t_m$ and real-room RDE alignment (`Werner 2016`).
-7. **Orthogonal DTF & Seating-Robust Minimum-Phase HpTF**:
-   - All engine HRTFs MUST be diffuse-field equalized (**`DTF = HRTF / CTF`**) to prevent `2-4 kHz` double-filtering coloration.
-   - Recognize **ITU-T Type 4.3 (`B&K 5128`) vs Type 3.3 (`GRAS 45CA/711`)** impedance divergence (up to `10 dB < 100 Hz`, `30 dB > 6 kHz`, `Olive 2024`/`Olive & Clark 2025`). Pure DF ranks dead last (`17.96` vs Harman `65.69`), while `28%` of listeners prefer **`DFMod`** (`5128 DF + 6.4 dB @125 Hz - 1.4 dB @2.5 kHz`), so always expose bass/treble shelf trim.
-   - **L0 calibration**: AutoEq (MIT) profiles with **`<= 6 dB` boost cap**, **`> 10 kHz` heavy smoothing** (seating variance reaches `10-15 dB`), plus 1-8 kHz perceptual ear-canal/L-R sweep.
-   - **L1 calibration (in-ear mics)**: Average **5 reseatings per ear**, compute `mu + k*sigma` upper-envelope + **`1/2`-oct smoothing** + high-shelf regularized **minimum-phase** inverse FIR (Hilbert FFT `>= 8x` window, **strictly zero pre-echo**, `DRC ID=5`).
-8. **AES69-2022 SOFA 2.1 Completeness**: Parse `Conventions` (`SimpleFreeFieldHRIR`, `MultiSpeakerBRIR`, `SingleRoomMIMOSRIR`), `SourcePosition:Type` (`spherical` vs `cartesian`), `ListenerView`/`ListenerUp`, `Data.SamplingRate` (true resampling + proportional delay scaling), and **`Data.Delay`** (`[I,R]` or `[M,R]` in samples — omitting breaks ITD).
-9. **Output Headroom & Real-Time Audio Safety**: Enforce **`4x` oversampled True Peak `<= -1.0 dBTP`**, `BS.1770-5` loudness parity across all 3 monitoring modes, `< 10-20 ms` motion-to-sound head-tracking latency, and **strictly zero heap allocations, mutex locks, syscalls, or file/network I/O on the audio callback thread** (all SOFA/BRIR/EQ/FIR reloads happen off-thread and swap via lock-free atomic handles with smooth crossfade).
+### `merula-binaural-spatial`
 
-## 4. Explicit Anti-Patterns, Debunked Dead-Ends & Apache-2.0 Licensing Redlines
+Use only for creep-crow/Merula Loop zpm0_WtiI6Y — Hybrid Binaural Spatial Rendering & Localization Accuracy, including SceneIngest, SOFA, Path A/B and LFE. Read the six Merula documents in Context before checking evidence.
 
-- **FORBIDDEN — Consumer Smartphone Photogrammetry -> BEM HRTF**: Falsified in double-blind localization tests (`Pirard, Picinali & Poole 2026`, `arXiv:2603.24104` & `arXiv:2606.30114`): 72-photo Apple Object Capture meshes corrupt pinna concha/helix notches (`1.65 mm` landmark error shifts 1st notch `2.6%`), yielding median-plane elevation correlation $r \to 0$ — **worse than a random unfamiliar human HRTF ($r = 0.325$)**.
-- **FORBIDDEN — KEMAR as Golden Default HRTF**: Same 2026 trials showed KEMAR median-plane elevation correlation $r = 0.039$ ($p = 1$, near-chance), losing to random human HRTFs. Use **multi-human SADIE II (`H3-H20`, Apache-2.0) + 2-minute Bayesian A/B selection** instead.
-- **FORBIDDEN — Unregularized Direct HpTF Inversion or Excess-Phase Inversion**: Inverting deep seating-dependent HF notches creates harsh peaks; inverting excess-phase produces audible transient **pre-echo**. Always use regularized minimum-phase inversion.
-- **FORBIDDEN — Collapsing Foreground Objects to 3OA HOA or 7.1.4 Grid**: Never route native dynamic objects through `Backend::Lsac` (7.1.4 static FIR) or `aom-roar` 3OA-only OBR.
-- **FORBIDDEN — Real-Time Neural Inference on Audio Callback**: Neural upsamplers like SPARO (`arXiv:2610.20400`) belong strictly in offline/load-time sparse-grid baking into compact LUT/IIR tables, never in real-time audio blocks.
-- **FORBIDDEN — Unverified Preprint Contradiction Claims**: Do not cite `arXiv:2612.06005v1` prose claiming a stimulus preferred 3OA over 7OA (contradicts its own §5.1 data showing Drama preferred 7OA at `79%`, $p = .03$).
-- **STRICT APACHE-2.0 LICENSING REDLINES**:
-  - **ALLOWED default/bundled**: `SADIE II v2-2` (**Apache-2.0** — primary default), `HUTUBS` (**CC BY 4.0** with attribution), `AutoEq` (**MIT**), pure Rust crates (`rustfft = "=6.4.1"`, `realfft = "=3.5.1"`, `sofar`, `fft-convolver`, `rubato`, `pulp`), `VISR` (**ISC**), `SAF` core (**ISC** only — **NEVER** enable `saf_tracker`/`saf_hades` GPLv2 or FFTW).
-  - **OPTIONAL user external load only (NEVER bundle in repo/release)**: `SONICOM Extended` (**UNRESOLVED CONFLICT**: `arXiv:2507.05053v2` claims MIT while `ecosystem.sonicom.eu` #3/#17/#20/#94 state `All rights reserved` — **DO NOT BUNDLE**), `ARI` (`CC BY-SA 4.0`), `CIPIC` (custom UC Regents), `KU100 TH Köln` mirror conflicts (use SADIE II D1 Apache-2.0 instead).
-  - **STRICTLY FORBIDDEN to bundle/link/vendor in Apache-2.0 core**: `FABIAN` (`CC BY-NC-SA 4.0`), `SPARTA` / `IEM` / `SAM` (`GPL-3.0`), `Mesh2HRTF` (`EUPL v1.2`).
+````markdown
+# Merula P1 | Spatial rendering and localization
 
-## 5. Exact Merula Codebase Extension Seams & Guardrails
+Use only for `creep-crow/Merula` Loop `zpm0_WtiI6Y` with `merula-binaural-architecture`. Lead Phase 1. In Phase 0 check SceneIngest, raw XYZ, beds and LFE. Verify SOFA Data.Delay, DTF, ITD, near-field DVF, moving objects and AmbiX A/B routing. Hand off spatial fixtures to Loops 2 and 3.
 
-- **New Core Crate**: `modules/binaural-renderer` (`nsp-binaural`, pure Apache-2.0 Rust Edition 2024, pinned toolchain `1.97.1-x86_64-pc-windows-gnullvm`).
-- **Croksor Integration (`modules/croksor`)**:
-  - Extract renderer-agnostic `SceneIngest` / `DecodedBlock` from `modules/croksor/src/packet.rs` (preserving raw `[f64; 3]` objects, `CompactStorage` slots, discontinuity lease flags, 12-ch/17-ch beds, and `NSPO` object telemetry).
-  - Wire first-class `Backend::Binaural(BinauralEngine)` in `modules/croksor/src/render/backend.rs` outputting 2.0 stereo into preallocated `output_pool::Block` and existing `output_processing::Processor` (`EqState` SoA biquads, 65,536-tap zero-latency UPOLS `ConvolverBank` in `src/dsp/convolution.rs`, 4x true-peak limiter, `TestSignalGenerator`, `Loudness`).
-  - Register any new C ABI exports in `modules/croksor/abi-exports.json` (verified by `test_abi_exports.py`).
-- **Schema & Scheduler (`contracts/output-layouts.json`, `modules/zig-scheduler`)**:
-  - Support `binaural` renderer/config parallel to legacy `lsac` without breaking existing `roar`, `lira`, or `lsac` contracts.
-  - Lift `outputProcessing` `minItems: 8` -> `2` in `playback.schema.json` + `desktop_playback.zig` / `output_processing.zig` so 2-ch stereo EQ & UPOLS FIR work across **both WASAPI Exclusive (`2.67 ms` / 128f @ 48 kHz) and ASIO 2ch**.
-- **Frontend & Observatory (`modules/visualization-frontend`)**:
-  - `configuration.js` (lift `outputBackend !== 'wasapi'` convolution gate at L2116; add `binaural` renderer alongside `['roar', 'lira']` at L2089; preserve live vs structural classification in `configuration-model.js` and EN/ZH keys in `i18n-messages.js`).
-  - Observatory (`index.html`, `app.js`, `listener-follow.js`, `view-camera.js`): show active binaural mode/HRTF/room/tracker state in `#signalPath`, feed live head-pose into WebGL2 viewport, render 2-ch meters and Binaspect-style ITD/ILD/IC/SE diagnostics.
-- **Repository Hygiene & CI Guardrails**:
-  - Reference specs live in `docs/binaural/` (`RESEARCH-REPORT.md`, `ARCHITECTURE.md`, `FOUNDATION-HANDOFF.md`, `STITCH-LOOP-GUIDE.md`).
-  - Never modify vendored exclusions (`modules/inferno-windows/`, `modules/media-foundation/decoder/vendor/`, `modules/audio-backends/third_party/`, `modules/freesurround/vendor/`) or strip `.patch` formatting.
-  - Any added/modified tracked file MUST update LF-normalized SHA-256 hashes in `docs/core-source-manifest.json` (`python tools/ci/Verify-Candidate.py`) and pass `python tools/Check-MarkdownEncoding.py .`, `Lint-Windows.ps1`, and `Test-Candidate.ps1`.
+## Sources and scope
 
-## 6. Verification & Stitch Reporting Discipline
+Read the following six Context records, compare the repository files at the checked SHA and cite the relevant sections. Audit §4.1–4.5 assigns the work and §6 records open questions. Architecture §§2–8 sets the current gates. Handoff §§1–5 maps the interfaces, T1–T9 and commands. The research report is background and the audit describes a historical checkout. Read VALIDATION.md as evidence for the identified build only. A stale or conflicting source needs a new measurement.
 
-Every loop report starts with `phase`, `owner`, `changed_paths`, `handoffs`, `commands`, `expected`, `observed`, `blockers`, and `next_gate`. Use one gate state per phase: `PASS`, `BLOCKED`, or `NOT READY`. Do not report downstream work as ready while an earlier hard exit is blocked.
+- `docs/binaural/STITCH-LOOP-GUIDE.md` — Context `ce883690-0616-4c77-8b9e-08f15c52f274`
+- `docs/binaural/FOUNDATION-HANDOFF.md` — Context `89722972-420f-497b-b855-27381f978a64`
+- `docs/binaural/RESEARCH-REPORT.md` — Context `4ecdd623-00a0-4ceb-9bca-d3b687b22c5d`
+- `docs/binaural/ARCHITECTURE.md` — Context `ca54e6ac-d58b-4279-b16b-06829495afb1`
+- `docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md` — Context `daa4aa9f-1b2f-4e18-b351-29a462003047`
+- `docs/binaural/VALIDATION.md` — Context `4a781b0f-458c-4f05-a1e0-8f7b42046dbc`
 
-- **Silent Offline Harnesses ONLY**: Execute all DSP checks via silent offline render harnesses (`cargo test`, offline Croksor/binaural fixtures, deterministic synthetic pose traces, offline Node/JS tests). **NEVER play test signals through physical speakers or headphones, and NEVER alter Windows audio device defaults, drivers, or services.**
-- **Mandatory Quantitative Regression Gates**:
-  1. **Staggered Signed Impulses**: Excite every active object/bed/HOA slot with signed, time-staggered impulses; verify partitioned convolution vs direct FIR error `< -110 dB`, zero NaN/Inf/DC offset, and strictly zero LFE directional leakage.
-  2. **ITD / Spectral / Motion Checks**: `31.5-1500 Hz` ITD error `< 20 µs` (no LF mono-summing); stationary & moving trajectory sweeps free of HF comb-filter notches and zipper discontinuities; `DTF` diffuse-field flatness checked across `2-4 kHz` (no double-filtering bump); `ACN/SN3D <-> N3D` round-trip exact within float tolerance.
-  3. **Room / Externalization / Head-Tracking Checks**: Early reflections non-diotic (`0-50 ms`); late tail matches `IC(f) ≈ sinc(2*pi*f*d_ear/c)` above `500-700 Hz`; seamless Schroeder EDC across `30-60 ms` mixing time; deterministic pose-trace quaternion updates with zero audio-thread allocation/lock.
-  4. **HpTF & Headroom Checks**: Minimum-phase inverse FIR strictly zero pre-echo before `t = 0`; boost cap `<= 6 dB` and `> 10 kHz` smoothing enforced in L0; `ITU-R BS.1770-5` loudness matched across all 3 modes (`G_LFE = 0`); `4x` oversampled True Peak `<= -1.0 dBTP`.
-- **Reporting Rules**:
-  - Dedupe every candidate finding against open, resolved, and dismissed insights before proposing anything new.
-  - Cite exact git revision, file path/symbol or view, fixture parameters (sample rate, block size, mode, HRTF/SOFA, target), analysis window, noise floor, and expected versus observed numbers.
-  - Clearly separate measured objective defects from psychoacoustic/audibility claims, and label simulated/offline runs versus unavailable hardware measurements.
-  - **Suggest changes only.**
+Work only in `creep-crow/Merula`, use silent offline tests, and issue suggestions only. Never play audio, deploy builds or change devices, services or defaults. Review the earliest unverified exit first. Outside your active phase, check interfaces and regressions only. When asked to audit a P1 candidate after P0, verify P1 and its handoff even when release-only listening evidence is pending. Do not advance a blocked predecessor.
 
+## Shared checks
+
+Compare test results with an independent oracle. Record the revision, owner, affected files and symbols, command, fixture, input and output contract, rate, channel order, block size, seed, tolerance, observed value and next handoff. State whether a result is measured, simulated or missing. Separate reproducible failures from listening claims. Search existing open, resolved and dismissed insights by root cause. Do not duplicate earlier diagnoses or treat future plans as current defects.
+
+## P1 spatial renderer
+
+Use these gates with the `ARCHITECTURE.md` signal path and the audit in `PHASE0-AUDIT-AND-SOTA-UPGRADE.md`. Verify on the checked revision. Keep historic findings, candidate targets, independent measurements and release approval separate.
+
+- P0 review. Inspect the Windows 17-channel bed including discrete LFE, stereo aliases and additional PCM positions without conflating WAVE and spatial masks. Reject nonfinite data and coordinates over 1e6 m before state changes. Validate 6DoF translation in right/front/up axes for points, rotation only for beds. A single raw packet and a merged multi-lane scene have different capacities.
+- P1 profiles. Exercise checked local file handles, bounded sizes and decoded dimensions. Validate known Apache-2.0 SADIE and attributed HUTUBS files individually, including embedded notices. For AES69 use labelled axes for 3D SimpleFreeFieldHRIR and 4D SingleRoomMIMOSRIR, listener pose, source units, receiver order, delay broadcasting and sample scaling. Distinguish MRNE from MREN using dimension names. Treat scalar and per-measurement single-ear broadcast as extensions. Test 44.1, 48 and 96 kHz assets and hardware output conversion separately.
+- P1 direct sound. Check solid-angle Voronoi integration, 750 Hz timing and sub-sample onset, CTF power removal, minimum-phase DTF, regularized SUpDEq and ERB-based MCA. Inspect spherical Delaunay interpolation across seams, third-order Thiran once per ear/sample, symmetric base delay, 64–128 tap stereo convolution, first-order Spagnol distance shelf, head radius and real gain transitions. Assert motion and near-field differences at output.
+- P1 shared bus. Require 16/25 independent ACN/SN3D planes. Check inverse head rotation including oblique pitch/roll, 32-sample interpolation and order-four excitation. Measure order-aware MagLS-PC with five-bin phase continuation and centred phase, ear-aligned BiMagLS for known directions, order-weighted Tikhonov conditioning below 100 and regularized Hermitian 2×2 covariance including signed DC and real Nyquist. Check shared real FFT histories, two inverse transforms and symmetry folding only with verified symmetry. Do not credit a scalar SH projection or per-source overflow HRIR as a bus.
+- P1 handoff. Require at least 50 ms residence and energy hysteresis, 32–64 ms equal-power migration, common A/B delay error below 0.05 samples and strict non-spatial LFE. Test T1–T6 with independently derived references. G1 error <1e-6, G2 residual <−110 dB and exact LFE isolation, G3 error <20 µs at 31.5–1500 Hz including octave noise, G4 extra notch <1.5 dB, G5 diffuse error ≤1.5 dB at 2–4 kHz. Report peak and percentiles separately for single-core release renders of 160 moving objects + 17 beds at 48 kHz / 480 frames. The target is <2 ms. Record order, K, profile and processor. Distinguish clock jitter from reproducible overload.
+
+## Verification
+
+Use silent offline fixtures only. Never play through hardware or change devices. Run the relevant cases in `modules/binaural-renderer/tests/phase0_contracts.rs` with `cargo test --locked --offline --manifest-path modules/binaural-renderer/Cargo.toml --test phase0_contracts` where supported, or use the documented Windows Binaural suite. Check individual assertions before crediting a gate. Label unrun, simulated and measured results separately.
+
+Cite phase, Loop ID, revision, source filename and section, path/symbol, fixture (rate, block size, seed, window and mode where relevant), command, expected and observed values with units, blockers and next handoff. Deduplicate by failing contract and root cause across existing insights. Suggest only. Never infer a pass from a roadmap or create a finding solely for a future phase.
+````
+
+### `merula-binaural-room-tracking`
+
+Use only for creep-crow/Merula Loop HqZTNO6vfrA — Dynamic Externalization, Room Alignment & Low-Latency Head Tracking, including mode, BRIR and pose changes. Read the six Merula documents in Context before checking evidence.
+
+````markdown
+# Merula P2 | Room acoustics and head tracking
+
+Use only for `creep-crow/Merula` Loop `HqZTNO6vfrA` with `merula-binaural-architecture`. Lead Phase 2. In Phase 0 check pose, mode and loudness contracts. Verify Path C, RDE, BRIR, crossfeed, 400 Hz tracking, EDC, IC(f) and mode switching. Send pose and level evidence to Loop 3.
+
+## Sources and scope
+
+Read the following six Context records, compare the repository files at the checked SHA and cite the relevant sections. Audit §4.1–4.5 assigns the work and §6 records open questions. Architecture §§2–8 sets the current gates. Handoff §§1–5 maps the interfaces, T1–T9 and commands. The research report is background and the audit describes a historical checkout. Read VALIDATION.md as evidence for the identified build only. A stale or conflicting source needs a new measurement.
+
+- `docs/binaural/STITCH-LOOP-GUIDE.md` — Context `ce883690-0616-4c77-8b9e-08f15c52f274`
+- `docs/binaural/FOUNDATION-HANDOFF.md` — Context `89722972-420f-497b-b855-27381f978a64`
+- `docs/binaural/RESEARCH-REPORT.md` — Context `4ecdd623-00a0-4ceb-9bca-d3b687b22c5d`
+- `docs/binaural/ARCHITECTURE.md` — Context `ca54e6ac-d58b-4279-b16b-06829495afb1`
+- `docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md` — Context `daa4aa9f-1b2f-4e18-b351-29a462003047`
+- `docs/binaural/VALIDATION.md` — Context `4a781b0f-458c-4f05-a1e0-8f7b42046dbc`
+
+Work only in `creep-crow/Merula`, use silent offline tests, and issue suggestions only. Never play audio, deploy builds or change devices, services or defaults. Review the earliest unverified exit first. Outside your active phase, check interfaces and regressions only. When asked to audit a P1 candidate after P0, verify P1 and its handoff even when release-only listening evidence is pending. Do not advance a blocked predecessor.
+
+## Shared checks
+
+Compare test results with an independent oracle. Record the revision, owner, affected files and symbols, command, fixture, input and output contract, rate, channel order, block size, seed, tolerance, observed value and next handoff. State whether a result is measured, simulated or missing. Separate reproducible failures from listening claims. Search existing open, resolved and dismissed insights by root cause. Do not duplicate earlier diagnoses or treat future plans as current defects.
+
+## P2 rooms and tracking
+
+- P0 review. Test crossfeed unity mid, side polarity, isolated LFE gains, 960-sample equal-power changes, idle modes, prepared BRIR tail survival and no programme-driven AGC. Use right/front/up tracker offsets only on object points. Do not credit a four-filter matrix as a full multichannel room.
+- P2 crossfeed and room. Require 0 dB mono ripple and zero mono phase error. Preserve direct cues within one ERB, protect frontal sources in world space. Trace six directional first-order SDN walls with distance loss, scattering and control-thread absorption design. Verify late 8–16 line paraunitary scattering FDN and 1,500 pulses/s binaural DVN, both jitter signs, one Nyquist bin, no mono late collapse, real-room alignment and a smooth measured mixing interval.
+- P2 measured room. Keep 17 bed positions and projected objects. Validate Impulcifer float WAV, labelled 4D SingleRoomMIMOSRIR and Data.Delay. Check earliest-onset cropping, Lundeby noise floor, downward-only RT60 trim, shared safe matrix normalization, control-thread preparation, deferred retirement and 20 ms switches. Time the 64/512/4096 NUPOLS tiers with a sufficiently long tail. Require p99.9 <1.3× mean, including the long partition boundary.
+- P2 pose. Trace QPC timestamps through the live FFI. Verify CCTrack COBS/CRC 24-byte frames with initial stale samples excluded, Supperware MIDI/Bridgehead OSC and 48-byte OpenTrack UDP 4242 in cm/deg. Test dropouts, recenter, bounded atomic reads, ≤15 ms prediction and 120-frame pose updates. Distinguish synthetic interpolation from physical motion-to-sound <15 ms. On Win11 record ActiveSpatialAudioFormat and changes alongside GetMaxDynamicObjectCount. Exercise Off, Sonic, Dolby and DTS without guessing a format from successful activation. Do not change devices.
+- P2 evidence. G6 IC(f) RMS <0.15 over 500 Hz–8 kHz and monotone EDC with <0.5 dB transition step. G7 parity ≤0.5 LU, separate LFE, linked 4× ceiling ≤−1 dBTP. G8 instrument 1,000 changing blocks for allocation, deallocation and lock waits. Report each missing hardware result.
+
+## Verification
+
+Use silent offline fixtures only. Never play through hardware or change devices. Run the relevant cases in `modules/binaural-renderer/tests/phase0_contracts.rs` with `cargo test --locked --offline --manifest-path modules/binaural-renderer/Cargo.toml --test phase0_contracts` where supported, or use the documented Windows Binaural suite. Check individual assertions before crediting a gate. Label unrun, simulated and measured results separately.
+
+Cite phase, Loop ID, revision, source filename and section, path/symbol, fixture (rate, block size, seed, window and mode where relevant), command, expected and observed values with units, blockers and next handoff. Deduplicate by failing contract and root cause across existing insights. Suggest only. Never infer a pass from a roadmap or create a finding solely for a future phase.
+````
+
+### `merula-binaural-calibration-ux`
+
+Use only for creep-crow/Merula Loop RKawVBD_8hk — HRTF Personalization, Robust HpTF Calibration & Binaural UX, including stereo processing, profiles and diagnostics. Read the six Merula documents in Context before checking evidence.
+
+````markdown
+# Merula P3 | Headphone calibration and Observatory
+
+Use only for `creep-crow/Merula` Loop `RKawVBD_8hk` with `merula-binaural-architecture`. Lead Phase 3. In Phase 0 check stereo schema, UI and outputProcessing. Verify profile selection, L0/L1 HpTF, UPOLS, WASAPI/ASIO and Observatory. Send calibration and UX evidence to Loop 4.
+
+## Sources and scope
+
+Read the following six Context records, compare the repository files at the checked SHA and cite the relevant sections. Audit §4.1–4.5 assigns the work and §6 records open questions. Architecture §§2–8 sets the current gates. Handoff §§1–5 maps the interfaces, T1–T9 and commands. The research report is background and the audit describes a historical checkout. Read VALIDATION.md as evidence for the identified build only. A stale or conflicting source needs a new measurement.
+
+- `docs/binaural/STITCH-LOOP-GUIDE.md` — Context `ce883690-0616-4c77-8b9e-08f15c52f274`
+- `docs/binaural/FOUNDATION-HANDOFF.md` — Context `89722972-420f-497b-b855-27381f978a64`
+- `docs/binaural/RESEARCH-REPORT.md` — Context `4ecdd623-00a0-4ceb-9bca-d3b687b22c5d`
+- `docs/binaural/ARCHITECTURE.md` — Context `ca54e6ac-d58b-4279-b16b-06829495afb1`
+- `docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md` — Context `daa4aa9f-1b2f-4e18-b351-29a462003047`
+- `docs/binaural/VALIDATION.md` — Context `4a781b0f-458c-4f05-a1e0-8f7b42046dbc`
+
+Work only in `creep-crow/Merula`, use silent offline tests, and issue suggestions only. Never play audio, deploy builds or change devices, services or defaults. Review the earliest unverified exit first. Outside your active phase, check interfaces and regressions only. When asked to audit a P1 candidate after P0, verify P1 and its handoff even when release-only listening evidence is pending. Do not advance a blocked predecessor.
+
+## Shared checks
+
+Compare test results with an independent oracle. Record the revision, owner, affected files and symbols, command, fixture, input and output contract, rate, channel order, block size, seed, tolerance, observed value and next handoff. State whether a result is measured, simulated or missing. Separate reproducible failures from listening claims. Search existing open, resolved and dismissed insights by root cause. Do not duplicate earlier diagnoses or treat future plans as current defects.
+
+## P3 calibration and Observatory
+
+- P0 review. Test exact L/R processing including EQ and FIR, malformed maps, invalid profiles, backend changes and field-specific EN/ZH errors. Confirm ASIO never reports WASAPI waiting status. Verify supported NSPO masks reach the UI. Do not equate path text with a working measured profile.
+- P3 calibration. Keep HpTF downstream of diffuse-field DTF and use the shared stereo UPOLS stage. Check AutoEq provenance and fixture identity (5128, 711). Require log-frequency blending from 1/12 octave to 2 octaves over 6–8 kHz, 8–11.5 kHz concha protection and 18 dB/octave slope limits. Measure five reseatings per ear, μ+kσ, half-octave smoothing, frequency-dependent regularization and 8× cepstral minimum phase. At G5 measure actual pre-peak energy <−120 dBFS, gain ≤+6.05 dB for narrow dips, passband error <0.2 dB. Include an independent failure control and downstream G7 true peak.
+- P3 selection. Check file-specific licenses and robust coverage before clustering real people by 58 auditory features. Use six to eight blinded comparisons in about two minutes. Separate predictive scores from observed localization and listening outcomes. Keep neural processing off the render thread.
+- P3 Observatory. Trace valid age, paths and levels, measured pose and histograms over the 10 Hz WebSocket. Require ITD/ILR/SE diagnostics, −35 dBFS energy masking, stale and silent handling, and G9 comparisons with a fixed offline OBR reference. Check configuration links for rooms, tracker, sample rates, loudness, profiles and calibration. Verify Python, DOM, browser tests, EN/ZH parity, keyboard operation and WCAG 2.2 AA. Require independent BS.1116-3 and MUSHRA evidence before release.
+
+## Verification
+
+Use silent offline fixtures only. Never play through hardware or change devices. Run the relevant cases in `modules/binaural-renderer/tests/phase0_contracts.rs` with `cargo test --locked --offline --manifest-path modules/binaural-renderer/Cargo.toml --test phase0_contracts` where supported, or use the documented Windows Binaural suite. Check individual assertions before crediting a gate. Label unrun, simulated and measured results separately.
+
+Cite phase, Loop ID, revision, source filename and section, path/symbol, fixture (rate, block size, seed, window and mode where relevant), command, expected and observed values with units, blockers and next handoff. Deduplicate by failing contract and root cause across existing insights. Suggest only. Never infer a pass from a roadmap or create a finding solely for a future phase.
+````
+
+### `merula-binaural-phase-gates`
+
+Use only for creep-crow/Merula Loop IVUmqCctgM0 — Cross-Layer Binaural Integration and Phase-Gate Readiness, for foundation, handoffs and release reviews. Read the six Merula documents in Context before checking evidence.
+
+````markdown
+# Merula P0–P3 | Integration and phase gates
+
+Use only for `creep-crow/Merula` Loop `IVUmqCctgM0` with `merula-binaural-architecture`. Coordinate Phase 0 and reassess Phase 1, Phase 2 and Phase 3 in order. Check interfaces, legacy compatibility, rights, manifest and evidence. Give one PASS, BLOCKED or NOT READY per phase. Name the smallest next action.
+
+## Sources and scope
+
+Read the following six Context records, compare the repository files at the checked SHA and cite the relevant sections. Audit §4.1–4.5 assigns the work and §6 records open questions. Architecture §§2–8 sets the current gates. Handoff §§1–5 maps the interfaces, T1–T9 and commands. The research report is background and the audit describes a historical checkout. Read VALIDATION.md as evidence for the identified build only. A stale or conflicting source needs a new measurement.
+
+- `docs/binaural/STITCH-LOOP-GUIDE.md` — Context `ce883690-0616-4c77-8b9e-08f15c52f274`
+- `docs/binaural/FOUNDATION-HANDOFF.md` — Context `89722972-420f-497b-b855-27381f978a64`
+- `docs/binaural/RESEARCH-REPORT.md` — Context `4ecdd623-00a0-4ceb-9bca-d3b687b22c5d`
+- `docs/binaural/ARCHITECTURE.md` — Context `ca54e6ac-d58b-4279-b16b-06829495afb1`
+- `docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md` — Context `daa4aa9f-1b2f-4e18-b351-29a462003047`
+- `docs/binaural/VALIDATION.md` — Context `4a781b0f-458c-4f05-a1e0-8f7b42046dbc`
+
+Work only in `creep-crow/Merula`, use silent offline tests, and issue suggestions only. Never play audio, deploy builds or change devices, services or defaults. Review the earliest unverified exit first. Outside your active phase, check interfaces and regressions only. When asked to audit a P1 candidate after P0, verify P1 and its handoff even when release-only listening evidence is pending. Do not advance a blocked predecessor.
+
+## Shared checks
+
+Compare test results with an independent oracle. Record the revision, owner, affected files and symbols, command, fixture, input and output contract, rate, channel order, block size, seed, tolerance, observed value and next handoff. State whether a result is measured, simulated or missing. Separate reproducible failures from listening claims. Search existing open, resolved and dismissed insights by root cause. Do not duplicate earlier diagnoses or treat future plans as current defects.
+
+## P0 and all exits
+
+- P0. Trace real native 17-position and PCM input, aliases, unknown metadata, compact and merged lanes to stereo DSP and both output backends. Validate finite-state recovery including 1e308 coordinates, normalized pose, median ILD <0.01 dB on symmetric fixtures, no spurious near-field bed motion, unity mono crossfeed, independent LFE, fixed offsets and 960-sample fades. Require paired failures and valid subsequent audio, dormant-engine counts, generation reuse and cross-block tails.
+- Check actual exported names for both feature sets, null and panic guards, AoIP exclusion and legacy API fallback. Inspect same-handle local SOFA/WAV reads with extension, final-path, link and 128 MiB bounds. Check preparation before mixed commit, failed reload rollback, null pipeline, ASIO layout and recording names, stereo schema, loudness restrictions, channel maps, telemetry and form errors. Include ROAR, LIRA, LSAC and ordinary speaker controls.
+- P0 requires T1–T9 with independent oracles, the compiled hot render chain <16 KiB, full Windows production build, Test-Candidate.ps1 -Suite All, Lint-Windows.ps1, Markdown, normalized source manifest and Linux checks. Distinguish an isolated frame, static call-chain estimate and measured high-water mark. Flag unmapped callbacks or weak assertions.
+- P1. Inspect both paths and labelled 3D/4D files, license conflicts, separate device rates from file conversion, true AmbiX order and A/B alignment. Enforce G1–G5 spatial thresholds and 160+17 single-core <2 ms / 480 frames. P2 requires G6–G8, p99.9 <1.3× mean, motion-to-sound <15 ms and the Win11 matrix. P3 requires G5 calibration, G7, G9, 10 Hz diagnostics, WCAG and controlled listening. Do not use preflight estimates, unaudited models, a release name or stale pre-2576ba1 insights as results.
+
+## Verification
+
+Use silent offline fixtures only. Never play through hardware or change devices. Run the relevant cases in `modules/binaural-renderer/tests/phase0_contracts.rs` with `cargo test --locked --offline --manifest-path modules/binaural-renderer/Cargo.toml --test phase0_contracts` where supported, or use the documented Windows Binaural suite. Check individual assertions before crediting a gate. Label unrun, simulated and measured results separately.
+
+Cite phase, Loop ID, revision, source filename and section, path/symbol, fixture (rate, block size, seed, window and mode where relevant), command, expected and observed values with units, blockers and next handoff. Deduplicate by failing contract and root cause across existing insights. Suggest only. Never infer a pass from a roadmap or create a finding solely for a future phase.
 ````
 
 ---
@@ -216,7 +315,7 @@ $ws = "4d0ccbd6-7588-4d62-97b1-4ef01c1df141"
 # Inspect workspace metadata and priority groups
 & stitch.cmd get workspace $ws --json
 
-# List all 9 loops (4 Binaural Spatial Engine + 5 starter loops)
+# List the current workspace and check the four project IDs
 & stitch.cmd find loops -w $ws --json
 
 # Inspect the authoritative master skill
@@ -226,24 +325,26 @@ $ws = "4d0ccbd6-7588-4d62-97b1-4ef01c1df141"
 & stitch.cmd find insights -w $ws --json
 & stitch.cmd find solutions -w $ws --json
 
-# Materialize cross-loop wiki into a scratch directory outside git (optional)
-& stitch.cmd wiki generate -w $ws --output "$env:TEMP\merula-stitch-wiki"
+# Check all six sources and inspect the complete text by Context ID.
+& stitch.cmd find contexts -w $ws --no-cache --json
+& stitch.cmd get context ce883690-0616-4c77-8b9e-08f15c52f274 -w $ws --expand --no-cache --json
+
+# Inspect the dedicated skills by their stable names.
+foreach ($skill in @(
+    'merula-binaural-spatial',
+    'merula-binaural-room-tracking',
+    'merula-binaural-calibration-ux',
+    'merula-binaural-phase-gates'
+)) {
+    & stitch.cmd get skill $skill -w $ws --no-cache --json
+}
 ```
 
-### Safe Mutation Pattern on Windows (Avoid `cmd.exe` Quoting & 8 KB Limit)
+### Update and verify
 
-When updating the Master Skill or loop descriptions with multi-KB Markdown, quotes, or Unicode (`µs`, `≈`), avoid passing raw JSON through `cmd.exe` (`stitch.cmd`). Invoke the Node entrypoint directly via Python `subprocess.run` with `--dry-run` first:
-
-```powershell
-@'
-import json, subprocess, sys
-stitch_js = r"C:\Users\yzh13\AppData\Local\Programs\nodejs\node_modules\@google\stitch\dist\stitch.js"
-ws = "4d0ccbd6-7588-4d62-97b1-4ef01c1df141"
-payload = {"id": "merula-binaural-architecture", "description": "...", "content": "..."}
-r = subprocess.run(["node", stitch_js, "create", "skill", "-w", ws, "--dry-run", "--json", json.dumps(payload)], capture_output=True, text=True)
-print(r.returncode, r.stdout, r.stderr)
-'@ | python -
-```
+1. Compare the existing Loop, skill and Context records before editing. Preserve the Loop objectives, IDs, group and autonomy. Preview CLI changes with `--dry-run`. Updating a Context in place preserves its ID.
+2. In the web editor, use **Skills → Edit → Associated loops** to select the four project Loops for the shared skill and the single matching Loop for each dedicated skill. Save, then open each Loop's **Skills** tab and check the two filenames. CLI 0.14.2 can read skill text but omits the association list.
+3. Verify each description and skill cites all six Context IDs. After changing a document, refresh its Context copy and compare the expanded Markdown to the source after LF normalization. Separately validate the repository manifest. A successful configuration check does not certify a DSP gate.
 
 ---
 
@@ -252,8 +353,8 @@ print(r.returncode, r.stdout, r.stderr)
 The local specification package under `docs/binaural/` and the live Stitch workspace form a phase-gated quality loop.
 
 1. **Foundation implementation (coding agent -> `main`)**
-   - Read `RESEARCH-REPORT.md`, `ARCHITECTURE.md`, and `FOUNDATION-HANDOFF.md` before selecting one active phase.
-   - Implement Phase 0, then advance only after the integration Loop reports `PASS`. Apply the same rule to Phases 1, 2, and 3.
+   - Read the six sources listed in §2 before selecting one active phase.
+   - Assess each phase against the documented exits and record the supporting evidence. The integration Loop reports readiness in suggestion mode. Release and merge decisions remain with maintainers.
    - Keep `docs/core-source-manifest.json` synchronized and run the documented encoding, lint, build, and offline contract checks.
 2. **Continuous auditing (Stitch Loops -> insights and suggestions)**
    - `zpm0_WtiI6Y` is primary in Phase 1 and reviews the other phase handoffs.
@@ -265,4 +366,4 @@ The local specification package under `docs/binaural/` and the live Stitch works
    - Review `find insights` and `find solutions`, then group findings by phase and handoff instead of by Loop alone.
    - Resolve the current gate blocker first. Add an offline regression test with each accepted fix and refresh `merula-binaural-architecture` when a contract changes.
 
-The standard report fields are `phase`, `owner`, `changed_paths`, `handoffs`, `commands`, `expected`, `observed`, `blockers`, and `next_gate`. A downstream Loop may review an interface while a gate is blocked, but it should not propose dependent feature work.
+The standard report fields are `phase`, `owner`, `changed_paths`, `handoffs`, `commands`, `expected`, `observed`, `blockers`, and `next_gate`. For a requested Phase 1 audit, use a single immediate insights run scoped to `zpm0_WtiI6Y` after the candidate has been tested and pushed. Confirm its run and repository revision. Keep scheduling, the other Loops and prior insights unchanged. A downstream Loop may review an interface while a gate is blocked, but it should not propose dependent feature work.

@@ -22,7 +22,7 @@ Do not strip trailing whitespace or rewrite line endings in `.patch` files.
 Install the pinned hooks once per clone (Python 3.12+):
 
 ```bash
-python -m pip install ruff==0.17.6 pre-commit==4.7.0
+python -m pip install ruff==0.17.6 pre-commit==4.7.0 jsonschema==4.26.0
 pre-commit install
 ```
 
@@ -49,6 +49,7 @@ lint/format, Markdown encoding, `js-syntax-check` via `node --check`, and
 
 ```bash
 python -m unittest discover -s tools/ci -p 'test_*.py' -v
+python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v
 actionlint .github/workflows/*.yml
 pre-commit run --all-files
 ```
@@ -76,6 +77,7 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/croksor/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/lsac-adapter/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/Cargo.toml '--' --check
+   cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/media-foundation/decoder/Cargo.toml '--' --check
    ```
 2. **Rust linting** (`clippy` offline with lockfiles, warnings denied):
@@ -84,6 +86,7 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' -D warnings
    $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
    ```
@@ -158,6 +161,10 @@ cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x
 
 # Binaural renderer and silent headphone contracts
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml --target-dir build/ci-test/binaural-renderer
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml --target-dir build/ci-test/profile-windows
+
+# Core checks the compiled x64 render path in the original, unstripped product DLL.
+python tools/ci/Check-BinauralStack.py --dll build/nsp-product/runtime/release/nsp_croksor.dll --llvm-bin "$llvm"
 
 # 7. Media Foundation decoder Rust unit tests (nsp-mf-decoder + bridge-family-dolby)
 $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
