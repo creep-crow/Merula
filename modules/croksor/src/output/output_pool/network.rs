@@ -215,6 +215,73 @@ unsafe fn blend_weights_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+struct Avx2Acc {
+    banks: [[f32; MAX_CHANNELS_PER_FLOW]; 4],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2Acc {
+    #[inline]
+    fn zero() -> Self {
+        Self {
+            banks: [[0.0f32; MAX_CHANNELS_PER_FLOW]; 4],
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn finalize_acc_avx2(
+    plan: &MappingPlan,
+    channels: usize,
+    acc: &Avx2Acc,
+) -> [f32; MAX_CHANNELS_PER_FLOW] {
+    use std::arch::x86_64::*;
+    let mut out = [0.0f32; MAX_CHANNELS_PER_FLOW];
+    // SAFETY: Avx2Acc banks are 32-byte aligned and each bank holds MAX_CHANNELS_PER_FLOW == 8 f32s.
+    unsafe {
+        match *plan {
+            MappingPlan::Contiguous { len: 8, .. } => {
+                let b0 = _mm256_load_ps(acc.banks[0].as_ptr());
+                let b1 = _mm256_load_ps(acc.banks[1].as_ptr());
+                let b2 = _mm256_load_ps(acc.banks[2].as_ptr());
+                let b3 = _mm256_load_ps(acc.banks[3].as_ptr());
+                let sum = _mm256_add_ps(_mm256_add_ps(b0, b1), _mm256_add_ps(b2, b3));
+                _mm256_storeu_ps(out.as_mut_ptr(), sum);
+            }
+            MappingPlan::Contiguous { len: 4, .. } => {
+                let b0 = _mm_load_ps(acc.banks[0].as_ptr());
+                let b1 = _mm_load_ps(acc.banks[1].as_ptr());
+                let b2 = _mm_load_ps(acc.banks[2].as_ptr());
+                let b3 = _mm_load_ps(acc.banks[3].as_ptr());
+                let sum = _mm_add_ps(_mm_add_ps(b0, b1), _mm_add_ps(b2, b3));
+                _mm_storeu_ps(out.as_mut_ptr(), sum);
+            }
+            MappingPlan::Contiguous { base: 0, len: 2 } if channels == 2 => {
+                let b0 = _mm256_load_ps(acc.banks[0].as_ptr());
+                let b1 = _mm256_load_ps(acc.banks[1].as_ptr());
+                let sum256 = _mm256_add_ps(b0, b1);
+                let sum128 = _mm_add_ps(
+                    _mm256_castps256_ps128(sum256),
+                    _mm256_extractf128_ps(sum256, 1),
+                );
+                let sum_pairs = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
+                let mut tmp = [0.0f32; 4];
+                _mm_storeu_ps(tmp.as_mut_ptr(), sum_pairs);
+                out[0] = tmp[0];
+                out[1] = tmp[1];
+            }
+            _ => {
+                out = acc.banks[0];
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn accumulate_span_avx2(
@@ -222,8 +289,9 @@ unsafe fn accumulate_span_avx2(
     channels: usize,
     plan: &MappingPlan,
     weights: &[f32],
+    tap: usize,
     frame_count: usize,
-    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+    acc: &mut Avx2Acc,
 ) {
     // SAFETY: caller verified AVX2+FMA support; each helper validates slice bounds before loads.
     unsafe {
@@ -234,6 +302,7 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
@@ -242,6 +311,7 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
@@ -250,6 +320,7 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
@@ -258,12 +329,13 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
             },
             MappingPlan::Contiguous { base: 0, len: 4 } if channels == 4 => {
-                accumulate_contig4_ch4_avx2(data, weights, frame_count, acc);
+                accumulate_contig4_ch4_avx2(data, weights, tap, frame_count, acc);
             }
             MappingPlan::Contiguous { base, len: 4 } => match channels {
                 8 => accumulate_contig4_strided_avx2::<8>(
@@ -271,6 +343,7 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
@@ -279,6 +352,7 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
@@ -287,6 +361,7 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
@@ -295,18 +370,34 @@ unsafe fn accumulate_span_avx2(
                     channels,
                     base,
                     weights,
+                    tap,
                     frame_count,
                     acc,
                 ),
             },
             MappingPlan::Contiguous { base: 0, len: 2 } if channels == 2 => {
-                accumulate_contig2_ch2_avx2(data, weights, frame_count, acc);
+                accumulate_contig2_ch2_avx2(data, weights, tap, frame_count, acc);
             }
             MappingPlan::Contiguous { base, len } => {
-                accumulate_contig_fma(data, channels, base, len, weights, frame_count, acc);
+                accumulate_contig_fma(
+                    data,
+                    channels,
+                    base,
+                    len,
+                    weights,
+                    frame_count,
+                    &mut acc.banks[0],
+                );
             }
             MappingPlan::General { ref pairs, count } => {
-                accumulate_general_fma(data, channels, &pairs[..count], weights, frame_count, acc);
+                accumulate_general_fma(
+                    data,
+                    channels,
+                    &pairs[..count],
+                    weights,
+                    frame_count,
+                    &mut acc.banks[0],
+                );
             }
         }
     }
@@ -319,8 +410,9 @@ unsafe fn accumulate_contig8_strided_avx2<const STRIDE: usize>(
     channels: usize,
     base: usize,
     weights: &[f32],
+    tap: usize,
     frame_count: usize,
-    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+    acc: &mut Avx2Acc,
 ) {
     use std::arch::x86_64::*;
     let stride = if STRIDE == 0 { channels } else { STRIDE };
@@ -336,15 +428,26 @@ unsafe fn accumulate_contig8_strided_avx2<const STRIDE: usize>(
     }
     let p = data.as_ptr();
     let w = weights.as_ptr();
-    let acc_ptr = acc.as_mut_ptr();
-    // SAFETY: bounds checked above; acc has length MAX_CHANNELS_PER_FLOW == 8.
+    // SAFETY: bounds checked above; Avx2Acc banks are 32-byte aligned and hold 8 f32s each.
     unsafe {
-        let mut acc0 = _mm256_loadu_ps(acc_ptr);
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
+        let mut acc0 = _mm256_load_ps(acc.banks[0].as_ptr());
+        let mut acc1 = _mm256_load_ps(acc.banks[1].as_ptr());
+        let mut acc2 = _mm256_load_ps(acc.banks[2].as_ptr());
+        let mut acc3 = _mm256_load_ps(acc.banks[3].as_ptr());
         let mut k = 0usize;
         let p_base = p.add(base);
+        let mut phase = tap & 3;
+        while k < frame_count && phase != 0 {
+            let wk = _mm256_set1_ps(*w.add(k));
+            let vk = _mm256_loadu_ps(p_base.add(k * stride));
+            match phase {
+                1 => acc1 = _mm256_fmadd_ps(vk, wk, acc1),
+                2 => acc2 = _mm256_fmadd_ps(vk, wk, acc2),
+                _ => acc3 = _mm256_fmadd_ps(vk, wk, acc3),
+            }
+            k += 1;
+            phase = (phase + 1) & 3;
+        }
         while k + 4 <= frame_count {
             let p0 = p_base.add(k * stride);
             let w0 = _mm256_set1_ps(*w.add(k));
@@ -357,13 +460,22 @@ unsafe fn accumulate_contig8_strided_avx2<const STRIDE: usize>(
             acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(stride * 3)), w3, acc3);
             k += 4;
         }
-        acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        let mut rem = 0usize;
         while k < frame_count {
             let wk = _mm256_set1_ps(*w.add(k));
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p_base.add(k * stride)), wk, acc0);
+            let vk = _mm256_loadu_ps(p_base.add(k * stride));
+            match rem {
+                0 => acc0 = _mm256_fmadd_ps(vk, wk, acc0),
+                1 => acc1 = _mm256_fmadd_ps(vk, wk, acc1),
+                _ => acc2 = _mm256_fmadd_ps(vk, wk, acc2),
+            }
             k += 1;
+            rem += 1;
         }
-        _mm256_storeu_ps(acc_ptr, acc0);
+        _mm256_store_ps(acc.banks[0].as_mut_ptr(), acc0);
+        _mm256_store_ps(acc.banks[1].as_mut_ptr(), acc1);
+        _mm256_store_ps(acc.banks[2].as_mut_ptr(), acc2);
+        _mm256_store_ps(acc.banks[3].as_mut_ptr(), acc3);
     }
 }
 
@@ -372,8 +484,9 @@ unsafe fn accumulate_contig8_strided_avx2<const STRIDE: usize>(
 unsafe fn accumulate_contig4_ch4_avx2(
     data: &[f32],
     weights: &[f32],
+    tap: usize,
     frame_count: usize,
-    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+    acc: &mut Avx2Acc,
 ) {
     use std::arch::x86_64::*;
     assert!(weights.len() >= frame_count);
@@ -383,35 +496,61 @@ unsafe fn accumulate_contig4_ch4_avx2(
     }
     let p = data.as_ptr();
     let w = weights.as_ptr();
-    let acc_ptr = acc.as_mut_ptr();
     // SAFETY: bounds checked above; each 2-frame chunk loads 8 floats = 256 bits.
     unsafe {
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
+        let mut a0 = _mm_load_ps(acc.banks[0].as_ptr());
+        let mut a1 = _mm_load_ps(acc.banks[1].as_ptr());
+        let mut a2 = _mm_load_ps(acc.banks[2].as_ptr());
+        let mut a3 = _mm_load_ps(acc.banks[3].as_ptr());
         let mut k = 0usize;
-        while k + 4 <= frame_count {
-            let w0 = _mm_set1_ps(*w.add(k));
-            let w1 = _mm_set1_ps(*w.add(k + 1));
-            let w01 = _mm256_insertf128_ps(_mm256_castps128_ps256(w0), w1, 1);
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 4)), w01, acc0);
-
-            let w2 = _mm_set1_ps(*w.add(k + 2));
-            let w3 = _mm_set1_ps(*w.add(k + 3));
-            let w23 = _mm256_insertf128_ps(_mm256_castps128_ps256(w2), w3, 1);
-            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add((k + 2) * 4)), w23, acc1);
-            k += 4;
+        let mut phase = tap & 3;
+        while k < frame_count && phase != 0 {
+            let wk = _mm_set1_ps(*w.add(k));
+            let vk = _mm_loadu_ps(p.add(k * 4));
+            match phase {
+                1 => a1 = _mm_fmadd_ps(vk, wk, a1),
+                2 => a2 = _mm_fmadd_ps(vk, wk, a2),
+                _ => a3 = _mm_fmadd_ps(vk, wk, a3),
+            }
+            k += 1;
+            phase = (phase + 1) & 3;
         }
-        acc0 = _mm256_add_ps(acc0, acc1);
-        let mut sum = _mm_add_ps(
-            _mm_loadu_ps(acc_ptr),
-            _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1)),
-        );
+        if k + 4 <= frame_count {
+            let mut acc01 = _mm256_insertf128_ps(_mm256_castps128_ps256(a0), a1, 1);
+            let mut acc23 = _mm256_insertf128_ps(_mm256_castps128_ps256(a2), a3, 1);
+            while k + 4 <= frame_count {
+                let w0 = _mm_set1_ps(*w.add(k));
+                let w1 = _mm_set1_ps(*w.add(k + 1));
+                let w01 = _mm256_insertf128_ps(_mm256_castps128_ps256(w0), w1, 1);
+                acc01 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 4)), w01, acc01);
+
+                let w2 = _mm_set1_ps(*w.add(k + 2));
+                let w3 = _mm_set1_ps(*w.add(k + 3));
+                let w23 = _mm256_insertf128_ps(_mm256_castps128_ps256(w2), w3, 1);
+                acc23 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add((k + 2) * 4)), w23, acc23);
+                k += 4;
+            }
+            a0 = _mm256_castps256_ps128(acc01);
+            a1 = _mm256_extractf128_ps(acc01, 1);
+            a2 = _mm256_castps256_ps128(acc23);
+            a3 = _mm256_extractf128_ps(acc23, 1);
+        }
+        let mut rem = 0usize;
         while k < frame_count {
             let wk = _mm_set1_ps(*w.add(k));
-            sum = _mm_fmadd_ps(_mm_loadu_ps(p.add(k * 4)), wk, sum);
+            let vk = _mm_loadu_ps(p.add(k * 4));
+            match rem {
+                0 => a0 = _mm_fmadd_ps(vk, wk, a0),
+                1 => a1 = _mm_fmadd_ps(vk, wk, a1),
+                _ => a2 = _mm_fmadd_ps(vk, wk, a2),
+            }
             k += 1;
+            rem += 1;
         }
-        _mm_storeu_ps(acc_ptr, sum);
+        _mm_store_ps(acc.banks[0].as_mut_ptr(), a0);
+        _mm_store_ps(acc.banks[1].as_mut_ptr(), a1);
+        _mm_store_ps(acc.banks[2].as_mut_ptr(), a2);
+        _mm_store_ps(acc.banks[3].as_mut_ptr(), a3);
     }
 }
 
@@ -422,8 +561,9 @@ unsafe fn accumulate_contig4_strided_avx2<const STRIDE: usize>(
     channels: usize,
     base: usize,
     weights: &[f32],
+    tap: usize,
     frame_count: usize,
-    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+    acc: &mut Avx2Acc,
 ) {
     use std::arch::x86_64::*;
     let stride = if STRIDE == 0 { channels } else { STRIDE };
@@ -439,15 +579,26 @@ unsafe fn accumulate_contig4_strided_avx2<const STRIDE: usize>(
     }
     let p = data.as_ptr();
     let w = weights.as_ptr();
-    let acc_ptr = acc.as_mut_ptr();
-    // SAFETY: bounds checked above; acc has length MAX_CHANNELS_PER_FLOW >= 4.
+    // SAFETY: bounds checked above; Avx2Acc banks are 32-byte aligned and hold >= 4 f32s each.
     unsafe {
-        let mut acc0 = _mm_loadu_ps(acc_ptr);
-        let mut acc1 = _mm_setzero_ps();
-        let mut acc2 = _mm_setzero_ps();
-        let mut acc3 = _mm_setzero_ps();
+        let mut acc0 = _mm_load_ps(acc.banks[0].as_ptr());
+        let mut acc1 = _mm_load_ps(acc.banks[1].as_ptr());
+        let mut acc2 = _mm_load_ps(acc.banks[2].as_ptr());
+        let mut acc3 = _mm_load_ps(acc.banks[3].as_ptr());
         let mut k = 0usize;
         let p_base = p.add(base);
+        let mut phase = tap & 3;
+        while k < frame_count && phase != 0 {
+            let wk = _mm_set1_ps(*w.add(k));
+            let vk = _mm_loadu_ps(p_base.add(k * stride));
+            match phase {
+                1 => acc1 = _mm_fmadd_ps(vk, wk, acc1),
+                2 => acc2 = _mm_fmadd_ps(vk, wk, acc2),
+                _ => acc3 = _mm_fmadd_ps(vk, wk, acc3),
+            }
+            k += 1;
+            phase = (phase + 1) & 3;
+        }
         while k + 4 <= frame_count {
             let p0 = p_base.add(k * stride);
             let w0 = _mm_set1_ps(*w.add(k));
@@ -460,13 +611,22 @@ unsafe fn accumulate_contig4_strided_avx2<const STRIDE: usize>(
             acc3 = _mm_fmadd_ps(_mm_loadu_ps(p0.add(stride * 3)), w3, acc3);
             k += 4;
         }
-        acc0 = _mm_add_ps(_mm_add_ps(acc0, acc1), _mm_add_ps(acc2, acc3));
+        let mut rem = 0usize;
         while k < frame_count {
             let wk = _mm_set1_ps(*w.add(k));
-            acc0 = _mm_fmadd_ps(_mm_loadu_ps(p_base.add(k * stride)), wk, acc0);
+            let vk = _mm_loadu_ps(p_base.add(k * stride));
+            match rem {
+                0 => acc0 = _mm_fmadd_ps(vk, wk, acc0),
+                1 => acc1 = _mm_fmadd_ps(vk, wk, acc1),
+                _ => acc2 = _mm_fmadd_ps(vk, wk, acc2),
+            }
             k += 1;
+            rem += 1;
         }
-        _mm_storeu_ps(acc_ptr, acc0);
+        _mm_store_ps(acc.banks[0].as_mut_ptr(), acc0);
+        _mm_store_ps(acc.banks[1].as_mut_ptr(), acc1);
+        _mm_store_ps(acc.banks[2].as_mut_ptr(), acc2);
+        _mm_store_ps(acc.banks[3].as_mut_ptr(), acc3);
     }
 }
 
@@ -475,8 +635,9 @@ unsafe fn accumulate_contig4_strided_avx2<const STRIDE: usize>(
 unsafe fn accumulate_contig2_ch2_avx2(
     data: &[f32],
     weights: &[f32],
+    tap: usize,
     frame_count: usize,
-    acc: &mut [f32; MAX_CHANNELS_PER_FLOW],
+    acc: &mut Avx2Acc,
 ) {
     use std::arch::x86_64::*;
     assert!(weights.len() >= frame_count);
@@ -488,46 +649,53 @@ unsafe fn accumulate_contig2_ch2_avx2(
     let w = weights.as_ptr();
     // SAFETY: bounds checked above; 4 stereo frames = 8 floats = 256 bits.
     unsafe {
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
         let mut k = 0usize;
-        while k + 8 <= frame_count {
-            let wa = _mm_loadu_ps(w.add(k));
-            let wa_lo = _mm_unpacklo_ps(wa, wa);
-            let wa_hi = _mm_unpackhi_ps(wa, wa);
-            let wa_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wa_lo), wa_hi, 1);
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 2)), wa_256, acc0);
-
-            let wb = _mm_loadu_ps(w.add(k + 4));
-            let wb_lo = _mm_unpacklo_ps(wb, wb);
-            let wb_hi = _mm_unpackhi_ps(wb, wb);
-            let wb_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wb_lo), wb_hi, 1);
-            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add((k + 4) * 2)), wb_256, acc1);
-            k += 8;
-        }
-        acc0 = _mm256_add_ps(acc0, acc1);
-        while k + 4 <= frame_count {
-            let wa = _mm_loadu_ps(w.add(k));
-            let wa_lo = _mm_unpacklo_ps(wa, wa);
-            let wa_hi = _mm_unpackhi_ps(wa, wa);
-            let wa_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wa_lo), wa_hi, 1);
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 2)), wa_256, acc0);
-            k += 4;
-        }
-        let sum128 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
-        let sum_pairs = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
-        let mut tmp = [0.0f32; 4];
-        _mm_storeu_ps(tmp.as_mut_ptr(), sum_pairs);
-        let mut s0 = acc[0] + tmp[0];
-        let mut s1 = acc[1] + tmp[1];
-        while k < frame_count {
+        while k < frame_count && ((tap + k) & 7) != 0 {
+            let lane = (tap + k) & 7;
+            let bank = lane >> 2;
+            let off = (lane & 3) * 2;
             let wk = *w.add(k);
-            s0 = (*p.add(k * 2)).mul_add(wk, s0);
-            s1 = (*p.add(k * 2 + 1)).mul_add(wk, s1);
+            acc.banks[bank][off] = (*p.add(k * 2)).mul_add(wk, acc.banks[bank][off]);
+            acc.banks[bank][off + 1] = (*p.add(k * 2 + 1)).mul_add(wk, acc.banks[bank][off + 1]);
             k += 1;
         }
-        acc[0] = s0;
-        acc[1] = s1;
+        if k + 4 <= frame_count {
+            let mut acc0 = _mm256_load_ps(acc.banks[0].as_ptr());
+            let mut acc1 = _mm256_load_ps(acc.banks[1].as_ptr());
+            while k + 8 <= frame_count {
+                let wa = _mm_loadu_ps(w.add(k));
+                let wa_lo = _mm_unpacklo_ps(wa, wa);
+                let wa_hi = _mm_unpackhi_ps(wa, wa);
+                let wa_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wa_lo), wa_hi, 1);
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 2)), wa_256, acc0);
+
+                let wb = _mm_loadu_ps(w.add(k + 4));
+                let wb_lo = _mm_unpacklo_ps(wb, wb);
+                let wb_hi = _mm_unpackhi_ps(wb, wb);
+                let wb_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wb_lo), wb_hi, 1);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add((k + 4) * 2)), wb_256, acc1);
+                k += 8;
+            }
+            if k + 4 <= frame_count {
+                let wa = _mm_loadu_ps(w.add(k));
+                let wa_lo = _mm_unpacklo_ps(wa, wa);
+                let wa_hi = _mm_unpackhi_ps(wa, wa);
+                let wa_256 = _mm256_insertf128_ps(_mm256_castps128_ps256(wa_lo), wa_hi, 1);
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p.add(k * 2)), wa_256, acc0);
+                k += 4;
+            }
+            _mm256_store_ps(acc.banks[0].as_mut_ptr(), acc0);
+            _mm256_store_ps(acc.banks[1].as_mut_ptr(), acc1);
+        }
+        while k < frame_count {
+            let lane = (tap + k) & 7;
+            let bank = lane >> 2;
+            let off = (lane & 3) * 2;
+            let wk = *w.add(k);
+            acc.banks[bank][off] = (*p.add(k * 2)).mul_add(wk, acc.banks[bank][off]);
+            acc.banks[bank][off + 1] = (*p.add(k * 2 + 1)).mul_add(wk, acc.banks[bank][off + 1]);
+            k += 1;
+        }
     }
 }
 
@@ -1340,7 +1508,7 @@ impl Source {
                 }
             };
 
-            let mut acc = [0.0f32; MAX_CHANNELS_PER_FLOW];
+            let mut acc = Avx2Acc::zero();
             let first_frame = i.saturating_sub((SINC_HALF_WIDTH - 1) as u64);
             let mut tap = if i < (SINC_HALF_WIDTH - 1) as u64 {
                 ((SINC_HALF_WIDTH - 1) as u64 - i) as usize
@@ -1372,6 +1540,7 @@ impl Source {
                             self.channels,
                             plan,
                             &weights[tap..tap + contiguous],
+                            tap,
                             contiguous,
                             &mut acc,
                         );
@@ -1406,6 +1575,7 @@ impl Source {
                         self.channels,
                         plan,
                         &weights[tap..tap + contiguous],
+                        tap,
                         contiguous,
                         &mut acc,
                     );
@@ -1415,7 +1585,9 @@ impl Source {
                 b_idx += 1;
             }
 
-            for &sample in acc.iter().take(mapping_len) {
+            // SAFETY: inside target_feature(enable = "avx2,fma").
+            let reduced = unsafe { finalize_acc_avx2(plan, self.channels, &acc) };
+            for &sample in reduced.iter().take(mapping_len) {
                 payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
                 output += 3;
             }
@@ -2678,6 +2850,176 @@ mod tests {
                 out_unity, ref_unity,
                 "unity prepare mismatch for channels={channels} mapping={mapping:?}"
             );
+        }
+    }
+
+    #[test]
+    fn resampled_prepare_multichannel_retry_is_bit_identical_after_history_reclamation() {
+        // Exact reviewer regression case: 8-channel identity map, uncommitted packet retried
+        // after another flow advances and reclaims blocks into the 48-frame history ring.
+        {
+            let (tx, rx) = sync_channel(16);
+            let mut s = Source::new(8, 8).unwrap();
+            let flow_a = s.add_flow(0).unwrap();
+            let flow_b = s.add_flow(0).unwrap();
+
+            for blk_idx in 0..8usize {
+                let mut data = Vec::with_capacity(128 * 8);
+                for k in 0..128usize {
+                    let frame = blk_idx * 128 + k;
+                    for ch in 0..8usize {
+                        let sample = 0.5f32
+                            * (std::f64::consts::TAU
+                                * (frame as f64)
+                                * (400.0 + (ch as f64) * 317.0)
+                                / 48_000.0)
+                                .sin() as f32;
+                        data.push(sample);
+                    }
+                }
+                push(&mut s, (blk_idx * 128) as u64, 128, block(8, data, &tx));
+            }
+
+            let mapping: [Option<usize>; 8] = [
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+            ];
+            s.seek(flow_a, 256).unwrap();
+            assert!(rx.try_recv().is_err());
+
+            let mut payload_before = [0u8; 48 * 8 * 3];
+            let p1 = s
+                .prepare_s24_resampled(
+                    flow_a,
+                    256.37,
+                    1.0 + 100e-6,
+                    48,
+                    &mapping,
+                    &mut payload_before,
+                    false,
+                )
+                .unwrap();
+
+            // Advance flow B to 256 to reclaim blocks 0..256 into reclaimed_history.
+            s.seek(flow_b, 256).unwrap();
+            assert!(rx.try_recv().is_ok());
+            assert!(rx.try_recv().is_ok());
+            assert!(rx.try_recv().is_err());
+
+            let mut payload_after = [0u8; 48 * 8 * 3];
+            let p2 = s
+                .prepare_s24_resampled(
+                    flow_a,
+                    256.37,
+                    1.0 + 100e-6,
+                    48,
+                    &mapping,
+                    &mut payload_after,
+                    false,
+                )
+                .unwrap();
+
+            assert_eq!(
+                payload_before, payload_after,
+                "uncommitted 8-channel retry payload must stay bit-identical after history reclamation"
+            );
+            // The first prepared packet remains committable; the second becomes stale afterwards.
+            s.commit(p1).unwrap();
+            assert_eq!(s.commit(p2), Err(Error::StalePacket));
+        }
+
+        // Verify the same uncommitted retry-after-reclamation invariant across all specialized
+        // AVX2/FMA and general channel widths (2ch, 4ch, strided 4ch/8ch, general).
+        let cases: &[(usize, &[Option<usize>])] = &[
+            (2, &[Some(0), Some(1)]),
+            (4, &[Some(0), Some(1), Some(2), Some(3)]),
+            (8, &[Some(2), Some(3), Some(4), Some(5)]),
+            (
+                12,
+                &[
+                    Some(0),
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                ],
+            ),
+            (
+                16,
+                &[
+                    Some(8),
+                    Some(9),
+                    Some(10),
+                    Some(11),
+                    Some(12),
+                    Some(13),
+                    Some(14),
+                    Some(15),
+                ],
+            ),
+            (16, &[Some(15), None, Some(8), Some(1), Some(12), Some(3)]),
+        ];
+        for &(channels, mapping) in cases {
+            let (tx, rx) = sync_channel(16);
+            let mut s = Source::new(channels, 8).unwrap();
+            let flow_a = s.add_flow(0).unwrap();
+            let flow_b = s.add_flow(0).unwrap();
+            for blk_idx in 0..8usize {
+                let mut data = Vec::with_capacity(128 * channels);
+                for k in 0..128usize {
+                    let frame = blk_idx * 128 + k;
+                    for ch in 0..channels {
+                        let sample = 0.5f32
+                            * (std::f64::consts::TAU
+                                * (frame as f64)
+                                * (400.0 + (ch as f64) * 317.0)
+                                / 48_000.0)
+                                .sin() as f32;
+                        data.push(sample);
+                    }
+                }
+                push(
+                    &mut s,
+                    (blk_idx * 128) as u64,
+                    128,
+                    block(channels, data, &tx),
+                );
+            }
+            s.seek(flow_a, 256).unwrap();
+            let bytes = 48 * mapping.len() * 3;
+            let mut before = vec![0u8; bytes];
+            let p1 = s
+                .prepare_s24_resampled(
+                    flow_a,
+                    256.37,
+                    1.0 + 100e-6,
+                    48,
+                    mapping,
+                    &mut before,
+                    false,
+                )
+                .unwrap();
+            s.seek(flow_b, 256).unwrap();
+            while rx.try_recv().is_ok() {}
+            let mut after = vec![0u8; bytes];
+            let p2 = s
+                .prepare_s24_resampled(flow_a, 256.37, 1.0 + 100e-6, 48, mapping, &mut after, false)
+                .unwrap();
+            assert_eq!(
+                before, after,
+                "uncommitted retry mismatch after reclamation for channels={channels} mapping={mapping:?}"
+            );
+            s.commit(p1).unwrap();
+            assert_eq!(s.commit(p2), Err(Error::StalePacket));
         }
     }
 
