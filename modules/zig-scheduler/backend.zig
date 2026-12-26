@@ -783,6 +783,33 @@ pub const Controller = struct {
         try self.syncDspReloadStatus();
         self.syncTestSignalStatus();
     }
+    const TestSignalRequestTarget = struct {
+        path: []u8,
+        revision: u64,
+
+        fn deinit(self: *TestSignalRequestTarget) void {
+            a.free(self.path);
+        }
+    };
+    fn prepareTestSignalRequest(self: *const Controller, output_directory: []const u8) !TestSignalRequestTarget {
+        const path = try u.join(&.{ output_directory, "observed", "test-signal-request.json" });
+        errdefer a.free(path);
+        var revision = c.GetTickCount64();
+        if (revision == 0) revision = 1;
+        if (self.test_signal_revision > 0) {
+            revision = @max(revision, self.test_signal_revision + 1);
+        }
+        if (u.exists(path)) {
+            var previous = u.load(path) catch null;
+            defer if (previous) |*parsed| parsed.deinit();
+            if (previous) |parsed| {
+                if (u.number(u.field(parsed.value, "revision"))) |prev_rev| {
+                    revision = @max(revision, prev_rev + 1);
+                } else |_| {}
+            }
+        }
+        return .{ .path = path, .revision = revision };
+    }
     fn syncTestSignalStatus(self: *Controller) void {
         const now = c.GetTickCount64();
         if (!std.mem.eql(u8, self.state, "running")) {
@@ -1126,24 +1153,10 @@ pub const Controller = struct {
                 .level_dbfs = level,
             };
             try cfg.validate(max_channels);
-            const path = try u.join(&.{ session.outputDirectory, "observed", "test-signal-request.json" });
-            defer a.free(path);
-            var revision = c.GetTickCount64();
-            if (revision == 0) revision = 1;
-            if (self.test_signal_revision > 0) {
-                revision = @max(revision, self.test_signal_revision + 1);
-            }
-            if (u.exists(path)) {
-                var previous = u.load(path) catch null;
-                defer if (previous) |*parsed| parsed.deinit();
-                if (previous) |parsed| {
-                    if (u.number(u.field(parsed.value, "revision"))) |prev_rev| {
-                        revision = @max(revision, prev_rev + 1);
-                    } else |_| {}
-                }
-            }
-            try u.writeJson(path, .{
-                .revision = revision,
+            var target = try self.prepareTestSignalRequest(session.outputDirectory);
+            defer target.deinit();
+            try u.writeJson(target.path, .{
+                .revision = target.revision,
                 .active = true,
                 .waveform = wf.toName(),
                 .channel = channel,
@@ -1151,7 +1164,7 @@ pub const Controller = struct {
                 .levelDbfs = level,
                 .leaseSeconds = op.test_signal_default_lease_seconds,
             });
-            self.test_signal_revision = revision;
+            self.test_signal_revision = target.revision;
             self.test_signal_pending_stop_revision = null;
             self.test_signal_active = true;
             self.test_signal_waveform = wf.toName();
@@ -1164,28 +1177,14 @@ pub const Controller = struct {
         } else if (std.mem.eql(u8, action, "test-signal-stop")) {
             if (self.session) |session| {
                 if (std.mem.eql(u8, self.state, "running")) {
-                    const path = try u.join(&.{ session.outputDirectory, "observed", "test-signal-request.json" });
-                    defer a.free(path);
-                    var revision = c.GetTickCount64();
-                    if (revision == 0) revision = 1;
-                    if (self.test_signal_revision > 0) {
-                        revision = @max(revision, self.test_signal_revision + 1);
-                    }
-                    if (u.exists(path)) {
-                        var previous = u.load(path) catch null;
-                        defer if (previous) |*parsed| parsed.deinit();
-                        if (previous) |parsed| {
-                            if (u.number(u.field(parsed.value, "revision"))) |prev_rev| {
-                                revision = @max(revision, prev_rev + 1);
-                            } else |_| {}
-                        }
-                    }
-                    try u.writeJson(path, .{
-                        .revision = revision,
+                    var target = try self.prepareTestSignalRequest(session.outputDirectory);
+                    defer target.deinit();
+                    try u.writeJson(target.path, .{
+                        .revision = target.revision,
                         .active = false,
                     });
-                    self.test_signal_revision = revision;
-                    self.test_signal_pending_stop_revision = revision;
+                    self.test_signal_revision = target.revision;
+                    self.test_signal_pending_stop_revision = target.revision;
                     self.test_signal_error = null;
                     self.syncTestSignalStatus();
                     return self.testSignalStatusJson();

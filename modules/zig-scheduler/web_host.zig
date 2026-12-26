@@ -536,8 +536,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
                         }
                     }
                     if (eq.channelBands) |cb| {
-                        const channel_names = [_][]const u8{ "L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs", "Ltf", "Rtf", "Ltr", "Rtr", "Lw", "Rw", "Ltm", "Rtm" };
-                        for (channel_names) |ch_name| {
+                        for (playback.speaker_channel_names) |ch_name| {
                             if (cb.get(ch_name)) |bands| {
                                 if (bands.len > @import("output_processing.zig").max_eq_bands) {
                                     const f = std.fmt.allocPrint(allocator, "outputProcessing.eq.channelBands.{s}", .{ch_name}) catch "outputProcessing.eq.channelBands";

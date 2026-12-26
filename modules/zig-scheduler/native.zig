@@ -420,6 +420,59 @@ pub const Pipeline = struct {
             }
         }
     };
+    const MarshaledConvolutionConfig = struct {
+        enabled: bool,
+        gain_db: f64,
+        count: usize,
+        global_z: ?[:0]u8 = null,
+        ch_z_owned: [32]?[:0]u8 = [_]?[:0]u8{null} ** 32,
+        ch_ptrs: [32]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 32,
+
+        fn init(
+            conv: @import("desktop_playback.zig").ConvolutionConfig,
+            labels: []const []const u8,
+        ) !MarshaledConvolutionConfig {
+            var self = MarshaledConvolutionConfig{
+                .enabled = conv.enabled,
+                .gain_db = conv.gainDb,
+                .count = @min(labels.len, 32),
+            };
+            errdefer self.deinit();
+
+            if (conv.globalFile) |path| {
+                if (path.len > 0) self.global_z = try a.dupeZ(u8, path);
+            }
+            if (conv.channelFiles) |ch_files| {
+                for (0..self.count) |i| {
+                    if (ch_files.get(labels[i])) |path| {
+                        if (path.len > 0) {
+                            const z = try a.dupeZ(u8, path);
+                            self.ch_z_owned[i] = z;
+                            self.ch_ptrs[i] = z.ptr;
+                        }
+                    }
+                }
+            }
+            return self;
+        }
+
+        fn deinit(self: *MarshaledConvolutionConfig) void {
+            if (self.global_z) |z| a.free(z);
+            for (self.ch_z_owned) |maybe_z| {
+                if (maybe_z) |z| a.free(z);
+            }
+        }
+
+        fn nativeConfig(self: *const MarshaledConvolutionConfig) NativeConvolutionConfig {
+            return .{
+                .enabled = @intFromBool(self.enabled),
+                .channel_file_count = @intCast(self.count),
+                .gain_db = self.gain_db,
+                .global_file = if (self.global_z) |z| z.ptr else null,
+                .channel_files = if (self.count > 0) &self.ch_ptrs else null,
+            };
+        }
+    };
     pub fn loadConvolutionSnapshot(
         self: *Pipeline,
         conv: @import("desktop_playback.zig").ConvolutionConfig,
@@ -429,37 +482,12 @@ pub const Pipeline = struct {
         const DestroySnap = *const fn (?*anyopaque) callconv(.C) void;
         const create_snap = try u.symbol(CreateSnap, &self.lib, "nsp_convolution_snapshot_create");
         const destroy_snap = try u.symbol(DestroySnap, &self.lib, "nsp_convolution_snapshot_destroy");
-        const global_z = if (conv.globalFile) |path|
-            (if (path.len > 0) try a.dupeZ(u8, path) else null)
-        else
-            null;
-        defer if (global_z) |z| a.free(z);
-
-        var ch_z_owned: [32]?[:0]u8 = [_]?[:0]u8{null} ** 32;
-        defer for (ch_z_owned) |maybe_z| if (maybe_z) |z| a.free(z);
-        var ch_ptrs: [32]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 32;
-        const count = @min(labels.len, 32);
-        if (conv.channelFiles) |ch_files| {
-            for (0..count) |i| {
-                if (ch_files.get(labels[i])) |path| {
-                    if (path.len > 0) {
-                        const z = try a.dupeZ(u8, path);
-                        ch_z_owned[i] = z;
-                        ch_ptrs[i] = z.ptr;
-                    }
-                }
-            }
-        }
-        const native_cfg = NativeConvolutionConfig{
-            .enabled = @intFromBool(conv.enabled),
-            .channel_file_count = @intCast(count),
-            .gain_db = conv.gainDb,
-            .global_file = if (global_z) |z| z.ptr else null,
-            .channel_files = if (count > 0) &ch_ptrs else null,
-        };
+        var marshaled = try MarshaledConvolutionConfig.init(conv, labels);
+        defer marshaled.deinit();
+        const native_cfg = marshaled.nativeConfig();
         var max_taps: u32 = 0;
         var handle: ?*anyopaque = null;
-        const rc = create_snap(&native_cfg, @intCast(count), &max_taps, &handle);
+        const rc = create_snap(&native_cfg, @intCast(marshaled.count), &max_taps, &handle);
         if (rc != 0) return mapConvolutionError(rc);
         return .{
             .handle = handle,
@@ -497,36 +525,11 @@ pub const Pipeline = struct {
     ) !u32 {
         const ValidateConv = *const fn (*const NativeConvolutionConfig, u32, ?*u32) callconv(.C) c_int;
         const validate_conv = try u.symbol(ValidateConv, &self.lib, "nsp_convolution_validate");
-        const global_z = if (conv.globalFile) |path|
-            (if (path.len > 0) try a.dupeZ(u8, path) else null)
-        else
-            null;
-        defer if (global_z) |z| a.free(z);
-
-        var ch_z_owned: [32]?[:0]u8 = [_]?[:0]u8{null} ** 32;
-        defer for (ch_z_owned) |maybe_z| if (maybe_z) |z| a.free(z);
-        var ch_ptrs: [32]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 32;
-        const count = @min(labels.len, 32);
-        if (conv.channelFiles) |ch_files| {
-            for (0..count) |i| {
-                if (ch_files.get(labels[i])) |path| {
-                    if (path.len > 0) {
-                        const z = try a.dupeZ(u8, path);
-                        ch_z_owned[i] = z;
-                        ch_ptrs[i] = z.ptr;
-                    }
-                }
-            }
-        }
-        const native_cfg = NativeConvolutionConfig{
-            .enabled = @intFromBool(conv.enabled),
-            .channel_file_count = @intCast(count),
-            .gain_db = conv.gainDb,
-            .global_file = if (global_z) |z| z.ptr else null,
-            .channel_files = if (count > 0) &ch_ptrs else null,
-        };
+        var marshaled = try MarshaledConvolutionConfig.init(conv, labels);
+        defer marshaled.deinit();
+        const native_cfg = marshaled.nativeConfig();
         var max_taps: u32 = 0;
-        const rc = validate_conv(&native_cfg, @intCast(count), &max_taps);
+        const rc = validate_conv(&native_cfg, @intCast(marshaled.count), &max_taps);
         if (rc != 0) return mapConvolutionError(rc);
         return max_taps;
     }
@@ -537,34 +540,9 @@ pub const Pipeline = struct {
     ) !u32 {
         const SetConv = *const fn (?*anyopaque, *const NativeConvolutionConfig, ?*u32) callconv(.C) c_int;
         const set_conv = try u.symbol(SetConv, &self.lib, "nsp_pipeline_set_output_convolution");
-        const global_z = if (conv.globalFile) |path|
-            (if (path.len > 0) try a.dupeZ(u8, path) else null)
-        else
-            null;
-        defer if (global_z) |z| a.free(z);
-
-        var ch_z_owned: [32]?[:0]u8 = [_]?[:0]u8{null} ** 32;
-        defer for (ch_z_owned) |maybe_z| if (maybe_z) |z| a.free(z);
-        var ch_ptrs: [32]?[*:0]const u8 = [_]?[*:0]const u8{null} ** 32;
-        const count = @min(labels.len, 32);
-        if (conv.channelFiles) |ch_files| {
-            for (0..count) |i| {
-                if (ch_files.get(labels[i])) |path| {
-                    if (path.len > 0) {
-                        const z = try a.dupeZ(u8, path);
-                        ch_z_owned[i] = z;
-                        ch_ptrs[i] = z.ptr;
-                    }
-                }
-            }
-        }
-        const native_cfg = NativeConvolutionConfig{
-            .enabled = @intFromBool(conv.enabled),
-            .channel_file_count = @intCast(count),
-            .gain_db = conv.gainDb,
-            .global_file = if (global_z) |z| z.ptr else null,
-            .channel_files = if (count > 0) &ch_ptrs else null,
-        };
+        var marshaled = try MarshaledConvolutionConfig.init(conv, labels);
+        defer marshaled.deinit();
+        const native_cfg = marshaled.nativeConfig();
         var max_taps: u32 = 0;
         const rc = set_conv(self.handle, &native_cfg, &max_taps);
         if (rc != 0) return mapConvolutionError(rc);
