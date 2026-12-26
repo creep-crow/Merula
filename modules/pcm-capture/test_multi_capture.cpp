@@ -671,19 +671,112 @@ int main() {
         auto ambigTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
         assert(ambigTag.tabId == 0 && snapGen == 2);
 
-        // Concurrent writer wrapping the 4-slot ring while readers look up concurrently.
+        // Deterministic test: hold a reader lease across more than a full 4-slot wrap
+        // and verify all correlated fields from the held generation remain intact while
+        // newer publications advance cleanly without overwriting the held slot.
+        {
+            auto makeRecord = [&](uint32_t gen, uint64_t validatedNs) {
+                BrowserIdentityRecord r{};
+                r.hostPid = 100;
+                r.sourcePid = 200;
+                r.queue = 0x1000;
+                r.mapping = 0x2000;
+                r.control = 0x3000;
+                r.validatedQpcNs = validatedNs;
+                r.tag = {0x10000ULL + gen, 0x20000ULL + gen, 1000u + gen, 100u + gen, 10u + gen, gen};
+                return r;
+            };
+            const uint64_t wrapBaseNow = pcm_qpc_ns();
+            BrowserIdentityRecord heldRec = makeRecord(1, wrapBaseNow);
+            assert(reader.publish_snapshot(&heldRec, 1));
+            const uint64_t heldSnapGen = reader.snapshot_generation();
+
+            auto heldLease = reader.acquire_snapshot();
+            assert(static_cast<bool>(heldLease));
+            assert(heldLease.snapshot->generation == heldSnapGen);
+
+            // Publish 8 more snapshots (2 full wraps of kSnapshotSlots = 4) with distinct
+            // correlated fields and varying record counts while heldLease stays active.
+            for (uint32_t g = 2; g <= 9; ++g) {
+                std::array<BrowserIdentityRecord, 3> batch{};
+                batch[0] = makeRecord(g, wrapBaseNow + g * 100ULL);
+                batch[1] = makeRecord(g + 1000u, wrapBaseNow + g * 100ULL);
+                batch[1].sourcePid = 201;
+                batch[2] = makeRecord(g + 2000u, wrapBaseNow + g * 100ULL);
+                batch[2].sourcePid = 202;
+                const uint32_t batchCount = (g % 3u) + 1u;
+                assert(reader.publish_snapshot(batch.data(), batchCount));
+            }
+
+            // A fresh lookup must observe the latest generation (g == 9) with all fields correlated.
+            uint64_t latestValidated = 0, latestSnapGen = 0;
+            const auto latestTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000,
+                                                    wrapBaseNow + 1000, latestValidated, latestSnapGen);
+            assert(latestSnapGen == heldSnapGen + 8);
+            assert(latestValidated == wrapBaseNow + 900ULL);
+            assert(latestTag.generation == 9u);
+            assert(latestTag.tabId == 109u && latestTag.browserPid == 1009u && latestTag.windowId == 19u);
+            assert(latestTag.sourceKeyHi == 0x10009ULL && latestTag.sourceKeyLo == 0x20009ULL);
+
+            // The held reader's slot must still contain generation 1's untouched correlated fields.
+            assert(heldLease.snapshot->generation == heldSnapGen);
+            assert(heldLease.snapshot->count == 1u);
+            const auto& kept = heldLease.snapshot->records[0];
+            assert(kept.validatedQpcNs == wrapBaseNow);
+            assert(kept.tag.generation == 1u);
+            assert(kept.tag.tabId == 101u && kept.tag.browserPid == 1001u && kept.tag.windowId == 11u);
+            assert(kept.tag.sourceKeyHi == 0x10001ULL && kept.tag.sourceKeyLo == 0x20001ULL);
+            heldLease.reset();
+
+            // Pinning all 4 slots simultaneously must cause publish_snapshot to return false
+            // without corrupting any pinned slot; releasing one slot allows publishing again.
+            std::array<BrowserIdentityReader::SnapshotLease, BrowserIdentityReader::kSnapshotSlots> pinned{};
+            for (uint32_t i = 0; i < BrowserIdentityReader::kSnapshotSlots; ++i) {
+                BrowserIdentityRecord pinRec = makeRecord(20u + i, wrapBaseNow + 2000ULL + i);
+                assert(reader.publish_snapshot(&pinRec, 1));
+                pinned[i] = reader.acquire_snapshot();
+                assert(static_cast<bool>(pinned[i]));
+            }
+            BrowserIdentityRecord blockedRec = makeRecord(99u, wrapBaseNow + 3000ULL);
+            assert(!reader.publish_snapshot(&blockedRec, 1));
+            for (uint32_t i = 0; i < BrowserIdentityReader::kSnapshotSlots; ++i) {
+                const uint32_t expectedGen = 20u + i;
+                const auto& r = pinned[i].snapshot->records[0];
+                assert(r.tag.generation == expectedGen && r.tag.tabId == 100u + expectedGen &&
+                       r.tag.browserPid == 1000u + expectedGen && r.tag.windowId == 10u + expectedGen &&
+                       r.tag.sourceKeyHi == 0x10000ULL + expectedGen && r.tag.sourceKeyLo == 0x20000ULL + expectedGen);
+            }
+            pinned[0].reset();
+            assert(reader.publish_snapshot(&blockedRec, 1));
+        }
+
+        // Concurrent writer wrapping the 4-slot ring while readers verify correlated fields per generation.
         std::atomic<bool> done{false};
         std::thread writer([&] {
-            for (uint32_t i = 0; i < 2000; ++i) {
-                rec.validatedQpcNs = pcm_qpc_ns();
-                rec.tag.generation = i + 1;
-                reader.publish_snapshot(&rec, 1);
+            for (uint32_t i = 1; i <= 2000; ++i) {
+                BrowserIdentityRecord wrec{};
+                wrec.hostPid = 100;
+                wrec.sourcePid = 200;
+                wrec.queue = 0x1000;
+                wrec.mapping = 0x2000;
+                wrec.control = 0x3000;
+                wrec.validatedQpcNs = pcm_qpc_ns();
+                wrec.tag = {0x10000ULL + i, 0x20000ULL + i, 1000u + i, 100u + i, 10u + i, i};
+                reader.publish_snapshot(&wrec, 1);
             }
             done.store(true, std::memory_order_release);
         });
         while (!done.load(std::memory_order_acquire)) {
             auto t = reader.lookup(100, 200, 0x1000, 0x2000, 0x3000);
-            assert(t.tabId == 0 || (t.tabId == 42 && t.browserPid == 300));
+            if (t.tabId != 0) {
+                const uint32_t g = t.generation;
+                assert(g >= 1u && g <= 2000u);
+                assert(t.tabId == 100u + g);
+                assert(t.browserPid == 1000u + g);
+                assert(t.windowId == 10u + g);
+                assert(t.sourceKeyHi == 0x10000ULL + g);
+                assert(t.sourceKeyLo == 0x20000ULL + g);
+            }
         }
         writer.join();
     }

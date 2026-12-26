@@ -4207,7 +4207,7 @@
       "path": "modules/pcm-capture/browser_identity_reader.h",
       "sourcePath": "modules/pcm-capture/browser_identity_reader.h",
       "sourceSha256": "add1061c35a84fd4e77ba3bee938e64c6a013a41f4e6bd10bcda594c817726ef",
-      "sha256": "216d0c48c6631d30d4281363d36d470716b0b1f7da966cd8225cac64917af564"
+      "sha256": "6800a027c2e1662388382eb3d23e0015a45e42959743386bb848fde1e3cd1bd2"
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity.h",
@@ -4288,7 +4288,7 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "bccbca7b055655fcfc1cf72225b4b36e2fc152ef953483493820ce18c302d3f5",
+      "sha256": "6dcb3ab77f571c5946c9144ced60f470a44ed24fc00254b8ae97d5df0280f00d",
       "bytes": 26334
     },
     {
