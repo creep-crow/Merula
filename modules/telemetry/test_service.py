@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import base64
 from contextlib import ExitStack
 import importlib.util
@@ -93,7 +94,7 @@ def websocket(svc, subscribe=True, receive_buffer=None):
         key = base64.b64encode(os.urandom(16)).decode()
         sock.sendall(
             (
-                f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8765\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+                f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8865\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
             ).encode()
         )
         response = b""
@@ -439,7 +440,7 @@ class ServiceTests(unittest.TestCase):
             key = base64.b64encode(os.urandom(16)).decode()
             sock.sendall(
                 (
-                    f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8765\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+                    f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8865\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
                 ).encode()
             )
             response = b""
@@ -609,7 +610,7 @@ class ServiceTests(unittest.TestCase):
             while time.monotonic() < deadline:
                 try:
                     with urlopen(
-                        Request(url, headers={"Origin": "http://127.0.0.1:8765"}),
+                        Request(url, headers={"Origin": "http://127.0.0.1:8865"}),
                         timeout=2,
                     ) as reply:
                         self.assertEqual(reply.status, 200)
@@ -622,7 +623,7 @@ class ServiceTests(unittest.TestCase):
             self.assertLess(len(body), 512)
             self.assertEqual(headers.get("Cache-Control"), "no-store")
             self.assertEqual(
-                headers.get("Access-Control-Allow-Origin"), "http://127.0.0.1:8765"
+                headers.get("Access-Control-Allow-Origin"), "http://127.0.0.1:8865"
             )
             self.assertEqual(headers.get("Vary"), "Origin")
             payload = json.loads(body)
@@ -647,7 +648,7 @@ class ServiceTests(unittest.TestCase):
         with mock.patch.object(telemetry_service, "encode", side_effect=spy_encode):
             worker = threading.Thread(
                 target=telemetry_service.run,
-                args=(child, secret, ("http://127.0.0.1:8765",), False, 0),
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
                 daemon=True,
             )
             worker.start()
@@ -688,7 +689,7 @@ class ServiceTests(unittest.TestCase):
                 # identical pre-encoded bytes without calling encode() under the lock.
                 snap_url = info["url"] + "/v1/routes/native-route/snapshot"
                 with urlopen(
-                    Request(snap_url, headers={"Origin": "http://127.0.0.1:8765"}),
+                    Request(snap_url, headers={"Origin": "http://127.0.0.1:8865"}),
                     timeout=2,
                 ) as first:
                     self.assertEqual(first.status, 200)
@@ -696,7 +697,7 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(first.headers.get("Cache-Control"), "no-store")
                     self.assertEqual(
                         first.headers.get("Access-Control-Allow-Origin"),
-                        "http://127.0.0.1:8765",
+                        "http://127.0.0.1:8865",
                     )
                 with urlopen(snap_url, timeout=2) as second:
                     self.assertEqual(second.status, 200)
@@ -745,7 +746,7 @@ class ServiceTests(unittest.TestCase):
         ):
             worker = threading.Thread(
                 target=telemetry_service.run,
-                args=(child, secret, ("http://127.0.0.1:8765",), False, 0),
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
                 daemon=True,
             )
             worker.start()
@@ -846,7 +847,7 @@ class ServiceTests(unittest.TestCase):
                 upgrade = (
                     f"GET /v1/telemetry HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8765\r\n"
+                    f"Origin: http://127.0.0.1:8865\r\n"
                     f"Upgrade: websocket\r\n"
                     f"Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Version: 13\r\n"

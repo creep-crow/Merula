@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Fixed control-plane roster. Audio buffers and read cursors belong to capture.
 #pragma once
 #include <array>

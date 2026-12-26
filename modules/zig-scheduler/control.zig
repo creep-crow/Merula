@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
@@ -28,7 +29,7 @@ pub fn ensure(args: []const []const u8, root: []const u8, home: []const u8) !voi
     defer a.free(exe);
     const log = try u.join(&.{ home, "backend.log" });
     defer a.free(log);
-    var child = try u.spawnLog(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8765", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8766", "--python", u.option(args, "--python") orelse "python.exe" }, log);
+    var child = try u.spawnLog(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", u.option(args, "--python") orelse "python.exe" }, log);
     defer child.close();
     const deadline = c.GetTickCount64() + 10000;
     while (c.GetTickCount64() < deadline) {

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Control only. Rust borrows shared slots and calls the unchanged renderer ABI."""
 
 import ctypes as C

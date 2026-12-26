@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! ASIO owner adapter. Submits borrowed Rust pool blocks; no PCM staging copy.
 const std = @import("std");
 const processing = @import("output_processing.zig");

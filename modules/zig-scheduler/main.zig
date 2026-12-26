@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
@@ -6,7 +7,7 @@ const backend = @import("backend.zig");
 const control = @import("control.zig");
 pub fn main() void {
     execute() catch |err| {
-        std.debug.print("NSp Zig scheduler: {s}\n", .{@errorName(err)});
+        std.debug.print("Merula Zig scheduler: {s}\n", .{@errorName(err)});
         std.process.exit(20);
     };
 }
@@ -45,7 +46,7 @@ fn execute() !void {
     if (std.mem.eql(u8, args[1], "profile-import")) std.process.exit(try @import("profile_cli.zig").importProfile(args, root));
     const local = try std.process.getEnvVarOwned(u.a, "LOCALAPPDATA");
     defer u.a.free(local);
-    const defaultHome = try u.join(&.{ local, "NativeSpatialPipe" });
+    const defaultHome = try u.join(&.{ local, "Merula" });
     defer u.a.free(defaultHome);
     const home = u.option(args, "--home") orelse defaultHome;
     if (std.mem.eql(u8, args[1], "verify-hook-baseline")) return @import("stop_proof.zig").printBaseline(root, home);

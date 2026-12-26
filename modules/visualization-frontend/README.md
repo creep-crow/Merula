@@ -1,22 +1,23 @@
-# NSp sound navigation / sound spectrum front end
+# Merula sound navigation / sound spectrum front end
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
-The web host takes its language from FSA at startup and defaults to English.
+The web host takes its language from Merula at startup and defaults to English.
 Both languages share the same pages, configuration model and responsive layout.
 `i18n.js` applies keyed English and Chinese templates from `i18n-messages.js`, including dynamic
 messages; configuration values and user device names keep their original text.
 Run `node test-i18n.js` for the language contract.
 
-2026-10-24 playback location: `%LOCALAPPDATA%/NativeSpatialPipe/playback.json` is now the default. The old installation-adjacent default is copied without replacing existing user data; explicit custom paths remain supported. See [migration](../../docs/archive/core/playback-user-location-20261024.md).
+2026-10-24 playback location: `%LOCALAPPDATA%/Merula/playback.json` is now the default. The old installation-adjacent default is copied without replacing existing user data; explicit custom paths remain supported. See [migration](../../docs/archive/core/playback-user-location-20261024.md).
 
 ## Current entry and configuration
 
 The playback configuration area of 2026-11-08 shows the core layout and the two-channel device configuration of LSAC respectively. The signal chain panel shows rendering and device layout, MFT status, PCM capture, browser identity, Joint backend and fallback, and WASAPI writes. For fields and constraints of optional modules, see [Playback Configuration](../../docs/archive/core/playback-json-configuration-20261022.md#radius-recovery-and-new-switches).
 
-The independent Zig Web API Host that comes with FSA uses `http://127.0.0.1:8767/` by default, and the tray is opened by the default browser with three consecutive clicks. The "Configuration" on the homepage supports playback/backend JSON forms, renderer, seven layouts, DSP/bypass, device wiring displayed by channel name, and two diagnostic recording switches. PCM side-recording and telemetry snapshots are turned off by default. Turning off archiving does not affect real-time telemetry, memory history, and visualization. Device channels start at 1 in the interface and 0 in JSON.
+The independent Zig Web API Host that comes with Merula uses `http://127.0.0.1:8867/` by default, and the tray is opened by the default browser with three consecutive clicks. The "Configuration" on the homepage supports playback/backend JSON forms, renderer, seven layouts, DSP/bypass, device wiring displayed by channel name, and two diagnostic recording switches. PCM side-recording and telemetry snapshots are turned off by default. Turning off archiving does not affect real-time telemetry, memory history, and visualization. Device channels start at 1 in the interface and 0 in JSON.
 
-The configuration is read by `/api/web/`, verified and saved according to revision. The browser does not save the master copy; the playback settings take effect the next time the session is started, and the backend default value requires a backend restart. Web does not control FSA, Hook, EDID or playback. Layout switching migrates calibration/wiring by channel name, ROAR 6DoF slots are not selectable. See [Web Contract](../../docs/archive/decisions/web-configuration-host-20261023.md), [Layout](../../docs/archive/core/output-layout-presets-20261023.md), [Sidenote](../../docs/archive/core/recording-isolation-20261024.md).
+The configuration is read by `/api/web/`, verified and saved according to revision. The browser does not save the master copy; the playback settings take effect the next time the session is started, and the backend default value requires a backend restart. Web does not control Merula, Hook, EDID or playback. Layout switching migrates calibration/wiring by channel name, ROAR 6DoF slots are not selectable. See [Web Contract](../../docs/archive/decisions/web-configuration-host-20261023.md), [Layout](../../docs/archive/core/output-layout-presets-20261023.md), [Sidenote](../../docs/archive/core/recording-isolation-20261024.md).
 
-`8765` of `serve.py` below is an independent preview entrance, which does not start configuration API, capture or ASIO; do not let the preview service occupy `8767` when FSA Web Host is running. The original simulation, playback and sonar/sound spectrum entries are maintained.
+`8865` of `serve.py` below is an independent preview entrance, which does not start configuration API, capture or ASIO; do not let the preview service occupy `8867` when Merula Web Host is running. The original simulation, playback and sonar/sound spectrum entries are maintained.
 
 2026-10-18. Supports simulation, Wwise one-minute playback and independent real-time telemetry service, contract 0.2 capability negotiation, both subscription, decoded-input/render-ready. Wwise run-05 has observed the sound navigation/sound spectrum and 140 object details in the browser; all final effects, independent frame rates and long-term resources are yet to be tested. For the latest fix, see Joint Debugging Overview (reference outside this source tree).
 
@@ -26,7 +27,7 @@ Start the warehouse root directory:
 python modules/visualization-frontend/serve.py
 ```
 
-Browser access console prints `http://127.0.0.1:8765/`; when the port is occupied, add `--port 8767`. The server only monitors the local machine, provides front-end and read-only contract files, does not list directories, and does not expose other project files. The page requires HTTP access, and HTML cannot be double-clicked directly. No npm installation, external CDN or web fonts required.
+Browser access console prints `http://127.0.0.1:8865/`; when the port is occupied, add `--port 8867`. The server only monitors the local machine, provides front-end and read-only contract files, does not list directories, and does not expose other project files. The page requires HTTP access, and HTML cannot be double-clicked directly. No npm installation, external CDN or web fonts required.
 
 ## Wwise one minute recording playback
 
@@ -111,8 +112,8 @@ The curved connections between objects are colored according to the path positio
 Peripheral tows and connecting paths produce small, stable visual lags for credible co-flow and relative rotation; original object coordinates and their connecting endpoints remain fixed. The controller has three translational and three rotational responses, but playback has no true listener 6DoF attitude and no reliable metric scale; missing or untrustworthy motion axes remain at zero input. Stabilizes when manually observing, low-confidence states, and reducing dynamic effects. This feedback is for vision only and does not write back pose estimates.
 
 The native QuickJS synthesis test repeats 190,000 point calculations on a 19-point connection curve, and the single-point processing time after adding inertia increases from approximately 2.04 microseconds to 2.55 microseconds; this is an interpreter stress test, not a browser CPU/GPU frame time. Real browser performance and visual strength still need to be observed on the replay page.
-## FSA configuration portal (2026-10-23)
+## Merula configuration portal (2026-10-23)
 
-After FSA automatically starts the independent Web API Host, visit `http://127.0.0.1:8767/`, or click the FSA tray icon three times in a row. A new "Configuration" link is added to the visual homepage to enter `configuration.html`, which provides graphic editing and complete JSON editing of existing playback, ASIO, DSP, routing, radius mapping and back-end JSON. Saving the configuration does not control the operation, and the original drawing and telemetry logic remain unchanged. When using the old read-only preview service alone, the configuration page will prompt that the API is unavailable. See [Web Host Contract](../../docs/archive/decisions/web-configuration-host-20261023.md) for details.
+After Merula automatically starts the independent Web API Host, visit `http://127.0.0.1:8867/`, or click the Merula tray icon three times in a row. A new "Configuration" link is added to the visual homepage to enter `configuration.html`, which provides graphic editing and complete JSON editing of existing playback, ASIO, DSP, routing, radius mapping and back-end JSON. Saving the configuration does not control the operation, and the original drawing and telemetry logic remain unchanged. When using the old read-only preview service alone, the configuration page will prompt that the API is unavailable. See [Web Host Contract](../../docs/archive/decisions/web-configuration-host-20261023.md) for details.
 
 Pure model/DOM contract validation: `npm run test:configuration` and `npm run test:configuration-page`; no browser automation required.

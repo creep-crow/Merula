@@ -1,0 +1,1 @@
+Modified by the Merula project, 2026-12-27. This strict playback example enables limiting, sets the ceiling to 0.99 and uses a 48-frame lookahead. The parser rejects non-configuration fields.

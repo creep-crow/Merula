@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Windows x64 capture/worker only. Existing nsp_link_send ABI remains unchanged.
 // Every struct offset and vtable identity now comes from NspCaptureLayout; this
 // file carries no build-specific constant.

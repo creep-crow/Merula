@@ -165,20 +165,20 @@ jobs:
           notes=$(printf '%s\n' \
             "Draft Windows release for \`${RELEASE_TAG}\` built from commit \`${GITHUB_SHA}\`." \
             "" \
-            "Attached artifacts:" \
-            "- \`NativeSpatialPipe-${RELEASE_TAG}-windows-x64.zip\` — compiled Windows binaries, web assets, profiles, \`RELEASE-MANIFEST.json\`, and runtime notices." \
-            "- \`NativeSpatialPipe-${RELEASE_TAG}-corresponding-source.zip\` — tracked source, pinned MinHook and patched ROAR 1.1 sources, resolved Cargo registry sources, and third-party notices." \
+            "Merula is based on BestGreed/NativeSpatialPipe. The combined build is distributed under GNU GPL v3, without warranty. See COPYING, LICENSE, NOTICE and LICENSING.md." \
+            "- \`Merula-${RELEASE_TAG}-windows-x64.zip\` — compiled Windows binaries, web assets, profiles, \`RELEASE-MANIFEST.json\`, and runtime notices." \
+            "- \`Merula-${RELEASE_TAG}-corresponding-source.zip\` — matching source for this binary at no extra charge, pinned MinHook and patched ROAR 1.1 sources, resolved Cargo registry sources, and third-party notices." \
             "- \`SHA256SUMS\` — SHA-256 digests for both ZIP archives." \
             "" \
             "Verify downloads with \`sha256sum -c SHA256SUMS\` and \`gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}\`." \
             "" \
             "Installer packaging and hardware audio playback verification remain separate manual steps before publishing this release.")
           gh release create "$RELEASE_TAG" \
-            "NativeSpatialPipe-${RELEASE_TAG}-windows-x64.zip" \
-            "NativeSpatialPipe-${RELEASE_TAG}-corresponding-source.zip" \
+            "Merula-${RELEASE_TAG}-windows-x64.zip" \
+            "Merula-${RELEASE_TAG}-corresponding-source.zip" \
             "SHA256SUMS" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --verify-tag \
-            --title "NativeSpatialPipe ${RELEASE_TAG}" \
+            --title "Merula ${RELEASE_TAG}" \
             --notes "$notes"

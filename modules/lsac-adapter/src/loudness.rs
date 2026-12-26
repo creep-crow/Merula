@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Hardware-volume-driven common stereo EQ. All state belongs to the output writer.
 use std::sync::{
     Arc,

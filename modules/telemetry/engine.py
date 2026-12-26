@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Output metering/history: run exclusively in the telemetry service process."""
 
 from collections import OrderedDict

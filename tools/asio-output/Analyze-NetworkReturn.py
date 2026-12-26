@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Align actual OLR PCM against the configured external DVS 25..36 return."""
 
 import json

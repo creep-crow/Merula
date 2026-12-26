@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* Desktop compositor regression: only app-owned windows, no audio operations. */
 #include "fluent_menu.h"
 #include <dwmapi.h>
@@ -12,8 +13,8 @@ static COLORREF sample(HWND hwnd) {
 static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(hwnd,&ps);RECT r;GetClientRect(hwnd,&r);HBRUSH brush=CreateSolidBrush(background);FillRect(dc,&r,brush);DeleteObject(brush);EndPaint(hwnd,&ps);return 0;}
     if(msg==WM_TIMER) {
-        HWND root=FindWindowW(L"FSAFluentPopup",L"Final Spatial Audio");
-        HWND child=FindWindowW(L"FSAFluentPopup",fsa_text(test_language,TXT_SUBMENU_ADVANCED));
+        HWND root=FindWindowW(L"MerulaFluentPopup",L"Merula");
+        HWND child=FindWindowW(L"MerulaFluentPopup",fsa_text(test_language,TXT_SUBMENU_ADVANCED));
         if(!root){failed=1;KillTimer(hwnd,1);PostQuitMessage(1);return 0;}
         if(phase==0){SendMessageW(root,WM_KEYDOWN,VK_LEFT,0);phase=1;SetTimer(hwnd,1,400,NULL);return 0;}
         if(!child){failed=1;KillTimer(hwnd,1);SendMessageW(root,WM_CLOSE,0,0);return 0;}

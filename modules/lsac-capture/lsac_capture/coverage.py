@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Read-only live/replay coverage observer. Never opens audio, HID or playback.
 
 Coverage is a geometric/recording progress measure, not a localisation accuracy

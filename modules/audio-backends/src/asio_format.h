@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 #include <cstddef>
 #include <cstdint>

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Opt-in lifecycle glue. The session owner remains the existing host.
 const std = @import("std");
 const asio = @import("asio_control.zig");

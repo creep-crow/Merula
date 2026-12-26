@@ -1,10 +1,13 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #define SPATIAL_POLICY_NO_MAIN
 #include "spatial_policy.c"
 #include "resolver.h"
 #include "nsp_state.h"
 #include "resource.h"
+#include "stock_icon.h"
 #include "fluent_menu.h"
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <commdlg.h>
 #include <tlhelp32.h>
 #include <process.h>
@@ -21,7 +24,7 @@
 #define WM_WEB_COMMAND (WM_APP+9)
 #define WM_WEB_READY (WM_APP+10)
 static LONG exit_requested,exit_verified;
-static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"NSp",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
+static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"Merula",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
 static HWND window;
 static HICON mode_icons[MODE_COUNT];
@@ -35,7 +38,6 @@ static LONG nsp_starting;
 static ULONGLONG spin_started;
 static int spin_timer;
 #define TIMER_NSP_SPIN 2
-static const int mode_icon_ids[MODE_COUNT]={IDI_FSA_STEREO,IDI_FSA_51,IDI_FSA_71,IDI_FSA_ATMOS,IDI_FSA_DTSX,IDI_FSA_APP,IDI_FSA_APP,IDI_FSA_ATMOS,IDI_FSA_ATMOS,IDI_FSA_DTSX,IDI_FSA_DTSX};
 static void release_icons(void) {
     free_spinner(starting_icons);
     free_spinner(success_icons);success_source=-1;
@@ -45,10 +47,10 @@ static void release_icons(void) {
     app_icon=app_icon_small=NULL;
 }
 static int load_mode_icons(HINSTANCE instance) {
+    (void)instance; /* Owned copies of the stock Windows application icon. */
     HICON replacement[MODE_COUNT]={0};
     for(int i=0;i<MODE_COUNT;i++) {
-        replacement[i]=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(mode_icon_ids[i]),IMAGE_ICON,
-                                       GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
+        replacement[i]=merula_stock_icon(GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON));
         if(!replacement[i]) {
             for(int j=0;j<i;j++) DestroyIcon(replacement[j]);
             return 0;
@@ -134,7 +136,7 @@ static void capture_profile_refresh_state(void) {
     int count=capture_profile_tables(tables);
     for(int i=0;i<count;i++)list[i]=tables[i];
     if(GetWindowsDirectoryW(windows,MAX_PATH))swprintf(image,MAX_PATH,L"%ls\\System32\\audiodg.exe",windows);
-    if(GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))swprintf(cache,MAX_PATH,L"%ls\\NativeSpatialPipe\\capture-profile.json",local);
+    if(GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))swprintf(cache,MAX_PATH,L"%ls\\Merula\\capture-profile.json",local);
     FSA_CaptureProfile profile;
     fsa_cp_compute(&profile,image,cache,list,count);
     LONG state=(LONG)(profile.state&(FSA_CP_READABLE|FSA_CP_AVAILABLE|FSA_CP_READY));
@@ -205,7 +207,7 @@ static void web_publish(void) {
 static int web_start(void) {
     if(web_process){if(WaitForSingleObject(web_process,0)==WAIT_TIMEOUT)return 1;CloseHandle(web_process);web_process=NULL;}
     wchar_t exe[MAX_PATH],command[2048];
-    if(!nsp_program(exe))swprintf(exe,MAX_PATH,L"%ls\\..\\zig-scheduler\\nsp-scheduler.exe",root);
+    if(!nsp_program(exe))swprintf(exe,MAX_PATH,L"%ls\\..\\nsp-product\\merula-scheduler.exe",root);
     swprintf(command,2048,L"\"%ls\" web-host --fsa-config \"%ls\" --owner-pid %lu --ui-language %ls",exe,ini,GetCurrentProcessId(),language==FSA_ZH?L"zh":L"en");
     PROCESS_INFORMATION child={0};DWORD stage=0;
     if(fsa_web_spawn(exe,command,&child,&stage)){CloseHandle(child.hThread);web_process=child.hProcess;return 1;}
@@ -252,10 +254,10 @@ static unsigned __stdcall web_ready_worker(void *context) {
         FSA_WebRoute target=(FSA_WebRoute)InterlockedCompareExchange(&web_pending_route,0,0);
         PostMessageW(window,WM_WEB_READY,(WPARAM)target,0);
     } else if(result==FSA_WEB_WAIT_EXITED) {
-        log_line(L"Web API Host exited before binding 127.0.0.1:8767 (audio management remains available)",E_FAIL);
+        log_line(L"Web API Host exited before binding 127.0.0.1:8867 (audio management remains available)",E_FAIL);
         PostMessageW(window,WM_NOTICE,8,0);
     } else {
-        log_line(L"Web API Host readiness check timed out on 127.0.0.1:8767 (audio management remains available)",HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        log_line(L"Web API Host readiness check timed out on 127.0.0.1:8867 (audio management remains available)",HRESULT_FROM_WIN32(ERROR_TIMEOUT));
         PostMessageW(window,WM_NOTICE,9,0);
     }
     return 0;
@@ -473,7 +475,7 @@ static void check_capabilities(SpatialPolicy *p) {
     LONG edid_before=InterlockedExchange(&edid_menu_state,edid_state);
     if(edid_before!=edid_state)PostMessageW(window,WM_STATUS,0,0);
     unsigned flags=pcm_profile_capabilities()|spatial;
-    /* Availability of NSp follows its configured frontend, not Sonic alone. */
+    /* Availability of Merula follows its configured frontend, not Sonic alone. */
     int front=pipeline_index();int front_available=front>=0 && (spatial&(1u<<pipeline_modes[front]));
     /* An explicitly requested initializer keeps the start action selectable.
        prepare still requires a live tag before any support-precheck bypass. */
@@ -604,7 +606,7 @@ static unsigned __stdcall worker(void *unused) {
         }
         if(InterlockedExchange(&reload_requested,0)) { load_rules(); d.pending=-1; }
         /* Sync FSA snapshots before any idle-session hook/query/menu work.
-           An active NSp session keeps its original endpoint until it stops. */
+           An active Merula session keeps its original endpoint until it stops. */
         if(!nsp_locked){
             int endpoint_changed=default_pcm_endpoint_changed();
             if(endpoint_changed || !profiles_ready){
@@ -617,7 +619,7 @@ static unsigned __stdcall worker(void *unused) {
                 if(!profiles_ready){
                     publish(-1,UI(TXT_INIT_FAILED));WaitForMultipleObjects(2,events,FALSE,1000);continue;
                 }
-                log_line(L"FSA active endpoint snapshots synchronized",S_OK);
+                log_line(L"Merula active endpoint snapshots synchronized",S_OK);
                 check_capabilities(p);capability_due=GetTickCount64()+30000;
                 pipeline_first=1;pipeline_due=0;
                 InterlockedExchange(&pipeline_requested,3);
@@ -640,7 +642,7 @@ static unsigned __stdcall worker(void *unused) {
         }
         LONG lock_action=InterlockedExchange(&route_lock_requested,0);
         if(lock_action){
-            HRESULT changed=route_lock_change(p,lock_action);log_line(L"NSp Lock snapshot",changed);
+            HRESULT changed=route_lock_change(p,lock_action);log_line(L"Merula Lock snapshot",changed);
             InterlockedExchange(&route_lock_busy,0);check_capabilities(p);InterlockedIncrement(&control_generation);InterlockedExchange(&reload_requested,1);
             if(FAILED(changed)){int shown;AcquireSRWLockShared(&state_lock);shown=current;ReleaseSRWLockShared(&state_lock);publish(shown,UI(TXT_NSP_LOCK_SELECT_FIRST));}
             PostMessageW(window,WM_STATUS,0,0);
@@ -674,7 +676,7 @@ static unsigned __stdcall worker(void *unused) {
                 void *audio_host=NULL;
                 if(!nsp_start_cancelled() && (InterlockedCompareExchange(&route_lock_index,0,0)<0 || route_lock_bound())){
                     selected=al_open_audio_host(profiles[0].endpoint,&audio_host);
-                    log_line(L"NSp audio host initialization",selected);
+                    log_line(L"Merula audio host initialization",selected);
                     if(SUCCEEDED(selected))selected=E_ACCESSDENIED;
                 }
                 if(audio_host && nsp_control(L"preflight")==NSP_PREFLIGHT && !nsp_start_cancelled()){
@@ -704,7 +706,7 @@ static unsigned __stdcall worker(void *unused) {
                 if(target>=MODE_STEREO && target<MODE_COUNT && target!=MODE_NSP && (available_modes&(1u<<target))){
                     AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0 || !automatic){manual=target;automatic=0;}ReleaseSRWLockExclusive(&state_lock);
                     InterlockedIncrement(&control_generation);
-                    log_line(L"NSp stopped and verified; applying requested audio mode",S_OK);
+                    log_line(L"Merula stopped and verified; applying requested audio mode",S_OK);
                 }
             }
             else {
@@ -831,22 +833,22 @@ static void update_tray(void) {
     tray.hIcon=starting?(starting_icons[frame]?starting_icons[frame]:mode_icons[MODE_STEREO]):
         success_spinning?success_icons[(now-success_started)/FSA_SUCCESS_INTERVAL_MS]:mode_icons[current==MODE_NSP?source:current];
     const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(frontend):known?names[current]:UI(TXT_UNKNOWN);
-    swprintf(tray.szTip,128,L"Final Spatial Audio: %ls\n%ls - %ls\n%ls",label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),status,UI(TXT_TRAY_WEB_HINT));
+    swprintf(tray.szTip,128,L"Merula: %ls\n%ls - %ls\n%ls",label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),status,UI(TXT_TRAY_WEB_HINT));
     ReleaseSRWLockShared(&state_lock); Shell_NotifyIconW(NIM_MODIFY,&tray);
 }
 static int startup_enabled(void) {
     wchar_t value[2*MAX_PATH],path[MAX_PATH],expected[2*MAX_PATH];DWORD bytes=sizeof(value);
     GetModuleFileNameW(NULL,path,MAX_PATH);swprintf(expected,2*MAX_PATH,L"\"%ls\"",path);
-    return RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",L"FinalSpatialAudio",RRF_RT_REG_SZ,NULL,value,&bytes)==ERROR_SUCCESS && !_wcsicmp(value,expected);
+    return RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",L"Merula",RRF_RT_REG_SZ,NULL,value,&bytes)==ERROR_SUCCESS && !_wcsicmp(value,expected);
 }
 static void toggle_startup(void) {
     HKEY key;LONG result=RegCreateKeyExW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,NULL,0,KEY_SET_VALUE,NULL,&key,NULL);
     if(result==ERROR_SUCCESS) {
-        if(startup_enabled())result=RegDeleteValueW(key,L"FinalSpatialAudio");
-        else {wchar_t path[MAX_PATH],value[2*MAX_PATH];GetModuleFileNameW(NULL,path,MAX_PATH);swprintf(value,2*MAX_PATH,L"\"%ls\"",path);result=RegSetValueExW(key,L"FinalSpatialAudio",0,REG_SZ,(BYTE*)value,(DWORD)((wcslen(value)+1)*sizeof(wchar_t)));}
+        if(startup_enabled())result=RegDeleteValueW(key,L"Merula");
+        else {wchar_t path[MAX_PATH],value[2*MAX_PATH];GetModuleFileNameW(NULL,path,MAX_PATH);swprintf(value,2*MAX_PATH,L"\"%ls\"",path);result=RegSetValueExW(key,L"Merula",0,REG_SZ,(BYTE*)value,(DWORD)((wcslen(value)+1)*sizeof(wchar_t)));}
         RegCloseKey(key);
     }
-    if(result!=ERROR_SUCCESS)MessageBoxW(window,UI(TXT_STARTUP_FAILED),L"Final Spatial Audio",MB_ICONERROR);
+    if(result!=ERROR_SUCCESS)MessageBoxW(window,UI(TXT_STARTUP_FAILED),L"Merula",MB_ICONERROR);
 }
 static void open_text(const wchar_t *path) {
     wchar_t argument[2*MAX_PATH];swprintf(argument,2*MAX_PATH,L"\"%ls\"",path);
@@ -980,12 +982,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==recreated) { Shell_NotifyIconW(NIM_ADD,&tray); return 0; }
     if(msg==WM_TRAY && (l==WM_RBUTTONUP || l==WM_LBUTTONUP)) {menu();return 0;}
     if(msg==WM_NOTICE) {
-        if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Final Spatial Audio",MB_OK|MB_ICONWARNING);return 0;}
-        if(w==6 || w==7){MessageBoxW(hwnd,w==6?UI(TXT_CAPTURE_LAYOUT_UPDATED):UI(TXT_CAPTURE_LAYOUT_FAILED),L"Final Spatial Audio",MB_OK|(w==6?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
-        if(w==4 || w==5){MessageBoxW(hwnd,UI(w==4?TXT_EDID_VERIFIED_NOTICE:TXT_EDID_FAILED_NOTICE),L"Final Spatial Audio",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
+        if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Merula",MB_OK|MB_ICONWARNING);return 0;}
+        if(w==6 || w==7){MessageBoxW(hwnd,w==6?UI(TXT_CAPTURE_LAYOUT_UPDATED):UI(TXT_CAPTURE_LAYOUT_FAILED),L"Merula",MB_OK|(w==6?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
+        if(w==4 || w==5){MessageBoxW(hwnd,UI(w==4?TXT_EDID_VERIFIED_NOTICE:TXT_EDID_FAILED_NOTICE),L"Merula",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
         const wchar_t *message=w==1?UI(TXT_NO_SPATIAL):
             w==2?UI(TXT_CAPTURE_OK):UI(TXT_CAPTURE_FAILED);
-        MessageBoxW(hwnd,message,L"Final Spatial Audio",MB_OK|(w==2?MB_ICONINFORMATION:MB_ICONWARNING));return 0;
+        MessageBoxW(hwnd,message,L"Merula",MB_OK|(w==2?MB_ICONINFORMATION:MB_ICONWARNING));return 0;
     }
     if(msg==WM_STATUS) { update_tray();FSA_MenuState state;read_menu_state(&state);fsa_popup_update(&state);return 0; }
     if(msg==FSA_WM_MENU_ACTION){pipeline_menu_action((UINT)w);FSA_MenuState state;read_menu_state(&state);fsa_popup_update(&state);return 0;}
@@ -1027,32 +1029,32 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     while(command_length && cmd[command_length-1]==L' ') cmd[--command_length]=0;
     const wchar_t *mode_commands[]={L"--mode-stereo",L"--mode-5.1",L"--mode-7.1",L"--mode-atmos",L"--mode-dts",L"--mode-sonic",L"",L"--mode-dolby-headphones",L"--mode-dolby-speakers",L"--mode-dts-headphones",L"--mode-dtsx-ultra"};
     for(unsigned mode=0;mode<sizeof(mode_commands)/sizeof(mode_commands[0]);mode++)if(mode_commands[mode][0] && !wcscmp(cmd,mode_commands[mode])){
-        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         return existing && PostMessageW(existing,WM_MODE_COMMAND,mode,0)?0:1;
     }
     if(!wcscmp(cmd,L"--menu")){
-        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         if(existing)return PostMessageW(existing,WM_MENU_COMMAND,0,0)?0:1;
     }
     int web_command=!wcscmp(cmd,L"--web-ui")?1:!wcscmp(cmd,L"--config")?2:0;
     if(web_command){
-        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         if(existing)return PostMessageW(existing,WM_WEB_COMMAND,(WPARAM)(web_command==2?FSA_WEB_ROUTE_CONFIG:FSA_WEB_ROUTE_HOME),0)?0:1;
     }
     if(!wcscmp(cmd,L"--nsp-lock")){
-        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         return existing && PostMessageW(existing,FSA_WM_MENU_ACTION,311,0)?0:1;
     }
     int nsp_command=!wcscmp(cmd,L"--start-nsp")?1:!wcscmp(cmd,L"--stop-nsp")?2:!wcscmp(cmd,L"--emergency-stop-nsp")?3:0;
     if(nsp_command){
-        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         if(existing)return PostMessageW(existing,WM_NSP_COMMAND,nsp_command,0)?0:1;
         if(nsp_command!=1)return 0;
         nsp_queue_request(1);InterlockedExchange(&nsp_ui_locked,1);
         InterlockedExchange(&nsp_starting,1);
     }
     if(!wcscmp(cmd,L"--stop")) {
-        HWND existing=FindWindowW(L"FinalSpatialAudioWindow",L"Final Spatial Audio");
+        HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         if(!existing) return 0;
         DWORD pid=0; GetWindowThreadProcessId(existing,&pid);
         HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,pid);
@@ -1061,10 +1063,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
         DWORD wait=WaitForSingleObject(process,15000); CloseHandle(process);
         return wait==WAIT_OBJECT_0?0:1;
     }
+    SetCurrentProcessExplicitAppUserModelID(L"creep-crow.Merula");
     GetModuleFileNameW(NULL,root,MAX_PATH);
     wchar_t *slash=wcsrchr(root,L'\\'); if(!slash) return 1; *slash=0;
     slash=wcsrchr(root,L'\\'); if(!slash) return 1; *slash=0;
-    swprintf(ini,MAX_PATH,L"%ls\\final-spatial-audio.ini",root); swprintf(logpath,MAX_PATH,L"%ls\\final-spatial-audio.log",root);
+    swprintf(ini,MAX_PATH,L"%ls\\merula.ini",root); swprintf(logpath,MAX_PATH,L"%ls\\merula.log",root);
     wchar_t language_setting[32];
     GetPrivateProfileStringW(L"Manager",L"Language",L"auto",language_setting,32,ini);
     language=fsa_select_language(language_setting,GetUserDefaultUILanguage());
@@ -1078,21 +1081,21 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
         HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);if(FAILED(hr))return 1;
         int first=0,ok=initialize_profiles(&first);load_rules();CoUninitialize();return ok?0:1;
     }
-    HANDLE mutex=CreateMutexW(NULL,FALSE,L"Local\\FinalSpatialAudio");
+    HANDLE mutex=CreateMutexW(NULL,FALSE,L"Local\\Merula");
     if(!mutex || GetLastError()==ERROR_ALREADY_EXISTS) { if(mutex) CloseHandle(mutex); return 0; }
     wake=CreateEventW(NULL,FALSE,FALSE,NULL); stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     if(!load_mode_icons(instance)) { log_line(L"Mode icon resources unavailable",E_FAIL); return 1; }
-    app_icon=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(IDI_FSA_APP),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);
-    app_icon_small=(HICON)LoadImageW(instance,MAKEINTRESOURCEW(IDI_FSA_APP),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
+    app_icon=merula_stock_icon(GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON));
+    app_icon_small=merula_stock_icon(GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON));
     if(!app_icon || !app_icon_small) { release_icons(); return 1; }
-    WNDCLASSW wc={0}; wc.lpfnWndProc=wndproc; wc.hInstance=instance; wc.lpszClassName=L"FinalSpatialAudioWindow";
+    WNDCLASSW wc={0}; wc.lpfnWndProc=wndproc; wc.hInstance=instance; wc.lpszClassName=L"MerulaWindow";
     wc.hIcon=app_icon;
     if(!wake || !stop || !RegisterClassW(&wc)) return 1;
-    window=CreateWindowExW(0,wc.lpszClassName,L"Final Spatial Audio",0,0,0,0,0,NULL,NULL,instance,NULL);
+    window=CreateWindowExW(0,wc.lpszClassName,L"Merula",0,0,0,0,0,NULL,NULL,instance,NULL);
     if(!window) return 1;
     SendMessageW(window,WM_SETICON,ICON_SMALL,(LPARAM)app_icon_small);
     tray.cbSize=sizeof(tray); tray.hWnd=window; tray.uID=1; tray.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
-    tray.uCallbackMessage=WM_TRAY; tray.hIcon=mode_icons[MODE_STEREO]; swprintf(tray.szTip,128,L"Final Spatial Audio (%ls)",UI(TXT_MANUAL));
+    tray.uCallbackMessage=WM_TRAY; tray.hIcon=mode_icons[MODE_STEREO]; swprintf(tray.szTip,128,L"Merula (%ls)",UI(TXT_MANUAL));
     if(!Shell_NotifyIconW(NIM_ADD,&tray)) { log_line(L"Tray creation failed",HRESULT_FROM_WIN32(GetLastError())); DestroyWindow(window); return 1; }
     update_tray();
     web_mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,sizeof(FSA_WebSnapshot),FSA_WEB_MAPPING);

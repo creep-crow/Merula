@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "asio_test_driver.h"
 #include "asio_output_c.h"
 #include "asio_format.h"

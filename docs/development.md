@@ -1,4 +1,5 @@
 # Developer guide
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 The source uses C and C++ for native capture, Windows integration and device
 backends; Rust for receiver, rendering and output processing; Zig 0.13.0 for
@@ -92,7 +93,7 @@ Individual offline suites can also be invoked directly:
 
 ```powershell
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
-$env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/nsp-scheduler.exe"
+$env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
 python -m unittest discover -s modules/pipeline-init -p 'test_*.py' -v

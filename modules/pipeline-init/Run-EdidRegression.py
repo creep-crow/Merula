@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Explicit OG27QH audio-only EDID baseline/inject/reload/restore regression.
 
 Default prints the reviewed preview. --execute requires elevation and restarts
@@ -142,7 +143,7 @@ def execute(args, preview):
                     "powershell.exe",
                     "-NoProfile",
                     "-Command",
-                    "@(Get-Process FinalSpatialAudio,Wwise,nsp-scheduler,nsp-latency-host -ErrorAction SilentlyContinue | Select-Object Id,ProcessName) | ConvertTo-Json -Compress",
+                    "@(Get-Process Merula,Wwise,merula-scheduler,nsp-latency-host -ErrorAction SilentlyContinue | Select-Object Id,ProcessName) | ConvertTo-Json -Compress",
                 ]
             )
             or "[]"

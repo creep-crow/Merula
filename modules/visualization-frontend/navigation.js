@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Frontend-only inference. A shared scene transform is NOT a tracked head pose.
 import {robustRegister,directionalConsensus,groupRigidConsensus} from './navigation-core.js';
 import {sparseMotion} from './navigation-sparse.js';

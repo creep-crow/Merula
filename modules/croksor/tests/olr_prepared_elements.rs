@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Regression for prepared independent OLR elements and their real-time reuse.
 use aom_roar::*;
 use std::alloc::{GlobalAlloc, Layout as AllocationLayout, System};

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Control-plane sockets only. std.net.Stream uses ReadFile on Windows, whose
 //! wait is not bounded by SO_RCVTIMEO. Use nonblocking Winsock with one deadline.
 const std = @import("std");

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Short simultaneous H3-VR PCM24 + receiver-B raw IMU timestamp recording.
 
 No excitation playback, pairing, receiver A or HMD initialization. User taps

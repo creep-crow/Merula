@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Batched fractional-band covariance kernels. No device capture or playback.
 
 Segments split at every spatial-cell boundary and every orientation subframe.

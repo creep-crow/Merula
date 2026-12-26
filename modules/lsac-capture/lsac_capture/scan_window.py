@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Trial screen-centred scan window, matching the reviewed side-view shape.
 
 All numeric proportions are explicit trial settings. Heights use the measured

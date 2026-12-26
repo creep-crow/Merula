@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Bounded authenticated-loopback fragment reassembly; never used on audio threads."""
 
 from collections import OrderedDict

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Explicit shared/exclusive endpoint sink. Audio stays in native Rust/C++ code.
 const std = @import("std");
 const u = @import("common.zig");

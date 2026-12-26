@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Reliable Rust pool leases -> device owner. Descriptor-only; no PCM storage.
 const std = @import("std");
 pub const State = enum { waiting, playing, rebuffering, draining, done, faulted };

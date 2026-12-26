@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const http_request = @import("http_request.zig");
@@ -954,7 +955,7 @@ pub const Controller = struct {
                 self.err = "Launch failed; inspect session logs";
                 self.save() catch {};
             }
-            const ready_name = try u.fmt("Local\\NSP.Ready.{s}", .{ident});
+            const ready_name = try u.fmt("Local\\Merula.Ready.{s}", .{ident});
             defer a.free(ready_name);
             const ready_wide = try u.wide(ready_name);
             defer a.free(ready_wide);
@@ -1353,10 +1354,10 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const lock = c.CreateFileW(lockW.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
     if (lock == c.INVALID_HANDLE_VALUE) return error.BackendAlreadyOwned;
     defer _ = c.CloseHandle(lock);
-    const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8765", 10);
+    const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8865", 10);
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
     defer server.deinit();
-    var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8766", 10));
+    var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
     defer if (controller.ready_event) |event| {
         _ = c.CloseHandle(event);
     };

@@ -1,8 +1,9 @@
-﻿param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='python.exe',[int]$TelemetryPort=8766,[string]$FrontendOrigin='http://127.0.0.1:8765',[string]$PlaybackConfig='',[string]$ReadyEvent='')
+﻿# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='python.exe',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Set-Location -LiteralPath $root
-if(-not $SchedulerExecutable){$SchedulerExecutable=Join-Path $root 'build/zig-scheduler/nsp-scheduler.exe'}
+if(-not $SchedulerExecutable){$SchedulerExecutable=Join-Path $root 'build/zig-scheduler/merula-scheduler.exe'}
 if(-not(Test-Path -LiteralPath $SchedulerExecutable -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
 if(-not $Managed){$Managed=$true;if($OwnerPid -le 0){$OwnerPid=$PID}}
 if($Managed -and $OwnerPid -le 0){throw 'Managed mode requires OwnerPid'}
@@ -35,10 +36,10 @@ $readyHandle=$null
 try {
  if(Test-Path -LiteralPath $stopFile){throw 'Session cancelled before activation'}
  if($ReadyEvent){
-  if($ReadyEvent -cnotmatch '^Local\\NSP\.Ready\.[0-9a-f]{32}$'){throw 'Invalid session ready event'}
+  if($ReadyEvent -cnotmatch '^Local\\Merula\.Ready\.[0-9a-f]{32}$'){throw 'Invalid session ready event'}
   $readyHandle=[Threading.EventWaitHandle]::OpenExisting($ReadyEvent,[Security.AccessControl.EventWaitHandleRights]::Synchronize)
  }else{
-  $ReadyEvent='Local\NSP.Ready.'+[guid]::NewGuid().ToString('N')
+  $ReadyEvent='Local\Merula.Ready.'+[guid]::NewGuid().ToString('N')
   $readyHandle=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$ReadyEvent)
  }
  if(-not $cfg.IsSpatialAudioFormatSupported($targetFormat)){

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Controlled source -> real ROAR -> isolated telemetry. No Hook/audio device."""
 
 import argparse

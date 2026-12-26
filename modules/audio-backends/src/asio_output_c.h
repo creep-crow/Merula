@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #ifndef NSP_ASIO_OUTPUT_C_H
 #define NSP_ASIO_OUTPUT_C_H
 #include <stdint.h>

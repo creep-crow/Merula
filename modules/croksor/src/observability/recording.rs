@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Optional pre-DSP side recording. Live submission never waits for disk or
 //! retains a playback pool lease. Only the dedicated recorder owns the file.
 use std::{

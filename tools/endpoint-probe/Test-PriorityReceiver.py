@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Owned ring -> Rust metadata policy -> real Rust renderers. No audiodg hook."""
 
 import ctypes as C

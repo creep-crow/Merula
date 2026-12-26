@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compile actual reuse/interpreter code; check bounds, opt-in, GC and output history."""
 
 import os

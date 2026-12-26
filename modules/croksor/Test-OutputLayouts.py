@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Seven output geometries, bed/object input, tap and lease dimensions; no devices."""
 
 import ctypes as C

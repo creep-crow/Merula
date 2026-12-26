@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! One coalescing event for ingress and completed upmix, plus an absolute
 //! monotonic deadline checked by the render thread after every wake.
 use std::{

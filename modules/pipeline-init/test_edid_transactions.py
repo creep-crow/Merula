@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Exercise production EDID transactions against an isolated registry double.
 
 No device registry writes, display reloads, endpoint changes or Frida attach.

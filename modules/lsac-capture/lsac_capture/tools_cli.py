@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Unified local LSAC toolkit. Commands do not imply hardware verification."""
 
 import importlib

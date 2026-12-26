@@ -1,4 +1,5 @@
 # Build the Windows product
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 Run the [product build command](../README.md) from the repository root on Windows x64. Supply an explicit Python executable.
 
@@ -13,7 +14,7 @@ Run the [product build command](../README.md) from the repository root on Window
 
 Croksor validates and applies the in-tree ROAR patch. Populate the Cargo cache before running the offline builds. The local full build used preinstalled toolchains and a populated cache. The public CI bootstrap prepares the same module layout; see [CI scope](ci.md) for its selected features and validation status.
 
-The build stages the FSA executable in `build/fsa-integration/bin` and the scheduler, receiver, Croksor and web assets in `build/nsp-product`. Browser identity requires Node.js at runtime when enabled. See the [README](../README.md) for capture compatibility and Node.js configuration.
+The build stages Merula.exe in `build/fsa-integration/bin` and the scheduler, receiver, Croksor and web assets in `build/nsp-product`. Browser identity requires Node.js at runtime when enabled. See the [README](../README.md) for capture compatibility and Node.js configuration.
 
 The product entry point is `tools/Build-Product.ps1`. The retired `tools/Build-Alpha.ps1` is not a current product entry point. The build output still depends on the source
 checkout and prepared dependency directories; it is not a standalone

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Bounded 1 us histograms. Same instrumentation for all comparison profiles."""
 
 

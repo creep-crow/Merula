@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Optional autonomous backend. Uses the same N03 raw view, no OLR policy.
 use crate::capture_input::CaptureInput;
 use std::ffi::{CStr, c_char, c_void};

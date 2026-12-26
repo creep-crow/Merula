@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Windows OS enumeration and strict WASAPI PCM capture. No default changes.
 
 GetBuffer supplies *first frame* device position and QPC in 100-ns units.

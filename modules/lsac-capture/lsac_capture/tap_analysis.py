@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Inspect paired acoustic/raw-IMU taps without modifying original timestamps.
 
 Detection is provisional: save thresholds, all candidates, pairing gates and

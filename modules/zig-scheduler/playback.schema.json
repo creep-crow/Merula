@@ -1,4 +1,5 @@
 {
+  "$comment": "Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -752,7 +753,7 @@
         },
         "inputEndpointId": {
           "type": "string",
-          "description": "Independent capture endpoint. Unified input follows the FSA session endpoint, so saved profiles may omit this field."
+          "description": "Independent capture endpoint. Unified input follows the Merula session endpoint, so saved profiles may omit this field."
         },
         "sourcePid": {
           "type": "integer",
@@ -1021,7 +1022,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 65535,
-          "default": 8784
+          "default": 8884
         },
         "leaseMs": {
           "type": "integer",
@@ -1062,7 +1063,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "NSP per-session playback configuration",
+  "title": "Merula per-session playback configuration",
   "allOf": [
     {
       "if": {

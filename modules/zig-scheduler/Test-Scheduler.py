@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Isolated Zig migration tests: never use the user's audiodg or live ports."""
 
 import ctypes
@@ -20,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALL_ROOT = Path(os.environ.get("NSP_SCHEDULER_TEST_ROOT", ROOT))
 EXE = Path(
     os.environ.get(
-        "NSP_SCHEDULER_TEST_EXE", ROOT / "build/zig-scheduler/nsp-scheduler.exe"
+        "NSP_SCHEDULER_TEST_EXE", ROOT / "build/zig-scheduler/merula-scheduler.exe"
     )
 )
 BRIDGE = Path(
@@ -697,7 +698,7 @@ try {
             configure.write_bytes(
                 (ROOT / "modules/fsa-integration/Configure-Scheduler.ps1").read_bytes()
             )
-            default_executable = fixture / "build/nsp-product/nsp-scheduler.exe"
+            default_executable = fixture / "build/nsp-product/merula-scheduler.exe"
             default_executable.parent.mkdir(parents=True)
             default_executable.touch()  # Configure-Scheduler only checks existence.
             original = (
@@ -837,7 +838,7 @@ try {
                 **FLAGS,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            marker = Path(temp) / "NativeSpatialPipe/hook-status.json"
+            marker = Path(temp) / "Merula/hook-status.json"
             self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
 
     def test_control_http_persistence_auth_and_single_owner(self):

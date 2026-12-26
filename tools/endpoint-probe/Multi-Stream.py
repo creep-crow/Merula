@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Non-audio-thread dispatcher. Each block/frame epoch owns a Rust pipeline.
 
 Telemetry processes start on control threads, never on the receiver callback.

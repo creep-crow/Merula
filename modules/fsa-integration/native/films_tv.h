@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* FSA worker control for the optional player adapter. */
 #ifndef FSA_FILMS_TV_H
 #define FSA_FILMS_TV_H
@@ -9,8 +10,8 @@ static void films_tv_launch(int disabling) {
     DWORD length=GetModuleFileNameW(NULL,controller,MAX_PATH);
     if(!length||length>=MAX_PATH)return;
     wchar_t *slash=wcsrchr(controller,L'\\');
-    if(!slash||wcslen(L"NspMftRouteControl.exe")+1>MAX_PATH-(size_t)(slash+1-controller))return;
-    wcscpy(slash+1,L"NspMftRouteControl.exe");
+    if(!slash||wcslen(L"MerulaMftRouteControl.exe")+1>MAX_PATH-(size_t)(slash+1-controller))return;
+    wcscpy(slash+1,L"MerulaMftRouteControl.exe");
     if(!nsp_program(program))return;
     int count=swprintf(command,4096,L"\"%ls\" media-foundation --mft-controller \"%ls\"%ls",
                        program,controller,disabling?L" --disable":L"");

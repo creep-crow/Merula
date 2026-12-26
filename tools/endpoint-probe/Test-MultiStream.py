@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Real Rust pipelines: interleaved streams, frame epochs and isolation."""
 
 import importlib.util

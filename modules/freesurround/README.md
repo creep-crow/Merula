@@ -1,4 +1,5 @@
 # FreeSurround residual audition
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 Decoder and channel maps vendored from https://github.com/kodi-adsp/adsp.freesurround at 03ec0899e1d45ff40c4184d17429b8a1bab65ccb (GPL-3.0-or-later); KissFFT carries its own BSD license in vendor/kissfft/COPYING. This adapter is GPL-3.0-or-later. No redistribution of the combined NSp binary is performed by this local experiment.
 

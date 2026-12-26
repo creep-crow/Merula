@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const Config = @import("desktop_playback.zig").Config;
 fn valid() Config {
@@ -493,7 +494,7 @@ test "desktop_playback.parse rejects UNC paths, traversal segments, device prefi
 
 test "parseConfined resolves omitted executable paths from install root and accepts allowlisted legacy paths" {
     const dp = @import("desktop_playback.zig");
-    const root = "C:\\Program Files\\NativeSpatialPipe";
+    const root = "C:\\Program Files\\Merula";
 
     // Omitting executable/DLL paths resolves them from the install root.
     const minimal_asio =
@@ -502,32 +503,32 @@ test "parseConfined resolves omitted executable paths from install root and acce
     var parsed_asio = try dp.parseConfined(std.testing.allocator, minimal_asio, root);
     defer parsed_asio.deinit();
     try std.testing.expectEqualStrings(
-        "C:\\Program Files\\NativeSpatialPipe\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll",
+        "C:\\Program Files\\Merula\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll",
         parsed_asio.value.bridgeDll,
     );
     try std.testing.expectEqualStrings(
-        "C:\\Program Files\\NativeSpatialPipe\\build\\backend-relocation-20261022\\asio\\NSP.AsioOutput.dll",
+        "C:\\Program Files\\Merula\\build\\backend-relocation-20261022\\asio\\NSP.AsioOutput.dll",
         parsed_asio.value.asioDll,
     );
 
     // Legacy playback.json with matching allowlisted paths (mixed slashes/case) is accepted.
     const legacy_valid =
         \\{"outputBackend":"wasapi","sourcePolicy":"unified","outputLayout":"7.1.4",
-        \\"bridgeDll":"c:/Program Files/NativeSpatialPipe/build/nsp-product/runtime/release/nsp_croksor.dll",
-        \\"wasapi":{"dllPath":"C:\\Program Files\\NativeSpatialPipe\\build\\audio-backends\\wasapi-exclusive-v1\\NSP.WasapiOutput.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"},
+        \\"bridgeDll":"c:/Program Files/Merula/build/nsp-product/runtime/release/nsp_croksor.dll",
+        \\"wasapi":{"dllPath":"C:\\Program Files\\Merula\\build\\audio-backends\\wasapi-exclusive-v1\\NSP.WasapiOutput.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"},
         \\"lsac":{"enabled":true,"filterFile":"C:/NSP/filters.nbf"},
-        \\"pcmCapture":{"enabled":true,"captureDll":"C:/Program Files/NativeSpatialPipe/build/pcm-capture-v1/NSP.PcmCapture.dll","ingressDll":"C:/Program Files/NativeSpatialPipe/build/pcm-capture-v1/NSP.PcmIngress.dll"},
-        \\"wasapiUpmix":{"enabled":true,"dllPath":"C:/Program Files/NativeSpatialPipe/build/semantic-joint480-cpu/NSP.Joint480.dll","modelPath":"C:/Program Files/NativeSpatialPipe/work/stemgen-vocal/vocals.onnx","freeSurroundDll":"C:/Program Files/NativeSpatialPipe/build/freesurround-mature480/NSP.FreeSurround.dll"},
-        \\"browserIdentity":{"enabled":true,"nodeExe":"C:/Program Files/NativeSpatialPipe/work/node/node.exe","agentScript":"C:/Program Files/NativeSpatialPipe/modules/browser-identity/agent.mjs","backendExe":"C:/Program Files/NativeSpatialPipe/build/browser-identity-v1/NSP.BrowserIdentity.exe","identityFile":"C:/Users/alice/AppData/Local/NativeSpatialPipe/id.bin","extensionId":"abcdefghijklmnopabcdefghijklmnop"}}
+        \\"pcmCapture":{"enabled":true,"captureDll":"C:/Program Files/Merula/build/pcm-capture-v1/NSP.PcmCapture.dll","ingressDll":"C:/Program Files/Merula/build/pcm-capture-v1/NSP.PcmIngress.dll"},
+        \\"wasapiUpmix":{"enabled":true,"dllPath":"C:/Program Files/Merula/build/semantic-joint480-cpu/NSP.Joint480.dll","modelPath":"C:/Program Files/Merula/work/stemgen-vocal/vocals.onnx","freeSurroundDll":"C:/Program Files/Merula/build/freesurround-mature480/NSP.FreeSurround.dll"},
+        \\"browserIdentity":{"enabled":true,"nodeExe":"C:/Program Files/Merula/work/node/node.exe","agentScript":"C:/Program Files/Merula/modules/browser-identity/agent.mjs","backendExe":"C:/Program Files/Merula/build/browser-identity-v1/Merula.BrowserIdentity.exe","identityFile":"C:/Users/alice/AppData/Local/Merula/id.bin","extensionId":"abcdefghijklmnopabcdefghijklmnop"}}
     ;
     var parsed_legacy = try dp.parseConfined(std.testing.allocator, legacy_valid, root);
     defer parsed_legacy.deinit();
     try std.testing.expectEqualStrings(
-        "C:\\Program Files\\NativeSpatialPipe\\build\\audio-backends\\wasapi-exclusive-v1\\NSP.WasapiOutput.dll",
+        "C:\\Program Files\\Merula\\build\\audio-backends\\wasapi-exclusive-v1\\NSP.WasapiOutput.dll",
         parsed_legacy.value.wasapi.?.dllPath,
     );
     try std.testing.expectEqualStrings(
-        "C:\\Program Files\\NativeSpatialPipe\\work\\node\\node.exe",
+        "C:\\Program Files\\Merula\\work\\node\\node.exe",
         parsed_legacy.value.browserIdentity.?.nodeExe,
     );
 }
@@ -535,17 +536,17 @@ test "parseConfined resolves omitted executable paths from install root and acce
 test "parseConfined rejects user-writable, out-of-root, prefix-confusion, and non-allowlisted paths across all module fields" {
     const dp = @import("desktop_playback.zig");
     const guard = @import("module_guard.zig");
-    const root = "C:\\Program Files\\NativeSpatialPipe";
+    const root = "C:\\Program Files\\Merula";
 
     const rejected_payloads = [_][]const u8{
         // bridgeDll in user-writable %LOCALAPPDATA%
-        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Users\\alice\\AppData\\Local\\NativeSpatialPipe\\evil.dll"}
+        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Users\\alice\\AppData\\Local\\Merula\\evil.dll"}
         ,
-        // Prefix-confusion escape (C:\Program Files\NativeSpatialPipe-evil\...)
-        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Program Files\\NativeSpatialPipe-evil\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll"}
+        // Prefix-confusion escape (C:\Program Files\Merula-evil\...)
+        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Program Files\\Merula-evil\\build\\nsp-product\\runtime\\release\\nsp_croksor.dll"}
         ,
         // Non-allowlisted DLL even inside install root
-        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Program Files\\NativeSpatialPipe\\evil.dll"}
+        \\{"outputBackend":"asio","driver":"asio:test","bridgeDll":"C:\\Program Files\\Merula\\evil.dll"}
         ,
         // asioDll outside install root
         \\{"outputBackend":"asio","driver":"asio:test","asioDll":"C:\\Temp\\evil_asio.dll"}
@@ -588,8 +589,8 @@ test "parseConfined rejects user-writable, out-of-root, prefix-confusion, and no
 
     // Shared loader guard also rejects traversal, UNC, and out-of-root paths.
     try std.testing.expectError(error.InvalidDesktopPlaybackPath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "\\\\attacker\\share\\evil.dll"));
-    try std.testing.expectError(error.InvalidDesktopPlaybackPath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "C:\\Program Files\\NativeSpatialPipe\\..\\evil.dll"));
-    try std.testing.expectError(error.UntrustedModulePath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "C:\\Users\\alice\\AppData\\Local\\NativeSpatialPipe\\evil.dll"));
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "C:\\Program Files\\Merula\\..\\evil.dll"));
+    try std.testing.expectError(error.UntrustedModulePath, guard.verifyModulePathWithRoot(std.testing.allocator, root, "C:\\Users\\alice\\AppData\\Local\\Merula\\evil.dll"));
 }
 
 test "legacy 2-element WASAPI calibration remains compatible without lsac trim or delay" {

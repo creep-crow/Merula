@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Control-plane display labels for ordinary application PCM sources.
 //! The caller supplies an already observed PID plus process creation FILETIME.
 //! Titles never establish ownership: only an exact live process generation and

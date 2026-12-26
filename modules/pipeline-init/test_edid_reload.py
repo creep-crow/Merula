@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Reload orchestration contract; subprocess/driver calls are mocked."""
 
 import contextlib

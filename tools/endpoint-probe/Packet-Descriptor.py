@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Expand a uniform-frame wire descriptor into the unchanged recorder contract."""
 
 

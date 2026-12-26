@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "pcm_ingress.cpp"
 #include <algorithm>
 #include <cassert>
@@ -38,7 +39,7 @@ struct Source {
  void* ingress;
 
  Source(uint32_t lane, float value) : output(value) {
-  swprintf(mappingName, 80, L"Local\\NSP-ingress-test-%lu-%u", GetCurrentProcessId(), lane);
+  swprintf(mappingName, 80, L"Local\\Merula-ingress-test-%lu-%u", GetCurrentProcessId(), lane);
   swprintf(eventName, 80, L"%ls-ready", mappingName);
   mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(PcmRing), mappingName);
   event = CreateEventW(nullptr, FALSE, FALSE, eventName);

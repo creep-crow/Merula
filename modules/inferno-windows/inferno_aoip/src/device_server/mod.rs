@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // NSP native packet source extension.
 use crate::mdns_client::{MdnsClient, PointerToMulticast};
 use crate::media_clock::{

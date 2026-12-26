@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Owned end-to-end OLR -> common processing -> worker -> fake ASIO callback.
 const std = @import("std");
 const n = @import("native.zig");

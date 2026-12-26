@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Shared immutable per-session playback settings; also used by FSA/CLI clients.
 const std = @import("std");
 const processing = @import("output_processing.zig");
@@ -222,7 +223,7 @@ pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physical
 pub const RoarCustomLayout = struct { version: u32 = 1, measurementFile: ?[]const u8 = null };
 pub const Recording = struct { pcm: bool = false, telemetrySnapshots: bool = false, rawStreamStats: bool = false };
 pub const Wasapi = struct { dllPath: []const u8 = "", endpointId: []const u8, mode: []const u8 = "shared", periodFrames: u32 = 480 };
-pub const BrowserIdentity = struct { enabled: bool = false, nodeExe: []const u8 = "", agentScript: []const u8 = "", backendExe: []const u8 = "", identityFile: []const u8 = "", devtoolsUrl: []const u8 = "http://127.0.0.1:9229", devtoolsActivePortFile: ?[]const u8 = null, metadataPort: u16 = 8784, extensionId: []const u8 = "", leaseMs: u32 = 500, sourceTabId: u32 = 0 };
+pub const BrowserIdentity = struct { enabled: bool = false, nodeExe: []const u8 = "", agentScript: []const u8 = "", backendExe: []const u8 = "", identityFile: []const u8 = "", devtoolsUrl: []const u8 = "http://127.0.0.1:9229", devtoolsActivePortFile: ?[]const u8 = null, metadataPort: u16 = 8884, extensionId: []const u8 = "", leaseMs: u32 = 500, sourceTabId: u32 = 0 };
 pub const PcmCapture = struct { enabled: bool = false, captureDll: []const u8 = "", ingressDll: []const u8 = "", inputEndpointId: []const u8 = "", sourcePid: u32 = 0, routeToOutput: bool = false, browserIdentity: ?BrowserIdentity = null };
 pub const MediaFoundation = struct { enabled: bool = false };
 pub const Upmix = struct {

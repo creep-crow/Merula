@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Ordinary V1 queue reader: no target writes, injection, or audio interception.
 #define NOMINMAX
 #include "pcm_ring.h"

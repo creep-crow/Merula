@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Transactional CTA audio override; explicit endpoint/monitor binding required."""
 
 import contextlib

@@ -1,4 +1,5 @@
 # Croksor
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 Croksor, which means Crossover, is responsible for NSp’s real-time audio processing and output handover. The Rust crate is named `nsp-croksor`, and the Windows product is `nsp_croksor.dll`.
 

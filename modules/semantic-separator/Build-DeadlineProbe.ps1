@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$TargetDirectory='build/joint-deadline-npu',[ValidateSet(120,128,240,480)][int]$SourceBlockFrames=120,[switch]$ExperimentalDirect48,[switch]$MatureFs,[switch]$DualWorker,[switch]$SharedOutput)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path

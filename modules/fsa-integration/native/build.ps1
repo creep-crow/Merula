@@ -1,4 +1,5 @@
-param([Parameter(Mandatory=$true)][string]$Zig,[string]$AppName='FinalSpatialAudio.exe')
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+param([Parameter(Mandatory=$true)][string]$Zig,[string]$AppName='Merula.exe')
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 New-Item -ItemType Directory -Force "$root/bin" | Out-Null
@@ -22,7 +23,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Icon resource build failed' }
 } finally { Pop-Location }
 & $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/final_spatial_audio.c" "$root/fluent_menu.c" "$root/bin/final_spatial_audio.res" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode "-Wl,--subsystem,windows" -o "$root/bin/$AppName"
-if ($LASTEXITCODE -ne 0) { throw 'Final Spatial Audio build failed' }
+if ($LASTEXITCODE -ne 0) { throw 'Merula build failed' }
 & $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/icon_test.c" -luser32 -lgdi32 -municode -o "$root/bin/icon-test.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Icon test build failed' }
 & "$root/bin/icon-test.exe" "$root/bin/$AppName"

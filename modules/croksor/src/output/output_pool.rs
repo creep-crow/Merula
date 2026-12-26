@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Preallocated PCM blocks: native ownership transfer or device ABI leases.
 use std::{ffi::c_void, sync::mpsc::SyncSender};
 pub static RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Separate service process: raw UDP ingress, metering, read-only HTTP/WebSocket."""
 
 import base64
@@ -57,9 +58,7 @@ def signal_path(directory):
     )
     browser = read(directory / "browser-identity.json")
     home = os.environ.get("LOCALAPPDATA")
-    mft = (
-        read(Path(home) / "NativeSpatialPipe" / "mft-status.json", 45) if home else None
-    )
+    mft = read(Path(home) / "Merula" / "mft-status.json", 45) if home else None
     if not (route or wasapi or pcm or mft):
         return None
     return dict(
@@ -100,7 +99,7 @@ def run(
     secret,
     allowed_origins,
     debug=False,
-    http_port=8766,
+    http_port=8866,
     output_layout="7.1.4",
     observed_dir=None,
 ):

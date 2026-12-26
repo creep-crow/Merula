@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Shared in-place output DSP, owned and executed by the Rust pool writer.
 //! Port of the validated N06 algorithm; no device timing or SRC here.
 pub const MAX_EQ_BANDS: usize = 16;
@@ -9156,7 +9157,7 @@ impl Processor {
         }
         let enabled = std::env::var_os("LOCALAPPDATA").is_some_and(|p| {
             std::path::PathBuf::from(p)
-                .join("NativeSpatialPipe/dsp-ab/enabled")
+                .join("Merula/dsp-ab/enabled")
                 .is_file()
         });
         if enabled || master_is_ceiling {

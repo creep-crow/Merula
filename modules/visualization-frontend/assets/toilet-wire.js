@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Procedural geometric acoustic listener glyph: orientation ring, center
 // marker, and forward directional chevron pointing along -Z (listener front).
 function buildListenerGlyph(){

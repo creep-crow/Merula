@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 
 //! Adaptive Hybrid Transform (AHT) mantissa decoding for E-AC-3 (A/52 Annex E).
 //!

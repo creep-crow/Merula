@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 /*
  *      Copyright (C) 2014-2015 Team KODI

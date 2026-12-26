@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Module-local runtime dependencies, independent of the compiler's PATH.
 const std = @import("std");
 const module_guard = @import("module_guard.zig");

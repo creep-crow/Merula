@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Bounded in-memory diagnostic events; serialized only after capture stops."""
 
 import gc

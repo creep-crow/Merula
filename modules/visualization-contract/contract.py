@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """V0 offline contract. No audio, network, or third-party runtime dependencies.
 
 SCHEMA is the source of truth; export_schema.py writes its portable JSON Schema.
@@ -283,7 +284,7 @@ HISTORY = obj(
 )
 SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "NSp visualization V0.1 (offline contract)",
+    "title": "Merula visualization V0.1 (offline contract, modified by Merula on 2026-12-27)",
     "$defs": dict(
         coverage=COVERAGE,
         meter=METER,

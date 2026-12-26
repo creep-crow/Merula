@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Prepare a traced, band-limited derivative of the official AES Music-Noise.
 
 No playback. Filtering/outer fades mean this is not an AES75-compliant test.

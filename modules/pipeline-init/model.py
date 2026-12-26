@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Versioned front-pipeline contract; no Windows side effects."""
 
 import struct
@@ -22,7 +23,7 @@ LICENSE_INDEX = {
     "DTSHeadphoneX": 4,
     "DTSXUltra": 5,
 }
-MAP_NAME = r"Local\NSp-PipelineInit-v1"
+MAP_NAME = r"Local\Merula-PipelineInit-v1"
 MAP_SIZE = 2048
 # seq, magic, version, state, pid, flags, heartbeat-ms, creation-FILETIME,
 # audiosrv-pid, format-bitmask, UTF16 endpoint[512]; remaining bytes reserved.

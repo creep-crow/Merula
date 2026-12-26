@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 # Cold bootstrap for a GitHub-hosted Windows runner. No machine audio changes.
 param(
     [ValidateSet('All','LLVM','Zig','Rust','Sources')][string]$Stage='All',

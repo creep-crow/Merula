@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Exercise actual FSA native/adapter IPC in an isolated user directory; no audio."""
 
 import os
@@ -12,14 +13,14 @@ base.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(dir=base) as directory:
     home = Path(directory)
     ini = home / "test.ini"
-    scheduler = ROOT / "build/zig-scheduler/nsp-scheduler.exe"
+    scheduler = ROOT / "build/zig-scheduler/merula-scheduler.exe"
     ini.write_text(
         "[NSP]\nScheduler=Zig\nControlExecutable=%s\nPython=%s\n"
         % (scheduler, sys.executable),
         encoding="utf-16",
     )
     env = dict(os.environ, LOCALAPPDATA=str(home))
-    backend_home = home / "NativeSpatialPipe"
+    backend_home = home / "Merula"
     try:
         subprocess.run(
             [str(ROOT / "build/fsa-integration/bin/nsp-ui-test.exe"), str(ini)],

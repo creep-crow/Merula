@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Parameter-driven front-pipeline initialization API used by FSA and scripts."""
 
 import argparse

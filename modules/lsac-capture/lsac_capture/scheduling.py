@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Thread-scoped MMCSS registration; no process/registry priority changes."""
 
 import ctypes as C

@@ -1,9 +1,10 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=[IO.Path]::GetFullPath($OutputDirectory);New-Item -ItemType Directory -Force $out|Out-Null
-$exe="$root/build/fsa-integration/bin/FinalSpatialAudio.exe";$ini="$root/build/fsa-integration/final-spatial-audio.ini"
-$py=(Get-Command python.exe).Source;$stateDir="$env:LOCALAPPDATA/NativeSpatialPipe"
+$exe="$root/build/fsa-integration/bin/Merula.exe";$ini="$root/build/fsa-integration/merula.ini"
+$py=(Get-Command python.exe).Source;$stateDir="$env:LOCALAPPDATA/Merula"
 $original=[IO.File]::ReadAllBytes($ini);[IO.File]::WriteAllBytes("$out/original.ini",$original)
 $report=[ordered]@{passed=$false;stage='initial';error=$null};$owner=$trigger=$null;$touched=$false
 function Invoke-Fsa([string]$command){$p=Start-Process $exe -ArgumentList $command -WindowStyle Hidden -PassThru;if(-not $p.WaitForExit(20000) -or $p.ExitCode){throw "FSA command failed: $command"}}
@@ -23,7 +24,7 @@ function Wait-Running([string]$different=''){
  return @{session=$session;hook=$hook}
 }
 try {
- if(Get-Process FinalSpatialAudio -ErrorAction SilentlyContinue){throw 'Existing FSA left untouched; fixture requires it stopped'}
+ if(Get-Process Merula -ErrorAction SilentlyContinue){throw 'Existing FSA left untouched; fixture requires it stopped'}
  $resident=& $py "$PSScriptRoot/manager.py" status|ConvertFrom-Json;if($resident.live){throw 'Existing enumeration resident left untouched'}
  $id=(& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root/modules/pipeline-init/Get-DefaultRenderEndpoint.ps1"|ConvertFrom-Json).multimedia
  $report.endpoint=$id

@@ -1,4 +1,5 @@
-# FSA product integration
+# Merula desktop integration
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 FSA owns the tray, spatial-mode selection and NSP session lifecycle. Zig owns
 session orchestration, status and recovery. Build the product as described in
@@ -6,8 +7,7 @@ the [build guide](../../docs/build.md). `Build-Integration.ps1 -FsaOnly` builds
 FSA against prepared components; add `-MediaFoundation` to copy the built MFT
 components. Building does not deploy to an existing installation.
 
-Click the tray icon three times in quick succession to open configuration and
-visualization. Settings default to `%LOCALAPPDATA%/NativeSpatialPipe/playback.json`.
+Use **Configuration** or **Open Web UI** from the Merula tray menu. Settings default to `%LOCALAPPDATA%/Merula/playback.json`.
 The web interface saves settings; FSA handles runtime control. See the
 [user guide](../../docs/user-guide.md) for session changes and normal stop.
 
@@ -29,6 +29,5 @@ ASIO/WASAPI output follows the corresponding session. Restart FSA after resident
 AoIP configuration/layout changes. Keep real-device acceptance separate from
 isolated menu/queue and scheduler checks.
 
-The [FSA license](LICENSE) and [artwork notice](native/assets/LICENSE.txt) retain
-their own terms. Developer ownership and verification rules are in the
+The tray retains the [FSA license](LICENSE). The [original artwork](native/assets/LICENSE.txt) is excluded from Merula. Developer ownership and verification rules are in the
 [developer guide](../../docs/development.md).

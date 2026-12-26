@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Initial/end triplets in one continuous recording; audio/raw-IMU evidence only."""
 
 import argparse

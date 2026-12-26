@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Differential reference deliberately retains the original sample-first loop.
 #ifdef _WIN32
 #include "decoder.h"

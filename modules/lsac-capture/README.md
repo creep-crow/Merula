@@ -1,4 +1,5 @@
 # LSAC continuous capture prototype
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 The speaker **three-shell scan workbench** is available through
 `Tools.ps1 sphere-scan`. It adds six-face cabinet registration, active
@@ -31,7 +32,7 @@ physical drivers and nearby surfaces; individual-driver FR or a dense
 hemisphere reconstruction is not a prerequisite. Current 500 Hz pilots do
 not establish a broadband DSP correction or a spatial-audio improvement.
 
-Independent research module inside **Native Spatial Pipe**, branch `lsac`. It does not change the NSP renderer, EDID work, system defaults, USB drivers, or Steam configuration. The current target is continuous hand scanning: H3-VR four-channel audio + two independent trackers + raw IMU + known excitation reference. Band coverage/navigation/maps come later. This supersedes the early point-by-point FR workflow for this task.
+Independent research module inside **Merula**, branch `lsac`. It does not change the NSP renderer, EDID work, system defaults, USB drivers, or Steam configuration. The current target is continuous hand scanning: H3-VR four-channel audio + two independent trackers + raw IMU + known excitation reference. Band coverage/navigation/maps come later. This supersedes the early point-by-point FR workflow for this task.
 
 **Current 6DoF result (2026-11-01):** receiver B now produces actual fused position and quaternion callbacks with the pinned source-built DLL. Two gen1 lighthouse positions were solved, 7,084 poses recorded, and configuration reuse after restart produced poses again. Physical movement/return/occlusion recovery and audio-pose timing remain unvalidated. See 6DoF evidence and operation (reference outside this source tree). Earlier compatibility/pairing blockers below are historical; do not repeat global diagnostics or pairing.
 

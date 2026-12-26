@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Versioned, bounded native PCM transport. One producer, one consumer.
 #pragma once
 #include <windows.h>

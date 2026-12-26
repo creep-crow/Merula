@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N10: original source vs extracted backend, shared N03 pipeline, fake ASIO."""
 
 import ctypes as C
@@ -510,7 +511,7 @@ run(
         "build-exe",
         ROOT / "modules/zig-scheduler/main.zig",
         *zflags,
-        "-femit-bin=" + str(OUT / "nsp-scheduler.exe"),
+        "-femit-bin=" + str(OUT / "merula-scheduler.exe"),
     ]
 )
 for case in ["normal", "tail", "rebuffer", "clock-sync"]:

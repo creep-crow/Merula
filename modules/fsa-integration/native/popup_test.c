@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "fluent_menu.h"
 #include <stdio.h>
 #include <dwmapi.h>
@@ -30,14 +31,14 @@ static void open_extreme(HWND popup){
     SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);
 }
 static HWND find_popup_window(const wchar_t *title){
-    return FindWindowW(L"FSAFluentPopup",title);
+    return FindWindowW(L"MerulaFluentPopup",title);
 }
 static HWND find_submenu_window(FSA_Text title_id){
     return find_popup_window(fsa_text(live_state.language,title_id));
 }
 static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==FSA_WM_MENU_ACTION){
-        live_action=(UINT)w;HWND popup=find_popup_window(L"Final Spatial Audio");
+        live_action=(UINT)w;HWND popup=find_popup_window(L"Merula");
         if(w==311 && test_case>=35){live_state.extreme^=FSA_MENU_ROUTE_LOCK;live_state.frontend=5;fsa_popup_update(&live_state);phase=1;SetTimer(hwnd,1,250,NULL);return 0;}
         if(popup)SendMessageW(popup,WM_CLOSE,0,0);
         return 0;
@@ -47,12 +48,12 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             KillTimer(hwnd,1);KillTimer(hwnd,CASE_WATCHDOG_TIMER);
             case_timed_out=1;
             printf("Popup case %d: TIMEOUT (phase=%d ticks=%d)\n",test_case,phase,ticks);
-            HWND popup=find_popup_window(L"Final Spatial Audio");
+            HWND popup=find_popup_window(L"Merula");
             if(popup){SendMessageW(popup,WM_CLOSE,0,0);if(IsWindow(popup))DestroyWindow(popup);}
             PostQuitMessage(1);
             return 0;
         }
-        HWND popup=find_popup_window(L"Final Spatial Audio");
+        HWND popup=find_popup_window(L"Merula");
         if(!popup) {
             if(++ticks>25){
                 KillTimer(hwnd,1);KillTimer(hwnd,CASE_WATCHDOG_TIMER);

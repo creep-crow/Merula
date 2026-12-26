@@ -212,7 +212,7 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
             self.assertTrue(pipeline)
 
             mapping_name = (
-                f"Local\\NSP-Unified-{out_name}-{os.getpid()}-{time.time_ns()}"
+                f"Local\\Merula-Unified-{out_name}-{os.getpid()}-{time.time_ns()}"
             )
             event_name = f"{mapping_name}-ready"
             ring_bytes = ctypes.sizeof(PcmRing)

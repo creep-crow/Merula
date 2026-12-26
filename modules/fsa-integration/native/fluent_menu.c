@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "fluent_menu.h"
 #include "fluent_material.h"
 #include <windowsx.h>
@@ -73,7 +74,7 @@ static int enabled(Popup *p,int i) {
     UINT c=command_at(p,i);
     if(c==414)return (p->state.edid&FSA_EDID_ELIGIBLE) && !(p->state.edid&FSA_EDID_BUSY) &&
         (!p->state.nsp_locked || (p->state.edid&FSA_EDID_SUPPORTED));
-    /* Capture-layout rows: unavailable while an update runs, while NSp holds the
+    /* Capture-layout rows: unavailable while an update runs, while Merula holds the
        session, or when the disk image identity could not be read. */
     if(c==FSA_CMD_CAPTURE_LAYOUT || c==FSA_CMD_CAPTURE_IMPORT)
         return (p->state.capture&FSA_CP_READABLE) && !(p->state.capture&FSA_CP_BUSY) && !p->state.nsp_locked;
@@ -147,7 +148,7 @@ static void open_submenu(Popup *p,int row) {
     child->anchor_bottom=p->final.top+px(p,top(p,row)+p->stride-2);
     /* Only flip to the other side when there is insufficient space on the left. */
     HINSTANCE instance=(HINSTANCE)GetWindowLongPtrW(p->hwnd,GWLP_HINSTANCE);
-    HWND hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"FSAFluentPopup",fsa_text(p->state.language,child->advanced==2?TXT_NS_EXTREME:TXT_SUBMENU_ADVANCED),WS_POPUP,0,0,0,0,p->hwnd,NULL,instance,child);
+    HWND hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE,L"MerulaFluentPopup",fsa_text(p->state.language,child->advanced==2?TXT_NS_EXTREME:TXT_SUBMENU_ADVANCED),WS_POPUP,0,0,0,0,p->hwnd,NULL,instance,child);
     if(!hwnd){free(child);return;}
     GetCursorPos(&p->aim_origin);
     measure(child);
@@ -390,7 +391,7 @@ UINT fsa_popup(HWND owner,const FSA_MenuState *state) {
         UINT command=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_BOTTOMALIGN|TPM_RIGHTALIGN,pt.x,mi.rcWork.bottom-6,0,owner,NULL);DestroyMenu(menu);return command;
     }
     HINSTANCE instance=(HINSTANCE)GetWindowLongPtrW(owner,GWLP_HINSTANCE);
-    WNDCLASSW wc={0};wc.hInstance=instance;wc.lpfnWndProc=procedure;wc.lpszClassName=L"FSAFluentPopup";wc.hCursor=LoadCursorW(NULL,MAKEINTRESOURCEW(32512));
+    WNDCLASSW wc={0};wc.hInstance=instance;wc.lpfnWndProc=procedure;wc.lpszClassName=L"MerulaFluentPopup";wc.hCursor=LoadCursorW(NULL,MAKEINTRESOURCEW(32512));
     RegisterClassW(&wc);
     Popup p={0};p.owner=owner;p.hover=-1;p.state=*state;p.hidden=hidden_rows(state);p.dpi=GetDpiForWindow(owner);if(!p.dpi)p.dpi=96;
     p.font=CreateFontW(-px(&p,14),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
@@ -404,7 +405,7 @@ UINT fsa_popup(HWND owner,const FSA_MenuState *state) {
     if(bar.hwnd && bar.rect.right-bar.rect.left>bar.rect.bottom-bar.rect.top && bar.rect.top>monitor.rcMonitor.top)
         p.anchor_bottom=bar.rect.top-px(&p,6);
     BufferedPaintInit();
-    HWND hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,wc.lpszClassName,L"Final Spatial Audio",WS_POPUP,0,0,0,0,owner,NULL,instance,&p);
+    HWND hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_TOPMOST,wc.lpszClassName,L"Merula",WS_POPUP,0,0,0,0,owner,NULL,instance,&p);
     if(hwnd) {
         active_popup=&p;
         measure(&p);position(&p);appearance(&p);reveal(&p);

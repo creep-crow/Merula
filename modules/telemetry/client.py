@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Non-RT audio-host bridge. It forwards raw blocks; no sample metering here."""
 
 import ctypes as C
@@ -13,9 +14,9 @@ class TelemetryService:
     def __init__(
         self,
         *,
-        origins=("http://127.0.0.1:8765", "http://localhost:8765"),
+        origins=("http://127.0.0.1:8865", "http://localhost:8865"),
         debug=False,
-        http_port=8766,
+        http_port=8866,
     ):
         ctx = multiprocessing.get_context("spawn")
         self.connection, child = ctx.Pipe()

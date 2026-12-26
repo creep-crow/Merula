@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Bind only transforms found in this exact resolved session topology.
 #pragma once
 #include "../include/nsp_spatial_control.h"
@@ -54,7 +55,7 @@ static HRESULT bindSession(IMFMediaSession *session) {
     WORD count = 0;
     hr = topology->GetNodeCount(&count);
     wchar_t config[32768], endpoint[512], offset[64];
-    sibling(config, L"nsp-mft.ini");
+    sibling(config, L"merula-mft.ini");
     GetPrivateProfileStringW(L"spatial", L"endpoint", L"", endpoint, 512,
                              config);
     GetPrivateProfileStringW(L"spatial", L"sourceToClockOffset100ns", L"0",

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 #include <windows.h>
 #include <atomic>
@@ -35,7 +36,7 @@ struct Trace {
 
     void open() {
         wchar_t name[64]{};
-        swprintf(name, 64, L"Local\\NSP-WasapiTrace-%lu", GetCurrentProcessId());
+        swprintf(name, 64, L"Local\\Merula-WasapiTrace-%lu", GetCurrentProcessId());
         mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Ring), name);
         if (!mapping || GetLastError() == ERROR_ALREADY_EXISTS) return;
         void* view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Ring));

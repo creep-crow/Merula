@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Build and run the extracted device with a fake driver; never open real ASIO."""
 
 import argparse

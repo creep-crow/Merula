@@ -127,7 +127,7 @@ test "readHead handles fragmented header reads and prefetched body bytes" {
     var reader = ChunkedReader{
         .chunks = &.{
             "POST /api/backend/start ",
-            "HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n",
+            "HTTP/1.1\r\nHost: 127.0.0.1:8865\r\n",
             "Authorization: \t Bearer secret \t\r\n",
             "MalformedLineWithoutColon\r\n",
             "Content-Length: 11\r",
@@ -146,7 +146,7 @@ test "readHead handles fragmented header reads and prefetched body bytes" {
     var it = head.headers();
     const h1 = it.next() orelse return error.TestUnexpectedResult;
     try std.testing.expect(h1.is("host"));
-    try std.testing.expectEqualStrings("127.0.0.1:8765", h1.value);
+    try std.testing.expectEqualStrings("127.0.0.1:8865", h1.value);
 
     const h2 = it.next() orelse return error.TestUnexpectedResult;
     try std.testing.expect(h2.is("AUTHORIZATION"));
@@ -164,7 +164,7 @@ test "readHead handles fragmented header reads and prefetched body bytes" {
 
 test "readHead returns TruncatedRequest on premature EOF" {
     var reader = ChunkedReader{
-        .chunks = &.{"GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n"},
+        .chunks = &.{"GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\n"},
     };
     var buffer: [max_header_bytes]u8 = undefined;
     try std.testing.expectError(error.TruncatedRequest, readHead(&reader, &buffer));
@@ -217,7 +217,7 @@ test "readBodyAlloc reads prefetched and fragmented bytes and detects EOF" {
 
 test "readBodyInto supports empty body, max boundary, and rejects oversized or truncated bodies" {
     var empty_reader = ChunkedReader{
-        .chunks = &.{"DELETE /api/web/presets/demo HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n"},
+        .chunks = &.{"DELETE /api/web/presets/demo HTTP/1.1\r\nHost: 127.0.0.1:8867\r\n\r\n"},
     };
     var buffer: [max_header_bytes + max_body_bytes]u8 = undefined;
     const empty_head = try readHead(&empty_reader, &buffer);

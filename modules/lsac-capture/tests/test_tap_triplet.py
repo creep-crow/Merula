@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import unittest
 from lsac_capture.tap_triplet import fit_triplet
 

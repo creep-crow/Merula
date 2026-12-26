@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
 const n = @import("native.zig");
@@ -601,7 +602,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const notebook_bass = if (desktop) |settings| settings.value.virtualBass() else null;
     pipelines[0] = if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, firstPath, 128, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
     initialized_pipelines = 1;
-    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8766", u.option(args, "--origin") orelse "http://127.0.0.1:8765", if (desktop) |settings| settings.value.deviceLayout() else output_layout, out);
+    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8866", u.option(args, "--origin") orelse "http://127.0.0.1:8865", if (desktop) |settings| settings.value.deviceLayout() else output_layout, out);
     defer telemetry.close();
     const infoPath = try u.join(&.{ out, "telemetry-service.json" });
     defer a.free(infoPath);
@@ -1143,7 +1144,7 @@ test "Telemetry.start terminates child and releases port on authentication failu
     defer a.free(port_str);
     try std.testing.expectError(
         error.TelemetryAuthentication,
-        Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8765", "7.1.4", root_dir),
+        Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8865", "7.1.4", root_dir),
     );
     const pid_bytes = try u.read(pid_path);
     defer a.free(pid_bytes);
@@ -1186,7 +1187,7 @@ test "Telemetry.close terminates hung child and releases port after timeout" {
     probe.deinit();
     const port_str = try u.fmt("{d}", .{port});
     defer a.free(port_str);
-    var telemetry = try Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8765", "7.1.4", root_dir);
+    var telemetry = try Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8865", "7.1.4", root_dir);
     const child_pid = telemetry.process.pid;
     try std.testing.expect((try u.processIdentity(child_pid)) != null);
     const started_ms = c.GetTickCount64();

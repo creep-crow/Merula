@@ -1,4 +1,5 @@
 # Source-built Dolby MFT and application routing
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 Experimental integration for Windows x64. The Rust backend compiles vendored EAC3/JOC and TrueHD sources; it does not load the precompiled Harletty DLL. The native COM wrapper implements synchronous preview and asynchronous spatial IMFTransform modes. Input codecs are DDPlus, TrueHD and AC3; the currently tested output contract is 48 kHz stereo PCM16/Float32.
 
@@ -17,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File modules/media-foundation/Bui
 python -B tools/mat-capture/TestSourceMftDecoder.py
 ```
 
-The build defaults to the pinned local Rust/LLVM toolchain and locked offline Cargo dependencies. Use `-Python`, `-LlvmBin`, `-RustBin`, `-CargoHome`, `-MinHookDirectory`, `-RustTarget` or `-TargetDirectory` to select explicit local inputs and an isolated output. Use `tools/Build-Product.ps1 -Python <path> -MediaFoundation` to build and stage the FSA package. Python generates SDK COM signatures and runs diagnostic tests only; the deployed decoding/routing hot path is native C++ and Rust. Outputs are under build/media-foundation: NspDolbyMft.dll, nsp_mf_decoder.dll, libunwind.dll, NspMftRoute.dll, NspMftRouteControl.exe and the standalone test host. Copy nsp-mft.example.ini beside the DLLs as nsp-mft.ini; its routing and preview defaults are disabled.
+The build defaults to the pinned local Rust/LLVM toolchain and locked offline Cargo dependencies. Use `-Python`, `-LlvmBin`, `-RustBin`, `-CargoHome`, `-MinHookDirectory`, `-RustTarget` or `-TargetDirectory` to select explicit local inputs and an isolated output. Use `tools/Build-Product.ps1 -Python <path> -MediaFoundation` to build and stage the FSA package. Python generates SDK COM signatures and runs diagnostic tests only; the deployed decoding/routing hot path is native C++ and Rust. Outputs are under build/media-foundation: NspDolbyMft.dll, nsp_mf_decoder.dll, libunwind.dll, NspMftRoute.dll, MerulaMftRouteControl.exe and the standalone test host. Copy nsp-mft.example.ini beside the DLLs as merula-mft.ini; its routing and preview defaults are disabled.
 
 The independent test host consumes BPK1 fixture packets and checks real IMFTransform negotiation, input backpressure, output PTS/duration, PCM, TEST_ONLY, flush, drain of complete samples, and COM unload. Source backend tests additionally split both real codecs into arbitrary 127-byte chunks and verify byte-identical PCM against original sample boundaries.
 
@@ -32,13 +33,13 @@ Global enumeration is not sufficient to guarantee application selection. In loca
 The configurable fallback uses an explicit native controller:
 
 ```text
-NspMftRouteControl.exe watch ABSOLUTE_PATH_TO_nsp-mft.ini
-NspMftRouteControl.exe stop  ABSOLUTE_PATH_TO_nsp-mft.ini
+MerulaMftRouteControl.exe watch ABSOLUTE_PATH_TO_merula-mft.ini
+MerulaMftRouteControl.exe stop  ABSOLUTE_PATH_TO_merula-mft.ini
 ```
 
 The config, route DLL, MFT DLL and decoder DLL must be staged together. This prototype expects that exact MFT to also be globally registered: local registration uses MFTRegisterLocalByCLSID. A configured controller watches new target process generations and loads the route through ordinary Win32 LoadLibraryW. It only accepts the installed Apple WindowsApps AMPLibraryAgent and Microsoft ZuneVideo Video.UI image paths, verifies process creation time and unprotected status, and rejects other targets. Failed attachments retry at most every ten seconds. It does not enable SeDebugPrivilege, allocate executable payloads, change process mitigation policies, patch on-disk application files or install a scheduled task/service/startup entry.
 
-FSA invokes `ensure` through Zig for an enabled profile. It prepares Films & TV and Apple Music, enables Apple-only enumeration routing and presentation-clock binding, and reuses the native watcher. On disable or normal FSA exit, the `disable` command stops the managed watcher and unregisters its staged MFT. The scheduler writes `%LOCALAPPDATA%/NativeSpatialPipe/mft-status.json`. A `watch-ready` state describes controller readiness. Per-player attachment results are recorded in the staged `route-watch.jsonl`. The verified Apple Music → standard spatial → NSp → ROAR → notebook chain and scope are recorded in the deployment evidence (reference outside this source tree).
+FSA invokes `ensure` through Zig for an enabled profile. It prepares Films & TV and Apple Music, enables Apple-only enumeration routing and presentation-clock binding, and reuses the native watcher. On disable or normal FSA exit, the `disable` command stops the managed watcher and unregisters its staged MFT. The scheduler writes `%LOCALAPPDATA%/Merula/mft-status.json`. A `watch-ready` state describes controller readiness. Per-player attachment results are recorded in the staged `route-watch.jsonl`. The verified Apple Music → standard spatial → NSp → ROAR → notebook chain and scope are recorded in the deployment evidence (reference outside this source tree).
 
 Configuration:
 

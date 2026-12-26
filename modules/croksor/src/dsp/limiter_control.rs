@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Control-thread JSON and lock-free block snapshots; no file IO on audio threads.
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,

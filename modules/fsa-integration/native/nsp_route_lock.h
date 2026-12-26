@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #ifndef FSA_NSP_ROUTE_LOCK_H
 #define FSA_NSP_ROUTE_LOCK_H
 /* Only spatial requests are rewritten; PCM remains a distinct rule target. */
@@ -24,7 +25,7 @@ static void route_lock_load(void){
         unsigned hooks=(unsigned)GetPrivateProfileIntW(L"NSP",L"LockHookMask",route_lock_hooks(i),ini);
         if(route_lock_reassert(i,hooks)){InterlockedExchange(&route_lock_hook_mask,(LONG)hooks);InterlockedExchange(&route_lock_index,i);}return;
     }
-    log_line(L"NSp Lock snapshot invalid",E_INVALIDARG);
+    log_line(L"Merula Lock snapshot invalid",E_INVALIDARG);
 }
 static HRESULT route_lock_commit(int frontend,const wchar_t *endpoint,unsigned hooks){
     if(frontend<0 || frontend>=7 || !endpoint[0] || wcslen(endpoint)>=512)return E_INVALIDARG;

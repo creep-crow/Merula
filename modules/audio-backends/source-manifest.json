@@ -3,11 +3,11 @@
   "files": [
     {
       "path": "src\\asio_backend.cpp",
-      "sha256": "5a8c114804830855cdf6f130653176823d106df77158dfba49b74d8e709298e3"
+      "sha256": "17b75bf72558a58cd1cbd6622e5fc07fe1bc4160e864302c4bf1532d277a030d"
     },
     {
       "path": "src\\asio_backend.h",
-      "sha256": "523276af1969cddf014566aae638806267844766865dbf4053b1b1805c49e8bd"
+      "sha256": "bb4ac3dd53ce06dd94f1d4336537a9085ae4a5e10aab40bcf5ea8d3b60b069b8"
     },
     {
       "path": "src\\asio_device_config.h",
@@ -15,31 +15,31 @@
     },
     {
       "path": "src\\asio_format.cpp",
-      "sha256": "924cce039827dc92bf027f051ac1214b34b0870e58ec15cb32b376b548d4e51c"
+      "sha256": "73e13d726f58ee345966f22c33d49a8c10b6116945d7cd73735c9a01dca0e47e"
     },
     {
       "path": "src\\asio_format.h",
-      "sha256": "fe6def2c207c408eaf4e274e9f3fa735e8c645956e9770ff414a4a2b187873c5"
+      "sha256": "dfed0b2a383b0b83895e23aa70f95cdae0166819c1601af7b6bc8b44b5b63a5c"
     },
     {
       "path": "src\\asio_output_c.cpp",
-      "sha256": "ac7827a4bc4048042dce99f43c93becf35554a9becfe825861841857fd444052"
+      "sha256": "da41a5d9299da649be4c5478f86e0eaa1dd018562d5c0a568f4a702adadbc307"
     },
     {
       "path": "src\\asio_output_c.h",
-      "sha256": "8f50c0d8ff96e8b66537975bfda3c1bb25329678144e41f60babc5c68b080b73"
+      "sha256": "ba7cb3858caa32d9e313d7b63707146848ed10ea784148473b20f9b1cb267a0c"
     },
     {
       "path": "src\\audio_gap_ramp.h",
-      "sha256": "8860e92322fc15958ffaddc3074a28afa9987fecbf21de6968b550323c3cbcfa"
+      "sha256": "a0dcdd5ebf934a2771f731b44efaacca43a5314ac9e2871f2db9317ce8025603"
     },
     {
       "path": "src\\audio_platform.h",
-      "sha256": "27b28a62df307b5afea67658c79e86be9a4fc9eba75e8c30b6dc42b1343fe14a"
+      "sha256": "394a44f5a37e15ce31ae2fa846fa9a471feb93a4df440f7ff24f64a3ee15a8fb"
     },
     {
       "path": "src\\audio_queue.h",
-      "sha256": "8c13e2e4b41fb8acc5a420732a174f3d1d8e803407fc9cc2d0101fffa176d78c"
+      "sha256": "e0d9c27eb214543ce95d4ed4ad1b0dfc21a7bf51bbf2621b6cdb6e1296442325"
     },
     {
       "path": "src\\audio_scheduling.h",
@@ -47,7 +47,7 @@
     },
     {
       "path": "src\\clock_sync.h",
-      "sha256": "1ab4469bdc83a34e7e787ded7e35f807b492ff7694d304684f8cfeb6587d7e06"
+      "sha256": "49280885442a0468d73f8eac7e3266b39c4b33cd5d8306debb42bb9486c906fd"
     },
     {
       "path": "src\\diagnostic_file.h",
@@ -67,19 +67,19 @@
     },
     {
       "path": "src\\metadata_renderer.cpp",
-      "sha256": "344bc51f32d969c161212731967ece13c0dcf829e89cb392d4af098c955f6529"
+      "sha256": "31b5275ffdc8f7fecd9690dcb8fae2a6d6b3d49fbfa18856dfe6e75e60b5931f"
     },
     {
       "path": "src\\metadata_renderer.h",
-      "sha256": "3d35cb9d56b5ed4c769da54f64d9566d80ca8c71edd2e47cf111346aeae7e63b"
+      "sha256": "400386aa08fb0a736008acb47e1935b4eb2ae12ee03139266f61ac4512b114fd"
     },
     {
       "path": "src\\native_scene.cpp",
-      "sha256": "14815b750cb93a3b515ef5d817d9490a984533115a1d1cd9a398e97c73221d69"
+      "sha256": "dfd5362c366d10efe3774fdd1d700307126958eb1c52b3212d6c63ed935ce4c4"
     },
     {
       "path": "src\\native_scene.h",
-      "sha256": "bd81904275e11c256b655f0a91f0d42ec4e55bf0b4e02dd2b5a509e918642b54"
+      "sha256": "a2888f6b8c9fb1cfeaef12e7f4e53642f32938e7d155c04730bc1497df614b25"
     },
     {
       "path": "src\\output_deadline.h",
@@ -87,35 +87,35 @@
     },
     {
       "path": "src\\point_geometry.cpp",
-      "sha256": "e659e787973ceff47cc6ee7ec92f44955c72c99ea67ca2c7351078678c8e63ad"
+      "sha256": "ab80326c53ce78a19e74052716ab7dc38febbf947ce7eaae0adb992d366f1985"
     },
     {
       "path": "src\\sinc_resampler.cpp",
-      "sha256": "3b48875f8aefc28fac8d275e7a8237576184740e676e5b655b800dec9fc1c123"
+      "sha256": "7e4f74364bee7775606b7e40c53b0a8bd280b1042cc537582de801fd6069ae23"
     },
     {
       "path": "src\\sinc_resampler.h",
-      "sha256": "d9b29ba2a85ef2b366af3964b1ea30a9e2f924a91a9b1e4a1b694a1830b24392"
+      "sha256": "26d9ae4ce3205b6a5b76f3d8985d993e2048b43368e657d0626e3734c5697b01"
     },
     {
       "path": "src\\spatial_renderer_c.cpp",
-      "sha256": "b6c8b7da863b1fad3c135f2e37d8e9028d5d3e7d6a0981cfc8f1c474eb9b676e"
+      "sha256": "f7e1c451aa7dfb02e4ec9e34eb23462a8cb2746fa5d30b95b9fb331ed5803242"
     },
     {
       "path": "src\\spatial_renderer_c.h",
-      "sha256": "fc18e5f60e7eba473b11a3164b078f664bc73d77077e23ac6cd18d70fd208b66"
+      "sha256": "e253e5488110bfdf0e4a213111ee09d329414fd5c6cafba75d49704a9fbabb15"
     },
     {
       "path": "src\\speaker_identity.cpp",
-      "sha256": "4661fb100afc14bd41f797b51b0dca1de9544e2ecb11e2c57b2e7a1a2fd1e508"
+      "sha256": "968f0c01daee15c304d1d42be3479af87f7971f9fb1b2423f7c4c26c8c1ffc5c"
     },
     {
       "path": "src\\speaker_layout.h",
-      "sha256": "dcd130226a63a864a091c9b7d2d6eef668c4de6e2f0c5f4bcedbb04f7c56b3f9"
+      "sha256": "3da60837d244754d7566ea1a30963dd7a356d09f7961bc63dedb1a00fdfe326d"
     },
     {
       "path": "tests\\asio_c_api_tests.cpp",
-      "sha256": "a873f6a77c1c4224ad603ac3b5284001ac5b6ce0d977829805a361052cc47e3e"
+      "sha256": "a9e07ccba412cc8865a8131f5324d8572b8ed92822dfc2a915530b993c836edf"
     },
     {
       "path": "tests\\asio_c_header_test.c",
@@ -123,7 +123,7 @@
     },
     {
       "path": "tests\\asio_device_tests.cpp",
-      "sha256": "245234fb1c1c9980a569d6c273af25610d2261b491d46c1eb508376b26d23869"
+      "sha256": "054314abb4f93667d1ba31fbbca991aa1049fc548f0f157006c2a330f6364551"
     },
     {
       "path": "tests\\asio_network_return.cpp",
@@ -135,11 +135,11 @@
     },
     {
       "path": "tests\\asio_runtime_tests.cpp",
-      "sha256": "10223fc7d9dbc1456159cbe986822d26528e842f2427ead8fcdc549a284323d6"
+      "sha256": "1feeb6472c723fb348e4bbf10cf562ef74370aa54760e07f46d9fded2d53df8c"
     },
     {
       "path": "tests\\asio_test_driver.h",
-      "sha256": "49da7686439abe70d5b9e9ca4186c283227747d8fb08057a1478805de72abd3b"
+      "sha256": "b21a8243304a802ea4c87293dc7e30367b801d530ea9268538094ca76b2a8f82"
     },
     {
       "path": "third_party\\asio\\common\\asio.h",
@@ -155,7 +155,7 @@
     },
     {
       "path": "third_party\\asio\\LICENSE.txt",
-      "sha256": "8240f014c79fa5ff9ff5c2d577237c42e0c6aab547412cba3881b7bec549354c"
+      "sha256": "61e56814f24b32216884b2db0b4dcc317111a5ab354d54d19dd9fc13d71b1c7a"
     },
     {
       "path": "third_party\\libsamplerate\\high_qual_coeffs.h",
@@ -163,31 +163,32 @@
     },
     {
       "path": "third_party\\libsamplerate\\LICENSE",
-      "sha256": "df138da02552c38a2d3c9a54c81431d36dfd8d4a27cd88678c72d129e8448239"
+      "sha256": "2c1f76ce2effdddb425018405d5690c0b1ab4e6976e35296b0a6db65c5e1a55d"
     },
     {
       "path": "third_party\\libsamplerate\\ORIGIN.txt",
-      "sha256": "af249805d19333d2312b71043ec8f7b5f5675d3741506d35b814b4fc7ebbb4ed"
+      "sha256": "3f335a7e567df895f9ef7d8dfa03b12c92429dd03116bb43b306c1df505b1e42"
     },
     {
       "path": "UPSTREAM-LICENSE",
-      "sha256": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b"
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
     },
     {
       "path": "UPSTREAM-LICENSE-APACHE-2.0",
-      "sha256": "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5"
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
     },
     {
       "path": "UPSTREAM-LICENSING.md",
-      "sha256": "814a73ba893eb4c1e144c0262636a7e9421d9655ca212ea4d346106ee1ae0f3b"
+      "sha256": "024087066a44ac119f703acf5d0d035a4b6b64325dfd5717745473f9e9b6aab4"
     },
     {
       "path": "UPSTREAM-NOTICE",
-      "sha256": "7e52a91a1001b8f95cd5aa1aa4c5da5fa740d3e7a5d1701b31e7799a708e9456"
+      "sha256": "23e6cbcc7504b8a619967e23a851287667f411b525256385c5d15b7800939eb7"
     },
     {
       "path": "UPSTREAM-THIRD-PARTY-NOTICES.md",
-      "sha256": "02b9a2cd402f5077cae8752e5287bd56383a209365077242d7b6b8cd0e6298c6"
+      "sha256": "2414497358a68676ec8392a8a746bea22d82b25326dd5de7025b57cefb7606d4"
     }
-  ]
+  ],
+  "merulaChanges": "Modified by the Merula project, 2026-12-27. Hashes describe the adapted sources. See MODIFICATIONS.md."
 }

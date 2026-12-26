@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Owned bounded native shared-memory receiver; Frida only carries control messages."""
 
 import ctypes as C

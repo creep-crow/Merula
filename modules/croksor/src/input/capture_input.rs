@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Renderer-independent view of an existing owned capture packet.
 //! No allocation, coordinate mapping, persistent identity, or gain application.
 pub(crate) const MAX_OBJECTS: usize = 160;

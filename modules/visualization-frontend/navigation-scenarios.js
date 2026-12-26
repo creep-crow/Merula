@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {apply,rotation} from './navigation.js';
 import {t} from './i18n.js';
 const scenarioKeys={turn:'nav.scenario.turn',large:'nav.scenario.large',forward:'nav.scenario.forward',back:'nav.scenario.back',left:'nav.scenario.left',right:'nav.scenario.right',diagonal:'nav.scenario.diagonal',mixed:'nav.scenario.mixed',still:'nav.scenario.still',sparse:'nav.scenario.sparse',reuse:'nav.scenario.reuse',gap:'nav.scenario.gap'};

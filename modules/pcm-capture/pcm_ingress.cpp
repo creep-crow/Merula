@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Native middle-layer adapter: canonical interleaved PCM -> renderer bed packets.
 #define NOMINMAX
 #include "pcm_ring.h"

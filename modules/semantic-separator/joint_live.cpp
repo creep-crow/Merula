@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Live ABI around the exact joint pipeline used by the deadline experiment.
 #include "joint_pipeline.h"
 namespace {

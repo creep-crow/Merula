@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* Optional immutable playback profile. No audio/device operations in FSA. */
 #ifndef FSA_NSP_PLAYBACK_H
 #define FSA_NSP_PLAYBACK_H
@@ -31,8 +32,8 @@ static int nsp_append_playback(wchar_t *command,size_t capacity,const wchar_t *c
     int old_default=n && resolved && resolved<1024 && !_wcsicmp(normalized,legacy);
     if(!n || old_default){
         DWORD local=GetEnvironmentVariableW(L"LOCALAPPDATA",user,1024);
-        if(!local || local>=1024 || local+wcslen(L"\\NativeSpatialPipe\\playback.json")>=1024)return 0;
-        wcscat(user,L"\\NativeSpatialPipe\\playback.json");
+        if(!local || local>=1024 || local+wcslen(L"\\Merula\\playback.json")>=1024)return 0;
+        wcscat(user,L"\\Merula\\playback.json");
         DWORD attrs=GetFileAttributesW(user);
         if(attrs!=INVALID_FILE_ATTRIBUTES && !(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))wcscpy(path,user);
         else if(!n){

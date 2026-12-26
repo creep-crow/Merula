@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Object-based soundscape visualization / 基于对象的声景可视化.
 
 All sample analysis and lifecycle/event aggregation live in the service process.

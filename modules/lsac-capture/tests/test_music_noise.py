@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import unittest
 import numpy as np
 from lsac_capture.music_noise import (

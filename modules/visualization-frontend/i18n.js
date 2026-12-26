@@ -1,6 +1,7 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {messages} from './i18n-messages.js';
 
-// The host receives FSA's resolved language. There is one language authority;
+// The host receives Merula's resolved language. There is one language authority;
 // no browser preference, saved override, or language-selector UI is used.
 let language = 'en';
 

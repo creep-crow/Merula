@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N05 only: fake driver DLL + actual Zig owner-thread adapter; no real ASIO."""
 
 import json

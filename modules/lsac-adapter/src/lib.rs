@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Experimental measured-device 12-to-2 FIR renderer; loaded before capture.
 use rustfft::{Fft, FftPlanner, num_complex::Complex32 as C};
 use std::sync::Arc;
@@ -5,7 +6,7 @@ use std::sync::Arc;
 ///
 /// # Headroom contract
 /// Both `VirtualBass::process` and `Filters::process` operate linearly in 32-bit float
-/// without an internal 0 dBFS clamp. In `NativeSpatialPipe`, the downstream channel-linked
+/// without an internal 0 dBFS clamp. In `Merula`, the downstream channel-linked
 /// lookahead limiter in `croksor::output_processing::Processor` manages final stereo headroom.
 /// Callers running `Stage` standalone or with output limiting disabled/bypassed will see
 /// unclamped float peaks above 0 dBFS and must manage headroom externally.

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Maintain one reviewed receiver session; pairing is hard-disabled."""
 
 from collections import Counter

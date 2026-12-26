@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const p = @import("aoip_config.zig");
 test "omitted and blank master select discovery" {

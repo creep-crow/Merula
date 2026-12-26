@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // A small visual motion cue, not a measured listener 6DoF pose.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v));
 const rad=Math.PI/180;

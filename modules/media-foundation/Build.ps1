@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param(
  [switch]$Tests,[string]$Python="python.exe",
  [string]$LlvmBin='',
@@ -32,7 +33,7 @@ try {
  if((git -C $mh rev-parse HEAD) -ne 'c3fcafdc10146beb5919319d0683e44e3c30d537'){throw 'MinHook revision mismatch'}
  & "$llvm/clang++.exe" -std=c++20 -shared -O2 -static-libstdc++ -static-libgcc -Wno-deprecated -I "$mh/include" modules/media-foundation/src/route.cpp "$mh/src/hook.c" "$mh/src/buffer.c" "$mh/src/trampoline.c" "$mh/src/hde/hde64.c" -o "$out/NspMftRoute.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
  if($LASTEXITCODE){throw 'Route DLL build failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/NspMftRouteControl.exe" -ladvapi32 -lole32
+ & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/MerulaMftRouteControl.exe" -ladvapi32 -lole32
  if($LASTEXITCODE){throw 'Route controller build failed'}
  if($Tests){
   & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/test_host.cpp -o "$out/NspMftTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt

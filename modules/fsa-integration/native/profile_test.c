@@ -1,4 +1,5 @@
-﻿/* Integration test: reads hardware, writes only its isolated fixture directory.
+﻿// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+/* Integration test: reads hardware, writes only its isolated fixture directory.
    Never invokes switch_mode/al_apply/spatial set. */
 #include "final_spatial_audio.c"
 #undef NDEBUG
@@ -27,7 +28,7 @@ int wmain(int argc,wchar_t **argv) {
     HRESULT hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
     if(SUCCEEDED(hr)) {
         check_capabilities(p);
-        printf("Read-only endpoint capabilities: 0x%lx; Sonic=%d; Sonic NSp=%d\n",(unsigned long)available_modes,!!(available_modes&(1<<MODE_SONIC)),!!(available_modes&(1<<MODE_NSP)));
+        printf("Read-only endpoint capabilities: 0x%lx; Sonic=%d; Sonic Merula=%d\n",(unsigned long)available_modes,!!(available_modes&(1<<MODE_SONIC)),!!(available_modes&(1<<MODE_NSP)));
         AL_Snapshot before,after;SpatialSettings sb,sa;int mb,ma;
         assert(SUCCEEDED(read_actual(p,&before,&sb,&mb)));
         if(mb>=0) {

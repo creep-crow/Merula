@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Device-free, geometry-only guidance for a tracked spherical scan.
 
 This is NOT an acoustic posterior.  Each radial layer has its own low-order

@@ -40,6 +40,8 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
         "modules/inferno-windows/test/dockerized_trx/LICENSE": "Test-only license\n",
         "src/main.c": "int main(void) { return 0; }\n",
     }
+    for item in (*PKG.REQUIRED_NOTICES, *PKG.RUNTIME_FILES):
+        tracked_files.setdefault(item, f"Fixture for {item}\n")
     for rel, content in tracked_files.items():
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -150,8 +152,8 @@ class PackageReleaseTests(unittest.TestCase):
                 (out1 / "SHA256SUMS").read_bytes(), (out2 / "SHA256SUMS").read_bytes()
             )
 
-            bin_zip = out1 / "NativeSpatialPipe-v0.1.0-windows-x64.zip"
-            src_zip = out1 / "NativeSpatialPipe-v0.1.0-corresponding-source.zip"
+            bin_zip = out1 / "Merula-v0.1.0-windows-x64.zip"
+            src_zip = out1 / "Merula-v0.1.0-corresponding-source.zip"
             self.assertEqual(bin_zip.read_bytes(), (out2 / bin_zip.name).read_bytes())
             self.assertEqual(src_zip.read_bytes(), (out2 / src_zip.name).read_bytes())
 
@@ -174,6 +176,12 @@ class PackageReleaseTests(unittest.TestCase):
                 )
                 self.assertIn("notices/cargo-dependencies.json", names)
                 self.assertIn("modules/audio-backends/LICENSING.md", names)
+                self.assertIn("build/fsa-integration/bin/Merula.exe", names)
+                self.assertIn("modules/audio-backends/UPSTREAM-NOTICE", names)
+                self.assertIn("modules/telemetry/standalone.py", names)
+                self.assertNotIn("build/fsa-integration/merula.ini", names)
+                for item in (*PKG.REQUIRED_NOTICES, *PKG.RUNTIME_FILES):
+                    self.assertEqual(zf.read(item), (repo / item).read_bytes())
                 self.assertNotIn(
                     "modules/inferno-windows/test/dockerized_trx/LICENSE", names
                 )
@@ -187,11 +195,15 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertEqual(manifest["version"], "v0.1.0")
                 self.assertEqual(manifest["commit"], commit)
                 self.assertEqual(manifest["archiveType"], "windows-x64")
+                self.assertEqual(manifest["product"], "Merula")
+                self.assertEqual(manifest["correspondingSource"], src_zip.name)
 
             with zipfile.ZipFile(src_zip) as zf:
                 names = zf.namelist()
                 self.assertEqual(names, sorted(names))
                 self.assertIn("src/main.c", names)
+                for item in PKG.REQUIRED_NOTICES:
+                    self.assertEqual(zf.read(item), (repo / item).read_bytes())
                 self.assertIn("work/minhook/src/lib.c", names)
                 self.assertIn("work/roar-product-1.1/src/lib.c", names)
                 self.assertIn(
@@ -216,12 +228,34 @@ class PackageReleaseTests(unittest.TestCase):
                 .decode()
                 .strip()
             )
-            (repo / "build/nsp-product/nsp-scheduler.exe").unlink()
+            (repo / "build/nsp-product/merula-scheduler.exe").unlink()
             with self.assertRaises(FileNotFoundError) as ctx:
                 PKG.package_release(
                     repo, base / "out", "v0.1.0", commit, "1", cargo_home, llvm_bin
                 )
-            self.assertIn("build/nsp-product/nsp-scheduler.exe", str(ctx.exception))
+            self.assertIn("build/nsp-product/merula-scheduler.exe", str(ctx.exception))
+
+    def test_missing_attribution_blocks_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(base)
+            (repo / "modules/audio-backends/UPSTREAM-NOTICE").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, "UPSTREAM-NOTICE"):
+                PKG.package_release(
+                    repo, base / "out", "v0.1.0", "HEAD", "1", cargo_home, llvm_bin
+                )
+
+    def test_repository_contains_notice_and_runtime_inputs(self) -> None:
+        root = SCRIPT_PATH.parents[2]
+        tracked = PKG.list_tracked_files(root)
+        collected = PKG.collect_module_notices(root, tracked)
+        for rel in PKG.REQUIRED_NOTICES:
+            self.assertIn(rel, collected)
+        for rel in PKG.RUNTIME_FILES:
+            self.assertIn(rel, tracked)
+        self.assertTrue(
+            (root / "modules/visualization-frontend/licenses.html").is_file()
+        )
 
     def test_invalid_version_rejected(self) -> None:
         with self.assertRaises(ValueError):

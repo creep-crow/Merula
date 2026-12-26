@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([string]$TargetDirectory='', [switch]$Cpu, [switch]$DirectML, [switch]$OrtCpu, [switch]$Gpu, [switch]$PortableNpu, [switch]$ExperimentalDirect48, [string]$OpenVino='', [string]$OrtInclude='work/joint-cpu-deps/dml-sdk', [string]$OrtRuntime='work/joint-cpu-deps/dml/onnxruntime/capi', [string]$LlvmBin='')
 $ErrorActionPreference='Stop'
 if((@($Cpu,$DirectML,$OrtCpu,$Gpu,$PortableNpu) | Where-Object {$_}).Count -gt 1){throw 'Choose one Joint inference backend'}

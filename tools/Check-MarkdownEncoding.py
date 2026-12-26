@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Reject invalid UTF-8 and lossy replacement characters in tracked Markdown."""
 
 import argparse

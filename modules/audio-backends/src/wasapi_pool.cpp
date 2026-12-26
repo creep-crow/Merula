@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Bounded stereo shared/exclusive sink for Rust output-pool leases.
 #ifdef NSP_WASAPI_MOCK_TEST
 #include "wasapi_mock_platform.h"

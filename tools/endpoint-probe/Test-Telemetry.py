@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Standard-library-only DLL integration tests; never installs Hook or touches audio devices."""
 
 import argparse

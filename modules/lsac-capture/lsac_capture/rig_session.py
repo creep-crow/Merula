@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """One native context owns A/B; clients consume its spool, never reopen HID."""
 
 import argparse

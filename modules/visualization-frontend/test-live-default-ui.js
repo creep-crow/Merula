@@ -147,7 +147,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
     return elements.get(id);
   };
   // Seed initial HTML defaults matching index.html.
-  getEl('endpoint').value='ws://127.0.0.1:8766/v1/telemetry';
+  getEl('endpoint').value='ws://127.0.0.1:8866/v1/telemetry';
   getEl('connection').hidden=true;
   getEl('navigationControls').hidden=true;
   getEl('loadReplay').hidden=true;
@@ -385,7 +385,7 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     hash:'',
     fetchHandler:async(url)=>{
       if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
-      if(url==='http://127.0.0.1:8766/v1/capabilities'){
+      if(url==='http://127.0.0.1:8866/v1/capabilities'){
         capsRequests.push(url);
         return pendingA.promise;
       }
@@ -452,8 +452,8 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     hash:'',
     fetchHandler:async(url)=>{
       if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({})};
-      if(url==='http://127.0.0.1:8766/v1/capabilities')return {ok:true,status:200,json:async()=>makeCaps('route-a')};
-      if(url==='http://127.0.0.1:8766/v1/routes/route-a/layout')return delayedLayoutA.promise;
+      if(url==='http://127.0.0.1:8866/v1/capabilities')return {ok:true,status:200,json:async()=>makeCaps('route-a')};
+      if(url==='http://127.0.0.1:8866/v1/routes/route-a/layout')return delayedLayoutA.promise;
       if(url==='http://127.0.0.1:9999/v1/capabilities')return {ok:true,status:200,json:async()=>makeCaps('route-b')};
       if(url==='http://127.0.0.1:9999/v1/routes/route-b/layout')return {ok:true,status:200,json:async()=>structuredClone(layout51Json)};
       if(url==='http://127.0.0.1:9997/v1/capabilities')return delayedErrorC.promise;

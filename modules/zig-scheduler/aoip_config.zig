@@ -1,10 +1,11 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Experimental network output configuration. No DSP or PCM processing here.
 const std = @import("std");
 pub const File = struct {
     interfaceIp: []const u8,
     masterIp: []const u8 = "",
     mac: []const u8,
-    name: []const u8 = "NSP Native AoIP",
+    name: []const u8 = "Merula AoIP",
     prebufferFrames: u32 = 960,
     txLatencyUs: u32 = 4000,
     framesPerPacket: u32 = 32,

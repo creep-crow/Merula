@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """No devices: compare direct-pool LIRA against the pre-change bridge and tap wire."""
 
 import ctypes as C

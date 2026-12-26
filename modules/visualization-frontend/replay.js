@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Bounded, seekable replay. Chunk loading never creates an unbounded frame queue.
 import {t} from './i18n.js';
 export class Replay {

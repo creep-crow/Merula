@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 
 export function createViewProjector({yaw,tilt,zoom},aspect){

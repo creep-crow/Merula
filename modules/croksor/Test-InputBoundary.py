@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Offline comparison of the original bridge and Croksor; no device or capture."""
 
 import ctypes as C

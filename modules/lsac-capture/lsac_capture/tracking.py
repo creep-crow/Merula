@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Hash-pinned libsurvive ABI adapter, raw hooks retained before default fusion.
 
 Constructing this object configures/starts HID devices (feature reports). It is

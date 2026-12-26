@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 use std::cmp::min;
 use std::error::Error;
 use std::io;

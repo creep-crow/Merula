@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Existing OLR-specific interpretation of the shared raw input.
 use crate::capture_input::Property;
 

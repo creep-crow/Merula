@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Offline speech-activity probe for preserved Wwise object tracks.
 
 This produces candidate labels, not verified speech semantics. It never changes

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N09 actual OLR radius-response measurement; no device/capture/default changes."""
 
 import ctypes as C

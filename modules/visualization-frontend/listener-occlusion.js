@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // CPU-side hidden-line hint for the listener reference glyph. The shared WebGL
 // line shader has no mesh depth buffer, so projected triangles mark covered edges.
 export function prepareListenerOccluders(faces,pose,project){

@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {readFileSync,readdirSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {createValidator} from './data.js';

@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Explicit EDID menu operation. No resident checks or automatic entry points.
 
 Bind by the endpoint/monitor ContainerId, never by a friendly name. Only an

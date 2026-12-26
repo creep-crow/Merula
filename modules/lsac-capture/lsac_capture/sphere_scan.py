@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Local three-shell speaker acquisition workbench; one existing broker owns HID.
 
 The planner measures spherical-harmonic GEOMETRY, not calibrated acoustic

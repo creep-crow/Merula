@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Run the full four-reload orchestration with in-memory device/registry doubles."""
 
 import importlib.util

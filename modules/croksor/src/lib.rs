@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #![allow(
     clippy::missing_safety_doc,
     clippy::too_many_arguments,

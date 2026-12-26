@@ -1,29 +1,24 @@
-# Native Spatial Pipe
+# Merula
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
 English · [简体中文](README.zh-CN.md)
 
-Native Spatial Pipe (NSP) routes Windows spatial audio to a multichannel playback system. It combines audio objects and their position metadata with PCM input, then renders the scene for ASIO, audio over IP (AoIP) or experimental stereo playback over WASAPI.
+Merula brings Windows spatial audio playback and speaker calibration into one multichannel session. Route spatial objects and PCM to your playback system, test individual speakers, adjust filters and compare presets.
 
-**[Windows x64 developer preview · v0.1.0-preview.2](https://github.com/creep-crow/NativeSpatialPipe/releases/tag/v0.1.0-preview.2)** · [Build guide](docs/build.md) · [Capture compatibility](docs/capture-compatibility.md) · [Documentation](docs/README.md)
+[User guide](docs/user-guide.md) · [Build guide](docs/build.md) · [Releases and corresponding source](https://github.com/creep-crow/Merula/releases) · [Licensing](LICENSING.md)
 
-![Spatial Audio Observatory showing objects and channel levels](docs/assets/spatial-audio-preview-hd.png)
+## Tune during playback
 
-## Downloads
+- Check routing with pink noise, white noise or a sine wave. Lower the listening level first. Mute, invert polarity or temporarily solo a channel.
+- Set up to 16 parametric EQ bands per global or channel group. Import supported REW and Equalizer APO filter statements.
+- Apply multichannel FIR convolution on ASIO and AoIP outputs using 48 kHz impulse responses of up to 65,536 taps per channel.
+- Save and switch presets. Compatible DSP edits can be applied live. Changes to devices and layouts require a session restart.
 
-This preview includes staged build files for developers. **There is no installer.** Installation, upgrades, device routing and audible playback have not been verified on physical hardware. Extract the archives into separate empty directories and keep existing installations intact.
+## Builds and settings
 
-| File | Contents |
-| --- | --- |
-| [Windows x64 build](https://github.com/creep-crow/NativeSpatialPipe/releases/download/v0.1.0-preview.2/NativeSpatialPipe-v0.1.0-preview.2-windows-x64.zip) | Native binaries, web assets, capture profiles, release manifest and notices |
-| [Corresponding source](https://github.com/creep-crow/NativeSpatialPipe/releases/download/v0.1.0-preview.2/NativeSpatialPipe-v0.1.0-preview.2-corresponding-source.zip) | Project source plus dependency sources including MinHook, patched ROAR and Cargo crates |
-| [SHA256SUMS](https://github.com/creep-crow/NativeSpatialPipe/releases/download/v0.1.0-preview.2/SHA256SUMS) | SHA-256 digests for both ZIP files |
+This branch uses the Merula identity. Historical NativeSpatialPipe preview downloads predate this version. Follow the build guide for development. Windows staging ZIPs require external runtimes. Extract into a clean directory and keep the upstream installation separate.
 
-To verify a download, run the following in PowerShell from the download directory. Compare the hash for each filename with its entry in `SHA256SUMS`.
-
-```powershell
-Get-FileHash .\NativeSpatialPipe-v0.1.0-preview.2-*.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS
-```
+The desktop entry point is `Merula.exe`. Settings default to `%LOCALAPPDATA%\Merula`. Merula leaves upstream settings alone. Review device paths when importing presets and stop the other product's audio session before switching.
 
 ## Explore the visualizer
 
@@ -33,11 +28,11 @@ You can explore the Spatial Audio Observatory with simulated objects and meters 
 python .\modules\visualization-frontend\serve.py
 ```
 
-Open [the demo](http://127.0.0.1:8765/#demo) in a browser. Press Ctrl+C in the terminal to stop the server. The demo uses simulated data and does not start audio capture.
+Open [the demo](http://127.0.0.1:8865/#demo) in a browser. Press Ctrl+C in the terminal to stop the server. The demo uses simulated data and does not start audio capture.
 
-For a configured runtime, use **Open Web UI** or **Configuration** in the Final Spatial Audio (FSA) tray menu. The Observatory opens in live mode and shows the connection state when telemetry is unavailable. The configuration page can apply supported DSP changes during playback and shows which settings are active.
+For a configured runtime, use **Open Web UI** or **Configuration** in the Merula tray menu. The Observatory opens in live mode and shows the connection state when telemetry is unavailable. The configuration page can apply supported DSP changes during playback and shows which settings are active.
 
-## Audio paths in this preview
+## Audio paths
 
 | Path | Behavior |
 | --- | --- |
@@ -54,14 +49,14 @@ See the [routing guide](docs/user-guide.md), [LSAC requirements](docs/lsac-adapt
 Prepare the pinned dependencies in the [Windows build guide](docs/build.md). From the repository root, use an x64 Python executable on Windows.
 
 ```powershell
-./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+./tools/Build-Product.ps1 -Python (python -c "import sys; print(sys.executable)") -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
 ```
 
-The build stages the scheduler and web assets under `build/nsp-product` and FSA under `build/fsa-integration/bin`. Keep the source tree and prepared dependencies available. Browser identity uses Node.js from `PATH` or `-NodeExe`. The optional `-WasapiUpmix` build requires OpenVINO. Inference models and LSAC measurement filters are supplied separately.
+The build stages the scheduler and web assets under `build/nsp-product` and Merula under `build/fsa-integration/bin`. Keep the source tree and prepared dependencies available. Browser identity uses Node.js from `PATH` or `-NodeExe`. The optional `-WasapiUpmix` build requires OpenVINO. Inference models and LSAC measurement filters are supplied separately.
 
-![Native Spatial Pipe architecture](docs/assets/architecture.svg#gh-light-mode-only)
-![Native Spatial Pipe architecture](docs/assets/architecture-dark.svg#gh-dark-mode-only)
+![Merula architecture](docs/assets/architecture.svg#gh-light-mode-only)
+![Merula architecture](docs/assets/architecture-dark.svg#gh-dark-mode-only)
 
 ## Credits and licensing
 
-This fork is based on [BestGreed/NativeSpatialPipe](https://github.com/BestGreed/NativeSpatialPipe). Original NSP code and documentation use [Apache-2.0](LICENSE). Components and artwork retain their respective terms. See [license scope](LICENSING.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
+Merula is an independent derivative of [BestGreed/NativeSpatialPipe](https://github.com/BestGreed/NativeSpatialPipe), maintained by creep-crow and contributors. The combined application is distributed under [GNU GPL version 3](COPYING). Individual Apache-2.0 works and third-party components retain their original grants. See [license scope](LICENSING.md), [NOTICE](NOTICE), [modifications](MODIFICATIONS.md) and [third-party notices](THIRD_PARTY_NOTICES.md).

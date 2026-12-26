@@ -1,10 +1,31 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "resource.h"
 #ifndef FSA_TEST_RESOURCES
 1 24 "final_spatial_audio.manifest"
 #endif
-IDI_FSA_APP ICON "assets/FSA.ico"
-IDI_FSA_STEREO ICON "assets/2_0.ico"
-IDI_FSA_51 ICON "assets/5_1.ico"
-IDI_FSA_71 ICON "assets/7_1.ico"
-IDI_FSA_ATMOS ICON "assets/ATMOS.ico"
-IDI_FSA_DTSX ICON "assets/DTSX.ico"
+
+1 VERSIONINFO
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
+ FILEOS 0x40004
+ FILETYPE 0x1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "FileVersion", "0.1.0.0"
+   VALUE "ProductVersion", "0.1.0.0"
+   VALUE "FileDescription", "Merula spatial audio playback"
+   VALUE "InternalName", "Merula"
+   VALUE "OriginalFilename", "Merula.exe"
+   VALUE "ProductName", "Merula"
+   VALUE "CompanyName", "creep-crow"
+   VALUE "LegalCopyright", "Merula contributors and respective upstream authors. See NOTICE."
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1200
+ END
+END

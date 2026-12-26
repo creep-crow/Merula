@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Four block contexts: exact PCM, shared geometry lifetime and independent histories."""
 
 import ctypes as C

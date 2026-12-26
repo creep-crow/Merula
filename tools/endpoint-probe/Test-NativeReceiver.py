@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Owned-process contract tests. Python callback is a test spy, never production."""
 
 import ctypes as C
@@ -183,7 +184,7 @@ class StartupTests(unittest.TestCase):
         import mmap
         import uuid
 
-        name = "Local\\NSP-test-" + uuid.uuid4().hex
+        name = "Local\\Merula-test-" + uuid.uuid4().hex
         with mmap.mmap(-1, 42156240, tagname=name) as mapping:
             mapping[:16] = bytes(16)
             self.rx.config["name"] = name
@@ -194,7 +195,7 @@ class StartupTests(unittest.TestCase):
         import mmap
         import uuid
 
-        name = "Local\\NSP-test-" + uuid.uuid4().hex
+        name = "Local\\Merula-test-" + uuid.uuid4().hex
         with mmap.mmap(-1, 4096, tagname=name):
             self.rx.config["name"] = name
             with self.assertRaisesRegex(

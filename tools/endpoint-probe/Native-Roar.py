@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Thin experiment control shim; packet processing and queues are Rust."""
 
 import ctypes as C

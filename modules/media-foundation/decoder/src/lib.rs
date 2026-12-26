@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Source-built Dolby decoder. PCM is borrowed until pop/reset/destroy.
 #![allow(clippy::missing_safety_doc)]
 use abi_stable::std_types::{ROption, RSlice};

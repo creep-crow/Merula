@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "NSp Browser Identity",
+  "name": "Merula Browser Identity",
   "version": "0.1.0",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsGnapMvkJNiPguhXJCt6/iypd4kAB4kQkePWNVGNiim5d6vhj7nLweq6aI2BnssSfVJNhwG/JkmUvThlTCsAjYav/LHxWlQBx/InuJrgohfqqX0RrGtPxwjegS8r1+ZOiORdtCBE0OgQBLdCSFGbn9ABgHa2nXgMJjjjMculH9mB8A6p+A87tLNPdWKx4M+99VYPIrf7Tryntr7ya8xdIcjOdPGDtvivUA9sdmovqxbnA2gavXz0VEXTmANOhKs2j+L37MC2DzkgUi5QDkcZojKaQu6cT8s4ACEcDpChsqstfCie9fu7fGZ1iRaGaPVBUTSsHjKvsRlpB88NzTdXxQIDAQAB",
-  "description": "Local-only tab/document identity for NSp. Does not capture audio.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA77QyxxhmU3lfGXXJK9ypefgyqNTvcQOIfuZs/q3XHVgck0kWCrdCatNbFCog4HI2Jcina2tx/nFWO1T/pLObrziJHK/C/oRuiYoLX8MRaEJc7Mhd4kG1vGp/GaDzMCrI6HuGuazmpkeVkL2eXWD+j1/2qjjy1h1TYEawKz4pW8ZetlRNp3VoE6qaqzf3vHppCnKw0WyAkME47vf7qV8pupNSYZIaZ+r22mro9aqlB2Wrl1JuiCg8sNLe/6bjAg37gNqgSciaQeuiXjMMuwbIbUBkEDSWWyrX7h9g5kZYCHEYNM6CpDxBLnNP0tMU3SuUA5XEOcSZinT4x6TJ+JDN0wIDAQAB",
+  "description": "Local-only tab/document identity for Merula. Does not capture audio. Modified by Merula, 2026-12-27.",
   "permissions": [
     "tabs",
     "webNavigation",

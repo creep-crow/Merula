@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Read-only audiodg queue discovery shared by PCM and browser identity.
 #pragma once
 #ifndef NOMINMAX
@@ -62,7 +63,7 @@ struct QueueProbe {
  }
  // Publish only the association with an existing layout. The cached value
  // supplies no addresses and the loaded image's prologue is checked again.
- static constexpr char pcmCacheKey[]="Software\\NativeSpatialPipe\\PcmProfileCacheV1";
+ static constexpr char pcmCacheKey[]="Software\\Merula\\PcmProfileCacheV1";
  void remember_pcm_profile() const {
   if(!pcmFingerprint)return;
   HKEY cache=nullptr;

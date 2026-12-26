@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Identical full-function 140-object workload; no live audio or network."""
 
 import argparse

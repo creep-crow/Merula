@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Fresh process: load the standalone build without adding a compiler DLL path."""
 
 import ctypes as C

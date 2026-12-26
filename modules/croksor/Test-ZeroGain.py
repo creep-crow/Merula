@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compare actual original/patched gain blocks and full 140-slot ROAR outputs."""
 
 import ctypes as C

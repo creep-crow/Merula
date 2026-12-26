@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Stage a pinned source copy and narrowly scoped Windows research patches.
 
 Never edits the original checkout, project product files, or USB drivers.

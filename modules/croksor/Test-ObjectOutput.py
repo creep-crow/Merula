@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compare actual old/new ObjectRenderer with queued metadata and 1/2-object focus."""
 
 import argparse

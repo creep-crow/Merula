@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "asio_format.h"
 #include "tpdf_dither.h"
 #include <algorithm>

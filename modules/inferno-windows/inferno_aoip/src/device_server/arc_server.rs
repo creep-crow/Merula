@@ -1,3 +1,4 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 use super::channels_subscriber::ChannelsSubscriber;
 use super::saved_settings::SavedChannelsSettings;
 use super::tx_multicasts::TransmitMulticasts;

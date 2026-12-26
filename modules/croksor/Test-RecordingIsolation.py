@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Actual live ABI: recording cannot change post-DSP output or lease ownership."""
 
 import argparse
