@@ -1,5 +1,5 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import math
+import json
 import struct
 import unittest
 from unittest import mock
@@ -34,12 +34,19 @@ class Tests(unittest.TestCase):
         s = contract.validate(self.e.latest)
         tap = s["taps"]["decoded-input"]
         row = tap["objects"][0]
+        self.assertEqual(s["schemaVersion"], "0.3.0")
         self.assertTrue(tap["snapshotComplete"])
         self.assertEqual(tap["gainMode"], "applied")
         self.assertEqual(row["meter"]["samplePeak"], 0.25)
-        self.assertEqual(row["spatial"]["position"], [2.0, 3.0, -4.0])
-        self.assertAlmostEqual(row["spatial"]["rendererPosition"][1], 4 / math.sqrt(29))
-        self.assertEqual(row["objectKey"]["generation"], 1)
+        self.assertEqual(
+            row["spatial"], {"position": [2.0, 3.0, -4.0], "positionValid": True}
+        )
+        self.assertEqual(row["objectKey"], {"slot": 0, "generation": 1})
+        self.assertNotIn("activeDurationUs", row)
+        self.assertNotIn("staticType", row)
+        self.assertNotIn("applicationName", row)
+        self.assertNotIn("sourceCategory", row)
+        self.assertEqual(self.e.capabilities()["schemaVersion"], "0.3.0")
         self.assertTrue(self.e.capabilities()["routes"][0]["soundNavigation"])
 
     def test_eos_reuse_and_gap_do_not_join_lifecycles(self):
@@ -61,10 +68,9 @@ class Tests(unittest.TestCase):
         self.e.flush(True)
         self.assertEqual(self.e.latest["taps"]["decoded-input"]["quality"], "gap")
         self.assertFalse(self.e.latest["taps"]["decoded-input"]["snapshotComplete"])
-        self.assertEqual(
-            self.e.latest["taps"]["decoded-input"]["objects"][0]["activeDurationUs"],
-            10000,
-        )
+        gap_obj = self.e.latest["taps"]["decoded-input"]["objects"][0]
+        self.assertNotIn("activeDurationUs", gap_obj)
+        self.assertEqual(gap_obj["meter"]["sampleCount"], 480)
 
     def test_full_capacity_fragmentation_and_memory_bounds(self):
         raw = objects(count=160)
@@ -146,6 +152,42 @@ class Tests(unittest.TestCase):
                 self.e.flush(True)
         self.assertIs(self.e.latest, previous_latest)
         self.assertEqual(self.e.telemetry_seq, 1)
+
+    def test_v03_steady_state_wire_budget_for_140_and_160_objects(self):
+        forbidden_spatial = {
+            "coordinateSystem",
+            "provenance",
+            "units",
+            "rendererTransform",
+            "rendererPosition",
+        }
+        forbidden_meter = {
+            "meanSquare",
+            "rmsDbfs",
+            "peakDbfs",
+            "silent",
+            "overFullScale",
+        }
+        for count, limit in ((140, 45000), (160, 52000)):
+            engine = SoundscapeEngine(clock=lambda: 0.0, meter_backend="python")
+            engine.ingest(block(0, epoch=1))
+            engine.ingest_objects(objects(0, epoch=1, count=count))
+            engine.flush(True)
+            engine.ingest(block(1, epoch=1))
+            engine.ingest_objects(objects(1, epoch=1, count=count))
+            pending = engine.claim_flush(force=True)
+            snap = contract.validate(engine.build_snapshot(pending))
+            raw = json.dumps(snap, separators=(",", ":")).encode("utf-8")
+            self.assertLessEqual(len(raw), limit)
+            self.assertLess(len(raw), 65536)
+            for obj in snap["taps"]["decoded-input"]["objects"]:
+                self.assertEqual(set(obj["objectKey"]), {"slot", "generation"})
+                self.assertTrue(forbidden_spatial.isdisjoint(obj["spatial"]))
+                self.assertTrue(forbidden_meter.isdisjoint(obj["meter"]))
+                self.assertNotIn("activeDurationUs", obj)
+                self.assertNotIn("staticType", obj)
+                self.assertNotIn("applicationName", obj)
+                self.assertNotIn("sourceCategory", obj)
 
 
 if __name__ == "__main__":

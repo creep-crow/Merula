@@ -1,5 +1,6 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import copy
+import json
 import math
 import unittest
 
@@ -12,7 +13,20 @@ from contract import (
     load,
     loads,
 )
-from fixtures import DEST, examples, snapshot, meter, history, spatial, object_item
+from fixtures import (
+    DEST,
+    FRONTEND_SCHEMA,
+    compact_meter,
+    compact_object_item,
+    compact_snapshot,
+    compact_spatial,
+    examples,
+    snapshot,
+    meter,
+    history,
+    spatial,
+    object_item,
+)
 
 
 class ContractTests(unittest.TestCase):
@@ -45,6 +59,7 @@ class ContractTests(unittest.TestCase):
 
     def test_export_matches_source(self):
         self.assertEqual(load(DEST / "schema.json"), SCHEMA)
+        self.assertEqual(load(FRONTEND_SCHEMA), SCHEMA)
         self.assertEqual(
             set(p.stem for p in (DEST / "fixtures").glob("*.json")), set(examples())
         )
@@ -210,6 +225,116 @@ class ContractTests(unittest.TestCase):
         validate(m)
         m["taps"]["decoded-input"]["objects"].append(object_item(0))
         self.reject(m)
+
+    def test_compact_v03_validation_and_rejection(self):
+        m = compact_snapshot()
+        m["taps"]["decoded-input"]["objects"] = [
+            compact_object_item(0, 1, [0, 0, -1]),
+            dict(
+                objectKey=dict(slot=1, generation=1),
+                sourceIdent=43,
+                kind="static",
+                staticType=2,
+                spatial=compact_spatial(None),
+                meter=compact_meter([0.5] * 2400),
+            ),
+        ]
+        m["events"] = [
+            dict(
+                eventId="v03-onset",
+                objectKey=dict(slot=0, generation=1),
+                kind="onset",
+                sourceTimeUs=10000,
+                expiresTimeUs=510000,
+                spatial=compact_spatial([0, 0, -1]),
+                strength=0.5,
+                risePerSecond=None,
+                endReason=None,
+                exactEosSample=None,
+            )
+        ]
+        validate(m)
+        validate_stream([m])
+
+        # Reject legacy/constant/derived fields reappearing on v0.3.0 wire payloads.
+        mutations = [
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["spatial"].update(
+                rendererPosition=[0, 1, 0]
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["spatial"].update(
+                coordinateSystem="listener-relative-x-right-y-up-z-back"
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["objectKey"].update(
+                sessionId="fixture-session"
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["objectKey"].update(
+                streamEpoch=0
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0].update(
+                activeDurationUs=0
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["meter"].update(
+                meanSquare=0.0
+            ),
+            lambda x: x["taps"]["render-ready"]["channels"][0]["meter"].update(
+                rmsDbfs=-3.0
+            ),
+            lambda x: x["events"][0]["spatial"].update(provenance="raw"),
+            lambda x: x["events"][0]["objectKey"].update(sessionId="fixture-session"),
+            # Reject invalid compact linear meter invariants.
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["meter"].update(
+                sampleCount=0, sumSquares=1.0, samplePeak=None
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["meter"].update(
+                sampleCount=480, sumSquares=0.0, samplePeak=0.1
+            ),
+            lambda x: x["taps"]["decoded-input"]["objects"][0]["meter"].update(
+                sampleCount=480, sumSquares=0.01, samplePeak=1.0
+            ),
+        ]
+        for mutate in mutations:
+            bad = copy.deepcopy(m)
+            mutate(bad)
+            self.reject(bad)
+
+        # Capabilities accept native authority on both 0.2.0 and 0.3.0.
+        caps = copy.deepcopy(examples()["capabilities"])
+        caps["routes"][0]["authority"] = "native"
+        for version in ("0.2.0", "0.3.0"):
+            caps["schemaVersion"] = version
+            validate(caps)
+
+    def test_compact_v03_wire_budget_regression_guard(self):
+        forbidden_spatial = {
+            "coordinateSystem",
+            "provenance",
+            "units",
+            "rendererTransform",
+            "rendererPosition",
+        }
+        forbidden_meter = {
+            "meanSquare",
+            "rmsDbfs",
+            "peakDbfs",
+            "silent",
+            "overFullScale",
+        }
+        for count in (140, 160):
+            m = compact_snapshot()
+            m["taps"]["decoded-input"]["objects"] = [
+                compact_object_item(i, raw=[0, 0, -1]) for i in range(count)
+            ]
+            validate(m)
+            raw = json.dumps(m, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            self.assertLess(len(raw), 65536, f"{count}-object v0.3.0 exceeds 64 KiB")
+            for obj in m["taps"]["decoded-input"]["objects"]:
+                self.assertEqual(set(obj["objectKey"]), {"slot", "generation"})
+                self.assertTrue(forbidden_spatial.isdisjoint(obj["spatial"]))
+                self.assertTrue(forbidden_meter.isdisjoint(obj["meter"]))
+                self.assertNotIn("activeDurationUs", obj)
+                self.assertNotIn("staticType", obj)
+                self.assertNotIn("applicationName", obj)
+                self.assertNotIn("sourceCategory", obj)
 
 
 if __name__ == "__main__":

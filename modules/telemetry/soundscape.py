@@ -14,18 +14,9 @@ STRIDE = ROW.size + 480 * 4
 
 
 def spatial(raw):
-    r = math.sqrt(sum(v * v for v in raw)) if raw is not None else 0
-    s = 1 / r if r else 1
     return dict(
         position=raw,
         positionValid=raw is not None,
-        coordinateSystem="listener-relative-x-right-y-up-z-back",
-        provenance="raw",
-        units="source-unverified",
-        rendererPosition=[raw[0] * s, -raw[2] * s, raw[1] * s]
-        if raw is not None
-        else None,
-        rendererTransform="normalize-x-negz-y",
     )
 
 
@@ -175,7 +166,6 @@ class SoundscapeEngine(Engine):
         frames = pending["frames"]
         object_track = pending["object_track"]
         last_input = pending["last_input"]
-        epoch = pending["epoch"]
         base = pending["base"]
         origin = pending["origin"]
         totals = {}
@@ -209,8 +199,6 @@ class SoundscapeEngine(Engine):
                 ended = bool(row["flags"] & 8)
                 if onset or ended:
                     identity = dict(
-                        sessionId=self.session,
-                        streamEpoch=epoch,
                         slot=row["slot"],
                         generation=row["gen"],
                     )
@@ -239,34 +227,29 @@ class SoundscapeEngine(Engine):
                     current[row["slot"]] = dict(key=key, created=created, row=row)
             object_track = current
             last_input = seq
-            last_rows = [(v["row"], v["created"]) for v in current.values()]
+            last_rows = [v["row"] for v in current.values()]
         pending["next_object_track"] = object_track
         pending["next_last_input"] = last_input
         n = len(frames) * 480
         expected = (end - start) * 480
         complete = n == expected
         objects = []
-        for row, created in last_rows:
+        for row in last_rows:
             t = totals[(row["slot"], row["gen"])]
             identity = dict(
-                sessionId=self.session,
-                streamEpoch=epoch,
                 slot=row["slot"],
                 generation=row["gen"],
             )
-            objects.append(
-                dict(
-                    objectKey=identity,
-                    sourceIdent=row["ident"],
-                    kind="dynamic" if row["typ"] == 1 else "static",
-                    staticType=None if row["typ"] == 1 else row["typ"],
-                    spatial=spatial(row["position"]),
-                    meter=meter(t["n"], t["energy"], t["peak"]),
-                    activeDurationUs=(frames[-1][0] - created + 1) * 10000,
-                    applicationName=None,
-                    sourceCategory=None,
-                )
+            item = dict(
+                objectKey=identity,
+                sourceIdent=row["ident"],
+                kind="dynamic" if row["typ"] == 1 else "static",
+                spatial=spatial(row["position"]),
+                meter=meter(t["n"], t["energy"], t["peak"]),
             )
+            if row["typ"] != 1:
+                item["staticType"] = row["typ"]
+            objects.append(item)
         tap = dict(
             quality="live" if complete else "gap" if frames else "disconnected",
             coverage=cov(n, expected),

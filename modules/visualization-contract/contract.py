@@ -107,6 +107,11 @@ METER = obj(
     silent=BOOL,
     overFullScale=BOOL,
 )
+METER_V03 = obj(
+    sampleCount=UINT,
+    sumSquares=POSITIVE,
+    samplePeak=nullable(POSITIVE),
+)
 POSITION = obj(
     position=nullable(VECTOR),
     positionValid=BOOL,
@@ -116,9 +121,17 @@ POSITION = obj(
     rendererPosition=nullable(VECTOR),
     rendererTransform=enum("normalize-x-negz-y"),
 )
+POSITION_V03 = obj(
+    position=nullable(VECTOR),
+    positionValid=BOOL,
+)
 IDENTITY = obj(
     sessionId=ID,
     streamEpoch=UINT,
+    slot=dict(type="integer", minimum=0, maximum=159),
+    generation=dict(type="integer", minimum=1, maximum=MAX_INT),
+)
+IDENTITY_V03 = obj(
     slot=dict(type="integer", minimum=0, maximum=159),
     generation=dict(type="integer", minimum=1, maximum=MAX_INT),
 )
@@ -133,6 +146,16 @@ OBJECT = obj(
     applicationName=nullable(ID),
     sourceCategory=nullable(ID),
 )
+OBJECT_V03 = obj(
+    objectKey=ref("identityV03"),
+    sourceIdent=dict(type="integer", minimum=0, maximum=2**32 - 1),
+    kind=enum("dynamic", "static"),
+    spatial=ref("positionV03"),
+    meter=ref("meterV03"),
+)
+OBJECT_V03["properties"]["staticType"] = nullable(enum(*BED_TYPES))
+OBJECT_V03["properties"]["applicationName"] = nullable(ID)
+OBJECT_V03["properties"]["sourceCategory"] = nullable(ID)
 EVENT = obj(
     eventId=ID,
     objectKey=ref("identity"),
@@ -147,10 +170,30 @@ EVENT = obj(
     ),
     exactEosSample=enum(None),
 )
+EVENT_V03 = obj(
+    eventId=ID,
+    objectKey=ref("identityV03"),
+    kind=enum("onset", "ended", "invalidated"),
+    sourceTimeUs=UINT,
+    expiresTimeUs=UINT,
+    spatial=ref("positionV03"),
+    strength=POSITIVE,
+    risePerSecond=nullable(NUMBER),
+    endReason=nullable(
+        enum("source-flag", "replaced", "complete-snapshot", "epoch-change")
+    ),
+    exactEosSample=enum(None),
+)
 CHANNEL = obj(
     channelId=enum(*ALL_CHANNELS),
     band=enum("all"),
     meter=ref("meter"),
+    validDurationUs=UINT,
+)
+CHANNEL_V03 = obj(
+    channelId=enum(*ALL_CHANNELS),
+    band=enum("all"),
+    meter=ref("meterV03"),
     validDurationUs=UINT,
 )
 TAP = obj(
@@ -162,7 +205,16 @@ TAP = obj(
     objects=array(ref("object"), 160),
     channels=array(ref("channel"), 84),
 )
-VERSIONS = enum("0.1.0", "0.2.0")
+TAP_V03 = obj(
+    quality=QUALITY,
+    coverage=ref("coverage"),
+    droppedBlocks=UINT,
+    snapshotComplete=BOOL,
+    gainMode=enum("applied", "ignored", "not-applicable"),
+    objects=array(ref("objectV03"), 160),
+    channels=array(ref("channelV03"), 84),
+)
+VERSIONS = enum("0.1.0", "0.2.0", "0.3.0")
 ENVELOPE = dict(
     schemaVersion=VERSIONS,
     dataOrigin=enum("simulated", "measured"),
@@ -184,12 +236,19 @@ ENVELOPE = dict(
     eventOverflow=UINT,
 )
 SNAPSHOT = obj(
-    **ENVELOPE,
+    **{**ENVELOPE, "schemaVersion": enum("0.1.0", "0.2.0")},
     messageType=enum("snapshot"),
     taps=obj(**{tap: ref("tap") for tap in TAPS}),
     events=array(ref("event"), 256),
 )
 SNAPSHOT["properties"]["pcmUpmixedBed"] = array(ref("channel"), 8, 8)
+SNAPSHOT_V03 = obj(
+    **{**ENVELOPE, "schemaVersion": enum("0.3.0")},
+    messageType=enum("snapshot"),
+    taps=obj(**{tap: ref("tapV03") for tap in TAPS}),
+    events=array(ref("eventV03"), 256),
+)
+SNAPSHOT_V03["properties"]["pcmUpmixedBed"] = array(ref("channelV03"), 8, 8)
 LAYOUT = obj(
     schemaVersion=VERSIONS,
     messageType=enum("layout"),
@@ -288,14 +347,21 @@ SCHEMA = {
     "$defs": dict(
         coverage=COVERAGE,
         meter=METER,
+        meterV03=METER_V03,
         identity=IDENTITY,
+        identityV03=IDENTITY_V03,
         position=POSITION,
+        positionV03=POSITION_V03,
         object=OBJECT,
+        objectV03=OBJECT_V03,
         event=EVENT,
+        eventV03=EVENT_V03,
         channel=CHANNEL,
+        channelV03=CHANNEL_V03,
         tap=TAP,
+        tapV03=TAP_V03,
     ),
-    "oneOf": [SNAPSHOT, LAYOUT, CAPABILITIES, SUBSCRIPTION, HISTORY],
+    "oneOf": [SNAPSHOT, SNAPSHOT_V03, LAYOUT, CAPABILITIES, SUBSCRIPTION, HISTORY],
 }
 
 
@@ -646,8 +712,24 @@ def check_coverage(c):
     require(close(c["ratio"], ratio), "coverage: wrong ratio")
 
 
-def check_meter(m):
+def check_meter(m, compact=None):
+    if compact is None:
+        compact = "meanSquare" not in m
     n, energy, peak = m["sampleCount"], m["sumSquares"], m["samplePeak"]
+    if compact:
+        if n == 0:
+            require(
+                energy == 0 and peak is None,
+                "missing samples must have null measurements",
+            )
+            return
+        require(peak is not None, "observed meter needs linear values")
+        require(
+            peak * peak <= energy + 1e-8 and energy <= n * peak * peak + 1e-8,
+            "peak/energy inconsistency",
+        )
+        require((energy == 0) == (peak == 0), "silence inconsistency")
+        return
     if n == 0:
         require(
             energy == 0
@@ -679,9 +761,14 @@ def check_meter(m):
         )
 
 
-def check_position(p):
-    raw, rendered = p["position"], p["rendererPosition"]
+def check_position(p, compact=None):
+    if compact is None:
+        compact = "rendererPosition" not in p
+    raw = p["position"]
     require(p["positionValid"] == (raw is not None), "position validity mismatch")
+    if compact:
+        return
+    rendered = p["rendererPosition"]
     if raw is None:
         require(rendered is None, "unknown position cannot have renderer position")
     else:
@@ -705,8 +792,9 @@ def validate(message):
         require(len(ids) == len(set(ids)), "duplicate route")
         for route in message["routes"]:
             require(
-                route["authority"] != "native" or message["schemaVersion"] == "0.2.0",
-                "native authority requires 0.2.0",
+                route["authority"] != "native"
+                or message["schemaVersion"] in ("0.2.0", "0.3.0"),
+                "native authority requires 0.2.0 or 0.3.0",
             )
             require(
                 not route["soundNavigation"] or route["decodedInput"],
@@ -744,6 +832,7 @@ def validate(message):
 
 
 def check_snapshot(m):
+    compact = m["schemaVersion"] == "0.3.0"
     if "pcmUpmixedBed" in m:
         bed = m["pcmUpmixedBed"]
         require(
@@ -756,7 +845,7 @@ def check_snapshot(m):
             0 < samples <= span and samples % 480 == 0, "invalid PCM upmix coverage"
         )
         for channel in bed:
-            check_meter(channel["meter"])
+            check_meter(channel["meter"], compact=compact)
             require(
                 channel["meter"]["sampleCount"] == samples
                 and channel["validDurationUs"] * 48000 == samples * 1000000,
@@ -803,19 +892,20 @@ def check_snapshot(m):
         seen = set()
         for item in tap["objects"]:
             identity = item["objectKey"]
-            require(
-                identity["sessionId"] == m["sessionId"]
-                and identity["streamEpoch"] == m["streamEpoch"],
-                "object session/epoch mismatch",
-            )
+            if not compact:
+                require(
+                    identity["sessionId"] == m["sessionId"]
+                    and identity["streamEpoch"] == m["streamEpoch"],
+                    "object session/epoch mismatch",
+                )
             require(identity["slot"] not in seen, "duplicate active slot")
             seen.add(identity["slot"])
             require(
-                (item["kind"] == "dynamic") == (item["staticType"] is None),
+                (item["kind"] == "dynamic") == (item.get("staticType") is None),
                 "static type/kind mismatch",
             )
-            check_position(item["spatial"])
-            check_meter(item["meter"])
+            check_position(item["spatial"], compact=compact)
+            check_meter(item["meter"], compact=compact)
             require(
                 item["meter"]["sampleCount"] <= c["validSamples"],
                 "object exceeds observed samples",
@@ -828,7 +918,7 @@ def check_snapshot(m):
             require(
                 item["band"] == "all", "V0 executable metering supports full-band only"
             )
-            check_meter(item["meter"])
+            check_meter(item["meter"], compact=compact)
             require(
                 item["meter"]["sampleCount"] == c["validSamples"],
                 "channel sample count mismatch",
@@ -848,18 +938,19 @@ def check_snapshot(m):
         event_ids.add(event["eventId"])
         require(event["sourceTimeUs"] < event["expiresTimeUs"], "invalid event TTL")
         require(event["sourceTimeUs"] <= m["sourceTimeUs"], "future event")
-        require(
-            event["objectKey"]["sessionId"] == m["sessionId"]
-            and event["objectKey"]["streamEpoch"] == m["streamEpoch"],
-            "event session/epoch mismatch",
-        )
+        if not compact:
+            require(
+                event["objectKey"]["sessionId"] == m["sessionId"]
+                and event["objectKey"]["streamEpoch"] == m["streamEpoch"],
+                "event session/epoch mismatch",
+            )
         require(
             event["endReason"] is None
             if event["kind"] == "onset"
             else event["endReason"] is not None,
             "event end reason mismatch",
         )
-        check_position(event["spatial"])
+        check_position(event["spatial"], compact=compact)
 
 
 def check_history(m):
@@ -983,15 +1074,15 @@ def validate_stream(messages):
         for o in m["taps"]["decoded-input"]["objects"]:
             key = o["objectKey"]
             slot, gen = key["slot"], key["generation"]
+            static_type = o.get("staticType")
             if slot in generations:
                 old_gen, ident, typ = generations[slot]
                 require(gen >= old_gen, "slot generation rewound")
                 require(
-                    gen != old_gen
-                    or (ident, typ) == (o["sourceIdent"], o["staticType"]),
+                    gen != old_gen or (ident, typ) == (o["sourceIdent"], static_type),
                     "identity changed without new generation",
                 )
-            generations[slot] = (gen, o["sourceIdent"], o["staticType"])
+            generations[slot] = (gen, o["sourceIdent"], static_type)
         previous = m
 
 

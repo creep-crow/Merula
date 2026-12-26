@@ -22,19 +22,14 @@ HEADER = struct.Struct("<4sHHIIQQ")
 BLOCK_BYTES = 32 + 12 * 480 * 4
 UPMIX_CHANNELS = contract.UPMIX_CHANNELS
 UPMIX_METERS = struct.Struct("<" + "dd" * len(UPMIX_CHANNELS))
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 def meter(n=0, energy=0.0, peak=None):
     return dict(
         sampleCount=n,
         sumSquares=energy,
-        meanSquare=energy / n if n else None,
         samplePeak=peak,
-        rmsDbfs=10 * math.log10(energy / n) if energy else None,
-        peakDbfs=20 * math.log10(peak) if peak else None,
-        silent=bool(n and energy == 0),
-        overFullScale=bool(peak and peak > 1),
     )
 
 
