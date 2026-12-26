@@ -63,11 +63,162 @@
       },
       "description": "Optional pre-DSP PCM side recording and telemetry JSONL archival. Both disabled by default."
     },
+    "binaural": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "crossfeed",
+            "hybrid",
+            "brir"
+          ]
+        },
+        "equalLoudnessMatch": {
+          "type": "boolean"
+        },
+        "sofaFile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "brirFile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "headRadiusMm": {
+          "type": "number",
+          "minimum": 70,
+          "maximum": 110
+        },
+        "maxDirectObjects": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "hoaOrder": {
+          "enum": [
+            3,
+            4
+          ]
+        },
+        "externalization": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "rt60MidS": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 0.8
+        },
+        "roomDimsM": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 30
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "drrFrontProtectDb": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "lfeGainDb": {
+          "type": "number",
+          "minimum": -24,
+          "maximum": 10
+        },
+        "crossfeed": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "angleDeg": {
+              "type": "number",
+              "minimum": 15,
+              "maximum": 45
+            },
+            "feedDb": {
+              "type": "number",
+              "minimum": -12,
+              "maximum": 0
+            },
+            "lowpassHz": {
+              "type": "number",
+              "minimum": 400,
+              "maximum": 1500
+            },
+            "itdUs": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 400
+            }
+          }
+        },
+        "headTracking": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "const": false
+            },
+            "source": {
+              "enum": [
+                "none",
+                "osc",
+                "opentrack",
+                "usb-imu"
+              ]
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "mode"
+        ],
+        "properties": {
+          "mode": {
+            "const": "brir"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "brirFile"
+        ],
+        "properties": {
+          "brirFile": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "renderer": {
       "enum": [
         "roar",
         "olr",
-        "lira"
+        "lira",
+        "binaural"
       ],
       "default": "roar"
     },
@@ -190,7 +341,7 @@
         },
         "trim": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "number",
@@ -201,7 +352,7 @@
         },
         "delayFrames": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "integer",
@@ -212,7 +363,7 @@
         },
         "mute": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "boolean",
@@ -221,7 +372,7 @@
         },
         "invert": {
           "type": "array",
-          "minItems": 8,
+          "minItems": 2,
           "maxItems": 16,
           "items": {
             "type": "boolean",
@@ -487,7 +638,7 @@
           "anyOf": [
             {
               "type": "array",
-              "minItems": 8,
+              "minItems": 2,
               "maxItems": 16,
               "items": {
                 "type": "integer",
@@ -504,7 +655,7 @@
           "anyOf": [
             {
               "type": "array",
-              "minItems": 8,
+              "minItems": 2,
               "maxItems": 16,
               "items": {
                 "type": "integer",
@@ -1067,6 +1218,144 @@
   "allOf": [
     {
       "if": {
+        "required": [
+          "renderer"
+        ],
+        "properties": {
+          "renderer": {
+            "const": "binaural"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "outputProcessing": {
+            "properties": {
+              "trim": {
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "delayFrames": {
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "mute": {
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "invert": {
+                "minItems": 2,
+                "maxItems": 2
+              }
+            }
+          },
+          "routing": {
+            "properties": {
+              "physicalChannels": {
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "sourceChannelIndices": {
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "maximum": 1
+                }
+              }
+            }
+          },
+          "outputBackend": {
+            "enum": [
+              "asio",
+              "wasapi"
+            ]
+          },
+          "sampleRate": {
+            "const": 48000
+          },
+          "outputLayout": {
+            "const": "7.1.4"
+          },
+          "mode": {
+            "type": "null"
+          },
+          "sourcePolicy": {
+            "enum": [
+              "fixed",
+              "unified"
+            ]
+          },
+          "notebookFilterFile": {
+            "type": "null"
+          },
+          "notebookVirtualBass": {
+            "type": "null"
+          },
+          "lsac": {
+            "properties": {
+              "enabled": {
+                "const": false
+              }
+            }
+          },
+          "binaural": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          },
+          "channelOrder": {
+            "enum": [
+              "olr",
+              "custom"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "outputProcessing": {
+            "properties": {
+              "trim": {
+                "minItems": 8
+              },
+              "delayFrames": {
+                "minItems": 8
+              },
+              "mute": {
+                "minItems": 8
+              },
+              "invert": {
+                "minItems": 8
+              }
+            }
+          },
+          "routing": {
+            "properties": {
+              "physicalChannels": {
+                "minItems": 8
+              },
+              "sourceChannelIndices": {
+                "minItems": 8
+              }
+            }
+          },
+          "binaural": {
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "const": false
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
         "anyOf": [
           { "properties": { "unifiedSlotProfile": { "const": "dtsxHtCompact" } }, "required": ["unifiedSlotProfile"] },
           { "properties": { "unifiedPrimaryPolicy": { "const": "objectCount" } }, "required": ["unifiedPrimaryPolicy"] }
@@ -1085,7 +1374,7 @@
       "then": {
         "properties": {
           "sourceStream": { "const": 0 },
-          "renderer": { "enum": ["roar", "olr"] }
+          "renderer": { "enum": ["roar", "olr", "binaural"] }
         }
       }
     },
@@ -1143,7 +1432,8 @@
               "enum": [
                 "roar",
                 "olr",
-                "lira"
+                "lira",
+                "binaural"
               ]
             },
             "sourcePolicy": {
@@ -1221,7 +1511,7 @@
             "properties": {
               "sourceChannelIndices": {
                 "type": "array",
-                "minItems": 8,
+                "minItems": 2,
                 "maxItems": 16,
                 "items": {
                   "type": "integer",

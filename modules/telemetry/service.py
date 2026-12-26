@@ -66,6 +66,7 @@ def signal_path(directory):
         rendererLayout=route.get("rendererLayout"),
         deviceLayout=route.get("deviceLayout"),
         adapter=route.get("adapter"),
+        binauralMetrics=route.get("binauralMetrics"),
         input=route.get("unifiedInput"),
         unifiedSlotProfile=route.get("unifiedSlotProfile"),
         unifiedPrimaryPolicy=route.get("unifiedPrimaryPolicy"),

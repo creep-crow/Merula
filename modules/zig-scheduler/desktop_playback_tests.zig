@@ -1600,3 +1600,33 @@ test "live DSP reload failure with bypass and missing WAV leaves pipelines uncha
     try std.testing.expectEqual(@as(usize, 1), p0.test_signal_stops);
     try std.testing.expectEqual(@as(usize, 1), p1.test_signal_stops);
 }
+
+test "binaural fixed and unified render to L/R on ASIO and WASAPI with FIR" {
+    for ([_]Config{ valid(), wasapi() }) |initial| {
+        var cfg = initial;
+        cfg.renderer = "binaural";
+        cfg.mode = null;
+        cfg.sampleRate = 48000;
+        if (cfg.lsacEnabled()) try std.testing.expectError(error.BinauralConflictsWithLsac, cfg.validate());
+        cfg.lsac = null;
+        cfg.outputProcessing = .{ .trim = &.{ 1, 0.75 }, .mute = &.{ false, true }, .delayFrames = &.{ 0, 7 } };
+        cfg.routing = .{ .physicalChannels = &.{ 2, 3 } };
+        try cfg.validate();
+        try std.testing.expectEqualStrings("2.0", cfg.deviceLayout());
+        try std.testing.expectEqualStrings("R", (try cfg.labels())[1]);
+        try std.testing.expectEqual(@as(usize, 2), cfg.channelCount());
+        try std.testing.expect((try cfg.liveDspTarget()).convolution_supported);
+        try std.testing.expectEqual(@as(u32, 7), cfg.processingConfig().delay_frames[1]);
+        if (std.mem.eql(u8, cfg.outputBackend, "asio")) try std.testing.expectEqual(@as(u32, 3), (try cfg.physical())[1]);
+        cfg.sourcePolicy = "unified";
+        cfg.unifiedSlotProfile = .dtsxHtCompact;
+        try cfg.validate();
+        cfg.binaural = .{ .mode = .brir };
+        try std.testing.expectError(error.BinauralBrirRequired, cfg.validate());
+        cfg.binaural = .{ .headRadiusMm = 0 };
+        try std.testing.expectError(error.InvalidBinauralConfig, cfg.validate());
+        cfg.binaural = .{ .mode = .crossfeed };
+        cfg.outputProcessing.?.trim = &.{ 1, 1, 1 };
+        try std.testing.expectError(error.InvalidCalibrationChannelCount, cfg.validate());
+    }
+}

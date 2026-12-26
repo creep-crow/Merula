@@ -54,7 +54,7 @@ pub const Session = struct {
             const path = try u.join(&.{ out, "pcm-stream/renderer.f32" });
             defer u.a.free(path);
             try std.fs.cwd().makePath(std.fs.path.dirname(path).?);
-            pipeline = if (config.filterFile()) |filter|
+            pipeline = if (config.binauralEnabled()) try n.Pipeline.initBinaural(config.bridgeDll, path, 32, config, false) else if (config.filterFile()) |filter|
                 try n.Pipeline.initNotebookLive(config.bridgeDll, path, 32, scaled, reference, filter, false, config.virtualBass(), lira)
             else
                 try n.Pipeline.initLive(config.bridgeDll, path, 32, scaled, reference, lira, layout, false);

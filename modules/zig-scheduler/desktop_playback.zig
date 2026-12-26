@@ -254,6 +254,10 @@ pub fn select(renderer: []const u8, mode: ?[]const u8) !Selection {
         if (mode) |value| if (!std.mem.eql(u8, value, "olr")) return error.InvalidRendererMode;
         return .{ .backend = "roar", .mode = "olr" };
     }
+    if (std.mem.eql(u8, renderer, "binaural")) {
+        if (mode != null) return error.InvalidRendererMode;
+        return .{ .backend = "binaural", .mode = null };
+    }
     if (std.mem.eql(u8, renderer, "lira")) {
         if (mode != null) return error.InvalidRendererMode;
         return .{ .backend = "lira", .mode = null };
@@ -274,6 +278,7 @@ pub const Config = struct {
     mediaFoundation: ?MediaFoundation = null,
     wasapiUpmix: ?Upmix = null,
     lsac: ?Lsac = null,
+    binaural: ?@import("binaural.zig").Settings = null,
     browserIdentity: ?BrowserIdentity = null,
     recording: Recording = .{},
     outputLayout: []const u8 = "7.1.4",
@@ -305,6 +310,12 @@ pub const Config = struct {
     pub fn browserBinding(self: Config) ?BrowserIdentity {
         return self.browserIdentity orelse if (self.pcmCapture) |capture| capture.browserIdentity else null;
     }
+    pub fn binauralEnabled(self: Config) bool {
+        return std.mem.eql(u8, self.renderer, "binaural");
+    }
+    pub fn isStereoDevice(self: Config) bool {
+        return self.lsacEnabled() or self.binauralEnabled();
+    }
     pub fn lsacEnabled(self: Config) bool {
         return if (self.lsac) |adapter| adapter.enabled else self.notebookFilterFile != null;
     }
@@ -324,10 +335,10 @@ pub const Config = struct {
         return layout.presets.get(self.outputLayout) orelse error.UnsupportedOutputLayout;
     }
     pub fn deviceLayout(self: Config) []const u8 {
-        return if (self.lsacEnabled()) "2.0" else self.outputLayout;
+        return if (self.isStereoDevice()) "2.0" else self.outputLayout;
     }
     pub fn channelCount(self: Config) usize {
-        return if (self.lsacEnabled()) 2 else (self.preset() catch unreachable).labels.len;
+        return if (self.isStereoDevice()) 2 else (self.preset() catch unreachable).labels.len;
     }
     pub fn processingConfig(self: Config) processing.Config {
         const supplied = self.outputProcessing orelse OutputProcessing{};
@@ -386,7 +397,7 @@ pub const Config = struct {
             }
             if (eq.channelBands) |channel_bands| {
                 const stereo = [_][]const u8{ "L", "R" };
-                const device_labels = if (lsac_enabled) &stereo else (self.preset() catch unreachable).labels;
+                const device_labels = if (self.isStereoDevice()) &stereo else (self.preset() catch unreachable).labels;
                 for (0..count) |ch| {
                     if (channel_bands.get(device_labels[ch])) |bands| {
                         const n = @min(bands.len, processing.max_eq_bands);
@@ -412,6 +423,7 @@ pub const Config = struct {
         return result;
     }
     pub fn loudness(self: Config) ?Loudness {
+        if (self.binauralEnabled()) return if (self.outputProcessing) |op| op.loudness else null;
         if (!self.lsacEnabled()) return null;
         return if (self.lsac) |adapter| adapter.loudness else if (self.outputProcessing) |output| output.loudness else null;
     }
@@ -452,10 +464,10 @@ pub const Config = struct {
     pub fn liveDspTarget(self: Config) !LiveDspTarget {
         const stereo = [_][]const u8{ "L", "R" };
         const definition = try self.preset();
-        const device_labels: []const []const u8 = if (self.lsacEnabled()) &stereo else definition.labels;
+        const device_labels: []const []const u8 = if (self.isStereoDevice()) &stereo else definition.labels;
         var target = LiveDspTarget{
             .channels = @intCast(device_labels.len),
-            .convolution_supported = !std.mem.eql(u8, self.outputBackend, "wasapi"),
+            .convolution_supported = !self.lsacEnabled(),
         };
         @memcpy(target.labels[0..device_labels.len], device_labels);
         return target;
@@ -464,7 +476,7 @@ pub const Config = struct {
         var result: [16][]const u8 = [_][]const u8{""} ** 16;
         const definition = try self.preset();
         const stereo = [_][]const u8{ "L", "R" };
-        const labels_for_device = if (self.lsacEnabled()) &stereo else definition.labels;
+        const labels_for_device = if (self.isStereoDevice()) &stereo else definition.labels;
         for (try self.sources(), 0..) |source, i| result[i] = labels_for_device[source];
         return result;
     }
@@ -532,7 +544,21 @@ pub const Config = struct {
             if (layout.presets.get(saved_layout) == null) return error.UnsupportedOutputLayout;
         }
         const renderer = try select(self.renderer, self.mode);
-        if (self.lsac != null and (self.notebookFilterFile != null or self.notebookVirtualBass != null or
+        if (self.binauralEnabled()) {
+            if (self.lsacEnabled() or self.notebookFilterFile != null or self.notebookVirtualBass != null) return error.BinauralConflictsWithLsac;
+            if (network or self.sampleRate != 48000 or core.code != 714 or std.mem.eql(u8, self.channelOrder, "dvs-speakers")) return error.BinauralRequiresStereo48000;
+            const params = self.binaural orelse @import("binaural.zig").Settings{};
+            try params.validate();
+            if (params.sofaFile) |file| try absolute(file);
+            if (params.brirFile) |file| try absolute(file);
+            if (self.loudness()) |profile| {
+                if (!wasapi) return error.WasapiConfigRequired;
+                try profile.validate();
+            }
+        } else if (self.binaural) |params| {
+            if (params.enabled) return error.InvalidBinauralConfig;
+        }
+        if (!self.binauralEnabled() and self.lsac != null and (self.notebookFilterFile != null or self.notebookVirtualBass != null or
             (self.outputProcessing != null and self.outputProcessing.?.loudness != null))) return error.ConflictingLsacConfig;
         if (self.lsacEnabled()) {
             if (!wasapi or core.code != 714) return error.LsacRequires714Wasapi;
@@ -541,7 +567,7 @@ pub const Config = struct {
                 if (!std.math.isFinite(bass.amount) or bass.amount < 0 or bass.amount > 0.5 or !std.math.isFinite(bass.highpassHz) or (bass.highpassHz != 0 and (bass.highpassHz < 80 or bass.highpassHz > 180))) return error.InvalidVirtualBass;
             }
             if (self.loudness()) |profile| try profile.validate();
-        } else if (self.notebookVirtualBass != null or (self.outputProcessing != null and self.outputProcessing.?.loudness != null)) {
+        } else if (!self.binauralEnabled() and (self.notebookVirtualBass != null or (self.outputProcessing != null and self.outputProcessing.?.loudness != null))) {
             return error.LsacAdapterRequired;
         }
         if (self.wasapiUpmix) |upmix| if (upmix.enabled) {
@@ -553,7 +579,7 @@ pub const Config = struct {
             if (upmix.cpuFallbackDll) |fallback| try absolute(fallback);
         };
         if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed") and !std.mem.eql(u8, self.sourcePolicy, "active")) return error.InvalidSourcePolicy;
-        if (unified and (!std.mem.eql(u8, renderer.backend, "roar") or self.sourceStream != 0))
+        if (unified and ((!std.mem.eql(u8, renderer.backend, "roar") and !self.binauralEnabled()) or self.sourceStream != 0))
             return error.UnifiedInputRequiresRoarStreamZero;
         if (unified and self.pcmCapture != null and self.pcmCapture.?.routeToOutput)
             return error.UnifiedInputConflictsWithDedicatedPcm;
@@ -571,11 +597,11 @@ pub const Config = struct {
             if (settings.periodFrames < 128 or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
             try absolute(settings.dllPath);
             if (!validRenderEndpoint(settings.endpointId)) return error.InvalidWasapiEndpoint;
-            if (self.sampleRate != 48000 or !self.lsacEnabled()) return error.WasapiRequiresLsac48000;
+            if (self.sampleRate != 48000 or !self.isStereoDevice()) return error.WasapiRequiresLsac48000;
             if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.WasapiRequiresFixedSource;
             // Keep inactive ASIO channelOrder, routing, and multi-channel
             // outputProcessing settings for switching back; WASAPI always
-            // outputs stereo L/R through LSAC.
+            // outputs stereo L/R through LSAC or the binaural renderer.
         } else {
             if (!std.mem.startsWith(u8, self.driver, "asio:") or self.driver.len > 4095 or std.mem.indexOfScalar(u8, self.driver, 0) != null) return error.InvalidDesktopPlayback;
             try absolute(self.asioDll);
@@ -624,7 +650,7 @@ pub const Config = struct {
             if (adapter.mute) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
             if (adapter.invert) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
         }
-        if (!wasapi) {
+        if (!self.lsacEnabled()) {
             if (self.outputProcessing) |dsp| {
                 if (dsp.trim) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
                 if (dsp.delayFrames) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;

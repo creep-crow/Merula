@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {
  prepare,numeric,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
+ outputLayouts,migrateLayout,switchRenderer,deviceChannels,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,
@@ -479,3 +479,23 @@ assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,
 assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,true,false]),[true,true,false,true]);
 assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,true,true,false]),[true,false,false,true]);
 console.log('PASS per-channel mute/invert defaults, speaker-identity migration, live-DSP classification, and ephemeral solo mute computation');
+
+for(const outputBackend of ['asio','wasapi']){
+ const base=prepare({...original,outputBackend,lsac:outputBackend==='wasapi'?{enabled:true,filterFile:'C:/test.nbf'}:null},'playback');
+ const headphones=switchRenderer({...structuredClone(base),renderer:'binaural'},base);
+ assert.deepEqual(deviceChannels(headphones),['L','R']);
+ assert.equal(headphones.outputProcessing.trim.length,2);
+ assert.equal(Boolean(headphones.lsac?.enabled),false);
+ headphones.routing.physicalChannels=[2,3];
+ const saved=finish(prepare(headphones,'playback'));
+ assert.equal(saved.mode,null);
+ assert.deepEqual(saved.routing.physicalChannels,[2,3]);
+ const next=structuredClone(saved);
+ next.binaural.mode='crossfeed';next.binaural.lfeGainDb=-3;
+ assert.equal(hasStructuralChanges(saved,next),false);
+ next.binaural.sofaFile='C:/input.sofa';
+ assert.equal(hasStructuralChanges(saved,next),true);
+ const speakers=switchRenderer({...next,renderer:'roar'},saved);
+ assert.equal(speakers.outputProcessing.trim.length,12);
+ assert.equal(Boolean(speakers.lsac?.enabled),outputBackend==='wasapi');
+}

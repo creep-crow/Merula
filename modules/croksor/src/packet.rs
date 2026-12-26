@@ -283,38 +283,27 @@ struct BlockDiscontinuity {
 }
 
 /// ROAR's OLR mode and its dedicated adapter; not a generic ROAR engine.
+#[path = "input/scene_ingest.rs"]
+mod scene_ingest;
+use scene_ingest::{DecodedBlock, SceneIngest};
 pub struct Engine {
+    ingest: SceneIngest,
+    olr: Olr,
+}
+struct Olr {
     layout: crate::layouts::Preset,
     rdr: RoarRenderer,
     group: GroupId,
     frames: Samples,
-    n: usize,
     grouped: bool,
-    apply_gain: bool,
     scaled: bool,
     reference: f64,
-    states: Vec<State>,
-    compact: Option<(CompactStorage, Receiver<PreparedLane>, Arc<AtomicU64>)>,
-    source_leases: [u64; crate::unified_input::LANES],
     active: Vec<u64>,
-    last: Option<u64>,
-    discontinuities: AtomicU64,
-    resync_count: AtomicU64,
-    last_block_discontinuity: BlockDiscontinuity,
     bed_active: bool,
     signature: Option<Vec<(usize, u64)>>,
-    pcm: Vec<f32>,
-    bed: Vec<f32>,
     output: Vec<f32>,
     positions: ObjectPosition,
     one_position: ObjectPosition,
-    mapping: Mapping,
-    decode_ns: u64,
-    metadata_ns: u64,
-    dsp_ns: u64,
-    unified_tap_ids: Option<Box<UnifiedTapIds>>,
-    object_tap_truncated_records: u64,
-    object_tap_truncated_blocks: u64,
 }
 fn err<T>(message: &str) -> Result<T, String> {
     Err(message.to_string())
@@ -354,11 +343,6 @@ impl Engine {
         code: u32,
         allocate_legacy_storage: bool,
     ) -> Result<Self, String> {
-        let slots = if allocate_legacy_storage {
-            SLOTS
-        } else {
-            COMPACT_SLOTS
-        };
         let layout = crate::layouts::get(code)?;
         if !(1..=4096).contains(&n) || rate != 48000 || !reference.is_finite() || reference <= 0. {
             return err("Invalid native packet configuration");
@@ -377,50 +361,37 @@ impl Engine {
         // once before capture; all object elements in that block share it.
         oar(rdr.prepare_olr_geometry())?;
         let group = oar(rdr.add_audio_group())?;
+
         Ok(Self {
-            layout,
-            rdr,
-            group,
-            frames,
-            n: n as usize,
-            grouped,
-            apply_gain,
-            scaled,
-            reference,
-            states: vec![State::default(); slots],
-            compact: None,
-            source_leases: [0; crate::unified_input::LANES],
-            active: vec![0; slots],
-            last: None,
-            discontinuities: AtomicU64::new(0),
-            resync_count: AtomicU64::new(0),
-            last_block_discontinuity: BlockDiscontinuity::default(),
-            bed_active: false,
-            signature: None,
-            pcm: if allocate_legacy_storage {
-                vec![0.; SLOTS * n as usize]
-            } else {
-                Vec::new()
+            ingest: SceneIngest::new(n, apply_gain, allocate_legacy_storage),
+            olr: Olr {
+                layout,
+                rdr,
+                group,
+                frames,
+                grouped,
+                scaled,
+                reference,
+                active: vec![
+                    0;
+                    if allocate_legacy_storage {
+                        SLOTS
+                    } else {
+                        COMPACT_SLOTS
+                    }
+                ],
+                bed_active: false,
+                signature: None,
+                output: vec![0.; layout.labels.len() * n as usize],
+                positions: ObjectPosition::Cartesian(Vec::with_capacity(
+                    if allocate_legacy_storage {
+                        SLOTS
+                    } else {
+                        COMPACT_OBJECTS
+                    },
+                )),
+                one_position: ObjectPosition::Cartesian(Vec::with_capacity(1)),
             },
-            bed: if allocate_legacy_storage {
-                vec![0.; 12 * n as usize]
-            } else {
-                Vec::new()
-            },
-            output: vec![0.; layout.labels.len() * n as usize],
-            positions: ObjectPosition::Cartesian(Vec::with_capacity(if allocate_legacy_storage {
-                SLOTS
-            } else {
-                COMPACT_OBJECTS
-            })),
-            one_position: ObjectPosition::Cartesian(Vec::with_capacity(1)),
-            mapping: Mapping::default(),
-            decode_ns: 0,
-            metadata_ns: 0,
-            dsp_ns: 0,
-            unified_tap_ids: None,
-            object_tap_truncated_records: 0,
-            object_tap_truncated_blocks: 0,
         })
     }
     fn process(&mut self, seq: u64, count: usize, data: &[u8]) -> Result<&[f32], String> {
@@ -438,14 +409,9 @@ impl Engine {
     }
 
     fn enable_unified(&mut self) {
-        self.states.resize(RENDER_SLOTS, State::default());
-        self.active.resize(RENDER_SLOTS, 0);
-        self.pcm.resize(RENDER_SLOTS * self.n, 0.);
-        self.unified_tap_ids = Some(Box::new(UnifiedTapIds {
-            slots: [TapSlot::default(); SLOTS],
-            lookup: vec![None; RENDER_SLOTS],
-        }));
-        if let ObjectPosition::Cartesian(positions) = &mut self.positions {
+        self.ingest.enable_unified();
+        self.olr.active.resize(RENDER_SLOTS, 0);
+        if let ObjectPosition::Cartesian(positions) = &mut self.olr.positions {
             positions.reserve(RENDER_SLOTS);
         }
     }
@@ -458,14 +424,14 @@ impl Engine {
         // Prepare each independent renderer before the render worker starts.
         // Future source generations reset these instances in place.
         for slot in 0..COMPACT_OBJECTS {
-            oar(self.rdr.add_element(
-                self.group,
+            oar(self.olr.rdr.add_element(
+                self.olr.group,
                 slot as u32 + 1,
                 &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new(1, None))?),
             ))?;
         }
-        oar(self.rdr.add_element(
-            self.group,
+        oar(self.olr.rdr.add_element(
+            self.olr.group,
             BED_ID,
             &AudioElementConfig::ChannelBased(ChannelBasedConfig {
                 layout: InputLayout::Layout714,
@@ -473,34 +439,10 @@ impl Engine {
                 rendering_config: None,
             }),
         ))?;
-        self.bed_active = true;
-        self.compact = Some((CompactStorage::new(self.n), prepared, object_budget_drops));
-        self.unified_tap_ids = Some(Box::new(UnifiedTapIds {
-            slots: [TapSlot::default(); SLOTS],
-            lookup: vec![None; COMPACT_SLOTS],
-        }));
+        self.olr.bed_active = true;
+        self.ingest.enable_compact(prepared, object_budget_drops);
         Ok(())
     }
-
-    fn block<'a>(
-        compact: Option<&'a CompactStorage>,
-        pcm: &'a [f32],
-        n: usize,
-        slot: usize,
-    ) -> &'a [f32] {
-        if let Some(storage) = compact {
-            if slot < COMPACT_OBJECTS {
-                return storage.dynamic_pcm(slot);
-            }
-            let (lane, channel) = ((slot - COMPACT_OBJECTS) / 12, (slot - COMPACT_OBJECTS) % 12);
-            let (kind, index) = compact_lane(lane);
-            return storage
-                .lane(kind, index)
-                .map_or(&[], |samples| &samples[channel * n..(channel + 1) * n]);
-        }
-        &pcm[slot * n..(slot + 1) * n]
-    }
-
     fn process_sources(
         &mut self,
         seq: u64,
@@ -509,345 +451,59 @@ impl Engine {
         unified: bool,
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
-        if self.compact.is_some() {
-            self.process_source_block::<COMPACT_SLOTS, { COMPACT_OBJECTS + 1 }>(
+        let olr = &mut self.olr;
+        let render = move |input: &SceneIngest, block: DecodedBlock<'_>| {
+            let olr = olr;
+            if input.compact.is_some() {
+                olr.render::<COMPACT_SLOTS, { COMPACT_OBJECTS + 1 }>(input, block, unified)
+            } else {
+                olr.render::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(input, block, unified)
+            }
+        };
+        if self.ingest.compact.is_some() {
+            self.ingest.decode_sources::<COMPACT_SLOTS>(
                 seq,
                 sources,
                 object_tap,
                 unified,
                 upmixed_bed,
+                render,
             )
         } else {
-            self.process_source_block::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(
+            self.ingest.decode_sources::<RENDER_SLOTS>(
                 seq,
                 sources,
                 object_tap,
                 unified,
                 upmixed_bed,
+                render,
             )
         }
     }
-
-    fn process_source_block<const SLOT_CAPACITY: usize, const RENDER_INPUTS: usize>(
+}
+impl Olr {
+    fn render<const SLOT_CAPACITY: usize, const RENDER_INPUTS: usize>(
         &mut self,
-        seq: u64,
-        sources: &[(usize, usize, &[u8], u64)],
-        object_tap: Option<&mut telemetry::Producer>,
+        input: &SceneIngest,
+        block: DecodedBlock<'_>,
         unified: bool,
-        upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
-        let begin = Instant::now();
-        let seq_discontinuity = self
-            .last
-            .is_some_and(|last| last.checked_add(1) != Some(seq));
-        let mut any_lane_discontinuity = false;
-        let mut pcm_lane_discontinuity = false;
-        let mut accepted_lanes = 0u16;
-        let mut discontinuous_lanes = 0u16;
-        let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
-        if let Some((storage, prepared, budget_drops)) = &mut self.compact {
-            for buffer in prepared.try_iter() {
-                storage
-                    .install_lane(buffer)
-                    .map_err(|_| "Invalid prepared slot")?;
-            }
-            const EMPTY: ObjectKey = ObjectKey {
-                lane: 0,
-                source_slot: 0,
-                generation: 0,
-            };
-            let mut keys = [EMPTY; COMPACT_OBJECTS];
-            let mut newcomers = [EMPTY; COMPACT_OBJECTS];
-            let mut surviving = 0;
-            let mut new_count = 0;
-            let mut seen_lanes = 0u32;
-            let mut assignments = [0; COMPACT_OBJECTS];
-            for &(lane, objects, data, raw_lease) in sources {
-                let (source_lease, _) = unpack_source_lease(raw_lease);
-                if lane >= crate::unified_input::PCM || source_lease < self.source_leases[lane] {
-                    continue;
-                }
-                seen_lanes |= 1 << lane;
-                let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
-                for local_slot in 0..objects {
-                    let prop = input.property(local_slot).map_err(str::to_string)?;
-                    if prop.typ != 1 {
-                        continue;
-                    }
-                    let key = ObjectKey {
-                        lane,
-                        source_slot: local_slot,
-                        generation: source_lease,
-                    };
-                    if storage.slot(key).is_some() {
-                        keys[surviving] = key;
-                        surviving += 1;
-                    } else {
-                        if new_count < COMPACT_OBJECTS {
-                            newcomers[new_count] = key;
-                        }
-                        new_count += 1;
-                    }
-                }
-            }
-            let accepted = new_count.min(COMPACT_OBJECTS - surviving);
-            if accepted != new_count {
-                budget_drops.fetch_add((new_count - accepted) as u64, Ordering::Relaxed);
-            }
-            keys[surviving..surviving + accepted].copy_from_slice(&newcomers[..accepted]);
-            let supplied = surviving + accepted;
-            let mut count = supplied;
-            let previous: [_; COMPACT_OBJECTS] = std::array::from_fn(|slot| storage.object(slot));
-            // Preserve metadata for a lane missing this block when space permits.
-            for key in previous.iter().flatten() {
-                let slot = storage.slot(*key).unwrap();
-                if seen_lanes & (1 << key.lane) == 0
-                    && self.states[slot].present
-                    && count < COMPACT_OBJECTS
-                {
-                    keys[count] = *key;
-                    count += 1;
-                }
-            }
-            storage
-                .reconcile_objects(&keys[..count], &mut assignments)
-                .map_err(|e| format!("{e:?}"))?;
-            for (key, slot) in keys[..supplied].iter().zip(assignments) {
-                compact_source[key.lane][key.source_slot] = (slot + 1) as u8;
-            }
-            for (slot, old) in previous.into_iter().enumerate() {
-                if storage.object(slot) != old {
-                    let state = &mut self.states[slot];
-                    self.mapping.retires += u64::from(state.present);
-                    state.present = false;
-                    state.position = None;
-                }
-            }
-        }
-        let mut props = [Property::default(); SLOT_CAPACITY];
-        let mut occupied = [0usize; SLOT_CAPACITY];
-        let mut lane_counts = [None; crate::unified_input::LANES];
-        let mut count = 0;
-        let tap_active = object_tap.as_ref().is_some_and(|tap| tap.active());
-        for &(lane, objects, data, raw_lease) in sources {
-            let (source_lease, source_discontinuity) = unpack_source_lease(raw_lease);
-            if source_lease < self.source_leases[lane] {
-                continue;
-            }
-            let lane_bit = 1u16 << lane;
-            accepted_lanes |= lane_bit;
-            let mut lane_discontinuity = source_discontinuity;
-            if source_lease > self.source_leases[lane] {
-                if unified && self.source_leases[lane] != 0 {
-                    lane_discontinuity = true;
-                }
-                let (start, slots) = if self.compact.is_some() {
-                    (COMPACT_OBJECTS + 12 * lane, 12)
-                } else {
-                    (
-                        source_slot(lane, 0),
-                        if lane < crate::unified_input::PCM {
-                            SLOTS
-                        } else {
-                            PCM_CHANNELS
-                        },
-                    )
-                };
-                for state in &mut self.states[start..start + slots] {
-                    self.mapping.retires += u64::from(state.present);
-                    state.present = false;
-                    state.position = None;
-                }
-                self.source_leases[lane] = source_lease;
-            }
-            if lane_discontinuity {
-                any_lane_discontinuity = true;
-                discontinuous_lanes |= lane_bit;
-                if lane == crate::unified_input::PCM {
-                    pcm_lane_discontinuity = true;
-                }
-            }
-            if lane == crate::unified_input::PCM && upmixed_bed.is_some() && !tap_active {
-                continue;
-            }
-            let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
-            if lane >= crate::unified_input::PCM && objects > PCM_CHANNELS {
-                return err("PCM input exceeds its 12-channel budget");
-            }
-            lane_counts[lane] = Some(objects);
-            for local_slot in 0..objects {
-                let prop = input.property(local_slot).map_err(str::to_string)?;
-                if prop.typ != 1 && !BED_TYPES.contains(&prop.typ) {
-                    return err("Unsupported static type");
-                }
-                let slot = if self.compact.is_some() {
-                    if prop.typ == 1 {
-                        if lane >= crate::unified_input::PCM {
-                            continue;
-                        }
-                        let Some(slot) = compact_source[lane]
-                            .get(local_slot)
-                            .copied()
-                            .and_then(|slot| slot.checked_sub(1))
-                        else {
-                            continue;
-                        };
-                        usize::from(slot)
-                    } else {
-                        let channel = BED_TYPES.iter().position(|&t| t == prop.typ).unwrap();
-                        COMPACT_OBJECTS + 12 * lane + channel
-                    }
-                } else {
-                    source_slot(lane, local_slot)
-                };
-                if props[slot].typ != 0 {
-                    return err("Duplicate input slot");
-                }
-                props[slot] = prop;
-                occupied[count] = slot;
-                count += 1;
-                let dest = if let Some((storage, _, _)) = &mut self.compact {
-                    if slot < COMPACT_OBJECTS {
-                        storage.dynamic_pcm_mut(slot)
-                    } else {
-                        let channel = (slot - COMPACT_OBJECTS) % 12;
-                        let (kind, index) = compact_lane(lane);
-                        let buffer = storage
-                            .lane_mut(kind, index)
-                            .ok_or("Compact lane is not prepared")?;
-                        &mut buffer[channel * self.n..(channel + 1) * self.n]
-                    }
-                } else {
-                    &mut self.pcm[slot * self.n..(slot + 1) * self.n]
-                };
-                for (dst, bytes) in dest
-                    .iter_mut()
-                    .zip(input.pcm_bytes(local_slot).chunks_exact(4))
-                {
-                    let sample = f32::from_le_bytes(bytes.try_into().unwrap());
-                    *dst = if self.apply_gain {
-                        sample * prop.gain
-                    } else {
-                        sample
-                    };
-                    if !dst.is_finite() {
-                        return err("Nonfinite PCM");
-                    }
-                }
-                if lane_discontinuity && !seq_discontinuity {
-                    let fade = self.n.min(64);
-                    for (i, sample) in dest[..fade].iter_mut().enumerate() {
-                        *sample *= i as f32 / fade as f32;
-                    }
-                }
-            }
-        }
-        self.decode_ns = begin.elapsed().as_nanos() as u64;
-        let meta_begin = Instant::now();
-        let mut dynamic = [0usize; SLOT_CAPACITY];
-        let mut desired = [false; SLOT_CAPACITY];
-        let mut num_dynamic = 0;
-        let mut seen_bed = [false; 12];
-        let mut lane_bed = [[false; 12]; crate::unified_input::LANES];
-        if let Some((storage, _, _)) = &mut self.compact {
-            storage.bed_mix_mut().fill(0.);
-        } else {
-            self.bed.fill(0.);
-        }
+        let DecodedBlock {
+            dynamic,
+            desired,
+            lane_counts,
+            seen_bed,
+            ..
+        } = block;
+        let num_dynamic = dynamic.len();
         if let ObjectPosition::Cartesian(p) = &mut self.positions {
             p.clear();
-        }
-        for &slot in &occupied[..count] {
-            let prop = props[slot];
-            let Property { typ, .. } = prop;
-            let state = &mut self.states[slot];
-            let (created, retired, updated) = state.observe(prop);
-            self.mapping.creates += u64::from(created);
-            self.mapping.retires += u64::from(retired);
-            self.mapping.updates += u64::from(updated);
-            if typ == 1 {
-                if let Some(position) = state.position {
-                    let [x, y, z] = coordinates(position, self.scaled, self.reference);
-                    if let ObjectPosition::Cartesian(p) = &mut self.positions {
-                        p.push(oar(CartesianCoordinate::new(x, y, z))?);
-                    }
-                    dynamic[num_dynamic] = slot;
-                    desired[slot] = true;
-                    num_dynamic += 1;
-                } else {
-                    self.mapping.unknown += 1;
-                    if !unified
-                        && self.pcm[slot * self.n..(slot + 1) * self.n]
-                            .iter()
-                            .any(|&v| v != 0.)
-                    {
-                        return err("Unknown position with nonzero PCM");
-                    }
-                }
-            } else {
-                let lane = if self.compact.is_some() {
-                    (slot - COMPACT_OBJECTS) / 12
-                } else {
-                    slot_source(slot).0
-                };
-                if lane == crate::unified_input::PCM && upmixed_bed.is_some() {
-                    continue;
-                }
-                let index = BED_TYPES.iter().position(|&t| t == typ).unwrap();
-                if lane_bed[lane][index] {
-                    return err("Duplicate static type");
-                }
-                lane_bed[lane][index] = true;
-                let range = index * self.n..(index + 1) * self.n;
-                let (src, dst) = if let Some((storage, _, _)) = &mut self.compact {
-                    let (kind, lane) = compact_lane(lane);
-                    let (source, mix) = storage
-                        .lane_and_mix_mut(kind, lane)
-                        .ok_or("Compact lane is not prepared")?;
-                    (&source[range.clone()], &mut mix[range])
-                } else {
-                    (
-                        &self.pcm[slot * self.n..(slot + 1) * self.n],
-                        &mut self.bed[range],
-                    )
-                };
-                if seen_bed[index] {
-                    for (a, b) in dst.iter_mut().zip(src) {
-                        *a += b;
-                    }
-                } else {
-                    dst.copy_from_slice(src);
-                    seen_bed[index] = true;
-                }
-            }
-        }
-        if let Some(bed) = upmixed_bed {
-            // The native joint output is already planar in BED_TYPES order.
-            // Validate all samples before mutating the ROAR bed buffer so
-            // non-finite values from an external upmix DLL never propagate.
-            for channel in bed.chunks_exact(self.n).take(BED_TYPES.len()) {
-                if channel.iter().any(|value| !value.is_finite()) {
-                    return err("Nonfinite upmixed PCM");
-                }
-            }
-            // Sum it directly into the ROAR bed buffer, without making a packet.
-            let fade = self.n.min(64);
-            for (index, channel) in bed.chunks_exact(self.n).enumerate().take(BED_TYPES.len()) {
-                let bed = if let Some((storage, _, _)) = &mut self.compact {
-                    storage.bed_mix_mut()
-                } else {
-                    &mut self.bed
-                };
-                let dest = &mut bed[index * self.n..(index + 1) * self.n];
-                for (i, (sample, value)) in dest.iter_mut().zip(channel).enumerate() {
-                    let gain = if pcm_lane_discontinuity && !seq_discontinuity && i < fade {
-                        i as f32 / fade as f32
-                    } else {
-                        1.0
-                    };
-                    *sample += value * gain;
-                }
-                seen_bed[index] = true;
+            for &slot in dynamic {
+                let position = input.states[slot]
+                    .position
+                    .ok_or("Missing object position")?;
+                let [x, y, z] = coordinates(position, self.scaled, self.reference);
+                p.push(oar(CartesianCoordinate::new(x, y, z))?);
             }
         }
         let bed_present = seen_bed.iter().any(|v| *v);
@@ -858,7 +514,7 @@ impl Engine {
                 if signature.len() != num_dynamic
                     || signature.iter().zip(dynamic[..num_dynamic].iter()).any(
                         |(&(slot, generation), &now)| {
-                            slot != now || generation != self.states[now].generation
+                            slot != now || generation != input.states[now].generation
                         },
                     )
                 {
@@ -879,7 +535,7 @@ impl Engine {
                 self.signature = Some(
                     dynamic[..num_dynamic]
                         .iter()
-                        .map(|&i| (i, self.states[i].generation))
+                        .map(|&i| (i, input.states[i].generation))
                         .collect(),
                 );
             }
@@ -890,8 +546,8 @@ impl Engine {
             }
         } else {
             for slot in 0..self.active.len() {
-                let state = self.states[slot];
-                let missing_source = if let Some((storage, _, _)) = &self.compact {
+                let state = input.states[slot];
+                let missing_source = if let Some((storage, _, _)) = &input.compact {
                     slot < COMPACT_OBJECTS
                         && storage
                             .object(slot)
@@ -901,7 +557,7 @@ impl Engine {
                 };
                 let retain = desired[slot] || (unified && missing_source && state.present);
                 if self.active[slot] != 0 && (!retain || self.active[slot] != state.generation) {
-                    if self.compact.is_some() {
+                    if input.compact.is_some() {
                         oar(self.rdr.reset_olr_element(slot as u32 + 1))?;
                     } else {
                         oar(self.rdr.remove_element(slot as u32 + 1))?;
@@ -911,14 +567,14 @@ impl Engine {
             }
             for &slot in &dynamic[..num_dynamic] {
                 if self.active[slot] == 0 {
-                    if self.compact.is_none() {
+                    if input.compact.is_none() {
                         oar(self.rdr.add_element(
                             self.group,
                             slot as u32 + 1,
                             &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new(1, None))?),
                         ))?;
                     }
-                    self.active[slot] = self.states[slot].generation;
+                    self.active[slot] = input.states[slot].generation;
                 }
             }
             let coordinates = match &self.positions {
@@ -949,28 +605,23 @@ impl Engine {
             ))?;
             self.bed_active = true;
         }
-        if !bed_present && self.bed_active && self.compact.is_none() {
+        if !bed_present && self.bed_active && input.compact.is_none() {
             oar(self.rdr.remove_element(BED_ID))?;
             self.bed_active = false;
         }
-        self.metadata_ns = meta_begin.elapsed().as_nanos() as u64;
-        let dsp_begin = Instant::now();
         self.output.fill(0.);
         if num_dynamic > 0 || bed_present {
-            let compact = self.compact.as_ref().map(|(storage, _, _)| storage);
+            let compact = input.compact.as_ref().map(|(storage, _, _)| storage);
             let mono: [&[f32]; SLOT_CAPACITY] = std::array::from_fn(|i| {
-                if i < self.states.len() {
-                    Self::block(compact, &self.pcm, self.n, i)
+                if i < input.states.len() {
+                    SceneIngest::block(compact, &input.pcm, input.n, i)
                 } else {
                     &[]
                 }
             });
-            let bed_samples = self
-                .compact
-                .as_ref()
-                .map_or(self.bed.as_slice(), |(storage, _, _)| storage.bed_mix());
+            let bed_samples = input.bed_samples();
             let bed: [&[f32]; 12] =
-                std::array::from_fn(|i| &bed_samples[i * self.n..(i + 1) * self.n]);
+                std::array::from_fn(|i| &bed_samples[i * input.n..(i + 1) * input.n]);
             let mut grouped_channels = [&[][..]; RENDER_INPUTS];
             if self.grouped {
                 for (i, &slot) in dynamic[..num_dynamic].iter().enumerate() {
@@ -1004,7 +655,7 @@ impl Engine {
                 inputs[len] = (BED_ID, oar(PlanarBufferRef::new(&bed, 12, self.frames))?);
                 len += 1;
             }
-            let mut chunks = self.output.chunks_exact_mut(self.n);
+            let mut chunks = self.output.chunks_exact_mut(input.n);
             let channels = self.layout.labels.len();
             let mut out: [&mut [f32]; 16] = std::array::from_fn(|_| &mut [][..]);
             for slot in out.iter_mut().take(channels) {
@@ -1021,105 +672,6 @@ impl Engine {
                 oar(self.rdr.render(&inputs[..len], &mut output))?;
             }
         }
-        self.dsp_ns = dsp_begin.elapsed().as_nanos() as u64;
-        if !self.output.iter().all(|v| v.is_finite()) {
-            return err("Nonfinite rendered output");
-        }
-        if seq_discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-            let fade = self.n.min(64);
-            let channels = self.layout.labels.len();
-            for ch in 0..channels {
-                let plane = &mut self.output[ch * self.n..(ch + 1) * self.n];
-                for (i, sample) in plane[..fade].iter_mut().enumerate() {
-                    *sample *= i as f32 / fade as f32;
-                }
-            }
-            self.resync_count.fetch_add(1, Ordering::Relaxed);
-        } else if any_lane_discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-            self.resync_count.fetch_add(1, Ordering::Relaxed);
-        }
-        if upmixed_bed.is_some() {
-            accepted_lanes |= 1u16 << crate::unified_input::PCM;
-        }
-        self.last_block_discontinuity = BlockDiscontinuity {
-            seq_gap: seq_discontinuity,
-            accepted_lanes,
-            discontinuous_lanes,
-        };
-        if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
-            if count > SLOTS {
-                self.object_tap_truncated_blocks += 1;
-                self.object_tap_truncated_records += (count - SLOTS) as u64;
-            }
-            let count = count.min(SLOTS);
-            if let Some(ids) = &mut self.unified_tap_ids {
-                ids.assign(&occupied[..count], &self.states);
-            }
-            tap.publish_custom(|epoch, wire| {
-                telemetry::header(wire, b"NSPO", count as u16, epoch, seq);
-                for (wire_slot, &slot) in occupied[..count].iter().enumerate() {
-                    let s = self.states[slot];
-                    let at = 32 + wire_slot * (48 + 480 * 4);
-                    let meta = &mut wire[at..at + 48];
-                    let (id, generation) =
-                        self.unified_tap_ids
-                            .as_ref()
-                            .map_or((slot, s.generation), |ids| {
-                                let id = ids.lookup[slot].unwrap();
-                                (id, ids.slots[id].generation)
-                            });
-                    for (index, value) in [id as u32, s.ident, s.typ, props[slot].flags]
-                        .iter()
-                        .enumerate()
-                    {
-                        meta[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
-                    }
-                    meta[16..24].copy_from_slice(&generation.to_le_bytes());
-                    for (i, value) in s.position.unwrap_or([0.; 3]).iter().enumerate() {
-                        meta[24 + i * 4..28 + i * 4]
-                            .copy_from_slice(&(*value as f32).to_le_bytes());
-                    }
-                    meta[36..40].copy_from_slice(&(s.position.is_some() as u32).to_le_bytes());
-                    meta[40..44].copy_from_slice(&props[slot].gain.to_le_bytes());
-                    meta[44..48].copy_from_slice(&(self.apply_gain as u32).to_le_bytes());
-                    let pcm = Self::block(
-                        self.compact.as_ref().map(|(storage, _, _)| storage),
-                        &self.pcm,
-                        self.n,
-                        slot,
-                    );
-                    let bytes =
-                        unsafe { slice::from_raw_parts(pcm.as_ptr() as *const u8, 480 * 4) };
-                    wire[at + 48..at + 48 + 480 * 4].copy_from_slice(bytes);
-                }
-                32 + count * (48 + 480 * 4)
-            });
-        }
-        for (slot, s) in self.states.iter_mut().enumerate() {
-            let missing = if self.compact.is_some() {
-                slot >= COMPACT_OBJECTS
-                    && lane_counts[(slot - COMPACT_OBJECTS) / 12].is_some()
-                    && props[slot].typ == 0
-            } else {
-                let (lane, local_slot) = slot_source(slot);
-                lane_counts[lane].is_some_and(|n| local_slot >= n)
-            };
-            if s.present && (missing || props[slot].flags & 8 != 0) {
-                s.present = false;
-                s.position = None;
-                self.mapping.retires += 1;
-            }
-        }
-        self.last = Some(seq);
-        self.mapping.packets += 1;
-        self.mapping.frames += self.n as u64;
-        self.mapping.max_dynamic = self.mapping.max_dynamic.max(num_dynamic);
-        self.mapping.max_static = self
-            .mapping
-            .max_static
-            .max(seen_bed.iter().filter(|v| **v).count());
         Ok(&mut self.output)
     }
 }
@@ -1169,7 +721,7 @@ pub unsafe extern "C" fn nsp_packet_render(
             return err("Null pointer");
         }
         let e = unsafe { &mut *(p as *mut Engine) };
-        if out_len != e.n * e.layout.labels.len() {
+        if out_len != e.ingest.n * e.olr.layout.labels.len() {
             return err("Output length");
         }
         let result = e.process(seq, count as usize, unsafe {
@@ -1348,6 +900,8 @@ impl Stats {
 // ROAR is the backend; this integration currently exposes only its OLR mode.
 #[path = "render/backend.rs"]
 mod backend;
+#[path = "render/binaural.rs"]
+mod binaural;
 use backend::{Backend, OutputLayout, RoarMode, StageLaneState};
 
 struct Pipeline {
@@ -1356,6 +910,7 @@ struct Pipeline {
     recording: Arc<Mutex<String>>,
     lira: bool,
     notebook_post: bool,
+    live_binaural: Option<Arc<binaural::BinauralLiveControl>>,
     scaled: bool,
     reference: f64,
     sink: Arc<Mutex<Option<OutputSink>>>,
@@ -1479,6 +1034,11 @@ impl Pipeline {
             return err("Queue capacity");
         }
         let lira = engine.is_lira();
+        let live_binaural = if let Backend::Binaural(b) = &engine {
+            Some(b.live.clone())
+        } else {
+            None
+        };
         let notebook_post = matches!(&engine, Backend::Lsac(..));
         let layout = engine.layout();
         let channels = engine.channels();
@@ -2045,6 +1605,7 @@ impl Pipeline {
             layout,
             lira,
             notebook_post,
+            live_binaural,
             scaled,
             reference,
             sink,
@@ -2189,7 +1750,7 @@ impl Pipeline {
             ",\"outputLayout\":\"{}\",\"outputChannels\":{}",
             self.layout.id, self.layout.channels
         ));
-        self.report.push_str(&format!(",\"renderer\":\"{}\",\"rendererMode\":{},\"rendererDelayFrames\":{},\"rendererTailFrames\":{},\"outputFrames\":{}",if self.lira {"lira"} else {"roar"},if self.lira {"null"} else {"\"olr\""},if self.lira {512} else {0},stats.tail_frames,stats.writer.frames));
+        self.report.push_str(&format!(",\"renderer\":\"{}\",\"rendererMode\":{},\"rendererDelayFrames\":{},\"rendererTailFrames\":{},\"outputFrames\":{}",if self.live_binaural.is_some() {"binaural"} else if self.lira {"lira"} else {"roar"},if self.lira||self.live_binaural.is_some() {"null"} else {"\"olr\""},if self.lira {512} else {0},stats.tail_frames,stats.writer.frames));
         self.report.push_str(&format!(
             ",\"rendererOutputLayout\":\"{}\",\"notebookPostProcessing\":{}",
             if self.notebook_post {
@@ -2203,7 +1764,10 @@ impl Pipeline {
                 "null"
             }
         ));
-        if self.lira {
+        if self.live_binaural.is_some() {
+            self.report
+                .push_str(",\"positionMapping\":{\"mode\":\"raw-windows-xyz\"}");
+        } else if self.lira {
             self.report.push_str(",\"positionMapping\":{\"mode\":\"backend-room-projection\",\"negativeHeight\":\"floor\",\"outsideRoom\":\"uniform-extent-projection\"}");
         } else {
             self.report.push_str(&format!(",\"positionMapping\":{{\"mode\":\"{}\",\"reference\":{},\"units\":\"source-coordinate-units-per-OLR-unit\",\"physicalCalibration\":false}}", if self.scaled { "scaled" } else { "direction" }, self.reference));
@@ -2325,7 +1889,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         let mut processor = crate::output_processing::Processor::new(config)?;
         let mut lsac_eq = None;
         if level_count != 0 {
-            if levels.is_null() || !(2..=16).contains(&level_count) || !p.notebook_post {
+            if levels.is_null() || !(2..=16).contains(&level_count) || p.layout.channels != 2 {
                 return err("LSAC equal-loudness requires stereo");
             }
             let levels = unsafe { slice::from_raw_parts(levels, level_count) };
@@ -3690,6 +3254,32 @@ pub unsafe extern "C" fn nsp_pipeline_create_unified_v3(
     }
 }
 
+unsafe fn open_joint(upmix: Option<&UnifiedUpmix>) -> Result<Option<crate::joint::Joint>, String> {
+    let text = |ptr| {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|e| e.to_string())
+    };
+    let joint = if let Some(cfg) = upmix {
+        if cfg.dll.is_null() || cfg.model.is_null() || cfg.freesurround.is_null() {
+            return err("Incomplete Joint configuration");
+        }
+        let fallback = if cfg.cpu_fallback.is_null() {
+            None
+        } else {
+            Some(text(cfg.cpu_fallback)?)
+        };
+        Some(crate::joint::Joint::open_unified(
+            text(cfg.dll)?,
+            fallback,
+            text(cfg.model)?,
+            text(cfg.freesurround)?,
+        )?)
+    } else {
+        None
+    };
+    Ok(joint)
+}
 unsafe fn create_unified(
     capacity: u32,
     scaled: u32,
@@ -3739,24 +3329,7 @@ unsafe fn create_unified(
         if !filters.is_null() {
             backend = lsac_backend(backend, text(filters)?, 480, bass != 0, amount, highpass)?;
         }
-        let joint = if let Some(cfg) = upmix {
-            if cfg.dll.is_null() || cfg.model.is_null() || cfg.freesurround.is_null() {
-                return err("Incomplete Joint configuration");
-            }
-            let fallback = if cfg.cpu_fallback.is_null() {
-                None
-            } else {
-                Some(text(cfg.cpu_fallback)?)
-            };
-            Some(crate::joint::Joint::open_unified(
-                text(cfg.dll)?,
-                fallback,
-                text(cfg.model)?,
-                text(cfg.freesurround)?,
-            )?)
-        } else {
-            None
-        };
+        let joint = unsafe { open_joint(upmix) }?;
         let mut pipeline = Box::new(Pipeline::with_ingress(
             480,
             capacity as usize,
@@ -3809,7 +3382,7 @@ mod source_lease_tests {
         engine
             .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
             .unwrap();
-        let storage = &mut engine.compact.as_mut().unwrap().0;
+        let storage = &mut engine.ingest.compact.as_mut().unwrap().0;
         for lane in 4..8 {
             for kind in [LaneKind::Bed, LaneKind::Pcm] {
                 assert!(
@@ -3850,8 +3423,8 @@ mod source_lease_tests {
         engine
             .process_sources(0, &sources, Some(&mut producer), true, None)
             .unwrap();
-        assert_eq!(engine.object_tap_truncated_records, 96);
-        assert_eq!(engine.object_tap_truncated_blocks, 1);
+        assert_eq!(engine.ingest.object_tap_truncated_records, 96);
+        assert_eq!(engine.ingest.object_tap_truncated_blocks, 1);
         let mut wire = vec![0; telemetry::OBJECT_SIZE];
         assert_eq!(control.read(&mut wire), telemetry::OBJECT_SIZE);
         assert_eq!(u16::from_le_bytes(wire[6..8].try_into().unwrap()), 160);
@@ -3891,7 +3464,7 @@ mod source_lease_tests {
             )
             .unwrap();
         assert_eq!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .filter(|&&generation| generation != 0)
                 .count(),
@@ -3917,7 +3490,7 @@ mod source_lease_tests {
             )
             .unwrap();
         assert!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .all(|&generation| generation == 1)
         );
@@ -3926,7 +3499,7 @@ mod source_lease_tests {
         // Leave one capture cycle empty, then continue with no new position flag.
         engine.process_sources(3, &[], None, true, None).unwrap();
         assert!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .all(|&generation| generation == 1)
         );
@@ -3937,7 +3510,7 @@ mod source_lease_tests {
             .process_sources(4, &[(1, COMPACT_OBJECTS, &full, 1)], None, true, None)
             .unwrap();
         assert!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .all(|&generation| generation == 1)
         );
@@ -3958,8 +3531,8 @@ mod source_lease_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(engine.active[0], 1);
-        assert_eq!(engine.active[SLOTS], 1);
+        assert_eq!(engine.olr.active[0], 1);
+        assert_eq!(engine.olr.active[SLOTS], 1);
 
         engine
             .process_sources(
@@ -3970,11 +3543,11 @@ mod source_lease_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(engine.states[0].generation, 2);
-        assert!(engine.states[0].position.is_none());
-        assert_eq!(engine.active[0], 0);
-        assert_eq!(engine.active[SLOTS], 1);
-        assert_eq!(engine.states[SLOTS].position, Some([0., 0., -1.]));
+        assert_eq!(engine.ingest.states[0].generation, 2);
+        assert!(engine.ingest.states[0].position.is_none());
+        assert_eq!(engine.olr.active[0], 0);
+        assert_eq!(engine.olr.active[SLOTS], 1);
+        assert_eq!(engine.ingest.states[SLOTS].position, Some([0., 0., -1.]));
 
         engine
             .process_sources(
@@ -3989,8 +3562,8 @@ mod source_lease_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(engine.active[0], 2);
-        assert_eq!(engine.active[SLOTS], 1);
+        assert_eq!(engine.olr.active[0], 2);
+        assert_eq!(engine.olr.active[SLOTS], 1);
     }
 
     #[test]
@@ -4030,8 +3603,8 @@ mod source_lease_tests {
         assert!(output[..480].iter().all(|&s| (s - 0.25).abs() < 1e-6));
         assert!(output[480..960].iter().all(|&s| (s - 0.5).abs() < 1e-6));
         assert!(output[960..].iter().all(|&s| s == 0.0));
-        assert_eq!(engine.source_leases[lane_8], 1);
-        assert_eq!(engine.source_leases[lane_15], 1);
+        assert_eq!(engine.ingest.source_leases[lane_8], 1);
+        assert_eq!(engine.ingest.source_leases[lane_15], 1);
     }
 
     fn make_bed_packet(sample: f32) -> Vec<u8> {
@@ -4068,8 +3641,8 @@ mod source_lease_tests {
                 assert!((output[479] - 0.5).abs() < 1e-6);
             }
         }
-        assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-        assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -4252,9 +3825,9 @@ mod source_lease_tests {
                     .iter()
                     .all(|&s| (s - 0.10).abs() < 1e-6)
             );
-            assert_eq!(engine.source_leases[lane_8], 2);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.source_leases[lane_8], 2);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -4325,7 +3898,7 @@ mod source_lease_tests {
         for ch in 0..BED_TYPES.len() {
             let expected = (ch as f32 + 1.0) * 0.05;
             assert!(
-                engine.bed[ch * 480..(ch + 1) * 480]
+                engine.ingest.bed[ch * 480..(ch + 1) * 480]
                     .iter()
                     .all(|&s| (s - expected).abs() < 1e-6),
                 "bed channel {ch} was not populated"
@@ -4355,16 +3928,16 @@ mod source_lease_tests {
                 .process_sources(0, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out0[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 0);
 
             // Contiguous block on same lease remains untouched.
             let out1 = engine
                 .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out1[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 0);
 
             // Per-lane source_lease bump (1 -> 2) with contiguous unified sequence triggers
             // bounded 64-sample fade-in concealment and increments discontinuity/resync counters.
@@ -4374,16 +3947,16 @@ mod source_lease_tests {
             assert_eq!(out2[0], 0.0);
             assert!((out2[32] - 0.25).abs() < 1e-6);
             assert!((out2[64] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
 
             // Next contiguous block on lease 2 returns to steady-state amplitude.
             let out3 = engine
                 .process_sources(3, &[(0, 1, &pkt, 2)], None, true, None)
                 .unwrap();
             assert!((out3[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -4412,7 +3985,7 @@ mod source_lease_tests {
                 .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out1[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.mapping.retires, 0);
+            assert_eq!(engine.ingest.mapping.retires, 0);
 
             // Same-source discontinuity flag on lease 1 applies 64-sample fade-in concealment
             // and increments discontinuity/resync counters without retiring the lane's state.
@@ -4428,18 +4001,18 @@ mod source_lease_tests {
             assert_eq!(out2[0], 0.0);
             assert!((out2[32] - 0.25).abs() < 1e-6);
             assert!((out2[64] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.source_leases[0], 1);
-            assert_eq!(engine.mapping.retires, 0);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.source_leases[0], 1);
+            assert_eq!(engine.ingest.mapping.retires, 0);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
 
             let out3 = engine
                 .process_sources(3, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out3[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.source_leases[0], 1);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.source_leases[0], 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
         }
         assert_eq!(unpack_source_lease(0), (0, false));
         assert_eq!(unpack_source_lease(SOURCE_LEASE_DISCONTINUITY), (0, true));
@@ -4500,8 +4073,8 @@ mod source_lease_tests {
                 out1[0],
                 out1[32]
             );
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
 
             // A lease bump on auxiliary lane 1 fades only lane 1's 0.2 contribution while lane 0 stays 0.5.
             let out2 = engine
@@ -4516,8 +4089,8 @@ mod source_lease_tests {
             assert!((out2[0] - 0.5).abs() < 1e-6);
             assert!((out2[32] - 0.6).abs() < 1e-6);
             assert!((out2[64] - 0.7).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 2);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 2);
 
             // Next steady block renders the full 0.7 sum from sample 0.
             let out3 = engine
@@ -4546,7 +4119,7 @@ mod source_lease_tests {
                 "expected non-finite sample {bad_sample:?} to be rejected"
             );
             assert!(
-                engine.bed.iter().all(|&s| s == 0.0),
+                engine.ingest.bed.iter().all(|&s| s == 0.0),
                 "bed buffer must not be mutated when upmixed_bed contains {bad_sample:?}"
             );
         }
@@ -4665,9 +4238,9 @@ mod source_lease_tests {
                     assert!((output[479 * 12 + ch] - 0.7).abs() < 1e-6);
                 }
                 if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
-                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
-                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
                 } else {
                     unreachable!();
                 }
@@ -4692,9 +4265,9 @@ mod source_lease_tests {
                     }
                 }
                 if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
-                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
-                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
                 } else {
                     unreachable!();
                 }
@@ -4709,9 +4282,9 @@ mod source_lease_tests {
                     assert!((output[479 * 12 + ch] - 0.7).abs() < 1e-6);
                 }
                 if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
-                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
-                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
-                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+                    assert_eq!(engine.ingest.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 2);
+                    assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 2);
                 } else {
                     unreachable!();
                 }
