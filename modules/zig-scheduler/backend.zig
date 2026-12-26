@@ -296,6 +296,74 @@ test "reload-dsp accepts live WASAPI trim and delay updates and rejects structur
     try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_filter.value));
 }
 
+test "reload-dsp propagates preserveConvolution for transient mask-only reloads while keeping legacy preset bypass" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "session-out" });
+    defer a.free(output);
+    const observed = try u.join(&.{ output, "observed" });
+    defer a.free(observed);
+    try std.fs.cwd().makePath(observed);
+
+    var initial_owner = try @import("desktop_playback.zig").parse(a, "{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"outputProcessing\":{\"mute\":[false,false,false,false,false,false,false,false,false,false,false,false],\"convolution\":{\"enabled\":true,\"gainDb\":0.0,\"globalFile\":\"C:\\\\fixture\\\\room.wav\"}}}");
+    defer initial_owner.deinit();
+
+    const initial_rev = "1111111111111111111111111111111111111111111111111111111111111111";
+    const legacy_rev = "2222222222222222222222222222222222222222222222222222222222222222";
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "sess-conv-preserve",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 4242,
+            .endpoint = "fixture",
+            .orchestratorPid = 456,
+            .playback = initial_owner.value,
+            .activeConfigurationRevision = initial_rev,
+        },
+    };
+    defer if (controller.playback_owner) |*parsed| parsed.deinit();
+    defer if (controller.pending_playback_owner) |*parsed| parsed.deinit();
+
+    const req_path = try u.join(&.{ output, "observed", "dsp-reload-request.json" });
+    defer a.free(req_path);
+
+    // 1. Transient Solo/Clear reload with preserveConvolution=true must omit IR payload and set preserveConvolution=true.
+    var transient_req = try u.parse("{\"revision\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"preserveConvolution\":true,\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"outputProcessing\":{\"mute\":[false,true,true,true,true,true,true,true,true,true,true,true],\"convolution\":{\"enabled\":true,\"gainDb\":0.0,\"globalFile\":\"C:\\\\fixture\\\\room.wav\"}}}}");
+    defer transient_req.deinit();
+    const resp1 = try controller.command("reload-dsp", transient_req.value);
+    defer a.free(resp1);
+    {
+        var saved = try u.load(req_path);
+        defer saved.deinit();
+        const proc = u.field(saved.value, "processing");
+        try std.testing.expect(u.yes(u.field(proc, "preserveConvolution")));
+        try std.testing.expect(u.field(proc, "convolution") == .null);
+    }
+
+    // 2. Persistent legacy preset without convolution must set preserveConvolution=false so desktop_playback applies bypass.
+    var legacy_req = try u.parse("{\"revision\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"asioDll\":\"C:\\\\fixture\\\\asio.dll\",\"driver\":\"asio:{00000000-0000-0000-0000-000000000000}\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"outputProcessing\":{\"mute\":[false,false,false,false,false,false,false,false,false,false,false,false]}}}");
+    defer legacy_req.deinit();
+    const resp2 = try controller.command("reload-dsp", legacy_req.value);
+    defer a.free(resp2);
+    {
+        var saved = try u.load(req_path);
+        defer saved.deinit();
+        const proc = u.field(saved.value, "processing");
+        try std.testing.expect(!u.yes(u.field(proc, "preserveConvolution")));
+        try std.testing.expect(u.field(proc, "convolution") == .null);
+        try std.testing.expectEqualStrings(legacy_rev, try u.string(u.field(saved.value, "configRevision")));
+    }
+}
+
 const Playback = @import("desktop_playback.zig").Config;
 
 pub fn sha256Hex(bytes: []const u8) [64]u8 {
@@ -679,6 +747,7 @@ pub const Controller = struct {
             if (!try onlyLiveDspChanged(active_playback, next_owner.?.value)) return error.RestartRequiredForStructuralChange;
             const dsp = next_owner.?.value.processingConfig();
             try dsp.validate();
+            const preserve_convolution = u.yes(u.field(value, "preserveConvolution"));
             const config_revision = if (u.field(value, "revision") != .null) blk: {
                 const supplied = try u.string(u.field(value, "revision"));
                 if (!validRevisionHex(supplied)) return error.InvalidConfigurationRevision;
@@ -730,7 +799,8 @@ pub const Controller = struct {
                         .globalBands = dsp.eq_global_bands[0..gcount],
                         .channelBands = eq_channel_slices[0..dsp.channels],
                     },
-                    .convolution = if (!next_owner.?.value.lsacEnabled())
+                    .preserveConvolution = preserve_convolution,
+                    .convolution = if (!preserve_convolution and !next_owner.?.value.lsacEnabled())
                         (if (next_owner.?.value.outputProcessing) |op| op.convolution else null)
                     else
                         null,

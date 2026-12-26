@@ -931,11 +931,19 @@ pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig 
     return conv;
 }
 
+pub fn parseLivePreserveConvolution(root_val: std.json.Value) bool {
+    const proc_val = jsonField(root_val, "processing");
+    if (proc_val != .object) return false;
+    return jsonBool(jsonField(proc_val, "preserveConvolution"));
+}
+
 /// Prepares all pipelines from a single convolution snapshot before committing any
 /// change. If loading the snapshot or preparing any pipeline fails, all prepared
 /// updates are discarded and every pipeline remains unchanged. On convolution-capable
-/// backends (ASIO/AoIP), an omitted or disabled `convolution` section applies an
-/// explicit bypass so legacy presets never leave a previously loaded IR active.
+/// backends (ASIO/AoIP), transient mask-only requests with `preserveConvolution: true`
+/// skip snapshot loading so the currently loaded IR is preserved without re-reading
+/// disk files, while persistent requests with an omitted or disabled `convolution`
+/// section still apply an explicit bypass for legacy presets.
 pub fn applyLiveDspReload(
     pipelines: anytype,
     request_val: std.json.Value,
@@ -966,7 +974,7 @@ pub fn applyLiveDspReload(
 
     var conv_snapshot: ?SnapshotType = null;
     defer if (conv_snapshot) |*snap| snap.deinit();
-    if (convolution_supported) {
+    if (convolution_supported and !parseLivePreserveConvolution(request_val)) {
         const parsed_conv = try parseLiveConvolutionConfig(request_val);
         const conv = if (parsed_conv) |c|
             (if (c.enabled) c else ConvolutionConfig{ .enabled = false })

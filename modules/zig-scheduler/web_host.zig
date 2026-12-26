@@ -693,8 +693,12 @@ const LiveReloadResult = struct {
     applied_live: bool = false,
     pending_live: bool = false,
     apply_state: []const u8 = "next-session",
-    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8) !LiveReloadResult {
-        const reloaded = try backend.request(home, "reload-dsp", .{ .playback = next_playback, .revision = new_rev });
+    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
+        const reloaded = try backend.request(home, "reload-dsp", .{
+            .playback = next_playback,
+            .revision = new_rev,
+            .preserveConvolution = preserve_convolution,
+        });
         defer a.free(reloaded);
         const parsed = u.parse(reloaded) catch null;
         const session = if (parsed) |value| u.field(value.value, "session") else @as(u.Value, .null);
@@ -808,7 +812,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     if (!parsed.value.persist) {
         if (active_matches_live) {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
-            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
             return send(stream, 200, .{
                 .id = "playback",
@@ -851,7 +855,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
         return send(stream, 200, .{
             .id = "playback",
@@ -1183,7 +1187,7 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch {
+            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev, false) catch {
                 return send(stream, 200, .{
                     .id = "playback",
                     .preset = name,

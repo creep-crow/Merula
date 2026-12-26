@@ -5668,6 +5668,312 @@ mod source_lease_tests {
     }
 
     #[test]
+    fn transient_mask_only_reload_preserves_loaded_ir_when_wav_removed_or_replaced_and_legacy_bypass_still_clears()
+     {
+        use std::ffi::CString;
+
+        struct StereoCapture {
+            blocks: AtomicUsize,
+            lr_last: Mutex<[f32; 2]>,
+        }
+        unsafe extern "C" fn capture_publish(
+            ctx: *mut c_void,
+            _first: u64,
+            samples: *const f32,
+            frames: u32,
+            channels: u32,
+            _tail: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let cap = unsafe { &*(ctx as *const StereoCapture) };
+            let slice = unsafe { slice::from_raw_parts(samples, (frames * channels) as usize) };
+            let last_base = (frames as usize - 1) * channels as usize;
+            let mut guard = cap.lr_last.lock().unwrap();
+            guard[0] = slice[last_base];
+            guard[1] = slice[last_base + 1];
+            cap.blocks.fetch_add(1, Ordering::Release);
+            if !token.is_null() {
+                unsafe { release(token) };
+            }
+            0
+        }
+
+        let write_wav = |path: &std::path::Path, tap: f32| {
+            let data_size = 4u32;
+            let mut wav = Vec::with_capacity(44 + data_size as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&3u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&48_000u32.to_le_bytes());
+            wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+            wav.extend_from_slice(&4u16.to_le_bytes());
+            wav.extend_from_slice(&32u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_size.to_le_bytes());
+            wav.extend_from_slice(&tap.to_le_bytes());
+            std::fs::write(path, wav).unwrap();
+        };
+
+        let make_stereo_bed_packet = |value: f32| {
+            let mut bytes = Vec::with_capacity(2 * (32 + 480 * 4));
+            for ch in 0..2usize {
+                for field in [(ch + 1) as u32, 480, BED_TYPES[ch], 0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+                for field in [0.0f32, 0.0, 0.0, 1.0] {
+                    bytes.extend(field.to_le_bytes());
+                }
+            }
+            for _ in 0..2usize {
+                for _ in 0..480 {
+                    bytes.extend(value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+
+        let pid = std::process::id();
+        let ir_path = std::env::temp_dir().join(format!("nsp_transient_solo_ir_{pid}.wav"));
+        // Use -1.0 tap so convolved output (-0.125) is distinguishable from dry bypass (+0.125)
+        // and from a replaced WAV (+0.5 -> +0.0625).
+        write_wav(&ir_path, -1.0);
+
+        let p = unsafe {
+            nsp_pipeline_create_live(480, 16, 714, 0, 1.0, std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!p.is_null());
+        let cap = Box::new(StereoCapture {
+            blocks: AtomicUsize::new(0),
+            lr_last: Mutex::new([0.0; 2]),
+        });
+        let base_dsp = crate::output_processing::Config {
+            channels: 12,
+            sample_rate: 48_000,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            mute_mask: 0,
+            invert_mask: 0,
+            ..crate::output_processing::Config::default()
+        };
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_set_native_pool_output(
+                    p,
+                    &base_dsp,
+                    Some(capture_publish),
+                    (&*cap as *const StereoCapture) as *mut c_void,
+                )
+            },
+            0
+        );
+
+        let c_path = CString::new(ir_path.to_str().unwrap()).unwrap();
+        let enabled_conv = NativeConvolutionConfig {
+            size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+            version: CONVOLUTION_CONFIG_ABI_VERSION,
+            enabled: 1,
+            channel_file_count: 0,
+            gain_db: 0.0,
+            global_file: c_path.as_ptr(),
+            channel_files: std::ptr::null(),
+        };
+        let mut max_taps = 0u32;
+        let mut snap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_convolution_snapshot_create(&enabled_conv, 12, &mut max_taps, &mut snap) },
+            0
+        );
+        let mut prep: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { nsp_pipeline_prepare_output_reload(p, &base_dsp, snap, &mut prep) },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep) }, 0);
+        unsafe { nsp_convolution_snapshot_destroy(snap) };
+
+        let pkt = make_stereo_bed_packet(0.125);
+        let mut seq = 0u64;
+        let mut push_and_wait = |count: usize| {
+            let target = cap.blocks.load(Ordering::Acquire) + count;
+            for _ in 0..count {
+                assert_eq!(
+                    unsafe { nsp_pipeline_submit(p, seq, 2, pkt.as_ptr(), pkt.len()) },
+                    0
+                );
+                seq += 1;
+            }
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while cap.blocks.load(Ordering::Acquire) < target {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for pipeline blocks"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+            *cap.lr_last.lock().unwrap()
+        };
+
+        // Initial steady output with -1.0 IR and 0.125 stereo bed input: [-0.125, -0.125].
+        let out_initial = push_and_wait(6);
+        assert!(
+            (out_initial[0] - (-0.125)).abs() < 1e-5 && (out_initial[1] - (-0.125)).abs() < 1e-5,
+            "initial convolved output: {:?}",
+            out_initial
+        );
+
+        // 1. Transient Left Solo (conv_snapshot = null -> preserve loaded IR): [-0.125, 0.0].
+        let solo_l_dsp = crate::output_processing::Config {
+            mute_mask: 0xFFEu32,
+            ..base_dsp
+        };
+        let mut prep_solo: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(p, &solo_l_dsp, std::ptr::null(), &mut prep_solo)
+            },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_solo) }, 0);
+        let out_solo_l = push_and_wait(6);
+        assert!(
+            (out_solo_l[0] - (-0.125)).abs() < 1e-5 && out_solo_l[1].abs() < 1e-6,
+            "left solo output: {:?}",
+            out_solo_l
+        );
+
+        // 2. Remove the WAV file after enabling Solo; verify snapshot reload would fail (-101),
+        // then Clear Solo with conv_snapshot = null -> restores [-0.125, -0.125] with IR intact.
+        std::fs::remove_file(&ir_path).unwrap();
+        let mut missing_snap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_convolution_snapshot_create(&enabled_conv, 12, &mut max_taps, &mut missing_snap)
+            },
+            crate::convolution::ERR_FILE_IO
+        );
+        assert!(missing_snap.is_null());
+
+        let mut prep_clear_removed: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    p,
+                    &base_dsp,
+                    std::ptr::null(),
+                    &mut prep_clear_removed,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { nsp_pipeline_commit_output_reload(prep_clear_removed) },
+            0
+        );
+        let out_after_remove_clear = push_and_wait(6);
+        assert!(
+            (out_after_remove_clear[0] - (-0.125)).abs() < 1e-5
+                && (out_after_remove_clear[1] - (-0.125)).abs() < 1e-5,
+            "clear after removing WAV must restore mask and preserve IR: {:?}",
+            out_after_remove_clear
+        );
+
+        // 3. Re-enable Right Solo, replace the WAV on disk with a different IR (+0.5 tap),
+        // and Clear Solo with conv_snapshot = null -> must restore [-0.125, -0.125], NOT +0.0625.
+        let solo_r_dsp = crate::output_processing::Config {
+            mute_mask: 0xFFDu32,
+            ..base_dsp
+        };
+        let mut prep_solo_r: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    p,
+                    &solo_r_dsp,
+                    std::ptr::null(),
+                    &mut prep_solo_r,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_solo_r) }, 0);
+        let out_solo_r = push_and_wait(6);
+        assert!(
+            out_solo_r[0].abs() < 1e-6 && (out_solo_r[1] - (-0.125)).abs() < 1e-5,
+            "right solo output: {:?}",
+            out_solo_r
+        );
+
+        write_wav(&ir_path, 0.5);
+        let mut prep_clear_replaced: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    p,
+                    &base_dsp,
+                    std::ptr::null(),
+                    &mut prep_clear_replaced,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { nsp_pipeline_commit_output_reload(prep_clear_replaced) },
+            0
+        );
+        let out_after_replace_clear = push_and_wait(6);
+        assert!(
+            (out_after_replace_clear[0] - (-0.125)).abs() < 1e-5
+                && (out_after_replace_clear[1] - (-0.125)).abs() < 1e-5,
+            "clear after replacing WAV must restore mask and not alter loaded IR: {:?}",
+            out_after_replace_clear
+        );
+
+        // 4. Persistent legacy preset without IR passes an explicit disabled snapshot -> dry [+0.125, +0.125].
+        let disabled_conv = NativeConvolutionConfig {
+            size: std::mem::size_of::<NativeConvolutionConfig>() as u32,
+            version: CONVOLUTION_CONFIG_ABI_VERSION,
+            enabled: 0,
+            channel_file_count: 0,
+            gain_db: 0.0,
+            global_file: std::ptr::null(),
+            channel_files: std::ptr::null(),
+        };
+        let mut bypass_snap: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_convolution_snapshot_create(&disabled_conv, 12, &mut max_taps, &mut bypass_snap)
+            },
+            0
+        );
+        let mut prep_bypass: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                nsp_pipeline_prepare_output_reload(p, &base_dsp, bypass_snap, &mut prep_bypass)
+            },
+            0
+        );
+        assert_eq!(unsafe { nsp_pipeline_commit_output_reload(prep_bypass) }, 0);
+        unsafe { nsp_convolution_snapshot_destroy(bypass_snap) };
+        let out_bypassed = push_and_wait(6);
+        assert!(
+            (out_bypassed[0] - 0.125).abs() < 1e-5 && (out_bypassed[1] - 0.125).abs() < 1e-5,
+            "persistent legacy preset bypass must clear loaded IR to dry output: {:?}",
+            out_bypassed
+        );
+
+        let _ = std::fs::remove_file(&ir_path);
+        let mut report = [0u8; 256];
+        let _ = unsafe { nsp_pipeline_finish(p, report.as_mut_ptr(), report.len()) };
+        unsafe { nsp_pipeline_destroy(p) };
+    }
+
+    #[test]
     fn lsac_backend_resets_stage_only_on_full_discontinuities() {
         let taps = 1024usize;
         let peak_tap = 600usize;

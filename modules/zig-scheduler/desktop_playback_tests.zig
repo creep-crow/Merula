@@ -1291,3 +1291,135 @@ test "live DSP reload integrates mute and invert masks across Solo IR swap, fail
     try std.testing.expectEqualStrings("C:/room/ir_b.wav", p0.last_global_file.?);
     try std.testing.expectEqualStrings("C:/room/ir_b.wav", p1.last_global_file.?);
 }
+
+test "live DSP reload preserves loaded IR on transient Solo and Clear when WAV is removed or replaced while keeping legacy preset bypass" {
+    const labels = [_][]const u8{ "L", "R" };
+    const orig_mute_mask: u32 = 0b00;
+    const solo_l_mask: u32 = 0b10; // L soloed -> R muted
+
+    var p0 = FakeLivePipeline{
+        .last_mute_mask = orig_mute_mask,
+        .last_global_file = "C:/room/unity.wav",
+    };
+    var p1 = FakeLivePipeline{
+        .last_mute_mask = orig_mute_mask,
+        .last_global_file = "C:/room/unity.wav",
+    };
+    const pipelines = [_]?*FakeLivePipeline{ &p0, &p1 };
+
+    // 1. Enable transient Solo L (persist:false -> preserveConvolution:true): must not reload WAV.
+    const solo_req_json =
+        \\{
+        \\  "revision": 20,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 1.0,
+        \\    "limiter": false,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 0,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "mute": [false, true],
+        \\    "invert": [false, false],
+        \\    "preserveConvolution": true,
+        \\    "convolution": null
+        \\  }
+        \\}
+    ;
+    var parsed_solo = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, solo_req_json, .{});
+    defer parsed_solo.deinit();
+    try live_dp.applyLiveDspReload(&pipelines, parsed_solo.value, &labels, 2, true);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p1.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 0), p1.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 1), p1.dsp_updates);
+    try std.testing.expectEqual(solo_l_mask, p0.last_mute_mask);
+    try std.testing.expectEqual(solo_l_mask, p1.last_mute_mask);
+    try std.testing.expect(p0.conv_enabled);
+    try std.testing.expect(p1.conv_enabled);
+    try std.testing.expectEqualStrings("C:/room/unity.wav", p0.last_global_file.?);
+    try std.testing.expectEqualStrings("C:/room/unity.wav", p1.last_global_file.?);
+
+    // 2. Move/remove the WAV after Solo, then Clear Solo with preserveConvolution:true.
+    // Even if a request still names the moved WAV or omits convolution, preserveConvolution:true
+    // skips snapshot creation, restores the prior mask, and keeps the loaded IR untouched.
+    p0.missing_file = "C:/room/unity.wav";
+    const clear_removed_json =
+        \\{
+        \\  "revision": 21,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 1.0,
+        \\    "limiter": false,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 0,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "mute": [false, false],
+        \\    "invert": [false, false],
+        \\    "preserveConvolution": true,
+        \\    "convolution": {
+        \\      "enabled": true,
+        \\      "gainDb": 0.0,
+        \\      "globalFile": "C:/room/unity.wav"
+        \\    }
+        \\  }
+        \\}
+    ;
+    var parsed_clear_removed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, clear_removed_json, .{});
+    defer parsed_clear_removed.deinit();
+    try live_dp.applyLiveDspReload(&pipelines, parsed_clear_removed.value, &labels, 2, true);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 2), p0.dsp_updates);
+    try std.testing.expectEqual(@as(usize, 2), p1.dsp_updates);
+    try std.testing.expectEqual(orig_mute_mask, p0.last_mute_mask);
+    try std.testing.expectEqual(orig_mute_mask, p1.last_mute_mask);
+    try std.testing.expect(p0.conv_enabled);
+    try std.testing.expectEqualStrings("C:/room/unity.wav", p0.last_global_file.?);
+
+    // 3. Persistent legacy preset without convolution (preserveConvolution omitted/false)
+    // must still apply explicit bypass and clear the loaded IR.
+    p0.missing_file = null;
+    const legacy_preset_json =
+        \\{
+        \\  "revision": 22,
+        \\  "processing": {
+        \\    "channels": 2,
+        \\    "sampleRate": 48000,
+        \\    "bypass": false,
+        \\    "master": 0.8,
+        \\    "limiter": false,
+        \\    "ceiling": 0.99,
+        \\    "releaseMs": 50.0,
+        \\    "lookaheadFrames": 0,
+        \\    "trim": [1.0, 1.0],
+        \\    "delayFrames": [0, 0],
+        \\    "mute": [false, false],
+        \\    "invert": [false, false],
+        \\    "preserveConvolution": false,
+        \\    "convolution": null
+        \\  }
+        \\}
+    ;
+    var parsed_legacy = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, legacy_preset_json, .{});
+    defer parsed_legacy.deinit();
+    try live_dp.applyLiveDspReload(&pipelines, parsed_legacy.value, &labels, 2, true);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_updates);
+    try std.testing.expectEqual(@as(usize, 1), p1.conv_updates);
+    try std.testing.expect(!p0.conv_enabled);
+    try std.testing.expect(!p1.conv_enabled);
+    try std.testing.expect(p0.last_global_file == null);
+    try std.testing.expect(p1.last_global_file == null);
+    try std.testing.expectEqual(@as(f64, 0.8), p0.last_master);
+    try std.testing.expectEqual(@as(f64, 0.8), p1.last_master);
+}
