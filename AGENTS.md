@@ -108,10 +108,15 @@ This script executes:
 Windows CI builds the product and runs isolated contracts with:
 
 ```powershell
-./tools/Build-Product.ps1 -Python (python -c "import sys; print(sys.executable)") -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+./tools/Build-Product.ps1 -Python (python -c "import sys; print(sys.executable)") -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi -SkipCroksorTests
 ./modules/freesurround/Build.ps1 -TargetDirectory build/freesurround-mature480 -Window 480 -HalfHop
-./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)")
+./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -ReuseBuiltScheduler
 ```
+
+Standalone invocations of `./tools/Build-Product.ps1` (without `-SkipCroksorTests`)
+still run Croksor tests during the build, and standalone
+`./tools/ci/Test-Candidate.ps1 -Suite Core` (without `-ReuseBuiltScheduler`) still
+builds `merula-scheduler.exe` fresh.
 
 `tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
 all compiled test artifacts under `build/ci-test/`. To run one or more suites
@@ -179,8 +184,8 @@ Other individual contract suites:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
-cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml
-./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor
+./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product -TestOnly  # omit -TestOnly if merula-scheduler.exe has not been built yet
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
@@ -196,7 +201,6 @@ python tools/capture-profile/test_extract.py
 Node contract tests (cross-platform with Node 22):
 
 ```bash
-node modules/visualization-frontend/test-contrast.js
 (cd modules/visualization-frontend && npm run test:offline)
 node --test modules/browser-identity/atomic-file.test.mjs
 ```
