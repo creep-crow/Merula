@@ -3614,6 +3614,8 @@ mod tests {
 
     #[test]
     fn metered_no_limiter_and_ring_wraparound_preserve_exact_output_and_peaks() {
+        let _guard = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::limiter_control::set_gain(0.0);
         // 1) limiter == 0 && meter.is_some() must still compute scalar peak for pre_peak/peak_hold
         let channels = 12usize;
         let mut cfg_nolim = Config {
@@ -5657,8 +5659,8 @@ impl Processor {
         }
         let max_master = self.current_master.max(self.config.master);
         let mut max_gain = [0.0_f64; 32];
-        for ch in 0..channels {
-            max_gain[ch] = max_master * self.current_trim[ch].max(self.config.trim[ch]);
+        for (ch, slot) in max_gain.iter_mut().enumerate().take(channels) {
+            *slot = max_master * self.current_trim[ch].max(self.config.trim[ch]);
         }
         let max_gain = &max_gain[..channels];
         for frame in samples.chunks_exact(channels) {
@@ -5749,9 +5751,11 @@ impl Processor {
                     && self.current_trim[..channels] == self.config.trim[..channels];
                 if gains_settled {
                     let mut ch_gain = [0.0_f64; 32];
-                    for ch in 0..channels {
-                        ch_gain[ch] =
-                            self.current_master * self.current_trim[ch] * self.boost_linear;
+                    for (slot, &trim) in ch_gain[..channels]
+                        .iter_mut()
+                        .zip(&self.current_trim[..channels])
+                    {
+                        *slot = self.current_master * trim * self.boost_linear;
                     }
                     let ch_gain = &ch_gain[..channels];
                     for (src, dst) in tile
@@ -5898,17 +5902,22 @@ impl Processor {
                     };
                     if steady_eq {
                         let eq_frame = &self.eq_tile[f_idx * channels..(f_idx + 1) * channels];
-                        for ch in 0..channels {
-                            let eq_out = eq_frame[ch];
-                            let value = if eq_out.is_finite() {
+                        for (&eq_out, dst) in eq_frame
+                            .iter()
+                            .zip(&mut self.delay[write_base..write_base + channels])
+                        {
+                            *dst = if eq_out.is_finite() {
                                 eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
                             } else {
                                 0.0
                             };
-                            self.delay[write_base + ch] = value;
                         }
                     } else {
-                        for ch in 0..channels {
+                        for (ch, (&sample, dst)) in output
+                            .iter()
+                            .zip(&mut self.delay[write_base..write_base + channels])
+                            .enumerate()
+                        {
                             if self.current_trim[ch] != self.config.trim[ch] {
                                 let delta = self.config.trim[ch] - self.current_trim[ch];
                                 if delta.abs() <= self.trim_step[ch] {
@@ -5920,9 +5929,9 @@ impl Processor {
                             }
                             let gain = self.current_master * self.current_trim[ch] * boost;
                             let value = if gain == 1. && !eq_active {
-                                output[ch]
+                                sample
                             } else {
-                                let gained = output[ch] as f64 * gain;
+                                let gained = sample as f64 * gain;
                                 let eq_out = if eq_active {
                                     self.eq.process_sample(ch, gained, eq_xfade_t)
                                 } else {
@@ -5934,10 +5943,10 @@ impl Processor {
                                     0.0
                                 }
                             };
-                            self.delay[write_base + ch] = value;
+                            *dst = value;
                         }
                     }
-                    for ch in 0..channels {
+                    for (ch, slot) in aligned.iter_mut().enumerate().take(channels) {
                         let delay = self.config.delay_frames[ch] as usize;
                         let delayed = if defer_delay_xfade {
                             let tap_delay =
@@ -5979,7 +5988,7 @@ impl Processor {
                                 new_sample
                             }
                         };
-                        aligned[ch] = delayed;
+                        *slot = delayed;
                     }
                     if xfade_active && !defer_delay_xfade {
                         self.delay_xfade_left -= 1;
