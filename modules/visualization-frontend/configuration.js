@@ -2246,53 +2246,60 @@ function renderParametricEq(channelLabels){
    };
    if(handleOffScale)handleAttrs['data-off-scale']=handleOffScale;
    const g=svgEl('g',handleAttrs);
+   let haloCircle=null;
    if(isActive){
-    g.append(svgEl('circle',{r:'13',fill:'#2dd4bf','fill-opacity':'0.2'}));
+    haloCircle=svgEl('circle',{r:'13',fill:'#2dd4bf','fill-opacity':'0.2'});
+    g.append(haloCircle);
    }
+   let mainCircle,labelEl;
    if(usesGain){
-    g.append(
-     svgEl('circle',{
-      r:'10',
-      fill:(!bandOutOfRange&&isActive)?'#2dd4bf':'#181c1f',
-      stroke:bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(isActive?'#57f1db':(band.enabled!==false?'#4fdbc8':'#6d8085'))),
-      'stroke-width':isActive?'2':'1.5'
-     }),
-     (()=>{
-      const tEl=svgEl('text',{
-       fill:bandOutOfRange?'#ffb4ab':(isActive?'#00201c':(handleOffScale?'#f6c96b':(band.enabled!==false?'#e0e3e7':'#8fa4aa'))),
-       'font-size':'11',
-       'font-family':'Consolas, monospace',
-       'font-weight':isActive?'700':'600',
-       'text-anchor':'middle',
-       y:'3.5'
-      });
-      tEl.textContent=String(idx+1);
-      return tEl;
-     })()
-    );
+    mainCircle=svgEl('circle',{
+     r:'10',
+     fill:(!bandOutOfRange&&isActive)?'#2dd4bf':'#181c1f',
+     stroke:bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(isActive?'#57f1db':(band.enabled!==false?'#4fdbc8':'#6d8085'))),
+     'stroke-width':isActive?'2':'1.5'
+    });
+    labelEl=svgEl('text',{
+     fill:bandOutOfRange?'#ffb4ab':(isActive?'#00201c':(handleOffScale?'#f6c96b':(band.enabled!==false?'#e0e3e7':'#8fa4aa'))),
+     'font-size':'11',
+     'font-family':'Consolas, monospace',
+     'font-weight':isActive?'700':'600',
+     'text-anchor':'middle',
+     y:'3.5'
+    });
+    labelEl.textContent=String(idx+1);
    }else{
-    g.append(
-     svgEl('circle',{
-      r:'10',
-      fill:'#0a0f13',
-      stroke:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#bccac1':'#6d8085')),
-      'stroke-width':'1.75',
-      'stroke-dasharray':'3 2'
-     }),
-     (()=>{
-      const tEl=svgEl('text',{
-       fill:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#dfe3e7':'#8fa4aa')),
-       'font-size':'11',
-       'font-family':'Consolas, monospace',
-       'font-weight':'600',
-       'text-anchor':'middle',
-       y:'3.5'
-      });
-      tEl.textContent=String(idx+1);
-      return tEl;
-     })()
-    );
+    mainCircle=svgEl('circle',{
+     r:'10',
+     fill:'#0a0f13',
+     stroke:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#bccac1':'#6d8085')),
+     'stroke-width':'1.75',
+     'stroke-dasharray':'3 2'
+    });
+    labelEl=svgEl('text',{
+     fill:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#dfe3e7':'#8fa4aa')),
+     'font-size':'11',
+     'font-family':'Consolas, monospace',
+     'font-weight':'600',
+     'text-anchor':'middle',
+     y:'3.5'
+    });
+    labelEl.textContent=String(idx+1);
    }
+   g.append(mainCircle,labelEl);
+   const clearHandleHighlightInPlace=()=>{
+    if(haloCircle){haloCircle.remove();haloCircle=null;}
+    if(usesGain){
+     mainCircle.setAttribute('fill','#181c1f');
+     mainCircle.setAttribute('stroke',bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(band.enabled!==false?'#4fdbc8':'#6d8085')));
+     mainCircle.setAttribute('stroke-width','1.5');
+     labelEl.setAttribute('fill',bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(band.enabled!==false?'#e0e3e7':'#8fa4aa')));
+     labelEl.setAttribute('font-weight','600');
+    }else{
+     mainCircle.setAttribute('stroke',bandOutOfRange?'#ffb4ab':(band.enabled!==false?'#bccac1':'#6d8085'));
+     labelEl.setAttribute('fill',bandOutOfRange?'#ffb4ab':(band.enabled!==false?'#dfe3e7':'#8fa4aa'));
+    }
+   };
    g.addEventListener('pointerdown',event=>{
     const startPt=clientToSvgPoint(event.clientX,event.clientY);
     if(!startPt)return;
@@ -2309,6 +2316,7 @@ function renderParametricEq(channelLabels){
     let anchorGainDb=Number.isFinite(Number(startBand.gainDb))?Number(startBand.gainDb):0;
     let anchorPointerDb=yToDb(startPt.y,activeScaleDb);
     let finished=false;
+    activeKeyboardBandIndex=null;
     activeDragBandIndex=idx;
     drawGraph();
     const onMove=moveEvent=>{
@@ -2389,6 +2397,7 @@ function renderParametricEq(channelLabels){
      return;
     }
     syncBandInputsFromGraph(idx,target,{updateFreq:isHorizontal,updateGain:!isHorizontal&&bandUsesGain});
+    clearScopedFeedback('eq');
     activeKeyboardBandIndex=idx;
     pendingFocusBandIndex=idx;
     drawGraph();
@@ -2412,7 +2421,10 @@ function renderParametricEq(channelLabels){
     if(restoringHandleFocus)return;
     if(activeKeyboardBandIndex===idx){
      activeKeyboardBandIndex=null;
-     drawGraph();
+     if(activeDragBandIndex!==idx)clearHandleHighlightInPlace();
+     if(activeDragBandIndex===null){
+      for(const readoutEl of svg.querySelectorAll('.eq-drag-readout'))readoutEl.remove();
+     }
     }
    });
    svg.append(g);

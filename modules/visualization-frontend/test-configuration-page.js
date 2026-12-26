@@ -1896,11 +1896,30 @@ try{
    assert.ok(fineDelta>0&&fineDelta<freqAfterRight-1000,'Shift+ArrowRight applies finer log-frequency step');
 
    // ArrowUp and Shift+ArrowDown adjust gain by +0.5 dB and -0.1 dB.
+   const eqFeedbackSlot=element('fields').querySelector('.eq-feedback');
+   assert.ok(eqFeedbackSlot,'Scoped EQ feedback slot from #126 remains mounted');
+   eqFeedbackSlot.textContent='Saved live';
+   eqFeedbackSlot.dataset.tone='live';
    lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowUp',shiftKey:false,preventDefault(){}});
    assert.equal(gainInput0().value,'2.5','ArrowUp increases gain by 0.5 dB');
+   assert.equal(eqFeedbackSlot.textContent,'','Keyboard arrow adjustment clears stale scoped EQ feedback');
    assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus stays on band 0 handle after ArrowUp');
    lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowDown',shiftKey:true,preventDefault(){}});
    assert.equal(gainInput0().value,'2.4','Shift+ArrowDown decreases gain by 0.1 dB');
+
+   // Blurring a gain-enabled handle after keyboard edit clears readout & highlight in place without replacing adjacent handle nodes.
+   const handlesBeforeGainBlur=lSvg.querySelectorAll('.eq-band-handle');
+   const activeGainHandle=handlesBeforeGainBlur[0];
+   assert.equal(activeGainHandle.querySelectorAll('circle').length,2,'Active gain handle renders outer halo circle plus main circle');
+   activeGainHandle.listeners.blur();
+   const handlesAfterGainBlur=lSvg.querySelectorAll('.eq-band-handle');
+   assert.equal(handlesAfterGainBlur.length,handlesBeforeGainBlur.length,'Handle count stays unchanged on blur');
+   handlesBeforeGainBlur.forEach((node,index)=>assert.equal(handlesAfterGainBlur[index],node,`Blurring band 0 handle preserves DOM identity of handle ${index}`));
+   assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring gain handle hides keyboard readout pill in place');
+   assert.equal(activeGainHandle.querySelectorAll('circle').length,1,'Blurring gain handle removes active halo circle in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs.fill,'#181c1f','Blurring gain handle restores inactive fill in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs['stroke-width'],'1.5','Blurring gain handle restores inactive stroke-width in place');
+   assert.equal(activeGainHandle.querySelector('text').attrs['font-weight'],'600','Blurring gain handle restores inactive label weight in place');
 
    // ArrowUp on non-gain AP handle (band 3) does not alter gainDb; ArrowLeft adjusts frequency and updates ZH announcement.
    const apHandle=lSvg.querySelectorAll('.eq-band-handle')[3];
@@ -1912,8 +1931,13 @@ try{
    assert.ok(Number(lpFreqInput().value)>apFreqBefore,'ArrowRight increases frequency on non-gain AP band');
    assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='3','Focus stays on band 3 handle after ArrowRight');
    assert.ok(liveStatusEl.textContent.includes('第 4 频段')&&liveStatusEl.textContent.includes('AP'),'ZH keyboard announcement localizes non-gain band update');
-   lSvg.querySelectorAll('.eq-band-handle')[3].listeners.blur();
+   const handlesBeforeApBlur=lSvg.querySelectorAll('.eq-band-handle');
+   handlesBeforeApBlur[3].listeners.blur();
+   const handlesAfterApBlur=lSvg.querySelectorAll('.eq-band-handle');
+   handlesBeforeApBlur.forEach((node,index)=>assert.equal(handlesAfterApBlur[index],node,`Blurring non-gain handle preserves DOM identity of handle ${index}`));
    assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring handle hides keyboard readout pill');
+   assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
+   assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'#bccac1','Blurring non-gain handle restores inactive stroke in place');
    setLanguage('en');
   }finally{
    globalThis.window=prevWin;
