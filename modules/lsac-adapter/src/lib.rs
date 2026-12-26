@@ -78,10 +78,15 @@ impl Stage {
 pub struct Filters {
     fft: Arc<dyn Fft<f32>>,
     ifft: Arc<dyn Fft<f32>>,
-    h: Vec<Vec<C>>,
-    history: Vec<Vec<f32>>,
-    x: Vec<Vec<C>>,
-    sum: Vec<C>,
+    /// Contiguous half-spectrum dual-ear filter coefficients: 12 * (size / 2 + 1) pairs of [L, R],
+    /// with the inverse FFT scale factor (1.0 / size) folded in.
+    h: Vec<[C; 2]>,
+    history: [Vec<f32>; 12],
+    buf: Vec<C>,
+    xa: Vec<C>,
+    xb: Vec<C>,
+    acc_l: Vec<C>,
+    acc_r: Vec<C>,
     scratch: Vec<C>,
     output: Vec<f32>,
     n: usize,
@@ -106,13 +111,20 @@ impl Filters {
             return Err("Notebook filter dimensions".into());
         }
         let size = (n + taps - 1).next_power_of_two();
+        let half = size / 2 + 1;
+        let inv_size = 1.0 / size as f32;
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(size);
         let ifft = planner.plan_fft_inverse(size);
-        let mut h = Vec::with_capacity(24);
+        let scratch_len = fft
+            .get_inplace_scratch_len()
+            .max(ifft.get_inplace_scratch_len());
+        let mut scratch = vec![C::default(); scratch_len];
+        let mut h = vec![[C::default(); 2]; 12 * half];
         let mut direct_energy = vec![0f32; taps];
+        let mut v = vec![C::default(); size];
         for k in 0..24 {
-            let mut v = vec![C::default(); size];
+            v.fill(C::default());
             let mut l1 = 0.;
             for t in 0..taps {
                 let at = 24 + (k * taps + t) * 4;
@@ -129,12 +141,14 @@ impl Filters {
             if l1 > 32. {
                 return Err("Notebook filter gain exceeds bound".into());
             }
-            fft.process(&mut v);
-            h.push(v);
+            fft.process_with_scratch(&mut v, &mut scratch);
+            let ear = k / 12;
+            let c = k % 12;
+            let dst = &mut h[c * half..(c + 1) * half];
+            for (slot, &bin) in dst.iter_mut().zip(&v[..half]) {
+                slot[ear] = C::new(bin.re * inv_size, bin.im * inv_size);
+            }
         }
-        let scratch_len = fft
-            .get_inplace_scratch_len()
-            .max(ifft.get_inplace_scratch_len());
         let alignment_delay = direct_energy
             .iter()
             .enumerate()
@@ -145,10 +159,13 @@ impl Filters {
             fft,
             ifft,
             h,
-            history: vec![vec![0.; taps - 1]; 12],
-            x: vec![vec![C::default(); size]; 12],
-            sum: vec![C::default(); size],
-            scratch: vec![C::default(); scratch_len],
+            history: std::array::from_fn(|_| vec![0.; taps - 1]),
+            buf: vec![C::default(); size],
+            xa: vec![C::default(); half],
+            xb: vec![C::default(); half],
+            acc_l: vec![C::default(); half],
+            acc_r: vec![C::default(); half],
+            scratch,
             output: vec![0.; 2 * n],
             n,
             size,
@@ -156,41 +173,107 @@ impl Filters {
             alignment_delay,
         })
     }
+    #[inline]
+    fn update_history(hist: &mut [f32], ch_in: &[f32], n: usize, keep: usize) {
+        if n >= keep {
+            hist.copy_from_slice(&ch_in[n - keep..]);
+        } else {
+            hist.copy_within(n.., 0);
+            hist[keep - n..].copy_from_slice(ch_in);
+        }
+    }
+    #[inline]
+    fn accumulate_channel(x: &[C], h: &[[C; 2]], acc_l: &mut [C], acc_r: &mut [C]) {
+        for (((&xk, &[hl, hr]), al), ar) in x.iter().zip(h).zip(acc_l).zip(acc_r) {
+            *al += xk * hl;
+            *ar += xk * hr;
+        }
+    }
     /// Planar input and output, zero allocations on the render worker.
     pub fn process(&mut self, input: &[f32]) -> &[f32] {
+        let n = self.n;
         let keep = self.taps - 1;
-        for c in 0..12 {
-            let v = &mut self.x[c];
-            v.fill(C::default());
-            for (dst, &src) in v[..keep].iter_mut().zip(&self.history[c]) {
-                dst.re = src;
+        let size = self.size;
+        let half_n = size / 2;
+        let half = half_n + 1;
+
+        self.acc_l.fill(C::default());
+        self.acc_r.fill(C::default());
+
+        for pair in 0..6 {
+            let c0 = pair * 2;
+            let c1 = c0 + 1;
+            let in0 = &input[c0 * n..(c0 + 1) * n];
+            let in1 = &input[c1 * n..(c1 + 1) * n];
+
+            for ((dst, &h0), &h1) in self.buf[..keep]
+                .iter_mut()
+                .zip(&self.history[c0])
+                .zip(&self.history[c1])
+            {
+                *dst = C::new(h0, h1);
             }
-            for t in 0..self.n {
-                v[keep + t].re = input[c * self.n + t];
+            for ((dst, &s0), &s1) in self.buf[keep..keep + n].iter_mut().zip(in0).zip(in1) {
+                *dst = C::new(s0, s1);
             }
+            self.buf[keep + n..].fill(C::default());
+
             // Last keep samples of history concatenated with this block.
-            if self.n >= keep {
-                self.history[c]
-                    .copy_from_slice(&input[c * self.n + self.n - keep..(c + 1) * self.n]);
-            } else {
-                self.history[c].copy_within(self.n.., 0);
-                self.history[c][keep - self.n..]
-                    .copy_from_slice(&input[c * self.n..(c + 1) * self.n]);
+            Self::update_history(&mut self.history[c0], in0, n, keep);
+            Self::update_history(&mut self.history[c1], in1, n, keep);
+
+            self.fft
+                .process_with_scratch(&mut self.buf, &mut self.scratch);
+
+            // Unpack Hermitian half-spectra (0..=size/2) for channels c0 and c1.
+            self.xa[0] = C::new(self.buf[0].re, 0.0);
+            self.xb[0] = C::new(self.buf[0].im, 0.0);
+            self.xa[half_n] = C::new(self.buf[half_n].re, 0.0);
+            self.xb[half_n] = C::new(self.buf[half_n].im, 0.0);
+            for k in 1..half_n {
+                let z = self.buf[k];
+                let w = self.buf[size - k];
+                self.xa[k] = C::new(0.5 * (z.re + w.re), 0.5 * (z.im - w.im));
+                self.xb[k] = C::new(0.5 * (z.im + w.im), 0.5 * (w.re - z.re));
             }
-            self.fft.process_with_scratch(v, &mut self.scratch);
+
+            // Channel-outer, bin-inner fused dual-ear MACs over 0..=size/2.
+            Self::accumulate_channel(
+                &self.xa,
+                &self.h[c0 * half..(c0 + 1) * half],
+                &mut self.acc_l,
+                &mut self.acc_r,
+            );
+            Self::accumulate_channel(
+                &self.xb,
+                &self.h[c1 * half..(c1 + 1) * half],
+                &mut self.acc_l,
+                &mut self.acc_r,
+            );
         }
-        for ear in 0..2 {
-            self.sum.fill(C::default());
-            for c in 0..12 {
-                for k in 0..self.size {
-                    self.sum[k] += self.x[c][k] * self.h[ear * 12 + c][k];
-                }
-            }
-            self.ifft
-                .process_with_scratch(&mut self.sum, &mut self.scratch);
-            for t in 0..self.n {
-                self.output[ear * self.n + t] = self.sum[keep + t].re / self.size as f32;
-            }
+
+        // Pack accumulated left and right ear half-spectra into one full conjugate-symmetric
+        // spectrum: Y[k] = L[k] + i * R[k], Y[size - k] = L[k]* + i * R[k]*.
+        self.buf[0] = C::new(self.acc_l[0].re, self.acc_r[0].re);
+        self.buf[half_n] = C::new(self.acc_l[half_n].re, self.acc_r[half_n].re);
+        for k in 1..half_n {
+            let l = self.acc_l[k];
+            let r = self.acc_r[k];
+            self.buf[k] = C::new(l.re - r.im, l.im + r.re);
+            self.buf[size - k] = C::new(l.re + r.im, r.re - l.im);
+        }
+
+        self.ifft
+            .process_with_scratch(&mut self.buf, &mut self.scratch);
+
+        let (out_l, out_r) = self.output.split_at_mut(n);
+        for ((dl, dr), &y) in out_l
+            .iter_mut()
+            .zip(out_r.iter_mut())
+            .zip(&self.buf[keep..keep + n])
+        {
+            *dl = y.re;
+            *dr = y.im;
         }
         &self.output
     }
@@ -574,5 +657,183 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(path);
+    }
+
+    fn write_pseudo_random_filter(taps: usize) -> (std::path::PathBuf, Vec<Vec<f32>>) {
+        let path = std::env::temp_dir().join(format!(
+            "nsp_lsac_equiv_{}_{}.nbf",
+            std::process::id(),
+            taps
+        ));
+        let mut bytes = Vec::with_capacity(24 + 24 * taps * 4);
+        bytes.extend_from_slice(b"NSPNBF01");
+        bytes.extend_from_slice(&48000u32.to_le_bytes());
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+        bytes.extend_from_slice(&(taps as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let mut irs = Vec::with_capacity(24);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (taps as u64);
+        for _k in 0..24 {
+            let mut ir = Vec::with_capacity(taps);
+            for t in 0..taps {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let r = ((state >> 33) as f32 / (u32::MAX >> 1) as f32) * 2.0 - 1.0;
+                let decay = (-(t as f32) / (taps as f32 * 0.25)).exp();
+                let sample = r * decay * 0.01;
+                ir.push(sample);
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            irs.push(ir);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        (path, irs)
+    }
+
+    struct ReferenceComplexFilters {
+        fft: Arc<dyn Fft<f32>>,
+        ifft: Arc<dyn Fft<f32>>,
+        h: Vec<Vec<C>>,
+        history: Vec<Vec<f32>>,
+        x: Vec<Vec<C>>,
+        sum: Vec<C>,
+        scratch: Vec<C>,
+        output: Vec<f32>,
+        n: usize,
+        size: usize,
+        taps: usize,
+    }
+
+    impl ReferenceComplexFilters {
+        fn new(irs: &[Vec<f32>], n: usize, taps: usize) -> Self {
+            let size = (n + taps - 1).next_power_of_two();
+            let mut planner = FftPlanner::new();
+            let fft = planner.plan_fft_forward(size);
+            let ifft = planner.plan_fft_inverse(size);
+            let mut h = Vec::with_capacity(24);
+            for ir in irs {
+                let mut v = vec![C::default(); size];
+                for (dst, &sample) in v.iter_mut().zip(ir) {
+                    dst.re = sample;
+                }
+                fft.process(&mut v);
+                h.push(v);
+            }
+            let scratch_len = fft
+                .get_inplace_scratch_len()
+                .max(ifft.get_inplace_scratch_len());
+            Self {
+                fft,
+                ifft,
+                h,
+                history: vec![vec![0.0; taps - 1]; 12],
+                x: vec![vec![C::default(); size]; 12],
+                sum: vec![C::default(); size],
+                scratch: vec![C::default(); scratch_len],
+                output: vec![0.0; 2 * n],
+                n,
+                size,
+                taps,
+            }
+        }
+
+        fn process(&mut self, input: &[f32]) -> &[f32] {
+            let keep = self.taps - 1;
+            for c in 0..12 {
+                let v = &mut self.x[c];
+                v.fill(C::default());
+                for (dst, &src) in v[..keep].iter_mut().zip(&self.history[c]) {
+                    dst.re = src;
+                }
+                for t in 0..self.n {
+                    v[keep + t].re = input[c * self.n + t];
+                }
+                if self.n >= keep {
+                    self.history[c]
+                        .copy_from_slice(&input[c * self.n + self.n - keep..(c + 1) * self.n]);
+                } else {
+                    self.history[c].copy_within(self.n.., 0);
+                    self.history[c][keep - self.n..]
+                        .copy_from_slice(&input[c * self.n..(c + 1) * self.n]);
+                }
+                self.fft.process_with_scratch(v, &mut self.scratch);
+            }
+            for ear in 0..2 {
+                self.sum.fill(C::default());
+                for c in 0..12 {
+                    for k in 0..self.size {
+                        self.sum[k] += self.x[c][k] * self.h[ear * 12 + c][k];
+                    }
+                }
+                self.ifft
+                    .process_with_scratch(&mut self.sum, &mut self.scratch);
+                for t in 0..self.n {
+                    self.output[ear * self.n + t] = self.sum[keep + t].re / self.size as f32;
+                }
+            }
+            &self.output
+        }
+    }
+
+    #[test]
+    fn filters_dual_packed_matches_reference_complex_convolution() {
+        let cases = [
+            // (taps, n) covering 32..=4096 taps and both n >= keep and n < keep
+            (32, 480),
+            (32, 16),
+            (64, 96),
+            (64, 16),
+            (256, 480),
+            (256, 64),
+            (1024, 480),
+            (2048, 480),
+            (4096, 480),
+        ];
+
+        let mut max_overall_diff = 0.0f32;
+        for (taps, n) in cases {
+            let (path, irs) = write_pseudo_random_filter(taps);
+            let mut fast = Filters::load(path.to_str().unwrap(), n).unwrap();
+            let mut reference = ReferenceComplexFilters::new(&irs, n, taps);
+
+            let expected_half = fast.size / 2 + 1;
+            assert_eq!(
+                fast.h.len(),
+                12 * expected_half,
+                "expected contiguous half-spectrum storage for taps={taps}, n={n}"
+            );
+
+            let mut state: u64 = 0x517c_c1b7_2722_0a95 ^ ((taps as u64) << 16) ^ (n as u64);
+            let mut input = vec![0.0f32; 12 * n];
+            let mut case_max_diff = 0.0f32;
+
+            for block in 0..4 {
+                for sample in &mut input {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    *sample = ((state >> 33) as f32 / (u32::MAX >> 1) as f32) * 2.0 - 1.0;
+                }
+                let got = fast.process(&input);
+                let want = reference.process(&input);
+                for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                    let diff = (g - w).abs();
+                    if diff > case_max_diff {
+                        case_max_diff = diff;
+                    }
+                    assert!(
+                        diff <= 1e-6,
+                        "mismatch at taps={taps}, n={n}, block={block}, idx={i}: got={g}, want={w}, diff={diff}"
+                    );
+                }
+            }
+
+            if case_max_diff > max_overall_diff {
+                max_overall_diff = case_max_diff;
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        assert!(max_overall_diff <= 1e-6);
     }
 }
