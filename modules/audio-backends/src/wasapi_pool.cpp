@@ -472,6 +472,11 @@ struct WasapiPool {
       }
     }
     if (SUCCEEDED(hr) && !exclusive) {
+      ep.devicePeriod = 0;
+      REFERENCE_TIME defaultPeriod = 0;
+      if (SUCCEEDED(ep.client->GetDevicePeriod(&defaultPeriod, nullptr)) && defaultPeriod > 0) {
+        ep.devicePeriod = defaultPeriod;
+      }
       hr = ep.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, f, nullptr);
     }
     if (f) CoTaskMemFree(f);
@@ -796,19 +801,32 @@ struct WasapiPool {
       uint64_t writtenFramesAtAnchor = 0;
       double lastConsumedSrc = 0.0;
       const UINT32 capacity = ep.capacity;
-      const UINT32 prerollFrames = (std::min)(capacity, requestedPeriodFrames * 2U);
+      UINT32 devicePeriodFrames = 0;
+      if (ep.devicePeriod > 0 && ep.sampleRate > 0) {
+        const double periodFramesD =
+            static_cast<double>(ep.devicePeriod) * static_cast<double>(ep.sampleRate) / 10000000.0;
+        if (std::isfinite(periodFramesD) && periodFramesD > 0.0) {
+          devicePeriodFrames = static_cast<UINT32>(
+              std::clamp<long long>(llround(periodFramesD), 1LL, static_cast<long long>(capacity)));
+        }
+      }
+      const UINT32 effectivePeriodFrames = (std::max)(requestedPeriodFrames, devicePeriodFrames);
+      const UINT32 prerollFrames = (std::min)(capacity, effectivePeriodFrames * 2U);
+      const UINT32 targetFillFrames = exclusive ? capacity : prerollFrames;
 
       // Active MMCSS "Pro Audio" render loop:
       // ZERO std::mutex, ZERO condition variables, ZERO heap allocations, ZERO COM enumeration.
       while (SUCCEEDED(hr) && WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
         phase.store(1, std::memory_order_relaxed);
+        uint64_t preStartAvail = 0;
+        bool preStartDrain = false;
         if (!started) {
-          const uint64_t avail = renderRing.available();
+          preStartAvail = renderRing.available();
           const bool resamplerDone =
               inputRing.available() == 0 &&
               resampledUpToInputFrames.load(std::memory_order_acquire) >= received.load(std::memory_order_acquire);
-          const bool drainNow = draining.load(std::memory_order_acquire) && resamplerDone && avail > 0;
-          if (avail < prerollFrames && !drainNow) {
+          preStartDrain = draining.load(std::memory_order_acquire) && resamplerDone && preStartAvail > 0;
+          if (preStartAvail < prerollFrames && !preStartDrain) {
             HANDLE waits[]{stop, renderReadyEvent};
             WaitForMultipleObjects(2, waits, FALSE, 20);
             continue;
@@ -835,7 +853,10 @@ struct WasapiPool {
           hr = ep.client->GetCurrentPadding(&padding);
           if (FAILED(hr)) break;
         }
-        const UINT32 frames = capacity > padding ? capacity - padding : 0;
+        UINT32 frames = targetFillFrames > padding ? targetFillFrames - padding : 0;
+        if (!started && !exclusive && preStartDrain) {
+          frames = (std::min)(frames, static_cast<UINT32>(preStartAvail));
+        }
         if (!frames) continue;
 
 #ifdef NSP_WASAPI_TRACE
