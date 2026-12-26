@@ -746,7 +746,7 @@ class ServiceTests(unittest.TestCase):
         ):
             worker = threading.Thread(
                 target=telemetry_service.run,
-                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
+                args=(child, secret, ("http://127.0.0.1:8865",), True, 0),
                 daemon=True,
             )
             worker.start()
@@ -783,6 +783,88 @@ class ServiceTests(unittest.TestCase):
                 parent.close()
                 child.close()
                 worker.join(timeout=5)
+
+    def test_snapshot_validation_is_gated_by_debug_and_metering_runs_unlocked(self):
+        for debug in (False, True):
+            with self.subTest(debug=debug):
+                parent, child = multiprocessing.Pipe()
+                secret = b"D" * 32
+                service_lock = threading.Lock()
+                validate_calls = []
+                meter_lock_states = []
+                real_validate = contract.validate
+                from metering import Metering
+
+                real_rows = Metering.rows
+
+                def spy_validate(message):
+                    if (
+                        isinstance(message, dict)
+                        and message.get("messageType") == "snapshot"
+                    ):
+                        validate_calls.append(service_lock.locked())
+                    return real_validate(message)
+
+                def spy_rows(meter_self, raw, first, stride, count):
+                    meter_lock_states.append(service_lock.locked())
+                    return real_rows(meter_self, raw, first, stride, count)
+
+                with (
+                    mock.patch.object(
+                        telemetry_service, "_new_lock", return_value=service_lock
+                    ),
+                    mock.patch.object(contract, "validate", side_effect=spy_validate),
+                    mock.patch.object(
+                        Metering, "rows", autospec=True, side_effect=spy_rows
+                    ),
+                ):
+                    worker = threading.Thread(
+                        target=telemetry_service.run,
+                        args=(child, secret, ("http://127.0.0.1:8865",), debug, 0),
+                        daemon=True,
+                    )
+                    worker.start()
+                    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        self.assertTrue(
+                            parent.poll(5), "Telemetry thread startup timeout"
+                        )
+                        info = parent.recv()
+                        self.assertNotIn("error", info)
+
+                        udp.sendto(secret + block(seq=0), info["udp"])
+                        for part in fragments(objects(count=4), 1):
+                            udp.sendto(secret + part, info["udp"])
+                        deadline = time.monotonic() + 2.0
+                        snapshot = None
+                        while time.monotonic() < deadline:
+                            parent.send("snapshot")
+                            self.assertTrue(parent.poll(2))
+                            snapshot = parent.recv()
+                            if snapshot is not None:
+                                break
+                            time.sleep(0.01)
+                        self.assertIsNotNone(snapshot, "Snapshot was not flushed")
+                        real_validate(snapshot)
+                        if debug:
+                            self.assertEqual(validate_calls, [False])
+                        else:
+                            self.assertEqual(validate_calls, [])
+                        self.assertGreaterEqual(len(meter_lock_states), 2)
+                        self.assertTrue(
+                            all(locked is False for locked in meter_lock_states)
+                        )
+                    finally:
+                        udp.close()
+                        try:
+                            parent.send("stop")
+                            if parent.poll(2):
+                                parent.recv()
+                        except OSError:
+                            pass
+                        parent.close()
+                        child.close()
+                        worker.join(timeout=5)
 
     def test_coalesced_subscribe_and_ping_replies_promptly(self):
         def mask_frame(opcode, body, mask=b"abcd"):
