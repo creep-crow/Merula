@@ -106,7 +106,14 @@ static void test_source_leases() {
  descriptor.generation++;
  descriptor.firstSourceFrame = 0;
  assert(ingress.consume(descriptor, samples.data()));
- assert((leases == std::vector<uint64_t>{1, 1, 2}));
+ descriptor.firstSourceFrame = 480;
+ assert(ingress.consume(descriptor, samples.data()));
+ assert((leases == std::vector<uint64_t>{
+     1,
+     1 | PcmIngress::kSourceLeaseDiscontinuity,
+     2 | PcmIngress::kSourceLeaseDiscontinuity,
+     2,
+ }));
 }
 
 struct CapturedPackets {
