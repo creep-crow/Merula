@@ -13,6 +13,28 @@ import tempfile
 import threading
 import time
 
+DSP_APPLY_RESPONSE_KEYS = {
+    "id",
+    "path",
+    "exists",
+    "revision",
+    "config",
+    "validationError",
+    "validationErrorDetail",
+    "formDefaults",
+    "apply",
+    "appliedLive",
+    "pendingLive",
+    "activeConfigurationRevision",
+    "pendingConfigurationRevision",
+    "dspReloadError",
+}
+PRESET_ACTIVATION_RESPONSE_KEYS = DSP_APPLY_RESPONSE_KEYS | {
+    "preset",
+    "requiresRestart",
+    "liveCompatible",
+}
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -816,9 +838,16 @@ def main():
                 )
                 assert code == 200, (code, body)
                 offline_apply = json.loads(body)
+                assert set(offline_apply.keys()) == DSP_APPLY_RESPONSE_KEYS, sorted(
+                    offline_apply.keys()
+                )
                 assert (
                     offline_apply["appliedLive"] is False
                     and offline_apply["activeConfigurationRevision"] is None
+                    and offline_apply["pendingConfigurationRevision"] is None
+                    and offline_apply["dspReloadError"] is None
+                    and offline_apply["validationError"] is None
+                    and offline_apply["validationErrorDetail"] is None
                     and offline_apply["config"]["master"] == 0.8
                 )
                 assert not (home / "runtime.json").exists()
@@ -1018,6 +1047,9 @@ def main():
                     )
                     assert code == 200, (code, body)
                     pending = json.loads(body)
+                    assert set(pending.keys()) == DSP_APPLY_RESPONSE_KEYS, sorted(
+                        pending.keys()
+                    )
                     assert pending["apply"] == "live-pending"
                     assert pending["appliedLive"] is False
                     assert pending["pendingLive"] is True
@@ -1056,6 +1088,9 @@ def main():
                     )
                     assert code == 200, (code, body)
                     applied = json.loads(body)
+                    assert set(applied.keys()) == DSP_APPLY_RESPONSE_KEYS, sorted(
+                        applied.keys()
+                    )
                     assert applied["apply"] == "live-applied"
                     assert applied["appliedLive"] is True
                     assert applied["pendingLive"] is False
@@ -1083,6 +1118,9 @@ def main():
                     )
                     assert code == 200, (code, body)
                     failed_apply = json.loads(body)
+                    assert set(failed_apply.keys()) == DSP_APPLY_RESPONSE_KEYS, sorted(
+                        failed_apply.keys()
+                    )
                     assert failed_apply["apply"] == "live-failed"
                     assert failed_apply["appliedLive"] is False
                     assert failed_apply["pendingLive"] is False
@@ -1594,14 +1632,22 @@ def main():
                     )
                     assert code == 200, (code, body)
                     activated = json.loads(body)
+                    assert set(activated.keys()) == PRESET_ACTIVATION_RESPONSE_KEYS, (
+                        sorted(activated.keys())
+                    )
                     assert activated["apply"] == "live-applied"
                     assert activated["appliedLive"] is True
                     assert activated["requiresRestart"] is False
+                    assert activated["liveCompatible"] is True
                     assert activated["preset"] == "Late-Night Limiter"
                     assert (
                         activated["activeConfigurationRevision"]
                         == activated["revision"]
                     )
+                    assert activated["pendingConfigurationRevision"] is None
+                    assert activated["dspReloadError"] is None
+                    assert activated["validationError"] is None
+                    assert activated["validationErrorDetail"] is None
                     assert len(mock_state["reloads"]) == reloads_before + 1
                     assert backup_path.read_bytes() == before_activate_bytes
                     assert json.loads(saved_path.read_text())["master"] == 0.55
@@ -1624,10 +1670,17 @@ def main():
                     )
                     assert code == 200, (code, body)
                     struct_res = json.loads(body)
+                    assert set(struct_res.keys()) == PRESET_ACTIVATION_RESPONSE_KEYS, (
+                        sorted(struct_res.keys())
+                    )
                     assert struct_res["apply"] == "restart-required"
                     assert struct_res["appliedLive"] is False
                     assert struct_res["requiresRestart"] is True
                     assert struct_res["liveCompatible"] is False
+                    assert struct_res["pendingConfigurationRevision"] is None
+                    assert struct_res["dspReloadError"] is None
+                    assert struct_res["validationError"] is None
+                    assert struct_res["validationErrorDetail"] is None
                     assert len(mock_state["reloads"]) == reloads_before_struct
                     assert (
                         json.loads(saved_path.read_text())["driver"]

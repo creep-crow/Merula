@@ -687,6 +687,72 @@ const LiveReloadResult = struct {
         if (self.parsed) |*value| value.deinit();
     }
 };
+const DspApplyResponse = struct {
+    id: []const u8 = "playback",
+    path: []const u8,
+    exists: bool = true,
+    revision: []const u8,
+    config: u.Value,
+    validationError: ?[]const u8 = null,
+    validationErrorDetail: ?ValidationErrorDetail = null,
+    formDefaults: FormDefaults,
+    apply: []const u8 = "next-session",
+    appliedLive: bool = false,
+    pendingLive: bool = false,
+    activeConfigurationRevision: ?[]const u8 = null,
+    pendingConfigurationRevision: ?[]const u8 = null,
+    dspReloadError: ?[]const u8 = null,
+};
+const PresetActivationResponse = struct {
+    id: []const u8 = "playback",
+    preset: []const u8,
+    path: []const u8,
+    exists: bool = true,
+    revision: []const u8,
+    config: u.Value,
+    validationError: ?[]const u8 = null,
+    validationErrorDetail: ?ValidationErrorDetail = null,
+    formDefaults: FormDefaults,
+    apply: []const u8 = "next-session",
+    appliedLive: bool = false,
+    pendingLive: bool = false,
+    requiresRestart: bool = false,
+    liveCompatible: ?bool = null,
+    activeConfigurationRevision: ?[]const u8 = null,
+    pendingConfigurationRevision: ?[]const u8 = null,
+    dspReloadError: ?[]const u8 = null,
+};
+fn buildDspApplyResponse(path: []const u8, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult) DspApplyResponse {
+    return .{
+        .path = path,
+        .revision = rev,
+        .config = config,
+        .formDefaults = suggestions,
+        .apply = reload.apply_state,
+        .appliedLive = reload.applied_live,
+        .pendingLive = reload.pending_live,
+        .activeConfigurationRevision = reload.active_rev,
+        .pendingConfigurationRevision = reload.pending_rev,
+        .dspReloadError = reload.dsp_err,
+    };
+}
+fn buildPresetActivationResponse(preset: []const u8, path: []const u8, rev: []const u8, config: u.Value, suggestions: FormDefaults, reload: LiveReloadResult, requires_restart: bool, live_compatible: ?bool) PresetActivationResponse {
+    return .{
+        .preset = preset,
+        .path = path,
+        .revision = rev,
+        .config = config,
+        .formDefaults = suggestions,
+        .apply = reload.apply_state,
+        .appliedLive = reload.applied_live,
+        .pendingLive = reload.pending_live,
+        .requiresRestart = requires_restart,
+        .liveCompatible = live_compatible,
+        .activeConfigurationRevision = reload.active_rev,
+        .pendingConfigurationRevision = reload.pending_rev,
+        .dspReloadError = reload.dsp_err,
+    };
+}
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
     const Request = struct { revision: []const u8, config: u.Value };
     var arena = std.heap.ArenaAllocator.init(a);
@@ -747,39 +813,9 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     if (active_matches_live) {
         var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
-        return send(stream, 200, .{
-            .id = "playback",
-            .path = path,
-            .exists = true,
-            .revision = &new_rev,
-            .config = parsed.value.config,
-            .validationError = @as(?[]const u8, null),
-            .validationErrorDetail = @as(?ValidationErrorDetail, null),
-            .formDefaults = suggestions,
-            .apply = reload.apply_state,
-            .appliedLive = reload.applied_live,
-            .pendingLive = reload.pending_live,
-            .activeConfigurationRevision = reload.active_rev,
-            .pendingConfigurationRevision = reload.pending_rev,
-            .dspReloadError = reload.dsp_err,
-        });
+        return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, reload));
     }
-    try send(stream, 200, .{
-        .id = "playback",
-        .path = path,
-        .exists = true,
-        .revision = &new_rev,
-        .config = parsed.value.config,
-        .validationError = @as(?[]const u8, null),
-        .validationErrorDetail = @as(?ValidationErrorDetail, null),
-        .formDefaults = suggestions,
-        .apply = "next-session",
-        .appliedLive = false,
-        .pendingLive = false,
-        .activeConfigurationRevision = @as(?[]const u8, null),
-        .pendingConfigurationRevision = @as(?[]const u8, null),
-        .dspReloadError = @as(?[]const u8, null),
-    });
+    try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, .{}));
 }
 fn presetsDir(ctx: Context) ![]u8 {
     return u.join(&.{ ctx.home, "presets" });
@@ -1076,86 +1112,16 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
             var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev) catch {
-                return send(stream, 200, .{
-                    .id = "playback",
-                    .preset = name,
-                    .path = path,
-                    .exists = true,
-                    .revision = &new_rev,
-                    .config = preset_json.value,
-                    .validationError = @as(?[]const u8, null),
-                    .validationErrorDetail = @as(?ValidationErrorDetail, null),
-                    .formDefaults = suggestions,
-                    .apply = "live-failed",
-                    .appliedLive = false,
-                    .pendingLive = false,
-                    .requiresRestart = false,
-                    .liveCompatible = @as(?bool, true),
-                    .activeConfigurationRevision = backend_status.active_revision,
-                    .pendingConfigurationRevision = @as(?[]const u8, null),
-                    .dspReloadError = @as(?[]const u8, "DspReloadFailed"),
-                });
+                const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
+                return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, failed_reload, false, true));
             };
             defer reload.deinit();
-            return send(stream, 200, .{
-                .id = "playback",
-                .preset = name,
-                .path = path,
-                .exists = true,
-                .revision = &new_rev,
-                .config = preset_json.value,
-                .validationError = @as(?[]const u8, null),
-                .validationErrorDetail = @as(?ValidationErrorDetail, null),
-                .formDefaults = suggestions,
-                .apply = reload.apply_state,
-                .appliedLive = reload.applied_live,
-                .pendingLive = reload.pending_live,
-                .requiresRestart = false,
-                .liveCompatible = @as(?bool, true),
-                .activeConfigurationRevision = reload.active_rev,
-                .pendingConfigurationRevision = reload.pending_rev,
-                .dspReloadError = reload.dsp_err,
-            });
+            return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, reload, false, true));
         }
-        return send(stream, 200, .{
-            .id = "playback",
-            .preset = name,
-            .path = path,
-            .exists = true,
-            .revision = &new_rev,
-            .config = preset_json.value,
-            .validationError = @as(?[]const u8, null),
-            .validationErrorDetail = @as(?ValidationErrorDetail, null),
-            .formDefaults = suggestions,
-            .apply = "restart-required",
-            .appliedLive = false,
-            .pendingLive = false,
-            .requiresRestart = true,
-            .liveCompatible = @as(?bool, false),
-            .activeConfigurationRevision = backend_status.active_revision,
-            .pendingConfigurationRevision = @as(?[]const u8, null),
-            .dspReloadError = @as(?[]const u8, null),
-        });
+        const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
+        return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, restart_reload, true, false));
     }
-    try send(stream, 200, .{
-        .id = "playback",
-        .preset = name,
-        .path = path,
-        .exists = true,
-        .revision = &new_rev,
-        .config = preset_json.value,
-        .validationError = @as(?[]const u8, null),
-        .validationErrorDetail = @as(?ValidationErrorDetail, null),
-        .formDefaults = suggestions,
-        .apply = "next-session",
-        .appliedLive = false,
-        .pendingLive = false,
-        .requiresRestart = false,
-        .liveCompatible = @as(?bool, null),
-        .activeConfigurationRevision = @as(?[]const u8, null),
-        .pendingConfigurationRevision = @as(?[]const u8, null),
-        .dspReloadError = @as(?[]const u8, null),
-    });
+    try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, .{}, false, null));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;
