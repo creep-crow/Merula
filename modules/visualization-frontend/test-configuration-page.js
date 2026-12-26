@@ -2095,6 +2095,231 @@ try{
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.ok(element('result').textContent.includes('参量均衡器')&&element('result').textContent.includes('LFE')&&element('result').textContent.includes('第 1 频段')&&element('result').textContent.includes('0.1..30'),`Unexpected ZH hidden-scope message: ${element('result').textContent}`);
  setLanguage('en');
+
+ // Inline EQ scope badges, plain localized filter labels, disabled gain explanation, resets, untouched import notice, and single-step undo.
+ playback={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{
+   trim:[0.5,1,1,1,1,1,1,1,1,1,1,1],
+   delayFrames:[48,0,0,0,0,0,0,0,0,0,0,0],
+   eq:{
+    enabled:true,
+    preampDb:-2.5,
+    globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-3,q:2}],
+    channelBands:{
+     L:[{enabled:true,type:'LS',frequencyHz:80,gainDb:2,q:0.71},{enabled:false,type:'HS',frequencyHz:10000,gainDb:-1,q:0.71}]
+    }
+   }
+  }
+ };
+ currentRevision='eq-ux-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
+ await element('reload').onclick();
+
+ const scopeBadge=scope=>eqScopeBtn(scope)?.querySelector?.('.eq-scope-badge');
+ const eqResetScopeBtn=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqResetScope==='true');
+ const eqResetAllBtn=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqResetAll==='true');
+ const calResetBtn=()=>element('fields').querySelectorAll('button').find(b=>b.dataset.calReset==='true');
+
+ // 1. Initial active-band count badges on scope pills (Global=1, L=1 because 2nd band is disabled, R=0 hidden).
+ assert.equal(scopeBadge('Global').textContent,'1','Global scope badge shows 1 active band');
+ assert.equal(scopeBadge('Global').hidden,false);
+ assert.equal(eqScopeBtn('Global').dataset.hasActive,'true');
+ assert.equal(scopeBadge('L').textContent,'1','L scope badge counts only enabled bands');
+ assert.equal(scopeBadge('L').hidden,false);
+ assert.equal(eqScopeBtn('L').dataset.hasActive,'true');
+ assert.equal(scopeBadge('R').hidden,true,'Inactive R scope hides badge');
+ assert.equal(eqScopeBtn('R').dataset.hasActive,undefined);
+
+ // 2. Plain localized filter names with canonical values preserved (EN) + disabled Gain explanation & handle tooltips.
+ eqScopeBtn('Global').listeners.click();
+ const typeSelEn=element('fields').querySelectorAll('select').find(s=>s.dataset.eqProp==='type');
+ assert.deepEqual(typeSelEn.children.map(o=>o.value),['PK','LS','HS','LP','HP','NO','AP'],'Option values remain canonical two-letter codes');
+ assert.equal(typeSelEn.children.find(o=>o.value==='PK').textContent,'Peaking (PK)');
+ assert.equal(typeSelEn.children.find(o=>o.value==='LP').textContent,'Low Pass (LP)');
+ assert.equal(typeSelEn.children.find(o=>o.value==='NO').textContent,'Notch (NO)');
+ const gainInput0=element('fields').querySelectorAll('input').find(i=>i.dataset.eqProp==='gainDb');
+ const gainLockNote0=element('fields').querySelectorAll('span').find(s=>s.dataset.eqGainLockNote==='true');
+ assert.equal(gainInput0.disabled,false,'PK filter keeps Gain enabled');
+ assert.equal(gainLockNote0.hidden,true,'PK filter hides gain lock helper note');
+ for(const nonGainType of ['LP','HP','NO','AP']){
+  typeSelEn.value=nonGainType;
+  typeSelEn.listeners.change();
+  assert.equal(gainInput0.disabled,true,`${nonGainType} disables Gain input`);
+  assert.equal(gainInput0.dataset.gainLocked,'true',`${nonGainType} marks Gain input as locked`);
+  assert.ok(gainInput0.attrs.title&&gainInput0.attrs.title.length>0,`${nonGainType} exposes tooltip title on disabled Gain`);
+  assert.equal(gainLockNote0.hidden,false,`${nonGainType} shows inline gain lock note`);
+  assert.equal(gainInput0.attrs['aria-describedby'],gainLockNote0.id,`${nonGainType} links Gain input to lock note via aria-describedby`);
+  const noGainHandle=element('fields').querySelector('svg').querySelectorAll('g').find(g=>g.attrs['data-band-index']==='0');
+  assert.equal(noGainHandle.attrs['data-band-uses-gain'],'false');
+  assert.ok(noGainHandle.attrs['aria-label'].includes('0 dB'),'Non-gain graph handle aria-label explains locked gain');
+  assert.ok(noGainHandle.querySelector('title')?.textContent.includes('0 dB'),'Non-gain graph handle SVG title explains locked gain');
+ }
+ typeSelEn.value='PK';typeSelEn.listeners.change();
+ assert.equal(gainInput0.disabled,false,'Switching back to PK re-enables Gain');
+ assert.equal(gainLockNote0.hidden,true,'Switching back to PK hides gain lock note');
+
+ // 3. Badge sync on add, toggle off/on, and delete.
+ eqAdd().listeners.click();
+ assert.equal(scopeBadge('Global').textContent,'2','Adding band increments Global badge to 2');
+ const globalCheckboxes=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='enabled');
+ globalCheckboxes[1].checked=false;globalCheckboxes[1].listeners.change();
+ assert.equal(scopeBadge('Global').textContent,'1','Disabling band decrements Global badge to 1');
+ globalCheckboxes[1].checked=true;globalCheckboxes[1].listeners.change();
+ assert.equal(scopeBadge('Global').textContent,'2','Re-enabling band increments Global badge back to 2');
+ const globalDelBtns=element('fields').querySelectorAll('button').filter(b=>b.dataset.eqDelete!==undefined);
+ globalDelBtns[1].listeners.click();
+ assert.equal(scopeBadge('Global').textContent,'1','Deleting band updates Global badge back to 1');
+
+ // 4. Multi-channel import reports untouched active scopes and supports single-step Undo.
+ eqImport().files=[{text:async()=>'Channel: R\nFilter 1: ON PK Fc 250 Hz Gain -4 dB Q 2\n'}];
+ await eqImport().listeners.change();
+ assert.equal(element('result').dataset.error,'false');
+ assert.ok(element('result').textContent.includes('Global')&&element('result').textContent.includes('L'),`Multi-channel import reports untouched active scopes (Global, L): ${element('result').textContent}`);
+ assert.equal(scopeBadge('R').textContent,'1','Imported R scope shows badge 1');
+ assert.equal(element('undoAction').hidden,false,'Inline Undo button appears after EQ import');
+ element('undoAction').onclick();
+ assert.equal(scopeBadge('R').hidden,true,'Undo after import removes imported R bands and hides R badge');
+ assert.equal(scopeBadge('Global').textContent,'1','Undo preserves Global badge');
+ assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true','Undo restores prior active scope (Global)');
+ assert.equal(element('undoAction').hidden,true,'Undo button hides after restoring snapshot');
+
+ // 5. Reset scope clears only active scope; Undo restores it.
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqResetScopeBtn().disabled,false);
+ eqResetScopeBtn().listeners.click();
+ assert.equal(scopeBadge('L').hidden,true,'Reset scope clears L scope bands');
+ assert.equal(scopeBadge('Global').textContent,'1','Reset scope preserves Global bands');
+ assert.equal(eqResetScopeBtn().disabled,true,'Reset scope button disables when active scope is empty');
+ assert.equal(element('undoAction').hidden,false,'Inline Undo button appears after Reset scope');
+ element('undoAction').onclick();
+ assert.equal(scopeBadge('L').textContent,'1','Undo restores L scope bands and badge');
+ assert.equal(element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz').length,2,'Undo restores both enabled and disabled bands on L');
+
+ // 6. Reset all EQ clears all scopes and zeroes preamp; Undo restores everything.
+ eqResetAllBtn().listeners.click();
+ assert.equal(scopeBadge('Global').hidden,true,'Reset all EQ clears Global');
+ assert.equal(scopeBadge('L').hidden,true,'Reset all EQ clears L');
+ assert.equal(eqPreamp().value,'0','Reset all EQ zeroes preamp');
+ assert.equal(eqResetAllBtn().disabled,true,'Reset all EQ disables when EQ is empty and preamp is 0');
+ assert.equal(element('undoAction').hidden,false,'Inline Undo button appears after Reset all EQ');
+ element('undoAction').onclick();
+ assert.equal(scopeBadge('Global').textContent,'1','Undo after Reset all EQ restores Global badge');
+ assert.equal(scopeBadge('L').textContent,'1','Undo after Reset all EQ restores L badge');
+ assert.equal(eqPreamp().value,'-2.5','Undo after Reset all EQ restores preamp');
+
+ // 7. Preset activation synchronizes scope badges.
+ element('savePresetAs').onclick();
+ element('presetNameInput').value='BadgePreset';
+ await element('confirmSavePreset').onclick();
+ eqResetAllBtn().listeners.click();
+ assert.equal(scopeBadge('Global').hidden,true);
+ element('presetSelect').value='BadgePreset';element('presetSelect').listeners.change();
+ await element('applyPreset').onclick();
+ assert.equal(scopeBadge('Global').textContent,'1','Preset activation restores Global active-band badge');
+ assert.equal(scopeBadge('L').textContent,'1','Preset activation restores L active-band badge');
+
+ // 8. Channel Calibration Reset trims & delays and Undo (with highlights update).
+ const trim0Input=input('outputProcessing.trim.0');
+ const delay0Input=input('outputProcessing.delayFrames.0');
+ assert.ok(calResetBtn(),'Channel Calibration renders Reset trims & delays button');
+ assert.equal(trim0Input.dataset.modified,undefined,'Baseline trim.0 starts unmodified');
+ calResetBtn().listeners.click();
+ assert.equal(trim0Input._rawValue,1,'Reset trims & delays sets trim.0 raw value to unity (1)');
+ assert.equal(delay0Input._rawValue,0,'Reset trims & delays sets delayFrames.0 raw value to 0');
+ assert.equal(trim0Input.dataset.modified,'true','Resetting non-unity baseline trim highlights input as modified');
+ assert.equal(delay0Input.dataset.modified,'true','Resetting non-zero baseline delay highlights input as modified');
+ assert.equal(element('undoAction').hidden,false,'Inline Undo button appears after calibration reset');
+ element('undoAction').onclick();
+ assert.ok(Math.abs(trim0Input._rawValue-0.5)<1e-6,'Undo restores prior trim.0 raw value (0.5)');
+ assert.equal(delay0Input._rawValue,48,'Undo restores prior delayFrames.0 raw value (48)');
+ assert.equal(trim0Input.dataset.modified,undefined,'Undo restores trim.0 unmodified highlight state');
+ assert.equal(delay0Input.dataset.modified,undefined,'Undo restores delayFrames.0 unmodified highlight state');
+
+ // 8b. Stale undo invalidation on intervening edits:
+ // (a) Unrelated preamp edit after Reset scope invalidates Undo and preserves newer preamp value.
+ eqScopeBtn('L').listeners.click();
+ assert.equal(eqPreamp().value,'-2.5','Fixture starts with preamp -2.5 dB');
+ eqResetScopeBtn().listeners.click();
+ assert.equal(scopeBadge('L').hidden,true,'Reset scope clears L');
+ assert.equal(element('undoAction').hidden,false,'Undo visible immediately after Reset scope');
+ const staleScopeResetUndo=element('undoAction').onclick;
+ eqPreamp().value='-4';
+ eqPreamp().listeners.input();
+ assert.equal(element('undoAction').hidden,true,'Editing preamp after Reset scope hides stale Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing preamp after Reset scope clears Undo handler');
+ staleScopeResetUndo();
+ assert.equal(eqPreamp().value,'-4','Invoking stale Reset scope Undo handler does not overwrite newer preamp edit');
+ assert.equal(scopeBadge('L').hidden,true,'Stale Reset scope Undo handler is a no-op');
+
+ // (b) Unrelated channel edit after Reset scope invalidates Undo (while pure scope navigation keeps it available).
+ await element('reload').onclick();
+ eqScopeBtn('L').listeners.click();
+ eqResetScopeBtn().listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Undo visible after Reset scope on L');
+ eqScopeBtn('Global').listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Switching scope tab without editing keeps Undo available');
+ eqAdd().listeners.click();
+ assert.equal(element('undoAction').hidden,true,'Editing another EQ channel invalidates Reset scope Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing another EQ channel clears Undo handler');
+ assert.equal(scopeBadge('Global').textContent,'2','New Global band edit is preserved');
+
+ // (c) Intervening edit after EQ import invalidates import Undo.
+ eqImport().files=[{text:async()=>'Channel: R\nFilter 1: ON PK Fc 250 Hz Gain -4 dB Q 2\n'}];
+ await eqImport().listeners.change();
+ assert.equal(scopeBadge('R').textContent,'1','Import adds band on R');
+ assert.equal(element('undoAction').hidden,false,'Undo visible after EQ import');
+ const staleImportUndo=element('undoAction').onclick;
+ const rFreqInput=element('fields').querySelectorAll('input').find(i=>i.dataset.eqProp==='frequencyHz');
+ rFreqInput.value='315';
+ rFreqInput.listeners.input();
+ assert.equal(element('undoAction').hidden,true,'Editing imported band invalidates import Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing imported band clears Undo handler');
+ staleImportUndo();
+ assert.equal(rFreqInput.value,'315','Stale import Undo handler does not overwrite newer band edit');
+
+ // (d) Calibration changes (trim edit and mute toggle) invalidate calibration reset Undo, while unit toggle preserves it.
+ await element('reload').onclick();
+ const trim0Fresh=input('outputProcessing.trim.0');
+ const linearBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle==='gain'&&b.dataset.unitValue==='linear');
+ const dbBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle==='gain'&&b.dataset.unitValue==='db');
+ calResetBtn().listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Undo visible after calibration reset');
+ linearBtn.onclick();
+ assert.equal(element('undoAction').hidden,false,'Switching display unit does not invalidate calibration Undo');
+ dbBtn.onclick();
+ const staleCalUndo=element('undoAction').onclick;
+ trim0Fresh.value='-3';
+ trim0Fresh.listeners.input();
+ assert.equal(element('undoAction').hidden,true,'Editing calibration trim after reset hides stale Undo');
+ assert.equal(element('undoAction').onclick,null,'Editing calibration trim clears Undo handler');
+ staleCalUndo();
+ assert.equal(trim0Fresh.value,'-3','Stale calibration Undo handler does not overwrite newer trim edit');
+ calResetBtn().listeners.click();
+ assert.equal(element('undoAction').hidden,false,'Undo visible after second calibration reset');
+ const muteBtn0=element('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='mute'&&b.dataset.channelIndex==='0');
+ muteBtn0.onclick();
+ assert.equal(element('undoAction').hidden,true,'Toggling calibration mute after reset invalidates stale Undo');
+ assert.equal(element('undoAction').onclick,null,'Toggling calibration mute clears Undo handler');
+
+ // 9. ZH localization for plain EQ filter names and disabled Gain note.
+ setLanguage('zh');
+ await element('reload').onclick();
+ eqScopeBtn('Global').listeners.click();
+ const typeSelZh=element('fields').querySelectorAll('select').find(s=>s.dataset.eqProp==='type');
+ assert.deepEqual(typeSelZh.children.map(o=>o.value),['PK','LS','HS','LP','HP','NO','AP'],'ZH option values remain canonical two-letter codes');
+ assert.equal(typeSelZh.children.find(o=>o.value==='PK').textContent,'峰值滤波 (PK)');
+ assert.equal(typeSelZh.children.find(o=>o.value==='LP').textContent,'低通滤波 (LP)');
+ typeSelZh.value='NO';typeSelZh.listeners.change();
+ const gainLockNoteZh=element('fields').querySelectorAll('span').find(s=>s.dataset.eqGainLockNote==='true');
+ assert.equal(gainLockNoteZh.hidden,false,'ZH non-gain filter shows inline gain lock note');
+ assert.equal(gainLockNoteZh.textContent,'不适用');
+ setLanguage('en');
+
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 

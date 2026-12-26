@@ -195,6 +195,30 @@ assert.equal(t('config.unit.readoutFrames', {frames: 48}, 'zh'), '48 帧');
 assert.equal(t('config.unit.readoutMs', {value: '1'}, 'en'), '1 ms');
 assert.equal(t('config.unit.readoutMs', {value: '1'}, 'zh'), '1 ms');
 
+// Plain localized EQ filter type names and plain user-facing configuration copy
+for (const [code, enLabel, zhLabel] of [
+  ['PK', 'Peaking (PK)', '峰值滤波 (PK)'],
+  ['LS', 'Low Shelf (LS)', '低频搁架 (LS)'],
+  ['HS', 'High Shelf (HS)', '高频搁架 (HS)'],
+  ['LP', 'Low Pass (LP)', '低通滤波 (LP)'],
+  ['HP', 'High Pass (HP)', '高通滤波 (HP)'],
+  ['NO', 'Notch (NO)', '陷波滤波 (NO)'],
+  ['AP', 'All Pass (AP)', '全通滤波 (AP)'],
+]) {
+  assert.equal(t(`config.eq.filterType.${code}`, {}, 'en'), enLabel);
+  assert.equal(t(`config.eq.filterType.${code}`, {}, 'zh'), zhLabel);
+}
+for (const locale of ['en', 'zh']) {
+  for (const [key, val] of Object.entries(messages[locale])) {
+    assert.ok(!val.includes('PcmInputEqualsOutput'), `${locale}:${key} must not expose internal PcmInputEqualsOutput code`);
+    assert.ok(!val.includes('MMDevice ID'), `${locale}:${key} must not expose unexplained MMDevice ID jargon`);
+  }
+  assert.ok(!messages[locale]['config.intro'].includes('HT Support'), `${locale}:config.intro must not expose unexplained HT Support`);
+  assert.ok(!messages[locale]['config.intro'].includes('FSA'), `${locale}:config.intro must not expose unexplained FSA`);
+  assert.ok(!messages[locale]['config.note.renderer'].includes('OLR'), `${locale}:config.note.renderer must not expose unexplained OLR`);
+  assert.ok(!messages[locale]['config.note.outputLayoutWasapi'].includes('LSAC'), `${locale}:config.note.outputLayoutWasapi must not expose unexplained LSAC`);
+}
+
 // 5. Active language switching via setLanguage/getLanguage
 const previousLanguage = getLanguage();
 setLanguage('zh');
