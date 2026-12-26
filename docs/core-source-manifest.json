@@ -3450,7 +3450,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "b8086b739f5b499bb649a12428c69f0d4788c0cc89e53806c860628f2acf7d18"
+      "sha256": "c358ec35d81d905f4ff9ad8525b6c66d3f5d0af5d6b54d7d4281a8f976329918"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -3991,13 +3991,19 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "b83537b9bb73ecfc921c3b13a51899cd8550423138b3b5bd49c0a7bde9374a37"
+      "sha256": "5b09cb46688fe1347ce352ec5521f7794fa0c846fce43d58d4012c5735497807"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
       "sourcePath": "modules/media-foundation/src/mft.cpp",
       "sourceSha256": "b7e52f99fb0ec5dbe097ba16fd698a078b087c95e8cb369259328e89578dfbfa",
       "sha256": "b7e52f99fb0ec5dbe097ba16fd698a078b087c95e8cb369259328e89578dfbfa"
+    },
+    {
+      "path": "modules/media-foundation/src/mft_path_guard.h",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "cee7f201075b33de36094833244c68f6e9b356ab7e0effdea379f2bd52cc7038"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -4041,7 +4047,7 @@
       "path": "modules/media-foundation/src/route_control.cpp",
       "sourcePath": "modules/media-foundation/src/route_control.cpp",
       "sourceSha256": "1f3d532d3651f747e72bc86cea3cc1afb5aab7568c2fa353d17b3968e93252e3",
-      "sha256": "a8e2f299fc5ce41fd7a27c2e97759a212de8e2883a971ee83376e72d617f374e"
+      "sha256": "1f380f0653ac5e395ec57da6e7baabad99731d8d67d276afd7b9a69e929e8415"
     },
     {
       "path": "modules/media-foundation/src/session_clock_route.h",
@@ -4078,6 +4084,12 @@
       "sourcePath": "modules/media-foundation/src/spsc_ring.h",
       "sourceSha256": "170695f9c0db31c7f1239873804388d824a9a70cbfc7f3aed9bf9d1e277ffbb6",
       "sha256": "170695f9c0db31c7f1239873804388d824a9a70cbfc7f3aed9bf9d1e277ffbb6"
+    },
+    {
+      "path": "modules/media-foundation/src/staging_security_test.cpp",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "c2f8f035c3588e72ead4c2363f31dcfa35b09390e90aaed8a4da8e995d636a78"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
@@ -5148,7 +5160,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "12bfecf5846ddab75350956fd3c8fb0e3a640becbe65715eba055a98b776a6c1"
+      "sha256": "d32012128ae7bd4214ece98f5ccfd4ee9dcf45934a495a7197ac5d7e2cfa56f3"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5294,7 +5306,7 @@
       "path": "modules/zig-scheduler/media_foundation.zig",
       "sourcePath": "modules/zig-scheduler/media_foundation.zig",
       "sourceSha256": "1de0654ab90a886e0befd5898abda39241793202d799c959cf7911305a848a97",
-      "sha256": "23c4b224c9c5a6c5dd643497a193d4d13d0a5cea287992c7d71e4f0e5fe92f59"
+      "sha256": "4029738bff93843077c69c6ff29eb3f4902cfee0ee220293295da637706675eb"
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
