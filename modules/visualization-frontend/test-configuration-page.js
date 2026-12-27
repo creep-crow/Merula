@@ -4404,7 +4404,9 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
  let hostUp=false;
  let statusCalls=0;
  let bootstrapCalls=0;
+ let configGetCalls=0;
  let writeCalls=0;
+ const dspApplyCalls=[];
  let serverToken='tok-auto-1';
  let rev='auto-rev-1';
  let cfg={
@@ -4436,7 +4438,8 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   if(url.endsWith('/bootstrap')){bootstrapCalls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};}
   if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
   if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
-  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  if(url.endsWith('/config/playback')&&method==='GET'){configGetCalls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};}
+  if(url.endsWith('/config/backend')&&method==='GET'){configGetCalls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-1',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},formDefaults})};}
   if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:structuredClone(presetEntries),sessionRunning:true,activeRevision:rev})};
   if(url.endsWith('/status')){
    statusCalls++;
@@ -4448,6 +4451,11 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   }
   writeCalls++;
   if((options.headers?.['X-NSP-Token']??'')!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   dspApplyCalls.push({token:options.headers?.['X-NSP-Token']??'',body});
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),appliedLive:true,activeConfigurationRevision:rev,formDefaults})};
+  }
   if(url.endsWith('/config/playback')&&method==='PUT'){
    const body=JSON.parse(options.body);
    cfg=body.config;
@@ -4524,6 +4532,8 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.equal(el('save').disabled,true,'#save disabled while disconnected');
   assert.equal(el('saveApply').disabled,true,'#saveApply disabled while disconnected');
   assert.equal(el('reload').disabled,true,'#reload disabled while disconnected');
+  assert.equal(el('playbackTab').disabled,true,'#playbackTab disabled while disconnected');
+  assert.equal(el('backendTab').disabled,true,'#backendTab disabled while disconnected');
   assert.equal(el('applyPreset').disabled,true,'#applyPreset disabled while disconnected');
   assert.equal(el('abTogglePreset').disabled,true,'#abTogglePreset disabled while disconnected');
   assert.equal(el('savePresetAs').disabled,true,'#savePresetAs disabled while disconnected');
@@ -4538,23 +4548,48 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.ok(waveBtn,'Test signal waveform button rendered');
   assert.equal(waveBtn.disabled,true,'Test signal waveform button disabled while disconnected');
 
+  // Programmatic tab clicks while disconnected must not issue config GETs or pollute #result.
+  const configGetsBeforeBlocked=configGetCalls;
+  const resultBeforeTabClick=el('result').textContent;
+  const resultErrorBeforeTabClick=el('result').dataset.error;
+  await el('playbackTab').onclick();
+  await el('backendTab').onclick();
+  assert.equal(configGetCalls,configGetsBeforeBlocked,'Disconnected tab clicks do not issue GET /api/web/config/...');
+  assert.equal(el('result').textContent,resultBeforeTabClick,'Disconnected tab clicks do not pollute #result');
+  assert.equal(el('result').dataset.error,resultErrorBeforeTabClick,'Disconnected tab clicks do not change #result error state');
+
+  // Queuing solo sync while disconnected must not issue dsp/apply before token refresh.
+  const soloBtn=el('fields').querySelectorAll('button').find(b=>b.dataset?.calToggle==='solo');
+  assert.ok(soloBtn,'Solo toggle button rendered');
+  const dspAppliesBeforeSolo=dspApplyCalls.length;
+  soloBtn.onclick();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(dspApplyCalls.length,dspAppliesBeforeSolo,'Disconnected solo toggle queues sync without issuing POST /api/web/dsp/apply');
+
   // Programmatic write attempts while disconnected must be blocked without issuing HTTP writes.
   const writesBeforeBlocked=writeCalls;
   await el('configForm').listeners.submit({preventDefault(){}});
   await el('saveApply').onclick();
   assert.equal(writeCalls,writesBeforeBlocked,'Disconnected write attempts do not call fetch');
 
-  // 6. Restart host with rotated token and click Retry now -> refreshes token, hides banner, restores write controls, and saves unsaved edit.
+  // 6. Restart host with rotated token and click Retry now -> refreshes token, hides banner, restores controls, flushes queued solo sync, and saves unsaved edit.
   serverToken='tok-auto-2';
   hostUp=true;
   const bootstrapBeforeRecover=bootstrapCalls;
   await el('retryNow').onclick();
+  await new Promise(r=>setImmediate(r));
   assert.equal(bootstrapCalls,bootstrapBeforeRecover+1,'Retry now refreshes write token via /api/web/bootstrap');
+  assert.equal(dspApplyCalls.length,dspAppliesBeforeSolo+1,'Queued solo sync flushes automatically after token refresh');
+  assert.equal(dspApplyCalls[0].token,'tok-auto-2','Flushed solo sync uses refreshed write token');
+  assert.equal(dspApplyCalls[0].body.persist,false,'Flushed solo sync remains transient (persist:false)');
+  assert.equal(dspApplyCalls[0].body.solo?.[0],true,'Flushed solo sync carries queued channel mask');
   assert.equal(el('reconnectBanner').hidden,true,'#reconnectBanner hides after reconnect');
   assert.equal(el('runtimeRawDetails').hidden,false,'#runtimeRawDetails restored after reconnect');
   assert.equal(el('save').disabled,false,'#save re-enabled after reconnect');
   assert.equal(el('saveApply').disabled,false,'#saveApply re-enabled after reconnect');
   assert.equal(el('reload').disabled,false,'#reload re-enabled after reconnect');
+  assert.equal(el('playbackTab').disabled,false,'#playbackTab re-enabled after reconnect');
+  assert.equal(el('backendTab').disabled,false,'#backendTab re-enabled after reconnect');
   assert.equal(el('applyPreset').disabled,false,'#applyPreset re-enabled after reconnect');
   assert.equal(el('savePresetAs').disabled,false,'#savePresetAs re-enabled after reconnect');
   assert.equal(rowTestBtn.disabled,false,'Test signal row button re-enabled after reconnect');

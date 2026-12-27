@@ -760,8 +760,8 @@ function syncHostConnectionUi(){
   reconnectBanner.hidden=!showBanner;
   if(showBanner)updateReconnectBannerUi();
  }
- if($('playbackTab'))$('playbackTab').disabled=!ready||loading;
- if($('backendTab'))$('backendTab').disabled=!ready||loading;
+ if($('playbackTab'))$('playbackTab').disabled=!ready||!hostConnected||loading;
+ if($('backendTab'))$('backendTab').disabled=!ready||!hostConnected||loading;
  if($('toJson'))$('toJson').disabled=!ready||!working;
  if($('fromJson'))$('fromJson').disabled=!ready;
  if($('rawConfig'))$('rawConfig').disabled=!ready;
@@ -1878,7 +1878,7 @@ function hasPendingPersistentDsp(){
  return Boolean(sessionRunning&&(pendingPlaybackBaseline||(pendingSessionRevision&&!transientSoloPending)));
 }
 function flushQueuedSoloSync(){
- if(soloSyncQueued&&!soloSyncInFlight&&!loading&&!presetBusy&&!writeBusy&&sessionRunning&&!hasPendingPersistentDsp()){
+ if(hostConnected&&soloSyncQueued&&!soloSyncInFlight&&!loading&&!presetBusy&&!writeBusy&&sessionRunning&&!hasPendingPersistentDsp()){
   void scheduleSoloSync();
  }
 }
@@ -1888,6 +1888,10 @@ function scheduleSoloSync(transitionContext=null){
  if(soloSyncPromise)return soloSyncPromise;
  if(!sessionRunning){
   soloSyncQueued=false;
+  soloTransitionContext=null;
+  return Promise.resolve();
+ }
+ if(!hostConnected){
   soloTransitionContext=null;
   return Promise.resolve();
  }
@@ -1906,6 +1910,10 @@ function scheduleSoloSync(transitionContext=null){
  return runPromise;
 }
 async function drainSoloSync(){
+ if(!hostConnected){
+  soloSyncQueued=true;
+  return;
+ }
  soloSyncInFlight=true;
  writeBusy=true;
  updateActionButtons();
@@ -1916,6 +1924,10 @@ async function drainSoloSync(){
     confirmedSoloChannels.clear();
     pendingSoloChannels=null;
     transientSoloPending=false;
+    break;
+   }
+   if(!hostConnected){
+    soloSyncQueued=true;
     break;
    }
    if(hasPendingPersistentDsp()){
@@ -4604,8 +4616,9 @@ function collect(options){
  return id==='playback'?finish(value,options):value;
 }
 async function load(next=id){
- if(loading)return;
+ if(loading||(loaded&&!hostConnected))return;
  if((dirty||rawDirty)&&!await askBeforeChange('config.confirm.discard','config.confirm.discardAction'))return;
+ if(loaded&&!hostConnected)return;
  const shouldClearSolo=id==='playback'&&sessionRunning&&(soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0)||soloSyncInFlight);
  const transitionContext=shouldClearSolo?{revision:activeSoloRevision(),config:activeSoloBaseConfig()}:null;
  clearScopedFeedback('all');
@@ -4787,7 +4800,7 @@ window.addEventListener('keydown',event=>{
   return saveConfig();
  }
 });
-$('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>{if(!loaded)return bootstrap({manual:true});if(!hostConnected)return;return load();};
+$('playbackTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('backend');};$('reload').onclick=()=>{if(!loaded)return bootstrap({manual:true});if(!hostConnected)return;return load();};
 if($('retryNow'))$('retryNow').onclick=()=>{if(!loaded||hostConnected||pollInFlight)return;return poll();};
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
@@ -5116,7 +5129,7 @@ async function bootstrap({manual=false}={}){
   hostConnected=true;
   syncHostConnectionUi();
   if(!pollStarted)await poll();
- }catch(error){
+ }catch{
   hostConnected=false;
   setHostOfflineStatus();
   message('');
