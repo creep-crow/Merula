@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "ec3bc7dc5771933a304c6dd2df7dbc8118c3fbf099c2c3f397c667c43088e58f",
+      "sha256": "3b573a68926501f5250e3b3008ebd502e44f22b60e3a0ded93703b34487c00f9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4623,13 +4623,13 @@
       "path": "modules/pipeline-init/edid.py",
       "sourcePath": "modules/pipeline-init/edid.py",
       "sourceSha256": "3246c57e30349cfa058ea0f3438d91e41ff5b253ae73f0c36aefde53fb6e0904",
-      "sha256": "ccc8c8514072fff3ee4cd236a704aed7bc69d52ef857e134f779d0470fc2ed9c"
+      "sha256": "9f224856f9f86cf5286a6dc0477ec09957675daf7ee5b63d0163cddb6118db7a"
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
       "sourcePath": "modules/pipeline-init/edid_menu.py",
       "sourceSha256": "9cbd999cfc26ae9aca070c79cab2cd4c501dbb347eb56fc06a7923f216ee8487",
-      "sha256": "b94596648022ae43e6a948bb4016092922f3e3c1606de43b5f3a00722ed366b5"
+      "sha256": "6e46fb52059052ed1485b779b2b61106615bf118b88f86000e13bafd8223e121"
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -4683,7 +4683,7 @@
       "path": "modules/pipeline-init/test_edid_menu.py",
       "sourcePath": "modules/pipeline-init/test_edid_menu.py",
       "sourceSha256": "7e366318abda9a7a6c30aac64beeabe70f12f02bcb9e198cfba162521b502664",
-      "sha256": "78a8aee86f3f9654833b806453c52681eaf2931c70c00a049ad98197921c7527"
+      "sha256": "72448208b89f2348bc6abb0aa8ce166ec95cb4d255f3e9723bcdc7fa31dc2678"
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",
@@ -4701,7 +4701,7 @@
       "path": "modules/pipeline-init/test_edid_transactions.py",
       "sourcePath": "modules/pipeline-init/test_edid_transactions.py",
       "sourceSha256": "a6ae7bb90c87658f6b762acb97d0aad7db47050932fb4159e44ec742fb624f9b",
-      "sha256": "c0a4437332872cb2f6f3baafa797624ab832a5afacb96a2e33df68b00fa26a2c"
+      "sha256": "4d84ff8390da2ecf3db220178367b6b1ef6f32cd2d0de083bd5c2fbbad964b98"
     },
     {
       "path": "modules/pipeline-init/test_pipeline.py",
@@ -4833,7 +4833,7 @@
       "path": "modules/telemetry/engine.py",
       "sourcePath": "modules/telemetry/engine.py",
       "sourceSha256": "656854e8822bfc44c157a4a1f5cd2454e4ab892b2dd6bb66c908dd33108b6be7",
-      "sha256": "19c791aa8be58cb4369248b198dd4551a272d5305dd79f43551833fe041a2332"
+      "sha256": "279c8e5c74b59d829638fe790674131dd6f3adfdebc31e0a9e67b549df8da36c"
     },
     {
       "path": "modules/telemetry/layout_presets.py",
@@ -4863,7 +4863,7 @@
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "17707ca262c65aaf03c7850b58515cf8a83c5a57509eaf418608b45847b24653"
+      "sha256": "3d2f656d8ebe01d193b21f70525ae49d7d8e26dc3af30a65e068a7d8e57efdac"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4875,7 +4875,7 @@
       "path": "modules/telemetry/test_engine.py",
       "sourcePath": "modules/telemetry/test_engine.py",
       "sourceSha256": "7a14a71e274a6bde2642f75a66d136dbc5feeb1047bd03fa7c4cf9f0f15b9521",
-      "sha256": "1f2071848195047470ce7afe5d783bade5b7f6672ed7b4c861fef575b6d50f70"
+      "sha256": "6641083d9c36229482fb74014d362ebe2a2322ba0f5e635aac4c8c391f290d3c"
     },
     {
       "path": "modules/telemetry/test_metering.py",

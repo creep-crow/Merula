@@ -7,7 +7,7 @@ All sample analysis and lifecycle/event aggregation live in the service process.
 from collections import OrderedDict
 import math
 import struct
-from engine import Engine, HEADER, UPMIX_METERS, contract
+from engine import Engine, HEADER, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
@@ -26,118 +26,6 @@ class SoundscapeEngine(Engine):
         self.last_input = None
         self.object_meta = {}
         self.in_ingest = False
-
-    def prepare_ingest(self, raw):
-        if len(raw) < HEADER.size:
-            return None
-        magic, version, channels, frames, rate, epoch, seq = HEADER.unpack_from(raw)
-        size = {1: self.block_bytes, 2: self.block_bytes + UPMIX_METERS.size}.get(
-            version
-        )
-        if (
-            (magic, channels, frames, rate) != (b"NSPT", self.channel_count, 480, 48000)
-            or len(raw) != size
-            or epoch % 2 != 1
-            or seq >= contract.MAX_INT // 10000
-            or epoch > contract.MAX_INT
-        ):
-            return None
-        upmix = None
-        upmix_invalid = False
-        if version == 2:
-            values = UPMIX_METERS.unpack_from(raw, self.block_bytes)
-            rows = list(zip(values[::2], values[1::2]))
-            if not all(
-                math.isfinite(energy)
-                and 0 <= peak <= 3.403e38
-                and peak * peak <= energy <= (480 * (1 + 1e-12)) * peak * peak
-                for energy, peak in rows
-            ):
-                upmix_invalid = True
-            else:
-                upmix = rows
-        measured = self.metering.rows(raw, HEADER.size, 480 * 4, self.channel_count)
-        return epoch, seq, upmix, upmix_invalid, measured
-
-    def commit_ingest(self, prepared):
-        if prepared is None:
-            self.invalid += 1
-            return False
-        epoch, seq, upmix, upmix_invalid, measured = prepared
-        if upmix_invalid:
-            self.invalid += 1
-        if self.epoch is not None and (
-            epoch < self.epoch or epoch == self.epoch and seq < self.next_seq
-        ):
-            self.reordered += 1
-            return False
-        if epoch != self.epoch:
-            self.base = max(self.last_source, self.us())
-            self.epoch, self.origin, self.next_seq = epoch, seq, seq
-            self.batch = self.latest = None
-            self.buckets.clear()
-            self.telemetry_seq = 0
-        start = self.next_seq
-        self.source_gaps += seq - start
-        self.next_seq = seq + 1
-        self.last_end = seq + 1
-        self.last_received = self.clock()
-        self.received += 1
-        finite = measured is not None
-        if not finite:
-            self.invalid += 1
-        if self.batch is None:
-            self.batch = dict(
-                start=start,
-                end=seq + 1,
-                n=0,
-                energy=[0.0] * self.channel_count,
-                peak=[None] * self.channel_count,
-                deadline=self.clock() + 0.1,
-            )
-        batch = self.batch
-        batch["end"] = seq + 1
-        if upmix is not None:
-            if "upmix" not in batch:
-                batch["upmix"] = dict(
-                    n=0, energy=[0.0] * len(upmix), peak=[0.0] * len(upmix)
-                )
-            bed = batch["upmix"]
-            bed["n"] += 480
-            for c, (energy, peak) in enumerate(upmix):
-                bed["energy"][c] += energy
-                if peak > bed["peak"][c]:
-                    bed["peak"][c] = peak
-        if finite:
-            batch["n"] += 480
-            tag = (seq - self.origin) // 100
-            bucket = self.buckets.get(tag)
-            if bucket is None:
-                bucket = self.buckets[tag] = dict(
-                    first=seq,
-                    end=seq + 1,
-                    n=0,
-                    energy=[0.0] * self.channel_count,
-                    peak=[None] * self.channel_count,
-                )
-            bucket["end"] = seq + 1
-            bucket["n"] += 480
-            b_energy = batch["energy"]
-            b_peak = batch["peak"]
-            k_energy = bucket["energy"]
-            k_peak = bucket["peak"]
-            for c, (energy, peak) in enumerate(measured):
-                b_energy[c] += energy
-                cur = b_peak[c]
-                b_peak[c] = peak if cur is None or peak > cur else cur
-                k_energy[c] += energy
-                cur = k_peak[c]
-                k_peak[c] = peak if cur is None or peak > cur else cur
-        tag = (seq - self.origin) // 100
-        while self.buckets and next(iter(self.buckets)) < tag - 3599:
-            self.buckets.popitem(last=False)
-        self.last_source = self.base + (seq + 1 - self.origin) * 10000
-        return True
 
     def ingest(self, raw):
         return self.commit_ingest(self.prepare_ingest(raw))

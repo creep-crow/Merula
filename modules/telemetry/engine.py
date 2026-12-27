@@ -100,10 +100,9 @@ class Engine:
             historyWindowsSeconds=[600, 3600],
         )
 
-    def ingest(self, raw):
+    def prepare_ingest(self, raw):
         if len(raw) < HEADER.size:
-            self.invalid += 1
-            return False
+            return None
         magic, version, channels, frames, rate, epoch, seq = HEADER.unpack_from(raw)
         size = {1: self.block_bytes, 2: self.block_bytes + UPMIX_METERS.size}.get(
             version
@@ -115,9 +114,9 @@ class Engine:
             or seq >= contract.MAX_INT // 10000
             or epoch > contract.MAX_INT
         ):
-            self.invalid += 1
-            return False
+            return None
         upmix = None
+        upmix_invalid = False
         if version == 2:
             values = UPMIX_METERS.unpack_from(raw, self.block_bytes)
             rows = list(zip(values[::2], values[1::2]))
@@ -127,9 +126,19 @@ class Engine:
                 and peak * peak <= energy <= (480 * (1 + 1e-12)) * peak * peak
                 for energy, peak in rows
             ):
-                self.invalid += 1
+                upmix_invalid = True
             else:
                 upmix = rows
+        measured = self.metering.rows(raw, HEADER.size, 480 * 4, self.channel_count)
+        return epoch, seq, upmix, upmix_invalid, measured
+
+    def commit_ingest(self, prepared):
+        if prepared is None:
+            self.invalid += 1
+            return False
+        epoch, seq, upmix, upmix_invalid, measured = prepared
+        if upmix_invalid:
+            self.invalid += 1
         if self.epoch is not None and (
             epoch < self.epoch or epoch == self.epoch and seq < self.next_seq
         ):
@@ -147,7 +156,6 @@ class Engine:
         self.last_end = seq + 1
         self.last_received = self.clock()
         self.received += 1
-        measured = self.metering.rows(raw, HEADER.size, 480 * 4, self.channel_count)
         finite = measured is not None
         if not finite:
             self.invalid += 1
@@ -171,30 +179,42 @@ class Engine:
             bed["n"] += 480
             for c, (energy, peak) in enumerate(upmix):
                 bed["energy"][c] += energy
-                bed["peak"][c] = max(bed["peak"][c], peak)
+                if peak > bed["peak"][c]:
+                    bed["peak"][c] = peak
         if finite:
             batch["n"] += 480
             tag = (seq - self.origin) // 100
-            bucket = self.buckets.setdefault(
-                tag,
-                dict(
+            bucket = self.buckets.get(tag)
+            if bucket is None:
+                bucket = self.buckets[tag] = dict(
                     first=seq,
                     end=seq + 1,
                     n=0,
                     energy=[0.0] * self.channel_count,
                     peak=[None] * self.channel_count,
-                ),
-            )
+                )
             bucket["end"] = seq + 1
             bucket["n"] += 480
+            b_energy = batch["energy"]
+            b_peak = batch["peak"]
+            k_energy = bucket["energy"]
+            k_peak = bucket["peak"]
             for c, (energy, peak) in enumerate(measured):
-                for target in (batch, bucket):
-                    target["energy"][c] += energy
-                    target["peak"][c] = max(target["peak"][c] or 0, peak)
+                b_energy[c] += energy
+                cur = b_peak[c]
+                b_peak[c] = peak if cur is None or peak > cur else cur
+                k_energy[c] += energy
+                cur = k_peak[c]
+                k_peak[c] = peak if cur is None or peak > cur else cur
         tag = (seq - self.origin) // 100
         while self.buckets and next(iter(self.buckets)) < tag - 3599:
             self.buckets.popitem(last=False)
         self.last_source = self.base + (seq + 1 - self.origin) * 10000
+        return True
+
+    def ingest(self, raw):
+        if not self.commit_ingest(self.prepare_ingest(raw)):
+            return False
         self.flush()
         return True
 
