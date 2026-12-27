@@ -5,12 +5,15 @@ import ctypes as C
 import hashlib
 import importlib.util
 import json
-import os
 import statistics
 import time
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import (
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    load_croksor_library,
+)
+
 OUT = ROOT / "build/roar-direct-output-20261022"
 spec = importlib.util.spec_from_file_location(
     "audit", ROOT / "tools/endpoint-probe/Analyze-RoarKernel.py"
@@ -18,26 +21,12 @@ spec = importlib.util.spec_from_file_location(
 a = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(a)
 packets, source = a.packets()
-search = os.add_dll_directory(
-    str(ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin")
-)
+search = add_llvm_dll_directory(root=ROOT)
 libs = {}
 hashes = {}
 for name in ["reference", "candidate"]:
     p = OUT / (name + ".dll")
-    lib = C.CDLL(str(p))
-    lib.nsp_packet_create.argtypes = [C.c_uint32] * 5 + [C.c_double]
-    lib.nsp_packet_create.restype = C.c_void_p
-    lib.nsp_packet_render.argtypes = [
-        C.c_void_p,
-        C.c_uint64,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_size_t,
-        C.c_void_p,
-        C.c_size_t,
-    ]
-    lib.nsp_packet_destroy.argtypes = [C.c_void_p]
+    lib = load_croksor_library(p, bind_pipeline=False, require_packet=True)
     libs[name] = lib
     hashes[name] = hashlib.sha256(p.read_bytes()).hexdigest()
 avrt = C.WinDLL("avrt")
