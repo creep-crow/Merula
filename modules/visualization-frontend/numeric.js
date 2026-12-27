@@ -61,16 +61,17 @@ export function fieldNumber(path, integer, headphones) {
 }
 
 export function gainNumber(unit) {
-  if (unit === 'linear') return range(0, MAX_LINEAR_GAIN, 0.01, 1, '×', {project: value => value, digits: 6});
+  if (unit === 'linear') return range(0, MAX_LINEAR_GAIN, 0.01, 1, '×', {unitKey: unit, project: value => value, digits: 6});
   // The last fader position represents silence, not a small residual gain.
-  return {...db, min: -100, max: MAX_GAIN_DB, mute: true, project: linearToDb, digits: 2};
+  return {...db, min: -100, max: MAX_GAIN_DB, mute: true, unitKey: unit, project: linearToDb, digits: 2};
 }
 
 export function delayNumber(unit) {
   const scale = DELAY_UNITS[unit] / DSP_SAMPLE_RATE;
   return range(0, MAX_DELAY_FRAMES * scale, {ms: 0.1, m: 0.01, cm: 1, frames: 1}[unit], 0,
     unit === 'frames' ? t('config.unit.frames') : unit,
-    {integer: unit === 'frames', project: frames => frames * scale, distance: unit === 'm' || unit === 'cm',
+    {unitKey: unit, compactUnit: unit === 'frames' ? t('config.unit.framesCompact') : unit,
+      integer: unit === 'frames', project: frames => frames * scale, distance: unit === 'm' || unit === 'cm',
       digits: {ms: 3, m: 4, cm: 2, frames: 0}[unit]});
 }
 
@@ -164,7 +165,13 @@ export function bindNumber(input, {spec, identity, raw, preview, commit, draft})
     input.setAttribute('aria-valuemin', String(p.min));
     input.setAttribute('aria-valuemax', String(p.max));
     input.dataset.displayUnit = p.unit;
-    if (input.dataset.unitKind && input.parentElement) input.parentElement.dataset.displayUnit = p.unit;
+    if (p.unitKey) input.dataset.unitKey = p.unitKey; else delete input.dataset.unitKey;
+    if (p.compactUnit) input.dataset.compactUnit = p.compactUnit; else delete input.dataset.compactUnit;
+    if (input.dataset.unitKind && input.parentElement) {
+      input.parentElement.dataset.displayUnit = p.unit;
+      if (p.unitKey) input.parentElement.dataset.unitKey = p.unitKey; else delete input.parentElement.dataset.unitKey;
+      if (p.compactUnit) input.parentElement.dataset.compactUnit = p.compactUnit; else delete input.parentElement.dataset.compactUnit;
+    }
     reflect();
   }
   function begin() {

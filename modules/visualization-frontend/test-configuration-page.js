@@ -871,7 +871,7 @@ try{
   await element('configForm').listeners.submit({preventDefault(){}});
   assert.equal(periodInput.attrs['aria-invalid'],'true');
   const periodErr=periodInput.parentElement.querySelector('.field-error');
-  assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
+  assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&!periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
   assert.equal(focusedElement,periodInput);
   if(process.env.NSP_SCHEDULER_TEST_EXE){
    assertValidatePlaybackError(
@@ -2817,8 +2817,8 @@ try{
 
 // Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host) in both en and zh.
 for(const expected of [
- {locale:'en',hostOffline:'Web API Host offline',retryLabel:'Retry connection'},
- {locale:'zh',hostOffline:'Web API Host 离线',retryLabel:'重试连接'},
+ {locale:'en',hostOffline:'Local Merula service offline',retryLabel:'Retry connection'},
+ {locale:'zh',hostOffline:'本地 Merula 服务离线',retryLabel:'重试连接'},
 ]){
  const previousLanguage=getLanguage();
  setLanguage(expected.locale);
@@ -5123,3 +5123,91 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
  }
 }
+
+// Plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh).
+{
+ const previousLanguage=getLanguage();
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,localStorage:globalThis.localStorage,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout};
+ try{
+  for(const locale of ['en','zh']){
+   setLanguage(locale);
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   const storage=new Map();
+   globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>0;
+   globalThis.clearTimeout=()=>{};
+   let nextError=null;
+   const aoipPlayback={renderer:'roar',outputBackend:'aoip',outputLayout:'7.1.4',sampleRate:48000,bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1,aoip:{interfaceIp:'192.168.1.10',masterIp:'',mac:'001122334455',name:'Merula',txLatencyUs:4000,framesPerPacket:32,prebufferFrames:960},positionMapping:{mode:'scaled',reference:1}};
+   const backendCfg={version:1,spatialFormat:'DolbyAtmosForHomeTheater',fullTiming:false};
+   const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+   globalThis.fetch=async(url,opts={})=>{
+    if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'plain-token'})};
+    if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[]})};
+    if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+    if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+    if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',session:{playback:aoipPlayback,endpoint:'ep'}}})};
+    if(url.endsWith('/config/playback')&&(opts.method??'GET')==='GET'){
+     if(nextError)return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-err',config:structuredClone(aoipPlayback),validationError:nextError.code,validationErrorDetail:nextError,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-1',config:structuredClone(aoipPlayback),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+    }
+    if(url.endsWith('/config/backend')&&(opts.method??'GET')==='GET'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'rev-b1',config:structuredClone(backendCfg)})};
+    }
+    throw Error('Unexpected plain-language fixture API '+url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?plain-language=${locale}-${Date.now()}`);
+   const byPath=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+
+   // 1. Session summary uses localized backend label without Inferno AoIP codename.
+   assert.ok(!el('sessionFormat').textContent.includes('Inferno AoIP'),`[${locale}] #sessionFormat must not expose Inferno AoIP`);
+   assert.ok(el('sessionFormat').textContent.includes(locale==='en'?'Native AoIP network output':'原生 AoIP 网络输出'),`[${locale}] #sessionFormat must use localized backend label`);
+
+   // 2. Renderer and positionMapping.mode options show localized labels while keeping wire values.
+   const rendererSel=byPath('renderer');
+   const roarOpt=rendererSel.children.find(o=>o.value==='roar');
+   const liraOpt=rendererSel.children.find(o=>o.value==='lira');
+   assert.equal(roarOpt.textContent,locale==='en'?'ROAR spatial renderer':'ROAR 空间渲染器');
+   assert.equal(liraOpt.textContent,locale==='en'?'LIRA spatial renderer':'LIRA 空间渲染器');
+   const posSel=byPath('positionMapping.mode');
+   const scaledOpt=posSel.children.find(o=>o.value==='scaled');
+   const dirOpt=posSel.children.find(o=>o.value==='direction');
+   assert.equal(scaledOpt.textContent,locale==='en'?'Scaled radius':'按参考值缩放半径');
+   assert.equal(dirOpt.textContent,locale==='en'?'Unit direction only':'仅保留单位方向');
+
+   // 3. Delay frames unit sets locale-neutral data-unit-key="frames" and localized data-compact-unit.
+   const framesBtn=el('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle==='delay'&&b.dataset.unitValue==='frames');
+   assert.ok(framesBtn,`[${locale}] frames unit toggle button rendered`);
+   framesBtn.onclick();
+   const delayInput=byPath('outputProcessing.delayFrames.0');
+   assert.equal(delayInput.parentElement.dataset.unitKey,'frames',`[${locale}] delay wrapper sets locale-neutral data-unit-key="frames"`);
+   assert.equal(delayInput.parentElement.dataset.compactUnit,locale==='en'?'f':'帧',`[${locale}] delay wrapper sets localized data-compact-unit`);
+
+   // 4. Mapped validation errors omit raw backend expected strings; unmapped errors retain expected.
+   nextError={code:'UpmixRequiresUnifiedPcm714',field:'wasapiUpmix.enabled',expected:'sourcePolicy=unified, pcmCapture.enabled=true, outputLayout=7.1.4'};
+   await el('reload').onclick();
+   assert.ok(!el('result').textContent.includes('sourcePolicy=unified'),`[${locale}] mapped UpmixRequiresUnifiedPcm714 omits raw schema expected string`);
+   nextError={code:'InvalidRendererMode',field:'renderer',expected:'roar | lira | binaural'};
+   await el('reload').onclick();
+   assert.ok(!el('result').textContent.includes('roar | lira | binaural'),`[${locale}] mapped InvalidRendererMode omits raw schema expected string`);
+   nextError={code:'UnmappedFutureError',field:null,expected:'1..42'};
+   await el('reload').onclick();
+   assert.ok(el('result').textContent.includes('1..42'),`[${locale}] unmapped fallback error retains expected suffix`);
+
+   // 5. Backend defaults spatialFormat dropdown renders localized labels while preserving wire values.
+   nextError=null;
+   await el('backendTab').onclick();
+   const formatSel=byPath('spatialFormat');
+   const atmosOpt=formatSel.children.find(o=>o.value==='DolbyAtmosForHomeTheater');
+   assert.equal(atmosOpt.textContent,locale==='en'?'Dolby Atmos for Home Theater':'Dolby Atmos（家庭影院）');
+   assert.equal(formatSel.value,'DolbyAtmosForHomeTheater');
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh)');
