@@ -322,7 +322,8 @@ fn verifySingleObjectAcl(allocator: std.mem.Allocator, path: []const u8, is_dir:
         if (win.GetAce(acl, i, &ace_ptr) == 0 or ace_ptr == null)
             return error.ModuleAclCheckFailed;
         const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
-        if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) continue;
+        if (isDenyAceType(header.AceType)) continue;
+        if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) return error.UntrustedModuleAcl;
         const allowed: *const win.ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(ace_ptr.?));
         if ((allowed.Mask & write_mask) == 0) continue;
         const sid_ptr: *anyopaque = @ptrCast(@constCast(&allowed.SidStart));
@@ -335,6 +336,13 @@ fn verifySingleObjectAcl(allocator: std.mem.Allocator, path: []const u8, is_dir:
             continue;
         return error.UntrustedModuleAcl;
     }
+}
+
+fn isDenyAceType(ace_type: u8) bool {
+    return ace_type == win.ACCESS_DENIED_ACE_TYPE or
+        ace_type == win.ACCESS_DENIED_OBJECT_ACE_TYPE or
+        ace_type == win.ACCESS_DENIED_CALLBACK_ACE_TYPE or
+        ace_type == win.ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE;
 }
 
 fn isTrustedAdminOrSystemSid(sid: *anyopaque) bool {
@@ -381,56 +389,32 @@ fn isCreatorOwnerSid(sid: *anyopaque) bool {
     return false;
 }
 
-var runtime_root_mutex: std.Thread.Mutex = .{};
-var runtime_root_buf: [1024]u8 = undefined;
-var runtime_root_len: usize = 0;
-
-/// Registers the canonical verified elevated runtime root for this process.
-pub fn setVerifiedRuntimeRoot(allocator: std.mem.Allocator, root: []const u8) !void {
-    const canonical = try canonicalizeLexical(allocator, root);
-    defer allocator.free(canonical);
-    if (canonical.len > runtime_root_buf.len) return error.UntrustedRuntimeDirectory;
-    runtime_root_mutex.lock();
-    defer runtime_root_mutex.unlock();
-    @memcpy(runtime_root_buf[0..canonical.len], canonical);
-    runtime_root_len = canonical.len;
-}
-
-/// Clears the process-wide verified runtime root (used by unit tests).
-pub fn clearVerifiedRuntimeRoot() void {
-    runtime_root_mutex.lock();
-    defer runtime_root_mutex.unlock();
-    runtime_root_len = 0;
-}
-
-/// Returns a copy of the registered verified runtime root, or null if unset.
-pub fn verifiedRuntimeRootAlloc(allocator: std.mem.Allocator) !?[]u8 {
-    runtime_root_mutex.lock();
-    defer runtime_root_mutex.unlock();
-    if (runtime_root_len == 0) return null;
-    return try allocator.dupe(u8, runtime_root_buf[0..runtime_root_len]);
-}
-
-/// Resolves `%ProgramData%\Merula\Runtime` in canonical lexical form.
-pub fn defaultElevatedRuntimeHome(allocator: std.mem.Allocator) ![]u8 {
+/// Resolves `%ProgramData%\Merula` in canonical lexical form.
+pub fn defaultProgramDataMerulaDir(allocator: std.mem.Allocator) ![]u8 {
     const program_data = try std.process.getEnvVarOwned(allocator, "PROGRAMDATA");
     defer allocator.free(program_data);
     const clean_pd = try canonicalizeLexical(allocator, program_data);
     defer allocator.free(clean_pd);
     const sep: []const u8 = if (clean_pd[clean_pd.len - 1] == '\\') "" else "\\";
-    const joined = try std.fmt.allocPrint(allocator, "{s}{s}Merula\\Runtime", .{ clean_pd, sep });
+    const joined = try std.fmt.allocPrint(allocator, "{s}{s}Merula", .{ clean_pd, sep });
+    defer allocator.free(joined);
+    return canonicalizeLexical(allocator, joined);
+}
+
+/// Resolves `%ProgramData%\Merula\Runtime` in canonical lexical form.
+pub fn defaultElevatedRuntimeHome(allocator: std.mem.Allocator) ![]u8 {
+    const merula_dir = try defaultProgramDataMerulaDir(allocator);
+    defer allocator.free(merula_dir);
+    const joined = try std.fmt.allocPrint(allocator, "{s}\\Runtime", .{merula_dir});
     defer allocator.free(joined);
     return canonicalizeLexical(allocator, joined);
 }
 
 /// Resolves `%ProgramData%\Merula\WebRuntime` in canonical lexical form.
 pub fn defaultWebRuntimeDir(allocator: std.mem.Allocator) ![]u8 {
-    const program_data = try std.process.getEnvVarOwned(allocator, "PROGRAMDATA");
-    defer allocator.free(program_data);
-    const clean_pd = try canonicalizeLexical(allocator, program_data);
-    defer allocator.free(clean_pd);
-    const sep: []const u8 = if (clean_pd[clean_pd.len - 1] == '\\') "" else "\\";
-    const joined = try std.fmt.allocPrint(allocator, "{s}{s}Merula\\WebRuntime", .{ clean_pd, sep });
+    const merula_dir = try defaultProgramDataMerulaDir(allocator);
+    defer allocator.free(merula_dir);
+    const joined = try std.fmt.allocPrint(allocator, "{s}\\WebRuntime", .{merula_dir});
     defer allocator.free(joined);
     return canonicalizeLexical(allocator, joined);
 }
@@ -471,23 +455,27 @@ fn finalPathFromHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
     return canonicalizeLexical(allocator, stripped);
 }
 
+fn resolveCurrentUserSid(out_sid: *[68]u8) bool {
+    var token: ?win.HANDLE = null;
+    if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &token) == 0 or token == null) return false;
+    defer _ = win.CloseHandle(token.?);
+    var buf: [256]u8 = undefined;
+    var needed: u32 = 0;
+    if (win.GetTokenInformation(token.?, win.TokenUser, &buf, buf.len, &needed) == 0 or needed < @sizeOf(win.TOKEN_USER))
+        return false;
+    const user: *const win.TOKEN_USER = @ptrCast(@alignCast(&buf));
+    const sid = user.User.Sid orelse return false;
+    if (win.IsValidSid(sid) == 0) return false;
+    return win.CopySid(out_sid.len, out_sid, sid) != 0;
+}
+
 fn resolveTrustedOwnerSid(out_sid: *[68]u8) bool {
     var system_sid: [68]u8 = undefined;
     var system_size: u32 = system_sid.len;
     if (win.CreateWellKnownSid(win.WinLocalSystemSid, null, &system_sid, &system_size) != 0) {
-        var token: ?win.HANDLE = null;
-        if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &token) != 0 and token != null) {
-            defer _ = win.CloseHandle(token.?);
-            var buf: [256]u8 = undefined;
-            var needed: u32 = 0;
-            if (win.GetTokenInformation(token.?, win.TokenUser, &buf, buf.len, &needed) != 0 and needed >= @sizeOf(win.TOKEN_USER)) {
-                const user: *const win.TOKEN_USER = @ptrCast(@alignCast(&buf));
-                if (user.User.Sid) |sid| {
-                    if (win.EqualSid(sid, &system_sid) != 0) {
-                        return win.CopySid(out_sid.len, out_sid, &system_sid) != 0;
-                    }
-                }
-            }
+        var current_user_sid: [68]u8 = undefined;
+        if (resolveCurrentUserSid(&current_user_sid) and win.EqualSid(&current_user_sid, &system_sid) != 0) {
+            return win.CopySid(out_sid.len, out_sid, &system_sid) != 0;
         }
     }
     var admin_size: u32 = out_sid.len;
@@ -497,19 +485,17 @@ fn resolveTrustedOwnerSid(out_sid: *[68]u8) bool {
 const ProtectedDirAcl = struct {
     admin_sid: [68]u8 = undefined,
     system_sid: [68]u8 = undefined,
-    users_sid: [68]u8 = undefined,
+    user_sid: [68]u8 = undefined,
     owner_sid: [68]u8 = undefined,
     dacl: ?*win.ACL = null,
     sd: win.SECURITY_DESCRIPTOR = std.mem.zeroes(win.SECURITY_DESCRIPTOR),
     sa: win.SECURITY_ATTRIBUTES = std.mem.zeroes(win.SECURITY_ATTRIBUTES),
 
-    fn init(self: *ProtectedDirAcl, allow_users_read: bool) bool {
+    fn init(self: *ProtectedDirAcl, allow_current_user_read: bool) bool {
         var admin_size: u32 = self.admin_sid.len;
         var system_size: u32 = self.system_sid.len;
-        var users_size: u32 = self.users_sid.len;
         if (win.CreateWellKnownSid(win.WinBuiltinAdministratorsSid, null, &self.admin_sid, &admin_size) == 0) return false;
         if (win.CreateWellKnownSid(win.WinLocalSystemSid, null, &self.system_sid, &system_size) == 0) return false;
-        if (allow_users_read and win.CreateWellKnownSid(win.WinBuiltinUsersSid, null, &self.users_sid, &users_size) == 0) return false;
         if (!resolveTrustedOwnerSid(&self.owner_sid)) return false;
 
         var ea: [3]win.EXPLICIT_ACCESS_W = std.mem.zeroes([3]win.EXPLICIT_ACCESS_W);
@@ -538,20 +524,23 @@ const ProtectedDirAcl = struct {
             },
         };
         var count: u32 = 2;
-        if (allow_users_read) {
-            ea[2] = .{
-                .grfAccessPermissions = win.FILE_GENERIC_READ | win.FILE_GENERIC_EXECUTE,
-                .grfAccessMode = win.GRANT_ACCESS,
-                .grfInheritance = win.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-                .Trustee = .{
-                    .pMultipleTrustee = null,
-                    .MultipleTrusteeOperation = 0,
-                    .TrusteeForm = win.TRUSTEE_IS_SID,
-                    .TrusteeType = win.TRUSTEE_IS_WELL_KNOWN_GROUP,
-                    .ptstrName = &self.users_sid,
-                },
-            };
-            count = 3;
+        if (allow_current_user_read) {
+            if (!resolveCurrentUserSid(&self.user_sid)) return false;
+            if (!isTrustedAdminOrSystemSid(&self.user_sid)) {
+                ea[2] = .{
+                    .grfAccessPermissions = win.FILE_GENERIC_READ | win.FILE_GENERIC_EXECUTE,
+                    .grfAccessMode = win.GRANT_ACCESS,
+                    .grfInheritance = win.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                    .Trustee = .{
+                        .pMultipleTrustee = null,
+                        .MultipleTrusteeOperation = 0,
+                        .TrusteeForm = win.TRUSTEE_IS_SID,
+                        .TrusteeType = win.TRUSTEE_IS_USER,
+                        .ptstrName = &self.user_sid,
+                    },
+                };
+                count = 3;
+            }
         }
         if (win.SetEntriesInAclW(count, &ea, null, &self.dacl) != 0 or self.dacl == null) return false;
         if (win.InitializeSecurityDescriptor(&self.sd, win.SECURITY_DESCRIPTOR_REVISION) == 0) return false;
@@ -574,7 +563,7 @@ const ProtectedDirAcl = struct {
     }
 };
 
-fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, allow_users_read: bool) ![]u8 {
+fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, allow_current_user_read: bool) ![]u8 {
     const lexical = try canonicalizeLexical(allocator, dir_path);
     errdefer allocator.free(lexical);
     if (builtin.os.tag != .windows) return lexical;
@@ -644,32 +633,37 @@ fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, 
         win.GENERIC_WRITE |
         win.GENERIC_ALL;
 
-    var users_sid: [68]u8 = undefined;
-    var users_size: u32 = users_sid.len;
-    const have_users_sid = win.CreateWellKnownSid(win.WinBuiltinUsersSid, null, &users_sid, &users_size) != 0;
+    var current_user_sid: [68]u8 = undefined;
+    const have_user_sid = if (allow_current_user_read) resolveCurrentUserSid(&current_user_sid) else false;
+    var has_admin_allow = false;
 
     var i: u32 = 0;
     while (i < acl_info.AceCount) : (i += 1) {
         var ace_ptr: ?*anyopaque = null;
         if (win.GetAce(acl, i, &ace_ptr) == 0 or ace_ptr == null) return error.UntrustedRuntimeAcl;
         const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
-        if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) continue;
+        if (isDenyAceType(header.AceType)) continue;
+        if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) return error.UntrustedRuntimeAcl;
         const allowed: *const win.ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(ace_ptr.?));
         const sid_ptr: *anyopaque = @ptrCast(@constCast(&allowed.SidStart));
-        if (isTrustedAdminOrSystemSid(sid_ptr)) continue;
-        if (!allow_users_read) {
+        if (isTrustedAdminOrSystemSid(sid_ptr)) {
+            has_admin_allow = true;
+            continue;
+        }
+        if (!allow_current_user_read) {
             // Strict Admin/SYSTEM-only directory: reject ANY non-admin allow ACE (including read).
             return error.UntrustedRuntimeAcl;
         }
-        // Admin-write, Users-read directory: reject any write ACE for non-admins and any non-Users allow ACE.
+        // Admin-write, current-user-read directory: reject any write ACE and any other user/group SID (including BUILTIN\Users).
         if ((allowed.Mask & write_mask) != 0) return error.UntrustedRuntimeAcl;
-        if (!have_users_sid or win.EqualSid(sid_ptr, &users_sid) == 0) return error.UntrustedRuntimeAcl;
+        if (!have_user_sid or win.EqualSid(sid_ptr, &current_user_sid) == 0) return error.UntrustedRuntimeAcl;
     }
+    if (!has_admin_allow) return error.UntrustedRuntimeAcl;
 
     return lexical;
 }
 
-fn createOrVerifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, allow_users_read: bool) ![]u8 {
+fn createOrVerifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, allow_current_user_read: bool) ![]u8 {
     const lexical = try canonicalizeLexical(allocator, dir_path);
     errdefer allocator.free(lexical);
     if (builtin.os.tag != .windows) {
@@ -680,7 +674,7 @@ fn createOrVerifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []co
     try verifyNoReparseAncestors(allocator, lexical);
 
     var sec = ProtectedDirAcl{};
-    if (!sec.init(allow_users_read)) return error.UntrustedRuntimeAcl;
+    if (!sec.init(allow_current_user_read)) return error.UntrustedRuntimeAcl;
     defer sec.deinit();
 
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
@@ -722,9 +716,23 @@ fn createOrVerifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []co
         if (set_status != 0) return error.UntrustedRuntimeAcl;
     }
 
-    const verified = try verifyProtectedDirectory(allocator, lexical, allow_users_read);
+    const verified = try verifyProtectedDirectory(allocator, lexical, allow_current_user_read);
     allocator.free(lexical);
     return verified;
+}
+
+fn shouldVerifyProtectedParent(allocator: std.mem.Allocator, parent: []const u8) !bool {
+    if (builtin.os.tag != .windows) return false;
+    const parent_wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, parent);
+    defer allocator.free(parent_wide);
+    if (win.GetFileAttributesW(parent_wide.ptr) == win.INVALID_FILE_ATTRIBUTES) return true;
+    const base_name = std.fs.path.basename(parent);
+    if (std.ascii.eqlIgnoreCase(base_name, "Merula")) return true;
+    if (defaultProgramDataMerulaDir(allocator)) |pd_merula| {
+        defer allocator.free(pd_merula);
+        if (std.ascii.eqlIgnoreCase(parent, pd_merula)) return true;
+    } else |_| {}
+    return false;
 }
 
 /// Verifies that an existing directory is owned by Administrators/SYSTEM, has
@@ -735,67 +743,64 @@ pub fn verifyAdminOnlyDirectory(allocator: std.mem.Allocator, dir_path: []const 
 }
 
 /// Provisions (if absent) and verifies an Administrator/SYSTEM-only directory.
-/// When creating `%ProgramData%\Merula\Runtime`, ensures `%ProgramData%\Merula`
-/// exists with Admin-write / Users-read protected ACLs so sibling `WebRuntime`
-/// remains traversable by de-elevated `web_host.zig` without allowing user writes.
+/// When creating or verifying under `...\Merula\Runtime`, also verifies the
+/// `Merula` parent directory (even if it already exists) with Admin-write /
+/// current-user-read protected ACLs so a pre-created user-writable parent
+/// fails closed.
 pub fn ensureAdminOnlyDirectory(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
     const lexical = try canonicalizeLexical(allocator, dir_path);
     defer allocator.free(lexical);
     if (parentDirWindows(lexical)) |parent| {
-        if (parent.len > 3) {
-            const parent_wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, parent);
-            defer allocator.free(parent_wide);
-            if (builtin.os.tag == .windows and win.GetFileAttributesW(parent_wide.ptr) == win.INVALID_FILE_ATTRIBUTES) {
-                const parent_verified = try createOrVerifyProtectedDirectory(allocator, parent, true);
-                allocator.free(parent_verified);
-            }
+        if (parent.len > 3 and try shouldVerifyProtectedParent(allocator, parent)) {
+            const parent_verified = try createOrVerifyProtectedDirectory(allocator, parent, true);
+            allocator.free(parent_verified);
         }
     }
     return createOrVerifyProtectedDirectory(allocator, lexical, false);
 }
 
-/// Provisions (if absent) and verifies an Admin-write, Users-read-only directory
-/// (`%ProgramData%\Merula\WebRuntime`) for publishing least-privilege web tokens.
+/// Provisions (if absent) and verifies an Admin-write, current-user-read-only
+/// directory (`%ProgramData%\Merula\WebRuntime`) for publishing least-privilege
+/// web tokens without exposing them to other local users.
 pub fn ensureAdminWriteUserReadDirectory(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
     const lexical = try canonicalizeLexical(allocator, dir_path);
     defer allocator.free(lexical);
     if (parentDirWindows(lexical)) |parent| {
-        if (parent.len > 3) {
-            const parent_wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, parent);
-            defer allocator.free(parent_wide);
-            if (builtin.os.tag == .windows and win.GetFileAttributesW(parent_wide.ptr) == win.INVALID_FILE_ATTRIBUTES) {
-                const parent_verified = try createOrVerifyProtectedDirectory(allocator, parent, true);
-                allocator.free(parent_verified);
-            }
+        if (parent.len > 3 and try shouldVerifyProtectedParent(allocator, parent)) {
+            const parent_verified = try createOrVerifyProtectedDirectory(allocator, parent, true);
+            allocator.free(parent_verified);
         }
     }
     return createOrVerifyProtectedDirectory(allocator, lexical, true);
 }
 
 /// Resolves the elevated runtime home directory.
-/// - If `requested_home` is supplied and already passes `verifyAdminOnlyDirectory`
-///   (Administrator-owned, protected SYSTEM/Administrators-only DACL, no reparse
-///   points), uses it and ensures its `sessions` subdirectory is also Admin-only.
-/// - Otherwise ignores unverified `--home` overrides and resolves/provisions
+/// - If `requested_home` is supplied:
+///   - When it lexically matches `%ProgramData%\Merula\Runtime`, provisions and
+///     verifies it (and its `sessions` subdirectory) as Admin-only.
+///   - Otherwise requires it to already pass `verifyAdminOnlyDirectory`
+///     (Administrator-owned, protected SYSTEM/Administrators-only DACL, no
+///     reparse points) and fails closed if verification fails — never silently
+///     redirecting an invalid `--home` override to production `%ProgramData%`.
+/// - When `requested_home` is null, provisions and verifies
 ///   `%ProgramData%\Merula\Runtime` and `%ProgramData%\Merula\Runtime\sessions`.
-/// - Fails closed if `%ProgramData%\Merula\Runtime` is a reparse point or has a
-///   permissive DACL.
 pub fn resolveElevatedRuntimeHome(allocator: std.mem.Allocator, requested_home: ?[]const u8) ![]u8 {
-    if (requested_home) |candidate| {
-        if (verifyAdminOnlyDirectory(allocator, candidate)) |verified| {
-            errdefer allocator.free(verified);
-            const sessions = try std.fmt.allocPrint(allocator, "{s}\\sessions", .{verified});
-            defer allocator.free(sessions);
-            const verified_sessions = try ensureAdminOnlyDirectory(allocator, sessions);
-            allocator.free(verified_sessions);
-            return verified;
-        } else |_| {
-            // Unverified --home override is ignored when elevated; fall back to
-            // %ProgramData%\Merula\Runtime below.
-        }
-    }
     const default_home = try defaultElevatedRuntimeHome(allocator);
     defer allocator.free(default_home);
+    if (requested_home) |candidate| {
+        const clean_candidate = try canonicalizeLexical(allocator, candidate);
+        defer allocator.free(clean_candidate);
+        const verified = if (std.ascii.eqlIgnoreCase(clean_candidate, default_home))
+            try ensureAdminOnlyDirectory(allocator, default_home)
+        else
+            try verifyAdminOnlyDirectory(allocator, clean_candidate);
+        errdefer allocator.free(verified);
+        const sessions = try std.fmt.allocPrint(allocator, "{s}\\sessions", .{verified});
+        defer allocator.free(sessions);
+        const verified_sessions = try ensureAdminOnlyDirectory(allocator, sessions);
+        allocator.free(verified_sessions);
+        return verified;
+    }
     const verified = try ensureAdminOnlyDirectory(allocator, default_home);
     errdefer allocator.free(verified);
     const sessions = try std.fmt.allocPrint(allocator, "{s}\\sessions", .{verified});
@@ -1057,10 +1062,15 @@ pub const win = struct {
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const AclSizeInformation: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x1;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x6;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0xA;
+    const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xC;
     const INHERIT_ONLY_ACE: u8 = 0x08;
     const GRANT_ACCESS: u32 = 1;
     const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
     const TRUSTEE_IS_SID: u32 = 0;
+    const TRUSTEE_IS_USER: u32 = 1;
     const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
 
     const FILE_WRITE_DATA: u32 = 0x0002;
@@ -1427,13 +1437,25 @@ test "ensureAdminOnlyDirectory enforces protected Admin/SYSTEM-only DACL and rej
     try runIcaclsForTest(alloc, &.{ "icacls.exe", verified, "/grant", "*S-1-5-32-545:(OI)(CI)R", "/Q" });
     try std.testing.expectError(error.UntrustedRuntimeAcl, verifyAdminOnlyDirectory(alloc, verified));
 
-    // WebRuntime allows Users Read & Execute but rejects Users write.
+    // WebRuntime allows current-user Read & Execute but rejects BUILTIN\Users read and any non-admin write.
     const web_dir = try std.fmt.allocPrint(alloc, "{s}\\Merula\\WebRuntime", .{base_path});
     defer alloc.free(web_dir);
     const verified_web = try ensureAdminWriteUserReadDirectory(alloc, web_dir);
     defer alloc.free(verified_web);
-    try runIcaclsForTest(alloc, &.{ "icacls.exe", verified_web, "/grant", "*S-1-5-32-545:(OI)(CI)W", "/Q" });
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", verified_web, "/grant", "*S-1-5-32-545:(OI)(CI)R", "/Q" });
     try std.testing.expectError(error.UntrustedRuntimeAcl, verifyProtectedDirectory(alloc, verified_web, true));
+
+    // Pre-existing permissive Merula parent directory must fail closed (not be skipped).
+    const bad_parent_base = try std.fmt.allocPrint(alloc, "{s}\\bad-parent\\Merula", .{base_path});
+    defer alloc.free(bad_parent_base);
+    try std.fs.cwd().makePath(bad_parent_base);
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", bad_parent_base, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" });
+    const bad_runtime = try std.fmt.allocPrint(alloc, "{s}\\Runtime", .{bad_parent_base});
+    defer alloc.free(bad_runtime);
+    try std.testing.expectError(error.UntrustedRuntimeAcl, ensureAdminOnlyDirectory(alloc, bad_runtime));
+
+    // resolveElevatedRuntimeHome must fail closed on an unverified --home override.
+    try std.testing.expectError(error.UntrustedRuntimeAcl, resolveElevatedRuntimeHome(alloc, bad_parent_base));
 
     // NTFS directory junction must be rejected by openFileNoReparse and readFileNoReparse.
     try tmp.dir.makePath("real-target");

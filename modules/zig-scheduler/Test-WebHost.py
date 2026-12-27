@@ -2639,6 +2639,101 @@ def main():
             finally:
                 host.terminate()
                 host.wait(timeout=5)
+        # Non-elevated web-host without --home must fall back to %LOCALAPPDATA%\Merula\web-runtime.json
+        # when %ProgramData%\Merula\WebRuntime\web-runtime.json is absent.
+        with tempfile.TemporaryDirectory() as no_home_tmp:
+            no_home_base = Path(no_home_tmp)
+            fake_local = no_home_base / "local"
+            fake_pd = no_home_base / "pd"
+            (fake_local / "Merula").mkdir(parents=True)
+            fake_pd.mkdir(parents=True)
+            no_home_tokens = []
+
+            class FallbackTokenHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length:
+                        self.rfile.read(length)
+                    no_home_tokens.append(self.headers.get("Authorization", ""))
+                    payload = json.dumps(
+                        {
+                            "scheduler": "zig",
+                            "sessionState": "idle",
+                            "activePlayback": None,
+                            "activeConfigurationRevision": None,
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            fb_backend = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0), FallbackTokenHandler
+            )
+            fb_thread = threading.Thread(target=fb_backend.serve_forever, daemon=True)
+            fb_thread.start()
+            with socket.socket() as no_home_sock:
+                no_home_sock.bind(("127.0.0.1", 0))
+                no_home_port = no_home_sock.getsockname()[1]
+            no_home_env = dict(
+                os.environ, LOCALAPPDATA=str(fake_local), PROGRAMDATA=str(fake_pd)
+            )
+            try:
+                (fake_local / "Merula" / "web-runtime.json").write_text(
+                    json.dumps(
+                        {
+                            "scheduler": "zig",
+                            "port": fb_backend.server_address[1],
+                            "token": "non-elevated-web-token",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with subprocess.Popen(
+                    [
+                        args.scheduler,
+                        "web-host",
+                        "--root",
+                        str(root),
+                        "--fsa-config",
+                        str(ini),
+                        "--port",
+                        str(no_home_port),
+                    ],
+                    env=no_home_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                ) as no_home_host:
+                    try:
+                        for _ in range(60):
+                            try:
+                                conn = http.client.HTTPConnection(
+                                    "127.0.0.1", no_home_port, timeout=2
+                                )
+                                conn.request("GET", "/api/web/status")
+                                resp = conn.getresponse()
+                                body = resp.read()
+                                conn.close()
+                                assert resp.status == 200, (resp.status, body)
+                                break
+                            except OSError:
+                                time.sleep(0.05)
+                        assert no_home_tokens == ["Bearer non-elevated-web-token"], (
+                            no_home_tokens
+                        )
+                        checks.append("web-host-no-home-discovers-user-web-runtime")
+                    finally:
+                        no_home_host.terminate()
+                        no_home_host.wait(timeout=5)
+            finally:
+                fb_backend.shutdown()
+                fb_backend.server_close()
+                fb_thread.join(timeout=2.0)
         # No persistent orphan when its FSA owner exits (uses a harmless child).
         owner = subprocess.Popen(["python", "-c", "import time; time.sleep(30)"])
         try:

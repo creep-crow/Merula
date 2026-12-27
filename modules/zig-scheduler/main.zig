@@ -54,12 +54,9 @@ fn execute() !void {
         return @import("web_host.zig").serve(args, root, userHome);
     }
     const elevated = module_guard.isProcessElevated();
-    const resolved_home = if (elevated) blk: {
-        const verified = try module_guard.resolveElevatedRuntimeHome(u.a, requested_home);
-        errdefer u.a.free(verified);
-        try module_guard.setVerifiedRuntimeRoot(u.a, verified);
-        break :blk verified;
-    } else blk: {
+    const resolved_home = if (elevated)
+        try module_guard.resolveElevatedRuntimeHome(u.a, requested_home)
+    else blk: {
         if (requested_home) |override| break :blk try u.a.dupe(u8, override);
         const local = try std.process.getEnvVarOwned(u.a, "LOCALAPPDATA");
         defer u.a.free(local);

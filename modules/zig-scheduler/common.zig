@@ -49,9 +49,7 @@ pub fn json(value: anytype) ![]u8 {
     return std.json.stringifyAlloc(a, value, .{});
 }
 fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []const u8, comptime durable: bool) !void {
-    const owned_root: ?[]u8 = if (verified_root == null) try module_guard.verifiedRuntimeRootAlloc(a) else null;
-    defer if (owned_root) |root| a.free(root);
-    const effective_root: ?[]const u8 = verified_root orelse owned_root;
+    const effective_root: ?[]const u8 = verified_root;
     if (std.fs.path.dirname(path)) |parent| {
         if (module_guard.isWindowsDriveAbsolute(parent)) {
             const clean_parent = try module_guard.ensureDirNoReparse(a, parent, effective_root);
@@ -111,6 +109,9 @@ fn writeAtomic(path: []const u8, bytes: []const u8, comptime durable: bool) !voi
 }
 pub fn write(path: []const u8, bytes: []const u8) !void {
     try writeAtomic(path, bytes, true);
+}
+pub fn writeUnderRoot(verified_root: []const u8, path: []const u8, bytes: []const u8) !void {
+    try writeAtomicUnderRoot(verified_root, path, bytes, true);
 }
 pub fn writeJson(path: []const u8, value: anytype) !void {
     const bytes = try json(value);
@@ -243,7 +244,7 @@ pub fn quote(args: []const []const u8) ![]u8 {
     }
     return text.toOwnedSlice();
 }
-pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
+pub fn spawnLogUnderRoot(args: []const []const u8, log: ?[]const u8, required_root: ?[]const u8) !Process {
     const command = try quote(args);
     defer a.free(command);
     const w = try wide(command);
@@ -256,8 +257,6 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
     attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
     attrs.bInheritHandle = 1;
     const file: c.HANDLE = if (log) |log_path| blk: {
-        const required_root = try module_guard.verifiedRuntimeRootAlloc(a);
-        defer if (required_root) |root| a.free(root);
         if (std.fs.path.dirname(log_path)) |parent| {
             if (module_guard.isWindowsDriveAbsolute(parent)) {
                 const clean_parent = try module_guard.ensureDirNoReparse(a, parent, required_root);
@@ -315,6 +314,9 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
     _ = c.CloseHandle(info.hThread);
     return .{ .handle = info.hProcess, .pid = info.dwProcessId };
 }
+pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
+    return spawnLogUnderRoot(args, log, null);
+}
 pub fn spawn(args: []const []const u8) !Process {
     return spawnLog(args, null);
 }
@@ -368,19 +370,24 @@ pub fn done(child: *Process) !?u32 {
     return code;
 }
 pub fn run(args: []const []const u8) ![]u8 {
-    const tmpDir = if (module_guard.isProcessElevated()) blk: {
-        if (try module_guard.verifiedRuntimeRootAlloc(a)) |verified| break :blk verified;
-        break :blk try module_guard.resolveElevatedRuntimeHome(a, null);
-    } else try std.process.getEnvVarOwned(a, "TEMP");
+    const elevated = module_guard.isProcessElevated();
+    const tmpDir = if (elevated)
+        try module_guard.resolveElevatedRuntimeHome(a, null)
+    else
+        try std.process.getEnvVarOwned(a, "TEMP");
     defer a.free(tmpDir);
     var nonce: [16]u8 = undefined;
     std.crypto.random.bytes(&nonce);
     const path = try fmt("{s}\\nsp-zig-{s}.log", .{ tmpDir, std.fmt.fmtSliceHexLower(&nonce) });
     defer a.free(path);
-    var child = try spawnLog(args, path);
-    defer child.close();
-    if (c.WaitForSingleObject(child.handle, 40000) != c.WAIT_OBJECT_0) return error.ChildTimeout;
     defer remove(path);
+    const required_root: ?[]const u8 = if (elevated) tmpDir else null;
+    var child = try spawnLogUnderRoot(args, path, required_root);
+    defer child.close();
+    if (c.WaitForSingleObject(child.handle, 40000) != c.WAIT_OBJECT_0) {
+        child.terminateAndClose(500);
+        return error.ChildTimeout;
+    }
     if ((try done(&child)).? != 0) {
         const failure = read(path) catch null;
         if (failure) |bytes| {

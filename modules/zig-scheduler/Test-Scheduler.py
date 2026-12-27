@@ -1331,9 +1331,16 @@ try {
                 **FLAGS,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            marker = Path(temp) / "Merula/Runtime/hook-status.json"
-            self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
-            self.assertFalse((Path(temp) / "Merula/hook-status.json").exists())
+            if is_windows_elevated():
+                marker = Path(temp) / "Merula/Runtime/hook-status.json"
+                self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
+                self.assertFalse((Path(temp) / "Merula/hook-status.json").exists())
+            else:
+                marker = Path(temp) / "Merula/hook-status.json"
+                self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
+                self.assertFalse(
+                    (Path(temp) / "Merula/Runtime/hook-status.json").exists()
+                )
 
     def test_control_http_persistence_auth_and_single_owner(self):
         with tempfile.TemporaryDirectory(
@@ -2377,7 +2384,9 @@ if(Test-Path -LiteralPath $fault){exit 2}
             env = dict(
                 os.environ, LOCALAPPDATA=str(fake_local), PROGRAMDATA=str(fake_pd)
             )
-            host = subprocess.Popen(
+            # Passing an unverified --home when elevated must fail closed and never
+            # silently redirect to production %ProgramData%\Merula\Runtime.
+            rejected_home = subprocess.run(
                 [
                     str(EXE),
                     "serve",
@@ -2385,6 +2394,29 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     str(ROOT),
                     "--home",
                     str(unverified_home),
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                **FLAGS,
+            )
+            self.assertNotEqual(rejected_home.returncode, 0)
+            self.assertEqual(list(unverified_home.iterdir()), [])
+            self.assertFalse((fake_pd / "Merula" / "Runtime").exists())
+
+            # Default elevated launch without --home provisions %ProgramData%\Merula\Runtime
+            # and %ProgramData%\Merula\WebRuntime without writing to %LOCALAPPDATA%.
+            host = subprocess.Popen(
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
                     "--port",
                     "0",
                     "--python",

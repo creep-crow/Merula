@@ -109,7 +109,7 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
+const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
@@ -682,7 +682,7 @@ const BackendStatus = struct {
     active_revision: ?[]const u8 = null,
     active_playback: ?std.json.Parsed(playback.Config) = null,
     fn query(ctx: Context) BackendStatus {
-        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "status", .{}) catch return .{};
+        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch return .{};
         defer a.free(reply);
         var observed = u.parse(reply) catch return .{};
         if (!std.mem.eql(u8, u.string(u.field(observed.value, "sessionState")) catch "", "running")) {
@@ -708,7 +708,7 @@ const LiveReloadResult = struct {
     pending_live: bool = false,
     apply_state: []const u8 = "next-session",
     fn request(ctx: Context, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
-        const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
+        const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
             .playback = next_playback,
             .revision = new_rev,
             .preserveConvolution = preserve_convolution,
@@ -1000,7 +1000,7 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
             .expected = "0..(channelCount-1)",
         });
     }
-    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "test-signal-start", .{
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-start", .{
         .waveform = wf.toName(),
         .channel = parsed.value.channel,
         .frequencyHz = parsed.value.frequencyHz,
@@ -1026,7 +1026,7 @@ fn sendInactiveTestSignal(stream: std.net.Stream) !void {
     });
 }
 fn sessionConfirmedAbsent(ctx: Context) bool {
-    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "status", .{}) catch |err| {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch |err| {
         return err == error.FileNotFound;
     };
     defer a.free(reply);
@@ -1037,7 +1037,7 @@ fn sessionConfirmedAbsent(ctx: Context) bool {
     return !std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting");
 }
 fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
-    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "test-signal-stop", .{}) catch |err| {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-stop", .{}) catch |err| {
         if (err == error.FileNotFound or sessionConfirmedAbsent(ctx)) {
             return sendInactiveTestSignal(stream);
         }
@@ -1047,7 +1047,7 @@ fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
-    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "test-signal-status", .{}) catch |err| {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-status", .{}) catch |err| {
         if (err == error.FileNotFound) {
             return sendInactiveTestSignal(stream);
         }
@@ -1394,7 +1394,7 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer a.free(endpoint);
     const message = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&snapshot.status, 0));
     defer a.free(message);
-    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
@@ -1709,12 +1709,14 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const backend_runtime_dir = if (explicit_home)
         try a.dupe(u8, home)
     else
-        try module_guard.defaultWebRuntimeDir(a);
+        module_guard.defaultWebRuntimeDir(a) catch try a.dupe(u8, home);
     defer a.free(backend_runtime_dir);
+    const fallback_web_dir: ?[]const u8 = if (explicit_home or std.ascii.eqlIgnoreCase(backend_runtime_dir, home)) null else home;
     const ctx = Context{
         .root = root,
         .home = home,
         .backend_runtime_dir = backend_runtime_dir,
+        .fallback_web_dir = fallback_web_dir,
         .allow_runtime_fallback = explicit_home,
         .ini = ini,
         .port = port,

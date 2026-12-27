@@ -36,7 +36,8 @@ pub fn ensure(args: []const []const u8, root: []const u8, home: []const u8) !voi
     defer a.free(exe);
     const log = try u.join(&.{ home, "backend.log" });
     defer a.free(log);
-    var child = try u.spawnLog(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", u.option(args, "--python") orelse "python.exe" }, log);
+    const required_root: ?[]const u8 = if (module_guard.isProcessElevated()) home else null;
+    var child = try u.spawnLogUnderRoot(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", u.option(args, "--python") orelse "python.exe" }, log, required_root);
     defer child.close();
     const deadline = c.GetTickCount64() + 10000;
     while (c.GetTickCount64() < deadline) {
@@ -193,8 +194,7 @@ fn retireOrphan(root: []const u8, home: []const u8) !bool {
 fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const fn () anyerror!u32) !bool {
     const lock_path = try u.join(&.{ home, "owner.lock" });
     defer a.free(lock_path);
-    const required_root = try module_guard.verifiedRuntimeRootAlloc(a);
-    defer if (required_root) |rt| a.free(rt);
+    const required_root: ?[]const u8 = if (module_guard.isProcessElevated()) home else null;
     const lock = module_guard.openFileNoReparse(
         a,
         lock_path,
@@ -213,7 +213,11 @@ fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const f
     if (!try orphan.proveWithAudio(root, home, session.value, audio_pid)) return false;
     try session.value.object.put("state", .{ .string = "stopped" });
     try session.value.object.put("error", .null);
-    try u.writeJson(path, session.value);
+    if (required_root) |rt| {
+        try u.writeJsonUnderRoot(rt, path, session.value);
+    } else {
+        try u.writeJson(path, session.value);
+    }
     return true;
 }
 fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
@@ -448,7 +452,6 @@ test "orphan retirement ignores replacement runtime and requires dead session pr
 
 test "start with omitted module paths confines paths under root and reports raw-bytes playbackRevision" {
     const SocketIO = @import("socket_io.zig").SocketIO;
-    const module_guard = @import("module_guard.zig");
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const root = try temp.dir.realpathAlloc(a, ".");

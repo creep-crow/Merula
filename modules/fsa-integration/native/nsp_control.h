@@ -300,6 +300,64 @@ static int nsp_map_status_response(const char *body,size_t body_len,uint64_t now
     if(observed_code==NSP_BUSY && (!strcmp(state,"starting") || !strcmp(state,"stopping")))return NSP_BUSY;
     return NSP_UNKNOWN;
 }
+static int nsp_parse_hook_status_ini(const char *text,int *code_out,uint64_t *checked_out,char *request_id_out,size_t request_id_cap) {
+    if(!text || !code_out || !checked_out || !request_id_out || request_id_cap<2)return 0;
+    int in_nsp=0,have_code=0,have_checked=0,have_req=0;
+    const char *p=text;
+    if((unsigned char)p[0]==0xEF && (unsigned char)p[1]==0xBB && (unsigned char)p[2]==0xBF)p+=3;
+    while(*p){
+        const char *line_end=p;
+        while(*line_end && *line_end!='\r' && *line_end!='\n')line_end++;
+        const char *s=p;
+        const char *e=line_end;
+        while(s<e && (*s==' ' || *s=='\t'))s++;
+        while(e>s && (e[-1]==' ' || e[-1]=='\t'))e--;
+        if(s<e && *s=='[' && e[-1]==']'){
+            in_nsp=nsp_ascii_ieql(s+1,(size_t)((e-1)-(s+1)),"NSP");
+        } else if(in_nsp && s<e && *s!=';' && *s!='#'){
+            const char *eq=(const char *)memchr(s,'=',(size_t)(e-s));
+            if(eq && eq>s){
+                const char *k_end=eq;
+                while(k_end>s && (k_end[-1]==' ' || k_end[-1]=='\t'))k_end--;
+                const char *v=eq+1;
+                while(v<e && (*v==' ' || *v=='\t'))v++;
+                size_t klen=(size_t)(k_end-s);
+                size_t vlen=(size_t)(e-v);
+                if(nsp_ascii_ieql(s,klen,"Code") && vlen>0){
+                    uint64_t val=0;
+                    int ok=1;
+                    for(size_t i=0;i<vlen;i++){
+                        if(v[i]<'0' || v[i]>'9'){ok=0;break;}
+                        val=val*10ULL+(uint64_t)(v[i]-'0');
+                        if(val>255ULL){ok=0;break;}
+                    }
+                    if(!ok)return 0;
+                    *code_out=(int)val;
+                    have_code=1;
+                } else if(nsp_ascii_ieql(s,klen,"CheckedAt") && vlen>0){
+                    uint64_t val=0;
+                    int ok=1;
+                    for(size_t i=0;i<vlen;i++){
+                        if(v[i]<'0' || v[i]>'9'){ok=0;break;}
+                        uint64_t digit=(uint64_t)(v[i]-'0');
+                        if(val>(UINT64_MAX-digit)/10ULL){ok=0;break;}
+                        val=val*10ULL+digit;
+                    }
+                    if(!ok)return 0;
+                    *checked_out=val;
+                    have_checked=1;
+                } else if(nsp_ascii_ieql(s,klen,"RequestId") && vlen>0 && vlen<request_id_cap){
+                    memcpy(request_id_out,v,vlen);
+                    request_id_out[vlen]=0;
+                    have_req=1;
+                }
+            }
+        }
+        p=line_end;
+        while(*p=='\r' || *p=='\n')p++;
+    }
+    return have_code && have_checked && have_req;
+}
 static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
     if(has_pending)return NSP_UNKNOWN;
     if(!locked && !marker_exists)return NSP_STOPPED;
@@ -340,11 +398,66 @@ static int nsp_program(wchar_t *program) {
     DWORD length=GetFullPathNameW(relative,MAX_PATH,program,NULL);
     return length>0 && length<MAX_PATH && !wcschr(program,L'"');
 }
+static int nsp_process_is_elevated(void) {
+    HANDLE token=NULL;
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token) || !token)return 1;
+    TOKEN_ELEVATION elev;
+    memset(&elev,0,sizeof(elev));
+    DWORD size=0;
+    BOOL ok=GetTokenInformation(token,TokenElevation,&elev,sizeof(elev),&size);
+    CloseHandle(token);
+    if(!ok)return 1;
+    return elev.TokenIsElevated!=0;
+}
+static int nsp_verify_no_reparse_ancestors(const wchar_t *path) {
+    if(!path || !path[0])return 0;
+    wchar_t probe[MAX_PATH];
+    size_t len=wcslen(path);
+    if(len==0 || len>=MAX_PATH)return 0;
+    memcpy(probe,path,(len+1)*sizeof(wchar_t));
+    while(len>3){
+        DWORD attrs=GetFileAttributesW(probe);
+        if(attrs!=INVALID_FILE_ATTRIBUTES){
+            if(attrs&FILE_ATTRIBUTE_REPARSE_POINT)return 0;
+        } else {
+            DWORD err=GetLastError();
+            if(err!=ERROR_FILE_NOT_FOUND && err!=ERROR_PATH_NOT_FOUND)return 0;
+        }
+        while(len>3 && probe[len-1]!=L'\\' && probe[len-1]!=L'/')len--;
+        while(len>3 && (probe[len-1]==L'\\' || probe[len-1]==L'/'))len--;
+        probe[len]=0;
+    }
+    return 1;
+}
+static int nsp_read_file_no_reparse(const wchar_t *path,char *buf,size_t buf_cap,DWORD *bytes_read_out) {
+    if(!path || !buf || buf_cap<2 || !bytes_read_out)return 0;
+    if(!nsp_verify_no_reparse_ancestors(path))return 0;
+    HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if(file==INVALID_HANDLE_VALUE)return 0;
+    BY_HANDLE_FILE_INFORMATION file_info;
+    if(!GetFileInformationByHandle(file,&file_info) || (file_info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))){
+        CloseHandle(file);
+        return 0;
+    }
+    DWORD bytes_read=0;
+    BOOL read_ok=ReadFile(file,buf,(DWORD)(buf_cap-1u),&bytes_read,NULL);
+    CloseHandle(file);
+    if(!read_ok || bytes_read==0 || (size_t)bytes_read>=buf_cap-1u)return 0;
+    buf[bytes_read]=0;
+    *bytes_read_out=bytes_read;
+    return 1;
+}
 static int nsp_runtime_dir(wchar_t *out,size_t cap) {
-    wchar_t program_data[MAX_PATH];
-    DWORD env_len=GetEnvironmentVariableW(L"PROGRAMDATA",program_data,MAX_PATH);
+    wchar_t base[MAX_PATH];
+    if(nsp_process_is_elevated()){
+        DWORD env_len=GetEnvironmentVariableW(L"PROGRAMDATA",base,MAX_PATH);
+        if(env_len==0 || env_len>=MAX_PATH)return 0;
+        int path_len=swprintf(out,cap,L"%ls\\Merula\\Runtime",base);
+        return path_len>0 && (size_t)path_len<cap;
+    }
+    DWORD env_len=GetEnvironmentVariableW(L"LOCALAPPDATA",base,MAX_PATH);
     if(env_len==0 || env_len>=MAX_PATH)return 0;
-    int path_len=swprintf(out,cap,L"%ls\\Merula\\Runtime",program_data);
+    int path_len=swprintf(out,cap,L"%ls\\Merula",base);
     return path_len>0 && (size_t)path_len<cap;
 }
 static int nsp_runtime_merula_path(const wchar_t *leaf,wchar_t *out,size_t cap) {
@@ -394,6 +507,7 @@ static void nsp_standby_dispatch(void) {
 static int nsp_session_marker_exists(void) {
     wchar_t session_path[MAX_PATH];
     if(!nsp_runtime_merula_path(L"session.json",session_path,MAX_PATH))return 1;
+    if(!nsp_verify_no_reparse_ancestors(session_path))return 1;
     DWORD attrs=GetFileAttributesW(session_path);
     if(attrs==INVALID_FILE_ATTRIBUTES){
         DWORD err=GetLastError();
@@ -424,19 +538,9 @@ typedef struct NSP_TimeVal {
 static int nsp_status_http(void) {
     wchar_t runtime_path[MAX_PATH];
     if(!nsp_runtime_merula_path(L"runtime.json",runtime_path,MAX_PATH))return NSP_UNKNOWN;
-    HANDLE file=CreateFileW(runtime_path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
-    if(file==INVALID_HANDLE_VALUE)return NSP_UNKNOWN;
-    BY_HANDLE_FILE_INFORMATION file_info;
-    if(!GetFileInformationByHandle(file,&file_info) || (file_info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))){
-        CloseHandle(file);
-        return NSP_UNKNOWN;
-    }
     char runtime_buf[4096];
     DWORD bytes_read=0;
-    BOOL read_ok=ReadFile(file,runtime_buf,sizeof(runtime_buf)-1,&bytes_read,NULL);
-    CloseHandle(file);
-    if(!read_ok || bytes_read==0 || bytes_read>=sizeof(runtime_buf)-1)return NSP_UNKNOWN;
-    runtime_buf[bytes_read]=0;
+    if(!nsp_read_file_no_reparse(runtime_path,runtime_buf,sizeof(runtime_buf),&bytes_read))return NSP_UNKNOWN;
     unsigned short port=0;
     char token[256];
     if(!nsp_parse_runtime_json(runtime_buf,&port,token,sizeof(token)))return NSP_UNKNOWN;
@@ -590,10 +694,12 @@ static int nsp_control_process(const wchar_t *action) {
         if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)return NSP_UNKNOWN;
         CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
     }
-    wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80],reply_id[80];
+    wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80];
     if(!nsp_program(program))return 20;
     if(!nsp_runtime_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
-    swprintf(request_id,80,L"%lu-%llu",GetCurrentProcessId(),GetTickCount64());
+    char request_id_utf8[80];
+    snprintf(request_id_utf8,sizeof(request_id_utf8),"%lu-%llu",(unsigned long)GetCurrentProcessId(),(unsigned long long)GetTickCount64());
+    swprintf(request_id,80,L"%hs",request_id_utf8);
     swprintf(command,4096,L"\"%ls\" %ls --owner-pid %lu --endpoint \"%ls\" --request-id %ls",program,action,GetCurrentProcessId(),profiles[0].endpoint,request_id);
     if(!nsp_append_runtime_home(command,4096))return 20;
     if(!wcscmp(action,L"start")){
@@ -615,15 +721,17 @@ static int nsp_control_process(const wchar_t *action) {
     CloseHandle(child.hThread);
     if(wait!=WAIT_OBJECT_0){nsp_pending_control=child.hProcess;return 20;}
     CloseHandle(child.hProcess);
-    DWORD marker_attrs=GetFileAttributesW(marker);
-    if(marker_attrs==INVALID_FILE_ATTRIBUTES || (marker_attrs&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)))return 20;
-    int disk=(int)GetPrivateProfileIntW(L"NSP",L"Code",20,marker);
-    GetPrivateProfileStringW(L"NSP",L"RequestId",L"",reply_id,80,marker);
-    if(wcscmp(request_id,reply_id))return 20;
-    ULONGLONG checked=(ULONGLONG)GetPrivateProfileIntW(L"NSP",L"CheckedAt",0,marker);
+    char marker_buf[2048];
+    DWORD marker_read=0;
+    if(!nsp_read_file_no_reparse(marker,marker_buf,sizeof(marker_buf),&marker_read))return 20;
+    int disk=20;
+    uint64_t checked=0;
+    char reply_id[80];
+    if(!nsp_parse_hook_status_ini(marker_buf,&disk,&checked,reply_id,sizeof(reply_id)))return 20;
+    if(strcmp(request_id_utf8,reply_id))return 20;
     FILETIME ft;GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
-    ULONGLONG seconds=now.QuadPart/10000000ULL-11644473600ULL;
-    if(seconds<checked || seconds-checked>5 || disk!=(int)code)return 20;
+    uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
+    if(seconds<checked || seconds-checked>5ULL || disk!=(int)code)return 20;
     if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic Merula %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
     return (int)code;
 }

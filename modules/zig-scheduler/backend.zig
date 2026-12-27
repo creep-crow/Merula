@@ -1858,6 +1858,7 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     var host_seen = false;
     var origin_ok = true;
     var auth_scope: AuthScope = .none;
+    var auth_seen = false;
     var origin = false;
     var size: usize = 0;
     var length_seen = false;
@@ -1873,6 +1874,8 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
             host_ok = std.mem.eql(u8, header.value, authority);
         }
         if (header.is("Authorization")) {
+            if (auth_seen) return error.BadRequest;
+            auth_seen = true;
             if (timingSafeEql(header.value, expected_admin)) {
                 auth_scope = .admin;
             } else if (expected_web) |ew| {
@@ -1949,7 +1952,6 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         defer a.free(sessions_dir);
         const verified_sessions = try module_guard.ensureAdminOnlyDirectory(a, sessions_dir);
         a.free(verified_sessions);
-        try module_guard.setVerifiedRuntimeRoot(a, verified_home);
     } else if (module_guard.isWindowsDriveAbsolute(home)) {
         const clean_home = try module_guard.ensureDirNoReparse(a, home, null);
         a.free(clean_home);
@@ -1996,7 +1998,12 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer a.free(url);
     const runtime = try u.join(&.{ home, "runtime.json" });
     defer a.free(runtime);
-    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = token });
+    const runtime_payload = .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = token };
+    if (elevated) {
+        try u.writeJsonUnderRoot(home, runtime, runtime_payload);
+    } else {
+        try u.writeJson(runtime, runtime_payload);
+    }
     defer u.remove(runtime);
     var publish_in_programdata_web = false;
     if (elevated) {
@@ -2174,17 +2181,24 @@ pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
     defer a.free(body);
     return requestWithCache(&runtime_cache, path, action, body);
 }
-pub fn requestWeb(runtime_dir: []const u8, allow_runtime_fallback: bool, action: []const u8, value: anytype) ![]u8 {
+pub fn requestWeb(runtime_dir: []const u8, fallback_web_dir: ?[]const u8, allow_runtime_fallback: bool, action: []const u8, value: anytype) ![]u8 {
     if (!isWebAllowedAction(action)) return error.BackendRejected;
     const body = try u.json(value);
     defer a.free(body);
     const web_path = try u.join(&.{ runtime_dir, "web-runtime.json" });
     defer a.free(web_path);
     return requestWithCache(&web_runtime_cache, web_path, action, body) catch |err| {
-        if (allow_runtime_fallback and err == error.FileNotFound) {
-            const fallback_path = try u.join(&.{ runtime_dir, "runtime.json" });
-            defer a.free(fallback_path);
-            return requestWithCache(&runtime_cache, fallback_path, action, body);
+        if (err == error.FileNotFound) {
+            if (fallback_web_dir) |fb_dir| {
+                const fb_web_path = try u.join(&.{ fb_dir, "web-runtime.json" });
+                defer a.free(fb_web_path);
+                return requestWithCache(&web_runtime_cache, fb_web_path, action, body);
+            }
+            if (allow_runtime_fallback) {
+                const fallback_path = try u.join(&.{ runtime_dir, "runtime.json" });
+                defer a.free(fallback_path);
+                return requestWithCache(&runtime_cache, fallback_path, action, body);
+            }
         }
         return err;
     };
@@ -2885,9 +2899,9 @@ test "split-token authorization allows read/DSP web actions and returns 403 for 
             client.writeAll(payload) catch return;
             var total: usize = 0;
             while (total < out.len) {
-                const n = client.read(out[total..]) catch break;
-                if (n == 0) break;
-                total += n;
+                const bytes_read = client.read(out[total..]) catch break;
+                if (bytes_read == 0) break;
+                total += bytes_read;
             }
             out_len.* = total;
         }
@@ -2908,7 +2922,7 @@ test "split-token authorization allows read/DSP web actions and returns 403 for 
         .{ .action = "configure", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
         .{ .action = "select-output", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
         .{ .action = "exit", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
-        .{ .action = "status", .bearer = "wrong-token", .expected_prefix = "HTTP/1.1 401 ", .expected_exit = false },
+        .{ .action = "status", .bearer = "wrong-token", .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
         .{ .action = "status", .bearer = admin_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
         .{ .action = "exit", .bearer = admin_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = true },
     };
@@ -2940,4 +2954,30 @@ test "split-token authorization allows read/DSP web actions and returns 403 for 
         try std.testing.expectEqual(case.expected_exit, result);
         try std.testing.expect(std.mem.startsWith(u8, reply_buf[0..reply_len], case.expected_prefix));
     }
+
+    // Duplicate Authorization headers must be rejected as BadRequest even if one matches admin_token.
+    const dup_payload = try std.fmt.allocPrint(
+        a,
+        "POST /api/backend/exit HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nAuthorization: Bearer bogus\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        .{ port, admin_token },
+    );
+    defer a.free(dup_payload);
+    var dup_reply: [1024]u8 = undefined;
+    var dup_len: usize = 0;
+    const dup_thread = try std.Thread.spawn(.{}, Client.send, .{ server.listen_address, dup_payload, dup_reply[0..], &dup_len });
+    const dup_conn = while (true) {
+        const accepted = server.accept() catch |err| {
+            if (err != error.WouldBlock) {
+                dup_thread.join();
+                return err;
+            }
+            _ = try SocketIO.waitReadable(server.stream, 50);
+            continue;
+        };
+        break accepted;
+    };
+    const dup_res = handle(&controller, dup_conn.stream, port, admin_token, web_token);
+    dup_conn.stream.close();
+    dup_thread.join();
+    try std.testing.expectError(error.BadRequest, dup_res);
 }

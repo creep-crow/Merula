@@ -12,13 +12,10 @@ pub const WriteLock = struct {
 
     pub fn acquire(path: []const u8) !WriteLock {
         const parent = std.fs.path.dirname(path) orelse return error.InvalidConfigPath;
-        const required_root = try module_guard.verifiedRuntimeRootAlloc(u.a);
-        defer if (required_root) |root| u.a.free(root);
         if (module_guard.isWindowsDriveAbsolute(parent)) {
-            const clean = try module_guard.ensureDirNoReparse(u.a, parent, required_root);
+            const clean = try module_guard.ensureDirNoReparse(u.a, parent, null);
             u.a.free(clean);
         } else {
-            if (required_root != null) return error.UntrustedRuntimePath;
             try std.fs.cwd().makePath(parent);
         }
         const name = try u.fmt("{s}.web.lock", .{path});
@@ -28,13 +25,10 @@ pub const WriteLock = struct {
 
     pub fn acquirePath(lock_path: []const u8) !WriteLock {
         const parent = std.fs.path.dirname(lock_path) orelse return error.InvalidConfigPath;
-        const required_root = try module_guard.verifiedRuntimeRootAlloc(u.a);
-        defer if (required_root) |root| u.a.free(root);
         if (module_guard.isWindowsDriveAbsolute(parent)) {
-            const clean = try module_guard.ensureDirNoReparse(u.a, parent, required_root);
+            const clean = try module_guard.ensureDirNoReparse(u.a, parent, null);
             u.a.free(clean);
         } else {
-            if (required_root != null) return error.UntrustedRuntimePath;
             try std.fs.cwd().makePath(parent);
         }
         const verified = module_guard.openFileNoReparse(
@@ -45,7 +39,7 @@ pub const WriteLock = struct {
             null,
             module_guard.win.OPEN_ALWAYS,
             module_guard.win.FILE_ATTRIBUTE_NORMAL,
-            required_root,
+            null,
         ) catch |err| switch (err) {
             error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
             else => return error.ConfigurationBusy,
@@ -60,26 +54,50 @@ pub const WriteLock = struct {
 
 /// A concurrent save wins even if it arrives after the initial existence check.
 pub fn publishIfMissing(path: []const u8, bytes: []const u8) !void {
-    const required_root = try module_guard.verifiedRuntimeRootAlloc(u.a);
-    defer if (required_root) |root| u.a.free(root);
     if (std.fs.path.dirname(path)) |parent| {
         if (module_guard.isWindowsDriveAbsolute(parent)) {
-            const clean = try module_guard.ensureDirNoReparse(u.a, parent, required_root);
+            const clean = try module_guard.ensureDirNoReparse(u.a, parent, null);
             u.a.free(clean);
         } else {
-            if (required_root != null) return error.UntrustedRuntimePath;
             try std.fs.cwd().makePath(parent);
         }
     }
     if (module_guard.isWindowsDriveAbsolute(path)) {
-        try module_guard.rejectExistingReparsePoint(u.a, path, required_root);
+        try module_guard.rejectExistingReparsePoint(u.a, path, null);
     }
     var nonce: [8]u8 = undefined;
     std.crypto.random.bytes(&nonce);
     const temp = try u.fmt("{s}.init-{s}", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
     defer u.a.free(temp);
     defer u.remove(temp);
-    try u.write(temp, bytes);
+    if (module_guard.isWindowsDriveAbsolute(temp)) {
+        const handle = try module_guard.openFileNoReparse(
+            u.a,
+            temp,
+            module_guard.win.GENERIC_WRITE,
+            0,
+            null,
+            module_guard.win.CREATE_NEW,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        {
+            errdefer module_guard.closeHandle(handle);
+            try module_guard.writeAllHandle(handle, bytes, true);
+        }
+        module_guard.closeHandle(handle);
+    } else {
+        const file = try std.fs.cwd().createFile(temp, .{ .exclusive = true });
+        {
+            errdefer file.close();
+            try file.writeAll(bytes);
+            try file.sync();
+        }
+        file.close();
+    }
+    if (module_guard.isWindowsDriveAbsolute(path)) {
+        try module_guard.rejectExistingReparsePoint(u.a, path, null);
+    }
     const from = try u.wide(temp);
     defer u.a.free(from);
     const to = try u.wide(path);

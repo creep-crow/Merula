@@ -16,10 +16,12 @@ if(-not ('MerulaPathGuard' -as [type])){
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 
 public static class MerulaPathGuard {
     private const uint FILE_READ_ATTRIBUTES = 0x0080;
+    private const uint READ_CONTROL = 0x00020000;
     private const uint FILE_SHARE_READ = 0x00000001;
     private const uint FILE_SHARE_WRITE = 0x00000002;
     private const uint FILE_SHARE_DELETE = 0x00000004;
@@ -29,7 +31,13 @@ public static class MerulaPathGuard {
     private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
     private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
     private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+    private const uint SE_FILE_OBJECT = 1;
+    private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+    private const uint DACL_SECURITY_INFORMATION = 0x00000004;
     private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+    private const string SID_ADMIN = "S-1-5-32-544";
+    private const string SID_SYSTEM = "S-1-5-18";
+    private const string SID_TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
@@ -66,6 +74,84 @@ public static class MerulaPathGuard {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityInfo(
+        IntPtr handle, uint objectType, uint securityInfo,
+        out IntPtr ppsidOwner, out IntPtr ppsidGroup,
+        out IntPtr ppDacl, out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityDescriptorLength(IntPtr pSecurityDescriptor);
+
+    private static bool IsTrustedAdminSid(string sid) {
+        return string.Equals(sid, SID_ADMIN, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(sid, SID_SYSTEM, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(sid, SID_TRUSTED_INSTALLER, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsDenyAceType(AceType aceType) {
+        return aceType == AceType.AccessDenied ||
+            aceType == AceType.AccessDeniedObject ||
+            aceType == AceType.AccessDeniedCallback ||
+            aceType == AceType.AccessDeniedCallbackObject;
+    }
+
+    private static void VerifyAdminOnlyHandleAcl(IntPtr handle, string label) {
+        IntPtr ownerPtr, groupPtr, daclPtr, saclPtr, sdPtr;
+        uint status = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            out ownerPtr, out groupPtr, out daclPtr, out saclPtr, out sdPtr);
+        if (status != 0 || sdPtr == IntPtr.Zero) {
+            throw new IOException("GetSecurityInfo failed for runtime directory: " + label);
+        }
+        try {
+            uint sdLen = GetSecurityDescriptorLength(sdPtr);
+            if (sdLen == 0) {
+                throw new IOException("Empty security descriptor for runtime directory: " + label);
+            }
+            byte[] sdBytes = new byte[sdLen];
+            Marshal.Copy(sdPtr, sdBytes, 0, (int)sdLen);
+            RawSecurityDescriptor rsd = new RawSecurityDescriptor(sdBytes, 0);
+            if ((rsd.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0) {
+                throw new IOException("Runtime directory DACL is not protected: " + label);
+            }
+            if (rsd.Owner == null || !IsTrustedAdminSid(rsd.Owner.Value)) {
+                string actualOwner = rsd.Owner != null ? rsd.Owner.Value : "<null>";
+                throw new IOException("Runtime directory owner is untrusted (" + actualOwner + "): " + label);
+            }
+            if (rsd.DiscretionaryAcl == null) {
+                throw new IOException("Runtime directory has null DACL: " + label);
+            }
+            bool hasAdminAllow = false;
+            foreach (GenericAce ace in rsd.DiscretionaryAcl) {
+                if (IsDenyAceType(ace.AceType)) continue;
+                if (ace.AceType != AceType.AccessAllowed) {
+                    throw new IOException("Runtime directory has unsupported allow ACE type (" + ace.AceType + "): " + label);
+                }
+                CommonAce common = ace as CommonAce;
+                if (common == null || common.SecurityIdentifier == null) {
+                    throw new IOException("Runtime directory has malformed allow ACE: " + label);
+                }
+                string sid = common.SecurityIdentifier.Value;
+                if (!IsTrustedAdminSid(sid)) {
+                    throw new IOException("Runtime directory has untrusted ACE (" + sid + "): " + label);
+                }
+                hasAdminAllow = true;
+            }
+            if (!hasAdminAllow) {
+                throw new IOException("Runtime directory lacks Administrators/SYSTEM ACE: " + label);
+            }
+        } finally {
+            LocalFree(sdPtr);
+        }
+    }
+
     public static bool ExistsOrReparse(string path) {
         return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
     }
@@ -77,7 +163,7 @@ public static class MerulaPathGuard {
         }
     }
 
-    public static string VerifyDirectoryNoReparse(string path, string requiredRoot) {
+    public static string VerifyDirectoryNoReparse(string path, string requiredRoot, bool requireAdminOnlyAcl) {
         string normalized = Path.GetFullPath(path).TrimEnd('\\');
         string probe = normalized;
         while (!string.IsNullOrEmpty(probe) && probe.Length > 3) {
@@ -95,9 +181,10 @@ public static class MerulaPathGuard {
             if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.OrdinalIgnoreCase)) break;
             probe = parent.TrimEnd('\\');
         }
+        uint access = FILE_READ_ATTRIBUTES | (requireAdminOnlyAcl ? READ_CONTROL : 0);
         IntPtr handle = CreateFileW(
             normalized,
-            FILE_READ_ATTRIBUTES,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             IntPtr.Zero,
             OPEN_EXISTING,
@@ -138,6 +225,9 @@ public static class MerulaPathGuard {
                     throw new IOException("Path escaped verified runtime root: " + finalPath);
                 }
             }
+            if (requireAdminOnlyAcl) {
+                VerifyAdminOnlyHandleAcl(handle, finalPath);
+            }
             return finalPath;
         } finally {
             CloseHandle(handle);
@@ -145,21 +235,6 @@ public static class MerulaPathGuard {
     }
 }
 '@
-}
-function Assert-AdminOnlyDirectory([string]$PathToCheck){
- $acl=Get-Acl -LiteralPath $PathToCheck
- if(-not $acl.AreAccessRulesProtected){throw "Runtime directory DACL is not protected: $PathToCheck"}
- $ownerSid=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
- if($ownerSid -notin @('S-1-5-32-544','S-1-5-18')){throw "Runtime directory owner is untrusted ($ownerSid): $PathToCheck"}
- $trustedSids=@('S-1-5-32-544','S-1-5-18','S-1-3-0')
- $hasAdminAllow=$false
- foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
-  if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){continue}
-  $sid=$rule.IdentityReference.Value
-  if($sid -notin $trustedSids){throw "Runtime directory has untrusted ACE ($sid): $PathToCheck"}
-  if($sid -in @('S-1-5-32-544','S-1-5-18')){$hasAdminAllow=$true}
- }
- if(-not $hasAdminAllow){throw "Runtime directory lacks Administrators/SYSTEM ACE: $PathToCheck"}
 }
 if($out -notmatch '^[A-Za-z]:\\'){throw 'OutputDirectory must be a local drive path'}
 if($out.Substring(2).Contains(':') -or $out -match '(^|[\\/])\.\.([\\/]|$)'){throw 'OutputDirectory contains disallowed path syntax'}
@@ -169,19 +244,16 @@ $verifiedRoot=$null
 if($isElevated){
  $runtimeRoot=if([IO.Path]::GetFileName($parentDir) -ieq 'sessions'){[IO.Path]::GetDirectoryName($parentDir)}else{$parentDir}
  if(-not $runtimeRoot){throw 'Unable to resolve Administrator-only runtime root'}
- $verifiedRoot=[MerulaPathGuard]::VerifyDirectoryNoReparse($runtimeRoot,$null)
- Assert-AdminOnlyDirectory $verifiedRoot
+ $verifiedRoot=[MerulaPathGuard]::VerifyDirectoryNoReparse($runtimeRoot,$null,$true)
 }
-$verifiedParent=[MerulaPathGuard]::VerifyDirectoryNoReparse($parentDir,$verifiedRoot)
-if($isElevated){Assert-AdminOnlyDirectory $verifiedParent}
+$verifiedParent=[MerulaPathGuard]::VerifyDirectoryNoReparse($parentDir,$verifiedRoot,$isElevated)
 if([MerulaPathGuard]::ExistsOrReparse($out)){throw 'Use a new output directory'}
 [MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
 if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($verifiedParent))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
 New-Item -ItemType Directory -Path $out|Out-Null
-$out=[MerulaPathGuard]::VerifyDirectoryNoReparse($out,$verifiedParent)
+$out=[MerulaPathGuard]::VerifyDirectoryNoReparse($out,$verifiedParent,$isElevated)
 $stopFile="$out.stop"
 [MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
-if($isElevated){Assert-AdminOnlyDirectory $out}
 Start-Transcript -Path "$out/orchestrator.log" | Out-Null
 if($SchedulerExecutable -and -not $Managed){throw 'Zig scheduler requires managed mode'}
 if(-not $Endpoint){throw 'Pass an explicitly verified -Endpoint; no device is selected automatically'}
