@@ -84,6 +84,11 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
         ("build/nsp-product/web/index.html", "<html></html>\n"),
         ("build/nsp-product/web/app.js", 'console.log("ok");\n'),
         ("build/nsp-product/web/assets/model.json", "{}\n"),
+        ("build/nsp-product/web/assets/merula.svg", "<svg/>\n"),
+        ("build/nsp-product/web/assets/fonts/dm-sans-latin.woff2", "wOF2"),
+        ("build/nsp-product/web/assets/fonts/dm-sans-OFL.txt", "SIL OFL\n"),
+        ("build/nsp-product/web/assets/fonts/merula-han-ui.woff2", "wOF2"),
+        ("build/nsp-product/web/assets/fonts/merula-han-ui-OFL.txt", "SIL OFL\n"),
         ("build/nsp-product/web/test-data.js", "assert(true);\n"),
     ):
         target = repo / rel
@@ -166,6 +171,12 @@ class PackageReleaseTests(unittest.TestCase):
                     self.assertIn(expected, names)
                 self.assertIn("build/nsp-product/web/index.html", names)
                 self.assertIn("build/nsp-product/web/app.js", names)
+                self.assertIn("build/nsp-product/web/assets/merula.svg", names)
+                fonts = "build/nsp-product/web/assets/fonts/"
+                self.assertEqual(zf.read(fonts + "dm-sans-latin.woff2"), b"wOF2")
+                self.assertIn(fonts + "dm-sans-OFL.txt", names)
+                self.assertEqual(zf.read(fonts + "merula-han-ui.woff2"), b"wOF2")
+                self.assertIn(fonts + "merula-han-ui-OFL.txt", names)
                 self.assertIn("build/nsp-product/profiles/capture-profiles.json", names)
                 self.assertIn("RELEASE-MANIFEST.json", names)
                 self.assertIn("notices/llvm-mingw/LICENSE.TXT", names)

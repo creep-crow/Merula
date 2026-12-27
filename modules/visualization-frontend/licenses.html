@@ -1,19 +1,109 @@
 <!doctype html>
-<html lang="en">
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
+<html lang="en" data-theme="dark">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Merula · Open source licenses / 开源许可</title>
+  <meta charset="utf-8">
+  <script src="/ui-language.js"></script>
+  <script src="shell.js"></script>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Merula · Open source licenses / 开源许可</title>
+  <link rel="icon" type="image/svg+xml" href="assets/merula-micro.svg">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="shell.css">
+  <style>
+    @layer layout {
+      .licenses .merula-topbar { grid-template-columns: auto minmax(0, 1fr) auto; }
+      .licenses .config-link { gap: 6px; justify-self: start; padding-inline: 6px; }
+      .licenses .icon-button { border-color: transparent; }
+      .licenses main { margin-inline: auto; width: min(62rem, 100% - 2rem); padding-block: 28px; user-select: text; }
+      .licenses section { margin-top: 24px; }
+      .licenses :is(h1, h2) { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 12px; letter-spacing: normal; }
+      .licenses :is(h1, h2) span:lang(en) { letter-spacing: -0.02em; }
+      .licenses :is(h1, h2) span:lang(zh) { letter-spacing: 0.03em; }
+      .license-copy { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 32px; }
+      .license-copy p + p { margin-top: 10px; }
+      .license-copy p { line-height: 1.65; }
+      .license-copy p:lang(zh) { line-height: 1.8; }
+      .license-list { padding: 0; margin: 0; list-style: none; border-top: 1px solid var(--border-hairline); }
+      .license-list a {
+        display: grid;
+        grid-template-columns: minmax(11rem, 1fr) 2fr auto;
+        align-items: baseline;
+        gap: 4px 12px;
+        padding: 10px 12px;
+        min-height: 44px;
+        background: var(--bg-surface);
+        border-bottom: 1px solid var(--border-hairline);
+        color: var(--ink-secondary);
+        text-decoration: none;
+        font-size: var(--text-sm);
+      }
+      .license-list strong { color: var(--ink-primary); font-weight: 600; font-size: var(--text-body); }
+      .license-list .terms { color: var(--ink-accent); text-decoration: underline; }
+      .license-paths { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: var(--text-sm); color: var(--ink-secondary); }
+      .license-source { margin-top: 14px; }
+      .license-source a { display: inline-flex; flex-wrap: wrap; align-items: center; min-height: 44px; gap: 4px 10px; }
+      @media (hover: hover) and (pointer: fine) {
+        .license-list a:hover { background: var(--bg-raised); }
+      }
+      @media (max-width: 767px) {
+        .licenses main { padding-block: 18px; }
+        .license-copy { grid-template-columns: minmax(0, 1fr); }
+        .license-list a { grid-template-columns: minmax(0, 1fr) auto; }
+        .license-list .credit { grid-column: 1 / -1; }
+        .license-list .terms { grid-column: 2; grid-row: 1; }
+      }
+    }
+    @layer overrides {
+      .licenses :is(.license-copy, .license-source) a:focus-visible { outline-offset: 2px; }
+    }
+  </style>
 </head>
-<body>
+<body class="licenses">
+<header class="merula-topbar">
+  <a class="brand" href="./">
+    <img width="30" height="30" alt="" src="assets/merula.svg"><span lang="en">Merula</span>
+  </a>
+  <a class="config-link" href="./">
+    <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M14 8H2m5-5L2 8l5 5"/></svg>
+    <span lang="en">Back</span><span lang="zh-CN">返回</span>
+  </a>
+  <button type="button" id="themeToggle" class="icon-button" aria-pressed="false"
+          aria-label="Light theme / 浅色主题" title="Light theme / 浅色主题">
+    <svg class="icon when-off" viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="10" cy="10" r="3.5"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M3.6 3.6 5 5m10 10 1.4 1.4m0-12.8L15 5M5 15l-1.4 1.4"/>
+    </svg>
+    <svg class="icon when-on" viewBox="0 0 20 20" aria-hidden="true"><path d="M17.6 11.6A8 8 0 0 1 8.4 2.4a7.9 7.9 0 1 0 9.2 9.2Z"/></svg>
+  </button>
+</header>
 <main>
-<h1>Merula</h1>
-<p>Copyright 2026 BestGreed and Native Spatial Pipe contributors. Merula is independently maintained by creep-crow and contributors. It is based on <a href="https://github.com/BestGreed/NativeSpatialPipe">NativeSpatialPipe</a>.</p>
-<p>Merula's combined application is free software under <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU GPL version 3</a>. You may copy, modify and redistribute it under those terms. There is no warranty to the extent permitted by law. Individual components retain their original licenses.</p>
-<p lang="zh-CN">Merula 基于 BestGreed 的 NativeSpatialPipe，由 creep-crow 和贡献者独立维护。组合程序采用 GNU GPL 第 3 版许可，允许在许可条件下复制、修改和再分发。各组件保留原许可。在法律允许的范围内，本软件不提供担保。</p>
-<p>Local license files / 本地许可文件 — COPYING, LICENSE, NOTICE, LICENSING.md, THIRD_PARTY_NOTICES.md, MODIFICATIONS.md.</p>
-<p><a href="https://github.com/creep-crow/Merula/releases">Releases and corresponding source / 各版本及对应源码</a></p>
-<p><a href="./">Merula</a></p>
+  <h1><span lang="en">Open source licenses</span><span lang="zh-CN">开源许可</span></h1>
+  <div class="license-copy">
+    <div lang="en">
+      <p>Copyright 2026 BestGreed and Native Spatial Pipe contributors. Merula is independently maintained by creep-crow and contributors. It is based on <a href="https://github.com/BestGreed/NativeSpatialPipe">NativeSpatialPipe</a>.</p>
+      <p>Merula's combined application is free software under <a href="https://www.gnu.org/licenses/gpl-3.0.html">GNU GPL version 3</a>. You may copy, modify and redistribute it under those terms. There is no warranty to the extent permitted by law. Individual components retain their original licenses.</p>
+    </div>
+    <div lang="zh-CN">
+      <p>版权归 BestGreed 和 Native Spatial Pipe 贡献者所有（2026 年）。Merula 基于 BestGreed 的 NativeSpatialPipe，由 creep-crow 和贡献者独立维护。</p>
+      <p>组合程序采用 GNU GPL 第 3 版许可，允许在许可条件下复制、修改和再分发。各组件保留原许可。在法律允许的范围内，本软件不提供担保。</p>
+    </div>
+  </div>
+  <section>
+    <h2><span lang="en">Bundled fonts</span><span lang="zh-CN">随附字体</span></h2>
+    <ul class="license-list" lang="en">
+      <li><a href="assets/fonts/sora-OFL.txt"><strong>Sora</strong><span class="credit">The Sora Project Authors</span><span class="terms">SIL OFL 1.1</span></a></li>
+      <li><a href="assets/fonts/dm-sans-OFL.txt"><strong>DM Sans</strong><span class="credit">The DM Sans Project Authors</span><span class="terms">SIL OFL 1.1</span></a></li>
+      <li><a href="assets/fonts/geist-mono-OFL.txt"><strong>Geist Mono</strong><span class="credit">The Geist Project Authors</span><span class="terms">SIL OFL 1.1</span></a></li>
+      <li><a href="assets/fonts/merula-han-ui-OFL.txt"><strong>Merula Han UI</strong><span class="credit">Adobe · Noto Sans SC subset <span lang="zh-CN">（中文子集）</span></span><span class="terms">SIL OFL 1.1</span></a></li>
+      <li><a href="assets/fonts/merula-han-motion-OFL.txt"><strong>Merula Han Motion</strong><span class="credit">atelierAnchor · Smiley Sans subset <span lang="zh-CN">（得意黑子集）</span></span><span class="terms">SIL OFL 1.1</span></a></li>
+    </ul>
+  </section>
+  <section>
+    <h2><span lang="en">Local license files</span><span lang="zh-CN">本地许可文件</span></h2>
+    <p class="license-paths"><code>COPYING</code><code>LICENSE</code><code>NOTICE</code><code>LICENSING.md</code><code>THIRD_PARTY_NOTICES.md</code><code>MODIFICATIONS.md</code></p>
+    <p class="license-source"><a href="https://github.com/creep-crow/Merula/releases"><span lang="en">Releases and corresponding source</span><span lang="zh-CN">各版本及对应源码</span></a></p>
+  </section>
 </main>
 </body>
 </html>

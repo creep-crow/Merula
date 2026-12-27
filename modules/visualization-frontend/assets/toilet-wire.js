@@ -1,9 +1,9 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-// Procedural geometric acoustic listener glyph: orientation ring, center
-// marker, and forward directional chevron pointing along -Z (listener front).
+// Acoustic reference in listener space. The head, forward vane and ear axis
+// share one pivot. Thin side walls retain the silhouette at grazing angles.
 function buildListenerGlyph(){
   const lines=[],faces=[],coneFaces=[];
-  const segments=32,outerR=.17,innerR=.142,yBottom=-.80,yTop=-.748,yMid=(yBottom+yTop)/2;
+  const segments=64,outerR=.138,innerR=.133,yBottom=-.377,yTop=-.363,yMid=(yBottom+yTop)/2;
   const ringPt=(r,y,i)=>{
     const a=i*Math.PI*2/segments;
     return [+(r*Math.sin(a)).toFixed(4),+y.toFixed(4),+(r*Math.cos(a)).toFixed(4)];
@@ -14,8 +14,7 @@ function buildListenerGlyph(){
     const ot0=ringPt(outerR,yTop,i),ot1=ringPt(outerR,yTop,next);
     const ib0=ringPt(innerR,yBottom,i),ib1=ringPt(innerR,yBottom,next);
     const it0=ringPt(innerR,yTop,i),it1=ringPt(innerR,yTop,next);
-    lines.push([ot0,ot1],[ob0,ob1],[it0,it1],[ib0,ib1]);
-    if(i%4===0)lines.push([ob0,ot0],[it0,ot0]);
+    lines.push([ot0,ot1],[ob0,ob1]);
     faces.push(
       [ob0,ob1,ot1],[ob0,ot1,ot0],
       [ib0,it1,ib1],[ib0,it0,it1],
@@ -23,36 +22,12 @@ function buildListenerGlyph(){
       [ob0,ib1,ob1],[ob0,ib0,ib1],
     );
   }
-  // Forward directional chevron / cone pointing toward -Z.
-  const tip=[0,yMid,-.335];
-  const tipTop=[0,yTop+.006,-.32];
-  const leftWing=[-.088,yMid,-.205],rightWing=[.088,yMid,-.205];
-  const leftTop=[-.082,yTop,-.208],rightTop=[.082,yTop,-.208];
-  const leftBot=[-.082,yBottom,-.208],rightBot=[.082,yBottom,-.208];
-  const notchTop=[0,yTop,-.232],notchBot=[0,yBottom,-.232];
-  lines.push(
-    [tip,leftTop],[tip,rightTop],[tip,leftBot],[tip,rightBot],
-    [leftTop,notchTop],[rightTop,notchTop],[leftBot,notchBot],[rightBot,notchBot],
-    [leftBot,leftTop],[rightBot,rightTop],[notchBot,notchTop],[tip,tipTop],[tipTop,notchTop],
-    [leftWing,tip],[rightWing,tip],
-  );
-  const chevronTriangles=[
-    [tip,leftTop,notchTop],[tip,notchTop,rightTop],
-    [tip,notchBot,leftBot],[tip,rightBot,notchBot],
-    [tip,leftBot,leftTop],[tip,rightTop,rightBot],
-    [leftTop,leftBot,notchBot],[leftTop,notchBot,notchTop],
-    [rightTop,notchBot,rightBot],[rightTop,notchTop,notchBot],
-  ];
-  faces.push(...chevronTriangles);
-  coneFaces.push([tip,leftTop,notchTop],[tip,notchTop,rightTop]);
-  // Inner center acoustic marker.
-  const core=[0,yMid,0],coreR=.028;
-  const cPts=[];
-  for(let i=0;i<8;i++){
-    const a=i*Math.PI/4;
-    cPts.push([+(coreR*Math.sin(a)).toFixed(4),+yTop.toFixed(4),+(coreR*Math.cos(a)).toFixed(4)]);
-  }
-  for(let i=0;i<8;i++)lines.push([cPts[i],cPts[(i+1)%8]]);
+  // A slight lift keeps the direction legible even in front and side views.
+  const tip=[0,yTop+.055,-.27],left=[-.086,yTop,-.072],right=[.086,yTop,-.072];
+  const middle=[0,yTop,-.1],core=[0,yMid,0];
+  lines.push([tip,left],[tip,right],[left,middle],[middle,right],[[-.19,yMid,0],[.19,yMid,0]]);
+  coneFaces.push([tip,left,middle],[tip,middle,right]);
+  faces.push(...coneFaces);
   return {lines,faces,coneFaces,core};
 }
 

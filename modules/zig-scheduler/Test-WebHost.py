@@ -354,6 +354,32 @@ def main():
                 page_code, page, _ = request("GET", "/")
                 assert page_code == 200 and b"configuration.html" in page
                 assert request("GET", "/configuration.html")[0] == 200
+                web = root / "modules/visualization-frontend"
+                assets = {
+                    "fonts.css": "text/css",
+                    "assets/merula.svg": "image/svg+xml",
+                    "assets/merula-micro.svg": "image/svg+xml",
+                }
+                fonts = {
+                    "dm-sans": ("-latin", "-extra"),
+                    "geist-mono": ("-latin", "-extra"),
+                    "sora": ("-latin",),
+                    "merula-han-ui": ("",),
+                    "merula-han-motion": ("",),
+                }
+                for family, subsets in fonts.items():
+                    assets[f"assets/fonts/{family}-OFL.txt"] = "text/plain"
+                    for suffix in subsets:
+                        assets[f"assets/fonts/{family}{suffix}.woff2"] = "font/woff2"
+                for asset, mime in assets.items():
+                    original = (web / asset).read_bytes()
+                    for method in ("HEAD", "GET"):
+                        code, data, info = request(method, f"/{asset}")
+                        assert code == 200, (method, asset, code)
+                        assert info["Content-Type"].split(";")[0] == mime, asset
+                        assert int(info["Content-Length"]) == len(original), asset
+                        assert data == (original if method == "GET" else b""), asset
+                checks.append("offline-brand-fonts-and-notices")
                 for path in [
                     "/../fsa.ini",
                     "/%2e%2e/fsa.ini",
