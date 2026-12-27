@@ -6352,7 +6352,7 @@
       "path": "tools/mat-capture/GenerateNspMft.py",
       "sourcePath": "tools/mat-capture/GenerateNspMft.py",
       "sourceSha256": "2fb8ed2cf0796cfef695e3781bcd033a212afaddc1b0a7a8b3668572bbd2c088",
-      "sha256": "7c5e020131eb15777773d18a6e18afb2e5410b8f37d82a1d183dd9dc95619636"
+      "sha256": "980e1871261a1ee95ae180936bd1da9a50f0402a8fa14de4f8de2454508d1774"
     },
     {
       "path": "tools/spatial-renderer/Build.ps1",

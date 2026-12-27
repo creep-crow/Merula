@@ -40,6 +40,23 @@ bodies = {
     "ProcessInput": "return consume(id,sample,flags);",
     "ProcessOutput": "return produce(flags,count,samples,status);",
 }
+
+
+def _strip_unused_param_names(args: str, body: str) -> str:
+    params = []
+    for param in args.split(","):
+        match = re.match(r"^(.*?)(\b[A-Za-z_]\w*)(\s*)$", param, re.S)
+        if (
+            match
+            and match.group(1).strip()
+            and not re.search(rf"\b{re.escape(match.group(2))}\b", body)
+        ):
+            params.append(match.group(1).rstrip() + match.group(3))
+        else:
+            params.append(param)
+    return ",".join(params)
+
+
 source = '// Generated SDK signatures; SPDX-License-Identifier: GPL-3.0-or-later\n#include "transform.h"\nstruct Transform final:IMFTransform,INspSpatialControl,IMFMediaEventGenerator,IMFShutdown,TransformBase{LONG refs=1;\nHRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out)override{if(!out)return E_POINTER;*out=nullptr;if(iid==IID_IUnknown||iid==IID_IMFTransform){*out=static_cast<IMFTransform*>(this);AddRef();return S_OK;}if(asynchronous&&iid==IID_IMFMediaEventGenerator){*out=static_cast<IMFMediaEventGenerator*>(this);AddRef();return S_OK;}if(asynchronous&&iid==IID_IMFShutdown){*out=static_cast<IMFShutdown*>(this);AddRef();return S_OK;}if(iid==IID_INspSpatialControl){*out=static_cast<INspSpatialControl*>(this);AddRef();return S_OK;}return E_NOINTERFACE;}\nULONG STDMETHODCALLTYPE AddRef()override{return InterlockedIncrement(&refs);}ULONG STDMETHODCALLTYPE Release()override{LONG n=InterlockedDecrement(&refs);if(!n)delete this;return n;}\n'
 for name, args in methods:
     guard = (
@@ -48,14 +65,15 @@ for name, args in methods:
         in ("GetAttributes", "GetInputAvailableType", "GetStreamCount", "GetStreamIDs")
         else "if(HRESULT hr=access();FAILED(hr))return hr;"
     )
+    body = bodies.get(name, "return E_NOTIMPL;")
     source += (
         "HRESULT STDMETHODCALLTYPE "
         + name
         + "("
-        + args
+        + _strip_unused_param_names(args, body)
         + ")override{"
         + guard
-        + bodies.get(name, "return E_NOTIMPL;")
+        + body
         + "}\n"
     )
 source += "HRESULT STDMETHODCALLTYPE GetEvent(DWORD f,IMFMediaEvent** e)override{return async&&async->events?async->events->GetEvent(f,e):E_NOINTERFACE;}\nHRESULT STDMETHODCALLTYPE BeginGetEvent(IMFAsyncCallback* c,IUnknown* s)override{return async&&async->events?async->events->BeginGetEvent(c,s):E_NOINTERFACE;}\nHRESULT STDMETHODCALLTYPE EndGetEvent(IMFAsyncResult* r,IMFMediaEvent** e)override{return async&&async->events?async->events->EndGetEvent(r,e):E_NOINTERFACE;}\nHRESULT STDMETHODCALLTYPE QueueEvent(MediaEventType t,REFGUID g,HRESULT h,const PROPVARIANT* v)override{return async&&async->events?async->events->QueueEventParamVar(t,g,h,v):E_NOINTERFACE;}\nHRESULT STDMETHODCALLTYPE Shutdown()override{return shutdownMft();}\nHRESULT STDMETHODCALLTYPE GetShutdownStatus(MFSHUTDOWN_STATUS* s)override{if(!s)return E_POINTER;if(!async||!async->completed)return MF_E_INVALIDREQUEST;*s=MFSHUTDOWN_COMPLETED;return S_OK;}\n"
