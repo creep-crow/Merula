@@ -25,12 +25,12 @@ $lintTargetRoot = Join-Path $root 'build/ci-lint'
 New-Item -ItemType Directory -Force $lintTargetRoot | Out-Null
 
 $crates = @(
-    @{ Name = 'native-receiver'; Manifest = 'modules/native-receiver/Cargo.toml'; Config = @(); Features = @(); Env = @{} },
-    @{ Name = 'croksor'; Manifest = 'modules/croksor/Cargo.toml'; Config = @('--config', "$root/tools/aoip/cargo-official-index.toml"); Features = @('aoip-output'); Env = @{} },
-    @{ Name = 'lsac-adapter'; Manifest = 'modules/lsac-adapter/Cargo.toml'; Config = @(); Features = @(); Env = @{} },
-    @{ Name = 'binaural-renderer'; Manifest = 'modules/binaural-renderer/Cargo.toml'; Config = @(); Features = @(); Env = @{} },
-    @{ Name = 'profile-windows'; Manifest = 'modules/binaural-renderer/profile-windows/Cargo.toml'; Config = @(); Features = @(); Env = @{} },
-    @{ Name = 'mf-decoder'; Manifest = 'modules/media-foundation/decoder/Cargo.toml'; Config = @(); Features = @(); Env = @{ HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0' } }
+    @{ Name = 'native-receiver'; Manifest = 'modules/native-receiver/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
+    @{ Name = 'croksor'; Manifest = 'modules/croksor/Cargo.toml'; Config = @('--config', "$root/tools/aoip/cargo-official-index.toml"); FeatureSets = @('', 'aoip-output'); Env = @{} },
+    @{ Name = 'lsac-adapter'; Manifest = 'modules/lsac-adapter/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
+    @{ Name = 'binaural-renderer'; Manifest = 'modules/binaural-renderer/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
+    @{ Name = 'profile-windows'; Manifest = 'modules/binaural-renderer/profile-windows/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
+    @{ Name = 'mf-decoder'; Manifest = 'modules/media-foundation/decoder/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{ HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0' } }
 )
 
 foreach ($crate in $crates) {
@@ -45,20 +45,23 @@ foreach ($crate in $crates) {
         [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')
     }
     try {
-        Write-Output "Running Clippy: $($crate.Manifest)"
         $targetDir = Join-Path $lintTargetRoot $crate.Name
-        $featureArgs = if ($crate.Features.Count -gt 0) { @('--features', ($crate.Features -join ',')) } else { @() }
-        $clippyArgs = @($toolchain, 'clippy') + @($crate.Config) + @(
-            '--tests'
-        ) + $featureArgs + @(
-            '--no-deps', '--locked', '--offline',
-            '--target', $target,
-            '--manifest-path', $crate.Manifest,
-            '--target-dir', $targetDir,
-            '--', '-D', 'warnings'
-        )
-        & $cargoBin @clippyArgs
-        if ($LASTEXITCODE) { throw "Cargo clippy failed: $($crate.Manifest)" }
+        foreach ($features in $crate.FeatureSets) {
+            $featureLabel = if ($features) { "features=$features" } else { 'default features' }
+            Write-Output "Running Clippy ($featureLabel): $($crate.Manifest)"
+            $featureArgs = if ($features) { @('--features', $features) } else { @() }
+            $clippyArgs = @($toolchain, 'clippy') + @($crate.Config) + @(
+                '--all-targets'
+            ) + $featureArgs + @(
+                '--no-deps', '--locked', '--offline',
+                '--target', $target,
+                '--manifest-path', $crate.Manifest,
+                '--target-dir', $targetDir,
+                '--', '-D', 'warnings'
+            )
+            & $cargoBin @clippyArgs
+            if ($LASTEXITCODE) { throw "Cargo clippy failed ($featureLabel): $($crate.Manifest)" }
+        }
     } finally {
         foreach ($entry in $savedEnv.GetEnumerator()) {
             [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value, 'Process')

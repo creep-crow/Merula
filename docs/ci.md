@@ -49,11 +49,12 @@ The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
 and patched ROAR 1.1 sources. Cargo fetch and build use lockfiles and the same
 registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
-`cargo fmt --check`, `cargo clippy --tests --no-deps --locked --offline -- -D warnings`
-on the first-party Cargo manifests (with `--features aoip-output` on
-`modules/croksor/Cargo.toml`), `zig fmt --check` on `modules/zig-scheduler` and
-`tools/asio-output/Test-HostAbi.zig`, and PowerShell syntax checks on
-first-party `.ps1` scripts. Builds then use their prepared offline cache. Local
+`cargo fmt --check`, `cargo clippy --all-targets --no-deps --locked --offline -- -D warnings`
+on the first-party Cargo manifests (running both default features and
+`--features aoip-output` on `modules/croksor/Cargo.toml`), `zig fmt --check`
+on `modules/zig-scheduler` and `tools/asio-output/Test-HostAbi.zig`, and
+PowerShell syntax checks on first-party `.ps1` scripts. Builds then use their
+prepared offline cache. Local
 equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
 The Windows candidate workflow (`.github/workflows/windows-build.yml`) splits

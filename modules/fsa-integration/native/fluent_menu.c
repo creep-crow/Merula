@@ -20,7 +20,7 @@ static const wchar_t *main_label(const FSA_MenuState *state,int i){
     FSA_Language language=state->language;
     UINT c=main_commands[i];for(int j=0;j<7;j++)if(c==spatial_commands[j])return fsa_text(language,spatial_text_ids[j]);
     if(c==106 && state->nsp_locked && state->selected!=6)return fsa_text(language,TXT_NSP_STOP);
-    if(c==106 && (state->extreme&FSA_MENU_ROUTE_LOCK))return fsa_locked_nsp_label(state->frontend);
+    if(c==106 && (state->extreme&FSA_MENU_ROUTE_LOCK))return fsa_locked_nsp_label(language,state->frontend);
     return fsa_text(language,c==310?TXT_NS_EXTREME:c==100?TXT_STEREO:c==101?TXT_51:c==102?TXT_71:c==106?TXT_NSP:c==200?TXT_AUTO:c==FSA_CMD_WEB_UI?TXT_WEB_UI:c==FSA_CMD_WEB_CONFIG?TXT_WEB_CONFIG:c==300?TXT_ADVANCED:TXT_EXIT);
 }
 typedef struct {HMONITOR monitor;RECT rect;HWND hwnd;} Taskbar;
