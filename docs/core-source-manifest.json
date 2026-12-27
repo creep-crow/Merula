@@ -38,15 +38,15 @@
       "path": ".pre-commit-config.yaml",
       "sourcePath": ".pre-commit-config.yaml",
       "origin": "public-maintained",
-      "bytes": 2777,
-      "sha256": "afe9fbeff43fa12c7705cbe5d4352d417c5146591d31330fd88eab99a76edec9"
+      "bytes": 3027,
+      "sha256": "6ce81fcd4bc1e72db20488f0e1b74a0cd7c0b7c15cd060be1a68bac39a557e40"
     },
     {
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 19880,
-      "sha256": "d5f4c0cfe0f17a5150c6e7bd1224162314a765b54e9ea124e17fc2373e2f2242"
+      "bytes": 20226,
+      "sha256": "3e858ecb4bc1ce9dbed04403b5d01d353b89ad64413e2a9f0dbf60df96863cea"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -107,6 +107,12 @@
       "sourcePath": "THIRD_PARTY_NOTICES.md",
       "sourceSha256": "f5bedd12df968dfd8dcf93d3fd67b4f1a3353b0ed065acaf120bf74de5188ad4",
       "sha256": "9081077112b5758c204ed3fd39eadd619a624c8cc08d748a34368ea70ad8118c"
+    },
+    {
+      "path": "biome.json",
+      "sha256": "7171d0cca6b15b82ba09d8baabf958e22855ac0c208320c6abcb79d0ad58eeb8",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "contracts/output-layouts.json",
@@ -410,7 +416,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "09e03701022bf156ebb9f7f81cb68b65bb7ae3b0208a4353e1011b6c7501f141",
+      "sha256": "2b8691dabd3823e5cd35b2449146b776c202cadb4b86ab658f678417613aac41",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1102,7 +1108,7 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "22020cb477768965f652ecc6895df1a02b9faf9d2f333da7877c2ac88fda9cab"
+      "sha256": "29f2aeb1c0c0728d3c6fb77ccd2b34dbc28a93f7dcdfaab29a5461e9123fba5e"
     },
     {
       "path": "modules/browser-identity/registry.h",
@@ -3430,7 +3436,7 @@
       "path": "modules/lsac-capture/lsac_capture/sphere_scan.js",
       "sourcePath": "modules/lsac-capture/lsac_capture/sphere_scan.js",
       "sourceSha256": "d4c174d1e08e41e9a2c75ad07a3e9b3a2be92562ef1d2b1843f1d5fb5fed7786",
-      "sha256": "d4c174d1e08e41e9a2c75ad07a3e9b3a2be92562ef1d2b1843f1d5fb5fed7786"
+      "sha256": "b569812a7698709068e9db5bba5f1ecfb7025f90e321ac32e5f8b74e7ab2039d"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/sphere_scan.py",
@@ -4957,8 +4963,8 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "a63a8ee0edaf63258a3494c958cea5bb0e3e287efd61e803ea3f7cec6bc16e0f",
-      "bytes": 117446
+      "sha256": "3e9318bb43a5ff6a2af824f4f236b98b953912c43538adc87dad8080e24ef9ab",
+      "bytes": 117247
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -5096,7 +5102,7 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "3ffda603d810550298b1ea8b5852677d2aa4d531af9c1efb073198717fab64c0"
+      "sha256": "812b206280fd79a58e23891997c5d310055ac5893e61e9a2fac197a546bca8d5"
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -5126,7 +5132,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "6d78cc99132b8ee81d1275e3747588b909a89f33f22208dd4064107e02332feb"
+      "sha256": "0184c32297ffa276e38558469e7882bdcd62de4e051b1f0eed253bfb24794c21"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5391,8 +5397,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "7f608924a6bab0523d3205a8f23766c2e3a6d333727d057fd78015fc3f7e2b9f",
-      "bytes": 347805
+      "sha256": "b96b07695df1712ccbe5793e1330dd3da1d4e9a39d2777f5edc9070e0d15956c",
+      "bytes": 354742
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -5426,9 +5432,9 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "d82721d05cf4a51b9cef1073a029816016ad719bd227d5278ac00fc90ac5df9e",
+      "sha256": "6920766bea25afa4c6298b2d4c7dd21c1c238be14f64d7a5203902b29bf2a360",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 70666
+      "bytes": 70640
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
