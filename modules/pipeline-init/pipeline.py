@@ -42,37 +42,24 @@ def prepare(endpoint, format, persist, groups, owner_pid=None):
             timeout=20,
         )
         state = status()
-    query = json.loads(
-        ps(
-            Path(__file__).with_name("Spatial-Format.ps1"),
-            "-Action",
-            "query",
-            "-Endpoint",
-            endpoint,
-            "-Format",
-            format,
-        )
+    hook_live = bool(
+        state.get("live")
+        and state.get("endpoint", "").lower() == endpoint.lower()
+        and format in state.get("formats", [])
     )
-    if not query["supported"]:
-        if not (
-            state.get("live")
-            and state.get("endpoint", "").lower() == endpoint.lower()
-            and format in state.get("formats", [])
-        ):
-            raise ValueError(
-                "Unsupported format without a live matching enumeration hook"
-            )
-    result = json.loads(
-        ps(
-            Path(__file__).with_name("Spatial-Format.ps1"),
-            "-Action",
-            "select",
-            "-Endpoint",
-            endpoint,
-            "-Format",
-            format,
-        )
-    )
+    ps_args = [
+        "-Action",
+        "prepare",
+        "-Endpoint",
+        endpoint,
+        "-Format",
+        format,
+    ]
+    if hook_live:
+        ps_args.append("-AllowHookBypass")
+    result = json.loads(ps(Path(__file__).with_name("Spatial-Format.ps1"), *ps_args))
+    if result.get("rejected") or (not result.get("supported") and not hook_live):
+        raise ValueError("Unsupported format without a live matching enumeration hook")
     if result["active"].strip("{}").lower() != FORMATS[format]:
         raise RuntimeError("Active identity mismatch")
     return {
@@ -81,6 +68,48 @@ def prepare(endpoint, format, persist, groups, owner_pid=None):
         "format": format,
         "selection": result,
         "resident": state,
+    }
+
+
+def inspect_endpoint(endpoint):
+    sys.path.insert(0, str(ROOT / "modules/pipeline-init"))
+    from edid_probe import display_snapshot
+
+    probe_path = ROOT / "work/OemEndpointProbe.exe"
+    if not probe_path.is_file():
+        raise FileNotFoundError(
+            "Optional OEM Endpoint Probe is missing. Run modules/pipeline-init/Build-EndpointProbe.ps1 from the source checkout."
+        )
+    probe = json.loads(run([probe_path]))
+    e = next(
+        (e for e in probe["endpoints"] if e["id"].lower() == endpoint.lower()),
+        None,
+    )
+    if not e:
+        raise ValueError("Endpoint not found")
+    gpu = any(t in e["name"].lower() for t in ("nvidia", "amd", "intel", "radeon"))
+    inspect_formats = ("WindowsSonic", "DTSXForHomeTheater", "DolbyAtmosForHomeTheater")
+    batch = json.loads(
+        ps(
+            Path(__file__).with_name("Spatial-Format.ps1"),
+            "-Action",
+            "query-batch",
+            "-Endpoint",
+            endpoint,
+            "-Formats",
+            ",".join(inspect_formats),
+        )
+    )
+    supported = batch.get("supported") or {}
+    modes = {n: bool(supported[n]) for n in inspect_formats}
+    return {
+        "endpoint": e,
+        "gpuOutput": gpu,
+        "nativeSupport": modes,
+        "recommendEdidInitialization": gpu
+        and not (modes["DTSXForHomeTheater"] or modes["DolbyAtmosForHomeTheater"]),
+        "monitorCandidates": [m for m in display_snapshot() if m["active_in_desktop"]],
+        "monitorBindingRequiresExplicitSelection": True,
     }
 
 
@@ -116,47 +145,7 @@ def main():
     q.add_argument("--endpoint", required=True)
     a = p.parse_args()
     if a.action == "inspect":
-        sys.path.insert(0, str(ROOT / "modules/pipeline-init"))
-        from edid_probe import display_snapshot
-
-        probe_path = ROOT / "work/OemEndpointProbe.exe"
-        if not probe_path.is_file():
-            raise FileNotFoundError(
-                "Optional OEM Endpoint Probe is missing. Run modules/pipeline-init/Build-EndpointProbe.ps1 from the source checkout."
-            )
-        probe = json.loads(run([probe_path]))
-        e = next(
-            (e for e in probe["endpoints"] if e["id"].lower() == a.endpoint.lower()),
-            None,
-        )
-        if not e:
-            raise ValueError("Endpoint not found")
-        gpu = any(t in e["name"].lower() for t in ("nvidia", "amd", "intel", "radeon"))
-        modes = {
-            n: json.loads(
-                ps(
-                    Path(__file__).with_name("Spatial-Format.ps1"),
-                    "-Action",
-                    "query",
-                    "-Endpoint",
-                    a.endpoint,
-                    "-Format",
-                    n,
-                )
-            )["supported"]
-            for n in ("WindowsSonic", "DTSXForHomeTheater", "DolbyAtmosForHomeTheater")
-        }
-        r = {
-            "endpoint": e,
-            "gpuOutput": gpu,
-            "nativeSupport": modes,
-            "recommendEdidInitialization": gpu
-            and not (modes["DTSXForHomeTheater"] or modes["DolbyAtmosForHomeTheater"]),
-            "monitorCandidates": [
-                m for m in display_snapshot() if m["active_in_desktop"]
-            ],
-            "monitorBindingRequiresExplicitSelection": True,
-        }
+        r = inspect_endpoint(a.endpoint)
     elif a.action == "verify-hook":
         from manager import status
 
