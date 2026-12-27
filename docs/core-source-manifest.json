@@ -386,7 +386,7 @@
     },
     {
       "path": "docs/binaural/VALIDATION.md",
-      "sha256": "75162cf5cdd82df0bdd0bb3e95b3aa3253c077eac91ca06e2a969dee562b55d4",
+      "sha256": "87ebee4c645a4a8109b100ddb8864c56c93f1683f8ffc9b4c3ce79fbb9c9fd77",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -899,7 +899,7 @@
     },
     {
       "path": "modules/binaural-renderer/profile-windows/src/lib.rs",
-      "sha256": "881af20c9bfb098501199cdff14f529822b134dddf3f3c1f32e4de73baa60d4d",
+      "sha256": "07e27dc69af8c23c7d772a48f0bbb4153f780d5015fdcb2259613a2f8b7e12ad",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -959,7 +959,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/profile_file.rs",
-      "sha256": "99d746622ee63908c0d3c5b16eb029d8683872a2f624a9eb69ec6296ff795157",
+      "sha256": "116625940528db6f8ba5f67e178cbbf02ba4be8b3ed086f1f7b0ab053e8e3d6f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
