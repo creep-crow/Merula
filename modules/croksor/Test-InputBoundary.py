@@ -7,19 +7,27 @@ import itertools
 import json
 import math
 import os
-from pathlib import Path
 import struct
 import subprocess
 
-ROOT = Path(__file__).absolute().parents[2]
+from _test_harness import (
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    load_croksor_library,
+    prepend_llvm_to_path,
+    resolve_llvm_bin,
+)
+
 OUT = ROOT / "build/dev16-input-adapter"
-LLVM = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
+LLVM = resolve_llvm_bin(ROOT)
 RUST = ROOT / "work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin"
-env = dict(
-    os.environ,
-    CARGO_HOME=str(ROOT / "work/rust/cargo"),
-    RUSTUP_HOME=str(ROOT / "work/rust/rustup"),
-    PATH=str(LLVM) + os.pathsep + os.environ["PATH"],
+env = prepend_llvm_to_path(
+    LLVM,
+    env=dict(
+        os.environ,
+        CARGO_HOME=str(ROOT / "work/rust/cargo"),
+        RUSTUP_HOME=str(ROOT / "work/rust/rustup"),
+    ),
 )
 FLAGS = dict(check=True, timeout=90, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
 OUT.mkdir(parents=True, exist_ok=True)
@@ -80,27 +88,15 @@ subprocess.run(
     ],
     **FLAGS,
 )
-directories = [os.add_dll_directory(str(LLVM))]
+directories = [add_llvm_dll_directory(LLVM)]
 paths = [
     baseline_target / "release/nsp_roar_bridge.dll",
     OUT / "release/nsp_croksor.dll",
 ]
-libs = []
-for path in paths:
-    lib = C.CDLL(str(path))
-    lib.nsp_packet_create.argtypes = [C.c_uint32] * 5 + [C.c_double]
-    lib.nsp_packet_create.restype = C.c_void_p
-    lib.nsp_packet_render.argtypes = [
-        C.c_void_p,
-        C.c_uint64,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_size_t,
-        C.POINTER(C.c_float),
-        C.c_size_t,
-    ]
-    lib.nsp_packet_destroy.argtypes = [C.c_void_p]
-    libs.append(lib)
+libs = [
+    load_croksor_library(path, bind_pipeline=False, require_packet=True)
+    for path in paths
+]
 bed = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
 

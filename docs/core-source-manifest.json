@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/Compare-DirectOutput.py",
       "sourcePath": "modules/croksor/Compare-DirectOutput.py",
       "sourceSha256": "8b30952a722486623e9bc2c0c0b8119ff69db5636d26f4f781eb7458779fbcce",
-      "sha256": "100c68cacbb389e11559ef529e23e8327a4b27f10b664f37cd60b94d28523f48"
+      "sha256": "07dbe1bc10acf9e3b7adc4d86b0877c9a2666cbb2b3c481b8b6e662545ca949d"
     },
     {
       "path": "modules/croksor/README.md",
@@ -1144,79 +1144,85 @@
       "path": "modules/croksor/Test-BlockMode.py",
       "sourcePath": "modules/croksor/Test-BlockMode.py",
       "sourceSha256": "3ddeec156151925a746913cb7ea7aaa166c348ac88fb7a2af43e17e79f211a43",
-      "sha256": "4e411fc732a1b9a589334a7cbe60e96ef07ce06ac30d7fa21cae6b801aaa2a2c"
+      "sha256": "6ad97212f8b9b6e3f220875fb2ffc85517379705dbd5c6ac3a9b7ebdd7709702"
     },
     {
       "path": "modules/croksor/Test-GainReuse.py",
       "sourcePath": "modules/croksor/Test-GainReuse.py",
       "sourceSha256": "615108639527487543d64a99ddb57fc2ed8281b2afda11e8c39f7d898167f814",
-      "sha256": "d94c7ee8d5f52aec1d284818db91840393477317f5fa41f78de34c960e6052f1"
+      "sha256": "1c268f64506f2ce796482432a65d6742bcf13585e7c2be1b5850b7397b94c745"
     },
     {
       "path": "modules/croksor/Test-InputBoundary.py",
       "sourcePath": "modules/croksor/Test-InputBoundary.py",
       "sourceSha256": "78e29130fea31e986735f0773c31a1fd8e50443c9efc08ad3764729e55f37eac",
-      "sha256": "2627c77d5dae5043131398d3f7a3e83d3237c3a919a66a926bfdd042601ff14e"
+      "sha256": "7718168742d41e28241f8fc7467b48974f95a8b546c3a5422a5c6669a7965f1e"
     },
     {
       "path": "modules/croksor/Test-LiraOutputPool.py",
       "sourcePath": "modules/croksor/Test-LiraOutputPool.py",
       "sourceSha256": "93252cbe40e983f6e4436e089567cbd4f3316505cde2a0e22430bcb764463723",
-      "sha256": "4634a62367d1ca6d60c8b7f2764ce6c142b8d8ef4f3059394de7251b76cd1963"
+      "sha256": "a0b629284468d7f09dda0150060efb58718ae40b920ff8f1afc3a9ad3e915a51"
     },
     {
       "path": "modules/croksor/Test-ObjectOutput.py",
       "sourcePath": "modules/croksor/Test-ObjectOutput.py",
       "sourceSha256": "db12a237c971da2373989c34bad52569b3dc8b6082dc88c0c18cbeb329213fac",
-      "sha256": "67907b54b244cb5d05d16dc4044a1abf149e7a8396adcc583a20b301eae11cdc"
+      "sha256": "032b63502029ca770c3ba548ea851fec323ae660afb7cfc16d19c3695c5cb7b4"
     },
     {
       "path": "modules/croksor/Test-OutputLayouts.py",
       "sourcePath": "modules/croksor/Test-OutputLayouts.py",
       "sourceSha256": "4e57519276f8bb9b07128a024c7b15d2e23247c7df148318a6cc1f9395aa760c",
-      "sha256": "d3c589b2c8863b74057de73aec2cf96a3f9f1e172439380fdfbafbd59cd989e0"
+      "sha256": "cb2d49b4118c253b0662a7c424cdfc15e4ab98cfee3fb5f4b746aa7d35b5e7c1"
     },
     {
       "path": "modules/croksor/Test-RadiusMapping.py",
       "sourcePath": "modules/croksor/Test-RadiusMapping.py",
       "sourceSha256": "de79decbb807d209e5d0538569386f15e3032a5d1fefe402983bb66d4ece134e",
-      "sha256": "c388400e7bb75b25300cdc13d219ebe842572e06005be9d8ce96ae07050f296a"
+      "sha256": "156fd53846a67423f645b07d6847457e0916ab4c0fe459a9135ba0e58bc3541f"
     },
     {
       "path": "modules/croksor/Test-RadiusPipeline.py",
       "sourcePath": "modules/croksor/Test-RadiusPipeline.py",
       "sourceSha256": "5b2f3069b05c202b83b8a63eac6b278eb4dc50de7e1e5f16f524dfe2bf72cfe6",
-      "sha256": "61fe9664d3eed580d3b38a9f4bb529598866961e3c7715dc79441028cdb19467"
+      "sha256": "82dbe48e93c0d0c9047071d6de2d45e2e133771cce02b5b3f26707e553daeda1"
     },
     {
       "path": "modules/croksor/Test-RecordingIsolation.py",
       "sourcePath": "modules/croksor/Test-RecordingIsolation.py",
       "sourceSha256": "71231d10bb82a4b092c2721a323830f645c12b48a9af14a5cbc8341cfce335e2",
-      "sha256": "a541d5664c322bfb802987e435347652927d6a48a15a062caa5df9d9e63dad48"
+      "sha256": "437ba6f2dd7b7a6b86c9ea4969aefb5a2b63095969d9eb4f17973df9d1b4179d"
     },
     {
       "path": "modules/croksor/Test-RendererBoundary.py",
       "sourcePath": "modules/croksor/Test-RendererBoundary.py",
       "sourceSha256": "a07ae23af183c40f418c78cc60ae8f975318bfbe5009190dc52ccebaba0d4570",
-      "sha256": "39a5e696fa4e4eb79082382b263da12e35c7535986ac8d7f14781b472d0ceffe"
+      "sha256": "c48f76578845844e58c804f8517ff1e9d5493fba7466480c9f4b11b7bb7c1365"
     },
     {
       "path": "modules/croksor/Test-SharedGeometry.py",
       "sourcePath": "modules/croksor/Test-SharedGeometry.py",
       "sourceSha256": "ea56342b8b4a96a346364c99d6db46d527def8abc6c3c780ff9c692e7bc72c29",
-      "sha256": "2ce64f9d54dfe8a6c07f275c8c9da0c1015177001d7b165544aea0824281c0a8"
+      "sha256": "b21fba23fbf43ff9cf1f1cd0972038269b766295d71d32ccbd9c2ad0aa7ef3f6"
     },
     {
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "f140ad57d170fb654c1a8e4d1d5eaa4214a8d6ad0f2921ca6700203b424f415e"
+      "sha256": "235a69e53c77e3bd0b382a876291cf0e7c365dcde93e4e173234a8eb6d59130e"
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
       "sourcePath": "modules/croksor/Test-ZeroGain.py",
       "sourceSha256": "cfd34e589793fe88afb96a8a205bfc3dccc545b931d7665fc11bce9d717a38e5",
-      "sha256": "c42f63588a298e145b9d934355012984c344ebb130f3d9382d24a52b6af3b0fe"
+      "sha256": "d391d74674ddfcee35036f4252c9aab71663188bea76df51ad85fe5891567dea"
+    },
+    {
+      "path": "modules/croksor/_test_harness.py",
+      "sha256": "9bd0786e79fc3e84a19903f559aa9c8b39221422671eb82f526d39900c4fd206",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/croksor/abi-exports.json",
@@ -1445,14 +1451,20 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/croksor/test_harness.py",
+      "sha256": "dbf20f744ba586915f48d5dd8fa21764e5f2703c8f701c1851137e81e344eb86",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/croksor/test_lira_discontinuity.py",
-      "sha256": "a4441bd29ac6cbbdf2cbb88467717c61a173f07c253f61492f8588fb49cbe1ee",
+      "sha256": "9486e6d82467e1ff04e432e5bf5f3e25c879a478336dfc7d3905e09409e23fd8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/croksor/test_pcm_ingress_unified.py",
-      "sha256": "5037559d8148541b0ac25838bb0ec46d0c19d281157dace515a121aadc411d8a"
+      "sha256": "5d26f3cbfb0c560ee8f39a72bc58ac64c6859f504b7543c1a9280d1de9d5abb1"
     },
     {
       "path": "modules/croksor/tests/aoip_pool_native.rs",
@@ -5797,13 +5809,13 @@
       "path": "tools/asio-output/Test-ControlWorker.py",
       "sourcePath": "tools/asio-output/Test-ControlWorker.py",
       "sourceSha256": "4ae0c1a1964239fa19ae1be1ab58edd4df1def13f3fae67fca9875bc387e0d36",
-      "sha256": "5e508596e26ea94da4a8bfb13ca65461aa4cdf6a1e061cb237599bee14a7a41e"
+      "sha256": "6c101c93d377d501429dc5084ef576b76716d2e1384d0e285da9d35dbe30fffe"
     },
     {
       "path": "tools/asio-output/Test-DeviceModule.py",
       "sourcePath": "tools/asio-output/Test-DeviceModule.py",
       "sourceSha256": "13e1c58aac9e746fa0a88be261a9ce472e55e5fe60e44a7492c597e16f9c1d77",
-      "sha256": "a121c0a0dc47fa7ab9a7e26126b5ca404c444697389978d157ae0bee96dce8e1"
+      "sha256": "3340bd5a0c93b570fc8f9872be609092374c58f991a4510482af772d67a8257e"
     },
     {
       "path": "tools/asio-output/Test-HostAbi.zig",
@@ -5815,13 +5827,19 @@
       "path": "tools/asio-output/Test-Playback.py",
       "sourcePath": "tools/asio-output/Test-Playback.py",
       "sourceSha256": "8e5aa3f9c659a30f7e9b6dfe7ccb92b87aff639f365b7ac782e7bf8acdc2d62b",
-      "sha256": "fc79ff4fcf9510bc3811534a0230927ba7def410b694d6f4fd01f1c35fcbf3f5"
+      "sha256": "cd1e584798e09a2849130a4415d5432471ca1e1337edd069fa821e668df15dec"
     },
     {
       "path": "tools/asio-output/Test-RealDevice.py",
       "sourcePath": "tools/asio-output/Test-RealDevice.py",
       "sourceSha256": "f1cec0236ad08703038a11bc8fc1568c23e505fc3a450b327c9d0c53185a4e82",
-      "sha256": "a79d74414203ed08c8dcceb3841ba92917daf551ddc3094bcd85e14cdd870dc3"
+      "sha256": "6bc12ff353246ae6ea9e88ae3b86281bad9ffbbf829197b5c06f2eeb5714bdff"
+    },
+    {
+      "path": "tools/asio-output/_asio_harness.py",
+      "sha256": "09a5246497890ca79f14f25eaed2de6a25b612f183fcb4481865f4798484058c",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/capture-profile/ci_fast_table.py",
@@ -5982,6 +6000,12 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "tools/ci/test_toolchain_paths.py",
+      "sha256": "c9cf3aeadee7e00f2b575da9f4fafbcaba56a2dc6d4769d348e9b73b09d4412f",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/edid-probe/test_edid_probe.py",
       "sourcePath": "tools/edid-probe/test_edid_probe.py",
       "sourceSha256": "7db1a67c395e48f4764338acba80767bdd272d50024e11d90cc1494d4f2e4748",
@@ -6112,6 +6136,12 @@
       "sourcePath": "tools/spatial-renderer/Test-Load.py",
       "sourceSha256": "ff7271d60f436a9a99a174a9926a8806f38926aaa94b94374a63695f1ce32c84",
       "sha256": "2e68a4b0d0fae6013997c8c8ec516e21bc80564de07a53c292d0758b7db9d0ca"
+    },
+    {
+      "path": "tools/toolchain_paths.py",
+      "sha256": "fc4e2fc027729e4cc48d8800829f46295a8e0ac5d3fe64a4a635a3a0291d7ba1",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/zig-scheduler/Confirm-EndpointRestore.ps1",

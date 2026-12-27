@@ -9,56 +9,14 @@ from pathlib import Path
 import struct
 import tempfile
 
+from _test_harness import Process, Publish, load_croksor_library
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--bridge", required=True, type=Path)
 parser.add_argument("--lira", required=True, type=Path)
 parser.add_argument("--report", required=True, type=Path)
 args = parser.parse_args()
-dll = C.CDLL(str(args.bridge.resolve()))
-dll.nsp_pipeline_create_live.argtypes = [C.c_uint32] * 4 + [
-    C.c_double,
-    C.c_char_p,
-    C.c_char_p,
-    C.c_uint32,
-]
-dll.nsp_pipeline_create_live.restype = C.c_void_p
-dll.nsp_pipeline_submit.argtypes = [
-    C.c_void_p,
-    C.c_uint64,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_size_t,
-]
-dll.nsp_pipeline_progress.argtypes = [C.c_void_p]
-dll.nsp_pipeline_progress.restype = C.c_uint64
-dll.nsp_pipeline_finish.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-dll.nsp_pipeline_finish.restype = C.c_size_t
-dll.nsp_pipeline_destroy.argtypes = [C.c_void_p]
-dll.nsp_pipeline_telemetry_enable.argtypes = [C.c_void_p, C.c_uint32]
-dll.nsp_pipeline_tap_read.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-dll.nsp_pipeline_tap_read.restype = C.c_size_t
-Process = C.CFUNCTYPE(
-    C.c_int,
-    C.c_void_p,
-    C.c_uint32,
-    C.POINTER(C.c_float),
-    C.c_uint32,
-    C.c_uint32,
-    C.POINTER(C.c_uint32),
-)
-Release = C.CFUNCTYPE(None, C.c_void_p)
-Publish = C.CFUNCTYPE(
-    C.c_int,
-    C.c_void_p,
-    C.c_uint64,
-    C.POINTER(C.c_float),
-    C.c_uint32,
-    C.c_uint32,
-    C.c_uint32,
-    C.c_void_p,
-    Release,
-)
-dll.nsp_pipeline_set_pool_output.argtypes = [C.c_void_p, Process, Publish, C.c_void_p]
+dll = load_croksor_library(args.bridge.resolve(), bind_packet=False)
 checks = []
 with tempfile.TemporaryDirectory(
     prefix="recording-", dir=args.report.resolve().parent
