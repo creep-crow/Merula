@@ -10,9 +10,9 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <aclapi.h>
-#include <wincrypt.h>
 #include <windows.h>
+#include <aclapi.h>
+#include <bcrypt.h>
 #endif
 
 namespace mft_guard {
@@ -908,25 +908,27 @@ inline bool copy_file_with_protected_acl(const std::wstring &src_path,
 
 inline bool sha256_file(const std::wstring &path,
                         std::array<uint8_t, 32> &out_digest) {
-  HCRYPTPROV provider = 0;
-  HCRYPTHASH hash = 0;
-  if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES,
-                            CRYPT_VERIFYCONTEXT)) {
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+          &alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
     return false;
   }
-  struct CryptoGuard {
-    HCRYPTPROV &p;
-    HCRYPTHASH &h;
-    ~CryptoGuard() {
+  struct CngGuard {
+    BCRYPT_ALG_HANDLE &a;
+    BCRYPT_HASH_HANDLE &h;
+    ~CngGuard() {
       if (h)
-        CryptDestroyHash(h);
-      if (p)
-        CryptReleaseContext(p, 0);
+        BCryptDestroyHash(h);
+      if (a)
+        BCryptCloseAlgorithmProvider(a, 0);
     }
-  } guard{provider, hash};
+  } guard{alg, hash};
 
-  if (!CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash))
+  if (!BCRYPT_SUCCESS(
+          BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0))) {
     return false;
+  }
 
   ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
@@ -939,13 +941,14 @@ inline bool sha256_file(const std::wstring &path,
   do {
     if (!ReadFile(file.value, buf, sizeof(buf), &read_bytes, nullptr))
       return false;
-    if (read_bytes && !CryptHashData(hash, buf, read_bytes, 0))
+    if (read_bytes &&
+        !BCRYPT_SUCCESS(BCryptHashData(hash, buf, read_bytes, 0))) {
       return false;
+    }
   } while (read_bytes);
 
-  DWORD size = static_cast<DWORD>(out_digest.size());
-  return CryptGetHashParam(hash, HP_HASHVAL, out_digest.data(), &size, 0) &&
-         size == out_digest.size();
+  return BCRYPT_SUCCESS(BCryptFinishHash(
+      hash, out_digest.data(), static_cast<ULONG>(out_digest.size()), 0));
 }
 
 inline bool verify_file_sha256_match(const std::wstring &source_path,
