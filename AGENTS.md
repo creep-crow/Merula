@@ -263,12 +263,19 @@ python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
 python tools/capture-profile/test_extract.py
 ```
 
-`./modules/zig-scheduler/Build.ps1` runs all Zig scheduler unit tests (including
-`module_guard.zig`, `pcm_window_identity.zig`, and `primary_election.zig`) and
-compiles `native_library_probe.exe` alongside `merula-scheduler.exe` unless
-`-SkipTests` is passed. The elevated Windows ACL test in `module_guard.zig` runs
-automatically when the shell is elevated (as in `tools/ci/Test-Candidate.ps1`)
-and returns early on non-elevated shells. `Test-NativeLibrary.py` requires
+`./modules/zig-scheduler/Build.ps1` compiles `merula-scheduler.exe` in
+`-O ReleaseSafe`, runs all Zig scheduler unit tests (including
+`module_guard.zig`, `pcm_window_identity.zig`, and `primary_election.zig`)
+through the unified `modules/zig-scheduler/tests_root.zig` entry point in a
+single `-O Debug` binary (`scheduler-unit-tests.exe`), and compiles
+`native_library_probe.exe` alongside `merula-scheduler.exe` unless `-SkipTests`
+is passed. Pass `-TestOptimize ReleaseSafe` to run the unified Zig unit test
+binary with `ReleaseSafe` optimization instead of the default `Debug` mode.
+The script stores Zig global and local caches in `build/zig-cache` and
+`build/zig-local-cache`, respectively. The elevated Windows ACL test in
+`module_guard.zig` runs automatically when the shell is elevated (as in
+`tools/ci/Test-Candidate.ps1`) and returns early on non-elevated shells.
+`Test-NativeLibrary.py` requires
 `build/backend-relocation-20261022/asio/NSP.AsioOutput.dll` (built by
 `modules/audio-backends/Build.ps1`) and runs inside the elevated install-layout
 stage when `tools/ci/Test-Candidate.ps1` is elevated. `Test-WebHostUser.ps1`
