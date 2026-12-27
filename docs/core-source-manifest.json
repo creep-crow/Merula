@@ -1060,19 +1060,19 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "69820d9e9c204d95270597b2b78fcac3a6379bfb997f2e74e6bca8eac8fca419"
+      "sha256": "a12465a90338b007dad3213f7b878533151c330aa5e9a5ad6f223b22fd53f0fe"
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
       "sourcePath": "modules/browser-identity/atomic-file.mjs",
       "sourceSha256": "ae9bbd269b69e4335ea6e00c848834f317fc2839742f39289fd202da238ab952",
-      "sha256": "ae9bbd269b69e4335ea6e00c848834f317fc2839742f39289fd202da238ab952"
+      "sha256": "717f48bb575e7f1381b4e0fe6506e209243a28e7054ae9477eba208af1c44c3f"
     },
     {
       "path": "modules/browser-identity/atomic-file.test.mjs",
       "sourcePath": "modules/browser-identity/atomic-file.test.mjs",
       "sourceSha256": "d0315ccf2b6082b1f9ef6aae1f5458deafa718ab7e38e0741b805452b9ff6bc7",
-      "sha256": "d0315ccf2b6082b1f9ef6aae1f5458deafa718ab7e38e0741b805452b9ff6bc7"
+      "sha256": "edebc5191fb72c582d411e5ba69090982fbea0e5f3da026e86b84fa5dc5a2182"
     },
     {
       "path": "modules/browser-identity/backend.cpp",
@@ -1108,7 +1108,7 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "533ed404f09ceeacd4bd1dbf7ec4262c770cbac27237d79d5ab79c8416b67e34"
+      "sha256": "29f2aeb1c0c0728d3c6fb77ccd2b34dbc28a93f7dcdfaab29a5461e9123fba5e"
     },
     {
       "path": "modules/browser-identity/registry.h",
