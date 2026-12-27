@@ -5396,11 +5396,18 @@
       "sha256": "60edab8a5956930323c71c97e72f705ceb2280bd42fc5d776c2f51ae7a84ffd6"
     },
     {
+      "path": "modules/visualization-frontend/test-configuration-harness.js",
+      "sha256": "ca712aa3fcd04fe329e2da83b8acda8314ec83416a97811fbd4461bac6b99d4e",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 24338
+    },
+    {
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "83bd99be266377184d719d50713fedfc820d56cc0944fdb616c2fe79cda2e93d",
-      "bytes": 303101
+      "sha256": "2fb5a1e4ff48d20883dd9b6e826bc0968f0a22ffd47a8a7f0ff50b6e47b28dbe",
+      "bytes": 267442
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",

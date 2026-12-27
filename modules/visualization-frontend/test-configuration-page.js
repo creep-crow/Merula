@@ -7,7 +7,8 @@ import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {evaluateEqMagnitudeDb,hasStructuralChanges} from './configuration-model.js';
-import {getLanguage,setLanguage} from './i18n.js';
+import {setLanguage} from './i18n.js';
+import {DEFAULT_FORM_DEFAULTS,DEFAULT_MOCK_ENDPOINTS,createAsio714Playback,jsonResponse,runConfigurationHarness} from './test-configuration-harness.js';
 function normalizeWindowsPath(value){
  return String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 }
@@ -48,168 +49,42 @@ function assertValidatePlaybackError(config,expectedError){
   }
  );
 }
-let answerDialog=()=>true;
-class Element {
- constructor(tag='div'){this.tag=tag;this.tagName=tag.toUpperCase();this.children=[];this.dataset={};this.listeners={};this.value='';this.checked=false;this.hidden=false;this.open=false;this.attrs={};this.focused=false;}
- set value(value){this._value=String(value);}
- get value(){return this._value;}
- append(...children){for(const child of children){child.parentElement=this;this.children.push(child);}}
- replaceChildren(...children){this.children=[];this.append(...children);}
- setAttribute(key,value){this.attrs[key]=value;}
- removeAttribute(key){delete this.attrs[key];}
- focus(){this.focused=true;focusedElement=this;}
- showModal(){
-  this.open=true;
-  this.returnValue=answerDialog(document.getElementById('confirmText').textContent)?'accept':'cancel';
-  this.open=false;
-  this.onclose();
- }
- scrollIntoView(){}
- remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
- addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
- removeEventListener(key,fn){const list=this._listenerLists?.[key];if(!list)return;this._listenerLists[key]=list.filter(h=>h!==fn);if(this._listenerLists[key].length===0)delete this.listeners[key];}
- querySelectorAll(selector){const result=[];const attrMatches=selector.startsWith('[')?[...selector.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]:null;for(const child of this.children){const match=selector==='[data-path]'?Boolean(child.dataset.path):attrMatches?.length?attrMatches.every(([,attr,expected])=>{const actual=attr.startsWith('data-')?(child.dataset[attr.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]??child.attrs[attr]):child.attrs[attr];return expected===undefined?actual!==undefined:String(actual)===expected;}):selector.startsWith('.')?String(child.className||child.attrs.class||'').split(/\s+/).includes(selector.slice(1)):child.tag===selector;if(match)result.push(child);result.push(...child.querySelectorAll(selector));}return result;}
- querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
-}
-let focusedElement=null;
-const elements=new Map();
-const element=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
-const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,localStorage:globalThis.localStorage};
-const storageMap=new Map();
-globalThis.localStorage={getItem:k=>storageMap.has(k)?storageMap.get(k):null,setItem:(k,v)=>storageMap.set(k,String(v)),removeItem:k=>storageMap.delete(k),clear:()=>storageMap.clear()};
-globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
-// Mirror the real form hierarchy used by configuration.js.
-element('configForm').append(element('fields'));
-element('savePresetInline').hidden=true;
-element('savePresetAs').setAttribute('aria-expanded','false');
-let nextPoll=null,timerSeq=0;
-const activeTimers=new Map();
-globalThis.window={addEventListener(){}};answerDialog=()=>true;
-globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn,delay});nextPoll=()=>{activeTimers.delete(id);return fn();};return id;};
-globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPlaybackExists=true;
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
-let mockEndpoints=[
- {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
- {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
- {id:'{0.0.0.00000000}.{33333333-4444-5555-6666-777777777777}',name:'Headphones (USB DAC)',isDefault:false}
-];
+let mockEndpoints=structuredClone(DEFAULT_MOCK_ENDPOINTS);
 let endpointsFetchCount=0;
 const presetStore=new Map();
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
-const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
- wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
-globalThis.fetch=async(url,options={})=>{
- let body;
- if(url.endsWith('/bootstrap'))body={token:'fixture'};
- else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
- else if(url.endsWith('/endpoints')){endpointsFetchCount++;body={endpoints:structuredClone(mockEndpoints)};}
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback)}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
- else if(url.endsWith('/dsp/apply')){
-  const request=JSON.parse(options.body);
-  if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
-  if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
-  liveApplies++;
-  playback=request.config;
-  currentRevision='fixture-revision-live-'+liveApplies;
-  const running=sessionState==='running';
-  let appliedLive=false,pendingLive=false;
-  if(running&&liveApplyMode==='applied'){appliedLive=true;activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;}
-  else if(running&&liveApplyMode==='pending'){pendingLive=true;pendingConfigurationRevision=currentRevision;dspReloadError=null;}
-  else if(running&&liveApplyMode==='failed'){pendingConfigurationRevision=null;dspReloadError='NoDspPipelineAvailable';}
-  body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,appliedLive,pendingLive,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
- }
- else if(url.endsWith('/config/playback')){
-  if(options.method==='PUT'){
-   if(nextPutError){const err=nextPutError;nextPutError=null;return {ok:false,status:400,json:async()=>err};}
-   const request=JSON.parse(options.body);
-   if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
-   saves++;playback=request.config;
-  }
-  const detail=nextGetValidationDetail;nextGetValidationDetail=null;
-  body={id:'playback',exists:nextPlaybackExists,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
-  nextPlaybackExists=true;
- }
- else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
- else if(url.endsWith('/presets')){
-  const running=sessionState==='running';
-  const list=[...presetStore.entries()].sort((a,b)=>a[0].localeCompare(b[0])).map(([name,entry])=>({
-   name,
-   revision:entry.revision,
-   modifiedMs:entry.modifiedMs,
-   active:(running?activeConfigurationRevision:currentRevision)===entry.revision,
-   liveCompatible:running?!hasStructuralChanges(playback,entry.config):null,
-   valid:true
-  }));
-  body={presets:list,sessionRunning:running,activeRevision:running?activeConfigurationRevision:currentRevision};
- }
- else if(url.includes('/presets/')){
-  const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
-  const isActivate=after.endsWith('/activate');
-  const rawName=isActivate?after.slice(0,-'/activate'.length):after;
-  const name=decodeURIComponent(rawName);
-  if(name.includes('..')||name.includes('/')||name.includes('\\')||/^con$/i.test(name)){
-   return {ok:false,status:400,json:async()=>({error:'InvalidPresetName',field:'name',expected:'Safe preset name'})};
-  }
-  if(isActivate&&options.method==='POST'){
-   const request=JSON.parse(options.body||'{}');
-   if(holdNextActivation){const gate=holdNextActivation;holdNextActivation=null;await gate;}
-   if(request.revision!==currentRevision)return {ok:false,status:409,json:async()=>({error:'RevisionConflict'})};
-   const entry=presetStore.get(name);
-   if(!entry)return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
-   presetActivations++;
-   const running=sessionState==='running';
-   const liveCompatible=running?!hasStructuralChanges(playback,entry.config):null;
-   playback=structuredClone(entry.config);
-   currentRevision=entry.revision;
-   if(running&&liveCompatible){
-    if(presetActivateMode==='pending'){
-     pendingConfigurationRevision=currentRevision;
-     dspReloadError=null;
-     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-pending',appliedLive:false,pendingLive:true,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
-    }else if(presetActivateMode==='failed'){
-     pendingConfigurationRevision=null;
-     dspReloadError='NoDspPipelineAvailable';
-     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-failed',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
-    }else{
-     activeConfigurationRevision=currentRevision;
-     pendingConfigurationRevision=null;
-     dspReloadError=null;
-     body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
-    }
-   }else if(running){
-    body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision,pendingConfigurationRevision:null,dspReloadError:null};
-   }else{
-    body={id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,apply:'next-session',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null};
-   }
-  }else if(options.method==='PUT'){
-   const request=JSON.parse(options.body);
-   const existingKey=[...presetStore.keys()].find(k=>k.toLowerCase()===name.toLowerCase());
-   if(existingKey&&request.overwrite!==true){
-    return {ok:false,status:409,json:async()=>({error:'PresetAlreadyExists',field:'name',expected:'Unique preset name or explicit overwrite=true'})};
-   }
-   const targetKey=existingKey??name;
-   presetSeq++;
-   const rev='preset-rev-'+presetSeq;
-   presetStore.set(targetKey,{config:structuredClone(request.config),revision:rev,modifiedMs:1700000000000+presetSeq});
-   body={name:targetKey,path:`D:/presets/${targetKey}.json`,revision:rev,modifiedMs:1700000000000+presetSeq,config:structuredClone(request.config)};
-  }else if(options.method==='DELETE'){
-   if(!presetStore.has(name))return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
-   presetStore.delete(name);
-   body={deleted:true,name};
-  }else{
-   const entry=presetStore.get(name);
-   if(!entry)return {ok:false,status:404,json:async()=>({error:'PresetNotFound',field:'name',expected:'Existing preset name'})};
-   body={name,path:`D:/presets/${name}.json`,revision:entry.revision,modifiedMs:entry.modifiedMs,config:structuredClone(entry.config),validationError:null,validationErrorDetail:null};
-  }
- }
- else throw Error('Unexpected API '+url);
- return {ok:true,json:async()=>body};
+const formDefaults=structuredClone(DEFAULT_FORM_DEFAULTS);
+const mainState={
+ get saves(){return saves;},set saves(v){saves=v;},
+ get liveApplies(){return liveApplies;},set liveApplies(v){liveApplies=v;},
+ get presetActivations(){return presetActivations;},set presetActivations(v){presetActivations=v;},
+ get sessionState(){return sessionState;},set sessionState(v){sessionState=v;},
+ get activeConfigurationRevision(){return activeConfigurationRevision;},set activeConfigurationRevision(v){activeConfigurationRevision=v;},
+ get pendingConfigurationRevision(){return pendingConfigurationRevision;},set pendingConfigurationRevision(v){pendingConfigurationRevision=v;},
+ get dspReloadError(){return dspReloadError;},set dspReloadError(v){dspReloadError=v;},
+ get liveApplyMode(){return liveApplyMode;},set liveApplyMode(v){liveApplyMode=v;},
+ get presetActivateMode(){return presetActivateMode;},set presetActivateMode(v){presetActivateMode=v;},
+ get currentRevision(){return currentRevision;},set currentRevision(v){currentRevision=v;},
+ get nextPlaybackExists(){return nextPlaybackExists;},set nextPlaybackExists(v){nextPlaybackExists=v;},
+ get nextPutError(){return nextPutError;},set nextPutError(v){nextPutError=v;},
+ get nextGetValidationDetail(){return nextGetValidationDetail;},set nextGetValidationDetail(v){nextGetValidationDetail=v;},
+ get holdNextActivation(){return holdNextActivation;},set holdNextActivation(v){holdNextActivation=v;},
+ get holdNextLiveApply(){return holdNextLiveApply;},set holdNextLiveApply(v){holdNextLiveApply=v;},
+ get endpoints(){return mockEndpoints;},set endpoints(v){mockEndpoints=v;},
+ get endpointsFetchCount(){return endpointsFetchCount;},set endpointsFetchCount(v){endpointsFetchCount=v;},
+ get presetStore(){return presetStore;},
+ get presetSeq(){return presetSeq;},set presetSeq(v){presetSeq=v;},
+ get playback(){return playback;},set playback(v){playback=v;},
+ formDefaults,
 };
+const harness=await runConfigurationHarness({locale:'en',tag:'fixture',api:{state:mainState}});
+const {element,storageMap,activeTimers}=harness;
+const nextPoll=()=>harness.runNextPoll();
 try{
- await import(new URL('./configuration.js',import.meta.url).href+'?fixture='+Date.now());
  assert.equal(element('fields').children.find(item=>item.dataset.section==='calibration').open,true,'Calibration starts expanded');
  const input=path=>element('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
  const unitToggle=(kind,val)=>element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle===kind&&b.dataset.unitValue===val);
@@ -374,9 +249,9 @@ try{
  assert.equal(element('chooseOutput').hidden,false);
  assert.equal(element('presetBar').dataset.empty,'true');
  assert.notEqual(input('driver').attrs['aria-invalid'],'true');
- assert.notEqual(focusedElement,input('driver'));
+ assert.notEqual(harness.focusedElement,input('driver'));
  element('chooseOutput').onclick();
- assert.equal(focusedElement,input('driver'));
+ assert.equal(harness.focusedElement,input('driver'));
  input('driver').value='asio:{fixture}';
  input('driver').listeners.change();
  assert.equal(element('chooseOutput').hidden,true);
@@ -384,7 +259,7 @@ try{
  await element('reload').onclick();
  assert.equal(element('chooseOutput').hidden,true);
  assert.equal(input('driver').attrs['aria-invalid'],'true');
- assert.equal(focusedElement,input('driver'));
+ assert.equal(harness.focusedElement,input('driver'));
  // Reset fixture back to clean initial state in Linear/Frames mode for existing regression checks.
  playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
  saves=0;
@@ -773,13 +648,13 @@ try{
  assert.ok(!runtimeItems.some(item=>String(item.textContent||'').includes('{"')));
  assert.ok(element('runtimeRawJson').textContent.includes('"spatialFormat"'));
  // Structured validation error inside a collapsed disclosure auto-expands parent <details>, sets aria-invalid, renders .field-error, and focuses input.
- focusedElement=null;
+ harness.focusedElement=null;
  nextPutError={error:'DuplicatePhysicalChannel',field:'routing.physicalChannels.1',expected:'Unique 1-based physical channel per output slot'};
  await element('configForm').listeners.submit({preventDefault(){}});
  const badChannel=input('routing.physicalChannels.1');
  assert.equal(badChannel.attrs['aria-invalid'],'true');
  assert.ok(badChannel.parentElement.querySelector('.field-error'));
- assert.equal(focusedElement,badChannel);
+ assert.equal(harness.focusedElement,badChannel);
  const routingDisclosure=disclosures.find(d=>d.dataset.section==='routing');
  assert.equal(routingDisclosure.open,true,'Parent disclosure auto-expands on validation error');
  // Editing the invalid field clears aria-invalid and inline error.
@@ -787,13 +662,13 @@ try{
  assert.equal(badChannel.attrs['aria-invalid'],undefined);
  assert.equal(badChannel.parentElement.querySelector('.field-error'),null);
  // Load-time structured validationErrorDetail highlights and focuses the target field.
- focusedElement=null;
+ harness.focusedElement=null;
  nextGetValidationDetail={code:'AoipRequires48000',field:'sampleRate',expected:'48000'};
  await element('reload').onclick();
  const sampleRateInput=input('sampleRate');
  assert.equal(sampleRateInput.attrs['aria-invalid'],'true');
  assert.ok(sampleRateInput.parentElement.querySelector('.field-error'));
- assert.equal(focusedElement,sampleRateInput);
+ assert.equal(harness.focusedElement,sampleRateInput);
  // WASAPI exclusive periodFrames boundary contract: 127/1921 rejected with 128..1920 guidance; 128 and 143 accepted.
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  input('wasapi.mode').value='exclusive';input('wasapi.mode').listeners.change();
@@ -801,14 +676,14 @@ try{
  const periodHint=periodInput.parentElement.querySelector('small');
  assert.ok(periodHint&&periodHint.textContent.includes('128–1920')&&!periodHint.textContent.includes('144'));
  for(const badPeriod of [127,1921]){
-  focusedElement=null;
+  harness.focusedElement=null;
   periodInput.value=String(badPeriod);periodInput.listeners.input();
   nextPutError={error:'InvalidWasapiPeriod',field:'wasapi.periodFrames',expected:'128..1920'};
   await element('configForm').listeners.submit({preventDefault(){}});
   assert.equal(periodInput.attrs['aria-invalid'],'true');
   const periodErr=periodInput.parentElement.querySelector('.field-error');
   assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
-  assert.equal(focusedElement,periodInput);
+  assert.equal(harness.focusedElement,periodInput);
   if(process.env.NSP_SCHEDULER_TEST_EXE){
    assertValidatePlaybackError(
     {...playback,outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,lsac:{enabled:true,filterFile:'D:/filters/notebook.nbf'},wasapi:{endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'exclusive',periodFrames:badPeriod}},
@@ -837,7 +712,7 @@ try{
   assertValidatePlaybackError({...playback,wasapi:{...playback.wasapi,dllPath:'D:/NSP.WasapiOutput.dll'}},'UntrustedModulePath');
  }
  // Preset Switcher Bar contract: Save As, Overwrite, live-compatible apply, A/B toggle, structural restart-required apply, Import, Export, Delete, and backend tab hiding.
- playback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',channelOrder:'olr',sampleRate:48000,master:1,positionMapping:{mode:'scaled',reference:1},outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0}},routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}};
+ playback=createAsio714Playback({outputProcessing:{limiter:{lookaheadFrames:0}}});
  sessionState='running';currentRevision='fixture-preset-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await element('reload').onclick();
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -850,31 +725,31 @@ try{
  element('savePresetAs').onclick();
  assert.equal(element('savePresetInline').hidden,false);
  assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
- assert.equal(focusedElement,element('presetNameInput'));
+ assert.equal(harness.focusedElement,element('presetNameInput'));
  element('cancelSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
  assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
- assert.equal(focusedElement,element('savePresetAs'));
+ assert.equal(harness.focusedElement,element('savePresetAs'));
  // Closing when already hidden does not steal focus.
- focusedElement=element('applyPreset');
+ harness.focusedElement=element('applyPreset');
  element('cancelSavePreset').onclick();
- assert.equal(focusedElement,element('applyPreset'));
+ assert.equal(harness.focusedElement,element('applyPreset'));
  // Escape closes the inline form and restores focus and aria-expanded="false".
  element('savePresetAs').onclick();
  assert.equal(element('savePresetAs').attrs['aria-expanded'],'true');
- assert.equal(focusedElement,element('presetNameInput'));
+ assert.equal(harness.focusedElement,element('presetNameInput'));
  element('presetNameInput').listeners.keydown({key:'Escape'});
  assert.equal(element('savePresetInline').hidden,true);
  assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
- assert.equal(focusedElement,element('savePresetAs'));
+ assert.equal(harness.focusedElement,element('savePresetAs'));
  // Closing while #savePresetAs is disabled skips focus restoration.
  element('savePresetAs').onclick();
  element('savePresetAs').disabled=true;
- focusedElement=element('presetNameInput');
+ harness.focusedElement=element('presetNameInput');
  element('cancelSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
  assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
- assert.equal(focusedElement,element('presetNameInput'));
+ assert.equal(harness.focusedElement,element('presetNameInput'));
  element('savePresetAs').disabled=false;
  // Save As "Daytime 7.1.4" (input must start empty, never pre-filled with selected preset)
  element('savePresetAs').onclick();
@@ -885,7 +760,7 @@ try{
  await element('confirmSavePreset').onclick();
  assert.equal(element('savePresetInline').hidden,true);
  assert.equal(element('savePresetAs').attrs['aria-expanded'],'false');
- assert.equal(focusedElement,element('savePresetAs'));
+ assert.equal(harness.focusedElement,element('savePresetAs'));
  assert.equal(presetStore.has('Daytime 7.1.4'),true);
  assert.equal(element('presetSelect').value,'Daytime 7.1.4');
  assert.equal(element('presetBar').dataset.empty,'false');
@@ -931,20 +806,20 @@ try{
  // Duplicate & case-only Save As collision must reject without overwriting when confirm is cancelled.
  input('master').value='0.65';input('master').listeners.input();
  input('outputProcessing.limiter.ceiling').value='0.85';input('outputProcessing.limiter.ceiling').listeners.input();
- answerDialog=()=>false;
+ harness.setDialogAnswer(()=>false);
  element('presetNameInput').value='daytime 7.1.4';
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
  assert.equal(element('savePresetInline').hidden,false);
  assert.equal(element('result').dataset.error,'true');
- answerDialog=()=>true;
+ harness.setDialogAnswer(()=>true);
  // Save As with a new unique name "Late-Night Limiter" succeeds.
  element('presetNameInput').value='Late-Night Limiter';
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.has('Late-Night Limiter'),true);
  // Cancellation when dirty or rawDirty: Apply and A/B must prompt and preserve unsaved edits when cancelled.
  const activationsBeforeCancel=presetActivations;
- answerDialog=()=>false;
+ harness.setDialogAnswer(()=>false);
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
  assert.equal(presetActivations,activationsBeforeCancel);
@@ -954,7 +829,7 @@ try{
  await element('applyPreset').onclick();
  assert.equal(presetActivations,activationsBeforeCancel);
  assert.equal(element('rawConfig').value,'{"unsaved":true}');
- answerDialog=()=>true;
+ harness.setDialogAnswer(()=>true);
  // Activate "Daytime 7.1.4" then "Late-Night Limiter" -> live-applied, enables A/B Toggle.
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  assert.equal(element('applyPreset').dataset.restartRequired,'false');
@@ -969,12 +844,12 @@ try{
  // A/B Toggle cancellation when dirty preserves edits and does not activate.
  input('master').value='0.55';input('master').listeners.input();
  const activationsBeforeAbCancel=presetActivations;
- answerDialog=()=>false;
+ harness.setDialogAnswer(()=>false);
  await element('abTogglePreset').onclick();
  assert.equal(presetActivations,activationsBeforeAbCancel);
  assert.equal(input('master').value,'0.55');
  assert.equal(element('dirtyState').dataset.tone,'dirty');
- answerDialog=()=>true;
+ harness.setDialogAnswer(()=>true);
  // A/B Toggle swaps back to "Daytime 7.1.4" and then back to "Late-Night Limiter" in one click each.
  await element('abTogglePreset').onclick();
  assert.equal(playback.master,1);
@@ -1139,18 +1014,18 @@ try{
  await element('reload').onclick();
  element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
  // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
- focusedElement=element('overwritePreset');
+ harness.focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
  await element('overwritePreset').onclick();
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
- assert.equal(focusedElement,element('overwritePreset'));
+ assert.equal(harness.focusedElement,element('overwritePreset'));
  // Duplicate/case-only Import must require explicit overwrite confirmation.
- answerDialog=()=>false;
+ harness.setDialogAnswer(()=>false);
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
  assert.equal(element('result').dataset.error,'true');
- answerDialog=()=>true;
+ harness.setDialogAnswer(()=>true);
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.95})}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,0.95);
@@ -1188,7 +1063,7 @@ try{
  assert.equal(element('presetBar').hidden,true);
  // Verify Chinese (zh) language setting across configuration form and Preset Switcher Bar.
  setLanguage('zh');
- playback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',channelOrder:'olr',sampleRate:48000,master:1,positionMapping:{mode:'scaled',reference:1},outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}};
+ playback=createAsio714Playback();
  currentRevision='fixture-zh-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await element('playbackTab').onclick();
  assert.ok(preview().textContent.startsWith('声道排列：L → R → C → LFE'));
@@ -1216,11 +1091,11 @@ try{
  assert.equal(element('abTogglePreset').textContent,'A/B 切换 (Daytime 7.1.4)');
  // Confirm prompt and live-reload failure preserve Chinese copy and dynamic {error} parameter.
  let lastConfirmPrompt='';
- answerDialog=msg=>{lastConfirmPrompt=msg;return false;};
+ harness.setDialogAnswer(msg=>{lastConfirmPrompt=msg;return false;});
  input('master').value='0.52';input('master').listeners.input();
  await element('abTogglePreset').onclick();
  assert.equal(lastConfirmPrompt,'放弃未保存的修改并应用所选预设？');
- answerDialog=()=>true;
+ harness.setDialogAnswer(()=>true);
  presetActivateMode='failed';
  await element('abTogglePreset').onclick();
  assert.equal(element('result').dataset.error,'true');
@@ -1330,13 +1205,7 @@ try{
  setLanguage('en');
  sessionState='stopped';
  await nextPoll();
- playback={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false}
- };
+ playback=createAsio714Playback({bufferFrames:256,clockSync:false,prebufferFrames:512});
  sessionState='running';
  currentRevision='eq-live-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
@@ -1438,14 +1307,10 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'live','Rejected cumulative Preamp import does not mark form dirty');
  assert.deepEqual(playback.outputProcessing.eq,eqBeforePreampOverflow);
  // Regression: blank EQ numeric fields must show invalid state and prevent Save and Save & Apply Live instead of silently submitting stale values.
- playback={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}],channelBands:{}}}
- };
+ playback=createAsio714Playback({
+  bufferFrames:256,clockSync:false,prebufferFrames:512,
+  eq:{enabled:true,preampDb:-3.5,globalBands:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}],channelBands:{}},
+ });
  currentRevision='eq-blank-validation-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
@@ -1565,19 +1430,19 @@ try{
   const before=saves,liveBefore=liveApplies;
   await submit();
   assert.equal(saves,before);
-  assert.equal(focusedElement,input('binaural.brirFile'));
+  assert.equal(harness.focusedElement,input('binaural.brirFile'));
   assert.match(element('result').textContent,/four-channel BRIR/);
   change('binaural.sofaFile','//host/share/head.sofa');
   change('binaural.brirFile','D:/room.sofa');
   await element('saveApply').onclick();
   assert.equal(liveApplies,liveBefore);
-  assert.equal(focusedElement,input('binaural.sofaFile'));
+  assert.equal(harness.focusedElement,input('binaural.sofaFile'));
   assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
   assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
   change('binaural.sofaFile','D:/head.SOFA');
   await submit();
   assert.equal(saves,before);
-  assert.equal(focusedElement,input('binaural.brirFile'));
+  assert.equal(harness.focusedElement,input('binaural.brirFile'));
   assert.match(element('result').textContent,/\.wav/);
   change('binaural.brirFile','D:/room.wav');
   change('renderer','roar');
@@ -1634,7 +1499,7 @@ try{
    await submit();
    const feedback=element('result').textContent;
    assert.ok(feedback&&!feedback.includes(code),code);
-   assert.equal(focusedElement,input(field)??element('rawConfig'),code);
+   assert.equal(harness.focusedElement,input(field)??element('rawConfig'),code);
    assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
   }
   const raw={...playback,sampleRate:96000};
@@ -1642,7 +1507,7 @@ try{
   assert.equal(input('sampleRate').value,'96000');
   assert.ok(!input('sampleRate').disabled,'an invalid imported rate remains repairable');
   await submit();
-  assert.equal(focusedElement,input('sampleRate'));
+  assert.equal(harness.focusedElement,input('sampleRate'));
   change('sampleRate','48000');
   await submit();
   assert.equal(playback.sampleRate,48000);
@@ -1653,7 +1518,7 @@ try{
   const savesBeforeBad=saves;
   await submit();
   assert.equal(saves,savesBeforeBad);
-  assert.equal(focusedElement,element('rawConfig'));
+  assert.equal(harness.focusedElement,element('rawConfig'));
   assert.deepEqual(JSON.parse(element('rawConfig').value),bad);
   assert.match(element('result').textContent,/only L and R/);
   const loudness={referenceSplDb:80,levels:[{splDb:40,lowDb:2,highDb:0.5},{splDb:80,lowDb:0,highDb:0}]};
@@ -1669,14 +1534,10 @@ try{
   console.log('PASS binaural ASIO/WASAPI stereo form, channel migration, FIR/EQ, profile and error attribution');
  }
  // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, auto-expanding to ±24 dB with y=179.4, not 96 kHz -7.27 dB / y~161.5).
- playback={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  sampleRate:96000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{eq:{enabled:true,preampDb:0,globalBands:[{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],channelBands:{}}}
- };
+ playback=createAsio714Playback({
+  sampleRate:96000,bufferFrames:256,clockSync:false,prebufferFrames:512,
+  eq:{enabled:true,preampDb:0,globalBands:[{enabled:true,type:'LP',frequencyHz:15000,gainDb:0,q:0.7}],channelBands:{}},
+ });
  currentRevision='eq-96k-dsp-rate-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
@@ -1714,14 +1575,10 @@ try{
  assert.equal(eqSvg.attrs['data-scale-db'],'24','Auto restores ±24 dB when response exceeds ±12 dB');
  assert.equal(scaleNoticeEl.hidden,true,'Auto hides off-scale clipping notice');
  // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
- playback={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[],channelBands:{L:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}]}}}
- };
+ playback=createAsio714Playback({
+  bufferFrames:256,clockSync:false,prebufferFrames:512,
+  eq:{enabled:true,preampDb:-3.5,globalBands:[],channelBands:{L:[{enabled:true,type:'PK',frequencyHz:63,gainDb:-6.2,q:4.5}]}},
+ });
  currentRevision='eq-scope-draft-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
@@ -1821,52 +1678,32 @@ try{
  {
   const eqCssText=readFileSync(new URL('./eq.css',import.meta.url),'utf8');
   assert.match(eqCssText,/\.eq-graph-svg\s*\{[^}]*touch-action\s*:\s*none/,'eq.css sets touch-action: none on .eq-graph-svg');
-  const winListeners=new Map();
-  const prevWin=globalThis.window;
-  globalThis.window={
-   addEventListener(type,fn){
-    if(!winListeners.has(type))winListeners.set(type,new Set());
-    winListeners.get(type).add(fn);
-   },
-   removeEventListener(type,fn){
-    winListeners.get(type)?.delete(fn);
-   }
-  };
-  const dispatchWindow=(type,event={})=>{
-   for(const fn of [...(winListeners.get(type)??[])])fn(event);
-  };
   const parseTransform=node=>{
    const match=String(node?.attrs?.transform??'').match(/translate\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\)/);
    assert.ok(match,`Expected translate(x,y) transform, got ${node?.attrs?.transform}`);
    return [Number(match[1]),Number(match[2])];
   };
   const dbToYFor=(db,scale)=>114-(Math.min(scale,Math.max(-scale,db))/scale)*98;
-  try{
-   playback={
-    renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-    bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-    sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-    mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-    recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-    outputProcessing:{
-     eq:{
-      enabled:true,
-      preampDb:-6,
-      globalBands:[
-       {enabled:true,type:'PK',frequencyHz:100,gainDb:4,q:1.4},
-       {enabled:true,type:'LS',frequencyHz:200,gainDb:3,q:0.71}
-      ],
-      channelBands:{
-       L:[
-        {enabled:true,type:'PK',frequencyHz:100,gainDb:3,q:1.4},
-        {enabled:true,type:'LS',frequencyHz:80,gainDb:4,q:0.71},
-        {enabled:true,type:'HS',frequencyHz:4000,gainDb:-5,q:0.8},
-        {enabled:true,type:'AP',frequencyHz:12000,gainDb:0,q:0.71}
-       ]
-      }
+  await harness.withScopedWindow(async({windowListeners:winListeners,dispatchWindow})=>{
+   playback=createAsio714Playback({
+    bufferFrames:256,clockSync:false,prebufferFrames:512,
+    eq:{
+     enabled:true,
+     preampDb:-6,
+     globalBands:[
+      {enabled:true,type:'PK',frequencyHz:100,gainDb:4,q:1.4},
+      {enabled:true,type:'LS',frequencyHz:200,gainDb:3,q:0.71}
+     ],
+     channelBands:{
+      L:[
+       {enabled:true,type:'PK',frequencyHz:100,gainDb:3,q:1.4},
+       {enabled:true,type:'LS',frequencyHz:80,gainDb:4,q:0.71},
+       {enabled:true,type:'HS',frequencyHz:4000,gainDb:-5,q:0.8},
+       {enabled:true,type:'AP',frequencyHz:12000,gainDb:0,q:0.71}
+      ]
      }
     }
-   };
+   });
    currentRevision='eq-graph-dual-curve-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
    await nextPoll();
    await element('reload').onclick();
@@ -2224,11 +2061,11 @@ try{
    assert.equal(kbHandle0.attrs.role,'slider','Band handle exposes role="slider"');
    assert.ok(kbHandle0.attrs['aria-label'].includes('Band 1')&&kbHandle0.attrs['aria-label'].includes('PK'),'Band handle has localized aria-label');
    assert.ok(kbHandle0.attrs['aria-valuetext'].includes('1 kHz')&&kbHandle0.attrs['aria-valuetext'].includes('+2.0 dB'),'Band handle exposes frequency and gain in aria-valuetext');
-   focusedElement=null;
+   harness.focusedElement=null;
    kbHandle0.listeners.keydown({key:'ArrowRight',shiftKey:false,preventDefault(){}});
    const freqAfterRight=Number(freqInput0().value);
    assert.ok(freqAfterRight>1000,'ArrowRight increases frequency on log scale');
-   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus is restored to band 0 handle after drawGraph redraw');
+   assert.ok(harness.focusedElement&&harness.focusedElement.attrs['data-band-index']==='0','Focus is restored to band 0 handle after drawGraph redraw');
    const kbReadout=lSvg.querySelector('[data-eq-readout="true"]');
    assert.ok(kbReadout,'Live readout pill renders during keyboard nudging');
    const liveStatusEl=element('fields').querySelector('[data-eq-live-status="true"]');
@@ -2249,7 +2086,7 @@ try{
    lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowUp',shiftKey:false,preventDefault(){}});
    assert.equal(gainInput0().value,'2.5','ArrowUp increases gain by 0.5 dB');
    assert.equal(eqFeedbackSlot.textContent,'','Keyboard arrow adjustment clears stale scoped EQ feedback');
-   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus stays on band 0 handle after ArrowUp');
+   assert.ok(harness.focusedElement&&harness.focusedElement.attrs['data-band-index']==='0','Focus stays on band 0 handle after ArrowUp');
    lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowDown',shiftKey:true,preventDefault(){}});
    assert.equal(gainInput0().value,'2.4','Shift+ArrowDown decreases gain by 0.1 dB');
    lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'PageUp',preventDefault(){}});
@@ -2279,7 +2116,7 @@ try{
    setLanguage('zh');
    apHandle.listeners.keydown({key:'ArrowRight',shiftKey:false,preventDefault(){}});
    assert.ok(Number(lpFreqInput().value)>apFreqBefore,'ArrowRight increases frequency on non-gain AP band');
-   assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='3','Focus stays on band 3 handle after ArrowRight');
+   assert.ok(harness.focusedElement&&harness.focusedElement.attrs['data-band-index']==='3','Focus stays on band 3 handle after ArrowRight');
    assert.ok(liveStatusEl.textContent.includes('第 4 频段')&&liveStatusEl.textContent.includes('AP'),'ZH keyboard announcement localizes non-gain band update');
    const handlesBeforeApBlur=lSvg.querySelectorAll('.eq-band-handle');
    handlesBeforeApBlur[3].listeners.blur();
@@ -2289,19 +2126,13 @@ try{
    assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
    assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'var(--eq-node-rim)','Blurring non-gain handle restores theme-aware stroke in place');
    setLanguage('en');
-  }finally{
-   globalThis.window=prevWin;
-  }
+  });
  }
 
  // Parametric EQ range validation, dedicated error slots, scope pill indicators, and hidden-scope auto-switch/focus.
- playback={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{eq:{
+ playback=createAsio714Playback({
+  bufferFrames:256,clockSync:false,prebufferFrames:512,
+  eq:{
    enabled:true,
    preampDb:0,
    globalBands:[],
@@ -2312,8 +2143,8 @@ try{
     ],
     LFE:[{enabled:true,type:'PK',frequencyHz:60,gainDb:0,q:1.41}]
    }
-  }}
- };
+  }
+ });
  currentRevision='eq-range-validation-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
@@ -2357,11 +2188,11 @@ try{
  assert.equal(eqScopeBtn('L').querySelector('.eq-scope-error-dot').hidden,false);
  assert.ok(eqScopeBtn('L').attrs['aria-label'].includes('L'),'Scope L pill exposes accessible error label');
  // Attempting to switch to R keeps scope on L and focuses Band 2 Freq.
- focusedElement=null;
+ harness.focusedElement=null;
  eqScopeBtn('R').listeners.click();
  assert.equal(eqScopeBtn('L').attrs['aria-pressed'],'true','Out-of-range frequency blocks scope switch to R');
  assert.equal(eqScopeBtn('R').attrs['aria-pressed'],'false');
- assert.equal(focusedElement,band2Freq,'Blocked scope switch focuses failing Band 2 Freq input');
+ assert.equal(harness.focusedElement,band2Freq,'Blocked scope switch focuses failing Band 2 Freq input');
  // Out-of-range Gain and Q also block save.
  band2Freq.value='2000';band2Freq.listeners.input();
  assert.equal(band2ErrRow.hidden,true,'Fixing Band 2 Freq hides error sub-row');
@@ -2377,13 +2208,13 @@ try{
  playback.outputProcessing.eq.channelBands.LFE=[{enabled:true,type:'PK',frequencyHz:60,gainDb:0,q:45}];
  nextGetValidationDetail={code:'InvalidOutputConfig',field:'outputProcessing.eq.channelBands.LFE.0.q',expected:'0.1..30'};
  currentRevision='eq-hidden-lfe-load';activeConfigurationRevision=currentRevision;
- focusedElement=null;
+ harness.focusedElement=null;
  await element('reload').onclick();
  assert.equal(eqScopeBtn('LFE').attrs['aria-pressed'],'true','Loading config with invalid LFE Q auto-switches eqScope to LFE');
  assert.equal(eqScopeBtn('LFE').dataset.hasError,'true','LFE scope pill shows error indicator');
  const lfeQInput=element('fields').querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.channelBands.LFE.0.q');
  assert.ok(lfeQInput,'LFE Band 1 Q input is mounted after auto-switch');
- assert.equal(focusedElement,lfeQInput,'Auto-switch focuses failing LFE Band 1 Q input');
+ assert.equal(harness.focusedElement,lfeQInput,'Auto-switch focuses failing LFE Band 1 Q input');
  assert.equal(lfeQInput.attrs['aria-invalid'],'true');
  const lfeErrRow=element('fields').querySelectorAll('tr').find(r=>r.dataset.eqErrorRow==='0');
  assert.ok(lfeErrRow&&lfeErrRow.hidden===false);
@@ -2401,12 +2232,12 @@ try{
  assert.equal(eqScopeBtn('Global').attrs['aria-pressed'],'true','Active scope remains Global after applying JSON');
  assert.equal(eqScopeBtn('LFE').dataset.hasError,'true','Hidden LFE pill immediately shows error dot');
  const savesBeforeHidden=saves;
- focusedElement=null;
+ harness.focusedElement=null;
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(saves,savesBeforeHidden,'Client collect() blocks Save for hidden-scope invalid Q');
  assert.equal(eqScopeBtn('LFE').attrs['aria-pressed'],'true','Save failure auto-switches eqScope from Global to LFE');
  const lfeQAfterSave=element('fields').querySelectorAll('input').find(i=>i.dataset.eqField==='outputProcessing.eq.channelBands.LFE.0.q');
- assert.equal(focusedElement,lfeQAfterSave,'Save failure focuses hidden LFE Band 1 Q input');
+ assert.equal(harness.focusedElement,lfeQAfterSave,'Save failure focuses hidden LFE Band 1 Q input');
  // Verify ZH localization of Parametric EQ error message.
  setLanguage('zh');
  await element('configForm').listeners.submit({preventDefault(){}});
@@ -2414,25 +2245,19 @@ try{
  setLanguage('en');
 
  // Inline EQ scope badges, plain localized filter labels, disabled gain explanation, resets, untouched import notice, and single-step undo.
- playback={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{
-   trim:[0.5,1,1,1,1,1,1,1,1,1,1,1],
-   delayFrames:[48,0,0,0,0,0,0,0,0,0,0,0],
-   eq:{
-    enabled:true,
-    preampDb:-2.5,
-    globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-3,q:2}],
-    channelBands:{
-     L:[{enabled:true,type:'LS',frequencyHz:80,gainDb:2,q:0.71},{enabled:false,type:'HS',frequencyHz:10000,gainDb:-1,q:0.71}]
-    }
+ playback=createAsio714Playback({
+  bufferFrames:256,clockSync:false,prebufferFrames:512,
+  trim:[0.5,1,1,1,1,1,1,1,1,1,1,1],
+  delayFrames:[48,0,0,0,0,0,0,0,0,0,0,0],
+  eq:{
+   enabled:true,
+   preampDb:-2.5,
+   globalBands:[{enabled:true,type:'PK',frequencyHz:100,gainDb:-3,q:2}],
+   channelBands:{
+    L:[{enabled:true,type:'LS',frequencyHz:80,gainDb:2,q:0.71},{enabled:false,type:'HS',frequencyHz:10000,gainDb:-1,q:0.71}]
    }
   }
- };
+ });
  currentRevision='eq-ux-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
@@ -2638,54 +2463,46 @@ try{
  setLanguage('en');
 
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
-}finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
+}finally{harness.cleanup();}
 
 // Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host) in both en and zh.
 for(const expected of [
  {locale:'en',hostOffline:'Web API Host offline',retryLabel:'Retry connection'},
  {locale:'zh',hostOffline:'Web API Host 离线',retryLabel:'重试连接'},
 ]){
- const previousLanguage=getLanguage();
- setLanguage(expected.locale);
- const offlineElements=new Map();
- const offlineEl=id=>{if(!offlineElements.has(id))offlineElements.set(id,new Element());return offlineElements.get(id);};
- offlineEl('configForm').append(offlineEl('fields'));
- offlineEl('runtime').textContent='Reading';
  let offlineHostUp=false;
- let offlineNextPoll=null;
- let statusPolls=0;
- globalThis.document={getElementById:offlineEl,createElement:tag=>new Element(tag),hidden:false};
- globalThis.window={addEventListener(){}};
- answerDialog=()=>true;
- globalThis.setTimeout=fn=>{offlineNextPoll=fn;return 0;};
- globalThis.clearTimeout=()=>{};
- globalThis.fetch=async(url)=>{
-  if(!offlineHostUp){
-   return {
-    ok:false,
-    status:404,
-    headers:{get:name=>name.toLowerCase()==='content-type'?'text/html; charset=utf-8':null},
-    json:async()=>{throw new SyntaxError('Unexpected token <');},
-   };
-  }
-  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
-  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'recovered-token'})};
-  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Recovered driver',driver:'asio:{recovered}'}]})};
-  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
-  if(url.endsWith('/config/playback'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-1',config:structuredClone(playback),formDefaults})};
-  if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
-  if(url.endsWith('/status')){statusPolls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:null})};}
-  throw Error('Unexpected offline-recovery API '+url);
- };
+ const offlineHarness=await runConfigurationHarness({
+  locale:expected.locale,
+  tag:`offline-fixture-${expected.locale}`,
+  beforeImport:({element:offlineEl})=>{offlineEl('runtime').textContent='Reading';},
+  api:{
+   token:'recovered-token',
+   drivers:[{name:'Recovered driver',driver:'asio:{recovered}'}],
+   endpoints:[],
+   currentRevision:'rev-1',
+   playback:createAsio714Playback(),
+   statusFsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+   beforeRequest:()=>{
+    if(!offlineHostUp){
+     return {
+      ok:false,
+      status:404,
+      headers:{get:name=>name.toLowerCase()==='content-type'?'text/html; charset=utf-8':null},
+      json:async()=>{throw new SyntaxError('Unexpected token <');},
+     };
+    }
+   },
+  },
+ });
+ const offlineEl=offlineHarness.element;
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+`?offline-fixture=${expected.locale}-${Date.now()}`);
   assert.equal(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot switches to offline on non-JSON 404 bootstrap`);
   assert.equal(offlineEl('runtime').textContent,expected.hostOffline,`[${expected.locale}] #runtime leaves Reading and shows localized host offline text`);
   assert.ok(!offlineEl('result').textContent.includes('SyntaxError'),`[${expected.locale}] #result does not surface raw SyntaxError`);
   const retryBtn=offlineEl('fields').querySelectorAll('button').find(b=>b.id==='retryBootstrap');
   assert.ok(retryBtn,`[${expected.locale}] #fields renders inline Retry connection button`);
   assert.equal(retryBtn.textContent,expected.retryLabel,`[${expected.locale}] retry button uses localized label`);
-  assert.equal(offlineNextPoll,null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
+  assert.equal(offlineHarness.getNextPoll(),null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
   // Offline startup must hide unloaded editor chrome and disable interactive controls.
   assert.equal(offlineEl('configTabs').hidden,true,`[${expected.locale}] #configTabs hidden while offline`);
   assert.equal(offlineEl('presetBar').hidden,true,`[${expected.locale}] #presetBar hidden while offline`);
@@ -2713,7 +2530,7 @@ for(const expected of [
   await retryBtn.onclick();
   assert.ok(offlineEl('fields').querySelectorAll('[data-path]').some(el=>el.dataset.path==='outputBackend'),`[${expected.locale}] Retry connection reloads configuration form`);
   assert.notEqual(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot recovers after Retry connection`);
-  assert.ok(statusPolls>=1&&offlineNextPoll!==null,`[${expected.locale}] Retry connection starts status polling`);
+  assert.ok(offlineHarness.api.state.statusCalls>=1&&offlineHarness.getNextPoll()!==null,`[${expected.locale}] Retry connection starts status polling`);
   assert.equal(offlineEl('configTabs').hidden,false,`[${expected.locale}] #configTabs restored after Retry connection`);
   assert.equal(offlineEl('presetBar').hidden,false,`[${expected.locale}] #presetBar restored after Retry connection`);
   assert.equal(offlineEl('configActions').hidden,false,`[${expected.locale}] #configActions restored after Retry connection`);
@@ -2725,8 +2542,7 @@ for(const expected of [
   assert.equal(offlineEl('toJson').disabled,false,`[${expected.locale}] #toJson enabled after Retry connection`);
   assert.equal(offlineEl('fromJson').disabled,false,`[${expected.locale}] #fromJson enabled after Retry connection`);
  }finally{
-  setLanguage(previousLanguage);
-  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  offlineHarness.cleanup();
  }
 }
 console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry connection recovery (en & zh)');
@@ -2734,101 +2550,42 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
 // Mid-session host restart token rotation: poll() background refresh, single retry on all 5 write routes,
 // RevisionConflict preservation, and localized EN/ZH guidance on persistent 403 WriteAuthorizationRequired.
 {
- const previousLanguage=getLanguage();
- setLanguage('en');
- const restartElements=new Map();
- const el=id=>{if(!restartElements.has(id))restartElements.set(id,new Element());return restartElements.get(id);};
- el('configForm').append(el('fields'));
- let restartNextPoll=null;
  let hostOnline=true;
  let serverToken='tok-1';
  let rejectAllWrites=false;
  let bootstrapCalls=0;
  let writeCalls=0;
  let rev='restart-rev-1';
- let cfg={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
-  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
- };
+ let cfg=createAsio714Playback();
  const store=new Map();
- const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
- globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
- globalThis.window={addEventListener(){}};
- answerDialog=()=>true;
- globalThis.setTimeout=fn=>{restartNextPoll=fn;return 1;};
- globalThis.clearTimeout=()=>{};
- globalThis.fetch=async(url,options={})=>{
-  if(!hostOnline){
-   throw new TypeError('Failed to fetch');
-  }
-  const method=options.method??'GET';
-  const hdrs=options.headers??{};
-  const reqToken=hdrs['X-NSP-Token']??'';
-  if(url.endsWith('/bootstrap')){
-   bootstrapCalls++;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};
-  }
-  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
-  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
-  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}},activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
-  if(url.endsWith('/presets')&&method==='GET'){
-   const list=[...store.entries()].map(([name,entry])=>({name,revision:entry.revision,modifiedMs:1,active:entry.revision===rev,liveCompatible:true,valid:true}));
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:list,sessionRunning:true,activeRevision:rev})};
-  }
-  if(url.endsWith('/config/playback')&&method==='GET'){
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
-  }
-  // Enforce X-NSP-Token on all 5 write routes.
-  writeCalls++;
-  if(rejectAllWrites||reqToken!==serverToken){
-   return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
-  }
-  if(url.endsWith('/config/playback')&&method==='PUT'){
-   const body=JSON.parse(options.body);
-   if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
-   cfg=body.config;
-   rev='restart-rev-put-'+writeCalls;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
-  }
-  if(url.endsWith('/dsp/apply')&&method==='POST'){
-   const body=JSON.parse(options.body);
-   if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
-   cfg=body.config;
-   rev='restart-rev-live-'+writeCalls;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
-  }
-  if(url.includes('/presets/')){
-   const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
-   const isActivate=after.endsWith('/activate');
-   const name=decodeURIComponent(isActivate?after.slice(0,-'/activate'.length):after);
-   if(isActivate&&method==='POST'){
-    const body=JSON.parse(options.body);
-    if(body.revision!==rev)return {ok:false,status:409,headers:jsonHeaders,json:async()=>({error:'RevisionConflict'})};
-    const entry=store.get(name);
-    cfg=structuredClone(entry.config);
-    rev=entry.revision;
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
-   }
-   if(method==='PUT'){
-    const body=JSON.parse(options.body);
-    const presetRev='preset-rev-'+writeCalls;
-    store.set(name,{config:structuredClone(body.config),revision:presetRev});
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:presetRev,modifiedMs:1,config:structuredClone(body.config)})};
-   }
-   if(method==='DELETE'){
-    store.delete(name);
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({deleted:true,name})};
-   }
-  }
-  throw Error(`Unexpected restart-fixture API ${method} ${url}`);
- };
+ const restartHarness=await runConfigurationHarness({
+  locale:'en',
+  tag:'restart-fixture',
+  api:{
+   enforceToken:true,
+   checkRevision:true,
+   updateRevisionOnPut:true,
+   revisionPrefix:'restart-rev',
+   beforeRequest:()=>{if(!hostOnline)throw new TypeError('Failed to fetch');},
+   state:{
+    get token(){return serverToken;},set token(v){serverToken=v;},
+    get rejectAllWrites(){return rejectAllWrites;},set rejectAllWrites(v){rejectAllWrites=v;},
+    get bootstrapCalls(){return bootstrapCalls;},set bootstrapCalls(v){bootstrapCalls=v;},
+    get writeCalls(){return writeCalls;},set writeCalls(v){writeCalls=v;},
+    get currentRevision(){return rev;},set currentRevision(v){rev=v;},
+    get activeConfigurationRevision(){return rev;},set activeConfigurationRevision(_v){},
+    get playback(){return cfg;},set playback(v){cfg=v;},
+    presetStore:store,
+    sessionState:'running',
+    endpoints:[],
+    statusEndpoint:'ep',
+    statusFsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+   },
+  },
+ });
+ const el=restartHarness.element;
+ const restartNextPoll=()=>restartHarness.runNextPoll();
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+`?restart-fixture=${Date.now()}`);
   const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
   assert.equal(bootstrapCalls,1,'Initial bootstrap called once');
   // Switch gain unit from default dB to linear for exact raw master value assertions below.
@@ -2932,21 +2689,13 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
    assert.ok(el('result').textContent.includes(expectedSubstr),`[${locale}] #result shows localized Merula recovery guidance`);
   }
  }finally{
-  setLanguage(previousLanguage);
-  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  restartHarness.cleanup();
  }
 }
 console.log('PASS configuration page mid-session host restart token refresh, single retry on all 5 write routes, RevisionConflict preservation, and EN/ZH WriteAuthorizationRequired guidance');
 
 // Per-channel Mute (M), Polarity Invert (Ø), and ephemeral Solo (S) auditioning contract tests.
 {
- const previousLanguage=getLanguage();
- setLanguage('en');
- const calElements=new Map();
- const el=id=>{if(!calElements.has(id))calElements.set(id,new Element());return calElements.get(id);};
- el('configForm').append(el('fields'));
- el('savePresetInline').hidden=true;
- el('savePresetAs').setAttribute('aria-expanded','false');
  let calRev='cal-rev-1';
  let calActiveRev=calRev;
  let calPendingRev=null;
@@ -2954,7 +2703,6 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  let calDspReloadError=null;
  let calLiveApplyMode='applied';
  let calRunning=true;
- let calNextPoll=null;
  let holdNextCalDsp=null;
  let nextCalDspHttpError=null;
  let nextCalDspReloadError=null;
@@ -2987,99 +2735,94 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  const dspRequests=[];
  const savedPuts=[];
  const savedPresets=new Map();
- let calCfg={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{
-   bypass:false,
-   trim:[1,1,0.912,1,1,1,1,1,1,1,1,1],
-   delayFrames:Array(12).fill(0),
-   mute:Array(12).fill(false),
-   invert:Array(12).fill(false),
-   limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}
-  },
-  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
- };
+ let calCfg=createAsio714Playback({
+  trim:[1,1,0.912,1,1,1,1,1,1,1,1,1],
+  mute:Array(12).fill(false),
+  invert:Array(12).fill(false),
+ });
  let activeCalCfg=structuredClone(calCfg);
- globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
- globalThis.window={addEventListener(){}};
- answerDialog=()=>true;
- globalThis.setTimeout=fn=>{calNextPoll=fn;return 1;};
- globalThis.clearTimeout=()=>{};
- globalThis.fetch=async(url,options={})=>{
-  if(url.endsWith('/bootstrap'))return {ok:true,json:async()=>({token:'cal-tok'})};
-  if(url.endsWith('/drivers'))return {ok:true,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
-  if(url.endsWith('/endpoints'))return {ok:true,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
-  if(url.endsWith('/status'))return {ok:true,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(activeCalCfg)}}:null,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
-  if(url.endsWith('/config/playback')){
-   if(options.method==='PUT'){
-    const req=JSON.parse(options.body);
-    savedPuts.push(structuredClone(req));
-    calCfg=structuredClone(req.config);
-    calRev='cal-rev-put-'+savedPuts.length;
-   }
-   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults})};
-  }
-  if(url.endsWith('/config/backend')){
-   return {ok:true,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'cal-backend-rev',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}})};
-  }
-  if(url.endsWith('/dsp/apply')){
-   const req=JSON.parse(options.body);
-   dspRequests.push(structuredClone(req));
-   if(holdNextCalDsp){const gate=holdNextCalDsp;holdNextCalDsp=null;await gate;}
-   if(nextCalDspHttpError){
-    const err=nextCalDspHttpError;nextCalDspHttpError=null;
-    return {ok:false,status:err.status??500,json:async()=>({error:err.code??'DspReloadFailed'})};
-   }
-   if(nextCalDspReloadError){
-    const reloadErr=nextCalDspReloadError;nextCalDspReloadError=null;
-    return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:null,dspReloadError:reloadErr})};
-   }
-   const livePlayback=applySoloMaskToPlayback(req.config,req.solo);
-   if(req.persist!==false){
-    calCfg=structuredClone(req.config);
-    calRev='cal-rev-live-'+dspRequests.length;
-    if(calRunning&&calLiveApplyMode==='pending'){
-     calPendingSlot={revision:calRev,playback:livePlayback};
-     calPendingRev=calRev;
-     calDspReloadError=null;
-     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
+ const calHarness=await runConfigurationHarness({
+  locale:'en',
+  tag:'cal-controls',
+  api:{
+   token:'cal-tok',
+   backendRevision:'cal-backend-rev',
+   endpoints:structuredClone(mockEndpoints),
+   beforeRequest:(url,options)=>{
+    if(url.includes('/presets/')&&options.method==='PUT'){
+     const name=decodeURIComponent(url.slice(url.indexOf('/presets/')+'/presets/'.length));
+     const req=JSON.parse(options.body);
+     savedPresets.set(name,structuredClone(req.config));
+     return jsonResponse({name,path:`D:/presets/${name}.json`,revision:'p-1',modifiedMs:1,config:structuredClone(req.config)});
     }
-    activeCalCfg=livePlayback;
-    calActiveRev=calRev;
-    calPendingSlot=null;
-    calPendingRev=null;
-    calDspReloadError=null;
-   }else if(calRunning){
-    const liveRev=calActiveRev??req.revision;
-    if(calLiveApplyMode==='pending'){
-     // Real single pending slot semantics: any reload-dsp replaces pending_playback_owner.
-     calPendingSlot={revision:liveRev,playback:livePlayback};
-     calPendingRev=liveRev;
-     calDspReloadError=null;
-     return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null})};
-    }
-    activeCalCfg=livePlayback;
-    calPendingSlot=null;
-    calPendingRev=null;
-    calDspReloadError=null;
-   }
-   return {ok:true,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError})};
-  }
-  if(url.endsWith('/presets'))return {ok:true,json:async()=>({presets:[...savedPresets.keys()].map(name=>({name,revision:'p-1',modifiedMs:1,active:false,liveCompatible:true,valid:true})),sessionRunning:calRunning,activeRevision:calRev})};
-  if(url.includes('/presets/')&&options.method==='PUT'){
-   const name=decodeURIComponent(url.slice(url.indexOf('/presets/')+'/presets/'.length));
-   const req=JSON.parse(options.body);
-   savedPresets.set(name,structuredClone(req.config));
-   return {ok:true,json:async()=>({name,path:`D:/presets/${name}.json`,revision:'p-1',modifiedMs:1,config:structuredClone(req.config)})};
-  }
-  throw Error('Unexpected cal API '+url);
- };
+   },
+   routes:{
+    'GET /status':()=>jsonResponse({
+     fsa:{known:true,stale:false,message:'ok',endpoint:'fixture'},
+     backend:calRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(activeCalCfg)}}:null,
+     activeConfigurationRevision:calActiveRev,
+     pendingConfigurationRevision:calPendingRev,
+     dspReloadError:calDspReloadError,
+    }),
+    '/config/playback':({method,options})=>{
+     if(method==='PUT'){
+      const req=JSON.parse(options.body);
+      savedPuts.push(structuredClone(req));
+      calCfg=structuredClone(req.config);
+      calRev='cal-rev-put-'+savedPuts.length;
+     }
+     return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults});
+    },
+    'POST /dsp/apply':async({options})=>{
+     const req=JSON.parse(options.body);
+     dspRequests.push(structuredClone(req));
+     if(holdNextCalDsp){const gate=holdNextCalDsp;holdNextCalDsp=null;await gate;}
+     if(nextCalDspHttpError){
+      const err=nextCalDspHttpError;nextCalDspHttpError=null;
+      return jsonResponse({error:err.code??'DspReloadFailed'},err.status??500);
+     }
+     if(nextCalDspReloadError){
+      const reloadErr=nextCalDspReloadError;nextCalDspReloadError=null;
+      return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:null,dspReloadError:reloadErr});
+     }
+     const livePlayback=applySoloMaskToPlayback(req.config,req.solo);
+     if(req.persist!==false){
+      calCfg=structuredClone(req.config);
+      calRev='cal-rev-live-'+dspRequests.length;
+      if(calRunning&&calLiveApplyMode==='pending'){
+       calPendingSlot={revision:calRev,playback:livePlayback};
+       calPendingRev=calRev;
+       calDspReloadError=null;
+       return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null});
+      }
+      activeCalCfg=livePlayback;
+      calActiveRev=calRev;
+      calPendingSlot=null;
+      calPendingRev=null;
+      calDspReloadError=null;
+     }else if(calRunning){
+      const liveRev=calActiveRev??req.revision;
+      if(calLiveApplyMode==='pending'){
+       // Real single pending slot semantics: any reload-dsp replaces pending_playback_owner.
+       calPendingSlot={revision:liveRev,playback:livePlayback};
+       calPendingRev=liveRev;
+       calDspReloadError=null;
+       return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:null});
+      }
+      activeCalCfg=livePlayback;
+      calPendingSlot=null;
+      calPendingRev=null;
+      calDspReloadError=null;
+     }
+     return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:calRev,config:structuredClone(calCfg),formDefaults,appliedLive:calRunning,pendingLive:false,activeConfigurationRevision:calActiveRev,pendingConfigurationRevision:calPendingRev,dspReloadError:calDspReloadError});
+    },
+    'GET /presets':()=>jsonResponse({presets:[...savedPresets.keys()].map(name=>({name,revision:'p-1',modifiedMs:1,active:false,liveCompatible:true,valid:true})),sessionRunning:calRunning,activeRevision:calRev}),
+   },
+  },
+ });
+ const el=calHarness.element;
+ const calNextPoll=()=>calHarness.runNextPoll();
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+'?cal-controls='+Date.now());
   const byPath=path=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===path);
   const soloBtn=index=>el('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='solo'&&b.dataset.channelIndex===String(index));
   const clearSoloBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.clearSolo==='true');
@@ -3523,120 +3266,51 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.match(clearSoloBtn().textContent,/清除独奏/);
   assert.match(el('fields').querySelector('.cal-solo-hint').textContent,/批量/);
  }finally{
-  setLanguage(previousLanguage);
-  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  calHarness.cleanup();
  }
 }
 console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø), ephemeral Solo (S), Clear Solo, preset isolation, and EN/ZH labels');
 
 // Sticky live-action dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S / Cmd+S shortcut.
 {
- const previousLanguage=getLanguage();
- setLanguage('en');
- const dockElements=new Map();
- const el=id=>{if(!dockElements.has(id))dockElements.set(id,new Element());return dockElements.get(id);};
- el('configForm').append(el('fields'));
- el('savePresetInline').hidden=true;
- el('savePresetAs').setAttribute('aria-expanded','false');
- const winListeners={};
- globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
- globalThis.window={
-  addEventListener(type,fn){
-   const prev=winListeners[type];
-   winListeners[type]=prev?(...args)=>{prev(...args);return fn(...args);}:fn;
-  },
-  removeEventListener(){}
- };
- answerDialog=()=>true;
- globalThis.setTimeout=()=>1;
- globalThis.clearTimeout=()=>{};
  let dockRev='dock-rev-1';
  let dockLiveApplies=0;
  let dockPlaybackSaves=0;
  let dockBackendSaves=0;
  let dockPresetActivateMode='applied';
  let holdNextDockLiveApply=null;
- let dockCfg={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
-  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
- };
+ let dockCfg=createAsio714Playback();
  let dockBackendCfg={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
  const dockPresets=new Map();
- const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
- globalThis.fetch=async(url,options={})=>{
-  const method=options.method??'GET';
-  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'dock-tok'})};
-  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
-  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
-  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',config:structuredClone(dockBackendCfg),session:{endpoint:'ep',playback:structuredClone(dockCfg)}},activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
-  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults})};
-  if(url.endsWith('/config/playback')&&method==='PUT'){
-   const body=JSON.parse(options.body);
-   dockPlaybackSaves++;
-   dockCfg=body.config;
-   dockRev='dock-rev-put-'+dockPlaybackSaves;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults})};
-  }
-  if(url.endsWith('/config/backend')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-1',config:structuredClone(dockBackendCfg)})};
-  if(url.endsWith('/config/backend')&&method==='PUT'){
-   const body=JSON.parse(options.body);
-   dockBackendSaves++;
-   dockBackendCfg=body.config;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-'+(dockBackendSaves+1),config:structuredClone(dockBackendCfg)})};
-  }
-  if(url.endsWith('/dsp/apply')&&method==='POST'){
-   const body=JSON.parse(options.body);
-   if(holdNextDockLiveApply){const gate=holdNextDockLiveApply;holdNextDockLiveApply=null;await gate;}
-   dockLiveApplies++;
-   dockCfg=body.config;
-   dockRev='dock-rev-live-'+dockLiveApplies;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
-  }
-  if(url.endsWith('/presets')&&method==='GET'){
-   const list=[...dockPresets.entries()].map(([name,entry])=>({name,revision:entry.revision,modifiedMs:1,active:entry.revision===dockRev,liveCompatible:!hasStructuralChanges(dockCfg,entry.config),valid:true}));
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:list,sessionRunning:true,activeRevision:dockRev})};
-  }
-  if(url.includes('/presets/')){
-   const after=url.slice(url.indexOf('/presets/')+'/presets/'.length);
-   const isActivate=after.endsWith('/activate');
-   const name=decodeURIComponent(isActivate?after.slice(0,-'/activate'.length):after);
-   if(isActivate&&method==='POST'){
-    const entry=dockPresets.get(name);
-    dockCfg=structuredClone(entry.config);
-    dockRev=entry.revision;
-    if(dockPresetActivateMode==='pending'){
-     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-pending',appliedLive:false,pendingLive:true,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:dockRev,dspReloadError:null})};
-    }
-    if(dockPresetActivateMode==='restart'){
-     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'restart-required',appliedLive:false,pendingLive:false,requiresRestart:true,liveCompatible:false,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
-    }
-    if(dockPresetActivateMode==='failed'){
-     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-failed',appliedLive:false,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:'NoDspPipelineAvailable'})};
-    }
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',preset:name,exists:true,path:'D:/fixture.json',revision:dockRev,config:structuredClone(dockCfg),formDefaults,apply:'live-applied',appliedLive:true,pendingLive:false,requiresRestart:false,liveCompatible:true,activeConfigurationRevision:dockRev,pendingConfigurationRevision:null,dspReloadError:null})};
-   }
-   if(method==='PUT'){
-    const body=JSON.parse(options.body);
-    const presetRev='dock-preset-rev-'+(dockPresets.size+1);
-    dockPresets.set(name,{config:structuredClone(body.config),revision:presetRev});
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:presetRev,modifiedMs:1,config:structuredClone(body.config)})};
-   }
-   if(method==='DELETE'){
-    dockPresets.delete(name);
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({deleted:true,name})};
-   }
-   const entry=dockPresets.get(name);
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name,path:`D:/presets/${name}.json`,revision:entry.revision,modifiedMs:1,config:structuredClone(entry.config)})};
-  }
-  throw Error(`Unexpected dock-fixture API ${method} ${url}`);
- };
+ const dockHarness=await runConfigurationHarness({
+  locale:'en',
+  tag:'dock-fixture',
+  api:{
+   checkRevision:false,
+   updateRevisionOnPut:true,
+   revisionPrefix:'dock-rev',
+   state:{
+    token:'dock-tok',
+    endpoints:[],
+    sessionState:'running',
+    statusEndpoint:'ep',
+    statusFsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+    backendRevision:'backend-rev-1',
+    presetStore:dockPresets,
+    get currentRevision(){return dockRev;},set currentRevision(v){dockRev=v;},
+    get activeConfigurationRevision(){return dockRev;},set activeConfigurationRevision(_v){},
+    get liveApplies(){return dockLiveApplies;},set liveApplies(v){dockLiveApplies=v;},
+    get saves(){return dockPlaybackSaves;},set saves(v){dockPlaybackSaves=v;},
+    get backendSaves(){return dockBackendSaves;},set backendSaves(v){dockBackendSaves=v;},
+    get presetActivateMode(){return dockPresetActivateMode;},set presetActivateMode(v){dockPresetActivateMode=v;},
+    get holdNextLiveApply(){return holdNextDockLiveApply;},set holdNextLiveApply(v){holdNextDockLiveApply=v;},
+    get playback(){return dockCfg;},set playback(v){dockCfg=v;},
+    get backendConfig(){return dockBackendCfg;},set backendConfig(v){dockBackendCfg=v;},
+   },
+  },
+ });
+ const el=dockHarness.element;
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+`?dock-fixture=${Date.now()}`);
   const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
   const eqFeedback=()=>el('fields').querySelector('.eq-feedback');
   const eqAddBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.eqAddBand==='true');
@@ -3743,11 +3417,11 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   document.activeElement.listeners.focus();
   document.activeElement.value='999';
   document.activeElement.listeners.input();
-  await winListeners.keydown({ctrlKey:true,key:'s',preventDefault(){}});
+  await dockHarness.dispatchWindow('keydown',{ctrlKey:true,key:'s',preventDefault(){}});
   assert.equal(dockLiveApplies,liveBeforeCtrlS,'Ctrl+S rejects the current numeric draft before sending an apply request');
   assert.notEqual(document.activeElement.value,'999');
   delete document.activeElement;
-  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
+  await dockHarness.dispatchWindow('keydown',{ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
   assert.equal(prevented,true,'Ctrl+S calls preventDefault()');
   assert.equal(dockLiveApplies,liveBeforeCtrlS+1,'Ctrl+S invokes applyLive when Save & Apply Live is enabled');
   assert.equal(el('result').dataset.error,'false','applyLive updates #result with success');
@@ -3771,7 +3445,7 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   find('master').value='-3';find('master').listeners.input();
   prevented=false;
   const liveBeforeCmdS=dockLiveApplies;
-  await winListeners.keydown({ctrlKey:false,metaKey:true,altKey:false,shiftKey:false,key:'S',preventDefault(){prevented=true;}});
+  await dockHarness.dispatchWindow('keydown',{ctrlKey:false,metaKey:true,altKey:false,shiftKey:false,key:'S',preventDefault(){prevented=true;}});
   assert.equal(prevented,true,'Cmd+S calls preventDefault()');
   assert.equal(dockLiveApplies,liveBeforeCmdS+1,'Cmd+S invokes applyLive when Save & Apply Live is enabled');
 
@@ -3780,7 +3454,7 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   assert.equal(el('saveApply').disabled,true,'Structural change disables #saveApply');
   const savesBeforeStructuralCtrlS=dockPlaybackSaves;
   const liveBeforeStructuralCtrlS=dockLiveApplies;
-  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  await dockHarness.dispatchWindow('keydown',{ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
   assert.equal(dockLiveApplies,liveBeforeStructuralCtrlS,'Ctrl+S does not invoke applyLive when #saveApply is disabled');
   assert.equal(dockPlaybackSaves,savesBeforeStructuralCtrlS+1,'Ctrl+S falls back to Save Only when live apply is unavailable');
 
@@ -3790,119 +3464,105 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   await el('backendTab').onclick();
   assert.equal(el('presetFeedback').textContent,'','Switching to backend tab clears stale #presetFeedback');
   const backendSavesBeforeCtrlS=dockBackendSaves;
-  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  await dockHarness.dispatchWindow('keydown',{ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
   assert.equal(dockBackendSaves,backendSavesBeforeCtrlS+1,'Ctrl+S saves backend tab via Save Only');
  }finally{
-  setLanguage(previousLanguage);
-  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  dockHarness.cleanup();
  }
 }
 console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback clearing, and Ctrl+S/Cmd+S shortcut');
 
 // Dedicated contract test for Live Speaker Test Generator toolbar, inline row buttons, session gating, live calibration coexistence, and 403 token-refresh retry.
 {
- const previousLanguage=getLanguage();
- setLanguage('en');
- const tsEls=new Map();
- const el=id=>{if(!tsEls.has(id))tsEls.set(id,new Element());return tsEls.get(id);};
- el('configForm').append(el('fields'));
- el('savePresetInline').hidden=true;
- el('savePresetAs').setAttribute('aria-expanded','false');
- let tsNextPoll=null;
  let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null,failDspReloadError=null;
  let serverToken='ts-tok-1';
  let bootstrapCalls=0;
  let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[],holdNextTestStatus=null;
  let rev='ts-rev-1';
  let testState={active:false,waveform:'pink',channel:0,levelDb:-20,frequencyHz:1000,remainingSec:0};
- let cfg={
-  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
-  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
-  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
-  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
-  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
-  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
-  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
- };
- const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
- globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
- globalThis.window={addEventListener(){}};
- answerDialog=()=>true;
- globalThis.setTimeout=fn=>{tsNextPoll=fn;return 1;};
- globalThis.clearTimeout=()=>{};
- globalThis.fetch=async(url,options={})=>{
-  const method=options.method??'GET';
-  const hdrs=options.headers??{};
-  const reqToken=hdrs['X-NSP-Token']??'';
-  if(url.endsWith('/bootstrap')){
-   bootstrapCalls++;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};
-  }
-  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
-  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
-  if(url.endsWith('/test-signal/status')&&method==='GET'){
-   statusCalls++;
-   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
-   if(failStatusMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalUnavailable'})};
-   if(failStatusMode==='network')throw Error('socket reset');
-   const reading={...testState};
-   if(holdNextTestStatus){const hold=holdNextTestStatus;holdNextTestStatus=null;await hold();}
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>reading};
-  }
-  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
-   fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
-   backend:backendNull?null:(sessionRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}}:{sessionState:'idle',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:null}),
-   activeConfigurationRevision:sessionRunning?rev:null,pendingConfigurationRevision:sessionRunning?pendingRev:null,dspReloadError:null
-  })};
-  if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[],sessionRunning,activeRevision:sessionRunning?rev:null})};
-  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
-  if(url.endsWith('/test-signal/start')&&method==='POST'){
-   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
-   const body=JSON.parse(options.body);
-   startCalls.push(body);
-   testState={running:true,active:true,waveform:body.waveform,channel:body.channel,levelDbfs:body.levelDbfs,frequencyHz:body.frequencyHz??1000,remainingSeconds:60};
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
-  }
-  if(url.endsWith('/test-signal/stop')&&method==='POST'){
-   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
-   stopCalls++;
-   if(failStopMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalStopFailed'})};
-   if(failStopMode==='pending'){
-    testState={...testState,active:true,stopPending:true,error:null};
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
-   }
-   if(failStopMode==='network-applied'){
-    testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
-    throw Error('connection dropped after stop');
-   }
-   testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
-  }
-  if(url.endsWith('/dsp/apply')&&method==='POST'){
-   if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
-   const body=JSON.parse(options.body);
-   liveApplyCalls++;
-   if(body.persist===false){
-    soloApplyCalls.push(body);
-    if(pendingSoloMode){
-     pendingRev='ts-rev-solo-pending-'+liveApplyCalls;
-     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:rev,pendingConfigurationRevision:pendingRev,dspReloadError:null})};
-    }
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
-   }
-   if(failDspReloadError){
-    const errCode=failDspReloadError;
-    const savedRev='ts-rev-failed-'+liveApplyCalls;
-    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:savedRev,config:structuredClone(body.config),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:errCode})};
-   }
-   cfg=body.config;
-   rev='ts-rev-live-'+liveApplyCalls;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null})};
-  }
-  throw Error(`Unexpected test-signal fixture API ${method} ${url}`);
- };
+ let cfg=createAsio714Playback();
+ const tsHarness=await runConfigurationHarness({
+  locale:'en',
+  tag:'test-signal-fixture',
+  api:{
+   state:{
+    get token(){return serverToken;},set token(v){serverToken=v;},
+    get bootstrapCalls(){return bootstrapCalls;},set bootstrapCalls(v){bootstrapCalls=v;},
+    get currentRevision(){return rev;},set currentRevision(v){rev=v;},
+    get playback(){return cfg;},set playback(v){cfg=v;},
+    endpoints:[],
+   },
+   routes:{
+    'GET /test-signal/status':async({options})=>{
+     const reqToken=options.headers?.['X-NSP-Token']??'';
+     statusCalls++;
+     if(reqToken!==serverToken)return jsonResponse({error:'WriteAuthorizationRequired'},403);
+     if(failStatusMode==='503')return jsonResponse({error:'TestSignalUnavailable'},503);
+     if(failStatusMode==='network')throw Error('socket reset');
+     const reading={...testState};
+     if(holdNextTestStatus){const hold=holdNextTestStatus;holdNextTestStatus=null;await hold();}
+     return jsonResponse(reading);
+    },
+    'GET /status':()=>jsonResponse({
+     fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+     backend:backendNull?null:(sessionRunning?{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}}:{sessionState:'idle',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:null}),
+     activeConfigurationRevision:sessionRunning?rev:null,
+     pendingConfigurationRevision:sessionRunning?pendingRev:null,
+     dspReloadError:null,
+    }),
+    'GET /presets':()=>jsonResponse({presets:[],sessionRunning,activeRevision:sessionRunning?rev:null}),
+    'POST /test-signal/start':({options})=>{
+     const reqToken=options.headers?.['X-NSP-Token']??'';
+     if(reqToken!==serverToken)return jsonResponse({error:'WriteAuthorizationRequired'},403);
+     const body=JSON.parse(options.body);
+     startCalls.push(body);
+     testState={running:true,active:true,waveform:body.waveform,channel:body.channel,levelDbfs:body.levelDbfs,frequencyHz:body.frequencyHz??1000,remainingSeconds:60};
+     return jsonResponse({...testState});
+    },
+    'POST /test-signal/stop':({options})=>{
+     const reqToken=options.headers?.['X-NSP-Token']??'';
+     if(reqToken!==serverToken)return jsonResponse({error:'WriteAuthorizationRequired'},403);
+     stopCalls++;
+     if(failStopMode==='503')return jsonResponse({error:'TestSignalStopFailed'},503);
+     if(failStopMode==='pending'){
+      testState={...testState,active:true,stopPending:true,error:null};
+      return jsonResponse({...testState});
+     }
+     if(failStopMode==='network-applied'){
+      testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+      throw Error('connection dropped after stop');
+     }
+     testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
+     return jsonResponse({...testState});
+    },
+    'POST /dsp/apply':({options})=>{
+     const reqToken=options.headers?.['X-NSP-Token']??'';
+     if(reqToken!==serverToken)return jsonResponse({error:'WriteAuthorizationRequired'},403);
+     const body=JSON.parse(options.body);
+     liveApplyCalls++;
+     if(body.persist===false){
+      soloApplyCalls.push(body);
+      if(pendingSoloMode){
+       pendingRev='ts-rev-solo-pending-'+liveApplyCalls;
+       return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:false,pendingLive:true,activeConfigurationRevision:rev,pendingConfigurationRevision:pendingRev,dspReloadError:null});
+      }
+      return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null});
+     }
+     if(failDspReloadError){
+      const errCode=failDspReloadError;
+      const savedRev='ts-rev-failed-'+liveApplyCalls;
+      return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:savedRev,config:structuredClone(body.config),formDefaults,appliedLive:false,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:errCode});
+     }
+     cfg=body.config;
+     rev='ts-rev-live-'+liveApplyCalls;
+     return jsonResponse({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults,appliedLive:true,pendingLive:false,activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null});
+    },
+   },
+  },
+ });
+ const el=tsHarness.element;
+ const tsNextPoll=()=>tsHarness.runNextPoll();
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+`?test-signal-fixture=${Date.now()}`);
   const root=el('fields');
   const findToolbar=()=>root.querySelector('.test-signal-toolbar');
   const findRowTestBtns=()=>root.querySelectorAll('.row-test-btn');
@@ -4270,55 +3930,44 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(findStopBtn().disabled,true,'Toolbar Stop cleanly stops tone after failed IR reload');
   assert.equal(findRowTestBtns()[2].parentElement.parentElement.dataset.testing,undefined);
  }finally{
-  setLanguage(previousLanguage);
-  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  tsHarness.cleanup();
  }
 }
 console.log('PASS configuration page live speaker test generator toolbar, inline row buttons, session gating, live apply coexistence, and 403 retry');
 
 // Lossless numeric round-trip safe mode (repairError), DuplicateField guidance, and raw JSON guards.
 {
- const previousLanguage=getLanguage();
- setLanguage('en');
- const safeElements=new Map();
- const el=id=>{if(!safeElements.has(id))safeElements.set(id,new Element());return safeElements.get(id);};
- el('configForm').append(el('fields'));
- el('savePresetInline').hidden=true;
- el('savePresetAs').setAttribute('aria-expanded','false');
  const base={outputBackend:'asio',driver:'asio:{fixture}',bridgeDll:'C:/b.dll',asioDll:'C:/a.dll',sampleRate:48000,sourceStream:0,master:1};
  const lossy='{"outputBackend":"asio","driver":"asio:{fixture}","aoip":{"future":9007199254740993}}';
  const dupRaw='{"outputBackend":"asio","driver":"asio:{fixture}","aoip":{"port":0,"p\\u006frt":5004}}';
  const ordinary='{"outputBackend":"asio","driver":"asio:{fixture}","master":0.1,"sampleRate":48000.0,"sourceStream":1e0}';
- const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
  let nextGetReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'precise-rev',config:JSON.parse(lossy),raw:lossy,validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
  let nextPutReply=null;
  const putRequests=[];
- globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
- globalThis.window={addEventListener(){}};
- globalThis.setTimeout=(fn)=>0;
- globalThis.clearTimeout=()=>{};
- globalThis.fetch=async(url,options={})=>{
-  const method=(options.method||'GET').toUpperCase();
-  if(url==='/api/web/bootstrap')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'safe-tok',language:'en',control:false,pid:1,ownerPid:0,elevated:false,configs:['playback','backend']})};
-  if(url==='/api/web/drivers')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[]})};
-  if(url==='/api/web/endpoints')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
-  if(url==='/api/web/status')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({control:false,fsa:{known:false,stale:true},backend:null})};
-  if(url==='/api/web/presets')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[],sessionRunning:false,activeRevision:null})};
-  if(url==='/api/web/test-signal/status')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({active:false,running:false,stopPending:false})};
-  if(url==='/api/web/config/playback'&&method==='GET'){
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>structuredClone(nextGetReply)};
-  }
-  if(url==='/api/web/config/playback'&&method==='PUT'){
-   const body=JSON.parse(options.body);
-   putRequests.push(body);
-   const reply=nextPutReply??{id:'playback',exists:true,path:'D:/fixture.json',revision:'saved-rev-'+putRequests.length,config:body.config,raw:JSON.stringify(body.config),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
-   nextPutReply=null;
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>structuredClone(reply)};
-  }
-  throw Error(`Unexpected safe-mode API ${method} ${url}`);
- };
+ const safeHarness=await runConfigurationHarness({
+  locale:'en',
+  tag:'lossless-safety',
+  api:{
+   token:'safe-tok',
+   bootstrapExtra:{language:'en',control:false,pid:1,ownerPid:0,elevated:false,configs:['playback','backend']},
+   drivers:[],
+   endpoints:[],
+   statusFsa:{known:false,stale:true},
+   statusExtra:{control:false},
+   routes:{
+    'GET /config/playback':()=>jsonResponse(structuredClone(nextGetReply)),
+    'PUT /config/playback':({options})=>{
+     const body=JSON.parse(options.body);
+     putRequests.push(body);
+     const reply=nextPutReply??{id:'playback',exists:true,path:'D:/fixture.json',revision:'saved-rev-'+putRequests.length,config:body.config,raw:JSON.stringify(body.config),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
+     nextPutReply=null;
+     return jsonResponse(structuredClone(reply));
+    },
+   },
+  },
+ });
+ const el=safeHarness.element;
  try{
-  await import(new URL('./configuration.js',import.meta.url).href+`?lossless-safety=${Date.now()}`);
   // 1. Lossy raw number on initial GET enters repairError safe mode.
   assert.equal(el('save').disabled,true,'Save must be disabled in repairError safe mode');
   assert.equal(el('saveApply').disabled,true,'Save & Apply must be disabled in repairError safe mode');
@@ -4380,8 +4029,7 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
    assert.ok(!el('result').textContent.includes('DuplicateField'),`[${locale}] DuplicateField guidance must not leak raw error code`);
   }
  }finally{
-  setLanguage(previousLanguage);
-  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+  safeHarness.cleanup();
  }
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
