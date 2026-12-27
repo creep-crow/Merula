@@ -1,492 +1,194 @@
-# Merula Next-Generation Binaural Engine — Phase 0 Foundation Handoff
+# Merula 双耳引擎工程交接
 
-> **Target Repository**: `creep-crow/Merula` (`HEAD = 7643ac6`, Apache-2.0, forked from `BestGreed/NativeSpatialPipe`)
-> **Workspace Path**: `d:\merula`
-> **Handoff Date**: 2026-12-27
-> **Audience**: Coding agent implementing Phase 0 ("打地基" — crate scaffolding, `SceneIngest` seam extraction, `Backend::Binaural` plumbing, schema/Zig/UI unlocking, and deterministic offline contract tests).
-> **Companion Workspace Docs**: [RESEARCH-REPORT.md](./RESEARCH-REPORT.md) · [ARCHITECTURE.md](./ARCHITECTURE.md) · [STITCH-LOOP-GUIDE.md](./STITCH-LOOP-GUIDE.md)
-> **Dedicated Stitch Workspace**: `4d0ccbd6-7588-4d62-97b1-4ef01c1df141` (`merula`, sole repo `creep-crow/Merula`) · Priority Group `9975666b-e744-4b7b-8526-f13bd836d3de` (`Binaural Spatial Engine`) · Master Skill `merula-binaural-architecture`
+[架构规格](./ARCHITECTURE.md)定义声学模型和 G1–G9，本文负责接口、文件和验收步骤。[验证记录](./VALIDATION.md)保存实测值和未覆盖项。[研究报告](./RESEARCH-REPORT.md)与[审计升级方案](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md)分别记录初版设计和 `2576ba1` 工作区的审计依据。旧设计中的示例签名、行号及“待新增”清单已由下面的源文件和接口约定取代。
 
----
+## 1. 阶段与责任
 
-## 1. Executive Handoff Brief & Phased Sequencing
+### 1.1 产品范围
 
-### 1.1 Product Mandate (User-Confirmed)
-Build a **Flagship 3-Mode Equal-Loudness Binaural Rendering Engine** for Windows x64 inside Merula:
+在 Windows x64 的 Croksor 播放链使用独立的 `Backend::Binaural`。渲染前保留原始对象、床、LFE、上混与断流语义，渲染后向 WASAPI 或 ASIO 输出双声道。参考 Crossfeed、混合空间和实测房间三模式共用此入口。完整实测房间和外设头追在 P2 验收，个性化与校准体验在 P3 验收。P0 保留可测的子集和明确的不可用状态。
 
-1. **Mode 1 — `ReferenceCrossfeed`**: Ultra-transparent, zero-room-IR psychoacoustic crossfeed (CanOpener-grade mix-translation reference, zero comb-filtering coloration).
-2. **Mode 2 — `DynamicHybridSpatial`**: Flagship real-time hybrid spatial renderer exploiting Merula's native Windows Spatial Audio 3D object stream (up to 160 / 64 compact dynamic objects with unquantized `[f64; 3]` XYZ coordinates + 12-ch 7.1.4 / 17-ch 8.1.4.4 beds + discrete LFE):
-   - **Path A (Direct Foreground Objects)**: Top-$K$ dynamic/near-field/dialogue/transient objects rendered directly with continuous head-width-scalable pure ITD (fractional delay, `< 20 µs` accuracy down to `31.5 Hz`), minimum-phase Diffuse-Field-Equalized (`DTF = HRTF / CTF`) HRIR interpolation, and low-order parametric Near-Field Distance Variation Function (DVF, Spagnol 2017) for $d < 1.0\text{ m}$.
-   - **Path B (Bed + Diffuse / Overflow HOA Bus)**: Static beds and far-field/overflow objects smoothly encoded into a 3OA/4OA AmbiX (`ACN`/`SN3D`) bus with SH-domain 3DoF rotation and pure-Rust **MagLS / BiMagLS + Diffuse-Field Covariance Constraint** decoding (preserving binaural phase down to `31.5 Hz`; **zero LF mono-summing**).
-   - **Path C (3-Track Decoupled Externalization & Room Engine)**: Direct-sound protection ($\ge 1\text{ ERB}$ spectral detail + frontal DRR protection), 1st-order physical **Scattering Delay Network (SDN)** binaural (non-diotic) early reflections (`0–50 ms`), and 4–8 delay-line colorless **FDN / Velvet Noise (DVN)** late reverberation (`> 50 ms`) matched to natural diffuse-field $\mathrm{IC}(f) \approx \operatorname{sinc}(2\pi f d_{\text{ear}}/c)$ and real-room RDE parameters.
-   - **Discrete LFE Bypass**: Independent `.1` LFE bypasses spatialization and directional early reflections with configurable low-frequency pass gain.
-3. **Mode 3 — `MeasuredControlRoomBrir`**: Personal/studio measured multichannel BRIR playback (Impulcifer / Smyth-class WAV or SOFA `SingleRoomMIMOSRIR` / binaural IR bank) with RT60/mixing-time trim and optional head-tracked switching/interpolation.
+### 1.2 阶段退出条件
 
-All three modes are **BS.1770-5 equal-loudness matched** for instant zero-click A/B auditioning, run inside a **pure Apache-2.0 Rust crate** `modules/binaural-renderer` (package `nsp-binaural`) wired as first-class `Backend::Binaural` in `modules/croksor`, and feed directly into Merula's existing `output_processing::Processor` (2-ch minimum-phase HpTF parametric EQ + zero-latency 65,536-tap UPOLS FIR convolution + 4× true-peak lookahead limiter) across **both WASAPI Exclusive (`128` frames = `2.67 ms` @ `48 kHz`) and ASIO 2-ch headphone DACs**.
+按 P0 → P1 → P2 → P3 核验。表中每项均为目标。测试、实现、设备兼容性和听评需分别提供证据。T 标签标识可独立复现的基础契约，G 标签标识产品链路的定量门槛。一个测试名或单个覆盖率数字不能证明整项已达标。
 
-> **Explicit Scope Rule on `aom-roar` OBR**: Upstream `AOMediaCodec/roar` (pinned at `b3051102efaab6a7c44399c9bc9f986a0f822a22`) contains `OutputLayout::Binaural` / `ObrImpl`, which forces all objects into fixed 3OA (`f_alias = 1872 Hz`), has no `.sofa` loading, no dynamic room/SDN/FDN, no DVF, and no HpTF. Keep `aom-roar` OBR strictly as an optional offline comparison benchmark only — **never** build Merula's flagship binaural renderer on top of `ObrImpl`.
-
-### 1.2 Phased Delivery Roadmap (`0 -> 1 -> 2 -> 3`)
-
-| Phase | Primary domain Loop | Scope & Deliverables | Hard Exit Gate |
-|---|---|---|---|
-| **Phase 0 (This Handoff — "打地基")** | Loops 1–3 review, Loop 4 gates | 1. Create `modules/binaural-renderer` (`nsp-binaural`, Rust Edition 2024, Apache-2.0) with all public types, traits, `AtomicHeadPoseSlot`, SADIE II Apache-2.0 loader / synthetic test-HRIR fallback, minimal functional Reference Crossfeed + Direct-Object ITD/MinPhase + 3OA MagLS stub + LFE bypass + `metrics.rs`.<br>2. Extract `SceneIngest` / `DecodedBlock` from `modules/croksor/src/packet.rs` without altering any ROAR/LIRA/LSAC bit-for-bit behavior.<br>3. Add `Backend::Binaural` in `modules/croksor/src/render/backend.rs`, lock-free `BinauralLiveControl` + `HeadPoseSlot`, and additive C ABI exports in `abi-exports.json`.<br>4. Unlock 2-ch stereo `outputProcessing` + UPOLS convolution + `"binaural"` renderer in `playback.schema.json`, `modules/zig-scheduler/`, and `modules/visualization-frontend/` across WASAPI & ASIO.<br>5. Wire `-Suite Binaural` into `Prepare-Windows.ps1`, `Lint-Windows.ps1`, `Build-Product.ps1`, `Test-Candidate.ps1`, and implement the full Section 4 offline contract test suite. | Loop 4 reports `PASS` only when all Phase 0 offline contract tests PASS, all existing Merula tests remain green, `Lint-Windows.ps1` and `Verify-Candidate.py` report 0 errors, and every cross-layer handoff is evidenced. |
-| **Phase 1 (Core Spatial & Localization Mastery)** | Loop 1 `zpm0_WtiI6Y` | Full Path A (SUpDEq / MC-TA offline upsampler, barycentric spherical interpolation, Spagnol near-field DVF, head-width ITD scaling), full Path B (3OA/4OA BiMagLS + covariance-constraint decoder + SH-domain 3DoF rotation + smooth Path A↔B handoff), full AES69 SOFA 2.1 `SimpleFreeFieldHRIR` + `DTF = HRTF / CTF` orthogonal decomposition. | Loop 1 supplies the quantitative evidence. Loop 4 must report `PASS` for ITD `< 20 µs` across `31.5–1500 Hz`, zero comb-notch on motion sweep, DFEQ 2–4 kHz bound, zero LFE bleed, and downstream handoffs. |
-| **Phase 2 (Externalization, Room Alignment & Head Tracking)** | Loop 2 `HqZTNO6vfrA` | Full Path C (1st-order physical SDN early reflections `0–50 ms` + 4–8 line colorless FDN/DVN late tail `> 50 ms`, natural diffuse `IC(f) ≈ sinc`, RDE real-room parameter alignment, Mode 3 Impulcifer/SOFA BRIR engine), 400 Hz lock-free head-tracker bridge (USB-CDC/MIDI IMU, OSC, OpenTrack), Windows dual-spatialization conflict detector (Windows Sonic / Dolby Access check). | Loop 2 supplies the quantitative evidence. Loop 4 must report `PASS` for non-diotic early reflections, smooth Schroeder EDC across `t_m`, `< 10 ms` motion-to-sound latency budget, zero audio-thread locks/drops, and the Loop 3 consumer handoff. |
-| **Phase 3 (Personalization, Robust HpTF & Observatory UX)** | Loop 3 `RKawVBD_8hk` | L0/L1 orthogonal HpTF calibration suite (AutoEq MIT catalog + B&K 5128 ↔ GRAS 45CA tilt + `DFMod`/Harman shelf + 1–8 kHz sweep self-cal + L1 5-reseat $\mu + k\sigma$ regularized minimum-phase inverse FIR via UPOLS), 2-min perceptual A/B HRTF selection wizard (SADIE II + optional HUTUBS), Observatory 3D head-pose + Binaspect ITD/ILD/IC/SE live diagnostics. | Loop 3 supplies the quantitative evidence. Loop 4 must report `PASS` for zero pre-echo min-phase HpTF, `<= 6 dB` narrow-dip cap, `> 10 kHz` smoothing, EN/ZH i18n, WCAG 2.2 AA contrast, 2-channel output compatibility, and release handoffs. |
-
-### 1.3 Strict Phase 0 Guardrails (MUST / MUST NOT)
-
-- **Phase 0 MUST**:
-  - Keep **100% backwards compatibility** with every existing `roar`/`olr`, `lira`, `lsac`, `dtsxHtCompact`, `wasapiUpmix`, `asio`, `aoip`, and legacy `notebookFilterFile` profile and test fixture.
-  - Keep the audio render thread and output writer thread **strictly zero heap allocation, zero deallocation, zero mutex locks, zero file/network I/O, and zero panics**.
-  - Maintain **100% Apache-2.0 license cleanliness** in `modules/binaural-renderer` and `modules/croksor`.
-  - Keep `docs/core-source-manifest.json` updated (LF-normalized SHA-256) for every added/modified tracked file before committing.
-- **Phase 0 MUST NOT**:
-  - **NEVER** modify vendored exclusion trees (`modules/inferno-windows/`, `modules/media-foundation/decoder/vendor/`, `modules/audio-backends/third_party/`, `modules/freesurround/vendor/`).
-  - **NEVER** modify or strip whitespace/line-endings in any `.patch` file under `modules/croksor/patches/`.
-  - **NEVER** add neural/ML inference to the real-time audio thread (any future SPARO/NIIRF upsampling is strictly offline/load-time LUT baking on a control thread).
-  - **NEVER** play audio through a user's physical speakers/headphones or modify Windows audio defaults/drivers during automated tests.
-  - **NEVER** commit raw `.wav`, `.f32`, `.dll`, `.exe`, or `.pdb` files into git (`tools/ci/Verify-Candidate.py:41-55` explicitly rejects those extensions!). Generate all test signals and synthetic IRs procedurally in Rust unit/integration tests.
-  - **NEVER** apply LF mono-summing below `120–200 Hz` on spatialized objects/HOA, or bundle any blacklisted dataset/crate (Section 2.3).
-
-### 1.4 Alignment with Dedicated Merula Stitch Workspace (`4d0ccbd6-7588-4d62-97b1-4ef01c1df141`)
-All binaural research & review loops live in the dedicated single-repo Stitch workspace **`4d0ccbd6-7588-4d62-97b1-4ef01c1df141`** (`merula`, sole repo `creep-crow/Merula`), Priority Group **`9975666b-e744-4b7b-8526-f13bd836d3de`** (`Binaural Spatial Engine`), governed by Master Skill **`merula-binaural-architecture`** (full definitions and CLI commands in [STITCH-LOOP-GUIDE.md](./STITCH-LOOP-GUIDE.md)):
-- **Loop 1 — `zpm0_WtiI6Y` (`Hybrid Binaural Spatial Rendering & Localization Accuracy`)** → primary in Phase 1. Audits `SceneIngest`, `SceneFrame`, core SOFA/`Data.Delay`, Path A/B, DTF/ITD, HOA, and LFE evidence. It hands off canonical spatial contracts and fixtures.
-- **Loop 2 — `HqZTNO6vfrA` (`Dynamic Externalization, Room Alignment & Low-Latency Head Tracking`)** → primary in Phase 2. Audits Path C, three modes, room alignment, head-tracker transport, latency, and OS conflict detection. It hands off room, mode, pose, and externalization evidence.
-- **Loop 3 — `RKawVBD_8hk` (`HRTF Personalization, Robust HpTF Calibration & Binaural UX`)** → primary in Phase 3. Audits HpTF, profile import, 2-channel calibration, and Observatory diagnostics. It consumes core SOFA and room/pose contracts and hands off calibration and UX evidence.
-- **Loop 4 — `IVUmqCctgM0` (`Cross-Layer Binaural Integration and Phase-Gate Readiness`)** → gates Phase 0–3. It checks evidence, compatibility, licensing, source-manifest coverage, and unresolved handoffs. It does not replace any domain Loop or implement its changes.
-- **Sibling Starter Loops in `4d0ccbd6-7588-4d62-97b1-4ef01c1df141` (Non-Overlap Handoffs)**: hot-loop speed-only tuning → `nglBG4B3Nzw` (*Optimize System Performance*); generic non-binaural UX → `YJrLfbb2W0k` (*Maintain Product Excellence*); CI/CD guardrails → `iJjwPfunopU` (*Strengthen CI/CD Best Practices*); application security → `MQx8vG4FG1E` (*Harden Application Security*); generic dead-code/cleanup → `81nxX-ifaYY` (*Improve Code Health*). Do **not** bind `.stitch.json` / `.stitch/` in `d:\merula`; pass `-w 4d0ccbd6-7588-4d62-97b1-4ef01c1df141` explicitly on `& stitch.cmd`.
-
----
-
-## 2. New Apache-2.0 Crate Blueprint (`modules/binaural-renderer`)
-
-### 2.1 Directory & Module Layout
-Create `modules/binaural-renderer/` as a standalone Rust library crate (mirroring `modules/lsac-adapter/`):
-
-```text
-modules/binaural-renderer/
-├── Cargo.toml                 # package name = "nsp-binaural", version = "0.1.0", edition = "2024", license = "Apache-2.0"
-├── Cargo.lock                 # committed lockfile for --locked --offline CI builds
-├── README.md                  # architecture, DSP invariants, license provenance, offline test commands
-├── src/
-│   ├── lib.rs                 # BinauralEngine, BinauralConfig, BinauralMode, BinauralError, live-control handles
-│   ├── scene.rs               # SceneFrame, ObjectSlice, BedSlice, BedChannel, CoordSystem (ISpatialAudioClient -> spherical)
-│   ├── pose.rs                # HeadPose, Quaternion (z-x-y / right-handed), AtomicHeadPoseSlot (lock-free 400 Hz double-seqlock)
-│   ├── sofa.rs                # AES69 SOFA 2.1 reader facade (sofar / pure-Rust HDF5 subset) + validation + error taxonomy
-│   ├── hrtf.rs                # HrtfProvider trait, DTF=HRTF/CTF decomposition, min-phase Hilbert split, pure ITD + head-width scaling
-│   ├── direct_path.rs         # Path A: Top-K object selector, fractional-delay ITD (Lagrange/Thiran), barycentric HRIR, NearFieldDvf
-│   ├── hoa_bus.rs             # Path B: 3OA/4OA AmbiX (ACN/SN3D) encoder, SH 3DoF rotation, MagLS/BiMagLS + covariance decoder
-│   ├── room.rs                # Path C: RoomReverbEngine trait, 1st-order SDN early reflections (0-50ms), 4-8 line FDN/DVN, Mode 3 BRIR
-│   ├── crossfeed.rs           # Mode 1: ReferenceCrossfeed (zero-room-IR psychoacoustic ILD/ITD shelf + low-shelf compensation)
-│   ├── hptf.rs                # Orthogonal HpTF calibration helpers: min-phase Hilbert inversion (>=8x FFT), >10 kHz smoothing, <=6 dB cap
-│   └── metrics.rs             # Offline verification & telemetry helpers: ITD xcorr, ILD, IC(f), DFEQ error, BS.1770-5 LUFS, 4x True Peak
-└── tests/
-    ├── phase0_contracts.rs    # Mandatory Section 4 contract suite (zero-alloc, impulse, ITD, LFE, sweep, IC, min-phase, loudness)
-    └── sofa_compliance.rs     # SOFA validation, finite bounds, DTF orthogonality, coordinate-frame round-trips
-```
-
-### 2.2 Concrete Rust Edition 2024 Type & Trait Contracts
-
-All audio-path slices are **48 kHz planar `f32`** with fixed block length `N` (default `480` frames = `10 ms`; must support `1..=4096` frames with zero per-block allocations):
-
-```rust
-// modules/binaural-renderer/src/scene.rs
-#![forbid(unsafe_code)] // Keep core DSP crate safe except explicitly isolated SIMD kernels if added in Phase 1+
-
-pub const SAMPLE_RATE_HZ: u32 = 48_000;
-pub const MAX_DYNAMIC_OBJECTS: usize = 160;
-pub const MAX_BED_CHANNELS: usize = 17; // 7.1.4 (12ch) today; 8.1.4.4 (17ch) Windows 11 22621+ forward-compatible
-
-/// Windows Spatial Audio static bed channel identity (matches Croksor BED_TYPES bitmasks).
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BedChannel {
-    FrontLeft = 2,
-    FrontRight = 4,
-    FrontCenter = 8,
-    LowFrequency = 16,      // Discrete LFE — MUST NEVER be spatialized or fed to directional reflections
-    SideLeft = 32,
-    SideRight = 64,
-    BackLeft = 128,
-    BackRight = 256,
-    TopFrontLeft = 512,
-    TopFrontRight = 1024,
-    TopBackLeft = 2048,
-    TopBackRight = 4096,
-    // Extended Windows 11 8.1.4.4 masks (reserved for future native capture expansion):
-    FrontLeftOfCenter = 8192,
-    FrontRightOfCenter = 16384,
-    BackCenter = 32768,
-    TopCenter = 65536,
-    BottomFrontLeft = 131072,
-}
-
-/// Borrowed planar view of one active dynamic 3D object for the current block.
-/// Coordinates retain raw Windows ISpatialAudioClient axes [x_right, y_up, z_back] in meters
-/// (preserving radius and negative elevation; converted inside `binaural-renderer`).
-#[derive(Clone, Copy, Debug)]
-pub struct ObjectSlice<'a> {
-    pub slot_id: u32,
-    pub generation: u64,
-    pub raw_xyz_m: [f64; 3], // Raw source axes before any speaker-layout squashing
-    pub gain: f32,           // Already finite-checked; applied according to SceneFrame::gain_applied
-    pub pcm: &'a [f32],      // Exactly `frames` finite f32 samples
-}
-
-/// Borrowed planar view of one static bed channel (including LFE).
-#[derive(Clone, Copy, Debug)]
-pub struct BedSlice<'a> {
-    pub channel: BedChannel,
-    pub pcm: &'a [f32],      // Exactly `frames` finite f32 samples
-}
-
-/// Renderer-agnostic decoded block handed from Croksor `SceneIngest` to `Backend::Binaural`.
-pub struct SceneFrame<'a> {
-    pub seq: u64,
-    pub frames: usize,
-    pub discontinuity: bool,         // Full sequence gap or all-lane source-lease discontinuity
-    pub objects: &'a [ObjectSlice<'a>],
-    pub beds: &'a [BedSlice<'a>],
-    pub lfe: Option<&'a [f32]>,      // Isolated discrete LFE (also excluded from `beds` spatial routing)
-}
-```
-
-```rust
-// modules/binaural-renderer/src/pose.rs
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Listener head orientation & optional 6DoF offset in world space (right-handed, unit quaternion).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HeadPose {
-    pub quat_xyzw: [f32; 4], // Identity = [0.0, 0.0, 0.0, 1.0]
-    pub pos_xyz_m: [f32; 3], // [0.0; 3] for pure 3DoF
-    pub timestamp_ns: u64,   // QPC nanoseconds from tracker producer
-    pub flags: u32,          // bit 0 = tracking active, bit 1 = 6DoF pos valid, bit 2 = recenter pulse
-}
-
-impl Default for HeadPose {
-    fn default() -> Self {
-        Self {
-            quat_xyzw: [0.0, 0.0, 0.0, 1.0],
-            pos_xyz_m: [0.0; 3],
-            timestamp_ns: 0,
-            flags: 0,
-        }
-    }
-}
-
-/// Wait-free single-producer / single-consumer (seqlock or triple-slot) atomic head-pose handoff
-/// supporting >= 400 Hz IMU updates with zero audio-thread mutexes or heap allocations.
-pub struct AtomicHeadPoseSlot {
-    // Implementation: 3 preallocated HeadPose buffers + packed AtomicU64 index/epoch (wait-free triple-buffer)
-    // Writer calls `publish(pose)`; audio thread calls `load() -> HeadPose` in O(1) bounded instructions.
-    slots: [std::cell::UnsafeCell<HeadPose>; 3],
-    state: AtomicU64,
-}
-// SAFETY: Single writer (control/tracker thread) + single reader (render worker) synchronized via Acquire/Release state swaps.
-unsafe impl Sync for AtomicHeadPoseSlot {}
-```
-
-```rust
-// modules/binaural-renderer/src/lib.rs
-use std::sync::Arc;
-
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BinauralMode {
-    ReferenceCrossfeed = 0,
-    DynamicHybridSpatial = 1,
-    MeasuredControlRoomBrir = 2,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct CrossfeedConfig {
-    pub angle_deg: f32,           // Virtual stereo speaker half-angle, default 30.0 (15..45 deg)
-    pub feed_db: f32,             // Crossfeed amount, default -4.5 dB (-12..0 dB)
-    pub lowpass_hz: f32,          // Head-shadow LPF cutoff, default 700.0 Hz (400..1500 Hz)
-    pub itd_us: f32,              // Interaural crossfeed delay, default 220.0 us (0..400 us)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HybridSpatialConfig {
-    pub max_direct_objects: usize, // Path A Top-K budget (default 16, range 0..=64)
-    pub hoa_order: u8,             // Path B AmbiX order: 3 (16ch) or 4 (25ch); default 3
-    pub head_radius_m: f32,        // ITD spherical-head scaling radius, default 0.0875 m (0.070..0.110 m)
-    pub near_field_dvf: bool,      // Spagnol DVF active for d < 1.0 m (default true)
-    pub externalization: f32,      // 0.0 (anechoic DTF) .. 1.0 (full RDE-aligned room); default 0.65
-    pub rt60_mid_s: f32,           // Target room RT60 at 1 kHz, default 0.28 s (0.10..0.80 s)
-    pub room_dims_m: [f32; 3],     // Virtual/real-aligned room [W, D, H] in meters, default [4.2, 5.0, 2.8]
-    pub drr_front_protect_db: f32, // Frontal speech DRR guard (arXiv:2612.06005), default +3.0 dB
-    pub lfe_gain_db: f32,          // Discrete LFE bypass gain, default 0.0 dB (-24..+10 dB)
-    pub sofa_path: Option<String>, // None => built-in Apache-2.0 SADIE II default profile
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BrirConfig {
-    pub brir_path: Option<String>, // Multichannel WAV (Impulcifer) or SOFA SingleRoomMIMOSRIR
-    pub decay_trim_s: Option<f32>, // Optional RT60 window trim
-    pub lfe_gain_db: f32,          // Discrete LFE pass gain
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct BinauralConfig {
-    pub sample_rate: u32,          // Must be 48_000 in Phase 0
-    pub block_frames: usize,       // Default 480 (1..=4096)
-    pub mode: BinauralMode,
-    pub equal_loudness_match: bool,// Equalize BS.1770-5 reference gain across all 3 modes (default true)
-    pub crossfeed: CrossfeedConfig,
-    pub hybrid: HybridSpatialConfig,
-    pub brir: BrirConfig,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BinauralMetrics {
-    pub active_direct_objects: u32,
-    pub overflow_hoa_objects: u32,
-    pub active_bed_channels: u32,
-    pub head_pose_age_us: u64,
-    pub mode_xfade_active: bool,
-    pub measured_itd_us_front: f32,
-    pub measured_ild_db: f32,
-    pub measured_ic: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BinauralError {
-    InvalidConfig(String),
-    InvalidFrameLength { expected: usize, got: usize },
-    NonFiniteInput,
-    SofaLoadFailed(String),
-    BrirLoadFailed(String),
-}
-
-/// Control-thread prepared HRTF dataset (DTF-equalized, minimum-phase HRIR + pure ITD table).
-pub trait HrtfProvider: Send + Sync {
-    fn sample_rate(&self) -> u32;
-    fn min_phase_taps(&self) -> usize;
-    /// Populate `out_l`, `out_r` (length == `min_phase_taps()`) and return pure ITD in seconds (+ = right delayed).
-    /// MUST be zero-allocation, lock-free, and deterministic on the audio thread.
-    fn lookup_dtf_min_phase(
-        &self,
-        azimuth_rad: f32,
-        elevation_rad: f32,
-        head_radius_m: f32,
-        out_l: &mut [f32],
-        out_r: &mut [f32],
-    ) -> f32;
-    /// Precomputed MagLS/BiMagLS decoding matrix for HOA order `order` (returns None if unsupported).
-    fn magls_decoder_matrix(&self, order: u8) -> Option<&[f32]>;
-}
-
-/// Parametric near-field Distance Variation Function (Spagnol 2017 low-order IIR shelf).
-pub trait NearFieldDvf: Send {
-    fn reset(&mut self);
-    fn process_inplace(&mut self, distance_m: f32, azimuth_rad: f32, left: &mut [f32], right: &mut [f32]);
-}
-
-/// Path C decoupled early-reflection (SDN) + diffuse late-reverb (FDN/DVN) engine.
-pub trait RoomReverbEngine: Send {
-    fn reset(&mut self);
-    fn tail_frames(&self) -> usize;
-    fn process_add(
-        &mut self,
-        scene: &SceneFrame<'_>,
-        pose: &HeadPose,
-        out_l: &mut [f32],
-        out_r: &mut [f32],
-    );
-}
-
-pub struct BinauralEngine {
-    // Owns preallocated scratch buffers, Path A/B/C state, Mode 1 crossfeed,
-    // click-free mode crossfade state (XFADE_FRAMES = 256), and Arc<AtomicHeadPoseSlot>.
-    // ...
-}
-
-impl BinauralEngine {
-    pub fn new(config: BinauralConfig, pose_slot: Arc<AtomicHeadPoseSlot>) -> Result<Self, BinauralError> { /* ... */ }
-    pub fn reset(&mut self) { /* clears all filter/FDL/delay/SDN/FDN histories without allocation */ }
-    pub fn tail_frames(&self) -> usize { /* active mode tail frames for clean EOF drain */ }
-    pub fn metrics(&self) -> BinauralMetrics { /* lock-free snapshot */ }
-
-    /// Real-time audio thread entrypoint.
-    /// Contract: ZERO heap allocation, ZERO locks, ZERO I/O, ZERO panics; rejects non-finite input.
-    /// `out_l.len() == scene.frames && out_r.len() == scene.frames`.
-    pub fn process_block(
-        &mut self,
-        scene: &SceneFrame<'_>,
-        out_l: &mut [f32],
-        out_r: &mut [f32],
-    ) -> Result<(), BinauralError> { /* ... */ }
-}
-```
-
-### 2.3 Apache-2.0 Dependency Policy & Strict Blacklist
-
-**Allowed Dependencies & Datasets (Apache-2.0 / MIT / ISC / CC-BY-4.0)**:
-
-| Crate / Asset | Exact Pin / Version | License | Role in `nsp-binaural` |
-|---|---|---|---|
-| `rustfft` | `=6.4.1` (already pinned in `croksor` & `lsac-adapter`) | MIT / Apache-2.0 | Complex FFT for Hilbert min-phase split & partitioned convolution |
-| `realfft` | `=3.5.1` (optional Phase 0/1) | MIT / Apache-2.0 | Pure real-to-complex FFT (`N/2+1` half-spectrum) for Path A/B/C & metrics |
-| `sofar` | `=0.4.2` (verify offline fetch in `Prepare-Windows.ps1`; or clean-room HDF5/SOFA loader) | MIT / Apache-2.0 | AES69 SOFA loading (check `Cargo.lock` transitive license audit before adding!) |
-| `rubato` | `=5.1.1` (only if SOFA sample-rate conversion on control thread is needed) | MIT | Offline control-thread SOFA resampling (e.g. 44.1/96 kHz SOFA → 48 kHz) |
-| **SADIE II (v2-2, 2024-06-18)** | D1 KU100 + H3–H20 human subset | **Apache-2.0** | **Primary default bundled / recommended HRTF set** (zero copyleft friction) |
-| **HUTUBS (2019)** | 96-subject catalog | **CC BY 4.0** | Optional downloadable expansion for multi-human perceptual A/B selection (with attribution) |
-| **AutoEq presets** | Parametric EQ database | **MIT** | L0 headphone compensation baseline (`<= 6 dB` narrow-dip cap + `> 10 kHz` 2-oct smoothing) |
-
-> **Offline Cargo Rule**: `Lint-Windows.ps1` and `Test-Candidate.ps1` run with `--locked --offline`. Keep Phase 0 `modules/binaural-renderer/Cargo.toml` dependencies ultra-minimal — starting with **only `rustfft = "=6.4.1"`** (already cached by `croksor` and `lsac-adapter`!) guarantees zero new Cargo registry breakage in Phase 0, and add `realfft`/`sofar` only after running `cargo fetch --locked` and updating `Prepare-Windows.ps1` + `.github/workflows/windows-build.yml`.
-
-**STRICT FORBIDDEN BLACKLIST (DO NOT LINK, VENDOR, OR BUNDLE)**:
-- ❌ **SPARTA**, **IEM Plug-in Suite**, **SAM** — **GPL-3.0** (incompatible with Merula Apache-2.0 core).
-- ❌ **SAF `saf_tracker` / `saf_hades` modules** and **FFTW** — **GPLv2 / GPL** (even though SAF core is ISC, never link GPL modules).
-- ❌ **Mesh2HRTF** — **EUPL v1.2** copyleft.
-- ❌ **3DTI Toolkit / OpenAL Soft** — **LGPL-3.0 / LGPL-2.0** (never statically link or copy code into Apache-2.0 crates; algorithm concepts only).
-- ❌ **FABIAN HRTF dataset** — **CC-BY-NC-SA 4.0** (non-commercial restriction).
-- ❌ **ARI (ÖAW) HRTF dataset** — **CC-BY-SA 4.0** (ShareAlike contagion on bundled lookup tables; user external `.sofa` load only).
-- ❌ **SONICOM Extended dataset** — **UNARBITRATED LICENSE CONFLICT** (`arXiv:2507.05053` says MIT vs `ecosystem.sonicom.eu` says "All rights reserved"; **DO NOT BUNDLE**; user external `.sofa` load only).
-- ❌ **KEMAR as default HRTF** (proven $r = 0.039$ near-chance median-plane elevation accuracy) and **consumer 72-photo photogrammetry BEM** (proven $r \to 0$, worse than a random human HRTF).
-
----
-
-## 3. Exact File-by-File Integration Seam Map in `d:\merula`
-
-### 3.1 Layer 1: `modules/croksor` (Rust Audio Core & C ABI)
-
-| File & Exact Line Range | Current Behavior | Phase 0 Surgical Change |
+| 阶段与出处 | 负责人和交付 | 通过所需证据 |
 |---|---|---|
-| `modules/croksor/Cargo.toml:9-14` | Links `nsp-lsac-adapter = { path = "../lsac-adapter" }`, `rustfft = "=6.4.1"`, `aom-roar`. | Add `nsp-binaural = { path = "../binaural-renderer" }` right beside `nsp-lsac-adapter`. |
-| `modules/croksor/src/lib.rs:6-37` | Declares `capture_input`, `compact_storage`, `convolution`, `output_processing`, `packet`, `unified_input`, etc. | Register `#[path = "input/scene_ingest.rs"] mod scene_ingest;` (shared decoded-scene front end). |
-| `modules/croksor/src/packet.rs:530-1122` (`Engine::process_source_block`) | Currently mixes **two distinct responsibilities** inside ROAR `Engine`: (A) decoding `CaptureInput` packets across 16 unified/compact lanes, managing `CompactStorage`, `source_leases`, `State` generation lifecycles, `lane_discontinuity` 64-sample fades, 12-ch `bed` + `upmixed_bed` summation, and `object_tap` (`NSPO`) publication; and (B) feeding ROAR's `RoarRenderer` (`L849-1025`). | **Extract (A)** into `modules/croksor/src/input/scene_ingest.rs` (`SceneIngest::decode_sources(...) -> Result<DecodedBlock<'_>, String>`), exposing borrowed `nsp_binaural::scene::SceneFrame<'_>` (preserving raw `[f64; 3]` `State::position`, `Property::gain`, `ObjectSlice`, 12-ch `BedSlice`, and isolated `LFE` = `BED_TYPES[3]` = `16`). `Engine` continues calling `SceneIngest` with bit-identical ROAR output; `Backend::Binaural` consumes the exact same `SceneFrame` without duplicating slot/lease/fade/telemetry code! |
-| `modules/croksor/src/render/backend.rs:58-299` (`enum Backend`) | Has `Roar(RoarMode)`, `Lira(Spatial, Mapping)`, `Lsac(Box<Backend>, nsp_lsac_adapter::Stage, ...)`. Note `RoarMode` has only `Olr(Engine)`. | Add 4th first-class variant:<br>`Binaural(SceneIngest, nsp_binaural::BinauralEngine, Vec<f32>, StageLaneState)`<br>• `layout()` returns `OutputLayout { id: "2.0", channels: 2 }` (L69-84).<br>• `process_into()` & `process_unified()` decode via `SceneIngest`, check `StageLaneState::should_reset` (L19-55), call `engine.process_block(&frame, out_l, out_r)`, interleave `[L, R]` into `output_pool::Block` (`out`), and return planar `[L..|R..]` for `NSPT` telemetry.<br>• `finish()` drains `engine.tail_frames()` zero blocks cleanly.<br>• `object_tap_truncation()`, `timing()`, and `mapping()` delegate cleanly to `SceneIngest`! |
-| `modules/croksor/src/packet.rs:1352-1388` (`struct Pipeline`) & `L2286-2371` (`nsp_pipeline_set_native_pool_output_v2`) | Holds `live_dsp: Arc<Mutex<Option<Arc<LiveControl>>>>`, `live_conv`, `test_signal`, `hardware_volume_db`, and `notebook_post: bool` (which currently gates `Loudness` at L2326: `!p.notebook_post`). | • Add `live_binaural: Arc<Mutex<Option<Arc<BinauralLiveControl>>>>` and `head_pose: Arc<nsp_binaural::AtomicHeadPoseSlot>` on `Pipeline`.<br>• Allow `Loudness` (L2326) whenever `p.layout.channels == 2` (both `Lsac` AND `Binaural` stereo!), not only `p.notebook_post`.<br>• Add additive C ABI exports (leaving ALL existing exports untouched!):<br>  - `nsp_pipeline_create_binaural_unified_v1(...)` (or `nsp_pipeline_create_binaural_live`)<br>  - `nsp_pipeline_update_binaural_config(p, *const NativeBinauralConfig) -> i32`<br>  - `nsp_pipeline_set_head_pose(p, *const NativeHeadPose) -> i32` (wait-free atomic write, never locks!)<br>  - `nsp_pipeline_binaural_metrics(p, *mut NativeBinauralMetrics) -> i32` |
-| `modules/croksor/abi-exports.json:1-126` & `Check-AbiExports.py` | Strict 1:1 manifest checked by `Check-AbiExports.py` and `test_abi_exports.py` (`coreExports`, `featureExports`, `removedExports`). | Register EVERY new `#[unsafe(no_mangle)] pub unsafe extern "C" fn nsp_pipeline_*` alphabetically in `coreExports`. Do NOT bump `crateVersion` unless syncing `Cargo.toml`, `Cargo.lock`, and `abi-exports.json` together (`Check-AbiExports.py:57-73`). |
-| `modules/croksor/src/dsp/output_processing.rs:85-107` & `src/dsp/convolution.rs` | `Processor` ALREADY supports `channels = 2` (up to `32`), 16 global + 16/ch EQ bands, zero-latency UPOLS `ConvolverBank` (≤65,536 taps/ch), 0–48,000 frame delay, mute/invert masks, and 4× true-peak lookahead limiter! | **Zero core DSP rewrite needed!** Simply allow `Processor` + `ConvolverBank` to attach to 2-ch `Backend::Binaural` pipelines for stereo HpTF EQ + stereo HpTF/BRIR FIR + true-peak limiting. |
+| P0 · 审计 §4.1 | Loop 4 汇总，Loop 1–3 分别复核场景、模式和双声道端点。纠正 ABI、17 床与 PCM、数值、实时栈、文件读取、配置事务和测试盲区。 | §3 跨层成功与失败用例，§4 T1–T9 基础部分，对称参考中矢面 ILD <0.01 dB，热栈 <16 KiB。`Test-Candidate.ps1 -Suite All` 全绿，Croksor ABI 原有 10 项及新增用例通过，`Lint-Windows.ps1` 零警告，`Verify-Candidate.py` 零问题。 |
+| P1 · 审计 §4.2 | Loop 1 交付 3D/4D SOFA、三种采样率、直达 A、共享 B、SH 旋转和相干交接，供 Loop 2、3 使用。 | G1–G4、G5 的 DFEQ 部分，真实 SADIE II/HUTUBS 与 4D SRIR，44.1/48/96 kHz 分层报告。A↔B 残余延迟 <0.05 sample。160 对象 + 17 床、48 kHz / 480 帧单核 <2.0 ms。 |
+| P2 · 审计 §4.3，后续 | Loop 2 交付完整三模式、SDN/Scattering-FDN/DVN、实测 BRIR、头追和重复空间化保护。 | G6–G8，NUPOLS 块耗时 P99.9 <1.3 倍均值，运动到声音 <15 ms，Windows 11 四态矩阵，向 Loop 3 交付姿态、房间与电平证据。 |
+| P3 · 审计 §4.4，后续 | Loop 3 交付多次佩戴 HpTF、真人库选择、10 Hz Binaspect、Observatory 和双语配置。 | G5 的 L1 部分、G7 回归、G9。选耳流程、DOM、Playwright、Python、EN/ZH、WCAG 2.2 AA、双声道输出与听评证据。 |
 
-### 3.2 Layer 2: `contracts/output-layouts.json` & `modules/zig-scheduler` (Config, Validation & Orchestration)
+每一阶段都保留旧路径回归、依赖许可证和源清单。P1–P3 发布前另按[架构 §7.2](./ARCHITECTURE.md)提供 BS.1116-3 与 MUSHRA 受控盲听。仅有静默试验时，报告研发进度，并把缺测保留在对应发布条件中。
 
-| File & Exact Line Range | Current Constraint Blocking Binaural | Phase 0 Surgical Change |
-|---|---|---|
-| `contracts/output-layouts.json:1-15` | Has `deviceLayouts: [{"id":"2.0","channels":["L","R"]}]` and 7 speaker `layouts` (`5.1.2`..`9.1.6`). | Keep speaker `layouts` unchanged; `"2.0"` already exists in `deviceLayouts`. (No breaking change to `tools/Generate-OutputLayouts.py`!) |
-| `modules/zig-scheduler/playback.schema.json` | • `renderer` (L68-75): `["roar", "olr", "lira"]` only.<br>• `outputProcessing.{trim,delayFrames,mute,invert}` (L190-229): **`minItems: 8, maxItems: 16`** (blocks 2-ch stereo!).<br>• `allOf` L1057-1067: `sourcePolicy == "unified"` forces `renderer in ["roar", "olr"]`.<br>• `allOf` L1085-1126: `outputBackend == "wasapi"` locks `renderer` and expects `lsac` (`desktop_playback.zig:543`).<br>• `allOf` L1296-1325: `lsac.enabled == true` forces `wasapi` + `7.1.4`. | • Add `"binaural"` to `renderer` enum (`["roar", "olr", "lira", "binaural"]`).<br>• Add top-level optional `"binaural"` object property (parallel to `"lsac"` at L789-930): `{ enabled, mode: "crossfeed"|"hybrid"|"brir", equalLoudnessMatch, sofaFile, brirFile, headRadiusMm, maxDirectObjects, hoaOrder, externalization, rt60MidS, roomDimsM, drrFrontProtectDb, lfeGainDb, crossfeed: {...}, headTracking: { enabled, source: "none"|"osc"|"opentrack"|"usb-imu", port } }`.<br>• Relax `outputProcessing.{trim,delayFrames,mute,invert}` `minItems: 2` (or validate exact length `2` when `renderer == "binaural"` / `lsac`, `8..16` for speaker layouts) so stereo HpTF EQ + UPOLS FIR convolution + 2-ch calibration work uniformly on **BOTH `wasapi` AND `asio` (2-ch headphone DAC)**!<br>• Allow `sourcePolicy == "unified"` when `renderer == "binaural"`.<br>• Allow `outputBackend == "wasapi"` when EITHER `lsac.enabled == true` OR `renderer == "binaural"` (mutually exclusive — reject `lsac.enabled && renderer == "binaural"` with explicit error `BinauralConflictsWithLsac`). |
-| `modules/zig-scheduler/desktop_playback.zig` | • `select()` (L255-268): rejects anything outside `"roar"`/`"olr"`/`"lira"`.<br>• `deviceLayout()` (L325), `channelCount()` (L328), `processingConfig()` (L331-413), `liveDspTarget()` (L437-447), `labels()` (L448-455): only check `self.lsacEnabled()`.<br>• `validate()` (L525): `unified` requires `renderer == "roar"`.<br>• `validate()` (L543): `wasapi` requires `self.lsacEnabled()` (`WasapiRequiresLsac48000`).<br>• `processingConfig()` (L407) & `liveDspTarget()` (L443): disable `convolution` whenever `lsacEnabled()` or `wasapi`! | • Add `pub fn binauralEnabled(self: Config) bool` (`std.mem.eql(u8, self.renderer, "binaural")`) and `pub fn isStereoDevice(self: Config) bool` (`self.lsacEnabled() or self.binauralEnabled()`).<br>• Update `select()` to accept `"binaural"` (with `mode == null`).<br>• Update `deviceLayout()`, `channelCount()`, `labels()`, and `processingConfig()` to use `isStereoDevice()` (`"2.0"`, 2 channels `["L", "R"]`).<br>• **Enable `convolution_supported = !self.lsacEnabled()`** (so `binaural` gets full 65,536-tap UPOLS stereo FIR convolution on BOTH WASAPI and ASIO, while legacy `lsac` behavior remains 100% unchanged!).<br>• Update `validate()` L525 (`unified` allows `"roar"` or `"binaural"`), L543 (`wasapi` requires `self.isStereoDevice()` and `sampleRate == 48000`), and L629 (allow 2-ch `outputProcessing` arrays when `binauralEnabled()`).<br>• Keep ASIO `sources()`/`physical()` accepting 2-ch physical routing (e.g. DAC outputs `[0, 1]` or `[2, 3]` for headphone out on multi-out ASIO interfaces!). |
-| `modules/zig-scheduler/native.zig:215-310` (`Pipeline`) | `initUnified` / `initOptionsBass` dispatches only to `nsp_pipeline_create_unified_v2/v3`, `nsp_pipeline_create_lsac_live`, `nsp_pipeline_create_live`. | Add `Pipeline.initBinaural(...)` binding `nsp_pipeline_create_binaural_unified_v1` / `nsp_pipeline_create_binaural_live` and helper methods `updateBinauralConfig(...)` and `setHeadPose(...)`. |
-| `modules/zig-scheduler/host.zig:403, 582-660, 741` | Creates `pipelines[0..]` via `initUnified`/`initNotebookLive`/`initLive`; writes `telemetry-routing.json` (`adapter: "LSAC" | null`). | Route `renderer == "binaural"` to `n.Pipeline.initBinaural(...)`, attach `wasapi` or 2-ch `asio` sink + 2-ch `ConvolverBank`, and report `.adapter = if (self.binaural_enabled) "Binaural" else if (self.lsac_enabled) "LSAC" else null` in `telemetry-routing.json`. |
-| `modules/zig-scheduler/backend.zig:555-575, 1086` & `web_host.zig:1583-1620` | `reload-dsp` strips `lsac.*` live fields & gates convolution on `!lsacEnabled()`. `web_host.zig` routes `/api/web/config/*`, `/api/web/dsp/apply`, `/api/web/test-signal/*`, `/api/web/presets/*`. | Support live-reloadable binaural parameters (mode switch, externalization, crossfeed, head radius, room params) via `reload-dsp` (leaving `sofaFile` / `brirFile` either live-prepared via snapshot pattern like `loadConvolutionSnapshot` or structural restart in Phase 0), and add optional `POST /api/web/binaural/head-pose` or UDP/local socket bridge in Phase 2. |
+### 1.3 共同边界
 
-### 3.3 Layer 3: `modules/visualization-frontend` (Web Config Portal & Observatory)
+- 兼容 `roar/olr`、`lira`、`lsac`、`dtsxHtCompact`、`wasapiUpmix`、既有 ASIO/AoIP 和 `notebookFilterFile` 配置。旧输入用历史输出或独立向量复核。禁止把双耳设置套到非双耳路径。
+- 核心库保持 `#![forbid(unsafe_code)]`。渲染和输出写入回调不得申请或释放堆内存、等待锁、读写文件或网络、运行模型或触发 panic。预分配、资源烘焙和退休回收在非音频线程完成。大数组不能移到另一个热函数的栈上。
+- 自动化用确定性输入、文件夹具、模拟外设和内存输出。不得播放到物理设备、改默认音频设备、驱动或系统服务。硬件与受控听评由独立实验记录。
+- 遵守根目录 [AGENTS.md](../../AGENTS.md) 的 vendored 排除、`.patch` 字节保护和源清单规则。测试临时资产放到构建目录，勿提交录音、程序、调试符号或未经许可的数据。不得将低频空间信号合并为单声道。
 
-| File & Exact Line Range | Current Behavior | Phase 0 Surgical Change |
-|---|---|---|
-| `modules/visualization-frontend/configuration-model.js` | • `deviceChannels` (L5): `value.outputBackend==='wasapi'?['L','R']:layoutFor(value.outputLayout).channels`.<br>• `prepare()` (L413-479) & `finish()` (L559-598): normalizes `lsac` and strips inactive fields.<br>• `hasStructuralChanges()` (L659): classifies live DSP vs restart-required changes. | • Update `deviceChannels`: return `['L','R']` when `value.outputBackend === 'wasapi' || value.renderer === 'binaural'`.<br>• Add default `binaural` normalization in `prepare()`/`finish()` (mutually exclusive with `lsac.enabled`).<br>• Classify real-time binaural tweaks (mode, externalization, crossfeed, lfeGainDb) as live-apply in `hasStructuralChanges()`, and `renderer` / `sofaFile` / `brirFile` changes as structural (until async snapshot hot-swap lands). |
-| `modules/visualization-frontend/configuration.js` | • L2089: `field(body,'renderer',...,['roar','lira'],...)`.<br>• L2093: `outputLayout` disables non-`7.1.4` on `wasapi`.<br>• L2116: **`if (working.outputBackend !== 'wasapi') { renderConvolution(channelLabels); }`**.<br>• L2121-2297: Channel calibration uses `calibrationPrefix = working.outputBackend === 'wasapi' ? 'lsac' : 'outputProcessing'`.<br>• L2374: `wasapiUpmix` shown only when `7.1.4 && renderer === 'roar'`. | • L2089: add `'binaural'` option to `renderer` selector.<br>• L2081: show `lsac.filterFile` ONLY when `working.outputBackend === 'wasapi' && working.renderer !== 'binaural'`.<br>• L2116: change gate to `if (!working.lsac?.enabled)` so **stereo UPOLS FIR convolution (HpTF / BRIR)** is unlocked for `binaural` on both WASAPI and ASIO!<br>• L2122: use `calibrationPrefix = working.lsac?.enabled ? 'lsac' : 'outputProcessing'` (2-ch `outputProcessing` for `binaural`).<br>• Render dedicated **Binaural Engine** section (Live Apply: 3-mode selector `Reference Crossfeed` / `Dynamic Hybrid Spatial` / `Measured BRIR`, Externalization slider, Head Radius mm, Equal-Loudness toggle, SOFA/BRIR path inputs, Head-Tracker selector).<br>• Allow `wasapiUpmix` when `renderer === 'binaural'` in unified mode (stereo music → 7.1.4 → hybrid binaural!). |
-| `modules/visualization-frontend/i18n-messages.js` | Enforces strict EN/ZH key parity (`test-i18n.js` checks every key & placeholder!). | Add every new `config.binaural.*` key in BOTH `en` and `zh` dictionaries with matching `{placeholders}` and run `node test-i18n.js`. |
-| `modules/visualization-frontend/index.html`, `app.js`, `listener-follow.js` | `listener-follow.js:5-22` models `[yaw, pitch, roll]` visual lean; `index.html:15` `#signalPath` shows live chain; `#channels` shows render-ready channel meters. | Phase 0: display `Binaural` mode cleanly in `#signalPath` and 2-ch `L`/`R` meters in `#channels` without errors. Phase 2/3: feed live `HeadPose` quaternion from telemetry into `listener-follow.js` (`directPose` override) and expose Binaspect ITD/ILD/IC/SE panel. |
+### 1.4 Stitch 交接
 
-### 3.4 Layer 4: Build & CI Plumbing
+专用工作区 `4d0ccbd6-7588-4d62-97b1-4ef01c1df141` 仅对应 `creep-crow/Merula`，分组 `9975666b-e744-4b7b-8526-f13bd836d3de`，共用技能 `merula-binaural-architecture`。配置、上下文和各 Loop 的专用技能见 [Stitch 指南](./STITCH-LOOP-GUIDE.md)。
 
-| File & Exact Line Range | Required Update |
+| Loop | 复核范围与交接内容 |
 |---|---|
-| `tools/ci/Prepare-Windows.ps1:207` | Add `'modules/binaural-renderer/Cargo.toml'` to the `cargo fetch --locked --target x86_64-pc-windows-gnullvm` manifest list. |
-| `.github/workflows/windows-build.yml:59, 69` | Add `'modules/binaural-renderer/Cargo.lock'` to `hashFiles(...)` cache keys for Cargo registry and incremental Rust builds. |
-| `tools/ci/Lint-Windows.ps1:28-33` | Add `@{ Name = 'binaural-renderer'; Manifest = 'modules/binaural-renderer/Cargo.toml'; Config = @(); Env = @{} }` to `$crates` (`rustfmt --check` + `clippy --no-deps --locked --offline -- -D warnings`). |
-| `tools/ci/Test-Candidate.ps1:3, 18` + new suite block | Add `'Binaural'` to `[ValidateSet(...)]`, include `(Test-ShouldRun 'Binaural')` in `$needsCargo`, and add an offline `Binaural` test block running `cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml --target-dir build/ci-test/binaural-renderer`. |
-| `tools/Build-Product.ps1` | No separate DLL step needed if `nsp-binaural` is statically linked into `nsp_croksor.dll` (same model as `nsp-lsac-adapter`), and `Check-AbiExports.py` automatically validates the new Croksor C exports at `L34`. |
-| `AGENTS.md` | Document `Binaural` in the `-Suite` list and offline Cargo test commands once Phase 0 lands. |
+| 1 · `zpm0_WtiI6Y` | T1–T5、T6 空间部分和 G1–G5 空间部分。交出坐标定义、耳序、时延、离线矩阵和定位夹具。 |
+| 2 · `HqZTNO6vfrA` | T6 晚尾、T8 模式、T9 姿态与 G6–G8。交出实测房间、姿态时钟、端点和时延记录。 |
+| 3 · `RKawVBD_8hk` | T7、T8 输出、G5 校准、G7 和 G9。交出校准前后测点、用户授权、诊断与无障碍证据。 |
+| 4 · `IVUmqCctgM0` | 汇总三个领域、下游实际接收、原有路径和发布条件。每阶段给出 `PASS`、`BLOCKED` 或 `NOT READY` 之一，附具体缺口和下一步。 |
 
----
+交接报告记录 `phase`、`owner`、`changed_paths`、`handoffs`、`commands`、`expected`、`observed`、`blockers`、`next_gate`。标明提交与未提交改动、夹具来源及哈希、目标平台、测试和失败样例。审计 §4.5 的文件分工见 §2–3。§6 未取得的硬件、论文、许可证和数据结论见[研究报告 §7](./RESEARCH-REPORT.md)。
 
-## 4. Mandatory Phase 0 Offline Contract Test Suite Specification
+## 2. 双耳核心库
 
-All tests live in `modules/binaural-renderer/tests/phase0_contracts.rs` (and `modules/croksor/src/packet.rs` integration tests) and MUST run **100% silently offline** (zero hardware audio devices opened, deterministic fixed PRNG seeds, finite runtime `< 5 s` in release/test opt-level 3).
+### 2.1 文件与边界
 
-| # | Contract Test | Stimulus / Setup | Mandatory Pass Criterion (Hard Tolerance) |
-|---|---|---|---|
-| **T1** | **Coordinate & SH Sign Invariants** | Round-trip Windows `ISpatialAudioClient` Cartesian `[x_right, y_up, z_back]` → spherical `(az, el, dist)`; test `ACN`/`SN3D` ↔ `N3D` ($\sqrt{2n+1}$) scaling; test `z-x-y` quaternion head-pose inverse rotation (`+90°` yaw moves front source to `-90°` right ear). | Max coordinate/rotation error `< 1e-6 rad`; exact sign conventions verified for all 6 cardinal axes (`±X, ±Y, ±Z`). |
-| **T2** | **Staggered Signed Impulses (Convolution & Routing Integrity)** | Inject signed unit impulses staggered by prime offsets (`+0.5` / `-0.5`) into every dynamic object slot and every 7.1.4 bed channel; compare partitioned/overlap-save path vs direct time-domain FIR reference. | Residual error **`< -110 dB`** (`< 3.16e-6` linear); zero `NaN`/`Inf`; zero DC offset (`< -120 dBFS`); exact total latency match (`±0` samples). |
-| **T3** | **Low-Frequency ITD Precision & Zero LF Mono-Summing** | Render band-limited tones & 1-octave pink-noise bursts at `31.5, 63, 125, 250, 500, 1000, 1500 Hz` for lateral azimuths (`±30°, ±60°, ±90°`) through BOTH Path A and Path B; measure fine-structure cross-correlation ITD. | ITD error **`< 20 µs`** across **`31.5–1500 Hz`** (strictly below `acoustics-kb ID=187` `50–60 µs` human MAITD); **FAIL** if interaural phase collapses toward `0 µs` below `200 Hz` (proves zero LF mono-summing!). |
-| **T4** | **Discrete LFE Isolation** | Drive `0 dBFS` `60 Hz` sine on `BedChannel::LowFrequency` (`typ = 16`) with all other channels silent across all 3 modes and under continuous `360°` head yaw rotation. | `|L - R| < -120 dBFS` (exact symmetric non-spatialized bypass); zero directional early-reflection bleed; zero head-rotation modulation (`< 0.01 dB`). |
-| **T5** | **Continuous Motion Sweep (Zero Comb-Notch / Zipper)** | Sweep a `1 kHz + 4 kHz + 8 kHz` coherent multi-tone object continuously through `360°` azimuth and `-30°..+60°` elevation at `180°/s` across `480`-frame blocks (and simultaneously sweep `AtomicHeadPoseSlot` at `400 Hz`). | Zero discontinuities (`max |Δx|` bounded vs stationary envelope); zero >`3 dB` broadband comb-filtering notch across block boundaries (proving minimum-phase + decoupled fractional ITD interpolation). |
-| **T6** | **Diffuse-Field EQ (`DTF`) & Late-Reverb Coherence `IC(f)`** | Compute power-averaged spatial transfer function across uniform spherical grid (Path A & Path B); measure late reverb (`> 50 ms`) narrowband interaural coherence `IC(f)` from `100 Hz` to `4 kHz` and Schroeder Energy Decay Curve (EDC) across mixing time `t_m`. | Spatial power average within **`±1.5 dB`** of flat across `2–4 kHz` (prevents double ear-canal peak coloration); late-tail `IC(f)` tracks $\operatorname{sinc}(2\pi f d_{\text{ear}}/c)$ within RMS error `< 0.15`; Schroeder EDC monotonic with `< 0.5 dB` step across `t_m`. |
-| **T7** | **Minimum-Phase HpTF Zero Pre-Echo** | Construct an asymmetric minimum-phase inverse FIR from a synthetic headphone FR with a sharp `-14 dB` notch at `11.5 kHz` (`>= 8×` FFT Hilbert decomposition, `<= 6 dB` boost cap, `> 10 kHz` 2-oct smoothing); convolve a unit impulse placed at sample `t0`. | **Strict zero pre-echo**: all energy for `t < t0` is `< -120 dBFS`; max peak boost in the `11.5 kHz` notch `<= +6.05 dB`. |
-| **T8** | **Equal-Loudness Mode Switching & True-Peak Ceiling** | Feed a `-18 LUFS` calibrated 7.1.4 + 4-object pink-noise/speech test scene through Mode 1 (`ReferenceCrossfeed`), Mode 2 (`DynamicHybridSpatial`), and Mode 3 (`MeasuredControlRoomBrir`), plus live mode crossfade transitions; measure `ITU-R BS.1770-5` loudness (LFE weight = `0`) and 4× oversampled True Peak after Croksor `Processor` limiter. | Inter-mode loudness delta **`<= ±0.5 LU`**; mode-switch click transient `< -60 dBFS` relative residual; post-limiter 4× True Peak **`<= -1.0 dBTP`** (when configured with `-1.0 dBTP` ceiling). |
-| **T9** | **Real-Time Zero-Allocation & Discontinuity Safety** | Install a thread-local counting global allocator in `tests/phase0_contracts.rs`; after `BinauralEngine::new(...)` warmup, assert **`0` heap allocations and `0` deallocations** during 200 consecutive calls to `process_block(...)`, `AtomicHeadPoseSlot::load()`, mode crossfades, and `reset()`. Also assert bit-exact silence + fresh-engine parity after `reset()` and safe error return on `NaN`/`Inf` input. | `alloc_count == 0 && dealloc_count == 0` across all 200 hot-path blocks; `NonFiniteInput` error returned without corrupting state; post-`reset()` matches fresh instance bit-for-bit. |
+以 [Cargo.toml](../../modules/binaural-renderer/Cargo.toml)、[Rust 入口](../../modules/binaural-renderer/src/lib.rs)和源码为接口依据。模块表中的 P1–P3 条目是各自的交付责任，新增辅助模块应随交接一起登记。
 
----
+| `modules/binaural-renderer/` | 责任与检查点 |
+|---|---|
+| `src/scene.rs`、`src/pose.rs` | P0 床枚举、方向与位置、6DoF 换轴、姿态校验和有界原子快照。P1 SH 旋转与四元数插值。P2 归零、追踪时钟和预测。 |
+| `src/profile_file.rs`、`profile-windows/`、`src/sofa.rs` | P0 本地文件边界。P1 加载 3D HRIR 和 4D MIMO SRIR，保留维度、单位、耳序、延迟并转换采样率，生成 Voronoi 权重、DTF、SUpDEq/MCA 和三角查表。 |
+| `src/hrtf.rs`、`src/direct_path.rs`、`src/lib.rs` | P0 修复中线偏移。P1 头径缩放、三阶 Thiran、64–128 tap 最小相位交错核、安全向量化、一阶 Spagnol DVF、槽号索引和 Top-K 驻留。 |
+| `src/hoa_bus.rs`、`src/lib.rs` | P1 16/25 路 ACN/SN3D 总线、MagLS-PC、BiMagLS、SVD CovConst、Ivanic–Ruedenberg 旋转、对称 M/S 与非对称双核、A↔B 交接。 |
+| `src/crossfeed.rs`、`src/room.rs`、`src/lib.rs` | P0 互补 M/S、模式状态、LFE、静态标定和连续参数。P2 六墙 SDN、8–16 线四级 Scattering-FDN、双耳 DVN 与实房对齐。多声道 BRIR 及分摊 NUPOLS 归 P2 的 `brir.rs` 或等价模块。 |
+| `src/hptf.rs`、`src/metrics.rs` | P0 逆滤波与计量工具的独立测试。P2 完整模式和房间计量。P3 连接耳机校准输出，分析线程生成 Binaspect 诊断。 |
+| `tests/phase0_contracts.rs` 及补充测试 | 固定刺激和独立参考，记录哪些是合成夹具、真实测量和负例。将 P1 的定位和目标机耗时与基础契约分开。 |
 
-## 5. Repo Hygiene, Toolchain Bootstrap & CI Gate Checklist
+### 2.2 关键类型与时序
 
-> **Windows PowerShell 5.1 Shell Rule**: Always use `;` (never `&&` or `||`), check `$LASTEXITCODE`, and invoke `& npm.cmd` / `& stitch.cmd` instead of bare `.ps1` shims blocked by ExecutionPolicy.
+**场景入口。** `SceneFrame` 携带 `seq`、`frames`、`discontinuity` 和借用的 `ObjectSlice`、`BedSlice`、可选 `lfe`。音频为平面 `f32`，每路长度恰为本块帧数。对象由 `slot_id` 和 `generation` 标识，原始 `raw_xyz_m` 为 Windows 右/上/后 `[f64;3]`。对已加权 PCM 使用 `gain=1`。重复槽、重复床、重复 LFE、非法长度、非有限值与超过坐标上限的有限值必须在写入历史前拒绝。
 
-### 5.1 Cold Bootstrap (Required Once on a Fresh Clone)
-A fresh clone of `d:\merula` has no `work/` directory (no pinned Rust `1.97.1-x86_64-pc-windows-gnullvm`, Zig `0.13.0`, LLVM-MinGW, or `work/roar-product-1.1`). Bootstrap all pinned tools offline-reproducibly into `work/` (gitignored):
+**床与 PCM。** 下表的 Windows 编号按 SDK 10.0.26100.0 `um/SpatialAudioClient.h` 的 `AudioObjectType` 核对。WAVEFORMATEXTENSIBLE 的扬声器掩码、入口包标签和内部枚举是三个命名空间。
+
+| 来源 | 映射与约束 |
+|---|---|
+| Windows `7.1.4` | 位 1–12，按顺序为前左、前右、中置、LFE、侧左、侧右、后左、后右、顶前左、顶前右、顶后左、顶后右。`LowFrequency=16`。 |
+| Windows `8.1.4.4` | 附加 `8192/16384` 为 `BottomFrontLeft/Right`，`32768/65536` 为 `BottomBackLeft/Right`，`131072` 为 `BackCenter`。共 17 个静态位置，含独立 LFE。 |
+| Windows 立体声 | `262144/524288` 即 `StereoLeft/Right`，分别汇入前左/右。未知静态位消费其包并跳过，不使工作线程退出。 |
+| 仅 PCM 使用的位置 | 前中左、前中右、顶中、顶前中、顶后中使用 Merula 标签，与 Windows 底部声道分开。`BedChannel::ALL` 可容纳 17 + 5 个不同位置。14–16 路 PCM 的后中置另映射到 `131072`。 |
+
+**姿态。** `HeadPose.quat_xyzw` 用右/前/上单位四元数，单位姿态为 `[0,0,0,1]`。位移 `pos_xyz_m` 亦用右/前/上米制坐标。对象转换为该坐标后减去位移，再逆旋转。床只逆旋转。`timestamp_ns` 用 QPC 纳秒，0 代表无时间戳。`flags` 的位 0/1/2 分别表示跟踪、位置有效、回中。`AtomicHeadPoseSlot` 使用原子载荷的快照，竞争时有界重试并保持最近完整姿态。P2 再验收 400 Hz 外设、回中与预测。
+
+**配置。** `BinauralConfig` 与 Zig `Settings` 的基准块为 48 kHz / 480 帧。核心的可配置块长边界为 1–4096 帧，宿主支持范围需单独核实。P1 另交付多采样率资源和设备适配。双耳文件路径属于构造参数，标量更新不能暗中切换文件。P2 异步资产发布须验证完整替换与失败恢复。
+
+| 参数 | 约定 |
+|---|---|
+| `mode`、`equalLoudnessMatch` | `crossfeed/hybrid/brir` 对应 0/1/2。默认 `hybrid`。匹配使用预先标定的固定偏移。模式切换用 20 ms 等功率淡化。 |
+| `headRadiusMm`、`maxDirectObjects`、`hoaOrder` | 70–110 mm，默认 87.5，换算到 Rust 的米。K 为 0–64，默认 16。HOA 阶数 3 或 4。K=0 要能独立验证 Path B。 |
+| `externalization`、`rt60MidS`、`roomDimsM`、`drrFrontProtectDb` | 0–1、0.1–0.8 秒、三维各 1–30 m、0–24 dB。房间发送量以世界系方向计算。 |
+| `lfeGainDb`、`decay_trim_s` | 增益 −24 至 +10 dB，默认 0 dB。模式 1 固定单位旁路。可选衰减裁剪须有限且非负，完整裁剪属 P2。 |
+| `crossfeed` | 兼容角度 15–45°、馈送 −12 至 0 dB、截止 400–1500 Hz、延迟 0–400 µs。P2 优选工作区间与极值保护见架构 §3.4。 |
+
+**状态与测点。** `BinauralEngine::process_block` 写入等长 L/R，`reset` 清除历史，`tail_frames` 覆盖尾部，`metrics` 发布已处理的块。缺失 SOFA 不得虚构真人档案。没有准备好的 `MeasuredRoom` 时，启用 BRIR 明确失败。P0 路径可用已准备的四通道 WAV 矩阵。P1 读出 4D 数据时必须保留完整的发射器与方向维度，P2 再接入 17 床和虚拟扬声器重投影，不得在实测房间卷积前先折成立体声。
+
+### 2.3 依赖、许可证与资源
+
+- 根据 `Cargo.toml`、`Cargo.lock` 和构建目标核对实际依赖，包括传递特征和 Windows 专用库。控制线程解析目标为 `netcdf-reader 0.13.1` 加纯 Rust HDF5 后端，重采样目标为 `rubato`，FFT 为 `rustfft` / `realfft`。要求目标工具链可离线编译，不依赖系统 C HDF5。旧 `sofar 0.4.2` 能力有限。替代方案须在验证记录注明覆盖差距和原因。
+- Apache-2.0、MIT、ISC 等代码移植逐文件保留版权、许可证及适用的 NOTICE。SAF 只考虑许可明确的 ISC 核心。禁止把 GPL、LGPL、EUPL、非商用、无许可代码或其受限核资产引入双耳库，涉及 IEM、SPARTA、SAM、BinauralSH、SAF tracker/hades、FFTW、3DTI、OpenAL Soft、Real-time-SDN、DVN、Mesh2HRTF、bayesian_listener、eMagLS 和无授权 AirPods 实现等。按论文独立实现算法，现有隔离后端的规则不变。
+- `aom-roar` OBR 只作离线比较。不得把其 Rice 核当已知算法真值或未经审查直接打包。另行评估 AOM 专利条款和生成来源。
+- SADIE II 目标为已核对 v2-2 原始包和文件内许可的真人档。旧镜像的非商业条款不得按新版许可覆盖。HUTUBS 为可选、须署名的扩展。保留来源、版本、主体 ID、原始与派生资产哈希、授权和修改记录。KEMAR 可作对照。不要默认捆绑 ARI、FABIAN、许可冲突的 SONICOM、KU100 镜像或没有许可依据的联合聚类、测具与耳机曲线。用户自有文件导入不能自动取得再分发权。完整冲突清单见[研究报告 §5、§7](./RESEARCH-REPORT.md)。
+
+## 3. 跨层集成与故障验证
+
+### 3.1 Croksor、PCM 与 C ABI
+
+| 文件 | 交付责任与反例 |
+|---|---|
+| `modules/pcm-capture/pcm_ingress.cpp`、`modules/zig-scheduler/pcm_capture.zig` | P0 以能力位决定是否在包内保留额外 PCM 位置。逐列激励 14–16 路，验证复合掩码、前中左/右、顶中、顶前中、顶后中、后中置以及旧 7.1.4 的折叠结果。旧桥缺少能力时保留原行为。 |
+| `modules/croksor/src/input/scene_ingest.rs`、`src/packet.rs` | P0 同时检查统一输入、compact、断流租约、代次、上混床和 NSPO。插入未知静态位后仍可消费后续合法对象。覆盖 17 路原生床、PCM 额外位置和立体声别名，不以布局字符串决定静态位合法性。 |
+| `src/render/backend.rs`、`src/render/binaural.rs`、`src/output/output_pool.rs` | P0 交接 `DecodedBlock` → `SceneFrame` → 平面 L/R 与 NSPT → 交错 `Block`。校验无重复增益、缺失槽、反相或尾音截断。双耳拒绝 `nsp_pipeline_set_aoip_output` 与 `nsp_pipeline_set_aoip_route`。P1 按实测延迟报告 `rendererDelayFrames`。 |
+| `src/dsp/output_processing.rs`、`src/dsp/convolution.rs` | P0 双声道 EQ、卷积、延迟和限幅。实测房间与校准不能重复卷积。P2 单独准备 BRIR 能量归一化和多级 NUPOLS。P3 独立部署左右耳 HpTF，验证 65,536 taps 上限与头尾交接。 |
+| `abi-exports.json`、`Check-AbiExports.py`、`test_abi_exports.py`、`README.md` | P0 核对 Rust 源码、清单、文档、生成 DLL 与 Zig 的符号及布局。确认旧导出仍在、已移除导出未恢复、未声明的 `nsp_*` 会失败。 |
+
+**导出核对。** 审计中 42/52 是过期断言，46/56 只含新增的四个双耳操作。加入能力查询后的清单为 **47 个核心符号，启用 `aoip-output` 共 57 个**。后续以[导出清单](../../modules/croksor/abi-exports.json)与实际 DLL 的完整集合为准。功能测试还要验证以下调用。
+
+| 符号 | 调用契约 |
+|---|---|
+| `nsp_pipeline_binaural_capabilities` | 位 0 表示扩展床和 PCM，位 1 表示联合热重载。符号缺失按无能力处理，忽略未知位。 |
+| `nsp_pipeline_create_binaural_live` | 创建双声道管线，校验配置版本、尺寸、布局、路径和已准备房间。失败返回空句柄。 |
+| `nsp_pipeline_set_head_pose` | 校验坐标和四元数，竞争失败保留原姿态。P2 接通外设输入后分测传输、QPC 时间、刷新和回中。 |
+| `nsp_pipeline_update_binaural_config` | 只更新标量，文件指针须为空。测试缺失 BRIR、非法配置和非双耳管线。联合更新走下节的准备接口。 |
+| `nsp_pipeline_binaural_metrics` | 成功返回最近有效块的 `direct/overflow/beds/fading/age_us/ild_db/ic/mode`。尚无有效块或快照读取失败时返回错误，不把缺测写成有效的零读数。 |
+
+创建和三个控制/查询操作在 C 边界用 `catch_unwind` 隔离可展开错误。校验空指针和参数后再读结构，调用方保证外部内存合法、句柄存活，销毁与控制调用串行。Rust 单测覆盖有效管线、错误、失败后恢复与输出一致性，Python 的导出数检查仅证明符号层。
+
+### 3.2 Zig 调度、Schema、WebHost 与设备
+
+以下路径相对 `modules/zig-scheduler/`。`contracts/output-layouts.json` 的 `deviceLayouts` 定义 `2.0`，原有扬声器布局与其分开。
+
+1. **P0 配置与布局。** `playback.schema.json`、`desktop_playback.zig`、`binaural.zig` 和 `native.zig` 共同限定 `renderer=binaural` 与 LSAC 互斥。核对 fixed/unified、上混、物理通道映射与出界索引。`outputProcessing.trim/delayFrames/mute/invert` 对双声道按 L/R 长度校验，同时保留旧 WASAPI+LSAC 双声道校准。扬声器阵列按各自布局验证。ASIO 不允许依赖设备硬件音量的 `loudness`。P1 的资源和输出采样率分开校验，CLI、Schema 和前端应一致。
+2. **P0 事务。** `host.zig` 的 `applyLiveDspReload` 和 `native.zig` 先确认全部目标管线、能力和参数。普通 DSP 使用 v3。联合重载用 v4 `NativeOutputReloadConfig` 封装 v3 DSP 与双耳配置，通过 `nsp_pipeline_prepare_output_reload` 连同可选卷积快照准备。任何准备失败均 `discard` 已准备的资源，全部就绪才 `commit`。测试空管线、旧 DLL、最后一路失败、无效滤波器和失败后的再次成功。核对 `dsp-reload-status.json`、修订号、读回参数与输出。控制侧失败原子性和不同回调在同一采样点切换是两件事，分别记录测量范围。
+3. **P0 状态。** `host.zig`、`wasapi_control.zig`、`pcm_capture.zig` 和输出 JSON 应区分 `rendererLayout` 与 `deviceLayout`。ASIO 双耳的 `outputLayout` 为 `2.0`，`outputChannels` 为 2，双耳录制使用 `binaural-stereo.f32`。核对 `outputBackend`、`adapter=Binaural`、指标、延迟和文件名。保留旧 ROAR 路径。
+4. **P0 错误归因。** `web_host.zig`、`backend.zig` 与 `i18n-messages.js` 对齐 `InvalidBinauralConfig`、`BinauralBrirRequired`、`BinauralConflictsWithLsac`、`BinauralRequiresStereo48000`、`ExternalTrackerUnavailable` 以及新增的采样率或声道错误。双耳校准定位到 `outputProcessing.*`，非法资源定位到 `binaural.sofaFile` 或 `binaural.brirFile`。旧设备错误只在对应路径显示。拒绝未接通的跟踪器，不发送伪姿态。
+5. **P0 文件。** 先按用途检查扩展名（HRTF 为 `.sofa`，基础矩阵为 `.wav`），拒绝 UNC、设备路径、相对路径、ADS、符号链接和联接点绕行。Rust 直接 ABI 入口也要执行检查。Windows 在读取同一文件句柄前用 `GetFinalPathNameByHandleW` 复核本地终路径和类型。对 128 MiB 边界、读中增长、截断和解压后超限维度做负例。P2 启用 4D BRIR 后再按约定和维度放行房间 SOFA。
+6. **P2 设备。** `modules/audio-backends/src/wasapi_pool.cpp`、`wasapi_control.zig` 与 `web_host.zig` 共同验证实际端点格式、事件、动态对象数与告警。测试 Off、Sonic、Atmos、DTS 以及切换设备。CCTrack、Supperware、OpenTrack 用可重复线协议夹具先测，真实设备的时延另列。协议细节见[架构 §4.3](./ARCHITECTURE.md)。
+
+### 3.3 Telemetry 和前端
+
+- **P0**。`modules/telemetry/service.py` 与 `modules/visualization-frontend/app.js` 用 `outputBackend === 'wasapi'` 区分设备。ASIO 双耳不得因设备为 `2.0` 而显示等待 WASAPI。核对模式、L/R、指标缺失/过期和非双耳回归。`configuration-model.js`、`configuration.js` 和 `i18n-messages.js` 统一互斥、路径错误、双声道 EQ/卷积及实时或重启分类。
+- **P1**。配置页的采样率选择与实际适配能力联动。验证 SOFA 文件错误、头径单位、K、阶数、路由和采样率的往返读写，禁止显示运行时不支持的成功状态。
+- **P2**。表明真实房间准备情况、设备风险和姿态时钟，文件切换失败继续显示当前资源。外设降级时报告原因。
+- **P3**。把完整 10 Hz 指标、`ITD_hist`、`ILR_hist`、`ITD_spect_diff` 与 `directPose` 传到 `listener-follow.js` 和 WebGL2 Observatory。覆盖 −35 dBFS 门限两侧、静音、左右反转、延迟和掉线。验证房间尺寸、前方保护、头追、响度、路径、预设、校准、采样率和 6–8 轮选耳流程。要求 `test-i18n.js`、`test-contrast.js`、`test-configuration-page.js`、Python 服务和端到端 DOM/Playwright 证据，核对 EN/ZH 占位符及 WCAG 2.2 AA。
+
+### 3.4 构建与 CI
+
+`tools/ci/Prepare-Windows.ps1` 准备锁定依赖，`.github/workflows/windows-build.yml` 的缓存键覆盖相关锁文件。`tools/ci/Lint-Windows.ps1` 负责 Rust 格式、离线 Clippy、Zig 与 PowerShell。`tools/Build-Product.ps1` 通过 Croksor 构建双耳库并验证 DLL。`tools/ci/Test-Candidate.ps1` 的 `Binaural` 和 `Core` 分别检查核心库和相关集成。Python 导出检查应另行运行，Linux 的 `tools/ci` 单测不能替代 Windows 全套测试。
+
+## 4. T1–T9 静默离线契约
+
+从 [phase0_contracts.rs](../../modules/binaural-renderer/tests/phase0_contracts.rs) 及 Croksor 集成测试开始。按领域另附 SOFA、采样率、DSP、Zig、WebHost 和前端用例。对照须来自独立计算、物理不变量、直接卷积或已知信号。**禁止复制被测公式的常数得出同一结果，或只检查初始化的零缓冲。** 下表区分 P0 的基础反例与后续 G 项，真实路径尚未接通时保留缺测。
+
+| 标签 | P0 刺激与可判定的结果 | 后续验收 |
+|---|---|---|
+| T1 坐标和姿态 | 六轴及斜向、负高度、0–4 阶实球谐、Yaw/Pitch/Roll 和组合旋转。向前平移超过 1 m，近场对象可过头，床保持原方向。测试无效四元数、竞争和时间戳。角度或归一化往返误差 <1e−6。 | P1 G1 用独立实球谐参考和分阶矩阵复核 SH 旋转。 |
+| T2 脉冲与路由 | 对 160 对象和 17 床错开 ±0.5 脉冲，覆盖块末、下一块、声部消失和尾部，加入 PCM 位置和未知静态位。用独立 FIR 或分路叠加对照，检查声道、时序、极性及断流。 | P1 G2 加上真实 HOA 各列与直接 FIR，残差 <−110 dB、无额外整样点偏移，LFE 串扰严格为零。 |
+| T3 低频双耳线索 | 正前、正后、正顶、两侧和非零仰角分别测延迟与 ILD。对称参考中矢面 ILD <0.01 dB，侧向低频相位不能塌陷。构造已知分数起点和 `Data.Delay`，检查耳序与延迟只计一次。 | P1 G3 按架构各频点和粉噪分别测 A、真实 B、交接，31.5–1500 Hz 最大 ITD 误差 <20 µs。 |
+| T4 LFE | 三模式单独及叠加已知活动场景，启用非零 LFE 增益并旋转姿态，做有/无 LFE 差分。左右同幅，模式 1 单位增益，切换增益无阶跃，方向和尾音支路没有 LFE。 | G2 复测方向总线，P2 G7 分开记录独立 LFE 和最终双声道。 |
+| T5 运动 | 扫过方位接缝、中矢面和高仰角，含快速头转、跨块和换路。按已知信号的物理斜率和静止对照测块内外残差、THD 与高频陷波。不得用固定峰值百分比掩盖点击。 | P1 G4 用真实 SOFA、升降级和双向 A↔B，额外陷波 <1.5 dB，共同延迟差 <0.05 sample。 |
+| T6 漫射场与尾音 | 等面积方向扫描并按功率平均，检查实测通路中的公共谱峰能否移除，保留带内外谱和左右差异。尾音记录脉冲响应、衰减、低频与高频差异。 | P1 G5 的 2–4 kHz DFEQ ≤±1.5 dB。P2 G6 的 500 Hz–8 kHz 相干曲线 RMS 偏差 <0.15，跨混合时间 EDC 单调且台阶 <0.5 dB。 |
+| T7 HpTF | 用带窄谷的合成耳机曲线，向实际滤波器写入延后单位脉冲，读取真实输出全部采样。区分输入时刻前、主峰前及主峰后，检查 1 kHz 通带、窄谷和高频过渡。 | P3 G5 在五次摘戴生成的实际 L1 FIR 和下游输出复测。主峰前能量 <−120 dBFS，设计提升 ≤+6 dB，复测 ≤+6.05 dB，通带绝对误差 <0.2 dB。 |
+| T8 模式与真峰 | 粉噪、突发后停顿和有实际尾长的房间夹具，切换并反向重选。核对 20 ms 等功率权重、稳态非激活模式调用次数、无 AGC 压尾及回跳。Crossfeed 同测单声道和差声道，覆盖极值、极性和梳状峰。 | P2 G7 用完整三模式与下游限幅器，集成响度差 ≤0.5 LU，4× 真峰值 ≤−1.0 dBTP。P3 校准后重测。 |
+| T9 实时与恢复 | 预热后至少 200 块，含满载、姿态、资源、重置和配置变更。线程局部计数要求零分配、零释放。错误长度、恶意坐标 `[1e308,0,0]`、NaN/Inf、非法配置、重复槽和 LFE 都要拒绝并验证随后合法块。重置后与新实例同输入比较。 | P0 另测整条热调用链栈 <16 KiB。P2 G8 扩至至少 1,000 块及锁等待检查。 |
+
+**额外证据。** SOFA 需要合法、截断、异常维度、错误约定、度/弧度、耳序翻转、非零听者位置、分数时延和多采样率夹具。对 3D `Data.Delay` 分开测试标准 `IR/MR` 与兼容扩展 `I×1/M×1`。对 4D 分别测试 `MRNE` 和 `MREN`，包括 N 与 E 等长的反例，按命名轴检验 `IRI/MRI/MRE` 和 `IRE/MRE`。真实压缩文件要记录许可、约定、维度、数据摘要及解析结果。4D 合成文件和真实 MIMO SRIR 分别报告。
+
+**性能证据。** 在 release 构建中给出目标机、CPU、负载、预热、均值、分位数、最大值与超时块。展示火焰图和缓存计数时注明采样方法。暂时无法获取的证据不要填零。
+
+## 5. 复现与清单
+
+### 5.1 Windows 准备与快速核对
+
+在仓库根目录运行。新克隆先按 [AGENTS.md](../../AGENTS.md) 安装固定工具及钩子，用 `./tools/ci/Prepare-Windows.ps1 -Stage All` 准备 Rust `1.97.1-x86_64-pc-windows-gnullvm`、Zig `0.13.0`、LLVM 和离线依赖。已有工具链按脚本要求配置环境。下面各命令分别检查退出码，保留首个失败原因。
 
 ```powershell
-Set-Location d:\merula
-./tools/ci/Prepare-Windows.ps1 -Stage All
+$python = python -c "import sys; print(sys.executable)"
+python modules/croksor/Check-AbiExports.py
+python -m unittest discover -s modules/croksor -p 'test_*.py' -v
+python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
+./tools/ci/Test-Candidate.ps1 -Python $python -Suite Binaural
+Push-Location modules/visualization-frontend
+try { & npm.cmd run test:offline } finally { Pop-Location }
 ```
 
-### 5.2 Complete Pre-Commit & CI Gate Checklist (Run Before Opening Any PR)
+### 5.2 全量检查
 
-1. **Native Rust, Zig & PowerShell Strict Lint** (zero warnings):
-   ```powershell
-   ./tools/ci/Lint-Windows.ps1
-   ```
-2. **Full Product Build + Croksor C ABI Export Verification**:
-   ```powershell
-   ./tools/Build-Product.ps1 -Python (Get-Command python.exe).Source -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
-   ./modules/freesurround/Build.ps1 -TargetDirectory build/freesurround-mature480 -Window 480 -HalfHop
-   ```
-3. **Targeted & Full Offline Contract Test Suites**:
-   ```powershell
-   # Fast iteration on Binaural + Core:
-   ./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite Binaural,Core
-   # Full CI gate before PR:
-   ./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -Suite All
-   ```
-4. **Cross-Platform Static, Python, Markdown & Frontend Checks** (matches `.github/workflows/lint.yml`):
-   ```powershell
-   ruff check tools modules; if ($LASTEXITCODE) { throw 'ruff check failed' }
-   ruff format --check tools modules; if ($LASTEXITCODE) { throw 'ruff format failed' }
-   python tools/Check-MarkdownEncoding.py .; if ($LASTEXITCODE) { throw 'markdown encoding failed' }
-   python -m unittest discover -s tools/ci -p 'test_*.py' -v; if ($LASTEXITCODE) { throw 'tools/ci tests failed' }
-   python -m unittest discover -s modules/croksor -p 'test_*.py' -v; if ($LASTEXITCODE) { throw 'croksor python tests failed' }
-   Push-Location modules/visualization-frontend; & npm.cmd run test:offline; $rc = $LASTEXITCODE; Pop-Location; if ($rc) { throw 'frontend tests failed' }
-   node --test modules/browser-identity/atomic-file.test.mjs; if ($LASTEXITCODE) { throw 'browser-identity test failed' }
-   ```
-5. **Update `docs/core-source-manifest.json` & Verify Candidate Boundary**:
-   - **Critical Rule (`tools/ci/Verify-Candidate.py:34-99`)**:
-     - Every **git-tracked** file (except `docs/core-source-manifest.json` itself) MUST exist in `docs/core-source-manifest.json` with its **LF-normalized SHA-256** (`raw.replace(b"\r\n", b"\n")`).
-     - Newly added first-party files MUST use `"origin": "public-maintained"` and the current `"publicBaseRevision"` from `docs/core-source-manifest.json` (`"cf9badb42061e90250489a6e336325bb42b8da10"`).
-     - **Untracked files** (e.g., local working drafts before `git add`) are NOT flagged by `Verify-Candidate.py`, **but the moment you `git add` any file (including `docs/binaural/*.md` or `modules/binaural-renderer/**`), `Verify-Candidate.py` will fail with `Tracked source omitted from manifest` until registered!**
-     - Every relative Markdown link inside tracked `.md` files is validated against disk (`Verify-Candidate.py:78-88`), and forbidden extensions (`.wav`, `.f32`, `.dll`, `.exe`, `.pdb`, `.obj`, `.o`, `.rlib`, `.pyd`) or developer paths/credentials are hard-rejected.
-   - Refresh manifest hashes deterministically (after `git add` of new files):
-     ```powershell
-     @'
-     import hashlib, json, subprocess
-     from pathlib import Path
+```powershell
+./tools/ci/Lint-Windows.ps1
+./tools/Build-Product.ps1 -Python $python -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi
+./modules/freesurround/Build.ps1 -TargetDirectory build/freesurround-mature480 -Window 480 -HalfHop
+./tools/ci/Test-Candidate.ps1 -Python $python -Suite All
+ruff check tools modules
+ruff format --check tools modules
+python -m unittest discover -s tools/ci -p 'test_*.py' -v
+node --test modules/browser-identity/atomic-file.test.mjs
+python tools/Check-MarkdownEncoding.py .
+pre-commit run --all-files
+python tools/ci/Verify-Candidate.py
+```
 
-     root = Path(".")
-     manifest_path = root / "docs/core-source-manifest.json"
-     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-     base_rev = manifest["publicBaseRevision"]
-     by_path = {entry["path"]: entry for entry in manifest["files"]}
-     tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0") if p and p != "docs/core-source-manifest.json"]
+另按 [AGENTS.md](../../AGENTS.md) 对受管的第一方 JS/MJS 逐个执行 `node --check`。Windows CI 和 Linux 快速检查的范围不同，分别记录。构建与测试输出仅放 `build/`，不得把生成物加入源清单。
 
-     updated = []
-     for rel in sorted(tracked):
-         raw = (root / rel).read_bytes()
-         digest = hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
-         entry = by_path.get(rel, {"path": rel, "origin": "public-maintained", "publicBaseRevision": base_rev})
-         entry["sha256"] = digest
-         updated.append(entry)
-
-     manifest["files"] = updated
-     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
-     '@ | python -
-     python tools/ci/Verify-Candidate.py
-     ```
-   - Confirm `"problems": []` and exit code `0` before committing.
+提交前核对 `git ls-files`。除 `docs/core-source-manifest.json` 自身外，所有受管文件都须登记。新增文件使用 `origin=public-maintained` 和清单当前的 `publicBaseRevision`，变更文件按 `raw.replace(b'\r\n', b'\n')` 计算 SHA-256，删除文件时同步删除记录。不要用无关文件的新哈希覆盖尚未审查的改动。钩子若修改文件，重新检查差异和清单。最终要求 `problems` 为空且进程退出码为 0。

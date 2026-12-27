@@ -1,14 +1,14 @@
-# Merula 下一代空间音频双耳渲染深度技术调研报告
+# Merula 双耳渲染技术调研报告与工程勘误
 
-> **目标基石仓库**：`creep-crow/Merula`（`HEAD = 7643ac6`，Apache-2.0，派生自 `BestGreed/NativeSpatialPipe`）
-> **调研基准日**：2026-12-27
-> **关联文档**：工程实现与 DSP 架构规格见同目录 [`ARCHITECTURE.md`](./ARCHITECTURE.md)；落地接口与脚手架交接见 [`FOUNDATION-HANDOFF.md`](./FOUNDATION-HANDOFF.md)；专用 Stitch 协同指南见 [`STITCH-LOOP-GUIDE.md`](./STITCH-LOOP-GUIDE.md)。
+> 初版调研基线为 `creep-crow/Merula` 的 `7643ac6`。后续审计使用 `2576ba1` 及当时的工作区。
+> 调研基准日为 2026-12-27。本文保留当时的厂商资料、论文、价格、版本及研究过程，结论受样本和可访问资料所限。
+> **阅读顺序**　研究来源见本文 §2–6、§8。后续核对和未解决事项见 §7 及[审计升级方案](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md) §3–6。阶段范围、目标值和验收分别看[架构规格](./ARCHITECTURE.md)、[工程交接](./FOUNDATION-HANDOFF.md)与[验证记录](./VALIDATION.md)。协作职责见 [Stitch 指南](./STITCH-LOOP-GUIDE.md)。
 
 ---
 
-## 0. 调研协议回执、透明兜底声明与技能基线核验
+## 0. 初版调研方法与证据范围
 
-本调研严格执行多通道独立交叉核验与反幻觉事实仲裁流程，所有商业参数、开源许可证、论文 DOI/arXiv 编号、Rust crate 版本号与声学标准数值均直接溯源至一手源（HTTP 200 原页、Crossref、DataCite、OpenAlex、PMC XML、arXiv HTML5、crates.io API、GitHub 源码文件及本地声学工程知识库 `acoustics-kb`）。
+下文记录初版的检索来源、比较框架和限制。检索到书目信息、读到作者实现、取得全文和在目标机复现是不同等级的证据。厂商宣称、论文实验数值和算法比较不能直接当成 Merula 的实测结果。
 
 ### 0.1 多通道调研与仲裁流水线
 - **6 路并行深度调研（`Gemini Helium (High)`）**：
@@ -23,29 +23,29 @@
 
 ### 0.2 透明兜底声明（`local-basalt` 网关状态）
 - **强制透明披露**：本次调研执行环境未安装/未挂载 `cursor`（`cursor-bridge`）MCP 服务，因此 **`local-basalt` 本地无审查网关不可用（原因：MCP 未安装/未挂载），本轮未能满足 1–2 路本地网关并行要求**。
-- **补偿措施**：通过 6 路 `Gemini Helium (High)` 独立抓页 + 两轮 `Gemini Hydrogen (High)` 独立一手仲裁 + 直接 HTTP 200/API 抽验 + 本地离线 `acoustics-kb` 一手标准交叉验证补齐完整证据链；所有受 SPA 渲染、付费墙、反爬 403 或证书链阻断的条目均在 §7 明确登记，严禁静默降级或以搜索摘要冒充已读正文。
+- 初版通过并行检索、HTTP/API 抽验与本地声学资料交叉核对。受 SPA 渲染、付费墙、反爬或证书链影响的部分见 §7。
 
 ---
 
-## 1. 执行摘要与核心论点（Executive Thesis）
+## 1. 调研摘要与监听场景
 
-### 1.1 行业死局：为什么市面上不存在“真正全能”的桌面双耳渲染器？
-纵观商业 OS 生态、专业虚拟监听、Windows 开源社区链与学术/开源 SDK 四大阵营，现有双耳方案普遍陷入四重结构性死锁：
+### 1.1 桌面双耳渲染的常见限制
+初版比较了商业操作系统、专业虚拟监听、Windows 社区工具和开源 SDK 四类方案。以下为样本范围内的设计取舍。
 
-1. **OS 级生态死锁与物理阉割**：Apple Spatial Audio（`PHASE` / TrueDepth Personalized Spatial Audio）将个性化完全锁死在 iPhone + AirPods/Beats + Apple Silicon 生态内，无公开 `.sofa` 导出/注入 API；Windows Spatial Sound 虽在 build 22621+ 开放了 128 个动态对象配额，但微软官方文档明文承认其仅渲染“理想球面（idealized sphere）”——无距离滤波、无遮挡、无早期反射，而传统 Windows SFX/MFX/EFX APO 架构又完全拿不到原始 3D 对象坐标。
-2. **商业专业工具的云端/硬件/维护脆弱性**：Dear Reality 已于 2025 年并入 Sennheiser 并全面停止开发维护（License Manager 于 2025-07-31 停用）；Sonarworks SoundID Virtual Monitoring 明确禁止离线使用；Genelec Aural ID 的 Windows 虚拟声卡延至 2026 年底且完全不提供 DAW 插件；Sony 360VME 强绑 5 款 Sony 耳机且双收费（官方 FAQ 亦公开提示静听眩晕/晕车风险）；Steven Slate VSX 强绑自研硬件；Smyth Realiser A16 虽为物理不可分辨的黄金标杆，却是昂贵封闭的外部硬件盒，无法接入 Windows 原生对象流。
-3. **社区链路困死于 7.1 静态网格**：Equalizer APO + HeSuVi + Impulcifer 虽然以极低成本复刻了个人实测 BRIR，但彻底困死在传统 7.1 静态声道拓扑（丢失所有原生 3D 对象坐标与高度元数据），且无实时头部追踪，轻微转头声像即塌陷。
-4. **开源引擎的“定位—算力—音色—许可”死三角**：逐对象直接卷积算力随对象数线性爆炸；全场景压入低阶 HOA（如 3OA，空间混叠上限仅 $f_{\text{alias}} = 3 \times 624 = 1872\text{ Hz}$）会抹平高频定位并造成音色失真；SPARTA/IEM 为 GPL-3.0、Mesh2HRTF 为 EUPL v1.2、SAF 的追踪/HADES 模块为 GPLv2，与商业友好的 Apache-2.0 引擎存在强传染冲突。
+1. **系统接口**。个性化资料的可导出性、对象配额、距离和房间建模能力各异。Windows 混音后的 APO 一般不能恢复混音前的 3D 对象流。
+2. **专业监听**。专用硬件、测量、在线授权、操作系统支持与软件维护周期会影响长期使用，具体版本和限制见 §2.2。
+3. **社区工具**。传统静态 7.1 卷积链适合已有 BRIR，但不能从已混音的声道恢复原始动态对象和高度元数据。
+4. **开源引擎**。逐对象卷积成本与声源数相关。低阶 HOA 有空间带宽限制。许可证、求解器、静态或动态房间和个体补偿能力也会影响选型。
 
-### 1.2 Merula 的独特工程优势与旗舰产品定位
-通过对 `creep-crow/Merula`（`HEAD = 7643ac6`）的代码级审计，我们确认 Merula 已经天然具备竞品梦寐以求的底层弹药库：
-- **绕开 APO 隔断的原生 3D 对象流捕获**：`modules/native-capture` + `modules/native-receiver` 实时捕获 `audiodg.exe` 最多 **160 个动态对象**（保留完整原始 `[f64; 3]` 半径与负高度）与 `7.1.4` 床层；`modules/media-foundation` 支持 Dolby E-AC-3/JOC 与 TrueHD 解码；`modules/pcm-capture` + `modules/semantic-separator` + `modules/freesurround` 覆盖任意立体声/多声道 PCM 输入。
-- **成熟的超低延迟 DSP 与输出底座**：`modules/croksor`（Rust `1.97.1` Edition 2024）已内置 `rustfft = "=6.4.1"`、零延迟 UPOLS 多通道分块 FFT 卷积器（`PART_SIZE=256`，单声道高达 `65,536` taps，支持无锁热切换交叉淡化）、SoA 参量 EQ（前端已内置 REW/AutoEq 解析器）、4× 过采样真峰值前瞻限幅器、在线校准测试音发生器；下游拥有 **WASAPI 独占低至 128 帧（`2.67 ms @ 48 kHz`）**、**ASIO 专业声卡**、**AoIP** 与零构建 WebGL2 **Observatory** 3D 可视化平台。
+### 1.2 Merula 的设计起点
+初版审查了 `7643ac6` 的入口、渲染和输出链。后续 P0 保留这些接口的兼容路径。
+- `native-capture` 与 `native-receiver` 构成原生空间入口。160 为标准单路对象预算，真实配额取决于端点。`media-foundation`、`pcm-capture` 和可选上混为另外的输入来源。
+- Croksor 既有参数 EQ、分块卷积、限幅和输出后端可用作下游基础。128 帧在 48 kHz 下约 2.67 ms，仅为缓冲区时长。双耳面向 WASAPI/ASIO，旧 AoIP 输出另走原路径。
 
-**核心产品定位（用户确认目标）**：在 `creep-crow/Merula` 上以纯 Apache-2.0 Rust 构建 **全能旗舰双耳引擎**，提供 **响度严格对齐（`ITU-R BS.1770-5`）的三模式瞬时 A/B 切换**——
-- **模式 1（Reference Crossfeed）**：CanOpener 级零染色纯交叉馈送，供混音/母带工程师做无房间梳状滤波干扰的平衡审校；
-- **模式 2（Dynamic Hybrid Spatial）**：Path A 离散前景对象（最小相位 DTF + 连续头宽可调纯 ITD + 近场参数化 DVF）+ Path B 3OA/4OA AmbiX MagLS/BiMagLS 床/弥散总线 + Path C 物理一阶 SDN 早期反射与 4–8 线无染色 FDN 晚混响 + 400 Hz 锁自由头追，原生覆盖专业监听、Dolby Atmos 影音与 128–160 动态对象 Windows 游戏；
-- **模式 3（Measured Control-Room BRIR）**：原生兼容 Impulcifer 多通道 BRIR WAV 与 AES69-2022 SOFA 2.1 `SingleRoomMIMOSRIR`，复刻 Smyth Realiser 级个人实测控制室监听。
+产品目标是同一播放链的三种监听模式。编解码器、商业工具和制作端术语仅用于说明输入来源或比较场景。
+- **模式 1 · Reference Crossfeed**。用互补 M/S 检查单声道平衡与瞬态，房间旁路。
+- **模式 2 · Dynamic Hybrid Spatial**。直达对象和共享 3OA/4OA 总线在 P1 验收。P2 加入六墙 SDN、8–16 线 Scattering-FDN、双耳 DVN 和 400 Hz 头追。
+- **模式 3 · Measured Control-Room BRIR**。以 Impulcifer 多通道 WAV 与 SOFA `SingleRoomMIMOSRIR` 为 P2 的目标输入。
 
 ---
 
@@ -85,7 +85,7 @@
 
 ### 2.2 阵营二：专业虚拟监听软硬件（11 套逐一解剖）
 
-| 产品名称 | 最新核验版本/状态 | 核心技术路线 | 核心亮点 | 致命短板与天花板 |
+| 产品 | 调研时版本或状态 | 技术路线 | 特点 | 使用限制 |
 |---|---|---|---|---|
 | **Smyth Realiser A16** | SVS Firmware `rev. 2.17` (`2024-01-26`); Win USB `rev 2.9.96.3` | 硬件处理器；入耳麦实测 **PRIR**（房间+音箱+本人耳廓）+ **HPEQ** + 实时头追；单人 ≤24ch / 双人 2×16ch | 业界公认唯一逼近“摘下耳机与实体监听不可分辨”的端到端物理标杆 | 极高硬件成本、封闭硬件盒、SD 卡手工管理、无法嵌入 Windows 原生 3D 对象 DSP 链 |
 | **Genelec Aural ID 2.x** | 官网在线（€50/年、个人 HRTF €225、`.sofa` €100、买断 €375） | 手机视频 → 云端 3D 网格 → 边界元（BEM）数值解个体 HRTF；支持至 9.1.6 + webcam/OSC 头追 | 物理 BEM 个人 HRTF 且可导出开放 `.sofa`；深度联动 GLM/9320A | 官网明写 **Windows 虚拟声卡与 App "coming end of 2026"**；**无 DAW 插件**；强依赖 MyGenelec 云端 |
@@ -101,7 +101,7 @@
 
 ### 2.3 阵营三：Windows 开源社区链（BRIR / HpTF / 对象生态）
 - **Impulcifer（`jaakkopasanen/Impulcifer`）**：开源 Python 3.8 CLI 版“软件 Smyth Realiser”。通过单只实体音箱旋转顺序扫频 + 双耳入耳麦录音，在 `hrir.py` 中完成头尾裁剪（`crop_heads`/`crop_tails`）、左右声道平衡 FIR（`channel_balance_firs`）、目标衰变时间裁剪（`--decay` 控制 RT60）、房间目标曲线校正（`--room_target` / `--no_room_correction`）与耳机逆补偿，输出 32-bit 多通道 WAV。**天花板**：完全静态无头追、重度命令行与 Python 环境摩擦、佩戴方差需手动处理、无原生对象流。
-- **AutoEq（`jaakkopasanen/AutoEq` v4.0.0，MIT License）**：聚合 `oratory1990`、`crinacle`、Rtings、Innerfidelity 测量数据的参数化 EQ 优化器。其 `autoeq/constants.py` 固化了极具实战价值的抗佩戴方差红线：**`DEFAULT_MAX_GAIN = 6.0 dB`**、**`1/12 oct` 平滑在 `6–10 kHz` 以上放宽至 `2.0 oct` 极端均值平滑**（避免精确反演高频窄峰谷）、**`DEFAULT_PHASE = 'minimum'`**。
+- **AutoEq（`jaakkopasanen/AutoEq` v4.0.0）**。作为优化器和导入格式参考。按后续审计 §3.4 的源代码核对，正增益上限 6 dB，在 6–8 kHz 对数过渡区逐渐从 1/12 oct 平滑放宽到 2.0 oct。测量曲线与程序代码的授权须分别核对。
 - **Equalizer APO + HeSuVi**：Windows 社区事实标准的虚拟 7.1 卷积链路。**结构性瓶颈**：彻底被 Windows 传统 7.1 通道拓扑锁死（无法消费原生 3D 对象与高度元数据）、采样率切换脆弱、Windows 系统大版本更新易破坏 APO 挂载、完全无头追。
 - **Cavern（`VoidXH/Cavern`）**：无外部依赖 .NET Standard 对象音频引擎（支持 TrueHD Atmos via Truehdd、E-AC-3 JOC、ADM BWF、LAF、QuickEQ、`Distancer` 距离/耳道滤波与 Spike 卷积器，支持导出至 EqAPO/CamillaDSP/Dirac）。缺点是依赖 .NET 运行时，仓库 `CHANGELOG.md` 顶部停留在 `2.0`（2023-04-25），双耳房间外化与开放 SOFA 生态较薄弱。
 - **JamesDSP（`JamesDSPManager` / `JDSP4Linux` / `RootlessJamesDSP`）**：Android/Linux 开源 DSP 库（**无官方原生 Windows 桌面端口**），其**自动分段 True-Stereo 分区卷积（LL/LR/RL/RR）**与“均匀增益绝对平坦”插值 FIR/IIR EQ 是极佳的工程参考原语。
@@ -132,14 +132,14 @@
 
 ### 2.5 四大阵营综合能力对照矩阵
 
-| 对比维度 | OS 商业闭环<br>(Apple / Win / Dolby / Sony) | 专业虚拟监听<br>(A16 / Aural ID / VSX / Virtuoso / CanOpener) | Windows 开源社区链<br>(Impulcifer / HeSuVi / EqAPO / AutoEq) | 开源 SDK & Rust 生态<br>(Steam Audio / SAF / ROAR / `sofar`) | **Merula 旗舰目标**<br>(`Backend::Binaural`) |
+| 对比维度 | OS 商业平台 | 专业虚拟监听 | Windows 社区工具 | 开源 SDK 与 Rust | Merula 工程目标（不代表已通过） |
 |---|---|---|---|---|---|
-| **原生 3D 对象直通** | 仅系统私有流；Win 限理想球面 | 极少（多限立体声/固定床；DAW 有误导出风险） | ❌ 困死 7.1 静态网格 | Steam Audio 线性爆算力；ROAR OBR 压死 3OA | **✅ 原生 160 动态对象 + 8.1.4.4/7.1.4 床** |
-| **开放 `.sofa` 2.1 / 个性化** | ❌ 封闭/仅创作端/限 5 款耳机 | 仅 Aural ID / Virtuoso 开放 `.sofa` | 仅静态 WAV BRIR | `libmysofa` 停留在 AES69-2015；OBR 零 SOFA | **✅ SOFA 2.1 + SADIE II 默认 + 2 分钟感知 A/B** |
-| **动态外化与防 RDE** | 静态居多；360VME 提示晕车 | A16 实测极强但昂贵；多数静态房间易染色 | 静态实测强，转头即塌 | 缺少与用户实房对齐的 SDN/FDN/RDE 闭环 | **✅ 三轨解耦（≥1 ERB + 1阶 SDN + 4-8线 FDN + RDE 对齐）** |
-| **鲁棒 HpTF 耳机校准** | 硬件绑定或完全缺失 | Sienna/Realphones 思路佳；VM 禁离线 | AutoEq `>10kHz` 平滑实用但无实测闭环 | 几乎全部空白 | **✅ L0 AutoEq/5128-45CA/DFMod + L1 5次摘戴上包络零前振铃 FIR** |
-| **低延迟头追** | Apple 锁 AirPods；Win 缺失 | A16/Aural ID/Waves 各异 | ❌ 无头追 | OBR 仅 3DoF；缺原生低抖动硬件总线 | **✅ 400 Hz USB-CDC/MIDI IMU + OSC/OpenTrack 锁自由总线 (<12 ms)** |
-| **开源许可与离线运行** | 闭源/订阅/强云端 | 闭源/iLok/断网不可用/Dear Reality 停更 | 宽松但碎片化脆弱 | SPARTA/IEM=GPL3，Mesh2HRTF=EUPL | **✅ 100% Apache-2.0 纯 Rust、全离线、零锁零分配** |
+| **原生 3D 对象直通** | 仅系统私有流；Win 限理想球面 | 极少（多限立体声/固定床；DAW 有误导出风险） | ❌ 困死 7.1 静态网格 | Steam Audio 线性爆算力；ROAR OBR 压死 3OA | P0 保留原生位置。P1 以 160 对象和 17 床测单核时限。 |
+| **开放 `.sofa` 2.1 / 个性化** | ❌ 封闭/仅创作端/限 5 款耳机 | 仅 Aural ID / Virtuoso 开放 `.sofa` | 仅静态 WAV BRIR | `libmysofa` 停留在 AES69-2015；OBR 零 SOFA | P1 读取规定的 3D/4D 约定。P3 受控选择真人档案。 |
+| **动态外化与防 RDE** | 静态居多；360VME 提示晕车 | A16 实测极强但昂贵；多数静态房间易染色 | 静态实测强，转头即塌 | 缺少与用户实房对齐的 SDN/FDN/RDE 闭环 | P2 直达谱平滑 ≤1 ERB，六墙 SDN、8–16 线 Scattering-FDN、双耳 DVN 与 RDE。 |
+| **鲁棒 HpTF 耳机校准** | 硬件绑定或完全缺失 | Sienna/Realphones 思路佳；VM 禁离线 | AutoEq `>10kHz` 平滑实用但无实测闭环 | 几乎全部空白 | P3 分测夹具转换、五次摘戴上包络、限幅、通带和前振铃。 |
+| **低延迟头追** | Apple 锁 AirPods；Win 缺失 | A16/Aural ID/Waves 各异 | ❌ 无头追 | OBR 仅 3DoF；缺原生低抖动硬件总线 | P2 400 Hz 姿态输入，物理运动到声音 <15 ms。 |
+| **开源许可与离线运行** | 闭源/订阅/强云端 | 闭源/iLok/断网不可用/Dear Reality 停更 | 宽松但碎片化脆弱 | SPARTA/IEM=GPL3，Mesh2HRTF=EUPL | 核心库采用 Apache-2.0 纯 Rust，资源授权和热路径另验。 |
 
 ---
 
@@ -151,7 +151,7 @@
   - **中矢面仰角定位相关性 $r$**（决定性崩塌）：Measured **`0.566`** ($p<0.001$) / Hi-Res Synth **`0.325`** ($p<0.001$) / **Random Human `0.325`** ($p<0.001$) / **KEMAR `0.039`** ($p=1$, 几乎纯随机) / **PR Synth 趋近 `0`**！
 - **物理根因**：72 张照片经 Apple Object Capture 重建的耳廓网格虽保留了粗略 ITD（中位误差 $<35\,\mu\text{s}$），但**耳甲腔与耳轮褶皱的光学遮挡失真彻底毁掉了 4–12 kHz 高频单耳耳廓陷波（pinna notches）**。Li, Zhu & Bao（2026, `arXiv:2612.12910v2`）量化证实：稠密 205 点耳廓地标仅 **`1.65 mm`** 几何误差即造成 **`1.99 dB`** 中位 HRTF 偏移与 **`2.6%`** 第一陷波频移（对比人际自然差异 `5.98 dB / 17.0%`）。
 - **高精度扫描的边界**：Poole & Picinali（2026, `arXiv:2608.16722v1`, N=200 数值 / N=20 VR / N=18 SRM）证明 `0.5 mm` 结构光扫描（EinScan Pro 2X）+ Mesh2HRTF 在极平面定位上可追平实测（但省略躯干仍导致低后方仰角残差），而 GNN 超分修复低分摄影测量网格（Pirard et al., `arXiv:2510.02813v1`）与点云去噪（Di Giusto et al., `arXiv:2408.16410v2`）尚未在消费级普通摄像头上突破实用门槛。
-- **工程裁决**：**彻底放弃把 KEMAR 当默认 HRTF，也绝不把开发资源浪费在消费级手机照片摄影测量上**；取而代之的是 **Apache-2.0 真人库（SADIE II）+ 可选 HUTUBS 多真人池 + 2 分钟感知 A/B 筛选 + 开放 `.sofa` 导入**。
+- **设计取舍**。优先验证有明确授权的 SADIE II 真人档和可选 HUTUBS，再通过 A/B 和自有 SOFA 导入个性化。KEMAR 仍可作为离线对照，单组受试者的相关系数不足以推断每位用户的偏好。
 
 ### 伪共识 2：“仅靠消声室干声 HRTF 或一套静态‘大演播室’ BRIR 就能做好听觉外化”
 - **多线索预期匹配机制**：Best et al.（2020, *Trends in Hearing*, `PMC7488874`）综述 Plenge (1972) 记忆匹配模型，外化需要直达声单耳谱、双耳反射动态波动与本体前庭预期三者一致，否则声像立即塌陷为头中定位（IHL）。
@@ -213,16 +213,16 @@
 
 ---
 
-## 5. Apache-2.0 合规红线：SOFA 数据集与 DSP 代码库许可裁决矩阵
+## 5. SOFA 数据与代码的许可记录
 
-Merula 主干仓库为 **`Apache-2.0`**（GPL-3.0 的 ASIO / Media Foundation / FreeSurround 严格隔离在独立 DLL 中）。以下裁决表构成 Merula 双耳模块不可逾越的法务边界：
+本节保留初版许可调查及后续勘误。各表用于工程筛选，不构成对具体版本、镜像、预烘焙核、测量数据和模型的整体分发许可。纳入产品时分别核对文件头、原始包、依赖特征、署名、NOTICE 及专利条款。
 
 ### 5.1 开放 SOFA HRTF 数据集许可裁决表
 
 | 数据集 | 实核规模与内容 | 核验许可证（来源） | Merula (Apache-2.0) 裁决 |
 |---|---|---|---|
-| **SADIE II** (`v2-2`, `2024-06-18`) | 20 主体：D1 KU100 (8802 点)、D2 KEMAR (8802 点)、H3–H20 人类；44.1/48/96 kHz `.wav`/`.sofa`；含 DT990 HpIR 与 3D 头模 | **Apache-2.0** (`york.ac.uk` & SONICOM #92) | **✅ 首选默认随包内置**（协议完全一致、零传染） |
-| **HUTUBS** (2019) | 96 主体（#1/#96 为 FABIAN，#22/#88 为同人重复），实测+仿真+3D 头模+HpIR | **CC BY 4.0** (DataCite & SONICOM #76) | **✅ 可内置或按需下载**（多真人筛选池核心，须署名） |
+| **SADIE II** v2-2 | D1 KU100、D2 KEMAR、H3–H20 真人，含 HRIR 与其他测量资产 | [DataCite 版本记录](https://api.datacite.org/dois/10.5281/zenodo.12092466) 标为 Apache-2.0 | 真人默认档候选。旧镜像存在非商用许可，须核对版本与文件，见 §7.4。 |
+| **HUTUBS** (2019) | 96 主体记录，含人工头和重复参与者 | CC BY 4.0（DataCite） | 可选扩展，须署名。联合建树前核对许可、测量坐标、重复主体和网格差异。 |
 | **IRCAM LISTEN** (2002–2003) | 50 主体，324 m³ 消声室，DTF/raw/SOS | **CC BY 4.0** (SONICOM #78) | **✅ 可作可选扩展下载库**（须署名） |
 | **IRCAM BiLi** (2014–2017) | 56 主体，原始 HRTF/DTF/`SimpleFreeFieldSOS` | **CC BY 4.0** (SONICOM #70；内置条款要求商用书面通知) | **✅ 可作可选扩展下载库**（商用须履行通知/署名） |
 | **CIPIC** (2001) | 45 主体，1250 方向，含人体测量表 | **Custom UC Regents**（辟谣：允许商用，非 NC；非 OSI，须保留声明且商用请求书面致谢） | **⚠️ 仅作可选外部下载源** |
@@ -236,17 +236,17 @@ Merula 主干仓库为 **`Apache-2.0`**（GPL-3.0 的 ASIO / Media Foundation / 
 | 库 / 项目 | 核验版本 | 核验许可证 | Merula (`modules/binaural-renderer`) 裁决 |
 |---|---|---|---|
 | `rustfft` / `realfft` / `sofar` / `fft-convolver` / `rubato` / `wide` / `pulp` / `fearless_simd` | `6.4.1` / `3.5.1` / `0.4.2` / `0.4.0` / `5.1.1` / `1.8.0` / `0.22.3` / `1.4.0` | `MIT` / `Apache-2.0` / `Zlib` | **✅ 允许直接作为纯 Rust 依赖**（配合锁定版本号与 `rtsan` 门控） |
-| `AutoEq` (数据与优化规则) | `v4.0.0` | `MIT` | **✅ 允许参考规则与兼容导入** |
+| `AutoEq` | `v4.0.0` | MIT（程序代码） | 可参考优化规则和导入格式。测量数据、目标曲线和具体耳机预设需单独审查。 |
 | `Steam Audio` / `EBU libear` / `EBU BEAR` / `VISR` / `SAF 核心` / `libmysofa` | `v4.8.1` / `v0.0.1-pre` / `v1.3.4` / `r552` | `Apache-2.0` / `ISC` / `BSD-3-Clause` | **✅ 协议兼容**（但优先纯 Rust 洁净室实现以消除 C++/BLAS/AES69-2015 债务；**严禁**开启 SAF `saf_tracker`/`saf_hades` GPLv2 或 FFTW） |
-| `AOMedia IAMF` / `OAR` / `ROAR` (`libiamf` / `iamf-tools`) | `v2.0.1` / `v1.2.1` | `BSD-3-Clause-Clear` (+ AOM Patent 1.0) | **✅ 仅作互操作格式层或离线对照基线**（注意 `-Clear` 专利条款由 AOM 框架覆盖） |
-| `OpenAL Soft` / `3DTI AudioToolkit` | `v1.25.2` / `M20231102` | `LGPL-2.0+` / `LGPL-3.0` | **⚠️ 禁止静态链接进 Apache-2.0 crate**（仅可作算法参考或隔离动态库） |
+| `AOMediaCodec/roar` | `v1.2.1` 调研版本 | BSD-3-Clause-Clear 与 AOM Patent License 1.0 | OBR 仅作离线基线。若要复用资产，须评估专利条款及核来源，见 §7.4。 |
+| `OpenAL Soft` / `3DTI AudioToolkit` | `v1.25.2` / `M20231102` | LGPL-2.0+ / LGPL-3.0 | 双耳核心只参考公开算法，禁止复制源码或链接这些实现。 |
 | `SPARTA` / `IEM Plug-in Suite` / `Spatial-Audio-Metrics (SAM)` / `Mesh2HRTF` / `SAF tracker & hades` / `Meta XR Audio SDK` | `v1.8.2` / `v1.16.0` / `v1.3.0` | `GPL-3.0` / `EUPL v1.2` / `GPLv2` / 专有许可 | **❌ 绝对禁止静态链接、动态绑定或 vendoring**（仅可研读公开发表论文） |
 
 ---
 
-## 6. 本地一手声学标准与电声不变量（`acoustics-kb` 权威锚点）
+## 6. 标准、论文与本地资料摘记
 
-下列物理与标准不变量直接萃取自本地离线知识库 `E:\knowledge_base\knowledge_base`（`ID=<N>`）及已同步 `immersive-audio` 参考规范，作为 Merula 双耳工程设计的硬性数学约束：
+下列摘记来自初版声学调研，以 `ID=<N>` 对应 §8.4。标准条款、实验阈值与工程选取的验收值用途不同。实际协议、测点与阈值见[架构 §3–7](./ARCHITECTURE.md)。
 
 1. **ISO/IEC 23008-3:2022 MPEG-H 3D Audio（`ID=27`）**：
    - **球谐归一化边界**（p. 108 & Annex F.1.1/F.1.3, PDF pp. 797, 799）：`AmbiX` / `ADM HOA`（ITU-R BS.2076）/ `IAMF` 默认采用 **ACN + SN3D**，而 MPEG-H 采用无 Condon-Shortley 相位 $(-1)^m$ 的 **N3D**（倾角 $\theta = \frac{\pi}{2} - \theta_{\text{el}}$），两者在入站边界必须显式换算：
@@ -278,7 +278,7 @@ Merula 主干仓库为 **`Apache-2.0`**（GPL-3.0 的 ASIO / Media Foundation / 
    - Schörkhuber et al. (DAGA 2018) 有效 PDF 链接为 `000301.pdf`（非 404 的 `040339.pdf`）；
    - Ben-Hur et al. (2017) 正确 DOI 为 `10.1121/1.4983652`；McCormack et al. (2020 HO-SIRR) 为 `10.17743/jaes.2020.0026`；Arend et al. (2023 MC-TA) 为 `10.1109/TASLP.2023.3313908`；Biswas & Jiang (ICASSP 2025) 为 `arXiv:2409.10210`（非 `2410.10210`）；
    - 无效 DOI `10.22032/dbt.57596`（404）及误指 `eprints.hud.ac.uk/id/eprint/34689/`（实为 Gribben 2018 博士论文）均已剔除。
-3. **开源项目许可与仓库纠偏**：`3DTI AudioToolkit` 实核为 **`LGPL-3.0`**（非 GPLv3）；`CIPIC` 允许商用（非 NC）；`Resonance Audio` 正确仓库为 `resonance-audio/resonance-audio`（已归档）；`VISR` 正确仓库为 `s3a-spatialaudio/VISR` 且为 **`ISC`**；crates.io 最新版本为 `rubato 5.1.1`、`firewheel 0.15.0`（非旧摘要所列旧版）。
+3. **开源项目许可与仓库纠偏**：`3DTI AudioToolkit` 实核为 **`LGPL-3.0`**（非 GPLv3）；`CIPIC` 允许商用（非 NC）；`Resonance Audio` 正确仓库为 `resonance-audio/resonance-audio`（已归档）；`VISR` 正确仓库为 `s3a-spatialaudio/VISR` 且为 **`ISC`**；初版记录的 crates.io 版本为 `rubato 5.1.1`、`firewheel 0.15.0`（非旧摘要所列旧版）。
 
 ### 7.2 显式冲突披露（均已留痕，未擅自拍板）
 1. **SONICOM Extended 数据集许可冲突**：`arXiv:2507.05053v2` §3.1 声明 **MIT**，但官方目录 `ecosystem.sonicom.eu`（#3/#17/#20/#94）全部标明 **`Rights: All rights reserved`**，官方 CrushFTP 站点（`transfer.ic.ac.uk:9090`）为 JS SPA 无法直取 `LICENSE` 文件。**裁决**：未获上游明确调和前禁止随 Merula 安装包分发。
@@ -291,9 +291,39 @@ Merula 主干仓库为 **`Apache-2.0`**（GPL-3.0 的 ASIO / Media Foundation / 
 - **反爬 403 / 付费墙 / TLS 阻断**：AES E-Library（Masiero & Fels 2011、Lindau & Brinkmann 2012、Olive & Clark 2025 原页、Pulkki 2007、Daniel 2003、Vilkamo 2013、Reardon 2018、Bauer 1961 等）、SourceForge（Equalizer APO / HeSuVi 主页）、Reddit (`r/oratory1990`)、EDP Sciences 全文、Zenodo 网页及 `DAFx24_paper_63.pdf`（TLS EOF）均受阻，未从受限页面编造未读表格或精确 MUSHRA 分数；Tidal 下线 360RA 公告 403；`ISO/IEC 23090-34` 参考软件精确发布日期未在 ISO 官网直核。
 - **待实测工程缺口**：商业闭环渲染器（Windows Sonic / Dolby Atmos / Apple AirPods）的精确毫秒级运动到声音延迟、Steam Audio vs `sofar` vs `fft-convolver` 同机 `criterion` 吞吐基准、以及 **SPARO** 在无独显 Windows 笔记本 CPU 上的推理耗时与 ONNX 体积，均留待工程阶段实测验证。
 
+### 7.4 后续核对与 P0–P3 的依据
+
+以下勘误与[审计 §4.1–4.5、§6](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md)一起使用。原调研中的算法候选保留作历史对照。当前阶段只按[架构 §7–8](./ARCHITECTURE.md)和[交接 §1.2、§4](./FOUNDATION-HANDOFF.md)取证。
+
+| 阶段 | 从研究到规格的调整 | 仍需独立证据 |
+|---|---|---|
+| P0 · Loop 4 | 本机 Windows SDK 10.0.26100.0 `um/SpatialAudioClient.h` 的位 13–16 为四个底部声道，位 17 是 `BackCenter`。额外立体声与五个仅 PCM 位置不能混入这五位。旧 Croksor 有四通道 WAV 矩阵。P0 要保持对称、LFE 旁路、静态标定与 20 ms 等功率模式切换。 | T1–T9、导出集合、配置失败恢复、热栈、旧路径和完整 CI。单一合成脉冲、初始化零数组、枚举名称或锁文件均不能代替端到端证据。 |
+| P1 · Loop 1 | 升级到纯 Rust NetCDF-4/HDF5、分离共同延迟与耳间差、Delaunay、三阶 Thiran、一阶 Spagnol 高架、MagLS-PC 与双边 BiMagLS、正则协方差、SH 旋转。A↔B 换路 32–64 ms，滞回 ≥50 ms。 | `netcdf-reader 0.13.1` 在 `1.97.1-x86_64-pc-windows-gnullvm` 的锁定离线构建、真实带压缩与全局属性的 3D/4D 文件、三种采样率、G1–G5、单核数据、火焰图和 L1/L2 缓存。 |
+| P2 · Loop 2 | 早反射 0–50 ms，晚尾升级为 8–16 线、四级散射 FDN 加双耳 DVN。BRIR 的 64/512/4096 分块在头块间分摊。姿态在 480 帧内按 4 × 120 帧刷新。 | G6–G8、长尾块耗时、真实 Windows 11 端点状态、真机 USB-CDC IMU 到 WASAPI Exclusive 128 帧及 ASIO 运动时延。 |
+| P3 · Loop 3 | L0 在 6–8 kHz 平滑过渡，L1 五次摘戴及正则最小相位逆。选耳缩至 6–8 轮。Binaspect 加 −35 dBFS 能量门限并向 10 Hz WebSocket 提供真实诊断。 | G5 校准、G7 回归、G9、数据可分发性、跨库联合聚类、双语可访问性和受控听评。 |
+
+**SOFA 约定和兼容扩展。** 按 [SimpleFreeFieldHRIR](https://www.sofaconventions.org/mediawiki/index.php/SimpleFreeFieldHRIR)、[SingleRoomMIMOSRIR](https://www.sofaconventions.org/mediawiki/index.php/SingleRoomMIMOSRIR)、[通用 SOFA 数据类型](https://www.sofaconventions.org/mediawiki/index.php/SOFA_specifications)及[旧 MultiSpeakerBRIR](https://www.sofaconventions.org/mediawiki/index.php/MultiSpeakerBRIR) 的表格区分。M 表示测量，R 表示接收器，N 表示采样点，E 表示发射器，I 为单例。形状相同也必须按轴名和约定识别。
+
+| 约定 | `Data.IR` | `Data.Delay` | 处理要求 |
+|---|---|---|---|
+| SimpleFreeFieldHRIR | MRN | IR / MR | 审计建议额外兼容的 `I×1`、`M×1` 属于单值广播扩展。 |
+| SingleRoomMIMOSRIR v1.0 | MRNE | IRI / MRI / MRE | 保留发射器轴。采样率可按 I 或 M 提供。 |
+| 通用 FIR-E 及旧 FIRE 的部分约定 | MREN | IRE / MRE | 兼容该布局需显式识别并转换。支持此维度顺序不等于支持全部旧约定。 |
+
+**SADIE 版本与许可。** [SADIE II v2-2](https://doi.org/10.5281/zenodo.12092466) 的 DataCite 记录标明 Apache-2.0。旧 SOFA 镜像中的 [H3 文件](https://sofacoustics.org/data/database/sadie/H3_48K_24bit_256tap_FIR_SOFA.sofa)（SHA-256 `e0ca2a7d3a345b6d5e4513f09fc4b71bebe2235aff93f7b27a716a0d5a3772fd`）内嵌 `Non-Commercial Licence`。该文件不得按 v2-2 授权随包分发或制作分发用派生核。此次复核 York 网页返回 403，版本依据使用 DataCite 记录。HUTUBS、FABIAN、ClubFritz 等示例按文件实际约定记录，数据集名称不能证明存在合规的 4D 样本。
+
+**设备接口。** 本机 Windows SDK 头文件可确认 `ISpatialAudioClient::IsSpatialAudioStreamAvailable(REFIID streamUuid, const PROPVARIANT *auxiliaryInfo)`。它查询流可用性。检测重复空间化仍需读取目标端点的 `ActiveSpatialAudioFormat`，订阅 `ConfigurationChanged`，用 `GetMaxDynamicObjectCount` 交叉核对。关闭时返回空字符串还是全零 GUID、三种启用格式的实际标识和事件时序需在实体端点记录。Supperware Bridgehead 的 `Profiles.txt` 默认 OSC 路径仍须核对安装包，不能从端口示例推断。
+
+**论文和实现边界。**
+
+- Masiero & Fels (2011) 的默认 $k$ 和 Gómez Bolaños 等 (2016) 的正则化精确系数仍需核对原文。实现应公开实际参数、适用条件和误差，避免把试调值写作原文常数。
+- García (AES 2002)、Fagerström 等 (DAFx24)、Hold 等 (2023)、EBU Tech 3396、Vilkamo 等 (2013)、DAGA 2018/2021 的公式、归档或完整正文仍有未取得部分。可从作者代码交叉核对工程做法，但需区别论文原文、参考实现与本项目的独立实现。
+- `AOMediaCodec/roar` 的离线 Rice 核生成流程未核实。复用前另行评估 AOM Patent License 1.0 §1.2.1 / §1.3。`rustyhdf5`、`ScatteringDelayNetwork`、`rt-fft-convolver`、`drc-fir` 的未审查部分，商业 Crossfeed 极零点、Linkwitz/Meier 元件、`libbs2b` 原始许可和 Binaspect `azimuth_map` 的实现位置均不作既定依据。
+- 目标机吞吐、耳机校准、真人匹配与主观听感须分别验证。P1–P3 发布前的 ITU-R BS.1116-3 和 BS.1534-3/MUSHRA 评测需要真实听者、校准与统计记录。厂商数据及合成离线检查只能说明各自覆盖的部分。
+
 ---
 
-## 8. 全量一手核验参考文献与依据目录
+## 8. 参考文献与来源目录
 
 ### 8.1 商业平台与专业监听规范
 - Microsoft Learn — [Spatial Sound for app developers](https://learn.microsoft.com/en-us/windows/win32/coreaudio/spatial-sound)、[AudioObjectType](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/ne-spatialaudioclient-audioobjecttype)、[ISpatialAudioClient](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nn-spatialaudioclient-ispatialaudioclient)、[ISpatialAudioClient2](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudioclient/nn-spatialaudioclient-ispatialaudioclient2)、[ISpatialAudioObjectForHrtf](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudiohrtf/nn-spatialaudiohrtf-ispatialaudioobjectforhrtf)、[ISpatialAudioObjectForMetadataCommands](https://learn.microsoft.com/en-us/windows/win32/api/spatialaudiometadata/nn-spatialaudiometadata-ispatialaudioobjectformetadatacommands)、[Audio Processing Object Architecture](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/audio-processing-object-architecture)；Xbox GDK — [Overview of spatial sound](https://docs.xbox.com/build/console-features/audio/overviews/spatial-audio-overview)。
@@ -339,5 +369,5 @@ Merula 主干仓库为 **`Apache-2.0`**（GPL-3.0 的 ASIO / Media Foundation / 
   - Allen & Berkley (1979), *JASA*, DOI `10.1121/1.382599`; Kendall (1995), *CMJ*, DOI `10.2307/3680992`; De Sena et al. (2015, SDN), *TASLP*, DOI `10.1109/TASLP.2015.2438547` / `arXiv:1502.05751`; Dal Santo et al. (2025, 4-line FDN), *EURASIP J. ASMP*, DOI `10.1186/s13636-025-00401-w` / `arXiv:2402.11216`; Fagerström et al. (2024, DVN), `arXiv:2403.20090`; Götz et al. (2023, Common-Slope), *TASLP*, DOI `10.1109/TASLP.2023.3317572`; Götz et al. (2022), `arXiv:2205.09644`; Thakkar et al. (2025), *Front. Neurosci.*, DOI `10.3389/fnins.2025.1655826`; Zhu et al. (2025), `arXiv:2508.10924`; Koyama, De Sena et al. (2025), *ICASSP 2025*, DOI `10.1109/ICASSP49660.2025.10890366`.
 
 ### 8.4 本地 `acoustics-kb` 一手标准与仓库锚点
-- `acoustics-kb`（`E:\knowledge_base\knowledge_base`）：`ID=27`（`ISO/IEC 23008-3:2022` MPEG-H 3D Audio）；`ID=23`（Gumerov et al., UMD CS-TR-4936, 2009）；`ID=37`（Zotkin, Duraiswami & Gumerov, IEEE WASPAA 2009）；`ID=187`（Năstasă 2022 MSc Thesis）；`ID=14`（Olive, AES 157, 2024）；`ID=18`（Olive & Clark, AES 159, 2025）；`ID=15`（Temme, Olive et al., AES 137, 2014）；`ID=12`（Toole, *Sound Reproduction* 4th Ed., 2025）；`ID=5`（*DRC* Digital Room Correction 文档）。
+- `acoustics-kb`（原调研资料索引）：`ID=27`（`ISO/IEC 23008-3:2022` MPEG-H 3D Audio）；`ID=23`（Gumerov et al., UMD CS-TR-4936, 2009）；`ID=37`（Zotkin, Duraiswami & Gumerov, IEEE WASPAA 2009）；`ID=187`（Năstasă 2022 MSc Thesis）；`ID=14`（Olive, AES 157, 2024）；`ID=18`（Olive & Clark, AES 159, 2025）；`ID=15`（Temme, Olive et al., AES 137, 2014）；`ID=12`（Toole, *Sound Reproduction* 4th Ed., 2025）；`ID=5`（*DRC* Digital Room Correction 文档）。
 - Merula 仓库基石：`README.md`、`AGENTS.md`、`docs/architecture.md`、`contracts/output-layouts.json`、`modules/croksor/src/render/backend.rs`、`modules/croksor/src/packet.rs`、`modules/croksor/src/input/capture_input.rs`、`modules/croksor/src/render/olr_input.rs`、`modules/croksor/src/output/output_pool.rs`、`modules/croksor/src/dsp/convolution.rs`、`modules/croksor/abi-exports.json`、`modules/zig-scheduler/playback.schema.json`、`modules/visualization-frontend/configuration.js`。

@@ -8,5 +8,8 @@ license = "Apache-2.0"
 rustfft = "=6.4.1"
 sofar = { version = "=0.4.2", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+nsp-profile-windows = { path = "profile-windows" }
+
 [profile.test]
 opt-level = 3
