@@ -7,6 +7,7 @@ const profile_refresh = @import("profile_refresh.zig");
 const a = u.a;
 const c = u.c;
 pub const default_render_bridge = "build/nsp-product/runtime/release/nsp_croksor.dll";
+pub const hook_status_timeout_ms: c.DWORD = 2000;
 /// Capture layout resolved from a build profile. The runtime never derives these
 /// values itself: it consumes a profile and refuses when none is usable.
 const Profile = struct {
@@ -64,6 +65,67 @@ fn applyProfile(cfg: *c.HookConfig, path: []const u8) !void {
     cfg.layout.propStride = cap.propStride;
     cfg.layout.frameCountOffset = cap.frameCountOffset;
 }
+const ProfileCache = struct {
+    mutex: std.Thread.Mutex = .{},
+    path: ?[]u8 = null,
+    stamp: ?u.FileStamp = null,
+    layout: c.NspCaptureLayout = std.mem.zeroes(c.NspCaptureLayout),
+    valid: bool = false,
+    loads: usize = 0,
+
+    fn clearLocked(self: *ProfileCache) void {
+        if (self.path) |p| a.free(p);
+        self.path = null;
+        self.stamp = null;
+        self.layout = std.mem.zeroes(c.NspCaptureLayout);
+        self.valid = false;
+    }
+
+    fn invalidate(self: *ProfileCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clearLocked();
+    }
+
+    fn apply(self: *ProfileCache, cfg: *c.HookConfig, path: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const stat = std.fs.cwd().statFile(path) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        const current_stamp = u.FileStamp{
+            .inode = stat.inode,
+            .mtime = stat.mtime,
+            .ctime = stat.ctime,
+            .size = stat.size,
+        };
+        if (self.valid) {
+            if (self.path) |cached_path| {
+                if (self.stamp) |cached_stamp| {
+                    if (std.mem.eql(u8, cached_path, path) and cached_stamp.eql(current_stamp)) {
+                        cfg.layout = self.layout;
+                        return;
+                    }
+                }
+            }
+        }
+        var parsed_cfg = std.mem.zeroes(c.HookConfig);
+        applyProfile(&parsed_cfg, path) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        const dup_path = try a.dupe(u8, path);
+        self.clearLocked();
+        self.path = dup_path;
+        self.stamp = current_stamp;
+        self.layout = parsed_cfg.layout;
+        self.valid = true;
+        self.loads += 1;
+        cfg.layout = self.layout;
+    }
+};
+var profile_cache = ProfileCache{};
 test "the native host rejects a cached profile with an empty prologue" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -77,12 +139,61 @@ test "the native host rejects a cached profile with an empty prologue" {
     try std.testing.expectError(error.BadProfile, applyProfile(&config, path));
     try std.testing.expectEqual(@as(u32, 0), config.layout.version);
 }
+test "ProfileCache parses unchanged profile once, reloads on change, and fails closed on invalidation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const valid_profile_1 =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED1","capture":{"entryRva":203056,"vtableRva":[652536],"prologue":"48895C2408"}}
+    ;
+    const valid_profile_2 =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED2","capture":{"entryRva":2048001,"vtableRva":[652536,652600],"prologue":"48895C2410"}}
+    ;
+    const invalid_profile =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED1","capture":{"entryRva":203056,"vtableRva":[652536],"prologue":""}}
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = valid_profile_1 });
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "profile.json");
+    defer std.testing.allocator.free(path);
+
+    var cache = ProfileCache{};
+    defer cache.invalidate();
+
+    var cfg1 = std.mem.zeroes(c.HookConfig);
+    try cache.apply(&cfg1, path);
+    try std.testing.expectEqual(@as(usize, 1), cache.loads);
+    try std.testing.expectEqual(@as(u32, c.NSP_LAYOUT_VERSION), cfg1.layout.version);
+    try std.testing.expectEqual(@as(u32, 203056), cfg1.layout.entryRva);
+
+    // Repeated calls against unchanged file reuse cached layout without re-parsing.
+    var cfg2 = std.mem.zeroes(c.HookConfig);
+    try cache.apply(&cfg2, path);
+    try std.testing.expectEqual(@as(usize, 1), cache.loads);
+    try std.testing.expectEqual(@as(u32, 203056), cfg2.layout.entryRva);
+
+    // Updating the file triggers a reload.
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = valid_profile_2 });
+    var cfg3 = std.mem.zeroes(c.HookConfig);
+    try cache.apply(&cfg3, path);
+    try std.testing.expectEqual(@as(usize, 2), cache.loads);
+    try std.testing.expectEqual(@as(u32, 2048001), cfg3.layout.entryRva);
+    try std.testing.expectEqual(@as(u32, 2), cfg3.layout.vtableCount);
+
+    // Malformed replacement clears the cache and leaves layout zeroed.
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = invalid_profile });
+    var cfg4 = std.mem.zeroes(c.HookConfig);
+    try std.testing.expectError(error.BadProfile, cache.apply(&cfg4, path));
+    try std.testing.expectEqual(@as(u32, 0), cfg4.layout.version);
+    try std.testing.expect(!cache.valid);
+
+    try std.testing.expectEqual(@as(c.DWORD, 2000), hook_status_timeout_ms);
+}
 /// Refresh the cached single-profile from the shipped table before the hook
 /// reads it. The outcome, including why nothing was refreshed, is recorded in
 /// `capture-profile-status.json`; the hook's own assertions still decide whether
 /// the cached profile may be used.
 pub fn refreshProfile(root: []const u8, python: []const u8) void {
     profile_refresh.refresh(root, python);
+    profile_cache.invalidate();
 }
 pub const Hook = struct {
     root: []const u8,
@@ -129,7 +240,7 @@ pub const Hook = struct {
         const profile: ?[]u8 = profile_refresh.profilePath() catch null;
         if (profile) |path| {
             defer a.free(path);
-            applyProfile(&self.config, path) catch {};
+            profile_cache.apply(&self.config, path) catch {};
         }
         return self;
     }
@@ -243,7 +354,7 @@ pub const Hook = struct {
         const remote_fn_addr = base + (@intFromPtr(export_addr) - @intFromPtr(local));
         const thread = c.CreateRemoteThread(process, null, 0, @as(c.LPTHREAD_START_ROUTINE, @ptrFromInt(remote_fn_addr)), remote, 0, null) orelse return error.RemoteCallFailed;
         defer _ = c.CloseHandle(thread);
-        const wait = c.WaitForSingleObject(thread, 30000);
+        const wait = c.WaitForSingleObject(thread, hook_status_timeout_ms);
         var code: c.DWORD = 0;
         if (wait != c.WAIT_OBJECT_0 or c.GetExitCodeThread(thread, &code) == 0) {
             retain_remote = true;
