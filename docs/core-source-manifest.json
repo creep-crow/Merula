@@ -4877,7 +4877,7 @@
       "path": "modules/telemetry/metering.py",
       "sourcePath": "modules/telemetry/metering.py",
       "sourceSha256": "8d2d3b347bff5fed09b3ac56bec0c0e6aaadf8a44ebe5d2918020e703eb0f3f1",
-      "sha256": "7d81ed57ddec5d44de23a832532382538c81f09dfb04635bd053f6272ac8f365"
+      "sha256": "6808821ce477d80ca6e25edcd3b50bf99d79d8547f535f16e3ae5fff4fb12a26"
     },
     {
       "path": "modules/telemetry/routing.py",
@@ -4889,13 +4889,13 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "46dfded7afb4af49d21d4c207bf63aab76be55f0eb09f14c8342bcec3f89418e"
+      "sha256": "9ea7941a3b7fad8b3bd39e0f752a2b6a8fa5eabd3f9ac06bf39af19a394fec7b"
     },
     {
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "6224d8447e1773abf875737d96047ad49cdfaa896d0803e687f567bcf3b53264"
+      "sha256": "f856aded3919ca1f6e4042751f4745138dfe1534f314d7811ef8e95491926bef"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4913,7 +4913,7 @@
       "path": "modules/telemetry/test_metering.py",
       "sourcePath": "modules/telemetry/test_metering.py",
       "sourceSha256": "368d0a32aa5da167e919940f72f34992d4675c1959ca07b3467756a1b7a3cea6",
-      "sha256": "7dec6cc315cceb21957512dd6b35c7df31e69893a4630e917509b1b5a53a9e3f"
+      "sha256": "2c0ecb66397882955a40790cccaa549ceff3de01e956e55f0aeba3d4155c5336"
     },
     {
       "path": "modules/telemetry/test_output_layouts.py",
@@ -4931,7 +4931,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "d4821addbc2307b76cc749ae7f17114d229114c684ba648f5af1185f91b5e45d",
+      "sha256": "683310d10c353a6e60085e12b5d4ccc63c2614e5638312e3049329bc1e06269d",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -4940,7 +4940,7 @@
       "path": "modules/telemetry/test_soundscape.py",
       "sourcePath": "modules/telemetry/test_soundscape.py",
       "sourceSha256": "937ea0d29c9f6aafd4363788fb2876950210276ce6167ab74ca9f857d879b3af",
-      "sha256": "f8c238f79694744246481755aab7b58a7333577cc7717d2da0dd1ed0a4576e3f"
+      "sha256": "938c42baad218034fc93db149fbe464a1a38cb620eeb2011abb9344beb9a0eee"
     },
     {
       "path": "modules/telemetry/transport.py",
