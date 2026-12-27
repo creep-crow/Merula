@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2172,
-      "sha256": "0804f28e60facdb17f822a1dbfb4aebcce6713d9a53d36e400404d33ddf88909"
+      "bytes": 2189,
+      "sha256": "698add6f612fda8d3177642a5d165fa9a52299d45582f5a84ac9c2a7fbebf37a"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -24,7 +24,7 @@
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "b509c22fb32451505b8bf3375d94377e830f87e918f0f624f0b6c34308133f2b",
+      "sha256": "01dde13e269b16c6347b649c0b5b5f29ac2ccedd3892d0d434c3d81f31dbc993",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 12899,
-      "sha256": "9e76c89c189daec889b18c5029211b9bb1d92dab071387ea626d01de1e86c8a2"
+      "bytes": 13058,
+      "sha256": "6f2623f9b1b0566f19efcb63bb3b4c3077581dc368d60c81a7bc8a681431a6b2"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "1c1782d7270d02a7e8cb37102b8bbecd2dbf3ac12b4b02ded133708f34a93640",
+      "sha256": "846a4c5d2291d0c99705dc2fc59e533ee619235091980c2daa9499b58c7125d2",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -404,7 +404,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "6bf4348e9280fa756fa80f7608e5b520ba9e90e69b8ef868ffd1a042c5cf7174",
+      "sha256": "356cd02517d5445dba7c4cf336b5db73e9f373dc3dae443d254569215fb06f87",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -556,7 +556,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "17b75bf72558a58cd1cbd6622e5fc07fe1bc4160e864302c4bf1532d277a030d"
+      "sha256": "d50e0570a60f72db6383b0058a68160996f48ce60204a9befeb51d3efe0b0edf"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -568,25 +568,25 @@
       "path": "modules/audio-backends/src/asio_device_config.h",
       "sourcePath": "modules/audio-backends/src/asio_device_config.h",
       "sourceSha256": "4f91c26212f0bdd8975432f3bd4fe97b2d28809fd2ec6e39c39584838706f31e",
-      "sha256": "4f91c26212f0bdd8975432f3bd4fe97b2d28809fd2ec6e39c39584838706f31e"
+      "sha256": "d76442acd90dd9086ca5e4468975a2415ab001098eb23661a25ea0d935ae71f1"
     },
     {
       "path": "modules/audio-backends/src/asio_format.cpp",
       "sourcePath": "modules/audio-backends/src/asio_format.cpp",
       "sourceSha256": "924cce039827dc92bf027f051ac1214b34b0870e58ec15cb32b376b548d4e51c",
-      "sha256": "73e13d726f58ee345966f22c33d49a8c10b6116945d7cd73735c9a01dca0e47e"
+      "sha256": "7b9a2705ba85c2f9c23425f29b46644f4fac6f869415389efa2806619f8c1df2"
     },
     {
       "path": "modules/audio-backends/src/asio_format.h",
       "sourcePath": "modules/audio-backends/src/asio_format.h",
       "sourceSha256": "fe6def2c207c408eaf4e274e9f3fa735e8c645956e9770ff414a4a2b187873c5",
-      "sha256": "dfed0b2a383b0b83895e23aa70f95cdae0166819c1601af7b6bc8b44b5b63a5c"
+      "sha256": "b4dbb5ab79978d20993279deb18d21313c270f8d7e888c444ffd594bbcd97722"
     },
     {
       "path": "modules/audio-backends/src/asio_output_c.cpp",
       "sourcePath": "modules/audio-backends/src/asio_output_c.cpp",
       "sourceSha256": "ac7827a4bc4048042dce99f43c93becf35554a9becfe825861841857fd444052",
-      "sha256": "da41a5d9299da649be4c5478f86e0eaa1dd018562d5c0a568f4a702adadbc307"
+      "sha256": "be7080126b5721584eb8ecf4de3453bc1156de3c5809e951651e921457473eb8"
     },
     {
       "path": "modules/audio-backends/src/asio_output_c.h",
@@ -610,7 +610,7 @@
       "path": "modules/audio-backends/src/audio_queue.h",
       "sourcePath": "modules/audio-backends/src/audio_queue.h",
       "sourceSha256": "cab2fd38eee9349dd809c53b44f1a9c298802b814f8d7a0d3269e295d20b66a1",
-      "sha256": "e0d9c27eb214543ce95d4ed4ad1b0dfc21a7bf51bbf2621b6cdb6e1296442325"
+      "sha256": "fd517222576f9a5cb0c7b237d3f009cbed98d9b75da73d7a369fe26abf598c64"
     },
     {
       "path": "modules/audio-backends/src/audio_scheduling.h",
@@ -749,7 +749,7 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "a9e07ccba412cc8865a8131f5324d8572b8ed92822dfc2a915530b993c836edf"
+      "sha256": "8d9f6bb8eefee4bd98dc8f1b21f3fbfa2d6ded2bd5b15ff721b0b73b642c5c1c"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -779,7 +779,7 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "1feeb6472c723fb348e4bbf10cf562ef74370aa54760e07f46d9fded2d53df8c"
+      "sha256": "db21ec563dd010cacc1f1d3a47b30774595c9c505c976c66f7f11c0b5129beac"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
@@ -1294,7 +1294,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "354b3a14d69350a368fa4d0a9df1054986d9a0cf40de4c4553e5aecb2b9afadd"
+      "sha256": "85ebf7ac2f5a4a39b30bc432f2cbd49d420e2474ea3de1289cd0c4fa39009811"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -1312,8 +1312,8 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "52be3b02f78b7f1f31598b175820601eaa1bb3f02ba022e2aa9e22dbdad61f87",
-      "bytes": 485923
+      "sha256": "ad7dac714081fc8c0af6ba341faf4e9059f1c6c233e933d0b9ee304f53c839c4",
+      "bytes": 493555
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -4877,7 +4877,7 @@
       "path": "modules/telemetry/metering.py",
       "sourcePath": "modules/telemetry/metering.py",
       "sourceSha256": "8d2d3b347bff5fed09b3ac56bec0c0e6aaadf8a44ebe5d2918020e703eb0f3f1",
-      "sha256": "7d81ed57ddec5d44de23a832532382538c81f09dfb04635bd053f6272ac8f365"
+      "sha256": "6808821ce477d80ca6e25edcd3b50bf99d79d8547f535f16e3ae5fff4fb12a26"
     },
     {
       "path": "modules/telemetry/routing.py",
@@ -4889,13 +4889,13 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "ec630bcf2618009e4dad49e0a037557e65e3ad3c93adbdfb5e8976f4865dd340"
+      "sha256": "7d4073c4442d4f5c0e7b39bca01c7686a21441d1125f5ef2180c6fc797387661"
     },
     {
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "6224d8447e1773abf875737d96047ad49cdfaa896d0803e687f567bcf3b53264"
+      "sha256": "f856aded3919ca1f6e4042751f4745138dfe1534f314d7811ef8e95491926bef"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4913,7 +4913,7 @@
       "path": "modules/telemetry/test_metering.py",
       "sourcePath": "modules/telemetry/test_metering.py",
       "sourceSha256": "368d0a32aa5da167e919940f72f34992d4675c1959ca07b3467756a1b7a3cea6",
-      "sha256": "7dec6cc315cceb21957512dd6b35c7df31e69893a4630e917509b1b5a53a9e3f"
+      "sha256": "2c0ecb66397882955a40790cccaa549ceff3de01e956e55f0aeba3d4155c5336"
     },
     {
       "path": "modules/telemetry/test_output_layouts.py",
@@ -4931,7 +4931,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "62cec7ac071bf6c05a0a89086c380dd66eb2c4ac742d05038ab0e749e0097214",
+      "sha256": "0d5cf53e3242fc30118fccaa4403d37d1e5eda10a7bc79309a66c80f40f3b462",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -4940,7 +4940,7 @@
       "path": "modules/telemetry/test_soundscape.py",
       "sourcePath": "modules/telemetry/test_soundscape.py",
       "sourceSha256": "937ea0d29c9f6aafd4363788fb2876950210276ce6167ab74ca9f857d879b3af",
-      "sha256": "f8c238f79694744246481755aab7b58a7333577cc7717d2da0dd1ed0a4576e3f"
+      "sha256": "938c42baad218034fc93db149fbe464a1a38cb620eeb2011abb9344beb9a0eee"
     },
     {
       "path": "modules/telemetry/transport.py",
@@ -6179,7 +6179,7 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "edb7f8209e98a47431091b0f14eeee919b9c84ec48897f486139dc547d08f104",
+      "sha256": "72beb10ef6f396aa5b261d02d96a4895d00eef2d226e227dc8ebb6e71b0f004f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6253,7 +6253,7 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "ea7a8839c28c5909d2ee8698fea99a809dda0d4eba7f32a5878c11a5e4682623",
+      "sha256": "1d629c18d74bb543645263ce70646341553e9571f7013a5ccc1fd63935cb8d2c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6288,12 +6288,6 @@
       "sha256": "08443432d969f6481a1d4e40327a24a1fd481c2d41753286a373caa2f626f634"
     },
     {
-      "path": "tools/endpoint-probe/Host-Priority.py",
-      "sourcePath": "tools/endpoint-probe/Host-Priority.py",
-      "sourceSha256": "e82ffec5755219cad795c67d2db9445d5a0cf1f567088b38bb65c297e7ec20a4",
-      "sha256": "171622c51f97236745b72a47ac687470bbc27faaa3e32d4c6cba0f1aa0eb6a82"
-    },
-    {
       "path": "tools/endpoint-probe/Multi-Stream.py",
       "sourcePath": "tools/endpoint-probe/Multi-Stream.py",
       "sourceSha256": "6d342055670a58f74dda0169f4d96a20b47aeb0076a2150fb556578d5d089b04",
@@ -6315,19 +6309,13 @@
       "path": "tools/endpoint-probe/Native-Roar.py",
       "sourcePath": "tools/endpoint-probe/Native-Roar.py",
       "sourceSha256": "8c10e63944664c60227f1f94f8d7646127acded283b718ee07c9f9e1c37551ba",
-      "sha256": "b59cd453ec9ff484e68d1209df8d6cc70a20de55079eaf7f70b1d716c0baaf0f"
+      "sha256": "a2a9e8d61e37df1f26f66472a8d3f0db3a276839f11f1dc5f715b15838ef9e09"
     },
     {
       "path": "tools/endpoint-probe/Native-Send.py",
       "sourcePath": "tools/endpoint-probe/Native-Send.py",
       "sourceSha256": "b7a1136771cfa70e05c1bf1dac7f02b7f878d029c295d2e838052b06cac6c697",
       "sha256": "bdb0dc19f47228541d78888a54f63f06ecf22cd144aadd4274f97b6bc3ee79a6"
-    },
-    {
-      "path": "tools/endpoint-probe/Packet-Descriptor.py",
-      "sourcePath": "tools/endpoint-probe/Packet-Descriptor.py",
-      "sourceSha256": "55c7c53a838f8445d3a5159cbeb044de13bb6400e1b365375bf55e2287120dbd",
-      "sha256": "d66a50f9023022b1839dc30a7985d4af863f78248132ba868a50f4666484cc87"
     },
     {
       "path": "tools/endpoint-probe/Read-WasapiTrace.cpp",
@@ -6346,18 +6334,6 @@
       "sourcePath": "tools/endpoint-probe/Set-RenderEndpointEnabled.c",
       "sourceSha256": "bcce7a74060fc51cab53eb564d0715ed6deb0e56e4504dbfe093d44b357b96c0",
       "sha256": "bcce7a74060fc51cab53eb564d0715ed6deb0e56e4504dbfe093d44b357b96c0"
-    },
-    {
-      "path": "tools/endpoint-probe/Stage-Timing.py",
-      "sourcePath": "tools/endpoint-probe/Stage-Timing.py",
-      "sourceSha256": "ce6eaf44586a172d8ffff7a3fc37542e691f27c2507fb81c322a464b59db8e50",
-      "sha256": "f64790241b7d2bca9d4e4525a9014391dcdf38b51414e7b191b377c9cbc2ee4e"
-    },
-    {
-      "path": "tools/endpoint-probe/Tail-Trace.py",
-      "sourcePath": "tools/endpoint-probe/Tail-Trace.py",
-      "sourceSha256": "6696c4a1a91f3dd1785ec048da328900ba68827a405bbd0f35fe243c6ec5b1f1",
-      "sha256": "9bacbcdf26a28ee0b44c1f2bb12ed2610f3f66670547e06c81499918762e5a1f"
     },
     {
       "path": "tools/endpoint-probe/Test-MultiStream.py",

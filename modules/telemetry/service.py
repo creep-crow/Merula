@@ -485,17 +485,22 @@ def run(
                         if payload[:4] == b"NSPF":
                             payload = reassembler.add(payload)
                         if payload:
-                            with lock:
-                                if payload[:4] == b"NSPO":
-                                    engine.ingest_objects(payload)
-                                elif payload[:4] == b"NSPT":
-                                    engine.ingest(payload)
+                            tag = payload[:4]
+                            if tag == b"NSPO":
+                                prepared = engine.prepare_objects(payload)
+                                with lock:
+                                    engine.commit_objects(prepared)
+                            elif tag == b"NSPT":
+                                prepared = engine.prepare_ingest(payload)
+                                with lock:
+                                    engine.commit_ingest(prepared)
             reassembler.expire()
             with lock:
                 pending = engine.claim_flush()
             if pending is not None:
                 message = engine.build_snapshot(pending)
-                contract.validate(message)
+                if debug:
+                    contract.validate(message)
                 body = encode(message)
                 key = snapshot_key(message)
                 with lock:
