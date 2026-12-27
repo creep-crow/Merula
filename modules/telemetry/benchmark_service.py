@@ -2,7 +2,6 @@
 """Paced whole-service A/B on random ports, isolated from the user's frontend."""
 
 import argparse
-import base64
 import ctypes as C
 import json
 import os
@@ -13,6 +12,13 @@ import subprocess
 import sys
 import threading
 import time
+
+from ws_test_client import (
+    build_upgrade_request,
+    mask_frame,
+    read_frame,
+    read_upgrade_response,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -123,17 +129,8 @@ def main():
         errors = []
         finished = threading.Event()
         try:
-            key = base64.b64encode(os.urandom(16)).decode()
-            sock.sendall(
-                (
-                    f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8865\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
-                ).encode()
-            )
-            response = b""
-            while not response.endswith(b"\r\n\r\n"):
-                response += sock.recv(1)
-            if b" 101 " not in response:
-                raise RuntimeError(response)
+            sock.sendall(build_upgrade_request(port))
+            read_upgrade_response(sock, error_cls=RuntimeError)
             body = json.dumps(
                 dict(
                     schemaVersion="0.3.0",
@@ -144,32 +141,13 @@ def main():
                     bands=["all"],
                 )
             ).encode()
-            mask = b"abcd"
-            sock.sendall(
-                b"\x81\xfe"
-                + struct.pack("!H", len(body))
-                + mask
-                + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-            )
-
-            def exact(n):
-                result = b""
-                while len(result) < n:
-                    chunk = sock.recv(n - len(result))
-                    if not chunk:
-                        raise OSError("WebSocket closed")
-                    result += chunk
-                return result
+            sock.sendall(mask_frame(1, body))
 
             def read_messages():
                 try:
                     while not finished.is_set():
-                        opcode, size = exact(2)
-                        if size == 126:
-                            size = struct.unpack("!H", exact(2))[0]
-                        elif size == 127:
-                            size = struct.unpack("!Q", exact(8))[0]
-                        message = json.loads(exact(size))
+                        _, payload = read_frame(sock, error_cls=OSError)
+                        message = json.loads(payload)
                         if message["messageType"] == "snapshot":
                             messages.append(
                                 (
