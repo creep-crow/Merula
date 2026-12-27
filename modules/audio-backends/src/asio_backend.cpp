@@ -58,6 +58,7 @@ public:
     std::wstring name;
     Driver(const std::wstring& id) {
 #ifdef SPATIAL_AUDIO_ASIO_TESTING
+        (void)id;
         api.Attach(MakeTestAsioDriver());
         name = L"Deterministic ASIO test driver";
 #else

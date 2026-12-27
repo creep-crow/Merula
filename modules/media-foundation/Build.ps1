@@ -13,6 +13,7 @@ $root=(Resolve-Path "$PSScriptRoot/../..").Path
 Push-Location $root
 try {
  $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang.exe','clang++.exe','libunwind.dll'
+ $warningFlags=& "$root/tools/Get-NativeWarningFlags.ps1"
  $rust=(Resolve-Path -LiteralPath $RustBin).Path
  $env:CARGO_HOME=(Resolve-Path -LiteralPath $CargoHome).Path
  $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDirectory)
@@ -27,32 +28,41 @@ try {
  New-Item -ItemType Directory -Force $out | Out-Null
  Copy-Item -LiteralPath "$decoder/$RustTarget/release/nsp_mf_decoder.dll" -Destination $out
  Copy-Item "$llvm/libunwind.dll" $out
- & "$llvm/clang++.exe" -std=c++20 -shared -O2 -static-libstdc++ -static-libgcc -Wno-dll-attribute-on-redeclaration modules/media-foundation/src/mft.cpp -o "$out/NspDolbyMft.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
+ & "$llvm/clang++.exe" -std=c++20 -shared -O2 @warningFlags -static-libstdc++ -static-libgcc -Wno-dll-attribute-on-redeclaration modules/media-foundation/src/mft.cpp -o "$out/NspDolbyMft.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
  if($LASTEXITCODE){throw 'MFT build failed'}
  $mh=(Resolve-Path -LiteralPath $MinHookDirectory).Path
  if((git -C $mh rev-parse HEAD) -ne 'c3fcafdc10146beb5919319d0683e44e3c30d537'){throw 'MinHook revision mismatch'}
- & "$llvm/clang++.exe" -std=c++20 -shared -O2 -static-libstdc++ -static-libgcc -Wno-deprecated -I "$mh/include" modules/media-foundation/src/route.cpp "$mh/src/hook.c" "$mh/src/buffer.c" "$mh/src/trampoline.c" "$mh/src/hde/hde64.c" -o "$out/NspMftRoute.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
+ $mhObjDir=Join-Path $out 'minhook-obj'
+ New-Item -ItemType Directory -Force $mhObjDir | Out-Null
+ $mhObjs=@()
+ foreach($src in @('hook.c','buffer.c','trampoline.c','hde/hde64.c')){
+  $obj=Join-Path $mhObjDir (([IO.Path]::GetFileNameWithoutExtension($src))+'.o')
+  & "$llvm/clang.exe" -O2 -I "$mh/include" -c "$mh/src/$src" -o $obj
+  if($LASTEXITCODE){throw "MinHook object build failed: $src"}
+  $mhObjs+=$obj
+ }
+ & "$llvm/clang++.exe" -std=c++20 -shared -O2 @warningFlags -static-libstdc++ -static-libgcc -Wno-deprecated -isystem "$mh/include" modules/media-foundation/src/route.cpp @mhObjs -o "$out/NspMftRoute.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
  if($LASTEXITCODE){throw 'Route DLL build failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/MerulaMftRouteControl.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/MerulaMftRouteControl.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
  if($LASTEXITCODE){throw 'Route controller build failed'}
  if($Tests){
-  & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/test_host.cpp -o "$out/NspMftTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/test_host.cpp -o "$out/NspMftTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
   if($LASTEXITCODE){throw 'MFT test host build failed'}
-  & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/spatial_test.cpp -o "$out/NspSpatialTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/spatial_test.cpp -o "$out/NspSpatialTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
   if($LASTEXITCODE){throw 'Spatial test host build failed'}
-  & "$llvm/clang++.exe" -std=c++20 -O2 -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/mixer_test.cpp -o "$out/NspMixerTest.exe" -lole32
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/mixer_test.cpp -o "$out/NspMixerTest.exe" -lole32
   if($LASTEXITCODE){throw 'Mixer regression host build failed'}
   & "$out/NspMixerTest.exe"
   if($LASTEXITCODE){throw 'Mixer regression tests failed'}
-  & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/queue_test.cpp -o "$out/NspQueueTest.exe" -lmf -lmfplat -lmfuuid -lole32 -lavrt
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -static-libstdc++ -static-libgcc modules/media-foundation/src/queue_test.cpp -o "$out/NspQueueTest.exe" -lmf -lmfplat -lmfuuid -lole32 -lavrt
   if($LASTEXITCODE){throw 'Queue ownership regression host build failed'}
   & "$out/NspQueueTest.exe"
   if($LASTEXITCODE){throw 'Queue ownership regression tests failed'}
-  & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/recovery_test.cpp -o "$out/NspRecoveryTest.exe" -lmf -lmfplat -lmfuuid -lole32 -luuid -lavrt
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -static-libstdc++ -static-libgcc modules/media-foundation/src/recovery_test.cpp -o "$out/NspRecoveryTest.exe" -lmf -lmfplat -lmfuuid -lole32 -luuid -lavrt
   if($LASTEXITCODE){throw 'Recovery regression host build failed'}
   & "$out/NspRecoveryTest.exe"
   if($LASTEXITCODE){throw 'Recovery regression tests failed'}
-  & "$llvm/clang++.exe" -std=c++20 -O2 -static-libstdc++ -static-libgcc modules/media-foundation/src/staging_security_test.cpp -o "$out/NspStagingSecurityTest.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -static-libstdc++ -static-libgcc modules/media-foundation/src/staging_security_test.cpp -o "$out/NspStagingSecurityTest.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
   if($LASTEXITCODE){throw 'Staging security regression host build failed'}
   & "$out/NspStagingSecurityTest.exe"
   if($LASTEXITCODE){throw 'Staging security regression tests failed'}
