@@ -72,7 +72,10 @@ const Telemetry = struct {
         while (c.GetTickCount64() < deadline) {
             const connection = listener.accept() catch |err| {
                 if (err != error.WouldBlock) return err;
-                if (try u.done(&process) != null) return error.TelemetryExited;
+                if (try u.done(&process)) |exit_code| {
+                    std.debug.print("Telemetry child exited early (exit_code=0x{x} / {d})\n", .{ exit_code, exit_code });
+                    return error.TelemetryExited;
+                }
                 c.Sleep(10);
                 continue;
             };
@@ -1606,9 +1609,9 @@ fn lockRootForElevatedTelemetryTest(root_dir: []const u8, observed_dir: []const 
     defer a.free(modules_dir);
     for ([_][]const []const u8{
         &.{ "C:\\Windows\\System32\\icacls.exe", root_dir, "/setowner", "*S-1-5-32-544", "/T", "/Q" },
-        &.{ "C:\\Windows\\System32\\icacls.exe", root_dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", "/Q" },
+        &.{ "C:\\Windows\\System32\\icacls.exe", root_dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", "*S-1-5-11:(OI)(CI)RX", "/Q" },
         &.{ "C:\\Windows\\System32\\icacls.exe", modules_dir, "/reset", "/T", "/Q" },
-        &.{ "C:\\Windows\\System32\\icacls.exe", observed_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" },
+        &.{ "C:\\Windows\\System32\\icacls.exe", observed_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "*S-1-5-11:(OI)(CI)M", "/Q" },
     }) |cmd| {
         const out = try runToolForHostTest(cmd);
         a.free(out);

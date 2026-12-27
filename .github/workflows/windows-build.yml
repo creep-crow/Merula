@@ -56,7 +56,7 @@ jobs:
           New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
           & icacls.exe $dstDir /setowner '*S-1-5-32-544' /Q
           if ($LASTEXITCODE) { throw 'Failed to set owner on staged CI Python root' }
-          & icacls.exe $dstDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q
+          & icacls.exe $dstDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-5-11:(OI)(CI)RX' /Q
           if ($LASTEXITCODE) { throw 'Failed to lock ACL on staged CI Python root' }
           & robocopy $srcDir $dstDir /E /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "Failed to stage CI Python runtime (robocopy exit $LASTEXITCODE)" }

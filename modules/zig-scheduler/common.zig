@@ -291,6 +291,35 @@ fn createDeElevatedToken() !c.HANDLE {
         @as(u32, @sizeOf(c.TOKEN_MANDATORY_LABEL)) + c.GetLengthSid(medium_sid),
     ) == 0) return error.DeElevationUnavailable;
 
+    // On non-split elevated tokens (e.g. CI runneradmin or built-in Administrator),
+    // TokenOwner is BUILTIN\Administrators and TokenDefaultDacl only grants
+    // Administrators and SYSTEM. Once BUILTIN\Administrators is marked deny-only,
+    // reset TokenOwner to TokenUser and grant TokenUser + SYSTEM in TokenDefaultDacl
+    // so the Medium-IL child can access its own kernel objects and sockets.
+    var user_buf: [256]u8 align(@alignOf(c.TOKEN_USER)) = undefined;
+    var user_len: u32 = 0;
+    if (c.GetTokenInformation(restricted, c.TokenUser, &user_buf, @intCast(user_buf.len), &user_len) != 0) {
+        const token_user: *const c.TOKEN_USER = @ptrCast(&user_buf);
+        if (token_user.User.Sid != null) {
+            var owner = c.TOKEN_OWNER{ .Owner = token_user.User.Sid };
+            _ = c.SetTokenInformation(restricted, c.TokenOwner, &owner, @sizeOf(c.TOKEN_OWNER));
+
+            var system_sid: c.PSID = null;
+            if (c.AllocateAndInitializeSid(&nt_authority, 1, 18, 0, 0, 0, 0, 0, 0, 0, &system_sid) != 0 and system_sid != null) {
+                defer _ = c.FreeSid(system_sid);
+                var acl_buf: [512]u8 align(@alignOf(c.ACL)) = undefined;
+                const dacl: c.PACL = @ptrCast(&acl_buf);
+                if (c.InitializeAcl(dacl, @intCast(acl_buf.len), c.ACL_REVISION) != 0 and
+                    c.AddAccessAllowedAce(dacl, c.ACL_REVISION, c.GENERIC_ALL, token_user.User.Sid) != 0 and
+                    c.AddAccessAllowedAce(dacl, c.ACL_REVISION, c.GENERIC_ALL, system_sid) != 0)
+                {
+                    var default_dacl = c.TOKEN_DEFAULT_DACL{ .DefaultDacl = dacl };
+                    _ = c.SetTokenInformation(restricted, c.TokenDefaultDacl, &default_dacl, @sizeOf(c.TOKEN_DEFAULT_DACL));
+                }
+            }
+        }
+    }
+
     return restricted;
 }
 fn spawnLogWithRestrictedToken(token: c.HANDLE, args: []const []const u8, log: ?[]const u8) !Process {

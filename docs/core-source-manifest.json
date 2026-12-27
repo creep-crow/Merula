@@ -18,13 +18,13 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "e1629dfdb472538f7c19debe8e28a6bb3ad7ccc479471d4a25f18f5b485b5126",
+      "sha256": "ad8695599e84a21677d54f7bbf523e07a985888b9aa61a89a9e6045c31a577a1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "97a241edefc0d1bc62cb824999789e62fe9fe88e03085a92a576e91b777815cb",
+      "sha256": "e3d27db91b8fe9c4de609149472b3b38b63f8a3fa8f1bc129c3c4d7df6156216",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5691,7 +5691,7 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "cd9d39a2c1ebf467eec54e1189849383ca2ecd0d217d503f603a53258cd94759"
+      "sha256": "8a3c24df790d6d666e95fe50d3c3b3d28f05978477fdd851d1d659d79c2219fb"
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -5746,7 +5746,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "be6ef8a4973a78395f4b47718d47afa95b80fcf14625e0e7b360408c0518a02d"
+      "sha256": "b27413e2e83ef7e2cfa6052556ec7a4bdc6b8d240702953b4f15e7e6fc012c57"
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
