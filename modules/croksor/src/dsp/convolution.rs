@@ -656,12 +656,14 @@ pub fn parse_wav_bytes(bytes: &[u8]) -> Result<WavImpulse, ConvolutionError> {
 
 /// Reads and validates a 48 kHz WAV impulse response from disk on the control thread.
 pub fn load_wav_file(path: &Path) -> Result<WavImpulse, ConvolutionError> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        ConvolutionError::new(
-            ERR_FILE_IO,
-            format!("Failed to read WAV file '{}': {e}", path.display()),
-        )
-    })?;
+    let bytes = std::fs::File::open(path)
+        .and_then(nsp_binaural::profile_file::read_bounded)
+        .map_err(|e| {
+            ConvolutionError::new(
+                ERR_FILE_IO,
+                format!("Failed to read WAV file '{}': {e}", path.display()),
+            )
+        })?;
     parse_wav_bytes(&bytes)
 }
 
@@ -1390,7 +1392,16 @@ impl ConvolutionLiveControl {
 
     /// Control thread only: publishes a new `ConvolverBank` (or `None` to disable) to the audio thread.
     pub fn publish(&self, bank: Option<Box<ConvolverBank>>) -> Result<(), ConvolutionError> {
-        if let Some(ref b) = bank
+        self.validate_update(bank.as_deref())?;
+        self.publish_prepared(bank);
+        Ok(())
+    }
+
+    pub(crate) fn validate_update(
+        &self,
+        bank: Option<&ConvolverBank>,
+    ) -> Result<(), ConvolutionError> {
+        if let Some(b) = bank
             && b.channels() != self.channels
         {
             return Err(ConvolutionError::new(
@@ -1402,6 +1413,11 @@ impl ConvolutionLiveControl {
                 ),
             ));
         }
+        Ok(())
+    }
+
+    /// The control thread has already checked the channel count during preparation.
+    pub(crate) fn publish_prepared(&self, bank: Option<Box<ConvolverBank>>) {
         let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.reclaim_retired();
         let next_ptr = match bank {
@@ -1415,7 +1431,6 @@ impl ConvolutionLiveControl {
                 drop(Box::from_raw(prev));
             }
         }
-        Ok(())
     }
 
     /// Audio thread only (wait-free, zero allocations, zero drops):
@@ -1567,6 +1582,26 @@ mod tests {
             }
         }
         y.into_iter().map(|v| v as f32).collect()
+    }
+
+    #[test]
+    fn output_wav_retains_legacy_names_but_rejects_oversize_before_parsing() {
+        let path = std::env::temp_dir().join(format!("merula-output-{}.ir", std::process::id()));
+        let impulse = vec![vec![0.25_f32, -0.125]];
+        std::fs::write(
+            &path,
+            encode_wav(48_000, &impulse, WAVE_FORMAT_IEEE_FLOAT, 32, false),
+        )
+        .unwrap();
+        assert_eq!(load_wav_file(&path).unwrap().channels, impulse);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(nsp_binaural::profile_file::MAX_PROFILE_BYTES + 1)
+            .unwrap();
+        let error = load_wav_file(&path).unwrap_err();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(error.code, ERR_FILE_IO);
+        assert!(error.message.contains("128 MiB"));
     }
 
     #[test]
