@@ -1,5 +1,5 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -15,6 +15,7 @@ function writeStoredUnit(key,value){
 let gainUnit=readStoredUnit(GAIN_UNIT_STORAGE_KEY,['db','linear'],'db');
 let delayUnit=readStoredUnit(DELAY_UNIT_STORAGE_KEY,['ms','frames'],'ms');
 let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
+let rendererDrafts={};
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
@@ -48,6 +49,15 @@ const errorGuidance={
  UnknownField:{field:null,key:'config.err.UnknownField'},
  AoipRequires48000:{field:'sampleRate',key:'config.err.AoipRequires48000'},
  WasapiRequiresLsac48000:{field:'sampleRate',key:'config.err.WasapiRequiresLsac48000'},
+ InvalidBinauralConfig:{field:'binaural.mode',key:'config.err.InvalidBinauralConfig'},
+ BinauralBrirRequired:{field:'binaural.brirFile',key:'config.err.BinauralBrirRequired'},
+ BinauralConflictsWithLsac:{field:'lsac.enabled',key:'config.err.BinauralConflictsWithLsac'},
+ BinauralRequiresStereo48000:{field:'sampleRate',key:'config.err.BinauralRequiresStereo48000'},
+ BinauralRequiresStereoDsp:{field:'outputProcessing',key:'config.err.BinauralRequiresStereoDsp'},
+ ExternalTrackerUnavailable:{field:'binaural.headTracking.enabled',key:'config.err.ExternalTrackerUnavailable'},
+ InvalidLoudnessProfile:{field:'outputProcessing.loudness',key:'config.err.InvalidLoudnessProfile'},
+ LoudnessRequiresWasapi:{field:'outputProcessing.loudness',key:'config.err.LoudnessRequiresWasapi'},
+ BinauralReloadUnavailable:{key:'config.err.BinauralReloadUnavailable'},
  InvalidWasapiPeriod:{field:'wasapi.periodFrames',key:'config.err.InvalidWasapiPeriod'},
  InvalidWasapiMode:{field:'wasapi.mode',key:'config.err.InvalidWasapiMode'},
  InvalidWasapiEndpoint:{field:'wasapi.endpointId',key:'config.err.InvalidWasapiEndpoint'},
@@ -109,6 +119,10 @@ const errorGuidance={
  InvalidTestSignalLevel:{field:null,key:'config.err.InvalidTestSignalLevel'}
 };
 function shortRev(rev){return rev?String(rev).slice(0,8):'';}
+function reloadErrorText(code){
+ const key=errorGuidance[code]?.key;
+ return key?t(key):code;
+}
 function clearPendingUndo(){
  if(!pendingUndo)return;
  pendingUndo=null;
@@ -371,7 +385,7 @@ function activeTestChannelSilenceReason(){
  if(soloChannels.size>0)return soloChannels.has(ch)?null:'solo';
  const activeCfg=activePlaybackBaseline??working;
  if(!activeCfg)return null;
- const prefix=activeCfg.outputBackend==='wasapi'?'lsac':'outputProcessing';
+ const prefix=activeCfg.lsac?.enabled?'lsac':'outputProcessing';
  return Boolean(getPath(activeCfg,`${prefix}.mute.${ch}`))?'mute':null;
 }
 function updateTestSignalUi(){
@@ -765,14 +779,16 @@ function applyValidationError(detail,options={}){
  clearFieldErrors();
  const code=detail?.code??detail?.message??'InvalidConfig';
  const guide=errorGuidance[code];
- const baseText=guide?t(guide.key):(detail?.message||code);
- const expectedText=detail?.expected?t('config.error.expectedSuffix',{expected:detail.expected}):'';
  const targetPath=detail?.field??guide?.field??null;
- const eqInfo=parseEqFieldPath(targetPath);
+ const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?'.wav':null;
+ const baseText=code==='InvalidDesktopPlaybackPath'&&suffix?t('config.err.binauralPath',{suffix}):guide?t(guide.key):(detail?.message||code);
+ const expectedText=detail?.expected?t('config.error.expectedSuffix',{expected:detail.expected}):'';
+ const eqInfo=code==='BinauralRequiresStereoDsp'?null:parseEqFieldPath(targetPath);
  const eqText=eqInfo?formatEqValidationMessage({...detail,code,field:targetPath},baseText):null;
  const fullText=eqText??(guide?baseText+(detail?.expected&&!baseText.includes(detail.expected)?expectedText:''):baseText+expectedText);
  message(fullText,true,options);
- if(code==='InvalidJson'||code==='SyntaxError'||code==='UnknownField'){
+ const jsonOnly=code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
+ if(code==='InvalidJson'||code==='SyntaxError'||code==='UnknownField'||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
   $('rawConfig')?.focus?.();
@@ -842,7 +858,7 @@ function renderRuntimeSummary(state){
  const fsaLabel=t(fsa?.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown');
  const modeLabel=formatBackendLabel(activePlayback?.outputBackend);
  const layoutId=activePlayback?.outputLayout;
- const layoutLabel=layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'—';
+ const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'—';
  const rateVal=activePlayback?.sampleRate;
  const rateLabel=Number.isFinite(Number(rateVal))&&Number(rateVal)>0?`${Number(rateVal).toLocaleString('en-US')} Hz`:'—';
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'—';
@@ -889,11 +905,11 @@ function updateSyncStatus(){
    if(sessionEl){
     sessionEl.dataset.state='drift';
     sessionEl.textContent=activeSessionRevision
-     ?t('config.sync.errorWithActive',{active:shortRev(activeSessionRevision),error:dspReloadError})
-     :t('config.sync.error',{error:dspReloadError});
+     ?t('config.sync.errorWithActive',{active:shortRev(activeSessionRevision),error:reloadErrorText(dspReloadError)})
+     :t('config.sync.error',{error:reloadErrorText(dspReloadError)});
    }
    if(revisionEl&&loaded){
-    revisionEl.textContent=t('config.sync.fileError',{file:loaded.revision,error:dspReloadError});
+    revisionEl.textContent=t('config.sync.fileError',{file:loaded.revision,error:reloadErrorText(dspReloadError)});
    }
   }else if(sessionRunning&&activeSessionRevision){
    const synced=Boolean(loaded?.revision&&activeSessionRevision===loaded.revision);
@@ -1163,6 +1179,7 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
    return;
   }
   working=prepare(result.config,'playback');dirty=false;rawDirty=false;editGeneration++;
+  if(reloadPresetName)rendererDrafts={};
   $('fileInfo').textContent=t('config.file.existing',{path:result.path});
   $('rawConfig').value=JSON.stringify(result.config,null,2);
   syncUi();
@@ -1181,7 +1198,7 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
   }else if(result.dspReloadError){
    $('dirtyState').dataset.tone='warn';
    announceStatus($('dirtyState'),'config.dirty.liveFailed');
-   message(t(messages.liveFailed,{error:result.dspReloadError}),true,{scope:feedbackScope,tone:'error'});
+   message(t(messages.liveFailed,{error:reloadErrorText(result.dspReloadError)}),true,{scope:feedbackScope,tone:'error'});
   }else{
    $('dirtyState').dataset.tone='saved';
    announceStatus($('dirtyState'),'config.dirty.savedNextSession');
@@ -1355,6 +1372,8 @@ function updateUnitReadout(binding){
 }
 function syncUnitInputsFromWorking(){
  if(!working)return;
+ const sampleRate=findInput('sampleRate');
+ if(sampleRate)sampleRate.disabled=working.renderer==='binaural'&&working.sampleRate===DSP_SAMPLE_RATE;
  for(const binding of unitFieldBindings){
   const raw=getPath(working,binding.input.dataset.path);
   if(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw))){
@@ -1497,7 +1516,17 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
   try{
    let next=collect({preserveInactive:true});
    const backendChanged=path==='outputBackend'&&next.outputBackend!==working.outputBackend;
-   if(backendChanged&&next.outputBackend==='wasapi'){
+   if(path==='renderer')next=switchRenderer(next,working,rendererDrafts);
+   if(backendChanged&&next.renderer==='binaural'){
+    if(next.outputBackend==='wasapi'){
+     next.wasapi??={dllPath:'',endpointId:''};
+     if(rendererDrafts.loudness)next.outputProcessing.loudness=rendererDrafts.loudness;
+    }else if(working.outputBackend==='wasapi'){
+     rendererDrafts.loudness=next.outputProcessing.loudness;
+     delete next.outputProcessing.loudness;
+    }
+    if(next.outputBackend==='aoip'){next.renderer='roar';next=switchRenderer(next,working,rendererDrafts);}
+   }else if(backendChanged&&next.outputBackend==='wasapi'){
     if(working.outputLayout&&working.outputLayout!=='7.1.4'&&outputLayouts.some(p=>p.id===working.outputLayout))next.preservedOutputLayout=working.outputLayout;
     else delete next.preservedOutputLayout;
     next.outputLayout='7.1.4';next.lsac??={filterFile:''};next.lsac.enabled=true;
@@ -1515,14 +1544,14 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
     if(next.lsac)next.lsac.enabled=false;
    }
    if(path==='outputLayout'){delete next.preservedOutputLayout;next=migrateLayout(next,working.outputLayout,next.outputLayout);}
-   if(backendChanged||path==='outputLayout'){
+   if(backendChanged||path==='renderer'||path==='outputLayout'){
     const hadSolo=soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0);
     soloChannels.clear();
     if(hadSolo&&sessionRunning)void scheduleSoloSync();
    }
    if(backendChanged||path==='renderer'||path==='sourcePolicy'||path==='outputLayout')updateSourceSelection(next,backendChanged);
    working=prepare(next,id);render();markDirty();
-  }catch(error){message(error.message,true);}
+  }catch(error){input.value=getPath(working,path);applyValidationError(error);}
  });
  row.append(input);
  if(unitKind){
@@ -1624,8 +1653,8 @@ function clearPendingPlaybackBaseline(){
 }
 function preserveNonSoloMute(targetConfig,sourceConfig){
  if(!targetConfig||!sourceConfig)return;
- const useLsac=Boolean(targetConfig.outputBackend==='wasapi'||targetConfig.lsac?.enabled);
- const srcUseLsac=Boolean(sourceConfig.outputBackend==='wasapi'||sourceConfig.lsac?.enabled);
+ const useLsac=Boolean(targetConfig.lsac?.enabled);
+ const srcUseLsac=Boolean(sourceConfig.lsac?.enabled);
  if(useLsac!==srcUseLsac)return;
  if(useLsac){
   if(Array.isArray(sourceConfig.lsac?.mute)&&targetConfig.lsac){
@@ -1753,7 +1782,7 @@ async function drainSoloSync(){
      dspReloadError=applied.dspReloadError;
      updateSyncStatus();
      if(id==='playback'&&!isTransition&&writeGeneration===startWriteGen){
-      message(t('config.result.liveFailed',{error:applied.dspReloadError}),true);
+      message(t('config.result.liveFailed',{error:reloadErrorText(applied.dspReloadError)}),true);
      }
      if(setsEqual(soloChannels,targetSolo)){
       replaceSet(soloChannels,confirmedSoloChannels);
@@ -2098,15 +2127,42 @@ function render(){
   if(wasapiPeriod.value==='')wasapiPeriod.value='480';
   const updateWasapiPeriod=()=>{wasapiPeriod.disabled=wasapiMode.value!=='exclusive';};
   wasapiMode.addEventListener('change',updateWasapiPeriod);updateWasapiPeriod();
-  field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
+  if(working.renderer!=='binaural')field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
  }
- field(body,'sampleRate',t('config.field.sampleRate'));
- field(body,'renderer',t('config.field.renderer'),'text',['roar','lira'],t('config.note.renderer'));
+ const headphones=working.renderer==='binaural';
+ const sampleRate=field(body,'sampleRate',t('config.field.sampleRate'),'number',null,headphones?t('config.binaural.rate'):'');
+ // Keep invalid imported values editable so they can be repaired.
+ sampleRate.disabled=headphones&&working.sampleRate===DSP_SAMPLE_RATE;
+ field(body,'renderer',t('config.field.renderer'),'text',['roar','lira',{value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}],t('config.note.renderer'));
 
+ if(working.renderer==='binaural'){
+  body=group(t('config.binaural.title'),true);
+  field(body,'binaural.mode',t('config.binaural.mode'),'text',[
+   {value:'crossfeed',label:t('config.binaural.crossfeed')},
+   {value:'hybrid',label:t('config.binaural.hybrid')},
+   {value:'brir',label:t('config.binaural.brir')}
+  ],t('config.binaural.note'));
+  field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
+  const depth=field(body,'binaural.externalization',t('config.binaural.depth'));
+  depth.min='0';depth.max='1';depth.step='0.01';
+  field(body,'binaural.headRadiusMm',t('config.binaural.radius'));
+  field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+  field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
+  field(body,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
+  field(body,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
+  field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
+  field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
+  field(body,'binaural.crossfeed.lowpassHz',t('config.binaural.lowpass'));
+  field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
+  body=group(t('config.binaural.profiles'));
+  field(body,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
+  field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+ }else{
  // 2. Essential: Speaker Layout (without unimplemented 6DoF placeholder)
  body=group(t('config.group.speakerLayout'));
  field(body,'outputLayout',t('config.field.outputLayout'),'text',outputLayouts.map(p=>({value:p.id,label:t('config.runtime.layoutValue',{layout:p.id,count:p.channels.length}),disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),t(working.outputBackend==='wasapi'?'config.note.outputLayoutWasapi':'config.note.outputLayoutDefault'));
 
+ }
  // 3. Essential: Master Volume & Limiter (Live Apply)
  body=group(t('config.group.masterLimiter'),true);
  const masterUnitBar=document.createElement('div');
@@ -2126,14 +2182,14 @@ function render(){
  // 3b. Essential: Parametric EQ (Live Apply)
  renderParametricEq(channelLabels);
 
- // 3c. Multichannel FIR Convolution (ASIO / AoIP only; isolated from WASAPI LSAC)
- if(working.outputBackend!=='wasapi'){
+ // LSAC owns its own filter bank.
+ if(!working.lsac?.enabled){
   renderConvolution(channelLabels);
  }
 
  // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
  const calibrationPanel=disclosure('calibration',t('config.group.calibration',{count:channelLabels.length}),true);
- const calibrationPrefix=working.outputBackend==='wasapi'?'lsac':'outputProcessing';
+ const calibrationPrefix=working.lsac?.enabled?'lsac':'outputProcessing';
  const calUnitBar=document.createElement('div');
  calUnitBar.className='unit-toolbar calibration-toolbar';
  const calUnitLeft=document.createElement('div');
@@ -2302,7 +2358,7 @@ function render(){
   const route=group(t('config.group.routing'),false,routingPanel);
   field(route,'channelOrder',t('config.field.channelOrder'),'text',[
    {value:'olr',label:t('config.option.orderStandard')},
-   {value:'dvs-speakers',label:t('config.option.orderDvs'),disabled:working.outputLayout!=='7.1.4'},
+   {value:'dvs-speakers',label:t('config.option.orderDvs'),disabled:working.renderer==='binaural'||working.outputLayout!=='7.1.4'},
    {value:'custom',label:t('config.option.orderCustom')}
   ],t('config.note.channelOrder'));
   routePreview=document.createElement('p');routePreview.className='route-preview';routePreview.dataset.routePreview='true';routePreview.setAttribute('aria-live','polite');route.parentElement.append(routePreview);
@@ -2376,7 +2432,7 @@ function render(){
  }
  pcmEnabled.addEventListener('change',updatePcmFields);updatePcmFields();
 
- if(working.outputLayout==='7.1.4'&&working.renderer==='roar'){
+ if(working.outputLayout==='7.1.4'&&['roar','binaural'].includes(working.renderer)){
   body=group(t('config.group.pcmUpmix'),false,advancedPanel);
   const upmixEnabled=field(body,'wasapiUpmix.enabled',t('config.field.upmixEnabled'),'checkbox',null,t('config.note.upmixEnabled'));
   const upmixPaths=[
@@ -2412,7 +2468,7 @@ function render(){
   field(body,'lsac.virtualBass.highpassHz',t('config.field.virtualBassHighpass'),'number',null,t('config.note.virtualBassHighpass'));
  }
 
- if(working.renderer!=='lira'){
+ if(working.renderer==='roar'){
   working.positionMapping??={mode:'scaled',reference:1};
   body=group(t('config.group.positionMapping'),false,advancedPanel);
   field(body,'positionMapping.mode',t('config.field.posMode'),'text',['scaled','direction']);
@@ -3928,7 +3984,7 @@ function renderParametricEq(channelLabels){
    }
    const willSwitchScope=parsed.hasChannelDirectives&&touchedScopes.length>0&&!touchedScopes.includes(eqScope);
    if(willSwitchScope&&!validateActiveEqBandFields())return;
-   const willModifyConv=convFileCount>0&&working.outputBackend!=='wasapi';
+   const willModifyConv=convFileCount>0&&!working.lsac?.enabled;
    const eqSnapshot=captureEqSnapshot(willModifyConv);
    let scopeSummary=scopeDisplayLabel(eqScope);
    if(importedCount>0||parsed.preampDb!==null){
@@ -3957,7 +4013,7 @@ function renderParametricEq(channelLabels){
      else state.channelBands[eqScope]=parsed.bands;
     }
    }
-   if(convFileCount>0&&working.outputBackend!=='wasapi'){
+   if(convFileCount>0&&!working.lsac?.enabled){
     working.outputProcessing??={};
     working.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
     const conv=working.outputProcessing.convolution;
@@ -4202,7 +4258,7 @@ function updateRoutePreview(){
  if(!routePreview)return;
  try{
   const value=collect();
-  const channelLabels=layoutFor(value.outputLayout).channels;
+  const channelLabels=deviceChannels(value);
   const source=value.channelOrder==='custom'?value.routing.sourceChannelIndices:value.channelOrder==='olr'?channelLabels.map((_,i)=>i):orders[value.channelOrder];
   const order=source.map(index=>channelLabels[index]??'?').join(' → ');
   const output=source.map((index,slot)=>t('config.route.outputItem',{channel:channelLabels[index]??'?',number:value.routing.physicalChannels[slot]+1})).join(t('config.route.separator'));
@@ -4294,6 +4350,7 @@ function collect(options){
    }
   }
  }
+ if(id==='playback'&&!options?.preserveInactive)errors.push(...binauralErrors(value));
  if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
   for(const eqErr of validateEqConfig(value.outputProcessing.eq,deviceChannels(value))){
    if(!errors.some(existing=>existing?.field===eqErr.field))errors.push(eqErr);
@@ -4319,7 +4376,7 @@ async function load(next=id){
    syncCalibrationSoloUi();
    await scheduleSoloSync(transitionContext);
   }
-  const value=await api('config/'+next);id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;eqGraphScaleMode='auto';
+  const value=await api('config/'+next);id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;rendererDrafts={};eqGraphScaleMode='auto';
   if(sessionRunning)replaceSet(soloChannels,pendingSoloChannels??confirmedSoloChannels);
   else soloChannels.clear();
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
@@ -4440,9 +4497,9 @@ window.addEventListener('keydown',event=>{
  }
 });
 $('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
-$('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){message(error.message,true);}};
+$('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
-$('fromJson').onclick=()=>{if(!loaded)return;try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
+$('fromJson').onclick=()=>{if(!loaded)return;try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);rendererDrafts={};render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 let pollStarted=false;
 function setHostOfflineStatus(){

@@ -1,7 +1,7 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param(
  [Parameter(Mandatory=$true)][string]$Python,
- [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','MediaFoundationDecoder','PackageRelease')]
+ [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','Binaural','MediaFoundationDecoder','PackageRelease')]
  [string[]]$Suite = @('All')
 )
 $ErrorActionPreference='Stop'
@@ -17,7 +17,7 @@ function Test-ShouldRun([string]$Name) {
 
 Start-Transcript build/ci-logs/contracts.txt
 try {
- $needsCargo = (Test-ShouldRun 'Core') -or (Test-ShouldRun 'LsacAdapter') -or (Test-ShouldRun 'MediaFoundationDecoder')
+ $needsCargo = (Test-ShouldRun 'Core') -or (Test-ShouldRun 'LsacAdapter') -or (Test-ShouldRun 'Binaural') -or (Test-ShouldRun 'MediaFoundationDecoder')
  $needsLlvm = $needsCargo -or (Test-ShouldRun 'Wasapi') -or (Test-ShouldRun 'SincResampler') -or (Test-ShouldRun 'NativeCapture') -or (Test-ShouldRun 'Asio') -or (Test-ShouldRun 'SpatialRenderer') -or (Test-ShouldRun 'FreeSurround')
 
  if (Test-ShouldRun 'Core') {
@@ -58,6 +58,8 @@ try {
   )
   & $cargoBin @croksorTestArgs
   if($LASTEXITCODE){throw 'Croksor Rust unit tests failed'}
+  & $Python tools/ci/Check-BinauralStack.py --dll (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --llvm-bin $llvmPath
+  if($LASTEXITCODE){throw 'Compiled binaural render chain stack check failed'}
   $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
   $principal=[Security.Principal.WindowsPrincipal]::new($identity)
   if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -113,6 +115,21 @@ try {
   )
   & $cargoBin @lsacTestArgs
   if($LASTEXITCODE){throw 'Offline suite failed: LsacAdapter (modules/lsac-adapter/Cargo.toml)'}
+ }
+
+ if (Test-ShouldRun 'Binaural') {
+  Write-Output 'Running offline suite: Binaural'
+  $binauralTestArgs = @(
+   '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
+   '--locked', '--offline',
+   '--target', 'x86_64-pc-windows-gnullvm',
+   '--manifest-path', 'modules/binaural-renderer/Cargo.toml',
+   '--target-dir', (Join-Path $root 'build/ci-test/binaural-renderer')
+  )
+  & $cargoBin @binauralTestArgs
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural (modules/binaural-renderer/Cargo.toml)'}
+  & $cargoBin '+1.97.1-x86_64-pc-windows-gnullvm' test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml --target-dir (Join-Path $root 'build/ci-test/profile-windows')
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural Windows profile access'}
  }
 
  if (Test-ShouldRun 'MediaFoundationDecoder') {

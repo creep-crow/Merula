@@ -11,8 +11,9 @@ repository permissions.
 
 A fast Linux workflow (`.github/workflows/lint.yml`) runs on `ubuntu-latest`
 with commit-pinned actions and read-only permissions to enforce `ruff check`,
-`ruff format --check`, `node --check` on `modules/visualization-frontend/*.js`,
-`tools/Check-MarkdownEncoding.py`, `pre-commit run --all-files`, and
+`ruff format --check`, `node --check` on tracked first-party JS and MJS,
+packaging and Croksor ABI tests, `tools/Check-MarkdownEncoding.py`,
+`pre-commit run --all-files`, and
 `tools/ci/Verify-Candidate.py` without waiting for the Windows build.
 
 The Windows workflow pins its actions by commit and prepares the recorded
@@ -24,6 +25,14 @@ on the first-party Cargo manifests, `zig fmt --check` on
 `modules/zig-scheduler`, and PowerShell syntax checks on first-party `.ps1`
 scripts. Builds then use their prepared offline cache. Local equivalents for
 every CI check are documented in [AGENTS.md](../AGENTS.md).
+
+The Windows build and release jobs use `jsonschema==4.26.0` for the same
+playback fixtures tested by the scheduler. The Binaural suite runs offline
+renderer and profile tests. Core also reads the unstripped x64 Croksor DLL
+with LLVM to check the combined first-party render stack against 16 KiB.
+This static estimate includes the thread wrapper and render worker. It
+excludes OS, runtime and external FFT frames, ingress polling and the separate
+writer. See the [phase evidence](binaural/VALIDATION.md) for measured scope.
 
 The job builds the core product, MFT, PCM, browser backend and WASAPI, then
 FreeSurround 480/240. During `tools/Build-Product.ps1`, it executes the offline

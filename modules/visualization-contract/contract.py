@@ -14,6 +14,14 @@ MAX_INT = 2**53 - 1
 CHANNELS = ["FL", "FR", "C", "LFE", "SL", "SR", "BL", "BR", "TFL", "TFR", "TBL", "TBR"]
 UPMIX_CHANNELS = CHANNELS[:8]
 BED_TYPES = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+# NSPO input objects can carry the full Windows 8.1.4.4 bed, stereo
+# aliases and Merula's five PCM-only identities. Output layout channels
+# retain the legacy mapping above, independently of the input bed.
+INPUT_BED_TYPES = [
+    *BED_TYPES,
+    *(1 << bit for bit in range(13, 20)),
+    *range(0x4D50_0001, 0x4D50_0006),
+]
 _CATALOG = json.loads(
     (ROOT / "contracts/output-layouts.json").read_text(encoding="utf-8")
 )
@@ -139,7 +147,7 @@ OBJECT = obj(
     objectKey=ref("identity"),
     sourceIdent=dict(type="integer", minimum=0, maximum=2**32 - 1),
     kind=enum("dynamic", "static"),
-    staticType=nullable(enum(*BED_TYPES)),
+    staticType=nullable(enum(*INPUT_BED_TYPES)),
     spatial=ref("position"),
     meter=ref("meter"),
     activeDurationUs=UINT,
@@ -153,7 +161,7 @@ OBJECT_V03 = obj(
     spatial=ref("positionV03"),
     meter=ref("meterV03"),
 )
-OBJECT_V03["properties"]["staticType"] = nullable(enum(*BED_TYPES))
+OBJECT_V03["properties"]["staticType"] = nullable(enum(*INPUT_BED_TYPES))
 OBJECT_V03["properties"]["applicationName"] = nullable(ID)
 OBJECT_V03["properties"]["sourceCategory"] = nullable(ID)
 EVENT = obj(
