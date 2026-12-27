@@ -85,9 +85,10 @@ During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
 once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
 `debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
 external-model test) plus a focused default-feature library build check
-(`cargo test --lib --no-run`), Zig unit tests and `native_library_probe.exe`
-compilation via `-TestOnly` (reusing the prebuilt `-O ReleaseSafe`
-`merula-scheduler.exe` and executing the unified
+(`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
+target directory so `build/ci-test/croksor` is not invalidated), Zig unit tests
+and `native_library_probe.exe` compilation via `-TestOnly` (reusing the prebuilt
+`-O ReleaseSafe` `merula-scheduler.exe` and executing the unified
 `modules/zig-scheduler/tests_root.zig` suite in `-O Debug` by default, with
 `-TestOptimize ReleaseSafe` available for opt-in optimized unit test runs and
 `build/zig-local-cache` cached alongside `build/zig-cache`), scheduler
@@ -105,9 +106,19 @@ synthetic profile extraction, all offline frontend JavaScript tests via
 `test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
 and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
+In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also
+preserves `work/roar-product-1.1` and `build/ci-test/croksor-default`, keyed on
+`tools/ci/Prepare-Windows.ps1`, `modules/croksor/patches/roar-1.1-validated.patch`,
+Cargo lockfiles, and first-party Rust sources, while `tools/ci/Prepare-Windows.ps1`
+keeps verified `work/roar-product-1.1` checkouts and their file timestamps intact
+so Cargo reuses cached `aom-roar` and `nsp-croksor` artifacts on warm runs. The
+offline differential DSP probe lives at `modules/croksor/examples/dsp_fixture.rs`
+(`cargo run --example dsp_fixture`) rather than under `modules/croksor/tests/`.
+
 Default-feature Croksor code is checked in `windows-build.yml` by
-`tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` with default
-features). Release-profile (`--release --features aoip-output`) Croksor
+`tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` in
+`build/ci-test/croksor-default` with default features). Release-profile
+(`--release --features aoip-output`) Croksor
 behavior is exercised in `windows-build.yml` via the compiled release
 `nsp_croksor.dll` (COFF export verification, `Check-BinauralStack.py`,
 `Test-Scheduler.py`, and `Test-WebHostUser.ps1`), while full release-profile
