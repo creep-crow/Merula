@@ -27,6 +27,13 @@ repos:
         files: ^(tools|modules)/.*\.py$
         args: [--check]
 
+  - repo: https://github.com/biomejs/pre-commit
+    rev: 99de4085d81af3a663961cefebca004b631fcb10  # v2.6.12
+    hooks:
+      - id: biome-lint
+        entry: biome lint --files-ignore-unknown=true --no-errors-on-unmatched
+        files: \.(js|mjs)$
+
   - repo: local
     hooks:
       - id: check-markdown-encoding

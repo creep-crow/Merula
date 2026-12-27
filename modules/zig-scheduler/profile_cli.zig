@@ -5,6 +5,7 @@
 //! `profile_refresh` so the product has one implementation of the contract.
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const a = u.a;
 const refresh = @import("profile_refresh.zig");
 
@@ -22,7 +23,8 @@ pub fn resolve(args: []const []const u8, root: []const u8) !u8 {
         try extra.append("--verify-pdb");
     }
     if (u.flag(args, "--offline")) try extra.append("--offline");
-    const python = u.option(args, "--python") orelse "python.exe";
+    const python = try module_guard.resolvePythonArg(a, u.option(args, "--python"));
+    defer a.free(python);
     const profile = try refresh.profilePath();
     defer a.free(profile);
     return report(refresh.resolveAt(root, python, profile, extra.items));
@@ -32,7 +34,8 @@ pub fn importProfile(args: []const []const u8, root: []const u8) !u8 {
     const file = u.option(args, "--file") orelse return error.ImportFileRequired;
     if (!std.fs.path.isAbsolute(file)) return error.ImportFileRequiresAbsolutePath;
     const kind = kindOf(file) orelse return error.UnsupportedImportFile;
-    const python = u.option(args, "--python") orelse "python.exe";
+    const python = try module_guard.resolvePythonArg(a, u.option(args, "--python"));
+    defer a.free(python);
     const profile = try refresh.profilePath();
     defer a.free(profile);
     return report(refresh.importAt(root, python, profile, file, kind));

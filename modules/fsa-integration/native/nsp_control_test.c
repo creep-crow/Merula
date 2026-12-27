@@ -227,10 +227,30 @@ static void test_dispatch_boundary(void) {
     assert(mock_http_calls==0 && mock_process_calls==0);
 }
 
+static void test_path_guard_lexical(void) {
+    assert(!nsp_is_safe_drive_path_w(NULL));
+    assert(!nsp_is_safe_drive_path_w(L""));
+    assert(!nsp_is_safe_drive_path_w(L"python.exe"));
+    assert(!nsp_is_safe_drive_path_w(L".\\python.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"\\\\attacker\\share\\python.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"\\\\?\\C:\\Python312\\python.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"C:\\Python312\\..\\evil\\python.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"C:\\Python312\\python.exe:stream"));
+    assert(!nsp_is_safe_drive_path_w(L"C:\\Python312\\\"python.exe\""));
+    assert(nsp_is_safe_drive_path_w(L"C:\\Program Files\\Python312\\python.exe"));
+
+    wchar_t out[260];
+    assert(!nsp_strip_extended_prefix_w(L"\\\\?\\UNC\\attacker\\share\\python.exe",out,260));
+    assert(!nsp_strip_extended_prefix_w(L"\\\\?\\unc\\attacker\\share\\python.exe",out,260));
+    assert(nsp_strip_extended_prefix_w(L"\\\\?\\C:\\Program Files\\Python312\\python.exe",out,260));
+    assert(wcscmp(out,L"C:\\Program Files\\Python312\\python.exe")==0);
+}
+
 #ifdef _WIN32
 int wmain(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
+    test_path_guard_lexical();
     wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],runtime_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
     assert(GetTempPathW(MAX_PATH,temp_root)>0);
     swprintf(temp_dir,MAX_PATH,L"%lsmerula-nsp-ctl-%lu",temp_root,GetCurrentProcessId());
@@ -293,6 +313,7 @@ int wmain(void) {
 int main(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
+    test_path_guard_lexical();
     puts("PASS nsp_control HTTP/JSON completeness, backend/hook disagreement, and locked/no-marker dispatch tests");
     return 0;
 }

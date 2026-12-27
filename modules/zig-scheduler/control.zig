@@ -36,8 +36,10 @@ pub fn ensure(args: []const []const u8, root: []const u8, home: []const u8) !voi
     defer a.free(exe);
     const log = try u.join(&.{ home, "backend.log" });
     defer a.free(log);
+    const python = try module_guard.resolvePythonArg(a, u.option(args, "--python"));
+    defer a.free(python);
     const required_root: ?[]const u8 = if (module_guard.isProcessElevated()) home else null;
-    var child = try u.spawnLogUnderRoot(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", u.option(args, "--python") orelse "python.exe" }, log, required_root);
+    var child = try u.spawnLogUnderRoot(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", python }, log, required_root);
     defer child.close();
     const deadline = c.GetTickCount64() + 10000;
     while (c.GetTickCount64() < deadline) {
@@ -173,7 +175,9 @@ fn reconfirmEndpoint(root: []const u8, home: []const u8, session: u.Value, outpu
     defer a.free(session_path);
     const executable = try std.fs.selfExePathAlloc(a);
     defer a.free(executable);
-    const result = try u.run(&.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helper, "-SessionFile", session_path, "-Scheduler", executable, "-Root", root });
+    const powershell = try module_guard.systemPowerShellPath(a);
+    defer a.free(powershell);
+    const result = try u.run(&.{ powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", helper, "-SessionFile", session_path, "-Scheduler", executable, "-Root", root });
     a.free(result);
 }
 fn teardownComplete(session: u.Value, output: []const u8) !bool {

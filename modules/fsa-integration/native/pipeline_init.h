@@ -2,6 +2,7 @@
 /* Reader-only contract. A disk preference never grants a validation bypass. */
 #ifndef NSP_PIPELINE_INIT_H
 #define NSP_PIPELINE_INIT_H
+#include "nsp_path_guard.h"
 typedef struct {
     DWORD seq,magic,version,state,pid,flags;
     ULONGLONG heartbeat,created;
@@ -66,10 +67,11 @@ static int pipeline_initialization_requested(int i) {
 }
 /* Worker only: execute explicit parameterized initializer; no hidden UAC. */
 static HRESULT pipeline_command_index(const wchar_t *action,int i) {
-    wchar_t python[MAX_PATH],script[MAX_PATH],command[4096];
-    GetPrivateProfileStringW(L"NSP",L"Python",L"",python,MAX_PATH,ini);
-    GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",script,MAX_PATH,ini);
-    if(i<0 || i>=7 || !python[0] || !script[0] || wcschr(python,L'"') || wcschr(script,L'"'))return E_INVALIDARG;
+    wchar_t python_raw[MAX_PATH],script_raw[MAX_PATH],python[MAX_PATH],script[MAX_PATH],command[4096];
+    GetPrivateProfileStringW(L"NSP",L"Python",L"",python_raw,MAX_PATH,ini);
+    GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",script_raw,MAX_PATH,ini);
+    if(i<0 || i>=7 || !python_raw[0] || !script_raw[0])return E_INVALIDARG;
+    if(!nsp_verify_trusted_file_w(python_raw,python,MAX_PATH) || !nsp_verify_trusted_file_w(script_raw,script,MAX_PATH))return E_ACCESSDENIED;
     int persist=GetPrivateProfileIntW(L"NSP",L"PersistEnumerationHook",0,ini)!=0;
     int hp=GetPrivateProfileIntW(L"NSP",L"HookHeadphones",0,ini)!=0;
     int sp=GetPrivateProfileIntW(L"NSP",L"HookSpeakers",0,ini)!=0;
@@ -85,10 +87,11 @@ static HRESULT pipeline_command(const wchar_t *action){return pipeline_command_i
 /* Explicit menu operation only. FSA owns the returned process handle and polls
    completion; initialization/reload work stays outside its coordination loop. */
 static HRESULT pipeline_edid_begin(const wchar_t *endpoint,const wchar_t *output,HANDLE *process){
-    wchar_t python[MAX_PATH],script[MAX_PATH],command[4096];*process=NULL;
-    GetPrivateProfileStringW(L"NSP",L"Python",L"",python,MAX_PATH,ini);
-    GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",script,MAX_PATH,ini);
-    if(!python[0] || !script[0] || wcschr(python,L'"') || wcschr(script,L'"') || wcschr(endpoint,L'"') || wcschr(output,L'"'))return E_INVALIDARG;
+    wchar_t python_raw[MAX_PATH],script_raw[MAX_PATH],python[MAX_PATH],script[MAX_PATH],command[4096];*process=NULL;
+    GetPrivateProfileStringW(L"NSP",L"Python",L"",python_raw,MAX_PATH,ini);
+    GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",script_raw,MAX_PATH,ini);
+    if(!python_raw[0] || !script_raw[0] || wcschr(endpoint,L'"') || wcschr(output,L'"'))return E_INVALIDARG;
+    if(!nsp_verify_trusted_file_w(python_raw,python,MAX_PATH) || !nsp_verify_trusted_file_w(script_raw,script,MAX_PATH))return E_ACCESSDENIED;
     swprintf(command,4096,L"\"%ls\" \"%ls\" edid-enable --endpoint \"%ls\" --output \"%ls\"",python,script,endpoint,output);
     STARTUPINFOW si={.cb=sizeof(si)};PROCESS_INFORMATION child={0};
     if(!CreateProcessW(python,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&si,&child))return HRESULT_FROM_WIN32(GetLastError());
