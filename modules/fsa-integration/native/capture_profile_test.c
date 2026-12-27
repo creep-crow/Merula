@@ -164,6 +164,70 @@ int main(void) {
     assert(fsa_cp_reason_text_id(st.reason) == TXT_CAPTURE_LAYOUT_FAILED);
     assert(!fsa_cp_parse_status("{\"ok\":false}", 12, &st));
 
+    /* Non-ASCII \uXXXX escapes (BMP + surrogate pair) decode without '?' loss. */
+    const char *unicode_escape_json =
+        "{\"reason\":\"selector-failed\",\"detail\":\"\\u4e2d\\u6587\\n\\u6d4b\\u8bd5 \\uD83D\\uDE00 \\u0041\",\"elapsedMs\":77}";
+    assert(fsa_cp_parse_status(unicode_escape_json, strlen(unicode_escape_json), &st));
+    assert(!wcscmp(st.reason, L"selector-failed"));
+    assert(st.has_elapsed_ms && st.elapsed_ms == 77);
+    const wchar_t expected_unicode[] = {
+        0x4E2D, 0x6587, L'\n', 0x6D4B, 0x8BD5, L' ', 0xD83D, 0xDE00, L' ', L'A', 0
+    };
+    assert(!wcscmp(st.detail, expected_unicode));
+
+    /* Fake keys inside string values (including even-backslash trailing quote) and nested objects
+     * must not hijack top-level reason/elapsedMs matching. */
+    const char *fake_keys_json =
+        "{"
+        "\"detail\":\"fake \\\"reason\\\": \\\"script-missing\\\" and trailing \\\\\","
+        "\"nested\":{\"reason\":\"table-missing\",\"elapsedMs\":999},"
+        "\"reason\":\"profile-invalid\","
+        "\"elapsedMs\":456"
+        "}";
+    assert(fsa_cp_parse_status(fake_keys_json, strlen(fake_keys_json), &st));
+    assert(!wcscmp(st.reason, L"profile-invalid"));
+    assert(st.has_elapsed_ms && st.elapsed_ms == 456);
+    assert(!wcscmp(st.detail, L"fake \"reason\": \"script-missing\" and trailing \\"));
+
+    /* Long multi-byte UTF-8 detail exceeding FSA_CP_DETAIL_CHARS must truncate cleanly
+     * without Latin-1 mojibake and remain NUL-terminated. */
+    char long_json[6144];
+    int pos = snprintf(long_json, sizeof(long_json), "{\"reason\":\"selector-timeout\",\"detail\":\"");
+    assert(pos > 0);
+    /* UTF-8 bytes for U+4E2D U+6587 ("中文") repeated 750 times = 1500 UTF-16 chars (4500 UTF-8 bytes). */
+    const char utf8_pair[] = "\xE4\xB8\xAD\xE6\x96\x87";
+    for (int r = 0; r < 750; r++) {
+        memcpy(long_json + pos, utf8_pair, 6);
+        pos += 6;
+    }
+    pos += snprintf(long_json + pos, sizeof(long_json) - (size_t)pos, "\",\"elapsedMs\":40000}");
+    assert(fsa_cp_parse_status(long_json, (size_t)pos, &st));
+    assert(!wcscmp(st.reason, L"selector-timeout"));
+    assert(st.has_elapsed_ms && st.elapsed_ms == 40000);
+    assert(st.detail[FSA_CP_DETAIL_CHARS - 1] == 0);
+    size_t dlen = wcslen(st.detail);
+    assert(dlen == FSA_CP_DETAIL_CHARS - 1);
+    for (size_t i = 0; i < dlen; i++) {
+        wchar_t expected = (i % 2 == 0) ? (wchar_t)0x4E2D : (wchar_t)0x6587;
+        assert(st.detail[i] == expected);
+    }
+
+    /* Small destination buffer truncation: multi-byte UTF-8 and surrogate-pair boundary safety. */
+    wchar_t small_buf[16];
+    assert(fsa_cp_json_text(long_json, (size_t)pos, "detail", small_buf, 16));
+    assert(wcslen(small_buf) == 15 && small_buf[15] == 0);
+    for (size_t i = 0; i < 15; i++) {
+        wchar_t expected = (i % 2 == 0) ? (wchar_t)0x4E2D : (wchar_t)0x6587;
+        assert(small_buf[i] == expected);
+    }
+    const char *emoji_json = "{\"detail\":\"\\uD83D\\uDE00\\uD83D\\uDE00\"}";
+    wchar_t emoji_buf[4];
+    assert(fsa_cp_json_text(emoji_json, strlen(emoji_json), "detail", emoji_buf, 4));
+    assert(wcslen(emoji_buf) == 2 && emoji_buf[0] == 0xD83D && emoji_buf[1] == 0xDE00 && emoji_buf[2] == 0);
+    wchar_t tiny_buf[1];
+    assert(fsa_cp_json_text(emoji_json, strlen(emoji_json), "detail", tiny_buf, 1));
+    assert(tiny_buf[0] == 0);
+
     DeleteFileW(status_file);
     DeleteFileW(image);
     DeleteFileW(table);

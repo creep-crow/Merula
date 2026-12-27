@@ -1725,13 +1725,13 @@
       "path": "modules/fsa-integration/native/capture_profile.h",
       "sourcePath": "modules/fsa-integration/native/capture_profile.h",
       "sourceSha256": "7cfcd24d050de56d2aac7e8dcdf641ab353fb4f9340b68464af0c1adb58b3186",
-      "sha256": "41c8290a0f6fec770140edbf26dc75c62e71a869d39faf0ab5cfdcb5ee9811a6"
+      "sha256": "906bd66aba5f89ddd4afb0120c91be0a1b860325b0009a11aaf65fc1fded19d7"
     },
     {
       "path": "modules/fsa-integration/native/capture_profile_test.c",
       "sourcePath": "modules/fsa-integration/native/capture_profile_test.c",
       "sourceSha256": "983cd33b09a2f1e513db80e4182c72c9809922434b260b0ed3a7f63336972117",
-      "sha256": "41a6fc557dd81d042038ee25db7df2c6e212d06c1384098427906432a63e18ff"
+      "sha256": "ab94be4496f81a88c7e58cc65fc3408f5ce64f5fa27d2e87b3d33686f4631de0"
     },
     {
       "path": "modules/fsa-integration/native/edid_menu.h",
