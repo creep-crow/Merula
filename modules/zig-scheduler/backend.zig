@@ -1827,41 +1827,8 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     const head = try http_request.readHead(&io, &buffer);
     const method = head.method;
     const path = head.path;
-    if (path.len == 0 or path[0] != '/') return error.BadRequest;
-    const authority = try u.fmt("127.0.0.1:{d}", .{port});
-    defer a.free(authority);
-    const origin_expected = try u.fmt("http://{s}", .{authority});
-    defer a.free(origin_expected);
-    var host_ok = false;
-    var host_seen = false;
-    var origin_ok = true;
-    var authorized = false;
-    var origin = false;
-    var size: usize = 0;
-    var length_seen = false;
-    const expected = try u.fmt("Bearer {s}", .{token});
-    defer a.free(expected);
-    var headers = head.headers();
-    while (headers.next()) |header| {
-        if (header.is("Host")) {
-            if (host_seen) return error.BadRequest;
-            host_seen = true;
-            host_ok = std.mem.eql(u8, header.value, authority);
-        }
-        if (header.is("Authorization")) authorized = std.mem.eql(u8, header.value, expected);
-        if (header.is("Origin")) {
-            origin = true;
-            origin_ok = origin_ok and std.mem.eql(u8, header.value, origin_expected);
-        }
-        if (header.is("Sec-Fetch-Site") and std.ascii.eqlIgnoreCase(header.value, "cross-site")) origin_ok = false;
-        if (header.is("Transfer-Encoding")) return error.BadRequest;
-        if (header.is("Content-Length")) {
-            if (length_seen) return error.BadRequest;
-            length_seen = true;
-            size = try std.fmt.parseInt(usize, header.value, 10);
-        }
-    }
-    if (!host_ok or !origin_ok) {
+    const validated = try http_request.validateLoopbackHeaders(head, port);
+    if (!validated.isLoopbackAllowed()) {
         try sendResponse(stream, 403, "application/json", "{\"error\":\"origin-rejected\"}");
         return false;
     }
@@ -1875,10 +1842,14 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
         }
         return false;
     }
-    if (!std.mem.eql(u8, method, "POST") or !authorized or origin) {
+    const expected = try u.fmt("Bearer {s}", .{token});
+    defer a.free(expected);
+    const authorized = if (validated.authorization) |auth| std.mem.eql(u8, auth, expected) else false;
+    if (!std.mem.eql(u8, method, "POST") or !authorized or validated.has_origin) {
         try sendResponse(stream, 403, "application/json", "{\"error\":\"unauthorized\"}");
         return false;
     }
+    const size = validated.content_length;
     if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
     const body = try http_request.readBodyAlloc(a, &io, head.prefetched, size);
     defer a.free(body);
