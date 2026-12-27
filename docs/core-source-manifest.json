@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "d3b201548d6b3872870a618d6b3e6a960fcf2c4c163ba132e99619b3fed78afc",
+      "sha256": "ec3bc7dc5771933a304c6dd2df7dbc8118c3fbf099c2c3f397c667c43088e58f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 14454,
-      "sha256": "02ee5042ac4da0500b51d0d0407eec4e66fc8afb288c856ba7e1f569ae402822"
+      "bytes": 16453,
+      "sha256": "689fc19f4d8c42ccc812fec1939cb608cf1fb6946e42de8e44f55fc1f9644807"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "a82ffc748c2c7c2de0ebfc633b80902cc66a7b796f7cf5a61176de6a5a5f3a06",
+      "sha256": "41cb1af85802df61900b47e293ed53dab5c119cab25fe16b7ab2c504eb845368",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5612,7 +5612,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "d0b59bfe1b52c2998d24f0a1a9029e1518dd926f07b48a6eedd37705e1a0e3cc"
+      "sha256": "c0a7d0a1bc19134cffadaf26ec1cc982fd48bf8be2eab2136d3db2b722a8f175"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5994,7 +5994,7 @@
       "path": "tools/Build-Product.ps1",
       "sourcePath": "tools/Build-Product.ps1",
       "sourceSha256": "92f7dcab8f98edc5abe71c3524975ca717fcb240faf3dda9e1a6216e221b9ffd",
-      "sha256": "c839472f36b8e97add68178eb08eb834e4263a7d3154181d487bc541a0071ed5",
+      "sha256": "7959e6cf30b92c0ffb61c544080b1e6e3760212e14270e479e38b1442ff5ad00",
       "adaptations": [
         "Omit private AudioSrv enumeration build and reuse switch"
       ]
@@ -6163,7 +6163,7 @@
     },
     {
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
-      "sha256": "089afb7e64917723e476a4ccfc95f476b4e5c4cbdb6b14613d4fbeb93dcb2f46",
+      "sha256": "668ef0a869c80a6c12f42529d4c3eb2f27143228e9ac2110aeba7fba6f7596af",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6188,10 +6188,10 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "c128b92bead2b6c7d528744eba08a1b5bdcc698c4e585834bd44bc691b956a32",
+      "sha256": "9bc1c86dda4c985ff106a0b1b349259a67af350d7bb95d58f84fcc4b36aaa3ec",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 12571
+      "size": 16346
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",

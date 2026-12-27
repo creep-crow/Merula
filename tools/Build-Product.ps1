@@ -1,5 +1,5 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-param([Parameter(Mandatory=$true)][string]$Python,[switch]$MediaFoundation,[switch]$PcmCapture,[switch]$BrowserIdentity,[switch]$Wasapi,[switch]$WasapiUpmix)
+param([Parameter(Mandatory=$true)][string]$Python,[switch]$MediaFoundation,[switch]$PcmCapture,[switch]$BrowserIdentity,[switch]$Wasapi,[switch]$WasapiUpmix,[switch]$SkipCroksorTests)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/..").Path
 if(-not(Test-Path -LiteralPath $Python -PathType Leaf)){throw 'An explicit Python runtime is required'}
@@ -22,7 +22,9 @@ if($WasapiUpmix){
  Build-Step 'modules/freesurround/Build.ps1' @('-TargetDirectory','build/freesurround-mature480','-Window','480','-HalfHop')
  Build-Step 'modules/semantic-separator/Build-JointLive.ps1' @('-Cpu')
 }
-Build-Step 'modules/croksor/Build.ps1' @('-TargetDirectory','build/nsp-product/runtime','-Features','aoip-output','-Test')
+$croksorOptions=@('-TargetDirectory','build/nsp-product/runtime','-Features','aoip-output')
+if(-not $SkipCroksorTests){$croksorOptions+='-Test'}
+Build-Step 'modules/croksor/Build.ps1' $croksorOptions
 $frontend=Join-Path $root 'build/nsp-product/web'
 New-Item -ItemType Directory -Force $frontend | Out-Null
 Copy-Item -Path "$root/modules/visualization-frontend/*" -Destination $frontend -Recurse -Force
