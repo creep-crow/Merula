@@ -1,289 +1,213 @@
-# Merula 旗舰双耳空间音频引擎工程架构规格说明书
+# Merula 双耳空间音频引擎架构与验收规格
 
-> **目标基石仓库**：`creep-crow/Merula`（`HEAD = 7643ac6`，Apache-2.0，Rust `1.97.1` Edition 2024 + Zig `0.13.0` + C++20 + Vanilla WebGL2）
-> **架构定位**：全能旗舰桌面空间音频双耳引擎（All-Round Flagship Binaural Engine）
-> **配套文档**：一手技术调研与学术/商业依据见 [`RESEARCH-REPORT.md`](./RESEARCH-REPORT.md)；代码脚手架、类型契约与逐文件集成清单见 [`FOUNDATION-HANDOFF.md`](./FOUNDATION-HANDOFF.md)；专用 Stitch 协同工作区指南见 [`STITCH-LOOP-GUIDE.md`](./STITCH-LOOP-GUIDE.md)。
+本规格适用于 `creep-crow/Merula` 的 Windows x64 双耳路径。它把[审计与升级方案](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md) §4.1–4.5 的目标和 §6 的限制落实到原有模块。审计中的 `BLOCKED` 对应 `2576ba1` 和当时的工作区。**当前版本能做什么、测过什么，见[验证记录](./VALIDATION.md)**。本文的阈值、预算、方案和实验设计均为验收要求。
 
----
+- [研究报告](./RESEARCH-REPORT.md)保存文献、许可线索和最初设计依据。参数冲突按本文分阶段的规格执行。
+- [工程交接](./FOUNDATION-HANDOFF.md)给出接口边界、逐文件分工、T1–T9 和复现命令。[Stitch 指南](./STITCH-LOOP-GUIDE.md)给出每个 Loop 的审核范围。
+- §1–2 定义 P0 共用链路，§3.1–3.3 定义 P1 定位，§3.4、§4.3 和 §5.2 定义后续 P2，§4.1–4.2 定义后续 P3。§7–8 定义验收与依赖关系。
 
-## 1. 产品定位、设计哲学与三模式等响度瞬时 A/B 切换架构
+## 1. 三种监听模式与响度
 
-### 1.1 旗舰产品定位（三位一体全场景覆盖）
-Merula 下一代双耳引擎构建为 **100% Apache-2.0 纯 Rust** 独立核心 crate（`modules/binaural-renderer` / `nsp-binaural`），以一等公民 `Backend::Binaural` 直接接入 `modules/croksor`，一举打通以往割裂的三大场景：
-1. **专业混音/母带参考监听**：系统级零侵入渲染（永不挂载 DAW Master 总线、杜绝误导出污染成品），提供零染色交叉馈送与实测控制室 BRIR 双重审校；
-2. **Dolby Atmos / 多声道沉浸影音**：直接消费 `modules/media-foundation`（E-AC-3/JOC & TrueHD）与 `modules/pcm-capture`（含可选 `semantic-separator` + `FreeSurround` 480/240 立体声上混）输出的 12ch `7.1.4` / 17ch `8.1.4.4` 床层与动态 3D 对象，彻底消除 Apple/Dolby 制作端与消费端翻译割裂；
-3. **Windows 原生 128–160 动态对象游戏与 400 Hz 头追**：通过 `modules/native-capture` + `modules/native-receiver` 绕开 Windows SFX/MFX/EFX APO 隔断，直接接收最多 **160 个未量化 3D 坐标动态对象**（保留原始半径与负高度）并直连 400 Hz USB-IMU 头追与 WASAPI 独占 `2.67 ms` / ASIO 超低延迟输出。
+### 1.1 用途与接口
 
-### 1.2 响度严格对齐的三模式瞬时 A/B 切换架构
-所有模式均在渲染输出进入 `output_processing::Processor` 之前执行 **`ITU-R BS.1770-5` 集成响度对齐（误差 `≤ ±0.5 LU`，独立 LFE 权重 `G_LFE = 0`）**，并在音频线程以 20 ms 等功率余弦交叉淡化（equal-power raised-cosine crossfade）完成零爆音瞬时热切换：
+系统级监听应保留原始对象位置和床声道身份，监听处理留在播放链。独立 Rust 2024 库 `nsp-binaural` 位于 `modules/binaural-renderer`，以 `Backend::Binaural` 接入 Croksor。三种模式共用场景入口、LFE 旁路和双声道输出处理。用户看到的模式序号从 1 开始，配置和 ABI 的对应关系如下。
 
-| 模式 | 工程代号 | 声学拓扑与目标对标 | 核心解决痛点 | 典型使用场景 |
-|---|---|---|---|---|
-| **模式 1** | `ReferenceCrossfeed` | **CanOpener 级零染色纯交叉馈送**（无房间 IR、无早反射梳状滤波、全频最小相位透明频响 + 可调 Crossfeed Realism/Amount/Angle + 独立 L/R M/S 监控） | 彻底消除劣质虚拟房间梳状滤波与“塑料感”，让混音/母带师安心判断中低频平衡、瞬态与单声道兼容 | 混音/母带平衡校验、与模式 2/3 一键等响度 A/B 排障 |
-| **模式 2（旗舰默认）** | `DynamicHybridSpatial` | **混合对象直通（Path A）+ 3OA/4OA MagLS/BiMagLS 床总线（Path B）+ 三轨物理动态房间 SDN/FDN（Path C）+ 400 Hz 3DoF/6DoF 头追** | 打破“定位—算力—音色”死三角：前景对象零 HOA 混叠、远场/床层恒定算力、动态头动与实房 RDE 对齐彻底击碎头中定位（IHL） | Dolby Atmos 电影/音乐、128–160 动态对象 PC 游戏、日常沉浸监听 |
-| **模式 3** | `MeasuredControlRoomBrir` | **Impulcifer / Smyth 级实测控制室 BRIR 引擎**（原生加载多通道 Impulcifer 32-bit BRIR WAV 与 AES69-2022 `SingleRoomMIMOSRIR` `.sofa` + 可选 RT60 衰变裁剪 + 3DoF 头部朝向插值/多朝向 BRIR 切换） | 复刻 Smyth Realiser A16 级“摘下耳机如听真实音箱”的个体控制室物理还原，以 1% 成本摆脱硬件盒与 HeSuVi 7.1 静态牢笼 | 专业虚拟控制室混音翻译、实测个人房间的极致外化回放 |
+| 模式 / 配置 / ABI | 用途 | 交付边界 |
+|---|---|---|
+| 1 · `crossfeed` · 0 · `ReferenceCrossfeed` | 立体声平衡、瞬态、单声道兼容性 | P0 建立互补 M/S 与极性保护。P2 验证全频和可调参数。房间与 HRTF 均不参与。 |
+| 2 · `hybrid` · 1 · `DynamicHybridSpatial` | 游戏、影视、音乐的动态对象和多声道床 | P1 交付直达 Path A、共享 HOA Path B 及交接。P2 引入 Path C 和真实头追。 |
+| 3 · `brir` · 2 · `MeasuredControlRoomBrir` | 实测个人房间或控制室 | 审计时 Croksor 可把四通道 `LL/LR/RL/RR` WAV 准备为立体声矩阵，交给 `BinauralEngine::with_room`。缺少已准备的房间时拒绝启用。P1 的 4D 文件读取与 P2 的完整多声道实时渲染分别验收。 |
 
----
+### 1.2 电平、平滑与尾音
 
-## 2. 端到端系统信号流与 Merula 精准接入架构
+1. P0 以固定参考场景离线标定各模式增益。`equalLoudnessMatch` 使用静态偏移，干声停顿时保留房间尾音。关闭匹配后恢复单位增益。设备音量补偿 `outputProcessing.loudness` 与此开关独立。
+2. 模式切换用 **20 ms** 等功率交叉淡化，在 48 kHz 为 960 个采样。归一化进度 $u\in[0,1]$ 对应权重 $\cos(\pi u/2),\sin(\pi u/2)$。稳态仅运行当前引擎。连续改选从当前混合状态平滑过渡，验证相关信号相加时的峰值和不同相位时的凹陷。换模式、换滤波器与 A↔B 换路是三个独立事件，后者的时间见 §3.3。
+3. 房间、交叉馈送、头径、LFE 与其他连续参数必须平滑更新。离散 LFE 只加一次。多声道参考响度计对独立 LFE 使用 $G_\mathrm{LFE}=0$，故标定在其回加之前完成。最终立体声真峰覆盖已回加的 LFE、校准、淡化和限幅器。P2 的 BS.1770-5 与 4× 真峰值要求见 G7。
+4. 结束时按有效路径冲激长度、延迟线和混响尾长排空。断流时区分单路租约更换与整场重置，避免其他音源被截断。重复启用旧模式不能回放上次的残留状态。
 
-### 2.1 端到端完整信号拓扑（`SceneIngest` → `Backend::Binaural` → `output_processing` → 2ch 输出）
+## 2. 端到端链路与 P0 边界
+
+### 2.1 数据流
 
 ```text
-[1. UNIFIED INGRESS & SCENE EXTRACTION] (48 kHz, 480 frames / 10 ms QPC-aligned period)
-  ├─ native-capture (audiodg.exe hook) -> native-receiver (<=16 PriorityRoutes, bit63 discontinuity lease)
-  ├─ media-foundation MFT (E-AC-3/JOC, TrueHD -> ISpatialAudioObjectRenderStream)
-  └─ pcm-capture (WASAPI queue + AVX2 sinc SRC -> 7.1.4 fold + optional Joint semantic-separator + FreeSurround)
-          │  Unified 16 lanes (lanes 0..8 spatial, lanes 8..16 PCM), CompactStorage (zero audio-thread alloc)
-          ▼
-[2. RENDERER-AGNOSTIC SCENE INGEST] (extracted from modules/croksor/src/packet.rs:517-1122)
-  SceneIngest -> DecodedBlock / SceneFrame:
-   • Active dynamic objects (<=160 standard / <=64 compact): raw unquantized [f64; 3] XYZ (preserves radius & negative elevation),
-     gain, slot generation ID, source-lease discontinuity fade flags, planar &[f32] PCM (480f)
-   • Static bed channels: 12-ch 7.1.4 (expandable to 17-ch 8.1.4.4 without premature 7.1.4 folding) + upmixed_bed
-   • Discrete LFE channel (.1): strictly tagged non-spatial, isolated from directional & reverb paths
-   • Pre-DSP Telemetry tap -> NSPO (3D object telemetry)
-          │
-          │  + Lock-free AtomicHeadPoseSlot (@ 400 Hz IMU / OSC / OpenTrack / optional MediaPipe)
-          ▼
-[3. FIRST-CLASS Backend::Binaural(BinauralEngine)]  (modules/binaural-renderer -> modules/croksor/src/render/backend.rs)
-  ┌───────────────────────────────────────────────────────────────────────────────────────────────┐
-  │ Mode Router (BS.1770-5 loudness-matched, 20 ms equal-power crossfade):                        │
-  │  [1] ReferenceCrossfeed         : Zero-coloration min-phase crossfeed (bed + objects -> 2.0)  │
-  │  [2] DynamicHybridSpatial       : Path A (Top-K Direct Objects)                               │
-  │                                 + Path B (Bed + Overflow -> 3OA/4OA AmbiX MagLS/BiMagLS)      │
-  │                                 + Path C (3-Track Anechoic / 1st-Order SDN / 4-8 line FDN)    │
-  │                                 + Strict Non-Spatial LFE Bypass                               │
-  │  [3] MeasuredControlRoomBrir    : Impulcifer WAV / SOFA 2.1 SingleRoomMIMOSRIR UPOLS/NUPOLS   │
-  └───────────────────────────────────────────────────────────────────────────────────────────────┘
-          │  Zero-alloc lease into preallocated 2-channel output_pool::Block (id: "2.0", channels: 2)
-          │  Pre-DSP output tap -> NSPT (2ch) + BinauralMetrics (ITD/ILD/IC/SE/HeadPose) -> Observatory WebGL2
-          ▼
-[4. CROKSOR EXISTING 2-CH OUTPUT PROCESSING & HPTF BENCH] (modules/croksor/src/dsp/output_processing.rs & convolution.rs)
-  * Unlock outputProcessing minItems: 8 -> 2 & lift configuration.js:2116 outputBackend !== 'wasapi' gate!
-   (1) Hardware-volume 2-band Equal-Loudness (lsac-adapter/loudness.rs, optional)
-   (2) Online TestSignalGenerator (pink/white/sine, 1-8 kHz ear-canal sweep & L/R balance wizard)
-   (3) Gain Staging: smoothed master * trim[L/R] * mute_mask * invert_mask
-   (4) L0 Parametric HpTF EQ (EqState SoA biquads: AutoEq MIT / B&K 5128 <-> GRAS 45CA / DFMod-Harman shelves)
-   (5) L1 Regularized Minimum-Phase HpTF Inverse FIR (existing zero-latency UPOLS ConvolverBank, <=65,536 taps/ch!)
-   (6) Per-channel fine Delay (0..1000 ms)
-   (7) Channel-Linked 4x Oversampled True-Peak Lookahead Limiter (ceiling <= -1.0 dBTP, default 48f = 1 ms)
-   (8) OS Double-Spatialization Detector (warns if downstream Windows Sonic / Dolby Access / DTS APO is active)
-          ▼
-[5. ULTRA-LOW-LATENCY 2-CH OUTPUT BACKENDS]
-   ├─ WASAPI Exclusive (NSP.WasapiOutput.dll, Apache-2.0): 2ch stereo, min 128 frames (2.67 ms @ 48 kHz), HW vol readback
-   ├─ ASIO 2-ch        (NSP.AsioOutput.dll, GPL-3.0 isolated DLL): pro DAC/headphone amp, TPDF dither
-   └─ AoIP 2-ch        (inferno_aoip, optional Dante headphone monitor feed, AVX2+FMA sinc ASRC)
+native-capture → native-receiver ─┐
+media-foundation → 空间对象入口 ──┼→ unified / compact → SceneIngest → DecodedBlock → NSPO
+pcm-capture → 可选上混 ────────────┘                         │
+                                      原始 XYZ、床、独立 LFE、租约与断流
+                                                             ↓
+        已准备的滤波器、姿态快照 → Backend::Binaural → BinauralEngine
+                                      ├─ 1  互补 M/S
+                                      ├─ 2  Path A + Path B + 可控 Path C
+                                      └─ 3  实测 BRIR
+                                         ↓  旁路 LFE 在此汇入
+                                平面 L/R → NSPT 与诊断快照
+                                         ↓  交错 L/R
+                          output_pool::Block → Sink → Processor
+                            音量补偿、测试信号、增益、EQ、UPOLS、延迟、限幅
+                                         ↓
+                              WASAPI 或 ASIO 双声道设备
 ```
 
-### 2.2 为什么必须新增 `Backend::Binaural` 而非复用 `Backend::Lsac` 或 `aom-roar` OBR？
-1. **`Backend::Lsac` 的结构性缺陷**：现有 `Lsac`（`modules/croksor/src/render/backend.rs:60-66`）面向笔记本近场外放，强行包裹 `Roar` 或 `Lira` 先将全部 160 个 3D 对象量化压平至 12 声道 `7.1.4` 网格，再经静态 24 滤波器 `NSPNBF01`（≤4096 taps）卷积输出。它彻底销毁了原始 3D 坐标、距离与仰角，无 SOFA、无动态房间、无头追、无 HpTF，且被 `playback.schema.json:1296-1325` 死锁在 `wasapi + 7.1.4`。因此 `Lsac` 仅保留作向后兼容的笔记本外放路径，**严禁在其上魔改耳机双耳引擎**。
-2. **`aom-roar` OBR 的源码级上限证明（仅作基线对照，绝非终极上限）**：经对 `AOMediaCodec/roar` (`v1.2.1`，Merula 锁定提交 `b3051102`) 源码核验，`ObrImpl` 在 5 个关键维度远低于旗舰要求（详见 §6 对比表），因此仅可作为离线自动化测试中的对照基准，Merula 旗舰引擎必须以 `modules/binaural-renderer` 原生实现。
+- 空间流保留原始 Windows `[f64; 3]`、负仰角、半径、槽号、代次和增益。实时 PCM 若已加权则使用单位增益。160 个动态对象是标准单路压力场景，compact 单路预算为 64。多路并发容量由入口和预分配槽表决定。操作系统或驱动可提供的对象数另行探测。
+- `7.1.4` 的 12 路包含 LFE。`8.1.4.4` 再加四个底部声道和后中置，共 17 路，方向声道为 16 路。`StereoLeft/Right` 单独处理。忽略未知静态位仍须正确推进对应 PCM，保留后续对象。14–16 路 PCM 在支持扩展位置的路径上保留原位，旧扬声器路径继续使用原折叠规则。
+- 内部标准周期 48 kHz、480 帧，即 10 ms。P1 要分别验证 44.1/48/96 kHz 资源导入、输出端重采样与真实设备协商。即使资源已转到 48 kHz，也须验证硬件时钟、帧数、尾部和延迟。设备声道布局固定为 `2.0`，场景布局和声卡物理通道选择分别记录。
+- 设备处理复用 `output_processing::Processor` 和每声道最长 65,536 taps 的 `ConvolverBank`。允许 WASAPI 与 ASIO 双声道 EQ 和卷积，硬件音量相关响度补偿只在有对应读数的受支持路径开放。双耳与 LSAC 互斥。AoIP 的原有路径保留，双耳管线拒绝挂接 AoIP 输出或路由。
 
----
+### 2.2 接入、故障隔离与回滚
 
-## 3. 各级 DSP 核心数学模型与工程规格（Exact Mathematical & DSP Specification）
+`Backend::Lsac` 处理笔记本外放所需的扬声器信号。在它之后插入耳机渲染会丢失原始空间对象。双耳后端从 `SceneIngest` 取数据，与 ROAR/OLR、LIRA 和 LSAC 保持既有入口和兼容测试。上游 OBR 仅在 §6 的离线对照中使用。
 
-### 3.1 坐标约定、球谐归一化边界与 3DoF/6DoF 头姿变换
-- **统一内部坐标系（AmbiX / ITU-R BS.2051 标准）**：水平方位角 $\phi = 0^\circ$ 为正前方，**逆时针向左侧为正（$+90^\circ$ 为正左）**；仰角 $\theta_{\text{el}} = 0^\circ$ 为耳平，**向上为正（$+90^\circ$ 为正顶）**；极角（倾角）$\theta = \frac{\pi}{2} - \theta_{\text{el}}$。
-- **输入坐标映射（严禁提前丢弃半径与负高度）**：`CaptureInput::property()` (`modules/croksor/src/input/capture_input.rs:6-15`) 保留 Windows Spatial Audio 原始 `[x, y, z]`（单位米或归一化坐标，保留 $r = \sqrt{x^2+y^2+z^2}$ 与负高度）；进入 `BinauralEngine` 前先在世界系完成 6DoF 平移（若有）与 3DoF 头部逆旋转：
-  $$\mathbf{p}_{\text{head}} = \mathbf{R}_q^{-1}\,(\mathbf{p}_{\text{world}} - \mathbf{p}_{\text{listener}})$$
-  其中旋转矩阵严格遵循 `ISO/IEC 23008-3:2022` Annex I（pp. 858–859）内禀 `z-x-y` 顺序 $T_{\text{rot}} = T_z(\alpha_{\text{yaw}})T_x(-\theta_{\text{pitch}})T_y(-\beta_{\text{roll}})$，内部以单位四元数 $q = (w, x, y, z)$ 表示避免万向锁。
-- **严防 `SN3D` / `N3D` 混用红线**：
-  - Merula 内部 HOA 总线统一采用 **AmbiX（ACN 通道序 + SN3D 归一化）**，完整 $N$ 阶含 $(N+1)^2$ 通道（3OA = 16 ch，4OA = 25 ch）。
-  - 与 `ISO/IEC 23008-3:2022`（MPEG-H，无 Condon-Shortley 相位 $(-1)^m$ 的 **N3D**）或外部 SOFA SH 系数交互时，必须在边界执行精确换算：
-    $$c_{nm}^{\text{N3D}} = \sqrt{2n+1}\,c_{nm}^{\text{SN3D}}, \qquad c_{nm}^{\text{SN3D}} = \frac{1}{\sqrt{2n+1}}\,c_{nm}^{\text{N3D}}$$
+- P0 的创建、更新、头姿和指标四个双耳 C 操作按各自入参校验指针、结构版本、尺寸和参数，隔离可展开的 panic。空句柄、异常更新和读取竞争均有可识别的失败返回。`catch_unwind` 无法修复非法内存访问或捕获 abort。另有独立的能力查询导出，旧 DLL 缺失时不启用扩展床和联合重载。
+- Zig、WebHost、Rust C ABI 和资产加载器分别校验配置。只接受本地允许的 `.sofa` 或 `.wav`，拒绝 UNC、越界路径与重解析点绕行。读取前通过打开的句柄核对最终路径、类型和大小，按 128 MiB 文件上限及解压后维度预算处理。配置页预检不能替代读取端保护。
+- 实时应用先验证管线和全部 DSP、卷积、双耳参数，再作为同一版本提交。任何一步失败均保留旧版本，状态文件、读回值和实际输出应一致。结构性改动明确提示重启，直至 P2 对相应资源实现异步切换。
+- 有限数也可能溢出。更新历史前拒绝 NaN、Inf、坐标绝对值超过 $10^6$ m、非法增益、非有限或负的 `decay_trim_s`。计量与交叉馈送的递归状态在绝对值小于 $10^{-24}$ 时归零。错误之后的合法块须与未受错误影响的对照一致。
 
-### 3.2 Path A：离散前景对象直通路径（Direct Foreground Object Path）
+## 3. 空间声学和房间
 
-#### 1) Top-K 动态优先级调度器（零爆音平滑迁移）
-- 为在 160 个动态对象爆发时锁死确定性 CPU 上限，设置可配置直通槽位上限 $K$（默认 **`K = 24`–`32`**，按 CPU 档位可调 `16..48`）。
-- 每个 10 ms 块按综合显著度对活跃对象评分排序：
-  $$S_i = w_E \cdot \text{RMS}_i^{\text{dB}} + w_T \cdot \text{Flux}_i + w_D \cdot \frac{1}{\max(r_i, 0.2)} + w_F \cdot \max(0, \cos\phi_i) + w_H \cdot \mathbb{I}[\text{active\_in\_PathA}]$$
-  其中瞬态通量 $\text{Flux}_i$、近场权重 $1/r_i$（$r_i < 1.0\text{ m}$ 强制高优先以保留近场 DVF）与正前方对白权重 $\cos\phi_i$ 优先占据 Path A，滞回偏置 $w_H$（+3 dB 等效滞回与 ≥50 ms 最小驻留时间）防止边界对象抖动。
-- **平滑溢出迁移**：排名 $>K$ 的远场/背景对象在 20 ms（960 采样）余弦窗内从 Path A 平滑淡出，同时等能量淡入 Path B（AmbiX HOA 总线），确保零点击/零响度跳变。
+### 3.1 坐标、姿态和归一化
 
-#### 2) 最小相位 DTF 分解（`HRTF / CTF` 正交去染色）与离线 SUpDEq/MC-TA 上采样
-- **严格弥散场均衡（DFEQ）**：加载任何 `.sofa` 时，在控制/离线线程计算球面积分公共传递函数（Common Transfer Function, CTF）：
-  $$|\text{CTF}(\omega)|^2 = \frac{1}{4\pi}\oint_{S^2} \frac{|H_L(\Omega,\omega)|^2 + |H_R(\Omega,\omega)|^2}{2}\,d\Omega$$
-  并分解为纯方向传递函数 **`DTF(Ω, ω) = HRTF(Ω, ω) / CTF_min(ω)`**，确保 `2–4 kHz` 耳道共振峰不与目标耳机自身调音发生二次叠加染色（`ID=14`, `ID=12`）。
-- **最小相位 + 纯延迟解耦（Kulkarni et al. 1999; 3DTI）**：将每方向每耳 HRIR 通过 **`FFT ≥ 8× 窗长` 的 Hilbert 同态倒谱分解** 拆分为最小相位核与纯传播时延：
-  $$H(\Omega, \omega) \approx H_{\min}(\Omega, \omega)\,e^{-j\omega\tau(\Omega)}$$
-  去除 $\tau(\Omega)$ 后再做方向插值，**彻底杜绝运动声源插值产生的相位抵消与高频梳状滤波**。
-- **离线稀疏上采样与开放网格正则化**：
-  - 对方向数 $< 400$ 的稀疏 `.sofa`（或缺失底部圆锥 $\text{el} < -30^\circ$ 的开放网格），加载期执行 **SUpDEq** 刚球传递函数（STF）方向谱除上采样（Pörschmann et al., 2019）叠加 **MC-TA** 对侧耳高频幅度校正（Arend et al., 2023），并遵循 Zotkin 等（`ID=37`, Sec. 3–5）施加 **Tikhonov（L-curve $\lambda$）或 TSVD（保留 ~90% 奇异模态）正则化** 防止底部圆锥条件数爆炸（`cond(Y)` 可达 `1.66 × 10^5`）。
-  - 运行时采用构建于上采样密集球面三角网格（Delaunay / 测地网格）的 **球面重心插值（Barycentric Interpolation）**，仅混合最近 3 个顶点的最小相位 DTF 系数。
+- Windows 右/上/后坐标 $(x,y,z)$ 映射到右/前/上坐标 $(x,-z,y)$，SOFA 前/左/上对应 $(-z,-x,y)$。方位角从正前方起向左为正，仰角向上为正，极角为 $\pi/2-\mathrm{el}$。原点和极点均要有确定的处理。
+- 姿态和位移用同一右/前/上世界系，四元数 ABI 顺序为 `[x,y,z,w]`。对有限距离对象先平移再逆旋转，$\mathbf p_h=R(q)^T(\mathbf p_w-\mathbf p_\mathrm{listener})$。床声道视为无穷远方向，只旋转。欧拉角输入按源协议换轴、换单位，内禀 `z-x-y` 的参考变换为 $T_z(\mathrm{yaw})T_x(-\mathrm{pitch})T_y(-\mathrm{roll})$。斜向和复合旋转见 T1。
+- 内部 AmbiX 使用实球谐、ACN 顺序 $n(n+1)+m$、SN3D，无 Condon–Shortley 相位。相同方向编码改为 N3D 时逐阶乘 $\sqrt{2n+1}$，反向除以同一因子。对应解码权重反向缩放。G1 同时验证方向、符号、正交性和往返误差。
 
-#### 3) 连续头宽可调纯 ITD + 分数延迟线（精度 `< 20 µs` 下探至 `31.5 Hz`）
-- **连续头围/头宽可缩放 ITD**：基于 Kuhn（1977）频变球头衍射模型与 Aaronson & Hartmann（2014）6 分区修正，以用户有效头半径 $a$（默认 `0.0875 m`，支持 `0.072–0.105 m` 连续滑块缩放）缩放 `.sofa` 提取的基准 ITD：
-  $$\tau_{\text{ITD}}(\phi,\theta_{\text{el}}; a) = \frac{a}{a_0}\,\tau_{\text{sofa}}(\phi,\theta_{\text{el}}) \quad \text{或解析修正}\quad \tau_{\text{low}}(\phi) \approx \frac{3a}{c}\sin\phi,\;\; \tau_{\text{high}}(\phi) \approx \frac{a}{c}(\phi + \sin\phi)$$
-- **高精度无咔哒分数延迟滤波（Laakso et al., 1996）**：采用 **3 阶或 4 阶 Thiran 全通分数延迟滤波器**（相位响应全频平坦、零高频滚降、适合连续滑动延迟）或 Farrow 架构 Lagrange FIR，在每块或每 64 采样（1.33 ms）子块线性斜坡更新延迟值，确保 **`31.5–1500 Hz` 精细结构 ITD 误差严格 `< 20 µs`**（远低于 `ID=187` 实测 `31.5 Hz` 粉噪 `MAITD = 60 µs` 阈值），**严禁任何 120–200 Hz 以下单声道合并**。
+### 3.2 P1 · SOFA 与 Path A 直达对象
 
-#### 4) 近场物理补偿（`d < 1.0 m`：Spagnol 2017 低阶参数化 DVF Biquad）
-- 遵循 Brungart & Rabinowitz（1999）与 Kan, Jin & van Schaik（2009）物理规律：当对象距离 $r < 1.0\text{ m}$ 时，侧向声源的宽带及低频 ILD 显著剧增，而 ITD 几乎对距离不敏感。
-- 在直通路径末尾按对象实时距离 $r$ 与同/对侧方位夹角 $\alpha$ 动态激活 **Spagnol, Tavazzi & Avanzini（2017, *Appl. Acoust.*）一阶/二阶参数化距离变化函数（DVF）Biquad**（对同侧耳提供距离相关的低频/宽带提升，对侧耳提供头影增强，平滑过渡于 $r = 1.0\text{ m}$ 处退化为单位直通，并在极近距离 $r < 0.15\text{ m}$ 施加柔和距离限幅防止贴脸爆音与耳压疲劳）。
+#### 加载期
 
-### 3.3 Path B：床层 + 溢出对象 HOA 总线与纯 Rust MagLS / BiMagLS 解码
+控制线程以纯 Rust `netcdf-reader 0.13.1` 为目标方案，限制特征、内存和转置开销，替换只能处理部分 3D 文件的旧 `sofar` 读取路径。以锁文件和目标工具链离线构建验证依赖。实际选型、替代实现及差距在验证记录列明。
 
-#### 1) 固定算力天花板的 AmbiX 混合总线
-- **输入汇聚**：所有静态床声道（`7.1.4` 12ch 或原生 `8.1.4.4` 17ch 去除 LFE 后 16ch，避免提前压平高度与底部声道）+ Path A 溢出远场对象 + 可选 `upmixed_bed`，按实球谐基函数 $Y_n^m(\theta,\phi)$（ACN/SN3D）实时编码至 **3OA（16ch，默认低载）或 4OA（25ch，高保真档）** AmbiX 总线。
-- **低成本球谐域 3DoF 旋转**：头姿变化直接作用于共享 HOA 总线，利用球谐各阶数 $n$ 的块对角正交旋转矩阵 $\mathbf{R}^{(n)}(q) \in \mathbb{R}^{(2n+1)\times(2n+1)}$ 独立旋转（`ID=23` p. 30），仅需 $O(\sum_{n=0}^N (2n+1)^2)$ 次乘加，无需重编码全部床声道。
+1. AES69-2022 / SOFA 2.1 范围包括 `SimpleFreeFieldHRIR` 的 `(M,R,N)` 和 `SingleRoomMIMOSRIR` 的 4D 数据。后者 v1.0 约定表为 `(M,R,N,E)`，通用 FIR-E 规格表为 `(M,R,E,N)`。依据约定版本和命名轴区分测量 M、接收器 R、采样 N、发射器 E，禁止按数组长度猜测。验证上限、数据类型、单位、全局属性及压缩块。4D 保留发射器、方向和房间脉冲，不得直接当 3D HRIR 去混响或套 DFEQ。
+2. 读取 `ListenerView:Type`、`ListenerUp`、`ListenerPosition`、`SourcePosition:Units` 和 `ReceiverPosition`。处理球面/笛卡尔、度/弧度、非零位置、耳序变化。不能确定耳序或基向量退化时报告具体字段。`Data.Delay` 以采样数表示，3D 标准形状为 `I×R`、`M×R`，另兼容 `I×1`、`M×1`。4D 按约定识别 `IRI/MRI/MRE` 或 `IRE/MRE`。`Data.SamplingRate` 按 I 或 M 读取。广播及重采样按各轴处理，额外延迟与 IR 中到达时间只合并一次。见[研究报告 §7.4](./RESEARCH-REPORT.md)。
+3. 复用 FFT 计划。用 `rubato` 在加载期进行 44.1/48/96 kHz 转换，同步缩放时延，补偿重采样器引入的共同延迟。用 750 Hz 二阶 Butterworth 低通互相关及 10× 插值的相对 −20 dB 起点估计 TOA/ITD，保留亚采样精度。检查左右镜像、共同延迟和反相直流，禁止向整数截断。
+4. 用球面 Voronoi 面积 $w_i$ 积分，$\sum_i w_i=4\pi$。公共幅度平方为 $|C(f)|^2=\sum_i w_i(|H_{Li}|^2+|H_{Ri}|^2)/(8\pi)$。设置谱底后求最小相位 CTF，再用 $D=H/C_\mathrm{min}$ 得到 DTF。去除纯延迟后以至少 8 倍窗长的 FFT 和同态倒谱提取最小相位核，保留独立 ITD。方向均衡与耳机校准分开。
+5. 稀疏或缺底部圆锥的方向网格在离线阶段以刚球传递函数做 SUpDEq 预均衡、插值和还原。MCA（MC-TA）比较原始和插值的 ERB 带谱，软限幅后将最小相位对侧耳校正从 $f_A=N_\mathrm{max}c/(2\pi a)$ 上方约 1/3 倍频程内渐入。病态采样用正则化，并报告覆盖空洞、外推范围和对侧耳留出误差。
+6. 离线建立球面 Delaunay 三角网格和常数时间查表索引。运行时用包含目标方向的三角形做重心插值，检查凸权重、边界连续、极点与 ±180° 接缝。重合点、球冠缺口和退化三角形需要可复现的处理，不能任取最近三个点跨越空洞。
 
-#### 2) 纯 Rust MagLS / BiMagLS + 漫射场协方差约束解码器
-- **为什么必须 MagLS/BiMagLS**：经典复数 LS 解码在空间混叠截止频率 $f_{\text{alias}} = \frac{Nc}{2\pi R} \approx N \times 624\text{ Hz}$（3OA 仅 `1872 Hz`，4OA 为 `2496 Hz`）以上发生剧烈高频滚降与空间坍缩。
-- **离线预计算解码矩阵（控制线程完成，音频线程仅跑实数 UPOLS 卷积）**：
-  - **MagLS（Schörkhuber, Zaunschirm & Höldrich, 2018）**：在 $f \le f_c$（$f_c \approx f_{\text{alias}}$，如 3OA 取 `1.8–2.2 kHz`）保持复数最小二乘以精确保真低频 ITD/IPD；在 $f > f_c$ 仅最小化幅度谱误差，并沿频点递推平滑相位（取前一频点重构相位作为当前目标相位）：
-    $$\min_{\mathbf{d}(\omega)} \left\| \mathbf{Y}\,\mathbf{d}(\omega) - |\mathbf{h}(\omega)| \odot e^{j\angle(\mathbf{Y}\mathbf{d}(\omega-\Delta\omega))} \right\|_2^2$$
-  - **漫射场协方差约束（Zaunschirm et al., 2018）**：在高频施加漫射场目标协方差矩阵 $\mathbf{C}_{\text{target}}(\omega)$ 约束，同时修复高频弥散场能量滚降与自然双耳相干度 $\mathrm{IC}(\omega)$。
-  - **BiMagLS 进阶选项（Engel, Goodman & Picinali, 2022; Ben-Hur et al., 2021）**：对已知几何位置的虚拟扬声器床层，离线阶段在双耳偏心坐标（移除每耳相对头心的平面波时延因子 $e^{\mp j k a \cos\alpha_{\text{ear}}}$）构造双边耳对齐球谐表示并联合 MagLS 求解，在低阶 3OA/4OA 下进一步压缩宽带 ITD 与高频 ILD 残差。
-  - **实数 FFT 零延迟卷积**：采用 `realfft 3.5.1`（基于 Merula 既有 `rustfft 6.4.1`，较 C2C 提速 ~2×）对 $(N+1)^2 \times 2$ 组预计算解码 FIR 执行零延迟分块卷积（Partition 0 时域直算，Partition 1..P 频域半谱 MAC）。
+#### 实时直达与调度
 
-#### 3) 严格非空间化 LFE 独立旁路
-- 严格遵循 `ISO/IEC 23008-3:2022` Clause 13.2.3.2 & `AudioObjectType_LowFrequency` 规范：**独立 `.1` LFE 轨道绝不进入 Path A HRIR、Path B HOA 编码或 Path C 方向早期反射**，也不受头部旋转影响；经可配置直通低频增益（默认 0 dB / 可按标准 +10 dB LFE 校准补偿，含可选 120 Hz LPF 保护）等幅直通叠加至 L/R 输出，并在 `BS.1770-5` 响度计中严格赋予 `G_LFE = 0`。
+- 头半径 `head_radius_m` 默认 0.0875 m，可调 0.070–0.110 m。SOFA 时延按受试者参考半径缩放，缺少半径须记录假设。Kuhn 低频近似 $3a\sin\phi/c$ 与 Woodworth 高频关系是物理参照，不能用同一个低频公式充当全频真值。空间对象与 HOA 在 120–200 Hz 以下也要保留左右相位。
+- 每个输入采样对每个所需的耳延迟只计算一次，移出 FIR tap 循环。左右延迟用共同基准加减 ITD 的一半，保证穿过中线时连续。整数延迟加三阶 Thiran 全通，保证分数支路延迟处于稳定区，更新时保持状态连续。全通只约束稳态幅频响应，群延迟误差另测。用 64–128 tap 最小相位 DTF、对齐的 `[L,R]` 交错布局及安全 SIMD 或自动向量化直卷积。记录标量对照和实际降耗，审计的 >90% 降耗是分数延迟内循环的优化目标。
+- 当距离小于 1 m 且启用 `near_field_dvf` 时，按 Spagnol 2017 的**一阶高架 IIR** 建模。根据每耳入射角、归一化距离 $\rho=\max(1,d/a)$ 和用户半径求低/高频增益及转折频率，极近距离软限幅，接近 1 m 时回到直通。平滑每块系数并检验稳定性、低频 ILD 与 ITD。使用 SAF 的 ISC 文件时保留对应版权和许可。
+- `slot_id` 索引直接寻址并核对 `generation`，复用槽位不得带入旧声部。Top-K 默认 16，可设 0–64。综合至少 50 ms 的能量积分、距离、瞬态、前方权重及约 3 dB 滞回，最短驻留 50 ms。强制变更、断流和声部消失另行处理。静音间隙、同分对象与新声部淡入都要测试。
 
-### 3.4 Path C：三轨解耦外化与动态房间引擎（Externalization, RDE Alignment & Modes 1/3）
+### 3.3 P1 · Path B、相干交接和 LFE
 
-#### 1) 三轨物理拆解（破除 IHL 与房间发散效应 RDE）
-借鉴 `Best et al. (2020)`、`Catic et al. (2015)`、`Hassager et al. (2016)`、`Neidhardt et al. (2022)` 与 `OBR (arXiv:2612.06005v1)` 的定量结论，Merula 将房间声场严格拆分为三条可独立控比与审校的轨道：
-- **轨 1 — 直达声保护与球面方向 DRR 控制**：
-  - 严禁对直达声 HRIR 做超过 `1 ERB` 的频谱平滑（保护同侧耳外化关键谱细节，`Hassager 2016`）；
-  - 引入半高斯球面方向衰减窗（`arXiv:2612.06005v1` Eq. 2）动态衰减正前方声源进入早期反射/混响的发送量，保护中置对白与主唱干声清晰度，同时保留侧后方声源的强烈外化包络：
-    $$a(\theta_{\text{deg}}) = d_{\max}\left[\left(1 - \exp\!\left(-\frac{\theta_{\text{deg}}^2}{2\sigma_{\text{deg}}^2}\right)\right) - 1\right]$$
-    （默认提供两档经实证验证的平衡 DRR 目标基准：紧密控制室 `~12–14 dB` / 影院沉浸厅 `~9–10 dB`，并暴露 dsoniq Realphones 式连续 **`Room Depth`（空间深度）** 滑块）。
-- **轨 2 — 对象驱动一阶物理 SDN 早期镜面反射（`0–50 ms`）**：
-  - 采用 **Scattering Delay Network（SDN，De Sena et al., 2015, `arXiv:1502.05751`）** 的 6 墙面鞋盒声学节点模型，由真实房间几何尺寸 $(L_x, L_y, L_z)$、听者坐标、频变墙面吸声滤波器（1 阶低通/搁架 IIR）直接参数化。
-  - **关键外化保证**：6 面墙体一阶反射点按各自真实的 3D 入射方向（经头部四元数旋转后）注入双耳渲染，产生物理精确的 **非同相（non-diotic）短时 ILD 与 IC 波动**——彻底破解 0° 正前方声源的头中定位塌陷（`Catic 2015`）；算力比高阶 ISM 低 1–2 个数量级；并确保早期镜面反射严格位于哈斯优先融合窗与小房间感知混合时间（`30–60 ms`，`Neidhardt 2022`；`ID=12` pp. 185–187）之内。
-- **轨 3 — 无染色微型 FDN / DVN 晚期漫射尾音（`> 30–50 ms`）**：
-  - 在感知混合时间 $t_m \in [30, 50]\text{ ms}$ 处平滑交接至全局共享晚期混响总线（算力与对象数量彻底无关，恒定 $O(1)$）：
-    - **默认引擎**：**4–8 延迟线可微预优化无染色 FDN**（Dal Santo et al., 2025, `arXiv:2402.11216`：离线预优化正交/吸收反馈矩阵与输入/输出增益，彻底消除传统微型 FDN 的金属梳状染色），末端经双耳去相关矩阵（遵循 `ISO/IEC 23008-3` Annex J/K：$\delta_{\min}\ge 5\text{ ms}$ 且瞬态预分离不涂抹）严格约束耳间相干度符合自然 3D 扩散场理论曲线：
-      $$\mathrm{IC}_{\text{target}}(f) \approx \mathrm{sinc}\!\left(\frac{2\pi f d_{\text{ear}}}{c}\right) = \frac{\sin(2\pi f d_{\text{ear}}/c)}{2\pi f d_{\text{ear}}/c}$$
-    - **进阶非指数衰变模式**：可选 **Dark Velvet Noise（DVN）** 稀疏脉冲路由混响（Fagerström et al., 2024, `arXiv:2403.20090`），用于精准拟合复杂耦合房间实测的非指数 EDC 衰变（平均 $T_{60}$ 误差 ~4%）。
+#### HOA 总线和离线求解器
 
-#### 2) 真实房间 RDE 对齐与模式 3（Impulcifer / SOFA 2.1 BRIR）
-- **消除房间发散效应（RDE）**：提供“我的真实听音室”极简校准向导——用户输入当前书房/工作室长宽高与软装吸声预设（或导入 Merula 单麦拍手/扫频测得的 $T_{60}$ 与早反射包络），引擎自动锁定 SDN 尺寸、墙面吸声与混合时间 $t_m$，使虚拟声学空间与大脑视觉/记忆预期一致（`Werner 2016`, `Klein 2017`）。
-- **模式 3（实测 BRIR 控制室）**：
-  - 原生直读 **Impulcifer 32-bit 多通道 BRIR WAV**（含内置 `crop_heads` 按 `-50 dB` 起始取 **`min`** 保护最早 ITD、可选 `--decay` RT60 尾部平滑裁剪与左右能量平衡）及 **AES69-2022 SOFA 2.1 `SingleRoomMIMOSRIR`**（含 `Data.Delay`、`ListenerView`/`ListenerUp` 完整校验，突破 `libmysofa` 仅认 AES69-2015 `SimpleFreeFieldHRIR` 的断层）。
-  - 卷积器借鉴 `ISO/IEC 23008-3` Annex H 与 `fft-convolver 0.4.0` 的 **零延迟两阶段 NUPOLS**（短直达早反射段 Partition = 256 零延迟直算，长晚混响尾部 Partition = 2048/4096 降载），兼顾 2.67 ms 极低延迟与长 BRIR 极低 CPU。
+除 LFE 外的床、上混床和溢出对象按实际方向累加到连续的 3OA（16 路）或 4OA（25 路）总线。编码成本随声源数增加，解码成本由阶数与核长决定。4 阶必须真正贡献音频。除双边编码必需的几何延迟外，溢出对象不再逐个运行直达声部。
 
-#### 3) 模式 1（CanOpener 级零染色 Reference Crossfeed）
-- 面向传统立体声或需要绝对无染色检验的混音/母带工作流：禁用 Path C 房间反射与耳廓着色，采用精确全通/一阶最小相位交越网络模拟自由场双音箱（默认 `±30°`）低频自然串音与高频头影衰减（提供 `Neutral Studio` / `BS2B Default (700 Hz, 50)` / `BS2B JMeier (650 Hz, 95)` 三档可调预设 + 连续 `Angle`/`Amount` 旋钮），保证全频单声道叠加平坦度 `±0.25 dB` 内、零房间梳状滤波、并与模式 2/3 实时等响度对齐。
+1. 以 0 阶相位延迟居中，令 $f_c=\max(1000,\min(f_s/2,Nc/(2\pi a)))$。低频用复数加权 LS。正则项按阶取 $\lambda\,\mathrm{diag}(1+n(n+1))$，记录求解矩阵条件数并控制在 100 以下。高频用 MagLS-PC，从过渡前 5 个频点估计相位增量 $\Delta\phi$，以 $\arg(YD_{k-1})+\Delta\phi$ 延续，目标幅度来自实测 HRTF 或同一 DTF。过渡带宽 $b>0$ 以倍频程计，$\alpha(f)=\mathrm{clamp}(0.5+\ln(f/f_c)/(b\ln 2),0,1)$。DC 使用带符号实部，Nyquist 同样保持实数。
+2. 已知床与溢出方向的 **BiMagLS** 用双球谐总线。离线去除左右耳几何相位 $e^{-jka\cos\gamma_{L,R}}$，截止改为 $\max(3000,Nc/(2\pi a))$ 并限制在 Nyquist 内，实时分耳编码时恢复相应几何分数延迟。验证相位符号与恢复次数。普通 MagLS-PC 和 BiMagLS 分档测量。
+3. 用同一球面积分计算目标与重建的 $2\times2$ 复 Hermitian 漫射场协方差。CovConst 采用 SVD 或等价 Hermitian 谱分解求平方根和正则逆，特征值下限为 $10^{-6}\lambda_\mathrm{max}+10^{-12}$。覆盖直流、低能量、近奇异矩阵与 Nyquist。恢复共同延迟，输出因果实数 FIR，另测协方差残差与截窗误差。
 
----
+#### 实时解码、姿态与 A↔B
 
-## 4. 正交个性化、分层 HpTF 校准台与 400 Hz 低延迟头追总线
+- Ivanic–Ruedenberg 实球谐旋转按阶分块，预计算 `uvw_tables`，每 32 个采样分段 SLERP。可跳过绝对值小于 $10^{-5}$ 的矩阵项，须用稠密参考确认误差符合 G1。姿态输入刷新率见 §4.3。
+- `realfft` 分块解码按输入通道共享频谱历史，环形缓冲分两段连续遍历，核预乘 `1/fft_size`。每个输出分区累加完再做两次 IFFT。中矢面对称性经核验证后才允许按 $m\ge0$ 与 $m<0$ 拆分 M/S，目标是将该分支核存储和频域乘加减半。非对称个体 SOFA 与 BiMagLS 使用融合的立体声双核。优化前后必须在同一输入上对照。
+- 两路共用目标耳形、头径与时间原点。取 $\tau_\mathrm{ref}=\max(\bar\tau_A,\tau_\mathrm{decorr},\bar\tau_B)$，未启用的去相关器不引入延迟。只补偿共同延迟，保留真实耳间差，汇合误差 **< 0.05 sample**。换路用 **32–64 ms** 等功率 cos/sin 淡化与 **≥ 50 ms** 滞回。测相干叠加、静音再起、反向切换、跨块尾音和实际 `rendererDelayFrames`。
+- 离散 `LowFrequency` 或 `SceneFrame.lfe` 只允许出现一次。L/R 等幅叠加，完全绕过 HRIR、HOA、SDN、FDN、BRIR、头姿和 Crossfeed。模式 1 单位旁路，模式 2/3 各自采用平滑增益，默认 0 dB。双耳校准后的左右差异须与旁路测点区分。
 
-### 4.1 科学务实的 HRTF 个性化管线（彻底抛弃 KEMAR 默认与伪摄影测量）
-基于 §3 2026 双盲 VR 实证（KEMAR 仰角 $r=0.039$、消费级 72 张照片摄影测量 BEM $r \to 0$，均惨败于随机真人 HRTF $r=0.325$），Merula 采用**三层务实且 100% Apache-2.0 合规的个性化体系**：
-1. **默认内置与合法扩展多真人池**：
-   - 随安装包默认内置 **SADIE II (`v2-2`, Apache-2.0)**：包含 `H3–H20` 18 名真人 + `D1 KU100`（8802 点），**默认初始档位选定经感知聚类代表性最高的真人主体而非 KEMAR**。
-   - 应用内提供一键按需下载管理器，支持 **HUTUBS（CC BY 4.0，96 主体）**、**IRCAM LISTEN / BiLi（CC BY 4.0）** 及可选外部链接 **CIPIC**（自动署名；**硬代码拦截禁止打包 SONICOM 未仲裁冲突库、CC-BY-SA ARI 及 CC-BY-NC-SA FABIAN**）。
-2. **2 分钟贝叶斯成对比较（A/B）感知选耳向导**：
-   - 借鉴 Yamamoto & Igarashi（2017）与 Pelzer et al.（2020），利用用户输入的头宽/耳高粗先验，在宽带粉噪/脉冲/真实 3D 轨迹（前后水平 + 中矢面仰角弧线）上执行 8–12 轮自适应 A/B 盲听淘汰，同步允许连续微调头宽 ITD 缩放，2–3 分钟内从多真人库收敛到显著优于通用假头的个体匹配 HRTF。
-3. **开放 AES69-2022 `.sofa` 一等公民导入 + 可选离线 SPARO 稀疏上采样**：
-   - 直接加载用户自有 **Genelec Aural ID（`.sofa`）**、**APL Virtuoso pHRTF（`.sofa`）**、高校实测或高精结构光 Mesh2HRTF 导出的 `.sofa`（支持 `SimpleFreeFieldHRIR` / `SimpleFreeFieldSOS` / `SingleRoomMIMOSRIR`）。
-   - 对仅含 3–19 个测量点的稀疏自测 `.sofa`，提供**可选外部/离线插件模式**在加载期一次性调用 ONNX **SPARO 类神经算子**（Krishnan et al., 2026, `arXiv:2610.20400v1`）重建 793+ 方向并烘焙为静态最小相位 DTF 查找表缓存于磁盘——**严禁任何神经网络代码进入实时音频线程**。
+### 3.4 P2 · 动态外化、参考监听和实测房间
 
-### 4.2 抗佩戴方差的分层 HpTF 耳机校准台（正交解耦、严格零 Pre-Echo）
-所有耳机频响补偿均运行在 `Backend::Binaural` 下游的 Croksor 既有 2 通道 **`output_processing::Processor`** 中，与 HRTF 内部 `DTF = HRTF/CTF` 严格正交解耦：
-- **L0 级（零硬件开箱校准）**：
-  - 直接复用并增强前端 `configuration-model.js:219` 已有的 AutoEq / REW 参数化 EQ 导入器，内置 **AutoEq（MIT）防过校正安全护栏**：单带正增益严格封顶 **`≤ +6.0 dB`**（防 Acustica Sienna 警告的单元低频冲程失真）、`6–10 kHz` 以上强制 **`2.0 oct` 高频平滑**（避开 `10–15 dB` 佩戴方差陷阱）、严格最小相位 SoA Biquad；
-  - 内置 **`B&K 5128`（ITU-T Type 4.3）↔ `GRAS 45CA-10`（Type 3.3）** 测具声阻抗等效转换表（`ID=14`, `ID=18`）；
-  - 暴露基于 `ID=14`（Olive 2024）两类人群偏好的 **低架（`125 Hz`）与高架（`2.5 kHz`）连续倾斜微调**（一键在 `Harman 2019` 与 `DFMod` [`+6.4 dB @125 Hz, -1.4 dB @2.5 kHz`] 间连续过渡）+ dsoniq Realphones 式 **`Correction Amount`（0–100%）全局强度滑块**；
-  - 复用 `TestSignalGenerator` 提供 **1–8 kHz 窄带扫频耳道共振峰消除与左右耳响度平衡自校向导**。
-- **L1 级（廉价入耳麦 / 双耳麦 5 次摘戴个人 HpTF 实测）**：
-  - 利用 Merula 既有 WASAPI 同步放录能力引导用户**重复摘戴耳机 5 次**录制个人左右耳 HpIR；
-  - 离线 DSP 严格按 **Masiero & Fels（2011）+ Lindau & Brinkmann（2012）+ Olive & Clark（2025, `ID=18`）+ `DRC`（`ID=5`）** 流水线综合逆滤波器：
-    1. 计算 5 次复测幅度谱的均值 $\mu(f)$ 与标准差 $\sigma(f)$，构造防尖峰过补偿的 **上包络目标曲线 $M_{\text{env}}(f) = \mu(f) + k\sigma(f)$**（默认 $k \in [0.5, 1.0]$）；
-    2. 施加 **`1/2` 倍频程分数倍频程平滑**（`ID=18`）与频变高频搁架正则化（Gómez Bolaños et al., 2016，正则化参数 $\beta(f)$ 在 `>8 kHz` 平滑抬升）；
-    3. 对逆幅度响应执行 **`FFT ≥ 8× 窗长` 的 Hilbert 同态最小相位分解**（`ID=5`, p. 29）+ 陷波最大提升限幅（`≤ +6 dB`），输出严格因果、**绝对零 pre-echo** 的最小相位逆 FIR；
-    4. 直接热装载进 Croksor 既有 2 通道零延迟 UPOLS **`ConvolverBank`**（`modules/croksor/src/dsp/convolution.rs`，高达 `65,536 taps/ch`，同时解除 `configuration.js:2116` 的 `outputBackend !== 'wasapi'` 限制，令 WASAPI 独占与 ASIO 2ch 共享完整 FIR 校准能力）。
+P2 以下列方案为后续目标。P0 的声道对称、旧四通道矩阵或简单房间尾音不能证明这些能力已就绪。
 
-### 4.3 锁自由 400 Hz 头部追踪总线与 OS 双重空间化自检
-- **无锁原子头姿槽位（`AtomicHeadPoseSlot`）**：
-  - 独立低优先级 I/O 线程负责串口/MIDI/UDP/OSC 读取，采用 **SeqLock 或双缓冲 `AtomicU64` 打包四元数 + 单调 QPC 时间戳 + 角速度 $\boldsymbol{\omega}$** 写入共享槽位；音频渲染线程每块（及子块插值点）仅做零锁原子加载，绝不等待 I/O 或互斥锁。
-- **四级传输协议优先级**：
-  1. **一线（极低抖动首选）**：免驱 **USB-CDC COBS/CRC 四元数流（~400 Hz，兼容 `mpollow/CCTrack` BNO085）** 与 **14-bit Class-Compliant USB-MIDI（`notam02/Teensy-Head-Tracker`）**；
-  2. **二线（专业工作室生态）**：**Supperware Bridgehead OSC**（64-bit Windows）与标准 **ADM-OSC / Head-Tracker OSC**；
-  3. **三线（社区通用兼容）**：**OpenTrack UDP（`127.0.0.1:4242`）**（提示用户优先直连 USB-IMU 以规避 OpenTrack 桥接抖动，参见 `bno08x_hatire_headtracker` 讨论 #2100）；
-  4. **四线（无硬件兜底 & 实验项）**：独立外部进程 **MediaPipe Face Landmarker** 摄像头 4×4 变换矩阵（绝不在音频进程内跑视觉推理）；实验性兼容 AirPods（需用户自装第三方 MagicAAP 内核驱动，通过 UDP/OSC 转发，UI 显式标注固件限制）。
-- **四元数预测、球面线性插值（Slerp）与零漂移回中**：
-  - 按当前音频输出缓冲延迟 $\Delta t_{\text{out}}$（如 WASAPI 独占 `2.67–10 ms`）对角速度做轻度阻尼前瞻预测（$\hat{q}(t+\Delta t) = q(t)\otimes\exp(\frac{1}{2}\gamma\boldsymbol{\omega}\Delta t)$，预测上限硬锁 `≤ 15 ms` 防过冲眩晕），子块内以 **Slerp** 平滑插值，支持快捷键一键回中与缓慢自动漂移归零（可选开关，防长时偏航）。
-- **OS 双重空间化（Double Spatialization）自动探测警报**：
-  - 启动及切设备时主动查询目标 Windows 播放端点的 `ISpatialAudioClient` / 端点音频增强状态，一旦检测到下游物理耳机端点已开启 **Windows Sonic、Dolby Atmos for Headphones、DTS Headphone:X 或第三方虚拟环绕 APO**，立即在 Web Portal 与 FSA 托盘弹出高优先级冲突警报并指引一键切至 **WASAPI 独占直通**，从根源杜绝双重 HRTF 劣化。
+#### Path C 三轨与真实房间对齐
 
----
+1. **直达声**。耳廓谱平滑带宽不超过 1 ERB。按世界系的声源方向计算 `drr_front_protect_db`，例如以 $-d_\mathrm{max}\exp(-\theta^2/(2\sigma^2))$ dB 衰减前方房间发送量。转头只变入耳方向，不令整体混响泵动。用户可调房间深度。控制室 12–14 dB、影院 9–10 dB 的 DRR 仅为试调起点。
+2. **0–50 ms 早反射**。按听室尺寸、听者位置、墙面材质和测得的 RT60/早反射包络校准房间发散效应（RDE）。六墙一阶 SDN 按镜像路径合成，衰减为 $1/(d_{sw}+d_{wl})$，可加二阶各向同性散射。每条反射按 3DoF/6DoF 头姿和入射方向生成非同相双耳响应。控制线程拟合一至二阶最小相位墙面吸收 IIR 并原子发布。音频线程只插值稳定系数、执行 Thiran 分数延迟与散射。禁止回调内跑 `invfreqz` 或靠逐条限幅掩盖不稳定。
+3. **50 ms 后晚尾**。8–16 条延迟线、四级参量幺正 Scattering-FDN 离线优化，固化矩阵与分频带吸收参数。按采样率换算毫秒延迟和扩散全通，避免运行时随机改长度。保留 4ch FOA 或双耳去相关尾音，瞬态先分离再回加。融合每秒 1,500 脉冲的双耳 DVN，$\Delta t_m\sim U[-d/c,+d/c]$，验证正负抖动及唯一的 Nyquist 点。按实际状态在混合时间 $t_m$ 附近等功率交接，不预扣零状态 IR，也不只保留全向 W。G6 以有符号的 $\sin(x)/x$ 为设计参考，它描述理想各向同性场，真人头部有衍射时需另报偏差。
 
-## 5. 实时线程安全、运动到声音延迟预算与零分配铁律
+#### 模式 1 与模式 3
 
-### 5.1 实时线程与内存确定性纪律
-1. **音频回调“四零”铁律**：`BinauralEngine::process_block()` 及下游 `output_processing::Processor::process()` 必须保持 **零堆分配（0 alloc/dealloc）、零互斥锁（0 Mutex/RwLock）、零系统调用/文件/网络 I/O、零 `panic!/unwrap()`**。所有 SOFA 解析、SUpDEq 上采样、MagLS/BiMagLS 矩阵求逆、HpTF Hilbert 最小相位逆滤波、Impulcifer WAV 裁剪与 FFT 预计算 **100% 在控制/工作线程完成**，通过不可变 `Arc<PreparedBank>` 原子指针发布并在音频线程执行 20 ms 交叉淡化切换，旧滤波器退回非音频回收线程释放（复刻 `convolution.rs` 与 `sofar::FilterPublisher` 模式）。
-2. **SIMD 与纯实数算子**：全部频域卷积统一基于 `realfft 3.5.1`（复用既有 `rustfft 6.4.1`），关键复数半谱 MAC 与 SoA Biquad 循环采用标量自动向量化或 `pulp`/`wide`（对齐 AVX2+FMA），严格无非有限数（推入端拦截 NaN/Inf、禁用次正规数 flush-to-zero）。
-3. **MMCSS 优先级与故障隔离**：沿用 Croksor 既有 `MMCSS "Pro Audio"` 渲染/写入双线程模型；头追 I/O 线程、Observatory 遥测线程（`NSPO`/`NSPT` + 新增 `BinauralMetrics`）与控制配置线程全部通过有界无锁队列/原子槽解耦。
+- **参考 Crossfeed**。$M=(L+R)/2$，$S=(L-R)/2$。严格保留 $M$ 并只处理 $S$，以一至二阶 500–700 Hz ILD 滤波、最小相位或全通微延迟 150–300 µs 塑形，低频平衡可选 Baxandall。全频单声道目标为 0.000 dB 纹波、0° 相差。旧参数范围也要测极值、侧声道峰值和低频极性，避免 `feed > 1` 和同侧延迟相减。LFE 在末端独立叠加。
+- **实测 BRIR**。`MeasuredRoom` 直接接收完整 17 路床及虚拟扬声器重投影对象，LFE 旁路。加载 Impulcifer 32 位多通道 WAV 和 P1 的 4D SOFA，保留左/右、扬声器、方向和可用的多朝向信息。按 −50 dB 起点的全局最小值裁头，保留最早到达和耳间差，头尾半 Hann 窗。用 Lundeby 噪底与 RT60 估计，只允许 `decay_trim_s` 缩短衰减。按能量/RMS 归一化并校验增益、余量和有限性，解决长尾的 `L1 > 32` 误拒，同时保留普通输出卷积器的保护。
+- **时限**。`realfft` 多级 NUPOLS 以 64 / 512 / 4096 采样分段。头部覆盖最早到达，尾部 FFT、频域乘加、IFFT 的工作量按每个头块分摊或交给有界无锁工作槽。检验截止时间、最坏块、欠载与溢出。控制线程异步准备 SOFA/BRIR，新旧资源用原子快照和 20 ms 等功率淡化切换，失败保留旧资源，回收放在非音频线程。
 
-### 5.2 端到端“运动到声音（Motion-to-Sound）”延迟预算（目标 `< 10–20 ms`）
+## 4. 个性化、校准、诊断与头追
 
-虽然纯 3DoF 头部旋转的感知检测阈值约为 **`~100 ms`**（Werner et al., 2021 援引 Lindau），但存在视觉锚点（屏幕/游戏准星）或 6DoF 平移时阈值会急剧收紧。Merula 以 **`< 15 ms` 典型值 / `< 20 ms` 硬上限** 锁定端到端运动到声音预算（从头部转动物理发生至声波到达耳膜）：
+### 4.1 P3 · 约两分钟的 HRTF 选择
 
-| 链路阶段 | 典型耗时（WASAPI 独占 128f） | 常规耗时（WASAPI 独占 240f / ASIO） | 架构保障措施 |
-|---|---|---|---|
-| **1. IMU 传感 + USB-CDC 传输（400 Hz）** | `2.5 ms` | `2.5 ms` | 400 Hz BNO085 原生 USB-CDC 直连，跳过 OpenTrack 中间进程 |
-| **2. 无锁原子槽读取 + 渲染块调度等待** | `2.0–5.0 ms`（子块 120f/2.5 ms 刷新姿态） | `5.0–10.0 ms`（480f 块内分 4×120f 子块读取最新头姿） | **关键设计**：即使上游 `SceneIngest` 为 480f (10 ms) 周期，头姿也在块内按 120f (2.5 ms) 子块采样 Slerp，削减半数头追等待延迟 |
-| **3. 双耳渲染核算法延迟（Path A/B/C）** | **`0.0 ms`** | **`0.0 ms`** | Path A 最小相位+分数延迟；Path B/C Partition 0 时域直算零延迟 UPOLS/NUPOLS |
-| **4. 2ch HpTF 校准与真峰值限幅** | `1.0 ms`（48f lookahead） | `1.0 ms`（48f lookahead） | 最小相位 FIR 零群延迟，仅保留 48f (1 ms) 4× 真峰值前瞻 |
-| **5. 输出驱动与 DAC 硬件缓冲** | `2.67 ms`（128f @48kHz）+ `~1.0 ms` DAC | `5.0 ms`（240f）+ `~1.0 ms` DAC | 优先 WASAPI 独占或 ASIO 2ch，绕开 Windows 共享混音器重采样 |
-| **总运动到声音延迟（不含预测补偿）** | **`~9.2–12.2 ms`** | **`~14.5–19.5 ms`** | 结合 `≤ 8–10 ms` 阻尼角速度预测后，有效感知旋转延迟压缩至 **`< 5–10 ms`** |
+- P1 先验证 SADIE II、HUTUBS 文件可读及正确渲染。默认候选为有完整来源记录的 SADIE II v2-2 真人样本。旧 SADIE 镜像可能含非商用条款。随包提供、用户导入和可选下载是不同的授权场景。内置解析核或合成夹具不得标成实测真人。
+- P3 在获准的 SADIE II 与可选 HUTUBS 上统一坐标、测量基准、网格和头径，保留署名。离线按 Barumerli 的 58 维听觉特征（ITD、ILD、双耳各 28 个 700 Hz–18 kHz ERB 谱带）、44 阶 SHMAX 和 2,112 点 t-design 聚类建树。记录跨库偏差、重复受试者和缺失方向。
+- 在线用宽带信号、前后和仰角轨迹做 **6–8 轮** 等响度贝叶斯成对 A/B，头宽可作先验并允许微调。保留候选、重复一致性与用户退出路径。效果由盲听判定。SPARO、NIIRF 等只可另作离线稀疏重建实验，需明确训练数据、模型许可和 CPU 成本。
 
----
+### 4.2 P3 · HpTF 和 Observatory
 
-## 6. `aom-roar` OBR 源码级对比论证：为何 OBR 只能作基线对照而非架构上限
+耳机校准独立于方向 DTF 和房间深度，在控制线程准备，由 Croksor 的 `output_processing::Processor` 对两声道执行。保留独立的校正强度、房间深度、左右平衡和可选 1–8 kHz 自校向导。自动化测试均静默。
 
-Merula 已在 `modules/croksor/Cargo.toml` 链接了打过 9 份 OLR 补丁的 `aom-roar`（锁定提交 `b3051102`，上游最新 `v1.2.1`），而上游 `aom-roar` 本身带有 `OutputLayout::Binaural`（`ObrImpl`）。下表基于对 `AOMediaCodec/roar` 源码的一手逐文件核验，明确证明为何 Merula 必须建设原生 `Backend::Binaural` 而仅把 `aom-roar` OBR 保留作离线参考基线：
+1. **L0**。导入 AutoEq/REW，按测具与目标区分 B&K 5128、GRAS 711、JM-1 和 LMG 5128 0.6。转换表需注明来源与适用耳机。可调 Harman 2019 / DFMod 的 125 Hz 与 2.5 kHz 搁架。采用 1/12 oct 与 2.0 oct 的二阶 Savitzky–Golay 平滑，在 6–8 kHz 对数频率上用 sigmoid 连续过渡。8–11.5 kHz 保护耳甲腔陷波，10 kHz 以上控制整体能量。双向斜率 ≤18 dB/oct，窄谷提升设计上限 +6 dB，留出前级余量。
+2. **L1**。五次摘戴分别测左右 HpIR。在分贝域取上包络 $\mu(f)+k\sigma(f)$。按未平滑谱与 1/2 oct 平滑谱的差设计 Gómez Bolaños 式频变正则，用 Norcross 逆滤波 $S^*D/(|S|^2+\beta|\epsilon|^2)$。以 ≥8 倍零填充、Hilbert 同态最小相位转换、陷波限幅与 1 kHz 通带锚定生成 FIR，送入 2ch UPOLS。对截窗后的系数再测峰值和通带，不能全局衰减来掩盖超限。$k$ 和正则系数须报告实选值及敏感性，原论文默认值仍待确认。
+3. **Binaspect**。从明确标注的双耳测点通过有界队列送到 Rust 分析线程，使用 Hann 窗、4096 点 STFT、步长 1024，门限 −35 dBFS，排除静音。ITD 用 50–620 Hz、±880 µs、400 个直方图区间。ILD/ILR 用 1700–4600 Hz，有界比率可做三次锐化。分频 IC、频谱熵 SE、声像峰宽与零滞后相关分开显示。
+4. **界面**。10 Hz WebSocket 传递 `ITD_hist`、`ILR_hist`、`ITD_spect_diff`、真实头姿以及 `binauralMetrics` 的 `mode/direct/overflow/beds/fading/age_us/ild_db/ic`。`listener-follow.js` 用 `directPose` 驱动 WebGL2，断流标记失效，不能把合成倾角显示为实测。补齐 `roomDimsM`、`drrFrontProtectDb`、`headTracking`、`outputProcessing.loudness`、路径预检、HpTF/AutoEq 预设和采样率联动。英语和中文键及占位符完全一致，验证 WCAG 2.2 AA 对比度、键盘和错误提示。
 
-| 工程能力维度 | `aom-roar` `v1.2.1` (`ObrImpl`) 实核现状 | Merula `Backend::Binaural` (`nsp-binaural`) 旗舰架构 | 差距定性 |
-|---|---|---|---|
-| **离散 3D 对象直通 HRIR** | **❌ 不存在**：`ObrAudioElement` 将全部 `ChannelBased`/`ObjectBased`（每元素 ≤2ch）强行编码至固定 **3OA** 总线（$f_{\text{alias}}=1872\text{ Hz}$） | **✅ Path A Top-K 直通**：最小相位 DTF + 分数延迟 ITD + 球面重心插值，零 HOA 截断混叠，完整利用 Merula 160 动态对象 | **代差级优势** |
-| **SOFA 2.1 加载与个体 HRTF** | **❌ 零支持**：仅内置 3 组静态 48 kHz KU100 Rice 压缩滤镜（`Ambient`/`Direct`/`Reverberant`） | **✅ 完整 AES69-2022 SOFA 2.1**：SADIE II (Apache-2.0) 真人默认 + HUTUBS 扩展 + 2 分钟感知 A/B + Aural ID/APL `.sofa` + 离线 SUpDEq/SPARO | **决定性优势** |
-| **动态外化与实房 RDE 对齐** | **❌ 无动态房间**：仅静态烘焙的 3 档房间轮廓，无房间尺寸/吸声对齐、无 Impulcifer 实测 BRIR 导入 | **✅ Path C 三轨 + 模式 3**：1 阶物理 SDN + 4–8 线无染色 FDN/DVN + 实房 RDE 对齐 + Impulcifer/`SingleRoomMIMOSRIR` + CanOpener 级纯 Crossfeed | **决定性优势** |
-| **近场声学（`< 1 m`）** | **❌ 无 DVF / NFC-HOA**：仅在 `distance < 0.1` 调用 `apply_within_head_damping_to_target` 向全向坍缩 | **✅ Spagnol (2017) 参数化 DVF Biquad**：精确合成 `< 1 m` 低频/宽带 ILD 剧增且保持 ITD 稳健 | **物理保真优势** |
-| **抗佩戴方差 HpTF 耳机校准** | **❌ 空白**：无耳机均衡接口 | **✅ 分层 L0/L1 HpTF 校准台**：AutoEq MIT / 5128↔45CA / `DFMod`-Harman / 5 次摘戴 $\mu+k\sigma$ 最小相位零 pre-echo 逆 FIR | **决定性优势** |
-| **头部追踪与自由度** | 仅 3DoF 四元数 `AmbisonicRotator`；无原生硬件驱动总线、无预测、无 6DoF | 400 Hz USB-CDC/MIDI + OSC/OpenTrack 无锁原子总线 + 子块 Slerp/阻尼预测 + 6DoF 世界坐标变换 | **低延迟体验优势** |
-| **架构角色定位** | **离线自动化回归测试基线**（用于对照 3OA 渲染的频谱熵 SE、IC 与响度基线） | **Merula 生产级旗舰双耳引擎** | 清晰分工、零重复造轮子 |
+### 4.3 P2 · 400 Hz 头追与 Windows 11 端点保护
 
----
+| 输入 | 帧与单位 | 处理 |
+|---|---|---|
+| CCTrack USB-CDC | COBS + CRC-16/CCITT-FALSE，`type=0x01` 的 QUAT 载荷 24 B，四元数 wxyz、`ts_us` 为 u32 | 校验长度和校验和，按约 2.5 ms 时间步识别刚打开串口时约 6 帧的陈旧数据，处理时间戳回绕。 |
+| Supperware | USB-MIDI SysEx 或 Bridgehead OSC | 检查消息路径、类型和字节序。端口 8000、`/SceneRotator/quaternions` 仅为示例，需核对实际 `Profiles.txt`。 |
+| OpenTrack | UDP 4242，严格 48 B，小端 `f64[6]`，TX/TY/TZ（cm）、Yaw/Pitch/Roll（度） | 排空队列取最新完整帧，拒绝 NaN/Inf。无设备时间戳时记录接收时刻。 |
 
-## 7. 自动化 CI 客观验收门控与主观感知评测协议
+独立 I/O 线程在换轴、单位换算和四元数归一化后调用 `nsp_pipeline_set_head_pose`。Rust ABI 和 `binaural.zig` 使用同一 QPC 纳秒时钟。`flags` 的 bit 0 为跟踪有效，bit 1 为位置有效，bit 2 触发回中，$q_\mathrm{rel}=q_\mathrm{zero}^{*}\otimes q_\mathrm{cur}$。原子快照必须有界重读、失败保持最近完整值、报告过期。若把 `Snapshot<9>` 从 SeqCst 优化为 Acquire/Release，须先证明发布和读取顺序能排除撕裂，并用并发测试复核。
 
-### 7.1 自动化 CI 静默离线测试门控（`cargo test` / `-Suite Binaural`，严禁播放至物理音频设备）
-所有测试均以纯内存确定性波形向量静默执行，并纳入 `tools/ci/Test-Candidate.ps1 -Suite Binaural`：
+按设备缓冲估计做阻尼角速度预测，预测上限 15 ms。480 帧内按 4 × 120 帧（2.5 ms）刷新和 SLERP，旋转矩阵再按 §3.3 分段。连续离线计算四个子块不保证真实时间间隔，需测量调度和物理延迟。可另行评估 14 位 USB-MIDI、ADM-OSC 或外部摄像头进程。无许可代码和需未签名内核驱动的路径不纳入产品。
 
-| 门控编号 | 测试项 | 激励与方法 | 硬性通过阈值（依据） |
-|---|---|---|---|
-| **G1** | 坐标、归一化与旋转不变量 | `ACN/SN3D <-> N3D` 往返转换；正前/正左/正顶/正下坐标映射；`z-x-y` 3DoF 旋转与正交性 | 浮点往返误差 `< 1e-6`；零左右/仰角符号翻转（`ID=27` Annex F/I） |
-| **G2** | 逐列交错带符号脉冲校验 | 对每个活跃对象、床通道与 HOA 阶通道注入带符号错位脉冲（staggered signed impulses），对比零延迟分块卷积与直接参考 FIR | 比特级误差 **`< -110 dB`**；零 NaN / Inf / DC 偏移；离散 LFE 空间路径与反射串扰严格 **`= 0`（`-∞ dB`）**（`ID=27` Table H.2） |
-| **G3** | 宽带与超低频精细结构 ITD 精度 | `31.5 Hz, 40 Hz, 50 Hz, 63 Hz, 100 Hz, 250 Hz, 500 Hz, 1000 Hz, 1500 Hz` 正弦与 1-oct 粉噪扫方位角 | 全频段至 **`31.5 Hz`** ITD 误差 **`< 20 µs`**（显著严于 `ID=187` 粉噪 `50–60 µs` 阈值）；验证 `< 200 Hz` 零单声道塌陷 |
-| **G4** | 运动扫掠零梳状滤波与零拉链噪声 | 动态对象沿水平 360° 与中矢面 `-45°..+90°` 连续移动 + 模拟 400 Hz 头转，扫频分析短时高频谱与差分导数 | 移动过程中高频（`2–16 kHz`）无插值相位抵消深谷（较静态邻居最大额外陷波 `< 1.5 dB`）；无块边界阶跃点击 |
-| **G5** | DFEQ 防二次染色与 HpTF 零前振铃 | 球面等权弥散场平均响应检查；向 L1 逆 FIR 注入 Dirac 脉冲检查主峰之前采样 | `2–4 kHz` 弥散场平坦度偏差 **`≤ ±1.5 dB`**；最小相位逆 FIR 主峰前能量严格 **`< -100 dB`**（绝对零 pre-echo，`ID=5`） |
-| **G6** | 晚混响扩散相干度与 EDC 连续性 | 分析 Path C 晚期尾音的频变双耳相干度 $\mathrm{IC}(f)$ 与跨越混合时间 $t_m$ 的 Schroeder 能量衰变曲线（EDC） | `500 Hz–8 kHz` 贴合 $\mathrm{sinc}(2\pi f d_{\text{ear}}/c)$；跨越 $t_m$ 处 EDC 单调平滑无台阶跳变 |
-| **G7** | 三模式等响度与真峰值红线 | 对 `ReferenceCrossfeed` / `DynamicHybridSpatial` / `MeasuredControlRoomBrir` 注入粉噪/节目样本测 `ITU-R BS.1770-5` 与 4× 过采样真峰值 | 模式间集成响度差 **`≤ ±0.5 LU`**（LFE 权重 0）；输出 4× 真峰值严格 **`≤ -1.0 dBTP`** |
-| **G8** | 实时线程零分配/零锁消毒 | 在自定义全局计数分配器（counting allocator）与目标 `rtsan` 守卫下连续渲染 1,000 块（含热切模式、头姿更新、对象增删） | 音频回调内 **`alloc_count == 0`、`dealloc_count == 0`、`lock_wait == 0`** |
-| **G9** | Binaspect 级客观空间退化回归 | 生成 `ITD/ILD` 时间-方位角直方图（`arXiv:2510.25714`）与 `Spectral Entropy (SE)`（`arXiv:2612.06005`）并与基线（含 `aom-roar` OBR 3OA）对比 | 前景对象方位角定位峰宽显著优于 3OA 基线，SE 偏移落入受控回归区间 |
+WASAPI 初始化、目标设备变更或 `ConfigurationChanged` 时，按端点 ID 读取 WinRT `SpatialAudioDeviceConfiguration::GetForDeviceId` 的 `ActiveSpatialAudioFormat`，并用 `ISpatialAudioClient::GetMaxDynamicObjectCount` 交叉验证。以实际格式匹配 Windows Sonic、Dolby Atmos for Headphones 与 DTS Headphone:X。仅有激活成功、支持掩码、默认格式或注册表推断时不能认定开启。未知、不可用和关闭分别上报。确认重复空间化风险时通知 Web Portal 和托盘，提供切换 WASAPI 独占或按用户配置自动透传的保护。G8 之外还要记录已知四态和设备切换的检出矩阵，目标为受测三种启用态全部告警、关闭态无误报。
 
-### 7.2 主观盲听评测协议（Perceptual BS.1116 / MUSHRA Gate）
-在重大算法版本里程碑（Phase 1/2/3 发布前）执行标准化受控盲听：
-1. **细微损伤检出（`ITU-R BS.1116-3`）**：面向插值伪影、零延迟 NUPOLS 透明性、MagLS/BiMagLS 对比高阶无损参考及最小相位 HpTF 染色检测；采用双盲三刺激隐藏参考。
-2. **多系统与三模式横评（`ITU-R BS.1534-3 / MUSHRA`）**：对照 Merula 模式 1/2/3、`aom-roar` OBR 3OA 及无渲染直通锚点（隐藏参考 + `3.5 kHz`/`7 kHz` 低通锚点），所有刺激严格按 **`ITU-R BS.1770-5` 对齐响度**（参考重放声压级校准如 `78 dB(B)`）。
-3. **显式维度打分与统计检验**：严禁使用笼统的“沉浸感”评分，必须按独立声学维度打分——**定位清晰度 / 前后与仰角反转率（Localization Blur & Reversals）**、**听觉外化度（Externalization）**、**表观声源宽度（ASW）与聆听包围感（LEV）**、**音色自然度/无染色（Timbral Balance / Coloration）**；统计检验先执行 Shapiro-Wilk 正态性检验，再执行非参数 **Friedman + Nemenyi 事后检验** 与重复测量 **ANOVA**（`ID=14`, `ID=18`）。
+## 5. 实时与性能
 
----
+### 5.1 线程职责
 
-## 8. 路线图与仓库工程约束
+- **控制线程**负责文件权限和内容检查、解压、重采样、三角剖分、最小相位、矩阵求解、房间系数、FFT 计划及缓存。先构造、后发布、非音频线程回收，处理退休队列满和连续替换。
+- **渲染和写入热路径**使用预分配存储，禁止堆分配和析构、阻塞锁、文件/网络 I/O、神经推理与 panic。大数组移入引擎或入口结构，P0 热栈 **<16 KiB**。给出发布构建中回调链最大同时存活栈用量的依据。单个函数的栈帧、源码估算或分配计数均不能独自证明整条链。
+- **诊断、头追和 UI**用有界队列或原子快照解耦。压力测试同时观察拒收、丢帧、延迟、零值与缺测标志。`#![forbid(unsafe_code)]` 适用于核心库，FFI 从 Croksor 进入。
 
-1. **阶段演进顺序**：
-   - **Phase 0（地基脚手架）**：拆分 `SceneIngest`，落地 `modules/binaural-renderer` 骨架与 `Backend::Binaural`，解锁 2ch `outputProcessing`/UPOLS 贯通 WASAPI 独占与 ASIO 2ch，交付全套 G1–G8 静默离线 CI 回归夹具（详参 [`FOUNDATION-HANDOFF.md`](./FOUNDATION-HANDOFF.md)）。
-   - **Phase 1（精准定位核 — 对应 Stitch Loop 1 `zpm0_WtiI6Y`）**：完备 Path A（最小相位 DTF + 连续头宽分数延迟 ITD + Spagnol DVF + SUpDEq/MC-TA）+ Path B（3OA/4OA MagLS/BiMagLS + 协方差约束）+ AES69-2022 SOFA 2.1 + SADIE II 默认集。
-   - **Phase 2（外化与头追 — 对应 Stitch Loop 2 `HqZTNO6vfrA`）**：完备三模式等响度 A/B、Path C（1 阶 SDN + 4–8 线 FDN/DVN + RDE 对齐 + Impulcifer BRIR）、400 Hz 锁自由头追总线与双重空间化探测。
-   - **Phase 3（个性化、HpTF 与 Observatory — 对应 Stitch Loop 3 `RKawVBD_8hk`）**：2 分钟感知 A/B 选耳向导、L0/L1 HpTF 校准台、Observatory WebGL2 3D 头姿与 Binaspect 实时诊断面板。
-   - **跨层阶段门禁（对应 Stitch Loop 4 `IVUmqCctgM0`）**：Phase 0–3 每阶段核验领域 Loop 的交接证据、兼容性、manifest、许可与静默离线测试。前一阶段 `BLOCKED` 时暂停依赖该阶段的功能建议。
-2. **仓库强制门禁**：
-   - 任何新增或修改并纳入 Git 跟踪的文件（含本目录文档在 `git add` 后）必须按 `AGENTS.md` 更新 `docs/core-source-manifest.json` 的 LF 归一化 SHA-256 哈希，并通过 `python tools/ci/Verify-Candidate.py`、`python tools/Check-MarkdownEncoding.py .` 及 `./tools/ci/Lint-Windows.ps1`。
-   - 任何时刻严禁向 `modules/binaural-renderer` 引入 GPL/EUPL/NC/SA 污染依赖或未仲裁数据集。
+### 5.2 时限与测量
+
+| 阶段 | 目标 | 最低证据 |
+|---|---|---|
+| P1 空间核心 | 160 个活动动态对象 + 17 床，48 kHz / 480 帧，单核每块 <2.0 ms，即 10 ms 周期的 <20% | 固定输入和构建，记录 CPU、线程与核心、预热、块数、K、阶数、真实核长、模式和参考文件，给出均值、分位数、最大值、超时以及 P1/P2 的火焰图和 L1/L2 缓存数据。分别测稳态、移动和换路。 |
+| P2 实测房间 | NUPOLS 块耗时 P99.9 <1.3 × 均值 | 覆盖 64/512/4096 周期重合、长尾、切换和回收，保留时间序列、欠载及极值。 |
+| P2 运动到声音 | 目标 10–15 ms，验收 **<15 ms**，优选 <10 ms | Windows 11、400 Hz USB-CDC IMU、WASAPI Exclusive 128 帧和 ASIO 分测。用物理运动触发和输出测量对齐时钟，报告分布及异常。 |
+
+400 Hz 的采样周期约 2.5 ms，48 kHz 下 128 帧约 2.67 ms，48 帧前瞻为 1 ms。另计传输、排队、共同延迟、滤波器、重采样、驱动及 DAC。零额外分块等待不能消除真实传播和群延迟。姿态预测不能从实测时延中直接扣除。
+
+## 6. 参考实现与许可
+
+保留 Croksor 的 ROAR/OLR 扬声器后端。`aom-roar` OBR 仅作离线 3OA 对照，固定输入、预设、采样率、电平和版本。其内置 Rice 核的生成脚本和求解算法未核实，不推断其使用 MagLS 或 BiMagLS。若要直接复用资产，须先处理 BSD-3-Clause-Clear、AOM Patent License 1.0 §1.2.1 / §1.3 及来源问题。
+
+双耳核心采用 Apache-2.0 纯 Rust，第三方依赖和数据按各自许可保留声明。参考算法、移植源码、分发预烘焙核、用户自有导入要分别记录。许可清单和仍待查证的文献、设备、数据限制见[研究报告 §5、§7](./RESEARCH-REPORT.md)与[交接 §2.3](./FOUNDATION-HANDOFF.md)。
+
+## 7. 验收协议
+
+### 7.1 G1–G9
+
+[交接 §4 的 T1–T9](./FOUNDATION-HANDOFF.md)验证接口和已实现路径。G 项要求对应阶段的完整处理链。每个数值记录刺激、单位、测点、参考、误差定义、最差输入、预期和实测，原始结果可复现。自动化只做静默离线渲染。硬件、授权样本和受控盲听单列，不能用离线通过代替。
+
+| 门控 | 归属 | 测法与阈值 |
+|---|---|---|
+| G1 | P1 · T1 | 基轴、斜向、组合旋转、平移、床与 0–4 阶 ACN/SN3D↔N3D。坐标、正交性与归一化往返误差 <1e−6，无符号反转。 |
+| G2 | P1 · T2/T4 | 对每个槽、床与 HOA 通道错位注入正负脉冲，覆盖跨块尾部。与独立时域参考对齐的残差 <−110 dB，无异常直流或非有限值。LFE 到方向及房间的串扰严格为零（−∞ dB）。 |
+| G3 | P1 · T3 | 31.5、40、50、63、100、125、250、500、1000、1500 Hz 正弦及倍频程粉噪。对 A、真实 B 及交接分别测量。校正相位绕回，ITD 绝对误差 <20 µs，低于 200 Hz 不合并为单声道。 |
+| G4 | P1 · T5 | 水平 360°、中矢面 −45° 到 +90°、快速转头与换路。2–16 kHz 相对静态邻域最大额外陷波 <1.5 dB。评估块内外导数、残差和 THD，无拉链噪声。共同延迟交接误差 <0.05 sample。 |
+| G5 | P1 · T6 空间部分 | 对真实方向网格做面积加权功率平均。A/B 的 2–4 kHz DFEQ 相对平坦目标偏差 ≤±1.5 dB，并报告带外及稀疏插值误差。 |
+| G5 | P3 · T7 | 对实际 L1 逆 FIR 注入单位脉冲，记录因果起点和主峰位置。**主峰前能量 <−120 dBFS**，设计提升 ≤+6 dB，实测容差 ≤+6.05 dB，1 kHz 通带绝对偏移 <0.2 dB。最小相位本身不保证主峰在首点。 |
+| G6 | P2 · T6 晚尾部分 | 在 500 Hz–8 kHz 比较有符号双耳相干与 $\mathrm{sinc}(2\pi f d_\mathrm{ear}/c)$，RMS 偏差 <0.15。跨 $t_m$ 的 Schroeder EDC 单调，台阶 <0.5 dB。另测 RT60、非同相早反射和回声密度。 |
+| G7 | P2 · T8，P3 校准后回归 | 对同一粉噪与节目测三模式 BS.1770-5 集成响度，任意两者绝对差 ≤0.5 LU。输出处理后含切换的 4× 真峰值 ≤−1.0 dBTP。 |
+| G8 | P2 · T9 扩展 | 预热后至少 1,000 块，含最大负载、姿态、增删对象、热切和断流。渲染与写入回调 alloc、dealloc、锁等待均为零。分配计数、锁检查及丢块记录分开提供。 |
+| G9 | P3 · 诊断与盲听 | 与固定的 `aom-roar` 3OA 基线配对比较。预先确定定位直方图峰宽、回归区间和统计方法，要求前景峰宽显著收窄并报告 SE、ITD/ILD 分布、效应量与置信区间。静音不得形成定位峰。 |
+
+### 7.2 受控听评
+
+P1、P2、P3 发布前另行安排经授权的受控听评。以 ITU-R BS.1116-3 双盲三刺激隐藏参考检验细微损伤，以 ITU-R BS.1534-3 MUSHRA 比较候选、隐藏参考、可复现的 3.5/7 kHz 低通锚点及适用的 OBR 对照。固定响度、声压校准、安全范围、随机顺序、样本量和统计方案。分别报告方位与仰角误差、前后反转、外化、表观声源宽度、包围感与音色。保存缺测、盲法、效应量和区间估计，按设计选用重复测量或非参数检验并校正多重比较。离线回归不触发播放或更改系统音频设置。
+
+## 8. 阶段责任与交接
+
+| 阶段 | 主责与交付 | 退出依据 |
+|---|---|---|
+| P0 · 基础可靠性 | Loop 4 `IVUmqCctgM0` 汇总。Loop 1 核对入口和床，Loop 2 核对姿态、模式和尾音，Loop 3 核对双声道配置和界面。 | T1–T9、故障注入、SDK 声道位、跨层状态、兼容性、CI、许可、热栈与清单。 |
+| P1 · 核心定位 | Loop 1 `zpm0_WtiI6Y` 向 Loop 2/3 交付 SOFA、姿态坐标、A/B 核和测试向量。 | G1–G5 空间部分、采样率、交接误差、真实文件和 §5 的单核预算。 |
+| P2 · 外化和追踪 | Loop 2 `HqZTNO6vfrA` 向 Loop 3 交付房间、BRIR、模式、真实姿态、端点冲突与电平。 | G6–G8、NUPOLS 抖动、Windows 四态和物理运动到声音证据。 |
+| P3 · 个性化与界面 | Loop 3 `RKawVBD_8hk` 向 Loop 4 交付耳机校准、选耳、诊断和可访问性。 | G5 耳机部分、G7 回归、G9、EN/ZH、WCAG 2.2 AA、DOM/Playwright/Python 和听评。 |
+
+Loop 4 逐阶段核对下游实际消费、许可证、清单、兼容路径和缺测。发现反例用 `BLOCKED`，未取得必要证据用 `NOT READY`，本阶段硬性要求和前序交接均有证据时才能判 `PASS`。研发进展、静默测试、目标机器性能和发布听评分栏记录。执行顺序和文件归属见[工程交接](./FOUNDATION-HANDOFF.md)。

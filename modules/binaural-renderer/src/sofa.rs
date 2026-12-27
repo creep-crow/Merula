@@ -3,6 +3,7 @@
 use crate::{
     BinauralError, HrtfProvider,
     hrtf::{Kernel, TAPS},
+    profile_file::ProfileKind,
 };
 use rustfft::{FftPlanner, num_complex::Complex32 as C};
 use std::f32::consts::TAU;
@@ -12,14 +13,11 @@ fn invalid(reason: &str) -> BinauralError {
 }
 impl Profile {
     pub fn load(path: &str) -> Result<Self, BinauralError> {
-        if std::fs::metadata(path)
-            .map_err(|e| invalid(&e.to_string()))?
-            .len()
-            > 128 << 20
-        {
-            return Err(invalid("SOFA file too large"));
-        }
-        let file = sofar::reader::Hrtf::open(path).map_err(|e| invalid(&e.to_string()))?;
+        let bytes = ProfileKind::Sofa
+            .read(path)
+            .map_err(|e| invalid(&e.to_string()))?;
+        let file = sofar::reader::Hrtf::from_bytes(&bytes).map_err(|e| invalid(&e.to_string()))?;
+        drop(bytes);
         let m = file.m() as usize;
         let taps = file.n() as usize;
         let delays = &file.data_delay.values;
@@ -58,6 +56,9 @@ impl Profile {
         };
         let mut dir = Vec::with_capacity(m);
         for xyz in file.source_position.values.chunks_exact(3) {
+            if !xyz.iter().all(|v| v.is_finite()) {
+                return Err(invalid("Non-finite source position"));
+            }
             let (x, y, z) = (xyz[0], xyz[1], xyz[2]);
             let p = if spherical && z > 0. {
                 unit(x.to_radians(), y.to_radians())
@@ -88,7 +89,8 @@ impl Profile {
             weights[index] += 1. / 4096.;
         }
         let n = (taps.max(TAPS) * 8).next_power_of_two();
-        let fft = FftPlanner::new().plan_fft_forward(n);
+        let mut planner = FftPlanner::new();
+        let fft = planner.plan_fft_forward(n);
         let magnitude = |ir: &[f32]| {
             let mut h = vec![C::default(); n];
             for (x, y) in h.iter_mut().zip(ir) {
@@ -119,7 +121,8 @@ impl Profile {
                 for (v, power) in mag.iter_mut().zip(&ctf) {
                     *v = (*v / power.sqrt().max(1e-6)).min(8.);
                 }
-                for (x, y) in k.iter_mut().zip(crate::hptf::minimum_phase(&mag, TAPS)) {
+                let fir = crate::hptf::minimum_phase_with_planner(&mut planner, &mag, TAPS);
+                for (x, y) in k.iter_mut().zip(fir) {
                     *x = y * std::f32::consts::FRAC_1_SQRT_2;
                 }
             }
@@ -132,26 +135,38 @@ impl Profile {
     }
     pub(crate) fn kernel(&self, az: f32, el: f32, radius: f32) -> Kernel {
         let p = unit(az, el);
-        let mut best = [(f32::INFINITY, 0); 3];
-        for (i, (q, _)) in self.0.iter().enumerate() {
-            let mut entry = ((1. - dot(*q, p)).max(1e-7), i);
+        // A hard cut at the third neighbour drops a finite coefficient at
+        // every tie, even on the median plane of a perfectly symmetric grid.
+        // Taper to zero at a continuous support radius and include all ties.
+        let distance = |q| (1. - dot(q, p)).max(1e-7);
+        let mut best = [f32::INFINITY; 4];
+        for (q, _) in &self.0 {
+            let mut entry = distance(*q);
             for b in &mut best {
-                if entry.0 < b.0 {
+                if entry < *b {
                     std::mem::swap(b, &mut entry);
                 }
             }
         }
+        let edge = best[3].max(best[0] * 1.25);
         let mut h = Kernel::default();
-        let total = best.iter().map(|b| 1. / b.0).sum::<f32>();
-        for (d, i) in best {
-            let w = 1. / d / total;
-            let k = &self.0[i].1;
+        let mut total = 0.;
+        for (q, k) in &self.0 {
+            let d = distance(*q);
+            if d >= edge {
+                continue;
+            }
+            let w = (1. / d - 1. / edge).powi(2);
+            total += w;
             h.itd += w * k.itd;
             for (x, y) in h.ears.iter_mut().flatten().zip(k.ears.iter().flatten()) {
                 *x += w * y;
             }
         }
-        h.itd *= radius / 0.0875;
+        for tap in h.ears.iter_mut().flatten() {
+            *tap /= total;
+        }
+        h.itd *= radius / (0.0875 * total);
         h
     }
 }
@@ -187,5 +202,81 @@ impl HrtfProvider for Profile {
             }
         }
         h.itd / 48000.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{f32::consts::FRAC_PI_2, fs};
+
+    #[test]
+    fn symmetric_profile_stays_continuous_across_neighbour_ties() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/phase0.sofa");
+        let profile = Profile::load(path).unwrap();
+        for elevation in [-45_f32, 45.] {
+            for azimuth in [-0.001_f32, 0., 0.001] {
+                let mut l = [0.; TAPS];
+                let mut r = [0.; TAPS];
+                let seconds = profile.lookup_dtf_min_phase(
+                    azimuth.to_radians(),
+                    elevation.to_radians(),
+                    0.0875,
+                    &mut l,
+                    &mut r,
+                );
+                let ild = 20. * (l.iter().sum::<f32>() / r.iter().sum::<f32>()).log10();
+                assert!(
+                    seconds.abs() < 1e-6 && ild.abs() < 0.01,
+                    "ITD {seconds} s, ILD {ild} dB at {azimuth}°, {elevation}°"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_sofa_file_preserves_ear_order_and_fractional_delay_and_removes_common_colour() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/phase0.sofa");
+        let profile = Profile::load(path).unwrap();
+        assert_eq!(profile.sample_rate(), 48000);
+        for (az, delay, left, right) in [
+            (0., 0., 0.5, 0.5),
+            (FRAC_PI_2, 15.5, 0.7, 0.1),
+            (-FRAC_PI_2, -15.5, 0.1, 0.7),
+        ] {
+            let mut l = [0.; TAPS];
+            let mut r = [0.; TAPS];
+            let itd = profile.lookup_dtf_min_phase(az, 0., 0.0875, &mut l, &mut r);
+            assert!((itd * 48000. - delay).abs() < 1e-4);
+            // The fixture's two-tap colour is identical for all measurements.
+            // Its total power is also constant, so the equalized filters are impulses.
+            for (ear, gain) in [(l, left), (r, right)] {
+                assert!((ear[0] - gain * 2.0_f32.sqrt()).abs() < 1e-5);
+                assert!(ear[1..].iter().all(|v| v.abs() < 1e-5));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_files_and_wrong_sample_rate_fail_closed() {
+        let file = std::env::temp_dir().join(format!("merula-profile-{}.sofa", std::process::id()));
+        let path = file.to_str().unwrap();
+        let mut bytes = include_bytes!("../tests/data/phase0.sofa").to_vec();
+        fs::write(&file, &bytes[..32]).unwrap();
+        assert!(matches!(
+            Profile::load(path),
+            Err(BinauralError::SofaLoadFailed(_))
+        ));
+        let offset = bytes
+            .windows(8)
+            .position(|w| w == 48000f64.to_le_bytes())
+            .unwrap();
+        bytes[offset..offset + 8].copy_from_slice(&44100f64.to_le_bytes());
+        fs::write(&file, &bytes).unwrap();
+        assert!(matches!(
+            Profile::load(path),
+            Err(BinauralError::SofaLoadFailed(reason)) if reason.contains("48 kHz")
+        ));
+        fs::remove_file(file).unwrap();
     }
 }

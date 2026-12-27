@@ -5,7 +5,7 @@ import {
  outputLayouts,migrateLayout,switchRenderer,deviceChannels,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
- parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,
+ parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
  EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
@@ -499,3 +499,36 @@ for(const outputBackend of ['asio','wasapi']){
  assert.equal(speakers.outputProcessing.trim.length,12);
  assert.equal(Boolean(speakers.lsac?.enabled),outputBackend==='wasapi');
 }
+
+for(const valid of ['C:/head.sofa','d:\\耳机\\头部模型.SOFA','E://folder//head.sofa','C:/'+'a'.repeat(1016)+'.sofa']){
+ assert.equal(isSafeBinauralProfilePath(valid,'.sofa'),true,valid);
+}
+for(const invalid of [
+ 'room.sofa','/root/head.sofa','//server/share/head.sofa','\\\\?\\C:\\head.sofa','D:head.sofa',
+ 'C:/../head.sofa','C:/./head.sofa','C:/dir./head.sofa','C:/dir /head.sofa','C:/file:stream.sofa',
+ 'C:/nul.sofa','C:/LPT¹/head.sofa','D:/CONOUT$.sofa','D:/com1 .backup.sofa','C:/bad\0.sofa',
+ 'C:/who?.sofa','C:/name*.sofa','C:/.sofa','C:/ .sofa','C:/..sofa','C:/head.sofa ','C:/head.wav','C:/head.sofa/','C:/head.sofa.exe',
+ 'C:/'+'a'.repeat(1017)+'.sofa','C:/'+'测'.repeat(340)+'.sofa'
+]){
+ assert.equal(isSafeBinauralProfilePath(invalid,'.sofa'),false,invalid);
+}
+{
+ const headphones=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ assert.deepEqual(binauralErrors(headphones),[]);
+ assert.ok(Math.abs(20*Math.log10(headphones.outputProcessing.limiter.ceiling)+1)<1e-12);
+ assert.equal(headphones.outputProcessing.limiter.lookaheadFrames,48);
+ headphones.outputProcessing.limiter.ceiling=0.99;
+ assert.equal(prepare(headphones,'playback').outputProcessing.limiter.ceiling,0.99);
+ headphones.binaural.mode='brir';
+ assert.equal(binauralErrors(headphones)[0].code,'BinauralBrirRequired');
+ headphones.binaural.brirFile='D:/room.WAV';
+ headphones.outputProcessing.loudness={};
+ assert.equal(binauralErrors(headphones)[0].code,'LoudnessRequiresWasapi');
+ headphones.outputBackend='wasapi';
+ assert.deepEqual(binauralErrors(headphones),[]);
+ headphones.outputProcessing.eq={channelBands:{C:[{}]}};
+ headphones.outputProcessing.convolution={channelFiles:{LFE:'D:/sub.wav'}};
+ assert.deepEqual(binauralErrors(headphones).map(e=>e.field),['outputProcessing.eq.channelBands.C','outputProcessing.convolution.channelFiles.LFE']);
+ assert.ok(headphones.outputProcessing.eq.channelBands.C,'validation must not truncate incompatible raw profiles');
+}
+console.log('PASS binaural profile safety, stereo DSP field attribution and default headroom');

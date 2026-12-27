@@ -1,5 +1,6 @@
 """Verify nsp-croksor C ABI export manifest against Rust source and PE/COFF DLL exports."""
 
+from collections import Counter
 from pathlib import Path
 import argparse
 import json
@@ -64,7 +65,9 @@ def verify_source(module_dir: Path = MODULE_DIR) -> dict:
         )
 
     lock_path = module_dir / "Cargo.lock"
-    if lock_path.is_file():
+    if not lock_path.is_file():
+        problems.append("Missing Cargo.lock for the public ABI build")
+    else:
         lock_text = lock_path.read_text(encoding="utf-8")
         lock_match = LOCK_PACKAGE_PATTERN.search(lock_text)
         lock_version = lock_match.group(1) if lock_match else None
@@ -75,6 +78,12 @@ def verify_source(module_dir: Path = MODULE_DIR) -> dict:
 
     core_actual, feat_actual = scan_source_exports(module_dir / "src")
     core_expected = set(manifest["coreExports"])
+    declarations = Counter(manifest["coreExports"])
+    for symbols in manifest.get("featureExports", {}).values():
+        declarations.update(symbols)
+    duplicates = sorted(name for name, count in declarations.items() if count > 1)
+    if duplicates:
+        problems.append(f"Duplicate ABI declarations: {', '.join(duplicates)}")
     if core_actual != core_expected:
         missing = sorted(core_expected - core_actual)
         extra = sorted(core_actual - core_expected)
@@ -84,7 +93,9 @@ def verify_source(module_dir: Path = MODULE_DIR) -> dict:
             problems.append(f"Undeclared core source exports: {', '.join(extra)}")
 
     all_supported = set(core_expected)
-    for feat, symbols in manifest.get("featureExports", {}).items():
+    features = manifest.get("featureExports", {})
+    for feat in sorted(set(features) | set(feat_actual)):
+        symbols = features.get(feat, [])
         feat_expected = set(symbols)
         all_supported.update(feat_expected)
         actual = feat_actual.get(feat, set())
