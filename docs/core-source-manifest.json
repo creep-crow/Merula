@@ -1132,7 +1132,7 @@
       "path": "modules/croksor/Compare-DirectOutput.py",
       "sourcePath": "modules/croksor/Compare-DirectOutput.py",
       "sourceSha256": "8b30952a722486623e9bc2c0c0b8119ff69db5636d26f4f781eb7458779fbcce",
-      "sha256": "100c68cacbb389e11559ef529e23e8327a4b27f10b664f37cd60b94d28523f48"
+      "sha256": "07dbe1bc10acf9e3b7adc4d86b0877c9a2666cbb2b3c481b8b6e662545ca949d"
     },
     {
       "path": "modules/croksor/README.md",
@@ -1144,79 +1144,85 @@
       "path": "modules/croksor/Test-BlockMode.py",
       "sourcePath": "modules/croksor/Test-BlockMode.py",
       "sourceSha256": "3ddeec156151925a746913cb7ea7aaa166c348ac88fb7a2af43e17e79f211a43",
-      "sha256": "4e411fc732a1b9a589334a7cbe60e96ef07ce06ac30d7fa21cae6b801aaa2a2c"
+      "sha256": "6ad97212f8b9b6e3f220875fb2ffc85517379705dbd5c6ac3a9b7ebdd7709702"
     },
     {
       "path": "modules/croksor/Test-GainReuse.py",
       "sourcePath": "modules/croksor/Test-GainReuse.py",
       "sourceSha256": "615108639527487543d64a99ddb57fc2ed8281b2afda11e8c39f7d898167f814",
-      "sha256": "d94c7ee8d5f52aec1d284818db91840393477317f5fa41f78de34c960e6052f1"
+      "sha256": "1c268f64506f2ce796482432a65d6742bcf13585e7c2be1b5850b7397b94c745"
     },
     {
       "path": "modules/croksor/Test-InputBoundary.py",
       "sourcePath": "modules/croksor/Test-InputBoundary.py",
       "sourceSha256": "78e29130fea31e986735f0773c31a1fd8e50443c9efc08ad3764729e55f37eac",
-      "sha256": "2627c77d5dae5043131398d3f7a3e83d3237c3a919a66a926bfdd042601ff14e"
+      "sha256": "7718168742d41e28241f8fc7467b48974f95a8b546c3a5422a5c6669a7965f1e"
     },
     {
       "path": "modules/croksor/Test-LiraOutputPool.py",
       "sourcePath": "modules/croksor/Test-LiraOutputPool.py",
       "sourceSha256": "93252cbe40e983f6e4436e089567cbd4f3316505cde2a0e22430bcb764463723",
-      "sha256": "4634a62367d1ca6d60c8b7f2764ce6c142b8d8ef4f3059394de7251b76cd1963"
+      "sha256": "a0b629284468d7f09dda0150060efb58718ae40b920ff8f1afc3a9ad3e915a51"
     },
     {
       "path": "modules/croksor/Test-ObjectOutput.py",
       "sourcePath": "modules/croksor/Test-ObjectOutput.py",
       "sourceSha256": "db12a237c971da2373989c34bad52569b3dc8b6082dc88c0c18cbeb329213fac",
-      "sha256": "67907b54b244cb5d05d16dc4044a1abf149e7a8396adcc583a20b301eae11cdc"
+      "sha256": "032b63502029ca770c3ba548ea851fec323ae660afb7cfc16d19c3695c5cb7b4"
     },
     {
       "path": "modules/croksor/Test-OutputLayouts.py",
       "sourcePath": "modules/croksor/Test-OutputLayouts.py",
       "sourceSha256": "4e57519276f8bb9b07128a024c7b15d2e23247c7df148318a6cc1f9395aa760c",
-      "sha256": "d3c589b2c8863b74057de73aec2cf96a3f9f1e172439380fdfbafbd59cd989e0"
+      "sha256": "cb2d49b4118c253b0662a7c424cdfc15e4ab98cfee3fb5f4b746aa7d35b5e7c1"
     },
     {
       "path": "modules/croksor/Test-RadiusMapping.py",
       "sourcePath": "modules/croksor/Test-RadiusMapping.py",
       "sourceSha256": "de79decbb807d209e5d0538569386f15e3032a5d1fefe402983bb66d4ece134e",
-      "sha256": "c388400e7bb75b25300cdc13d219ebe842572e06005be9d8ce96ae07050f296a"
+      "sha256": "156fd53846a67423f645b07d6847457e0916ab4c0fe459a9135ba0e58bc3541f"
     },
     {
       "path": "modules/croksor/Test-RadiusPipeline.py",
       "sourcePath": "modules/croksor/Test-RadiusPipeline.py",
       "sourceSha256": "5b2f3069b05c202b83b8a63eac6b278eb4dc50de7e1e5f16f524dfe2bf72cfe6",
-      "sha256": "61fe9664d3eed580d3b38a9f4bb529598866961e3c7715dc79441028cdb19467"
+      "sha256": "82dbe48e93c0d0c9047071d6de2d45e2e133771cce02b5b3f26707e553daeda1"
     },
     {
       "path": "modules/croksor/Test-RecordingIsolation.py",
       "sourcePath": "modules/croksor/Test-RecordingIsolation.py",
       "sourceSha256": "71231d10bb82a4b092c2721a323830f645c12b48a9af14a5cbc8341cfce335e2",
-      "sha256": "a541d5664c322bfb802987e435347652927d6a48a15a062caa5df9d9e63dad48"
+      "sha256": "437ba6f2dd7b7a6b86c9ea4969aefb5a2b63095969d9eb4f17973df9d1b4179d"
     },
     {
       "path": "modules/croksor/Test-RendererBoundary.py",
       "sourcePath": "modules/croksor/Test-RendererBoundary.py",
       "sourceSha256": "a07ae23af183c40f418c78cc60ae8f975318bfbe5009190dc52ccebaba0d4570",
-      "sha256": "39a5e696fa4e4eb79082382b263da12e35c7535986ac8d7f14781b472d0ceffe"
+      "sha256": "c48f76578845844e58c804f8517ff1e9d5493fba7466480c9f4b11b7bb7c1365"
     },
     {
       "path": "modules/croksor/Test-SharedGeometry.py",
       "sourcePath": "modules/croksor/Test-SharedGeometry.py",
       "sourceSha256": "ea56342b8b4a96a346364c99d6db46d527def8abc6c3c780ff9c692e7bc72c29",
-      "sha256": "2ce64f9d54dfe8a6c07f275c8c9da0c1015177001d7b165544aea0824281c0a8"
+      "sha256": "b21fba23fbf43ff9cf1f1cd0972038269b766295d71d32ccbd9c2ad0aa7ef3f6"
     },
     {
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "f140ad57d170fb654c1a8e4d1d5eaa4214a8d6ad0f2921ca6700203b424f415e"
+      "sha256": "235a69e53c77e3bd0b382a876291cf0e7c365dcde93e4e173234a8eb6d59130e"
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
       "sourcePath": "modules/croksor/Test-ZeroGain.py",
       "sourceSha256": "cfd34e589793fe88afb96a8a205bfc3dccc545b931d7665fc11bce9d717a38e5",
-      "sha256": "c42f63588a298e145b9d934355012984c344ebb130f3d9382d24a52b6af3b0fe"
+      "sha256": "d391d74674ddfcee35036f4252c9aab71663188bea76df51ad85fe5891567dea"
+    },
+    {
+      "path": "modules/croksor/_test_harness.py",
+      "sha256": "9bd0786e79fc3e84a19903f559aa9c8b39221422671eb82f526d39900c4fd206",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/croksor/abi-exports.json",
@@ -1445,14 +1451,20 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/croksor/test_harness.py",
+      "sha256": "dbf20f744ba586915f48d5dd8fa21764e5f2703c8f701c1851137e81e344eb86",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/croksor/test_lira_discontinuity.py",
-      "sha256": "a4441bd29ac6cbbdf2cbb88467717c61a173f07c253f61492f8588fb49cbe1ee",
+      "sha256": "9486e6d82467e1ff04e432e5bf5f3e25c879a478336dfc7d3905e09409e23fd8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/croksor/test_pcm_ingress_unified.py",
-      "sha256": "5037559d8148541b0ac25838bb0ec46d0c19d281157dace515a121aadc411d8a"
+      "sha256": "5d26f3cbfb0c560ee8f39a72bc58ac64c6859f504b7543c1a9280d1de9d5abb1"
     },
     {
       "path": "modules/croksor/tests/aoip_pool_native.rs",
@@ -3156,7 +3168,7 @@
       "path": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourcePath": "modules/lsac-adapter/src/virtual_bass.rs",
       "sourceSha256": "ef5566498edd724570ab3e9aa96c92730ece5767dfd5dc7b0b20801f6a90212c",
-      "sha256": "04f79188bee59691a9c4630797c7db5d8349d0279d13928b8a627aa471af01ce"
+      "sha256": "82d70a00de853a1ea1425fdf6e971e778e0b0b160035ab16fd19b0b74dd3be41"
     },
     {
       "path": "modules/lsac-capture/Prepare-FieldViewer.ps1",
@@ -3240,7 +3252,7 @@
       "path": "modules/lsac-capture/lsac_capture/coverage.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/coverage.py",
       "sourceSha256": "399d476ed7e56f28ec97de0009fdda05648dafaaacc37e97ca16527a49b10a4d",
-      "sha256": "b788deae41de921cc14b7b5480ad5e722ca3386759ad2bdc5203fc45deff9815"
+      "sha256": "fb120b9b264493311a865f4f4453616e411950751a230e63af88ea6d9d28fb33"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/direction_validation.py",
@@ -3516,7 +3528,7 @@
       "path": "modules/lsac-capture/tests/test_coverage.py",
       "sourcePath": "modules/lsac-capture/tests/test_coverage.py",
       "sourceSha256": "f85abc3c57223faf2d4e8322fef07caff0ff8c46dcb7e3d3347d914ded6a449b",
-      "sha256": "f4b4b888640d4006f3e525fd1959d2a2c934049b73091c7dd6c334eff936e7e3"
+      "sha256": "2575031672c6f7e5c18340e53243853a123b394768efeab30bd4a877235358a5"
     },
     {
       "path": "modules/lsac-capture/tests/test_direction_validation.py",
@@ -3660,7 +3672,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "b8086b739f5b499bb649a12428c69f0d4788c0cc89e53806c860628f2acf7d18"
+      "sha256": "c358ec35d81d905f4ff9ad8525b6c66d3f5d0af5d6b54d7d4281a8f976329918"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -4201,13 +4213,19 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "b83537b9bb73ecfc921c3b13a51899cd8550423138b3b5bd49c0a7bde9374a37"
+      "sha256": "05df5406b4e6253ffb873614d68cd0dbfebb1a7ebaf64491a40c7e156ba24ab3"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
       "sourcePath": "modules/media-foundation/src/mft.cpp",
       "sourceSha256": "b7e52f99fb0ec5dbe097ba16fd698a078b087c95e8cb369259328e89578dfbfa",
       "sha256": "b7e52f99fb0ec5dbe097ba16fd698a078b087c95e8cb369259328e89578dfbfa"
+    },
+    {
+      "path": "modules/media-foundation/src/mft_path_guard.h",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "87b4f33c0f1302d92ab39f414a2bc618cd928f3cbef591a2108c0cbdc3dd09c2"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -4251,7 +4269,7 @@
       "path": "modules/media-foundation/src/route_control.cpp",
       "sourcePath": "modules/media-foundation/src/route_control.cpp",
       "sourceSha256": "1f3d532d3651f747e72bc86cea3cc1afb5aab7568c2fa353d17b3968e93252e3",
-      "sha256": "a8e2f299fc5ce41fd7a27c2e97759a212de8e2883a971ee83376e72d617f374e"
+      "sha256": "1f380f0653ac5e395ec57da6e7baabad99731d8d67d276afd7b9a69e929e8415"
     },
     {
       "path": "modules/media-foundation/src/session_clock_route.h",
@@ -4288,6 +4306,12 @@
       "sourcePath": "modules/media-foundation/src/spsc_ring.h",
       "sourceSha256": "170695f9c0db31c7f1239873804388d824a9a70cbfc7f3aed9bf9d1e277ffbb6",
       "sha256": "170695f9c0db31c7f1239873804388d824a9a70cbfc7f3aed9bf9d1e277ffbb6"
+    },
+    {
+      "path": "modules/media-foundation/src/staging_security_test.cpp",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "61c281c231fa66267233dad16cfd20d0b5a32e41cb0e8b23b611594be82dbb40"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
@@ -4399,13 +4423,13 @@
       "path": "modules/native-receiver/Cargo.toml",
       "sourcePath": "modules/native-receiver/Cargo.toml",
       "sourceSha256": "31e2d935f819ca5ac3effcd866ce9281bc03ee1ea9e005d11303b0d07c86466d",
-      "sha256": "31e2d935f819ca5ac3effcd866ce9281bc03ee1ea9e005d11303b0d07c86466d"
+      "sha256": "edde5f25f6e5545d6ae069347091cb282d63944ff51b1025e6004ab5dea31996"
     },
     {
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "413a1f8cc09e9c2c334cda2d900f05cd82b26562320ef0fb7b3ebd46fb7894e3"
+      "sha256": "0942a92da4de586d8813ab142adc0a86393b7b0247b7736becc2f05e90d3411f"
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
@@ -4417,7 +4441,7 @@
       "path": "modules/pcm-capture/browser_identity_reader.h",
       "sourcePath": "modules/pcm-capture/browser_identity_reader.h",
       "sourceSha256": "add1061c35a84fd4e77ba3bee938e64c6a013a41f4e6bd10bcda594c817726ef",
-      "sha256": "add1061c35a84fd4e77ba3bee938e64c6a013a41f4e6bd10bcda594c817726ef"
+      "sha256": "6800a027c2e1662388382eb3d23e0015a45e42959743386bb848fde1e3cd1bd2"
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity.h",
@@ -4435,7 +4459,7 @@
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "ef97059d69d4dbb468e00e560600f17cb3dcee2aeea66bb4f3402d02d5867ba2",
+      "sha256": "6021fcd2bdf7757e0e67eaf60df289c1ea0c2815876c2d64c30bb986781b6e07",
       "bytes": 35351
     },
     {
@@ -4485,7 +4509,7 @@
       "path": "modules/pcm-capture/queue_probe.h",
       "sourcePath": "modules/pcm-capture/queue_probe.h",
       "sourceSha256": "d738382c8c2281724b76a51d4517575dc9a7e8b511a05a60ff3443f62d3e90f4",
-      "sha256": "a4bed978696af1b67ba24aea86fe0cb8e1ca1714d8c702cacc8eeb8d53945552"
+      "sha256": "b3b190d0135a0cbd862fff6cefa88d62860a32007fc415a84b7073f26f1413e4"
     },
     {
       "path": "modules/pcm-capture/scan_gate_test.cpp",
@@ -4498,7 +4522,7 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "0a2f907502f095ad5f8d8040d89c3fe275e08b6080b93d048215d03cc2f0fbeb",
+      "sha256": "6dcb3ab77f571c5946c9144ced60f470a44ed24fc00254b8ae97d5df0280f00d",
       "bytes": 26334
     },
     {
@@ -4835,7 +4859,7 @@
       "path": "modules/telemetry/engine.py",
       "sourcePath": "modules/telemetry/engine.py",
       "sourceSha256": "656854e8822bfc44c157a4a1f5cd2454e4ab892b2dd6bb66c908dd33108b6be7",
-      "sha256": "ff36a6c0baf082055092718dc626a0d34a41a53fb36a19d0a2a98741d68cb2fc"
+      "sha256": "c7ed8e6a1bcc09b2965df68cfc6f689f684fd1c9798be3a44e1189e63e7d2c2a"
     },
     {
       "path": "modules/telemetry/layout_presets.py",
@@ -4871,7 +4895,7 @@
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "b7cf811cb72fcea8ea7bba71093a8f4a0e97ee3b6abd7df1a89228c300df31aa"
+      "sha256": "6224d8447e1773abf875737d96047ad49cdfaa896d0803e687f567bcf3b53264"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4928,13 +4952,13 @@
       "path": "modules/visualization-contract/contract.py",
       "sourcePath": "modules/visualization-contract/contract.py",
       "sourceSha256": "69139d8b4d9a9bb0353fae0c180ca47a19e260608edca301649d88f1b8e1d7ea",
-      "sha256": "bb417633d91e4697ad01c1ed98689cf14c15b4bca3eaf22e26652454da20bebe"
+      "sha256": "378d908504571eb946efeaf27c04846eab7b75173ad1844f7375db7821d3bb0f"
     },
     {
       "path": "modules/visualization-contract/fixtures.py",
       "sourcePath": "modules/visualization-contract/fixtures.py",
       "sourceSha256": "007c1dde455b2a94bdf609328e4a9e640c5cb4f2c5fd51eaf5b2cca90a61c55b",
-      "sha256": "a7a9643b55ffbc8d3d7313a3f13d6f6016cdf88cfebc718bc7e180960b20f8f4"
+      "sha256": "8bd2a0b25f2446ecc8f3adf9e75abfae7e2242bdc4aad0bc38c94e41da4552cc"
     },
     {
       "path": "modules/visualization-contract/measure_payload.py",
@@ -4952,7 +4976,7 @@
       "path": "modules/visualization-contract/test_contract.py",
       "sourcePath": "modules/visualization-contract/test_contract.py",
       "sourceSha256": "0740caa1fcf8fa824c25cbd976aea3e48361c36a4cbc05f82d6ec5430e7bf525",
-      "sha256": "284ca3444022ca553ce61f684b2cb12d47e02e3791a3789dec49249d450a4e7c"
+      "sha256": "857891582d6e86326af6f25b5bb2251e05e56d52ad4963cb08446bf0600ee6e4"
     },
     {
       "path": "modules/visualization-frontend/README.md",
@@ -5358,7 +5382,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "343b54165136f794153d4f052610f45372c291f491a22c01f0f26c53ba8aa538"
+      "sha256": "d0b59bfe1b52c2998d24f0a1a9029e1518dd926f07b48a6eedd37705e1a0e3cc"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5510,7 +5534,7 @@
       "path": "modules/zig-scheduler/media_foundation.zig",
       "sourcePath": "modules/zig-scheduler/media_foundation.zig",
       "sourceSha256": "1de0654ab90a886e0befd5898abda39241793202d799c959cf7911305a848a97",
-      "sha256": "23c4b224c9c5a6c5dd643497a193d4d13d0a5cea287992c7d71e4f0e5fe92f59"
+      "sha256": "4029738bff93843077c69c6ff29eb3f4902cfee0ee220293295da637706675eb"
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
@@ -5797,13 +5821,13 @@
       "path": "tools/asio-output/Test-ControlWorker.py",
       "sourcePath": "tools/asio-output/Test-ControlWorker.py",
       "sourceSha256": "4ae0c1a1964239fa19ae1be1ab58edd4df1def13f3fae67fca9875bc387e0d36",
-      "sha256": "5e508596e26ea94da4a8bfb13ca65461aa4cdf6a1e061cb237599bee14a7a41e"
+      "sha256": "6c101c93d377d501429dc5084ef576b76716d2e1384d0e285da9d35dbe30fffe"
     },
     {
       "path": "tools/asio-output/Test-DeviceModule.py",
       "sourcePath": "tools/asio-output/Test-DeviceModule.py",
       "sourceSha256": "13e1c58aac9e746fa0a88be261a9ce472e55e5fe60e44a7492c597e16f9c1d77",
-      "sha256": "a121c0a0dc47fa7ab9a7e26126b5ca404c444697389978d157ae0bee96dce8e1"
+      "sha256": "3340bd5a0c93b570fc8f9872be609092374c58f991a4510482af772d67a8257e"
     },
     {
       "path": "tools/asio-output/Test-HostAbi.zig",
@@ -5815,37 +5839,43 @@
       "path": "tools/asio-output/Test-Playback.py",
       "sourcePath": "tools/asio-output/Test-Playback.py",
       "sourceSha256": "8e5aa3f9c659a30f7e9b6dfe7ccb92b87aff639f365b7ac782e7bf8acdc2d62b",
-      "sha256": "fc79ff4fcf9510bc3811534a0230927ba7def410b694d6f4fd01f1c35fcbf3f5"
+      "sha256": "cd1e584798e09a2849130a4415d5432471ca1e1337edd069fa821e668df15dec"
     },
     {
       "path": "tools/asio-output/Test-RealDevice.py",
       "sourcePath": "tools/asio-output/Test-RealDevice.py",
       "sourceSha256": "f1cec0236ad08703038a11bc8fc1568c23e505fc3a450b327c9d0c53185a4e82",
-      "sha256": "a79d74414203ed08c8dcceb3841ba92917daf551ddc3094bcd85e14cdd870dc3"
+      "sha256": "6bc12ff353246ae6ea9e88ae3b86281bad9ffbbf829197b5c06f2eeb5714bdff"
+    },
+    {
+      "path": "tools/asio-output/_asio_harness.py",
+      "sha256": "09a5246497890ca79f14f25eaed2de6a25b612f183fcb4481865f4798484058c",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/capture-profile/ci_fast_table.py",
       "sourcePath": "tools/capture-profile/ci_fast_table.py",
       "sourceSha256": "a6ccc1b094d47512afdece5f396165a340f847880b4285305cb2ce0f9aa2477f",
-      "sha256": "6d351ebb2c148c8ae91899e6b8b0a98544d7aa06051f9e637e3c0ed41598debc"
+      "sha256": "d6dbdcf94eefd3fc52fa4ea44d1d9614100694675dd004891bd992733b74dbd0"
     },
     {
       "path": "tools/capture-profile/compare_builds.py",
       "sourcePath": "tools/capture-profile/compare_builds.py",
       "sourceSha256": "99afdd551db39656b33fe872c8ffcb9dfc717bb229151b239e7d2300aefa3f09",
-      "sha256": "c5f3658330c6162a17d1b6e36f226799858ef8c3a819035a2b433fc270442e7c"
+      "sha256": "aed9ba4c870f07706680273daf314639a99bacb50dc0994d333a66987ea336c6"
     },
     {
       "path": "tools/capture-profile/extract_images.py",
       "sourcePath": "tools/capture-profile/extract_images.py",
       "sourceSha256": "5f3e7c99a3db42801fd9115b7f8725e2b5887daa925b93bb40760dd13cfe0479",
-      "sha256": "e42ace7c03dbd1fb9c2a3d95ea70440ab7564cd509a1d19afdfc7b39b12909f3"
+      "sha256": "426ad6d3b0e75a5e16b77cf3c68bc6b81cd12aaf005aed2872560af9a9ac3780"
     },
     {
       "path": "tools/capture-profile/gen_pcm_header.py",
       "sourcePath": "tools/capture-profile/gen_pcm_header.py",
       "sourceSha256": "82488a045672b27b37b7d79fe76483311ba8f33a629dda05ed75c59874dd3b93",
-      "sha256": "d62178a2c9f02bdec13398b941cce2c7ec182686babb3fe61cf8c276a47a5dbe"
+      "sha256": "45b8a06bd914fe2149de8497c03096f9eb7442d46f2682497757e9bcc2e81480"
     },
     {
       "path": "tools/capture-profile/layout.py",
@@ -5857,37 +5887,37 @@
       "path": "tools/capture-profile/pdb_symbols.py",
       "sourcePath": "tools/capture-profile/pdb_symbols.py",
       "sourceSha256": "717e895a307b69e030b94eddce47bf4e4cc4392d12b2f7835d27a8599d3ffc48",
-      "sha256": "39ee5bc2c29dff00e544f48360dc5176360c01bd32a6629cbe8b3d562090e747"
+      "sha256": "4cebca46dd734524fea023ffdabf99f1ffb903c0115a0dd5347b9a5c6aea2ae1"
     },
     {
       "path": "tools/capture-profile/resolve.py",
       "sourcePath": "tools/capture-profile/resolve.py",
       "sourceSha256": "f4d2885f2aa2b4ce4cb4989283ad21db8fcd19a60df083545fe78a60591f6981",
-      "sha256": "764a1d89bf3c3d7370035587ec9baf10135dd3ca8cfca7a0e407b8de29d303b0"
+      "sha256": "47454326cb42e3f79f0a6ba5b52d049db0d03e6f6b0217fdc51619b1c33cc6a3"
     },
     {
       "path": "tools/capture-profile/resolve_pcm.py",
       "sourcePath": "tools/capture-profile/resolve_pcm.py",
       "sourceSha256": "fbcdf15a37cef95a297fc7e4b36a5113f6a32075a80bf98c51769930204b8a9c",
-      "sha256": "590c2419e693890ca938495c2e0780b7a66e45ebbf95de562c0b0b9ede046b3e"
+      "sha256": "e7899d3e56390273092665eeae29d05dc9aa858b24d8af153b38c71016692361"
     },
     {
       "path": "tools/capture-profile/test_extract.py",
       "sourcePath": "tools/capture-profile/test_extract.py",
       "sourceSha256": "8e8f3601cd592b834b03d849bdfcc80a8288e3a3a88f9dc0d34e1bd28f0bd9a5",
-      "sha256": "04e78c62e26479e0b8682e755b27e67ba5c4d2201c6db8351b3d17bcc6516984"
+      "sha256": "709b5f319711a7fb7894559eef036813afc74e742364c8323a288f6a0b14d0e8"
     },
     {
       "path": "tools/capture-profile/test_fingerprint.py",
       "sourcePath": "tools/capture-profile/test_fingerprint.py",
       "sourceSha256": "d963dfa8f43c27790fd702fd173d6383393f072430ba15d15c4c1322f6e27db2",
-      "sha256": "356201bec0a935c4807053e493d252858c382656198c0f4ebc8f9e4a46a1e7d1"
+      "sha256": "3e18984e1e16de956dd9aa1514ef07cc533f610e1dba22758067c7edfe5fb0e1"
     },
     {
       "path": "tools/capture-profile/test_resolve.py",
       "sourcePath": "tools/capture-profile/test_resolve.py",
       "sourceSha256": "612be1c7201c3331baa36aab067a33a9d9d26cb50985a461c4d0d9ef775b453c",
-      "sha256": "e29d39d2b8b3ef2071220916e830216cd911de6e6003b84cbb769a09e2578c75"
+      "sha256": "1b9151a8730630e769bd3cdc58f15e5c049b2b011b3b7edeaf5a57bfdb1de9b2"
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
@@ -5916,7 +5946,7 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "6449fbe944bb86244d58bd946a797af795b4ab3ca2b015c93d4e03405b9b4dd7",
+      "sha256": "33ae652f93f34f64eb0a616b6fb1bebc04106b54b586b1e932bb89fa0a9e196e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5935,7 +5965,7 @@
     },
     {
       "path": "tools/ci/Test-PrepareWindows.ps1",
-      "sha256": "4d357902246bcf6028ce006dc418ca97f40c776995bb83537c299dad013c602d",
+      "sha256": "7b3b411cfacaee70d1e1d21496c569695b7bbe3678ddda9000934773f712053c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5978,6 +6008,12 @@
     {
       "path": "tools/ci/test_package_release.py",
       "sha256": "70cd2055ba995d668bc7c743111b86a148e38e8588e37dee43f513e080ef7e92",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/test_toolchain_paths.py",
+      "sha256": "c9cf3aeadee7e00f2b575da9f4fafbcaba56a2dc6d4769d348e9b73b09d4412f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6112,6 +6148,12 @@
       "sourcePath": "tools/spatial-renderer/Test-Load.py",
       "sourceSha256": "ff7271d60f436a9a99a174a9926a8806f38926aaa94b94374a63695f1ce32c84",
       "sha256": "2e68a4b0d0fae6013997c8c8ec516e21bc80564de07a53c292d0758b7db9d0ca"
+    },
+    {
+      "path": "tools/toolchain_paths.py",
+      "sha256": "fc4e2fc027729e4cc48d8800829f46295a8e0ac5d3fe64a4a635a3a0291d7ba1",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/zig-scheduler/Confirm-EndpointRestore.ps1",

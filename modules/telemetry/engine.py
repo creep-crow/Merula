@@ -25,25 +25,6 @@ UPMIX_METERS = struct.Struct("<" + "dd" * len(UPMIX_CHANNELS))
 VERSION = "0.2.0"
 
 
-def meter(n=0, energy=0.0, peak=None):
-    return dict(
-        sampleCount=n,
-        sumSquares=energy,
-        meanSquare=energy / n if n else None,
-        samplePeak=peak,
-        rmsDbfs=10 * math.log10(energy / n) if energy else None,
-        peakDbfs=20 * math.log10(peak) if peak else None,
-        silent=bool(n and energy == 0),
-        overFullScale=bool(peak and peak > 1),
-    )
-
-
-def cov(n, expected):
-    return dict(
-        expectedSamples=expected, validSamples=n, ratio=n / expected if expected else 0
-    )
-
-
 class Engine:
     def __init__(
         self,
@@ -80,42 +61,6 @@ class Engine:
         return max(0, int((self.clock() - self.started) * 1000000))
 
     def layout(self):
-        directions = dict(
-            zip(
-                contract.CHANNELS,
-                [
-                    (-30, 0),
-                    (30, 0),
-                    (0, 0),
-                    None,
-                    (-90, 0),
-                    (90, 0),
-                    (-150, 0),
-                    (150, 0),
-                    (-30, 45),
-                    (30, 45),
-                    (-150, 45),
-                    (150, 45),
-                ],
-            )
-        )
-        directions.update(FWL=(-60, 0), FWR=(60, 0), TML=(-90, 45), TMR=(90, 45))
-        if self.output_layout.startswith("5."):
-            directions.update(SL=(-110, 0), SR=(110, 0))
-        types = dict(zip(contract.CHANNELS, contract.BED_TYPES))
-        rows = []
-        for name in self.channels:
-            typ = types.get(name)
-            angle = directions[name]
-            d = None
-            if angle is not None:
-                az, el = map(math.radians, angle)
-                d = [
-                    math.sin(az) * math.cos(el),
-                    math.sin(el),
-                    -math.cos(az) * math.cos(el),
-                ]
-            rows.append(dict(channelId=name, staticType=typ, direction=d))
         return dict(
             schemaVersion=VERSION,
             messageType="layout",
@@ -125,7 +70,7 @@ class Engine:
             layoutId=self.layout_id,
             coordinateSystem="listener-relative-x-right-y-up-z-back",
             positionSource="idealized",
-            channels=rows,
+            channels=contract.build_layout_channels(self.channels, self.output_layout),
         )
 
     def capabilities(self):
@@ -271,7 +216,7 @@ class Engine:
         expected = (b["end"] - b["start"]) * 480
         output = dict(
             quality="live" if b["n"] == expected else "gap",
-            coverage=cov(b["n"], expected),
+            coverage=contract.build_coverage(b["n"], expected),
             droppedBlocks=(expected - b["n"]) // 480,
             snapshotComplete=b["n"] == expected,
             gainMode="not-applicable",
@@ -280,7 +225,7 @@ class Engine:
                 dict(
                     channelId=name,
                     band="all",
-                    meter=meter(b["n"], b["energy"][c], b["peak"][c]),
+                    meter=contract.build_meter(b["n"], b["energy"][c], b["peak"][c]),
                     validDurationUs=b["n"] * 1000000 // 48000,
                 )
                 for c, name in enumerate(self.channels)
@@ -288,7 +233,7 @@ class Engine:
         )
         missing = dict(
             quality="disconnected",
-            coverage=cov(0, expected),
+            coverage=contract.build_coverage(0, expected),
             droppedBlocks=expected // 480,
             snapshotComplete=False,
             gainMode="ignored",
@@ -331,7 +276,9 @@ class Engine:
                 dict(
                     channelId=name,
                     band="all",
-                    meter=meter(bed["n"], bed["energy"][c], bed["peak"][c]),
+                    meter=contract.build_meter(
+                        bed["n"], bed["energy"][c], bed["peak"][c]
+                    ),
                     validDurationUs=bed["n"] * 1000000 // 48000,
                 )
                 for c, name in enumerate(UPMIX_CHANNELS)
@@ -402,7 +349,7 @@ class Engine:
             actualRangeUs=actual,
             bucketWidthUs=1000000,
             boundaryErrorUs=1000000,
-            coverage=cov(n, window * 48000),
+            coverage=contract.build_coverage(n, window * 48000),
             channels=[
                 dict(
                     channelId=name,
