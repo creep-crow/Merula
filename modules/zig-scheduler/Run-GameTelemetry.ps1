@@ -1,4 +1,4 @@
-﻿# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='python.exe',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -9,9 +9,179 @@ if(-not $Managed){$Managed=$true;if($OwnerPid -le 0){$OwnerPid=$PID}}
 if($Managed -and $OwnerPid -le 0){throw 'Managed mode requires OwnerPid'}
 $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $stopFile="$out.stop"
-if(Test-Path -LiteralPath $out){throw 'Use a new output directory'}
-if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($out))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
+$principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isElevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if(-not ('MerulaPathGuard' -as [type])){
+ Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class MerulaPathGuard {
+    private const uint FILE_READ_ATTRIBUTES = 0x0080;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint FILE_SHARE_DELETE = 0x00000004;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint dwFileAttributes;
+        public FILETIME ftCreationTime;
+        public FILETIME ftLastAccessTime;
+        public FILETIME ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static bool ExistsOrReparse(string path) {
+        return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    public static void AssertNotReparseIfExists(string path) {
+        uint attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            throw new IOException("Refusing reparse point: " + path);
+        }
+    }
+
+    public static string VerifyDirectoryNoReparse(string path, string requiredRoot) {
+        string normalized = Path.GetFullPath(path).TrimEnd('\\');
+        string probe = normalized;
+        while (!string.IsNullOrEmpty(probe) && probe.Length > 3) {
+            uint attrs = GetFileAttributesW(probe);
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                throw new IOException("Directory does not exist: " + probe);
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                throw new IOException("Reparse point rejected in ancestor path: " + probe);
+            }
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                throw new IOException("Expected directory: " + probe);
+            }
+            string parent = Path.GetDirectoryName(probe);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.OrdinalIgnoreCase)) break;
+            probe = parent.TrimEnd('\\');
+        }
+        IntPtr handle = CreateFileW(
+            normalized,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero);
+        if (handle == INVALID_HANDLE_VALUE) {
+            throw new IOException("Failed to open directory for verification: " + normalized);
+        }
+        try {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info)) {
+                throw new IOException("GetFileInformationByHandle failed: " + normalized);
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                throw new IOException("Directory failed reparse-point verification: " + normalized);
+            }
+            StringBuilder sb = new StringBuilder(1024);
+            uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (len == 0 || len >= sb.Capacity) {
+                throw new IOException("GetFinalPathNameByHandleW failed: " + normalized);
+            }
+            string finalPath = sb.ToString();
+            if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("UNC runtime paths are rejected: " + finalPath);
+            }
+            if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal)) {
+                finalPath = finalPath.Substring(4);
+            }
+            finalPath = finalPath.TrimEnd('\\');
+            if (!string.IsNullOrEmpty(requiredRoot)) {
+                string rootClean = requiredRoot.TrimEnd('\\');
+                bool inside = string.Equals(finalPath, rootClean, StringComparison.OrdinalIgnoreCase) ||
+                    (finalPath.Length > rootClean.Length &&
+                     finalPath.StartsWith(rootClean, StringComparison.OrdinalIgnoreCase) &&
+                     finalPath[rootClean.Length] == '\\');
+                if (!inside) {
+                    throw new IOException("Path escaped verified runtime root: " + finalPath);
+                }
+            }
+            return finalPath;
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+}
+'@
+}
+function Assert-AdminOnlyDirectory([string]$PathToCheck){
+ $acl=Get-Acl -LiteralPath $PathToCheck
+ if(-not $acl.AreAccessRulesProtected){throw "Runtime directory DACL is not protected: $PathToCheck"}
+ $ownerSid=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+ if($ownerSid -notin @('S-1-5-32-544','S-1-5-18')){throw "Runtime directory owner is untrusted ($ownerSid): $PathToCheck"}
+ $trustedSids=@('S-1-5-32-544','S-1-5-18','S-1-3-0')
+ $hasAdminAllow=$false
+ foreach($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+  if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){continue}
+  $sid=$rule.IdentityReference.Value
+  if($sid -notin $trustedSids){throw "Runtime directory has untrusted ACE ($sid): $PathToCheck"}
+  if($sid -in @('S-1-5-32-544','S-1-5-18')){$hasAdminAllow=$true}
+ }
+ if(-not $hasAdminAllow){throw "Runtime directory lacks Administrators/SYSTEM ACE: $PathToCheck"}
+}
+if($out -notmatch '^[A-Za-z]:\\'){throw 'OutputDirectory must be a local drive path'}
+if($out.Substring(2).Contains(':') -or $out -match '(^|[\\/])\.\.([\\/]|$)'){throw 'OutputDirectory contains disallowed path syntax'}
+$parentDir=[IO.Path]::GetDirectoryName($out)
+if(-not $parentDir){throw 'OutputDirectory must have a parent directory'}
+$verifiedRoot=$null
+if($isElevated){
+ $runtimeRoot=if([IO.Path]::GetFileName($parentDir) -ieq 'sessions'){[IO.Path]::GetDirectoryName($parentDir)}else{$parentDir}
+ if(-not $runtimeRoot){throw 'Unable to resolve Administrator-only runtime root'}
+ $verifiedRoot=[MerulaPathGuard]::VerifyDirectoryNoReparse($runtimeRoot,$null)
+ Assert-AdminOnlyDirectory $verifiedRoot
+}
+$verifiedParent=[MerulaPathGuard]::VerifyDirectoryNoReparse($parentDir,$verifiedRoot)
+if($isElevated){Assert-AdminOnlyDirectory $verifiedParent}
+if([MerulaPathGuard]::ExistsOrReparse($out)){throw 'Use a new output directory'}
+[MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
+if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($verifiedParent))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
 New-Item -ItemType Directory -Path $out|Out-Null
+$out=[MerulaPathGuard]::VerifyDirectoryNoReparse($out,$verifiedParent)
+$stopFile="$out.stop"
+[MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
+if($isElevated){Assert-AdminOnlyDirectory $out}
 Start-Transcript -Path "$out/orchestrator.log" | Out-Null
 if($SchedulerExecutable -and -not $Managed){throw 'Zig scheduler requires managed mode'}
 if(-not $Endpoint){throw 'Pass an explicitly verified -Endpoint; no device is selected automatically'}

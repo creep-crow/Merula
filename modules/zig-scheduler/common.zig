@@ -25,6 +25,9 @@ pub fn exists(path: []const u8) bool {
     return true;
 }
 pub fn read(path: []const u8) ![]u8 {
+    if (module_guard.isWindowsDriveAbsolute(path)) {
+        return module_guard.readFileNoReparse(a, path, 8 * 1024 * 1024);
+    }
     return std.fs.cwd().readFileAlloc(a, path, 8 * 1024 * 1024);
 }
 pub fn parse(bytes: []const u8) !std.json.Parsed(Value) {
@@ -45,26 +48,66 @@ pub fn yes(v: Value) bool {
 pub fn json(value: anytype) ![]u8 {
     return std.json.stringifyAlloc(a, value, .{});
 }
-fn writeAtomic(path: []const u8, bytes: []const u8, comptime durable: bool) !void {
-    if (std.fs.path.dirname(path)) |parent| try std.fs.cwd().makePath(parent);
+fn writeAtomicUnderRoot(verified_root: ?[]const u8, path: []const u8, bytes: []const u8, comptime durable: bool) !void {
+    const owned_root: ?[]u8 = if (verified_root == null) try module_guard.verifiedRuntimeRootAlloc(a) else null;
+    defer if (owned_root) |root| a.free(root);
+    const effective_root: ?[]const u8 = verified_root orelse owned_root;
+    if (std.fs.path.dirname(path)) |parent| {
+        if (module_guard.isWindowsDriveAbsolute(parent)) {
+            const clean_parent = try module_guard.ensureDirNoReparse(a, parent, effective_root);
+            a.free(clean_parent);
+        } else {
+            if (effective_root != null) return error.UntrustedRuntimePath;
+            try std.fs.cwd().makePath(parent);
+        }
+    }
+    if (module_guard.isWindowsDriveAbsolute(path)) {
+        try module_guard.rejectExistingReparsePoint(a, path, effective_root);
+    } else if (effective_root != null) {
+        return error.UntrustedRuntimePath;
+    }
     var nonce: [8]u8 = undefined;
     std.crypto.random.bytes(&nonce);
     const tmp = try fmt("{s}.{s}.tmp", .{ path, std.fmt.fmtSliceHexLower(&nonce) });
     defer a.free(tmp);
-    const file = try std.fs.cwd().createFile(tmp, .{});
-    {
-        errdefer file.close();
-        try file.writeAll(bytes);
-        if (durable) try file.sync();
+    if (module_guard.isWindowsDriveAbsolute(tmp)) {
+        const handle = try module_guard.openFileNoReparse(
+            a,
+            tmp,
+            module_guard.win.GENERIC_WRITE,
+            0,
+            null,
+            module_guard.win.CREATE_NEW,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            effective_root,
+        );
+        {
+            errdefer module_guard.closeHandle(handle);
+            try module_guard.writeAllHandle(handle, bytes, durable);
+        }
+        module_guard.closeHandle(handle);
+    } else {
+        const file = try std.fs.cwd().createFile(tmp, .{});
+        {
+            errdefer file.close();
+            try file.writeAll(bytes);
+            if (durable) try file.sync();
+        }
+        file.close();
     }
-    file.close();
     errdefer std.fs.cwd().deleteFile(tmp) catch {};
+    if (module_guard.isWindowsDriveAbsolute(path)) {
+        try module_guard.rejectExistingReparsePoint(a, path, effective_root);
+    }
     const from = try wide(tmp);
     defer a.free(from);
     const to = try wide(path);
     defer a.free(to);
     const flags: c.DWORD = if (durable) c.MOVEFILE_REPLACE_EXISTING | c.MOVEFILE_WRITE_THROUGH else c.MOVEFILE_REPLACE_EXISTING;
     if (c.MoveFileExW(from.ptr, to.ptr, flags) == 0) return error.AtomicReplaceFailed;
+}
+fn writeAtomic(path: []const u8, bytes: []const u8, comptime durable: bool) !void {
+    try writeAtomicUnderRoot(null, path, bytes, durable);
 }
 pub fn write(path: []const u8, bytes: []const u8) !void {
     try writeAtomic(path, bytes, true);
@@ -73,6 +116,11 @@ pub fn writeJson(path: []const u8, value: anytype) !void {
     const bytes = try json(value);
     defer a.free(bytes);
     try write(path, bytes);
+}
+pub fn writeJsonUnderRoot(verified_root: []const u8, path: []const u8, value: anytype) !void {
+    const bytes = try json(value);
+    defer a.free(bytes);
+    try writeAtomicUnderRoot(verified_root, path, bytes, true);
 }
 pub fn writeAtomicNoSync(path: []const u8, bytes: []const u8) !void {
     try writeAtomic(path, bytes, false);
@@ -207,10 +255,40 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
     var attrs = std.mem.zeroes(c.SECURITY_ATTRIBUTES);
     attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
     attrs.bInheritHandle = 1;
-    const logW = try wide(log orelse "NUL");
-    defer a.free(logW);
-    const file = c.CreateFileW(logW.ptr, c.GENERIC_WRITE, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.CREATE_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (file == c.INVALID_HANDLE_VALUE) return error.ChildLog;
+    const file: c.HANDLE = if (log) |log_path| blk: {
+        const required_root = try module_guard.verifiedRuntimeRootAlloc(a);
+        defer if (required_root) |root| a.free(root);
+        if (std.fs.path.dirname(log_path)) |parent| {
+            if (module_guard.isWindowsDriveAbsolute(parent)) {
+                const clean_parent = try module_guard.ensureDirNoReparse(a, parent, required_root);
+                a.free(clean_parent);
+            } else if (required_root != null) {
+                return error.UntrustedRuntimePath;
+            }
+        }
+        const verified = module_guard.openFileNoReparse(
+            a,
+            log_path,
+            module_guard.win.GENERIC_WRITE,
+            module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE,
+            &attrs,
+            module_guard.win.OPEN_ALWAYS,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            required_root,
+        ) catch |err| switch (err) {
+            error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
+            else => return error.ChildLog,
+        };
+        errdefer module_guard.closeHandle(verified);
+        module_guard.truncateHandle(verified) catch return error.ChildLog;
+        break :blk @ptrCast(verified);
+    } else blk: {
+        const logW = try wide("NUL");
+        defer a.free(logW);
+        const nul_out = c.CreateFileW(logW.ptr, c.GENERIC_WRITE, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.OPEN_EXISTING, c.FILE_ATTRIBUTE_NORMAL, null);
+        if (nul_out == c.INVALID_HANDLE_VALUE) return error.ChildLog;
+        break :blk nul_out;
+    };
     defer _ = c.CloseHandle(file);
     const nul = try wide("NUL");
     defer a.free(nul);
@@ -290,11 +368,14 @@ pub fn done(child: *Process) !?u32 {
     return code;
 }
 pub fn run(args: []const []const u8) ![]u8 {
-    const tmpDir = try std.process.getEnvVarOwned(a, "TEMP");
+    const tmpDir = if (module_guard.isProcessElevated()) blk: {
+        if (try module_guard.verifiedRuntimeRootAlloc(a)) |verified| break :blk verified;
+        break :blk try module_guard.resolveElevatedRuntimeHome(a, null);
+    } else try std.process.getEnvVarOwned(a, "TEMP");
     defer a.free(tmpDir);
     var nonce: [16]u8 = undefined;
     std.crypto.random.bytes(&nonce);
-    const path = try fmt("{s}/nsp-zig-{s}.log", .{ tmpDir, std.fmt.fmtSliceHexLower(&nonce) });
+    const path = try fmt("{s}\\nsp-zig-{s}.log", .{ tmpDir, std.fmt.fmtSliceHexLower(&nonce) });
     defer a.free(path);
     var child = try spawnLog(args, path);
     defer child.close();

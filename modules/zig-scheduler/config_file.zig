@@ -3,6 +3,7 @@
 //! Cross-process publication of configuration files, independent of active sessions.
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const c = u.c;
 
 // Keep the existing lock name so older editors still coordinate with us.
@@ -10,19 +11,46 @@ pub const WriteLock = struct {
     handle: c.HANDLE,
 
     pub fn acquire(path: []const u8) !WriteLock {
-        try std.fs.cwd().makePath(std.fs.path.dirname(path) orelse return error.InvalidConfigPath);
+        const parent = std.fs.path.dirname(path) orelse return error.InvalidConfigPath;
+        const required_root = try module_guard.verifiedRuntimeRootAlloc(u.a);
+        defer if (required_root) |root| u.a.free(root);
+        if (module_guard.isWindowsDriveAbsolute(parent)) {
+            const clean = try module_guard.ensureDirNoReparse(u.a, parent, required_root);
+            u.a.free(clean);
+        } else {
+            if (required_root != null) return error.UntrustedRuntimePath;
+            try std.fs.cwd().makePath(parent);
+        }
         const name = try u.fmt("{s}.web.lock", .{path});
         defer u.a.free(name);
         return acquirePath(name);
     }
 
     pub fn acquirePath(lock_path: []const u8) !WriteLock {
-        try std.fs.cwd().makePath(std.fs.path.dirname(lock_path) orelse return error.InvalidConfigPath);
-        const wide = try u.wide(lock_path);
-        defer u.a.free(wide);
-        const handle = c.CreateFileW(wide.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-        if (handle == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-        return .{ .handle = handle };
+        const parent = std.fs.path.dirname(lock_path) orelse return error.InvalidConfigPath;
+        const required_root = try module_guard.verifiedRuntimeRootAlloc(u.a);
+        defer if (required_root) |root| u.a.free(root);
+        if (module_guard.isWindowsDriveAbsolute(parent)) {
+            const clean = try module_guard.ensureDirNoReparse(u.a, parent, required_root);
+            u.a.free(clean);
+        } else {
+            if (required_root != null) return error.UntrustedRuntimePath;
+            try std.fs.cwd().makePath(parent);
+        }
+        const verified = module_guard.openFileNoReparse(
+            u.a,
+            lock_path,
+            module_guard.win.GENERIC_WRITE,
+            0,
+            null,
+            module_guard.win.OPEN_ALWAYS,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            required_root,
+        ) catch |err| switch (err) {
+            error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
+            else => return error.ConfigurationBusy,
+        };
+        return .{ .handle = @ptrCast(verified) };
     }
 
     pub fn release(self: WriteLock) void {
@@ -32,7 +60,20 @@ pub const WriteLock = struct {
 
 /// A concurrent save wins even if it arrives after the initial existence check.
 pub fn publishIfMissing(path: []const u8, bytes: []const u8) !void {
-    if (std.fs.path.dirname(path)) |parent| try std.fs.cwd().makePath(parent);
+    const required_root = try module_guard.verifiedRuntimeRootAlloc(u.a);
+    defer if (required_root) |root| u.a.free(root);
+    if (std.fs.path.dirname(path)) |parent| {
+        if (module_guard.isWindowsDriveAbsolute(parent)) {
+            const clean = try module_guard.ensureDirNoReparse(u.a, parent, required_root);
+            u.a.free(clean);
+        } else {
+            if (required_root != null) return error.UntrustedRuntimePath;
+            try std.fs.cwd().makePath(parent);
+        }
+    }
+    if (module_guard.isWindowsDriveAbsolute(path)) {
+        try module_guard.rejectExistingReparsePoint(u.a, path, required_root);
+    }
     var nonce: [8]u8 = undefined;
     std.crypto.random.bytes(&nonce);
     const temp = try u.fmt("{s}.init-{s}", .{ path, std.fmt.fmtSliceHexLower(&nonce) });

@@ -340,6 +340,26 @@ static int nsp_program(wchar_t *program) {
     DWORD length=GetFullPathNameW(relative,MAX_PATH,program,NULL);
     return length>0 && length<MAX_PATH && !wcschr(program,L'"');
 }
+static int nsp_runtime_dir(wchar_t *out,size_t cap) {
+    wchar_t program_data[MAX_PATH];
+    DWORD env_len=GetEnvironmentVariableW(L"PROGRAMDATA",program_data,MAX_PATH);
+    if(env_len==0 || env_len>=MAX_PATH)return 0;
+    int path_len=swprintf(out,cap,L"%ls\\Merula\\Runtime",program_data);
+    return path_len>0 && (size_t)path_len<cap;
+}
+static int nsp_runtime_merula_path(const wchar_t *leaf,wchar_t *out,size_t cap) {
+    wchar_t runtime_dir[MAX_PATH];
+    if(!nsp_runtime_dir(runtime_dir,MAX_PATH))return 0;
+    int path_len=swprintf(out,cap,L"%ls\\%ls",runtime_dir,leaf);
+    return path_len>0 && (size_t)path_len<cap;
+}
+static int nsp_append_runtime_home(wchar_t *command,size_t cap) {
+    wchar_t runtime_dir[MAX_PATH];
+    if(!nsp_runtime_dir(runtime_dir,MAX_PATH) || wcschr(runtime_dir,L'"'))return 0;
+    size_t used=wcslen(command);
+    int added=swprintf(command+used,cap-used,L" --home \"%ls\"",runtime_dir);
+    return added>0 && used+(size_t)added<cap;
+}
 /* Emergency dispatch bypasses the potentially blocked arbitration worker. The
    short-lived adapter verifies the target instance before calling native stop. */
 static int nsp_emergency_dispatch(void) {
@@ -350,6 +370,7 @@ static int nsp_emergency_dispatch(void) {
     wchar_t program[MAX_PATH],command[2048];
     if(!nsp_program(program))return 0;
     swprintf(command,2048,L"\"%ls\" emergency-stop",program);
+    if(!nsp_append_runtime_home(command,2048))return 0;
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
     if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return 0;
     CloseHandle(child.hThread);nsp_emergency_process=child.hProcess;return 1;
@@ -363,28 +384,23 @@ static void nsp_standby_dispatch(void) {
     wchar_t program[MAX_PATH],command[4096];
     if(!nsp_program(program))return;
     swprintf(command,4096,L"\"%ls\" standby-start --owner-pid %lu",program,GetCurrentProcessId());
+    if(!nsp_append_runtime_home(command,4096))return;
     if(!nsp_append_playback(command,4096,ini))return;
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
     if(CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child)){
         CloseHandle(child.hThread);CloseHandle(child.hProcess);
     }
 }
-static int nsp_local_merula_path(const wchar_t *leaf,wchar_t *out,size_t cap) {
-    wchar_t local[MAX_PATH];
-    DWORD env_len=GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH);
-    if(env_len==0 || env_len>=MAX_PATH)return 0;
-    int path_len=swprintf(out,cap,L"%ls\\Merula\\%ls",local,leaf);
-    return path_len>0 && (size_t)path_len<cap;
-}
 static int nsp_session_marker_exists(void) {
     wchar_t session_path[MAX_PATH];
-    if(!nsp_local_merula_path(L"session.json",session_path,MAX_PATH))return 1;
+    if(!nsp_runtime_merula_path(L"session.json",session_path,MAX_PATH))return 1;
     DWORD attrs=GetFileAttributesW(session_path);
     if(attrs==INVALID_FILE_ATTRIBUTES){
         DWORD err=GetLastError();
         if(err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND)return 0;
         return 1;
     }
+    if(attrs&FILE_ATTRIBUTE_REPARSE_POINT)return 1;
     return 1;
 }
 static int nsp_idle_without_session(int locked) {
@@ -407,9 +423,14 @@ typedef struct NSP_TimeVal {
 } NSP_TimeVal;
 static int nsp_status_http(void) {
     wchar_t runtime_path[MAX_PATH];
-    if(!nsp_local_merula_path(L"runtime.json",runtime_path,MAX_PATH))return NSP_UNKNOWN;
-    HANDLE file=CreateFileW(runtime_path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(!nsp_runtime_merula_path(L"runtime.json",runtime_path,MAX_PATH))return NSP_UNKNOWN;
+    HANDLE file=CreateFileW(runtime_path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,NULL);
     if(file==INVALID_HANDLE_VALUE)return NSP_UNKNOWN;
+    BY_HANDLE_FILE_INFORMATION file_info;
+    if(!GetFileInformationByHandle(file,&file_info) || (file_info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))){
+        CloseHandle(file);
+        return NSP_UNKNOWN;
+    }
     char runtime_buf[4096];
     DWORD bytes_read=0;
     BOOL read_ok=ReadFile(file,runtime_buf,sizeof(runtime_buf)-1,&bytes_read,NULL);
@@ -571,9 +592,10 @@ static int nsp_control_process(const wchar_t *action) {
     }
     wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80],reply_id[80];
     if(!nsp_program(program))return 20;
-    if(!nsp_local_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
+    if(!nsp_runtime_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
     swprintf(request_id,80,L"%lu-%llu",GetCurrentProcessId(),GetTickCount64());
     swprintf(command,4096,L"\"%ls\" %ls --owner-pid %lu --endpoint \"%ls\" --request-id %ls",program,action,GetCurrentProcessId(),profiles[0].endpoint,request_id);
+    if(!nsp_append_runtime_home(command,4096))return 20;
     if(!wcscmp(action,L"start")){
         wchar_t format[80];GetPrivateProfileStringW(L"NSP",L"FrontendFormat",L"WindowsSonic",format,80,ini);
         if(wcschr(format,L'"') || wcschr(format,L' '))return NSP_UNKNOWN;
@@ -593,6 +615,8 @@ static int nsp_control_process(const wchar_t *action) {
     CloseHandle(child.hThread);
     if(wait!=WAIT_OBJECT_0){nsp_pending_control=child.hProcess;return 20;}
     CloseHandle(child.hProcess);
+    DWORD marker_attrs=GetFileAttributesW(marker);
+    if(marker_attrs==INVALID_FILE_ATTRIBUTES || (marker_attrs&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)))return 20;
     int disk=(int)GetPrivateProfileIntW(L"NSP",L"Code",20,marker);
     GetPrivateProfileStringW(L"NSP",L"RequestId",L"",reply_id,80,marker);
     if(wcscmp(request_id,reply_id))return 20;

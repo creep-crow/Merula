@@ -381,32 +381,687 @@ fn isCreatorOwnerSid(sid: *anyopaque) bool {
     return false;
 }
 
-const win = struct {
-    const HANDLE = *anyopaque;
+var runtime_root_mutex: std.Thread.Mutex = .{};
+var runtime_root_buf: [1024]u8 = undefined;
+var runtime_root_len: usize = 0;
+
+/// Registers the canonical verified elevated runtime root for this process.
+pub fn setVerifiedRuntimeRoot(allocator: std.mem.Allocator, root: []const u8) !void {
+    const canonical = try canonicalizeLexical(allocator, root);
+    defer allocator.free(canonical);
+    if (canonical.len > runtime_root_buf.len) return error.UntrustedRuntimeDirectory;
+    runtime_root_mutex.lock();
+    defer runtime_root_mutex.unlock();
+    @memcpy(runtime_root_buf[0..canonical.len], canonical);
+    runtime_root_len = canonical.len;
+}
+
+/// Clears the process-wide verified runtime root (used by unit tests).
+pub fn clearVerifiedRuntimeRoot() void {
+    runtime_root_mutex.lock();
+    defer runtime_root_mutex.unlock();
+    runtime_root_len = 0;
+}
+
+/// Returns a copy of the registered verified runtime root, or null if unset.
+pub fn verifiedRuntimeRootAlloc(allocator: std.mem.Allocator) !?[]u8 {
+    runtime_root_mutex.lock();
+    defer runtime_root_mutex.unlock();
+    if (runtime_root_len == 0) return null;
+    return try allocator.dupe(u8, runtime_root_buf[0..runtime_root_len]);
+}
+
+/// Resolves `%ProgramData%\Merula\Runtime` in canonical lexical form.
+pub fn defaultElevatedRuntimeHome(allocator: std.mem.Allocator) ![]u8 {
+    const program_data = try std.process.getEnvVarOwned(allocator, "PROGRAMDATA");
+    defer allocator.free(program_data);
+    const clean_pd = try canonicalizeLexical(allocator, program_data);
+    defer allocator.free(clean_pd);
+    const sep: []const u8 = if (clean_pd[clean_pd.len - 1] == '\\') "" else "\\";
+    const joined = try std.fmt.allocPrint(allocator, "{s}{s}Merula\\Runtime", .{ clean_pd, sep });
+    defer allocator.free(joined);
+    return canonicalizeLexical(allocator, joined);
+}
+
+/// Resolves `%ProgramData%\Merula\WebRuntime` in canonical lexical form.
+pub fn defaultWebRuntimeDir(allocator: std.mem.Allocator) ![]u8 {
+    const program_data = try std.process.getEnvVarOwned(allocator, "PROGRAMDATA");
+    defer allocator.free(program_data);
+    const clean_pd = try canonicalizeLexical(allocator, program_data);
+    defer allocator.free(clean_pd);
+    const sep: []const u8 = if (clean_pd[clean_pd.len - 1] == '\\') "" else "\\";
+    const joined = try std.fmt.allocPrint(allocator, "{s}{s}Merula\\WebRuntime", .{ clean_pd, sep });
+    defer allocator.free(joined);
+    return canonicalizeLexical(allocator, joined);
+}
+
+fn isNotReparsePointPath(allocator: std.mem.Allocator, path: []const u8) !bool {
+    if (builtin.os.tag != .windows) return true;
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
+    defer allocator.free(wide);
+    const attrs = win.GetFileAttributesW(wide.ptr);
+    if (attrs == win.INVALID_FILE_ATTRIBUTES) {
+        const err = win.GetLastError();
+        if (err == win.ERROR_FILE_NOT_FOUND or err == win.ERROR_PATH_NOT_FOUND) return true;
+        return false;
+    }
+    return (attrs & win.FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+/// Verifies that no existing path component from `canonical_path` up to the drive
+/// root (or `required_root`) is a reparse point.
+pub fn verifyNoReparseAncestors(allocator: std.mem.Allocator, canonical_path: []const u8) !void {
+    if (builtin.os.tag != .windows) return;
+    var current: []const u8 = canonical_path;
+    while (true) {
+        if (!(try isNotReparsePointPath(allocator, current))) return error.ReparsePointRejected;
+        const parent = parentDirWindows(current) orelse break;
+        if (parent.len <= 3) break;
+        current = parent;
+    }
+}
+
+fn finalPathFromHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
+    var buf: [4096]u16 = undefined;
+    const len = win.GetFinalPathNameByHandleW(handle, &buf, buf.len, win.FILE_NAME_NORMALIZED | win.VOLUME_NAME_DOS);
+    if (len == 0 or len >= buf.len) return error.UntrustedRuntimePath;
+    const utf8 = try std.unicode.utf16LeToUtf8Alloc(allocator, buf[0..len]);
+    defer allocator.free(utf8);
+    const stripped = try stripExtendedPrefix(utf8);
+    return canonicalizeLexical(allocator, stripped);
+}
+
+fn resolveTrustedOwnerSid(out_sid: *[68]u8) bool {
+    var system_sid: [68]u8 = undefined;
+    var system_size: u32 = system_sid.len;
+    if (win.CreateWellKnownSid(win.WinLocalSystemSid, null, &system_sid, &system_size) != 0) {
+        var token: ?win.HANDLE = null;
+        if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &token) != 0 and token != null) {
+            defer _ = win.CloseHandle(token.?);
+            var buf: [256]u8 = undefined;
+            var needed: u32 = 0;
+            if (win.GetTokenInformation(token.?, win.TokenUser, &buf, buf.len, &needed) != 0 and needed >= @sizeOf(win.TOKEN_USER)) {
+                const user: *const win.TOKEN_USER = @ptrCast(@alignCast(&buf));
+                if (user.User.Sid) |sid| {
+                    if (win.EqualSid(sid, &system_sid) != 0) {
+                        return win.CopySid(out_sid.len, out_sid, &system_sid) != 0;
+                    }
+                }
+            }
+        }
+    }
+    var admin_size: u32 = out_sid.len;
+    return win.CreateWellKnownSid(win.WinBuiltinAdministratorsSid, null, out_sid, &admin_size) != 0;
+}
+
+const ProtectedDirAcl = struct {
+    admin_sid: [68]u8 = undefined,
+    system_sid: [68]u8 = undefined,
+    users_sid: [68]u8 = undefined,
+    owner_sid: [68]u8 = undefined,
+    dacl: ?*win.ACL = null,
+    sd: win.SECURITY_DESCRIPTOR = std.mem.zeroes(win.SECURITY_DESCRIPTOR),
+    sa: win.SECURITY_ATTRIBUTES = std.mem.zeroes(win.SECURITY_ATTRIBUTES),
+
+    fn init(self: *ProtectedDirAcl, allow_users_read: bool) bool {
+        var admin_size: u32 = self.admin_sid.len;
+        var system_size: u32 = self.system_sid.len;
+        var users_size: u32 = self.users_sid.len;
+        if (win.CreateWellKnownSid(win.WinBuiltinAdministratorsSid, null, &self.admin_sid, &admin_size) == 0) return false;
+        if (win.CreateWellKnownSid(win.WinLocalSystemSid, null, &self.system_sid, &system_size) == 0) return false;
+        if (allow_users_read and win.CreateWellKnownSid(win.WinBuiltinUsersSid, null, &self.users_sid, &users_size) == 0) return false;
+        if (!resolveTrustedOwnerSid(&self.owner_sid)) return false;
+
+        var ea: [3]win.EXPLICIT_ACCESS_W = std.mem.zeroes([3]win.EXPLICIT_ACCESS_W);
+        ea[0] = .{
+            .grfAccessPermissions = win.FILE_ALL_ACCESS,
+            .grfAccessMode = win.GRANT_ACCESS,
+            .grfInheritance = win.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            .Trustee = .{
+                .pMultipleTrustee = null,
+                .MultipleTrusteeOperation = 0,
+                .TrusteeForm = win.TRUSTEE_IS_SID,
+                .TrusteeType = win.TRUSTEE_IS_WELL_KNOWN_GROUP,
+                .ptstrName = &self.admin_sid,
+            },
+        };
+        ea[1] = .{
+            .grfAccessPermissions = win.FILE_ALL_ACCESS,
+            .grfAccessMode = win.GRANT_ACCESS,
+            .grfInheritance = win.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            .Trustee = .{
+                .pMultipleTrustee = null,
+                .MultipleTrusteeOperation = 0,
+                .TrusteeForm = win.TRUSTEE_IS_SID,
+                .TrusteeType = win.TRUSTEE_IS_WELL_KNOWN_GROUP,
+                .ptstrName = &self.system_sid,
+            },
+        };
+        var count: u32 = 2;
+        if (allow_users_read) {
+            ea[2] = .{
+                .grfAccessPermissions = win.FILE_GENERIC_READ | win.FILE_GENERIC_EXECUTE,
+                .grfAccessMode = win.GRANT_ACCESS,
+                .grfInheritance = win.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                .Trustee = .{
+                    .pMultipleTrustee = null,
+                    .MultipleTrusteeOperation = 0,
+                    .TrusteeForm = win.TRUSTEE_IS_SID,
+                    .TrusteeType = win.TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    .ptstrName = &self.users_sid,
+                },
+            };
+            count = 3;
+        }
+        if (win.SetEntriesInAclW(count, &ea, null, &self.dacl) != 0 or self.dacl == null) return false;
+        if (win.InitializeSecurityDescriptor(&self.sd, win.SECURITY_DESCRIPTOR_REVISION) == 0) return false;
+        if (win.SetSecurityDescriptorDacl(&self.sd, 1, self.dacl, 0) == 0) return false;
+        if (win.SetSecurityDescriptorControl(&self.sd, win.SE_DACL_PROTECTED, win.SE_DACL_PROTECTED) == 0) return false;
+        if (win.SetSecurityDescriptorOwner(&self.sd, &self.owner_sid, 0) == 0) return false;
+        self.sa = .{
+            .nLength = @sizeOf(win.SECURITY_ATTRIBUTES),
+            .lpSecurityDescriptor = &self.sd,
+            .bInheritHandle = 0,
+        };
+        return true;
+    }
+
+    fn deinit(self: *ProtectedDirAcl) void {
+        if (self.dacl) |acl| {
+            _ = win.LocalFree(acl);
+            self.dacl = null;
+        }
+    }
+};
+
+fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, allow_users_read: bool) ![]u8 {
+    const lexical = try canonicalizeLexical(allocator, dir_path);
+    errdefer allocator.free(lexical);
+    if (builtin.os.tag != .windows) return lexical;
+
+    try verifyNoReparseAncestors(allocator, lexical);
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
+    defer allocator.free(wide);
+    const handle = win.CreateFileW(
+        wide.ptr,
+        win.READ_CONTROL | win.FILE_READ_ATTRIBUTES,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+        null,
+        win.OPEN_EXISTING,
+        win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == win.INVALID_HANDLE_VALUE) return error.UntrustedRuntimeDirectory;
+    defer _ = win.CloseHandle(handle);
+
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimeDirectory;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.UntrustedRuntimeDirectory;
+
+    const final_path = try finalPathFromHandle(allocator, handle);
+    defer allocator.free(final_path);
+    if (!std.ascii.eqlIgnoreCase(final_path, lexical)) return error.ReparsePointRejected;
+
+    var owner_sid: ?*anyopaque = null;
+    var dacl: ?*win.ACL = null;
+    var sd: ?*anyopaque = null;
+    const status = win.GetSecurityInfo(
+        handle,
+        win.SE_FILE_OBJECT,
+        win.OWNER_SECURITY_INFORMATION | win.DACL_SECURITY_INFORMATION,
+        &owner_sid,
+        null,
+        &dacl,
+        null,
+        &sd,
+    );
+    if (status != 0 or sd == null) return error.UntrustedRuntimeAcl;
+    defer _ = win.LocalFree(sd.?);
+
+    if (owner_sid == null or !isTrustedAdminOrSystemSid(owner_sid.?)) return error.UntrustedRuntimeOwner;
+    const acl = dacl orelse return error.UntrustedRuntimeAcl;
+
+    var control: u16 = 0;
+    var rev: u32 = 0;
+    if (win.GetSecurityDescriptorControl(sd.?, &control, &rev) == 0) return error.UntrustedRuntimeAcl;
+    if ((control & win.SE_DACL_PROTECTED) == 0) return error.UntrustedRuntimeAcl;
+
+    var acl_info: win.ACL_SIZE_INFORMATION = std.mem.zeroes(win.ACL_SIZE_INFORMATION);
+    if (win.GetAclInformation(acl, &acl_info, @sizeOf(win.ACL_SIZE_INFORMATION), win.AclSizeInformation) == 0)
+        return error.UntrustedRuntimeAcl;
+
+    const write_mask: u32 =
+        win.FILE_WRITE_DATA |
+        win.FILE_APPEND_DATA |
+        win.FILE_WRITE_EA |
+        win.FILE_DELETE_CHILD |
+        win.FILE_WRITE_ATTRIBUTES |
+        win.DELETE |
+        win.WRITE_DAC |
+        win.WRITE_OWNER |
+        win.GENERIC_WRITE |
+        win.GENERIC_ALL;
+
+    var users_sid: [68]u8 = undefined;
+    var users_size: u32 = users_sid.len;
+    const have_users_sid = win.CreateWellKnownSid(win.WinBuiltinUsersSid, null, &users_sid, &users_size) != 0;
+
+    var i: u32 = 0;
+    while (i < acl_info.AceCount) : (i += 1) {
+        var ace_ptr: ?*anyopaque = null;
+        if (win.GetAce(acl, i, &ace_ptr) == 0 or ace_ptr == null) return error.UntrustedRuntimeAcl;
+        const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
+        if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) continue;
+        const allowed: *const win.ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(ace_ptr.?));
+        const sid_ptr: *anyopaque = @ptrCast(@constCast(&allowed.SidStart));
+        if (isTrustedAdminOrSystemSid(sid_ptr)) continue;
+        if (!allow_users_read) {
+            // Strict Admin/SYSTEM-only directory: reject ANY non-admin allow ACE (including read).
+            return error.UntrustedRuntimeAcl;
+        }
+        // Admin-write, Users-read directory: reject any write ACE for non-admins and any non-Users allow ACE.
+        if ((allowed.Mask & write_mask) != 0) return error.UntrustedRuntimeAcl;
+        if (!have_users_sid or win.EqualSid(sid_ptr, &users_sid) == 0) return error.UntrustedRuntimeAcl;
+    }
+
+    return lexical;
+}
+
+fn createOrVerifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, allow_users_read: bool) ![]u8 {
+    const lexical = try canonicalizeLexical(allocator, dir_path);
+    errdefer allocator.free(lexical);
+    if (builtin.os.tag != .windows) {
+        try std.fs.cwd().makePath(lexical);
+        return lexical;
+    }
+
+    try verifyNoReparseAncestors(allocator, lexical);
+
+    var sec = ProtectedDirAcl{};
+    if (!sec.init(allow_users_read)) return error.UntrustedRuntimeAcl;
+    defer sec.deinit();
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
+    defer allocator.free(wide);
+    const created = win.CreateDirectoryW(wide.ptr, &sec.sa) != 0;
+    if (!created and win.GetLastError() != win.ERROR_ALREADY_EXISTS) {
+        return error.UntrustedRuntimeDirectory;
+    }
+
+    if (created) {
+        const handle = win.CreateFileW(
+            wide.ptr,
+            win.WRITE_DAC | win.WRITE_OWNER | win.READ_CONTROL | win.FILE_READ_ATTRIBUTES,
+            win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+            null,
+            win.OPEN_EXISTING,
+            win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
+        if (handle == win.INVALID_HANDLE_VALUE) return error.UntrustedRuntimeDirectory;
+        defer _ = win.CloseHandle(handle);
+
+        var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+        if (win.GetFileInformationByHandle(handle, &info) == 0 or
+            (info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0 or
+            (info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            return error.ReparsePointRejected;
+        }
+        const set_status = win.SetSecurityInfo(
+            handle,
+            win.SE_FILE_OBJECT,
+            win.OWNER_SECURITY_INFORMATION | win.DACL_SECURITY_INFORMATION | win.PROTECTED_DACL_SECURITY_INFORMATION,
+            &sec.owner_sid,
+            null,
+            sec.dacl,
+            null,
+        );
+        if (set_status != 0) return error.UntrustedRuntimeAcl;
+    }
+
+    const verified = try verifyProtectedDirectory(allocator, lexical, allow_users_read);
+    allocator.free(lexical);
+    return verified;
+}
+
+/// Verifies that an existing directory is owned by Administrators/SYSTEM, has
+/// `SE_DACL_PROTECTED`, contains no reparse points, and grants access ONLY to
+/// Administrators/SYSTEM.
+pub fn verifyAdminOnlyDirectory(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
+    return verifyProtectedDirectory(allocator, dir_path, false);
+}
+
+/// Provisions (if absent) and verifies an Administrator/SYSTEM-only directory.
+/// When creating `%ProgramData%\Merula\Runtime`, ensures `%ProgramData%\Merula`
+/// exists with Admin-write / Users-read protected ACLs so sibling `WebRuntime`
+/// remains traversable by de-elevated `web_host.zig` without allowing user writes.
+pub fn ensureAdminOnlyDirectory(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
+    const lexical = try canonicalizeLexical(allocator, dir_path);
+    defer allocator.free(lexical);
+    if (parentDirWindows(lexical)) |parent| {
+        if (parent.len > 3) {
+            const parent_wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, parent);
+            defer allocator.free(parent_wide);
+            if (builtin.os.tag == .windows and win.GetFileAttributesW(parent_wide.ptr) == win.INVALID_FILE_ATTRIBUTES) {
+                const parent_verified = try createOrVerifyProtectedDirectory(allocator, parent, true);
+                allocator.free(parent_verified);
+            }
+        }
+    }
+    return createOrVerifyProtectedDirectory(allocator, lexical, false);
+}
+
+/// Provisions (if absent) and verifies an Admin-write, Users-read-only directory
+/// (`%ProgramData%\Merula\WebRuntime`) for publishing least-privilege web tokens.
+pub fn ensureAdminWriteUserReadDirectory(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
+    const lexical = try canonicalizeLexical(allocator, dir_path);
+    defer allocator.free(lexical);
+    if (parentDirWindows(lexical)) |parent| {
+        if (parent.len > 3) {
+            const parent_wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, parent);
+            defer allocator.free(parent_wide);
+            if (builtin.os.tag == .windows and win.GetFileAttributesW(parent_wide.ptr) == win.INVALID_FILE_ATTRIBUTES) {
+                const parent_verified = try createOrVerifyProtectedDirectory(allocator, parent, true);
+                allocator.free(parent_verified);
+            }
+        }
+    }
+    return createOrVerifyProtectedDirectory(allocator, lexical, true);
+}
+
+/// Resolves the elevated runtime home directory.
+/// - If `requested_home` is supplied and already passes `verifyAdminOnlyDirectory`
+///   (Administrator-owned, protected SYSTEM/Administrators-only DACL, no reparse
+///   points), uses it and ensures its `sessions` subdirectory is also Admin-only.
+/// - Otherwise ignores unverified `--home` overrides and resolves/provisions
+///   `%ProgramData%\Merula\Runtime` and `%ProgramData%\Merula\Runtime\sessions`.
+/// - Fails closed if `%ProgramData%\Merula\Runtime` is a reparse point or has a
+///   permissive DACL.
+pub fn resolveElevatedRuntimeHome(allocator: std.mem.Allocator, requested_home: ?[]const u8) ![]u8 {
+    if (requested_home) |candidate| {
+        if (verifyAdminOnlyDirectory(allocator, candidate)) |verified| {
+            errdefer allocator.free(verified);
+            const sessions = try std.fmt.allocPrint(allocator, "{s}\\sessions", .{verified});
+            defer allocator.free(sessions);
+            const verified_sessions = try ensureAdminOnlyDirectory(allocator, sessions);
+            allocator.free(verified_sessions);
+            return verified;
+        } else |_| {
+            // Unverified --home override is ignored when elevated; fall back to
+            // %ProgramData%\Merula\Runtime below.
+        }
+    }
+    const default_home = try defaultElevatedRuntimeHome(allocator);
+    defer allocator.free(default_home);
+    const verified = try ensureAdminOnlyDirectory(allocator, default_home);
+    errdefer allocator.free(verified);
+    const sessions = try std.fmt.allocPrint(allocator, "{s}\\sessions", .{verified});
+    defer allocator.free(sessions);
+    const verified_sessions = try ensureAdminOnlyDirectory(allocator, sessions);
+    allocator.free(verified_sessions);
+    return verified;
+}
+
+/// Ensures `dir_path` exists without traversing or creating through any reparse point,
+/// verifying confinement inside `required_root` when provided.
+pub fn ensureDirNoReparse(allocator: std.mem.Allocator, dir_path: []const u8, required_root: ?[]const u8) ![]u8 {
+    const lexical = try canonicalizeLexical(allocator, dir_path);
+    errdefer allocator.free(lexical);
+    if (required_root) |root| {
+        const clean_root = try canonicalizeLexical(allocator, root);
+        defer allocator.free(clean_root);
+        if (!isWithinRootLexical(clean_root, lexical)) return error.UntrustedRuntimePath;
+    }
+    if (builtin.os.tag != .windows) {
+        try std.fs.cwd().makePath(lexical);
+        return lexical;
+    }
+
+    try verifyNoReparseAncestors(allocator, lexical);
+
+    // Create missing leaf segments one by one so every component is checked.
+    var pos: usize = 3; // after "X:\"
+    while (pos <= lexical.len) {
+        const next_sep = std.mem.indexOfScalarPos(u8, lexical, pos, '\\') orelse lexical.len;
+        const prefix = lexical[0..next_sep];
+        const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, prefix);
+        defer allocator.free(wide);
+        const attrs = win.GetFileAttributesW(wide.ptr);
+        if (attrs == win.INVALID_FILE_ATTRIBUTES) {
+            if (win.CreateDirectoryW(wide.ptr, null) == 0 and win.GetLastError() != win.ERROR_ALREADY_EXISTS) {
+                return error.RuntimeDirectoryCreateFailed;
+            }
+        } else if ((attrs & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return error.ReparsePointRejected;
+        } else if ((attrs & win.FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return error.NotDir;
+        }
+        if (next_sep == lexical.len) break;
+        pos = next_sep + 1;
+    }
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
+    defer allocator.free(wide);
+    const handle = win.CreateFileW(
+        wide.ptr,
+        win.FILE_READ_ATTRIBUTES,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+        null,
+        win.OPEN_EXISTING,
+        win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == win.INVALID_HANDLE_VALUE) return error.UntrustedRuntimePath;
+    defer _ = win.CloseHandle(handle);
+
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
+
+    const final_path = try finalPathFromHandle(allocator, handle);
+    defer allocator.free(final_path);
+    if (!std.ascii.eqlIgnoreCase(final_path, lexical)) return error.ReparsePointRejected;
+    if (required_root) |root| {
+        const clean_root = try canonicalizeLexical(allocator, root);
+        defer allocator.free(clean_root);
+        if (!isWithinRootLexical(clean_root, final_path)) return error.UntrustedRuntimePath;
+    }
+    return lexical;
+}
+
+/// Rejects `path` if it exists and is a reparse point, or if any ancestor is a reparse point.
+pub fn rejectExistingReparsePoint(allocator: std.mem.Allocator, path: []const u8, required_root: ?[]const u8) !void {
+    const lexical = try canonicalizeLexical(allocator, path);
+    defer allocator.free(lexical);
+    if (required_root) |root| {
+        const clean_root = try canonicalizeLexical(allocator, root);
+        defer allocator.free(clean_root);
+        if (!isWithinRootLexical(clean_root, lexical)) return error.UntrustedRuntimePath;
+    }
+    if (builtin.os.tag != .windows) return;
+    try verifyNoReparseAncestors(allocator, lexical);
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
+    defer allocator.free(wide);
+    const attrs = win.GetFileAttributesW(wide.ptr);
+    if (attrs == win.INVALID_FILE_ATTRIBUTES) {
+        const err = win.GetLastError();
+        if (err == win.ERROR_FILE_NOT_FOUND or err == win.ERROR_PATH_NOT_FOUND) return;
+        return error.UntrustedRuntimePath;
+    }
+    if ((attrs & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+}
+
+/// Opens a regular file using `FILE_FLAG_OPEN_REPARSE_POINT`, rejects
+/// `FILE_ATTRIBUTE_REPARSE_POINT` and directories via `GetFileInformationByHandle`,
+/// and verifies `GetFinalPathNameByHandleW` matches the canonical lexical path
+/// and stays inside `required_root` (if non-null).
+pub fn openFileNoReparse(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    desired_access: u32,
+    share_mode: u32,
+    security_attrs: ?*anyopaque,
+    creation_disposition: u32,
+    extra_flags: u32,
+    required_root: ?[]const u8,
+) !win.HANDLE {
+    const lexical = try canonicalizeLexical(allocator, path);
+    defer allocator.free(lexical);
+    if (required_root) |root| {
+        const clean_root = try canonicalizeLexical(allocator, root);
+        defer allocator.free(clean_root);
+        if (!isWithinRootLexical(clean_root, lexical)) return error.UntrustedRuntimePath;
+    }
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+
+    try verifyNoReparseAncestors(allocator, lexical);
+
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
+    defer allocator.free(wide);
+    const handle = win.CreateFileW(
+        wide.ptr,
+        desired_access | win.FILE_READ_ATTRIBUTES,
+        share_mode,
+        security_attrs,
+        creation_disposition,
+        extra_flags | win.FILE_FLAG_OPEN_REPARSE_POINT,
+        null,
+    );
+    if (handle == win.INVALID_HANDLE_VALUE) {
+        const err = win.GetLastError();
+        if (err == win.ERROR_FILE_NOT_FOUND or err == win.ERROR_PATH_NOT_FOUND) return error.FileNotFound;
+        return error.OpenFileFailed;
+    }
+    errdefer _ = win.CloseHandle(handle);
+
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) != 0) return error.IsDir;
+
+    const final_path = try finalPathFromHandle(allocator, handle);
+    defer allocator.free(final_path);
+    if (!std.ascii.eqlIgnoreCase(final_path, lexical)) return error.ReparsePointRejected;
+    if (required_root) |root| {
+        const clean_root = try canonicalizeLexical(allocator, root);
+        defer allocator.free(clean_root);
+        if (!isWithinRootLexical(clean_root, final_path)) return error.UntrustedRuntimePath;
+    }
+
+    return handle;
+}
+
+/// Reads a regular file safely without following symlinks or junctions.
+pub fn readFileNoReparse(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    if (builtin.os.tag != .windows) {
+        return std.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+    }
+    const handle = try openFileNoReparse(
+        allocator,
+        path,
+        win.GENERIC_READ,
+        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
+        null,
+        win.OPEN_EXISTING,
+        win.FILE_ATTRIBUTE_NORMAL,
+        null,
+    );
+    defer _ = win.CloseHandle(handle);
+
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    var chunk: [16384]u8 = undefined;
+    while (true) {
+        var read_now: u32 = 0;
+        if (win.ReadFile(handle, &chunk, chunk.len, &read_now, null) == 0) return error.ReadFailed;
+        if (read_now == 0) break;
+        if (out.items.len + read_now > max_bytes) return error.FileTooBig;
+        try out.appendSlice(chunk[0..read_now]);
+    }
+    return out.toOwnedSlice();
+}
+
+/// Writes all bytes to a verified Win32 handle, optionally flushing to disk.
+pub fn writeAllHandle(handle: win.HANDLE, bytes: []const u8, durable: bool) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const remaining = bytes.len - offset;
+        const to_write: u32 = @intCast(@min(remaining, @as(usize, 1024 * 1024)));
+        var written: u32 = 0;
+        if (win.WriteFile(handle, bytes[offset..].ptr, to_write, &written, null) == 0 or written == 0) {
+            return error.WriteFailed;
+        }
+        offset += written;
+    }
+    if (durable) {
+        if (win.FlushFileBuffers(handle) == 0) return error.SyncFailed;
+    }
+}
+
+/// Truncates an already-verified Win32 file handle to zero bytes.
+pub fn truncateHandle(handle: win.HANDLE) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    if (win.SetFilePointerEx(handle, 0, null, win.FILE_BEGIN) == 0) return error.TruncateFailed;
+    if (win.SetEndOfFile(handle) == 0) return error.TruncateFailed;
+}
+
+pub fn closeHandle(handle: win.HANDLE) void {
+    if (builtin.os.tag != .windows) return;
+    _ = win.CloseHandle(handle);
+}
+
+pub const win = struct {
+    pub const HANDLE = *anyopaque;
     const BOOL = i32;
     const DWORD = u32;
     const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
     const TOKEN_QUERY: u32 = 0x0008;
+    const TokenUser: u32 = 1;
     const TokenElevation: u32 = 20;
     const TOKEN_ELEVATION = extern struct { TokenIsElevated: u32 };
 
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const READ_CONTROL: u32 = 0x00020000;
-    const FILE_SHARE_READ: u32 = 0x00000001;
-    const FILE_SHARE_WRITE: u32 = 0x00000002;
-    const FILE_SHARE_DELETE: u32 = 0x00000004;
-    const OPEN_EXISTING: u32 = 3;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    pub const FILE_SHARE_READ: u32 = 0x00000001;
+    pub const FILE_SHARE_WRITE: u32 = 0x00000002;
+    pub const FILE_SHARE_DELETE: u32 = 0x00000004;
+    pub const CREATE_NEW: u32 = 1;
+    pub const CREATE_ALWAYS: u32 = 2;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+    pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     const FILE_NAME_NORMALIZED: u32 = 0x0;
     const VOLUME_NAME_DOS: u32 = 0x0;
+    const FILE_BEGIN: u32 = 0;
+
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
 
     const SE_FILE_OBJECT: u32 = 1;
     const OWNER_SECURITY_INFORMATION: u32 = 0x00000001;
     const DACL_SECURITY_INFORMATION: u32 = 0x00000004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x80000000;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const AclSizeInformation: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
     const INHERIT_ONLY_ACE: u8 = 0x08;
+    const GRANT_ACCESS: u32 = 1;
+    const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
+    const TRUSTEE_IS_SID: u32 = 0;
+    const TRUSTEE_IS_WELL_KNOWN_GROUP: u32 = 5;
 
     const FILE_WRITE_DATA: u32 = 0x0002;
     const FILE_APPEND_DATA: u32 = 0x0004;
@@ -416,12 +1071,75 @@ const win = struct {
     const DELETE: u32 = 0x00010000;
     const WRITE_DAC: u32 = 0x00040000;
     const WRITE_OWNER: u32 = 0x00080000;
-    const GENERIC_WRITE: u32 = 0x40000000;
+    const FILE_ALL_ACCESS: u32 = 0x001F01FF;
+    const FILE_GENERIC_READ: u32 = 0x00120089;
+    const FILE_GENERIC_EXECUTE: u32 = 0x001200A0;
+    pub const GENERIC_READ: u32 = 0x80000000;
+    pub const GENERIC_WRITE: u32 = 0x40000000;
     const GENERIC_ALL: u32 = 0x10000000;
 
     const WinCreatorOwnerSid: u32 = 3;
     const WinLocalSystemSid: u32 = 22;
     const WinBuiltinAdministratorsSid: u32 = 26;
+    const WinBuiltinUsersSid: u32 = 27;
+
+    const FILETIME = extern struct {
+        dwLowDateTime: DWORD,
+        dwHighDateTime: DWORD,
+    };
+
+    const BY_HANDLE_FILE_INFORMATION = extern struct {
+        dwFileAttributes: DWORD,
+        ftCreationTime: FILETIME,
+        ftLastAccessTime: FILETIME,
+        ftLastWriteTime: FILETIME,
+        dwVolumeSerialNumber: DWORD,
+        nFileSizeHigh: DWORD,
+        nFileSizeLow: DWORD,
+        nNumberOfLinks: DWORD,
+        nFileIndexHigh: DWORD,
+        nFileIndexLow: DWORD,
+    };
+
+    const SID_AND_ATTRIBUTES = extern struct {
+        Sid: ?*anyopaque,
+        Attributes: DWORD,
+    };
+
+    const TOKEN_USER = extern struct {
+        User: SID_AND_ATTRIBUTES,
+    };
+
+    const SECURITY_ATTRIBUTES = extern struct {
+        nLength: DWORD,
+        lpSecurityDescriptor: ?*anyopaque,
+        bInheritHandle: BOOL,
+    };
+
+    const SECURITY_DESCRIPTOR = extern struct {
+        Revision: u8,
+        Sbz1: u8,
+        Control: u16,
+        Owner: ?*anyopaque,
+        Group: ?*anyopaque,
+        Sacl: ?*ACL,
+        Dacl: ?*ACL,
+    };
+
+    const TRUSTEE_W = extern struct {
+        pMultipleTrustee: ?*TRUSTEE_W,
+        MultipleTrusteeOperation: u32,
+        TrusteeForm: u32,
+        TrusteeType: u32,
+        ptstrName: ?*anyopaque,
+    };
+
+    const EXPLICIT_ACCESS_W = extern struct {
+        grfAccessPermissions: DWORD,
+        grfAccessMode: u32,
+        grfInheritance: DWORD,
+        Trustee: TRUSTEE_W,
+    };
 
     const SID_IDENTIFIER_AUTHORITY = extern struct {
         Value: [6]u8,
@@ -453,6 +1171,38 @@ const win = struct {
     extern "kernel32" fn GetCurrentProcess() callconv(std.os.windows.WINAPI) HANDLE;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(std.os.windows.WINAPI) BOOL;
     extern "kernel32" fn LocalFree(hMem: *anyopaque) callconv(std.os.windows.WINAPI) ?*anyopaque;
+    extern "kernel32" fn GetLastError() callconv(std.os.windows.WINAPI) DWORD;
+    extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(std.os.windows.WINAPI) DWORD;
+    extern "kernel32" fn CreateDirectoryW(
+        lpPathName: [*:0]const u16,
+        lpSecurityAttributes: ?*SECURITY_ATTRIBUTES,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "kernel32" fn GetFileInformationByHandle(
+        hFile: HANDLE,
+        lpFileInformation: *BY_HANDLE_FILE_INFORMATION,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "kernel32" fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: [*]u8,
+        nNumberOfBytesToRead: DWORD,
+        lpNumberOfBytesRead: *DWORD,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: DWORD,
+        lpNumberOfBytesWritten: *DWORD,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "kernel32" fn FlushFileBuffers(hFile: HANDLE) callconv(std.os.windows.WINAPI) BOOL;
+    extern "kernel32" fn SetFilePointerEx(
+        hFile: HANDLE,
+        liDistanceToMove: i64,
+        lpNewFilePointer: ?*i64,
+        dwMoveMethod: DWORD,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "kernel32" fn SetEndOfFile(hFile: HANDLE) callconv(std.os.windows.WINAPI) BOOL;
     extern "kernel32" fn CreateFileW(
         lpFileName: [*:0]const u16,
         dwDesiredAccess: DWORD,
@@ -491,6 +1241,51 @@ const win = struct {
         ppSacl: ?*?*ACL,
         ppSecurityDescriptor: *?*anyopaque,
     ) callconv(std.os.windows.WINAPI) DWORD;
+    extern "advapi32" fn SetSecurityInfo(
+        handle: HANDLE,
+        ObjectType: DWORD,
+        SecurityInfo: DWORD,
+        psidOwner: ?*anyopaque,
+        psidGroup: ?*anyopaque,
+        pDacl: ?*ACL,
+        pSacl: ?*ACL,
+    ) callconv(std.os.windows.WINAPI) DWORD;
+    extern "advapi32" fn GetSecurityDescriptorControl(
+        pSecurityDescriptor: *anyopaque,
+        pControl: *u16,
+        lpdwRevision: *DWORD,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn InitializeSecurityDescriptor(
+        pSecurityDescriptor: *SECURITY_DESCRIPTOR,
+        dwRevision: DWORD,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn SetSecurityDescriptorDacl(
+        pSecurityDescriptor: *SECURITY_DESCRIPTOR,
+        bDaclPresent: BOOL,
+        pDacl: ?*ACL,
+        bDaclDefaulted: BOOL,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn SetSecurityDescriptorControl(
+        pSecurityDescriptor: *SECURITY_DESCRIPTOR,
+        ControlBitsOfInterest: u16,
+        ControlBitsToSet: u16,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn SetSecurityDescriptorOwner(
+        pSecurityDescriptor: *SECURITY_DESCRIPTOR,
+        pOwner: ?*anyopaque,
+        bOwnerDefaulted: BOOL,
+    ) callconv(std.os.windows.WINAPI) BOOL;
+    extern "advapi32" fn SetEntriesInAclW(
+        cCountOfExplicitEntries: u32,
+        pListOfExplicitEntries: [*]EXPLICIT_ACCESS_W,
+        OldAcl: ?*ACL,
+        NewAcl: *?*ACL,
+    ) callconv(std.os.windows.WINAPI) DWORD;
+    extern "advapi32" fn CopySid(
+        nDestinationSidLength: DWORD,
+        pDestinationSid: *anyopaque,
+        pSourceSid: *anyopaque,
+    ) callconv(std.os.windows.WINAPI) BOOL;
     extern "advapi32" fn GetAclInformation(
         pAcl: *ACL,
         pAclInformation: *anyopaque,
@@ -608,4 +1403,60 @@ test "verifyModulePathWithRoot enforces Windows ACLs on elevated tokens" {
     try runIcaclsForTest(alloc, &.{ "icacls.exe", sub_path, "/reset", "/T", "/Q" });
     try runIcaclsForTest(alloc, &.{ "icacls.exe", dll_path, "/grant", "*S-1-1-0:W", "/Q" });
     try std.testing.expectError(error.UntrustedModuleAcl, verifyModulePathWithRoot(alloc, root_path, dll_path));
+}
+
+test "ensureAdminOnlyDirectory enforces protected Admin/SYSTEM-only DACL and rejects junctions" {
+    if (builtin.os.tag != .windows or !isProcessElevated()) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base_path);
+
+    const runtime_dir = try std.fmt.allocPrint(alloc, "{s}\\Merula\\Runtime", .{base_path});
+    defer alloc.free(runtime_dir);
+    const verified = try ensureAdminOnlyDirectory(alloc, runtime_dir);
+    defer alloc.free(verified);
+
+    // Re-verifying the provisioned Admin-only directory must succeed.
+    const verified_again = try verifyAdminOnlyDirectory(alloc, verified);
+    defer alloc.free(verified_again);
+
+    // Granting BUILTIN\Users even read-only access must be rejected on Admin-only runtime dir.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", verified, "/grant", "*S-1-5-32-545:(OI)(CI)R", "/Q" });
+    try std.testing.expectError(error.UntrustedRuntimeAcl, verifyAdminOnlyDirectory(alloc, verified));
+
+    // WebRuntime allows Users Read & Execute but rejects Users write.
+    const web_dir = try std.fmt.allocPrint(alloc, "{s}\\Merula\\WebRuntime", .{base_path});
+    defer alloc.free(web_dir);
+    const verified_web = try ensureAdminWriteUserReadDirectory(alloc, web_dir);
+    defer alloc.free(verified_web);
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", verified_web, "/grant", "*S-1-5-32-545:(OI)(CI)W", "/Q" });
+    try std.testing.expectError(error.UntrustedRuntimeAcl, verifyProtectedDirectory(alloc, verified_web, true));
+
+    // NTFS directory junction must be rejected by openFileNoReparse and readFileNoReparse.
+    try tmp.dir.makePath("real-target");
+    try tmp.dir.writeFile(.{ .sub_path = "real-target/secret.txt", .data = "protected" });
+    const target_dir = try tmp.dir.realpathAlloc(alloc, "real-target");
+    defer alloc.free(target_dir);
+    const junction_dir = try std.fmt.allocPrint(alloc, "{s}\\junction-dir", .{base_path});
+    defer alloc.free(junction_dir);
+    try runIcaclsForTest(alloc, &.{ "cmd.exe", "/c", "mklink", "/J", junction_dir, target_dir });
+    const through_junction = try std.fmt.allocPrint(alloc, "{s}\\secret.txt", .{junction_dir});
+    defer alloc.free(through_junction);
+    try std.testing.expectError(error.ReparsePointRejected, readFileNoReparse(alloc, through_junction, 4096));
+    try std.testing.expectError(
+        error.ReparsePointRejected,
+        openFileNoReparse(
+            alloc,
+            through_junction,
+            win.GENERIC_WRITE,
+            0,
+            null,
+            win.OPEN_ALWAYS,
+            win.FILE_ATTRIBUTE_NORMAL,
+            null,
+        ),
+    );
 }

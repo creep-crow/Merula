@@ -2572,6 +2572,70 @@ def main():
                 checks.append(
                     "concurrent-requests-do-not-block-on-held-socket-or-slow-status"
                 )
+                # Verify web_host prefers web-runtime.json over admin runtime.json when both exist.
+                seen_tokens = []
+
+                class TokenCaptureHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, format, *args):
+                        return
+
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length:
+                            self.rfile.read(length)
+                        seen_tokens.append(self.headers.get("Authorization", ""))
+                        payload = json.dumps(
+                            {
+                                "scheduler": "zig",
+                                "sessionState": "idle",
+                                "activePlayback": None,
+                                "activeConfigurationRevision": None,
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+                token_backend = http.server.ThreadingHTTPServer(
+                    ("127.0.0.1", 0), TokenCaptureHandler
+                )
+                token_thread = threading.Thread(
+                    target=token_backend.serve_forever, daemon=True
+                )
+                token_thread.start()
+                try:
+                    (home / "runtime.json").write_text(
+                        json.dumps(
+                            {
+                                "scheduler": "zig",
+                                "port": token_backend.server_address[1],
+                                "token": "admin-secret-token",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    (home / "web-runtime.json").write_text(
+                        json.dumps(
+                            {
+                                "scheduler": "zig",
+                                "port": token_backend.server_address[1],
+                                "token": "web-scoped-token",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    code, body, _ = request("GET", "/api/web/status")
+                    assert code == 200, (code, body)
+                    assert seen_tokens == ["Bearer web-scoped-token"], seen_tokens
+                finally:
+                    token_backend.shutdown()
+                    token_backend.server_close()
+                    token_thread.join(timeout=2.0)
+                    (home / "web-runtime.json").unlink(missing_ok=True)
+                    (home / "runtime.json").unlink(missing_ok=True)
+                checks.append("web-host-prefers-least-privilege-web-runtime-token")
             finally:
                 host.terminate()
                 host.wait(timeout=5)

@@ -19,8 +19,8 @@ with tempfile.TemporaryDirectory(dir=base) as directory:
         % (scheduler, sys.executable),
         encoding="utf-16",
     )
-    env = dict(os.environ, LOCALAPPDATA=str(home))
-    backend_home = home / "Merula"
+    env = dict(os.environ, LOCALAPPDATA=str(home), PROGRAMDATA=str(home))
+    backend_home = home / "Merula" / "Runtime"
     try:
         subprocess.run(
             [str(ROOT / "build/fsa-integration/bin/nsp-ui-test.exe"), str(ini)],
@@ -41,6 +41,7 @@ with tempfile.TemporaryDirectory(dir=base) as directory:
                 ],
                 check=True,
                 capture_output=True,
+                env=env,
                 timeout=10,
             )
             # Exit acknowledges before serve loop closes the ownership handle.
