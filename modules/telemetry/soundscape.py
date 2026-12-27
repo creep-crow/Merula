@@ -7,18 +7,11 @@ All sample analysis and lifecycle/event aggregation live in the service process.
 from collections import OrderedDict
 import math
 import struct
-from engine import Engine, HEADER, meter, cov, contract
+from engine import Engine, HEADER, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
 OBJECT_TYPES = frozenset([1, *contract.INPUT_BED_TYPES])
-
-
-def spatial(raw):
-    return dict(
-        position=raw,
-        positionValid=raw is not None,
-    )
 
 
 class SoundscapeEngine(Engine):
@@ -203,7 +196,7 @@ class SoundscapeEngine(Engine):
                         slot=row["slot"],
                         generation=row["gen"],
                     )
-                    position = spatial(row["position"])
+                    position = contract.build_compact_spatial(row["position"])
                     for kind in (["onset"] if onset else []) + (
                         ["ended"] if ended else []
                     ):
@@ -245,15 +238,15 @@ class SoundscapeEngine(Engine):
                 objectKey=identity,
                 sourceIdent=row["ident"],
                 kind="dynamic" if row["typ"] == 1 else "static",
-                spatial=spatial(row["position"]),
-                meter=meter(t["n"], t["energy"], t["peak"]),
+                spatial=contract.build_compact_spatial(row["position"]),
+                meter=contract.build_compact_meter(t["n"], t["energy"], t["peak"]),
             )
             if row["typ"] != 1:
                 item["staticType"] = row["typ"]
             objects.append(item)
         tap = dict(
             quality="live" if complete else "gap" if frames else "disconnected",
-            coverage=cov(n, expected),
+            coverage=contract.build_coverage(n, expected),
             droppedBlocks=(expected - n) // 480,
             snapshotComplete=complete,
             gainMode=mode,

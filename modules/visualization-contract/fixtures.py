@@ -5,7 +5,18 @@ import copy
 import json
 import math
 
-from contract import CHANNELS, BED_TYPES, ROOT, SCHEMA, validate
+from contract import (
+    CHANNELS,
+    ROOT,
+    SCHEMA,
+    build_compact_meter,
+    build_compact_spatial,
+    build_coverage,
+    build_layout_channels,
+    build_meter,
+    build_spatial,
+    validate,
+)
 
 DEST = ROOT / "contracts" / "visualization" / "v0"
 FRONTEND_SCHEMA = ROOT / "modules" / "visualization-frontend" / "schema.json"
@@ -15,18 +26,11 @@ def compact_meter(samples):
     n = len(samples)
     energy = math.fsum(x * x for x in samples)
     peak = max((abs(x) for x in samples), default=None)
-    return dict(
-        sampleCount=n,
-        sumSquares=energy,
-        samplePeak=peak,
-    )
+    return build_compact_meter(n, energy, peak)
 
 
 def compact_spatial(raw):
-    return dict(
-        position=raw,
-        positionValid=raw is not None,
-    )
+    return build_compact_spatial(raw)
 
 
 def compact_object_item(slot=0, generation=1, raw=None):
@@ -92,40 +96,15 @@ def meter(samples):
     n = len(samples)
     energy = math.fsum(x * x for x in samples)
     peak = max((abs(x) for x in samples), default=None)
-    return dict(
-        sampleCount=n,
-        sumSquares=energy,
-        meanSquare=energy / n if n else None,
-        samplePeak=peak,
-        rmsDbfs=10 * math.log10(energy / n) if energy else None,
-        peakDbfs=20 * math.log10(peak) if peak else None,
-        silent=bool(n and energy == 0),
-        overFullScale=bool(peak and peak > 1),
-    )
+    return build_meter(n, energy, peak)
 
 
 def coverage(valid, expected):
-    return dict(
-        expectedSamples=expected,
-        validSamples=valid,
-        ratio=valid / expected if expected else 0,
-    )
+    return build_coverage(valid, expected)
 
 
 def spatial(raw):
-    radius = math.sqrt(sum(x * x for x in raw)) if raw is not None else 0
-    scale = 1 / radius if radius else 1
-    return dict(
-        position=raw,
-        positionValid=raw is not None,
-        coordinateSystem="listener-relative-x-right-y-up-z-back",
-        provenance="raw",
-        units="source-unverified",
-        rendererTransform="normalize-x-negz-y",
-        rendererPosition=[raw[0] * scale, -raw[2] * scale, raw[1] * scale]
-        if raw is not None
-        else None,
-    )
+    return build_spatial(raw)
 
 
 def object_item(slot=0, generation=1, raw=None):
@@ -194,32 +173,6 @@ def snapshot(quality="live", missing_blocks=0):
 
 
 def layout():
-    # Presentation choices, not measured speaker locations or claimed ROAR angles.
-    angles = [
-        (-30, 0),
-        (30, 0),
-        (0, 0),
-        None,
-        (-90, 0),
-        (90, 0),
-        (-150, 0),
-        (150, 0),
-        (-30, 45),
-        (30, 45),
-        (-150, 45),
-        (150, 45),
-    ]
-    rows = []
-    for name, typ, angle in zip(CHANNELS, BED_TYPES, angles):
-        d = None
-        if angle:
-            az, el = map(math.radians, angle)
-            d = [
-                math.sin(az) * math.cos(el),
-                math.sin(el),
-                -math.cos(az) * math.cos(el),
-            ]
-        rows.append(dict(channelId=name, staticType=typ, direction=d))
     return dict(
         schemaVersion="0.1.0",
         messageType="layout",
@@ -229,7 +182,7 @@ def layout():
         layoutId="roar-layout714",
         coordinateSystem="listener-relative-x-right-y-up-z-back",
         positionSource="idealized",
-        channels=rows,
+        channels=build_layout_channels(),
     )
 
 
