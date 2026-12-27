@@ -1485,17 +1485,10 @@ fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, 
 }
 
 fn resolveBootstrapFault(alloc: std.mem.Allocator, ctx: Context) ?fault_mod.Fault {
-    // Prefer read-only backend status IPC so elevated runtime state
-    // (for example Admin-only %ProgramData%\Merula\Runtime) is surfaced
-    // without requiring direct filesystem access from de-elevated web_host.
-    if (queryBackendStatusRaw(ctx)) |reply| {
-        defer a.free(reply);
-        if (u.parse(reply)) |parsed_reply| {
-            var owned = parsed_reply;
-            defer owned.deinit();
-            return resolveStatusFault(alloc, ctx, owned.value);
-        } else |_| {}
-    }
+    // Keep /api/web/bootstrap strictly local and non-blocking so a stalled
+    // backend cannot delay bootstrap beyond the concurrency budget; live
+    // elevated runtime faults are surfaced via read-only backend status IPC
+    // in /api/web/status, /api/web/session/recover, and /api/web/session/open-log.
     const raw_session_path = std.fs.path.resolve(alloc, &.{ ctx.home, "session.json" }) catch return null;
     const session_path = resolveConfinedFileNoReparse(alloc, ctx.home, raw_session_path) orelse return null;
     var parsed = u.load(session_path) catch return null;
