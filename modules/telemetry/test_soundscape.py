@@ -320,6 +320,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(objs[2]["meter"]["sampleCount"], 1920)
         self.assertNotIn("activeDurationUs", objs[2])
 
+    def test_split_history_sets_soundscape_meter_revision_and_validates(self):
+        self.feed(seq=0, count=2)
+        snapshot = self.e.snapshot_history(3600)
+        built = self.e.build_history(snapshot)
+        self.assertEqual(built["meterRevision"], "linear-v2-object-and-output")
+        self.assertEqual(contract.validate(built), built)
+        with mock.patch.object(
+            contract, "validate", wraps=contract.validate
+        ) as validate_spy:
+            unvalidated = self.e.history(3600, validate=False)
+            self.assertEqual(validate_spy.call_count, 0)
+            self.assertEqual(unvalidated, built)
+            validated = self.e.history(3600)
+            self.assertEqual(validate_spy.call_count, 1)
+            self.assertEqual(validated, built)
+
 
 if __name__ == "__main__":
     unittest.main()

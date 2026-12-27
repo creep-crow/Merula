@@ -280,8 +280,8 @@ class SoundscapeEngine(Engine):
                 del self.object_frames[seq]
         return True
 
-    def history(self, *args, **kwargs):
-        history = super().history(*args, **kwargs)
+    def build_history(self, snapshot):
+        history = super().build_history(snapshot)
         history["meterRevision"] = "linear-v2-object-and-output"
         return history
 

@@ -23,6 +23,13 @@ typedef enum {
     TXT_NSP_STARTING_STOPPING, TXT_NSP_UNKNOWN_FAULT, TXT_NSP_STOPPING_SWITCH,
     TXT_NSP_EMERGENCY_FAILED,
     TXT_EDID_VERIFIED_NOTICE, TXT_EDID_FAILED_NOTICE,
+    TXT_CAPTURE_LAYOUT_BUSY, TXT_CAPTURE_LAYOUT_OPEN_LOG, TXT_CLOSE,
+    TXT_CAPTURE_LAYOUT_ELAPSED, TXT_CAPTURE_LAYOUT_DETAIL,
+    TXT_CP_ERR_SCRIPT_MISSING, TXT_CP_ERR_TABLE_MISSING, TXT_CP_ERR_PYTHON_SPAWN,
+    TXT_CP_ERR_SELECTOR_TIMEOUT, TXT_CP_ERR_SELECTOR_FAILED, TXT_CP_ERR_PROFILE_MISSING,
+    TXT_CP_ERR_PROFILE_INVALID, TXT_CP_ERR_INPUT_MISSING, TXT_CP_ERR_INTERNAL_ERROR,
+    TXT_RESET_PROFILES, TXT_PROFILE_INIT_RECOVERY,
+    TXT_PROFILE_RESET_OK, TXT_PROFILE_RESET_FAILED,
     TXT_COUNT
 } FSA_Text;
 
@@ -89,6 +96,24 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Sonic Merula: emergency dispatch failed",L"Sonic Merula\uff1a\u6025\u505c\u6d3e\u53d1\u5931\u8d25"}
         ,{L"HT capability verified. The menu has been refreshed.",L"HT \u80fd\u529b\u56de\u9a8c\u901a\u8fc7\uff0c\u83dc\u5355\u5df2\u5237\u65b0\u3002"}
         ,{L"EDID initialization did not verify. See result.json at the path in the Merula log; any applied transaction is retained.",L"EDID \u521d\u59cb\u5316\u672a\u901a\u8fc7\u3002\u8bf7\u67e5\u770b Merula \u65e5\u5fd7\u6307\u5411\u7684 result.json\uff1b\u82e5\u5df2\u5199\u5165\uff0c\u4e8b\u52a1\u4e0e\u6062\u590d\u8bb0\u5f55\u4f1a\u4fdd\u7559\u3002"}
+        ,{L"Updating capture layout...",L"正在更新捕获布局…"}
+        ,{L"Open log",L"打开日志"}
+        ,{L"Close",L"关闭"}
+        ,{L"Elapsed",L"耗时"}
+        ,{L"Details",L"详情"}
+        ,{L"The capture layout selector script (resolve.py) is missing from the installation.",L"安装目录中缺少捕获布局选择脚本（resolve.py）。"}
+        ,{L"The shipped capture layout table (capture-profiles.json) could not be found.",L"找不到随附的捕获布局表（capture-profiles.json）。"}
+        ,{L"Failed to launch Python to run the capture layout selector. Check Python settings in merula.ini.",L"无法启动 Python 运行捕获布局选择工具。请检查 merula.ini 中的 Python 配置。"}
+        ,{L"The capture layout selector timed out after 40 seconds while resolving symbols.",L"捕获布局选择工具解析符号超过 40 秒超时。"}
+        ,{L"The capture layout selector exited with an error. Check the refresh log or import a layout offline.",L"捕获布局选择工具执行失败。请查看刷新日志或离线导入布局。"}
+        ,{L"The selector completed without writing capture-profile.json.",L"选择工具已结束，但未生成 capture-profile.json。"}
+        ,{L"The generated capture-profile.json failed validation.",L"生成的 capture-profile.json 未通过校验。"}
+        ,{L"The selected layout or PDB file could not be found.",L"找不到所选的布局文件或 PDB 符号文件。"}
+        ,{L"An internal error occurred while preparing the capture layout refresh.",L"准备捕获布局刷新时发生内部错误。"}
+        ,{L"Reset Audio Profiles",L"重置音频配置"}
+        ,{L"Audio profile initialization failed. Any invalid profile file was backed up as .corrupt.bak. Select Reset Audio Profiles to rebuild default 24-bit 48-kHz profiles and resume mode switching.",L"音频配置初始化失败。无效配置文件已备份为 .corrupt.bak。点击“重置音频配置”可重建默认 24 位 48 kHz 配置并恢复模式切换。"}
+        ,{L"Audio profiles reset to 24-bit 48-kHz defaults",L"音频配置已重置为 24 位 48 kHz 默认值"}
+        ,{L"Failed to reset audio profiles. See the log for details.",L"重置音频配置失败。详情请查看日志。"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];
