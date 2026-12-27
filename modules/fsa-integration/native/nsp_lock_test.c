@@ -33,8 +33,9 @@ int wmain(void){
         assert(WritePrivateProfileStringW(L"Rule:Locked",L"Profile",fsa_locked_nsp_key(front),ini));
         load_rules();assert(fallback==MODE_NSP && rule_count==1 && rules[0].profile==MODE_NSP);
         assert(WritePrivateProfileStringW(L"Manager",L"Fallback",fsa_locked_nsp_label(FSA_EN,front),ini));
-        assert(WritePrivateProfileStringW(L"Rule:Locked",L"Profile",fsa_locked_nsp_label(FSA_ZH,front),ini));
+        assert(WritePrivateProfileStringW(L"Rule:Locked",L"Profile",fsa_locked_nsp_label(FSA_EN,front),ini));
         load_rules();assert(fallback==MODE_NSP && rule_count==1 && rules[0].profile==MODE_NSP);
+        assert(profile_id(fsa_locked_nsp_label(FSA_ZH,front))==MODE_NSP);
         assert(SUCCEEDED(route_lock_change(NULL,2)));assert(route_lock_index==-1);
         load_rules();assert(fallback==MODE_STEREO && rule_count==0);
         assert(GetPrivateProfileIntW(L"NSP",L"NSpLock",1,ini)==0);
