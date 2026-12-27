@@ -140,6 +140,17 @@
   .config-toolbar, .config-dock, .config-editor { line-height: 1.4; }
   #fields > fieldset.eq-section > legend { float: none; width: 1px; }
   .config-footnote { max-width: 65ch; margin-block: 14px 20px; color: var(--text-muted); }
+  .config-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    padding-block: 14px 20px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+  .config-footer a { color: var(--ink-secondary); text-decoration: underline; }
   .config-path, .runtime-value, #rawConfig, .session-revision, .route-preview, .unit-readout {
     font-family: var(--font-mono);
     overflow-wrap: anywhere;
@@ -316,6 +327,7 @@
   .conv-channel-row { display: grid; grid-template-columns: 5ch minmax(0, 1fr); gap: 6px; align-items: center; }
   .conv-channel-label { font-family: var(--font-mono); }
   .conv-field-error { grid-column: 1 / -1; }
+  .conv-gain-wrap .conv-field-error { flex-basis: 100%; }
   #confirmAction {
     width: min(390px, 100% - 24px);
     margin: auto;

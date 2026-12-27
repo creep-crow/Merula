@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {visuallyHideLabel,syncToggleButton,syncToggleGroup,ensureStatusRegion,announceStatus} from './a11y.js';
+import {visuallyHideLabel,syncToggleButton,syncToggleGroup,ensureStatusRegion,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 
 // Mock-DOM element without classList (mirrors test-configuration-page.js).
 class MockElement {
@@ -113,6 +113,34 @@ assert.equal(statusEl.textContent,'View paused · Data reception continues');
 assert.equal(announceStatus(statusEl,''),'');
 assert.equal(statusEl.textContent,'');
 
+// 4b. addDescribedBy and removeDescribedBy preserve helper tokens on mock DOM and browser-like DOM.
+const mockInput=new MockElement('input');
+mockInput.setAttribute('aria-describedby','helperHint');
+removeDescribedBy(mockInput,'err-gain');
+assert.equal(mockInput.attrs['aria-describedby'],'helperHint','removing absent token preserves existing helper ID');
+addDescribedBy(mockInput,'err-gain');
+assert.equal(mockInput.attrs['aria-describedby'],'helperHint err-gain');
+addDescribedBy(mockInput,'err-gain');
+assert.equal(mockInput.attrs['aria-describedby'],'helperHint err-gain','duplicate token is not appended');
+removeDescribedBy(mockInput,'err-gain');
+assert.equal(mockInput.attrs['aria-describedby'],'helperHint','removing error token preserves helper ID');
+removeDescribedBy(mockInput,'helperHint');
+assert.equal(mockInput.attrs['aria-describedby'],undefined,'removing last token deletes aria-describedby');
+
+const browserAttrs=new Map([['aria-describedby','noteA noteB']]);
+const browserInput={
+  getAttribute:k=>browserAttrs.has(k)?browserAttrs.get(k):null,
+  setAttribute:(k,v)=>browserAttrs.set(k,String(v)),
+  removeAttribute:k=>browserAttrs.delete(k),
+};
+addDescribedBy(browserInput,'err-path');
+assert.equal(browserInput.getAttribute('aria-describedby'),'noteA noteB err-path');
+removeDescribedBy(browserInput,'err-path');
+assert.equal(browserInput.getAttribute('aria-describedby'),'noteA noteB');
+removeDescribedBy(browserInput,'noteA');
+removeDescribedBy(browserInput,'noteB');
+assert.equal(browserInput.getAttribute('aria-describedby'),null,'browser element deletes aria-describedby when empty');
+
 // 5. Static HTML & CSS contract checks.
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const configHtml=readFileSync(new URL('./configuration.html',import.meta.url),'utf8');
@@ -176,5 +204,6 @@ const savePresetAsTag=configHtml.match(/<button\b[^>]*\bid="savePresetAs"[^>]*>/
 assert.ok(savePresetAsTag,'configuration.html defines #savePresetAs');
 assert.ok(savePresetAsTag[0].includes('aria-expanded="false"'),'#savePresetAs declares initial aria-expanded="false"');
 assert.ok(savePresetAsTag[0].includes('aria-controls="savePresetInline"'),'#savePresetAs declares aria-controls="savePresetInline"');
+assert.match(configHtml,/<a\b[^>]*href="licenses\.html"[^>]*data-i18n="app\.footer\.licenses"/,'configuration.html links to licenses.html with localized key');
 
 console.log('PASS shared a11y helpers, mock-DOM compatibility, toggle synchronization, live status translation, and HTML/CSS contracts');

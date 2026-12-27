@@ -405,6 +405,20 @@ try{
  assert.ok(String(labelSpan('outputProcessing.delayFrames.0').className).split(/\s+/).includes('sr-only'));
  assert.equal(labelSpan('routing.physicalChannels.0').hidden,false);
  assert.ok(String(labelSpan('routing.physicalChannels.0').className).split(/\s+/).includes('sr-only'));
+ // ASIO routing table uses semantic thead, tbody, and scope="col" headers.
+ const routingTable=element('fields').querySelectorAll('details').find(d=>d.dataset.section==='routing')?.querySelector('table');
+ assert.ok(routingTable,'ASIO routing table renders');
+ const routingThead=routingTable.children.find(c=>c.tag==='thead');
+ const routingTbody=routingTable.children.find(c=>c.tag==='tbody');
+ assert.ok(routingThead,'ASIO routing table wraps header row in thead');
+ assert.ok(routingTbody,'ASIO routing table wraps data rows in tbody');
+ const routingHeaderCells=routingThead.querySelectorAll('th');
+ assert.equal(routingHeaderCells.length,4,'ASIO routing table has 4 column headers');
+ for(const th of routingHeaderCells){
+  assert.equal(th.scope,'col','ASIO routing header th sets scope="col" property');
+  assert.equal(th.attrs.scope,'col','ASIO routing header th sets scope="col" attribute');
+ }
+ assert.equal(routingTbody.querySelectorAll('tr').length,12,'ASIO routing tbody holds all 12 channel rows');
  assert.equal(element('playbackTab').attrs['aria-pressed'],'true');
  assert.equal(element('backendTab').attrs['aria-pressed'],'false');
  assert.equal(element('dirtyState').attrs.role,'status');
@@ -785,7 +799,16 @@ try{
  // Editing the invalid field clears aria-invalid and inline error.
  badChannel.value='2';badChannel.listeners.input();
  assert.equal(badChannel.attrs['aria-invalid'],undefined);
+ assert.equal(badChannel.attrs['aria-describedby'],undefined,'Clearing error with no helper removes aria-describedby');
  assert.equal(badChannel.parentElement.querySelector('.field-error'),null);
+ // Preserved helper aria-describedby tokens survive applyValidationError and clearFieldError.
+ badChannel.setAttribute('aria-describedby','customRoutingHint');
+ nextPutError={error:'DuplicatePhysicalChannel',field:'routing.physicalChannels.1',expected:'Unique 1-based physical channel per output slot'};
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(badChannel.attrs['aria-describedby'],'customRoutingHint err-routing-physicalChannels-1','applyValidationError appends error ID without overwriting helper ID');
+ badChannel.value='2';badChannel.listeners.input();
+ assert.equal(badChannel.attrs['aria-describedby'],'customRoutingHint','clearFieldError removes only error ID and preserves helper ID');
+ badChannel.removeAttribute('aria-describedby');
  // Load-time structured validationErrorDetail highlights and focuses the target field.
  focusedElement=null;
  nextGetValidationDetail={code:'AoipRequires48000',field:'sampleRate',expected:'48000'};
@@ -1500,6 +1523,7 @@ try{
  const convEnable=()=>element('fields').querySelectorAll('button').find(b=>b.dataset?.convEnable==='true');
  const convField=path=>element('fields').querySelectorAll('input').find(i=>i.dataset?.convField===path);
  assert.ok(convEnable(),'FIR convolution toggle renders on ASIO');
+ assert.equal(convEnable().attrs['aria-label'],'Enable FIR Convolution','FIR convolution switch exposes localized accessible name');
  assert.ok(convField('outputProcessing.convolution.gainDb'),'FIR convolution gainDb input renders');
  assert.ok(convField('outputProcessing.convolution.globalFile'),'FIR convolution globalFile input renders');
  assert.ok(convField('outputProcessing.convolution.channelFiles.L'),'FIR convolution per-channel L input renders');
@@ -1509,8 +1533,24 @@ try{
  assert.equal(convField('outputProcessing.convolution.globalFile').value,'C:\\RoomCorrection\\714_48k.wav');
  assert.equal(convField('outputProcessing.convolution.channelFiles.L').value,'D:/RoomCorrection/L_48k.wav');
  const firGain=convField('outputProcessing.convolution.gainDb');
+ const firGainErr=firGain.parentElement.querySelector('.conv-field-error');
+ assert.ok(firGainErr,'FIR gainDb renders inline .conv-field-error');
+ assert.equal(firGainErr.attrs.role,'alert','FIR gainDb error uses role="alert"');
+ assert.equal(firGainErr.id,'err-outputProcessing-convolution-gainDb');
+ // Out-of-range live draft gain shows localized config.conv.errorGainRange and submit reuses single alert node.
+ firGain.value='30';firGain.listeners.input();
+ assert.equal(firGain.attrs['aria-invalid'],'true');
+ assert.equal(firGainErr.hidden,false);
+ assert.equal(firGainErr.textContent,'Gain must be between −24 and +24 dB.');
+ assert.equal(firGain.attrs['aria-describedby'],firGainErr.id);
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(element('result').textContent,'Gain must be between −24 and +24 dB.');
+ assert.equal(firGain.parentElement.querySelectorAll('.field-error').length,0,'Submit reuses .conv-field-error without stacking p.field-error');
+ assert.equal(firGainErr.hidden,false);
  firGain.listeners.focus();
  firGain.value='-3.5';firGain.listeners.input();firGain.listeners.change();
+ assert.equal(firGainErr.hidden,true,'Valid gain clears inline FIR gain error');
+ assert.equal(firGain.attrs['aria-describedby'],undefined);
  firGain.listeners.focus();
  firGain.value='';firGain.listeners.input();firGain.listeners.blur();
  assert.equal(firGain.value,'−3.5','An empty FIR gain cannot become 0 dB');
@@ -1519,16 +1559,37 @@ try{
  assert.equal(playback.outputProcessing.convolution.gainDb,-3.5);
  assert.equal(playback.outputProcessing.convolution.globalFile,'C:\\RoomCorrection\\714_48k.wav');
  assert.equal(playback.outputProcessing.convolution.channelFiles.L,'D:/RoomCorrection/L_48k.wav');
- // Relative path in FIR convolution globalFile must be flagged invalid and block submit.
+ // Relative path in FIR convolution globalFile must be flagged invalid with single role="alert" and block submit.
  const prevConvGlobal=playback.outputProcessing.convolution.globalFile;
- convField('outputProcessing.convolution.globalFile').value='relative/ir.wav';
- convField('outputProcessing.convolution.globalFile').listeners.input();
- assert.equal(convField('outputProcessing.convolution.globalFile').attrs['aria-invalid'],'true');
+ const convGlobalInput=convField('outputProcessing.convolution.globalFile');
+ const convGlobalErr=convGlobalInput.parentElement.querySelector('.conv-field-error');
+ assert.equal(convGlobalErr.attrs.role,'alert');
+ assert.equal(convGlobalErr.id,'err-outputProcessing-convolution-globalFile');
+ convGlobalInput.value='relative/ir.wav';
+ convGlobalInput.listeners.input();
+ assert.equal(convGlobalInput.attrs['aria-invalid'],'true');
+ assert.equal(convGlobalInput.attrs['aria-describedby'],convGlobalErr.id);
+ assert.equal(convGlobalErr.hidden,false);
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.outputProcessing.convolution.globalFile,prevConvGlobal,'Relative FIR path is not saved');
- // Restore valid path and verify WASAPI hides FIR convolution while AoIP shows it.
- convField('outputProcessing.convolution.globalFile').value=prevConvGlobal;
- convField('outputProcessing.convolution.globalFile').listeners.input();
+ assert.equal(convGlobalInput.parentElement.querySelectorAll('.field-error').length,0,'Global path submit reuses .conv-field-error without appending p.field-error');
+ assert.equal(convGlobalInput.parentElement.querySelectorAll('.conv-field-error').length,1);
+ // Restore valid path and verify per-channel path also uses role="alert" and single error node.
+ convGlobalInput.value=prevConvGlobal;
+ convGlobalInput.listeners.input();
+ assert.equal(convGlobalErr.hidden,true);
+ assert.equal(convGlobalInput.attrs['aria-describedby'],undefined);
+ const convChLInput=convField('outputProcessing.convolution.channelFiles.L');
+ const convChLErr=convChLInput.parentElement.querySelector('.conv-field-error');
+ assert.equal(convChLErr.attrs.role,'alert');
+ assert.equal(convChLErr.id,'err-outputProcessing-convolution-channelFiles-L');
+ const prevConvChL=convChLInput.value;
+ convChLInput.value='rel/left.wav';
+ convChLInput.listeners.input();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(convChLInput.parentElement.querySelectorAll('.field-error').length,0,'Per-channel path submit reuses .conv-field-error');
+ convChLInput.value=prevConvChL;
+ convChLInput.listeners.input();
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
