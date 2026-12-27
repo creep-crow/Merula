@@ -35,26 +35,45 @@ excludes OS, runtime and external FFT frames, ingress polling and the separate
 writer. See the [phase evidence](binaural/VALIDATION.md) for measured scope.
 
 The job builds the core product, MFT, PCM, browser backend and WASAPI, then
-FreeSurround 480/240. During `tools/Build-Product.ps1`, it executes the offline
-Rust unit tests for `modules/native-receiver` and `modules/croksor` (skipping the
-`#[ignore]` external-model test), the FSA build-time tests including headless
-`popup-test.exe` (leaving hardware-dependent `profile-test.exe` unexecuted), and
-the synthetic Media Foundation binaries `NspMixerTest.exe`, `NspQueueTest.exe`,
-and `NspRecoveryTest.exe` (leaving hardware-dependent `NspMftTest.exe` and
-`NspSpatialTest.exe` unexecuted). During `tools/ci/Test-Candidate.ps1`, it runs
-Zig units, scheduler and web contracts, the isolated `MediaFoundationDecoder`
-offline Rust suite (`nsp-mf-decoder` and `bridge-family-dolby` unit tests,
-without `--features upstream-fixtures`), Python `unittest` suites across
-`modules/pipeline-init`, `modules/telemetry`, `modules/croksor`,
-`tools/edid-probe`, and `modules/visualization-contract`, synthetic profile
-extraction, `test-contrast.js`, all 22 offline frontend JavaScript tests via
-`npm run test:offline` (excluding `test-navigation-fixture.js` and
-replay-dependent `test-spatial-pattern.js`), and
-`node --test modules/browser-identity/atomic-file.test.mjs`. It also runs the
-source/boundary (`tools/ci/Verify-Candidate.py`) and Markdown checks before and
-after the build. In `.github/workflows/windows-build.yml`, results and logs are
-retained in `build/ci-logs/` with read-only permissions and no release is
-published.
+FreeSurround 480/240. In `.github/workflows/windows-build.yml`,
+`tools/Build-Product.ps1` is invoked with `-SkipCroksorTests` so it builds the
+release `nsp_croksor.dll` (`--release --features aoip-output`) and executes the
+offline Rust unit tests for `modules/native-receiver`, the FSA build-time tests
+including headless `popup-test.exe` (leaving hardware-dependent
+`profile-test.exe` unexecuted), and the synthetic Media Foundation binaries
+`NspMixerTest.exe`, `NspQueueTest.exe`, and `NspRecoveryTest.exe` (leaving
+hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` unexecuted).
+During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
+`windows-build.yml`), it runs the full Croksor unit and integration test suite
+once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
+`debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
+external-model test) plus a focused default-feature library build check
+(`cargo test --lib --no-run`), Zig unit tests via `-TestOnly` (reusing the
+prebuilt `merula-scheduler.exe`), scheduler and web contracts, the isolated
+`MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
+`bridge-family-dolby` unit tests, without `--features upstream-fixtures`),
+Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
+`modules/croksor`, `tools/edid-probe`, and `modules/visualization-contract`,
+synthetic profile extraction, all offline frontend JavaScript tests via
+`npm run test:offline` (including `test-contrast.js`, excluding
+`test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
+and `node --test modules/browser-identity/atomic-file.test.mjs`.
+
+Default-feature Croksor code is checked in `windows-build.yml` by both
+`tools/ci/Lint-Windows.ps1` (`cargo clippy` with default features) and
+`tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` with default
+features). Release-profile (`--release --features aoip-output`) Croksor
+behavior is exercised in `windows-build.yml` via the compiled release
+`nsp_croksor.dll` (COFF export verification, `Check-BinauralStack.py`,
+`Test-Scheduler.py`, and `Test-WebHostUser.ps1`), while full release-profile
+Croksor tests (`cargo test --release --features aoip-output`) continue to run
+in `.github/workflows/windows-release.yml` and standalone local
+`tools/Build-Product.ps1` runs without `-SkipCroksorTests`.
+
+It also runs the source/boundary (`tools/ci/Verify-Candidate.py`) and Markdown
+checks before and after the build. In `.github/workflows/windows-build.yml`,
+results and logs are retained in `build/ci-logs/` with read-only permissions
+and no release is published.
 
 ## Tag-triggered release workflow
 

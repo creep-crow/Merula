@@ -49,6 +49,11 @@ try {
  }
 
  if (Test-ShouldRun 'Core') {
+  # Run full Croksor unit + integration tests once with aoip-output under
+  # [profile.test] (opt-level=3, debug-assertions, overflow-checks), plus a
+  # focused default-feature --lib --no-run build check so default-feature
+  # compilation and #[cfg(test)] code remain guarded without repeating all
+  # integration tests.
   $croksorTestArgs = @(
    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
    '--config', "$root/tools/aoip/cargo-official-index.toml",
@@ -60,6 +65,16 @@ try {
   )
   & $cargoBin @croksorTestArgs
   if($LASTEXITCODE){throw 'Croksor Rust unit tests failed'}
+  $croksorDefaultCheckArgs = @(
+   '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
+   '--config', "$root/tools/aoip/cargo-official-index.toml",
+   '--lib', '--no-run', '--locked', '--offline',
+   '--target', 'x86_64-pc-windows-gnullvm',
+   '--manifest-path', 'modules/croksor/Cargo.toml',
+   '--target-dir', (Join-Path $root 'build/ci-test/croksor')
+  )
+  & $cargoBin @croksorDefaultCheckArgs
+  if($LASTEXITCODE){throw 'Croksor default-feature Rust library build check failed'}
   & $Python tools/ci/Check-BinauralStack.py --dll (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --llvm-bin $llvmPath
   if($LASTEXITCODE){throw 'Compiled binaural render chain stack check failed'}
   $identity=[Security.Principal.WindowsIdentity]::GetCurrent()

@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 13463,
-      "sha256": "b9aff798cb6a47e2eda55e4e75a3ab323e031eef2ba3d862f612fed4e3a040b7"
+      "bytes": 15160,
+      "sha256": "ba63a1b34bf9f288cfb546a0f962e33de6a60bcaeff500c815db94829da94982"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -404,7 +404,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "ce979aea9847696e5777e46823dce1dba798d328ce7319dd732e023a02b351c2",
+      "sha256": "686891ebc2ed669261df9b8b9dcc141bea0f799e000385e2519ae75afaa2cef4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5922,10 +5922,10 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "70738883905e71578b6c2b0d6b1e71c6c69cded09617c3520673d4a58cf55cc4",
+      "sha256": "9bc1c86dda4c985ff106a0b1b349259a67af350d7bb95d58f84fcc4b36aaa3ec",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 15549
+      "size": 16346
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",

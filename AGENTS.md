@@ -117,9 +117,31 @@ Windows CI builds the product and runs isolated contracts with:
 ```
 
 Standalone invocations of `./tools/Build-Product.ps1` (without `-SkipCroksorTests`)
-still run Croksor tests during the build, and standalone
-`./tools/ci/Test-Candidate.ps1 -Suite Core` (without `-ReuseBuiltScheduler`) still
-builds `merula-scheduler.exe` fresh.
+still run Croksor release-profile tests (`cargo test --release --features aoip-output`)
+during the build, and standalone `./tools/ci/Test-Candidate.ps1 -Suite Core`
+(without `-ReuseBuiltScheduler`) still builds `merula-scheduler.exe` fresh.
+
+Croksor feature and profile coverage split:
+
+- **Retained PR CI (`windows-build.yml`)**: `Build-Product.ps1 -SkipCroksorTests`
+  compiles the release `nsp_croksor.dll` (`--release --features aoip-output`),
+  and `Test-Candidate.ps1` runs the full Croksor unit + integration suite with
+  `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
+  `debug-assertions = true`, `overflow-checks = true`), plus a focused
+  default-feature library test-target build check (`cargo test --lib --no-run`).
+- **Default-feature coverage**: Checked on every PR by `tools/ci/Lint-Windows.ps1`
+  (`cargo clippy` with default features) and `tools/ci/Test-Candidate.ps1`
+  (`cargo test --lib --no-run` with default features); run `cargo test --lib`
+  locally to execute default-feature unit tests.
+- **Release-profile coverage (`--release --features aoip-output`)**: PR CI
+  validates the compiled release `nsp_croksor.dll` via ABI export checks
+  (`Check-AbiExports.py`), x64 render-stack checks (`Check-BinauralStack.py`),
+  and runtime scheduler/web-host contracts (`Test-Scheduler.py`,
+  `Test-WebHostUser.ps1`). Full release-profile Croksor unit and integration
+  tests (`cargo test --release --features aoip-output`) continue to run in
+  `.github/workflows/windows-release.yml` and standalone local
+  `tools/Build-Product.ps1` (or `modules/croksor/Build.ps1 -Features aoip-output -Test`)
+  runs.
 
 `tools/ci/Test-Candidate.ps1` runs all suites by default (`-Suite All`) and keeps
 all compiled test artifacts under `build/ci-test/`. To run one or more suites
@@ -192,6 +214,7 @@ Other individual contract suites:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --no-run --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --target-dir build/ci-test/croksor
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product -TestOnly  # omit -TestOnly if merula-scheduler.exe has not been built yet
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
