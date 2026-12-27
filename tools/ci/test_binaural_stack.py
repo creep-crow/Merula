@@ -30,7 +30,7 @@ def record(start, length, size, codes=None):
   }}"""
 
 
-def fixture(*, inline=False, stage_size=40, inline_decode=False):
+def fixture(*, inline=False, stage_size=40, inline_decode=False, convolve_calls=None):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
     # No Windows binaries or build tools are needed by Linux CI.
     worker = stack.PIPELINE + "{closure#3}"
@@ -54,7 +54,10 @@ def fixture(*, inline=False, stage_size=40, inline_decode=False):
         (stack.ENGINE + "process_block", [8, "*0x28(%r9)", 11, 12]),
         (stack.ENGINE + "route", []),
         (stack.MATRIX + "process", [10]),
-        (stack.CONVOLVE, ["*%rdi", "*%r10"]),
+        (
+            stack.CONVOLVE,
+            convolve_calls if convolve_calls is not None else ["*%rdi", "*%r10"],
+        ),
         (stack.MIX, []),
         (stack.COMMIT, [13]),
         (stack.VOICE, []),
@@ -136,6 +139,29 @@ class BinauralStackTests(unittest.TestCase):
             self.run_gate(symbols, records)
         with self.assertRaisesRegex(ValueError, "recursive"):
             stack.longest_path({1: {2}, 2: {1}}, {1: 8, 2: 8}, 1)
+
+    def test_convolver_fft_vtable_dispatch_and_unrelated_indirect_calls(self):
+        for accepted in (
+            ["*0x38(%r10)", "*0x38(%r9)"],
+            ["*0x38(%r10)", "*%r10"],
+        ):
+            with self.subTest(accepted=accepted):
+                self.assertEqual(
+                    self.run_gate(*fixture(convolve_calls=accepted)), 8 * 48
+                )
+        for bad in ("*0x30(%r10)", "*0x40(%r10)", "*(%r10)", "*0x38(%r10,%rax,8)"):
+            with self.subTest(rejected=bad):
+                with self.assertRaisesRegex(ValueError, "indirect branch"):
+                    self.run_gate(*fixture(convolve_calls=[bad, "*0x38(%r10)"]))
+        for wrong_count in (
+            ["*0x38(%r10)"],
+            ["*0x38(%r10)", "*0x38(%r9)", "*0x38(%rax)"],
+        ):
+            with self.subTest(wrong_count=len(wrong_count)):
+                with self.assertRaisesRegex(
+                    ValueError, "expected two external RustFFT"
+                ):
+                    self.run_gate(*fixture(convolve_calls=wrong_count))
 
     def test_disconnected_routing_and_gain_anchors_are_rejected(self):
         for index, label in [(11, "Mixer"), (12, "Routes"), (13, "Voice")]:

@@ -1,0 +1,194 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+@layer layout {
+  .merula-topbar {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 18px;
+    height: var(--topbar-h);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    padding-inline: 16px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-hairline);
+    font: 500 var(--text-sm)/1.35 var(--font-ui);
+  }
+  .brand, .config-link, .workspace-nav, .shell-actions, .top-status {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+  }
+  .brand, .config-link {
+    height: var(--topbar-h);
+    text-decoration: none;
+    color: var(--ink-primary);
+  }
+  .brand { gap: 9px; font: 700 var(--text-brand)/1 var(--font-display); }
+  .brand span:lang(en) { letter-spacing: -0.045em; }
+  .brand::after { content: ""; width: 1px; height: 18px; background-color: var(--border-hairline); margin-left: 13px; }
+  .workspace-nav, .shell-actions { gap: 8px; }
+  .workspace-nav .segmented { border: 0; padding: 0; gap: 8px; background: none; }
+  .workspace-nav .segmented > :is(button, a), .workspace-nav .config-link {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    position: relative;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    color: var(--ink-secondary);
+    padding-inline: 10px;
+    height: var(--topbar-h);
+    font-size: var(--text-sm);
+  }
+  @media (min-width: 768px) {
+    .workspace-nav:lang(zh) .segmented > :is(button, a),
+    .workspace-nav:lang(zh) .config-link {
+      font: 400 1.125rem/1.25 var(--font-display);
+      letter-spacing: 0.04em;
+      padding-inline: 12px;
+    }
+  }
+  .workspace-nav .segmented > [aria-pressed="true"], .workspace-nav [aria-current="page"] { color: var(--ink-primary); }
+  .workspace-nav :is([aria-pressed="true"], [aria-current="page"]) .icon { color: var(--ink-accent); }
+  .workspace-nav .segmented > :is(button, a)::before { display: none; }
+  .workspace-nav :is(.mode, .config-link)::after {
+    content: "";
+    position: absolute;
+    inset: auto 7px 0;
+    height: 2px;
+    background: var(--accent);
+    transform: scaleX(0);
+    transition: transform var(--motion-reveal) var(--ease-out-sharp);
+  }
+  .workspace-nav :is([aria-pressed="true"], [aria-current="page"])::after { transform: scaleX(1); }
+  .shell-actions button { border-color: transparent; background-color: transparent; }
+  .shell-actions .icon-button { color: var(--ink-secondary); }
+  .shell-actions #settings { font-weight: 500; }
+  .shell-actions #settings[aria-expanded="true"] { color: var(--text-on-active); background-color: var(--accent-surface); }
+  .shell-actions { grid-column: 4; }
+  .top-status {
+    justify-self: end;
+    gap: 8px;
+    color: var(--ink-secondary);
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+    white-space: nowrap;
+  }
+  .top-status > span:not(.status-dot) { overflow: hidden; text-overflow: ellipsis; }
+  .top-status .source-rate { flex-shrink: 0; color: var(--ink-secondary); }
+  .top-status .source-rate::before { content: "·"; margin-right: 8px; }
+  .top-status .source-endpoint {
+    padding-left: 10px;
+    border-left: 1px solid var(--border-control);
+    max-width: 32ch;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .top-status .source-endpoint:empty { display: none; }
+  .status-dot, .live-dot, .live-bar-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+  .status-dot[data-state="online"], .live-dot.measured, .connected .live-bar-dot,
+  .source-tag.measured .status-dot { background: var(--status-live); }
+  .status-dot:is([data-state="stale"], [data-state="offline"]),
+  .offline .live-bar-dot, .source-tag[data-state="offline"] .status-dot { background: var(--status-warn); }
+  #shellMenu, .menu-label, .shell-actions .config-link { display: none; }
+  .shell-actions button { white-space: nowrap; }
+  .icon {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    stroke: currentColor;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+    pointer-events: none;
+  }
+  button[aria-pressed="true"] .when-off, button:not([aria-pressed="true"]) .when-on { display: none; }
+  @media (hover: hover) and (pointer: fine) {
+    .config-link:hover, .shell-actions button:hover, #shellMenu:hover {
+      color: var(--ink-primary); background-color: var(--bg-raised);
+    }
+  }
+  @media (max-width: 1199px) {
+    .top-status .source-endpoint { display: none; }
+    .merula-topbar { padding-inline: 12px; column-gap: 12px; }
+    .workspace-nav, .shell-actions { gap: 8px; }
+  }
+  @media (max-width: 939px) {
+    .workspace-nav .segmented, .workspace-nav { gap: 0; }
+    .workspace-nav .icon { display: none; }
+    .top-status .source-rate { display: none; }
+  }
+  @media (max-width: 767px), (pointer: coarse) {
+    .workspace-nav .segmented { border: 0; padding: 0; }
+    .workspace-nav .segmented > :is(button, a) { height: var(--topbar-h); padding-inline: 8px; }
+    .workspace-nav .segmented > :is(button, a)::before { inset: 5px 1px; }
+  }
+  @media (max-width: 767px) {
+    .merula-topbar {
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      padding-inline: 10px 4px;
+      column-gap: 6px;
+    }
+    .brand { gap: 6px; }
+    .brand::after { display: none; }
+    .workspace-nav .segmented .icon { display: none; }
+    .brand img { width: 24px; height: 24px; }
+    .workspace-nav { justify-content: center; }
+    .workspace-nav .segmented { gap: 0; }
+    .workspace-nav > .config-link, .top-status { display: none; }
+    #shellMenu { display: inline-flex; border-color: transparent; }
+    #shellMenu[aria-expanded="true"] { background: var(--bg-raised); }
+    .shell-actions {
+      position: absolute;
+      top: var(--topbar-h);
+      right: 6px;
+      z-index: 1;
+      display: grid;
+      min-width: 185px;
+      max-width: calc(100vw - 12px);
+      padding: 5px;
+      gap: 0;
+      background: var(--bg-raised);
+      border: 1px solid var(--border-control);
+      border-radius: var(--radius-ctl);
+    }
+    #shellMenu[aria-expanded="false"] + .shell-actions { display: none; }
+    .shell-actions .config-link, .menu-label { display: inline-flex; gap: 6px; }
+    .shell-actions :is(button, a) {
+      justify-content: start;
+      padding-inline: 12px;
+      border: 0;
+      color: var(--ink-primary);
+      font-weight: 500;
+      background: transparent;
+    }
+    .shell-actions .config-link[aria-current] { color: var(--text-on-active); background: var(--accent-surface); }
+    .shell-actions #themeToggle { justify-content: start; }
+  }
+  @media (max-width: 366px) {
+    .merula-topbar { column-gap: 2px; padding-inline: 6px 2px; }
+    .workspace-nav .segmented > :is(button, a) { padding-inline: 5px; }
+  }
+}
+@layer motion {
+  @media (max-width: 767px) {
+    .shell-actions { animation: show-menu var(--motion-reveal) var(--ease-out-sharp); }
+    @keyframes show-menu { from { opacity: 0; } to { opacity: 1; } }
+  }
+}
+@layer overrides {
+  @media (forced-colors: active) {
+    .config-link[aria-current] { border-color: Highlight; }
+    .status-dot, .live-dot, .live-bar-dot { background: CanvasText; forced-color-adjust: none; }
+  }
+}

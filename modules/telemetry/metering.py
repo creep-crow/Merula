@@ -11,6 +11,7 @@ DLL = (
     Path(__file__).resolve().parents[2]
     / "build/telemetry-meter/nsp_telemetry_meter.dll"
 )
+ROW_PCM = struct.Struct("<480f")
 
 
 class Metering:
@@ -55,11 +56,15 @@ class Metering:
                 return None
             return [(self.buffer[i * 2], self.buffer[i * 2 + 1]) for i in range(count)]
         measured = []
+        unpack_from = ROW_PCM.unpack_from
+        sumprod = math.sumprod
+        isfinite = math.isfinite
         for row in range(count):
-            values = struct.unpack_from("<480f", raw, first + row * stride)
-            if not all(map(math.isfinite, values)):
+            values = unpack_from(raw, first + row * stride)
+            energy = sumprod(values, values)
+            if not isfinite(energy):
                 return None
-            measured.append(
-                (sum(value * value for value in values), max(map(abs, values)))
-            )
+            lo = min(values)
+            hi = max(values)
+            measured.append((energy, max(abs(lo), abs(hi))))
         return measured
