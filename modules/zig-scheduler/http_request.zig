@@ -70,6 +70,64 @@ pub fn readHead(reader: anytype, buffer: []u8) !Head {
     };
 }
 
+pub const LoopbackHeaders = struct {
+    host_ok: bool = false,
+    origin_ok: bool = true,
+    has_origin: bool = false,
+    content_length: usize = 0,
+    authorization: ?[]const u8 = null,
+    nsp_token: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+
+    pub fn isLoopbackAllowed(self: LoopbackHeaders) bool {
+        return self.host_ok and self.origin_ok;
+    }
+};
+
+pub fn validateLoopbackHeaders(head: Head, port: u16) error{BadRequest}!LoopbackHeaders {
+    if (head.path.len == 0 or head.path[0] != '/') return error.BadRequest;
+
+    var authority_buf: [24]u8 = undefined;
+    const authority = std.fmt.bufPrint(&authority_buf, "127.0.0.1:{d}", .{port}) catch unreachable;
+
+    var origin_buf: [32]u8 = undefined;
+    const origin_expected = std.fmt.bufPrint(&origin_buf, "http://{s}", .{authority}) catch unreachable;
+
+    var result = LoopbackHeaders{};
+    var host_seen = false;
+    var length_seen = false;
+
+    var headers = head.headers();
+    while (headers.next()) |header| {
+        if (header.is("Host")) {
+            if (host_seen) return error.BadRequest;
+            host_seen = true;
+            result.host_ok = std.mem.eql(u8, header.value, authority);
+        } else if (header.is("Origin")) {
+            result.has_origin = true;
+            result.origin_ok = result.origin_ok and std.mem.eql(u8, header.value, origin_expected);
+        } else if (header.is("Sec-Fetch-Site")) {
+            if (std.ascii.eqlIgnoreCase(header.value, "cross-site")) {
+                result.origin_ok = false;
+            }
+        } else if (header.is("Transfer-Encoding")) {
+            return error.BadRequest;
+        } else if (header.is("Content-Length")) {
+            if (length_seen) return error.BadRequest;
+            length_seen = true;
+            result.content_length = std.fmt.parseInt(usize, header.value, 10) catch return error.BadRequest;
+        } else if (header.is("Authorization")) {
+            result.authorization = header.value;
+        } else if (header.is("X-NSP-Token")) {
+            result.nsp_token = header.value;
+        } else if (header.is("Content-Type")) {
+            result.content_type = header.value;
+        }
+    }
+
+    return result;
+}
+
 pub fn readBodyInto(reader: anytype, buffer: []u8, head: Head, size: usize) ![]const u8 {
     if (size > max_body_bytes or size > buffer.len - head.header_end) return error.RequestTooLarge;
     const target = head.header_end + size;
@@ -241,4 +299,127 @@ test "readBodyInto supports empty body, max boundary, and rejects oversized or t
         error.TruncatedRequest,
         readBodyInto(&truncated_reader, &buffer, truncated_head, 12),
     );
+}
+
+fn parseTestHead(raw: []const u8, buffer: []u8) !Head {
+    var reader = ChunkedReader{ .chunks = &.{raw} };
+    return readHead(&reader, buffer);
+}
+
+test "validateLoopbackHeaders accepts valid loopback headers and captures auth/content headers" {
+    var buffer: [max_header_bytes]u8 = undefined;
+    const head = try parseTestHead(
+        "POST /api/web/config/playback HTTP/1.1\r\n" ++
+            "Host: 127.0.0.1:8867\r\n" ++
+            "Origin: http://127.0.0.1:8867\r\n" ++
+            "Sec-Fetch-Site: same-origin\r\n" ++
+            "Authorization: Bearer secret-token\r\n" ++
+            "X-NSP-Token: web-token\r\n" ++
+            "Content-Type: application/json\r\n" ++
+            "Content-Length: 42\r\n\r\n",
+        &buffer,
+    );
+    const validated = try validateLoopbackHeaders(head, 8867);
+    try std.testing.expect(validated.host_ok);
+    try std.testing.expect(validated.origin_ok);
+    try std.testing.expect(validated.isLoopbackAllowed());
+    try std.testing.expect(validated.has_origin);
+    try std.testing.expectEqual(@as(usize, 42), validated.content_length);
+    try std.testing.expectEqualStrings("Bearer secret-token", validated.authorization.?);
+    try std.testing.expectEqualStrings("web-token", validated.nsp_token.?);
+    try std.testing.expectEqualStrings("application/json", validated.content_type.?);
+}
+
+test "validateLoopbackHeaders rejects missing, mismatched, and duplicate Host headers" {
+    var buffer: [max_header_bytes]u8 = undefined;
+
+    const missing_host = try parseTestHead(
+        "GET /api/backend/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+        &buffer,
+    );
+    const missing_result = try validateLoopbackHeaders(missing_host, 8865);
+    try std.testing.expect(!missing_result.host_ok);
+    try std.testing.expect(!missing_result.isLoopbackAllowed());
+    try std.testing.expect(!missing_result.has_origin);
+
+    const mismatched_host = try parseTestHead(
+        "GET /api/backend/status HTTP/1.1\r\nHost: rebind.example:8865\r\n\r\n",
+        &buffer,
+    );
+    const mismatched_result = try validateLoopbackHeaders(mismatched_host, 8865);
+    try std.testing.expect(!mismatched_result.host_ok);
+    try std.testing.expect(!mismatched_result.isLoopbackAllowed());
+
+    const wrong_port = try parseTestHead(
+        "GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+        &buffer,
+    );
+    const wrong_port_result = try validateLoopbackHeaders(wrong_port, 8865);
+    try std.testing.expect(!wrong_port_result.host_ok);
+    try std.testing.expect(!wrong_port_result.isLoopbackAllowed());
+
+    const duplicate_host = try parseTestHead(
+        "GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:8865\r\nHost: 127.0.0.1:8865\r\n\r\n",
+        &buffer,
+    );
+    try std.testing.expectError(error.BadRequest, validateLoopbackHeaders(duplicate_host, 8865));
+}
+
+test "validateLoopbackHeaders rejects invalid Origin, mixed-case Sec-Fetch-Site, and invalid path" {
+    var buffer: [max_header_bytes]u8 = undefined;
+
+    const bad_origin = try parseTestHead(
+        "GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nOrigin: https://evil.example\r\n\r\n",
+        &buffer,
+    );
+    const bad_origin_result = try validateLoopbackHeaders(bad_origin, 8867);
+    try std.testing.expect(bad_origin_result.host_ok);
+    try std.testing.expect(!bad_origin_result.origin_ok);
+    try std.testing.expect(!bad_origin_result.isLoopbackAllowed());
+    try std.testing.expect(bad_origin_result.has_origin);
+
+    const mixed_cross_site = try parseTestHead(
+        "GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nSec-Fetch-Site: Cross-Site\r\n\r\n",
+        &buffer,
+    );
+    const mixed_result = try validateLoopbackHeaders(mixed_cross_site, 8867);
+    try std.testing.expect(mixed_result.host_ok);
+    try std.testing.expect(!mixed_result.origin_ok);
+    try std.testing.expect(!mixed_result.isLoopbackAllowed());
+
+    const lower_cross_site = try parseTestHead(
+        "GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+        &buffer,
+    );
+    const lower_result = try validateLoopbackHeaders(lower_cross_site, 8867);
+    try std.testing.expect(!lower_result.origin_ok);
+    try std.testing.expect(!lower_result.isLoopbackAllowed());
+
+    const bad_path = try parseTestHead(
+        "GET http://127.0.0.1:8867/api/web/status HTTP/1.1\r\nHost: 127.0.0.1:8867\r\n\r\n",
+        &buffer,
+    );
+    try std.testing.expectError(error.BadRequest, validateLoopbackHeaders(bad_path, 8867));
+}
+
+test "validateLoopbackHeaders rejects Transfer-Encoding, duplicate Content-Length, and non-numeric Content-Length" {
+    var buffer: [max_header_bytes]u8 = undefined;
+
+    const transfer_encoding = try parseTestHead(
+        "POST /api/backend/start HTTP/1.1\r\nHost: 127.0.0.1:8865\r\nTransfer-Encoding: chunked\r\n\r\n",
+        &buffer,
+    );
+    try std.testing.expectError(error.BadRequest, validateLoopbackHeaders(transfer_encoding, 8865));
+
+    const duplicate_length = try parseTestHead(
+        "POST /api/backend/start HTTP/1.1\r\nHost: 127.0.0.1:8865\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n",
+        &buffer,
+    );
+    try std.testing.expectError(error.BadRequest, validateLoopbackHeaders(duplicate_length, 8865));
+
+    const non_numeric_length = try parseTestHead(
+        "POST /api/backend/start HTTP/1.1\r\nHost: 127.0.0.1:8865\r\nContent-Length: nope\r\n\r\n",
+        &buffer,
+    );
+    try std.testing.expectError(error.BadRequest, validateLoopbackHeaders(non_numeric_length, 8865));
 }
