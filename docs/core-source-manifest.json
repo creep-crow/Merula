@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 16453,
-      "sha256": "689fc19f4d8c42ccc812fec1939cb608cf1fb6946e42de8e44f55fc1f9644807"
+      "sha256": "78b3e2d9bd21ea806abb7ce957c016398800f9eba9d9a4b00c0db160eae7f0cf"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "969513296f925d26a325c3fe17e7b0232760eac0e59388a735e5374eac0b44b2",
+      "sha256": "1458f609e960b29b59ffe6389d9d2a2f861d31af830da78c2509662bf6851eb9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "41cb1af85802df61900b47e293ed53dab5c119cab25fe16b7ab2c504eb845368",
+      "sha256": "df7d27fc4c15b04ee07ec1455bd94af78a23d3a3cf0fe092820b47c75a6fd88f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3283,12 +3283,6 @@
       "sha256": "88011140ce8076c7fbd6aaeb53d505884bbb0bbb365c9a4716d09ee491618beb"
     },
     {
-      "path": "modules/lsac-capture/lsac_capture/fractional_gpu.py",
-      "sourcePath": "modules/lsac-capture/lsac_capture/fractional_gpu.py",
-      "sourceSha256": "74ab518e6e8cffb21c565ad870b4d3f107347641f1e91cb44a69487065d59523",
-      "sha256": "173cf11b7d461e8fc9bee37940b4fd1b167c14a06315211d3de1fd0b0b17ff01"
-    },
-    {
       "path": "modules/lsac-capture/lsac_capture/fractional_source_worker.js",
       "sourcePath": "modules/lsac-capture/lsac_capture/fractional_source_worker.js",
       "sourceSha256": "3022b556bb8b1795a049c2789a006f37dacc81b669c71095af098a00fd5c8308",
@@ -3557,12 +3551,6 @@
       "sourcePath": "modules/lsac-capture/tests/test_field_viewer.py",
       "sourceSha256": "7be58dde172d29f6f07f775b639a582b97c2c5327f27f245406f747d14a300a0",
       "sha256": "8c6f0571c772eee66a2f865c5091d1168db1f6019453a07e3fc3e7eb7d3135c9"
-    },
-    {
-      "path": "modules/lsac-capture/tests/test_fractional_gpu.py",
-      "sourcePath": "modules/lsac-capture/tests/test_fractional_gpu.py",
-      "sourceSha256": "ad5bef3c42759120f03068c6ede457fbb9030be01bc17e546ba0551a1a305b17",
-      "sha256": "50ad410f73b956e6abbbfbeb7d0839cebddb5f6f274c6e0350806693fdc8976c"
     },
     {
       "path": "modules/lsac-capture/tests/test_multisource_model.py",
