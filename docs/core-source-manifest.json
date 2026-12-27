@@ -4475,7 +4475,7 @@
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "08d5e5c067c96928b2791bb22fcf1637978c3936356797973c2db0d9670590b9",
+      "sha256": "3f01ffe99707549a37101b5f355035b98365a53ae045bc1a896ef4f8624516c8",
       "bytes": 40193
     },
     {
@@ -4538,7 +4538,7 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "6dcb3ab77f571c5946c9144ced60f470a44ed24fc00254b8ae97d5df0280f00d",
+      "sha256": "9aec33a8526c78e20279193a181304aa18242e9f8ba815f80acbaba12790d1aa",
       "bytes": 26334
     },
     {
