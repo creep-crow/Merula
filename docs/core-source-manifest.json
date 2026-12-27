@@ -4956,8 +4956,8 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "22e08fb8ba0fe92778438ca4df25494fa58384af8380d2e0a34d407e60bae80f",
-      "bytes": 116221
+      "sha256": "a63a8ee0edaf63258a3494c958cea5bb0e3e287efd61e803ea3f7cec6bc16e0f",
+      "bytes": 117446
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -5113,7 +5113,7 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "9bd6561dd23414225d35bb9fede3e7be9973b1a885b880b726b1b784d9eeb2fa"
+      "sha256": "ca00a0471c858005a4d667f64a07b02abfcf4a1fb7626c877829df85ebb4fb33"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
@@ -5273,7 +5273,7 @@
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
-      "sha256": "6af9cb7de3bf7230abaf40dabbc544861c47bc5d3a2d77643757726eca75b744",
+      "sha256": "d14e62f0fc6f3033839e8b7bb49670249a01b7de18c4ee1a904a373ab1574084",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5312,13 +5312,13 @@
     },
     {
       "path": "modules/visualization-frontend/shell.css",
-      "sha256": "0981565b4f4b7d376e479d701143529f2b45e8213de6dd3a1c3d127ccec8d051",
+      "sha256": "23d5703c76eb6a8654f148278f0edca64bd625f6fbf2e901da8b4908984016c5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/shell.js",
-      "sha256": "a736fa4dcbc135bf10fb08dae746c998ab4c73619567a96f2a8c36943e57cc89",
+      "sha256": "dac30606d106629fd20c0eac6119e23bb5ef897d870fd5007d058b2123f4de11",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5422,9 +5422,9 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "8c0e844a4b56be3704028c5ae5697a788a9199233b0390c615071806f6ca1ffd",
+      "sha256": "d82721d05cf4a51b9cef1073a029816016ad719bd227d5278ac00fc90ac5df9e",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 54732
+      "bytes": 70666
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
