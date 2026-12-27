@@ -29,7 +29,7 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   test:offline` in `modules/visualization-frontend`; and
   `node --test modules/browser-identity/atomic-file.test.mjs`), then installs
   cached, pinned `numpy==2.5.4` (matching
-  `modules/lsac-capture/upstreams.lock.json`) and executes all 26 Python test
+  `modules/lsac-capture/upstreams.lock.json`) and executes all 25 Python test
   modules in `modules/lsac-capture/tests/` via
   `PYTHONPATH=modules/lsac-capture python -m unittest discover -s
   modules/lsac-capture/tests -p 'test_*.py' -v` (skipping only the Windows
@@ -128,8 +128,9 @@ splits work into four least-privilege jobs with all actions pinned to full
   with `dry_run: false` (skipped completely on dry runs). Downloads the staged
   artifact, verifies `SHA256SUMS`, queries existing GitHub Releases (including
   drafts) for the release tag so re-runs fail safely instead of creating a
-  duplicate draft, and creates a draft GitHub Release attaching both ZIP
-  archives and `SHA256SUMS`.
+  duplicate draft, passes `--prerelease` when the tag includes a hyphenated
+  SemVer prerelease identifier (after stripping any `+` build metadata), and
+  creates a draft GitHub Release attaching both ZIP archives and `SHA256SUMS`.
 
 Installer creation and audio hardware playback verification remain manual steps
 outside hosted CI; see [release preparation](release.md).

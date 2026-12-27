@@ -99,6 +99,7 @@ let endpointsFetchCount=0;
 const presetStore=new Map();
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
+let backendConfig={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
 const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
  wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
 globalThis.fetch=async(url,options={})=>{
@@ -132,7 +133,13 @@ globalThis.fetch=async(url,options={})=>{
   body={id:'playback',exists:nextPlaybackExists,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
   nextPlaybackExists=true;
  }
- else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
+ else if(url.endsWith('/config/backend')){
+  if(options.method==='PUT'){
+   const request=JSON.parse(options.body);
+   backendConfig=request.config;
+  }
+  body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:structuredClone(backendConfig)};
+ }
  else if(url.endsWith('/presets')){
   const running=sessionState==='running';
   const list=[...presetStore.entries()].sort((a,b)=>a[0].localeCompare(b[0])).map(([name,entry])=>({
@@ -422,15 +429,15 @@ try{
  assert.equal(playback.outputProcessing.trim.length,12);
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48});
  assert.equal(playback.routing.physicalChannels[0],0);
- input('outputProcessing.limiter.enabled').checked=false;
- input('outputProcessing.limiter.ceiling').value='0.85';
+ input('outputProcessing.limiter.enabled').checked=false;input('outputProcessing.limiter.enabled').listeners.change();
+ input('outputProcessing.limiter.ceiling').value='0.85';input('outputProcessing.limiter.ceiling').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:48});
  input('master').value='0.8';input('master').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.8);
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:48});
- input('outputProcessing.limiter.lookaheadFrames').value='0';
+ input('outputProcessing.limiter.lookaheadFrames').value='0';input('outputProcessing.limiter.lookaheadFrames').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
  input('channelOrder').value='dvs-speakers';input('channelOrder').listeners.change();
@@ -670,28 +677,55 @@ try{
   assert.equal(input('outputLayout').value,layout);
   assert.equal(Number(input(`outputProcessing.trim.${editedIndex}`).value),0.68);
  }
- // Offline Save & Apply Live falls back to saving playback.json cleanly.
- assert.equal(element('saveApply').hidden,false);
+ // Offline clean form disables the single primary save button in Save for Next Restart mode.
+ assert.equal(element('save').hidden,false);
+ assert.equal(element('save').disabled,true);
+ assert.equal(element('save').dataset.mode,'restart');
+ assert.equal(element('save').textContent,'Save for Next Restart');
  input('master').value='0.82';input('master').listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,1);assert.equal(playback.master,0.82);
- assert.equal(element('dirtyState').textContent,'Saved; applies on next session start');
- // Switch to backend tab: Save & Apply Live must be hidden.
- await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
- assert.equal(element('saveApply').hidden,true);
+ assert.equal(element('save').disabled,false);
+ const savesBeforeOffline=saves;
+ await element('save').onclick();
+ assert.equal(saves,savesBeforeOffline+1);assert.equal(playback.master,0.82);
+ assert.equal(element('dirtyState').textContent,'Saved. Restart the session to apply.');
+ assert.equal(element('save').disabled,true);
+ // Switch to backend tab: clean form keeps Save for Next Restart disabled, Config version is read-only metadata, and saving preserves version: 1.
+ await element('backendTab').onclick();
+ assert.equal(input('version'),undefined,'Backend defaults must not expose an editable Config version input');
+ assert.ok(input('spatialFormat')&&input('fullTiming'));
+ assert.equal(input('master'),undefined);
+ assert.equal(element('save').hidden,false);
+ assert.equal(element('save').disabled,true);
+ assert.equal(element('save').dataset.mode,'restart');
+ assert.equal(element('save').textContent,'Save for Next Restart');
+ assert.equal(element('fields').querySelector('[data-schema-version]')?.textContent,'Schema v1 · Read-only');
+ assert.equal(element('schemaVersionMeta').hidden,false);
+ assert.equal(element('schemaVersionMeta').textContent,'Schema v1 · Read-only');
+ input('fullTiming').checked=true;input('fullTiming').listeners.change();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(backendConfig.version,1,'Saving Backend defaults must preserve version: 1');
+ assert.equal(backendConfig.fullTiming,true);
+ input('fullTiming').checked=false;input('fullTiming').listeners.change();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(backendConfig.version,1);
+ assert.equal(element('save').disabled,true);
  assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
  assert.equal(element('backendTab').attrs['aria-pressed'],'true');
  // Switch back to playback tab with a running session and test pending, consecutive, failed, and confirmed live apply.
  sessionState='running';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
+ await nextPoll();
  await element('playbackTab').onclick();
- assert.equal(element('saveApply').hidden,false);
- assert.equal(element('saveApply').disabled,false);
+ assert.equal(element('save').hidden,false);
+ assert.equal(element('save').disabled,true);
+ assert.equal(element('save').dataset.mode,'live');
+ assert.equal(element('save').textContent,'Apply Live');
  const priorActiveRev=activeConfigurationRevision;
  // Pending live apply must NOT mark the unconfirmed revision as synced/active.
  liveApplyMode='pending';
  input('master').value='0.88';input('master').listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,2);assert.equal(playback.master,0.88);
+ assert.equal(element('save').disabled,false);
+ await element('save').onclick();
+ assert.equal(liveApplies,1);assert.equal(playback.master,0.88);
  assert.equal(activeConfigurationRevision,priorActiveRev);
  const firstPendingRev=pendingConfigurationRevision;
  assert.equal(firstPendingRev,currentRevision);
@@ -699,8 +733,8 @@ try{
  assert.equal(element('sessionRevision').dataset.state,'pending');
  // Consecutive pending save advances pendingConfigurationRevision without promoting priorActiveRev.
  input('master').value='0.86';input('master').listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,3);assert.equal(playback.master,0.86);
+ await element('save').onclick();
+ assert.equal(liveApplies,2);assert.equal(playback.master,0.86);
  assert.equal(activeConfigurationRevision,priorActiveRev);
  assert.notEqual(pendingConfigurationRevision,firstPendingRev);
  assert.equal(pendingConfigurationRevision,currentRevision);
@@ -709,39 +743,46 @@ try{
  // Failed live apply must surface error and keep prior active revision.
  liveApplyMode='failed';
  input('master').value='0.85';input('master').listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,4);assert.equal(activeConfigurationRevision,priorActiveRev);
+ await element('save').onclick();
+ assert.equal(liveApplies,3);assert.equal(activeConfigurationRevision,priorActiveRev);
  assert.equal(element('dirtyState').dataset.tone,'warn');
  assert.equal(element('sessionRevision').dataset.state,'drift');
  assert.equal(element('result').dataset.error,'true');
  // Confirmed live apply updates activeConfigurationRevision and transitions to synced.
  liveApplyMode='applied';
  input('master').value='0.91';input('master').listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,5);assert.equal(playback.master,0.91);
+ await element('save').onclick();
+ assert.equal(liveApplies,4);assert.equal(playback.master,0.91);
  assert.equal(element('dirtyState').textContent,'Applied live to active session');
  assert.equal(element('sessionRevision').dataset.state,'synced');
- // Structural edit while running: switching ASIO (9.1.6) -> WASAPI (sets preservedOutputLayout) disables Save & Apply Live.
+ // Structural edit while running: switching ASIO (9.1.6) -> WASAPI switches primary button to Save for Next Restart with inline guidance.
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
- assert.equal(element('saveApply').dataset.structural,'true');
- assert.equal(element('saveApply').disabled,true);
+ assert.equal(element('save').dataset.structural,'true');
+ assert.equal(element('save').dataset.mode,'restart');
+ assert.equal(element('save').textContent,'Save for Next Restart');
+ assert.equal(element('save').disabled,false);
+ assert.equal(element('save').attrs.title,undefined);
  assert.equal(element('dirtyState').dataset.tone,'warn');
- // Switching to AoIP while running also disables Save & Apply Live.
+ assert.equal(element('dirtyState').textContent,'Structural changes apply on next session restart');
+ // Switching to AoIP while running also keeps primary button in Save for Next Restart mode.
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
- assert.equal(element('saveApply').dataset.structural,'true');
- assert.equal(element('saveApply').disabled,true);
+ assert.equal(element('save').dataset.structural,'true');
+ assert.equal(element('save').dataset.mode,'restart');
+ assert.equal(element('save').disabled,false);
  // Running WASAPI session with preservedOutputLayout ('5.1.2'): switching back to ASIO is still a structural change.
  playback={...playback,outputBackend:'wasapi',outputLayout:'7.1.4',preservedOutputLayout:'5.1.2',outputProcessing:{bypass:false,trim:Array(8).fill(1),delayFrames:Array(8).fill(0),limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0}},routing:{physicalChannels:Array.from({length:8},(_,i)=>i)},lsac:{enabled:true,filterFile:'D:/filters/notebook.nbf',trim:[1,1],delayFrames:[0,0]}};
  currentRevision='fixture-revision-wasapi-preserved';
  activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
- assert.equal(element('saveApply').disabled,false);
- assert.equal(element('saveApply').dataset.structural,'false');
+ assert.equal(element('save').disabled,true);
+ assert.equal(element('save').dataset.structural,'false');
+ assert.equal(element('save').dataset.mode,'live');
  input('outputBackend').value='asio';input('outputBackend').listeners.change();
  assert.equal(input('outputLayout').value,'5.1.2');
- assert.equal(element('saveApply').dataset.structural,'true');
- assert.equal(element('saveApply').disabled,true);
+ assert.equal(element('save').dataset.structural,'true');
+ assert.equal(element('save').dataset.mode,'restart');
+ assert.equal(element('save').disabled,false);
  assert.equal(element('dirtyState').dataset.tone,'warn');
  // Verify progressive disclosure structure, ASIO driver display names, runtime summary, and structured error handling.
  const topChildren=element('fields').children;
@@ -840,6 +881,7 @@ try{
  playback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',channelOrder:'olr',sampleRate:48000,master:1,positionMapping:{mode:'scaled',reference:1},outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0}},routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}};
  sessionState='running';currentRevision='fixture-preset-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await element('reload').onclick();
+ input('master').value='1';input('master').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  await nextPoll();
  await element('reload').onclick();
@@ -1002,7 +1044,7 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'dirty');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.42);
- assert.equal(element('dirtyState').dataset.tone,'saved');
+ assert.equal(element('dirtyState').dataset.tone,'live');
  // An unrelated external revision change after a delayed activation must still produce 409 on Save.
  let releaseConflictGate;
  holdNextActivation=new Promise(resolve=>{releaseConflictGate=resolve;});
@@ -1026,7 +1068,7 @@ try{
  let releaseLiveEditGate;
  holdNextLiveApply=new Promise(resolve=>{releaseLiveEditGate=resolve;});
  input('master').value='0.77';input('master').listeners.input();
- const delayedLivePromise=element('saveApply').onclick();
+ const delayedLivePromise=element('save').onclick();
  input('master').value='0.38';input('master').listeners.input();
  releaseLiveEditGate();
  await delayedLivePromise;
@@ -1035,12 +1077,12 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'dirty');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.38);
- assert.equal(element('dirtyState').dataset.tone,'saved');
+ assert.equal(element('dirtyState').dataset.tone,'live');
  // While typing, a same-session ACK can advance the revision but cannot
  // replace the focused draft or make its eventual commit stale.
  let releaseFocusedGate;
  holdNextLiveApply=new Promise(resolve=>{releaseFocusedGate=resolve;});
- const delayedFocused=element('saveApply').onclick();
+ const delayedFocused=element('save').onclick();
  const activeMaster=input('master');
  document.activeElement=activeMaster;
  activeMaster.listeners.focus();
@@ -1056,7 +1098,7 @@ try{
  let releaseLayoutGate;
  holdNextLiveApply=new Promise(resolve=>{releaseLayoutGate=resolve;});
  const beforeLayoutChange=element('revisionInfo').textContent;
- const delayedLayout=element('saveApply').onclick();
+ const delayedLayout=element('save').onclick();
  input('outputLayout').value='5.1';input('outputLayout').listeners.change();
  releaseLayoutGate();
  await delayedLayout;
@@ -1067,12 +1109,12 @@ try{
  let releaseLiveTabGate;
  holdNextLiveApply=new Promise(resolve=>{releaseLiveTabGate=resolve;});
  input('master').value='0.73';input('master').listeners.input();
- const delayedLiveTabPromise=element('saveApply').onclick();
+ const delayedLiveTabPromise=element('save').onclick();
  await element('backendTab').onclick();
  releaseLiveTabGate();
  await delayedLiveTabPromise;
  assert.equal(element('presetBar').hidden,true);
- assert.equal(element('saveApply').hidden,true);
+ assert.equal(element('save').dataset.mode,'restart');
  assert.ok(input('fullTiming'));
  assert.equal(input('master'),undefined);
  assert.ok(element('revisionInfo').textContent.includes('fixture-revision'));
@@ -1086,7 +1128,7 @@ try{
  releaseTabGate();
  await delayedTabPromise;
  assert.equal(element('presetBar').hidden,true);
- assert.equal(element('saveApply').hidden,true);
+ assert.equal(element('save').dataset.mode,'restart');
  assert.ok(input('fullTiming'));
  assert.equal(input('master'),undefined);
  assert.ok(element('revisionInfo').textContent.includes('fixture-revision'));
@@ -1131,16 +1173,23 @@ try{
  assert.ok(element('abTogglePreset').textContent.includes('Daytime 7.1.4'),'recordActivatedPreset must still run even when switching tabs mid-request');
  // applyLive with rawDirty surfaces applyRawFirst error and resets writeBusy without leaking into #presetFeedback.
  element('rawConfig').value='{"unsavedLive":true}';element('rawConfig').listeners.input();
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(element('result').dataset.error,'true');
  assert.equal(element('result').textContent,'Apply your JSON edits to the form before saving.');
  assert.equal(element('presetFeedback').textContent,'','applyLive validation error must remain global and not populate #presetFeedback');
- assert.equal(element('saveApply').disabled,false);
+ assert.equal(element('save').disabled,false);
  await element('reload').onclick();
  element('presetSelect').value='Late-Night Limiter';element('presetSelect').listeners.change();
- // Overwrite selected preset updates stored config without stealing focus when inline form is closed.
+ // Overwrite selected preset requires explicit confirmation and cancels when dismissed.
  focusedElement=element('overwritePreset');
  input('master').value='0.6';input('master').listeners.input();
+ const beforeCancelMaster=presetStore.get('Late-Night Limiter').config.master;
+ let seenOverwritePrompt='';
+ answerDialog=text=>{seenOverwritePrompt=text;return false;};
+ await element('overwritePreset').onclick();
+ assert.ok(seenOverwritePrompt.includes('Late-Night Limiter'),'Overwrite confirmation prompt includes selected preset name');
+ assert.equal(presetStore.get('Late-Night Limiter').config.master,beforeCancelMaster,'Dismissing overwrite dialog leaves preset untouched');
+ answerDialog=()=>true;
  await element('overwritePreset').onclick();
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
  assert.equal(focusedElement,element('overwritePreset'));
@@ -1196,7 +1245,7 @@ try{
  input('master').value='0.85';input('master').listeners.input();
  assert.equal(element('dirtyState').textContent,'有未保存修改');
  await element('configForm').listeners.submit({preventDefault(){}});
- assert.equal(element('dirtyState').textContent,'已保存，未自动应用');
+ assert.equal(element('dirtyState').textContent,'已实时应用到当前会话');
  // Re-import structural preset under zh and verify parameterized option labels, buttons, hints, A/B target, and status messages.
  element('importPresetFile').files=[{name:'Studio Headphone.json',text:async()=>structuralJson}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
@@ -1263,19 +1312,21 @@ try{
  input('lsac.delayFrames.0').value='12';input('lsac.delayFrames.0').listeners.input();
  assert.equal(input('lsac.trim.0').dataset.modified,'true');
  assert.equal(input('lsac.delayFrames.0').dataset.modified,'true');
- assert.equal(element('saveApply').dataset.structural,'false');
- assert.equal(element('saveApply').disabled,false);
+ assert.equal(element('save').dataset.structural,'false');
+ assert.equal(element('save').dataset.mode,'live');
+ assert.equal(element('save').disabled,false);
  const liveAppliesBeforeWasapi=liveApplies;
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(liveApplies,liveAppliesBeforeWasapi+1);
  assert.deepEqual(playback.lsac.trim,[0.85,1]);
  assert.deepEqual(playback.lsac.delayFrames,[12,0]);
  assert.equal(input('lsac.trim.0').dataset.modified,undefined);
- // Structural WASAPI edits disable Save & Apply Live while session is running.
+ // Structural WASAPI edits switch primary button to Save for Next Restart while session is running.
  endpointSelect('wasapi.endpointId').value=usbDacId;endpointSelect('wasapi.endpointId').listeners.change();
  assert.equal(input('wasapi.endpointId').value,usbDacId);
- assert.equal(element('saveApply').dataset.structural,'true');
- assert.equal(element('saveApply').disabled,true);
+ assert.equal(element('save').dataset.structural,'true');
+ assert.equal(element('save').dataset.mode,'restart');
+ assert.equal(element('save').disabled,false);
  // Revert endpoint and verify Refresh updates device list without clobbering dirty edits.
  endpointSelect('wasapi.endpointId').value=speakerId;endpointSelect('wasapi.endpointId').listeners.change();
  input('lsac.trim.1').value='0.91';input('lsac.trim.1').listeners.input();
@@ -1365,11 +1416,12 @@ try{
  assert.equal(eqFreqInputs[0].value,'63');
  assert.equal(eqFreqInputs[1].value,'8000');
  assert.equal(eqPreamp().value,'−3.5');
- assert.equal(element('saveApply').dataset.structural,'false','EQ edits are live-reloadable without restart');
- assert.equal(element('saveApply').disabled,false);
+ assert.equal(element('save').dataset.structural,'false','EQ edits are live-reloadable without restart');
+ assert.equal(element('save').dataset.mode,'live');
+ assert.equal(element('save').disabled,false);
  const liveAppliesBeforeEq=liveApplies;
- await element('saveApply').onclick();
- assert.equal(liveApplies,liveAppliesBeforeEq+1,'Save & Apply Live posts EQ via /api/web/dsp/apply');
+ await element('save').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeEq+1,'Apply Live posts EQ via /api/web/dsp/apply');
  assert.equal(playback.outputProcessing.eq.enabled,true);
  assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
  assert.equal(playback.outputProcessing.eq.globalBands.length,1);
@@ -1380,7 +1432,7 @@ try{
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.get('RoomEQ').config.outputProcessing.eq.channelBands.L.length,2);
  eqToggle().listeners.click();
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(playback.outputProcessing.eq.enabled,false);
  element('presetSelect').value='RoomEQ';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
@@ -1393,7 +1445,7 @@ try{
  eqImport().files=[{text:async()=>'Channel: L\nFilter 1: ON PK Fc 200 Hz Gain -4 dB Q 1\nChannel: R\nFilter 2: ON PK Fc 400 Hz Gain 3 dB Q 1\n'}];
  await eqImport().listeners.change();
  assert.equal(element('result').dataset.error,'false');
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(playback.outputProcessing.eq.globalBands.length,1,'Global bands preserved when importing explicit L/R channel scopes');
  assert.deepEqual(playback.outputProcessing.eq.channelBands.L,[{enabled:true,type:'PK',frequencyHz:200,gainDb:-4,q:1}]);
  assert.deepEqual(playback.outputProcessing.eq.channelBands.R,[{enabled:true,type:'PK',frequencyHz:400,gainDb:3,q:1}]);
@@ -1428,7 +1480,7 @@ try{
  const importedNotchQInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='q');
  assert.equal(importedNotchQInputs.length,1,'Imported 1 notch band into Global scope');
  assert.equal(importedNotchQInputs[0].value,'30','Omitted-Q NO filter defaults to Q=30 in UI');
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(playback.outputProcessing.eq.preampDb,-6.5,'Saved EQ preampDb preserves summed -6.5 dB');
  assert.deepEqual(playback.outputProcessing.eq.globalBands,[{enabled:true,type:'NO',frequencyHz:60,gainDb:0,q:30}]);
  const eqBeforePreampOverflow=structuredClone(playback.outputProcessing.eq);
@@ -1471,6 +1523,7 @@ try{
  assert.equal(blankEqFreqInputs[0].value,'63');
  assert.equal(curve(),initialCurve);
  assert.equal(element('dirtyState').dataset.tone,originalTone);
+ eqPreamp().value='-2.5';eqPreamp().listeners.input();
  blankEqFreqInputs[0].value='';blankEqFreqInputs[0].listeners.input();
  eqPreamp().value='';eqPreamp().listeners.input();
  assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Cleared EQ frequency input shows aria-invalid');
@@ -1482,17 +1535,17 @@ try{
  assert.equal(element('result').dataset.error,'true','Save reports validation error for blank EQ numeric fields');
  assert.equal(eqPreamp().attrs['aria-invalid'],'true','Preamp remains aria-invalid after rejected Save');
  assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Band frequency remains aria-invalid after rejected Save');
- await element('saveApply').onclick();
- assert.equal(liveApplies,liveAppliesBeforeBlank,'Save & Apply Live is prevented when EQ numeric fields are blank');
- assert.equal(element('result').dataset.error,'true','Save & Apply Live reports validation error for blank EQ numeric fields');
+ await element('save').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeBlank,'Apply Live is prevented when EQ numeric fields are blank');
+ assert.equal(element('result').dataset.error,'true','Apply Live reports validation error for blank EQ numeric fields');
  assert.equal(playback.outputProcessing.eq.preampDb,-3.5);
  assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,63);
- // Restoring valid numbers clears invalid state and allows Save & Apply Live.
+ // Restoring valid numbers clears invalid state and allows Apply Live.
  eqPreamp().value='-2.0';eqPreamp().listeners.input();
  blankEqFreqInputs[0].value='80';blankEqFreqInputs[0].listeners.input();
  assert.equal(eqPreamp().attrs['aria-invalid'],undefined);
  assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],undefined);
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(liveApplies,liveAppliesBeforeBlank+1,'Save & Apply Live succeeds after restoring valid EQ numbers');
  assert.equal(playback.outputProcessing.eq.preampDb,-2.0);
  assert.equal(playback.outputProcessing.eq.globalBands[0].frequencyHz,80);
@@ -1561,23 +1614,83 @@ try{
   assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
   assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
   assert.equal(input('binaural.mode').value,'hybrid');
-  change('binaural.mode','brir');
+  // Hybrid mode progressive disclosure: room & loudness at top level, expert geometry collapsed, SOFA only under profiles.
+  assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.externalization')&&input('binaural.rt60MidS')&&input('binaural.lfeGainDb'));
+  assert.ok(input('binaural.sofaFile'));
+  assert.equal(input('binaural.brirFile'),undefined);
+  assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
+  assert.equal(input('binaural.crossfeed.feedDb'),undefined);
+  assert.equal(input('binaural.crossfeed.lowpassHz'),undefined);
+  assert.equal(input('binaural.crossfeed.itdUs'),undefined);
+  const geometryDetails=element('fields').querySelector('[data-section="binaural-geometry"]');
+  assert.ok(geometryDetails&&geometryDetails.open===false,'Acoustic geometry inner disclosure starts collapsed in hybrid mode');
+  assert.ok(input('binaural.headRadiusMm')&&input('binaural.maxDirectObjects')&&input('binaural.hoaOrder'));
+  // Validation error on a collapsed geometry field must expand the inner disclosure before focusing.
   const before=saves,liveBefore=liveApplies;
+  const savedRadius=input('binaural.headRadiusMm').value;
+  input('binaural.headRadiusMm').value='not-a-number';
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(geometryDetails.open,true,'Validation failure on collapsed geometry field expands inner disclosure');
+  assert.equal(focusedElement,input('binaural.headRadiusMm'));
+  input('binaural.headRadiusMm').value=savedRadius;
+  // Reset geometry disclosure to collapsed and validate SOFA path in hybrid mode.
+  geometryDetails.open=false;geometryDetails.listeners.toggle?.();
+  change('binaural.sofaFile','//host/share/head.sofa');
+  await element('save').onclick();
+  assert.equal(liveApplies,liveBefore);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
+  change('binaural.sofaFile','D:/head.SOFA');
+  // Switch to crossfeed mode: focus stays on Listening mode, 4 crossfeed fields shown, profiles hidden.
+  const modeBeforeCrossfeed=input('binaural.mode');
+  document.activeElement=modeBeforeCrossfeed;
+  change('binaural.mode','crossfeed');
+  assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to crossfeed');
+  assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.crossfeed.angleDeg')&&input('binaural.crossfeed.feedDb')&&input('binaural.crossfeed.lowpassHz')&&input('binaural.crossfeed.itdUs'));
+  assert.equal(input('binaural.externalization'),undefined);
+  assert.equal(input('binaural.rt60MidS'),undefined);
+  assert.equal(input('binaural.lfeGainDb'),undefined);
+  assert.equal(input('binaural.headRadiusMm'),undefined);
+  assert.equal(input('binaural.sofaFile'),undefined);
+  assert.equal(input('binaural.brirFile'),undefined);
+  assert.equal(element('fields').querySelector('[data-section="profiles"]'),null,'Head and room profiles group is hidden in crossfeed mode');
+  // Edit crossfeed numbers, switch to hybrid and back, and confirm values are retained.
+  input('binaural.crossfeed.angleDeg').value='35';
+  input('binaural.crossfeed.feedDb').value='-6';
+  input('binaural.crossfeed.lowpassHz').value='850';
+  input('binaural.crossfeed.itdUs').value='260';
+  document.activeElement=input('binaural.mode');
+  change('binaural.mode','hybrid');
+  assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to hybrid');
+  assert.equal(input('binaural.sofaFile').value,'D:/head.SOFA');
+  change('binaural.mode','crossfeed');
+  assert.equal(input('binaural.crossfeed.angleDeg').value,'35');
+  assert.equal(input('binaural.crossfeed.feedDb').value,'−6');
+  assert.equal(input('binaural.crossfeed.lowpassHz').value,'850');
+  assert.equal(input('binaural.crossfeed.itdUs').value,'260');
+  element('toJson').onclick();
+  const savedCrossfeed=JSON.parse(element('rawConfig').value).binaural.crossfeed;
+  assert.deepEqual(savedCrossfeed,{angleDeg:35,feedDb:-6,lowpassHz:850,itdUs:260});
+  // Switch to brir mode: only LFE gain and BRIR WAV file shown; crossfeed, synthetic room, geometry, and SOFA hidden.
+  document.activeElement=input('binaural.mode');
+  change('binaural.mode','brir');
+  assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to brir');
+  assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.lfeGainDb')&&input('binaural.brirFile'));
+  assert.equal(input('binaural.externalization'),undefined);
+  assert.equal(input('binaural.rt60MidS'),undefined);
+  assert.equal(input('binaural.headRadiusMm'),undefined);
+  assert.equal(input('binaural.sofaFile'),undefined);
+  assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
   assert.match(element('result').textContent,/four-channel BRIR/);
-  change('binaural.sofaFile','//host/share/head.sofa');
   change('binaural.brirFile','D:/room.sofa');
-  await element('saveApply').onclick();
-  assert.equal(liveApplies,liveBefore);
-  assert.equal(focusedElement,input('binaural.sofaFile'));
-  assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
-  assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
-  change('binaural.sofaFile','D:/head.SOFA');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
+  assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
   assert.match(element('result').textContent,/\.wav/);
   change('binaural.brirFile','D:/room.wav');
   change('renderer','roar');
@@ -1621,6 +1734,7 @@ try{
     assert.equal(checked.sourceChannels,2);
    }
   }
+  input('master').listeners.input();
   for(const [code,field] of [
    ['InvalidBinauralConfig','binaural.headRadiusMm'],
    ['BinauralBrirRequired','binaural.brirFile'],
@@ -1794,24 +1908,24 @@ try{
  assert.equal(element('result').dataset.error,'true');
  assert.equal(combinedDelay.attrs['aria-invalid'],'true','Invalid calibration delay remains aria-invalid when submitted with an invalid EQ field');
  assert.equal(combinedEqFreq.attrs['aria-invalid'],'true','Invalid EQ frequency remains aria-invalid when submitted with an invalid calibration value');
- await element('saveApply').onclick();
- assert.equal(liveApplies,liveAppliesBeforeCombined,'Save & Apply Live is blocked when both a calibration value and an EQ field are invalid');
+ await element('save').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined,'Apply Live is blocked when both a calibration value and an EQ field are invalid');
  assert.equal(combinedDelay.attrs['aria-invalid'],'true');
  assert.equal(combinedEqFreq.attrs['aria-invalid'],'true');
- // Fixing only the calibration value still blocks Save & Apply Live while the EQ field is invalid.
+ // Fixing only the calibration value still blocks Apply Live while the EQ field is invalid.
  combinedDelay.value='2';combinedDelay.listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,liveAppliesBeforeCombined,'Save & Apply Live remains blocked until the invalid EQ field is also fixed');
+ await element('save').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined,'Apply Live remains blocked until the invalid EQ field is also fixed');
  assert.equal(combinedEqFreq.attrs['aria-invalid'],'true');
- // Re-breaking the calibration value and fixing only the EQ field still blocks Save & Apply Live.
+ // Re-breaking the calibration value and fixing only the EQ field still blocks Apply Live.
  combinedDelay.value='1100';combinedDelay.listeners.input();
  combinedEqFreq.value='90';combinedEqFreq.listeners.input();
- await element('saveApply').onclick();
- assert.equal(liveApplies,liveAppliesBeforeCombined,'Save & Apply Live remains blocked until the invalid calibration value is also fixed');
+ await element('save').onclick();
+ assert.equal(liveApplies,liveAppliesBeforeCombined,'Apply Live remains blocked until the invalid calibration value is also fixed');
  assert.equal(combinedDelay.attrs['aria-invalid'],'true');
  // Fixing both persists the converted calibration delay (2 ms -> 96 frames) and updated EQ frequency (90 Hz).
  combinedDelay.value='2';combinedDelay.listeners.input();
- await element('saveApply').onclick();
+ await element('save').onclick();
  assert.equal(liveApplies,liveAppliesBeforeCombined+1,'Save & Apply Live succeeds once both calibration and EQ fields are valid');
  assert.equal(playback.outputProcessing.delayFrames[0],96);
  assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,90);
@@ -2012,15 +2126,15 @@ try{
    assert.equal(gainInput0().value,'24','Dragging to top border (y=16) in ±24 dB mode reaches +24 dB');
    dispatchWindow('pointermove',{clientX:pk24X,clientY:212});
    assert.equal(gainInput0().value,'−24','Dragging to bottom border (y=212) in ±24 dB mode reaches -24 dB');
-   // 6. Dispatching pointercancel mid-drag removes all window listeners and invokes updateActionButtons() (enabling saveApply).
-   element('saveApply').disabled=true;
+   // 6. Dispatching pointercancel mid-drag removes all window listeners and invokes updateActionButtons() (enabling save when dirty).
+   element('save').disabled=true;
    dispatchWindow('pointercancel',{});
    assert.equal(gainInput0().value,'6','Cancelling a drag does not commit its final point');
    assert.equal(winListeners.get('pointermove')?.size??0,0,'pointercancel removes window pointermove listener');
    assert.equal(winListeners.get('pointerup')?.size??0,0,'pointercancel removes window pointerup listener');
    assert.equal(winListeners.get('pointercancel')?.size??0,0,'pointercancel removes window pointercancel listener');
    assert.equal(lSvg.listeners.lostpointercapture,undefined,'pointercancel removes SVG lostpointercapture listener');
-   assert.equal(element('saveApply').disabled,false,'pointercancel triggers updateActionButtons()');
+   assert.equal(element('save').disabled,false,'pointercancel triggers updateActionButtons()');
 
    // 7. Dragging non-gain LP handle updates frequency without changing gainDb, and lostpointercapture cleans up.
    const lpHandle=lSvg.querySelectorAll('.eq-band-handle')[3];
@@ -2870,11 +2984,11 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
   assert.equal(cfg.master,0.64,'Save Only preserved unsaved edit across retry');
   assert.equal(el('result').dataset.error,'false');
 
-  // 2b. POST /api/web/dsp/apply (Save & Apply Live)
+  // 2b. POST /api/web/dsp/apply (Apply Live)
   serverToken='tok-4';
   find('master').value='0.68';find('master').listeners.input();
   const bsBeforeLive=bootstrapCalls,wBeforeLive=writeCalls;
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(bootstrapCalls,bsBeforeLive+1,'Save & Apply Live refreshed token once on 403');
   assert.equal(writeCalls,wBeforeLive+2,'Save & Apply Live retried exact write once');
   assert.equal(cfg.master,0.68,'Save & Apply Live preserved unsaved edit across retry');
@@ -3109,9 +3223,11 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   invLfe.onclick();
   assert.equal(invLfe.attrs['aria-pressed'],'true');
   await el('configForm').listeners.submit({preventDefault(){}});
-  assert.equal(savedPuts.length,1);
+  assert.equal(savedPuts.length,0,'Running-session live-applicable submit delegates to applyLive instead of PUT saveConfig');
+  assert.equal(dspRequests.length,1);
+  assert.notEqual(dspRequests[0].persist,false,'Submit live apply persists calibration changes');
   assert.equal(calCfg.outputProcessing.mute[2],true,'Saved mute[2] is true');
-  assert.equal(centerRow.dataset.modified,undefined,'Save Only clears the unsaved rail even before live apply');
+  assert.equal(centerRow.dataset.modified,undefined,'Submit clears the unsaved rail after live apply');
   assert.equal(calCfg.outputProcessing.trim[2],0.912,'Saved trim[2] is preserved losslessly');
   assert.equal(calCfg.outputProcessing.invert[3],true,'Saved invert[3] is true');
   assert.equal(calCfg.outputProcessing.trim[3],1,'Saved trim[3] remains positive');
@@ -3127,10 +3243,10 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Soloed row marked data-solo=true');
   assert.equal(soloBtn(3).parentElement.parentElement.dataset.modified,undefined,'Session-only solo does not mark a row as unsaved');
   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-soloed row dimmed');
-  assert.equal(dspRequests.length,1);
-  assert.equal(dspRequests[0].persist,false,'Solo uses ephemeral persist:false live reload');
-  assert.equal(dspRequests[0].solo[3],true,'Solo mask marks LFE active');
-  assert.equal(dspRequests[0].solo[0],false,'Solo mask leaves L inactive');
+  assert.equal(dspRequests.length,2);
+  assert.equal(dspRequests[1].persist,false,'Solo uses ephemeral persist:false live reload');
+  assert.equal(dspRequests[1].solo[3],true,'Solo mask marks LFE active');
+  assert.equal(dspRequests[1].solo[0],false,'Solo mask leaves L inactive');
   assert.equal(calRev,revBeforeSolo,'Ephemeral solo does not bump persisted revision');
   assert.deepEqual(calCfg.outputProcessing.mute,[false,false,true,false,false,false,false,false,false,false,false,false],'Ephemeral solo does not overwrite saved mute flags');
 
@@ -3151,9 +3267,9 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden after clearing');
   assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined);
-  assert.equal(dspRequests.length,2);
-  assert.equal(dspRequests[1].persist,false);
-  assert.equal(dspRequests[1].solo,null);
+  assert.equal(dspRequests.length,3);
+  assert.equal(dspRequests[2].persist,false);
+  assert.equal(dspRequests[2].solo,null);
 
   // 5. Rapid toggle/clear before awaiting first request serializes and delivers the final cleared mask.
   let releaseRapidGate;
@@ -3296,7 +3412,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(activeCalCfg.master,1,'Initial confirmed baseline starts at master=1');
   calLiveApplyMode='pending';
   byPath('master').value='-6';byPath('master').listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(el('dirtyState').dataset.tone,'pending','Save & Apply returns pendingLive');
   assert.equal(el('sessionRevision').dataset.state,'pending');
   const pendingMinus6Rev=calPendingRev;
@@ -3337,7 +3453,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   // Pending -3 dB Save & Apply while Solo is active, followed by Clear Solo while pending:
   // Clear Solo defers until -3 dB confirms, then clears without folding the temporary Solo mask into persisted settings or baseline.
   byPath('master').value='-3';byPath('master').listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   const pendingMinus3Rev=calPendingRev;
   assert.equal(el('sessionRevision').dataset.state,'pending');
   const reqsBeforeDeferredClear=dspRequests.length;
@@ -3367,7 +3483,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   // Solo defers while -12 dB is pending; once -12 dB fails, Solo flushes against the prior confirmed -3 dB baseline
   // and never promotes the failed -12 dB revision to activeConfigurationRevision.
   byPath('master').value='-12';byPath('master').listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   const pendingMinus12Rev=calPendingRev;
   assert.equal(el('sessionRevision').dataset.state,'pending');
   assert.notEqual(pendingMinus12Rev,calActiveRev);
@@ -3398,7 +3514,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   // 8e. Edge case 1: While Save & Apply -6 dB is pending, press Solo 3 and Clear (net no-op),
   // ack and poll, then press Solo 4. The equal-mask break must not leave soloSyncPromise stuck.
   byPath('master').value='-6';byPath('master').listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(el('sessionRevision').dataset.state,'pending');
   const reqsBeforeNoopPending=dspRequests.length;
   soloBtn(3).onclick();
@@ -3480,7 +3596,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   const origMuteBeforeConvSolo=structuredClone(calCfg.outputProcessing.mute);
   convEnableEl.listeners.click();
   convGlobalEl.value='C:\\room\\ir_a.wav';convGlobalEl.listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_a.wav','Initial IR A applied live');
   // Engage Solo on channel 0 (L).
   soloBtn(0).onclick();
@@ -3492,7 +3608,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(activeCalCfg.outputProcessing.convolution.globalFile,'C:\\room\\ir_a.wav','Solo preserves active IR A');
   // Swap IR A -> IR B while Solo is active.
   convGlobalEl.value='C:\\room\\ir_b.wav';convGlobalEl.listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(soloBtn(0).attrs['aria-pressed'],'true','Solo stays pressed across IR swap');
   assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Solo mask preserved on ch 0 during IR swap');
   assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Solo mask preserved on ch 2 during IR swap');
@@ -3501,7 +3617,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   // Failed convolution reload during Solo must not change active Solo mask or active IR B.
   nextCalDspReloadError='ConvolutionFileReadFailed';
   convGlobalEl.value='C:\\room\\missing.wav';convGlobalEl.listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(soloBtn(0).attrs['aria-pressed'],'true','Failed IR reload during Solo keeps Solo button active');
   assert.equal(activeCalCfg.outputProcessing.mute[0],false,'Failed IR reload keeps ch 0 soloed in active DSP');
   assert.equal(activeCalCfg.outputProcessing.mute[2],true,'Failed IR reload keeps ch 2 muted in active DSP');
@@ -3758,7 +3874,8 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   let releaseDockLiveGate;
   holdNextDockLiveApply=new Promise(resolve=>{releaseDockLiveGate=resolve;});
   const resultBeforeStaleLive=el('result').textContent;
-  const staleLivePromise=el('saveApply').onclick();
+  find('master').value='-1';find('master').listeners.input();
+  const staleLivePromise=el('save').onclick();
   find('master').value='-6';find('master').listeners.input();
   assert.equal(el('dirtyState').dataset.tone,'dirty','New edit mid-request marks form dirty');
   releaseDockLiveGate();
@@ -3773,25 +3890,31 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   const liveBeforeCmdS=dockLiveApplies;
   await winListeners.keydown({ctrlKey:false,metaKey:true,altKey:false,shiftKey:false,key:'S',preventDefault(){prevented=true;}});
   assert.equal(prevented,true,'Cmd+S calls preventDefault()');
-  assert.equal(dockLiveApplies,liveBeforeCmdS+1,'Cmd+S invokes applyLive when Save & Apply Live is enabled');
+  assert.equal(dockLiveApplies,liveBeforeCmdS+1,'Cmd+S invokes applyLive when Apply Live is enabled');
 
-  // When structural change disables Save & Apply Live, Ctrl+S falls back to Save Only.
+  // When structural change switches primary button to Save for Next Restart, Ctrl+S saves via PUT config/playback.
   find('sampleRate').value='96000';find('sampleRate').listeners.input();find('sampleRate').listeners.change();
-  assert.equal(el('saveApply').disabled,true,'Structural change disables #saveApply');
+  assert.equal(el('save').dataset.mode,'restart','Structural change switches #save to Save for Next Restart');
+  assert.equal(el('save').disabled,false,'Structural change enables #save in Save for Next Restart mode');
   const savesBeforeStructuralCtrlS=dockPlaybackSaves;
   const liveBeforeStructuralCtrlS=dockLiveApplies;
   await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
-  assert.equal(dockLiveApplies,liveBeforeStructuralCtrlS,'Ctrl+S does not invoke applyLive when #saveApply is disabled');
-  assert.equal(dockPlaybackSaves,savesBeforeStructuralCtrlS+1,'Ctrl+S falls back to Save Only when live apply is unavailable');
+  assert.equal(dockLiveApplies,liveBeforeStructuralCtrlS,'Ctrl+S does not invoke applyLive on structural changes');
+  assert.equal(dockPlaybackSaves,savesBeforeStructuralCtrlS+1,'Ctrl+S invokes saveConfig on structural changes');
 
-  // 4. Switching tabs clears stale inline preset/EQ feedback and Ctrl+S saves backend tab.
+  // 4. Switching tabs clears stale inline preset/EQ feedback and Ctrl+S saves backend tab once dirty.
   await el('exportPreset').onclick();
   assert.ok(el('presetFeedback').textContent.length>0,'#presetFeedback populated before tab switch');
   await el('backendTab').onclick();
   assert.equal(el('presetFeedback').textContent,'','Switching to backend tab clears stale #presetFeedback');
+  assert.equal(el('save').disabled,true,'Clean backend tab disables #save');
   const backendSavesBeforeCtrlS=dockBackendSaves;
   await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
-  assert.equal(dockBackendSaves,backendSavesBeforeCtrlS+1,'Ctrl+S saves backend tab via Save Only');
+  assert.equal(dockBackendSaves,backendSavesBeforeCtrlS,'Ctrl+S does nothing on clean backend tab');
+  find('fullTiming').checked=true;find('fullTiming').listeners.change();
+  assert.equal(el('save').disabled,false,'Dirty backend tab enables #save');
+  await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){}});
+  assert.equal(dockBackendSaves,backendSavesBeforeCtrlS+1,'Ctrl+S saves dirty backend tab via Save for Next Restart');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
@@ -4005,7 +4128,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   const trimInput=root.querySelectorAll('[data-path]').find(item=>item.dataset.path==='outputProcessing.trim.4');
   trimInput.value='-3';
   trimInput.listeners.input();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(liveApplyCalls,1,'Save & Apply Live succeeded while test signal active');
   assert.equal('testSignal' in cfg,false,'playback.json must not contain testSignal');
   assert.equal('test_signal' in cfg,false,'playback.json must not contain test_signal');
@@ -4163,7 +4286,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(ch2Row.dataset.soloDimmed,undefined,'Clearing Solo removes data-solo-dimmed');
   calToggleBtn('mute',2).onclick();
   calToggleBtn('invert',2).onclick();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(cfg.outputProcessing.mute[2],true,'Live Mute applied to active config');
   assert.equal(cfg.outputProcessing.invert[2],true,'Live Polarity Invert applied to active config');
   await calCh2Btn.onclick();
@@ -4173,7 +4296,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(calCh2Btn.disabled,false,'Row Stop remains reachable on a muted channel');
   // Unmuting ch 2 while keeping Polarity Invert clears the silence hint; row Stop stops cleanly.
   calToggleBtn('mute',2).onclick();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(findHint().hidden,true,'Inverted unmuted channel hides silence hint');
   await calCh2Btn.onclick();
   assert.equal(findStopBtn().disabled,true,'Row Stop cleanly stops active test signal');
@@ -4185,14 +4308,14 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.ok(bypassCheckbox,'Global DSP bypass checkbox rendered');
   // Mute ch 2 and start testing ch 2 (under bypass=false -> Mute silence hint shown).
   calToggleBtn('mute',2).onclick();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   await calCh2Btn.onclick();
   assert.equal(findHint().hidden,false);
   assert.match(findHint().textContent,/Mute/i,'Muted channel under bypass=false shows Mute silence hint');
   // Enter global DSP bypass mid-tone while host still reports active=true (unconfirmed silence):
   bypassCheckbox.checked=true;
   bypassCheckbox.listeners.change?.();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(cfg.outputProcessing.bypass,true,'Global DSP bypass applied live');
   assert.equal(findHint().hidden,false,'Bypass stopping hint shown while awaiting host confirmation');
   assert.match(findHint().textContent,/Bypass/i,'Hint reflects Global DSP Bypass instead of Mute silence');
@@ -4215,7 +4338,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   bypassCheckbox.checked=false;
   bypassCheckbox.listeners.change?.();
   calToggleBtn('mute',2).onclick();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(cfg.outputProcessing.bypass,false);
   assert.equal(calCh2Btn.disabled,false,'Row Test button re-enables once global DSP bypass is disabled');
   assert.equal(findHint().hidden,true,'Bypass hint clears once global DSP bypass is disabled');
@@ -4228,7 +4351,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   convEnableBtn.listeners.click?.();
   convGlobalInput.value='C:\\IR\\room.wav';
   convGlobalInput.listeners.input?.();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(cfg.outputProcessing.convolution?.enabled,true,'FIR Convolution enabled live');
   assert.equal(cfg.outputProcessing.convolution?.globalFile,'C:\\IR\\room.wav');
 
@@ -4242,7 +4365,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   const eqToggleBtn=root.querySelectorAll('button').find(b=>b.id==='eqEnabledToggle');
   assert.ok(eqToggleBtn,'Parametric EQ enable control present');
   eqToggleBtn.listeners.click?.();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   assert.equal(cfg.outputProcessing.eq?.enabled,true,'EQ applied live while test tone playing');
   assert.equal(findStopBtn().disabled,false,'Toolbar Stop remains reachable after live EQ edit');
   assert.equal(findRowTestBtns()[2].disabled,false,'Row Stop remains reachable after live EQ edit');
@@ -4256,7 +4379,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   bypassInput16.listeners.change?.();
   convGlobal16.value='C:\\IR\\missing.wav';
   convGlobal16.listeners.input?.();
-  await el('saveApply').onclick();
+  await el('save').onclick();
   failDspReloadError=null;
   assert.equal(cfg.outputProcessing.bypass,false,'Failed IR+bypass reload did not commit bypass to active baseline');
   assert.equal(el('result').dataset.error,'true','Failed IR reload surfaced error feedback');
@@ -4321,7 +4444,6 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
   await import(new URL('./configuration.js',import.meta.url).href+`?lossless-safety=${Date.now()}`);
   // 1. Lossy raw number on initial GET enters repairError safe mode.
   assert.equal(el('save').disabled,true,'Save must be disabled in repairError safe mode');
-  assert.equal(el('saveApply').disabled,true,'Save & Apply must be disabled in repairError safe mode');
   assert.equal(el('rawConfig').value,lossy,'Exact raw file preserved for repair');
   assert.equal(el('fullJsonDetails').open,true,'Full JSON disclosure opens automatically for repair');
   assert.match(el('result').textContent,/precision|无损/i);
@@ -4351,16 +4473,19 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
   // 4. Typing an imprecise number into a form input is rejected before PUT.
   const srcInput=el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path==='sourceStream');
   assert.ok(srcInput,'sourceStream field rendered');
-  srcInput.value='1.00000000000000001';
+  srcInput.value='1.00000000000000001';srcInput.listeners.input();
   await el('configForm').listeners.submit({preventDefault(){}});
   assert.equal(putRequests.length,1,'Imprecise form input blocked before PUT');
   assert.match(el('result').textContent,/precision|无损/i);
 
-  // 5. Ordinary lossless raw config pretty-prints and stays saveable.
+  // 5. Ordinary lossless raw config pretty-prints, stays disabled while clean, and enables once edited.
   nextGetReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'ordinary-rev',config:JSON.parse(ordinary),raw:ordinary,validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
   await el('reload').onclick();
-  assert.equal(el('save').disabled,false,'Ordinary lossless config stays saveable');
+  assert.equal(el('save').disabled,true,'Clean ordinary lossless config keeps Save disabled until edited');
   assert.equal(el('rawConfig').value,JSON.stringify(JSON.parse(el('rawConfig').value),null,2),'Valid lossless config renders formatted JSON');
+  const ordinarySrcInput=el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path==='sourceStream');
+  ordinarySrcInput.value='1';ordinarySrcInput.listeners.input();
+  assert.equal(el('save').disabled,false,'Edited ordinary lossless config enables Save');
 
   // 6. Post-save response with lossy raw enters safe mode immediately.
   nextPutReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'post-save-rev',config:JSON.parse(lossy),raw:lossy,validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
@@ -4385,3 +4510,335 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
  }
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
+
+// Dedicated contract test for single context-aware save bar, concurrent save warning, Chinese manual-save restart guidance, and preset overwrite confirmation.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const map=new Map();
+ const el=id=>{if(!map.has(id))map.set(id,new Element());return map.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ let nextTimer=null,tSeq=0;
+ const timers=new Map();
+ const jsonHeaders={get:k=>k.toLowerCase()==='content-type'?'application/json':null};
+ let curRev='rev-42';
+ let activeRev='rev-42';
+ let curSessionState='running';
+ let putCalls=0,dspCalls=0,presetPutCalls=0;
+ let holdNextPut=null;
+ let cfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  sampleRate:48000,bufferFrames:256,clockSync:false,prebufferFrames:512,drainTimeoutMs:200,master:1,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0}}
+ };
+ let backendCfg={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
+ let presetMaster=0.75;
+ const priorConfirm=answerDialog;
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.setTimeout=(fn,delay=0)=>{const tid=++tSeq;timers.set(tid,{fn,delay});nextTimer=()=>{timers.delete(tid);return fn();};return tid;};
+ globalThis.clearTimeout=tid=>{timers.delete(tid);};
+ globalThis.fetch=async(url,options={})=>{
+  const method=(options.method??'GET').toUpperCase();
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'tok-savebar'})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture ASIO',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
+   fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+   backend:{sessionState:curSessionState,config:structuredClone(backendCfg),session:{endpoint:'ep',playback:structuredClone(cfg)}},
+   activeConfigurationRevision:activeRev,pendingConfigurationRevision:null,dspReloadError:null
+  })};
+  if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[{name:'Studio Reference',active:true,valid:true,liveCompatible:true}]})};
+  if(url.includes('/presets/')&&method==='PUT'){
+   presetPutCalls++;
+   const body=JSON.parse(options.body);
+   presetMaster=body.config.master;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name:'Studio Reference',config:body.config})};
+  }
+  if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg),raw:JSON.stringify(cfg),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+  if(url.endsWith('/config/backend')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-1',config:structuredClone(backendCfg),raw:JSON.stringify(backendCfg),validationError:null,validationErrorDetail:null})};
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   dspCalls++;
+   const body=JSON.parse(options.body);
+   cfg=body.config;
+   curRev='rev-live-'+dspCalls;
+   activeRev=curRev;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg),appliedLive:true,pendingLive:false,activeConfigurationRevision:activeRev})};
+  }
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   putCalls++;
+   const body=JSON.parse(options.body);
+   if(holdNextPut){const gate=holdNextPut;holdNextPut=null;await gate;}
+   cfg=body.config;
+   curRev='rev-put-'+putCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg)})};
+  }
+  if(url.endsWith('/config/backend')&&method==='PUT'){
+   putCalls++;
+   const body=JSON.parse(options.body);
+   backendCfg=body.config;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-2',config:structuredClone(backendCfg)})};
+  }
+  throw Error(`Unexpected savebar API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?context-savebar=${Date.now()}`);
+  const byPath=p=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===p);
+
+  // 1. Clean form disables primary save button on both Playback and DSP and Backend defaults.
+  assert.equal(el('save').disabled,true,'Clean Playback and DSP form disables #save');
+  assert.equal(el('save').textContent,'Apply Live');
+  await el('backendTab').onclick();
+  assert.equal(el('save').disabled,true,'Clean Backend defaults form disables #save');
+  assert.equal(el('save').textContent,'Save for Next Restart');
+  await el('playbackTab').onclick();
+  assert.equal(el('save').disabled,true,'Returning to clean Playback and DSP keeps #save disabled');
+
+  // 2. Live DSP edit during running session enables Apply Live and posts via POST dsp/apply.
+  byPath('master').value='-3';byPath('master').listeners.input();
+  assert.equal(el('save').disabled,false,'Dirty live DSP field enables #save');
+  assert.equal(el('save').textContent,'Apply Live');
+  await el('save').onclick();
+  assert.equal(dspCalls,1,'Apply Live invokes POST dsp/apply');
+  assert.equal(el('save').disabled,true,'#save returns to disabled after live apply');
+
+  // 3. Structural edit during running session switches to Save for Next Restart with inline notice and saves via PUT config/playback.
+  byPath('outputLayout').value='5.1';byPath('outputLayout').listeners.change();
+  assert.equal(el('save').disabled,false,'Structural edit enables #save');
+  assert.equal(el('save').textContent,'Save for Next Restart');
+  assert.equal(el('save').attrs.title,undefined,'Structural reason must not rely on hover-only title');
+  assert.equal(el('dirtyState').dataset.tone,'warn');
+  assert.equal(el('dirtyState').textContent,'Structural changes apply on next session restart');
+  await el('save').onclick();
+  assert.equal(putCalls,1,'Save for Next Restart invokes PUT config/playback');
+  assert.equal(el('save').disabled,true,'#save returns to disabled after manual save');
+  assert.equal(el('dirtyState').textContent,'Saved. Restart the session to apply.');
+
+  // 4. Manual save in Chinese displays localized restart instruction equivalent to English.
+  setLanguage('zh');
+  byPath('sampleRate').value='96000';byPath('sampleRate').listeners.input();byPath('sampleRate').listeners.change();
+  assert.equal(el('save').textContent,'保存供下次重启');
+  assert.equal(el('dirtyState').textContent,'结构性变更将在下次重启会话后生效');
+  await el('save').onclick();
+  assert.equal(putCalls,2);
+  assert.equal(el('dirtyState').textContent,'已保存，请重启会话以应用更改。','Chinese manual save instructs user to restart session');
+
+  // 5. Concurrent session/revision change during in-flight saveConfig() displays warning notice and schedules a status poll.
+  setLanguage('en');
+  byPath('sampleRate').value='48000';byPath('sampleRate').listeners.input();byPath('sampleRate').listeners.change();
+  let releasePutGate;
+  holdNextPut=new Promise(resolve=>{releasePutGate=resolve;});
+  const inFlightSave=el('save').onclick();
+  // Background poll observes a different active session revision while PUT is in flight.
+  activeRev='rev-external-99';
+  await nextTimer();
+  timers.clear();
+  releasePutGate();
+  await inFlightSave;
+  assert.equal(timers.size,1,'Concurrent save schedules a status refresh poll');
+  assert.equal(el('dirtyState').dataset.tone,'warn','Concurrent save sets warning tone on #dirtyState');
+  assert.match(el('dirtyState').textContent,/Session state changed while saving/i);
+  assert.equal(el('result').dataset.tone,'warn','Concurrent save sets warning tone on #result');
+  assert.match(el('result').textContent,/Session state or active revision changed while saving/i);
+
+  // 6. Preset Overwrite opens #confirmAction with selected preset name, cancels on dismiss, overwrites on accept.
+  let promptSeen='';
+  answerDialog=text=>{promptSeen=text;return false;};
+  const putsBeforeDismiss=presetPutCalls;
+  await el('overwritePreset').onclick();
+  assert.ok(promptSeen.includes('Studio Reference'),'Overwrite confirmation includes selected preset name');
+  assert.equal(presetPutCalls,putsBeforeDismiss,'Dismissing overwrite dialog cancels PUT presets/<name>');
+  answerDialog=text=>{promptSeen=text;return true;};
+  await el('overwritePreset').onclick();
+  assert.equal(presetPutCalls,putsBeforeDismiss+1,'Accepting overwrite dialog calls PUT presets/<name>');
+
+  // 7. configForm submit aligns with #save / Ctrl+S: respects clean-state disabled guard, settles focused numeric inputs, and delegates to applyLive or saveConfig.
+  activeRev=curRev;
+  await nextTimer();
+  await el('reload').onclick();
+  const putsBeforeSubmit=putCalls,dspBeforeSubmit=dspCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putCalls,putsBeforeSubmit,'Clean form submit does not send PUT');
+  assert.equal(dspCalls,dspBeforeSubmit,'Clean form submit does not send POST dsp/apply');
+  const masterInput=byPath('master');
+  masterInput.value='0.5';masterInput.listeners.input();
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(dspCalls,dspBeforeSubmit+1,'Running-session live-applicable submit delegates to applyLive');
+  assert.equal(putCalls,putsBeforeSubmit,'Running-session live-applicable submit does not bypass applyLive with PUT');
+  const trimInput=byPath('outputProcessing.trim.0');
+  masterInput.value='0.6';masterInput.listeners.input();
+  globalThis.document.activeElement=trimInput;
+  trimInput.listeners.focus();
+  trimInput.value='invalid-num';trimInput.listeners.input();
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(dspCalls,dspBeforeSubmit+1,'Submit settles focused numeric input and aborts on invalid draft');
+  assert.equal(putCalls,putsBeforeSubmit,'Invalid focused numeric draft blocks submit before PUT');
+  delete globalThis.document.activeElement;
+  byPath('outputLayout').value='7.1.4';byPath('outputLayout').listeners.change();
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putCalls,putsBeforeSubmit+1,'Running-session structural submit delegates to saveConfig PUT');
+  assert.equal(dspCalls,dspBeforeSubmit+1,'Running-session structural submit does not invoke applyLive');
+ }finally{
+  answerDialog=priorConfirm;
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS context-aware save bar, inline structural guidance, Chinese restart copy, concurrent save warning, and preset overwrite confirmation');
+
+// Parallel startup GET concurrency (verified deterministically via deferred() gates) and per-route failure semantics.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej;});return {promise,resolve,reject};};
+ const flushTurns=async(turns=20)=>{for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));};
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ const startupRoutes=[
+  '/api/web/bootstrap',
+  '/api/web/drivers',
+  '/api/web/endpoints',
+  '/api/web/config/playback',
+  '/api/web/presets',
+  '/api/web/status',
+ ];
+ const makeStartupReply=(url)=>{
+  if(url==='/api/web/bootstrap')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'parallel-tok',language:'en',control:false,pid:1,ownerPid:0,elevated:false,configs:['playback','backend']})};
+  if(url==='/api/web/drivers')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Parallel ASIO',driver:'asio:{parallel}'}]})};
+  if(url==='/api/web/endpoints')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
+  if(url==='/api/web/config/playback')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'parallel-rev',config:structuredClone(playback),formDefaults,validationError:null,validationErrorDetail:null})};
+  if(url==='/api/web/presets')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[{name:'Studio',revision:'parallel-rev',modifiedMs:1700000000001,active:true,liveCompatible:null,valid:true}],sessionRunning:false,activeRevision:'parallel-rev'})};
+  if(url==='/api/web/status')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
+  throw Error(`Unexpected parallel-startup API ${url}`);
+ };
+ try{
+  // 1. Deterministic deferred()-gate concurrency check for all six startup GET routes.
+  const gates=Object.fromEntries(startupRoutes.map(route=>[route,deferred()]));
+  const parElements=new Map();
+  const parEl=id=>{if(!parElements.has(id))parElements.set(id,new Element());return parElements.get(id);};
+  parEl('configForm').append(parEl('fields'));
+  parEl('savePresetInline').hidden=true;
+  parEl('savePresetAs').setAttribute('aria-expanded','false');
+  let parInFlight=0,parMaxInFlight=0,bootstrapCalls=0;
+  const seenRoutes=new Set();
+  globalThis.document={getElementById:parEl,createElement:tag=>new Element(tag),hidden:false};
+  globalThis.window={addEventListener(){}};
+  globalThis.setTimeout=()=>0;
+  globalThis.clearTimeout=()=>{};
+  globalThis.fetch=async(url)=>{
+   if(url==='/api/web/bootstrap')bootstrapCalls++;
+   seenRoutes.add(url);
+   parInFlight++;
+   parMaxInFlight=Math.max(parMaxInFlight,parInFlight);
+   try{
+    if(url in gates)await gates[url].promise;
+    return makeStartupReply(url);
+   }finally{
+    parInFlight--;
+   }
+  };
+  const importPromise=import(new URL('./configuration.js',import.meta.url).href+`?parallel-startup=${Date.now()}`);
+  try{
+   await flushTurns();
+   assert.equal(seenRoutes.size,6,'bootstrap() requests all six startup GET routes before any resolves');
+   for(const route of startupRoutes)assert.ok(seenRoutes.has(route),`bootstrap() requested ${route}`);
+   assert.equal(parInFlight,6,'bootstrap() holds all six startup GET requests in flight simultaneously');
+   assert.equal(parMaxInFlight,6,'bootstrap() dispatches all six startup GET requests concurrently before awaiting completion');
+   for(const route of startupRoutes)gates[route].resolve();
+   await importPromise;
+  }finally{
+   for(const route of startupRoutes)gates[route].resolve();
+  }
+  assert.equal(parInFlight,0,'bootstrap() settles all six startup GET requests');
+  assert.equal(bootstrapCalls,1,'Initial poll() does not trigger a redundant refreshWriteToken() /bootstrap call');
+  assert.equal(parEl('asioDrivers').children.length,1,'ASIO drivers populated before form render');
+  assert.ok(parEl('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'Playback form rendered');
+  assert.equal(parEl('presetSelect').value,'Studio','Preset bar populated from prefetched presets');
+  assert.notEqual(parEl('statusDot').dataset.state,'offline','Initial status applied cleanly');
+
+  // 2. Per-route startup failure semantics.
+  const runFailureCase=async(tag,failRoute,failResponse)=>{
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   el('savePresetInline').hidden=true;
+   el('savePresetAs').setAttribute('aria-expanded','false');
+   let scheduledPoll=false;
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>{scheduledPoll=true;return 0;};
+   globalThis.clearTimeout=()=>{};
+   globalThis.fetch=async(url)=>{
+    if(url===failRoute)return failResponse();
+    return makeStartupReply(url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?parallel-fail-${tag}-${Date.now()}`);
+   return {el,scheduledPoll};
+  };
+
+  // endpoints failure -> empty fallback without aborting startup.
+  {
+   const {el,scheduledPoll}=await runFailureCase('endpoints','/api/web/endpoints',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'EndpointsUnavailable'})}));
+   assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'endpoints failure does not abort startup');
+   assert.equal(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),false,'endpoints failure does not trigger offline recovery');
+   assert.equal(scheduledPoll,true,'endpoints failure still starts polling');
+  }
+  // presets failure -> updates #presetHint without aborting startup.
+  {
+   const hintUpdates=[];
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   el('savePresetInline').hidden=true;
+   el('savePresetAs').setAttribute('aria-expanded','false');
+   const hintEl=el('presetHint');
+   let hintText='';
+   Object.defineProperty(hintEl,'textContent',{
+    get(){return hintText;},
+    set(v){hintText=String(v);hintUpdates.push({text:hintText,tone:hintEl.dataset.tone});},
+    configurable:true,
+   });
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>0;
+   globalThis.clearTimeout=()=>{};
+   globalThis.fetch=async(url)=>{
+    if(url==='/api/web/presets')return {ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'PresetsReadFailed'})};
+    return makeStartupReply(url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?parallel-fail-presets-${Date.now()}`);
+   assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'presets failure does not abort startup');
+   assert.ok(hintUpdates.some(u=>u.tone==='error'&&/PresetsReadFailed/.test(u.text)),'presets failure reports error in #presetHint');
+  }
+  // status failure (non-offline) -> reports status fetch error without aborting startup.
+  {
+   const {el,scheduledPoll}=await runFailureCase('status','/api/web/status',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'StatusBackendBusy'})}));
+   assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'status failure does not abort startup');
+   assert.match(el('runtime').textContent,/StatusBackendBusy/,'status failure reports error in #runtime');
+   assert.equal(scheduledPoll,true,'status failure still schedules next poll');
+  }
+  // drivers failure -> triggers offline recovery without starting poll.
+  {
+   const {el,scheduledPoll}=await runFailureCase('drivers','/api/web/drivers',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'DriversFailed'})}));
+   assert.equal(el('statusDot').dataset.state,'offline','drivers failure triggers offline status');
+   assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'drivers failure renders offline recovery');
+   assert.equal(scheduledPoll,false,'drivers failure does not schedule polling');
+  }
+  // config/playback failure -> triggers offline recovery without starting poll.
+  {
+   const {el,scheduledPoll}=await runFailureCase('config','/api/web/config/playback',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'ConfigReadFailed'})}));
+   assert.equal(el('statusDot').dataset.state,'offline','config/playback failure triggers offline status');
+   assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'config/playback failure renders offline recovery');
+   assert.equal(scheduledPoll,false,'config/playback failure does not schedule polling');
+  }
+
+  console.log('PASS configuration page parallel startup (6 concurrent GETs verified via deferred gates) and per-route failure semantics');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}

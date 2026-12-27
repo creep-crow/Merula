@@ -68,6 +68,7 @@
     border-bottom: 1px solid var(--border-hairline);
   }
   #fields > fieldset { padding-bottom: var(--section-pad); }
+  #fields > fieldset:has(> .config-subdisclosure) { padding-bottom: 0; }
   #fields > fieldset:first-child, #fields > fieldset:has(> legend + .unit-toolbar) { margin-top: 10px; }
   #fields > fieldset > legend { float: left; width: 100%; }
   #fields > fieldset > legend + * { clear: both; }
@@ -124,14 +125,13 @@
     .config-tabs button { flex: 1; padding-inline: 3px; }
     .shell-actions:has(.config-status) { width: min(100%, 320px); }
     .shell-actions .config-status { width: 100%; }
-    .shell-actions .top-status { display: flex; width: 100%; min-height: var(--ctl-h); padding-inline: 12px; white-space: normal; }
     .shell-actions .session-panel { position: static; width: 100%; max-height: 50dvh; background: none; border: 0; border-block: 1px solid var(--border-hairline); }
     .config-status > summary { justify-content: space-between; }
     .config-status > summary::after { margin-inline-start: auto; }
     .config-fields { grid-template-columns: minmax(0, 1fr); }
     .config-dock { margin-inline: calc(-1 * var(--page-edge)); display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
-    .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.8fr 1fr 1.2fr; gap: 6px; }
-    .config-dock .config-actions-buttons:has([hidden]) { grid-template-columns: 1fr 1fr; }
+    .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.5fr 1fr; gap: 6px; }
+    .config-dock .config-actions-buttons:has([hidden]) { grid-template-columns: 1fr; }
     .config-dock .config-actions-buttons button { padding-inline: 4px; }
     .config-dock .result-bar, .config-dock #dirtyState { justify-content: start; text-align: start; }
   }
@@ -166,7 +166,8 @@
   .inline-feedback[data-tone="live"], #result[data-error="false"] { color: var(--ink-live); }
   #runtime[data-tone="offline"], .field-warning, .runtime-value[data-tone="stale"],
   .session-revision:is([data-state="drift"], [data-state="pending"]),
-  #dirtyState[data-tone="dirty"], .inline-feedback[data-tone="warn"] { color: var(--ink-warning); }
+  #dirtyState:is([data-tone="dirty"], [data-tone="warn"]),
+  #result[data-tone="warn"], .inline-feedback[data-tone="warn"] { color: var(--ink-warning); }
   :is(.config-dock p, .inline-feedback, .field-warning, #endpointInfo, #dirtyState):empty { display: none; }
   #result, #dirtyState { overflow-wrap: anywhere; }
   .session-revision { color: var(--ink-secondary); }
@@ -270,6 +271,30 @@
   }
   .apply-scope { font-family: var(--font-ui); letter-spacing: normal; color: var(--ink-warning); font-size: var(--text-sm); font-weight: 500; margin-left: 10px; }
   [data-live-apply] > :is(summary, legend) .apply-scope { color: var(--ink-live); }
+  .schema-version-meta {
+    font-family: var(--font-ui);
+    letter-spacing: normal;
+    font-size: var(--text-sm);
+    font-weight: 400;
+    color: var(--text-muted);
+    margin-inline-start: 10px;
+  }
+  .config-disclosure > summary .schema-version-meta { margin-inline-start: auto; }
+  .config-disclosure > summary:has(.schema-version-meta:not([hidden]))::after { margin-left: 0; }
+  .config-subdisclosure {
+    margin-top: var(--section-pad);
+    border-top: 1px solid var(--border-hairline);
+  }
+  .config-subdisclosure > summary {
+    padding: 10px var(--section-pad);
+    min-height: max(var(--ctl-h), 38px);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--ink-secondary);
+  }
+  .subdisclosure-body {
+    padding: 4px var(--section-pad) var(--section-pad);
+  }
   .disclosure-body legend { padding-block: 10px; font-size: var(--text-body); }
   .disclosure-body > p { color: var(--ink-secondary); }
   .config-field {
@@ -357,7 +382,7 @@
 @layer overrides {
   @media (forced-colors: active) {
     .config-tabs button[aria-pressed="true"] { border-bottom-color: Highlight; }
-    .config-dock, #confirmAction, .config-disclosure > summary, .config-field[data-protocol] { border-color: ButtonBorder; }
+    .config-dock, #confirmAction, .config-disclosure > summary, .config-subdisclosure, .config-field[data-protocol] { border-color: ButtonBorder; }
     .configuration [aria-invalid="true"] { border-color: Mark; outline: 2px solid Mark; }
     .configuration :focus-visible, .configuration [aria-invalid="true"]:focus-visible {
       outline: 2px solid Highlight;

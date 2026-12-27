@@ -59,6 +59,10 @@ assert.equal(t('config.field.slotDeviceChannel', {slot: 3}, 'en'), 'Output slot 
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'en'), 'C → Channel 2');
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'zh'), 'C → 第 2 路');
 assert.equal(t('config.note.wasapiPeriod', {}, 'en'), 'Range: 128–1920 frames. Default: 480.');
+assert.equal(t('config.binaural.geometryDisclosure', {}, 'en'), 'Acoustic geometry (Head radius, Direct objects, Ambisonic order)');
+assert.equal(t('config.binaural.geometryDisclosure', {}, 'zh'), '声学几何参数（头部半径、直达对象数、Ambisonics 阶数）');
+assert.equal(t('config.meta.schemaVersion', {version: 1}, 'en'), 'Schema v1 · Read-only');
+assert.equal(t('config.meta.schemaVersion', {version: 1}, 'zh'), '架构 v1 · 只读');
 assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'en'), 'Slot 3 / Generation 7');
 assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'zh'), '槽位 3 / 代次 7');
 assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'en'), 'Select FL channel');
@@ -74,6 +78,22 @@ assert.equal(
 assert.equal(
   t('config.result.liveApplied', {}, 'en'),
   'Applied live to the active session.',
+);
+assert.equal(t('config.actions.applyLive', {}, 'en'), 'Apply Live');
+assert.equal(t('config.actions.applyLive', {}, 'zh'), '实时应用');
+assert.equal(t('config.actions.saveNextRestart', {}, 'en'), 'Save for Next Restart');
+assert.equal(t('config.actions.saveNextRestart', {}, 'zh'), '保存供下次重启');
+assert.equal(t('config.dirty.structural', {}, 'en'), 'Structural changes apply on next session restart');
+assert.equal(t('config.dirty.structural', {}, 'zh'), '结构性变更将在下次重启会话后生效');
+assert.equal(t('config.dirty.savedManual', {}, 'en'), 'Saved. Restart the session to apply.');
+assert.equal(t('config.dirty.savedManual', {}, 'zh'), '已保存，请重启会话以应用更改。');
+assert.equal(
+  t('config.preset.confirmOverwrite', {name: 'Studio Reference'}, 'en'),
+  'Overwrite preset "Studio Reference" with the current settings?',
+);
+assert.equal(
+  t('config.preset.confirmOverwrite', {name: 'Studio Reference'}, 'zh'),
+  '是否使用当前配置覆盖预设“Studio Reference”？',
 );
 
 // Route preview separator and whitespace check

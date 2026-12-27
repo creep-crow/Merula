@@ -4,7 +4,7 @@
 #include <mfapi.h>
 #include <mferror.h>
 #include <mmdeviceapi.h>
-#include <wincrypt.h>
+#include <bcrypt.h>
 #include <memory>
 #include "mft_path_guard.h"
 
@@ -26,18 +26,18 @@ static constexpr wchar_t kMftClassKey[] =
 static constexpr wchar_t kMftInprocKey[] =
     L"SOFTWARE\\Classes\\CLSID\\{173E4427-2284-4AF4-8930-CEEF38EF8425}\\InprocServer32";
 
-static bool file_hash(HCRYPTHASH hash, const std::wstring &path) {
+static bool file_hash(BCRYPT_HASH_HANDLE hash, const std::wstring &path) {
   NativeHandle file;
   file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, 0, nullptr);
   if (file.value == INVALID_HANDLE_VALUE)
     return false;
   BYTE bytes[65536];
-  DWORD n;
+  DWORD n = 0;
   do {
     if (!ReadFile(file.value, bytes, sizeof(bytes), &n, nullptr))
       return false;
-    if (n && !CryptHashData(hash, bytes, n, 0))
+    if (n && !BCRYPT_SUCCESS(BCryptHashData(hash, bytes, n, 0)))
       return false;
   } while (n);
   return true;
@@ -119,23 +119,24 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
                                      const wchar_t *const *names, size_t count,
                                      bool enforce_acl,
                                      std::wstring &out_stage_dir) {
-  HCRYPTPROV provider = 0;
-  HCRYPTHASH hash = 0;
-  if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES,
-                            CRYPT_VERIFYCONTEXT))
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+          &alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
     return 21;
-  if (!CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash)) {
-    CryptReleaseContext(provider, 0);
+  if (!BCRYPT_SUCCESS(
+          BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0))) {
+    BCryptCloseAlgorithmProvider(alg, 0);
     return 22;
   }
   bool valid = true;
   for (size_t i = 0; i < count; ++i)
     valid = valid && file_hash(hash, source_dir + L"\\" + names[i]);
-  BYTE digest[32];
-  DWORD size = 32;
-  valid = valid && CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0);
-  CryptDestroyHash(hash);
-  CryptReleaseContext(provider, 0);
+  BYTE digest[32]{};
+  valid = valid && BCRYPT_SUCCESS(BCryptFinishHash(
+                       hash, digest, static_cast<ULONG>(sizeof(digest)), 0));
+  BCryptDestroyHash(hash);
+  BCryptCloseAlgorithmProvider(alg, 0);
   if (!valid)
     return 23;
 
@@ -240,11 +241,11 @@ static int disable_persistent_route() {
 // Called by FSA automatically. Reuses the existing native watch implementation;
 // no script, service, task, decoder shortcut or default-device change.
 static int ensure_films_tv() {
-  std::wstring source, vendor_root, home, state_root;
+  std::wstring source, vendor_root, home, log_root;
   if (!mft_guard::current_exe_dir(source) ||
       !mft_guard::trusted_staging_vendor_root(vendor_root) ||
       !mft_guard::trusted_staging_root(home) ||
-      !mft_guard::user_state_root(state_root))
+      !mft_guard::trusted_log_root(log_root))
     return 20;
 
   const bool enforce_acl = mft_guard::is_process_elevated();
@@ -413,28 +414,18 @@ static int ensure_films_tv() {
           source + L"\\MerulaMftRouteControl.exe", verified_exe))
     return 40;
 
-  // Store writable runtime log in separate user-state directory, not binary dir.
-  if (!CreateDirectoryW(state_root.c_str(), nullptr) &&
-      GetLastError() != ERROR_ALREADY_EXISTS)
-    return 37;
-  if (!mft_guard::is_not_reparse_point(state_root))
-    return 37;
-  const std::wstring log_path = state_root + L"\\route-watch.jsonl";
-  if (GetFileAttributesW(log_path.c_str()) != INVALID_FILE_ATTRIBUTES &&
-      !mft_guard::is_not_reparse_point(log_path))
+  // Store runtime log in an Administrator-protected log directory under
+  // %ProgramData%\Merula\MftRuntime\Logs and validate the opened handle
+  // before passing it to the elevated watcher process.
+  NativeHandle log;
+  if (!mft_guard::open_protected_log_file(home, log_root, L"route-watch.jsonl",
+                                          enforce_acl, log.value))
     return 37;
 
   std::wstring command =
       L"\"" + verified_exe + L"\" watch \"" + verified_config + L"\"";
   STARTUPINFOW startup{sizeof(startup)};
   PROCESS_INFORMATION child{};
-  SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-  NativeHandle log;
-  log.value = CreateFileW(log_path.c_str(), FILE_APPEND_DATA,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
-                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (log.value == INVALID_HANDLE_VALUE)
-    return 37;
   startup.dwFlags |= STARTF_USESTDHANDLES;
   startup.hStdOutput = log.value;
   startup.hStdError = log.value;
