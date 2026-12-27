@@ -139,7 +139,7 @@
     <form id="configForm" novalidate>
       <div id="fields"></div>
       <details id="fullJsonDetails" data-section="json" class="config-disclosure" hidden>
-        <summary data-i18n="config.fullJson.summary">高级：完整 JSON</summary>
+        <summary><span data-i18n="config.fullJson.summary">高级：完整 JSON</span><span id="schemaVersionMeta" class="schema-version-meta" hidden></span></summary>
         <div class="disclosure-body">
           <p data-i18n="config.fullJson.note">保留已暴露字段；未知字段由后端拒绝。应用到表单后再保存。</p>
           <textarea id="rawConfig" spellcheck="false" aria-label="完整 JSON 配置" data-i18n-attr="aria-label:config.fullJson.aria"></textarea>

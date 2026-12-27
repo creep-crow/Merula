@@ -1778,7 +1778,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  if(!spec)input.addEventListener('input',fieldEdited);
  if(!spec)input.addEventListener('change',()=>{
   clearFieldError(input);
-  if(!['outputBackend','renderer','sourcePolicy','channelOrder','outputLayout'].includes(path))return fieldEdited();
+  if(!['outputBackend','renderer','binaural.mode','sourcePolicy','channelOrder','outputLayout'].includes(path))return fieldEdited();
   try{
    let next=collect({preserveInactive:true});
    const backendChanged=path==='outputBackend'&&next.outputBackend!==working.outputBackend;
@@ -2410,17 +2410,56 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  syncOptions();
  return input;
 }
-function render(){
- routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
- if(!working||id!=='playback')updateNavigator(null);
- if(!working)return;
- if(id==='backend'){
-  const body=group(t('config.group.backendDefaults'));
-  field(body,'version',t('config.field.version'),'integer');
-  field(body,'spatialFormat',t('config.field.spatialFormat'),'text',formats,t('config.note.spatialFormat'));
-  field(body,'fullTiming',t('config.field.fullTiming'),'checkbox',null,t('config.note.fullTiming'));
-  updateActionButtons();return;
+ function subdisclosure(parentFieldset,key,title){
+  const details=document.createElement('details');
+  details.className='config-subdisclosure';
+  details.dataset.section=key;
+  details.open=openDisclosures.has(key);
+  details.addEventListener('toggle',()=>{if(details.open)openDisclosures.add(key);else openDisclosures.delete(key);});
+  const summary=document.createElement('summary');
+  summary.textContent=title;
+  details.append(summary);
+  const wrap=document.createElement('div');
+  wrap.className='subdisclosure-body';
+  const body=document.createElement('div');
+  body.className='config-fields';
+  wrap.append(body);
+  details.append(wrap);
+  parentFieldset.append(details);
+  return body;
  }
+ function syncSchemaVersionMeta(){
+  const meta=$('schemaVersionMeta');
+  if(!meta)return;
+  if(working&&working.version!=null){
+   meta.textContent=t('config.meta.schemaVersion',{version:working.version});
+   meta.hidden=false;
+  }else{
+   meta.textContent='';
+   meta.hidden=true;
+  }
+ }
+ function render(){
+  routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
+  syncSchemaVersionMeta();
+  if(!working||id!=='playback')updateNavigator(null);
+  if(!working)return;
+  if(id==='backend'){
+   const body=group(t('config.group.backendDefaults'));
+   if(working.version!=null){
+    const legend=body.parentElement?.querySelector?.('legend');
+    if(legend){
+     const versionMeta=document.createElement('span');
+     versionMeta.className='schema-version-meta';
+     versionMeta.dataset.schemaVersion='true';
+     versionMeta.textContent=t('config.meta.schemaVersion',{version:working.version});
+     legend.append(versionMeta);
+    }
+   }
+   field(body,'spatialFormat',t('config.field.spatialFormat'),'text',formats,t('config.note.spatialFormat'));
+   field(body,'fullTiming',t('config.field.fullTiming'),'checkbox',null,t('config.note.fullTiming'));
+   updateActionButtons();return;
+  }
  const channelLabels=deviceChannels(working);
  const outputPlan=channelLabels.length===2?'2.0':layoutFor(working.outputLayout).id;
 
@@ -2677,6 +2716,7 @@ function render(){
  field(body,'renderer',t('config.field.renderer'),'text',['roar','lira',{value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}],t('config.note.renderer'));
 
  if(working.renderer==='binaural'){
+  const binauralMode=working.binaural?.mode??'hybrid';
   body=group(t('config.binaural.title'),true,$('fields'),'binaural');
   field(body,'binaural.mode',t('config.binaural.mode'),'text',[
    {value:'crossfeed',label:t('config.binaural.crossfeed')},
@@ -2684,19 +2724,26 @@ function render(){
    {value:'brir',label:t('config.binaural.brir')}
   ],t('config.binaural.note'));
   field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
-  field(body,'binaural.externalization',t('config.binaural.depth'));
-  field(body,'binaural.headRadiusMm',t('config.binaural.radius'));
-  field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
-  field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
-  field(body,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
-  field(body,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
-  field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
-  field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
-  field(body,'binaural.crossfeed.lowpassHz',t('config.binaural.lowpass'));
-  field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
-  body=group(t('config.binaural.profiles'),false,$('fields'),'profiles');
-  field(body,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
-  field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+  if(binauralMode==='crossfeed'){
+   field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
+   field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
+   field(body,'binaural.crossfeed.lowpassHz',t('config.binaural.lowpass'));
+   field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
+  }else if(binauralMode==='brir'){
+   field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+   body=group(t('config.binaural.profiles'),false,$('fields'),'profiles');
+   field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+  }else{
+   field(body,'binaural.externalization',t('config.binaural.depth'));
+   field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
+   field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+   const geometryBody=subdisclosure(body.parentElement,'binaural-geometry',t('config.binaural.geometryDisclosure'));
+   field(geometryBody,'binaural.headRadiusMm',t('config.binaural.radius'));
+   field(geometryBody,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
+   field(geometryBody,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
+   body=group(t('config.binaural.profiles'),false,$('fields'),'profiles');
+   field(body,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
+  }
  }else{
 
  body=group(t('config.group.speakerLayout'),false,$('fields'),'layout');
