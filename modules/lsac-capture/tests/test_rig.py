@@ -1,6 +1,7 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import io
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch, Mock
@@ -65,6 +66,7 @@ class RigTests(unittest.TestCase):
         self.assertFalse(streams_ready(counts, devices, {b: 10}, 10.1, [a, b]))
         self.assertFalse(streams_ready(counts, devices, {a: 10}, 10.1, [b]))
 
+    @unittest.skipUnless(os.name == "nt", "Windows mutex ownership test")
     def test_mutex_rejects_second_owner_and_releases_partial_acquisition(self):
         api = Mock()
         api.CreateMutexW.side_effect = [101, 102]

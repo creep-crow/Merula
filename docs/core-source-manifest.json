@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2189,
-      "sha256": "698add6f612fda8d3177642a5d165fa9a52299d45582f5a84ac9c2a7fbebf37a"
+      "bytes": 4221,
+      "sha256": "5a551fd353983748d69d1fae668cd8273ad509f14585303c705f3a4a15786092"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 13567,
-      "sha256": "b2e9e9617ed2550adac3b33307ec275fc486cc56c37bba350bcafffcc7a99631"
+      "bytes": 14454,
+      "sha256": "02ee5042ac4da0500b51d0d0407eec4e66fc8afb288c856ba7e1f569ae402822"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "ed190b3f3d5602ab0e3695f1c7eae29ed75695b5cfdb4a457da36bead99aa865",
+      "sha256": "a82ffc748c2c7c2de0ebfc633b80902cc66a7b796f7cf5a61176de6a5a5f3a06",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3598,7 +3598,7 @@
       "path": "modules/lsac-capture/tests/test_rig.py",
       "sourcePath": "modules/lsac-capture/tests/test_rig.py",
       "sourceSha256": "e5ff977900e97f2dc5c09a039da2274b18d77579964b7df1677c09903a0b36ce",
-      "sha256": "1d7dad5f1ab92f31ebc30ee714c476763c928a9b3063fd6c9be28b91f3d6737a"
+      "sha256": "34c73659f38553315c98b70ed4a793552ea2068f44d4ebac936ddc62be4507d2"
     },
     {
       "path": "modules/lsac-capture/tests/test_scan_analysis.py",
