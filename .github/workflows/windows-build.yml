@@ -123,6 +123,7 @@ jobs:
             build/freesurround-mature480/*.dll
             build/audio-backends/wasapi-exclusive-v1/*.dll
             build/backend-relocation-20261022/asio/*.dll
+            build/backend-relocation-20261022/lira/*.dll
           if-no-files-found: error
           retention-days: 1
       - name: Preserve logs
