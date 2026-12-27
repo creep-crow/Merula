@@ -37,7 +37,7 @@ def describe(exe):
         {"entry": [ENTRY], "vtable": [VT_OBJECT], "candidate": [VT_CONTAINED]},
     )
     if addresses["missing"]:
-        raise layout.LayoutError("missing symbols: %s" % addresses["missing"])
+        raise layout.LayoutError(f"missing symbols: {addresses['missing']}")
     prologue = resolve.prologue_of(pe, addresses["entryRva"])
     return {
         "file": os.path.basename(os.path.dirname(exe)) or exe,
@@ -58,32 +58,22 @@ def main(argv=None):
         try:
             rows.append(describe(exe))
         except Exception as exc:  # noqa: BLE001
-            print("FAIL %s: %s" % (exe, exc))
+            print(f"FAIL {exe}: {exc}")
             failures += 1
     if not rows:
         return 1
-    print(
-        "%-22s %-34s %-9s %-34s %s" % ("image", "rsds", "entry", "prologue", "vtables")
-    )
+    print(f"{'image':<22} {'rsds':<34} {'entry':<9} {'prologue':<34} vtables")
     groups = {}
     for row in rows:
+        vtables = " ".join(f"0x{v:X}" for v in row["vtables"])
         print(
-            "%-22s %-34s 0x%-7X %-34s %s"
-            % (
-                row["file"][:22],
-                row["key"],
-                row["entry"],
-                row["prologue"],
-                " ".join("0x%X" % v for v in row["vtables"]),
-            )
+            f"{row['file'][:22]:<22} {row['key']:<34} 0x{row['entry']:<7X} {row['prologue']:<34} {vtables}"
         )
         groups.setdefault(row["prologue"], []).append(row["file"])
-    print("\nprologue groups: %d" % len(groups))
+    print(f"\nprologue groups: {len(groups)}")
     for prologue, files in groups.items():
-        print(
-            "  %s -> %s%s"
-            % (prologue, ", ".join(files), "  (shared)" if len(files) > 1 else "")
-        )
+        shared = "  (shared)" if len(files) > 1 else ""
+        print(f"  {prologue} -> {', '.join(files)}{shared}")
     return 1 if failures else 0
 
 

@@ -26,8 +26,8 @@ python -m pip install ruff==0.17.6 pre-commit==4.7.0 jsonschema==4.26.0
 pre-commit install
 ```
 
-Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, and source
-manifest verification):
+Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, JavaScript
+syntax via `js-syntax-check`, and source manifest verification):
 
 ```bash
 pre-commit run --all-files
@@ -44,22 +44,15 @@ pre-commit run --hook-stage manual --all-files
 
 Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
 push and manual dispatch of `.github/workflows/windows-release.yml` via
-`workflow_call`—runs these strict check-only commands on `ubuntu-latest`:
+`workflow_call`—runs these strict check-only commands on `ubuntu-latest`
+(`pre-commit run --all-files` executes Ruff lint/format, Markdown encoding,
+`js-syntax-check` via `node --check`, and `Verify-Candidate.py` last):
 
 ```bash
-ruff check tools modules
-ruff format --check tools modules
-while IFS= read -r -d '' file; do
-  case "$file" in
-    modules/inferno-windows/*|modules/media-foundation/decoder/vendor/*|modules/audio-backends/third_party/*|modules/freesurround/vendor/*) continue ;;
-  esac
-  node --check "$file"
-done < <(git ls-files -z '*.js' '*.mjs')
-python tools/Check-MarkdownEncoding.py .
 python -m unittest discover -s tools/ci -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v
+actionlint .github/workflows/*.yml
 pre-commit run --all-files
-python tools/ci/Verify-Candidate.py
 ```
 
 To auto-format first-party Python files locally before committing:
