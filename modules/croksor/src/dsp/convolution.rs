@@ -637,6 +637,209 @@ pub fn load_wav_file(path: &Path) -> Result<WavImpulse, ConvolutionError> {
     parse_wav_bytes(&bytes)
 }
 
+fn validate_impulse(ir: &[f32], gain_linear: f64) -> Result<(), ConvolutionError> {
+    if ir.is_empty() || ir.len() > MAX_CONVOLUTION_TAPS {
+        return Err(ConvolutionError::new(
+            ERR_INVALID_TAP_COUNT,
+            format!(
+                "Impulse length {} taps out of range (1..={MAX_CONVOLUTION_TAPS})",
+                ir.len()
+            ),
+        ));
+    }
+    let mut l1 = 0.0_f64;
+    for &s in ir {
+        if !s.is_finite() {
+            return Err(ConvolutionError::new(
+                ERR_NON_FINITE_SAMPLE,
+                "Non-finite impulse response sample",
+            ));
+        }
+        l1 += (s as f64 * gain_linear).abs();
+    }
+    if !l1.is_finite() || l1 > MAX_CONVOLUTION_L1_NORM {
+        return Err(ConvolutionError::new(
+            ERR_EXCESSIVE_GAIN,
+            format!(
+                "Impulse response L1 gain norm {l1:.3} exceeds safety bound {MAX_CONVOLUTION_L1_NORM}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct SpectrumSet<'a> {
+    spectra: &'a [SplitSpectrum],
+    nyq: &'a [f32],
+}
+
+impl<'a> SpectrumSet<'a> {
+    #[inline]
+    fn new(spectra: &'a [SplitSpectrum], nyq: &'a [f32]) -> Self {
+        debug_assert_eq!(spectra.len(), nyq.len());
+        Self { spectra, nyq }
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        self.spectra.len()
+    }
+}
+
+struct AccumTarget<'a> {
+    spec: &'a mut SplitSpectrum,
+    nyq: &'a mut f32,
+}
+
+#[inline]
+fn accumulate_single_path(
+    accum: &mut AccumTarget<'_>,
+    fdl: SpectrumSet<'_>,
+    part: SpectrumSet<'_>,
+    mut slot: usize,
+    mut p: usize,
+    use_avx2: bool,
+) {
+    let fdl_len = fdl.len();
+    let num_parts = part.len();
+    debug_assert!(num_parts <= fdl_len);
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        while p + 1 < num_parts {
+            let slot0 = slot;
+            let slot1 = if slot0 == 0 { fdl_len - 1 } else { slot0 - 1 };
+            *accum.nyq += fdl.nyq[slot0] * part.nyq[p] + fdl.nyq[slot1] * part.nyq[p + 1];
+            // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+            unsafe {
+                fdl_mac_two_avx2_fma(
+                    accum.spec,
+                    &fdl.spectra[slot0],
+                    &part.spectra[p],
+                    &fdl.spectra[slot1],
+                    &part.spectra[p + 1],
+                );
+            }
+            slot = if slot1 == 0 { fdl_len - 1 } else { slot1 - 1 };
+            p += 2;
+        }
+        if p < num_parts {
+            *accum.nyq += fdl.nyq[slot] * part.nyq[p];
+            // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+            unsafe {
+                fdl_mac_one_avx2_fma(accum.spec, &fdl.spectra[slot], &part.spectra[p]);
+            }
+        }
+        return;
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+
+    while p < num_parts {
+        *accum.nyq += fdl.nyq[slot] * part.nyq[p];
+        fdl_mac_one_scalar(accum.spec, &fdl.spectra[slot], &part.spectra[p]);
+        slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
+        p += 1;
+    }
+}
+
+/// Accumulates one shared input FDL into both left and right ear output spectra,
+/// keeping each FDL partition pair hot in L1 cache across both ear filter sets.
+#[inline]
+fn accumulate_input_to_stereo_outputs(
+    accum_l: &mut AccumTarget<'_>,
+    accum_r: &mut AccumTarget<'_>,
+    fdl: SpectrumSet<'_>,
+    part_l: SpectrumSet<'_>,
+    part_r: SpectrumSet<'_>,
+    cur_slot: usize,
+    use_avx2: bool,
+) {
+    let fdl_len = fdl.len();
+    let shared_parts = part_l.len().min(part_r.len());
+    let mut slot = cur_slot;
+    let mut p = 0usize;
+
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        while p + 1 < shared_parts {
+            let slot0 = slot;
+            let slot1 = if slot0 == 0 { fdl_len - 1 } else { slot0 - 1 };
+            let f0 = &fdl.spectra[slot0];
+            let f1 = &fdl.spectra[slot1];
+            let nyq0 = fdl.nyq[slot0];
+            let nyq1 = fdl.nyq[slot1];
+            *accum_l.nyq += nyq0 * part_l.nyq[p] + nyq1 * part_l.nyq[p + 1];
+            *accum_r.nyq += nyq0 * part_r.nyq[p] + nyq1 * part_r.nyq[p + 1];
+            // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+            unsafe {
+                fdl_mac_two_avx2_fma(
+                    accum_l.spec,
+                    f0,
+                    &part_l.spectra[p],
+                    f1,
+                    &part_l.spectra[p + 1],
+                );
+                fdl_mac_two_avx2_fma(
+                    accum_r.spec,
+                    f0,
+                    &part_r.spectra[p],
+                    f1,
+                    &part_r.spectra[p + 1],
+                );
+            }
+            slot = if slot1 == 0 { fdl_len - 1 } else { slot1 - 1 };
+            p += 2;
+        }
+        if p < shared_parts {
+            let f0 = &fdl.spectra[slot];
+            let nyq0 = fdl.nyq[slot];
+            *accum_l.nyq += nyq0 * part_l.nyq[p];
+            *accum_r.nyq += nyq0 * part_r.nyq[p];
+            // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+            unsafe {
+                fdl_mac_one_avx2_fma(accum_l.spec, f0, &part_l.spectra[p]);
+                fdl_mac_one_avx2_fma(accum_r.spec, f0, &part_r.spectra[p]);
+            }
+            slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
+        }
+    } else {
+        while p < shared_parts {
+            let f0 = &fdl.spectra[slot];
+            let nyq0 = fdl.nyq[slot];
+            *accum_l.nyq += nyq0 * part_l.nyq[p];
+            *accum_r.nyq += nyq0 * part_r.nyq[p];
+            fdl_mac_one_scalar(accum_l.spec, f0, &part_l.spectra[p]);
+            fdl_mac_one_scalar(accum_r.spec, f0, &part_r.spectra[p]);
+            slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
+            p += 1;
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = use_avx2;
+        while p < shared_parts {
+            let f0 = &fdl.spectra[slot];
+            let nyq0 = fdl.nyq[slot];
+            *accum_l.nyq += nyq0 * part_l.nyq[p];
+            *accum_r.nyq += nyq0 * part_r.nyq[p];
+            fdl_mac_one_scalar(accum_l.spec, f0, &part_l.spectra[p]);
+            fdl_mac_one_scalar(accum_r.spec, f0, &part_r.spectra[p]);
+            slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
+            p += 1;
+        }
+    }
+
+    if part_l.len() > shared_parts {
+        accumulate_single_path(accum_l, fdl, part_l, slot, shared_parts, use_avx2);
+    } else if part_r.len() > shared_parts {
+        accumulate_single_path(accum_r, fdl, part_r, slot, shared_parts, use_avx2);
+    }
+}
+
 /// Per-channel zero-latency partitioned FFT convolver state.
 struct ChannelConvolver {
     active: bool,
@@ -698,33 +901,7 @@ impl ChannelConvolver {
         fft_buf: &mut [Complex32; PART_SIZE],
         scratch: &mut [Complex32],
     ) -> Result<Self, ConvolutionError> {
-        if ir.is_empty() || ir.len() > MAX_CONVOLUTION_TAPS {
-            return Err(ConvolutionError::new(
-                ERR_INVALID_TAP_COUNT,
-                format!(
-                    "Impulse length {} taps out of range (1..={MAX_CONVOLUTION_TAPS})",
-                    ir.len()
-                ),
-            ));
-        }
-        let mut l1 = 0.0_f64;
-        for &s in ir {
-            if !s.is_finite() {
-                return Err(ConvolutionError::new(
-                    ERR_NON_FINITE_SAMPLE,
-                    "Non-finite impulse response sample",
-                ));
-            }
-            l1 += (s as f64 * gain_linear).abs();
-        }
-        if !l1.is_finite() || l1 > MAX_CONVOLUTION_L1_NORM {
-            return Err(ConvolutionError::new(
-                ERR_EXCESSIVE_GAIN,
-                format!(
-                    "Impulse response L1 gain norm {l1:.3} exceeds safety bound {MAX_CONVOLUTION_L1_NORM}"
-                ),
-            ));
-        }
+        validate_impulse(ir, gain_linear)?;
 
         let taps = ir.len();
         let head_len = taps.min(PART_SIZE);
@@ -1313,6 +1490,423 @@ impl ConvolverBank {
     #[cfg(test)]
     fn set_use_avx2(&mut self, enabled: bool) {
         self.use_avx2 = enabled;
+    }
+
+    #[cfg(test)]
+    fn total_fdl_bytes(&self) -> usize {
+        self.channels
+            .iter()
+            .map(|ch| {
+                ch.fdl.len() * std::mem::size_of::<SplitSpectrum>()
+                    + ch.fdl_nyq.len() * std::mem::size_of::<f32>()
+            })
+            .sum()
+    }
+}
+
+/// Dedicated 2-input, 2-output zero-latency UPOLS matrix convolver for measured
+/// stereo BRIR sets (`[LL, LR, RL, RR]`).
+///
+/// Shares two input time-domain head rings and two input FDLs (L and R),
+/// accumulates `Y_L = X_L * H_LL + X_R * H_RL` and `Y_R = X_L * H_LR + X_R * H_RR`
+/// in the frequency domain, and executes 2 forward + 2 inverse 512-point real FFTs
+/// per 256-frame partition boundary.
+pub struct StereoMatrixConvolver {
+    max_taps: usize,
+    /// Reversed direct time-domain head taps for `[LL, LR, RL, RR]`.
+    head_taps_rev: [[f32; PART_SIZE]; 4],
+    head_len: [usize; 4],
+    /// Mirrored circular time-domain input history for L and R inputs.
+    head_ring_l: [f32; PART_SIZE * 2],
+    head_ring_r: [f32; PART_SIZE * 2],
+    head_pos: usize,
+    /// Maximum number of FFT tail partitions across all 4 matrix paths.
+    num_fft_parts: usize,
+    /// Precomputed filter partition spectra `[H_LL, H_LR, H_RL, H_RR]`.
+    part_spectra: [Vec<SplitSpectrum>; 4],
+    part_nyq: [Vec<f32>; 4],
+    /// Shared input FDLs for L and R (`num_fft_parts` slots each).
+    fdl_l: Vec<SplitSpectrum>,
+    fdl_nyq_l: Vec<f32>,
+    fdl_r: Vec<SplitSpectrum>,
+    fdl_nyq_r: Vec<f32>,
+    fdl_pos: usize,
+    /// Previous and current `PART_SIZE` input blocks for overlap-save FFT.
+    prev_block_l: [f32; PART_SIZE],
+    curr_block_l: [f32; PART_SIZE],
+    prev_block_r: [f32; PART_SIZE],
+    curr_block_r: [f32; PART_SIZE],
+    /// Shared aligned partition boundary counter for both L and R inputs.
+    block_pos: usize,
+    /// Pre-computed tail contributions for L and R ears for the current block.
+    fft_tail_out_l: [f32; PART_SIZE],
+    fft_tail_out_r: [f32; PART_SIZE],
+    real_fft: RealFft512,
+    fft_buf: Box<[Complex32; PART_SIZE]>,
+    accum_l: Box<SplitSpectrum>,
+    accum_r: Box<SplitSpectrum>,
+    scratch: Vec<Complex32>,
+    use_avx2: bool,
+    #[cfg(test)]
+    fft_exec_count: u64,
+}
+
+impl StereoMatrixConvolver {
+    /// Builds a 2x2 MIMO zero-latency UPOLS convolver from four impulse slices
+    /// ordered `[LL, LR, RL, RR]` on the control thread.
+    pub fn from_impulses(impulses: [&[f32]; 4], gain_db: f64) -> Result<Self, ConvolutionError> {
+        if !gain_db.is_finite()
+            || !(MIN_CONVOLUTION_GAIN_DB..=MAX_CONVOLUTION_GAIN_DB).contains(&gain_db)
+        {
+            return Err(ConvolutionError::new(
+                ERR_INVALID_ARG,
+                format!(
+                    "Convolution gain {gain_db} dB out of range ({MIN_CONVOLUTION_GAIN_DB}..={MAX_CONVOLUTION_GAIN_DB})"
+                ),
+            ));
+        }
+        let gain_linear = 10.0_f64.powf(gain_db / 20.0);
+        for ir in impulses {
+            validate_impulse(ir, gain_linear)?;
+        }
+
+        let (real_fft, scratch_len) = RealFft512::new();
+        let mut fft_buf = Box::new([Complex32::default(); PART_SIZE]);
+        let mut scratch = vec![Complex32::default(); scratch_len];
+
+        let mut max_taps = 0usize;
+        let mut head_taps_rev = [[0.0_f32; PART_SIZE]; 4];
+        let mut head_len = [0usize; 4];
+        let mut part_spectra: [Vec<SplitSpectrum>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut part_nyq: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
+        let zeros = [0.0_f32; PART_SIZE];
+        let mut part_time = [0.0_f32; PART_SIZE];
+
+        for (idx, ir) in impulses.into_iter().enumerate() {
+            let taps = ir.len();
+            max_taps = max_taps.max(taps);
+
+            let hlen = taps.min(PART_SIZE);
+            head_len[idx] = hlen;
+            for (k, &src) in ir[..hlen].iter().enumerate() {
+                head_taps_rev[idx][hlen - 1 - k] = (src as f64 * gain_linear) as f32;
+            }
+
+            let tail_taps = taps.saturating_sub(PART_SIZE);
+            let path_parts = tail_taps.div_ceil(PART_SIZE);
+            let mut spectra = vec![SplitSpectrum::default(); path_parts];
+            let mut nyq = vec![0.0_f32; path_parts];
+            for p in 0..path_parts {
+                part_time.fill(0.0);
+                let start = (p + 1) * PART_SIZE;
+                let end = (start + PART_SIZE).min(taps);
+                for (i, &src) in ir[start..end].iter().enumerate() {
+                    part_time[i] = (src as f64 * gain_linear) as f32;
+                }
+                nyq[p] = real_fft.forward(
+                    &part_time,
+                    &zeros,
+                    &mut fft_buf,
+                    &mut scratch,
+                    &mut spectra[p],
+                );
+            }
+            part_spectra[idx] = spectra;
+            part_nyq[idx] = nyq;
+        }
+
+        let num_fft_parts = max_taps.saturating_sub(PART_SIZE).div_ceil(PART_SIZE);
+
+        Ok(Self {
+            max_taps,
+            head_taps_rev,
+            head_len,
+            head_ring_l: [0.0; PART_SIZE * 2],
+            head_ring_r: [0.0; PART_SIZE * 2],
+            head_pos: 0,
+            num_fft_parts,
+            part_spectra,
+            part_nyq,
+            fdl_l: vec![SplitSpectrum::default(); num_fft_parts],
+            fdl_nyq_l: vec![0.0; num_fft_parts],
+            fdl_r: vec![SplitSpectrum::default(); num_fft_parts],
+            fdl_nyq_r: vec![0.0; num_fft_parts],
+            fdl_pos: 0,
+            prev_block_l: [0.0; PART_SIZE],
+            curr_block_l: [0.0; PART_SIZE],
+            prev_block_r: [0.0; PART_SIZE],
+            curr_block_r: [0.0; PART_SIZE],
+            block_pos: 0,
+            fft_tail_out_l: [0.0; PART_SIZE],
+            fft_tail_out_r: [0.0; PART_SIZE],
+            real_fft,
+            fft_buf,
+            accum_l: Box::new(SplitSpectrum::default()),
+            accum_r: Box::new(SplitSpectrum::default()),
+            scratch,
+            use_avx2: crate::has_avx2_fma(),
+            #[cfg(test)]
+            fft_exec_count: 0,
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub fn max_taps(&self) -> usize {
+        self.max_taps
+    }
+
+    #[inline]
+    pub fn tail_frames(&self) -> u32 {
+        if self.max_taps > 1 {
+            (self.max_taps - 1) as u32
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.head_ring_l.fill(0.0);
+        self.head_ring_r.fill(0.0);
+        self.head_pos = 0;
+        self.fdl_l.fill(SplitSpectrum::default());
+        self.fdl_nyq_l.fill(0.0);
+        self.fdl_r.fill(SplitSpectrum::default());
+        self.fdl_nyq_r.fill(0.0);
+        self.fdl_pos = 0;
+        self.prev_block_l.fill(0.0);
+        self.curr_block_l.fill(0.0);
+        self.prev_block_r.fill(0.0);
+        self.curr_block_r.fill(0.0);
+        self.block_pos = 0;
+        self.fft_tail_out_l.fill(0.0);
+        self.fft_tail_out_r.fill(0.0);
+    }
+
+    /// Processes an arbitrary-length slice of stereo `[L, R]` frames in place with
+    /// zero heap allocations, zero deallocations, zero file I/O, and zero locks.
+    #[inline]
+    pub fn process_stereo(&mut self, stereo: &mut [[f32; 2]]) {
+        let [len_ll, len_lr, len_rl, len_rr] = self.head_len;
+        let use_avx2 = self.use_avx2;
+        let mut pos = self.head_pos;
+
+        if self.num_fft_parts == 0 {
+            for [l, r] in stereo {
+                let in_l = *l;
+                let in_r = *r;
+                self.head_ring_l[pos] = in_l;
+                self.head_ring_l[pos + PART_SIZE] = in_l;
+                self.head_ring_r[pos] = in_r;
+                self.head_ring_r[pos + PART_SIZE] = in_r;
+
+                let base = pos + PART_SIZE + 1;
+                let start_ll = base - len_ll;
+                let start_lr = base - len_lr;
+                let start_rl = base - len_rl;
+                let start_rr = base - len_rr;
+
+                let ll = dot_product(
+                    &self.head_ring_l[start_ll..start_ll + len_ll],
+                    &self.head_taps_rev[0][..len_ll],
+                    use_avx2,
+                );
+                let lr = dot_product(
+                    &self.head_ring_l[start_lr..start_lr + len_lr],
+                    &self.head_taps_rev[1][..len_lr],
+                    use_avx2,
+                );
+                let rl = dot_product(
+                    &self.head_ring_r[start_rl..start_rl + len_rl],
+                    &self.head_taps_rev[2][..len_rl],
+                    use_avx2,
+                );
+                let rr = dot_product(
+                    &self.head_ring_r[start_rr..start_rr + len_rr],
+                    &self.head_taps_rev[3][..len_rr],
+                    use_avx2,
+                );
+
+                *l = ll + rl;
+                *r = lr + rr;
+                pos = (pos + 1) & (PART_SIZE - 1);
+            }
+            self.head_pos = pos;
+            return;
+        }
+
+        for [l, r] in stereo {
+            let in_l = *l;
+            let in_r = *r;
+            self.head_ring_l[pos] = in_l;
+            self.head_ring_l[pos + PART_SIZE] = in_l;
+            self.head_ring_r[pos] = in_r;
+            self.head_ring_r[pos + PART_SIZE] = in_r;
+
+            let base = pos + PART_SIZE + 1;
+            let start_ll = base - len_ll;
+            let start_lr = base - len_lr;
+            let start_rl = base - len_rl;
+            let start_rr = base - len_rr;
+
+            let ll = dot_product(
+                &self.head_ring_l[start_ll..start_ll + len_ll],
+                &self.head_taps_rev[0][..len_ll],
+                use_avx2,
+            );
+            let lr = dot_product(
+                &self.head_ring_l[start_lr..start_lr + len_lr],
+                &self.head_taps_rev[1][..len_lr],
+                use_avx2,
+            );
+            let rl = dot_product(
+                &self.head_ring_r[start_rl..start_rl + len_rl],
+                &self.head_taps_rev[2][..len_rl],
+                use_avx2,
+            );
+            let rr = dot_product(
+                &self.head_ring_r[start_rr..start_rr + len_rr],
+                &self.head_taps_rev[3][..len_rr],
+                use_avx2,
+            );
+
+            pos = (pos + 1) & (PART_SIZE - 1);
+
+            let bp = self.block_pos;
+            *l = (ll + rl) + self.fft_tail_out_l[bp];
+            *r = (lr + rr) + self.fft_tail_out_r[bp];
+
+            self.curr_block_l[bp] = in_l;
+            self.curr_block_r[bp] = in_r;
+            self.block_pos = bp + 1;
+
+            if self.block_pos == PART_SIZE {
+                self.block_pos = 0;
+                self.advance_fft_block();
+            }
+        }
+        self.head_pos = pos;
+    }
+
+    #[inline(never)]
+    fn advance_fft_block(&mut self) {
+        let cur_slot = self.fdl_pos;
+
+        // 1. Two forward 512-point real FFTs (L and R) into shared input FDLs.
+        self.fdl_nyq_l[cur_slot] = self.real_fft.forward(
+            &self.prev_block_l,
+            &self.curr_block_l,
+            &mut self.fft_buf,
+            &mut self.scratch,
+            &mut self.fdl_l[cur_slot],
+        );
+        self.prev_block_l.copy_from_slice(&self.curr_block_l);
+
+        self.fdl_nyq_r[cur_slot] = self.real_fft.forward(
+            &self.prev_block_r,
+            &self.curr_block_r,
+            &mut self.fft_buf,
+            &mut self.scratch,
+            &mut self.fdl_r[cur_slot],
+        );
+        self.prev_block_r.copy_from_slice(&self.curr_block_r);
+
+        // 2. Accumulate Y_L = X_L * H_LL + X_R * H_RL and Y_R = X_L * H_LR + X_R * H_RR.
+        self.accum_l.re.fill(0.0);
+        self.accum_l.im.fill(0.0);
+        self.accum_r.re.fill(0.0);
+        self.accum_r.im.fill(0.0);
+        let mut accum_nyq_l = 0.0_f32;
+        let mut accum_nyq_r = 0.0_f32;
+
+        let mut accum_l = AccumTarget {
+            spec: &mut self.accum_l,
+            nyq: &mut accum_nyq_l,
+        };
+        let mut accum_r = AccumTarget {
+            spec: &mut self.accum_r,
+            nyq: &mut accum_nyq_r,
+        };
+
+        accumulate_input_to_stereo_outputs(
+            &mut accum_l,
+            &mut accum_r,
+            SpectrumSet::new(&self.fdl_l, &self.fdl_nyq_l),
+            SpectrumSet::new(&self.part_spectra[0], &self.part_nyq[0]),
+            SpectrumSet::new(&self.part_spectra[1], &self.part_nyq[1]),
+            cur_slot,
+            self.use_avx2,
+        );
+
+        accumulate_input_to_stereo_outputs(
+            &mut accum_l,
+            &mut accum_r,
+            SpectrumSet::new(&self.fdl_r, &self.fdl_nyq_r),
+            SpectrumSet::new(&self.part_spectra[2], &self.part_nyq[2]),
+            SpectrumSet::new(&self.part_spectra[3], &self.part_nyq[3]),
+            cur_slot,
+            self.use_avx2,
+        );
+
+        self.fdl_pos += 1;
+        if self.fdl_pos == self.num_fft_parts {
+            self.fdl_pos = 0;
+        }
+
+        // 3. Two inverse 512-point complex-to-real FFTs (left ear and right ear).
+        self.real_fft.inverse_second_half(
+            &self.accum_l,
+            accum_nyq_l,
+            &mut self.fft_buf,
+            &mut self.scratch,
+            &mut self.fft_tail_out_l,
+        );
+        self.real_fft.inverse_second_half(
+            &self.accum_r,
+            accum_nyq_r,
+            &mut self.fft_buf,
+            &mut self.scratch,
+            &mut self.fft_tail_out_r,
+        );
+
+        #[cfg(test)]
+        {
+            self.fft_exec_count += 4;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_use_avx2(&mut self, enabled: bool) {
+        self.use_avx2 = enabled;
+    }
+
+    #[cfg(test)]
+    fn num_fft_parts(&self) -> usize {
+        self.num_fft_parts
+    }
+
+    #[cfg(test)]
+    fn fdl_slot_count(&self) -> usize {
+        debug_assert_eq!(self.fdl_l.len(), self.fdl_nyq_l.len());
+        debug_assert_eq!(self.fdl_r.len(), self.fdl_nyq_r.len());
+        self.fdl_l.len() + self.fdl_r.len()
+    }
+
+    #[cfg(test)]
+    fn total_fdl_bytes(&self) -> usize {
+        (self.fdl_l.len() + self.fdl_r.len()) * std::mem::size_of::<SplitSpectrum>()
+            + (self.fdl_nyq_l.len() + self.fdl_nyq_r.len()) * std::mem::size_of::<f32>()
+    }
+
+    #[cfg(test)]
+    fn fft_exec_count(&self) -> u64 {
+        self.fft_exec_count
+    }
+
+    #[cfg(test)]
+    fn reset_fft_exec_count(&mut self) {
+        self.fft_exec_count = 0;
     }
 }
 
@@ -2037,5 +2631,345 @@ mod tests {
             .unwrap();
         assert_eq!(err2.code, ERR_CHANNEL_MISMATCH);
         let _ = std::fs::remove_file(&stereo_path);
+    }
+
+    fn make_synthetic_brir(lengths: [usize; 4]) -> [Vec<f32>; 4] {
+        std::array::from_fn(|ch| {
+            let len = lengths[ch];
+            let mut h = vec![0.0_f32; len];
+            // Deterministic damped room-like impulse response with L1 norm well under 32.0.
+            let mut rng = 0x1234_5678_u32 ^ ((ch as u32 + 1).wrapping_mul(0x9E37_79B9));
+            let scale = if len > 1000 { 0.0025_f32 } else { 0.08_f32 };
+            for (t, dst) in h.iter_mut().enumerate() {
+                if t == 0 {
+                    *dst = match ch {
+                        0 => 0.45,
+                        1 => 0.12,
+                        2 => -0.11,
+                        _ => 0.42,
+                    };
+                } else {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let u = ((rng >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+                    let env = (-4.5 * (t as f32) / (len.max(1) as f32)).exp();
+                    *dst = u * scale * env;
+                }
+            }
+            if len > 256 {
+                h[255] += if ch % 2 == 0 { 0.03 } else { -0.025 };
+                h[256] += if ch < 2 { -0.035 } else { 0.028 };
+            }
+            if len > 1 {
+                h[len - 1] += if ch % 2 == 0 { 0.015 } else { -0.012 };
+            }
+            h
+        })
+    }
+
+    fn run_reference_bank_matrix(bank: &mut ConvolverBank, input: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut out = Vec::with_capacity(input.len());
+        for &[l, r] in input {
+            let a = bank.process_sample(0, l);
+            let b = bank.process_sample(1, l);
+            let c = bank.process_sample(2, r);
+            let d = bank.process_sample(3, r);
+            out.push([a + c, b + d]);
+        }
+        out
+    }
+
+    #[test]
+    fn stereo_matrix_convolver_matches_reference_bank_across_short_long_and_asymmetric_irs() {
+        let cases: &[(&str, [usize; 4], usize)] = &[
+            ("short_1", [1, 1, 1, 1], 128),
+            ("short_17", [17, 17, 17, 17], 300),
+            ("short_255", [255, 255, 255, 255], 600),
+            ("short_256", [256, 256, 256, 256], 600),
+            ("asymmetric_mixed_a", [1000, 17, 513, 256], 1600),
+            ("asymmetric_mixed_b", [256, 1024, 1, 777], 1600),
+            ("full_1s_48000", [48_000, 48_000, 48_000, 48_000], 2400),
+        ];
+
+        for &(label, lengths, signal_frames) in cases {
+            let brir = make_synthetic_brir(lengths);
+            let ir_slices = [
+                brir[0].as_slice(),
+                brir[1].as_slice(),
+                brir[2].as_slice(),
+                brir[3].as_slice(),
+            ];
+            let bank_refs: [Option<&[f32]>; 4] = ir_slices.map(Some);
+
+            let mut ref_bank = ConvolverBank::from_impulses(&bank_refs, true, 0.0).unwrap();
+            let mut mimo = StereoMatrixConvolver::from_impulses(ir_slices, 0.0).unwrap();
+            assert_eq!(mimo.max_taps(), ref_bank.max_taps(), "{label}");
+            assert_eq!(mimo.tail_frames(), ref_bank.tail_frames(), "{label}");
+
+            // Build deterministic stereo stimulus: impulse at frame 0 + pseudo-noise + tail drain.
+            let tail_check = if lengths.iter().copied().max().unwrap() > 4096 {
+                1024
+            } else {
+                mimo.tail_frames() as usize
+            };
+            let total_frames = signal_frames + tail_check;
+            let mut stimulus = vec![[0.0_f32; 2]; total_frames];
+            stimulus[0] = [1.0, -0.5];
+            let mut rng = 0xCAFE_BABE_u32;
+            for frame in &mut stimulus[1..signal_frames] {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let l = ((rng >> 8) as f32 / ((1u32 << 24) as f32)) * 0.8 - 0.4;
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let r = ((rng >> 8) as f32 / ((1u32 << 24) as f32)) * 0.8 - 0.4;
+                *frame = [l, r];
+            }
+
+            let expected = run_reference_bank_matrix(&mut ref_bank, &stimulus);
+
+            // Check both AVX2 (when available) and scalar paths.
+            for use_avx2 in [crate::has_avx2_fma(), false] {
+                mimo.reset();
+                mimo.set_use_avx2(use_avx2);
+                let mut actual = stimulus.clone();
+                mimo.process_stereo(&mut actual);
+
+                let mut max_err = 0.0_f32;
+                for (t, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                    let err_l = (a[0] - e[0]).abs();
+                    let err_r = (a[1] - e[1]).abs();
+                    max_err = max_err.max(err_l).max(err_r);
+                    assert!(
+                        err_l <= 1e-5 && err_r <= 1e-5,
+                        "case={label} use_avx2={use_avx2} frame={t}: actual={a:?} expected={e:?} err=({err_l}, {err_r})"
+                    );
+                }
+                assert!(
+                    max_err <= 1e-5,
+                    "case={label} use_avx2={use_avx2} max_err={max_err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_matrix_convolver_reset_tail_and_arbitrary_chunk_sizes_match_contiguous() {
+        let brir = make_synthetic_brir([1100, 750, 513, 1280]);
+        let ir_slices = [
+            brir[0].as_slice(),
+            brir[1].as_slice(),
+            brir[2].as_slice(),
+            brir[3].as_slice(),
+        ];
+        let mut mimo = StereoMatrixConvolver::from_impulses(ir_slices, 0.0).unwrap();
+        assert_eq!(mimo.tail_frames(), 1279);
+
+        let signal_frames = 1440usize;
+        let total_frames = signal_frames + mimo.tail_frames() as usize;
+        let mut stimulus = vec![[0.0_f32; 2]; total_frames];
+        for (t, dst) in stimulus[..signal_frames].iter_mut().enumerate() {
+            let phase = t as f32 * 0.037;
+            *dst = [
+                0.35 * phase.sin() + 0.15 * (phase * 3.1).cos(),
+                -0.25 * (phase * 1.4).cos() + 0.2 * (phase * 2.3).sin(),
+            ];
+        }
+
+        // Warm up with non-zero state, then reset mid-partition to verify clean reset.
+        let mut dirty = vec![[0.75_f32, -0.5_f32]; 137];
+        mimo.process_stereo(&mut dirty);
+        mimo.reset();
+
+        // Contiguous baseline.
+        let mut contiguous = stimulus.clone();
+        mimo.process_stereo(&mut contiguous);
+
+        // Verify empty slice is a no-op and chunked runs match contiguous bit-for-bit.
+        for chunk_size in [1usize, 17, 256, 480] {
+            mimo.reset();
+            let mut chunked = stimulus.clone();
+            mimo.process_stereo(&mut []);
+            for chunk in chunked.chunks_mut(chunk_size) {
+                mimo.process_stereo(chunk);
+            }
+            for (t, (a, b)) in chunked.iter().zip(&contiguous).enumerate() {
+                assert_eq!(
+                    a, b,
+                    "chunk_size={chunk_size} diverged from contiguous at frame {t}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_matrix_convolver_validates_inputs() {
+        let valid = [0.5_f32, -0.25];
+        let empty: &[f32] = &[];
+        assert_eq!(
+            StereoMatrixConvolver::from_impulses([empty, &valid, &valid, &valid], 0.0)
+                .err()
+                .unwrap()
+                .code,
+            ERR_INVALID_TAP_COUNT
+        );
+        let too_long = vec![0.0_f32; MAX_CONVOLUTION_TAPS + 1];
+        assert_eq!(
+            StereoMatrixConvolver::from_impulses([&valid, &too_long, &valid, &valid], 0.0)
+                .err()
+                .unwrap()
+                .code,
+            ERR_INVALID_TAP_COUNT
+        );
+        let non_finite = [0.5_f32, f32::NAN];
+        assert_eq!(
+            StereoMatrixConvolver::from_impulses([&valid, &valid, &non_finite, &valid], 0.0)
+                .err()
+                .unwrap()
+                .code,
+            ERR_NON_FINITE_SAMPLE
+        );
+        let loud = vec![1.0_f32; 64];
+        assert_eq!(
+            StereoMatrixConvolver::from_impulses([&valid, &valid, &valid, &loud], 0.0)
+                .err()
+                .unwrap()
+                .code,
+            ERR_EXCESSIVE_GAIN
+        );
+        assert_eq!(
+            StereoMatrixConvolver::from_impulses([&valid, &valid, &valid, &valid], 30.0)
+                .err()
+                .unwrap()
+                .code,
+            ERR_INVALID_ARG
+        );
+    }
+
+    #[test]
+    fn stereo_matrix_convolver_halves_fdl_memory_and_fft_rate_regression() {
+        let brir = make_synthetic_brir([48_000, 48_000, 48_000, 48_000]);
+        let ir_slices = [
+            brir[0].as_slice(),
+            brir[1].as_slice(),
+            brir[2].as_slice(),
+            brir[3].as_slice(),
+        ];
+        let bank_refs: [Option<&[f32]>; 4] = ir_slices.map(Some);
+
+        let bank = ConvolverBank::from_impulses(&bank_refs, true, 0.0).unwrap();
+        let mut mimo = StereoMatrixConvolver::from_impulses(ir_slices, 0.0).unwrap();
+
+        // 48,000 taps => (48,000 - 256) / 256 = 187 FFT partitions.
+        assert_eq!(mimo.num_fft_parts(), 187);
+        assert_eq!(mimo.fdl_slot_count(), 2 * mimo.num_fft_parts());
+        assert_eq!(bank.total_fdl_bytes(), 1_534_896);
+        assert_eq!(mimo.total_fdl_bytes(), 767_448);
+        assert_eq!(mimo.total_fdl_bytes() * 2, bank.total_fdl_bytes());
+
+        // Process exactly 1 second (48,000 frames = 187.5 blocks of 256 frames, or 187 boundaries).
+        // Verify 4 FFTs per 256-frame block (750 FFTs/s vs 1,500 FFTs/s for 4x SISO).
+        mimo.reset_fft_exec_count();
+        let mut one_block = vec![[0.1_f32, -0.1_f32]; PART_SIZE];
+        mimo.process_stereo(&mut one_block);
+        assert_eq!(mimo.fft_exec_count(), 4);
+
+        // Over 48,000 * 2 = 96,000 frames (2.0 s = 375 partition boundaries):
+        // 375 * 4 = 1,500 FFTs in 2.0 s => 750 FFTs/s.
+        mimo.reset();
+        mimo.reset_fft_exec_count();
+        let mut two_sec = vec![[0.05_f32, -0.05_f32]; CONVOLUTION_SAMPLE_RATE as usize * 2];
+        mimo.process_stereo(&mut two_sec);
+        assert_eq!(mimo.fft_exec_count(), 1_500);
+        let ffts_per_sec = mimo.fft_exec_count() / 2;
+        assert_eq!(ffts_per_sec, 750);
+    }
+
+    #[test]
+    fn stereo_matrix_convolver_benchmark_48000_tap_brir_480_frame_blocks() {
+        let brir = make_synthetic_brir([48_000, 48_000, 48_000, 48_000]);
+        let ir_slices = [
+            brir[0].as_slice(),
+            brir[1].as_slice(),
+            brir[2].as_slice(),
+            brir[3].as_slice(),
+        ];
+        let bank_refs: [Option<&[f32]>; 4] = ir_slices.map(Some);
+
+        let mut bank = ConvolverBank::from_impulses(&bank_refs, true, 0.0).unwrap();
+        let mut mimo = StereoMatrixConvolver::from_impulses(ir_slices, 0.0).unwrap();
+
+        let block_frames = 480usize;
+        let warmup_blocks = 20usize;
+        let bench_blocks = 200usize;
+        let mut template = vec![[0.0_f32; 2]; block_frames];
+        for (i, dst) in template.iter_mut().enumerate() {
+            let p = i as f32 * 0.019;
+            *dst = [0.3 * p.sin(), -0.25 * (p * 1.7).cos()];
+        }
+
+        // Warm up both implementations.
+        let mut scratch = vec![[0.0_f32; 2]; block_frames];
+        for _ in 0..warmup_blocks {
+            scratch.copy_from_slice(&template);
+            for [l, r] in &mut scratch {
+                let a = bank.process_sample(0, *l);
+                let b = bank.process_sample(1, *l);
+                let c = bank.process_sample(2, *r);
+                let d = bank.process_sample(3, *r);
+                *l = a + c;
+                *r = b + d;
+            }
+            scratch.copy_from_slice(&template);
+            mimo.process_stereo(&mut scratch);
+        }
+
+        // Baseline: 4-channel ConvolverBank.
+        let mut base_total_us = 0.0_f64;
+        let mut base_peak_us = 0.0_f64;
+        let mut base_sink = 0.0_f32;
+        for _ in 0..bench_blocks {
+            scratch.copy_from_slice(&template);
+            let t0 = std::time::Instant::now();
+            for [l, r] in &mut scratch {
+                let a = bank.process_sample(0, *l);
+                let b = bank.process_sample(1, *l);
+                let c = bank.process_sample(2, *r);
+                let d = bank.process_sample(3, *r);
+                *l = a + c;
+                *r = b + d;
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            base_total_us += us;
+            base_peak_us = base_peak_us.max(us);
+            base_sink += scratch[block_frames - 1][0] + scratch[block_frames - 1][1];
+        }
+        std::hint::black_box(base_sink);
+
+        // Post-fix: 2x2 MIMO StereoMatrixConvolver.
+        let mut mimo_total_us = 0.0_f64;
+        let mut mimo_peak_us = 0.0_f64;
+        let mut mimo_sink = 0.0_f32;
+        for _ in 0..bench_blocks {
+            scratch.copy_from_slice(&template);
+            let t0 = std::time::Instant::now();
+            mimo.process_stereo(&mut scratch);
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            mimo_total_us += us;
+            mimo_peak_us = mimo_peak_us.max(us);
+            mimo_sink += scratch[block_frames - 1][0] + scratch[block_frames - 1][1];
+        }
+        std::hint::black_box(mimo_sink);
+
+        let base_mean_us = base_total_us / bench_blocks as f64;
+        let mimo_mean_us = mimo_total_us / bench_blocks as f64;
+        eprintln!(
+            "BRIR 48000-tap 480-frame benchmark ({bench_blocks} blocks): \
+             baseline(4x SISO) mean={base_mean_us:.2}us peak={base_peak_us:.2}us ffts/s=1500 fdl_bytes={} | \
+             mimo(2x2) mean={mimo_mean_us:.2}us peak={mimo_peak_us:.2}us ffts/s=750 fdl_bytes={}",
+            bank.total_fdl_bytes(),
+            mimo.total_fdl_bytes(),
+        );
+        assert!(
+            mimo_mean_us < 10_000.0,
+            "MIMO 480-frame mean latency {mimo_mean_us:.2}us exceeded 10,000us real-time budget"
+        );
     }
 }

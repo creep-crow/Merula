@@ -92,9 +92,13 @@ status check for branch protection:
     OS, runtime and external FFT frames, ingress polling and the separate
     writer; see the [phase evidence](binaural/VALIDATION.md) for measured
     scope), runs Zig unit tests via `-TestOnly` (reusing the prebuilt
-    `merula-scheduler.exe`), scheduler and web contracts, Python `unittest`
-    suites across `modules/pipeline-init` and `modules/telemetry`, and
-    synthetic profile extraction (`tools/capture-profile/test_extract.py`).
+    `-O ReleaseSafe` `merula-scheduler.exe` and executing the unified
+    `modules/zig-scheduler/tests_root.zig` suite in `-O Debug` by default, with
+    `-TestOptimize ReleaseSafe` available for opt-in optimized unit test runs
+    and `build/zig-local-cache` cached alongside `build/zig-cache`), scheduler
+    and web contracts, Python `unittest` suites across `modules/pipeline-init`
+    and `modules/telemetry`, and synthetic profile extraction
+    (`tools/capture-profile/test_extract.py`).
   - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
     runs the isolated `LsacAdapter`, `Binaural` (renderer and Windows profile
     tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and

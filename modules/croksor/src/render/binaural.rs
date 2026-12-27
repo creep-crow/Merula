@@ -1,6 +1,8 @@
 //! Additive headphone ABI. File access and FFT planning are confined to creation.
 use super::*;
-use crate::convolution::{ConvolverBank, parse_wav_bytes};
+#[cfg(test)]
+use crate::convolution::ConvolverBank;
+use crate::convolution::{StereoMatrixConvolver, parse_wav_bytes};
 use nsp_binaural::{self as b, Snapshot, profile_file::ProfileKind, room::MeasuredRoom};
 
 #[repr(C)]
@@ -127,7 +129,7 @@ impl BinauralLiveControl {
 // A zeroed snapshot would look like a rendered crossfeed block.
 const NO_METRICS: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, u64::MAX];
 
-struct Matrix(ConvolverBank);
+struct Matrix(StereoMatrixConvolver);
 impl MeasuredRoom for Matrix {
     fn tail_frames(&self) -> usize {
         self.0.tail_frames() as usize
@@ -136,14 +138,7 @@ impl MeasuredRoom for Matrix {
         self.0.reset();
     }
     fn process(&mut self, stereo: &mut [[f32; 2]]) {
-        for [l, r] in stereo {
-            let a = self.0.process_sample(0, *l);
-            let b = self.0.process_sample(1, *l);
-            let c = self.0.process_sample(2, *r);
-            let d = self.0.process_sample(3, *r);
-            *l = a + c;
-            *r = b + d;
-        }
+        self.0.process_stereo(stereo);
     }
 }
 // Reserve space for the borrowed object views once. A view is valid only
@@ -226,13 +221,14 @@ impl Stage {
             if wav.channels.len() != 4 {
                 return err("BRIR WAV must have four channels (LL, LR, RL, RR)");
             }
-            let ir = wav
-                .channels
-                .iter()
-                .map(|ch| Some(ch.as_slice()))
-                .collect::<Vec<_>>();
+            let ir = [
+                wav.channels[0].as_slice(),
+                wav.channels[1].as_slice(),
+                wav.channels[2].as_slice(),
+                wav.channels[3].as_slice(),
+            ];
             Some(Box::new(Matrix(
-                ConvolverBank::from_impulses(&ir, true, 0.).map_err(|e| e.to_string())?,
+                StereoMatrixConvolver::from_impulses(ir, 0.).map_err(|e| e.to_string())?,
             )) as Box<dyn MeasuredRoom>)
         } else {
             None
