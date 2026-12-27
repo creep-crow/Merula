@@ -201,7 +201,7 @@ def websocket(svc, subscribe=True, receive_buffer=None):
         if subscribe:
             body = json.dumps(
                 dict(
-                    schemaVersion="0.2.0",
+                    schemaVersion="0.3.0",
                     messageType="subscribe",
                     routeId="native-route",
                     mode="both",
@@ -542,7 +542,7 @@ class ServiceTests(unittest.TestCase):
             self.assertIn(b"101", response)
             body = json.dumps(
                 dict(
-                    schemaVersion="0.2.0",
+                    schemaVersion="0.3.0",
                     messageType="subscribe",
                     routeId="native-route",
                     mode="both",
@@ -1015,7 +1015,7 @@ class ServiceTests(unittest.TestCase):
 
         subscribe_body = json.dumps(
             dict(
-                schemaVersion="0.2.0",
+                schemaVersion="0.3.0",
                 messageType="subscribe",
                 routeId="native-route",
                 mode="both",
@@ -1110,7 +1110,7 @@ class ServiceTests(unittest.TestCase):
 
         subscribe_body = json.dumps(
             dict(
-                schemaVersion="0.2.0",
+                schemaVersion="0.3.0",
                 messageType="subscribe",
                 routeId="native-route",
                 mode="both",
@@ -1180,6 +1180,35 @@ class ServiceTests(unittest.TestCase):
             with urlopen(svc.info["url"] + "/v1/capabilities", timeout=2) as reply:
                 self.assertEqual(reply.status, 200)
                 contract.validate(json.load(reply))
+
+    def test_websocket_rejects_unsupported_schema_version(self):
+        with TelemetryService() as svc:
+            with urlopen(svc.info["url"] + "/v1/capabilities", timeout=2) as reply:
+                caps = contract.validate(json.load(reply))
+                self.assertEqual(caps["schemaVersion"], "0.3.0")
+            with websocket(svc, subscribe=False) as sock:
+                sock.settimeout(1.0)
+                body = json.dumps(
+                    dict(
+                        schemaVersion="0.2.0",
+                        messageType="subscribe",
+                        routeId="native-route",
+                        mode="both",
+                        publishRateHz=10,
+                        bands=["all"],
+                    )
+                ).encode()
+                mask = b"abcd"
+                sock.sendall(
+                    b"\x81\xfe"
+                    + struct.pack("!H", len(body))
+                    + mask
+                    + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
+                )
+                header = sock.recv(2)
+                self.assertEqual(header[0] & 15, 8)
+                payload = sock.recv(header[1] & 127)
+                self.assertEqual(struct.unpack("!H", payload[:2])[0], 1008)
 
     def test_host_and_sec_fetch_site_validation(self):
         def send_raw(port, raw_request):

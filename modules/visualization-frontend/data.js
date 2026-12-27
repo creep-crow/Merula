@@ -10,14 +10,22 @@ const outputOrder=m=>(telemetryLayouts.find(p=>'ideal'+p.id.replaceAll('.','')+'
 export function assert(ok,text){if(!ok)throw Error(text);}
 export function createValidator(schema){
 const near=(a,b)=>Math.abs(a-b)<=1e-8*Math.max(1,Math.abs(a),Math.abs(b));
-function spatial(s){
+function spatial(s,compact=false){
   assert(s.positionValid===(s.position!==null),t('data.error.positionValidity'));
+  if(compact)return;
   if(s.position===null){assert(s.rendererPosition===null,t('data.error.unknownRendererPos'));return;}
   const [x,y,z]=s.position,r=Math.hypot(x,y,z)||1,expected=[x/r,-z/r,y/r];
   assert(s.rendererPosition!==null&&expected.every((v,i)=>near(v,s.rendererPosition[i])),t('data.error.rendererTransform'));
 }
-function checkMeter(m){
+function checkMeter(m,compact=false){
   const n=m.sampleCount,p=m.samplePeak,e=m.sumSquares;
+  if(compact){
+    if(!n){assert(e===0&&p===null,t('data.error.emptyMeter'));return;}
+    assert(p!==null,t('data.error.meanSquare'));
+    assert(p*p<=e+1e-8&&e<=n*p*p+1e-8,t('data.error.energyPeak'));
+    assert((e===0)===(p===0),t('data.error.silentFlag'));
+    return;
+  }
   if(!n){assert(e===0&&m.meanSquare===null&&p===null&&m.rmsDbfs===null&&m.peakDbfs===null&&!m.silent&&!m.overFullScale,t('data.error.emptyMeter'));return;}
   assert(p!==null&&m.meanSquare!==null&&near(m.meanSquare,e/n),t('data.error.meanSquare'));
   assert(p*p<=e+1e-8&&e<=n*p*p+1e-8,t('data.error.energyPeak'));
@@ -25,6 +33,44 @@ function checkMeter(m){
   assert(m.overFullScale===(p>1),t('data.error.overFullScale'));
   assert(e===0?m.rmsDbfs===null:m.rmsDbfs!==null&&near(m.rmsDbfs,10*Math.log10(e/n)),t('data.error.rmsRef'));
   assert(p===0?m.peakDbfs===null:m.peakDbfs!==null&&near(m.peakDbfs,20*Math.log10(p)),t('data.error.peakRef'));
+}
+function hydrateMeter(meter){
+  const n=meter.sampleCount,e=meter.sumSquares,p=meter.samplePeak;
+  if(!n){
+    meter.meanSquare=null;
+    meter.rmsDbfs=null;
+    meter.peakDbfs=null;
+    meter.silent=false;
+    meter.overFullScale=false;
+    return;
+  }
+  const meanSquare=e/n;
+  meter.meanSquare=meanSquare;
+  meter.rmsDbfs=e>0?10*Math.log10(meanSquare):null;
+  meter.peakDbfs=p!=null&&p>0?20*Math.log10(p):null;
+  meter.silent=e===0;
+  meter.overFullScale=p>1;
+}
+function hydrateSnapshot(m){
+  const sessionId=m.sessionId,streamEpoch=m.streamEpoch;
+  if(m.pcmUpmixedBed){
+    for(const c of m.pcmUpmixedBed)hydrateMeter(c.meter);
+  }
+  for(const tap of Object.values(m.taps)){
+    for(const o of tap.objects){
+      o.objectKey.sessionId=sessionId;
+      o.objectKey.streamEpoch=streamEpoch;
+      hydrateMeter(o.meter);
+      if(!Object.hasOwn(o,'staticType'))o.staticType=null;
+      if(!Object.hasOwn(o,'applicationName'))o.applicationName=null;
+      if(!Object.hasOwn(o,'sourceCategory'))o.sourceCategory=null;
+    }
+    for(const c of tap.channels)hydrateMeter(c.meter);
+  }
+  for(const e of m.events){
+    e.objectKey.sessionId=sessionId;
+    e.objectKey.streamEpoch=streamEpoch;
+  }
 }
 
 // This browser checks the shipped schema vocabulary, rejecting unknown fields.
@@ -239,11 +285,12 @@ const compiledShape=compileSchema(schema);
 function validate(m){
   if(!compiledShape(m))shape(m,schema);
   if(m.messageType==='capabilities')for(const route of m.routes){
-    assert(route.authority!=='native'||m.schemaVersion==='0.2.0','native authority requires 0.2.0');
+    assert(route.authority!=='native'||m.schemaVersion==='0.2.0'||m.schemaVersion==='0.3.0','native authority requires 0.2.0 or 0.3.0');
     assert(!route.soundNavigation||route.decodedInput,'navigation requires decoded input');
     assert(!route.soundSpectrum||route.renderReady,'spectrum requires render output');
   }
   if(m.messageType==='snapshot'){
+    const compact=m.schemaVersion==='0.3.0';
     assert(m.publishedTimeUs>=m.sourceTimeUs,t('data.error.publishedBeforeSource'));
     const span=m.audioSampleRange.endExclusive-m.audioSampleRange.start;
     assert(span>0&&m.audioSampleRange.start===m.sourceSequenceRange.start*480&&m.audioSampleRange.endExclusive===m.sourceSequenceRange.endExclusive*480,t('data.error.audioSampleRange'));
@@ -252,7 +299,7 @@ function validate(m){
       assert(n>0&&n<=span&&n%480===0,t('data.error.upmixCoverage'));
       m.pcmUpmixedBed.forEach((c,i)=>{
         assert(c.channelId===upmixOrder[i]&&c.meter.sampleCount===n&&c.validDurationUs*48000===n*1000000,t('data.error.upmixChannel'));
-        checkMeter(c.meter);
+        checkMeter(c.meter,compact);
       });
     }
     for(const [name,tap]of Object.entries(m.taps)){
@@ -264,14 +311,15 @@ function validate(m){
       assert(tap.quality!=='live'||c.ratio===1,t('data.error.liveIncomplete'));
       const ids=new Set();
       assert(name==='render-ready'?tap.gainMode==='not-applicable'&&!tap.objects.length:tap.gainMode!=='not-applicable'&&!tap.channels.length,t('data.error.tapKindMismatch'));
-      for(const o of tap.objects){assert(o.objectKey.sessionId===m.sessionId&&o.objectKey.streamEpoch===m.streamEpoch,t('data.error.objectSession'));assert(!ids.has(o.objectKey.slot),t('data.error.duplicateObject'));ids.add(o.objectKey.slot);spatial(o.spatial);assert((o.kind==='dynamic')===(o.staticType===null),t('data.error.staticTypeMismatch'));assert(o.meter.sampleCount<=c.validSamples,t('data.error.objectMeterOverflow'));}
+      for(const o of tap.objects){if(!compact)assert(o.objectKey.sessionId===m.sessionId&&o.objectKey.streamEpoch===m.streamEpoch,t('data.error.objectSession'));assert(!ids.has(o.objectKey.slot),t('data.error.duplicateObject'));ids.add(o.objectKey.slot);spatial(o.spatial,compact);assert((o.kind==='dynamic')===(o.staticType==null),t('data.error.staticTypeMismatch'));assert(o.meter.sampleCount<=c.validSamples,t('data.error.objectMeterOverflow'));}
       for(const item of [...tap.objects,...tap.channels]){
-        checkMeter(item.meter);
+        checkMeter(item.meter,compact);
       }
       for(const c of tap.channels)assert(c.meter.sampleCount===tap.coverage.validSamples&&c.validDurationUs*48000===tap.coverage.validSamples*1000000,t('data.error.channelDuration'));
     }
     assert(m.taps['render-ready'].channels.length===outputOrder(m).length&&new Set(m.taps['render-ready'].channels.map(c=>c.channelId)).size===outputOrder(m).length,t('data.error.channelSetMismatch'));
-    const ids=new Set();for(const e of m.events){assert(!ids.has(e.eventId),t('data.error.duplicateEvent'));ids.add(e.eventId);assert(e.expiresTimeUs>e.sourceTimeUs&&e.sourceTimeUs<=m.sourceTimeUs,t('data.error.eventTime'));assert(e.objectKey.sessionId===m.sessionId&&e.objectKey.streamEpoch===m.streamEpoch,t('data.error.eventIdentity'));assert(e.kind==='onset'?e.endReason===null:e.endReason!==null,t('data.error.eventEnd'));spatial(e.spatial);}
+    const ids=new Set();for(const e of m.events){assert(!ids.has(e.eventId),t('data.error.duplicateEvent'));ids.add(e.eventId);assert(e.expiresTimeUs>e.sourceTimeUs&&e.sourceTimeUs<=m.sourceTimeUs,t('data.error.eventTime'));if(!compact)assert(e.objectKey.sessionId===m.sessionId&&e.objectKey.streamEpoch===m.streamEpoch,t('data.error.eventIdentity'));assert(e.kind==='onset'?e.endReason===null:e.endReason!==null,t('data.error.eventEnd'));spatial(e.spatial,compact);}
+    if(compact)hydrateSnapshot(m);
   }else if(m.messageType==='layout'){
     const order=outputOrder(m);
     assert(m.channels.every((c,i)=>c.channelId===order[i]&&c.staticType===(staticTypes[order[i]]??null)),t('data.error.layoutOrder'));

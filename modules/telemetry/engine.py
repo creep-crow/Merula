@@ -22,7 +22,7 @@ HEADER = struct.Struct("<4sHHIIQQ")
 BLOCK_BYTES = 32 + 12 * 480 * 4
 UPMIX_CHANNELS = contract.UPMIX_CHANNELS
 UPMIX_METERS = struct.Struct("<" + "dd" * len(UPMIX_CHANNELS))
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 
 class Engine:
@@ -225,7 +225,9 @@ class Engine:
                 dict(
                     channelId=name,
                     band="all",
-                    meter=contract.build_meter(b["n"], b["energy"][c], b["peak"][c]),
+                    meter=contract.build_compact_meter(
+                        b["n"], b["energy"][c], b["peak"][c]
+                    ),
                     validDurationUs=b["n"] * 1000000 // 48000,
                 )
                 for c, name in enumerate(self.channels)
@@ -276,7 +278,7 @@ class Engine:
                 dict(
                     channelId=name,
                     band="all",
-                    meter=contract.build_meter(
+                    meter=contract.build_compact_meter(
                         bed["n"], bed["energy"][c], bed["peak"][c]
                     ),
                     validDurationUs=bed["n"] * 1000000 // 48000,
