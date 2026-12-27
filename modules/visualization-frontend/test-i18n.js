@@ -59,6 +59,10 @@ assert.equal(t('config.field.slotDeviceChannel', {slot: 3}, 'en'), 'Output slot 
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'en'), 'C → Channel 2');
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'zh'), 'C → 第 2 路');
 assert.equal(t('config.note.wasapiPeriod', {}, 'en'), 'Range: 128–1920 frames. Default: 480.');
+assert.equal(t('config.binaural.geometryDisclosure', {}, 'en'), 'Acoustic geometry (Head radius, Direct objects, Ambisonic order)');
+assert.equal(t('config.binaural.geometryDisclosure', {}, 'zh'), '声学几何参数（头部半径、直达对象数、Ambisonics 阶数）');
+assert.equal(t('config.meta.schemaVersion', {version: 1}, 'en'), 'Schema v1 · Read-only');
+assert.equal(t('config.meta.schemaVersion', {version: 1}, 'zh'), '架构 v1 · 只读');
 assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'en'), 'Slot 3 / Generation 7');
 assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'zh'), '槽位 3 / 代次 7');
 assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'en'), 'Select FL channel');
