@@ -86,7 +86,11 @@ once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
 `debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
 external-model test) plus a focused default-feature library build check
 (`cargo test --lib --no-run`), Zig unit tests via `-TestOnly` (reusing the
-prebuilt `merula-scheduler.exe`), scheduler and web contracts, the isolated
+prebuilt `-O ReleaseSafe` `merula-scheduler.exe` and executing the unified
+`modules/zig-scheduler/tests_root.zig` suite in `-O Debug` by default, with
+`-TestOptimize ReleaseSafe` available for opt-in optimized unit test runs and
+`build/zig-local-cache` cached alongside `build/zig-cache`), scheduler and web
+contracts, the isolated
 `MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
 `bridge-family-dolby` unit tests, without `--features upstream-fixtures`),
 Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
