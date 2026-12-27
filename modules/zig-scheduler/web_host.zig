@@ -1558,37 +1558,11 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const head = try http_request.readHead(&io, &buffer);
     const method = head.method;
     const path = head.path;
-    if (path.len == 0 or path[0] != '/') return error.BadRequest;
-    const authority = try u.fmt("127.0.0.1:{d}", .{ctx.port});
-    defer a.free(authority);
-    const origin_expected = try u.fmt("http://{s}", .{authority});
-    defer a.free(origin_expected);
-    var host_ok = false;
-    var host_seen = false;
-    var origin_ok = true;
-    var authorized = false;
-    var size: usize = 0;
-    var length_seen = false;
-    var json_type = false;
-    var headers = head.headers();
-    while (headers.next()) |header| {
-        if (header.is("Host")) {
-            if (host_seen) return error.BadRequest;
-            host_seen = true;
-            host_ok = std.mem.eql(u8, header.value, authority);
-        }
-        if (header.is("Origin")) origin_ok = origin_ok and std.mem.eql(u8, header.value, origin_expected);
-        if (header.is("X-NSP-Token")) authorized = std.mem.eql(u8, header.value, ctx.token);
-        if (header.is("Sec-Fetch-Site") and std.mem.eql(u8, header.value, "cross-site")) origin_ok = false;
-        if (header.is("Transfer-Encoding")) return error.BadRequest;
-        if (header.is("Content-Type")) json_type = std.mem.eql(u8, header.value, "application/json");
-        if (header.is("Content-Length")) {
-            if (length_seen) return error.BadRequest;
-            length_seen = true;
-            size = try std.fmt.parseInt(usize, header.value, 10);
-        }
-    }
-    if (!host_ok or !origin_ok) return send(stream, 403, .{ .@"error" = "OriginRejected" });
+    const validated = try http_request.validateLoopbackHeaders(head, ctx.port);
+    if (!validated.isLoopbackAllowed()) return send(stream, 403, .{ .@"error" = "OriginRejected" });
+    const authorized = if (validated.nsp_token) |tok| std.mem.eql(u8, tok, ctx.token) else false;
+    const json_type = if (validated.content_type) |ct| std.mem.eql(u8, ct, "application/json") else false;
+    const size = validated.content_length;
     const is_get = std.mem.eql(u8, method, "GET");
     const is_head = std.mem.eql(u8, method, "HEAD");
     if (is_get or is_head) {
