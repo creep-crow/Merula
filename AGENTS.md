@@ -221,6 +221,12 @@ python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
 python tools/capture-profile/test_extract.py
 ```
 
+`./modules/zig-scheduler/Build.ps1` runs all Zig scheduler unit tests (including
+`module_guard.zig`, `pcm_window_identity.zig`, and `primary_election.zig`)
+unless `-SkipTests` is passed. The elevated Windows ACL test in
+`module_guard.zig` runs automatically when the shell is elevated (as in
+`tools/ci/Test-Candidate.ps1`) and returns early on non-elevated shells.
+
 Node contract tests (cross-platform with Node 22):
 
 ```bash

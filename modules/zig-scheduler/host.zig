@@ -212,6 +212,15 @@ const Bridge = struct {
         _ = c.ioctlsocket(self.socket, @as(c_long, @bitCast(@as(u32, 0x8004667e))), &nonblock);
         const sendBuffer: c_int = 1024 * 1024;
         _ = c.setsockopt(self.socket, c.SOL_SOCKET, c.SO_SNDBUF, @ptrCast(&sendBuffer), 4);
+        const route_request_path = try u.join(&.{ self.out, "output-route-request.json" });
+        defer a.free(route_request_path);
+        const dsp_request_path = try u.join(&.{ self.out, "dsp-reload-request.json" });
+        defer a.free(dsp_request_path);
+        const test_request_path = try u.join(&.{ self.out, "test-signal-request.json" });
+        defer a.free(test_request_path);
+        var route_cache = u.FilePollCache{};
+        var dsp_cache = u.FilePollCache{};
+        var test_cache = u.FilePollCache{};
         var nextPoll: u64 = 0;
         var nextReport: u64 = 0;
         while (!self.stop.load(.acquire)) {
@@ -222,26 +231,30 @@ const Bridge = struct {
                 for (self.pipelines, 0..) |*pipeline, i| sizes[i] = pipeline.progress();
                 const next = self.routes.update(now, sizes);
                 if (if (self.unified) null else self.audioRoute) |route| {
-                    const path = try u.join(&.{ self.out, "output-route-request.json" });
-                    defer a.free(path);
-                    if (u.exists(path)) {
-                        var request = try u.load(path);
-                        defer request.deinit();
-                        const revision = try u.number(u.field(request.value, "revision"));
-                        if (revision > self.routeRevision) {
-                            const policy = try u.string(u.field(request.value, "sourcePolicy"));
-                            self.audioAutomatic = std.mem.eql(u8, policy, "active");
-                            const source = u.field(request.value, "sourceStream");
-                            const target = if (self.audioAutomatic) next else if (source == .null) null else @as(?usize, @intCast(try u.number(source)));
-                            if (route.select(target)) |_| {
-                                self.audioSelected = target;
-                                self.routeRevision = revision;
-                                self.routeError = null;
-                            } else |err| {
-                                self.routeError = @errorName(err);
+                    switch (route_cache.check(route_request_path, now)) {
+                        .missing, .unchanged => {},
+                        .changed => |stamp| {
+                            var request = try u.load(route_request_path);
+                            defer request.deinit();
+                            const revision = try u.number(u.field(request.value, "revision"));
+                            if (revision > self.routeRevision) {
+                                const policy = try u.string(u.field(request.value, "sourcePolicy"));
+                                self.audioAutomatic = std.mem.eql(u8, policy, "active");
+                                const source = u.field(request.value, "sourceStream");
+                                const target = if (self.audioAutomatic) next else if (source == .null) null else @as(?usize, @intCast(try u.number(source)));
+                                if (route.select(target)) |_| {
+                                    self.audioSelected = target;
+                                    self.routeRevision = revision;
+                                    self.routeError = null;
+                                    route_cache.commit(stamp, now);
+                                } else |err| {
+                                    self.routeError = @errorName(err);
+                                }
+                                nextReport = 0;
+                            } else {
+                                route_cache.commit(stamp, now);
                             }
-                            nextReport = 0;
-                        }
+                        },
                     }
                     if (self.audioAutomatic and self.audioSelected != next) {
                         if (route.select(next)) |_| {
@@ -254,79 +267,83 @@ const Bridge = struct {
                     }
                 }
                 {
-                    const dsp_path = try u.join(&.{ self.out, "dsp-reload-request.json" });
-                    defer a.free(dsp_path);
-                    if (u.exists(dsp_path)) {
-                        var request = u.load(dsp_path) catch null;
-                        defer if (request) |*parsed| parsed.deinit();
-                        if (request) |parsed| {
-                            if (u.number(u.field(parsed.value, "revision"))) |revision| {
-                                if (revision > self.dspRevision) {
-                                    self.applyDspReload(parsed.value, revision, now);
-                                    nextReport = 0;
-                                }
-                            } else |_| {}
-                        }
+                    switch (dsp_cache.check(dsp_request_path, now)) {
+                        .missing, .unchanged => {},
+                        .changed => |stamp| {
+                            var request = u.load(dsp_request_path) catch null;
+                            defer if (request) |*parsed| parsed.deinit();
+                            if (request) |parsed| {
+                                dsp_cache.commit(stamp, now);
+                                if (u.number(u.field(parsed.value, "revision"))) |revision| {
+                                    if (revision > self.dspRevision) {
+                                        self.applyDspReload(parsed.value, revision, now);
+                                        nextReport = 0;
+                                    }
+                                } else |_| {}
+                            }
+                        },
                     }
                     // Retry a failed atomic status write from the captured request.
                     // A retry must never reapply the configuration.
                     if (self.dspStatusPending) self.writeDspStatus() catch {};
                 }
                 {
-                    const test_path = try u.join(&.{ self.out, "test-signal-request.json" });
-                    defer a.free(test_path);
-                    if (u.exists(test_path)) {
-                        var request = u.load(test_path) catch null;
-                        defer if (request) |*parsed| parsed.deinit();
-                        if (request) |parsed| {
-                            if (u.number(u.field(parsed.value, "revision"))) |revision| {
-                                if (revision > self.testSignalRevision) {
-                                    var apply_err: ?anyerror = null;
-                                    var next_cfg = @import("output_processing.zig").TestSignalConfig{};
-                                    var lease_seconds: u64 = @import("output_processing.zig").test_signal_default_lease_seconds;
-                                    if (self.dspPipelineCount == 0) {
-                                        apply_err = error.NoDspPipelineAvailable;
-                                    } else if (parseTestSignalRequest(parsed.value)) |req_parsed| {
-                                        next_cfg = req_parsed.config;
-                                        lease_seconds = req_parsed.lease_seconds;
-                                        if (next_cfg.active != 0 and self.dspBypassed) {
-                                            apply_err = error.TestSignalBlockedByBypass;
-                                        } else {
-                                            var applied_count: usize = 0;
-                                            for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
-                                                if (maybe_pipeline) |pipeline| {
-                                                    pipeline.setTestSignal(next_cfg) catch |err| {
-                                                        apply_err = err;
-                                                        continue;
-                                                    };
-                                                    applied_count += 1;
+                    switch (test_cache.check(test_request_path, now)) {
+                        .missing, .unchanged => {},
+                        .changed => |stamp| {
+                            var request = u.load(test_request_path) catch null;
+                            defer if (request) |*parsed| parsed.deinit();
+                            if (request) |parsed| {
+                                test_cache.commit(stamp, now);
+                                if (u.number(u.field(parsed.value, "revision"))) |revision| {
+                                    if (revision > self.testSignalRevision) {
+                                        var apply_err: ?anyerror = null;
+                                        var next_cfg = @import("output_processing.zig").TestSignalConfig{};
+                                        var lease_seconds: u64 = @import("output_processing.zig").test_signal_default_lease_seconds;
+                                        if (self.dspPipelineCount == 0) {
+                                            apply_err = error.NoDspPipelineAvailable;
+                                        } else if (parseTestSignalRequest(parsed.value)) |req_parsed| {
+                                            next_cfg = req_parsed.config;
+                                            lease_seconds = req_parsed.lease_seconds;
+                                            if (next_cfg.active != 0 and self.dspBypassed) {
+                                                apply_err = error.TestSignalBlockedByBypass;
+                                            } else {
+                                                var applied_count: usize = 0;
+                                                for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                                                    if (maybe_pipeline) |pipeline| {
+                                                        pipeline.setTestSignal(next_cfg) catch |err| {
+                                                            apply_err = err;
+                                                            continue;
+                                                        };
+                                                        applied_count += 1;
+                                                    }
+                                                }
+                                                if (apply_err == null and applied_count == 0) {
+                                                    apply_err = error.NoDspPipelineAvailable;
                                                 }
                                             }
-                                            if (apply_err == null and applied_count == 0) {
-                                                apply_err = error.NoDspPipelineAvailable;
+                                        } else |err| {
+                                            apply_err = err;
+                                        }
+                                        self.testSignalRevision = revision;
+                                        self.testSignalError = if (apply_err) |err| @errorName(err) else null;
+                                        if (apply_err == null) {
+                                            self.testSignalActive = next_cfg.active != 0;
+                                            if (self.testSignalActive) {
+                                                self.testSignalWaveform = next_cfg.waveform;
+                                                self.testSignalChannel = next_cfg.channel;
+                                                self.testSignalFrequencyHz = next_cfg.frequency_hz;
+                                                self.testSignalLevelDbfs = next_cfg.level_dbfs;
+                                                self.testSignalExpiresAtMs = now + lease_seconds * 1000;
+                                            } else {
+                                                self.testSignalExpiresAtMs = 0;
                                             }
                                         }
-                                    } else |err| {
-                                        apply_err = err;
+                                        self.writeTestSignalStatus(now);
                                     }
-                                    self.testSignalRevision = revision;
-                                    self.testSignalError = if (apply_err) |err| @errorName(err) else null;
-                                    if (apply_err == null) {
-                                        self.testSignalActive = next_cfg.active != 0;
-                                        if (self.testSignalActive) {
-                                            self.testSignalWaveform = next_cfg.waveform;
-                                            self.testSignalChannel = next_cfg.channel;
-                                            self.testSignalFrequencyHz = next_cfg.frequency_hz;
-                                            self.testSignalLevelDbfs = next_cfg.level_dbfs;
-                                            self.testSignalExpiresAtMs = now + lease_seconds * 1000;
-                                        } else {
-                                            self.testSignalExpiresAtMs = 0;
-                                        }
-                                    }
-                                    self.writeTestSignalStatus(now);
-                                }
-                            } else |_| {}
-                        }
+                                } else |_| {}
+                            }
+                        },
                     }
                     if (self.testSignalActive and now >= self.testSignalExpiresAtMs) {
                         const stop_cfg = @import("output_processing.zig").TestSignalConfig{ .active = 0 };
@@ -440,7 +457,7 @@ const Bridge = struct {
         var receiver_buffer: [2048]u8 = undefined;
         var receiver_status = self.receiver.routeStatus(&receiver_buffer) catch null;
         defer if (receiver_status) |*parsed| parsed.deinit();
-        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralMetrics = self.currentBinauralMetrics(), .adapter = if (self.startup_binaural != null) "Binaural" else if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
+        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralMetrics = self.currentBinauralMetrics(), .adapter = if (self.startup_binaural != null) "Binaural" else if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
     }
     fn jsonFloat(v: u.Value) !f64 {
         return switch (v) {
@@ -970,7 +987,10 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
     var nextCheck: u64 = 0;
     var reportedAoipFault: u32 = 0;
+    var wasapi_throttle = ReportThrottle(WasapiReportKey, WasapiReportKey.eql){};
+    var pcm_throttle = ReportThrottle(u32, eqlU32){};
     while (c.GetTickCount64() < deadline and !u.exists(stopFile)) {
+        const loop_now = c.GetTickCount64();
         if (aoip_source) |source| {
             const fault = try pipelines[source].aoipFault();
             if (fault != reportedAoipFault) {
@@ -985,10 +1005,23 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         }
         if (wasapi) |*session| {
             session.pollVolume();
-            session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source)) catch {};
+            const key = WasapiReportKey{ .state = session.stateName(), .attenuation = session.hardwareAttenuation() };
+            if (wasapi_throttle.shouldReport(loop_now, key)) {
+                if (session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source))) |_| {
+                    wasapi_throttle.record(loop_now, key);
+                } else |_| {}
+            }
             if (session.failed()) break;
         }
-        if (pcm) |*session| session.report(out, pcm_settings.?) catch {};
+        if (pcm) |*session| {
+            session.syncSources() catch {};
+            const mask = session.attachedSourceMask();
+            if (pcm_throttle.shouldReport(loop_now, mask)) {
+                if (session.report(out, pcm_settings.?)) |_| {
+                    pcm_throttle.record(loop_now, mask);
+                } else |_| {}
+            }
+        }
         if (receiver.failed(receiver.handle) != 0) break;
         if (snapshot) |read| {
             const now = c.GetTickCount64();
@@ -1159,6 +1192,162 @@ fn finalTelemetry(bridge: *Bridge) ![]u8 {
     const history3600 = try bridge.telemetry.query("history3600");
     defer a.free(history3600);
     return u.fmt("{{\"status\":{s},\"snapshot\":{s},\"history600\":{s},\"history3600\":{s},\"bridgeForwardedOutputBlocks\":{d},\"bridgeSendErrors\":{d}}}", .{ status, snapshot, history600, history3600, bridge.forwarded, bridge.dropped });
+}
+
+const status_report_interval_ms: u64 = 1000;
+
+const WasapiReportKey = struct {
+    state: []const u8,
+    attenuation: ?f64,
+
+    fn eql(lhs: WasapiReportKey, rhs: WasapiReportKey) bool {
+        return std.mem.eql(u8, lhs.state, rhs.state) and lhs.attenuation == rhs.attenuation;
+    }
+};
+
+fn eqlU32(lhs: u32, rhs: u32) bool {
+    return lhs == rhs;
+}
+
+fn ReportThrottle(comptime Key: type, comptime eqlFn: fn (Key, Key) bool) type {
+    return struct {
+        next_report_ms: u64 = 0,
+        last_key: ?Key = null,
+
+        pub fn shouldReport(self: *const @This(), now: u64, key: Key) bool {
+            const last = self.last_key orelse return true;
+            if (!eqlFn(last, key)) return true;
+            return now >= self.next_report_ms;
+        }
+
+        pub fn record(self: *@This(), now: u64, key: Key) void {
+            self.last_key = key;
+            self.next_report_ms = now + status_report_interval_ms;
+        }
+    };
+}
+
+test "ReportThrottle reports on first tick, every 1000 ms steady-state, and immediately on key change" {
+    var wasapi_throttle = ReportThrottle(WasapiReportKey, WasapiReportKey.eql){};
+    var pcm_throttle = ReportThrottle(u32, eqlU32){};
+
+    const steady = WasapiReportKey{ .state = "running", .attenuation = -6.0 };
+    var wasapi_writes: usize = 0;
+    var pcm_writes: usize = 0;
+    var tick_ms: u64 = 10_000;
+    for (0..100) |_| {
+        if (wasapi_throttle.shouldReport(tick_ms, steady)) {
+            wasapi_throttle.record(tick_ms, steady);
+            wasapi_writes += 1;
+        }
+        if (pcm_throttle.shouldReport(tick_ms, 0x03)) {
+            pcm_throttle.record(tick_ms, 0x03);
+            pcm_writes += 1;
+        }
+        tick_ms += 100;
+    }
+    // Over 10 seconds (100 ticks at 100 ms), each reporter writes once per second (10 writes).
+    try std.testing.expectEqual(@as(usize, 10), wasapi_writes);
+    try std.testing.expectEqual(@as(usize, 10), pcm_writes);
+
+    // Hardware attenuation change flushes immediately without waiting for the 1000 ms timer.
+    const louder = WasapiReportKey{ .state = "running", .attenuation = -3.0 };
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms, louder));
+    wasapi_throttle.record(tick_ms, louder);
+    try std.testing.expect(!wasapi_throttle.shouldReport(tick_ms + 100, louder));
+
+    // WASAPI state transition flushes immediately.
+    const recovering = WasapiReportKey{ .state = "recovering", .attenuation = -3.0 };
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 100, recovering));
+    wasapi_throttle.record(tick_ms + 100, recovering);
+
+    // Attached PCM source mask change flushes immediately.
+    try std.testing.expect(pcm_throttle.shouldReport(tick_ms, 0x07));
+    pcm_throttle.record(tick_ms, 0x07);
+    try std.testing.expect(!pcm_throttle.shouldReport(tick_ms + 100, 0x07));
+}
+
+test "FilePollCache detects same-length mtime-preserved atomic replacements, bounds rechecks, and resets on delete" {
+    // Distinct file identity (inode) must invalidate equality even when mtime, ctime, and size match.
+    const stamp_a = u.FileStamp{ .inode = 100, .mtime = 12345, .ctime = 12345, .size = 14 };
+    const stamp_b = u.FileStamp{ .inode = 101, .mtime = 12345, .ctime = 12345, .size = 14 };
+    try std.testing.expect(!stamp_a.eql(stamp_b));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(dir);
+    const req_path = try u.join(&.{ dir, "dsp-reload-request.json" });
+    defer a.free(req_path);
+
+    var cache = u.FilePollCache{};
+    try std.testing.expect(cache.check(req_path, 1_000) == .missing);
+
+    // Commit first 14-byte JSON file (revision 1).
+    try u.writeJsonNoSync(req_path, .{ .revision = @as(u64, 1) });
+    const initial_stat = try std.fs.cwd().statFile(req_path);
+    var parses: usize = 0;
+    var now_ms: u64 = 1_000;
+    for (0..9) |_| {
+        switch (cache.check(req_path, now_ms)) {
+            .missing, .unchanged => {},
+            .changed => |stamp| {
+                var parsed = try u.load(req_path);
+                defer parsed.deinit();
+                try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(parsed.value, "revision")));
+                cache.commit(stamp, now_ms);
+                parses += 1;
+            },
+        }
+        now_ms += 100;
+    }
+    try std.testing.expectEqual(@as(usize, 1), parses);
+
+    // Atomically replace with a different 14-byte JSON file (revision 2) and explicitly preserve mtime.
+    try u.writeJsonNoSync(req_path, .{ .revision = @as(u64, 2) });
+    {
+        const file = try std.fs.cwd().openFile(req_path, .{ .mode = .read_write });
+        defer file.close();
+        try file.updateTimes(initial_stat.atime, initial_stat.mtime);
+    }
+    const replaced_stat = try std.fs.cwd().statFile(req_path);
+    try std.testing.expectEqual(initial_stat.size, replaced_stat.size);
+    try std.testing.expectEqual(initial_stat.mtime, replaced_stat.mtime);
+    try std.testing.expect(initial_stat.inode != replaced_stat.inode);
+
+    // Even within the bounded recheck window, file identity change triggers an immediate reload.
+    switch (cache.check(req_path, 1_200)) {
+        .changed => |stamp| {
+            var parsed = try u.load(req_path);
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(u64, 2), try u.number(u.field(parsed.value, "revision")));
+            cache.commit(stamp, 1_200);
+            parses += 1;
+        },
+        else => return error.ExpectedFileChange,
+    }
+    try std.testing.expectEqual(@as(usize, 2), parses);
+
+    // Bounded recheck: unchanged metadata skips reads until recheck_interval_ms elapses, then rechecks.
+    try std.testing.expect(cache.check(req_path, 1_200 + u.FilePollCache.default_recheck_interval_ms - 1) == .unchanged);
+    switch (cache.check(req_path, 1_200 + u.FilePollCache.default_recheck_interval_ms)) {
+        .changed => |stamp| {
+            var parsed = try u.load(req_path);
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(u64, 2), try u.number(u.field(parsed.value, "revision")));
+            cache.commit(stamp, 1_200 + u.FilePollCache.default_recheck_interval_ms);
+            parses += 1;
+        },
+        else => return error.ExpectedBoundedRecheck,
+    }
+    try std.testing.expectEqual(@as(usize, 3), parses);
+    try std.testing.expect(cache.check(req_path, 1_200 + u.FilePollCache.default_recheck_interval_ms + 100) == .unchanged);
+
+    // Delete and recreate -> missing clears cached metadata so recreated file loads immediately.
+    u.remove(req_path);
+    try std.testing.expect(cache.check(req_path, 2_300) == .missing);
+    try u.writeJsonNoSync(req_path, .{ .revision = @as(u64, 2) });
+    try std.testing.expect(cache.check(req_path, 2_300) == .changed);
 }
 
 test "ASIO missing startup IR joins the empty renderer before draining and destroying its callback stream" {
