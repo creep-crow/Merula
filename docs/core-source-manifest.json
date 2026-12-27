@@ -1855,7 +1855,7 @@
       "path": "modules/fsa-integration/native/nsp_lock_test.c",
       "sourcePath": "modules/fsa-integration/native/nsp_lock_test.c",
       "sourceSha256": "a96caf97cc9076c90a3006d9126f787d4632ecc7f54265e8061b765c385bfeff",
-      "sha256": "d7f44cc652066229078e0cea356dc9a2a69684343d45174f0cd38334ab1e4f76"
+      "sha256": "4cfc27f06053176f3eb291012479d68b9fe80f9f2664e91e5cabdff6298e4e57"
     },
     {
       "path": "modules/fsa-integration/native/nsp_playback.h",
