@@ -38,8 +38,8 @@
       "path": ".pre-commit-config.yaml",
       "sourcePath": ".pre-commit-config.yaml",
       "origin": "public-maintained",
-      "bytes": 2387,
-      "sha256": "aea6185d5cbe6107f1c1ae7b4533fc85bda051c770d96ae192060ccd524379e1"
+      "bytes": 2456,
+      "sha256": "7800b8966af12a290faf29cb3fd4c6323c455cfaa3144702ee56f07a88166be5"
     },
     {
       "path": "AGENTS.md",
@@ -1288,7 +1288,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "aacfd2d7f1f37857537b90a48662fb7b19302a3e14b28416b5d493348f7222fe"
+      "sha256": "a5c0462b6de952d8c137a3e143a7d2b1170eff4a57ab9bb7fd36b0295081be86"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",

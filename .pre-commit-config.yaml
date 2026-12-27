@@ -54,7 +54,7 @@ repos:
             'modules/media-foundation/decoder/Cargo.toml',
           ];
           rc = 0;
-          [rc := rc or subprocess.call(['cargo', 'fmt', '--manifest-path', m, '--', '--check']) for m in manifests];
+          [rc := rc | subprocess.call(['cargo', 'fmt', '--manifest-path', m, '--', '--check']) for m in manifests];
           sys.exit(rc)"
         language: system
         files: ^modules/(native-receiver|croksor|binaural-renderer|lsac-adapter|media-foundation/decoder/src)/.*\.rs$

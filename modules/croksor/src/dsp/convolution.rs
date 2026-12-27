@@ -1141,6 +1141,7 @@ mod tests {
             assert_eq!(parsed.channels.len(), 2);
             assert_eq!(parsed.taps, 4);
             for (parsed_ch, expected_ch) in parsed.channels.iter().zip(&ir) {
+                assert_eq!(parsed_ch.len(), expected_ch.len());
                 for (&actual, &expected) in parsed_ch.iter().zip(expected_ch) {
                     assert!(
                         (actual - expected).abs() <= tol,
