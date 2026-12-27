@@ -5388,7 +5388,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "fe7e43506151cbc0bea839fed67396cfb63c10813702f8414b2210a79ee28dc7"
+      "sha256": "9874062d8cfcf67ad6665c0f8b2a3992a75dd45d816f50a664dc731f7ab7981c"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -5425,7 +5425,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "948d7665b3aedc2a3cc2e4f81c3ac099a62060a88babd63f3a61349241a0bfa4"
+      "sha256": "fac92d98f4f6e5a8673081f55bde964ee0e658de2145a1e8ad0546547ab27a39"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

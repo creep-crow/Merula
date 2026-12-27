@@ -1583,7 +1583,9 @@ fn telemetryLive(port: u16) bool {
     const stream = std.net.tcpConnectToAddress(address) catch return false;
     defer stream.close();
     var io = SocketIO.init(stream, 300) catch return false;
-    io.writer().writeAll("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch return false;
+    const request_head = u.fmt("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: close\r\n\r\n", .{port}) catch return false;
+    defer a.free(request_head);
+    io.writer().writeAll(request_head) catch return false;
     var prefix: [12]u8 = undefined;
     io.reader().readNoEof(&prefix) catch return false;
     return std.mem.eql(u8, &prefix, "HTTP/1.1 200") or std.mem.eql(u8, &prefix, "HTTP/1.0 200");
@@ -1813,7 +1815,7 @@ fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []
     const stream = try std.net.tcpConnectToAddress(try std.net.Address.parseIp4("127.0.0.1", port));
     defer stream.close();
     var io = try SocketIO.init(stream, 2000);
-    const message = try u.fmt("POST /api/backend/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ action, token, body.len, body });
+    const message = try u.fmt("POST /api/backend/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ action, port, token, body.len, body });
     defer a.free(message);
     try io.writer().writeAll(message);
     const reply = try io.reader().readAllAlloc(a, 1024 * 1024);
@@ -1998,7 +2000,9 @@ test "telemetryLive queries /v1/status and maps 200 and 404" {
                 var io = SocketIO.init(connection.stream, 2000) catch return;
                 var req: [256]u8 = undefined;
                 const count = io.read(&req) catch return;
-                if (std.mem.startsWith(u8, req[0..count], "GET /v1/status HTTP/1.1\r\n")) {
+                const expected_head = u.fmt("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n", .{listener.listen_address.getPort()}) catch return;
+                defer a.free(expected_head);
+                if (std.mem.startsWith(u8, req[0..count], expected_head)) {
                     _ = seen.fetchAdd(1, .release);
                 }
                 io.writer().writeAll(reply) catch return;
@@ -2208,4 +2212,79 @@ test "TelemetryProbe updates Controller.telemetry_live asynchronously while runn
         c.Sleep(10);
     }
     try std.testing.expect(!controller.telemetry_live.load(.acquire));
+}
+
+test "Controller.status does not block while TelemetryProbe request is stalled in flight" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    var probe_in_flight = std.atomic.Value(bool).init(false);
+    var release_probe = std.atomic.Value(bool).init(false);
+    var saw_bound_host = std.atomic.Value(bool).init(false);
+    const StalledTelemetry = struct {
+        fn run(
+            listener: *std.net.Server,
+            in_flight: *std.atomic.Value(bool),
+            release: *std.atomic.Value(bool),
+            bound_host: *std.atomic.Value(bool),
+        ) void {
+            const expected_head = u.fmt("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n", .{listener.listen_address.getPort()}) catch return;
+            defer a.free(expected_head);
+            while (!release.load(.acquire)) {
+                const connection = listener.accept() catch |err| {
+                    if (err != error.WouldBlock) break;
+                    _ = SocketIO.waitReadable(listener.stream, 20) catch break;
+                    continue;
+                };
+                defer connection.stream.close();
+                var io = SocketIO.init(connection.stream, 500) catch continue;
+                var req: [256]u8 = undefined;
+                const count = io.read(&req) catch continue;
+                if (std.mem.startsWith(u8, req[0..count], expected_head)) {
+                    bound_host.store(true, .release);
+                }
+                in_flight.store(true, .release);
+                while (!release.load(.acquire)) {
+                    c.Sleep(5);
+                }
+            }
+        }
+    };
+    const mock_thread = try std.Thread.spawn(.{}, StalledTelemetry.run, .{ &server, &probe_in_flight, &release_probe, &saw_bound_host });
+    defer {
+        release_probe.store(true, .release);
+        mock_thread.join();
+    }
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = server.listen_address.getPort(),
+        .state = "running",
+    };
+    var probe = TelemetryProbe{ .controller = &controller, .interval_ms = 50 };
+    try probe.start();
+    defer probe.stop();
+    defer release_probe.store(true, .release);
+    const deadline = c.GetTickCount64() + 2000;
+    while (!probe_in_flight.load(.acquire) and c.GetTickCount64() < deadline) {
+        c.Sleep(5);
+    }
+    try std.testing.expect(probe_in_flight.load(.acquire));
+    try std.testing.expect(saw_bound_host.load(.acquire));
+    for (0..5) |_| {
+        const before = std.time.nanoTimestamp();
+        const status_json = try controller.status();
+        defer a.free(status_json);
+        const elapsed_ms = @divTrunc(std.time.nanoTimestamp() - before, 1_000_000);
+        try std.testing.expect(elapsed_ms < 100);
+        var parsed = try u.parse(status_json);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("running", try u.string(u.field(parsed.value, "sessionState")));
+        try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed.value, "dataState")));
+    }
 }
