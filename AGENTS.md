@@ -61,6 +61,24 @@ To auto-format first-party Python files locally before committing:
 ruff format tools modules
 ```
 
+## Cross-Platform Unit Tests (Linux CI: `.github/workflows/lint.yml`)
+
+In parallel with the `lint` job, the `cross-platform-tests` job on
+`ubuntu-latest` runs all cross-platform Python and Node suites (plus the
+26 Python test modules in `modules/lsac-capture/tests/` with pinned
+`numpy==2.5.4`, skipping only the Windows `WinDLL` mutex ownership test on
+non-Windows):
+
+```bash
+python -m unittest discover -s modules/croksor -p 'test_*.py' -v
+python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
+python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+(cd modules/visualization-frontend && NPM_CONFIG_UPDATE_NOTIFIER=false npm run test:offline)
+node --test modules/browser-identity/atomic-file.test.mjs
+python -m pip install numpy==2.5.4
+PYTHONPATH=modules/lsac-capture python -m unittest discover -s modules/lsac-capture/tests -p 'test_*.py' -v
+```
+
 ## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`, `.github/workflows/windows-release.yml`)
 
 After bootstrapping pinned toolchains with `./tools/ci/Prepare-Windows.ps1 -Stage All`,

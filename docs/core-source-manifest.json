@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2189,
-      "sha256": "698add6f612fda8d3177642a5d165fa9a52299d45582f5a84ac9c2a7fbebf37a"
+      "bytes": 4221,
+      "sha256": "5a551fd353983748d69d1fae668cd8273ad509f14585303c705f3a4a15786092"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 15566,
-      "sha256": "270c42ed4213c98cf764b2e72a12a64b4b63e9d381472a8d0cdb0b7a982956d1"
+      "bytes": 16453,
+      "sha256": "689fc19f4d8c42ccc812fec1939cb608cf1fb6946e42de8e44f55fc1f9644807"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "40b8a94318223b4b8ef6e2b9c9e7e0fb294c708e011a76f86197b4e536789876",
+      "sha256": "41cb1af85802df61900b47e293ed53dab5c119cab25fe16b7ab2c504eb845368",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3598,7 +3598,7 @@
       "path": "modules/lsac-capture/tests/test_rig.py",
       "sourcePath": "modules/lsac-capture/tests/test_rig.py",
       "sourceSha256": "e5ff977900e97f2dc5c09a039da2274b18d77579964b7df1677c09903a0b36ce",
-      "sha256": "1d7dad5f1ab92f31ebc30ee714c476763c928a9b3063fd6c9be28b91f3d6737a"
+      "sha256": "34c73659f38553315c98b70ed4a793552ea2068f44d4ebac936ddc62be4507d2"
     },
     {
       "path": "modules/lsac-capture/tests/test_scan_analysis.py",
@@ -4857,7 +4857,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "9ea7941a3b7fad8b3bd39e0f752a2b6a8fa5eabd3f9ac06bf39af19a394fec7b"
+      "sha256": "7d4073c4442d4f5c0e7b39bca01c7686a21441d1125f5ef2180c6fc797387661"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -4899,7 +4899,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "3471ace770317dc249714cffdad9ba16cc4a294300de2840d093656ac6fad70d",
+      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -5642,7 +5642,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "650d76c6f0474c0fdf994b90f4bd7aff1e04231373a3179559a6cea0edf24fb5"
+      "sha256": "47afc1e14e3dd98637cd3fca13ea714831e560b6a7e826fc28f4fdb65be6e5d0"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -5679,7 +5679,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "01b4a9402c7a2252cb249283d176935a4b6171b4779ec72c418cc6554cfc9c94"
+      "sha256": "3657d495ab77acfa36153c018eab6c094bd7de36c29fcea0199e67488ace51d9"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

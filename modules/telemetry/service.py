@@ -215,8 +215,31 @@ def run(
             self.reply_bytes(encode(value), code)
 
         def do_GET(self):
-            origin = self.headers.get("Origin")
-            if origin and origin not in origins:
+            port = self.server.server_port
+            allowed_hosts = {
+                f"127.0.0.1:{port}",
+                f"localhost:{port}",
+                f"[::1]:{port}",
+            }
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) != 1 or hosts[0].strip().lower() not in allowed_hosts:
+                self.reply({"error": "host-denied"}, 403)
+                return
+            origin_headers = self.headers.get_all("Origin") or []
+            if len(origin_headers) > 1:
+                self.reply({"error": "origin-denied"}, 403)
+                return
+            origin = origin_headers[0] if origin_headers else None
+            if origin is not None and origin not in origins:
+                self.reply({"error": "origin-denied"}, 403)
+                return
+            if (
+                any(
+                    value.strip().lower() == "cross-site"
+                    for value in (self.headers.get_all("Sec-Fetch-Site") or [])
+                )
+                and origin not in origins
+            ):
                 self.reply({"error": "origin-denied"}, 403)
                 return
             path = urlparse(self.path)
