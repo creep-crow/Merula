@@ -404,7 +404,7 @@
     .calibration-toolbar-units .unit-toggle-wrap { flex-wrap: wrap; gap: 4px; }
   }
   @media (max-width: 360px) {
-    .calibration-value .config-field[data-display-unit="Frames"]::after { content: "f"; }
+    .calibration-value .config-field[data-unit-key="frames"]::after { content: attr(data-compact-unit); }
   }
 }
 
