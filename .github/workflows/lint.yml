@@ -5,6 +5,7 @@ on:
     branches: [main, alphadev]
   pull_request:
     branches: [main, alphadev]
+  workflow_call:
   workflow_dispatch:
 
 permissions:

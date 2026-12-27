@@ -1,8 +1,11 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import {readFileSync} from 'node:fs';
 
-const styleCss = fs.readFileSync(new URL('./style.css', import.meta.url), 'utf8');
-const configCss = fs.readFileSync(new URL('./configuration.css', import.meta.url), 'utf8');
+const stylesheet = name => readFileSync(new URL(name, import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+const tokensCss = stylesheet('./tokens.css');
+const styleCss = stylesheet('./style.css');
+const configCss = stylesheet('./configuration.css');
 
 function extractTokens(block) {
   const tokens = {};
@@ -28,9 +31,8 @@ function parseRgba(value) {
   return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
 }
 
-function compositeRgba(fgRgba, bgHex) {
+function compositeRgba(fgRgba, [br, bg, bb]) {
   const [fr, fg, fb, a] = parseRgba(fgRgba);
-  const [br, bg, bb] = parseHex(bgHex);
   return [
     Math.round(fr * a + br * (1 - a)),
     Math.round(fg * a + bg * (1 - a)),
@@ -41,7 +43,7 @@ function compositeRgba(fgRgba, bgHex) {
 function relativeLuminance([r, g, b]) {
   const linear = [r, g, b].map((channel) => {
     const s = channel / 255;
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
   });
   return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
 }
@@ -52,100 +54,126 @@ function contrastRatio(rgbA, rgbB) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-// 1. Parse :root tokens and prefers-contrast:more overrides
-const rootMatch = styleCss.match(/:root\s*\{([^}]+)\}/);
-assert.ok(rootMatch, 'style.css must define :root tokens');
-const baseTokens = extractTokens(rootMatch[1]);
+// Read the colors that the pages actually use. Resolve aliases only after
+// applying the theme and preference overrides, just as CSS variables do.
+const sheets = tokensCss.split(/@media\s*\(\s*prefers-contrast\s*:\s*more\s*\)/);
+assert.equal(sheets.length, 2, 'Expected one prefers-contrast palette');
 
-for (const name of ['--text-muted', '--text-on-active', '--border-control', '--border-control-active', '--surface-scrim', '--accent', '--clip-text', '--clip-border', '--clip-surface', '--clip-badge-bg', '--meter-peak', '--meter-peak-clip', '--meter-zero-line']) {
-  assert.ok(baseTokens[name], `Missing :root token ${name}`);
+function declarations(css, selector) {
+  const tokens = {};
+  for (const [, heading, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (heading.split(',').some(part => part.trim() === selector)) {
+      Object.assign(tokens, extractTokens(body));
+    }
+  }
+  assert.ok(Object.keys(tokens).length, `Missing token block for ${selector}`);
+  return tokens;
 }
 
-const moreMatch = styleCss.match(/@media\s*\(\s*prefers-contrast\s*:\s*more\s*\)\s*\{\s*:root\s*\{([^}]+)\}/);
-assert.ok(moreMatch, 'style.css must define @media(prefers-contrast:more) :root overrides');
-const highContrastTokens = { ...baseTokens, ...extractTokens(moreMatch[1]) };
-
-const forcedMatch = styleCss.match(/@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{([\s\S]*?)\n\}/);
-assert.ok(forcedMatch, 'style.css must define @media(forced-colors:active) rules');
-assert.ok(forcedMatch[1].includes('ButtonBorder'), 'forced-colors rule must reference ButtonBorder');
-assert.ok(forcedMatch[1].includes('Highlight'), 'forced-colors rule must reference Highlight');
-assert.ok(forcedMatch[1].includes('.channel.clipped'), 'forced-colors rule must cover .channel.clipped');
-assert.ok(forcedMatch[1].includes('.meter-peak'), 'forced-colors rule must cover .meter-peak');
-
-// 2. WCAG 2.2 SC 1.4.3 (Level AA >= 4.5:1) for base text tokens
-const textSurfaces = ['#0b1015', '#0b1217', '#0c151b', '#0c161b', '#10171c', '#111a20', '#111e23', '#131d23', '#14242a', '#15252c', '#162229', '#172126'];
-for (const surface of textSurfaces) {
-  const ratio = contrastRatio(parseHex(baseTokens['--text-muted']), parseHex(surface));
-  assert.ok(ratio >= 4.5, `--text-muted (${baseTokens['--text-muted']}) on ${surface} = ${ratio.toFixed(2)}:1 < 4.5:1`);
+function palette(theme, more) {
+  const selector = `:root[data-theme="${theme}"]`;
+  const activeSheets = more ? sheets : [sheets[0]];
+  // A theme-specific declaration wins over a bare :root, even in a later block.
+  const vars = Object.assign({}, ...[':root', selector].flatMap(key =>
+    activeSheets.map(css => declarations(css, key))));
+  return name => {
+    const seen = new Set();
+    for (;;) {
+      assert.ok(Object.hasOwn(vars, name), `Missing token ${name}`);
+      assert.ok(!seen.has(name), `Cyclic token ${name}`);
+      seen.add(name);
+      const alias = vars[name].match(/^var\(\s*(--[\w-]+)\s*\)$/);
+      if (!alias) return vars[name];
+      name = alias[1];
+    }
+  };
 }
 
-for (const canvasBg of ['#15252c', '#0c151b']) {
-  const scrimBg = compositeRgba(baseTokens['--surface-scrim'], canvasBg);
-  const ratio = contrastRatio(parseHex(baseTokens['--text-muted']), scrimBg);
-  assert.ok(ratio >= 4.5, `--text-muted over --surface-scrim on ${canvasBg} = ${ratio.toFixed(2)}:1 < 4.5:1`);
+const plates = ['--bg-canvas', '--bg-surface', '--bg-raised', '--bg-well'];
+const stages = ['--stage-ground', '--stage-surface'];
+const surfaces = [...plates, ...stages, '--accent-surface', '--clip-surface', '--clip-badge-bg'];
+const inks = ['--ink-secondary', '--text-muted', '--ink-accent', '--ink-warning',
+  '--ink-live', '--text-on-active', '--clip-text'];
+const indicators = ['--border-control', '--border-control-active', '--clip-border', '--accent',
+  '--status-live', '--status-warn', '--proto-asio', '--proto-aoip', '--proto-wasapi', '--proto-lsac'];
+const markers = ['--meter-peak', '--meter-peak-lfe', '--meter-peak-clip', '--meter-zero-line'];
+let pairs = 0;
+
+for (const theme of ['dark', 'light']) {
+  for (const more of [false, true]) {
+    const value = palette(theme, more);
+    const rgb = key => parseHex(value(key));
+    const mode = theme + (more ? ' high contrast' : '');
+    function check(foreground, background, minimum, scrim = false) {
+      const target = more ? 7 : minimum;
+      const sample = Array.isArray(background) ? background : rgb(background);
+      const bg = scrim ? compositeRgba(value('--surface-scrim'), sample) : sample;
+      const ratio = contrastRatio(rgb(foreground), bg);
+      const surface = scrim ? `scrim over ${background}` : background;
+      assert.ok(ratio >= target,
+        `${mode}: ${foreground} (${value(foreground)}) on ${surface} = ${ratio.toFixed(2)}:1 < ${target}:1`);
+      pairs++;
+    }
+
+    for (const surface of surfaces) {
+      check('--ink-primary', surface, 7);
+      for (const ink of inks) check(ink, surface, 4.5);
+      for (const indicator of indicators) check(indicator, surface, 3);
+    }
+    for (const stage of stages) {
+      assert.equal(new Set(rgb(stage)).size, 1, `${mode} ${stage} must be achromatic`);
+      check('--ink-primary', stage, 7, true);
+      for (const ink of inks) check(ink, stage, 4.5, true);
+      for (const marker of markers) check(marker, stage, 3);
+    }
+    // HUD text and interactive rims can land directly over a bright point
+    // in dark mode, or a completely unlit pixel on the daylight stage.
+    const extreme = theme === 'dark' ? [255, 255, 255] : [0, 0, 0];
+    check('--ink-primary', extreme, 7, true);
+    check('--ink-secondary', extreme, 4.5, true);
+    check('--border-control-active', extreme, 3, true);
+    for (const background of ['--accent', '--accent-hover']) check('--accent-ink', background, 4.5);
+    for (const state of ['solo', 'mute', 'polarity']) {
+      check(`--state-${state}-ink`, `--state-${state}-bg`, 4.5);
+    }
+
+    // A stronger signal must remain distinguishable in both polarities.
+    const ramp = ['--stage-ground', '--meter-low', '--meter-mid', '--meter-high', '--meter-peak'];
+    const light = ramp.map(key => relativeLuminance(rgb(key)));
+    for (let i = 1; i < ramp.length; i++) {
+      assert.ok(theme === 'dark' ? light[i] > light[i-1] : light[i] < light[i-1],
+        `${mode} meter luminance is reversed at ${ramp[i]}`);
+    }
+    for (const token of [...ramp.slice(1), '--clip-border', '--clip-text']) {
+      assert.notEqual(value(token), value('--accent'), `${mode} must separate ${token} from commands`);
+    }
+  }
 }
 
-for (const activeBg of ['#24443f', '#25433d']) {
-  const ratio = contrastRatio(parseHex(baseTokens['--text-on-active']), parseHex(activeBg));
-  assert.ok(ratio >= 4.5, `--text-on-active (${baseTokens['--text-on-active']}) on ${activeBg} = ${ratio.toFixed(2)}:1 < 4.5:1`);
+// Verify that these measured tokens and the system-color fallbacks are wired in.
+assert.match(styleCss, /@import\s+["']\.\/tokens\.css["']/);
+assert.match(styleCss, /\.segmented\s*>\s*:is\(\.active[^{}]*\{[^{}]*color:\s*var\(--text-on-active\)/);
+assert.doesNotMatch(styleCss, /nav\s+small\s*\{[^}]*opacity\s*:/);
+assert.match(configCss, /border(?:-color)?:\s*(?:1px\s+solid\s+)?var\(--border-control\)/);
+assert.doesNotMatch(configCss, /#39545c/i);
+
+function forcedColors(css) {
+  const media = css.match(/@media\s*\(\s*forced-colors\s*:\s*active\s*\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/);
+  assert.ok(media, 'Expected @media (forced-colors: active)');
+  return media[1];
 }
 
-const clipTextSurfaces = ['#111a20', '#131d23', '#162229', baseTokens['--clip-surface'], baseTokens['--clip-badge-bg']];
-for (const surface of clipTextSurfaces) {
-  const ratio = contrastRatio(parseHex(baseTokens['--clip-text']), parseHex(surface));
-  assert.ok(ratio >= 4.5, `--clip-text (${baseTokens['--clip-text']}) on ${surface} = ${ratio.toFixed(2)}:1 < 4.5:1`);
+const forced = forcedColors(styleCss);
+assert.match(forced, /button[^{}]*\{[^}]*border-color:\s*ButtonBorder/i);
+assert.match(forced, /\.channel\.clipped[^{}]*\{[^}]*border-color:\s*Highlight/i);
+assert.match(forced, /:focus-visible[^{}]*\{[^}]*outline:[^}]*Highlight/i);
+const meterForced = forcedColors(stylesheet('./meters.css'));
+for (const marker of ['.meter-peak', '.meter-zero-line']) {
+  const rule = Array.from(meterForced.matchAll(/([^{}]+)\{([^{}]*)\}/g))
+    .find(([, selector]) => selector.split(',').some(part => part.trim() === marker));
+  assert.ok(rule, `Missing forced-colors ${marker}`);
+  assert.match(rule[2], /forced-color-adjust:\s*none/);
+  assert.match(rule[2], /background(?:-color)?:\s*Highlight/i);
 }
 
-// 3. WCAG 2.2 SC 1.4.11 (Level AA >= 3.0:1) for interactive control borders
-const borderSurfaces = ['#0b1015', '#0c161b', '#0c171c', '#0f1a20', '#10171c', '#111a20', '#111e23', '#131d23', '#14242a', '#162229', '#172126', '#172b30'];
-for (const surface of borderSurfaces) {
-  const ratio = contrastRatio(parseHex(baseTokens['--border-control']), parseHex(surface));
-  assert.ok(ratio >= 3.0, `--border-control (${baseTokens['--border-control']}) vs ${surface} = ${ratio.toFixed(2)}:1 < 3.0:1`);
-}
-
-for (const surface of ['#24443f', '#25433d', '#0b1015', '#0b1217', '#111a20']) {
-  const ratio = contrastRatio(parseHex(baseTokens['--border-control-active']), parseHex(surface));
-  assert.ok(ratio >= 3.0, `--border-control-active (${baseTokens['--border-control-active']}) vs ${surface} = ${ratio.toFixed(2)}:1 < 3.0:1`);
-}
-
-const clipBorderSurfaces = ['#111a20', '#162229', baseTokens['--clip-surface'], baseTokens['--clip-badge-bg']];
-for (const surface of clipBorderSurfaces) {
-  const ratio = contrastRatio(parseHex(baseTokens['--clip-border']), parseHex(surface));
-  assert.ok(ratio >= 3.0, `--clip-border (${baseTokens['--clip-border']}) vs ${surface} = ${ratio.toFixed(2)}:1 < 3.0:1`);
-}
-
-// 4. WCAG 2.2 SC 1.4.6 (Level AAA >= 7.0:1) under prefers-contrast: more
-for (const surface of textSurfaces) {
-  const ratio = contrastRatio(parseHex(highContrastTokens['--text-muted']), parseHex(surface));
-  assert.ok(ratio >= 7.0, `prefers-contrast:more --text-muted on ${surface} = ${ratio.toFixed(2)}:1 < 7.0:1`);
-}
-
-for (const surface of borderSurfaces) {
-  const ratio = contrastRatio(parseHex(highContrastTokens['--border-control']), parseHex(surface));
-  assert.ok(ratio >= 7.0, `prefers-contrast:more --border-control vs ${surface} = ${ratio.toFixed(2)}:1 < 7.0:1`);
-}
-
-for (const activeBg of ['#24443f', '#25433d']) {
-  const textRatio = contrastRatio(parseHex(highContrastTokens['--text-on-active']), parseHex(activeBg));
-  assert.ok(textRatio >= 7.0, `prefers-contrast:more --text-on-active on ${activeBg} = ${textRatio.toFixed(2)}:1 < 7.0:1`);
-  const borderRatio = contrastRatio(parseHex(highContrastTokens['--border-control-active']), parseHex(activeBg));
-  assert.ok(borderRatio >= 7.0, `prefers-contrast:more --border-control-active vs ${activeBg} = ${borderRatio.toFixed(2)}:1 < 7.0:1`);
-}
-
-for (const surface of clipTextSurfaces) {
-  const ratio = contrastRatio(parseHex(highContrastTokens['--clip-text']), parseHex(surface));
-  assert.ok(ratio >= 7.0, `prefers-contrast:more --clip-text on ${surface} = ${ratio.toFixed(2)}:1 < 7.0:1`);
-}
-
-for (const surface of clipBorderSurfaces) {
-  const ratio = contrastRatio(parseHex(highContrastTokens['--clip-border']), parseHex(surface));
-  assert.ok(ratio >= 7.0, `prefers-contrast:more --clip-border vs ${surface} = ${ratio.toFixed(2)}:1 < 7.0:1`);
-}
-
-// 5. Ensure shared tokens are wired into style.css and configuration.css and old failing rules are removed
-assert.ok(!styleCss.includes('nav small{font-size:11px;opacity:.6'), 'nav small must not dim with opacity:.6');
-assert.ok(styleCss.includes('nav button.active small{color:var(--text-on-active)}'), 'active nav small must use --text-on-active');
-assert.ok(configCss.includes('border:1px solid var(--border-control)'), 'configuration.css must use --border-control');
-assert.ok(!configCss.includes('#39545c'), 'configuration.css must not keep failing #39545c border');
-
-console.log('PASS contrast tokens meet WCAG 2.2 AA (4.5:1 text, 3.0:1 borders), AAA prefers-contrast:more (>=7.0:1), and forced-colors rules');
+console.log(`PASS ${pairs} WCAG contrast pairs in dark, light and both high-contrast modes, plus forced-colors rules`);

@@ -117,6 +117,20 @@ dspEdited.outputProcessing.trim[0]=0.85;
 dspEdited.outputProcessing.delayFrames[1]=24;
 dspEdited.outputProcessing.limiter={enabled:true,ceiling:0.92,releaseMs:80,lookaheadFrames:120};
 assert.equal(hasStructuralChanges(dspBase,dspEdited),false);
+{
+ const implicit={renderer:'roar',outputBackend:'asio',driver:'asio:{test}'};
+ const fromForm={...implicit,bridgeDll:'',asioDll:''};
+ assert.equal(hasStructuralChanges(implicit,fromForm),false);
+ const calibrated=prepare(fromForm,'playback');
+ calibrated.outputProcessing.mute[0]=true;
+ assert.equal(hasStructuralChanges(implicit,calibrated),false);
+ for(const field of ['bridgeDll','asioDll']){
+  const explicit={...fromForm,[field]:original[field]};
+  assert.equal(hasStructuralChanges(implicit,explicit),true);
+  assert.equal(hasStructuralChanges(explicit,fromForm),true);
+  assert.equal(hasStructuralChanges(explicit,{...explicit,[field]:'C:/other.dll'}),true);
+ }
+}
 const structuralLayout=structuredClone(dspBase);
 structuralLayout.outputLayout='5.1.2';
 assert.equal(hasStructuralChanges(dspBase,structuralLayout),true);
@@ -141,7 +155,10 @@ wasapiLiveCal.lsac.delayFrames=[12,4];
 wasapiLiveCal.lsac.gain=0.88;
 wasapiLiveCal.lsac.limiter={enabled:true,ceiling:0.95,releaseMs:60,lookaheadFrames:48};
 assert.equal(hasStructuralChanges(wasapiBase,wasapiLiveCal),false);
+wasapiLiveCal.wasapi.dllPath='';
+assert.equal(hasStructuralChanges(wasapiBase,wasapiLiveCal),false);
 for(const mutate of [
+ cfg=>{cfg.wasapi.dllPath='C:/other.dll';},
  cfg=>{cfg.wasapi.endpointId='{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}';},
  cfg=>{cfg.wasapi.mode='exclusive';},
  cfg=>{cfg.wasapi.periodFrames=240;},

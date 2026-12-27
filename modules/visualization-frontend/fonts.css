@@ -1,0 +1,123 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+/* The two Chinese faces have no Latin digits. Labels can switch scripts
+   without changing the width of counters, units or engineering notation. */
+@font-face {
+  font-family: "DM Sans";
+  src: url("assets/fonts/dm-sans-latin.woff2") format("woff2");
+  font-weight: 100 1000;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "DM Sans";
+  src: url("assets/fonts/dm-sans-extra.woff2") format("woff2");
+  font-weight: 100 1000;
+  font-display: swap;
+  unicode-range: U+3C0, U+2190, U+2192, U+2194-2199, U+221A, U+221E, U+2248, U+2260, U+2264-2265;
+}
+
+@font-face {
+  font-family: "Sora";
+  src: url("assets/fonts/sora-latin.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("assets/fonts/geist-mono-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Geist Mono";
+  src: url("assets/fonts/geist-mono-extra.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+3C0, U+2190, U+2192, U+2194-2199, U+221A, U+221E, U+2248, U+2260, U+2264-2265;
+}
+
+@font-face {
+  font-family: "Merula Han UI";
+  src: url("assets/fonts/merula-han-ui.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+3000-303F, U+3400-9FFF, U+FF01-FF60;
+}
+
+@font-face {
+  font-family: "Merula Han Motion";
+  src: url("assets/fonts/merula-han-motion.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+3000-303F, U+3400-9FFF, U+FF01-FF60;
+}
+
+/* Local substitutions align the baselines during font loading. Consolas has
+   an advance of 1126/2048 em. Adjusting to 0.6 em preserves the digit grid. */
+@font-face {
+  font-family: "DM Sans Fallback";
+  src: local("Arial");
+  font-weight: 100 450;
+  font-display: swap;
+  size-adjust: 104.668%;
+  ascent-override: 94.776%;
+  descent-override: 29.617%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "DM Sans Fallback";
+  src: local("Arial");
+  font-weight: 451 549;
+  font-display: swap;
+  size-adjust: 106.661%;
+  ascent-override: 93.005%;
+  descent-override: 29.064%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "DM Sans Fallback";
+  src: local("Arial Bold");
+  font-weight: 550 1000;
+  font-display: swap;
+  size-adjust: 101.652%;
+  ascent-override: 97.588%;
+  descent-override: 30.496%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Sora Fallback";
+  src: local("Arial Bold");
+  font-weight: 100 800;
+  font-display: swap;
+  size-adjust: 107.602%;
+  ascent-override: 90.147%;
+  descent-override: 26.951%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Geist Mono Fallback";
+  src: local("Consolas");
+  font-weight: 100 549;
+  font-display: swap;
+  size-adjust: 109.13%;
+  ascent-override: 92.092%;
+  descent-override: 27.032%;
+  line-gap-override: 0%;
+}
+
+@font-face {
+  font-family: "Geist Mono Fallback";
+  src: local("Consolas Bold");
+  font-weight: 550 900;
+  font-display: swap;
+  size-adjust: 109.13%;
+  ascent-override: 92.092%;
+  descent-override: 27.032%;
+  line-gap-override: 0%;
+}

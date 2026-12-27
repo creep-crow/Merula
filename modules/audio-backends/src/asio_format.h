@@ -9,7 +9,7 @@
 namespace spatial {
 // ASIO PCM formats, including endian and 32-bit containers with fewer valid bits.
 int AsioSampleBytes(long type);
-void WriteAsioSample(void* destination, long type, double sample, bool preserveFloat=false,
+void WriteAsioSample(void* destination, long type, double sample,
                      std::uint64_t* ditherState=nullptr) noexcept;
 long SelectAsioBuffer(long minimum, long maximum, long preferred, long granularity,
                       long requested);

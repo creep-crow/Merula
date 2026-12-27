@@ -1,7 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {outputLayouts,deviceLayouts} from './layout-presets.js';
 import {t} from './i18n.js';
-const outputAliases={L:'FL',R:'FR',C:'C',LFE:'LFE',Ls:'SL',Rs:'SR',Lrs:'BL',Rrs:'BR',Lw:'FWL',Rw:'FWR',Ltf:'TFL',Rtf:'TFR',Ltm:'TML',Rtm:'TMR',Ltr:'TBL',Rtr:'TBR'};
+import {outputAliases} from './channel-labels.js';
 const legacyOrder=['FL','FR','C','LFE','SL','SR','BL','BR','TFL','TFR','TBL','TBR'];
 export const upmixOrder=legacyOrder.slice(0,8);
 const staticTypes=Object.fromEntries(legacyOrder.map((c,i)=>[c,2**(i+1)]));

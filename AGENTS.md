@@ -42,10 +42,11 @@ pre-commit run --hook-stage manual --all-files
 
 ## Fast Static Checks (Linux CI: `.github/workflows/lint.yml`)
 
-Every push and pull request to `main` or `alphadev` runs these strict check-only
-commands on `ubuntu-latest` (`pre-commit run --all-files` executes Ruff
-lint/format, Markdown encoding, `js-syntax-check` via `node --check`, and
-`Verify-Candidate.py` last):
+Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
+push and manual dispatch of `.github/workflows/windows-release.yml` via
+`workflow_call`—runs these strict check-only commands on `ubuntu-latest`
+(`pre-commit run --all-files` executes Ruff lint/format, Markdown encoding,
+`js-syntax-check` via `node --check`, and `Verify-Candidate.py` last):
 
 ```bash
 python -m unittest discover -s tools/ci -p 'test_*.py' -v
@@ -78,7 +79,7 @@ python -m pip install numpy==2.5.4
 PYTHONPATH=modules/lsac-capture python -m unittest discover -s modules/lsac-capture/tests -p 'test_*.py' -v
 ```
 
-## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`)
+## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`, `.github/workflows/windows-release.yml`)
 
 After bootstrapping pinned toolchains with `./tools/ci/Prepare-Windows.ps1 -Stage All`,
 Windows CI runs strict check-only native linting via `./tools/ci/Lint-Windows.ps1`:
