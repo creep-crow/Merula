@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2694,
-      "sha256": "83d4f46e886c2e92e15acd4935e887c440f68ed87553a056e35aa9ea6ec1e9ca"
+      "bytes": 2172,
+      "sha256": "0804f28e60facdb17f822a1dbfb4aebcce6713d9a53d36e400404d33ddf88909"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -38,15 +38,15 @@
       "path": ".pre-commit-config.yaml",
       "sourcePath": ".pre-commit-config.yaml",
       "origin": "public-maintained",
-      "bytes": 2387,
-      "sha256": "53aa7e08e24d320b44b3c8041a78f81828e701f54ab56c2810007d4b2907c3b5"
+      "bytes": 2707,
+      "sha256": "5c085d158da2b12b48b0d9254be588763bbb7f0c9d594038358809a1b12a10aa"
     },
     {
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 13088,
-      "sha256": "82074c574d35f4c4738eb711a25f765a1a32ad7fed76177f24250fd775a3417f"
+      "bytes": 12899,
+      "sha256": "9e76c89c189daec889b18c5029211b9bb1d92dab071387ea626d01de1e86c8a2"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -404,7 +404,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "ce979aea9847696e5777e46823dce1dba798d328ce7319dd732e023a02b351c2",
+      "sha256": "6bf4348e9280fa756fa80f7608e5b520ba9e90e69b8ef868ffd1a042c5cf7174",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
