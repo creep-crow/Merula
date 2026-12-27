@@ -119,18 +119,44 @@ static inline int nsp_is_creator_owner_sid(PSID sid) {
     return 0;
 }
 
-static inline int nsp_verify_single_object_acl_w(const wchar_t *path, int is_dir) {
-    DWORD flags = is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+static inline HANDLE nsp_open_non_reparse_w(const wchar_t *path, int is_dir) {
+    DWORD flags = is_dir
+        ? (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        : (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT);
     HANDLE handle = CreateFileW(
         path,
-        READ_CONTROL,
+        FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL,
         OPEN_EXISTING,
         flags,
         NULL);
-    if (handle == INVALID_HANDLE_VALUE) return 0;
+    if (handle == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
 
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(handle, &info)) {
+        CloseHandle(handle);
+        return INVALID_HANDLE_VALUE;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(handle);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (is_dir) {
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            CloseHandle(handle);
+            return INVALID_HANDLE_VALUE;
+        }
+    } else {
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || info.nNumberOfLinks > 1) {
+            CloseHandle(handle);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
+    return handle;
+}
+
+static inline int nsp_verify_handle_acl(HANDLE handle, int is_dir) {
     PSID owner_sid = NULL;
     PACL dacl = NULL;
     PSECURITY_DESCRIPTOR sd = NULL;
@@ -143,7 +169,6 @@ static inline int nsp_verify_single_object_acl_w(const wchar_t *path, int is_dir
         &dacl,
         NULL,
         &sd);
-    CloseHandle(handle);
     if (status != ERROR_SUCCESS || !sd) return 0;
 
     int trusted = 0;
@@ -173,10 +198,61 @@ static inline int nsp_verify_single_object_acl_w(const wchar_t *path, int is_dir
                 break;
             }
             const ACE_HEADER *hdr = (const ACE_HEADER *)ace_ptr;
-            if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE) continue;
-            const ACCESS_ALLOWED_ACE *allowed = (const ACCESS_ALLOWED_ACE *)ace_ptr;
-            if ((allowed->Mask & write_mask) == 0) continue;
-            PSID sid_ptr = (PSID)(void *)&allowed->SidStart;
+            DWORD mask = 0;
+            PSID sid_ptr = NULL;
+            if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE ||
+                hdr->AceType == ACCESS_ALLOWED_CALLBACK_ACE_TYPE) {
+                if (hdr->AceSize < sizeof(ACCESS_ALLOWED_ACE)) {
+                    ace_ok = 0;
+                    break;
+                }
+                const ACCESS_ALLOWED_ACE *allowed = (const ACCESS_ALLOWED_ACE *)ace_ptr;
+                mask = allowed->Mask;
+                sid_ptr = (PSID)(void *)&allowed->SidStart;
+            } else if (hdr->AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE ||
+                       hdr->AceType == ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE) {
+                typedef struct {
+                    ACE_HEADER Header;
+                    DWORD Mask;
+                    DWORD Flags;
+                } nsp_object_ace_prefix_t;
+                if (hdr->AceSize < sizeof(nsp_object_ace_prefix_t)) {
+                    ace_ok = 0;
+                    break;
+                }
+                const nsp_object_ace_prefix_t *obj = (const nsp_object_ace_prefix_t *)ace_ptr;
+                mask = obj->Mask;
+                size_t sid_offset = sizeof(nsp_object_ace_prefix_t);
+                if ((obj->Flags & ACE_OBJECT_TYPE_PRESENT) != 0) sid_offset += 16;
+                if ((obj->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) != 0) sid_offset += 16;
+                if (hdr->AceSize < sid_offset + 8) {
+                    ace_ok = 0;
+                    break;
+                }
+                sid_ptr = (PSID)(void *)((const BYTE *)ace_ptr + sid_offset);
+            } else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE ||
+                       hdr->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE ||
+                       hdr->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE ||
+                       hdr->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_AUDIT_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_ALARM_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_AUDIT_OBJECT_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_ALARM_OBJECT_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_AUDIT_CALLBACK_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_ALARM_CALLBACK_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE ||
+                       hdr->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE ||
+                       hdr->AceType == 0x12 /* SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE */ ||
+                       hdr->AceType == 0x13 /* SYSTEM_SCOPED_POLICY_ID_ACE_TYPE */ ||
+                       hdr->AceType == 0x14 /* SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE */ ||
+                       hdr->AceType == 0x15 /* SYSTEM_ACCESS_FILTER_ACE_TYPE */) {
+                continue;
+            } else {
+                ace_ok = 0;
+                break;
+            }
+            if ((mask & write_mask) == 0) continue;
             if (nsp_is_trusted_admin_or_system_sid(sid_ptr)) continue;
             if (is_dir && (hdr->AceFlags & INHERIT_ONLY_ACE) && nsp_is_creator_owner_sid(sid_ptr))
                 continue;
@@ -190,8 +266,7 @@ static inline int nsp_verify_single_object_acl_w(const wchar_t *path, int is_dir
     return trusted;
 }
 
-static inline int nsp_verify_hierarchy_acls_w(const wchar_t *canonical_file) {
-    if (!nsp_verify_single_object_acl_w(canonical_file, 0)) return 0;
+static inline int nsp_verify_parent_hierarchy_acls_w(const wchar_t *canonical_file) {
     wchar_t current[1025];
     size_t len = wcslen(canonical_file);
     if (len >= 1025) return 0;
@@ -202,35 +277,45 @@ static inline int nsp_verify_hierarchy_acls_w(const wchar_t *canonical_file) {
         *slash = L'\0';
         len = (size_t)(slash - current);
         if (len <= 3) break;
-        if (!nsp_verify_single_object_acl_w(current, 1)) return 0;
+        HANDLE dir_handle = nsp_open_non_reparse_w(current, 1);
+        if (dir_handle == INVALID_HANDLE_VALUE) return 0;
+        int ok = nsp_verify_handle_acl(dir_handle, 1);
+        CloseHandle(dir_handle);
+        if (!ok) return 0;
     }
     return 1;
 }
 
 /* Resolves `path` to a canonical final path via `GetFinalPathNameByHandleW`
- * and, when running elevated, verifies Administrator/SYSTEM/TrustedInstaller
- * ownership and absence of non-admin write ACEs on the file and its directory
- * hierarchy. */
+ * (rejecting reparse points and hard links) and, when running elevated,
+ * verifies Administrator/SYSTEM/TrustedInstaller ownership and absence of
+ * non-admin write ACEs directly on the open file handle and its ancestor
+ * directory hierarchy. */
 static inline int nsp_verify_trusted_file_w(const wchar_t *path, wchar_t *canonical_out, size_t out_cap) {
     if (!nsp_is_safe_drive_path_w(path) || !canonical_out || out_cap < 4) return 0;
-    HANDLE handle = CreateFileW(
-        path,
-        FILE_READ_ATTRIBUTES | READ_CONTROL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL);
+    HANDLE handle = nsp_open_non_reparse_w(path, 0);
     if (handle == INVALID_HANDLE_VALUE) return 0;
 
     wchar_t raw_final[4096];
     DWORD final_len = GetFinalPathNameByHandleW(handle, raw_final, 4096, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    CloseHandle(handle);
-    if (final_len == 0 || final_len >= 4096) return 0;
+    if (final_len == 0 || final_len >= 4096) {
+        CloseHandle(handle);
+        return 0;
+    }
 
-    if (!nsp_strip_extended_prefix_w(raw_final, canonical_out, out_cap)) return 0;
+    if (!nsp_strip_extended_prefix_w(raw_final, canonical_out, out_cap)) {
+        CloseHandle(handle);
+        return 0;
+    }
+    int ok = 1;
     if (nsp_process_is_elevated()) {
-        if (!nsp_verify_hierarchy_acls_w(canonical_out)) return 0;
+        ok = nsp_verify_handle_acl(handle, 0);
+    }
+    CloseHandle(handle);
+    if (!ok) return 0;
+
+    if (nsp_process_is_elevated()) {
+        if (!nsp_verify_parent_hierarchy_acls_w(canonical_out)) return 0;
     }
     return 1;
 }

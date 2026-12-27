@@ -588,6 +588,9 @@ static int nsp_control_process(const wchar_t *action) {
         size_t used=wcslen(command);
         if(used+wcslen(verified_python)+12>=4096)return 20;
         swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
+    } else if(nsp_process_is_elevated() && !wcscmp(action,L"start")){
+        log_line(L"Sonic Merula start rejected: [NSP] Python must be configured when elevated",E_FAIL);
+        return 20;
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
     if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return 20;

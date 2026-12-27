@@ -1570,15 +1570,65 @@ fn expectTelemetryPortReleased(port: u16) !void {
     }
 }
 
+fn runToolForHostTest(argv: []const []const u8) ![]u8 {
+    const result = try std.process.Child.run(.{
+        .allocator = a,
+        .argv = argv,
+    });
+    defer a.free(result.stderr);
+    errdefer a.free(result.stdout);
+    switch (result.term) {
+        .Exited => |code| if (code != 0) return error.TestToolFailed,
+        else => return error.TestToolFailed,
+    }
+    return result.stdout;
+}
+
+fn resolveTelemetryTestPython() !?[]u8 {
+    if (!module_guard.isProcessElevated()) return try a.dupe(u8, "python.exe");
+    const stdout = runToolForHostTest(&.{ "C:\\Windows\\System32\\where.exe", "python.exe" }) catch return null;
+    defer a.free(stdout);
+    var lines = std.mem.tokenizeAny(u8, stdout, "\r\n");
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) continue;
+        if (module_guard.verifyPythonExecutable(a, trimmed)) |verified| {
+            return verified;
+        } else |_| {}
+    }
+    // No machine-wide Administrator-owned Python interpreter is installed on this host.
+    return null;
+}
+
+fn lockRootForElevatedTelemetryTest(root_dir: []const u8, observed_dir: []const u8) !void {
+    if (!module_guard.isProcessElevated()) return;
+    const modules_dir = try u.join(&.{ root_dir, "modules" });
+    defer a.free(modules_dir);
+    for ([_][]const []const u8{
+        &.{ "C:\\Windows\\System32\\icacls.exe", root_dir, "/setowner", "*S-1-5-32-544", "/T", "/Q" },
+        &.{ "C:\\Windows\\System32\\icacls.exe", root_dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", "/Q" },
+        &.{ "C:\\Windows\\System32\\icacls.exe", modules_dir, "/reset", "/T", "/Q" },
+        &.{ "C:\\Windows\\System32\\icacls.exe", observed_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" },
+    }) |cmd| {
+        const out = try runToolForHostTest(cmd);
+        a.free(out);
+    }
+}
+
 test "Telemetry.start terminates child and releases port on authentication failure" {
-    if (module_guard.isProcessElevated()) return;
+    const test_python = (try resolveTelemetryTestPython()) orelse return;
+    defer a.free(test_python);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    try tmp.dir.makePath("root");
+    try tmp.dir.makePath("observed");
+    const root_dir = try tmp.dir.realpathAlloc(a, "root");
     defer a.free(root_dir);
+    const observed_dir = try tmp.dir.realpathAlloc(a, "observed");
+    defer a.free(observed_dir);
     const script_path = try u.join(&.{ root_dir, "modules/telemetry/standalone.py" });
     defer a.free(script_path);
-    const pid_path = try u.join(&.{ root_dir, "child.pid" });
+    const pid_path = try u.join(&.{ observed_dir, "child.pid" });
     defer a.free(pid_path);
     try u.write(
         script_path,
@@ -1602,6 +1652,7 @@ test "Telemetry.start terminates child and releases port on authentication failu
             "ctrl.sendall((json.dumps({'secret': 'wrong'}) + '\\n').encode('utf-8'))\n" ++
             "time.sleep(30)\n",
     );
+    try lockRootForElevatedTelemetryTest(root_dir, observed_dir);
     var probe = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
     const port = probe.listen_address.getPort();
     probe.deinit();
@@ -1609,7 +1660,7 @@ test "Telemetry.start terminates child and releases port on authentication failu
     defer a.free(port_str);
     try std.testing.expectError(
         error.TelemetryAuthentication,
-        Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8865", "7.1.4", root_dir),
+        Telemetry.start(root_dir, test_python, port_str, "http://127.0.0.1:8865", "7.1.4", observed_dir),
     );
     const pid_bytes = try u.read(pid_path);
     defer a.free(pid_bytes);
@@ -1619,11 +1670,16 @@ test "Telemetry.start terminates child and releases port on authentication failu
 }
 
 test "Telemetry.close terminates hung child and releases port after timeout" {
-    if (module_guard.isProcessElevated()) return;
+    const test_python = (try resolveTelemetryTestPython()) orelse return;
+    defer a.free(test_python);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    try tmp.dir.makePath("root");
+    try tmp.dir.makePath("observed");
+    const root_dir = try tmp.dir.realpathAlloc(a, "root");
     defer a.free(root_dir);
+    const observed_dir = try tmp.dir.realpathAlloc(a, "observed");
+    defer a.free(observed_dir);
     const script_path = try u.join(&.{ root_dir, "modules/telemetry/standalone.py" });
     defer a.free(script_path);
     try u.write(
@@ -1647,12 +1703,13 @@ test "Telemetry.close terminates hung child and releases port after timeout" {
             "ctrl.sendall((json.dumps({'udp': ['127.0.0.1', 9999]}) + '\\n').encode('utf-8'))\n" ++
             "time.sleep(30)\n",
     );
+    try lockRootForElevatedTelemetryTest(root_dir, observed_dir);
     var probe = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
     const port = probe.listen_address.getPort();
     probe.deinit();
     const port_str = try u.fmt("{d}", .{port});
     defer a.free(port_str);
-    var telemetry = try Telemetry.start(root_dir, "python.exe", port_str, "http://127.0.0.1:8865", "7.1.4", root_dir);
+    var telemetry = try Telemetry.start(root_dir, test_python, port_str, "http://127.0.0.1:8865", "7.1.4", observed_dir);
     const child_pid = telemetry.process.pid;
     try std.testing.expect((try u.processIdentity(child_pid)) != null);
     const started_ms = c.GetTickCount64();

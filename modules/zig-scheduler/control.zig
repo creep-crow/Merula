@@ -438,7 +438,6 @@ test "orphan retirement ignores replacement runtime and requires dead session pr
 
 test "start with omitted module paths confines paths under root and reports raw-bytes playbackRevision" {
     const SocketIO = @import("socket_io.zig").SocketIO;
-    const module_guard = @import("module_guard.zig");
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const root = try temp.dir.realpathAlloc(a, ".");
