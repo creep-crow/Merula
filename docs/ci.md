@@ -54,8 +54,12 @@ registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
 on the first-party Cargo manifests (running both default features and
 `--features aoip-output` on `modules/croksor/Cargo.toml`), `zig fmt --check`
 on `modules/zig-scheduler` and `tools/asio-output/Test-HostAbi.zig`, and
-PowerShell syntax checks on first-party `.ps1` scripts. Builds then use their
-prepared offline cache. Local
+PowerShell syntax checks on first-party `.ps1` scripts. First-party C and C++20
+builds and test suites enforce `-Wall -Wextra -Werror` via
+`tools/Get-NativeWarningFlags.ps1` (and `NATIVE_WARNING_FLAGS` in
+`tools/asio-output/_asio_harness.py`), compiling vendored objects separately
+without `-Werror` and passing third-party include directories via `-isystem`.
+Builds then use their prepared offline cache. Local
 equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
 The Windows candidate workflow (`.github/workflows/windows-build.yml`) splits

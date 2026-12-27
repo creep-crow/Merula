@@ -646,8 +646,7 @@ struct PcmCapture : QueueProbe {
         const bool unread = after[1] <= active.local;
         const uint32_t n = static_cast<uint32_t>(count / q.align);
         slot.descriptor = {sizeof(PcmDescriptor), q.pid, host, active.generation, q.sampleRate, q.channels, q.mask, n,
-            q.base, active.local / q.align, observed, pcm_qpc_ns(), after[1] / q.align, unread ? 1u : 0u, 0};
-        slot.descriptor.browser = tag;
+            q.base, active.local / q.align, observed, pcm_qpc_ns(), after[1] / q.align, unread ? 1u : 0u, 0, tag};
         if (tag.tabId) slot.descriptor.flags |= 2;
         InterlockedExchange(&slot.ready, 1);
         ++active.index; ++packets; frames += n;
@@ -755,7 +754,8 @@ static void*open_capture(DWORD pid,const wchar_t*endpoint,DWORD source,const wch
    return ERROR_NOT_SUPPORTED;
   HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid);
   if(snapshot==INVALID_HANDLE_VALUE)return GetLastError();
-  MODULEENTRY32W mod{sizeof(mod)};
+  MODULEENTRY32W mod{};
+  mod.dwSize = sizeof(mod);
   if(Module32FirstW(snapshot,&mod)&&!_wcsicmp(mod.szModule,L"audiodg.exe"))p->image=(uintptr_t)mod.modBaseAddr;
   CloseHandle(snapshot);
   return p->image?ERROR_SUCCESS:ERROR_MOD_NOT_FOUND;

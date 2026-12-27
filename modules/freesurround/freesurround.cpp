@@ -3,7 +3,7 @@
 #include <array>
 #include <mutex>
 #include <cstdint>
-#include "vendor/FreeSurroundDecoder.h"
+#include "FreeSurroundDecoder.h"
 #ifndef NSP_FS_WINDOW
 #define NSP_FS_WINDOW 1024
 #endif

@@ -23,6 +23,7 @@
 #define WM_MENU_COMMAND (WM_APP+7)
 #define WM_WEB_COMMAND (WM_APP+9)
 #define WM_WEB_READY (WM_APP+10)
+#define WM_FAULT_NOTICE (WM_APP+11)
 static LONG exit_requested,exit_verified;
 static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"Merula",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
@@ -340,6 +341,19 @@ static void log_line(const wchar_t *message,HRESULT hr) {
     fprintf(f,"%04u-%02u-%02u %02u:%02u:%02u %ls hr=0x%08lx\n",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,message,(unsigned long)hr);
     fclose(f);
 }
+static FSA_Text nsp_fault_text_id(const wchar_t *category) {
+    if(!category || !category[0])return TXT_NSP_UNKNOWN_FAULT;
+    if(!wcscmp(category,L"hook_activation"))return TXT_NSP_FAULT_HOOK;
+    if(!wcscmp(category,L"aoip_output"))return TXT_NSP_FAULT_AOIP;
+    if(!wcscmp(category,L"device_unavailable"))return TXT_NSP_FAULT_DEVICE;
+    if(!wcscmp(category,L"config_invalid"))return TXT_NSP_FAULT_CONFIG;
+    if(!wcscmp(category,L"stop_timeout"))return TXT_NSP_FAULT_STOP_TIMEOUT;
+    if(!wcscmp(category,L"unclean_exit"))return TXT_NSP_FAULT_UNCLEAN_EXIT;
+    if(!wcscmp(category,L"recovery_required"))return TXT_NSP_FAULT_RECOVERY_REQ;
+    if(!wcscmp(category,L"launch_failed"))return TXT_NSP_FAULT_LAUNCH;
+    if(!wcscmp(category,L"process_lock"))return TXT_NSP_FAULT_PROCESS_LOCK;
+    return TXT_NSP_UNKNOWN_FAULT;
+}
 static void publish(int mode,const wchar_t *text) {
     AcquireSRWLockExclusive(&state_lock);
     int changed=current!=mode || wcscmp(status,text);
@@ -628,7 +642,7 @@ static unsigned __stdcall worker(void *unused) {
     ULONGLONG capability_due=GetTickCount64()+30000;
     Debounce d={-1,0}; int cached=-1,verified=-1; ULONGLONG audit=0,retry=0; int failed_target=-1;
     LONG generation=-1;
-    int nsp_locked=0,nsp_fault=0,nsp_announced=0;ULONGLONG nsp_due=0,route_due=0;
+    int nsp_locked=0,nsp_fault=0,nsp_announced=0,nsp_fault_notified=0;ULONGLONG nsp_due=0,route_due=0;
     ULONGLONG pipeline_due=0;int pipeline_first=1;
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
@@ -807,7 +821,7 @@ static unsigned __stdcall worker(void *unused) {
                    (GetPrivateProfileIntW(L"NSP",L"HookHeadphones",0,ini) || GetPrivateProfileIntW(L"NSP",L"HookSpeakers",0,ini)))
                     log_line(L"Nonpersistent pipeline enumeration recovery",pipeline_command(L"recover"));
                 InterlockedExchange(&nsp_starting,0);
-                nsp_locked=0;nsp_fault=0;nsp_announced=0;have_baseline=0;audit=0;
+                nsp_locked=0;nsp_fault=0;nsp_announced=0;nsp_fault_notified=0;have_baseline=0;audit=0;
                 LONG target=InterlockedExchange(&nsp_next_mode,-1);
                 if(target>=MODE_STEREO && target<MODE_COUNT && target!=MODE_NSP && (available_modes&(1u<<target))){
                     AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0 || !automatic){manual=target;automatic=0;}ReleaseSRWLockExclusive(&state_lock);
@@ -825,12 +839,23 @@ static unsigned __stdcall worker(void *unused) {
                     if(FAILED(endpoint_read) || wcscmp(default_endpoint.endpoint,profiles[0].endpoint))read=E_FAIL;
                 }
                 if(nsp_verified(code,SUCCEEDED(read) && pipeline_selected(&selection),nsp_fault)){
-                    InterlockedExchange(&nsp_starting,0);publish(MODE_NSP,UI(TXT_NSP_FRONTEND_VERIFIED));
+                    InterlockedExchange(&nsp_starting,0);nsp_fault_notified=0;publish(MODE_NSP,UI(TXT_NSP_FRONTEND_VERIFIED));
                     if(!nsp_announced){InterlockedExchange(&nsp_success_requested,1);nsp_announced=1;PostMessageW(window,WM_STATUS,0,0);}
                 }
                 else {
                     if(code!=NSP_BUSY || nsp_fault)InterlockedExchange(&nsp_starting,0);
-                    publish(-1,UI(code==11?TXT_NSP_STARTING_STOPPING:TXT_NSP_UNKNOWN_FAULT));
+                    if(code==11){
+                        publish(-1,UI(TXT_NSP_STARTING_STOPPING));
+                    } else {
+                        wchar_t fault_cat[64];
+                        nsp_get_fault_category(fault_cat,64);
+                        FSA_Text fault_txt=nsp_fault_text_id(fault_cat);
+                        publish(-1,UI(fault_txt));
+                        if(!nsp_fault_notified){
+                            nsp_fault_notified=1;
+                            PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)fault_txt,0);
+                        }
+                    }
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;nsp_control(L"emergency-stop");}
                 }
             }
@@ -1287,6 +1312,16 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         const wchar_t *message=w==1?UI(TXT_NO_SPATIAL):
             w==2?UI(TXT_CAPTURE_OK):UI(TXT_CAPTURE_FAILED);
         MessageBoxW(hwnd,message,L"Merula",MB_OK|(w==2?MB_ICONINFORMATION:MB_ICONWARNING));return 0;
+    }
+    if(msg==WM_FAULT_NOTICE) {
+        NOTIFYICONDATAW notice=tray;
+        notice.uFlags=NIF_INFO;
+        notice.dwInfoFlags=NIIF_ERROR;
+        wcsncpy(notice.szInfoTitle,UI(TXT_NSP_FAULT_NOTIFY_TITLE),63);
+        notice.szInfoTitle[63]=0;
+        swprintf(notice.szInfo,256,L"%ls. %ls",UI((FSA_Text)w),UI(TXT_NSP_FAULT_NOTIFY_HINT));
+        Shell_NotifyIconW(NIM_MODIFY,&notice);
+        return 0;
     }
     if(msg==WM_STATUS) { update_tray();FSA_MenuState state;read_menu_state(&state);fsa_popup_update(&state);return 0; }
     if(msg==FSA_WM_MENU_ACTION){pipeline_menu_action((UINT)w);FSA_MenuState state;read_menu_state(&state);fsa_popup_update(&state);return 0;}

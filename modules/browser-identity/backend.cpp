@@ -5,7 +5,7 @@
 #include "binding_core.h"
 static uint64_t started(HANDLE h){FILETIME c,e,k,u;if(!GetProcessTimes(h,&c,&e,&k,&u))return 0;ULARGE_INTEGER v;v.LowPart=c.dwLowDateTime;v.HighPart=c.dwHighDateTime;return v.QuadPart;}
 static bool edge_matches(DWORD pid,uintptr_t expectedBase,EdgeVtables& vtables){
- HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid);MODULEENTRY32W m{sizeof(m)};std::wstring path;
+ HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid);MODULEENTRY32W m{};m.dwSize=sizeof(m);std::wstring path;
  if(snap!=INVALID_HANDLE_VALUE){if(Module32FirstW(snap,&m))do{if(!_wcsicmp(m.szModule,L"msedge.dll")&&(uintptr_t)m.modBaseAddr==expectedBase){path=m.szExePath;break;}}while(Module32NextW(snap,&m));CloseHandle(snap);}if(path.empty())return false;
  HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);if(file==INVALID_HANDLE_VALUE)return false;
  BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;BYTE digest[32]{},data[65536];DWORD n;bool ok=BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0&&BCryptCreateHash(alg,&hash,nullptr,0,nullptr,0,0)>=0;

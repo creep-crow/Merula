@@ -69,7 +69,7 @@ struct Source {
  void publish(uint32_t index, uint64_t firstFrame, uint32_t frames) {
   auto& slot = ring->blocks[index];
   assert(InterlockedCompareExchange(&slot.ready, 0, 0) == 0);
-  slot.descriptor = {sizeof(PcmDescriptor), 123, 456, 1, 48000, 2, 3, frames, 99, firstFrame};
+  slot.descriptor = {sizeof(PcmDescriptor), 123, 456, 1, 48000, 2, 3, frames, 99, firstFrame, 0, 0, 0, 0, 0, {}};
   for (uint32_t sample = 0; sample < frames; ++sample) {
    slot.pcm[sample * 2] = output.expected;
    slot.pcm[sample * 2 + 1] = -output.expected;
@@ -117,7 +117,7 @@ static void test_source_leases() {
  ingress.pipeline = &leases;
  ingress.submitLeased = accept_lease;
  std::array<float, 480 * 2> samples{};
- PcmDescriptor descriptor{sizeof(PcmDescriptor), 1, 2, 1, 48000, 2, 3, 480, 3, 0};
+ PcmDescriptor descriptor{sizeof(PcmDescriptor), 1, 2, 1, 48000, 2, 3, 480, 3, 0, 0, 0, 0, 0, 0, {}};
  assert(ingress.consume(descriptor, samples.data()));
  descriptor.firstSourceFrame = 960;
  assert(ingress.consume(descriptor, samples.data()));
@@ -234,7 +234,7 @@ static void test_layout_beacons() {
      interleaved[f * inCh + c] = static_cast<float>(0.5 * std::sin(kTwoPi * kPrimes[c] * t));
     }
    }
-   PcmDescriptor d{sizeof(PcmDescriptor), 10, 20, 1, 48000, inCh, layout.mask, blockFrames, 0x100, b * blockFrames};
+   PcmDescriptor d{sizeof(PcmDescriptor), 10, 20, 1, 48000, inCh, layout.mask, blockFrames, 0x100, b * blockFrames, 0, 0, 0, 0, 0, {}};
    assert(ingress.consume(d, interleaved.data()));
   }
   assert(captured.seqs.size() == totalBlocks);
@@ -279,14 +279,14 @@ static void test_layout_beacons() {
   std::vector<float> buf16(480 * 16, 0.25f);
   std::vector<float> bufUnknown(480, 0.5f);
   std::vector<float> bufStereo(480 * 2, 0.5f);
-  PcmDescriptor d14{sizeof(PcmDescriptor), 1, 2, 1, 48000, 14, 0x2d6ffu, 480, 1, 0};
+  PcmDescriptor d14{sizeof(PcmDescriptor), 1, 2, 1, 48000, 14, 0x2d6ffu, 480, 1, 0, 0, 0, 0, 0, 0, {}};
   assert(ingress.consume(d14, buf14.data()));
-  PcmDescriptor d16{sizeof(PcmDescriptor), 1, 2, 2, 48000, 16, 0x3f6ffu, 480, 1, 0};
+  PcmDescriptor d16{sizeof(PcmDescriptor), 1, 2, 2, 48000, 16, 0x3f6ffu, 480, 1, 0, 0, 0, 0, 0, 0, {}};
   assert(ingress.consume(d16, buf16.data()));
-  PcmDescriptor dBad{sizeof(PcmDescriptor), 1, 2, 3, 48000, 1, 0x40000u, 480, 1, 0};
+  PcmDescriptor dBad{sizeof(PcmDescriptor), 1, 2, 3, 48000, 1, 0x40000u, 480, 1, 0, 0, 0, 0, 0, 0, {}};
   assert(ingress.consume(dBad, bufUnknown.data()));
   assert(ingress.unsupported.load() == 1);
-  PcmDescriptor dStereo{sizeof(PcmDescriptor), 1, 2, 4, 48000, 2, 0x3u, 480, 1, 0};
+  PcmDescriptor dStereo{sizeof(PcmDescriptor), 1, 2, 4, 48000, 2, 0x3u, 480, 1, 0, 0, 0, 0, 0, 0, {}};
   assert(ingress.consume(dStereo, bufStereo.data()));
   assert(ingress.error.load() == 0);
   assert(captured.seqs.size() == 3);
@@ -327,7 +327,7 @@ static void test_preserved_pcm_positions() {
     for (uint32_t c = 0; c < count; ++c) pcm[f * count + c] = (c + 1) / 32.0f;
    }
    for (uint32_t i = 0; i < 12; ++i) {
-    PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, rate, count, mask, frames, 99, i * frames};
+    PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, rate, count, mask, frames, 99, i * frames, 0, 0, 0, 0, 0, {}};
     assert(ingress.consume(d, pcm.data()));
    }
    assert(captured.channels.size() >= 11);
@@ -364,7 +364,7 @@ static void test_resampling_accuracy() {
     interleaved[f * 2] = s;
     interleaved[f * 2 + 1] = -s;
    }
-   PcmDescriptor d{sizeof(PcmDescriptor), 11, 22, 1, inRate, 2, 0x3u, chunkFrames, 0x200, cursor};
+   PcmDescriptor d{sizeof(PcmDescriptor), 11, 22, 1, inRate, 2, 0x3u, chunkFrames, 0x200, cursor, 0, 0, 0, 0, 0, {}};
    assert(ingress.consume(d, interleaved.data()));
    cursor += chunkFrames;
   }
@@ -399,7 +399,7 @@ static void test_nan_inf_continuity() {
  for (uint32_t f = 0; f < 300; ++f) {
   for (uint32_t c = 0; c < ch; ++c) first[f * ch + c] = static_cast<float>((f + 1) * 0.001 + c * 0.01);
  }
- PcmDescriptor d1{sizeof(PcmDescriptor), 33, 44, 1, 48000, ch, mask51, 300, 0x300, 0};
+ PcmDescriptor d1{sizeof(PcmDescriptor), 33, 44, 1, 48000, ch, mask51, 300, 0x300, 0, 0, 0, 0, 0, 0, {}};
  assert(ingress.consume(d1, first.data()));
  assert(ingress.fill == 300 && ingress.gaps.load() == 0 && captured.seqs.empty());
 
@@ -410,7 +410,7 @@ static void test_nan_inf_continuity() {
  second[100 * ch + 0] = std::numeric_limits<float>::quiet_NaN();
  second[100 * ch + 1] = std::numeric_limits<float>::infinity();
  second[100 * ch + 2] = -std::numeric_limits<float>::infinity();
- PcmDescriptor d2{sizeof(PcmDescriptor), 33, 44, 1, 48000, ch, mask51, 180, 0x300, 300};
+ PcmDescriptor d2{sizeof(PcmDescriptor), 33, 44, 1, 48000, ch, mask51, 180, 0x300, 300, 0, 0, 0, 0, 0, {}};
  assert(ingress.consume(d2, second.data()));
 
  assert(ingress.sanitizedSamples.load() == 3);
@@ -438,7 +438,7 @@ static void test_nan_inf_continuity() {
 
  // Subsequent clean packet continues without any discontinuity.
  std::vector<float> third(480 * ch, 0.125f);
- PcmDescriptor d3{sizeof(PcmDescriptor), 33, 44, 1, 48000, ch, mask51, 480, 0x300, 480};
+ PcmDescriptor d3{sizeof(PcmDescriptor), 33, 44, 1, 48000, ch, mask51, 480, 0x300, 480, 0, 0, 0, 0, 0, {}};
  assert(ingress.consume(d3, third.data()));
  assert(ingress.gaps.load() == 0 && captured.seqs.size() == 2 && captured.seqs[1] == 1);
 }
@@ -450,7 +450,7 @@ int main(){
  test_resampling_accuracy();
  test_nan_inf_continuity();
  PcmIngress adapter;adapter.submit=accept;adapter.pipeline=(void*)1;
- PcmDescriptor d{sizeof(PcmDescriptor),123,456,1,48000,2,3,300,99,0,1,2,0,1,0};
+ PcmDescriptor d{sizeof(PcmDescriptor),123,456,1,48000,2,3,300,99,0,1,2,0,1,0,{}};
  float first[600],second[360];for(int i=0;i<300;i++){first[i*2]=i*.001f;first[i*2+1]=-i*.001f;}for(int i=0;i<180;i++){second[i*2]=(i+300)*.001f;second[i*2+1]=-(i+300)*.001f;}
  assert(adapter.consume(d,first)&&calls==0);d.frames=180;d.firstSourceFrame=300;assert(adapter.consume(d,second)&&calls==1);
  uint32_t type=0;memcpy(&type,last.data()+8,4);assert(type==2);memcpy(&type,last.data()+40,4);assert(type==4);

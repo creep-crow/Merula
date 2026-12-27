@@ -3,16 +3,17 @@ param([switch]$TestFixtures)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe') 'clang.exe'
+$warningFlags=& "$root/tools/Get-NativeWarningFlags.ps1"
 $out=Join-Path $root 'build/native-capture'
 New-Item -ItemType Directory -Force -Path $out|Out-Null
-& $clang -O2 -fms-extensions -shared -Wall -Wextra "$PSScriptRoot/Native-Capture.c" -o "$out/nsp_native_capture.dll"
+& $clang -O2 -fms-extensions -shared @warningFlags "$PSScriptRoot/Native-Capture.c" -o "$out/nsp_native_capture.dll"
 if($LASTEXITCODE){throw 'Native capture build failed'}
 if($TestFixtures){
  foreach($delayed in @($false,$true)){
   $name=if($delayed){'capture-fixture-delay'}else{'capture-fixture'}
   $fixture=Join-Path $root ('build/'+$name)
   New-Item -ItemType Directory -Force -Path $fixture|Out-Null
-  $flags=@('-O2','-shared');if($delayed){$flags+='-DNSP_TEST_BOUNDARY_DELAY'}
+  $flags=@('-O2','-shared') + $warningFlags;if($delayed){$flags+='-DNSP_TEST_BOUNDARY_DELAY'}
   & $clang @flags "$root/tools/endpoint-probe/Capture-Fixture.c" -o "$fixture/nsp_fixture.dll"
   if($LASTEXITCODE){throw 'Capture test fixture build failed'}
  }

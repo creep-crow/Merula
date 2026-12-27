@@ -22,13 +22,13 @@ static const wchar_t FriendlyName[] =
     L"Merula Dolby Digital Plus Decoder MFT (EAC3 JOC / TrueHD)";
 static const wchar_t ClassKey[] =
     L"Software\\Classes\\CLSID\\{173E4427-2284-4AF4-8930-CEEF38EF8425}";
-static void sibling(wchar_t *out, const wchar_t *name) {
+static inline void sibling(wchar_t *out, const wchar_t *name) {
   GetModuleFileNameW(module, out, 32768);
   auto *p = wcsrchr(out, 92);
   if (p)
     wcscpy(p + 1, name);
 }
-static bool configuredAsync() {
+static inline bool configuredAsync() {
   wchar_t config[32768];
   sibling(config, L"merula-mft.ini");
   return GetPrivateProfileIntW(L"spatial", L"enabled", 0, config) &&

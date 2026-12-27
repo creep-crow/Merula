@@ -130,7 +130,7 @@ struct Diagnostics::Impl {
                     FILETIME created{},exit{},kernel{},user{},idle{},systemKernel{},systemUser{};
                     GetProcessTimes(GetCurrentProcess(),&created,&exit,&kernel,&user);GetSystemTimes(&idle,&systemKernel,&systemUser);
                     PROCESS_MEMORY_COUNTERS memory{};GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof(memory));
-                    MEMORYSTATUSEX total{sizeof(total)};GlobalMemoryStatusEx(&total);IO_COUNTERS io{};GetProcessIoCounters(GetCurrentProcess(),&io);
+                    MEMORYSTATUSEX total{};total.dwLength=sizeof(total);GlobalMemoryStatusEx(&total);IO_COUNTERS io{};GetProcessIoCounters(GetCurrentProcess(),&io);
                     std::ostringstream sample;sample<<"{\"qpcNs\":"<<now<<",\"data\":{\"event\":\"system_sample\",\"processKernel100ns\":"<<ticks(kernel)<<",\"processUser100ns\":"<<ticks(user)
                         <<",\"systemIdle100ns\":"<<ticks(idle)<<",\"systemKernel100ns\":"<<ticks(systemKernel)<<",\"systemUser100ns\":"<<ticks(systemUser)
                         <<",\"workingSetBytes\":"<<memory.WorkingSetSize<<",\"pageFaultCount\":"<<memory.PageFaultCount<<",\"availableMemoryBytes\":"<<total.ullAvailPhys
@@ -172,7 +172,7 @@ Diagnostics::Diagnostics(const std::filesystem::path& logs,const std::filesystem
         swprintf_s(name,L"session-%04u%02u%02u-%02u%02u%02u-%03u-%lu",utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond,utc.wMilliseconds,GetCurrentProcessId());
         p->directory=root/name;std::filesystem::create_directory(p->directory);
         std::filesystem::copy_file(profile,p->directory/L"profile.ini");
-        SYSTEM_INFO sys{};GetNativeSystemInfo(&sys);MEMORYSTATUSEX memory{sizeof(memory)};GlobalMemoryStatusEx(&memory);
+        SYSTEM_INFO sys{};GetNativeSystemInfo(&sys);MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);GlobalMemoryStatusEx(&memory);
         std::ofstream manifest(p->directory/L"manifest.json");
         manifest<<"{\"schema\":\"SpatialASIO.Diagnostics.v1\",\"version\":\""<<SPATIALASIO_VERSION<<"\",\"rendererRevision\":\"direct-layout-collision-isolation-20261014\",\"pid\":"<<GetCurrentProcessId()
             <<",\"qpcNs\":"<<p->startNs<<",\"utc\":"<<JsonString(name)<<",\"logicalProcessors\":"<<sys.dwNumberOfProcessors<<",\"physicalMemoryBytes\":"<<memory.ullTotalPhys

@@ -41,11 +41,13 @@ try {
  $llvmPath = $null
  $clangExe = $null
  $clangxxExe = $null
+ $warningFlags = @()
  if ($needsLlvm) {
   $llvmPath = & "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe','clang++.exe','libunwind.dll'
   $env:PATH = "$llvmPath;$env:PATH"
   $clangExe = Join-Path $llvmPath 'clang.exe'
   $clangxxExe = Join-Path $llvmPath 'clang++.exe'
+  $warningFlags = & "$root/tools/Get-NativeWarningFlags.ps1"
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = $clangExe
  }
 
@@ -207,7 +209,7 @@ try {
   $wasapiOut = Join-Path $root 'build/ci-test/wasapi'
   New-Item -ItemType Directory -Force $wasapiOut | Out-Null
   $wasapiExe = Join-Path $wasapiOut 'wasapi_pool_tests.exe'
-  & $clangxxExe -std=c++20 -O2 -DNSP_WASAPI_MOCK_TEST -DNOMINMAX `
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DNSP_WASAPI_MOCK_TEST -DNOMINMAX `
    -Imodules/audio-backends/src -Imodules/audio-backends/tests `
    modules/audio-backends/tests/wasapi_pool_tests.cpp `
    modules/audio-backends/src/wasapi_pool.cpp `
@@ -223,7 +225,7 @@ try {
   $sincOut = Join-Path $root 'build/ci-test/sinc-resampler'
   New-Item -ItemType Directory -Force $sincOut | Out-Null
   $sincExe = Join-Path $sincOut 'sinc_resampler_tests.exe'
-  & $clangxxExe -std=c++20 -O2 -DNOMINMAX `
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DNOMINMAX `
    -Imodules/audio-backends/src `
    modules/audio-backends/tests/sinc_resampler_tests.cpp `
    modules/audio-backends/src/sinc_resampler.cpp `
@@ -238,7 +240,7 @@ try {
   $captureOut = Join-Path $root 'build/ci-test/native-capture'
   New-Item -ItemType Directory -Force $captureOut | Out-Null
   $captureExe = Join-Path $captureOut 'test_capture_recovery.exe'
-  & $clangExe -O2 -fms-extensions -Wall -Wextra -Imodules/native-capture `
+  & $clangExe -O2 -fms-extensions @warningFlags -Imodules/native-capture `
    modules/native-capture/test_capture_recovery.c `
    -o $captureExe
   if($LASTEXITCODE){throw 'Offline suite build failed: NativeCapture (test_capture_recovery.c)'}
@@ -259,7 +261,7 @@ try {
   $spatialOut = Join-Path $root 'build/ci-test/spatial-renderer'
   New-Item -ItemType Directory -Force $spatialOut | Out-Null
   $spatialExe = Join-Path $spatialOut 'native_scene_gain_ramp_tests.exe'
-  & $clangxxExe -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX `
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX `
    -Imodules/audio-backends/src `
    modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp `
    modules/audio-backends/src/native_scene.cpp `
@@ -271,7 +273,7 @@ try {
   & $spatialExe
   if($LASTEXITCODE){throw 'Offline suite failed: SpatialRenderer (native_scene_gain_ramp_tests.exe)'}
   $spatialPlanarExe = Join-Path $spatialOut 'spatial_renderer_planar_soa_tests.exe'
-  & $clangxxExe -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX `
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -DNSP_SPATIAL_BUILD `
    -Imodules/audio-backends/src `
    modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp `
    modules/audio-backends/src/spatial_renderer_c.cpp `
@@ -291,17 +293,22 @@ try {
   New-Item -ItemType Directory -Force $fsOut | Out-Null
   $fftObj = Join-Path $fsOut 'fft.o'
   $fftrObj = Join-Path $fsOut 'fftr.o'
+  $decoderObj = Join-Path $fsOut 'freesurround_decoder.o'
+  $channelMapsObj = Join-Path $fsOut 'channel_maps.o'
   $fsExe = Join-Path $fsOut 'test_fidelity.exe'
   & $clangExe -O2 -c modules/freesurround/vendor/kissfft/kiss_fft.c -o $fftObj
   if($LASTEXITCODE){throw 'Offline suite build failed: FreeSurround (kiss_fft.c)'}
   & $clangExe -O2 -c modules/freesurround/vendor/kissfft/kiss_fftr.c -o $fftrObj
   if($LASTEXITCODE){throw 'Offline suite build failed: FreeSurround (kiss_fftr.c)'}
-  & $clangxxExe -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP `
+  & $clangxxExe -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP -c modules/freesurround/vendor/FreeSurroundDecoder.cpp -o $decoderObj
+  if($LASTEXITCODE){throw 'Offline suite build failed: FreeSurround (FreeSurroundDecoder.cpp)'}
+  & $clangxxExe -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP -c modules/freesurround/vendor/ChannelMaps.cpp -o $channelMapsObj
+  if($LASTEXITCODE){throw 'Offline suite build failed: FreeSurround (ChannelMaps.cpp)'}
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP `
+   -isystem modules/freesurround/vendor `
    modules/freesurround/test_fidelity.cpp `
    modules/freesurround/freesurround.cpp `
-   modules/freesurround/vendor/FreeSurroundDecoder.cpp `
-   modules/freesurround/vendor/ChannelMaps.cpp `
-   $fftObj $fftrObj `
+   $decoderObj $channelMapsObj $fftObj $fftrObj `
    -o $fsExe
   if($LASTEXITCODE){throw 'Offline suite build failed: FreeSurround (test_fidelity.cpp)'}
   & $fsExe

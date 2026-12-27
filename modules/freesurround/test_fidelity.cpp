@@ -13,7 +13,7 @@
 #include <cstring>
 #include <vector>
 
-#include "vendor/FreeSurroundDecoder.h"
+#include "FreeSurroundDecoder.h"
 
 extern "C" {
 void* nsp_fs_open();

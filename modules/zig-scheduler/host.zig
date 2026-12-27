@@ -10,6 +10,7 @@ const primary_election = @import("primary_election.zig");
 const playback = @import("output_playback.zig");
 const asio = @import("asio_control.zig");
 const teardown = @import("host_teardown.zig");
+const fault_mod = @import("fault.zig");
 const PcmSession = @import("pcm_capture.zig").Session;
 const SocketIO = @import("socket_io.zig").SocketIO;
 const a = u.a;
@@ -989,7 +990,17 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const failure = u.join(&.{ out, "start-error.json" }) catch null;
         if (failure) |path| {
             defer a.free(path);
-            u.writeJson(path, .{ .errorName = @errorName(err) }) catch {};
+            const info = fault_mod.classifyError(@errorName(err), "start-error", path, std.time.timestamp());
+            u.writeJson(path, .{
+                .errorName = @errorName(err),
+                .code = info.code,
+                .category = info.category,
+                .summary = info.summary,
+                .detail = info.detail,
+                .recoverable = info.recoverable,
+                .logPath = info.logPath,
+                .occurredAt = info.occurredAt,
+            }) catch {};
         }
         try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &pcm, &recorder, &recordThread, out, &producer_stopped);
         return err;
@@ -1011,7 +1022,24 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if (fault != reportedAoipFault) {
                 const path = try u.join(&.{ out, "aoip-output-fault.json" });
                 defer a.free(path);
-                try u.writeJson(path, .{ .fault = fault, .captureAction = "unchanged" });
+                if (fault != 0) {
+                    var fault_arena = std.heap.ArenaAllocator.init(a);
+                    defer fault_arena.deinit();
+                    const info = try fault_mod.classifyAoipFault(fault_arena.allocator(), fault, path, std.time.timestamp());
+                    try u.writeJson(path, .{
+                        .fault = fault,
+                        .captureAction = "unchanged",
+                        .code = info.code,
+                        .category = info.category,
+                        .summary = info.summary,
+                        .detail = info.detail,
+                        .recoverable = info.recoverable,
+                        .logPath = info.logPath,
+                        .occurredAt = info.occurredAt,
+                    });
+                } else {
+                    try u.writeJson(path, .{ .fault = fault, .captureAction = "unchanged" });
+                }
                 reportedAoipFault = fault;
             }
         }

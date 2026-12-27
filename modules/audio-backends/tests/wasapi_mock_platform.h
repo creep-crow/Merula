@@ -161,6 +161,9 @@ template <> struct MockIidOf<IAudioRenderClient> { static constexpr int value = 
 template <> struct MockIidOf<IAudioClock> { static constexpr int value = kIidAudioClock; };
 template <> struct MockIidOf<IAudioEndpointVolume> { static constexpr int value = kIidEndpointVolume; };
 
+#ifdef __uuidof
+#undef __uuidof
+#endif
 #define __uuidof(T) MockIidOf<T>::value
 template <typename T>
 inline int mockIidForPtr(T**) noexcept {
