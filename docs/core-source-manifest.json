@@ -5338,7 +5338,7 @@
       "path": "modules/visualization-frontend/spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/spatial-pattern.js",
       "sourceSha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f",
-      "sha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f"
+      "sha256": "4baeafc6bdb864a8f206ec019db9c3129b9d3631ca80ee487dae3371b939ae8b"
     },
     {
       "path": "modules/visualization-frontend/speaker-map.js",
@@ -5502,7 +5502,7 @@
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourceSha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7",
-      "sha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7"
+      "sha256": "3ce66df44bc57e1311934f96fa5b1b3eb9a2afba0704aec2badc5d911d196e82"
     },
     {
       "path": "modules/visualization-frontend/test-speaker-map.js",
