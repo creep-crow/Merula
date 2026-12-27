@@ -3240,7 +3240,7 @@
       "path": "modules/lsac-capture/lsac_capture/coverage.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/coverage.py",
       "sourceSha256": "399d476ed7e56f28ec97de0009fdda05648dafaaacc37e97ca16527a49b10a4d",
-      "sha256": "b788deae41de921cc14b7b5480ad5e722ca3386759ad2bdc5203fc45deff9815"
+      "sha256": "fb120b9b264493311a865f4f4453616e411950751a230e63af88ea6d9d28fb33"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/direction_validation.py",
@@ -3516,7 +3516,7 @@
       "path": "modules/lsac-capture/tests/test_coverage.py",
       "sourcePath": "modules/lsac-capture/tests/test_coverage.py",
       "sourceSha256": "f85abc3c57223faf2d4e8322fef07caff0ff8c46dcb7e3d3347d914ded6a449b",
-      "sha256": "f4b4b888640d4006f3e525fd1959d2a2c934049b73091c7dd6c334eff936e7e3"
+      "sha256": "2575031672c6f7e5c18340e53243853a123b394768efeab30bd4a877235358a5"
     },
     {
       "path": "modules/lsac-capture/tests/test_direction_validation.py",
