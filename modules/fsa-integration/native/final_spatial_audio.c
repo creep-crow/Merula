@@ -194,9 +194,11 @@ static void capture_profile_refresh_state(void) {
 static int capture_profile_pick(wchar_t *path,size_t capacity) {
     OPENFILENAMEW file={0};
     wchar_t selection[MAX_PATH]={0};
+    wchar_t filter[256]={0};
+    fsa_format_capture_filter(language,filter,sizeof(filter)/sizeof(*filter));
     file.lStructSize=sizeof(file);
     file.hwndOwner=window;
-    file.lpstrFilter=L"Capture profile (*.json)\0*.json\0PDB symbols (*.pdb)\0*.pdb\0All files (*.*)\0*.*\0";
+    file.lpstrFilter=filter;
     file.lpstrFile=selection;
     file.nMaxFile=MAX_PATH;
     file.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
@@ -398,7 +400,13 @@ static unsigned exit_only_worker(void) {
 }
 static int profile_id(const wchar_t *value) {
     for(int i=0;i<MODE_COUNT;i++) if(!_wcsicmp(value,names[i])) return i;
-    if(InterlockedCompareExchange(&route_lock_index,0,0)>=0)for(int i=0;i<7;i++)if(!_wcsicmp(value,fsa_locked_nsp_label(i)))return MODE_NSP;
+    if(InterlockedCompareExchange(&route_lock_index,0,0)>=0) {
+        for(int i=0;i<7;i++) {
+            if(!_wcsicmp(value,fsa_locked_nsp_key(i)) ||
+               !_wcsicmp(value,fsa_locked_nsp_label(FSA_EN,i)) ||
+               !_wcsicmp(value,fsa_locked_nsp_label(FSA_ZH,i))) return MODE_NSP;
+        }
+    }
     if(!_wcsicmp(value,L"Atmos")) return MODE_ATMOS;
     if(!_wcsicmp(value,L"DTS-X")) return MODE_DTS;
     return -1;
@@ -927,6 +935,13 @@ static unsigned __stdcall worker(void *unused) {
     if(p)p->v->release(p); CoUninitialize(); return 0;
 }
 static NOTIFYICONDATAW tray;
+static const wchar_t *mode_display_label(int mode) {
+    static const FSA_Text ids[MODE_COUNT]={
+        TXT_STEREO,TXT_51,TXT_71,TXT_ATMOS_HT,TXT_DTS_HT,TXT_SONIC,TXT_NSP,
+        TXT_ATMOS_HEADPHONES,TXT_ATMOS_SPEAKERS,TXT_DTS_HEADPHONES,TXT_DTS_ULTRA
+    };
+    return mode>=0 && mode<MODE_COUNT?UI(ids[mode]):UI(TXT_UNKNOWN);
+}
 static void update_tray(void) {
     AcquireSRWLockShared(&state_lock);
     int known=current>=0 && current<MODE_COUNT;
@@ -955,9 +970,9 @@ static void update_tray(void) {
     unsigned frame=(unsigned)((GetTickCount64()-spin_started)/FSA_SPIN_INTERVAL_MS%FSA_SPIN_FRAMES);
     tray.hIcon=starting?(starting_icons[frame]?starting_icons[frame]:mode_icons[MODE_STEREO]):
         success_spinning?success_icons[(now-success_started)/FSA_SUCCESS_INTERVAL_MS]:mode_icons[current==MODE_NSP?source:current];
-    const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(frontend):known?names[current]:UI(TXT_UNKNOWN);
+    const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(language,frontend):known?mode_display_label(current):UI(TXT_UNKNOWN);
     const wchar_t *tip_status=cp_busy?UI(TXT_CAPTURE_LAYOUT_BUSY):status;
-    swprintf(tray.szTip,128,L"Merula: %ls\n%ls - %ls\n%ls",label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),tip_status,UI(TXT_TRAY_WEB_HINT));
+    fsa_format_tray_tooltip(tray.szTip,sizeof(tray.szTip)/sizeof(*tray.szTip),label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),tip_status,UI(TXT_TRAY_WEB_HINT));
     ReleaseSRWLockShared(&state_lock); Shell_NotifyIconW(NIM_MODIFY,&tray);
 }
 static int startup_enabled(void) {

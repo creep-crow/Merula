@@ -27,6 +27,9 @@ typedef enum {
     TXT_NSP_FAULT_RECOVERY_REQ, TXT_NSP_FAULT_LAUNCH, TXT_NSP_FAULT_PROCESS_LOCK,
     TXT_NSP_FAULT_NOTIFY_TITLE, TXT_NSP_FAULT_NOTIFY_HINT,
     TXT_EDID_VERIFIED_NOTICE, TXT_EDID_FAILED_NOTICE,
+    TXT_LOCKED_SONIC, TXT_LOCKED_ATMOS_HEADPHONES, TXT_LOCKED_ATMOS_SPEAKERS, TXT_LOCKED_ATMOS_HT,
+    TXT_LOCKED_DTS_HEADPHONES, TXT_LOCKED_DTS_ULTRA, TXT_LOCKED_DTS_HT,
+    TXT_FILTER_CAPTURE_PROFILE, TXT_FILTER_PDB_SYMBOLS, TXT_FILTER_ALL_FILES,
     TXT_CAPTURE_LAYOUT_BUSY, TXT_CAPTURE_LAYOUT_OPEN_LOG, TXT_CLOSE,
     TXT_CAPTURE_LAYOUT_ELAPSED, TXT_CAPTURE_LAYOUT_DETAIL,
     TXT_CP_ERR_SCRIPT_MISSING, TXT_CP_ERR_TABLE_MISSING, TXT_CP_ERR_PYTHON_SPAWN,
@@ -46,8 +49,8 @@ static inline FSA_Language fsa_select_language(const wchar_t *setting, LANGID ui
 }
 static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
     static const wchar_t *const strings[TXT_COUNT][2]={
-        {L"Stereo",L"Stereo"}, {L"5.1 Surround",L"5.1 Surround"},
-        {L"7.1 Surround",L"7.1 Surround"}, {L"Dolby Atmos",L"Dolby Atmos"}, {L"DTS:X",L"DTS:X"},
+        {L"Stereo",L"\u7acb\u4f53\u58f0"}, {L"5.1 Surround",L"5.1 \u73af\u7ed5\u58f0"},
+        {L"7.1 Surround",L"7.1 \u73af\u7ed5\u58f0"}, {L"Dolby Atmos",L"Dolby Atmos"}, {L"DTS:X",L"DTS:X"},
         {L"Auto switch",L"自动切换"}, {L"Advanced",L"高级"}, {L"Exit",L"退出"},
         {L"Capture intent",L"意图捕获"}, {L"Edit rules",L"编辑规则"},
         {L"Reload rules",L"重新加载规则"}, {L"View log",L"查看日志"},
@@ -84,8 +87,8 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"DTS Headphone:X",L"DTS Headphone:X"}
         ,{L"DTS:X Ultra",L"DTS:X Ultra"}
         ,{L"DTS:X (Home Theater)",L"DTS:X\uff08\u5bb6\u5ead\u5f71\u9662\uff09"}
-        ,{L"HT Support",L"HT \u652f\u6301"}
-        ,{L"NS Extreme",L"NS \u6269\u5c55"}
+        ,{L"Home Theater Support",L"\u5bb6\u5ead\u5f71\u9662\u652f\u6301"}
+        ,{L"Extended Modes",L"\u6269\u5c55\u6a21\u5f0f"}
         ,{L"Merula Lock",L"Merula \u9501\u5b9a"}
         ,{L"Merula Advanced",L"Merula \u9ad8\u7ea7"}
         ,{L"Stopping Merula and verifying exit...",L"\u6b63\u5728\u505c\u6b62 Merula \u5e76\u9a8c\u8bc1\u9000\u51fa\u2026"}
@@ -111,6 +114,16 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Open Configuration to run Stop & Recover or inspect the log.",L"\u8bf7\u6253\u5f00\u914d\u7f6e\u9875\u6267\u884c\u201c\u505c\u6b62\u5e76\u6062\u590d\u201d\u6216\u67e5\u770b\u65e5\u5fd7\u3002"}
         ,{L"HT capability verified. The menu has been refreshed.",L"HT \u80fd\u529b\u56de\u9a8c\u901a\u8fc7\uff0c\u83dc\u5355\u5df2\u5237\u65b0\u3002"}
         ,{L"EDID initialization did not verify. See result.json at the path in the Merula log; any applied transaction is retained.",L"EDID \u521d\u59cb\u5316\u672a\u901a\u8fc7\u3002\u8bf7\u67e5\u770b Merula \u65e5\u5fd7\u6307\u5411\u7684 result.json\uff1b\u82e5\u5df2\u5199\u5165\uff0c\u4e8b\u52a1\u4e0e\u6062\u590d\u8bb0\u5f55\u4f1a\u4fdd\u7559\u3002"}
+        ,{L"Windows Sonic (Merula)",L"Windows Sonic\uff08Merula\uff09"}
+        ,{L"Dolby Atmos Headphones (Merula)",L"Dolby Atmos \u8033\u673a\uff08Merula\uff09"}
+        ,{L"Dolby Atmos Speakers (Merula)",L"Dolby Atmos \u626c\u58f0\u5668\uff08Merula\uff09"}
+        ,{L"Dolby Atmos Home Theater (Merula)",L"Dolby Atmos \u5bb6\u5ead\u5f71\u9662\uff08Merula\uff09"}
+        ,{L"DTS Headphone:X (Merula)",L"DTS Headphone:X\uff08Merula\uff09"}
+        ,{L"DTS:X Ultra (Merula)",L"DTS:X Ultra\uff08Merula\uff09"}
+        ,{L"DTS:X Home Theater (Merula)",L"DTS:X \u5bb6\u5ead\u5f71\u9662\uff08Merula\uff09"}
+        ,{L"Capture profile (*.json)",L"\u6355\u83b7\u5e03\u5c40\u914d\u7f6e (*.json)"}
+        ,{L"PDB symbols (*.pdb)",L"PDB \u7b26\u53f7\u6587\u4ef6 (*.pdb)"}
+        ,{L"All files (*.*)",L"\u6240\u6709\u6587\u4ef6 (*.*)"}
         ,{L"Updating capture layout...",L"正在更新捕获布局…"}
         ,{L"Open log",L"打开日志"}
         ,{L"Close",L"关闭"}
@@ -132,5 +145,91 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];
+}
+static inline void fsa_wappend(wchar_t *out,size_t *pos,size_t limit,const wchar_t *src) {
+    if(!src) return;
+    while(*src && *pos<limit) out[(*pos)++]=*src++;
+}
+static inline size_t fsa_format_capture_filter(FSA_Language language,wchar_t *out,size_t capacity) {
+    if(!out || capacity<2) return 0;
+    const wchar_t *parts[6]={
+        fsa_text(language,TXT_FILTER_CAPTURE_PROFILE), L"*.json",
+        fsa_text(language,TXT_FILTER_PDB_SYMBOLS), L"*.pdb",
+        fsa_text(language,TXT_FILTER_ALL_FILES), L"*.*"
+    };
+    size_t pos=0;
+    for(unsigned i=0;i<6;i++) {
+        size_t len=wcslen(parts[i]);
+        if(pos+len+2>capacity) { out[0]=0; out[1]=0; return 0; }
+        wmemcpy(out+pos,parts[i],len);
+        pos+=len;
+        out[pos++]=0;
+    }
+    out[pos++]=0;
+    return pos;
+}
+/* Prioritize mode and status inside Windows NOTIFYICONDATAW.szTip (127 wchars + NUL). */
+static inline void fsa_format_tray_tooltip(wchar_t *out,size_t capacity,const wchar_t *mode_label,
+                                           const wchar_t *switch_mode,const wchar_t *status_text,
+                                           const wchar_t *web_hint) {
+    if(!out || capacity==0) return;
+    size_t limit=capacity-1;
+    if(limit==0) { out[0]=0; return; }
+    if(!mode_label) mode_label=L"";
+    if(!switch_mode) switch_mode=L"";
+    if(!status_text) status_text=L"";
+    if(!web_hint) web_hint=L"";
+    const wchar_t *prefix=L"Merula: ";
+    const wchar_t *sep=L" - ";
+    size_t plen=wcslen(prefix), mlen=wcslen(mode_label), swlen=wcslen(switch_mode), stlen=wcslen(status_text), wlen=wcslen(web_hint);
+    size_t line1=plen+mlen;
+    size_t line2=swlen+3+stlen;
+    size_t pos=0;
+    if(line1+1+line2+(wlen?1+wlen:0)<=limit) {
+        fsa_wappend(out,&pos,limit,prefix);
+        fsa_wappend(out,&pos,limit,mode_label);
+        fsa_wappend(out,&pos,limit,L"\n");
+        fsa_wappend(out,&pos,limit,switch_mode);
+        fsa_wappend(out,&pos,limit,sep);
+        fsa_wappend(out,&pos,limit,status_text);
+        if(wlen) { fsa_wappend(out,&pos,limit,L"\n"); fsa_wappend(out,&pos,limit,web_hint); }
+        out[pos]=0;
+        return;
+    }
+    if(line1+1+line2<=limit) {
+        fsa_wappend(out,&pos,limit,prefix);
+        fsa_wappend(out,&pos,limit,mode_label);
+        fsa_wappend(out,&pos,limit,L"\n");
+        fsa_wappend(out,&pos,limit,switch_mode);
+        fsa_wappend(out,&pos,limit,sep);
+        fsa_wappend(out,&pos,limit,status_text);
+        out[pos]=0;
+        return;
+    }
+    size_t text_limit=limit>=3?limit-3:0;
+    size_t line2_start=0;
+    if(line1+1<text_limit) {
+        fsa_wappend(out,&pos,text_limit,prefix);
+        fsa_wappend(out,&pos,text_limit,mode_label);
+        fsa_wappend(out,&pos,text_limit,L"\n");
+        line2_start=pos;
+        fsa_wappend(out,&pos,text_limit,switch_mode);
+        fsa_wappend(out,&pos,text_limit,sep);
+        fsa_wappend(out,&pos,text_limit,status_text);
+    } else {
+        fsa_wappend(out,&pos,text_limit,prefix);
+        fsa_wappend(out,&pos,text_limit,mode_label);
+    }
+    size_t cut=pos;
+    size_t min_break=line2_start+(cut-line2_start)/2;
+    size_t space_cut=0;
+    for(size_t i=cut;i>min_break;i--) {
+        if(out[i-1]==L' ') { space_cut=i-1; break; }
+    }
+    if(space_cut>line2_start) cut=space_cut;
+    while(cut>line2_start && (out[cut-1]==L' ' || out[cut-1]==L'-' || out[cut-1]==L',' || out[cut-1]==L';')) cut--;
+    pos=cut;
+    if(limit>=3) fsa_wappend(out,&pos,limit,L"...");
+    out[pos]=0;
 }
 #endif

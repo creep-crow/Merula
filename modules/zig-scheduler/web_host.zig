@@ -224,7 +224,7 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
 const ValidationErrorDetail = struct {
     code: []const u8,
     field: ?[]const u8 = null,
-    expected: []const u8,
+    expected: ?[]const u8 = null,
 };
 fn validIpv4(text: []const u8, allow_loopback: bool) bool {
     var parts = std.mem.splitScalar(u8, text, '.');
@@ -260,67 +260,66 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     }
     if (err == error.BinauralConflictsWithLsac) {
         if (parsed_cfg) |p| {
-            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile", .expected = "null" };
-            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass", .expected = "null" };
+            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile" };
+            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass" };
         }
-        return .{ .code = code, .field = "lsac.enabled", .expected = "false" };
+        return .{ .code = code, .field = "lsac.enabled" };
     }
     if (err == error.BinauralRequiresStereo48000) {
         if (parsed_cfg) |p| {
-            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend", .expected = "asio | wasapi" };
+            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend" };
             if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
-            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4" };
+            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout" };
         }
-        return .{ .code = code, .field = "channelOrder", .expected = "olr | custom (stereo)" };
+        return .{ .code = code, .field = "channelOrder" };
     }
-    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness", .expected = "null unless outputBackend=wasapi" };
+    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness" };
     if (err == error.BinauralRequiresStereoDsp) {
         const field = if (parsed_cfg) |p| p.value.invalidStereoDspField() else null;
-        return .{ .code = code, .field = field, .expected = "L | R" };
+        return .{ .code = code, .field = field };
     }
     if (err == error.InvalidLoudnessProfile) {
         const field = if (parsed_cfg != null and parsed_cfg.?.value.lsacEnabled() and parsed_cfg.?.value.lsac != null) "lsac.loudness" else "outputProcessing.loudness";
-        return .{ .code = code, .field = field, .expected = "2..16 increasing SPL levels ending at reference SPL with zero gain" };
+        return .{ .code = code, .field = field };
     }
-    if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy", .expected = "unified" };
-    if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout", .expected = "5.1.2 | 5.1.4 | 7.1.2 | 7.1.4 | 7.1.6 | 9.1.4 | 9.1.6" };
-    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
-    if (err == error.ConflictingLsacConfig or err == error.LsacFilterRequired or err == error.LsacAdapterRequired) return .{ .code = code, .field = "lsac.filterFile", .expected = "Absolute path to LSAC FIR filter file with WASAPI 7.1.4" };
-    if (err == error.LsacRequires714Wasapi) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4 with outputBackend=wasapi" };
-    if (err == error.UpmixRequiresUnifiedPcm714) return .{ .code = code, .field = "wasapiUpmix.enabled", .expected = "sourcePolicy=unified, pcmCapture.enabled=true, outputLayout=7.1.4" };
+    if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy" };
+    if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout" };
+    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer" };
+    if (err == error.ConflictingLsacConfig or err == error.LsacFilterRequired or err == error.LsacAdapterRequired) return .{ .code = code, .field = "lsac.filterFile" };
+    if (err == error.LsacRequires714Wasapi) return .{ .code = code, .field = "outputLayout" };
+    if (err == error.UpmixRequiresUnifiedPcm714) return .{ .code = code, .field = "wasapiUpmix.enabled" };
     if (err == error.UpmixPathRequired) {
         if (parsed_cfg) |p| {
             if (p.value.wasapiUpmix) |upmix| {
-                if (upmix.dllPath == null) return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute path to Joint DLL" };
-                if (upmix.modelPath == null) return .{ .code = code, .field = "wasapiUpmix.modelPath", .expected = "Absolute path to model file" };
-                if (upmix.freeSurroundDll == null) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll", .expected = "Absolute path to FreeSurround DLL" };
+                if (upmix.dllPath == null) return .{ .code = code, .field = "wasapiUpmix.dllPath" };
+                if (upmix.modelPath == null) return .{ .code = code, .field = "wasapiUpmix.modelPath" };
+                if (upmix.freeSurroundDll == null) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll" };
             }
         }
-        return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute paths for Joint DLL, model file, and FreeSurround DLL" };
+        return .{ .code = code, .field = "wasapiUpmix.dllPath" };
     }
     if (err == error.UnifiedInputRequiresRoarStreamZero) {
         if (parsed_cfg) |p| if (p.value.sourceStream != 0) return .{ .code = code, .field = "sourceStream", .expected = "0" };
-        return .{ .code = code, .field = "renderer", .expected = "roar | olr | binaural" };
+        return .{ .code = code, .field = "renderer" };
     }
     if (err == error.InvalidSourcePolicy or err == error.UnifiedInputConflictsWithDedicatedPcm or err == error.WasapiRequiresFixedSource) {
-        if (parsed_cfg) |p| if (p.value.binauralEnabled() or std.mem.eql(u8, p.value.outputBackend, "wasapi")) return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | unified" };
-        return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | active | unified" };
+        return .{ .code = code, .field = "sourcePolicy" };
     }
-    if (err == error.InvalidOutputBackend or err == error.PcmOutputRequiresWasapi) return .{ .code = code, .field = "outputBackend", .expected = "asio | aoip | wasapi" };
-    if (err == error.AoipConfigRequired) return .{ .code = code, .field = "aoip.interfaceIp", .expected = "AoIP network settings required when outputBackend=aoip" };
+    if (err == error.InvalidOutputBackend or err == error.PcmOutputRequiresWasapi) return .{ .code = code, .field = "outputBackend" };
+    if (err == error.AoipConfigRequired) return .{ .code = code, .field = "aoip.interfaceIp" };
     if (err == error.AoipRequires48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
-    if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId", .expected = "{0.0.0.00000000}.{GUID}" };
-    if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode", .expected = "shared | exclusive" };
+    if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId" };
+    if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode" };
     if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "128..1920" };
     if (err == error.WasapiRequiresLsac48000) {
         if (parsed_cfg) |p| if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
-        return .{ .code = code, .field = "renderer", .expected = "binaural or LSAC enabled" };
+        return .{ .code = code, .field = "renderer" };
     }
-    if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId", .expected = "Valid WASAPI render endpoint ID distinct from output endpoint" };
-    if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled", .expected = "true" };
-    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0", .expected = "One source index per output channel" };
+    if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId" };
+    if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled" };
+    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0" };
     if (err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
-        return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers (7.1.4 only) | custom" };
+        return .{ .code = code, .field = "channelOrder" };
     }
     if (err == error.InvalidSourceChannel) {
         if (parsed_cfg) |p| {
@@ -375,16 +374,16 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         const field = if (parsed_cfg) |p| p.value.invalidCalibrationField() else null;
         return .{ .code = code, .field = field, .expected = "Calibration channel count must match output layout" };
     }
-    if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode", .expected = "Only valid when renderer=roar" };
+    if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode" };
     if (err == error.InvalidPositionMapping) {
         if (parsed_cfg) |p| {
             if (p.value.positionMapping) |mapping| {
                 if (!std.mem.eql(u8, mapping.mode, "scaled") and !std.mem.eql(u8, mapping.mode, "direction")) {
-                    return .{ .code = code, .field = "positionMapping.mode", .expected = "scaled | direction" };
+                    return .{ .code = code, .field = "positionMapping.mode" };
                 }
             }
         }
-        return .{ .code = code, .field = "positionMapping.reference", .expected = "> 0 (must be 1 when mode=direction)" };
+        return .{ .code = code, .field = "positionMapping.reference" };
     }
     if (err == error.InvalidVirtualBass) {
         if (parsed_cfg) |p| {
@@ -441,7 +440,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         if (parsed_cfg) |p| {
             const v = p.value;
             if (!std.mem.eql(u8, v.renderer, "roar") and !std.mem.eql(u8, v.renderer, "olr") and !std.mem.eql(u8, v.renderer, "lira") and !v.binauralEnabled()) {
-                return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
+                return .{ .code = code, .field = "renderer" };
             }
             if (std.mem.eql(u8, v.outputBackend, "asio")) {
                 if (!std.mem.startsWith(u8, v.driver, "asio:") or v.driver.len > 4095 or std.mem.indexOfScalar(u8, v.driver, 0) != null) {
@@ -455,7 +454,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
             if (!std.math.isFinite(v.master) or v.master < 0 or v.master > 16) return .{ .code = code, .field = "master", .expected = "0..16" };
             if (v.drainTimeoutMs == 0) return .{ .code = code, .field = "drainTimeoutMs", .expected = ">= 1" };
             if (!std.mem.eql(u8, v.channelOrder, "olr") and !std.mem.eql(u8, v.channelOrder, "dvs-speakers") and !std.mem.eql(u8, v.channelOrder, "custom")) {
-                return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers | custom" };
+                return .{ .code = code, .field = "channelOrder" };
             }
         }
         return .{ .code = code, .field = "driver", .expected = "Valid playback settings" };
