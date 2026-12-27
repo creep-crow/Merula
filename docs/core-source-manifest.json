@@ -5107,19 +5107,19 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "6097a595137440261464127e0f9d83283578e23c71bff4b27a92e569c3493553"
+      "sha256": "60e6c783db4240918a39f6bde56e9958379ce9fd491b7dca1cbd29b3683b6191"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "8b072553d2f9419081afc9ced3131c57e0f5938b3d403461a453f7bca5c744f6"
+      "sha256": "82fac74787320c191a9a93f799b09ff470ae4dabbc284d0bcffa7b9d92b61922"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "86112d11b5423a5b27b1af9e2fc15e95be5f83b7c349125e911bd1c8e35965d0"
+      "sha256": "d18906b7627b0d39e3a6128b7e3968905c09404fe01662a0ba13f0f1ef0a130a"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5167,7 +5167,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1a80166e1d482fac8fc4546d4ef3c610d75dee94505fb607e502aedcb0514c0e"
+      "sha256": "eb53eaad37ffd99f89355555b53cfb9a1e630e5ee72ecd1bebac877e30104e55"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -5381,8 +5381,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "e90e2ceb36e709539613f7e0f70d5933e56a87eb0bbf57e448141adfd53ced93",
-      "bytes": 327327
+      "sha256": "0e4a7eb66c05cdc8d7ab41610409675e1fd2e9bc0f09cc10f3a594211ec3f3a6",
+      "bytes": 332820
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -5410,8 +5410,8 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "20cd2844eff991b7039f5c21679e438b9a410dfe0a5380f04a1a7039a08f6ca6",
-      "bytes": 17099
+      "sha256": "473a7b53ee5db224cf3d5ef6ff188f11cecf60845079eea126244d80812896ac",
+      "bytes": 18594
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
