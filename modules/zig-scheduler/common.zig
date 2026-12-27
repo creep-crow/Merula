@@ -83,15 +83,24 @@ pub fn writeJsonNoSync(path: []const u8, value: anytype) !void {
     try writeAtomicNoSync(path, bytes);
 }
 pub const FileStamp = struct {
+    inode: std.fs.File.INode,
     mtime: i128,
+    ctime: i128,
     size: u64,
 
     pub fn eql(self: FileStamp, other: FileStamp) bool {
-        return self.mtime == other.mtime and self.size == other.size;
+        return self.inode == other.inode and
+            self.mtime == other.mtime and
+            self.ctime == other.ctime and
+            self.size == other.size;
     }
 };
 pub const FilePollCache = struct {
+    pub const default_recheck_interval_ms: u64 = 1000;
+
     last_stamp: ?FileStamp = null,
+    last_checked_ms: u64 = 0,
+    recheck_interval_ms: u64 = default_recheck_interval_ms,
 
     pub const Status = union(enum) {
         missing,
@@ -101,22 +110,31 @@ pub const FilePollCache = struct {
 
     pub fn reset(self: *FilePollCache) void {
         self.last_stamp = null;
+        self.last_checked_ms = 0;
     }
 
-    pub fn check(self: *FilePollCache, path: []const u8) Status {
+    pub fn check(self: *FilePollCache, path: []const u8, now_ms: u64) Status {
         const stat = std.fs.cwd().statFile(path) catch {
-            self.last_stamp = null;
+            self.reset();
             return .missing;
         };
-        const stamp = FileStamp{ .mtime = stat.mtime, .size = stat.size };
+        const stamp = FileStamp{
+            .inode = stat.inode,
+            .mtime = stat.mtime,
+            .ctime = stat.ctime,
+            .size = stat.size,
+        };
         if (self.last_stamp) |cached| {
-            if (cached.eql(stamp)) return .unchanged;
+            if (cached.eql(stamp) and now_ms >= self.last_checked_ms and (now_ms - self.last_checked_ms) < self.recheck_interval_ms) {
+                return .unchanged;
+            }
         }
         return .{ .changed = stamp };
     }
 
-    pub fn commit(self: *FilePollCache, stamp: FileStamp) void {
+    pub fn commit(self: *FilePollCache, stamp: FileStamp, now_ms: u64) void {
         self.last_stamp = stamp;
+        self.last_checked_ms = now_ms;
     }
 };
 pub fn load(path: []const u8) !std.json.Parsed(Value) {

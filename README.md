@@ -36,7 +36,8 @@ For a configured runtime, use **Open Web UI** or **Configuration** in the Merula
 
 | Path | Behavior |
 | --- | --- |
-| Capture and rendering | PCM input at 44.1, 48 or 96 kHz feeds the 48 kHz renderer. Supported 14- and 16-channel layouts fold into a 7.1.4 bed. Croksor integrates the patched ROAR 1.1 renderer. LIRA is an alternative backend. |
+| Capture and rendering | PCM input at 44.1, 48 or 96 kHz feeds the 48 kHz renderer. Speaker paths retain the 7.1.4 fold for supported extended layouts. Croksor integrates the patched ROAR 1.1 renderer. LIRA is an alternative backend. |
+| [Binaural headphones](modules/binaural-renderer/README.md) | Select Binaural with a stereo WASAPI or ASIO output. The renderer accepts spatial objects and extended bed positions directly. L/R calibration is applied after rendering. Check [validation results](docs/binaural/VALIDATION.md) for tested profiles and limits. |
 | ASIO | Use the device manufacturer's driver. Clock tracking accounts for underruns, and output ramps smooth transitions into and out of silence. |
 | Inferno AoIP | Configure the receiver subscriptions for your network. Adaptive resampling compensates for clock differences between endpoints. |
 | WASAPI | The experimental LSAC path renders 7.1.4 to stereo using a measurement filter matched to your setup. Exclusive mode accepts periods of 128–1920 frames. |

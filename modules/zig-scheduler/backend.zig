@@ -53,7 +53,7 @@ test "reload-dsp separates pending and active revisions across unprocessed, fail
     const initial_playback = Playback{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:{00000000-0000-0000-0000-000000000000}", .master = 1.0 };
     var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0, .state = "running", .session = .{ .id = "dsp-test", .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .orchestratorPid = 456, .playback = initial_playback, .activeConfigurationRevision = initial_rev } };
     defer if (controller.playback_owner) |*parsed| parsed.deinit();
-    defer if (controller.pending_playback_owner) |*parsed| parsed.deinit();
+    defer controller.clearPendingReloads();
 
     const rev1 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     const rev2 = "1111111122222222333333334444444455555555666666667777777788888888";
@@ -195,6 +195,155 @@ test "reload-dsp separates pending and active revisions across unprocessed, fail
     try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
 }
 
+test "reload-dsp retains the actual binaural commit across an overlapping failure and a locked session file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const req_path = try u.join(&.{ home, "observed", "dsp-reload-request.json" });
+    defer a.free(req_path);
+    const ack_path = try u.join(&.{ home, "observed", "dsp-reload-status.json" });
+    defer a.free(ack_path);
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+    const initial = Playback{
+        .renderer = "binaural",
+        .binaural = .{},
+        .bridgeDll = "C:\\fixture\\bridge.dll",
+        .asioDll = "C:\\fixture\\asio.dll",
+        .driver = "asio:{00000000-0000-0000-0000-000000000000}",
+    };
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{ .id = "binaural", .outputDirectory = home, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .playback = initial, .activeConfigurationRevision = "0" ** 64 },
+    };
+    defer if (controller.playback_owner) |*parsed| parsed.deinit();
+    defer controller.clearPendingReloads();
+    const submit = struct {
+        fn run(target: *Controller, profile: Playback, revision: ?[]const u8) !u64 {
+            const bytes = try u.json(.{ .playback = profile, .revision = revision });
+            defer a.free(bytes);
+            var payload = try u.parse(bytes);
+            defer payload.deinit();
+            const response = try target.command("reload-dsp", payload.value);
+            defer a.free(response);
+            return target.session.?.pendingDspRequestRevision.?;
+        }
+    }.run;
+
+    // Refuse atomic replacement of session.json while still allowing the
+    // host to read requests. All request JSON is freed before each tick.
+    try tmp.dir.makeDir("session.json");
+    var first = initial;
+    first.master = 0.5;
+    first.binaural.?.mode = .crossfeed;
+    const rev1 = "a" ** 64;
+    const req1 = try submit(&controller, first, rev1);
+    try std.testing.expect(controller.reload_save_pending);
+    try std.testing.expectEqualStrings(rev1, controller.session.?.pendingConfigurationRevision.?);
+    try tmp.dir.deleteDir("session.json");
+    try controller.tick();
+    try std.testing.expect(!controller.reload_save_pending);
+    {
+        var saved = try u.load(session_path);
+        defer saved.deinit();
+        try std.testing.expectEqual(req1, try u.number(u.field(saved.value, "pendingDspRequestRevision")));
+    }
+
+    // The intermediate edit reuses the same digest, as transient solo does.
+    // Only the first request actually reached the renderer before the failure.
+    var intermediate = initial;
+    intermediate.master = 0.25;
+    const req2 = try submit(&controller, intermediate, rev1);
+    var rejected = initial;
+    rejected.outputProcessing = .{ .convolution = .{ .enabled = true, .globalFile = "C:\\fixture\\missing.wav" } };
+    const req3 = try submit(&controller, rejected, null);
+    try std.testing.expect(req1 < req2 and req2 < req3);
+    try tmp.dir.deleteFile("session.json");
+    try tmp.dir.makeDir("session.json");
+    try u.writeJson(ack_path, .{
+        .revision = req3,
+        .configRevision = controller.session.?.pendingConfigurationRevision,
+        .applied = false,
+        .@"error" = "OutputConvolutionFileIO",
+        .appliedRevision = req1,
+        .appliedConfigRevision = rev1,
+    });
+    try controller.tick();
+    try std.testing.expect(controller.reload_save_pending);
+    try std.testing.expectEqual(@as(usize, 0), controller.pending_reloads.items.len);
+    try std.testing.expectEqualStrings(rev1, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqual(first.master, controller.session.?.playback.?.master);
+    try std.testing.expectEqual(first.binaural.?.mode, controller.session.?.playback.?.binaural.?.mode);
+    try std.testing.expectEqualStrings("OutputConvolutionFileIO", controller.session.?.dspReloadError.?);
+    try std.testing.expect(controller.session.?.pendingDspRequestRevision == null);
+    try std.testing.expect(controller.session.?.pendingConfigurationRevision == null);
+    try tmp.dir.deleteDir("session.json");
+    try controller.tick();
+    try std.testing.expect(!controller.reload_save_pending);
+    var saved = try u.load(session_path);
+    defer saved.deinit();
+    try std.testing.expectEqualStrings(rev1, try u.string(u.field(saved.value, "activeConfigurationRevision")));
+    try std.testing.expectEqualStrings("crossfeed", try u.string(u.field(u.field(u.field(saved.value, "playback"), "binaural"), "mode")));
+    var published = try u.load(req_path);
+    defer published.deinit();
+    try std.testing.expectEqual(req3, try u.number(u.field(published.value, "revision")));
+}
+
+test "reload-dsp bounds unconfirmed snapshots and frees obsolete requests on a delayed acknowledgement" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const req_path = try u.join(&.{ home, "observed", "dsp-reload-request.json" });
+    defer a.free(req_path);
+    const ack_path = try u.join(&.{ home, "observed", "dsp-reload-status.json" });
+    defer a.free(ack_path);
+    const profile = Playback{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:fixture" };
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{ .id = "stalled", .outputDirectory = home, .config = .{}, .ownerPid = 123, .endpoint = "fixture", .playback = profile },
+    };
+    defer controller.clearPendingReloads();
+    const revision = "b" ** 64;
+    const bytes = try u.json(.{ .playback = profile, .revision = revision });
+    defer a.free(bytes);
+    var payload = try u.parse(bytes);
+    defer payload.deinit();
+    for (0..Controller.max_pending_reloads) |_| {
+        a.free(try controller.command("reload-dsp", payload.value));
+    }
+    const newest = controller.session.?.pendingDspRequestRevision.?;
+    try std.testing.expectError(error.DspReloadBusy, controller.command("reload-dsp", payload.value));
+    var published = try u.load(req_path);
+    defer published.deinit();
+    try std.testing.expectEqual(newest, try u.number(u.field(published.value, "revision")));
+    const previous = controller.pending_reloads.items[Controller.max_pending_reloads - 2].request;
+    try u.writeJson(ack_path, .{
+        .revision = previous,
+        .configRevision = revision,
+        .applied = true,
+        .appliedRevision = previous,
+        .appliedConfigRevision = revision,
+    });
+    try controller.tick();
+    try std.testing.expectEqual(@as(usize, 2), controller.pending_reloads.items.len);
+    try std.testing.expectEqual(newest, controller.session.?.pendingDspRequestRevision.?);
+    try std.testing.expect(controller.session.?.activeConfigurationRevision == null);
+    a.free(try controller.command("reload-dsp", payload.value));
+    try std.testing.expect(controller.session.?.pendingDspRequestRevision.? > newest);
+}
+
 test "reload-dsp accepts live WASAPI trim and delay updates and rejects structural WASAPI edits" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -243,7 +392,7 @@ test "reload-dsp accepts live WASAPI trim and delay updates and rejects structur
         },
     };
     defer if (controller.playback_owner) |*parsed| parsed.deinit();
-    defer if (controller.pending_playback_owner) |*parsed| parsed.deinit();
+    defer controller.clearPendingReloads();
 
     var live_req = try u.parse("{\"revision\":\"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\",\"playback\":{\"bridgeDll\":\"C:\\\\fixture\\\\bridge.dll\",\"outputBackend\":\"wasapi\",\"outputLayout\":\"7.1.4\",\"sampleRate\":48000,\"wasapi\":{\"dllPath\":\"C:\\\\fixture\\\\NSP.WasapiOutput.dll\",\"endpointId\":\"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}\",\"mode\":\"shared\",\"periodFrames\":480},\"lsac\":{\"enabled\":true,\"filterFile\":\"C:\\\\fixture\\\\filters.nbf\",\"trim\":[0.95,1.0],\"delayFrames\":[4,2]}}}");
     defer live_req.deinit();
@@ -332,7 +481,7 @@ test "reload-dsp propagates preserveConvolution for transient mask-only reloads 
         },
     };
     defer if (controller.playback_owner) |*parsed| parsed.deinit();
-    defer if (controller.pending_playback_owner) |*parsed| parsed.deinit();
+    defer controller.clearPendingReloads();
 
     const req_path = try u.join(&.{ output, "observed", "dsp-reload-request.json" });
     defer a.free(req_path);
@@ -555,6 +704,10 @@ fn validRevisionHex(rev: []const u8) bool {
 fn stripLiveDsp(cfg: Playback) Playback {
     var copy = cfg;
     copy.master = 1;
+    if (copy.binauralEnabled()) {
+        const settings = copy.binaural orelse @import("binaural.zig").Settings{};
+        copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking };
+    }
     if (copy.outputProcessing) |op| {
         copy.outputProcessing = if (op.loudness != null) .{ .loudness = op.loudness } else null;
     }
@@ -578,7 +731,20 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
 }
 
 const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, pendingConfigurationRevision: ?[]const u8 = null, pendingDspRequestRevision: ?u64 = null, dspReloadError: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
+// A superseded request can already be rendering while its acknowledgement
+// is in transit. Keep the playback and its digest in the same arena until
+// the host identifies which request was applied.
+const PendingReload = struct {
+    request: u64,
+    revision: []const u8,
+    owner: std.json.Parsed(Playback),
+};
+
 pub const Controller = struct {
+    // A stalled host must not accumulate an unbounded number of parsed
+    // playback profiles. Never evict a possibly committed request to make room.
+    const max_pending_reloads = 64;
+
     root: []const u8,
     home: []const u8,
     python: []const u8,
@@ -586,7 +752,8 @@ pub const Controller = struct {
     telemetryPort: u16,
     config: Config = .{},
     playback_owner: ?std.json.Parsed(Playback) = null,
-    pending_playback_owner: ?std.json.Parsed(Playback) = null,
+    pending_reloads: std.ArrayListUnmanaged(PendingReload) = .{},
+    reload_save_pending: bool = false,
     session: ?Session = null,
     process: ?u.Process = null,
     ready_event: c.HANDLE = null,
@@ -624,6 +791,7 @@ pub const Controller = struct {
             const path = try self.statePath("session.json");
             defer a.free(path);
             try u.writeJson(path, session.*);
+            self.reload_save_pending = false;
         }
     }
     pub fn init(root: []const u8, home: []const u8, python: []const u8, port: u16, telemetryPort: u16) !Controller {
@@ -723,6 +891,22 @@ pub const Controller = struct {
         }
         return false;
     }
+    fn clearPendingReloads(self: *Controller) void {
+        for (self.pending_reloads.items) |*item| item.owner.deinit();
+        self.pending_reloads.clearAndFree(a);
+    }
+    fn promoteReload(self: *Controller, request_id: u64, revision: []const u8) bool {
+        for (self.pending_reloads.items, 0..) |item, i| {
+            if (item.request != request_id or !std.mem.eql(u8, item.revision, revision)) continue;
+            const applied = self.pending_reloads.swapRemove(i);
+            if (self.playback_owner) |*prior| prior.deinit();
+            self.playback_owner = applied.owner;
+            self.session.?.playback = applied.owner.value;
+            self.session.?.activeConfigurationRevision = applied.revision;
+            return true;
+        }
+        return false;
+    }
     fn syncDspReloadStatus(self: *Controller) !void {
         if (!std.mem.eql(u8, self.state, "running")) return;
         const session = if (self.session) |*s| s else return;
@@ -733,33 +917,47 @@ pub const Controller = struct {
         var ack = u.load(ack_path) catch return;
         defer ack.deinit();
         const ack_rev = u.number(u.field(ack.value, "revision")) catch return;
-        if (ack_rev != pending_req) return;
+        if (ack_rev > pending_req) return;
         const ack_applied = u.yes(u.field(ack.value, "applied"));
         const ack_err: ?[]const u8 = u.string(u.field(ack.value, "error")) catch null;
         const ack_cfg_rev: ?[]const u8 = u.string(u.field(ack.value, "configRevision")) catch null;
-        const pending_cfg = session.pendingConfigurationRevision;
-        if (ack_applied and ack_err == null and pending_cfg != null and ack_cfg_rev != null and std.mem.eql(u8, ack_cfg_rev.?, pending_cfg.?)) {
-            session.activeConfigurationRevision = pending_cfg;
-            if (self.pending_playback_owner) |pending_owner| {
-                if (self.playback_owner) |*prior| prior.deinit();
-                self.playback_owner = pending_owner;
-                self.pending_playback_owner = null;
-                session.playback = self.playback_owner.?.value;
+        const applied_req = u.number(u.field(ack.value, "appliedRevision")) catch null;
+        const applied_cfg = u.string(u.field(ack.value, "appliedConfigRevision")) catch null;
+        if (ack_rev < pending_req) {
+            // An older acknowledgement must never complete the newest edit.
+            // Once an in-flight commit is confirmed, earlier snapshots cannot
+            // be the last applied one, even if the newest request fails.
+            const applied = applied_req orelse return;
+            if (applied > ack_rev or applied_cfg == null) return;
+            for (self.pending_reloads.items) |item| {
+                if (item.request == applied and std.mem.eql(u8, item.revision, applied_cfg.?)) break;
+            } else return;
+            var i = self.pending_reloads.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (self.pending_reloads.items[i].request < applied) {
+                    var obsolete = self.pending_reloads.swapRemove(i);
+                    obsolete.owner.deinit();
+                }
             }
-            session.pendingConfigurationRevision = null;
-            session.pendingDspRequestRevision = null;
-            session.dspReloadError = null;
-            try self.save();
             return;
         }
-        if (self.pending_playback_owner) |*pending_owner| {
-            pending_owner.deinit();
-            self.pending_playback_owner = null;
+        const consistent = (applied_req == null and applied_cfg == null) or
+            (applied_req == pending_req and applied_cfg != null and ack_cfg_rev != null and std.mem.eql(u8, applied_cfg.?, ack_cfg_rev.?));
+        if (ack_applied and ack_err == null and consistent and ack_cfg_rev != null and self.promoteReload(ack_rev, ack_cfg_rev.?)) {
+            session.dspReloadError = null;
+        } else {
+            session.dspReloadError = if (ack_err) |msg| try a.dupe(u8, msg) else if (ack_applied) "DspReloadRevisionMismatch" else "DspReloadFailed";
+            // A failed request can be the first acknowledgement we see after
+            // a successful earlier commit. A transient edit may reuse a digest.
+            if (!ack_applied and applied_req != null and applied_req.? < pending_req and applied_cfg != null) {
+                _ = self.promoteReload(applied_req.?, applied_cfg.?);
+            }
         }
         session.pendingConfigurationRevision = null;
         session.pendingDspRequestRevision = null;
-        session.dspReloadError = if (ack_err) |msg| try a.dupe(u8, msg) else if (ack_applied) "DspReloadRevisionMismatch" else "DspReloadFailed";
-        try self.save();
+        self.clearPendingReloads();
+        self.reload_save_pending = true;
     }
     pub fn tick(self: *Controller) !void {
         if (self.process) |*process| {
@@ -787,6 +985,9 @@ pub const Controller = struct {
             }
         }
         try self.syncDspReloadStatus();
+        // The request file is already live. Retry just the session mirror if
+        // an editor or backup utility briefly prevents its atomic replacement.
+        if (self.reload_save_pending) self.save() catch {};
         self.syncTestSignalStatus();
     }
     fn syncTestSignalStatus(self: *Controller) void {
@@ -810,14 +1011,14 @@ pub const Controller = struct {
         const status_path = u.join(&.{ session.outputDirectory, "observed", "test-signal-status.json" }) catch return;
         defer a.free(status_path);
         var synced_from_host = false;
-        switch (self.test_signal_status_cache.check(status_path)) {
+        switch (self.test_signal_status_cache.check(status_path, now)) {
             .missing, .unchanged => {},
             .changed => |stamp| {
                 if (u.load(status_path)) |parsed_val| {
                     var parsed = parsed_val;
                     defer parsed.deinit();
                     self.test_signal_status_loads += 1;
-                    self.test_signal_status_cache.commit(stamp);
+                    self.test_signal_status_cache.commit(stamp, now);
                     if (u.number(u.field(parsed.value, "revision"))) |rev| {
                         if (rev >= self.test_signal_revision) {
                             synced_from_host = true;
@@ -968,10 +1169,7 @@ pub const Controller = struct {
             if (self.playback_owner) |*prior| prior.deinit();
             self.playback_owner = playback_owner;
             playback_owner = null;
-            if (self.pending_playback_owner) |*prior_pending| {
-                prior_pending.deinit();
-                self.pending_playback_owner = null;
-            }
+            self.clearPendingReloads();
             self.session.?.config.spatialFormat = try a.dupe(u8, frontend);
             try self.save(); // Durable intent precedes endpoint and Hook effects.
             errdefer {
@@ -1049,6 +1247,7 @@ pub const Controller = struct {
             }
             const active_playback = session.playback orelse return error.DspReloadUnavailable;
             if (u.field(value, "playback") == .null) return error.PlaybackRequired;
+            if (self.pending_reloads.items.len >= max_pending_reloads) return error.DspReloadBusy;
             var next_owner: ?std.json.Parsed(Playback) = try std.json.parseFromValue(Playback, a, u.field(value, "playback"), .{ .allocate = .alloc_always });
             defer if (next_owner) |*parsed| parsed.deinit();
             try next_owner.?.value.validate();
@@ -1056,17 +1255,17 @@ pub const Controller = struct {
             const dsp = next_owner.?.value.processingConfig();
             try dsp.validate();
             const preserve_convolution = u.yes(u.field(value, "preserveConvolution"));
+            const owner_allocator = next_owner.?.arena.allocator();
             const config_revision = if (u.field(value, "revision") != .null) blk: {
                 const supplied = try u.string(u.field(value, "revision"));
                 if (!validRevisionHex(supplied)) return error.InvalidConfigurationRevision;
-                break :blk try a.dupe(u8, supplied);
+                break :blk try owner_allocator.dupe(u8, supplied);
             } else blk: {
                 const encoded = try u.json(next_owner.?.value);
                 defer a.free(encoded);
                 const digest = sha256Hex(encoded);
-                break :blk try a.dupe(u8, &digest);
+                break :blk try owner_allocator.dupe(u8, &digest);
             };
-            errdefer a.free(config_revision);
             const path = try u.join(&.{ session.outputDirectory, "observed", "dsp-reload-request.json" });
             defer a.free(path);
             var revision = c.GetTickCount64();
@@ -1085,9 +1284,12 @@ pub const Controller = struct {
                 eq_channel_slices[ch] = dsp.eq_channel_bands[ch][0..ccount];
             }
             const gcount = @min(@as(usize, dsp.eq_global_count), @import("output_processing.zig").max_eq_bands);
+            // No fallible ownership transfer after publishing to the host.
+            try self.pending_reloads.ensureUnusedCapacity(a, 1);
             try u.writeJson(path, .{
                 .revision = revision,
                 .configRevision = config_revision,
+                .binaural = if (next_owner.?.value.binauralEnabled()) next_owner.?.value.binaural orelse @import("binaural.zig").Settings{} else null,
                 .processing = .{
                     .channels = dsp.channels,
                     .sampleRate = dsp.sample_rate,
@@ -1114,13 +1316,12 @@ pub const Controller = struct {
                         null,
                 },
             });
-            if (self.pending_playback_owner) |*prior_pending| prior_pending.deinit();
-            self.pending_playback_owner = next_owner;
+            self.pending_reloads.appendAssumeCapacity(.{ .request = revision, .revision = config_revision, .owner = next_owner.? });
             next_owner = null;
             self.session.?.pendingConfigurationRevision = config_revision;
             self.session.?.pendingDspRequestRevision = revision;
             self.session.?.dspReloadError = null;
-            try self.save();
+            self.reload_save_pending = true;
         } else if (std.mem.eql(u8, action, "test-signal-start")) {
             const op = @import("output_processing.zig");
             const session = self.session orelse return error.SessionNotRunning;
@@ -1382,6 +1583,8 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
     defer server.deinit();
     var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
+    defer controller.clearPendingReloads();
+    defer if (controller.playback_owner) |*parsed| parsed.deinit();
     defer if (controller.ready_event) |event| {
         _ = c.CloseHandle(event);
     };
