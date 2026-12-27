@@ -1416,13 +1416,16 @@ async function loadReplay(){
   setPaused(false);
   notice(t('app.notice.loadingReplay'));
   try{
-    const response=await fetch('/replay/manifest.json');assert(response.ok,t('app.error.replayNotFound'));const manifest=await response.json();if(generation!==replayGeneration)return;
-    assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender',t('app.error.replayOriginMismatch'));
-    const responseLayout=await fetch('/replay/layout.json');assert(responseLayout.ok,t('app.error.replayLayoutMissing'));const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
     const voiceProbe=new URLSearchParams(location.search).get('voice')==='probe';
+    const requests=[fetch('/replay/manifest.json'),fetch('/replay/layout.json')];
+    if(voiceProbe)requests.push(fetch('/replay/voice-candidates.json'));
+    const [response,responseLayout,labelsResponse]=await Promise.all(requests);
+    if(generation!==replayGeneration)return;
+    assert(response.ok,t('app.error.replayNotFound'));const manifest=await response.json();if(generation!==replayGeneration)return;
+    assert(manifest.dataOrigin==='measured'&&manifest.playbackKind==='recorded-source-offline-rerender',t('app.error.replayOriginMismatch'));
+    assert(responseLayout.ok,t('app.error.replayLayoutMissing'));const loadedLayout=validate(await responseLayout.json());if(generation!==replayGeneration)return;
     let overlay=frame=>frame;
     if(voiceProbe){
-      const labelsResponse=await fetch('/replay/voice-candidates.json');
       assert(labelsResponse.ok,t('app.error.voiceLabelsMissing'));
       overlay=createVoiceOverlay(await labelsResponse.json(),manifest);
       if(generation!==replayGeneration)return;
@@ -1735,7 +1738,7 @@ $('file').onchange=async e=>{try{
     if(messages.some(m=>m.messageType!=='layout'))resetSource('import');for(const type of ['layout','snapshot','history'])for(const m of messages.filter(x=>x.messageType===type)){if(type==='history'){state.window=m.requestedWindowSeconds;state.history=m;}else accept(m,{validated:true});}
   syncHistoryWindow(state.window);updateUI();
 }catch(err){notice(t('app.error.importFailed',{error:err.message}));}finally{e.target.value='';}};
-async function init(){try{schema=await fetchJSON('schema.json');validate=createValidator(schema);seed=await fetchJSON('fixtures/silence.json');state.layout=validate(await fetchJSON('fixtures/layout.json'));}catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
+async function init(){try{let layoutData;[schema,seed,layoutData]=await Promise.all([fetchJSON('schema.json'),fetchJSON('fixtures/silence.json'),fetchJSON('fixtures/layout.json')]);validate=createValidator(schema);state.layout=validate(layoutData);}catch(e){notice(t('app.error.initFailed',{error:e.message}));return;}
   const query = new URLSearchParams(location.search);
   try{const saved=JSON.parse(localStorage.getItem('merula.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
   if(query.get('mode')==='spectrum')setMode('spectrum');
