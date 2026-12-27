@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "nsp_path_guard.h"
 static const char *nsp_json_skip_ws(const char *p) {
     while(*p==' ' || *p=='\t' || *p=='\r' || *p=='\n')p++;
     return p;
@@ -580,11 +581,13 @@ static int nsp_control_process(const wchar_t *action) {
         size_t used=wcslen(command);swprintf(command+used,4096-used,L" --spatial-format %ls",format);
         if(!nsp_append_playback(command,4096,ini))return NSP_UNKNOWN;
     }
-    wchar_t telemetry_python[MAX_PATH];
+    wchar_t telemetry_python[MAX_PATH],verified_python[MAX_PATH];
     GetPrivateProfileStringW(L"NSP",L"Python",L"",telemetry_python,MAX_PATH,ini);
-    if(telemetry_python[0] && !wcschr(telemetry_python,L'"')){
+    if(telemetry_python[0]){
+        if(!nsp_verify_trusted_file_w(telemetry_python,verified_python,MAX_PATH))return 20;
         size_t used=wcslen(command);
-        swprintf(command+used,4096-used,L" --python \"%ls\"",telemetry_python);
+        if(used+wcslen(verified_python)+12>=4096)return 20;
+        swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
     if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return 20;

@@ -1,6 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
 const binaural = @import("binaural.zig");
 const output_processing = @import("output_processing.zig");
@@ -53,9 +54,18 @@ const Telemetry = struct {
         defer a.free(secretHex);
         const controlPort = try u.fmt("{d}", .{listener.listen_address.getPort()});
         defer a.free(controlPort);
+        var verified_python_owned: ?[]u8 = null;
+        defer if (verified_python_owned) |p| a.free(p);
+        const effective_python = if (module_guard.isProcessElevated() or !std.ascii.eqlIgnoreCase(python, "python.exe")) blk: {
+            const verified = try module_guard.verifyPythonExecutable(a, python);
+            verified_python_owned = verified;
+            break :blk verified;
+        } else python;
         const script = try u.join(&.{ root, "modules/telemetry/standalone.py" });
         defer a.free(script);
-        var process = try u.spawn(&.{ python, script, "--control-port", controlPort, "--secret", secretHex, "--http-port", port, "--origin", origin, "--output-layout", output_layout, "--observed-dir", observed });
+        const verified_script = try module_guard.verifyModulePathWithRoot(a, root, script);
+        defer a.free(verified_script);
+        var process = try u.spawnLogDeElevated(&.{ effective_python, verified_script, "--control-port", controlPort, "--secret", secretHex, "--http-port", port, "--origin", origin, "--output-layout", output_layout, "--observed-dir", observed }, null);
         errdefer process.terminateAndClose(0);
         const deadline = c.GetTickCount64() + 10000;
         var stream: ?std.net.Stream = null;
@@ -700,7 +710,9 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const notebook_bass = if (desktop) |settings| settings.value.virtualBass() else null;
     pipelines[0] = if (headphones) try n.Pipeline.initBinaural(dll, firstPath, 64, desktop.?.value, recording.pcm) else if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, firstPath, 128, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
     initialized_pipelines = 1;
-    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8866", u.option(args, "--origin") orelse "http://127.0.0.1:8865", device_layout, out);
+    const python = try module_guard.resolvePythonArg(a, u.option(args, "--python"));
+    defer a.free(python);
+    var telemetry = try Telemetry.start(root, python, u.option(args, "--telemetry-port") orelse "8866", u.option(args, "--origin") orelse "http://127.0.0.1:8865", device_layout, out);
     defer telemetry.close();
     const infoPath = try u.join(&.{ out, "telemetry-service.json" });
     defer a.free(infoPath);
@@ -911,7 +923,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         };
     }
     // Resolve the current layout before checking the live Hook baseline.
-    if (!fixture) n.refreshProfile(root, u.option(args, "--python") orelse "python.exe");
+    if (!fixture) n.refreshProfile(root, python);
     var hook = try n.Hook.init(root, out, pid, owner, created, fixture);
     defer {
         u.remove(hook.path);
@@ -1534,7 +1546,7 @@ test "headphones and legacy renderers use distinct PCM recording names" {
 }
 
 test "Process.terminateAndClose terminates hung child and clears handle" {
-    var child = try u.spawn(&.{ "python.exe", "-c", "import time; time.sleep(30)" });
+    var child = try u.spawn(&.{ "C:\\Windows\\System32\\PING.EXE", "-n", "30", "127.0.0.1" });
     const pid = child.pid;
     try std.testing.expect((try u.processIdentity(pid)) != null);
     child.terminateAndClose(0);
@@ -1559,6 +1571,7 @@ fn expectTelemetryPortReleased(port: u16) !void {
 }
 
 test "Telemetry.start terminates child and releases port on authentication failure" {
+    if (module_guard.isProcessElevated()) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root_dir = try tmp.dir.realpathAlloc(a, ".");
@@ -1606,6 +1619,7 @@ test "Telemetry.start terminates child and releases port on authentication failu
 }
 
 test "Telemetry.close terminates hung child and releases port after timeout" {
+    if (module_guard.isProcessElevated()) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root_dir = try tmp.dir.realpathAlloc(a, ".");
@@ -1649,4 +1663,16 @@ test "Telemetry.close terminates hung child and releases port after timeout" {
     try std.testing.expect(telemetry.process.handle == null);
     try std.testing.expect((try u.processIdentity(child_pid)) == null);
     try expectTelemetryPortReleased(port);
+}
+
+test "Telemetry.start rejects bare python.exe when elevated" {
+    if (!module_guard.isProcessElevated()) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_dir);
+    try std.testing.expectError(
+        error.UntrustedPythonPath,
+        Telemetry.start(root_dir, "python.exe", "8866", "http://127.0.0.1:8865", "7.1.4", root_dir),
+    );
 }

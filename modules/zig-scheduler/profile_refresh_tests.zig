@@ -1,6 +1,7 @@
 const std = @import("std");
 const r = @import("profile_refresh.zig");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 
 fn tempRoot(tmp: *std.testing.TmpDir) ![]u8 {
     return tmp.dir.realpathAlloc(std.testing.allocator, ".");
@@ -142,7 +143,12 @@ test "an unrunnable selector is recorded as python-spawn" {
     var status = try readStatus(std.testing.allocator, profile);
     defer status.deinit();
     try std.testing.expectEqualStrings("python-spawn", field(status.value, "reason").string);
-    try std.testing.expectEqualStrings("ChildSpawn", field(status.value, "detail").string);
+    if (module_guard.isProcessElevated()) {
+        try std.testing.expect(field(status.value, "detail").string.len > 0);
+        try std.testing.expect(!std.mem.eql(u8, "ChildSpawn", field(status.value, "detail").string));
+    } else {
+        try std.testing.expectEqualStrings("ChildSpawn", field(status.value, "detail").string);
+    }
     try std.testing.expectEqualStrings(missing, field(status.value, "python").string);
 }
 

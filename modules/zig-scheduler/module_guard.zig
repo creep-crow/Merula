@@ -213,6 +213,75 @@ pub fn verifyModulePathWithRoot(allocator: std.mem.Allocator, root: []const u8, 
     return canonical_target;
 }
 
+/// Verifies a Python interpreter executable path.
+/// Rejects relative or bare names (such as `"python.exe"`), UNC/device paths,
+/// traversal segments, and Alternate Data Streams, resolves the canonical final
+/// path via `GetFinalPathNameByHandleW`, and when elevated verifies
+/// Administrator/SYSTEM/TrustedInstaller ownership and absence of non-admin
+/// write ACEs on the interpreter binary and its directory hierarchy.
+pub fn verifyPythonExecutable(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const lexical = canonicalizeLexical(allocator, path) catch return error.UntrustedPythonPath;
+    if (builtin.os.tag != .windows) {
+        return lexical;
+    }
+    defer allocator.free(lexical);
+
+    const canonical = try finalPathForFile(allocator, lexical, false);
+    errdefer allocator.free(canonical);
+
+    if (isProcessElevated()) {
+        try verifyHierarchyAclsToDriveRoot(allocator, canonical);
+    }
+
+    return canonical;
+}
+
+/// Resolves the `--python` CLI argument for scheduler subcommands.
+/// When elevated, fails closed if omitted or if the path fails `verifyPythonExecutable`.
+/// When non-elevated, preserves the `"python.exe"` default for local developer and
+/// unit-test workflows while still validating explicit non-bare paths lexically.
+pub fn resolvePythonArg(allocator: std.mem.Allocator, explicit: ?[]const u8) ![]u8 {
+    if (isProcessElevated()) {
+        const raw = explicit orelse return error.PythonPathRequired;
+        return verifyPythonExecutable(allocator, raw);
+    }
+    const raw = explicit orelse return allocator.dupe(u8, "python.exe");
+    if (std.ascii.eqlIgnoreCase(raw, "python.exe")) return allocator.dupe(u8, raw);
+    return canonicalizeLexical(allocator, raw) catch return error.UntrustedPythonPath;
+}
+
+/// Returns the canonical explicit path to Windows PowerShell
+/// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), verifying
+/// its final path and ACL hierarchy when elevated.
+pub fn systemPowerShellPath(allocator: std.mem.Allocator) ![]u8 {
+    const sys_root = std.process.getEnvVarOwned(allocator, "SystemRoot") catch
+        try allocator.dupe(u8, "C:\\Windows");
+    defer allocator.free(sys_root);
+    const clean_root = canonicalizeLexical(allocator, sys_root) catch return error.UntrustedExecutablePath;
+    defer allocator.free(clean_root);
+    const sep: []const u8 = if (clean_root[clean_root.len - 1] == '\\') "" else "\\";
+    const joined = try std.fmt.allocPrint(
+        allocator,
+        "{s}{s}System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        .{ clean_root, sep },
+    );
+    defer allocator.free(joined);
+    const lexical = canonicalizeLexical(allocator, joined) catch return error.UntrustedExecutablePath;
+    if (builtin.os.tag != .windows) {
+        return lexical;
+    }
+    defer allocator.free(lexical);
+
+    const canonical = try finalPathForFile(allocator, lexical, false);
+    errdefer allocator.free(canonical);
+
+    if (isProcessElevated()) {
+        try verifyHierarchyAclsToDriveRoot(allocator, canonical);
+    }
+
+    return canonical;
+}
+
 fn isDiagnosticUnconfinedEnabled(allocator: std.mem.Allocator) bool {
     const value = std.process.getEnvVarOwned(allocator, "NSP_ALLOW_UNCONFINED_MODULES") catch return false;
     defer allocator.free(value);
@@ -252,6 +321,20 @@ fn verifyHierarchyAcls(allocator: std.mem.Allocator, canonical_root: []const u8,
         if (!isWithinRootLexical(canonical_root, parent)) break;
         try verifySingleObjectAcl(allocator, parent, true);
         if (std.ascii.eqlIgnoreCase(parent, canonical_root)) break;
+        current = parent;
+    }
+}
+
+/// Verifies ACLs on `canonical_target` and every ancestor directory up to
+/// (but excluding) the 3-character drive root (`X:\`), which cannot be renamed
+/// and carries standard Windows `BUILTIN\Users:(CI)AD` folder-creation ACEs.
+fn verifyHierarchyAclsToDriveRoot(allocator: std.mem.Allocator, canonical_target: []const u8) !void {
+    try verifySingleObjectAcl(allocator, canonical_target, false);
+    var current: []const u8 = canonical_target;
+    while (true) {
+        const parent = parentDirWindows(current) orelse break;
+        if (parent.len <= 3) break;
+        try verifySingleObjectAcl(allocator, parent, true);
         current = parent;
     }
 }
@@ -608,4 +691,35 @@ test "verifyModulePathWithRoot enforces Windows ACLs on elevated tokens" {
     try runIcaclsForTest(alloc, &.{ "icacls.exe", sub_path, "/reset", "/T", "/Q" });
     try runIcaclsForTest(alloc, &.{ "icacls.exe", dll_path, "/grant", "*S-1-1-0:W", "/Q" });
     try std.testing.expectError(error.UntrustedModuleAcl, verifyModulePathWithRoot(alloc, root_path, dll_path));
+}
+
+test "verifyPythonExecutable rejects bare names, relative paths, UNC, traversal, and ADS" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, ""));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, ".\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "scripts\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "\\\\attacker\\share\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "\\\\?\\C:\\Python312\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "C:\\Python312\\..\\evil\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "C:\\Python312\\python.exe:stream"));
+}
+
+test "verifyPythonExecutable enforces Windows ACLs on elevated tokens" {
+    if (builtin.os.tag != .windows or !isProcessElevated()) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("pybin");
+    try tmp.dir.writeFile(.{ .sub_path = "pybin/python.exe", .data = "fixture" });
+
+    const py_dir = try tmp.dir.realpathAlloc(alloc, "pybin");
+    defer alloc.free(py_dir);
+    const py_exe = try tmp.dir.realpathAlloc(alloc, "pybin/python.exe");
+    defer alloc.free(py_exe);
+
+    // User-writable directory under temp must be rejected when elevated.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", py_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" });
+    try std.testing.expectError(error.UntrustedModuleAcl, verifyPythonExecutable(alloc, py_exe));
 }

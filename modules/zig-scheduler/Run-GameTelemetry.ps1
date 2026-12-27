@@ -1,8 +1,117 @@
-﻿# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='python.exe',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Set-Location -LiteralPath $root
+function Test-IsProcessElevated {
+ $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+ $principal=[Security.Principal.WindowsPrincipal]::new($identity)
+ return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function Initialize-MerulaPathGuardType {
+ if(-not ('Merula.PathGuard' -as [type])){
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace Merula {
+ public static class PathGuard {
+  private const uint FILE_READ_ATTRIBUTES = 0x0080;
+  private const uint READ_CONTROL = 0x00020000;
+  private const uint FILE_SHARE_READ = 0x00000001;
+  private const uint FILE_SHARE_WRITE = 0x00000002;
+  private const uint FILE_SHARE_DELETE = 0x00000004;
+  private const uint OPEN_EXISTING = 3;
+  private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+  private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CloseHandle(IntPtr hObject);
+  public static string GetFinalPath(string path, bool isDir) {
+   IntPtr h = CreateFileW(path, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, isDir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+   if (h == new IntPtr(-1)) return null;
+   try {
+    StringBuilder sb = new StringBuilder(4096);
+    uint len = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+    if (len == 0 || len >= sb.Capacity) return null;
+    return sb.ToString();
+   } finally {
+    CloseHandle(h);
+   }
+  }
+ }
+}
+'@
+ }
+}
+function Test-SafeDrivePath([string]$Candidate) {
+ if([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate.Length -gt 1024){return $false}
+ if($Candidate.IndexOf('"') -ge 0 -or $Candidate.IndexOf([char]0) -ge 0){return $false}
+ if($Candidate -notmatch '^[A-Za-z]:[\\/]'){return $false}
+ if($Candidate.Substring(2).IndexOf(':') -ge 0){return $false}
+ foreach($seg in ($Candidate.Substring(2) -split '[\\/]+')){
+  if($seg -eq '.' -or $seg -eq '..'){return $false}
+ }
+ return $true
+}
+function Resolve-CanonicalTrustedPath([string]$Candidate, [bool]$IsDirectory) {
+ if(-not (Test-SafeDrivePath $Candidate)){throw "Untrusted path (must be a local absolute drive path): $Candidate"}
+ Initialize-MerulaPathGuardType
+ $final=[Merula.PathGuard]::GetFinalPath($Candidate, $IsDirectory)
+ if(-not $final){throw "Unable to resolve canonical path: $Candidate"}
+ if($final.StartsWith('\\?\UNC\',[StringComparison]::OrdinalIgnoreCase)){throw "UNC path is not allowed: $Candidate"}
+ if($final.StartsWith('\\?\')){ $final=$final.Substring(4) }
+ if(-not (Test-SafeDrivePath $final)){throw "Canonical path is not a safe local drive path: $final"}
+ return $final.TrimEnd('\','/')
+}
+function Test-TrustedAdminSid([Security.Principal.SecurityIdentifier]$Sid) {
+ if($null -eq $Sid){return $false}
+ return $Sid.Value -in @(
+  'S-1-5-32-544',
+  'S-1-5-18',
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+ )
+}
+function Assert-TrustedAdminHierarchy([string]$CanonicalFile) {
+ $writeMask=[int]0x500D0156
+ $current=$CanonicalFile
+ $isDir=$false
+ while($true){
+  $acl=Get-Acl -LiteralPath $current
+  $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier])
+  if(-not (Test-TrustedAdminSid $owner)){throw "Untrusted owner ($($owner.Value)) on $current; select a machine-wide Administrator-owned runtime"}
+  $rules=$acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+  if($null -eq $rules -or $rules.Count -eq 0){throw "Missing DACL on $current"}
+  foreach($rule in $rules){
+   if($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow){continue}
+   $rights=[int]$rule.FileSystemRights
+   if(($rights -band $writeMask) -eq 0){continue}
+   $sid=[Security.Principal.SecurityIdentifier]$rule.IdentityReference
+   if(Test-TrustedAdminSid $sid){continue}
+   if($isDir -and (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) -and $sid.Value -eq 'S-1-3-0'){continue}
+   throw "Untrusted write ACL for $($sid.Value) on $current; select a machine-wide Administrator-owned runtime"
+  }
+  $parent=[IO.Path]::GetDirectoryName($current)
+  if([string]::IsNullOrEmpty($parent) -or $parent.Length -le 3){break}
+  $current=$parent
+  $isDir=$true
+ }
+}
+function Resolve-TrustedTelemetryPython([string]$Candidate, [bool]$Elevated) {
+ if([string]::IsNullOrWhiteSpace($Candidate)){
+  if($Elevated){throw 'Elevated sessions require an explicit Administrator-owned -TelemetryPython path (bare python.exe is not allowed)'}
+  return 'python.exe'
+ }
+ if(-not $Elevated -and $Candidate -ieq 'python.exe'){return 'python.exe'}
+ $canonical=Resolve-CanonicalTrustedPath -Candidate $Candidate -IsDirectory $false
+ if($Elevated){Assert-TrustedAdminHierarchy -CanonicalFile $canonical}
+ return $canonical
+}
+$isElevated=Test-IsProcessElevated
+$TelemetryPython=Resolve-TrustedTelemetryPython -Candidate $TelemetryPython -Elevated $isElevated
 if(-not $SchedulerExecutable){$SchedulerExecutable=Join-Path $root 'build/zig-scheduler/merula-scheduler.exe'}
 if(-not(Test-Path -LiteralPath $SchedulerExecutable -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
 if(-not $Managed){$Managed=$true;if($OwnerPid -le 0){$OwnerPid=$PID}}
@@ -45,9 +154,13 @@ try {
  if(-not $cfg.IsSpatialAudioFormatSupported($targetFormat)){
   # Only a matching, fresh memory tag can waive this extra support precheck.
   # Selection and active readback below remain mandatory and unmodified.
-  $initPython=if($TelemetryPython){$TelemetryPython}else{(Get-Command python.exe).Source}
+  $initPython=Resolve-TrustedTelemetryPython -Candidate $TelemetryPython -Elevated $isElevated
+  $canonicalRoot=Resolve-CanonicalTrustedPath -Candidate $root -IsDirectory $true
+  $pipelineScript=Resolve-CanonicalTrustedPath -Candidate (Join-Path $root 'modules/pipeline-init/pipeline.py') -IsDirectory $false
+  if(-not $pipelineScript.StartsWith($canonicalRoot+'\',[StringComparison]::OrdinalIgnoreCase)){throw "Untrusted pipeline script outside install root: $pipelineScript"}
+  if($isElevated){Assert-TrustedAdminHierarchy -CanonicalFile $pipelineScript}
   $legacy=[regex]::Match($endpoint,'\{0\.0\.0\.00000000\}\.\{[0-9a-fA-F-]+\}').Value
-  & $initPython "$root/modules/pipeline-init/pipeline.py" verify-hook --endpoint $legacy --format $SpatialFormat | Set-Content "$out/frontend-hook-verification.json" -Encoding UTF8
+  & $initPython $pipelineScript verify-hook --endpoint $legacy --format $SpatialFormat | Set-Content "$out/frontend-hook-verification.json" -Encoding UTF8
   if($LASTEXITCODE){throw "$SpatialFormat unsupported and no matching live enumeration hook"}
  }
  if([guid]$cfg.DefaultSpatialAudioFormat -eq $targetFormat -and [guid]$cfg.ActiveSpatialAudioFormat -eq $targetFormat){$record.setStatus='AlreadyActive'}

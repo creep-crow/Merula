@@ -196,6 +196,11 @@ pub fn quote(args: []const []const u8) ![]u8 {
     return text.toOwnedSlice();
 }
 pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
+    if (args.len == 0) return error.ChildSpawn;
+    const explicit_app = module_guard.isWindowsDriveAbsolute(args[0]);
+    if (!explicit_app and module_guard.isProcessElevated()) return error.UntrustedExecutablePath;
+    const app_w = if (explicit_app) try wide(args[0]) else null;
+    defer if (app_w) |val| a.free(val);
     const command = try quote(args);
     defer a.free(command);
     const w = try wide(command);
@@ -233,7 +238,8 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
     startup.hStdInput = input;
     startup.hStdOutput = file;
     startup.hStdError = file;
-    if (c.CreateProcessW(null, w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0) return error.ChildSpawn;
+    const app_ptr: ?[*:0]const u16 = if (app_w) |val| val.ptr else null;
+    if (c.CreateProcessW(app_ptr, w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0) return error.ChildSpawn;
     _ = c.CloseHandle(info.hThread);
     return .{ .handle = info.hProcess, .pid = info.dwProcessId };
 }
