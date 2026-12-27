@@ -93,14 +93,19 @@ status check for branch protection:
     static estimate includes the thread wrapper and render worker; it excludes
     OS, runtime and external FFT frames, ingress polling and the separate
     writer; see the [phase evidence](binaural/VALIDATION.md) for measured
-    scope), runs Zig unit tests via `-TestOnly` (reusing the prebuilt
-    `-O ReleaseSafe` `merula-scheduler.exe` and executing the unified
-    `modules/zig-scheduler/tests_root.zig` suite in `-O Debug` by default, with
-    `-TestOptimize ReleaseSafe` available for opt-in optimized unit test runs
-    and `build/zig-local-cache` cached alongside `build/zig-cache`), scheduler
-    and web contracts, Python `unittest` suites across `modules/pipeline-init`
-    and `modules/telemetry`, and synthetic profile extraction
-    (`tools/capture-profile/test_extract.py`).
+    scope), runs Zig unit tests and `native_library_probe.exe` compilation via
+    `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
+    and executing the unified `modules/zig-scheduler/tests_root.zig` suite in
+    `-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
+    optimized unit test runs and `build/zig-local-cache` cached alongside
+    `build/zig-cache`), scheduler lifecycle (`Test-Scheduler.py`), native ASIO
+    loader (`Test-NativeLibrary.py` inside the elevated install-layout stage,
+    writing `build/ci-logs/native-library.json`), non-elevated web-host and
+    playback migration contracts (`Test-WebHostUser.ps1`, running
+    `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
+    `build/ci-logs/playback-migration.json`), Python `unittest` suites across
+    `modules/pipeline-init` and `modules/telemetry`, and synthetic profile
+    extraction (`tools/capture-profile/test_extract.py`).
   - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
     runs the isolated `LsacAdapter`, `Binaural` (renderer and Windows profile
     tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
