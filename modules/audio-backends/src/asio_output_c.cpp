@@ -91,8 +91,6 @@ int32_t nsp_asio_open(const nsp_asio_config* c,nsp_asio_handle* out){
         }
         config.asioBufferFrames=c->device_buffer_frames;config.asioSampleRate=c->device_sample_rate;
         config.reopenOnReset=(c->flags&NSP_ASIO_REOPEN_ON_RESET)!=0;
-        config.legacyOutputClamp=false;
-        config.advanceOnStarvation=false;
         *out=new nsp_asio_context(config,(c->flags&NSP_ASIO_CLOCK_SYNC)!=0);
         return NSP_ASIO_OK;
     });

@@ -19,12 +19,11 @@ int AsioSampleBytes(long type) {
     default: throw std::runtime_error("ASIO：不支持此采样格式（DSD 不是 PCM）。");
     }
 }
-void WriteAsioSample(void* destination, long type, double value, bool preserveFloat,
+void WriteAsioSample(void* destination, long type, double value,
                      std::uint64_t* ditherState) noexcept {
     if (!std::isfinite(value)) value = 0;
     const bool little = type >= 16;
     const long base = little ? type - 16 : type;
-    if (!preserveFloat && (base == 3 || base == 4)) value = std::clamp(value, -1.0, 1.0);
     int bytes = 4;
     std::uint64_t bits = 0;
     if (base == 3) bits = std::bit_cast<std::uint32_t>(static_cast<float>(value));
