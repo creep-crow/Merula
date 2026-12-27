@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "28d62e71a7c7fd0dd47414bcea24725d56d42ea10cf55abbcb069ffabb44fd87",
+      "sha256": "1c1782d7270d02a7e8cb37102b8bbecd2dbf3ac12b4b02ded133708f34a93640",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5156,12 +5156,6 @@
       "sha256": "c667ad045b310a572a72ecf7f26c27b19efc44f03d85df2eece78cc5f8ab8186"
     },
     {
-      "path": "modules/visualization-frontend/schema.json",
-      "sourcePath": "modules/visualization-frontend/schema.json",
-      "sourceSha256": "6e9e4beca51894602a4591fe4f9398694c5793a9546050add0877d55fb16432f",
-      "sha256": "e1bf94043abec0fe2ce4c4d2732eb96a74f3a977518612ef6ce81bfe763a409f"
-    },
-    {
       "path": "modules/visualization-frontend/serve.py",
       "sourcePath": "modules/visualization-frontend/serve.py",
       "sourceSha256": "7f4a92f881a1f2d060cf30aee0643c1e5f13e57dd6372ddc1efe20cc4cef6e38",
@@ -5218,7 +5212,7 @@
       "path": "modules/visualization-frontend/test-data.js",
       "sourcePath": "modules/visualization-frontend/test-data.js",
       "sourceSha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d",
-      "sha256": "896889a87b3516749e2f2eca13599bbcd67d93699175a8f7fcae3cdbd9796fa3"
+      "sha256": "2c444dcc927eb895ed78a1198c59d8d176c0136c515bd343c25eb0ff7307cd42"
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
