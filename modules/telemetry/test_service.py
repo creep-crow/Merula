@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 import multiprocessing
 import threading
 from unittest import mock
+import zlib
 from client import TelemetryService as _TelemetryService
 from engine import contract
 import service as telemetry_service
@@ -1373,6 +1374,384 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(headers.get("vary"), "Origin")
                 contract.validate(body)
             finally:
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+    def test_permessage_deflate_negotiation_wire_budget_and_guardrails(self):
+        def mask_frame(opcode, body, rsv=0, mask=b"abcd"):
+            head = bytes([0x80 | rsv | opcode])
+            if len(body) < 126:
+                head += bytes([0x80 | len(body)])
+            else:
+                head += b"\xfe" + struct.pack("!H", len(body))
+            return head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
+
+        def read_raw_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a, exact(size)
+
+        def connect_ws(port, extensions=None):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+            key = base64.b64encode(os.urandom(16)).decode()
+            extra = (
+                f"Sec-WebSocket-Extensions: {extensions}\r\n"
+                if extensions is not None
+                else ""
+            )
+            sock.sendall(
+                (
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8865\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"{extra}\r\n"
+                ).encode()
+            )
+            raw = b""
+            while not raw.endswith(b"\r\n\r\n"):
+                chunk = sock.recv(1)
+                if not chunk:
+                    sock.close()
+                    raise AssertionError("Upgrade closed")
+                raw += chunk
+            lines = raw.decode("iso-8859-1").split("\r\n")
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            return sock, lines[0], headers
+
+        subscribe_bytes = json.dumps(
+            dict(
+                schemaVersion="0.3.0",
+                messageType="subscribe",
+                routeId="native-route",
+                mode="both",
+                publishRateHz=10,
+                bands=["all"],
+            )
+        ).encode()
+
+        # Direct helper checks for RFC 7692 negotiation and 4,096-byte cap.
+        self.assertTrue(
+            telemetry_service.negotiate_permessage_deflate(
+                ["permessage-deflate; client_max_window_bits"]
+            )
+        )
+        self.assertTrue(
+            telemetry_service.negotiate_permessage_deflate(
+                [
+                    "permessage-deflate; server_max_window_bits=9, "
+                    "permessage-deflate; server_no_context_takeover"
+                ]
+            )
+        )
+        self.assertFalse(
+            telemetry_service.negotiate_permessage_deflate(
+                ["permessage-deflate; server_max_window_bits=12"]
+            )
+        )
+        self.assertFalse(
+            telemetry_service.negotiate_permessage_deflate(
+                ["permessage-deflate; unknown_param=1"]
+            )
+        )
+        exact_4k = b"a" * 4096
+        self.assertEqual(
+            telemetry_service.inflate_payload(
+                telemetry_service.deflate_payload(exact_4k), 4096
+            ),
+            exact_4k,
+        )
+        over_4k = telemetry_service.deflate_payload(b"a" * 4097)
+        with self.assertRaises(ValueError):
+            telemetry_service.inflate_payload(over_4k, 4096)
+        with self.assertRaises(ValueError):
+            telemetry_service.inflate_payload(b"\xff\xff\xff", 4096)
+
+        with TelemetryService() as svc:
+            port = int(svc.info["url"].rsplit(":", 1)[1])
+
+            # 1. Handshake negotiation, compressed client subscribe, Ping/Pong/Close
+            # control frames uncompressed, and 140-object + 160-object wire budget.
+            with ExitStack() as stack:
+                sock, status_line, headers = connect_ws(
+                    port, "permessage-deflate; client_max_window_bits"
+                )
+                stack.enter_context(sock)
+                self.assertIn(" 101 ", status_line)
+                self.assertEqual(
+                    headers.get("sec-websocket-extensions"),
+                    "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+                )
+                compressed_sub = telemetry_service.deflate_payload(subscribe_bytes)
+                sock.sendall(mask_frame(1, compressed_sub, rsv=0x40))
+                first_byte, neg_payload = read_raw_frame(sock)
+                self.assertEqual(first_byte, 0x81)
+                self.assertEqual(json.loads(neg_payload)["messageType"], "negotiated")
+
+                # Control frame replies must never set RSV1.
+                sock.sendall(mask_frame(9, b"pong-check"))
+                pong_byte, pong_payload = read_raw_frame(sock)
+                self.assertEqual(pong_byte, 0x8A)
+                self.assertEqual(pong_payload, b"pong-check")
+
+                for seq, count in enumerate((140, 160), start=1):
+                    svc.socket.sendto(svc.secret + block(seq=seq), svc.info["udp"])
+                    for part in fragments(objects(seq=seq, count=count), seq):
+                        svc.socket.sendto(svc.secret + part, svc.info["udp"])
+                    frame_byte, wire_payload = read_raw_frame(sock)
+                    self.assertEqual(frame_byte, 0xC1)
+                    self.assertLessEqual(
+                        len(wire_payload),
+                        25000,
+                        f"{count}-object compressed frame exceeded 25,000 B (500 KB/s at 20 Hz)",
+                    )
+                    inflated = zlib.decompressobj(wbits=-15).decompress(
+                        wire_payload + b"\x00\x00\xff\xff"
+                    )
+                    snapshot = json.loads(inflated)
+                    contract.validate(snapshot)
+                    self.assertEqual(
+                        len(snapshot["taps"]["decoded-input"]["objects"]), count
+                    )
+                    self.assertEqual(snapshot["schemaVersion"], "0.3.0")
+
+                sock.sendall(mask_frame(8, struct.pack("!H", 1000)))
+                close_byte, close_payload = read_raw_frame(sock)
+                self.assertEqual(close_byte, 0x88)
+                self.assertEqual(close_payload, struct.pack("!H", 1000))
+
+            # 2. Unsupported offer falls back to uncompressed handshake.
+            with ExitStack() as stack:
+                sock, status_line, headers = connect_ws(
+                    port, "permessage-deflate; server_max_window_bits=12"
+                )
+                stack.enter_context(sock)
+                self.assertIn(" 101 ", status_line)
+                self.assertNotIn("sec-websocket-extensions", headers)
+                sock.sendall(mask_frame(1, subscribe_bytes))
+                first_byte, neg_payload = read_raw_frame(sock)
+                self.assertEqual(first_byte, 0x81)
+                self.assertEqual(json.loads(neg_payload)["messageType"], "negotiated")
+
+            # 3. Regression guards: RSV1 on control frame, RSV2/RSV3 on any frame,
+            # RSV1 without negotiation, and >4,096-byte zip-bomb client frame.
+            zip_bomb = telemetry_service.deflate_payload(b"A" * 8192)
+            self.assertLess(len(zip_bomb), 256)
+            reject_cases = [
+                (
+                    "rsv1-on-control",
+                    "permessage-deflate",
+                    mask_frame(9, b"x", rsv=0x40),
+                    True,
+                ),
+                (
+                    "rsv2-on-text",
+                    "permessage-deflate",
+                    mask_frame(1, subscribe_bytes, rsv=0x20),
+                    False,
+                ),
+                (
+                    "rsv3-on-text",
+                    "permessage-deflate",
+                    mask_frame(1, subscribe_bytes, rsv=0x10),
+                    False,
+                ),
+                (
+                    "rsv1-without-extension",
+                    None,
+                    mask_frame(1, compressed_sub, rsv=0x40),
+                    False,
+                ),
+                (
+                    "oversized-decompressed",
+                    "permessage-deflate",
+                    mask_frame(1, zip_bomb, rsv=0x40),
+                    False,
+                ),
+            ]
+            for name, ext, bad_frame, after_subscribe in reject_cases:
+                with self.subTest(case=name):
+                    sock, status_line, _ = connect_ws(port, ext)
+                    try:
+                        self.assertIn(" 101 ", status_line)
+                        if after_subscribe:
+                            sock.sendall(mask_frame(1, subscribe_bytes))
+                            fb, _ = read_raw_frame(sock)
+                            self.assertEqual(fb, 0x81)
+                        sock.sendall(bad_frame)
+                        close_byte, close_payload = read_raw_frame(sock)
+                        if after_subscribe and close_byte == 0xC1:
+                            close_byte, close_payload = read_raw_frame(sock)
+                        self.assertEqual(close_byte, 0x88)
+                        self.assertEqual(
+                            struct.unpack("!H", close_payload[:2])[0], 1008
+                        )
+                    finally:
+                        sock.close()
+
+    def test_permessage_deflate_caches_single_compressed_snapshot_across_subscribers(
+        self,
+    ):
+        parent, child = multiprocessing.Pipe()
+        secret = b"Z" * 32
+        now = 0.0
+        engine = telemetry_service.SoundscapeEngine(clock=lambda: now)
+        deflate_calls = []
+        real_deflate = telemetry_service.deflate_payload
+
+        def spy_deflate(data):
+            deflate_calls.append(len(data))
+            return real_deflate(data)
+
+        def read_raw_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a, exact(size)
+
+        def open_subscriber(port, deflate):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+            key = base64.b64encode(os.urandom(16)).decode()
+            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
+            sock.sendall(
+                (
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8865\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"{ext}\r\n"
+                ).encode()
+            )
+            raw = b""
+            while not raw.endswith(b"\r\n\r\n"):
+                raw += sock.recv(1)
+            self.assertIn(b" 101 ", raw)
+            body = json.dumps(
+                dict(
+                    schemaVersion="0.3.0",
+                    messageType="subscribe",
+                    routeId="native-route",
+                    mode="both",
+                    publishRateHz=10,
+                    bands=["all"],
+                )
+            ).encode()
+            mask = b"abcd"
+            sock.sendall(
+                b"\x81\xfe"
+                + struct.pack("!H", len(body))
+                + mask
+                + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
+            )
+            fb, neg = read_raw_frame(sock)
+            self.assertEqual(fb, 0x81)
+            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
+            return sock
+
+        with (
+            mock.patch.object(
+                telemetry_service, "deflate_payload", side_effect=spy_deflate
+            ),
+            mock.patch.object(
+                telemetry_service, "SoundscapeEngine", return_value=engine
+            ),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+                port = int(info["url"].rsplit(":", 1)[1])
+
+                udp.sendto(secret + block(seq=0), info["udp"])
+                for part in fragments(objects(count=140), 1):
+                    udp.sendto(secret + part, info["udp"])
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    parent.send("status")
+                    self.assertTrue(parent.poll(2))
+                    counts = parent.recv()
+                    if counts["receivedBlocks"] == counts["objectBlocks"] == 1:
+                        break
+                    time.sleep(0.01)
+                now = 0.11
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    parent.send("snapshot")
+                    self.assertTrue(parent.poll(2))
+                    if parent.recv() is not None:
+                        break
+                    time.sleep(0.01)
+
+                # Uncompressed subscriber does not trigger deflation.
+                with open_subscriber(port, deflate=False) as plain:
+                    fb, raw_payload = read_raw_frame(plain)
+                    self.assertEqual(fb, 0x81)
+                    self.assertEqual(len(deflate_calls), 0)
+                    contract.validate(json.loads(raw_payload))
+
+                # First compressed subscriber deflates once; second reuses cache.
+                with (
+                    open_subscriber(port, deflate=True) as first,
+                ):
+                    fb1, comp1 = read_raw_frame(first)
+                    self.assertEqual(fb1, 0xC1)
+                    self.assertEqual(len(deflate_calls), 1)
+                    with open_subscriber(port, deflate=True) as second:
+                        fb2, comp2 = read_raw_frame(second)
+                        self.assertEqual(fb2, 0xC1)
+                        self.assertEqual(comp1, comp2)
+                        self.assertEqual(len(deflate_calls), 1)
+            finally:
+                udp.close()
                 try:
                     parent.send("stop")
                     if parent.poll(2):
