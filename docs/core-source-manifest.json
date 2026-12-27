@@ -4623,13 +4623,13 @@
       "path": "modules/pipeline-init/edid.py",
       "sourcePath": "modules/pipeline-init/edid.py",
       "sourceSha256": "3246c57e30349cfa058ea0f3438d91e41ff5b253ae73f0c36aefde53fb6e0904",
-      "sha256": "ccc8c8514072fff3ee4cd236a704aed7bc69d52ef857e134f779d0470fc2ed9c"
+      "sha256": "9f224856f9f86cf5286a6dc0477ec09957675daf7ee5b63d0163cddb6118db7a"
     },
     {
       "path": "modules/pipeline-init/edid_menu.py",
       "sourcePath": "modules/pipeline-init/edid_menu.py",
       "sourceSha256": "9cbd999cfc26ae9aca070c79cab2cd4c501dbb347eb56fc06a7923f216ee8487",
-      "sha256": "b94596648022ae43e6a948bb4016092922f3e3c1606de43b5f3a00722ed366b5"
+      "sha256": "6e46fb52059052ed1485b779b2b61106615bf118b88f86000e13bafd8223e121"
     },
     {
       "path": "modules/pipeline-init/edid_probe.py",
@@ -4683,7 +4683,7 @@
       "path": "modules/pipeline-init/test_edid_menu.py",
       "sourcePath": "modules/pipeline-init/test_edid_menu.py",
       "sourceSha256": "7e366318abda9a7a6c30aac64beeabe70f12f02bcb9e198cfba162521b502664",
-      "sha256": "78a8aee86f3f9654833b806453c52681eaf2931c70c00a049ad98197921c7527"
+      "sha256": "72448208b89f2348bc6abb0aa8ce166ec95cb4d255f3e9723bcdc7fa31dc2678"
     },
     {
       "path": "modules/pipeline-init/test_edid_reload.py",
@@ -4701,7 +4701,7 @@
       "path": "modules/pipeline-init/test_edid_transactions.py",
       "sourcePath": "modules/pipeline-init/test_edid_transactions.py",
       "sourceSha256": "a6ae7bb90c87658f6b762acb97d0aad7db47050932fb4159e44ec742fb624f9b",
-      "sha256": "c0a4437332872cb2f6f3baafa797624ab832a5afacb96a2e33df68b00fa26a2c"
+      "sha256": "4d84ff8390da2ecf3db220178367b6b1ef6f32cd2d0de083bd5c2fbbad964b98"
     },
     {
       "path": "modules/pipeline-init/test_pipeline.py",
