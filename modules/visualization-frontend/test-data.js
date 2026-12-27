@@ -5,7 +5,6 @@ import {createValidator} from './data.js';
 const root=new URL('../../contracts/visualization/v0/',import.meta.url);
 const read=name=>JSON.parse(readFileSync(new URL(name,root),'utf8'));
 const validate=createValidator(read('schema.json'));
-assert.deepEqual(JSON.parse(readFileSync(new URL('./schema.json',import.meta.url),'utf8')),read('schema.json'),'Packaged and served visualization schemas must agree');
 let positives=0,negatives=0;
 for(const name of readdirSync(new URL('fixtures/',root))){validate(read('fixtures/'+name));positives++;}
 function reject(mutator){const m=read('fixtures/live-six-axis.json');mutator(m);assert.throws(()=>validate(m));negatives++;}

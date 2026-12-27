@@ -19,7 +19,6 @@ from contract import (
 )
 
 DEST = ROOT / "contracts" / "visualization" / "v0"
-FRONTEND_SCHEMA = ROOT / "modules" / "visualization-frontend" / "schema.json"
 
 
 def compact_meter(samples):
@@ -332,7 +331,6 @@ def export():
     (DEST / "fixtures").mkdir(exist_ok=True)
     schema_text = json.dumps(SCHEMA, indent=2, allow_nan=False) + "\n"
     (DEST / "schema.json").write_text(schema_text, encoding="utf-8")
-    FRONTEND_SCHEMA.write_text(schema_text, encoding="utf-8")
     for name, value in examples().items():
         validate(value)
         (DEST / "fixtures" / (name + ".json")).write_text(

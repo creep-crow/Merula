@@ -24,7 +24,6 @@ from contract import (
 )
 from fixtures import (
     DEST,
-    FRONTEND_SCHEMA,
     compact_meter,
     compact_object_item,
     compact_snapshot,
@@ -68,7 +67,6 @@ class ContractTests(unittest.TestCase):
 
     def test_export_matches_source(self):
         self.assertEqual(load(DEST / "schema.json"), SCHEMA)
-        self.assertEqual(load(FRONTEND_SCHEMA), SCHEMA)
         self.assertEqual(
             set(p.stem for p in (DEST / "fixtures").glob("*.json")), set(examples())
         )

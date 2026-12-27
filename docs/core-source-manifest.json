@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "28d62e71a7c7fd0dd47414bcea24725d56d42ea10cf55abbcb069ffabb44fd87",
+      "sha256": "1c1782d7270d02a7e8cb37102b8bbecd2dbf3ac12b4b02ded133708f34a93640",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4958,7 +4958,7 @@
       "path": "modules/visualization-contract/fixtures.py",
       "sourcePath": "modules/visualization-contract/fixtures.py",
       "sourceSha256": "007c1dde455b2a94bdf609328e4a9e640c5cb4f2c5fd51eaf5b2cca90a61c55b",
-      "sha256": "7531a6aadb7d310359c3fd47b36c0b4f21c68511ce1d1f1ca7b50768c522f14d"
+      "sha256": "4598f07022b46bb9ca1b2f170569c843103464f916c014b6c022e5a8bd019b90"
     },
     {
       "path": "modules/visualization-contract/measure_payload.py",
@@ -4976,7 +4976,7 @@
       "path": "modules/visualization-contract/test_contract.py",
       "sourcePath": "modules/visualization-contract/test_contract.py",
       "sourceSha256": "0740caa1fcf8fa824c25cbd976aea3e48361c36a4cbc05f82d6ec5430e7bf525",
-      "sha256": "f1927b82535373c3a8739273a660b1a56413883ff14cd1498f0b2732901e1200"
+      "sha256": "a1e7c9b640617918e05180ef03ebaf0c5c33b57c22f25b0b42b2cb52f8669127"
     },
     {
       "path": "modules/visualization-frontend/README.md",
@@ -5156,12 +5156,6 @@
       "sha256": "c667ad045b310a572a72ecf7f26c27b19efc44f03d85df2eece78cc5f8ab8186"
     },
     {
-      "path": "modules/visualization-frontend/schema.json",
-      "sourcePath": "modules/visualization-frontend/schema.json",
-      "sourceSha256": "6e9e4beca51894602a4591fe4f9398694c5793a9546050add0877d55fb16432f",
-      "sha256": "095d1ae7dce928e87ba2d012b11ad0048d4ab0a9ca19355162e3cb4925628956"
-    },
-    {
       "path": "modules/visualization-frontend/serve.py",
       "sourcePath": "modules/visualization-frontend/serve.py",
       "sourceSha256": "7f4a92f881a1f2d060cf30aee0643c1e5f13e57dd6372ddc1efe20cc4cef6e38",
@@ -5218,7 +5212,7 @@
       "path": "modules/visualization-frontend/test-data.js",
       "sourcePath": "modules/visualization-frontend/test-data.js",
       "sourceSha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d",
-      "sha256": "0a8903c1ce5f1f4d090f4914ec8ece5168bd92c2bb93a342df9e20981a6aaa6d"
+      "sha256": "029e05392e874983d0fe467f9eb6ba80f86d2562f0debee79ec3ca171bc927b5"
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
