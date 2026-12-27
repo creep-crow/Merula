@@ -2,7 +2,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
-import {t,uiReady} from './i18n.js';
+import {t,getLanguage,setLanguage,localize,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
 import {createConfigNavigator} from './configuration-nav.js';
@@ -26,6 +26,9 @@ let rendererDrafts={};
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
+let controlAvailable=false,sessionActionBusy=false,languageBusy=false,hostPaths=null;
+let rulesState={loaded:false,busy:false,path:'',revision:'',fallback:'Stereo',debounceMs:500,profiles:['Stereo','5.1','7.1','Dolby Atmos','DTS:X','Windows Sonic','Merula'],scopes:['Foreground','Running'],rules:[]};
+let rulesFeedbackEl=null,rulesSectionHost=null,pathsCardHost=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
@@ -1005,22 +1008,367 @@ if(chooseOutput)chooseOutput.onclick=()=>{
  field?.scrollIntoView?.({block:'center'});
  field?.focus?.({preventScroll:true});
 };
+function syncLanguageButtons(){
+ const current=getLanguage();
+ const enBtn=$('langEn'),zhBtn=$('langZh');
+ if(enBtn){enBtn.setAttribute('aria-pressed',String(current!=='zh'));enBtn.disabled=languageBusy||!hostConnected;}
+ if(zhBtn){zhBtn.setAttribute('aria-pressed',String(current==='zh'));zhBtn.disabled=languageBusy||!hostConnected;}
+}
+function sessionButtonsFor(action){
+ const cap=action[0].toUpperCase()+action.slice(1);
+ return [$('session'+cap+'Btn'),$('panel'+cap+'Btn')].filter(Boolean);
+}
+function updateSessionControlsUi(){
+ const show=hostConnected&&controlAvailable;
+ const inlineWrap=$('sessionInlineControls');
+ const panelWrap=$('sessionPanelControls');
+ if(inlineWrap)inlineWrap.hidden=!show;
+ if(panelWrap)panelWrap.hidden=!show;
+ const disabled=!show||sessionActionBusy||writeBusy;
+ for(const action of ['start','restart','stop']){
+  const startBtn=action==='start';
+  const btnDisabled=disabled||(startBtn?sessionRunning:!sessionRunning);
+  for(const btn of sessionButtonsFor(action)){
+   btn.disabled=btnDisabled;
+  }
+ }
+ syncLanguageButtons();
+ const saveRulesBtn=$('saveRulesBtn'),reloadRulesBtn=$('reloadRulesBtn');
+ if(saveRulesBtn)saveRulesBtn.disabled=rulesState.busy||!hostConnected;
+ if(reloadRulesBtn)reloadRulesBtn.disabled=rulesState.busy||!hostConnected;
+}
+function sessionActionLabel(action){
+ if(action==='start')return t('config.session.start');
+ if(action==='stop')return t('config.session.stop');
+ return t('config.session.restart');
+}
+async function invokeSessionAction(action){
+ if(!controlAvailable){message(t('config.session.controlUnavailable'),true);return false;}
+ if(sessionActionBusy)return false;
+ sessionActionBusy=true;
+ updateSessionControlsUi();
+ updateActionButtons();
+ const progressKey=action==='start'?'config.session.starting':action==='stop'?'config.session.stopping':'config.session.restarting';
+ message(t(progressKey));
+ try{
+  await ensureAuthorizedWrite('session/'+action,{method:'POST',body:JSON.stringify({})});
+  message(t('config.session.actionAccepted',{action:sessionActionLabel(action)}));
+  pollPendingDelay=350;
+  schedulePoll(350);
+  return true;
+ }catch(error){
+  message(t('config.session.controlFailed',{action:sessionActionLabel(action),error:error?.message||error?.code||''}),true);
+  return false;
+ }finally{
+  sessionActionBusy=false;
+  updateSessionControlsUi();
+  updateActionButtons();
+ }
+}
+async function switchInterfaceLanguage(nextLang){
+ if(languageBusy||!hostConnected)return;
+ const normalized=nextLang==='zh'?'zh':'en';
+ if(normalized===getLanguage())return;
+ languageBusy=true;
+ syncLanguageButtons();
+ try{
+  const reply=await ensureAuthorizedWrite('language',{method:'POST',body:JSON.stringify({language:normalized})});
+  const applied=reply?.language==='zh'?'zh':'en';
+  setLanguage(applied);
+  document.documentElement.lang=applied==='zh'?'zh-CN':'en';
+  localize(document,applied);
+  syncLanguageButtons();
+  if(working)render();
+  renderPresetBar();
+  updateSyncStatus();
+  if(lastStatus)renderRuntimeSummary(lastStatus);
+  updateActionButtons();
+  updateSessionControlsUi();
+  message(t('config.lang.switched'));
+ }catch(error){
+  message(t('config.lang.failed',{error:error?.message||error?.code||''}),true);
+ }finally{
+  languageBusy=false;
+  syncLanguageButtons();
+ }
+}
+async function loadRules({silent=false}={}){
+ try{
+  const data=await api('rules');
+  rulesState={
+   ...rulesState,
+   loaded:true,
+   path:data.path??'',
+   revision:data.revision??'',
+   fallback:data.fallback??'Stereo',
+   debounceMs:Number.isFinite(Number(data.debounceMs))?Number(data.debounceMs):500,
+   profiles:Array.isArray(data.profiles)&&data.profiles.length?data.profiles:rulesState.profiles,
+   scopes:Array.isArray(data.scopes)&&data.scopes.length?data.scopes:rulesState.scopes,
+   rules:Array.isArray(data.rules)?data.rules.map(r=>({
+    name:String(r?.name??''),
+    enabled:r?.enabled!==false,
+    exe:String(r?.exe??''),
+    scope:String(r?.scope??'Running'),
+    profile:String(r?.profile??'Stereo'),
+    priority:Number.isFinite(Number(r?.priority))?Number(r.priority):0
+   })):[]
+  };
+  renderRulesSection();
+ }catch(error){
+  if(!silent&&rulesFeedbackEl){
+   rulesFeedbackEl.dataset.tone='error';
+   rulesFeedbackEl.textContent=t('config.rules.loadFailed',{error:error?.message||''});
+  }
+ }
+}
+async function saveRules(){
+ if(rulesState.busy||!hostConnected)return;
+ rulesState.busy=true;
+ renderRulesSection();
+ try{
+  const payload={
+   revision:rulesState.revision,
+   fallback:rulesState.fallback,
+   debounceMs:Math.round(Number(rulesState.debounceMs)||500),
+   rules:rulesState.rules.map(r=>({
+    name:String(r.name??'').trim(),
+    enabled:Boolean(r.enabled),
+    exe:String(r.exe??'').trim(),
+    scope:String(r.scope??'Running'),
+    profile:String(r.profile??'Stereo'),
+    priority:Math.round(Number(r.priority)||0)
+   }))
+  };
+  const saved=await ensureAuthorizedWrite('rules',{method:'PUT',body:JSON.stringify(payload)});
+  rulesState={
+   ...rulesState,
+   loaded:true,
+   path:saved.path??rulesState.path,
+   revision:saved.revision??rulesState.revision,
+   fallback:saved.fallback??rulesState.fallback,
+   debounceMs:Number.isFinite(Number(saved.debounceMs))?Number(saved.debounceMs):rulesState.debounceMs,
+   rules:Array.isArray(saved.rules)?saved.rules.map(r=>({...r})):rulesState.rules
+  };
+  renderRulesSection();
+  if(rulesFeedbackEl){
+   rulesFeedbackEl.dataset.tone='live';
+   rulesFeedbackEl.textContent=t(saved.reloadedLive?'config.rules.savedLive':'config.rules.savedOffline');
+  }
+ }catch(error){
+  if(rulesFeedbackEl){
+   rulesFeedbackEl.dataset.tone='error';
+   rulesFeedbackEl.textContent=t('config.rules.saveFailed',{error:error?.message||error?.code||''});
+  }
+ }finally{
+  rulesState.busy=false;
+  renderRulesSection();
+ }
+}
+function renderRulesSection(){
+ if(!rulesSectionHost)return;
+ rulesSectionHost.replaceChildren();
+ const summary=document.createElement('p');
+ summary.className='rules-summary';
+ summary.textContent=t('config.rules.summary');
+ rulesSectionHost.append(summary);
+
+ const toolbar=document.createElement('div');
+ toolbar.className='rules-toolbar';
+
+ const fbWrap=document.createElement('label');
+ fbWrap.className='field';
+ const fbSpan=document.createElement('span');
+ fbSpan.textContent=t('config.rules.fallback');
+ const fbSelect=document.createElement('select');
+ fbSelect.id='rulesFallback';
+ fbSelect.disabled=rulesState.busy;
+ for(const prof of rulesState.profiles){
+  const opt=document.createElement('option');
+  opt.value=prof;opt.textContent=prof;opt.dataset.i18nPreserve='';
+  if(prof===rulesState.fallback)opt.selected=true;
+  fbSelect.append(opt);
+ }
+ fbSelect.addEventListener('change',()=>{rulesState.fallback=fbSelect.value;});
+ fbWrap.append(fbSpan,fbSelect);
+
+ const dbWrap=document.createElement('label');
+ dbWrap.className='field';
+ const dbSpan=document.createElement('span');
+ dbSpan.textContent=t('config.rules.debounce');
+ const dbInput=document.createElement('input');
+ dbInput.id='rulesDebounce';
+ dbInput.type='number';
+ dbInput.min='100';dbInput.max='5000';dbInput.step='50';
+ dbInput.value=String(rulesState.debounceMs);
+ dbInput.disabled=rulesState.busy;
+ dbInput.addEventListener('change',()=>{rulesState.debounceMs=Number(dbInput.value)||500;});
+ dbWrap.append(dbSpan,dbInput);
+ toolbar.append(fbWrap,dbWrap);
+ rulesSectionHost.append(toolbar);
+
+ if(!rulesState.rules.length){
+  const empty=document.createElement('p');
+  empty.className='rules-empty';
+  empty.textContent=t('config.rules.empty');
+  rulesSectionHost.append(empty);
+ }else{
+  const wrap=document.createElement('div');
+  wrap.className='rules-table-wrap';
+  const table=document.createElement('table');
+  table.id='rulesTable';
+  table.className='rules-table';
+  const thead=document.createElement('thead');
+  const headRow=document.createElement('tr');
+  for(const colKey of ['config.rules.colEnabled','config.rules.colName','config.rules.colExe','config.rules.colScope','config.rules.colProfile','config.rules.colPriority','config.rules.colActions']){
+   const th=document.createElement('th');th.textContent=t(colKey);headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody=document.createElement('tbody');
+  rulesState.rules.forEach((rule,index)=>{
+   const tr=document.createElement('tr');
+
+   const tdEnabled=document.createElement('td');
+   const chk=document.createElement('input');
+   chk.type='checkbox';chk.checked=Boolean(rule.enabled);chk.disabled=rulesState.busy;
+   chk.dataset.ruleField='enabled';
+   chk.addEventListener('change',()=>{rule.enabled=chk.checked;});
+   tdEnabled.append(chk);
+
+   const tdName=document.createElement('td');
+   const nameInput=document.createElement('input');
+   nameInput.type='text';nameInput.value=rule.name;nameInput.disabled=rulesState.busy;
+   nameInput.dataset.ruleField='name';nameInput.maxLength=64;
+   nameInput.addEventListener('input',()=>{rule.name=nameInput.value;});
+   tdName.append(nameInput);
+
+   const tdExe=document.createElement('td');
+   const exeInput=document.createElement('input');
+   exeInput.type='text';exeInput.value=rule.exe;exeInput.disabled=rulesState.busy;
+   exeInput.dataset.ruleField='exe';exeInput.placeholder='App.exe';
+   exeInput.addEventListener('input',()=>{rule.exe=exeInput.value;});
+   tdExe.append(exeInput);
+
+   const tdScope=document.createElement('td');
+   const scopeSelect=document.createElement('select');
+   scopeSelect.disabled=rulesState.busy;scopeSelect.dataset.ruleField='scope';
+   for(const sc of rulesState.scopes){
+    const opt=document.createElement('option');
+    opt.value=sc;
+    opt.textContent=sc==='Foreground'?t('config.rules.scopeForeground'):t('config.rules.scopeRunning');
+    if(sc===rule.scope)opt.selected=true;
+    scopeSelect.append(opt);
+   }
+   scopeSelect.addEventListener('change',()=>{rule.scope=scopeSelect.value;});
+   tdScope.append(scopeSelect);
+
+   const tdProfile=document.createElement('td');
+   const profSelect=document.createElement('select');
+   profSelect.disabled=rulesState.busy;profSelect.dataset.ruleField='profile';
+   for(const prof of rulesState.profiles){
+    const opt=document.createElement('option');
+    opt.value=prof;opt.textContent=prof;opt.dataset.i18nPreserve='';
+    if(prof===rule.profile)opt.selected=true;
+    profSelect.append(opt);
+   }
+   profSelect.addEventListener('change',()=>{rule.profile=profSelect.value;});
+   tdProfile.append(profSelect);
+
+   const tdPriority=document.createElement('td');
+   const prioInput=document.createElement('input');
+   prioInput.type='number';prioInput.value=String(rule.priority);prioInput.disabled=rulesState.busy;
+   prioInput.dataset.ruleField='priority';prioInput.min='-10000';prioInput.max='10000';
+   prioInput.addEventListener('input',()=>{rule.priority=Number(prioInput.value)||0;});
+   tdPriority.append(prioInput);
+
+   const tdAct=document.createElement('td');
+   const rmBtn=document.createElement('button');
+   rmBtn.type='button';rmBtn.textContent=t('config.rules.remove');rmBtn.disabled=rulesState.busy;
+   rmBtn.addEventListener('click',()=>{rulesState.rules.splice(index,1);renderRulesSection();});
+   tdAct.append(rmBtn);
+
+   tr.append(tdEnabled,tdName,tdExe,tdScope,tdProfile,tdPriority,tdAct);
+   tbody.append(tr);
+  });
+  table.append(thead,tbody);
+  wrap.append(table);
+  rulesSectionHost.append(wrap);
+ }
+
+ const actions=document.createElement('div');
+ actions.className='rules-actions';
+ const addBtn=document.createElement('button');
+ addBtn.type='button';addBtn.id='addRuleBtn';addBtn.textContent=t('config.rules.add');addBtn.disabled=rulesState.busy;
+ addBtn.addEventListener('click',()=>{
+  rulesState.rules.push({name:'Rule'+(rulesState.rules.length+1),enabled:true,exe:'',scope:'Running',profile:'Merula',priority:100});
+  renderRulesSection();
+ });
+ const saveBtn=document.createElement('button');
+ saveBtn.type='button';saveBtn.id='saveRulesBtn';saveBtn.className='btn-primary';saveBtn.textContent=t('config.rules.save');saveBtn.disabled=rulesState.busy||!hostConnected;
+ saveBtn.addEventListener('click',saveRules);
+ const reloadBtn=document.createElement('button');
+ reloadBtn.type='button';reloadBtn.id='reloadRulesBtn';reloadBtn.textContent=t('config.rules.reload');reloadBtn.disabled=rulesState.busy||!hostConnected;
+ reloadBtn.addEventListener('click',()=>loadRules());
+ const fb=document.createElement('span');
+ fb.id='rulesFeedback';fb.className='inline-feedback';fb.setAttribute('role','status');
+ if(rulesFeedbackEl&&rulesFeedbackEl.textContent){fb.textContent=rulesFeedbackEl.textContent;fb.dataset.tone=rulesFeedbackEl.dataset.tone||'';}
+ rulesFeedbackEl=fb;
+ actions.append(addBtn,saveBtn,reloadBtn,fb);
+ rulesSectionHost.append(actions);
+}
+function renderPathsCard(){
+ if(!pathsCardHost)return;
+ pathsCardHost.replaceChildren();
+ const paths=hostPaths??{settings:rulesState.path||'',playback:loaded?.path||'',log:''};
+ const entries=[
+  {label:t('config.paths.settings'),value:paths.settings||''},
+  {label:t('config.paths.playback'),value:paths.playback||''},
+  {label:t('config.paths.log'),value:paths.log||''}
+ ].filter(item=>Boolean(item.value));
+ const card=document.createElement('div');
+ card.className='paths-card';
+ for(const item of entries){
+  const row=document.createElement('div');
+  row.className='path-row';
+  const lbl=document.createElement('span');
+  lbl.className='path-row-label';
+  lbl.textContent=item.label;
+  const val=document.createElement('code');
+  val.className='path-row-value';
+  val.dataset.i18nPreserve='';
+  val.textContent=item.value;
+  const copyBtn=document.createElement('button');
+  copyBtn.type='button';
+  copyBtn.textContent=t('config.paths.copy');
+  copyBtn.addEventListener('click',async()=>{
+   try{
+    await navigator.clipboard?.writeText?.(item.value);
+    copyBtn.textContent=t('config.paths.copied');
+    setTimeout(()=>{copyBtn.textContent=t('config.paths.copy');},1500);
+   }catch{}
+  });
+  row.append(lbl,val,copyBtn);
+  card.append(row);
+ }
+ pathsCardHost.append(card);
+}
 function updateActionButtons(){
  syncHostConnectionUi();
+ updateSessionControlsUi();
  if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
  const repairBlocked=Boolean(loaded?.repairError)||!working;
- if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked;
+ if($('save'))$('save').disabled=loading||presetBusy||writeBusy||sessionActionBusy||!loaded||repairBlocked;
  const saveApply=$('saveApply');
+ const saveRestart=$('saveRestart');
+ let structural=false;
+ if(id==='playback'&&loaded?.config&&working){
+  try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
+ }
  if(saveApply){
   if(id!=='playback'){saveApply.hidden=true;saveApply.disabled=true;}
   else{
    saveApply.hidden=false;
-   let structural=false;
-   if(loaded?.config&&working){
-    try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
-   }
    saveApply.dataset.structural=String(structural);
-   saveApply.disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked||(sessionRunning&&structural);
+   saveApply.disabled=loading||presetBusy||writeBusy||sessionActionBusy||!loaded||repairBlocked||(sessionRunning&&structural);
    if(sessionRunning&&structural){
     saveApply.setAttribute('title',t('config.dirty.structuralTitle'));
     if(dirty){$('dirtyState').dataset.tone='warn';announceStatus($('dirtyState'),'config.dirty.structural');}
@@ -1028,6 +1376,12 @@ function updateActionButtons(){
     saveApply.setAttribute('title','');
    }
   }
+ }
+ if(saveRestart){
+  const showRestart=id==='playback'&&controlAvailable&&sessionRunning&&structural;
+  saveRestart.hidden=!showRestart;
+  saveRestart.disabled=!showRestart||loading||presetBusy||writeBusy||sessionActionBusy||!loaded||repairBlocked;
+  saveRestart.className=showRestart?'btn-primary':'';
  }
  renderPresetBar();
 }
@@ -2665,8 +3019,23 @@ function render(){
   field(body,'positionMapping.reference',t('config.field.posReference'),'number',null,t('config.note.posReference'));
  }
 
- // 7. Collapsed Disclosure: Developer & Diagnostics (Diagnostic Recording + Module DLL Paths)
+ // 6b. Auto-switch rules (merula.ini)
+ const rulesSection=document.createElement('fieldset');
+ rulesSection.dataset.section='auto-switch';
+ const rulesLegend=document.createElement('legend');
+ rulesLegend.textContent=t('config.rules.title');
+ rulesSectionHost=document.createElement('div');
+ rulesSection.append(rulesLegend,rulesSectionHost);
+ $('fields').append(rulesSection);
+ renderRulesSection();
+
+ // 7. Collapsed Disclosure: Developer & Diagnostics (AppData Paths + Diagnostic Recording + Module DLL Paths)
  const devPanel=disclosure('developer',t('config.group.developer'));
+ const pathsGroup=group(t('config.paths.title'),false,devPanel);
+ pathsCardHost=document.createElement('div');
+ pathsGroup.append(pathsCardHost);
+ renderPathsCard();
+
  const recording=group(t('config.group.recording'),false,devPanel);
  field(recording,'recording.rawStreamStats',t('config.field.recRawStats'),'checkbox',null,t('config.note.recRawStats'));
  field(recording,'recording.pcm',t('config.field.recPcm'),'checkbox',null,t('config.note.recPcm'));
@@ -4716,10 +5085,24 @@ async function saveConfig(){
    return;
   }
   working=prepare(saved.config,targetId);dirty=false;editGeneration++;syncUnitInputsFromWorking();$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'config.dirty.savedManual');$('fileInfo').textContent=t('config.file.existing',{path:saved.path});$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();updateCalibrationHighlights();if(lastStatus)renderRuntimeSummary(lastStatus);if(targetId==='playback')await loadPresets();message(t(targetId==='playback'?'config.result.savedPlayback':'config.result.savedBackend'));
+  return true;
  }catch(error){
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen&&currentWrite(context))applyValidationError(error);
+  return false;
  }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
 }
+async function saveAndRestart(){
+ const saved=await saveConfig();
+ if(saved)await invokeSessionAction('restart');
+}
+if($('saveRestart'))$('saveRestart').onclick=saveAndRestart;
+for(const action of ['start','restart','stop']){
+ for(const btn of sessionButtonsFor(action)){
+  btn.addEventListener('click',()=>invokeSessionAction(action));
+ }
+}
+if($('langEn'))$('langEn').addEventListener('click',()=>switchInterfaceLanguage('en'));
+if($('langZh'))$('langZh').addEventListener('click',()=>switchInterfaceLanguage('zh'));
 $('configForm').addEventListener('submit',event=>{
  event.preventDefault();
  return saveConfig();
@@ -4842,6 +5225,8 @@ async function poll(){
    catch(refreshError){if(refreshError?.offline)hostConnected=false;}
   }
   lastStatus=state;
+  controlAvailable=Boolean(state.control);
+  if(state.paths){hostPaths=state.paths;renderPathsCard();}
   const fsa=state.fsa;
   const code=formatSessionState(state.backend?.sessionState);
   sessionRunning=state.backend?.sessionState==='running';
@@ -4928,12 +5313,20 @@ async function bootstrap(){
  try{
   const bootstrapData=await api('bootstrap');
   token=bootstrapData.token;
+  controlAvailable=Boolean(bootstrapData.control);
+  if(bootstrapData.paths)hostPaths=bootstrapData.paths;
+  if(bootstrapData.language){
+   const bootLang=bootstrapData.language==='zh'?'zh':'en';
+   if(bootLang!==getLanguage()){setLanguage(bootLang);document.documentElement.lang=bootLang==='zh'?'zh-CN':'en';localize(document,bootLang);}
+  }
+  syncLanguageButtons();
   const listing=await api('drivers');
   registeredDrivers=Array.isArray(listing.drivers)?listing.drivers:[];
   $('asioDrivers').replaceChildren();
   for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
   await fetchEndpoints();
   await load();
+  await loadRules({silent:true});
   if(!loaded)throw Error(t('config.error.bootstrapOffline'));
   hostConnected=true;
   syncHostConnectionUi();

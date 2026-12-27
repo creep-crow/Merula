@@ -3,6 +3,8 @@
 #define FSA_WEB_HOST_H
 #include "web_contract.h"
 #include <string.h>
+#include <wchar.h>
+#include <sddl.h>
 
 #define FSA_WEB_HOST_PORT 8867u
 #define FSA_WEB_READY_TIMEOUT_MS 3000u
@@ -183,5 +185,97 @@ static inline BOOL fsa_web_spawn(const wchar_t *exe,wchar_t *command,PROCESS_INF
     if(primary)CloseHandle(primary);if(token)CloseHandle(token);if(shell)CloseHandle(shell);
     SetLastError(error);
     return result;
+}
+
+static inline int fsa_resolve_user_data_paths(const wchar_t *install_root, wchar_t *ini_out, wchar_t *log_out, size_t cap) {
+    if(!install_root || !ini_out || !log_out || cap < 32) return 0;
+    wchar_t local[MAX_PATH] = {0};
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if(len > 0 && len < MAX_PATH) {
+        wchar_t dir[MAX_PATH] = {0};
+        int dir_len = swprintf(dir, MAX_PATH, L"%ls\\Merula", local);
+        if(dir_len > 0 && (size_t)dir_len + 16 < cap) {
+            if(CreateDirectoryW(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
+                swprintf(ini_out, cap, L"%ls\\merula.ini", dir);
+                swprintf(log_out, cap, L"%ls\\merula.log", dir);
+                /* First-launch automatic migration from legacy <root>\merula.ini without overwriting. */
+                if(GetFileAttributesW(ini_out) == INVALID_FILE_ATTRIBUTES) {
+                    wchar_t legacy[MAX_PATH] = {0};
+                    if(swprintf(legacy, MAX_PATH, L"%ls\\merula.ini", install_root) > 0) {
+                        DWORD attrs = GetFileAttributesW(legacy);
+                        if(attrs != INVALID_FILE_ATTRIBUTES &&
+                           !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+                            CopyFileW(legacy, ini_out, TRUE);
+                        }
+                    }
+                }
+                return 1;
+            }
+        }
+    }
+    swprintf(ini_out, cap, L"%ls\\merula.ini", install_root);
+    swprintf(log_out, cap, L"%ls\\merula.log", install_root);
+    return 1;
+}
+
+static inline HANDLE fsa_web_create_control_pipe(DWORD owner_pid) {
+    wchar_t pipe_name[128] = {0};
+    swprintf(pipe_name, 128, L"%ls%lu", FSA_WEB_CONTROL_PIPE_PREFIX, (unsigned long)owner_pid);
+
+    HANDLE token = NULL;
+    if(!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return INVALID_HANDLE_VALUE;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, NULL, 0, &needed);
+    if(needed == 0 || needed > 4096) { CloseHandle(token); return INVALID_HANDLE_VALUE; }
+    unsigned char buf[4096];
+    TOKEN_USER *user = (TOKEN_USER *)buf;
+    if(!GetTokenInformation(token, TokenUser, user, needed, &needed)) {
+        CloseHandle(token);
+        return INVALID_HANDLE_VALUE;
+    }
+    CloseHandle(token);
+
+    LPWSTR sid_str = NULL;
+    if(!ConvertSidToStringSidW(user->User.Sid, &sid_str) || !sid_str) return INVALID_HANDLE_VALUE;
+    /* Restrict access strictly to the current user SID and set Medium Mandatory Label
+       so non-elevated same-user web-host can connect even when Merula.exe runs elevated. */
+    wchar_t sddl[512] = {0};
+    int sddl_len = swprintf(sddl, 512, L"D:P(A;;GRGW;;;%ls)S:(ML;;NW;;;ME)", sid_str);
+    LocalFree(sid_str);
+    if(sddl_len <= 0 || sddl_len >= 512) return INVALID_HANDLE_VALUE;
+
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL) || !sd) {
+        return INVALID_HANDLE_VALUE;
+    }
+    SECURITY_ATTRIBUTES sa = { sizeof(SECURITY_ATTRIBUTES), sd, FALSE };
+    HANDLE pipe = CreateNamedPipeW(
+        pipe_name,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_UNLIMITED_INSTANCES,
+        1024,
+        1024,
+        0,
+        &sa);
+    LocalFree(sd);
+    return pipe;
+}
+
+static inline int fsa_web_parse_control_cmd(const char *buf, size_t len) {
+    if(!buf || len < 2 || len >= 512) return 0;
+    char copy[512];
+    memcpy(copy, buf, len);
+    copy[len] = 0;
+    if(strstr(copy, "\"ping\"")) return -1;
+    if(strstr(copy, "\"start\"")) return FSA_WEB_CTRL_START;
+    if(strstr(copy, "\"stop\"")) return FSA_WEB_CTRL_STOP;
+    if(strstr(copy, "\"restart\"")) return FSA_WEB_CTRL_RESTART;
+    if(strstr(copy, "\"reload-rules\"")) return FSA_WEB_CTRL_RELOAD_RULES;
+    if(strstr(copy, "\"set-language\"")) {
+        if(strstr(copy, "\"zh\"")) return FSA_WEB_CTRL_LANG_ZH;
+        if(strstr(copy, "\"en\"")) return FSA_WEB_CTRL_LANG_EN;
+    }
+    return 0;
 }
 #endif

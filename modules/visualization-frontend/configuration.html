@@ -39,6 +39,11 @@
       <span class="sr-only" data-i18n="config.session.details">会话详情</span>
     </summary>
       <div class="session-panel">
+        <div id="sessionPanelControls" class="session-panel-controls" role="group" aria-label="会话生命周期控制" data-i18n-attr="aria-label:config.session.controlsAria" hidden>
+          <button type="button" id="panelStartBtn" data-session-action="start" data-i18n="config.session.start">启动</button>
+          <button type="button" id="panelRestartBtn" data-session-action="restart" data-i18n="config.session.restart">重启</button>
+          <button type="button" id="panelStopBtn" class="btn-danger" data-session-action="stop" data-i18n="config.session.stop">停止</button>
+        </div>
         <p id="runtime" role="status" data-i18n="config.status.reading">正在读取…</p>
         <div id="runtimeConfig" class="runtime-summary" role="region" aria-label="运行时摘要" data-i18n-attr="aria-label:config.status.runtimeAria"></div>
         <p id="endpointInfo"></p>
@@ -52,7 +57,7 @@
           <summary data-i18n="config.status.viewRawJson">查看原始运行时 JSON</summary>
           <pre id="runtimeRawJson" class="runtime-raw-json" data-i18n-preserve></pre>
         </details>
-        <p data-i18n="config.intro">启停会话、切换空间模式和急停请在桌面控制端操作。</p>
+        <p data-i18n="config.intro">公共 DSP 与声道校准修改可实时生效，不中断音频。连接桌面端时可在此直接启停或重启会话，托盘急停仍可随时在系统托盘使用。</p>
       </div>
   </details>
   <button type="button" class="icon-button" id="shellMenu" aria-expanded="false" aria-controls="shellActions"
@@ -61,6 +66,15 @@
   </button>
   <div id="shellActions" class="shell-actions">
     <a class="config-link" href="configuration.html" aria-current="page"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#settings"/></svg><span data-i18n="app.action.config">配置</span></a>
+    <div id="sessionInlineControls" class="session-controls-inline" role="group" aria-label="会话生命周期控制" data-i18n-attr="aria-label:config.session.controlsAria" hidden>
+      <button type="button" id="sessionStartBtn" data-session-action="start" data-i18n="config.session.start">启动</button>
+      <button type="button" id="sessionRestartBtn" data-session-action="restart" data-i18n="config.session.restart">重启</button>
+      <button type="button" id="sessionStopBtn" class="btn-danger" data-session-action="stop" data-i18n="config.session.stop">停止</button>
+    </div>
+    <div id="langSwitch" class="lang-switch" role="group" aria-label="界面语言" data-i18n-attr="aria-label:config.lang.aria">
+      <button type="button" id="langEn" data-lang="en" aria-pressed="true" data-i18n-preserve>EN</button>
+      <button type="button" id="langZh" data-lang="zh" aria-pressed="false" data-i18n-preserve>中文</button>
+    </div>
     <button type="button" id="themeToggle" class="icon-button" aria-pressed="false" aria-label="浅色主题" data-i18n-attr="aria-label:common.theme;title:common.theme">
       <svg class="icon when-off" viewBox="0 0 20 20" aria-hidden="true">
         <circle cx="10" cy="10" r="3.5"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M3.6 3.6 5 5m10 10 1.4 1.4m0-12.8L15 5M5 15l-1.4 1.4"/>
@@ -136,6 +150,7 @@
         <div id="configActions" class="config-actions" hidden>
           <div class="config-actions-buttons">
             <button type="button" id="saveApply" class="btn-primary" disabled data-i18n="config.actions.saveApply">保存并实时应用</button>
+            <button type="button" id="saveRestart" hidden disabled data-i18n="config.actions.saveRestart">保存并重启</button>
             <button type="submit" id="save" disabled data-i18n="config.actions.saveOnly">仅保存</button>
             <button type="button" id="reload" data-i18n="config.actions.reload">重新读取文件</button>
           </div>

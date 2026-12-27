@@ -6,6 +6,13 @@
    One writer (FSA worker), readers retry a bounded seqlock snapshot. */
 #define FSA_WEB_MAPPING L"Local\\Merula-FSA-Web-v1"
 #define FSA_WEB_MAGIC 0x46535731u
+#define FSA_WEB_CONTROL_PIPE_PREFIX L"\\\\.\\pipe\\Merula-FSA-Control-v1-"
+#define FSA_WEB_CTRL_START 1
+#define FSA_WEB_CTRL_STOP 2
+#define FSA_WEB_CTRL_RESTART 3
+#define FSA_WEB_CTRL_RELOAD_RULES 4
+#define FSA_WEB_CTRL_LANG_EN 5
+#define FSA_WEB_CTRL_LANG_ZH 6
 typedef struct FSA_WebSnapshot {
     LONG sequence;
     DWORD magic,version,size,pid;

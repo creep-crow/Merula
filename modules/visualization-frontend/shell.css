@@ -101,6 +101,59 @@
   .offline .live-bar-dot, .source-tag[data-state="offline"] .status-dot { background: var(--status-warn); }
   #shellMenu, .menu-label, .shell-actions .config-link { display: none; }
   .shell-actions button { white-space: nowrap; }
+  .topbar-session {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    min-width: 0;
+  }
+  .session-controls-inline, .session-panel-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .session-controls-inline[hidden], .session-panel-controls[hidden] { display: none; }
+  .session-controls-inline button, .session-panel-controls button {
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: var(--text-xs, 0.78rem);
+    font-weight: 500;
+    border: 1px solid var(--border-control);
+    background: var(--bg-raised);
+    color: var(--ink-primary);
+    border-radius: var(--radius-ctl);
+  }
+  .session-controls-inline button:disabled, .session-panel-controls button:disabled {
+    opacity: 0.45;
+  }
+  .session-controls-inline button.btn-danger, .session-panel-controls button.btn-danger {
+    color: var(--clip-text);
+  }
+  .lang-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-ctl);
+    background: var(--bg-well);
+    gap: 2px;
+  }
+  .lang-switch button {
+    min-height: 26px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: calc(var(--radius-ctl) - 2px);
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: var(--text-xs, 0.78rem);
+    font-weight: 600;
+  }
+  .lang-switch button[aria-pressed="true"] {
+    background: var(--accent-surface);
+    color: var(--text-on-active);
+  }
   .icon {
     width: 16px;
     height: 16px;

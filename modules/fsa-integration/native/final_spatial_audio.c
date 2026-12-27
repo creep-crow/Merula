@@ -23,7 +23,8 @@
 #define WM_MENU_COMMAND (WM_APP+7)
 #define WM_WEB_COMMAND (WM_APP+9)
 #define WM_WEB_READY (WM_APP+10)
-static LONG exit_requested,exit_verified;
+#define WM_WEB_CONTROL (WM_APP+11)
+static LONG exit_requested,exit_verified,nsp_restart_pending;
 static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L"Windows Sonic",L"Merula",L"Dolby Atmos Headphones",L"Dolby Atmos Speakers",L"DTS Headphone:X",L"DTS:X Ultra"};
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
 static HWND window;
@@ -186,9 +187,87 @@ static int capture_profile_launch(const wchar_t *file) {
     log_line(file&&file[0]?L"Capture layout import started":L"Capture layout resolution started",S_OK);
     return 1;
 }
-static HANDLE web_process,web_mapping,web_open_thread;
+static HANDLE web_process,web_mapping,web_open_thread,web_control_thread;
 static FSA_WebSnapshot *web_snapshot;
 static LONG web_nsp_code=20,web_opening,web_pending_route;
+static unsigned __stdcall web_control_worker(void *unused) {
+    (void)unused;
+    HANDLE ov_event=CreateEventW(NULL,TRUE,FALSE,NULL);
+    if(!ov_event)return 0;
+    DWORD owner_pid=GetCurrentProcessId();
+    while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+        HANDLE pipe=fsa_web_create_control_pipe(owner_pid);
+        if(pipe==INVALID_HANDLE_VALUE) {
+            if(WaitForSingleObject(stop,250)==WAIT_OBJECT_0)break;
+            continue;
+        }
+        OVERLAPPED ov={0};ov.hEvent=ov_event;ResetEvent(ov_event);
+        BOOL connected=ConnectNamedPipe(pipe,&ov);
+        if(!connected) {
+            DWORD err=GetLastError();
+            if(err==ERROR_IO_PENDING) {
+                HANDLE waits[2]={stop,ov_event};
+                DWORD w=WaitForMultipleObjects(2,waits,FALSE,INFINITE);
+                if(w==WAIT_OBJECT_0) {
+                    CancelIo(pipe);CloseHandle(pipe);break;
+                }
+                DWORD dummy=0;
+                connected=GetOverlappedResult(pipe,&ov,&dummy,FALSE);
+            } else if(err==ERROR_PIPE_CONNECTED) {
+                connected=TRUE;
+            }
+        }
+        if(connected && WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+            DWORD client_pid=0;
+            DWORD expected_pid=web_process?GetProcessId(web_process):0;
+            BOOL pid_ok=GetNamedPipeClientProcessId(pipe,&client_pid) && (expected_pid==0 || client_pid==expected_pid);
+            char req[512]={0};DWORD read_bytes=0;
+            OVERLAPPED rov={0};rov.hEvent=ov_event;ResetEvent(ov_event);
+            BOOL rd=ReadFile(pipe,req,sizeof(req)-1,&read_bytes,&rov);
+            if(!rd && GetLastError()==ERROR_IO_PENDING) {
+                HANDLE waits[2]={stop,ov_event};
+                if(WaitForMultipleObjects(2,waits,FALSE,2000)==WAIT_OBJECT_0+1)
+                    rd=GetOverlappedResult(pipe,&rov,&read_bytes,FALSE);
+                else CancelIo(pipe);
+            }
+            const char *reply="{\"ok\":false,\"error\":\"InvalidCommand\"}\n";
+            if(!pid_ok) {
+                reply="{\"ok\":false,\"error\":\"UnauthorizedClient\"}\n";
+            } else if(rd && read_bytes>0) {
+                int cmd=fsa_web_parse_control_cmd(req,read_bytes);
+                if(cmd==-1) {
+                    reply="{\"ok\":true,\"action\":\"ping\"}\n";
+                } else if(cmd>=FSA_WEB_CTRL_START && cmd<=FSA_WEB_CTRL_LANG_ZH) {
+                    if(InterlockedCompareExchange(&exit_requested,0,0)) {
+                        reply="{\"ok\":false,\"error\":\"Exiting\"}\n";
+                    } else if(cmd==FSA_WEB_CTRL_RELOAD_RULES) {
+                        InterlockedExchange(&reload_requested,1);
+                        SetEvent(wake);
+                        reply="{\"ok\":true,\"action\":\"reload-rules\"}\n";
+                    } else if(window && IsWindow(window)) {
+                        PostMessageW(window,WM_WEB_CONTROL,(WPARAM)cmd,0);
+                        reply="{\"ok\":true}\n";
+                    } else {
+                        reply="{\"ok\":false,\"error\":\"WindowUnavailable\"}\n";
+                    }
+                }
+            }
+            DWORD written=0;
+            OVERLAPPED wov={0};wov.hEvent=ov_event;ResetEvent(ov_event);
+            if(!WriteFile(pipe,reply,(DWORD)strlen(reply),&written,&wov) && GetLastError()==ERROR_IO_PENDING) {
+                HANDLE waits[2]={stop,ov_event};
+                if(WaitForMultipleObjects(2,waits,FALSE,1000)==WAIT_OBJECT_0+1)
+                    GetOverlappedResult(pipe,&wov,&written,FALSE);
+                else CancelIo(pipe);
+            }
+            FlushFileBuffers(pipe);
+            DisconnectNamedPipe(pipe);
+        }
+        CloseHandle(pipe);
+    }
+    CloseHandle(ov_event);
+    return 0;
+}
 static void web_publish(void) {
     if(!web_snapshot)return;
     InterlockedIncrement(&web_snapshot->sequence);
@@ -303,6 +382,7 @@ static void publish(int mode,const wchar_t *text) {
 static void request_exit(void) {
     if(InterlockedExchange(&exit_requested,1))return;
     InterlockedExchange(&nsp_next_mode,-1);
+    InterlockedExchange(&nsp_restart_pending,0);
     InterlockedExchange(&nsp_requested,0);
     InterlockedExchange(&capture_requested,0);
     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
@@ -704,11 +784,19 @@ static unsigned __stdcall worker(void *unused) {
                     log_line(L"Nonpersistent pipeline enumeration recovery",pipeline_command(L"recover"));
                 InterlockedExchange(&nsp_starting,0);
                 nsp_locked=0;nsp_fault=0;nsp_announced=0;have_baseline=0;audit=0;
-                LONG target=InterlockedExchange(&nsp_next_mode,-1);
-                if(target>=MODE_STEREO && target<MODE_COUNT && target!=MODE_NSP && (available_modes&(1u<<target))){
-                    AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0 || !automatic){manual=target;automatic=0;}ReleaseSRWLockExclusive(&state_lock);
-                    InterlockedIncrement(&control_generation);
-                    log_line(L"Merula stopped and verified; applying requested audio mode",S_OK);
+                if(InterlockedExchange(&nsp_restart_pending,0) && !InterlockedCompareExchange(&exit_requested,0,0)) {
+                    InterlockedExchange(&nsp_starting,1);
+                    InterlockedExchange(&nsp_ui_locked,1);
+                    nsp_queue_request(1);
+                    SetEvent(wake);
+                    log_line(L"Merula stopped for web restart; starting fresh session",S_OK);
+                } else {
+                    LONG target=InterlockedExchange(&nsp_next_mode,-1);
+                    if(target>=MODE_STEREO && target<MODE_COUNT && target!=MODE_NSP && (available_modes&(1u<<target))){
+                        AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0 || !automatic){manual=target;automatic=0;}ReleaseSRWLockExclusive(&state_lock);
+                        InterlockedIncrement(&control_generation);
+                        log_line(L"Merula stopped and verified; applying requested audio mode",S_OK);
+                    }
                 }
             }
             else {
@@ -1011,6 +1099,55 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             ShellExecuteW(hwnd,L"open",fsa_web_route_url((FSA_WebRoute)w),NULL,NULL,SW_SHOWNORMAL);
         return 0;
     }
+    if(msg==WM_WEB_CONTROL){
+        if(InterlockedCompareExchange(&exit_requested,0,0))return 0;
+        if(w==FSA_WEB_CTRL_LANG_EN || w==FSA_WEB_CTRL_LANG_ZH){
+            AcquireSRWLockExclusive(&state_lock);
+            language=(w==FSA_WEB_CTRL_LANG_ZH)?FSA_ZH:FSA_EN;
+            ReleaseSRWLockExclusive(&state_lock);
+            update_tray();
+            FSA_MenuState state;read_menu_state(&state);fsa_popup_update(&state);
+            log_line(w==FSA_WEB_CTRL_LANG_ZH?L"UI language switched to zh":L"UI language switched to en",S_OK);
+            return 0;
+        }
+        if(w==FSA_WEB_CTRL_RELOAD_RULES){
+            InterlockedExchange(&reload_requested,1);SetEvent(wake);return 0;
+        }
+        if(InterlockedCompareExchange(&edid_busy,0,0))return 0;
+        if(w==FSA_WEB_CTRL_START){
+            if(!(InterlockedCompareExchange(&available_modes,0,0)&(1u<<MODE_NSP)))return 0;
+            AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
+            InterlockedExchange(&nsp_restart_pending,0);
+            InterlockedExchange(&nsp_starting,1);update_tray();
+            InterlockedExchange(&nsp_next_mode,-1);InterlockedExchange(&nsp_ui_locked,1);
+            nsp_queue_request(1);SetEvent(wake);return 0;
+        }
+        if(w==FSA_WEB_CTRL_STOP){
+            AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
+            InterlockedExchange(&nsp_restart_pending,0);
+            InterlockedExchange(&nsp_starting,0);update_tray();
+            InterlockedExchange(&nsp_next_mode,-1);InterlockedExchange(&nsp_ui_locked,1);
+            nsp_queue_request(2);SetEvent(wake);return 0;
+        }
+        if(w==FSA_WEB_CTRL_RESTART){
+            AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;int running=(current==MODE_NSP);ReleaseSRWLockExclusive(&state_lock);
+            int locked=InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0;
+            InterlockedExchange(&nsp_next_mode,-1);
+            if(running || locked){
+                InterlockedExchange(&nsp_restart_pending,1);
+                InterlockedExchange(&nsp_starting,1);update_tray();
+                InterlockedExchange(&nsp_ui_locked,1);
+                nsp_queue_request(2);SetEvent(wake);
+            } else if(InterlockedCompareExchange(&available_modes,0,0)&(1u<<MODE_NSP)){
+                InterlockedExchange(&nsp_restart_pending,0);
+                InterlockedExchange(&nsp_starting,1);update_tray();
+                InterlockedExchange(&nsp_ui_locked,1);
+                nsp_queue_request(1);SetEvent(wake);
+            }
+            return 0;
+        }
+        return 0;
+    }
     if(msg==WM_SETTINGCHANGE || msg==WM_DPICHANGED) {
         if(load_mode_icons((HINSTANCE)GetWindowLongPtrW(hwnd,GWLP_HINSTANCE))) update_tray();
         return 0;
@@ -1069,7 +1206,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     GetModuleFileNameW(NULL,root,MAX_PATH);
     wchar_t *slash=wcsrchr(root,L'\\'); if(!slash) return 1; *slash=0;
     slash=wcsrchr(root,L'\\'); if(!slash) return 1; *slash=0;
-    swprintf(ini,MAX_PATH,L"%ls\\merula.ini",root); swprintf(logpath,MAX_PATH,L"%ls\\merula.log",root);
+    /* Resolve %LOCALAPPDATA%\Merula\merula.ini and merula.log, migrating legacy <root>\merula.ini on first launch. */
+    fsa_resolve_user_data_paths(root,ini,logpath,MAX_PATH);
     wchar_t language_setting[32];
     GetPrivateProfileStringW(L"Manager",L"Language",L"auto",language_setting,32,ini);
     language=fsa_select_language(language_setting,GetUserDefaultUILanguage());
@@ -1103,6 +1241,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     web_mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,sizeof(FSA_WebSnapshot),FSA_WEB_MAPPING);
     if(web_mapping)web_snapshot=MapViewOfFile(web_mapping,FILE_MAP_WRITE,0,0,sizeof(FSA_WebSnapshot));
     if(web_snapshot){ZeroMemory(web_snapshot,sizeof(*web_snapshot));web_snapshot->magic=FSA_WEB_MAGIC;web_snapshot->version=1;web_snapshot->size=sizeof(*web_snapshot);web_snapshot->pid=GetCurrentProcessId();}
+    web_control_thread=(HANDLE)_beginthreadex(NULL,0,web_control_worker,NULL,0,NULL);
     web_start();
     if(web_command) web_open(web_command==2?FSA_WEB_ROUTE_CONFIG:FSA_WEB_ROUTE_HOME);
     thread=(HANDLE)_beginthreadex(NULL,0,worker,NULL,0,NULL);
@@ -1113,6 +1252,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     HWINEVENTHOOK hook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,NULL,foreground_event,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     MSG msg; while(GetMessageW(&msg,NULL,0,0)>0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     if(hook) UnhookWinEvent(hook); SetEvent(stop); WaitForSingleObject(thread,INFINITE);
+    if(web_control_thread){WaitForSingleObject(web_control_thread,INFINITE);CloseHandle(web_control_thread);web_control_thread=NULL;}
     if(web_open_thread){WaitForSingleObject(web_open_thread,INFINITE);CloseHandle(web_open_thread);web_open_thread=NULL;}
     CloseHandle(thread); CloseHandle(wake); CloseHandle(stop);
     if(web_snapshot)UnmapViewOfFile(web_snapshot);

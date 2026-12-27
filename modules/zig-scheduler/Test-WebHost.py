@@ -2572,6 +2572,113 @@ def main():
                 checks.append(
                     "concurrent-requests-do-not-block-on-held-socket-or-slow-status"
                 )
+
+                # Rules GET/PUT contract, validation, revision conflict, and INI preservation
+                rules_doc = get("/api/web/rules")
+                assert rules_doc["fallback"] == "Stereo"
+                assert rules_doc["debounceMs"] == 500
+                assert rules_doc["rules"] == []
+                assert "paths" in bootstrap and bootstrap["paths"]["settings"] == str(
+                    ini
+                )
+                bad_rules_code, bad_rules_body, _ = request(
+                    "PUT",
+                    "/api/web/rules",
+                    json.dumps(
+                        {
+                            "revision": rules_doc["revision"],
+                            "fallback": "InvalidProfile",
+                            "debounceMs": 500,
+                            "rules": [],
+                        }
+                    ),
+                    headers,
+                )
+                assert bad_rules_code == 400
+                assert json.loads(bad_rules_body)["error"] == "InvalidFallbackProfile"
+                save_rules_code, save_rules_body, _ = request(
+                    "PUT",
+                    "/api/web/rules",
+                    json.dumps(
+                        {
+                            "revision": rules_doc["revision"],
+                            "fallback": "Windows Sonic",
+                            "debounceMs": 350,
+                            "rules": [
+                                {
+                                    "name": "Cyberpunk",
+                                    "enabled": True,
+                                    "exe": "Cyberpunk2077.exe",
+                                    "scope": "Foreground",
+                                    "profile": "Merula",
+                                    "priority": 200,
+                                }
+                            ],
+                        }
+                    ),
+                    headers,
+                )
+                assert save_rules_code == 200, (save_rules_code, save_rules_body)
+                saved_rules = json.loads(save_rules_body)
+                assert saved_rules["fallback"] == "Windows Sonic"
+                assert saved_rules["debounceMs"] == 350
+                assert len(saved_rules["rules"]) == 1
+                assert saved_rules["rules"][0]["exe"] == "Cyberpunk2077.exe"
+                ini_text = ini.read_text(encoding="utf-8")
+                assert "Scheduler=Zig" in ini_text and "[Rule:Cyberpunk]" in ini_text
+                conflict_code, _, _ = request(
+                    "PUT",
+                    "/api/web/rules",
+                    json.dumps(
+                        {
+                            "revision": rules_doc["revision"],
+                            "fallback": "Stereo",
+                            "debounceMs": 500,
+                            "rules": [],
+                        }
+                    ),
+                    headers,
+                )
+                assert conflict_code == 409
+                checks.append("rules-get-put-validation-and-preservation")
+
+                # Live language switch updates INI, /api/web/bootstrap, and /ui-language.js
+                next_lang = "en" if expected == "zh" else "zh"
+                lang_code, lang_body, _ = request(
+                    "POST",
+                    "/api/web/language",
+                    json.dumps({"language": next_lang}),
+                    headers,
+                )
+                assert lang_code == 200, (lang_code, lang_body)
+                assert json.loads(lang_body)["language"] == next_lang
+                assert get("/api/web/bootstrap")["language"] == next_lang
+                _, next_script, _ = request("GET", "/ui-language.js")
+                assert (
+                    '"zh-CN"' if next_lang == "zh" else '"en"'
+                ).encode() in next_script
+                assert f"Language={next_lang}" in ini.read_text(encoding="utf-8")
+                bad_lang_code, _, _ = request(
+                    "POST",
+                    "/api/web/language",
+                    json.dumps({"language": "fr"}),
+                    headers,
+                )
+                assert bad_lang_code == 400
+                checks.append("live-language-switch-persists-and-updates-script")
+
+                # Session control endpoints enforce auth and report ControlUnavailable without FSA owner
+                for action in ("start", "stop", "restart"):
+                    unauth_code, _, _ = request(
+                        "POST", f"/api/web/session/{action}", "{}"
+                    )
+                    assert unauth_code == 403, (action, unauth_code)
+                    ctrl_code, ctrl_body, _ = request(
+                        "POST", f"/api/web/session/{action}", "{}", headers
+                    )
+                    assert ctrl_code == 503, (action, ctrl_code, ctrl_body)
+                    assert json.loads(ctrl_body)["error"] == "ControlUnavailable"
+                checks.append("session-control-auth-and-unavailable-without-owner")
             finally:
                 host.terminate()
                 host.wait(timeout=5)

@@ -4385,3 +4385,134 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
  }
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
+
+// Verify session lifecycle controls, Save & restart, Auto-switch rules editor, AppData paths, and live EN/ZH language switch.
+{
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,matchMedia:globalThis.matchMedia,ResizeObserver:globalThis.ResizeObserver};
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const elems=new Map();
+ const el=id=>{
+  if(!elems.has(id))elems.set(id,new Element(id.includes('Btn')||id.startsWith('lang')||id==='saveRestart'?'button':'div'));
+  return elems.get(id);
+ };
+ el('configForm').append(el('fields'));
+ globalThis.document={
+  hidden:false,
+  documentElement:{lang:'en',dataset:{}},
+  getElementById:id=>el(id),
+  createElement:tag=>new Element(tag),
+  createElementNS:(_ns,tag)=>new Element(tag),
+  querySelector:()=>null,
+  querySelectorAll:()=>[],
+  addEventListener(){},
+ };
+ globalThis.window={addEventListener(){}};
+ globalThis.matchMedia=()=>({matches:false,addEventListener(){}});
+ globalThis.ResizeObserver=class{observe(){}};
+ globalThis.setTimeout=()=>0;
+ globalThis.clearTimeout=()=>{};
+
+ const sessionCalls=[],ruleSaves=[],langCalls=[];
+ let rulesDoc={
+  path:'C:/Users/Test/AppData/Local/Merula/merula.ini',
+  exists:true,
+  revision:'rules-rev-1',
+  fallback:'Stereo',
+  debounceMs:500,
+  profiles:['Stereo','5.1','7.1','Dolby Atmos','DTS:X','Windows Sonic','Merula'],
+  scopes:['Foreground','Running'],
+  rules:[{name:'Cinema',enabled:true,exe:'mpv.exe',scope:'Running',profile:'Dolby Atmos',priority:100}]
+ };
+ const basePlayback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sampleRate:48000,driver:'asio:{fixture}',channelOrder:'olr',sourcePolicy:'fixed',sourceStream:0};
+ let playbackRev='pb-rev-1';
+ const paths={
+  settings:'C:/Users/Test/AppData/Local/Merula/merula.ini',
+  playback:'C:/Users/Test/AppData/Local/Merula/playback.json',
+  log:'C:/Users/Test/AppData/Local/Merula/merula.log'
+ };
+ globalThis.fetch=async(url,options={})=>{
+  const method=options.method??'GET';
+  if(url==='/api/web/bootstrap')return {ok:true,json:async()=>({token:'tok-ctrl',language:'en',control:true,paths})};
+  if(url==='/api/web/drivers')return {ok:true,json:async()=>({drivers:[{name:'Fixture ASIO',driver:'asio:{fixture}'}]})};
+  if(url==='/api/web/endpoints')return {ok:true,json:async()=>({endpoints:[]})};
+  if(url==='/api/web/presets')return {ok:true,json:async()=>({presets:[],sessionRunning:true,activeRevision:playbackRev})};
+  if(url==='/api/web/status')return {ok:true,json:async()=>({control:true,paths,fsa:{known:true,stale:false,mode:6,message:'OK',endpoint:''},backend:{sessionState:'running',session:{playback:basePlayback,activeConfigurationRevision:playbackRev}},activeConfigurationRevision:playbackRev,pendingConfigurationRevision:null,dspReloadError:null})};
+  if(url==='/api/web/config/playback'&&method==='GET')return {ok:true,json:async()=>({id:'playback',exists:true,path:paths.playback,revision:playbackRev,config:structuredClone(basePlayback),raw:JSON.stringify(basePlayback),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+  if(url==='/api/web/config/playback'&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   playbackRev='pb-rev-2';
+   return {ok:true,json:async()=>({id:'playback',exists:true,path:paths.playback,revision:playbackRev,config:structuredClone(body.config),raw:JSON.stringify(body.config),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+  }
+  if(url==='/api/web/rules'&&method==='GET')return {ok:true,json:async()=>structuredClone(rulesDoc)};
+  if(url==='/api/web/rules'&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   ruleSaves.push(body);
+   rulesDoc={...rulesDoc,revision:'rules-rev-2',fallback:body.fallback,debounceMs:body.debounceMs,rules:body.rules};
+   return {ok:true,json:async()=>({...structuredClone(rulesDoc),reloadedLive:true})};
+  }
+  if(url==='/api/web/language'&&method==='POST'){
+   const body=JSON.parse(options.body);
+   langCalls.push(body.language);
+   return {ok:true,json:async()=>({language:body.language,trayNotified:true,path:paths.settings})};
+  }
+  if(url.startsWith('/api/web/session/')&&method==='POST'){
+   const action=url.slice('/api/web/session/'.length);
+   sessionCalls.push(action);
+   return {ok:true,json:async()=>({ok:true,action,accepted:true})};
+  }
+  throw Error('Unexpected API '+method+' '+url);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+'?ctrl='+Date.now());
+  // 1. Session controls visible when control=true; Start disabled while running, Restart/Stop enabled.
+  assert.equal(el('sessionInlineControls').hidden,false,'Inline session controls shown when control=true');
+  assert.equal(el('sessionPanelControls').hidden,false,'Panel session controls shown when control=true');
+  assert.equal(el('sessionStartBtn').disabled,true,'Start disabled when session is running');
+  assert.equal(el('sessionRestartBtn').disabled,false,'Restart enabled when session is running');
+  assert.equal(el('sessionStopBtn').disabled,false,'Stop enabled when session is running');
+  await el('sessionRestartBtn').listeners.click();
+  assert.deepEqual(sessionCalls,['restart'],'Clicking Restart dispatches POST /api/web/session/restart');
+
+  // 2. Structural edit on running session shows Save & restart, which saves then restarts.
+  const srInput=el('fields').querySelectorAll('[data-path]').find(i=>i.dataset.path==='sampleRate');
+  assert.ok(srInput,'sampleRate input rendered');
+  srInput.value='96000';
+  srInput.listeners.change();
+  assert.equal(el('saveRestart').hidden,false,'Save & restart shown on structural edit when running & controllable');
+  assert.equal(el('saveRestart').disabled,false,'Save & restart enabled');
+  await el('saveRestart').onclick();
+  assert.deepEqual(sessionCalls,['restart','restart'],'Save & restart saves config and dispatches session restart');
+
+  // 3. Auto-switch rules loaded, editable, and saved via PUT /api/web/rules.
+  const rulesSection=el('fields').children.find(item=>item.dataset.section==='auto-switch');
+  assert.ok(rulesSection,'Auto-switch rules section rendered');
+  const addBtn=rulesSection.querySelectorAll('button').find(b=>b.id==='addRuleBtn');
+  assert.ok(addBtn,'Add rule button rendered');
+  addBtn.listeners.click();
+  const saveRulesBtn=rulesSection.querySelectorAll('button').find(b=>b.id==='saveRulesBtn');
+  assert.ok(saveRulesBtn,'Save rules button rendered');
+  await saveRulesBtn.listeners.click();
+  assert.equal(ruleSaves.length,1,'PUT /api/web/rules dispatched');
+  assert.equal(ruleSaves[0].rules.length,2,'Added rule included in PUT /api/web/rules');
+
+  // 4. AppData paths rendered in diagnostics section.
+  const devSection=el('fields').children.find(item=>item.dataset.section==='developer');
+  const pathValues=devSection.querySelectorAll('code').map(c=>c.textContent);
+  assert.ok(pathValues.includes(paths.settings),'merula.ini AppData path displayed');
+  assert.ok(pathValues.includes(paths.log),'merula.log AppData path displayed');
+
+  // 5. Live language switch updates document lang and aria-pressed without reload.
+  assert.equal(el('langEn').attrs['aria-pressed'],'true');
+  assert.equal(el('langZh').attrs['aria-pressed'],'false');
+  await el('langZh').listeners.click();
+  assert.deepEqual(langCalls,['zh'],'POST /api/web/language dispatched');
+  assert.equal(globalThis.document.documentElement.lang,'zh-CN','Document lang updated live to zh-CN');
+  assert.equal(el('langZh').attrs['aria-pressed'],'true','ZH toggle marked pressed');
+  assert.equal(el('langEn').attrs['aria-pressed'],'false','EN toggle marked unpressed');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page session lifecycle controls, Save & restart, auto-switch rules editor, AppData paths, and live EN/ZH language switch');

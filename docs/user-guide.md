@@ -60,18 +60,21 @@ adjust your devices and wiring.
 | Joint upmix | Enable PCM capture, unified input and ROAR OLR 7.1.4. Keep model and library paths. Switch upmix off to reduce CPU load. |
 | Media Foundation | Enable Apple Music / Films & TV adaptation, then open the corresponding player. |
 | Common DSP | Master volume, per-channel trim, delay and limiter. Defaults to dB gain (`0` dB = unity, `-inf` = mute) and ms delay (48 kHz; 1 ms = 48 frames), with toggles to switch to linear gain and source frames. Bypass skips this group. |
-| Diagnostics | Enable recording, statistics or snapshots for troubleshooting and check disk space. |
+| Auto-switch rules | Configure fallback spatial profile, debounce interval, and per-application rules (`merula.ini`) with live reload—no manual INI editing required. |
+| Diagnostics and paths | Inspect and copy canonical `%LOCALAPPDATA%\Merula` paths (`merula.ini`, `playback.json`, `merula.log`), and enable recording, statistics, or snapshots for troubleshooting. |
 | Backend defaults | Set startup defaults and restart the corresponding backend service. |
 
-Select Save & Apply Live or Save Only:
+Use the header **Start**, **Restart**, and **Stop** controls to manage the active playback session directly from the browser when connected to `Merula.exe`, and use the header **EN / 中文** toggle to switch language live (persisting `[Manager] Language` in `merula.ini` and updating tray labels immediately).
 
-1. Common DSP and Channel Calibration (bypass, master gain, per-channel trim, delay, and limiter): select Save & Apply Live to write `playback.json` and update the running session without restarting it. If no session is running, Save & Apply Live saves `playback.json` for the next session start.
-2. Structural playback settings (renderer, layout, routing, sample rate, capture, or upmix): select Save Only, then stop and restart Merula.
-3. Output backend or AoIP parameters: select Save Only, exit and reopen Merula, then start Merula.
-4. Backend startup defaults: select Save Only and restart the corresponding backend service.
+Select Save & Apply Live, Save & Restart, or Save Only:
+
+1. Common DSP and Channel Calibration (bypass, master gain, per-channel trim, delay, and limiter): select **Save & Apply Live** to write `playback.json` and update the running session without restarting it. If no session is running, **Save & Apply Live** saves `playback.json` for the next session start.
+2. Structural playback settings (renderer, layout, routing, sample rate, capture, or upmix): select **Save & Restart** (when a session is running) to save `playback.json` and restart the session in one step, or select **Save Only** and restart later.
+3. Output backend or AoIP parameters: select **Save & Restart** or **Save Only**, then restart the session.
+4. Backend startup defaults: select **Save Only** and restart the corresponding backend service.
 
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
-the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.
+the form before saving. System tray **Advanced > Emergency stop Merula** remains available at all times for forced teardown and recovery.
 
 ## Recovery and updates
 
@@ -92,8 +95,7 @@ Exit Merula and back up settings and presets before upgrading. Stage the new bui
 
 ## Feedback
 
-Settings and reports are under `%LOCALAPPDATA%/Merula`; the web form
-shows the configuration path. Open logs through Advanced > View log.
+Settings (`merula.ini`, `playback.json`), presets, and logs (`merula.log`) are stored under `%LOCALAPPDATA%\Merula` (on first launch, any legacy `merula.ini` beside `Merula.exe` is copied there automatically). The **Diagnostics and paths** section in the web form displays these paths with one-click copy, and **Advanced > View log** opens `merula.log` directly.
 
 Include version, Windows build, output path, capture endpoint, spatial mode,
 operation time, status code and meter activity. Add driver details or inference

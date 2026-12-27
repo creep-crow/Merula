@@ -18,7 +18,7 @@ Merula brings Windows spatial audio playback and speaker calibration into one mu
 
 This branch uses the Merula identity. Historical NativeSpatialPipe preview downloads predate this version. Follow the build guide for development. Windows staging ZIPs require external runtimes. Extract into a clean directory and keep the upstream installation separate.
 
-The desktop entry point is `Merula.exe`. Settings default to `%LOCALAPPDATA%\Merula`. Merula leaves upstream settings alone. Review device paths when importing presets and stop the other product's audio session before switching.
+The desktop entry point is `Merula.exe`. User settings (`merula.ini`, `playback.json`) and logs (`merula.log`) default to `%LOCALAPPDATA%\Merula` (migrating any existing `<install-dir>\merula.ini` on first launch). Merula leaves upstream settings alone. Review device paths when importing presets and stop the other product's audio session before switching.
 
 ## Explore the visualizer
 
@@ -30,7 +30,7 @@ python .\modules\visualization-frontend\serve.py
 
 Open [the demo](http://127.0.0.1:8865/#demo) in a browser. Press Ctrl+C in the terminal to stop the server. The demo uses simulated data and does not start audio capture.
 
-For a configured runtime, use **Open Web UI** or **Configuration** in the Merula tray menu. The Observatory opens in live mode and shows the connection state when telemetry is unavailable. The configuration page can apply supported DSP changes during playback and shows which settings are active.
+For a configured runtime, use **Open Web UI** or **Configuration** in the Merula tray menu. The Observatory opens in live mode and shows the connection state when telemetry is unavailable. From the Configuration page you can start, stop, and restart sessions (including **Save & restart** for structural playback changes), apply supported DSP changes live, edit **Auto-switch rules** stored in `merula.ini` with live reload, switch interface language (`EN / 中文`) live across both browser and tray, and inspect canonical `%LOCALAPPDATA%\Merula` paths.
 
 ## Audio paths
 

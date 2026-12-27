@@ -9,6 +9,7 @@ const backend = @import("backend.zig");
 const playback = @import("desktop_playback.zig");
 const presets = @import("presets.zig");
 const http_request = @import("http_request.zig");
+const ini_config = @import("ini_config.zig");
 const module_guard = @import("module_guard.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const c = @cImport({
@@ -109,7 +110,68 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
+const Context = struct {
+    root: []const u8,
+    home: []const u8,
+    ini: []const u8,
+    port: u16,
+    token: []const u8,
+    owner: u32,
+    language_state: *std.atomic.Value(u8),
+    isolated_preview: bool = false,
+
+    fn currentLanguage(self: Context) []const u8 {
+        return if (self.language_state.load(.acquire) == 1) "zh" else "en";
+    }
+};
+
+fn controlPipeName(ctx: Context) !?[]u8 {
+    if (ctx.isolated_preview or ctx.owner == 0) return null;
+    return try u.fmt("\\\\.\\pipe\\Merula-FSA-Control-v1-{d}", .{ctx.owner});
+}
+
+fn controlBridgeAvailable(ctx: Context) bool {
+    const pipe_name = (controlPipeName(ctx) catch return false) orelse return false;
+    defer a.free(pipe_name);
+    const wide_name = u.wide(pipe_name) catch return false;
+    defer a.free(wide_name);
+    if (c.WaitNamedPipeW(wide_name.ptr, 0) != 0) return true;
+    return c.GetLastError() == c.ERROR_SEM_TIMEOUT;
+}
+
+fn sendFsaControl(ctx: Context, command: []const u8) bool {
+    const pipe_name = (controlPipeName(ctx) catch return false) orelse return false;
+    defer a.free(pipe_name);
+    const wide_name = u.wide(pipe_name) catch return false;
+    defer a.free(wide_name);
+
+    var pipe = c.CreateFileW(wide_name.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_EXISTING, 0, null);
+    if (pipe == c.INVALID_HANDLE_VALUE and c.GetLastError() == c.ERROR_PIPE_BUSY) {
+        if (c.WaitNamedPipeW(wide_name.ptr, 1500) != 0) {
+            pipe = c.CreateFileW(wide_name.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_EXISTING, 0, null);
+        }
+    }
+    if (pipe == c.INVALID_HANDLE_VALUE or pipe == null) return false;
+    defer _ = c.CloseHandle(pipe);
+
+    var written: c.DWORD = 0;
+    if (c.WriteFile(pipe, command.ptr, @intCast(command.len), &written, null) == 0 or written != command.len) {
+        return false;
+    }
+    var reply: [64]u8 = undefined;
+    var read_bytes: c.DWORD = 0;
+    if (c.ReadFile(pipe, &reply, reply.len, &read_bytes, null) == 0 or read_bytes < 2) {
+        return false;
+    }
+    return std.mem.startsWith(u8, reply[0..read_bytes], "OK");
+}
+
+fn logPathForIni(ini_path: []const u8) ![]u8 {
+    if (std.fs.path.dirname(ini_path)) |dir| {
+        return u.join(&.{ dir, "merula.log" });
+    }
+    return a.dupe(u8, "merula.log");
+}
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
@@ -1405,7 +1467,128 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     const active_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "activeConfigurationRevision")) catch null else null;
     const pending_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "pendingConfigurationRevision")) catch null else null;
     const dsp_reload_error: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "dspReloadError")) catch null else null;
-    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision, .pendingConfigurationRevision = pending_revision, .dspReloadError = dsp_reload_error });
+    const playback_path = iniPlayback(ctx) catch try u.join(&.{ ctx.home, "playback.json" });
+    defer a.free(playback_path);
+    const log_path = try logPathForIni(ctx.ini);
+    defer a.free(log_path);
+    try send(stream, 200, .{
+        .control = controlBridgeAvailable(ctx),
+        .paths = .{ .settings = ctx.ini, .playback = playback_path, .log = log_path },
+        .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message },
+        .backend = if (observed) |value| value.value else @as(u.Value, .null),
+        .activeConfigurationRevision = active_revision,
+        .pendingConfigurationRevision = pending_revision,
+        .dspReloadError = dsp_reload_error,
+    });
+}
+
+fn postSessionAction(ctx: Context, action: []const u8, stream: std.net.Stream) !void {
+    if (!controlBridgeAvailable(ctx)) {
+        return send(stream, 503, .{ .@"error" = "ControlUnavailable" });
+    }
+    const wire = if (std.mem.eql(u8, action, "start"))
+        "start\n"
+    else if (std.mem.eql(u8, action, "stop"))
+        "stop\n"
+    else if (std.mem.eql(u8, action, "restart"))
+        "restart\n"
+    else
+        return send(stream, 404, .{ .@"error" = "NotFound" });
+    if (!sendFsaControl(ctx, wire)) {
+        return send(stream, 503, .{ .@"error" = "ControlFailed" });
+    }
+    try send(stream, 200, .{ .ok = true, .action = action, .accepted = true });
+}
+
+fn getRules(ctx: Context, stream: std.net.Stream) !void {
+    const saved = u.read(ctx.ini) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (saved) |bytes| a.free(bytes);
+    var doc = try ini_config.parseIni(a, saved orelse "");
+    defer doc.deinit(a);
+    const rev = revision(saved);
+    try send(stream, 200, .{
+        .path = ctx.ini,
+        .exists = saved != null,
+        .revision = &rev,
+        .fallback = doc.fallback,
+        .debounceMs = doc.debounceMs,
+        .profiles = ini_config.valid_profiles,
+        .scopes = [_][]const u8{ "Foreground", "Running" },
+        .rules = doc.rules,
+    });
+}
+
+fn putRules(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct {
+        revision: []const u8,
+        fallback: []const u8 = "Stereo",
+        debounceMs: u32 = 500,
+        rules: []const ini_config.Rule = &.{},
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch {
+        return sendValidationError(stream, .{ .code = "InvalidRulesPayload", .field = null, .expected = "JSON object with revision, fallback, debounceMs, and rules array" });
+    };
+    defer parsed.deinit();
+    if (ini_config.validateRules(arena.allocator(), parsed.value.fallback, parsed.value.debounceMs, parsed.value.rules)) |issue| {
+        return sendValidationError(stream, .{ .code = issue.code, .field = issue.field, .expected = issue.expected });
+    }
+    const lock = try config_file.WriteLock.acquire(ctx.ini);
+    defer lock.release();
+    const prior = (try verifyRevision(ctx.ini, parsed.value.revision, stream)) orelse return;
+    defer prior.deinit();
+    try prior.writeBackup(ctx.ini);
+    const updated = try ini_config.updateRulesIni(a, prior.bytes orelse "", parsed.value.fallback, parsed.value.debounceMs, parsed.value.rules);
+    defer a.free(updated);
+    try u.write(ctx.ini, updated);
+    const reloaded = if (controlBridgeAvailable(ctx)) sendFsaControl(ctx, "reload-rules\n") else false;
+    var doc = try ini_config.parseIni(a, updated);
+    defer doc.deinit(a);
+    const new_rev = revision(updated);
+    try send(stream, 200, .{
+        .path = ctx.ini,
+        .exists = true,
+        .revision = &new_rev,
+        .fallback = doc.fallback,
+        .debounceMs = doc.debounceMs,
+        .profiles = ini_config.valid_profiles,
+        .scopes = [_][]const u8{ "Foreground", "Running" },
+        .rules = doc.rules,
+        .reloadedLive = reloaded,
+    });
+}
+
+fn postLanguage(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
+    const Request = struct { language: []const u8 };
+    var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch {
+        return sendValidationError(stream, .{ .code = "InvalidLanguage", .field = "language", .expected = "en | zh" });
+    };
+    defer parsed.deinit();
+    const lang = ini_config.canonicalLanguage(parsed.value.language) orelse {
+        return sendValidationError(stream, .{ .code = "InvalidLanguage", .field = "language", .expected = "en | zh" });
+    };
+    const lock = try config_file.WriteLock.acquire(ctx.ini);
+    defer lock.release();
+    const existing = u.read(ctx.ini) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (existing) |raw| a.free(raw);
+    const updated = try ini_config.updateLanguageIni(a, existing orelse "", lang);
+    defer a.free(updated);
+    try u.write(ctx.ini, updated);
+    ctx.language_state.store(if (std.mem.eql(u8, lang, "zh")) 1 else 0, .release);
+    const wire = if (std.mem.eql(u8, lang, "zh")) "lang:zh\n" else "lang:en\n";
+    const tray_notified = if (controlBridgeAvailable(ctx)) sendFsaControl(ctx, wire) else false;
+    try send(stream, 200, .{
+        .language = lang,
+        .trayNotified = tray_notified,
+        .path = ctx.ini,
+    });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
@@ -1594,13 +1777,29 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const is_head = std.mem.eql(u8, method, "HEAD");
     if (is_get or is_head) {
         if (std.mem.eql(u8, path, "/ui-language.js")) {
-            const body = if (std.mem.eql(u8, ctx.language, "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";";
+            const body = if (std.mem.eql(u8, ctx.currentLanguage(), "zh")) "document.documentElement.lang=\"zh-CN\";" else "document.documentElement.lang=\"en\";";
             if (is_head) return backend.sendHead(stream, 200, "text/javascript; charset=utf-8", body.len);
             return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", body);
         }
         if (is_get) {
-            if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
+            if (std.mem.eql(u8, path, "/api/web/bootstrap")) {
+                const playback_path = iniPlayback(ctx) catch try u.join(&.{ ctx.home, "playback.json" });
+                defer a.free(playback_path);
+                const log_path = try logPathForIni(ctx.ini);
+                defer a.free(log_path);
+                return send(stream, 200, .{
+                    .token = ctx.token,
+                    .language = ctx.currentLanguage(),
+                    .control = controlBridgeAvailable(ctx),
+                    .pid = c.GetCurrentProcessId(),
+                    .ownerPid = ctx.owner,
+                    .elevated = false,
+                    .configs = .{ "playback", "backend" },
+                    .paths = .{ .settings = ctx.ini, .playback = playback_path, .log = log_path },
+                });
+            }
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
+            if (std.mem.eql(u8, path, "/api/web/rules")) return getRules(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
             if (std.mem.eql(u8, path, "/api/web/endpoints")) return endpoints(stream);
             if (std.mem.eql(u8, path, "/api/web/test-signal/status")) {
@@ -1630,19 +1829,34 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     }
     const preset_route = presets.parseRoute(path);
     const is_put_config = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/api/web/config/");
+    const is_put_rules = std.mem.eql(u8, method, "PUT") and std.mem.eql(u8, path, "/api/web/rules");
+    const is_post_language = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/language");
+    const is_session_start = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/start");
+    const is_session_stop = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/stop");
+    const is_session_restart = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/restart");
     const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
     const is_test_signal_start = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/start");
     const is_test_signal_stop = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/stop");
     const is_put_preset = std.mem.eql(u8, method, "PUT") and preset_route != null and preset_route.? == .item;
     const is_delete_preset = std.mem.eql(u8, method, "DELETE") and preset_route != null and preset_route.? == .item;
     const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
-    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    if (!is_put_config and !is_put_rules and !is_post_language and !is_session_start and !is_session_stop and !is_session_restart and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-    const allow_empty_body = is_delete_preset or is_test_signal_stop;
+    const allow_empty_body = is_delete_preset or is_test_signal_stop or is_session_start or is_session_stop or is_session_restart;
     if ((!allow_empty_body and size == 0) or size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     const body = try http_request.readBodyInto(&io, &buffer, head, size);
     if (is_apply_dsp) {
         try applyDsp(ctx, body, stream);
+    } else if (is_put_rules) {
+        try putRules(ctx, body, stream);
+    } else if (is_post_language) {
+        try postLanguage(ctx, body, stream);
+    } else if (is_session_start) {
+        try postSessionAction(ctx, "start", stream);
+    } else if (is_session_stop) {
+        try postSessionAction(ctx, "stop", stream);
+    } else if (is_session_restart) {
+        try postSessionAction(ctx, "restart", stream);
     } else if (is_test_signal_start) {
         try testSignalStart(ctx, body, stream);
     } else if (is_test_signal_stop) {
@@ -1704,8 +1918,8 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     std.crypto.random.bytes(&nonce);
     const token = std.fmt.bytesToHex(nonce, .lower);
     const requested_language = u.option(args, "--ui-language") orelse "en";
-    const language: []const u8 = if (std.mem.eql(u8, requested_language, "zh")) "zh" else "en";
-    const ctx = Context{ .root = root, .home = home, .ini = ini, .port = port, .token = &token, .owner = owner, .language = language, .isolated_preview = u.flag(args, "--isolated-preview") };
+    var language_state = std.atomic.Value(u8).init(if (std.mem.eql(u8, requested_language, "zh")) 1 else 0);
+    const ctx = Context{ .root = root, .home = home, .ini = ini, .port = port, .token = &token, .owner = owner, .language_state = &language_state, .isolated_preview = u.flag(args, "--isolated-preview") };
     try migratePlayback(ctx);
     const process = if (owner != 0) c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, owner) else null;
     if (owner != 0 and process == null) return error.OwnerUnavailable;

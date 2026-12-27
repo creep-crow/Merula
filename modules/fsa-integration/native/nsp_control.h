@@ -332,9 +332,13 @@ static int nsp_program(wchar_t *program) {
     if(_wcsicmp(scheduler,L"Zig"))return 0;
     GetPrivateProfileStringW(L"NSP",L"ControlExecutable",L"",program,MAX_PATH,ini);
     if(program[0])return !wcschr(program,L'"');
-    wcscpy(script,ini);
-    wchar_t *slash=wcsrchr(script,L'\\');if(!slash)slash=wcsrchr(script,L'/');
-    if(!slash)return 0;*slash=0;
+    if(root[0] && wcslen(root)<MAX_PATH) {
+        wcscpy(script,root);
+    } else {
+        wcscpy(script,ini);
+        wchar_t *slash=wcsrchr(script,L'\\');if(!slash)slash=wcsrchr(script,L'/');
+        if(!slash)return 0;*slash=0;
+    }
     wchar_t relative[2*MAX_PATH];
     swprintf(relative,2*MAX_PATH,L"%ls\\..\\nsp-product\\merula-scheduler.exe",script);
     DWORD length=GetFullPathNameW(relative,MAX_PATH,program,NULL);

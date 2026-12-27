@@ -13,6 +13,7 @@ const sections = {
   layout: 'config.group.speakerLayout',
   routing: 'config.group.routing',
   'advanced-audio': 'config.nav.advanced',
+  'auto-switch': 'config.nav.autoSwitch',
   developer: 'config.nav.developer',
   json: 'config.nav.json',
 };
