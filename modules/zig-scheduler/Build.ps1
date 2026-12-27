@@ -18,6 +18,8 @@ if(-not $TestOnly){
 if(-not $SkipTests){
  & $Zig test "$PSScriptRoot/stop_proof.zig" @flags "-femit-bin=$out/stop-proof-tests.exe"
  if($LASTEXITCODE){throw 'Unmarked startup stop-proof tests failed'}
+ & $Zig test "$PSScriptRoot/fault.zig" @flags "-femit-bin=$out/fault-tests.exe"
+ if($LASTEXITCODE){throw 'Zig structured fault taxonomy tests failed'}
  & $Zig test "$PSScriptRoot/host.zig" @flags "-femit-bin=$out/host-tests.exe"
  if($LASTEXITCODE){throw 'Zig telemetry lifecycle tests failed'}
  & $Zig test "$PSScriptRoot/routing.zig" -O ReleaseSafe

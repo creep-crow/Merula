@@ -118,6 +118,24 @@
     </section>
   </div>
   <section id="configEditor" class="config-editor" data-offline="true">
+    <section id="faultRecoveryBanner" class="fault-recovery-banner" role="alert" aria-live="assertive" aria-label="会话故障恢复" data-i18n-attr="aria-label:config.fault.bannerAria" hidden>
+      <div class="fault-recovery-body">
+        <svg class="fault-recovery-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+        <div class="fault-recovery-copy">
+          <h2 id="faultRecoveryTitle" class="fault-recovery-title"></h2>
+          <p id="faultRecoveryDetail" class="fault-recovery-detail"></p>
+          <p id="faultRecoveryFeedback" class="fault-recovery-feedback" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+      <div class="fault-recovery-actions">
+        <button type="button" id="faultRecoverBtn" class="btn-fault-recover" data-i18n="config.fault.stopRecover">停止并恢复</button>
+        <button type="button" id="faultOpenLogBtn" class="btn-fault-log" data-i18n="config.fault.openLog">打开日志</button>
+      </div>
+    </section>
     <form id="configForm" novalidate>
       <div id="fields"></div>
       <details id="fullJsonDetails" data-section="json" class="config-disclosure" hidden>

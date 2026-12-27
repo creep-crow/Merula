@@ -64,6 +64,13 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     out[n]=0;
     return 1;
 }
+static int nsp_extract_fault_category(const char *json,char *out,size_t out_cap) {
+    if(!out || out_cap<2)return 0;
+    out[0]=0;
+    const char *fault_obj=nsp_json_find_value(json,"fault");
+    if(!fault_obj || *fault_obj!='{')return 0;
+    return nsp_json_find_string(fault_obj,"category",out,out_cap);
+}
 static int nsp_json_find_u64(const char *json,const char *key,uint64_t *out) {
     if(!out)return 0;
     const char *p=nsp_json_find_value(json,key);
@@ -316,6 +323,13 @@ static LONG nsp_ui_locked;
 static LONG nsp_next_mode=-1;
 static HANDLE nsp_emergency_process;
 static HANDLE nsp_pending_control;
+static wchar_t nsp_fault_category[64];
+static void nsp_record_fault_category_ascii(const char *category) {
+    size_t i=0;
+    if(!category || !category[0]){nsp_fault_category[0]=0;return;}
+    for(;category[i] && i<63;i++)nsp_fault_category[i]=(wchar_t)(unsigned char)category[i];
+    nsp_fault_category[i]=0;
+}
 static void nsp_queue_request(LONG request) {
     LONG previous=InterlockedCompareExchange(&nsp_requested,0,0);
     while(previous<request){
@@ -550,6 +564,12 @@ static int nsp_status_http(void) {
                             ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
                             uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
                             result=nsp_map_status_response(body,body_len,seconds);
+                            if(result==NSP_UNKNOWN){
+                                char cat[64];
+                                if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
+                            } else if(result==NSP_RUNNING || result==NSP_STOPPED){
+                                nsp_fault_category[0]=0;
+                            }
                         }
                     }
                     free(response);
@@ -600,6 +620,11 @@ static int nsp_control_process(const wchar_t *action) {
     FILETIME ft;GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
     ULONGLONG seconds=now.QuadPart/10000000ULL-11644473600ULL;
     if(seconds<checked || seconds-checked>5 || disk!=(int)code)return 20;
+    if(code==20){
+        GetPrivateProfileStringW(L"NSP",L"FaultCategory",L"",nsp_fault_category,64,marker);
+    } else if(code==0 || code==10){
+        nsp_fault_category[0]=0;
+    }
     if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic Merula %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
     return (int)code;
 }

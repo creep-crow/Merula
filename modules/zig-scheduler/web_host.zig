@@ -6,6 +6,7 @@ const Document = @import("config_document.zig");
 const config_file = @import("config_file.zig");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
+const fault_mod = @import("fault.zig");
 const playback = @import("desktop_playback.zig");
 const presets = @import("presets.zig");
 const http_request = @import("http_request.zig");
@@ -1386,7 +1387,166 @@ fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     }
     return null;
 }
+fn isPathWithinHome(alloc: std.mem.Allocator, home: []const u8, candidate: []const u8) bool {
+    if (home.len == 0 or candidate.len == 0) return false;
+    const norm_home = std.fs.path.resolve(alloc, &.{home}) catch return false;
+    const norm_cand = std.fs.path.resolve(alloc, &.{candidate}) catch return false;
+    if (norm_cand.len < norm_home.len) return false;
+    if (!std.ascii.startsWithIgnoreCase(norm_cand, norm_home)) return false;
+    if (norm_cand.len == norm_home.len) return true;
+    const sep = norm_cand[norm_home.len];
+    return sep == '\\' or sep == '/';
+}
+
+fn resolveBootstrapFault(alloc: std.mem.Allocator, ctx: Context) ?fault_mod.Fault {
+    const session_path = std.fs.path.resolve(alloc, &.{ ctx.home, "session.json" }) catch return null;
+    if (!u.exists(session_path)) return null;
+    var parsed = u.load(session_path) catch return null;
+    defer parsed.deinit();
+    const state = u.string(u.field(parsed.value, "state")) catch "";
+    if (!std.mem.eql(u8, state, "faulted") and !std.mem.eql(u8, state, "recovery-required")) return null;
+    const output_dir = u.string(u.field(parsed.value, "outputDirectory")) catch null;
+    if (fault_mod.fromJsonValue(alloc, parsed.value, "session", session_path) catch null) |found| return found;
+    return fault_mod.readSessionFault(alloc, ctx.home, output_dir) catch null;
+}
+
+fn resolveStatusFault(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value) ?fault_mod.Fault {
+    if (observed) |value| {
+        const state = u.string(u.field(value, "sessionState")) catch "";
+        const is_faulted = std.mem.eql(u8, state, "faulted") or std.mem.eql(u8, state, "recovery-required");
+        const session_val = u.field(value, "session");
+        const output_dir: ?[]const u8 = u.string(u.field(session_val, "outputDirectory")) catch null;
+        const default_log = if (output_dir) |dir|
+            (std.fmt.allocPrint(alloc, "{s}.log", .{dir}) catch "")
+        else
+            (std.fs.path.resolve(alloc, &.{ ctx.home, "last-error.json" }) catch "");
+        if (u.field(value, "fault") == .object) {
+            if (fault_mod.fromJsonValue(alloc, value, "status", default_log) catch null) |parsed| return parsed;
+        }
+        if (is_faulted) {
+            if (fault_mod.readSessionFault(alloc, ctx.home, output_dir) catch null) |from_files| return from_files;
+            const err_text = u.string(u.field(value, "error")) catch "";
+            const fallback_code = if (std.mem.eql(u8, state, "recovery-required")) "RecoveryRequired" else if (err_text.len > 0) err_text else "SessionFaulted";
+            return fault_mod.classifyError(fallback_code, "status", default_log, std.time.timestamp()).clone(alloc) catch null;
+        }
+        return null;
+    }
+    return resolveBootstrapFault(alloc, ctx);
+}
+
+fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, active_fault: ?fault_mod.Fault) ?[]const u8 {
+    if (active_fault) |info| {
+        if (info.logPath.len > 0 and isPathWithinHome(alloc, ctx.home, info.logPath) and u.exists(info.logPath)) {
+            return alloc.dupe(u8, info.logPath) catch null;
+        }
+    }
+    if (observed) |value| {
+        const output_dir = u.string(u.field(u.field(value, "session"), "outputDirectory")) catch "";
+        if (output_dir.len > 0) {
+            const session_log = std.fmt.allocPrint(alloc, "{s}.log", .{output_dir}) catch "";
+            if (session_log.len > 0 and isPathWithinHome(alloc, ctx.home, session_log) and u.exists(session_log)) {
+                return session_log;
+            }
+        }
+    }
+    const last_error = std.fs.path.resolve(alloc, &.{ ctx.home, "last-error.json" }) catch "";
+    if (last_error.len > 0 and u.exists(last_error)) return last_error;
+    const backend_log = std.fs.path.resolve(alloc, &.{ ctx.home, "backend.log" }) catch "";
+    if (backend_log.len > 0 and u.exists(backend_log)) return backend_log;
+    return null;
+}
+
+fn launchLogViewer(path: []const u8) !void {
+    const command = try u.quote(&.{ "notepad.exe", path });
+    defer a.free(command);
+    const wide_cmd = try u.wide(command);
+    defer a.free(wide_cmd);
+    var startup = std.mem.zeroes(u.c.STARTUPINFOW);
+    startup.cb = @sizeOf(u.c.STARTUPINFOW);
+    var info = std.mem.zeroes(u.c.PROCESS_INFORMATION);
+    if (u.c.CreateProcessW(null, wide_cmd.ptr, null, null, 0, 0, null, null, &startup, &info) == 0) {
+        return error.LogViewerLaunchFailed;
+    }
+    _ = u.c.CloseHandle(info.hThread);
+    _ = u.c.CloseHandle(info.hProcess);
+}
+
+fn sessionRecover(ctx: Context, stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const reply = backend.request(ctx.home, "status", struct {}{}) catch {
+        return send(stream, 503, .{ .@"error" = "BackendUnavailable", .recovered = false });
+    };
+    defer a.free(reply);
+    var observed = u.parse(reply) catch {
+        return send(stream, 502, .{ .@"error" = "BackendStatusInvalid", .recovered = false });
+    };
+    defer observed.deinit();
+    const state = u.string(u.field(observed.value, "sessionState")) catch "";
+    if (std.mem.eql(u8, state, "stopped") or std.mem.eql(u8, state, "idle")) {
+        return send(stream, 200, .{ .recovered = true, .alreadyClean = true, .sessionState = state });
+    }
+    if (!std.mem.eql(u8, state, "faulted") and !std.mem.eql(u8, state, "recovery-required")) {
+        return send(stream, 409, .{ .@"error" = "SessionNotFaulted", .recovered = false, .sessionState = state });
+    }
+    const session_val = u.field(observed.value, "session");
+    const owner_pid = u.number(u.field(session_val, "ownerPid")) catch 0;
+    const session_id = u.string(u.field(session_val, "id")) catch "";
+    const orch_pid = u.number(u.field(session_val, "orchestratorPid")) catch 0;
+    if (orch_pid != 0) {
+        const stop_reply = if (owner_pid != 0 and session_id.len > 0)
+            backend.request(ctx.home, "stop-session", .{ .ownerPid = owner_pid, .sessionId = session_id }) catch null
+        else
+            backend.request(ctx.home, "stop-session", struct {}{}) catch null;
+        if (stop_reply) |bytes| a.free(bytes);
+    }
+    const recover_reply = if (owner_pid != 0 and session_id.len > 0)
+        backend.request(ctx.home, "recover", .{ .ownerPid = owner_pid, .sessionId = session_id }) catch |err| {
+            const active_fault = resolveStatusFault(alloc, ctx, observed.value);
+            return send(stream, 409, .{ .@"error" = @errorName(err), .recovered = false, .sessionState = state, .fault = active_fault });
+        }
+    else
+        backend.request(ctx.home, "recover", struct {}{}) catch |err| {
+            const active_fault = resolveStatusFault(alloc, ctx, observed.value);
+            return send(stream, 409, .{ .@"error" = @errorName(err), .recovered = false, .sessionState = state, .fault = active_fault });
+        };
+    defer a.free(recover_reply);
+    var updated = u.parse(recover_reply) catch {
+        return send(stream, 200, .{ .recovered = true, .sessionState = "stopped" });
+    };
+    defer updated.deinit();
+    const next_state = u.string(u.field(updated.value, "sessionState")) catch "stopped";
+    const next_fault = resolveStatusFault(alloc, ctx, updated.value);
+    const clean = std.mem.eql(u8, next_state, "stopped") or std.mem.eql(u8, next_state, "idle");
+    try send(stream, if (clean) 200 else 409, .{ .recovered = clean, .sessionState = next_state, .fault = next_fault });
+}
+
+fn sessionOpenLog(ctx: Context, stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const reply = backend.request(ctx.home, "status", struct {}{}) catch null;
+    defer if (reply) |bytes| a.free(bytes);
+    var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
+    defer if (observed) |*value| value.deinit();
+    const obs_val: ?u.Value = if (observed) |value| value.value else null;
+    const active_fault = resolveStatusFault(alloc, ctx, obs_val);
+    const log_path = resolveLogPath(alloc, ctx, obs_val, active_fault) orelse {
+        return send(stream, 404, .{ .@"error" = "LogFileNotFound", .opened = false });
+    };
+    if (!ctx.isolated_preview) {
+        launchLogViewer(log_path) catch {
+            return send(stream, 500, .{ .@"error" = "LogViewerLaunchFailed", .opened = false, .path = log_path });
+        };
+    }
+    try send(stream, 200, .{ .opened = true, .path = log_path });
+}
+
 fn status(ctx: Context, stream: std.net.Stream) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
     const observed_snapshot = fsaSnapshot(ctx);
     const known = observed_snapshot != null;
     const snapshot = observed_snapshot orelse std.mem.zeroes(c.FSA_WebSnapshot);
@@ -1398,14 +1558,17 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
-    const session_active = if (observed) |value| blk: {
-        const state = u.string(u.field(value.value, "sessionState")) catch "";
-        break :blk std.mem.eql(u8, state, "running") or std.mem.eql(u8, state, "starting");
-    } else false;
+    const obs_val: ?u.Value = if (observed) |value| value.value else null;
+    const session_state = if (obs_val) |value| (u.string(u.field(value, "sessionState")) catch "") else "";
+    const session_active = std.mem.eql(u8, session_state, "running") or std.mem.eql(u8, session_state, "starting");
     const active_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "activeConfigurationRevision")) catch null else null;
     const pending_revision: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "pendingConfigurationRevision")) catch null else null;
     const dsp_reload_error: ?[]const u8 = if (session_active) u.string(u.field(u.field(observed.?.value, "session"), "dspReloadError")) catch null else null;
-    try send(stream, 200, .{ .control = false, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision, .pendingConfigurationRevision = pending_revision, .dspReloadError = dsp_reload_error });
+    const active_fault = resolveStatusFault(alloc, ctx, obs_val);
+    const log_path = resolveLogPath(alloc, ctx, obs_val, active_fault);
+    const is_faulted = std.mem.eql(u8, session_state, "faulted") or std.mem.eql(u8, session_state, "recovery-required") or active_fault != null;
+    const can_recover = obs_val != null and (std.mem.eql(u8, session_state, "faulted") or std.mem.eql(u8, session_state, "recovery-required"));
+    try send(stream, 200, .{ .control = false, .fault = active_fault, .recovery = .{ .available = is_faulted, .canRecover = can_recover, .canOpenLog = log_path != null }, .fsa = .{ .known = known, .stale = !known or c.GetTickCount64() -| snapshot.observedMs > 10000, .pid = snapshot.pid, .mode = snapshot.mode, .availableModes = snapshot.available, .locked = snapshot.locked != 0, .starting = snapshot.starting != 0, .nspCode = snapshot.nspCode, .endpoint = endpoint, .message = message }, .backend = if (observed) |value| value.value else @as(u.Value, .null), .activeConfigurationRevision = active_revision, .pendingConfigurationRevision = pending_revision, .dspReloadError = dsp_reload_error });
 }
 fn drivers(stream: std.net.Stream) !void {
     var result = std.ArrayList(struct { name: []const u8, driver: []const u8 }).init(a);
@@ -1599,7 +1762,12 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
             return backend.sendResponse(stream, 200, "text/javascript; charset=utf-8", body);
         }
         if (is_get) {
-            if (std.mem.eql(u8, path, "/api/web/bootstrap")) return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
+            if (std.mem.eql(u8, path, "/api/web/bootstrap")) {
+                var boot_arena = std.heap.ArenaAllocator.init(a);
+                defer boot_arena.deinit();
+                const boot_fault = resolveBootstrapFault(boot_arena.allocator(), ctx);
+                return send(stream, 200, .{ .token = ctx.token, .language = ctx.language, .control = false, .recoveryControl = true, .fault = boot_fault, .pid = c.GetCurrentProcessId(), .ownerPid = ctx.owner, .elevated = false, .configs = .{ "playback", "backend" } });
+            }
             if (std.mem.eql(u8, path, "/api/web/status")) return status(ctx, stream);
             if (std.mem.eql(u8, path, "/api/web/drivers")) return drivers(stream);
             if (std.mem.eql(u8, path, "/api/web/endpoints")) return endpoints(stream);
@@ -1633,12 +1801,14 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     const is_apply_dsp = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/dsp/apply");
     const is_test_signal_start = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/start");
     const is_test_signal_stop = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/test-signal/stop");
+    const is_session_recover = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/recover");
+    const is_session_open_log = std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/web/session/open-log");
     const is_put_preset = std.mem.eql(u8, method, "PUT") and preset_route != null and preset_route.? == .item;
     const is_delete_preset = std.mem.eql(u8, method, "DELETE") and preset_route != null and preset_route.? == .item;
     const is_activate_preset = std.mem.eql(u8, method, "POST") and preset_route != null and preset_route.? == .activate;
-    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
+    if (!is_put_config and !is_apply_dsp and !is_test_signal_start and !is_test_signal_stop and !is_session_recover and !is_session_open_log and !is_put_preset and !is_delete_preset and !is_activate_preset) return send(stream, 405, .{ .@"error" = "ControlNotExposed" });
     if (!authorized or !json_type) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
-    const allow_empty_body = is_delete_preset or is_test_signal_stop;
+    const allow_empty_body = is_delete_preset or is_test_signal_stop or is_session_recover or is_session_open_log;
     if ((!allow_empty_body and size == 0) or size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
     const body = try http_request.readBodyInto(&io, &buffer, head, size);
     if (is_apply_dsp) {
@@ -1647,6 +1817,10 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         try testSignalStart(ctx, body, stream);
     } else if (is_test_signal_stop) {
         try testSignalStop(ctx, stream);
+    } else if (is_session_recover) {
+        try sessionRecover(ctx, stream);
+    } else if (is_session_open_log) {
+        try sessionOpenLog(ctx, stream);
     } else if (is_put_preset) {
         try putPreset(ctx, preset_route.?.item, body, stream);
     } else if (is_delete_preset) {
