@@ -186,6 +186,60 @@ class Transactions(unittest.TestCase):
             edid.mutate(self.path)
         self.assertEqual(self.reg.events, [])
 
+    def test_plan_and_mutate_skip_endpoint_binding_with_valid_binding(self):
+        resolved = dict(
+            endpoint=self.endpoint,
+            monitor=self.monitor,
+            container="fixture",
+            adapter="PCI\\TEST\\GPU",
+        )
+        self.path = self.folder / "plan" / "edid-plan.json"
+        planned = edid.plan(
+            self.endpoint, self.monitor, self.path.parent, binding=resolved
+        )
+        self.binding.assert_not_called()
+        self.assertEqual(planned["binding"], resolved)
+
+        applied = edid.mutate(self.path, binding=resolved)
+        self.binding.assert_not_called()
+        self.assertEqual(applied["state"], "applied")
+        self.assertEqual(self.values["1"], (bytes.fromhex(planned["newBlock"]), 3))
+
+    def test_plan_and_mutate_reject_invalid_preverified_binding(self):
+        self.path = self.folder / "plan" / "edid-plan.json"
+        for bad in (
+            dict(endpoint="other-endpoint", monitor=self.monitor, container="fixture"),
+            dict(
+                endpoint=self.endpoint, monitor="OTHER\\instance", container="fixture"
+            ),
+            dict(monitor=self.monitor, container="fixture"),
+            "not-a-dict",
+        ):
+            with self.assertRaisesRegex(ValueError, "binding mismatch"):
+                edid.plan(self.endpoint, self.monitor, self.path.parent, binding=bad)
+        self.binding.assert_not_called()
+        self.assertEqual(self.reg.events, [])
+
+        resolved = dict(
+            endpoint=self.endpoint,
+            monitor=self.monitor,
+            container="fixture",
+            adapter="PCI\\TEST\\GPU",
+        )
+        edid.plan(self.endpoint, self.monitor, self.path.parent, binding=resolved)
+        with self.assertRaisesRegex(ValueError, "binding mismatch"):
+            edid.mutate(
+                self.path,
+                binding=dict(resolved, endpoint="other-endpoint"),
+            )
+        with self.assertRaisesRegex(ValueError, "binding changed"):
+            edid.mutate(
+                self.path,
+                binding=dict(resolved, container="changed"),
+            )
+        self.binding.assert_not_called()
+        self.assertEqual(self.reg.events, [])
+
     def test_apply_and_restore_without_previous_override(self):
         r = self.plan()
         edid.mutate(self.path)
