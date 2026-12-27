@@ -5,52 +5,27 @@ import ctypes as C
 import hashlib
 import json
 import math
-import os
-from pathlib import Path
 import struct
-import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).absolute().parents[2]
+from _test_harness import (
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    build_croksor,
+    load_croksor_library,
+)
+
 sys.path.insert(0, str(ROOT / "work/consumer-deps"))
 import numpy as np  # noqa: E402
 
 OUT = ROOT / "build/dev16-n09-radius"
 RUN = OUT / "runs" / str(time.time_ns())
 RUN.mkdir(parents=True)
-subprocess.run(
-    [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(ROOT / "modules/croksor/Build.ps1"),
-        "-TargetDirectory",
-        "build/dev16-n09-radius",
-    ],
-    cwd=ROOT,
-    check=True,
-    timeout=120,
-    creationflags=subprocess.CREATE_NO_WINDOW,
-)
-llvm = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-search = os.add_dll_directory(str(llvm))
+build_croksor("build/dev16-n09-radius", root=ROOT, timeout=120)
+search = add_llvm_dll_directory(root=ROOT)
 dll = OUT / "release/nsp_croksor.dll"
-lib = C.CDLL(str(dll))
-lib.nsp_packet_create.argtypes = [C.c_uint32] * 5 + [C.c_double]
-lib.nsp_packet_create.restype = C.c_void_p
-lib.nsp_packet_render.argtypes = [
-    C.c_void_p,
-    C.c_uint64,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_size_t,
-    C.POINTER(C.c_float),
-    C.c_size_t,
-]
-lib.nsp_packet_destroy.argtypes = [C.c_void_p]
+lib = load_croksor_library(dll, bind_pipeline=False, require_packet=True)
 labels = ["L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs", "Ltf", "Rtf", "Ltr", "Rtr"]
 rows = []
 samples = {}

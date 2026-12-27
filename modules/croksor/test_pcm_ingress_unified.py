@@ -22,8 +22,12 @@ import tempfile
 import time
 import unittest
 
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import REPO_ROOT, load_croksor_library  # noqa: E402
+
 INGRESS_DLL = REPO_ROOT / "build/pcm-capture-v1/NSP.PcmIngress.dll"
 CROKSOR_DLL = REPO_ROOT / "build/nsp-product/runtime/release/nsp_croksor.dll"
 
@@ -176,38 +180,7 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
         kernel32.GetProcAddress.restype = ctypes.c_void_p
 
         ingress_lib = ctypes.CDLL(str(INGRESS_DLL))
-        croksor_lib = ctypes.CDLL(str(CROKSOR_DLL))
-
-        croksor_lib.nsp_pipeline_create_unified_v3.argtypes = [
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_double,
-            ctypes.c_char_p,
-            ctypes.c_char_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_double,
-            ctypes.c_double,
-            ctypes.c_uint32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-        ]
-        croksor_lib.nsp_pipeline_create_unified_v3.restype = ctypes.c_void_p
-        croksor_lib.nsp_pipeline_input.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        croksor_lib.nsp_pipeline_input.restype = ctypes.c_void_p
-        croksor_lib.nsp_pipeline_unified_stats.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-        ]
-        croksor_lib.nsp_pipeline_unified_stats.restype = ctypes.c_size_t
-        croksor_lib.nsp_pipeline_finish.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-        ]
-        croksor_lib.nsp_pipeline_finish.restype = ctypes.c_size_t
-        croksor_lib.nsp_pipeline_destroy.argtypes = [ctypes.c_void_p]
+        croksor_lib = load_croksor_library(CROKSOR_DLL, bind_packet=False)
 
         open_ingress = (
             ingress_lib.nsp_pcm_ingress_open_binaural_leased

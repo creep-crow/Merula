@@ -7,36 +7,11 @@ All sample analysis and lifecycle/event aggregation live in the service process.
 from collections import OrderedDict
 import math
 import struct
-from engine import Engine, HEADER, UPMIX_METERS, meter, cov, contract
+from engine import Engine, HEADER, UPMIX_METERS, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
 OBJECT_TYPES = frozenset((1, *contract.INPUT_BED_TYPES))
-
-
-def spatial(raw):
-    if raw is None:
-        return dict(
-            position=None,
-            positionValid=False,
-            coordinateSystem="listener-relative-x-right-y-up-z-back",
-            provenance="raw",
-            units="source-unverified",
-            rendererPosition=None,
-            rendererTransform="normalize-x-negz-y",
-        )
-    x, y, z = raw
-    r = math.sqrt(x * x + y * y + z * z)
-    s = 1 / r if r else 1
-    return dict(
-        position=[x, y, z],
-        positionValid=True,
-        coordinateSystem="listener-relative-x-right-y-up-z-back",
-        provenance="raw",
-        units="source-unverified",
-        rendererPosition=[x * s, -z * s, y * s],
-        rendererTransform="normalize-x-negz-y",
-    )
 
 
 class SoundscapeEngine(Engine):
@@ -332,7 +307,7 @@ class SoundscapeEngine(Engine):
                         slot=slot,
                         generation=gen,
                     )
-                    position = spatial((x, y, z) if valid else None)
+                    position = contract.build_spatial([x, y, z] if valid else None)
                     source = base + (seq + 1 - origin) * 10000
                     for kind in (
                         ("onset", "ended")
@@ -387,8 +362,8 @@ class SoundscapeEngine(Engine):
                         sourceIdent=ident,
                         kind="dynamic" if typ == 1 else "static",
                         staticType=None if typ == 1 else typ,
-                        spatial=spatial((x, y, z) if valid else None),
-                        meter=meter(t_n, t_energy, t_peak),
+                        spatial=contract.build_spatial([x, y, z] if valid else None),
+                        meter=contract.build_meter(t_n, t_energy, t_peak),
                         activeDurationUs=(last_seq - created + 1) * 10000,
                         applicationName=None,
                         sourceCategory=None,
@@ -396,7 +371,7 @@ class SoundscapeEngine(Engine):
                 )
         tap = dict(
             quality="live" if complete else "gap" if frames else "disconnected",
-            coverage=cov(n, expected),
+            coverage=contract.build_coverage(n, expected),
             droppedBlocks=(expected - n) // 480,
             snapshotComplete=complete,
             gainMode=mode,

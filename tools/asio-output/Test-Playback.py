@@ -1,15 +1,22 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """N07: actual OLR -> public output -> owner worker -> fake callback recording."""
 
-import json
-import os
-from pathlib import Path
-import subprocess
-import time
 import argparse
-import shutil
+import json
+from pathlib import Path
+import time
 
-ROOT = Path(__file__).absolute().parents[2]
+from _asio_harness import (
+    REPO_ROOT as ROOT,
+    build_asio_clang_command,
+    build_croksor,
+    build_zig_env,
+    copy_llvm_runtime_dlls,
+    resolve_llvm_bin,
+    resolve_zig,
+    run_logged,
+)
+
 parser = argparse.ArgumentParser()
 parser.add_argument(
     "--bridge",
@@ -19,32 +26,15 @@ parser.add_argument(
 parser.add_argument("--output", type=Path, default=ROOT / "build/dev16-n07-playback")
 args = parser.parse_args()
 OUT = args.output.resolve()
-LLVM = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-ZIG = ROOT / "work/zig-bootstrap/zig-windows-x86_64-0.13.0/zig.exe"
+LLVM = resolve_llvm_bin(ROOT, tools=("clang++.exe",))
+ZIG = resolve_zig(ROOT)
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "checks.json").unlink(missing_ok=True)
-env = dict(
-    os.environ,
-    PATH=str(LLVM) + os.pathsep + os.environ["PATH"],
-    ZIG_GLOBAL_CACHE_DIR=str(OUT / "global"),
-    ZIG_LOCAL_CACHE_DIR=str(OUT / "cache"),
-)
+env = build_zig_env(OUT / "global", OUT / "cache", llvm_bin=LLVM)
 
 
 def run(args):
-    r = subprocess.run(
-        list(map(str, args)),
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        timeout=90,
-    )
-    print(r.stdout + r.stderr, end="", flush=True)
-    with (OUT / "test.log").open("a", encoding="utf-8") as log:
-        log.write(r.stdout + r.stderr)
-    r.check_returncode()
+    run_logged(args, cwd=ROOT, env=env, log_file=OUT / "test.log")
 
 
 bridge = (
@@ -53,59 +43,24 @@ bridge = (
     else ROOT / "build/dev16-n07-roar/release/nsp_croksor.dll"
 )
 if not args.bridge:
-    run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            ROOT / "modules/croksor/Build.ps1",
-            "-TargetDirectory",
-            "build/dev16-n07-roar",
-        ]
-    )
+    build_croksor("build/dev16-n07-roar", root=ROOT, runner=run)
 if not bridge.is_file():
     raise FileNotFoundError(bridge)
 dll = OUT / "NSP.AsioOutput.Fake.dll"
 run(
-    [
+    build_asio_clang_command(
         LLVM / "clang++.exe",
-        "-std=c++20",
-        "-O2",
-        "-DUNICODE",
-        "-D_UNICODE",
-        "-DNOMINMAX",
-        "-DSPATIAL_AUDIO_ASIO_TESTING",
-        '-DSPATIALASIO_VERSION="n07-playback-test"',
-        "-DNSP_ASIO_BUILD",
-        "-shared",
-        "-Imodules/audio-backends/src",
-        "-Imodules/audio-backends/tests",
-        "-Imodules/audio-backends/third_party/asio/common",
-        *[
-            ROOT / "modules/audio-backends" / p
-            for p in [
-                "tests/asio_playback_fixture.cpp",
-                "src/asio_output_c.cpp",
-                "src/asio_backend.cpp",
-                "src/asio_format.cpp",
-                "src/diagnostics.cpp",
-                "src/sinc_resampler.cpp",
-            ]
-        ],
-        "-lole32",
-        "-ladvapi32",
-        "-luser32",
-        "-luuid",
-        "-lavrt",
-        "-lwinmm",
-        "-o",
-        dll,
-    ]
+        version="n07-playback-test",
+        output=dll,
+        sources=[ROOT / "modules/audio-backends/tests/asio_playback_fixture.cpp"],
+        include_c_api=True,
+        testing=True,
+        shared=True,
+        include_tests=True,
+        root=ROOT,
+    )
 )
-for runtime in ("libc++.dll", "libunwind.dll"):
-    shutil.copyfile(LLVM / runtime, OUT / runtime)
+copy_llvm_runtime_dlls(LLVM, OUT)
 flags = [
     "-target",
     "x86_64-windows-gnu",
