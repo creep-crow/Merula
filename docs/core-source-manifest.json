@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "8fca463a36aaad84e1d483e09801ebf1cdf1420bcfb4d7a6f92bd21d7eec95f9",
+      "sha256": "032f5433bdf83716265f47c1e69ef66d42c87c72e6898055c7bd63423c367344",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 18339,
-      "sha256": "23e210f1376d986d7889b980097bbfe91dcbf9ed4c013860666374976023fecb"
+      "bytes": 18688,
+      "sha256": "57fd688e34aee972841e2e1a45293d31ddce093a94bdacf1c477173bc7017f17"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "b2d403bdcda755acfb5adf6e9d68a3dabc6d8ef157e53c7c19b537e28758a168",
+      "sha256": "06252aa92d0552d9ef74bcfcc80bbc95271d99462509d4c1271115901aa340f8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "a8ffd93234a8f9e81d1bb1ada12037dd859227504c34af6c3d9c38539605f2d7",
+      "sha256": "746e8efbdb1e478c68adbf4290f145eb3439709ce3dfc7fc51efb15cbf3d0d45",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1237,6 +1237,12 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/croksor/examples/dsp_fixture.rs",
+      "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
+      "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
+      "sha256": "25a012d0721eb0aac1950c5099ef9db84967c9bdc9fb09f93c5743dadd33fc7d"
+    },
+    {
       "path": "modules/croksor/patches/README.md",
       "sha256": "08f89361e9b13204d13ebacbbf3b5c86693473a16b8b4824b06bf6174d78c6ef",
       "origin": "public-maintained",
@@ -1477,18 +1483,6 @@
     {
       "path": "modules/croksor/test_pcm_ingress_unified.py",
       "sha256": "5d26f3cbfb0c560ee8f39a72bc58ac64c6859f504b7543c1a9280d1de9d5abb1"
-    },
-    {
-      "path": "modules/croksor/tests/aoip_pool_native.rs",
-      "sourcePath": "modules/croksor/tests/aoip_pool_native.rs",
-      "sourceSha256": "5acd7235410550928309ed1e483c4112e37305123b040506d6cba71c47aba15b",
-      "sha256": "d4f6e8bb0d63e578f4500f0bba6fff1c11755b8a853bd8b34c5e360f9943a62f"
-    },
-    {
-      "path": "modules/croksor/tests/dsp_fixture.rs",
-      "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
-      "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
-      "sha256": "25a012d0721eb0aac1950c5099ef9db84967c9bdc9fb09f93c5743dadd33fc7d"
     },
     {
       "path": "modules/croksor/tests/olr_prepared_elements.rs",
@@ -6194,13 +6188,13 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "33ae652f93f34f64eb0a616b6fb1bebc04106b54b586b1e932bb89fa0a9e196e",
+      "sha256": "2652367729ac1107664e7369476c9f5c1252ffb53963ea298738cfcadfacaae0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "9bc1c86dda4c985ff106a0b1b349259a67af350d7bb95d58f84fcc4b36aaa3ec",
+      "sha256": "c4771b98498bfe428a0c3a7bfc4413600801382f857572224aa280d27f231bbb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 16346
@@ -6213,7 +6207,7 @@
     },
     {
       "path": "tools/ci/Test-PrepareWindows.ps1",
-      "sha256": "7b3b411cfacaee70d1e1d21496c569695b7bbe3678ddda9000934773f712053c",
+      "sha256": "9cc215b49cfd547e52ef0b34e29cb39558a65655ea9f31bd7f3fe6d55e623504",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
