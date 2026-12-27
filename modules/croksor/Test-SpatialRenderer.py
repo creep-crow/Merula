@@ -11,19 +11,24 @@ import struct
 import subprocess
 import time
 
+from _test_harness import (
+    CALLBACK,
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    build_croksor,
+    build_zig_env,
+    load_croksor_library,
+    resolve_llvm_bin,
+    resolve_zig,
+)
+
 BASELINE = "b6d5858b682a88cdceb05b35a640722ea2bc02f3"
-ROOT = Path(__file__).absolute().parents[2]
 OUT = ROOT / "build/dev16-n10-renderer"
 RUN = OUT / "runs" / str(time.time_ns())
 RUN.mkdir(parents=True)
-LLVM = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-ZIG = ROOT / "work/zig-bootstrap/zig-windows-x86_64-0.13.0/zig.exe"
-env = dict(
-    os.environ,
-    PATH=str(LLVM) + os.pathsep + os.environ["PATH"],
-    ZIG_GLOBAL_CACHE_DIR=str(OUT / "global"),
-    ZIG_LOCAL_CACHE_DIR=str(OUT / "cache"),
-)
+LLVM = resolve_llvm_bin(ROOT, tools=("clang++.exe",))
+ZIG = resolve_zig(ROOT)
+env = build_zig_env(OUT / "global", OUT / "cache", llvm_bin=LLVM)
 
 
 def run(args):
@@ -44,18 +49,7 @@ def run(args):
     r.check_returncode()
 
 
-run(
-    [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        ROOT / "modules/croksor/Build.ps1",
-        "-TargetDirectory",
-        "build/dev16-n10-renderer",
-    ]
-)
+build_croksor("build/dev16-n10-renderer", root=ROOT, runner=run)
 flags = [
     "-std=c++20",
     "-O2",
@@ -122,7 +116,7 @@ run(
         baseline,
     ]
 )
-search = os.add_dll_directory(str(LLVM))
+search = add_llvm_dll_directory(LLVM)
 os.environ["NSP_RENDER_MMCSS"] = "1"
 
 
@@ -145,28 +139,7 @@ def load(path):
 
 original = load(baseline)
 extracted = load(dll)
-bridge = C.CDLL(str(OUT / "release/nsp_croksor.dll"))
-bridge.nsp_pipeline_create_spatial.argtypes = [
-    C.c_uint32,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_char_p,
-]
-bridge.nsp_pipeline_create_spatial.restype = C.c_void_p
-bridge.nsp_pipeline_submit.argtypes = [
-    C.c_void_p,
-    C.c_uint64,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_size_t,
-]
-bridge.nsp_pipeline_finish.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-bridge.nsp_pipeline_finish.restype = C.c_size_t
-bridge.nsp_pipeline_destroy.argtypes = [C.c_void_p]
-CALLBACK = C.CFUNCTYPE(
-    C.c_int, C.c_void_p, C.c_uint64, C.POINTER(C.c_float), C.c_uint32, C.c_uint32
-)
-bridge.nsp_pipeline_set_output_sink.argtypes = [C.c_void_p, CALLBACK, C.c_void_p]
+bridge = load_croksor_library(OUT / "release/nsp_croksor.dll", bind_packet=False)
 
 
 def prop(ident, typ=1, flags=7, xyz=(0.3, 0.6, -0.8), gain=0.5, n=480):
