@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 16453,
-      "sha256": "689fc19f4d8c42ccc812fec1939cb608cf1fb6946e42de8e44f55fc1f9644807"
+      "sha256": "6d7ebb732483e27b07ab2ff6feaf30a0ec347a07ab1519f155dc34ed3d50aabb"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "41cb1af85802df61900b47e293ed53dab5c119cab25fe16b7ab2c504eb845368",
+      "sha256": "e8e71e6add6fe45ae4c76d41e147130153538a8a335542e7976309c821c4fb44",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6190,7 +6190,7 @@
       "sourcePath": "tools/ci/Lint-Windows.ps1",
       "origin": "public-maintained",
       "bytes": 5451,
-      "sha256": "8ed7efcf51270b6f186b8e179689813c4379bf0d32ac334a7eada5e9acf1eab3"
+      "sha256": "a69f91522ce455e27711584c35599978a8a68bbfa01bb29f3f68948bd500fe94"
     },
     {
       "path": "tools/ci/Package-Release.py",
