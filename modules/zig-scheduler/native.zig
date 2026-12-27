@@ -358,10 +358,7 @@ pub const Pipeline = struct {
         return initBackend(dll, path, capacity, scaled, reference, null);
     }
     pub fn initBackend(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8) !Pipeline {
-        return initLayout(dll, path, capacity, scaled, reference, lira_dll, 714);
-    }
-    pub fn initLayout(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32) !Pipeline {
-        return initOptions(dll, path, capacity, scaled, reference, lira_dll, code, null, null);
+        return initOptions(dll, path, capacity, scaled, reference, lira_dll, 714, null, null);
     }
     pub fn initLive(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: bool) !Pipeline {
         return initOptions(dll, path, capacity, scaled, reference, lira_dll, code, record, null);
@@ -372,11 +369,6 @@ pub const Pipeline = struct {
     pub fn initBinaural(dll: []const u8, path: []const u8, capacity: u32, config: @import("desktop_playback.zig").Config, record: bool) !Pipeline {
         const unified = std.mem.eql(u8, config.sourcePolicy, "unified");
         return initOptionsBass(dll, path, capacity, false, 1, null, 714, record, null, null, unified, config.wasapiUpmix, config.unifiedSlotProfile, config.binaural orelse binaural.Settings{});
-    }
-    pub fn updateBinauralConfig(self: *Pipeline, params: binaural.Settings) !void {
-        const apply = try u.symbol(*const fn (?*anyopaque, *const binaural.Native) callconv(.C) c_int, &self.lib, "nsp_pipeline_update_binaural_config");
-        const cfg = params.native();
-        if (apply(self.handle, &cfg) != 0) return error.InvalidBinauralConfig;
     }
     pub fn setHeadPose(self: *Pipeline, pose: *const binaural.HeadPose) !void {
         const apply = try u.symbol(*const fn (?*anyopaque, *const binaural.HeadPose) callconv(.C) c_int, &self.lib, "nsp_pipeline_set_head_pose");
@@ -493,12 +485,6 @@ pub const Pipeline = struct {
             const renderer_z = if (effective_lira) |value| try a.dupeZ(u8, value) else null;
             defer if (renderer_z) |value| a.free(value);
             p.handle = create_live(480, capacity, code, @intFromBool(scaled), reference, if (renderer_z) |value| value.ptr else null, z.ptr, @intFromBool(enabled));
-        } else if (code != 714) {
-            const CreateLayout = *const fn (u32, u32, u32, u32, f64, ?[*:0]const u8, [*:0]const u8) callconv(.C) ?*anyopaque;
-            const create_layout = try u.symbol(CreateLayout, &lib, "nsp_pipeline_create_layout");
-            const renderer_z = if (effective_lira) |value| try a.dupeZ(u8, value) else null;
-            defer if (renderer_z) |value| a.free(value);
-            p.handle = create_layout(480, capacity, code, @intFromBool(scaled), reference, if (renderer_z) |value| value.ptr else null, z.ptr);
         } else if (effective_lira) |renderer_dll| {
             const CreateSpatial = *const fn (u32, u32, [*:0]const u8, [*:0]const u8) callconv(.C) ?*anyopaque;
             const create_spatial = try u.symbol(CreateSpatial, &lib, "nsp_pipeline_create_spatial");
@@ -542,13 +528,6 @@ pub const Pipeline = struct {
         const bind = try u.symbol(Bind, &self.lib, "nsp_pipeline_set_aoip_route");
         const config = Config.from(processing);
         if (bind(self.handle, &config, route, source) != 0) return error.OutputRouteBind;
-    }
-    pub fn updateOutputDsp(self: *Pipeline, processing: @import("output_processing.zig").Config) !void {
-        const Config = @import("output_processing.zig").NativeConfig;
-        const Update = *const fn (?*anyopaque, *const Config) callconv(.C) c_int;
-        const update = try u.symbol(Update, &self.lib, "nsp_pipeline_update_output_dsp");
-        const config = Config.from(processing);
-        if (update(self.handle, &config) != 0) return error.OutputDspUpdate;
     }
     pub const NativeConvolutionConfig = extern struct {
         size: u32 = @sizeOf(NativeConvolutionConfig),
@@ -739,21 +718,6 @@ pub const Pipeline = struct {
             .commit_fn = commit_fn,
             .discard_fn = discard_fn,
         };
-    }
-    pub fn validateOutputConvolution(
-        self: *Pipeline,
-        conv: @import("desktop_playback.zig").ConvolutionConfig,
-        labels: []const []const u8,
-    ) !u32 {
-        const ValidateConv = *const fn (*const NativeConvolutionConfig, u32, ?*u32) callconv(.C) c_int;
-        const validate_conv = try u.symbol(ValidateConv, &self.lib, "nsp_convolution_validate");
-        var marshaled = try MarshaledConvolutionConfig.init(conv, labels);
-        defer marshaled.deinit();
-        const native_cfg = marshaled.nativeConfig();
-        var max_taps: u32 = 0;
-        const rc = validate_conv(&native_cfg, @intCast(marshaled.count), &max_taps);
-        if (rc != 0) return mapConvolutionError(rc);
-        return max_taps;
     }
     pub fn setOutputConvolution(
         self: *Pipeline,
