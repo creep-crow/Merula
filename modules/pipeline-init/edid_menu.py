@@ -7,13 +7,14 @@ unambiguous active monitor with an exact present GPU parent may be written.
 
 import ctypes
 import json
+import os
 import re
 import time
 import uuid
 import winreg as w
 from pathlib import Path
 import sys
-from windows import ROOT, atomic, ps
+from windows import ROOT, atomic, default_endpoint_com, ps
 import edid
 
 HT = ("DolbyAtmosForHomeTheater", "DTSXForHomeTheater")
@@ -98,28 +99,28 @@ def endpoint_binding(endpoint):
 
 
 def support(endpoint):
-    return {
-        name: bool(
-            json.loads(
-                ps(
-                    Path(__file__).with_name("Spatial-Format.ps1"),
-                    "-Action",
-                    "query",
-                    "-Endpoint",
-                    endpoint,
-                    "-Format",
-                    name,
-                )
-            )["supported"]
+    batch = json.loads(
+        ps(
+            Path(__file__).with_name("Spatial-Format.ps1"),
+            "-Action",
+            "query-batch",
+            "-Endpoint",
+            endpoint,
+            "-Formats",
+            ",".join(HT),
         )
-        for name in HT
-    }
+    )
+    supported = batch.get("supported") or {}
+    return {name: bool(supported[name]) for name in HT}
 
 
 def check_default(endpoint):
-    current = json.loads(
-        ps(ROOT / "modules/pipeline-init/Get-DefaultRenderEndpoint.ps1")
-    )["console"]
+    if os.name == "nt":
+        current = default_endpoint_com(0)
+    else:
+        current = json.loads(
+            ps(ROOT / "modules/pipeline-init/Get-DefaultRenderEndpoint.ps1")
+        )["console"]
     if current.lower() != endpoint.lower():
         raise ValueError("Default render endpoint changed; no further EDID operation")
 
@@ -142,16 +143,23 @@ def enable(endpoint, output):
         binding = endpoint_binding(endpoint)
         result["binding"] = binding
         transaction = output / "transaction"
-        planned = edid.plan(endpoint, binding["monitor"], transaction, profile="both")
+        planned = edid.plan(
+            endpoint,
+            binding["monitor"],
+            transaction,
+            profile="both",
+            binding=binding,
+        )
         result["plan"] = str(transaction / "edid-plan.json")
         if planned["oldBlock"] == planned["newBlock"]:
             raise ValueError(
                 "EDID already declares the requested formats; no useful override can be added"
             )
         check_default(endpoint)
-        if endpoint_binding(endpoint) != binding:
+        current_binding = endpoint_binding(endpoint)
+        if current_binding != binding:
             raise ValueError("Device binding changed before apply")
-        edid.mutate(result["plan"])
+        edid.mutate(result["plan"], binding=current_binding)
         result["overrideApplied"] = True
         atomic(output / "result.json", result)
         ps(
