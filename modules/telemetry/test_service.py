@@ -22,6 +22,13 @@ from test_engine import block
 from test_soundscape import objects
 from transport import fragments
 from service import signal_path
+from ws_test_client import (
+    build_upgrade_request,
+    mask_frame,
+    read_frame,
+    read_json_frame,
+    read_upgrade_response,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -184,20 +191,8 @@ def websocket(svc, subscribe=True, receive_buffer=None):
     try:
         if receive_buffer:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
-        key = base64.b64encode(os.urandom(16)).decode()
-        sock.sendall(
-            (
-                f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8865\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
-            ).encode()
-        )
-        response = b""
-        while not response.endswith(b"\r\n\r\n"):
-            chunk = sock.recv(1)
-            if not chunk:
-                raise AssertionError("Upgrade closed")
-            response += chunk
-        if not response.startswith(b"HTTP/1.1 101 "):
-            raise AssertionError(response)
+        sock.sendall(build_upgrade_request(port))
+        read_upgrade_response(sock, error_cls=AssertionError)
         if subscribe:
             body = json.dumps(
                 dict(
@@ -209,13 +204,7 @@ def websocket(svc, subscribe=True, receive_buffer=None):
                     bands=["all"],
                 )
             ).encode()
-            mask = b"abcd"
-            sock.sendall(
-                b"\x81\xfe"
-                + struct.pack("!H", len(body))
-                + mask
-                + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-            )
+            sock.sendall(mask_frame(1, body))
             if ws_message(sock)["messageType"] != "negotiated":
                 raise AssertionError("Negotiation failed")
         return sock
@@ -225,26 +214,7 @@ def websocket(svc, subscribe=True, receive_buffer=None):
 
 
 def ws_message(sock):
-    def exact(n):
-        data = b""
-        while len(data) < n:
-            chunk = sock.recv(n - len(data))
-            if not chunk:
-                raise AssertionError("WebSocket closed")
-            data += chunk
-        return data
-
-    opcode, size = exact(2)
-    if opcode != 0x81:
-        raise AssertionError(f"Unexpected opcode: {opcode}")
-    size = (
-        size
-        if size < 126
-        else struct.unpack("!H", exact(2))[0]
-        if size == 126
-        else struct.unpack("!Q", exact(8))[0]
-    )
-    return json.loads(exact(size))
+    return read_json_frame(sock, error_cls=AssertionError)
 
 
 class ServiceTests(unittest.TestCase):
@@ -530,15 +500,8 @@ class ServiceTests(unittest.TestCase):
             port = int(svc.info["url"].rsplit(":", 1)[1])
             sock = socket.create_connection(("127.0.0.1", port), timeout=2)
             self.addCleanup(sock.close)
-            key = base64.b64encode(os.urandom(16)).decode()
-            sock.sendall(
-                (
-                    f"GET /v1/telemetry HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:8865\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
-                ).encode()
-            )
-            response = b""
-            while not response.endswith(b"\r\n\r\n"):
-                response += sock.recv(1)
+            sock.sendall(build_upgrade_request(port))
+            response = read_upgrade_response(sock, error_cls=AssertionError)
             self.assertIn(b"101", response)
             body = json.dumps(
                 dict(
@@ -550,42 +513,12 @@ class ServiceTests(unittest.TestCase):
                     bands=["all"],
                 )
             ).encode()
-            mask = b"abcd"
-            head = (
-                bytes([0x81, 0x80 | len(body)])
-                if len(body) < 126
-                else b"\x81\xfe" + struct.pack("!H", len(body))
-            )
-            sock.sendall(
-                head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-            )
-
-            def exact(n):
-                result = b""
-                while len(result) < n:
-                    chunk = sock.recv(n - len(result))
-                    if not chunk:
-                        raise AssertionError("WS closed")
-                    result += chunk
-                return result
-
-            def message():
-                a, b = exact(2)
-                self.assertEqual(a, 0x81)
-                size = (
-                    b
-                    if b < 126
-                    else struct.unpack("!H", exact(2))[0]
-                    if b == 126
-                    else struct.unpack("!Q", exact(8))[0]
-                )
-                return json.loads(exact(size))
-
-            self.assertEqual(message()["messageType"], "negotiated")
+            sock.sendall(mask_frame(1, body))
+            self.assertEqual(ws_message(sock)["messageType"], "negotiated")
             svc.socket.sendto(svc.secret + block(), svc.info["udp"])
             for part in fragments(objects(count=140), 1):
                 svc.socket.sendto(svc.secret + part, svc.info["udp"])
-            snapshot = message()
+            snapshot = ws_message(sock)
             contract.validate(snapshot)
             self.assertEqual(len(snapshot["taps"]["decoded-input"]["objects"]), 140)
             self.assertEqual(snapshot["dataOrigin"], "measured")
@@ -987,32 +920,6 @@ class ServiceTests(unittest.TestCase):
                         worker.join(timeout=5)
 
     def test_coalesced_subscribe_and_ping_replies_promptly(self):
-        def mask_frame(opcode, body, mask=b"abcd"):
-            head = bytes([0x80 | opcode])
-            if len(body) < 126:
-                head += bytes([0x80 | len(body)])
-            else:
-                head += b"\xfe" + struct.pack("!H", len(body))
-            return head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-
-        def read_frame(sock):
-            def exact(n):
-                data = b""
-                while len(data) < n:
-                    chunk = sock.recv(n - len(data))
-                    if not chunk:
-                        raise AssertionError("WebSocket closed")
-                    data += chunk
-                return data
-
-            a, b = exact(2)
-            size = b & 127
-            if size == 126:
-                size = struct.unpack("!H", exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", exact(8))[0]
-            return a & 15, exact(size)
-
         subscribe_body = json.dumps(
             dict(
                 schemaVersion="0.3.0",
@@ -1045,16 +952,7 @@ class ServiceTests(unittest.TestCase):
 
             # Case 2: HTTP upgrade + subscribe + Ping + Close all pipelined together
             with socket.create_connection(("127.0.0.1", port), timeout=1.0) as sock:
-                key = base64.b64encode(os.urandom(16)).decode()
-                upgrade = (
-                    f"GET /v1/telemetry HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Origin: http://127.0.0.1:8865\r\n"
-                    f"Upgrade: websocket\r\n"
-                    f"Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Version: 13\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n\r\n"
-                ).encode()
+                upgrade = build_upgrade_request(port)
                 started = time.monotonic()
                 sock.sendall(
                     upgrade
@@ -1062,12 +960,7 @@ class ServiceTests(unittest.TestCase):
                     + mask_frame(9, b"pipelined")
                     + mask_frame(8, struct.pack("!H", 1000))
                 )
-                response = b""
-                while not response.endswith(b"\r\n\r\n"):
-                    chunk = sock.recv(1)
-                    if not chunk:
-                        raise AssertionError("Upgrade closed")
-                    response += chunk
+                response = read_upgrade_response(sock, error_cls=AssertionError)
                 self.assertTrue(response.startswith(b"HTTP/1.1 101 "))
                 op1, body1 = read_frame(sock)
                 op2, body2 = read_frame(sock)
@@ -1082,32 +975,6 @@ class ServiceTests(unittest.TestCase):
                 self.assertLess(elapsed, 0.5)
 
     def test_coalesced_subscribe_and_close_releases_slots_across_many_clients(self):
-        def mask_frame(opcode, body, mask=b"abcd"):
-            head = bytes([0x80 | opcode])
-            if len(body) < 126:
-                head += bytes([0x80 | len(body)])
-            else:
-                head += b"\xfe" + struct.pack("!H", len(body))
-            return head + mask + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-
-        def read_frame(sock):
-            def exact(n):
-                data = b""
-                while len(data) < n:
-                    chunk = sock.recv(n - len(data))
-                    if not chunk:
-                        raise AssertionError("WebSocket closed")
-                    data += chunk
-                return data
-
-            a, b = exact(2)
-            size = b & 127
-            if size == 126:
-                size = struct.unpack("!H", exact(2))[0]
-            elif size == 127:
-                size = struct.unpack("!Q", exact(8))[0]
-            return a & 15, exact(size)
-
         subscribe_body = json.dumps(
             dict(
                 schemaVersion="0.3.0",
@@ -1198,16 +1065,9 @@ class ServiceTests(unittest.TestCase):
                         bands=["all"],
                     )
                 ).encode()
-                mask = b"abcd"
-                sock.sendall(
-                    b"\x81\xfe"
-                    + struct.pack("!H", len(body))
-                    + mask
-                    + bytes(v ^ mask[i % 4] for i, v in enumerate(body))
-                )
-                header = sock.recv(2)
-                self.assertEqual(header[0] & 15, 8)
-                payload = sock.recv(header[1] & 127)
+                sock.sendall(mask_frame(1, body))
+                opcode, payload = read_frame(sock)
+                self.assertEqual(opcode, 8)
                 self.assertEqual(struct.unpack("!H", payload[:2])[0], 1008)
 
     def test_host_and_sec_fetch_site_validation(self):

@@ -4815,7 +4815,7 @@
       "path": "modules/telemetry/benchmark_service.py",
       "sourcePath": "modules/telemetry/benchmark_service.py",
       "sourceSha256": "8706ec80fb226423ddd8c1a5ef8c5c54b83c07e2361b2327dbad2551308f2643",
-      "sha256": "0cdee81eb6593ca5c7d4627222c3a90c763df91a7cc6260375029f88aea63ba5"
+      "sha256": "5b63355ef4026dd87c2d6480a928c2142d8cca175b03ee2d1ff4d773db4fa24a"
     },
     {
       "path": "modules/telemetry/client.py",
@@ -4905,7 +4905,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
+      "sha256": "17f6b08b5d8fc54c1364d59763e77cd7c4a413fd9bd7eede4c03f0e7ad902c69",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -4921,6 +4921,12 @@
       "sourcePath": "modules/telemetry/transport.py",
       "sourceSha256": "dd091f698077cc9f80f42da9c9180829d2e4a76d7c87d6340a24e7677a4e06a9",
       "sha256": "6e9eb22744e7f464e2db81a819e33d517da0c7b27fa7940611fb89de9687b040"
+    },
+    {
+      "path": "modules/telemetry/ws_test_client.py",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "a88c867d53dea062c3c9b38352394e5eff2103e5b1fa0e85b113366e7de0d222"
     },
     {
       "path": "modules/visualization-contract/contract.py",
