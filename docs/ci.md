@@ -47,38 +47,70 @@ on the first-party Cargo manifests (with `--features aoip-output` on
 first-party `.ps1` scripts. Builds then use their prepared offline cache. Local
 equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
-The Windows build and release jobs use `jsonschema==4.26.0` for the same
-playback fixtures tested by the scheduler. The Binaural suite runs offline
-renderer and profile tests. Core also reads the unstripped x64 Croksor DLL
-with LLVM to check the combined first-party render stack against 16 KiB.
-This static estimate includes the thread wrapper and render worker. It
-excludes OS, runtime and external FFT frames, ingress polling and the separate
-writer. See the [phase evidence](binaural/VALIDATION.md) for measured scope.
+The Windows candidate workflow (`.github/workflows/windows-build.yml`) splits
+validation into three stages while preserving a single `source-and-contracts`
+status check for branch protection:
 
-The job builds the core product, MFT, PCM, browser backend and WASAPI, then
-FreeSurround 480/240. In `.github/workflows/windows-build.yml`,
-`tools/Build-Product.ps1` is invoked with `-SkipCroksorTests` so it builds the
+- `build-and-lint` (`windows-2022`): runs pre-build source/boundary
+  (`tools/ci/Verify-Candidate.py`) and Markdown checks, restores pinned
+  toolchains, Cargo registry, and build-scoped incremental Rust/Zig caches,
+  prepares `tools/ci/Prepare-Windows.ps1 -Stage All`, runs
+  `tools/ci/Lint-Windows.ps1`, builds the core product, MFT, PCM, browser
+  backend, WASAPI (`tools/Build-Product.ps1 -SkipCroksorTests`), and
+  FreeSurround 480/240, re-verifies the source manifest, uploads the built
+  runtime outputs (`build/nsp-product/` and companion test binaries) as a
+  short-lived run-scoped artifact (`retention-days: 1`) for the `core` shard,
+  and preserves build logs as `public-windows-logs-build-and-lint`.
+- `test-shards` (`windows-2022`, `needs: build-and-lint`, `fail-fast: false`):
+  runs `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` in parallel across three
+  balanced matrix shards with shard-scoped incremental caches and distinct log
+  artifacts (`public-windows-logs-<shard>`):
+  - `core` (`-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`): downloads
+    the built product outputs, installs `jsonschema==4.26.0` using a cached
+    Windows pip wheel directory (`~/AppData/Local/pip/Cache`), runs the full
+    Croksor unit and integration test suite once with `--features aoip-output`
+    under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
+    `overflow-checks = true`, skipping the `#[ignore]` external-model test)
+    plus a focused default-feature library build check
+    (`cargo test --lib --no-run`), reads the unstripped x64 Croksor DLL with
+    LLVM to check the combined first-party render stack against 16 KiB (this
+    static estimate includes the thread wrapper and render worker; it excludes
+    OS, runtime and external FFT frames, ingress polling and the separate
+    writer; see the [phase evidence](binaural/VALIDATION.md) for measured
+    scope), runs Zig unit tests via `-TestOnly` (reusing the prebuilt
+    `merula-scheduler.exe`), scheduler and web contracts, Python `unittest`
+    suites across `modules/pipeline-init` and `modules/telemetry`, and
+    synthetic profile extraction (`tools/capture-profile/test_extract.py`).
+  - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
+    runs the isolated `LsacAdapter`, `Binaural` (renderer and Windows profile
+    tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
+    `bridge-family-dolby` unit tests, without `--features upstream-fixtures`)
+    offline Rust suites.
+  - `native-cpp` (`-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`):
+    prepares only the pinned LLVM and Zig toolchains and runs the isolated
+    C/C++ and Zig host-ABI suites plus `PackageRelease` (`tools/ci`).
+- `source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-shards]`,
+  `if: always()`): verifies that both `build-and-lint` and all `test-shards`
+  succeeded so branch-protection rules targeting `source-and-contracts` remain
+  intact.
+
+Because `.github/workflows/lint.yml` (`cross-platform-tests`) already gates the
+five cross-platform Python and Node suites (`modules/croksor`,
+`tools/edid-probe`, `modules/visualization-contract`,
+`modules/visualization-frontend` via `npm run test:offline`, and
+`modules/browser-identity/atomic-file.test.mjs`), `.github/workflows/windows-build.yml`
+passes `-SkipCrossPlatform` to `tools/ci/Test-Candidate.ps1` and omits
+`actions/setup-node`. Omitting `-SkipCrossPlatform` (the default for local runs
+and `.github/workflows/windows-release.yml`) continues to execute all suites
+including those five cross-platform suites.
+
+In `build-and-lint`, `tools/Build-Product.ps1 -SkipCroksorTests` builds the
 release `nsp_croksor.dll` (`--release --features aoip-output`) and executes the
 offline Rust unit tests for `modules/native-receiver`, the FSA build-time tests
 including headless `popup-test.exe` (leaving hardware-dependent
 `profile-test.exe` unexecuted), and the synthetic Media Foundation binaries
 `NspMixerTest.exe`, `NspQueueTest.exe`, and `NspRecoveryTest.exe` (leaving
 hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` unexecuted).
-During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
-`windows-build.yml`), it runs the full Croksor unit and integration test suite
-once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
-`debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
-external-model test) plus a focused default-feature library build check
-(`cargo test --lib --no-run`), Zig unit tests via `-TestOnly` (reusing the
-prebuilt `merula-scheduler.exe`), scheduler and web contracts, the isolated
-`MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
-`bridge-family-dolby` unit tests, without `--features upstream-fixtures`),
-Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
-`modules/croksor`, `tools/edid-probe`, and `modules/visualization-contract`,
-synthetic profile extraction, all offline frontend JavaScript tests via
-`npm run test:offline` (including `test-contrast.js`, excluding
-`test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
-and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
 Default-feature Croksor code is checked in `windows-build.yml` by
 `tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` with default
@@ -90,10 +122,8 @@ Croksor tests (`cargo test --release --features aoip-output`) continue to run
 in `.github/workflows/windows-release.yml` and standalone local
 `tools/Build-Product.ps1` runs without `-SkipCroksorTests`.
 
-It also runs the source/boundary (`tools/ci/Verify-Candidate.py`) and Markdown
-checks before and after the build. In `.github/workflows/windows-build.yml`,
-results and logs are retained in `build/ci-logs/` with read-only permissions
-and no release is published.
+In `.github/workflows/windows-build.yml`, results and logs are retained in
+`build/ci-logs/` with read-only permissions and no release is published.
 
 ## Tag-triggered release workflow
 

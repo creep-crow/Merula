@@ -16,9 +16,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  source-and-contracts:
+  build-and-lint:
     runs-on: windows-2022
-    timeout-minutes: 60
+    timeout-minutes: 45
     permissions:
       contents: read
     defaults:
@@ -37,12 +37,6 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
-      - name: Install the playback schema validator
-        run: python -m pip install jsonschema==4.26.0
-      - name: Set up Node for isolated frontend tests
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '22'
       - name: Verify public source and documentation
         run: |
           python tools/ci/Verify-Candidate.py
@@ -76,21 +70,16 @@ jobs:
             build/nsp-product/receiver
             build/nsp-product/runtime
             build/media-foundation/decoder
-            build/ci-test/croksor
-            build/ci-test/lsac-adapter
-            build/ci-test/binaural-renderer
-            build/ci-test/profile-windows
-            build/ci-test/media-foundation-decoder
-          key: rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
-            rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
-      - name: Cache incremental Zig build and test outputs
+            rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+      - name: Cache incremental Zig build outputs
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: build/zig-cache
-          key: zig-cache-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/zig-scheduler/**/*.zig', 'modules/zig-scheduler/Build.ps1', 'modules/native-capture/*.h', 'modules/audio-backends/src/*.h') }}
+          key: zig-cache-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/zig-scheduler/**/*.zig', 'modules/zig-scheduler/Build.ps1', 'modules/native-capture/*.h', 'modules/audio-backends/src/*.h') }}
           restore-keys: |
-            zig-cache-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+            zig-cache-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
       - name: Prepare pinned build tools and public dependencies
         run: ./tools/ci/Prepare-Windows.ps1 -Stage All
       - name: Lint native Rust, Zig, and PowerShell
@@ -105,17 +94,201 @@ jobs:
             ./modules/freesurround/Build.ps1 -TargetDirectory build/freesurround-mature480 -Window 480 -HalfHop
             if ($LASTEXITCODE) { throw 'FreeSurround build failed' }
           } finally { Stop-Transcript }
-      - name: Run isolated contracts
-        run: ./tools/ci/Test-Candidate.ps1 -Python (Get-Command python.exe).Source -ReuseBuiltScheduler
       - name: Verify final source manifest
         run: |
           python tools/ci/Verify-Candidate.py
           if ($LASTEXITCODE) { throw 'Build changed shipped source unexpectedly' }
+      - name: Upload built product outputs for Core shard
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nsp-product-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/nsp-product/merula-scheduler.exe
+            build/nsp-product/web/
+            build/nsp-product/profiles/
+            build/nsp-product/runtime/release/*.dll
+            build/nsp-product/receiver/release/*.dll
+            build/telemetry-meter/nsp_telemetry_meter.dll
+            build/fsa-integration/bin/nsp-ui-test.exe
+            build/native-hook-managed-v2/*.dll
+            build/native-hook-managed-v2/*.exe
+            build/native-send/*.dll
+            build/capture-scheduler-mmcss/*.dll
+            build/capture-fixture/*.dll
+            build/pcm-capture-v1/*.dll
+            build/freesurround-mature480/*.dll
+            build/audio-backends/wasapi-exclusive-v1/*.dll
+            build/backend-relocation-20261022/asio/*.dll
+          if-no-files-found: error
+          retention-days: 1
       - name: Preserve logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: public-windows-validation-logs
+          name: public-windows-logs-build-and-lint
           path: build/ci-logs/
           if-no-files-found: warn
           retention-days: 14
+
+  test-shards:
+    needs: build-and-lint
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: powershell
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            suites: Core
+            needs_product: true
+            needs_jsonschema: true
+            needs_rust: true
+            needs_zig: true
+          - shard: rust-offline
+            suites: LsacAdapter,Binaural,MediaFoundationDecoder
+            needs_product: false
+            needs_jsonschema: false
+            needs_rust: true
+            needs_zig: false
+          - shard: native-cpp
+            suites: Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease
+            needs_product: false
+            needs_jsonschema: false
+            needs_rust: false
+            needs_zig: true
+    env:
+      CARGO_HOME: ${{ github.workspace }}/work/rust/cargo
+      RUSTUP_HOME: ${{ github.workspace }}/work/rust/rustup
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out public candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Cache pip wheels
+        if: ${{ matrix.needs_jsonschema }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/AppData/Local/pip/Cache
+          key: pip-windows-jsonschema-${{ runner.os }}-${{ hashFiles('.github/workflows/windows-build.yml') }}
+          restore-keys: |
+            pip-windows-jsonschema-${{ runner.os }}-
+      - name: Install the playback schema validator
+        if: ${{ matrix.needs_jsonschema }}
+        run: python -m pip install jsonschema==4.26.0
+      - name: Cache pinned Windows toolchains
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64
+            work/zig-bootstrap/zig-windows-x86_64-0.13.0
+            work/rust/rustup
+            work/rust/cargo/bin
+          key: windows-toolchains-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}
+      - name: Cache Cargo registry and git databases
+        if: ${{ matrix.needs_rust }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/rust/cargo/registry/index
+            work/rust/cargo/registry/cache
+            work/rust/cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+      - name: Cache incremental Rust test outputs (core)
+        if: ${{ matrix.shard == 'core' }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: build/ci-test/croksor
+          key: rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}
+          restore-keys: |
+            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+      - name: Cache incremental Rust test outputs (rust-offline)
+        if: ${{ matrix.shard == 'rust-offline' }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            build/ci-test/lsac-adapter
+            build/ci-test/binaural-renderer
+            build/ci-test/profile-windows
+            build/ci-test/media-foundation-decoder
+          key: rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          restore-keys: |
+            rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+      - name: Cache incremental Zig test outputs
+        if: ${{ matrix.needs_zig }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: build/zig-cache
+          key: zig-cache-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/zig-scheduler/**/*.zig', 'modules/zig-scheduler/Build.ps1', 'modules/native-capture/*.h', 'modules/audio-backends/src/*.h', 'tools/asio-output/Test-HostAbi.zig') }}
+          restore-keys: |
+            zig-cache-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+            zig-cache-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+      - name: Prepare pinned build tools and public dependencies
+        if: ${{ matrix.needs_rust }}
+        run: ./tools/ci/Prepare-Windows.ps1 -Stage All
+      - name: Prepare pinned LLVM and Zig toolchains
+        if: ${{ !matrix.needs_rust }}
+        run: |
+          ./tools/ci/Prepare-Windows.ps1 -Stage LLVM
+          ./tools/ci/Prepare-Windows.ps1 -Stage Zig
+      - name: Download built product outputs for Core shard
+        if: ${{ matrix.needs_product }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: nsp-product-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build
+      - name: Run isolated contracts (${{ matrix.shard }})
+        env:
+          SHARD_SUITES: ${{ matrix.suites }}
+          SHARD_REUSE_SCHEDULER: ${{ matrix.needs_product }}
+        run: |
+          $suites = $env:SHARD_SUITES.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
+          $testParams = @{
+            Python = (Get-Command python.exe).Source
+            Suite = $suites
+            SkipCrossPlatform = $true
+          }
+          if ($env:SHARD_REUSE_SCHEDULER -eq 'true') {
+            $testParams.ReuseBuiltScheduler = $true
+          }
+          ./tools/ci/Test-Candidate.ps1 @testParams
+      - name: Preserve logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: public-windows-logs-${{ matrix.shard }}
+          path: build/ci-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  source-and-contracts:
+    needs: [build-and-lint, test-shards]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify Windows build and test shards succeeded
+        env:
+          BUILD_RESULT: ${{ needs.build-and-lint.result }}
+          SHARDS_RESULT: ${{ needs.test-shards.result }}
+        run: |
+          set -euo pipefail
+          echo "build-and-lint: ${BUILD_RESULT}"
+          echo "test-shards: ${SHARDS_RESULT}"
+          if [[ "${BUILD_RESULT}" != "success" || "${SHARDS_RESULT}" != "success" ]]; then
+            echo "::error::Windows candidate validation failed (build-and-lint=${BUILD_RESULT}, test-shards=${SHARDS_RESULT})."
+            exit 1
+          fi
