@@ -389,11 +389,8 @@ static void test_windows_staging_acl_reparse_and_hash() {
     // 5b. Protected dir missing ALL APPLICATION PACKAGES (S-1-15-2-1) RX must fail on reuse.
     check_bool(
         "remove_app_pkg_rx",
-        run_cmd_quiet(
-            L"icacls.exe \"" + staged_dir +
-            L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
-            L"/grant:r *S-1-5-32-544:(OI)(CI)F "
-            L"/grant:r *S-1-5-32-545:(OI)(CI)RX /Q"),
+        run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                      L"\" /inheritance:r /remove *S-1-15-2-1 /Q"),
         __LINE__);
     check_bool("reject_missing_app_pkg_reuse_dir",
                !mft_guard::create_protected_staging_directory(staged_dir, true),

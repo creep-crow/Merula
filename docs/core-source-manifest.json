@@ -4089,7 +4089,7 @@
       "path": "modules/media-foundation/src/staging_security_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b871a46bc0f765146992a07fba712d2881fd43e18dd862966eb9695481fd842d"
+      "sha256": "691beef9e402c67b37c5df6420a430b9375ba9f266c581fcb4443126e24c7847"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
