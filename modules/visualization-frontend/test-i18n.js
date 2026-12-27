@@ -73,7 +73,7 @@ assert.equal(
 );
 assert.equal(
   t('config.error.bootstrapHost', {error: 'Failed to fetch'}, 'en'),
-  'Unable to connect to Web API Host: Failed to fetch. Open this page using the Web address from Merula.',
+  'Unable to connect to the local Merula service: Failed to fetch. Open this page using the Web address from Merula.',
 );
 assert.equal(
   t('config.result.liveApplied', {}, 'en'),
@@ -186,8 +186,8 @@ assert.equal(
 );
 assert.equal(t('app.offline.title', {}, 'en'), 'Waiting for live telemetry');
 assert.equal(t('app.offline.title', {}, 'zh'), '等待实时遥测');
-assert.equal(t('config.runtime.hostOffline', {}, 'en'), 'Web API Host offline');
-assert.equal(t('config.runtime.hostOffline', {}, 'zh'), 'Web API Host 离线');
+assert.equal(t('config.runtime.hostOffline', {}, 'en'), 'Local Merula service offline');
+assert.equal(t('config.runtime.hostOffline', {}, 'zh'), '本地 Merula 服务离线');
 assert.equal(t('config.offline.retryConnection', {}, 'en'), 'Retry connection');
 assert.equal(t('config.offline.retryConnection', {}, 'zh'), '重试连接');
 assert.ok(
@@ -233,12 +233,35 @@ for (const locale of ['en', 'zh']) {
   for (const [key, val] of Object.entries(messages[locale])) {
     assert.ok(!val.includes('PcmInputEqualsOutput'), `${locale}:${key} must not expose internal PcmInputEqualsOutput code`);
     assert.ok(!val.includes('MMDevice ID'), `${locale}:${key} must not expose unexplained MMDevice ID jargon`);
+    assert.ok(!val.includes('Web API Host'), `${locale}:${key} must not expose Web API Host jargon`);
+    assert.ok(!val.includes('Inferno AoIP'), `${locale}:${key} must not expose Inferno AoIP codename`);
   }
   assert.ok(!messages[locale]['config.intro'].includes('HT Support'), `${locale}:config.intro must not expose unexplained HT Support`);
   assert.ok(!messages[locale]['config.intro'].includes('FSA'), `${locale}:config.intro must not expose unexplained FSA`);
   assert.ok(!messages[locale]['config.note.renderer'].includes('OLR'), `${locale}:config.note.renderer must not expose unexplained OLR`);
   assert.ok(!messages[locale]['config.note.outputLayoutWasapi'].includes('LSAC'), `${locale}:config.note.outputLayoutWasapi must not expose unexplained LSAC`);
 }
+for (const [key, val] of Object.entries(messages.zh)) {
+  assert.ok(!/\blimiter\b/i.test(val), `zh:${key} must not contain untranslated limiter`);
+  assert.ok(!val.includes('限幅器'), `zh:${key} must use 限制器 instead of 限幅器`);
+  assert.ok(!val.includes('参数均衡器'), `zh:${key} must use 参量均衡器 instead of 参数均衡器`);
+}
+assert.equal(t('config.option.formatDolbyAtmosHomeTheater', {}, 'en'), 'Dolby Atmos for Home Theater');
+assert.equal(t('config.option.formatDolbyAtmosHomeTheater', {}, 'zh'), 'Dolby Atmos（家庭影院）');
+assert.equal(t('config.option.rendererRoar', {}, 'en'), 'ROAR spatial renderer');
+assert.equal(t('config.option.rendererRoar', {}, 'zh'), 'ROAR 空间渲染器');
+assert.equal(t('config.option.rendererLira', {}, 'en'), 'LIRA spatial renderer');
+assert.equal(t('config.option.rendererLira', {}, 'zh'), 'LIRA 空间渲染器');
+assert.equal(t('config.option.posModeScaled', {}, 'en'), 'Scaled radius');
+assert.equal(t('config.option.posModeScaled', {}, 'zh'), '按参考值缩放半径');
+assert.equal(t('config.option.posModeDirection', {}, 'en'), 'Unit direction only');
+assert.equal(t('config.option.posModeDirection', {}, 'zh'), '仅保留单位方向');
+assert.equal(t('config.unit.framesCompact', {}, 'en'), 'f');
+assert.equal(t('config.unit.framesCompact', {}, 'zh'), '帧');
+const configJsSource = readFileSync(new URL('./configuration.js', import.meta.url), 'utf8');
+assert.ok(!configJsSource.includes('Inferno AoIP'), 'configuration.js must not hardcode Inferno AoIP');
+const calibrationCssSource = readFileSync(new URL('./calibration.css', import.meta.url), 'utf8');
+assert.ok(!calibrationCssSource.includes('[data-display-unit="Frames"]'), 'calibration.css must use locale-neutral data-unit-key instead of [data-display-unit="Frames"]');
 
 // 5. Active language switching via setLanguage/getLanguage
 const previousLanguage = getLanguage();
