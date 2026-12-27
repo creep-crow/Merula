@@ -1092,9 +1092,15 @@ async function switchInterfaceLanguage(nextLang){
   syncLanguageButtons();
  }
 }
-async function loadRules({silent=false}={}){
+async function loadRules({silent=false,prefetchedResult=null}={}){
  try{
-  const data=await api('rules');
+  let data;
+  if(prefetchedResult){
+   if(prefetchedResult.status==='rejected')throw prefetchedResult.reason;
+   data=prefetchedResult.value;
+  }else{
+   data=await api('rules');
+  }
   rulesState={
    ...rulesState,
    loaded:true,
@@ -1506,11 +1512,17 @@ function renderPresetBar(){
   }
  }
 }
-async function loadPresets(preferredName=null){
+async function loadPresets(preferredName=null,prefetchedResult=null){
  if(id!=='playback')return;
  const reqTabGen=tabGeneration;
  try{
-  const data=await api('presets');
+  let data;
+  if(prefetchedResult){
+   if(prefetchedResult.status==='rejected')throw prefetchedResult.reason;
+   data=prefetchedResult.value;
+  }else{
+   data=await api('presets');
+  }
   if(id!=='playback'||tabGeneration!==reqTabGen)return;
   presets=Array.isArray(data.presets)?data.presets:[];
   if(activePresetName&&!presets.some(item=>item.name===activePresetName))activePresetName=null;
@@ -2385,9 +2397,15 @@ function updateCalibrationHighlights(){
   mark(row,rowModified);
  }
 }
-async function fetchEndpoints(){
+async function fetchEndpoints(prefetchedResult=null){
  try{
-  const listing=await api('endpoints');
+  let listing;
+  if(prefetchedResult){
+   if(prefetchedResult.status==='rejected')throw prefetchedResult.reason;
+   listing=prefetchedResult.value;
+  }else{
+   listing=await api('endpoints');
+  }
   registeredEndpoints=Array.isArray(listing?.endpoints)
    ?listing.endpoints.filter(item=>item&&typeof item.id==='string'&&item.id.trim())
    :[];
@@ -4953,7 +4971,7 @@ function collect(options){
  }
  return id==='playback'?finish(value,options):value;
 }
-async function load(next=id){
+async function load(next=id,prefetched=null){
  if(loading)return;
  if((dirty||rawDirty)&&!await askBeforeChange('config.confirm.discard','config.confirm.discardAction'))return;
  const shouldClearSolo=id==='playback'&&sessionRunning&&(soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0)||soloSyncInFlight);
@@ -4967,7 +4985,14 @@ async function load(next=id){
    syncCalibrationSoloUi();
    await scheduleSoloSync(transitionContext);
   }
-  const value=await api('config/'+next);id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;rendererDrafts={};eqGraphScaleMode='auto';
+  let value;
+  if(prefetched?.configResult){
+   if(prefetched.configResult.status==='rejected')throw prefetched.configResult.reason;
+   value=prefetched.configResult.value;
+  }else{
+   value=await api('config/'+next);
+  }
+  id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;rendererDrafts={};eqGraphScaleMode='auto';
   if(sessionRunning)replaceSet(soloChannels,pendingSoloChannels??confirmedSoloChannels);
   else soloChannels.clear();
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
@@ -4990,7 +5015,7 @@ async function load(next=id){
     message(t('config.result.loaded'),false);
    }
   }
-  if(id==='playback')await loadPresets();
+  if(id==='playback')await loadPresets(null,prefetched?.presetsResult??null);
  }catch(error){applyValidationError(error);}finally{loading=false;updateActionButtons();}
 }
 async function applyLive(){
@@ -5210,14 +5235,20 @@ function schedulePoll(delay=2000){
   return poll();
  },delay);
 }
-async function poll(){
+async function poll(prefetchedStatusResult=null){
  pollStarted=true;
  if(pollInFlight){schedulePoll(250);return;}
  if(pollTimer!=null){clearTimeout(pollTimer);pollTimer=null;}
  pollInFlight=true;
  try{
   const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision,startWriteGen=writeGeneration;
-  const state=await api('status');
+  let state;
+  if(prefetchedStatusResult){
+   if(prefetchedStatusResult.status==='rejected')throw prefetchedStatusResult.reason;
+   state=prefetchedStatusResult.value;
+  }else{
+   state=await api('status');
+  }
   const recoveredFromOffline=!hostConnected;
   hostConnected=true;
   if(recoveredFromOffline){
@@ -5311,7 +5342,27 @@ async function poll(){
 async function bootstrap(){
  syncHostConnectionUi();
  try{
-  const bootstrapData=await api('bootstrap');
+  const targetId=id;
+  const shouldPrefetchStatus=!pollStarted;
+  const [
+   bootstrapResult,
+   driversResult,
+   endpointsResult,
+   configResult,
+   presetsResult,
+   rulesResult,
+   statusResult
+  ]=await Promise.allSettled([
+   api('bootstrap'),
+   api('drivers'),
+   api('endpoints'),
+   api('config/'+targetId),
+   targetId==='playback'?api('presets'):Promise.resolve(null),
+   api('rules'),
+   shouldPrefetchStatus?api('status'):Promise.resolve(null)
+  ]);
+  if(bootstrapResult.status==='rejected')throw bootstrapResult.reason;
+  const bootstrapData=bootstrapResult.value;
   token=bootstrapData.token;
   controlAvailable=Boolean(bootstrapData.control);
   if(bootstrapData.paths)hostPaths=bootstrapData.paths;
@@ -5320,17 +5371,18 @@ async function bootstrap(){
    if(bootLang!==getLanguage()){setLanguage(bootLang);document.documentElement.lang=bootLang==='zh'?'zh-CN':'en';localize(document,bootLang);}
   }
   syncLanguageButtons();
-  const listing=await api('drivers');
+  if(driversResult.status==='rejected')throw driversResult.reason;
+  const listing=driversResult.value;
   registeredDrivers=Array.isArray(listing.drivers)?listing.drivers:[];
   $('asioDrivers').replaceChildren();
   for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
-  await fetchEndpoints();
-  await load();
-  await loadRules({silent:true});
+  await fetchEndpoints(endpointsResult);
+  await load(targetId,{configResult,presetsResult:targetId==='playback'?presetsResult:null});
+  await loadRules({silent:true,prefetchedResult:rulesResult});
   if(!loaded)throw Error(t('config.error.bootstrapOffline'));
   hostConnected=true;
   syncHostConnectionUi();
-  if(!pollStarted)await poll();
+  if(!pollStarted)await poll(shouldPrefetchStatus?statusResult:null);
  }catch(error){
   hostConnected=false;
   setHostOfflineStatus();
