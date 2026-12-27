@@ -201,6 +201,32 @@ fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const f
     try u.writeJson(path, session.value);
     return true;
 }
+pub fn isOutputConfiguredJson(bytes: []const u8) bool {
+    var parsed = std.json.parseFromSlice(u.Value, a, bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const backend_val = parsed.value.object.get("outputBackend");
+    const output_backend: []const u8 = if (backend_val) |val| switch (val) {
+        .string => |s| s,
+        else => return false,
+    } else "asio";
+    if (std.mem.eql(u8, output_backend, "asio")) {
+        const driver_val = parsed.value.object.get("driver") orelse return false;
+        return switch (driver_val) {
+            .string => |s| std.mem.startsWith(u8, s, "asio:") and s.len > 5,
+            else => false,
+        };
+    }
+    if (std.mem.eql(u8, output_backend, "wasapi")) {
+        const wasapi_val = parsed.value.object.get("wasapi") orelse return false;
+        return wasapi_val == .object;
+    }
+    if (std.mem.eql(u8, output_backend, "aoip")) {
+        const aoip_val = parsed.value.object.get("aoip") orelse return false;
+        return aoip_val == .object;
+    }
+    return false;
+}
 fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     const command = args[1];
     if (std.mem.eql(u8, command, "preflight")) {
@@ -227,6 +253,7 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
             if (!std.fs.path.isAbsolute(path)) return error.PlaybackProfileRequiresAbsolutePath;
             const bytes = try u.read(path);
             defer a.free(bytes);
+            if (!isOutputConfiguredJson(bytes)) return error.OutputConfigurationRequired;
             playback = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -245,6 +272,7 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
             const recovered = try backend.request(home, "recover", empty_request);
             a.free(recovered);
         }
+        if (playback == null and owner != 0) return error.OutputConfigurationRequired;
         const frontend = u.option(args, "--spatial-format") orelse "WindowsSonic";
         if (!backend.validFormat(frontend)) return error.InvalidConfig;
         const reply = try backend.request(home, "start-session", .{ .ownerPid = owner, .endpoint = endpoint, .spatialFormat = frontend, .playback = if (playback) |settings| @as(?Playback, settings.value) else null, .playbackRevision = if (playback_revision) |*rev| @as(?[]const u8, rev) else null });
@@ -305,11 +333,15 @@ pub fn shouldWriteMarkers(command: []const u8, read_only_http: bool) bool {
     if (read_only_http and std.mem.eql(u8, command, "status")) return false;
     return true;
 }
+pub fn exitCodeForError(err: anyerror) u8 {
+    if (err == error.OutputConfigurationRequired) return 10;
+    return 20;
+}
 pub fn runObserved(args: []const []const u8, root: []const u8, home: []const u8, read_only_http: bool) !u8 {
     var failure: ?[]const u8 = null;
     const code = action(args, root, home) catch |err| blk: {
         failure = @errorName(err);
-        break :blk @as(u8, 20);
+        break :blk exitCodeForError(err);
     };
     const checked = std.time.timestamp();
     const value = .{ .code = code, .checkedAt = checked, .action = args[1], .scheduler = "zig", .@"error" = failure };
@@ -337,6 +369,18 @@ pub fn runObserved(args: []const []const u8, root: []const u8, home: []const u8,
 }
 pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     return runObserved(args, root, home, false);
+}
+
+test "pre-start output guard rejects empty asio driver without fault exit code 20" {
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"\"}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\"}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}"));
+    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}"));
+    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":null}"));
+    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}"));
+    try std.testing.expectEqual(@as(u8, 10), exitCodeForError(error.OutputConfigurationRequired));
+    try std.testing.expectEqual(@as(u8, 20), exitCodeForError(error.InvalidDesktopPlayback));
 }
 
 test "orphan retirement ignores replacement runtime and requires dead session processes" {

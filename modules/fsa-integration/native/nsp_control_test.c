@@ -152,6 +152,29 @@ static void test_parse_and_mapping(void) {
     assert(!nsp_verified(NSP_UNKNOWN,1,0));
     assert(!nsp_verified(NSP_RUNNING,0,0));
     assert(!nsp_verified(NSP_RUNNING,1,1));
+
+    /* Pre-start playback.json output readiness guard checks. */
+    const char *empty_asio="{\"outputBackend\":\"asio\",\"driver\":\"\"}";
+    const char *missing_driver="{\"outputBackend\":\"asio\"}";
+    const char *prefix_only="{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}";
+    const char *valid_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:{fixture}\"}";
+    const char *implicit_asio="{\"driver\":\"asio:ASIO4ALL\"}";
+    const char *implicit_empty="{\"master\":1}";
+    const char *valid_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}";
+    const char *null_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":null}";
+    const char *valid_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}";
+    const char *unknown_backend="{\"outputBackend\":\"jack\"}";
+    assert(!nsp_playback_json_output_ready(empty_asio,strlen(empty_asio)));
+    assert(!nsp_playback_json_output_ready(missing_driver,strlen(missing_driver)));
+    assert(!nsp_playback_json_output_ready(prefix_only,strlen(prefix_only)));
+    assert(nsp_playback_json_output_ready(valid_asio,strlen(valid_asio)));
+    assert(nsp_playback_json_output_ready(implicit_asio,strlen(implicit_asio)));
+    assert(!nsp_playback_json_output_ready(implicit_empty,strlen(implicit_empty)));
+    assert(nsp_playback_json_output_ready(valid_wasapi,strlen(valid_wasapi)));
+    assert(!nsp_playback_json_output_ready(null_wasapi,strlen(null_wasapi)));
+    assert(nsp_playback_json_output_ready(valid_aoip,strlen(valid_aoip)));
+    assert(!nsp_playback_json_output_ready(unknown_backend,strlen(unknown_backend)));
+    assert(!nsp_playback_json_output_ready("{invalid",8));
 }
 
 static void test_dispatch_boundary(void) {

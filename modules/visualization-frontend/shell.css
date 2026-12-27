@@ -99,6 +99,7 @@
   .source-tag.measured .status-dot { background: var(--status-live); }
   .status-dot:is([data-state="stale"], [data-state="offline"]),
   .offline .live-bar-dot, .source-tag[data-state="offline"] .status-dot { background: var(--status-warn); }
+  .status-dot[data-state="setup"] { background: var(--accent); }
   #shellMenu, .menu-label, .shell-actions .config-link { display: none; }
   .shell-actions button { white-space: nowrap; }
   .icon {

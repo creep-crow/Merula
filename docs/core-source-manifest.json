@@ -92,13 +92,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "446423e6ab8fce0fd0da551d8dbc1bba525b42f9476b1174a033a505da0287b5",
+      "sha256": "82586b0805cae6c6324e5773f1cb146d25793feff728fea5cb040d0758ea8012",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "2f4f32c6834ac9ae59bdf0e34e9a773fb6ac3fbbfdf432c968a09bffa3350c1b",
+      "sha256": "1ea550ab762b8a823549fb041394ebae837556ee0ec3c87b00801d25f03a0749",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -434,7 +434,7 @@
     },
     {
       "path": "docs/release.md",
-      "sha256": "31f224fdc50e65ed09dccd4093eeadb9038d14ea663204717714542e590d7e4f",
+      "sha256": "ccfc99b107cb16ad1ff96cc7d617117ff6d29b1cfe88ba86346f572d548b932a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -452,7 +452,7 @@
     },
     {
       "path": "docs/telemetry-visualization.md",
-      "sha256": "d3de589ebc4b6a0dcbd70e359851a251ffc4d0a24c2657eaddf50f07f2a5abe0",
+      "sha256": "43a67362d07a05e6fa71468815315b608beedcc5766b0a66d8d1cf4346a62ef5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -466,7 +466,7 @@
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ef7ea326347ea0bcd92c5930903010749085d1319b618f601a60e4e49497059c"
+      "sha256": "82857fd5bbfa77657ea0e8f7fe8c2a8879abbd252519cc9686b6e32d31b13bb2"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -1704,6 +1704,24 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/fsa-integration/native/assets/merula-fault.ico",
+      "sha256": "1a81d9cff3c7039cef72de84a0de43b7e7502d14db2d2b3faf898df3c89950e8",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/fsa-integration/native/assets/merula-running.ico",
+      "sha256": "91b7614bc55bc4399b0e758c4bd4c44747f87b5829b72babfd5c135b58daeb7a",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/fsa-integration/native/assets/merula.ico",
+      "sha256": "5c2eb0219f2403a35f84ca2e58f061e94e28d040e68cb0446437c53aa7613581",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/fsa-integration/native/audio_layout.c",
       "sourcePath": "modules/fsa-integration/native/audio_layout.c",
       "sourceSha256": "3ec04eb96599dfa63357557732f20a40e1ed93a2ead960d112b594df5660bfc7",
@@ -1749,7 +1767,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "f4206d76f59ff0cfd3a83713dc1679fb257115b092499e2b5f4a4333851d7b0b"
+      "sha256": "2be5087579a3a230a4a7bdedee83d2592fba54969da56bfa154254f02fbab5d8"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1761,7 +1779,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.rc",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.rc",
       "sourceSha256": "81496cc676e7499e81d0ab83300d30ef9bcccfd81bd44c5d73031f8219ae8912",
-      "sha256": "94aa3d7b634d36a23ac0c38eb333796be41144730204963ece74c0207e21df09"
+      "sha256": "a154cdd5387c13b60d323d121a45391d4e672bc0d201a98f813000cd79a71aed"
     },
     {
       "path": "modules/fsa-integration/native/fluent_material.h",
@@ -1788,7 +1806,7 @@
       "path": "modules/fsa-integration/native/icon_test.c",
       "sourcePath": "modules/fsa-integration/native/icon_test.c",
       "sourceSha256": "ec4f9901602d1cad5bde6d7993cecc3f637cc7cb337c512b35dbd409fcd83567",
-      "sha256": "3610a91b991a22497a75366a9544b5993592fe4ab2b1648b5f139262e4b3e36e"
+      "sha256": "6f61cc71bdc270cbebb2d241e0fcbd01ee65356a12c5fbd9da4dfb07875a5541"
     },
     {
       "path": "modules/fsa-integration/native/language.h",
@@ -1839,11 +1857,11 @@
       "path": "modules/fsa-integration/native/nsp_control.h",
       "sourcePath": "modules/fsa-integration/native/nsp_control.h",
       "sourceSha256": "db054ad648583da8a9da7d7566e2de0b7e972b774da6dd730deb5d009a7ca19b",
-      "sha256": "83ceb9aafd1143bb8dc42b07cf75d7182af7b55f0bac2bed8474975a79b1ced8"
+      "sha256": "7acf6301983080aeb7b4bcc213b0e57d35e55356c2bf8dd545692a2cc445bf96"
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
-      "sha256": "fdbfc3ed697e34b8b1f09ce3864b3e875ba80ff380a86f78fb2899a1e17ca545"
+      "sha256": "74be4e8d5731c92cb19d881b1d33713d961eb06c299d8b0955f2b69b49b1eaee"
     },
     {
       "path": "modules/fsa-integration/native/nsp_exit_test.c",
@@ -1861,7 +1879,7 @@
       "path": "modules/fsa-integration/native/nsp_playback.h",
       "sourcePath": "modules/fsa-integration/native/nsp_playback.h",
       "sourceSha256": "cd80bfc0d418a1611983394f3b24cc306718e343f6bf02f29547a4b1f5ca244a",
-      "sha256": "f5ccb46b7e3ee004e5bdaae6086676b2e69e84c44ace76db6f66b876ecf628db"
+      "sha256": "4edfddf7baa3854cd4c07e11c76cdabfa79e4a6088b4c2bfae68c0880f2b0529"
     },
     {
       "path": "modules/fsa-integration/native/nsp_playback_test.c",
@@ -1939,7 +1957,7 @@
       "path": "modules/fsa-integration/native/resource.h",
       "sourcePath": "modules/fsa-integration/native/resource.h",
       "sourceSha256": "bd246e0fc08006396284d1f6f26ace357f24853b00b080a7de72efa828c216b3",
-      "sha256": "bd246e0fc08006396284d1f6f26ace357f24853b00b080a7de72efa828c216b3"
+      "sha256": "5d9745a2fd243c5a73c1797fd229c88c88e399edf19dc1f56f74184171a707ae"
     },
     {
       "path": "modules/fsa-integration/native/spatial_policy.c",
@@ -1949,7 +1967,7 @@
     },
     {
       "path": "modules/fsa-integration/native/stock_icon.h",
-      "sha256": "2ff1e47bdd851a9fe31dbec604873a11fbcecffc3ab52a982e0290e801529fdc",
+      "sha256": "6cbe646467e85f7ff986411f1a3253b9347f60d0f494b1d5d4556db4a0fd0b85",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1981,13 +1999,13 @@
       "path": "modules/fsa-integration/native/web_host.h",
       "sourcePath": "modules/fsa-integration/native/web_host.h",
       "sourceSha256": "f6cb890d204b8ef7a9281ee01e17d54c2a239e407a1d99055de3ac232fc17b25",
-      "sha256": "a44208a268df1a3e943899ef3ec635ecd566c2dcebbe8b1e9e7fba037535df76"
+      "sha256": "ec47c1137a9f7838c86a5505ed5486383c150d5621987f0e50841e987139e21d"
     },
     {
       "path": "modules/fsa-integration/native/web_host_test.c",
       "sourcePath": "modules/fsa-integration/native/web_host_test.c",
       "sourceSha256": "dbe10c2887d58fc88548931bc103e323b56bd8e0136013e3279182ba46901a13",
-      "sha256": "b733f209243af3d643dcfc2ab5ddae746bdcc30d4aa22dedd3c07dbcfbb6925d"
+      "sha256": "bf80b6319cb11dca7fba0d4f36a6264c6a783ac880cc6f824d65d72cdd5ab0b5"
     },
     {
       "path": "modules/inferno-windows/.dockerignore",
@@ -4954,7 +4972,7 @@
     },
     {
       "path": "modules/visualization-frontend/README.md",
-      "sha256": "2147d9028b313d5010e439e9f49390b97e3a35fd688596b484d7b50257c5f41a",
+      "sha256": "61c3b3edf46d45c5c404a0c357294337ea1b02428a89eafaa01b00d0c35f09e7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5125,19 +5143,19 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "dfcd812601c1fe5ad4ef6a6c3a8fff311e1243a9b95a2f70e3de04dc34e5d4fe"
+      "sha256": "9be66b2b8e874772546eace87ace545a26266e09eb44f91cd4437ad724b470c1"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "c9799037bfb0bd919361be764c264479e290ec6f80fff8c37fa7d10602d7184e"
+      "sha256": "1cb1ecda4ed2d8661198613f911aa4a6058427aec4b366ab779fc68c2b947ade"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "bddcd236e446a5e84ee78928561d6efd4fc593f72ca8d8a08d96eb8470201af5"
+      "sha256": "5066db204845bf3057936de65809da70523fb69f3c856674e5b3513fc39487be"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5185,7 +5203,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "654ff52fc26372fed0fce38a76bfa02734a83c9a896d3a8bee9a72475c975740"
+      "sha256": "543f7cc2ba417aaa7d22b985132b3dbea3cf8340f39ea93bcfe7299aa7edf7f0"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -5320,11 +5338,11 @@
       "path": "modules/visualization-frontend/serve.py",
       "sourcePath": "modules/visualization-frontend/serve.py",
       "sourceSha256": "7f4a92f881a1f2d060cf30aee0643c1e5f13e57dd6372ddc1efe20cc4cef6e38",
-      "sha256": "0d34a28064bc08c72e8c6d9a31cab71cedd510ae7538c51b21af3c3a6b19d816"
+      "sha256": "1b34c9396b7bdff90865133a24a42e5a65cd939e5df374bbcdc1b4fd630d14f5"
     },
     {
       "path": "modules/visualization-frontend/shell.css",
-      "sha256": "0981565b4f4b7d376e479d701143529f2b45e8213de6dd3a1c3d127ccec8d051",
+      "sha256": "4513197730d873274b2760c7cb79959c61c3861c187d6c5ba7b9d1e204f34a8e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5399,8 +5417,8 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "83bd99be266377184d719d50713fedfc820d56cc0944fdb616c2fe79cda2e93d",
-      "bytes": 303101
+      "sha256": "dba9fec4f7c187c2c2d311c96b5912eb446193a6bcd7d4e2b8fbb74e05c04912",
+      "bytes": 304490
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
@@ -5715,7 +5733,7 @@
       "path": "modules/zig-scheduler/control.zig",
       "sourcePath": "modules/zig-scheduler/control.zig",
       "sourceSha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3",
-      "sha256": "38c0cb1229f9a2ef8b801a88b6dd29d137b479e0ca0afa24f2ab0339306d2899"
+      "sha256": "dc8951b39a0ae7c3fa580d8592144b0d8d15a93b9df2d2f452012cc836721a3d"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback.zig",
@@ -6255,7 +6273,7 @@
     },
     {
       "path": "tools/ci/test_merula_identity.py",
-      "sha256": "9bd16682acd8891a3aec1d4ae8974c7461c0f3777dfff72707bbe29ef8772c1e",
+      "sha256": "49b07da3ea28f659852c8219672afadfd561ba319f72964ed974429eb8f1ffa7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

@@ -300,6 +300,28 @@ static int nsp_map_status_response(const char *body,size_t body_len,uint64_t now
     if(observed_code==NSP_BUSY && (!strcmp(state,"starting") || !strcmp(state,"stopping")))return NSP_BUSY;
     return NSP_UNKNOWN;
 }
+static int nsp_playback_json_output_ready(const char *json,size_t len) {
+    if(!nsp_json_validate_object(json,len))return 0;
+    char backend[32]="asio";
+    const char *backend_val=nsp_json_find_value(json,"outputBackend");
+    if(backend_val){
+        if(!nsp_json_find_string(json,"outputBackend",backend,sizeof(backend)))return 0;
+    }
+    if(!strcmp(backend,"asio")){
+        char driver[512];
+        if(!nsp_json_find_string(json,"driver",driver,sizeof(driver)))return 0;
+        return !strncmp(driver,"asio:",5) && driver[5]!=0;
+    }
+    if(!strcmp(backend,"wasapi")){
+        const char *wasapi_val=nsp_json_find_value(json,"wasapi");
+        return wasapi_val!=NULL && *wasapi_val=='{';
+    }
+    if(!strcmp(backend,"aoip")){
+        const char *aoip_val=nsp_json_find_value(json,"aoip");
+        return aoip_val!=NULL && *aoip_val=='{';
+    }
+    return 0;
+}
 static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
     if(has_pending)return NSP_UNKNOWN;
     if(!locked && !marker_exists)return NSP_STOPPED;

@@ -13,6 +13,21 @@ const $=id=>document.getElementById(id);
 const updateNavigator=createConfigNavigator(document.querySelector?.('#configNavigator'),$('fields'));
 const GAIN_UNIT_STORAGE_KEY='merula.config.gainUnit';
 const DELAY_UNIT_STORAGE_KEY='merula.config.delayUnit';
+const FIRST_RUN_COMPLETE_KEY='merula.config.firstRunComplete';
+const FIRST_RUN_DISMISSED_KEY='merula.config.firstRunDismissed';
+function readStoredFlag(key){
+ try{return globalThis.localStorage?.getItem?.(key)==='1';}catch{return false;}
+}
+function writeStoredFlag(key,value){
+ try{
+  if(value)globalThis.localStorage?.setItem?.(key,'1');
+  else globalThis.localStorage?.removeItem?.(key);
+ }catch{}
+}
+function isSetupOutputRedirect(){
+ try{return new URLSearchParams(globalThis.location?.search??'').get('setup')==='output';}catch{return false;}
+}
+let firstRunSessionActive=false,firstRunDismissedSession=false,firstRunTestedSession=false,setupRedirectHandled=false;
 function readStoredUnit(key,allowed,fallback){
  try{const value=globalThis.localStorage?.getItem?.(key);return allowed.includes(value)?value:fallback;}catch{return fallback;}
 }
@@ -494,6 +509,7 @@ async function startTestSignal(channelIndex,{silent=false}={}){
   testSignal.needsReconcile=false;
   testSignal.lastLeaseRefreshMs=Date.now();
   applyTestSignalServerState({...reply,running:true,active:reply.active??true,channel:reply.channel??channelIndex});
+  if(!firstRunTestedSession){firstRunTestedSession=true;renderFirstRunSetup();}
  }catch(error){
   if(!acceptTestCommand(request,context))return;
   if(!silent)applyValidationError(error);
@@ -912,13 +928,19 @@ function renderRuntimeSummary(state){
  const rateLabel=Number.isFinite(Number(rateVal))&&Number(rateVal)>0?`${Number(rateVal).toLocaleString('en-US')} Hz`:'–';
  const format=$('sessionFormat');
  if(format){
-  const name={asio:'ASIO',wasapi:'WASAPI',aoip:'Inferno AoIP'}[activePlayback?.outputBackend];
-  const rate=Number(rateVal);
-  const parts=[formatSessionState(state?.backend?.sessionState),name,
-   activePlayback?.renderer==='binaural'?'2.0':layoutId,
-   Number.isFinite(rate)&&rate>0?(rate/1000)+' kHz':null];
-  format.textContent=parts.filter(Boolean).join(' · ');
+  if(isSetupNeeded()){
+   format.textContent=t('config.status.setupNeeded');
+  }else{
+   const name={asio:'ASIO',wasapi:'WASAPI',aoip:'Inferno AoIP'}[activePlayback?.outputBackend];
+   const rate=Number(rateVal);
+   const parts=[formatSessionState(state?.backend?.sessionState),name,
+    activePlayback?.renderer==='binaural'?'2.0':layoutId,
+    Number.isFinite(rate)&&rate>0?(rate/1000)+' kHz':null];
+   format.textContent=parts.filter(Boolean).join(' · ');
+  }
  }
+ const dot=$('statusDot');
+ if(dot&&hostConnected&&isSetupNeeded())dot.dataset.state='setup';
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'–';
  const items=[
   {label:t('config.runtime.fsaStatus'),value:fsaLabel,tone:fsaTone},
@@ -992,6 +1014,198 @@ function updateSyncStatus(){
   if(revisionEl&&loaded){revisionEl.textContent=t('config.sync.fileBackend',{file:loaded.revision});}
  }
 }
+function isOutputReadyConfig(cfg){
+ if(!cfg||typeof cfg!=='object')return false;
+ const backend=cfg.outputBackend??'asio';
+ if(backend==='wasapi')return true;
+ if(backend==='aoip')return String(cfg.aoip?.interfaceIp??'').trim().length>0;
+ return String(cfg.driver??'').trim().length>0;
+}
+function isSetupNeeded(){
+ if(id!=='playback'||!loaded||!working||loaded.repairError||sessionRunning)return false;
+ if(loaded.exists===false)return true;
+ return !isOutputReadyConfig(loaded.config);
+}
+function isWorkingOutputReady(){
+ if(!working)return false;
+ const backend=working.outputBackend??'asio';
+ if(backend==='wasapi')return true;
+ if(backend==='aoip'){
+  const ip=findInput('aoip.interfaceIp')?.value??working.aoip?.interfaceIp??'';
+  return String(ip).trim().length>0;
+ }
+ const drv=findInput('driver')?.value??working.driver??'';
+ return String(drv).trim().length>0;
+}
+function shouldShowFirstRunSetup(){
+ if(id!=='playback'||!loaded||!working||loaded.repairError)return false;
+ if(firstRunDismissedSession)return false;
+ if(isSetupOutputRedirect()&&isSetupNeeded())return true;
+ if(firstRunSessionActive)return true;
+ if(loaded.exists===false&&!readStoredFlag(FIRST_RUN_DISMISSED_KEY)&&!readStoredFlag(FIRST_RUN_COMPLETE_KEY))return true;
+ return false;
+}
+function triggerControlEvent(control,type){
+ if(!control)return;
+ if(typeof control.dispatchEvent==='function'&&typeof Event==='function')control.dispatchEvent(new Event(type,{bubbles:true}));
+ else control.listeners?.[type]?.();
+}
+function renderFirstRunSetup(){
+ const panel=$('firstRunSetup');
+ if(!panel)return;
+ const visible=shouldShowFirstRunSetup();
+ panel.hidden=!visible;
+ if(!visible)return;
+ const step2Done=Boolean(loaded?.exists&&isOutputReadyConfig(loaded.config));
+ const step3Done=Boolean(firstRunTestedSession);
+ const doneCount=1+(step2Done?1:0)+(step3Done?1:0);
+ const progress=$('firstRunProgress');
+ if(progress)progress.textContent=t('config.setup.progress',{done:doneCount});
+ const redirectNotice=$('firstRunRedirectNotice');
+ if(redirectNotice)redirectNotice.hidden=!(isSetupOutputRedirect()&&!step2Done);
+ const step2=$('firstRunStep2');
+ if(step2)step2.dataset.state=step2Done?'done':'active';
+ const step2Badge=$('firstRunStep2Badge');
+ if(step2Badge)step2Badge.textContent=step2Done?'✓':'2';
+ const step3=$('firstRunStep3');
+ if(step3)step3.dataset.state=step3Done?'done':(step2Done?'active':'pending');
+ const step3Badge=$('firstRunStep3Badge');
+ if(step3Badge)step3Badge.textContent=step3Done?'✓':'3';
+ const backend=working?.outputBackend??'asio';
+ const backendButtons=[
+  {btn:$('firstRunBackendAsio'),value:'asio'},
+  {btn:$('firstRunBackendWasapi'),value:'wasapi'},
+  {btn:$('firstRunBackendAoip'),value:'aoip'}
+ ];
+ for(const item of backendButtons){
+  if(!item.btn)continue;
+  item.btn.setAttribute('aria-pressed',String(item.value===backend));
+  item.btn.disabled=loading||presetBusy||writeBusy;
+ }
+ const deviceSelect=$('firstRunDevice');
+ const aoipInput=$('firstRunAoipIp');
+ if(backend==='aoip'){
+  if(deviceSelect)deviceSelect.hidden=true;
+  if(aoipInput){
+   aoipInput.hidden=false;
+   const currentIp=String(findInput('aoip.interfaceIp')?.value??working?.aoip?.interfaceIp??'');
+   if(aoipInput.value!==currentIp)aoipInput.value=currentIp;
+   aoipInput.disabled=loading||presetBusy||writeBusy;
+  }
+ }else{
+  if(aoipInput)aoipInput.hidden=true;
+  if(deviceSelect){
+   deviceSelect.hidden=false;
+   deviceSelect.disabled=loading||presetBusy||writeBusy;
+   const opts=[];
+   if(backend==='asio'){
+    const currentDriver=String(findInput('driver')?.value??working?.driver??'');
+    opts.push({value:'',label:registeredDrivers.length?t('config.setup.selectDriver'):t('config.setup.noDrivers')});
+    for(const item of registeredDrivers){
+     opts.push({value:item.driver,label:item.name||item.driver,preserve:true});
+    }
+    if(currentDriver&&!opts.some(o=>o.value===currentDriver)){
+     opts.push({value:currentDriver,label:currentDriver,preserve:true});
+    }
+    const existing=deviceSelect.children??[];
+    const changed=existing.length!==opts.length||opts.some((o,idx)=>!existing[idx]||existing[idx].value!==o.value||existing[idx].textContent!==o.label);
+    if(changed){
+     deviceSelect.replaceChildren();
+     for(const o of opts){
+      const option=document.createElement('option');
+      option.value=o.value;
+      if(o.preserve)option.dataset.i18nPreserve='';
+      option.textContent=o.label;
+      deviceSelect.append(option);
+     }
+    }
+    if(deviceSelect.value!==currentDriver)deviceSelect.value=currentDriver;
+   }else{
+    const currentEndpoint=String(findInput('wasapi.endpointId')?.value??working?.wasapi?.endpointId??'');
+    opts.push({value:'',label:t('config.setup.wasapiDefault')});
+    for(const item of registeredEndpoints){
+     opts.push({value:item.id,label:item.name||item.id,preserve:true});
+    }
+    if(currentEndpoint&&!opts.some(o=>o.value===currentEndpoint)){
+     opts.push({value:currentEndpoint,label:currentEndpoint,preserve:true});
+    }
+    const existing=deviceSelect.children??[];
+    const changed=existing.length!==opts.length||opts.some((o,idx)=>!existing[idx]||existing[idx].value!==o.value||existing[idx].textContent!==o.label);
+    if(changed){
+     deviceSelect.replaceChildren();
+     for(const o of opts){
+      const option=document.createElement('option');
+      option.value=o.value;
+      if(o.preserve)option.dataset.i18nPreserve='';
+      option.textContent=o.label;
+      deviceSelect.append(option);
+     }
+    }
+    if(deviceSelect.value!==currentEndpoint)deviceSelect.value=currentEndpoint;
+   }
+  }
+ }
+ const saveBtn=$('firstRunSave');
+ if(saveBtn){
+  saveBtn.disabled=loading||presetBusy||writeBusy||!loaded||Boolean(loaded?.repairError)||!isWorkingOutputReady();
+ }
+}
+const firstRunDismiss=$('firstRunDismiss');
+if(firstRunDismiss)firstRunDismiss.onclick=()=>{
+ firstRunDismissedSession=true;
+ firstRunSessionActive=false;
+ writeStoredFlag(FIRST_RUN_DISMISSED_KEY,true);
+ renderFirstRunSetup();
+};
+for(const [btnId,backendVal] of [['firstRunBackendAsio','asio'],['firstRunBackendWasapi','wasapi'],['firstRunBackendAoip','aoip']]){
+ const btn=$(btnId);
+ if(btn)btn.onclick=()=>{
+  const backendInput=findInput('outputBackend');
+  if(!backendInput||backendInput.value===backendVal)return;
+  backendInput.value=backendVal;
+  triggerControlEvent(backendInput,'change');
+ };
+}
+const firstRunDevice=$('firstRunDevice');
+if(firstRunDevice)firstRunDevice.addEventListener('change',()=>{
+ const backend=working?.outputBackend??'asio';
+ if(backend==='asio'){
+  const driverInput=findInput('driver');
+  if(driverInput){
+   driverInput.value=firstRunDevice.value;
+   triggerControlEvent(driverInput,'change');
+  }
+ }else if(backend==='wasapi'){
+  const endpointInput=findInput('wasapi.endpointId');
+  if(endpointInput){
+   endpointInput.value=firstRunDevice.value;
+   triggerControlEvent(endpointInput,'input');
+   const picker=endpointPickers.find(p=>p.input===endpointInput);
+   picker?.sync?.();
+  }
+ }
+ renderFirstRunSetup();
+});
+const firstRunAoipIp=$('firstRunAoipIp');
+if(firstRunAoipIp)firstRunAoipIp.addEventListener('input',()=>{
+ const ipInput=findInput('aoip.interfaceIp');
+ if(ipInput){
+  ipInput.value=firstRunAoipIp.value;
+  triggerControlEvent(ipInput,'input');
+ }
+ renderFirstRunSetup();
+});
+const firstRunSave=$('firstRunSave');
+if(firstRunSave)firstRunSave.onclick=()=>saveConfig();
+const firstRunJumpTest=$('firstRunJumpTest');
+if(firstRunJumpTest)firstRunJumpTest.onclick=()=>{
+ openDisclosures.add('calibration');
+ const calPanel=$('fields')?.querySelector?.('[data-section="calibration"]');
+ if(calPanel)calPanel.open=true;
+ const target=testSignalUi.waveButtons[0]??testSignalUi.rowBindings[0]?.btn??calPanel?.querySelector?.('summary')??calPanel;
+ target?.scrollIntoView?.({block:'center'});
+ target?.focus?.({preventScroll:true});
+};
 // An unsaved playback template has no ASIO driver by design. Keep the first
 // visit at the EQ. Persisted errors and explicit save attempts still use
 // normal field validation and take focus to the rejected control.
@@ -1007,6 +1221,7 @@ if(chooseOutput)chooseOutput.onclick=()=>{
 };
 function updateActionButtons(){
  syncHostConnectionUi();
+ renderFirstRunSetup();
  if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
  const repairBlocked=Boolean(loaded?.repairError)||!working;
  if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked;
@@ -1249,6 +1464,7 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
    return;
   }
   loaded=result;
+  if(result?.exists&&isOutputReadyConfig(result.config))writeStoredFlag(FIRST_RUN_COMPLETE_KEY,true);
   if(result.revision)lastPlaybackRevision=result.revision;
   if(result.repairError){
    if(!newerEdits){
@@ -4599,6 +4815,13 @@ async function load(next=id){
    await scheduleSoloSync(transitionContext);
   }
   const value=await api('config/'+next);id=next;loaded=value;if(id==='playback'&&value?.revision)lastPlaybackRevision=value.revision;dirty=false;working=null;rendererDrafts={};eqGraphScaleMode='auto';
+  if(id==='playback'){
+   if(value.exists===false&&!firstRunDismissedSession&&!readStoredFlag(FIRST_RUN_DISMISSED_KEY)&&!readStoredFlag(FIRST_RUN_COMPLETE_KEY)){
+    firstRunSessionActive=true;
+   }else if(value.exists===true&&!isSetupOutputRedirect()){
+    firstRunSessionActive=false;
+   }
+  }
   if(sessionRunning)replaceSet(soloChannels,pendingSoloChannels??confirmedSoloChannels);
   else soloChannels.clear();
   if(value.config&&typeof value.config==='object'&&!Array.isArray(value.config)){try{working=prepare(value.config,id);}catch{working=null;}}
@@ -4622,6 +4845,13 @@ async function load(next=id){
    }
   }
   if(id==='playback')await loadPresets();
+  renderFirstRunSetup();
+  if(id==='playback'&&isSetupOutputRedirect()&&isSetupNeeded()&&!setupRedirectHandled){
+   setupRedirectHandled=true;
+   const focusEl=working?.outputBackend==='aoip'?$('firstRunAoipIp'):$('firstRunDevice');
+   focusEl?.scrollIntoView?.({block:'center'});
+   focusEl?.focus?.({preventScroll:true});
+  }
  }catch(error){applyValidationError(error);}finally{loading=false;updateActionButtons();}
 }
 async function applyLive(){
@@ -4697,6 +4927,9 @@ async function saveConfig(){
   if(!currentRequest||!currentWrite(context,saved))return;
   const preserve=pendingNumber(document.activeElement);
   loaded=saved;
+  if(targetId==='playback'&&saved?.exists&&isOutputReadyConfig(saved.config)){
+   writeStoredFlag(FIRST_RUN_COMPLETE_KEY,true);
+  }
   if(targetId==='playback'&&saved?.revision)lastPlaybackRevision=saved.revision;
   if(saved.repairError){
    if(editGeneration===startEditGen&&!preserve){
@@ -4896,7 +5129,7 @@ async function poll(){
    }
   }
   const dot=$('statusDot');
-  if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
+  if(dot){dot.dataset.state=isSetupNeeded()?'setup':(fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle');}
   const runtime=$('runtime');
   if(runtime){
    delete runtime.dataset.tone;

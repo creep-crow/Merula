@@ -28,7 +28,7 @@ You can explore the Spatial Audio Observatory with simulated objects and meters 
 python .\modules\visualization-frontend\serve.py
 ```
 
-Open [the demo](http://127.0.0.1:8865/#demo) in a browser. Press Ctrl+C in the terminal to stop the server. The demo uses simulated data and does not start audio capture.
+Open [the demo](http://127.0.0.1:8870/#demo) in a browser. Press Ctrl+C in the terminal to stop the server. The demo uses simulated data and does not start audio capture.
 
 For a configured runtime, use **Open Web UI** or **Configuration** in the Merula tray menu. The Observatory opens in live mode and shows the connection state when telemetry is unavailable. The configuration page can apply supported DSP changes during playback and shows which settings are active.
 
