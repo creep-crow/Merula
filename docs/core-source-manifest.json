@@ -4857,7 +4857,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "9ea7941a3b7fad8b3bd39e0f752a2b6a8fa5eabd3f9ac06bf39af19a394fec7b"
+      "sha256": "7d4073c4442d4f5c0e7b39bca01c7686a21441d1125f5ef2180c6fc797387661"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -4899,7 +4899,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "3471ace770317dc249714cffdad9ba16cc4a294300de2840d093656ac6fad70d",
+      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -5642,7 +5642,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "650d76c6f0474c0fdf994b90f4bd7aff1e04231373a3179559a6cea0edf24fb5"
+      "sha256": "47afc1e14e3dd98637cd3fca13ea714831e560b6a7e826fc28f4fdb65be6e5d0"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -5679,7 +5679,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "01b4a9402c7a2252cb249283d176935a4b6171b4779ec72c418cc6554cfc9c94"
+      "sha256": "3657d495ab77acfa36153c018eab6c094bd7de36c29fcea0199e67488ace51d9"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

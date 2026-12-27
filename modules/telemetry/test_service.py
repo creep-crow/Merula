@@ -1210,6 +1210,179 @@ class ServiceTests(unittest.TestCase):
                 payload = sock.recv(header[1] & 127)
                 self.assertEqual(struct.unpack("!H", payload[:2])[0], 1008)
 
+    def test_host_and_sec_fetch_site_validation(self):
+        def send_raw(port, raw_request):
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(raw_request.encode("ascii"))
+                raw = bytearray()
+                while b"\r\n\r\n" not in raw:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                head_end = raw.find(b"\r\n\r\n")
+                head = bytes(raw[:head_end]) if head_end != -1 else bytes(raw)
+                body = bytearray(raw[head_end + 4 :]) if head_end != -1 else bytearray()
+                lines = head.decode("iso-8859-1").split("\r\n")
+                status = int(lines[0].split(" ", 2)[1])
+                headers = {}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                content_length = (
+                    int(headers["content-length"])
+                    if "content-length" in headers
+                    else None
+                )
+                while content_length is None or len(body) < content_length:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+            return status, headers, json.loads(bytes(body))
+
+        with tempfile.TemporaryDirectory() as observed:
+            (Path(observed) / "telemetry-routing.json").write_text(
+                json.dumps({"unifiedSlotProfile": "testProfile"}),
+                encoding="utf-8",
+            )
+            parent, child = multiprocessing.Pipe()
+            secret = b"H" * 32
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(
+                    child,
+                    secret,
+                    ("http://127.0.0.1:8767", "http://127.0.0.1:8865"),
+                    False,
+                    0,
+                    "7.1.4",
+                    observed,
+                ),
+                daemon=True,
+            )
+            worker.start()
+            try:
+                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+                port = int(info["url"].rsplit(":", 1)[1])
+
+                for path in (
+                    "/v1/capabilities",
+                    "/v1/routes/native-route/signal-path",
+                ):
+                    status, _, body = send_raw(
+                        port,
+                        f"GET {path} HTTP/1.1\r\n"
+                        f"Host: rebind.example:{port}\r\n"
+                        f"Connection: close\r\n\r\n",
+                    )
+                    self.assertEqual(status, 403)
+                    self.assertEqual(body, {"error": "host-denied"})
+
+                # Missing, bare, wrong-port, and duplicate Host headers are denied.
+                bad_host_requests = [
+                    "GET /v1/capabilities HTTP/1.1\r\nConnection: close\r\n\r\n",
+                    "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    f"GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{port + 1}\r\nConnection: close\r\n\r\n",
+                    f"GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                ]
+                for raw_req in bad_host_requests:
+                    status, _, body = send_raw(port, raw_req)
+                    self.assertEqual(status, 403)
+                    self.assertEqual(body, {"error": "host-denied"})
+
+                # WebSocket upgrade with non-loopback Host is denied before upgrade.
+                key = base64.b64encode(os.urandom(16)).decode()
+                status, _, body = send_raw(
+                    port,
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: rebind.example:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8767\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n\r\n",
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(body, {"error": "host-denied"})
+
+                # Valid loopback Host values succeed (case-insensitive).
+                for valid_host in (
+                    f"127.0.0.1:{port}",
+                    f"localhost:{port}",
+                    f"LOCALHOST:{port}",
+                    f"[::1]:{port}",
+                ):
+                    status, _, body = send_raw(
+                        port,
+                        f"GET /v1/capabilities HTTP/1.1\r\n"
+                        f"Host: {valid_host}\r\n"
+                        f"Connection: close\r\n\r\n",
+                    )
+                    self.assertEqual(status, 200)
+                    contract.validate(body)
+
+                status, _, body = send_raw(
+                    port,
+                    f"GET /v1/routes/native-route/signal-path HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Connection: close\r\n\r\n",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(body["unifiedSlotProfile"], "testProfile")
+
+                # Sec-Fetch-Site: cross-site is denied unless Origin is allowed.
+                status, _, body = send_raw(
+                    port,
+                    f"GET /v1/capabilities HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Sec-Fetch-Site: cross-site\r\n"
+                    f"Connection: close\r\n\r\n",
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(body, {"error": "origin-denied"})
+
+                status, _, body = send_raw(
+                    port,
+                    f"GET /v1/capabilities HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: https://evil.example\r\n"
+                    f"Sec-Fetch-Site: cross-site\r\n"
+                    f"Connection: close\r\n\r\n",
+                )
+                self.assertEqual(status, 403)
+                self.assertEqual(body, {"error": "origin-denied"})
+
+                # Allowed Origin with Sec-Fetch-Site: cross-site succeeds with CORS.
+                status, headers, body = send_raw(
+                    port,
+                    f"GET /v1/capabilities HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8767\r\n"
+                    f"Sec-Fetch-Site: cross-site\r\n"
+                    f"Connection: close\r\n\r\n",
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    headers.get("access-control-allow-origin"),
+                    "http://127.0.0.1:8767",
+                )
+                self.assertEqual(headers.get("vary"), "Origin")
+                contract.validate(body)
+            finally:
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
