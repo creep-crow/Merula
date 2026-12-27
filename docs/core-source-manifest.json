@@ -18,13 +18,13 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "032f5433bdf83716265f47c1e69ef66d42c87c72e6898055c7bd63423c367344",
+      "sha256": "fbea05cdc7c03b7b2be936972495e0bff3e9d0ddebfde7ff2ecaec978595b7bd",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "c410a14ffcd559c0734604bfb55fb7353ed2842eba0ae839a0631167d9a0704b",
+      "sha256": "e3d27db91b8fe9c4de609149472b3b38b63f8a3fa8f1bc129c3c4d7df6156216",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1641,7 +1641,7 @@
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourcePath": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourceSha256": "ecd39cd385f68e073b6d5929964b929aa5606e312ba68d18f92a135b557a65d1",
-      "sha256": "b6032c4e4d1e94ce057a11fe615823224d903e9f42836ae337489e98e9fe7bdc"
+      "sha256": "3feb1a5558c6e798822bd6e22aa0b00c51c2ccc623125fe5fd2b1aaffb85413f"
     },
     {
       "path": "modules/fsa-integration/LICENSE",
@@ -1749,7 +1749,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "6ad34f2f13b233bde1999d23738cd80cb6a7045df406d1c7b6fac409921145a2"
+      "sha256": "910cc975bcfed214d9dd506dfe4a0e1a5523207fac16911632efe77125de5f2d"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1825,7 +1825,7 @@
     },
     {
       "path": "modules/fsa-integration/native/merula.example.ini",
-      "sha256": "d347a49d2e6b66b1ae6a8f847d57def085ac21922b8cf722655c8e82f10a20c8",
+      "sha256": "be95133435f823814de4d7d7160bb33ecc0b19d53fba5f096d96c766e376081a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1839,11 +1839,11 @@
       "path": "modules/fsa-integration/native/nsp_control.h",
       "sourcePath": "modules/fsa-integration/native/nsp_control.h",
       "sourceSha256": "db054ad648583da8a9da7d7566e2de0b7e972b774da6dd730deb5d009a7ca19b",
-      "sha256": "bbada76494d9bbb3708ef87faeb1e007840c5e57333aded70bef665653b8d1a1"
+      "sha256": "810fe2288e3d5f1211b8a9b70d98cb12b33c29519954570a0e60132b54b1284e"
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
-      "sha256": "3ed338ce70f629201533e63d95e45c29f71bb7e9bd61a0a6ee30087010cae7e9"
+      "sha256": "5c7d6cd18d38a961242e6a0adfc80049c973a6d4ba90beebab2e7b1e350c4d94"
     },
     {
       "path": "modules/fsa-integration/native/nsp_exit_test.c",
@@ -1856,6 +1856,12 @@
       "sourcePath": "modules/fsa-integration/native/nsp_lock_test.c",
       "sourceSha256": "a96caf97cc9076c90a3006d9126f787d4632ecc7f54265e8061b765c385bfeff",
       "sha256": "4cfc27f06053176f3eb291012479d68b9fe80f9f2664e91e5cabdff6298e4e57"
+    },
+    {
+      "path": "modules/fsa-integration/native/nsp_path_guard.h",
+      "origin": "public-maintained",
+      "sha256": "69cb48d4b7aa7b525ea154bb10da9e7366671096074e9af164c876f345b57411",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/fsa-integration/native/nsp_playback.h",
@@ -1897,7 +1903,7 @@
       "path": "modules/fsa-integration/native/pipeline_init.h",
       "sourcePath": "modules/fsa-integration/native/pipeline_init.h",
       "sourceSha256": "d4c3fc09ab29c218720d8fa8bfd3136f8104db06414b5f6eab3636388dd8d616",
-      "sha256": "b2f2ff9be7857f59dcb7c46247a80a296c907ac98f010a38a71497d40c7761c8"
+      "sha256": "5c7c08d135450be7c0c94e399bb3727befc293f3ed958bdf08a4b5301d7eebef"
     },
     {
       "path": "modules/fsa-integration/native/playback_location_test.c",
@@ -5617,7 +5623,7 @@
       "path": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourcePath": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourceSha256": "d788a01b8afff077751c1c7c9f5d4141b1c906a6671c4e1bd8f1dc90f652e1da",
-      "sha256": "a8c55344d8744f24f54c1e6fc9a1867f0c30c2b01eb8e487ae63f9313847d089"
+      "sha256": "f161677d9a317953d24eacba77263f8c38d10cbc9bfc4d3d289cf417b4b8754a"
     },
     {
       "path": "modules/zig-scheduler/Test-NativeLibrary.py",
@@ -5635,7 +5641,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "545ca7f586c2320202da13969e3de7619a7ef9cefa8c3429a87f8b1d5335e919"
+      "sha256": "05b973bd560a94dbd84ab89b30a0b612a91b18db7f8f0e9937c43408b2386cf6"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -5660,7 +5666,7 @@
       "path": "modules/zig-scheduler/aoip_resident.zig",
       "sourcePath": "modules/zig-scheduler/aoip_resident.zig",
       "sourceSha256": "846402ae77cda77f69f0014dbad3925f6a43539be3ea2ec3998b512bcdd3e764",
-      "sha256": "9ab113736e1ecb881a4a31f5e7614cdddb248368536ba17860277c31ca8b9b04"
+      "sha256": "bc2e6d854bc1392f99be486dc76911b0b745978addbd73e64631813ed394a3e0"
     },
     {
       "path": "modules/zig-scheduler/asio_control.zig",
@@ -5672,7 +5678,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "e0b90782815d30232051e4f3eb9a8d46f36f7a90f01b306ff17fd6424fb34efe"
+      "sha256": "d345e6c92d9a0bd3ffec1aaabfb048bf0e9cafbda0feaa908f0d97b5d0fdbf2e"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -5684,7 +5690,7 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "fd51080f2e8f1d3cb9f4f6debc2449feacbb5bd55734495f00f126cb1f540410"
+      "sha256": "7274c65a03f958342183b49440bfc164ab4833d63005df5d324f05f804bb65a9"
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
@@ -5702,7 +5708,7 @@
       "path": "modules/zig-scheduler/control.zig",
       "sourcePath": "modules/zig-scheduler/control.zig",
       "sourceSha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3",
-      "sha256": "224023ffdb36adf4c61006eabc66c4107a8d65c11bc62f526cbaad5bbf43a25b"
+      "sha256": "148869efe8a610670cbcacbc4a70821122ae6f18c10c50ae2ce9b8e2ac39e1d0"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback.zig",
@@ -5739,7 +5745,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "b9b77348e063eaa901872e5a5f753f5a534fa1e206042864d5f7fe020e7408df"
+      "sha256": "b27413e2e83ef7e2cfa6052556ec7a4bdc6b8d240702953b4f15e7e6fc012c57"
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
@@ -5773,7 +5779,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "eb72f834f490e98fa4a10a248e506043cd23cc85025eb58966da4d5f2c0b52aa",
+      "sha256": "53803476cab7874a1417c9f0580a1c80dbd6b7a70c1fee434c6be4960ef14517",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5926,7 +5932,7 @@
       "path": "modules/zig-scheduler/profile_cli.zig",
       "sourcePath": "modules/zig-scheduler/profile_cli.zig",
       "sourceSha256": "df99aa10de18c9bbcd5ee8b430a69dece48d110e1853e42e1fe2c1869e5995df",
-      "sha256": "df99aa10de18c9bbcd5ee8b430a69dece48d110e1853e42e1fe2c1869e5995df"
+      "sha256": "d43aa98ac97063bd6a4237a9737836130075efd779d6a8febb4ecc125b935a2f"
     },
     {
       "path": "modules/zig-scheduler/profile_cli_tests.zig",
@@ -5938,13 +5944,13 @@
       "path": "modules/zig-scheduler/profile_refresh.zig",
       "sourcePath": "modules/zig-scheduler/profile_refresh.zig",
       "sourceSha256": "780ecb3afdca30d61535619486f766dd286c5a78e0c906c17e51700c3d5d2ea9",
-      "sha256": "2a5a8d7e5a986b1b57bb7830076fbe2ae8271dcad3485a0e1d77525cef250b26"
+      "sha256": "e433a7543e799e90f202ba3b3220499358c4762d12e6ece8a4bd9997c6a85ad7"
     },
     {
       "path": "modules/zig-scheduler/profile_refresh_tests.zig",
       "sourcePath": "modules/zig-scheduler/profile_refresh_tests.zig",
       "sourceSha256": "3f78037153eb7afcbc5949b0768b81a2bfc9e253e3db7157efcf9751bd55e710",
-      "sha256": "3f78037153eb7afcbc5949b0768b81a2bfc9e253e3db7157efcf9751bd55e710"
+      "sha256": "1d598eca46a70590266a3db1e5d0bae0f2f7d510c8be8a811a7d6cba8bf0a827"
     },
     {
       "path": "modules/zig-scheduler/radius_host_probe.zig",
@@ -6005,7 +6011,7 @@
       "path": "tools/Build-Product.ps1",
       "sourcePath": "tools/Build-Product.ps1",
       "sourceSha256": "92f7dcab8f98edc5abe71c3524975ca717fcb240faf3dda9e1a6216e221b9ffd",
-      "sha256": "7959e6cf30b92c0ffb61c544080b1e6e3760212e14270e479e38b1442ff5ad00",
+      "sha256": "6ed552617f81a4faf9f1b0ca898745c4364ac64181ea9954a589d52f1b54d5e7",
       "adaptations": [
         "Omit private AudioSrv enumeration build and reuse switch"
       ]

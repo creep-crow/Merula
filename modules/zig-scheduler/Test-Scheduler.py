@@ -517,7 +517,18 @@ class SchedulerTests(unittest.TestCase):
             report.write_text(original)
             prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
-                [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    temp,
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
                 **FLAGS,
             )
             try:
@@ -548,7 +559,7 @@ class SchedulerTests(unittest.TestCase):
 
     def test_backend_waits_for_session_ready_event(self):
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "build", prefix="zig-ready-event-"
+            dir=INSTALL_ROOT / "build", prefix="zig-ready-event-"
         ) as temp:
             base = Path(temp)
             home = base / "home"
@@ -575,6 +586,7 @@ try {
 """,
                 encoding="utf-8",
             )
+            stage_trusted_install_subtree(base)
             backend_stderr = home / "backend.stderr.log"
             prepare_elevated_runtime_home(home)
             with backend_stderr.open("wb") as stderr_file:
@@ -590,6 +602,8 @@ try {
                         "0",
                         "--telemetry-port",
                         str(free_port()),
+                        "--python",
+                        sys.executable,
                     ],
                     stderr=stderr_file,
                     **FLAGS,
@@ -685,7 +699,18 @@ try {
             )
             prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
-                [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    temp,
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
                 **FLAGS,
             )
             try:
@@ -721,7 +746,18 @@ try {
             home = Path(temp)
             prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
-                [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    temp,
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
                 **FLAGS,
             )
             try:
@@ -789,6 +825,8 @@ try {
                                 temp,
                                 "--port",
                                 "0",
+                                "--python",
+                                sys.executable,
                             ],
                             **FLAGS,
                         )
@@ -853,7 +891,18 @@ try {
             )
             prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
-                [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    temp,
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
                 **FLAGS,
             )
             try:
@@ -942,7 +991,7 @@ try {
 
     def test_concurrent_backend_requests_and_stalled_telemetry_do_not_block(self):
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "build", prefix="zig-backend-concurrency-"
+            dir=INSTALL_ROOT / "build", prefix="zig-backend-concurrency-"
         ) as temp:
             base = Path(temp)
             home = base / "home"
@@ -966,6 +1015,7 @@ try {
 """,
                 encoding="utf-8",
             )
+            stage_trusted_install_subtree(base)
             probe_in_flight = threading.Event()
             release_probe = threading.Event()
             stop_mock = threading.Event()
@@ -1306,7 +1356,18 @@ try {
             )
             prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
-                [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    temp,
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
                 **FLAGS,
             )
             try:
@@ -1455,7 +1516,7 @@ try {
 
     def test_client_control_contract_without_dotnet(self):
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "build", prefix="zig-client-control-"
+            dir=INSTALL_ROOT / "build", prefix="zig-client-control-"
         ) as temp:
             root = Path(temp)
             home = root / "home"
@@ -1488,6 +1549,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
 """,
                 encoding="utf-8",
             )
+            stage_trusted_install_subtree(root)
             prepare_elevated_runtime_home(home)
             backend = subprocess.Popen(
                 [
@@ -1501,6 +1563,8 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     "0",
                     "--telemetry-port",
                     str(free_port()),
+                    "--python",
+                    sys.executable,
                 ],
                 **FLAGS,
             )
@@ -2024,7 +2088,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
                             str(EXE),
                             "host",
                             "--root",
-                            str(ROOT),
+                            str(INSTALL_ROOT),
                             "--out",
                             str(output),
                             "--pid",
@@ -2106,7 +2170,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     str(EXE),
                     "host",
                     "--root",
-                    str(ROOT),
+                    str(INSTALL_ROOT),
                     "--out",
                     str(output),
                     "--pid",
@@ -2507,7 +2571,16 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 PROGRAMDATA=str(pd_junction_root),
             )
             rejected = subprocess.run(
-                [str(EXE), "serve", "--root", str(ROOT), "--port", "0"],
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
                 env=junction_env,
                 capture_output=True,
                 text=True,
