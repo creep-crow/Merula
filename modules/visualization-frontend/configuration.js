@@ -27,6 +27,7 @@ let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
 let token='',id='playback',loaded=null,working=null,dirty=false,loading=false,rawDirty=false,routePreview=null,hostConnected=false,tokenRefreshPromise=null;
 let activeSessionRevision=null,pendingSessionRevision=null,dspReloadError=null,sessionRunning=false,activePlaybackBaseline=null,activePlaybackBaselineRevision=null,pendingPlaybackBaseline=null,pendingPlaybackBaselineRevision=null;
 let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefreshing=false,lastStatus=null;
+let faultActionBusy=false,faultActionKind=null,faultFeedbackText='',faultFeedbackTone='',lastFaultKey=null;
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
@@ -942,9 +943,140 @@ function formatSessionState(code){
  if(!code)return t('config.sessionState.offline');
  if(code==='running')return t('config.sessionState.running');
  if(code==='stopped')return t('config.sessionState.stopped');
+ if(code==='idle')return t('config.sessionState.idle');
  if(code==='starting')return t('config.sessionState.starting');
  if(code==='stopping')return t('config.sessionState.stopping');
+ if(code==='faulted')return t('config.sessionState.faulted');
+ if(code==='recovery-required')return t('config.sessionState.recoveryRequired');
  return String(code);
+}
+const FAULT_CATEGORIES=new Set(['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','process_lock','unknown']);
+const FAULT_REASONS=new Set(['StopEvidenceRequired','OwnershipUnknown','OwnerConflict','SessionNotFaulted','BackendUnavailable','DesktopControlRequired']);
+function normalizeFaultCategory(sessionState,fault){
+ if(fault&&typeof fault.category==='string'&&FAULT_CATEGORIES.has(fault.category))return fault.category;
+ if(sessionState==='recovery-required')return 'recovery_required';
+ return 'unknown';
+}
+function localizeFault(sessionState,fault){
+ const category=normalizeFaultCategory(sessionState,fault);
+ const cause=t(`config.fault.category.${category}.title`);
+ const titleKey=sessionState==='recovery-required'?'config.fault.titleRecoveryRequired':'config.fault.titleFaulted';
+ return {
+  category,
+  cause,
+  title:t(titleKey,{cause}),
+  detail:t(`config.fault.category.${category}.detail`)
+ };
+}
+function localizeFaultReason(code){
+ return t(FAULT_REASONS.has(code)?`config.fault.reason.${code}`:'config.fault.reason.unknown');
+}
+function isSessionFaultedState(state){
+ const sessionState=state?.backend?.sessionState;
+ return sessionState==='faulted'||sessionState==='recovery-required'||Boolean(state?.fault||state?.backend?.fault);
+}
+function renderFaultRecoveryBanner(state){
+ const banner=$('faultRecoveryBanner');
+ const details=$('sessionDetails');
+ const faulted=isSessionFaultedState(state);
+ if(details){
+  if(faulted)details.dataset.fault='true';
+  else delete details.dataset.fault;
+ }
+ if(!banner)return;
+ if(!faulted){
+  banner.hidden=true;
+  lastFaultKey=null;
+  faultFeedbackText='';
+  faultFeedbackTone='';
+  return;
+ }
+ const sessionState=state?.backend?.sessionState??'faulted';
+ const fault=state?.fault??state?.backend?.fault??null;
+ const recovery=state?.recovery??null;
+ const nextFaultKey=[sessionState,fault?.category??'',fault?.code??'',fault?.occurredAt??''].join('|');
+ if(nextFaultKey!==lastFaultKey){
+  lastFaultKey=nextFaultKey;
+  faultFeedbackText='';
+  faultFeedbackTone='';
+ }
+ const copy=localizeFault(sessionState,fault);
+ const titleEl=$('faultRecoveryTitle');
+ if(titleEl)titleEl.textContent=copy.title;
+ const detailEl=$('faultRecoveryDetail');
+ if(detailEl)detailEl.textContent=copy.detail;
+ const desktopControlRequired=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
+ const feedbackEl=$('faultRecoveryFeedback');
+ if(feedbackEl){
+  feedbackEl.textContent=faultFeedbackText||(desktopControlRequired?t('config.fault.desktopControlHint'):'');
+  if(faultFeedbackTone)feedbackEl.dataset.tone=faultFeedbackTone;
+  else delete feedbackEl.dataset.tone;
+ }
+ const recoverBtn=$('faultRecoverBtn');
+ if(recoverBtn){
+  recoverBtn.textContent=t(faultActionBusy&&faultActionKind==='recover'?'config.fault.recovering':'config.fault.stopRecover');
+  recoverBtn.disabled=faultActionBusy||desktopControlRequired;
+ }
+ const openLogBtn=$('faultOpenLogBtn');
+ if(openLogBtn){
+  openLogBtn.textContent=t(faultActionBusy&&faultActionKind==='open-log'?'config.fault.openingLog':'config.fault.openLog');
+  openLogBtn.disabled=faultActionBusy||recovery?.canOpenLog===false;
+ }
+ banner.hidden=false;
+}
+async function triggerFaultRecover(){
+ if(faultActionBusy)return;
+ faultActionBusy=true;
+ faultActionKind='recover';
+ faultFeedbackText='';
+ faultFeedbackTone='';
+ renderFaultRecoveryBanner(lastStatus);
+ try{
+  await ensureAuthorizedWrite('session/recover',{method:'POST',body:'{}'});
+  faultFeedbackText=t('config.fault.recovered');
+  faultFeedbackTone='success';
+  message(faultFeedbackText);
+  announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
+ }catch(error){
+  const code=error?.code;
+  if(error?.status===409||error?.status===403||FAULT_REASONS.has(code)){
+   faultFeedbackText=t('config.fault.recoveryBlocked',{reason:localizeFaultReason(code)});
+  }else{
+   faultFeedbackText=t('config.fault.recoveryFailed',{error:error?.message||localizeFaultReason(code)});
+  }
+  faultFeedbackTone='error';
+  message(faultFeedbackText,true);
+ }finally{
+  faultActionBusy=false;
+  faultActionKind=null;
+  renderFaultRecoveryBanner(lastStatus);
+ }
+ await poll();
+}
+async function triggerOpenLog(){
+ if(faultActionBusy)return;
+ faultActionBusy=true;
+ faultActionKind='open-log';
+ faultFeedbackText='';
+ faultFeedbackTone='';
+ renderFaultRecoveryBanner(lastStatus);
+ try{
+  const result=await ensureAuthorizedWrite('session/open-log',{method:'POST',body:'{}'});
+  faultFeedbackText=t('config.fault.logOpened',{path:result?.logPath||result?.path||''});
+  faultFeedbackTone='success';
+  announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
+ }catch(error){
+  if(error?.status===404||error?.code==='LogNotFound'||error?.code==='LogFileNotFound'){
+   faultFeedbackText=t('config.fault.logUnavailable');
+  }else{
+   faultFeedbackText=t('config.fault.logOpenFailed',{error:error?.message||''});
+  }
+  faultFeedbackTone='error';
+ }finally{
+  faultActionBusy=false;
+  faultActionKind=null;
+  renderFaultRecoveryBanner(lastStatus);
+ }
 }
 function renderRuntimeSummary(state){
  const container=$('runtimeConfig');
@@ -4980,6 +5112,8 @@ window.addEventListener('keydown',event=>{
 });
 $('playbackTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded||!hostConnected)return;return load('backend');};$('reload').onclick=()=>{if(!loaded)return bootstrap({manual:true});if(!hostConnected)return;return load();};
 if($('retryNow'))$('retryNow').onclick=()=>{if(!loaded||hostConnected||pollInFlight)return;return poll();};
+if($('faultRecoverBtn'))$('faultRecoverBtn').onclick=()=>{if(!hostConnected)return;return triggerFaultRecover();};
+if($('faultOpenLogBtn'))$('faultOpenLogBtn').onclick=()=>{if(!hostConnected)return;return triggerOpenLog();};
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;updateActionButtons();message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{if(!loaded)return;try{const value=parseConfigJson($('rawConfig').value);working=prepare(value,id);rendererDrafts={};if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}render();rawDirty=false;markDirty();updateActionButtons();message(t('config.result.appliedFromJson'));}catch(error){applyValidationError(error);}};
@@ -4989,6 +5123,10 @@ function setHostOfflineStatus(){
  $('sessionFormat').textContent=t('config.runtime.hostOffline');
  const dot=$('statusDot');
  if(dot)dot.dataset.state='offline';
+ const details=$('sessionDetails');
+ if(details)delete details.dataset.fault;
+ const banner=$('faultRecoveryBanner');
+ if(banner)banner.hidden=true;
  const runtime=$('runtime');
  if(runtime){
   runtime.dataset.tone='offline';
@@ -5254,14 +5392,17 @@ async function poll(prefetchedStatusResult=null){
     clearPendingPlaybackBaseline();
    }
   }
+  const faulted=isSessionFaultedState(state);
   const dot=$('statusDot');
-  if(dot){dot.dataset.state=fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle';}
+  if(dot){dot.dataset.state=faulted?'error':(fsa.known?(fsa.stale?'stale':(sessionRunning?'online':'idle')):'idle');}
   const runtime=$('runtime');
   if(runtime){
    delete runtime.dataset.tone;
-   runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(fsa.message?' · '+fsa.message:'');
+   const faultSummary=faulted?localizeFault(state.backend?.sessionState,state.fault??state.backend?.fault).cause:'';
+   runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(faultSummary?' · '+faultSummary:(fsa.message?' · '+fsa.message:''));
   }
   $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
+  renderFaultRecoveryBanner(state);
   renderRuntimeSummary(state);updateSyncStatus();updateCalibrationHighlights();updateActionButtons();updateTestSignalUi();
   flushQueuedSoloSync();
   if((testSignal.active||testSignal.stopPending||testSignal.needsReconcile)&&!testSignal.busy&&id==='playback'){

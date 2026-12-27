@@ -22,6 +22,10 @@ typedef enum {
     TXT_EDID_WRITING, TXT_NSP_LOCK_SELECT_FIRST, TXT_NSP_FRONTEND_VERIFIED,
     TXT_NSP_STARTING_STOPPING, TXT_NSP_UNKNOWN_FAULT, TXT_NSP_STOPPING_SWITCH,
     TXT_NSP_EMERGENCY_FAILED,
+    TXT_NSP_FAULT_HOOK, TXT_NSP_FAULT_AOIP, TXT_NSP_FAULT_DEVICE,
+    TXT_NSP_FAULT_CONFIG, TXT_NSP_FAULT_STOP_TIMEOUT, TXT_NSP_FAULT_UNCLEAN_EXIT,
+    TXT_NSP_FAULT_RECOVERY_REQ, TXT_NSP_FAULT_LAUNCH, TXT_NSP_FAULT_PROCESS_LOCK,
+    TXT_NSP_FAULT_NOTIFY_TITLE, TXT_NSP_FAULT_NOTIFY_HINT,
     TXT_EDID_VERIFIED_NOTICE, TXT_EDID_FAILED_NOTICE,
     TXT_LOCKED_SONIC, TXT_LOCKED_ATMOS_HEADPHONES, TXT_LOCKED_ATMOS_SPEAKERS, TXT_LOCKED_ATMOS_HT,
     TXT_LOCKED_DTS_HEADPHONES, TXT_LOCKED_DTS_ULTRA, TXT_LOCKED_DTS_HT,
@@ -97,6 +101,17 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Merula: unknown / fault locked",L"Merula\uff1a\u672a\u77e5 / \u6545\u969c\u9501\u5b9a"}
         ,{L"Merula: stopping before audio mode switch",L"Merula\uff1a\u5207\u6362\u97f3\u9891\u6a21\u5f0f\u524d\u6b63\u5728\u505c\u6b62"}
         ,{L"Sonic Merula: emergency dispatch failed",L"Sonic Merula\uff1a\u6025\u505c\u6d3e\u53d1\u5931\u8d25"}
+        ,{L"Merula fault: Audio hook activation",L"Merula \u6545\u969c\uff1a\u97f3\u9891\u6302\u94a9\u542f\u52a8\u5931\u8d25"}
+        ,{L"Merula fault: AoIP output stream",L"Merula \u6545\u969c\uff1aAoIP \u8f93\u51fa\u6d41\u6545\u969c"}
+        ,{L"Merula fault: Audio device unavailable",L"Merula \u6545\u969c\uff1a\u97f3\u9891\u8bbe\u5907\u4e0d\u53ef\u7528"}
+        ,{L"Merula fault: Invalid configuration",L"Merula \u6545\u969c\uff1a\u4f1a\u8bdd\u914d\u7f6e\u65e0\u6548"}
+        ,{L"Merula fault: Stop timed out",L"Merula \u6545\u969c\uff1a\u505c\u6b62\u8d85\u65f6"}
+        ,{L"Merula fault: Unexpected session exit",L"Merula \u6545\u969c\uff1a\u4f1a\u8bdd\u5f02\u5e38\u9000\u51fa"}
+        ,{L"Merula fault: Recovery required",L"Merula \u6545\u969c\uff1a\u9700\u8981\u6062\u590d\u4f1a\u8bdd"}
+        ,{L"Merula fault: Session launch failed",L"Merula \u6545\u969c\uff1a\u4f1a\u8bdd\u542f\u52a8\u5931\u8d25"}
+        ,{L"Merula fault: Session lock held",L"Merula \u6545\u969c\uff1a\u4f1a\u8bdd\u9501\u88ab\u5360\u7528"}
+        ,{L"Merula session faulted",L"Merula \u4f1a\u8bdd\u6545\u969c"}
+        ,{L"Open Configuration to run Stop & Recover or inspect the log.",L"\u8bf7\u6253\u5f00\u914d\u7f6e\u9875\u6267\u884c\u201c\u505c\u6b62\u5e76\u6062\u590d\u201d\u6216\u67e5\u770b\u65e5\u5fd7\u3002"}
         ,{L"HT capability verified. The menu has been refreshed.",L"HT \u80fd\u529b\u56de\u9a8c\u901a\u8fc7\uff0c\u83dc\u5355\u5df2\u5237\u65b0\u3002"}
         ,{L"EDID initialization did not verify. See result.json at the path in the Merula log; any applied transaction is retained.",L"EDID \u521d\u59cb\u5316\u672a\u901a\u8fc7\u3002\u8bf7\u67e5\u770b Merula \u65e5\u5fd7\u6307\u5411\u7684 result.json\uff1b\u82e5\u5df2\u5199\u5165\uff0c\u4e8b\u52a1\u4e0e\u6062\u590d\u8bb0\u5f55\u4f1a\u4fdd\u7559\u3002"}
         ,{L"Windows Sonic (Merula)",L"Windows Sonic\uff08Merula\uff09"}

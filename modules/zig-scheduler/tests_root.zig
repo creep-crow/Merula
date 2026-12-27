@@ -3,6 +3,7 @@
 // links, and deduplicates all unit tests in a single invocation.
 comptime {
     _ = @import("stop_proof.zig");
+    _ = @import("fault.zig");
     _ = @import("host.zig");
     _ = @import("routing.zig");
     _ = @import("presets.zig");

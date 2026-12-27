@@ -37,6 +37,9 @@ int main(void) {
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_LOCK),L"Merula \u9501\u5b9a"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FRONTEND_VERIFIED),L"Merula frontend: verified"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_FRONTEND_VERIFIED),L"Merula \u524d\u7aef\uff1a\u5df2\u9a8c\u8bc1"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FAULT_HOOK),L"Merula fault: Audio hook activation"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_FAULT_HOOK),L"Merula \u6545\u969c\uff1a\u97f3\u9891\u6302\u94a9\u542f\u52a8\u5931\u8d25"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FAULT_NOTIFY_TITLE),L"Merula session faulted"));
     wchar_t filter_en[256]={0}, filter_zh[256]={0};
     assert(fsa_format_capture_filter(FSA_EN,filter_en,256)>0);
     assert(fsa_format_capture_filter(FSA_ZH,filter_zh,256)>0);

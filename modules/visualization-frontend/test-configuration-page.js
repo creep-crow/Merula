@@ -4574,6 +4574,146 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
 
+// Fault taxonomy localization, red status dot, and one-click recovery banner tests
+{
+ const previousLanguage=getLanguage();
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,localStorage:globalThis.localStorage};
+ const localStore=new Map();
+ const dom=new Map();
+ const el=key=>{if(!dom.has(key))dom.set(key,new Element());return dom.get(key);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ el('faultRecoveryBanner').hidden=true;
+ globalThis.localStorage={getItem:k=>localStore.has(k)?localStore.get(k):null,setItem:(k,v)=>localStore.set(k,String(v)),removeItem:k=>localStore.delete(k),clear:()=>localStore.clear()};
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ let scheduledPoll=null;
+ globalThis.setTimeout=fn=>{scheduledPoll=fn;return 1;};
+ globalThis.clearTimeout=()=>{};
+
+ const base={version:1,renderer:'roar',outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,wasapi:{endpointId:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',mode:'shared',periodFrames:480},master:1};
+ let mockSessionState='faulted';
+ let mockFault={code:'HookActivationFailed',category:'hook_activation',summary:'Audio hook activation failed',detail:'hook-status.ini reported exit code 20',recoverable:true,logPath:'C:/Users/Test/Merula/session-1/observed/start-error.json',occurredAt:'2026-12-27T10:00:00Z'};
+ let mockRecovery={available:true,canRecover:true,canOpenLog:true};
+ let recoverMode='blocked';
+ const recoverCalls=[];
+ const openLogCalls=[];
+
+ globalThis.fetch=async(url,options={})=>{
+  if(url.endsWith('/bootstrap'))return {ok:true,status:200,json:async()=>({token:'fault-token',control:false,recoveryControl:true,fault:mockFault})};
+  if(url.endsWith('/drivers'))return {ok:true,status:200,json:async()=>({drivers:[]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,json:async()=>({endpoints:[{id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers',isDefault:true}]})};
+  if(url.endsWith('/presets'))return {ok:true,status:200,json:async()=>({presets:[],sessionRunning:false,activeRevision:'fault-rev'})};
+  if(url.endsWith('/config/playback'))return {ok:true,status:200,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'fault-rev',config:structuredClone(base),raw:JSON.stringify(base),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+  if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({
+   control:false,
+   fsa:{known:true,stale:false,message:'',endpoint:'Speakers'},
+   backend:{sessionState:mockSessionState,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base)}},
+   fault:mockFault,
+   recovery:mockRecovery,
+   activeConfigurationRevision:null,
+   pendingConfigurationRevision:null,
+   dspReloadError:null
+  })};
+  if(url.endsWith('/session/open-log')&&options.method==='POST'){
+   openLogCalls.push({token:options.headers?.['X-NSP-Token']});
+   return {ok:true,status:200,json:async()=>({opened:true,logPath:mockFault.logPath})};
+  }
+  if(url.endsWith('/session/recover')&&options.method==='POST'){
+   recoverCalls.push({token:options.headers?.['X-NSP-Token']});
+   if(recoverMode==='blocked'){
+    return {ok:false,status:409,json:async()=>({error:'StopEvidenceRequired',fault:mockFault})};
+   }
+   if(recoverMode==='desktop-only'){
+    return {ok:false,status:403,json:async()=>({error:'DesktopControlRequired',recovered:false,requiresDesktopControl:true,fault:mockFault})};
+   }
+   mockSessionState='stopped';
+   mockFault=null;
+   mockRecovery={available:false,canRecover:false,canOpenLog:false};
+   return {ok:true,status:200,json:async()=>({recovered:true,sessionState:'stopped'})};
+  }
+  throw Error(`Unexpected fault test fetch: ${url}`);
+ };
+
+ try{
+  setLanguage('en');
+  await import(new URL('./configuration.js',import.meta.url).href+`?fault-recovery=${Date.now()}`);
+
+  // 1. Faulted state in EN: red status dot, localized session state, visible banner, no raw enum strings.
+  assert.equal(el('statusDot').dataset.state,'error','statusDot must enter red error state during fault');
+  assert.equal(el('sessionDetails').dataset.fault,'true','sessionDetails marks fault state');
+  assert.equal(el('faultRecoveryBanner').hidden,false,'Fault Recovery banner is visible');
+  assert.ok(el('sessionFormat').textContent.includes('Faulted'),'sessionFormat localizes faulted in EN');
+  assert.ok(!el('sessionFormat').textContent.includes('faulted'),'sessionFormat must not leak raw faulted enum');
+  assert.match(el('faultRecoveryTitle').textContent,/Session faulted.*Audio hook activation failed/);
+  assert.ok(!el('faultRecoveryTitle').textContent.includes('hook_activation'),'Banner must not leak raw category');
+  assert.equal(el('faultRecoverBtn').disabled,false);
+  assert.equal(el('faultOpenLogBtn').disabled,false);
+
+  // 2. Open Log sends authenticated POST with X-NSP-Token and reports log path.
+  await el('faultOpenLogBtn').onclick();
+  assert.equal(openLogCalls.length,1);
+  assert.equal(openLogCalls[0].token,'fault-token');
+  assert.ok(el('faultRecoveryFeedback').textContent.includes('start-error.json'));
+
+  // 3. Blocked Stop & Recover (409 StopEvidenceRequired) shows localized reason and keeps Open Log enabled.
+  await el('faultRecoverBtn').onclick();
+  assert.equal(recoverCalls.length,1);
+  assert.equal(recoverCalls[0].token,'fault-token');
+  assert.equal(el('faultRecoveryBanner').hidden,false,'Banner remains visible when recovery is blocked');
+  assert.match(el('faultRecoveryFeedback').textContent,/blocked/i);
+  assert.ok(!el('faultRecoveryFeedback').textContent.includes('StopEvidenceRequired'),'Must not leak raw StopEvidenceRequired code');
+  assert.equal(el('faultOpenLogBtn').disabled,false,'Open Log stays enabled when recovery is blocked');
+
+  // 4. recovery-required in ZH localizes both session state and banner without raw enums.
+  setLanguage('zh');
+  mockSessionState='recovery-required';
+  mockFault={code:'RecoveryRequired',category:'recovery_required',summary:'Previous session requires recovery',detail:'unclosed prior session',recoverable:true,logPath:'C:/Users/Test/Merula/last-error.json',occurredAt:'2026-12-27T10:05:00Z'};
+  await scheduledPoll();
+  assert.equal(el('statusDot').dataset.state,'error');
+  assert.ok(el('sessionFormat').textContent.includes('需要恢复'),'sessionFormat localizes recovery-required in ZH');
+  assert.ok(!el('sessionFormat').textContent.includes('recovery-required'),'sessionFormat must not leak raw recovery-required');
+  assert.match(el('faultRecoveryTitle').textContent,/需要恢复/);
+
+  // 5. Successful Stop & Recover clears lock, hides banner, and clears red dot state.
+  recoverMode='ok';
+  await el('faultRecoverBtn').onclick();
+  assert.equal(recoverCalls.length,2);
+  assert.equal(el('faultRecoveryBanner').hidden,true,'Banner hides once session transitions to stopped');
+  assert.equal(el('sessionDetails').dataset.fault,undefined,'sessionDetails fault attribute cleared');
+  assert.notEqual(el('statusDot').dataset.state,'error','statusDot leaves error state after recovery');
+  assert.ok(el('sessionFormat').textContent.includes('已停止'),'sessionFormat updates to stopped in ZH');
+
+  // 6. De-elevated web host isolation (#202): requiresDesktopControl disables Stop & Recover, keeps Open Log enabled, and displays localized tray guidance.
+  setLanguage('en');
+  mockSessionState='faulted';
+  mockFault={code:'AoipOutputFault',category:'aoip_output',summary:'AoIP output stream fault',detail:'transport failed',recoverable:true,logPath:'C:/Users/Test/Merula/backend.log',occurredAt:'2026-12-27T10:10:00Z'};
+  mockRecovery={available:true,canRecover:false,requiresDesktopControl:true,canOpenLog:true};
+  await scheduledPoll();
+  assert.equal(el('faultRecoveryBanner').hidden,false,'Banner is visible for de-elevated web host fault');
+  assert.equal(el('faultRecoverBtn').disabled,true,'Stop & Recover is disabled when desktop control is required');
+  assert.equal(el('faultOpenLogBtn').disabled,false,'Open Log remains enabled when desktop control is required');
+  assert.match(el('faultRecoveryFeedback').textContent,/tray icon/i,'Displays EN desktop tray guidance');
+  assert.ok(!el('faultRecoveryFeedback').textContent.includes('DesktopControlRequired'),'Must not leak raw DesktopControlRequired code');
+
+  recoverMode='desktop-only';
+  await el('faultRecoverBtn').onclick();
+  assert.equal(recoverCalls.length,3);
+  assert.match(el('faultRecoveryFeedback').textContent,/desktop tray/i,'403 DesktopControlRequired renders localized blocked reason');
+  assert.ok(!el('faultRecoveryFeedback').textContent.includes('DesktopControlRequired'),'403 feedback must not leak raw DesktopControlRequired');
+
+  setLanguage('zh');
+  mockFault={code:'AoipOutputFault',category:'aoip_output',summary:'AoIP output stream fault',detail:'transport failed',recoverable:true,logPath:'C:/Users/Test/Merula/backend.log',occurredAt:'2026-12-27T10:11:00Z'};
+  await scheduledPoll();
+  assert.match(el('faultRecoveryFeedback').textContent,/托盘/,'Displays ZH desktop tray guidance');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page fault taxonomy localization, red status dot, and one-click recovery banner');
+
 // Cold-start exponential backoff (1s -> 2s -> 4s -> 8s -> 15s cap), hidden-tab pause & visibilitychange reset,
 // deduplicated offline UI, hidden #runtimeRawDetails, automatic recovery into poll(), and mid-session disconnect guard.
 {

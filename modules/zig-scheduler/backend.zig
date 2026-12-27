@@ -8,6 +8,7 @@ const http_request = @import("http_request.zig");
 const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
+const fault_mod = @import("fault.zig");
 const a = u.a;
 const c = u.c;
 pub const Config = struct { version: u32 = 1, spatialFormat: []const u8 = "WindowsSonic", fullTiming: bool = false };
@@ -819,7 +820,7 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
     return std.mem.eql(u8, norm_a, norm_b);
 }
 
-const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, pendingConfigurationRevision: ?[]const u8 = null, pendingDspRequestRevision: ?u64 = null, dspReloadError: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null };
+const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, pendingConfigurationRevision: ?[]const u8 = null, pendingDspRequestRevision: ?u64 = null, dspReloadError: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null, fault: ?fault_mod.Fault = null };
 // A superseded request can already be rendering while its acknowledgement
 // is in transit. Keep the playback and its digest in the same arena until
 // the host identifies which request was applied.
@@ -848,6 +849,8 @@ pub const Controller = struct {
     ready_event: c.HANDLE = null,
     state: []const u8 = "idle",
     err: ?[]const u8 = null,
+    fault: ?fault_mod.Fault = null,
+    fault_arena: ?std.heap.ArenaAllocator = null,
     deadline: u64 = 0,
     exitRequested: bool = false,
     audioPid: *const fn () anyerror!u32 = u.audioPid,
@@ -1057,10 +1060,44 @@ pub const Controller = struct {
     fn statePath(self: *Controller, name: []const u8) ![]u8 {
         return u.join(&.{ self.home, name });
     }
+    fn clearFaultLocked(self: *Controller) void {
+        self.fault = null;
+        self.err = null;
+        if (self.fault_arena) |*arena| {
+            arena.deinit();
+            self.fault_arena = null;
+        }
+    }
+    fn setFaultLocked(self: *Controller, fallback_code: []const u8, prior_json: ?u.Value) void {
+        var next_arena = std.heap.ArenaAllocator.init(a);
+        const alloc = next_arena.allocator();
+        const output_dir: ?[]const u8 = if (self.session) |session| session.outputDirectory else null;
+        const default_log: []const u8 = if (output_dir) |dir|
+            (std.fmt.allocPrint(alloc, "{s}.log", .{dir}) catch "")
+        else
+            (std.fs.path.resolve(alloc, &.{ self.home, "last-error.json" }) catch "");
+        const resolved: fault_mod.Fault = blk: {
+            if (fault_mod.readSessionFault(alloc, self.home, output_dir) catch null) |from_files| {
+                break :blk from_files;
+            }
+            if (prior_json) |json_val| {
+                if (fault_mod.fromJsonValue(alloc, json_val, "session", default_log) catch null) |from_session| {
+                    break :blk from_session;
+                }
+            }
+            const fallback = fault_mod.classifyError(fallback_code, "", default_log, std.time.timestamp());
+            break :blk fallback.clone(alloc) catch fallback;
+        };
+        if (self.fault_arena) |*old| old.deinit();
+        self.fault_arena = next_arena;
+        self.fault = resolved;
+        self.err = resolved.summary;
+    }
     fn save(self: *Controller) !void {
         if (self.session) |*session| {
             session.state = self.state;
             session.@"error" = self.err;
+            session.fault = self.fault;
             const path = try self.statePath("session.json");
             defer a.free(path);
             try u.writeJson(path, session.*);
@@ -1101,7 +1138,7 @@ pub const Controller = struct {
             self.session.?.orchestratorPid = std.math.cast(u32, u.number(u.field(v, "orchestratorPid")) catch 0) orelse 0;
             if (!std.mem.eql(u8, prior, "stopped") and !std.mem.eql(u8, prior, "idle")) {
                 self.state = "recovery-required";
-                self.err = "Previous session requires confirmed stop and endpoint restore";
+                self.setFaultLocked("RecoveryRequired", v);
             }
         }
         return self;
@@ -1245,7 +1282,11 @@ pub const Controller = struct {
                 if (self.ready_event) |event| _ = c.CloseHandle(event);
                 self.ready_event = null;
                 self.state = if (clean) "stopped" else "faulted";
-                self.err = if (clean) null else "Session ended without confirmed clean stop and restore";
+                if (clean) {
+                    self.clearFaultLocked();
+                } else {
+                    self.setFaultLocked("UncleanExit", null);
+                }
                 self.telemetry_live.store(false, .release);
                 self.bumpHookProofGenerationLocked();
                 try self.save();
@@ -1260,7 +1301,7 @@ pub const Controller = struct {
                 }
             } else if (std.mem.eql(u8, self.state, "stopping") and c.GetTickCount64() > self.deadline) {
                 self.state = "faulted";
-                self.err = "Stop timed out; resources retained";
+                self.setFaultLocked("StopTimedOut", null);
                 self.telemetry_live.store(false, .release);
                 self.bumpHookProofGenerationLocked();
                 try self.save();
@@ -1502,7 +1543,7 @@ pub const Controller = struct {
         if (!running) self.telemetry_live.store(false, .release);
         const observed = self.cachedHookObservationLocked(c.GetTickCount64());
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .@"error" = self.err, .session = self.session, .config = self.config });
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .@"error" = self.err, .fault = self.fault, .session = self.session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
@@ -1605,7 +1646,7 @@ pub const Controller = struct {
             const ident = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
             const output = try u.join(&.{ self.home, "sessions", ident });
             self.state = "starting";
-            self.err = null;
+            self.clearFaultLocked();
             self.resetTestSignalStatusCache();
             self.session = .{ .playback = playback, .activeConfigurationRevision = active_revision, .id = ident, .outputDirectory = output, .config = self.config, .ownerPid = owner, .endpoint = try a.dupe(u8, endpoint) };
             active_revision = null;
@@ -1618,7 +1659,7 @@ pub const Controller = struct {
             try self.save(); // Durable intent precedes endpoint and Hook effects.
             errdefer {
                 self.state = "faulted";
-                self.err = "Launch failed; inspect session logs";
+                self.setFaultLocked("LaunchFailed", null);
                 self.bumpHookProofGenerationLocked();
                 self.save() catch {};
             }
@@ -1873,18 +1914,26 @@ pub const Controller = struct {
             if (self.process != null or !self.reportClean(true)) return error.StopEvidenceRequired;
             const prior_state = self.state;
             const prior_error = self.err;
+            const prior_fault = self.fault;
             self.state = "stopped";
             self.err = null;
+            self.fault = null;
             self.telemetry_live.store(false, .release);
             self.save() catch |err| {
                 self.state = prior_state;
                 self.err = prior_error;
+                self.fault = prior_fault;
                 if (self.session) |*session| {
                     session.state = prior_state;
                     session.@"error" = prior_error;
+                    session.fault = prior_fault;
                 }
                 return err;
             };
+            if (self.fault_arena) |*arena| {
+                arena.deinit();
+                self.fault_arena = null;
+            }
             self.bumpHookProofGenerationLocked();
             sync_proof_generation = self.hook_proof_generation;
         } else if (std.mem.eql(u8, action, "configure")) {
@@ -3137,6 +3186,52 @@ test "evaluateObservedStatus fails closed on backend/hook disagreement and incom
     try std.testing.expect(starting.verified and starting.code == 11);
     const stopping = Controller.evaluateObservedStatus("stopping", false, true, false);
     try std.testing.expect(stopping.verified and stopping.code == 11);
+}
+
+test "statusLocked surfaces structured fault from start-error.json and aoip-output-fault.json" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "fault-test" });
+    defer a.free(output);
+    const start_error_path = try u.join(&.{ output, "observed", "start-error.json" });
+    defer a.free(start_error_path);
+    try u.writeJson(start_error_path, .{ .errorName = "HookStartTimeout" });
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+    try u.writeJson(session_path, .{
+        .id = "fault-test",
+        .outputDirectory = output,
+        .ownerPid = 123,
+        .endpoint = "fixture",
+        .state = "running",
+    });
+
+    var controller = try Controller.init(home, home, "unused", 0, 0);
+    defer controller.clearFaultLocked();
+    try std.testing.expectEqualStrings("recovery-required", controller.state);
+    const status_bytes = try controller.status();
+    defer a.free(status_bytes);
+    var parsed = try u.parse(status_bytes);
+    defer parsed.deinit();
+    const fault_val = u.field(parsed.value, "fault");
+    try std.testing.expectEqualStrings("hook_activation", try u.string(u.field(fault_val, "category")));
+    try std.testing.expectEqualStrings("HookStartTimeout", try u.string(u.field(fault_val, "code")));
+    try std.testing.expectEqualStrings("Audio hook activation failed", try u.string(u.field(parsed.value, "error")));
+
+    u.remove(start_error_path);
+    const aoip_fault_path = try u.join(&.{ output, "observed", "aoip-output-fault.json" });
+    defer a.free(aoip_fault_path);
+    try u.writeJson(aoip_fault_path, .{ .fault = @as(u32, 4), .captureAction = "unchanged" });
+    controller.setFaultLocked("UncleanExit", null);
+    const aoip_bytes = try controller.status();
+    defer a.free(aoip_bytes);
+    var aoip_parsed = try u.parse(aoip_bytes);
+    defer aoip_parsed.deinit();
+    const aoip_val = u.field(aoip_parsed.value, "fault");
+    try std.testing.expectEqualStrings("aoip_output", try u.string(u.field(aoip_val, "category")));
+    try std.testing.expectEqualStrings("AoipOutputFault(4)", try u.string(u.field(aoip_val, "code")));
 }
 
 test "split-token authorization allows read/DSP web actions and returns 403 for privileged lifecycle actions" {
