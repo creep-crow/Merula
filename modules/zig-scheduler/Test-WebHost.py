@@ -2696,7 +2696,7 @@ def main():
                 )
                 with subprocess.Popen(
                     [
-                        args.scheduler,
+                        str(Path(args.host).resolve()),
                         "web-host",
                         "--root",
                         str(root),
@@ -2711,6 +2711,10 @@ def main():
                 ) as no_home_host:
                     try:
                         for _ in range(60):
+                            if no_home_host.poll() is not None:
+                                raise RuntimeError(
+                                    no_home_host.stderr.read().decode(errors="replace")
+                                )
                             try:
                                 conn = http.client.HTTPConnection(
                                     "127.0.0.1", no_home_port, timeout=2

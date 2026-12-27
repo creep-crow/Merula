@@ -58,6 +58,14 @@ def wait_for(predicate, process=None, timeout=15):
 _PREPARED_ELEVATED_HOMES = set()
 
 
+def _reset_child_acl(child_path):
+    args = [str(child_path.resolve()), "/reset"]
+    if child_path.is_dir():
+        args.append("/T")
+    args.append("/Q")
+    run_icacls(*args)
+
+
 def prepare_elevated_runtime_home(home):
     """Provision an Admin-only protected directory for isolated --home tests when elevated."""
     if not is_windows_elevated():
@@ -69,15 +77,34 @@ def prepare_elevated_runtime_home(home):
     path.mkdir(parents=True, exist_ok=True)
     resolved = str(path.resolve())
     run_icacls(resolved, "/setowner", "*S-1-5-32-544", "/T", "/Q")
+    # Apply the protected Admin/SYSTEM-only DACL to the directory itself (no /T):
+    # passing /T with (OI)(CI) onto existing files strips inherited ACEs via
+    # /inheritance:r without granting file access, causing AccessDenied /
+    # PermissionError on pre-created session.json / runtime.json / endpoint.json.
     run_icacls(
         resolved,
         "/inheritance:r",
         "/grant:r",
         "*S-1-5-18:(OI)(CI)F",
         "*S-1-5-32-544:(OI)(CI)F",
-        "/T",
         "/Q",
     )
+    for child in path.iterdir():
+        if child.name.lower() == "sessions" and child.is_dir():
+            continue
+        _reset_child_acl(child)
+    sessions = path / "sessions"
+    if sessions.is_dir():
+        run_icacls(
+            str(sessions.resolve()),
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/Q",
+        )
+        for child in sessions.iterdir():
+            _reset_child_acl(child)
     _PREPARED_ELEVATED_HOMES.add(resolved)
 
 
