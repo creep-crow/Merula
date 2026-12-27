@@ -48,7 +48,7 @@
         </div>
         <p id="fileInfo" class="config-path" data-i18n-preserve hidden></p>
         <p id="revisionInfo" class="config-path" hidden></p>
-        <details id="runtimeRawDetails" class="runtime-raw-details">
+        <details id="runtimeRawDetails" class="runtime-raw-details" hidden>
           <summary data-i18n="config.status.viewRawJson">查看原始运行时 JSON</summary>
           <pre id="runtimeRawJson" class="runtime-raw-json" data-i18n-preserve></pre>
         </details>
@@ -119,6 +119,16 @@
   </div>
   <section id="configEditor" class="config-editor" data-offline="true">
     <form id="configForm" novalidate>
+      <div id="reconnectBanner" class="reconnect-banner" role="alert" aria-live="polite" hidden>
+        <div class="reconnect-banner-copy">
+          <span class="reconnect-banner-dot" aria-hidden="true"></span>
+          <div class="reconnect-banner-text">
+            <strong id="reconnectBannerTitle" data-i18n="config.reconnect.title">Web API Host 离线</strong>
+            <span id="reconnectBannerStatus" class="reconnect-banner-status"></span>
+          </div>
+        </div>
+        <button type="button" id="retryNow" class="reconnect-retry-btn" data-i18n="config.reconnect.retryNow">立即重试</button>
+      </div>
       <section id="firstRunSetup" class="first-run-setup" aria-labelledby="firstRunHeading" hidden>
         <div class="first-run-header">
           <h2 id="firstRunHeading" data-i18n="config.setup.title">首次使用设置</h2>

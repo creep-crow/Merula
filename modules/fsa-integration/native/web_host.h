@@ -73,6 +73,36 @@ typedef struct FSA_TimeVal {
     long tv_usec;
 } FSA_TimeVal;
 
+static inline int fsa_web_http_status_is_200(const char *buf, size_t len) {
+    if(!buf || len < 12u)return 0;
+    if(memcmp(buf, "HTTP/1.1 200", 12u) != 0 && memcmp(buf, "HTTP/1.0 200", 12u) != 0)return 0;
+    if(len > 12u && buf[12] != ' ' && buf[12] != '\r' && buf[12] != '\n')return 0;
+    return 1;
+}
+
+static inline size_t fsa_web_format_status_request(unsigned short port, char *buf, size_t cap) {
+    static const char prefix[] = "GET /api/web/status HTTP/1.1\r\nHost: 127.0.0.1:";
+    static const char suffix[] = "\r\nConnection: close\r\n\r\n";
+    char digits[6];
+    size_t digit_count = 0;
+    unsigned int p = (unsigned int)port;
+    do {
+        digits[digit_count++] = (char)('0' + (p % 10u));
+        p /= 10u;
+    } while(p > 0u && digit_count < sizeof(digits));
+    size_t prefix_len = sizeof(prefix) - 1u;
+    size_t suffix_len = sizeof(suffix) - 1u;
+    size_t total = prefix_len + digit_count + suffix_len;
+    if(!buf || total >= cap)return 0;
+    memcpy(buf, prefix, prefix_len);
+    for(size_t i = 0; i < digit_count; ++i) {
+        buf[prefix_len + i] = digits[digit_count - 1u - i];
+    }
+    memcpy(buf + prefix_len + digit_count, suffix, suffix_len);
+    buf[total] = '\0';
+    return total;
+}
+
 static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
     HMODULE ws2 = LoadLibraryW(L"ws2_32.dll");
     if(!ws2)return 0;
@@ -84,6 +114,8 @@ static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
     typedef int (WINAPI *FnConnect)(UINT_PTR, const void *, int);
     typedef int (WINAPI *FnSelect)(int, FSA_FdSet *, FSA_FdSet *, FSA_FdSet *, const FSA_TimeVal *);
     typedef int (WINAPI *FnGetSockOpt)(UINT_PTR, int, int, char *, int *);
+    typedef int (WINAPI *FnSend)(UINT_PTR, const char *, int, int);
+    typedef int (WINAPI *FnRecv)(UINT_PTR, char *, int, int);
     typedef int (WINAPI *FnCloseSocket)(UINT_PTR);
 
     FnWSAStartup pWSAStartup = NULL;
@@ -94,6 +126,8 @@ static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
     FnConnect pConnect = NULL;
     FnSelect pSelect = NULL;
     FnGetSockOpt pGetSockOpt = NULL;
+    FnSend pSend = NULL;
+    FnRecv pRecv = NULL;
     FnCloseSocket pCloseSocket = NULL;
 
     FARPROC proc;
@@ -105,10 +139,12 @@ static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
     proc = GetProcAddress(ws2, "connect"); memcpy(&pConnect, &proc, sizeof(proc));
     proc = GetProcAddress(ws2, "select"); memcpy(&pSelect, &proc, sizeof(proc));
     proc = GetProcAddress(ws2, "getsockopt"); memcpy(&pGetSockOpt, &proc, sizeof(proc));
+    proc = GetProcAddress(ws2, "send"); memcpy(&pSend, &proc, sizeof(proc));
+    proc = GetProcAddress(ws2, "recv"); memcpy(&pRecv, &proc, sizeof(proc));
     proc = GetProcAddress(ws2, "closesocket"); memcpy(&pCloseSocket, &proc, sizeof(proc));
 
     if(!pWSAStartup || !pWSACleanup || !pWSAGetLastError || !pSocket || !pIoctlSocket ||
-       !pConnect || !pSelect || !pGetSockOpt || !pCloseSocket) {
+       !pConnect || !pSelect || !pGetSockOpt || !pSend || !pRecv || !pCloseSocket) {
         FreeLibrary(ws2);
         return 0;
     }
@@ -120,6 +156,7 @@ static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
     }
 
     int ready = 0;
+    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)timeout_ms;
     UINT_PTR sock = pSocket(2 /* AF_INET */, 1 /* SOCK_STREAM */, 6 /* IPPROTO_TCP */);
     if(sock != (UINT_PTR)(~(UINT_PTR)0)) {
         unsigned long nonblock = 1;
@@ -129,25 +166,92 @@ static inline int fsa_web_probe_port(unsigned short port, unsigned timeout_ms) {
             addr.sin_family = 2; /* AF_INET */
             addr.sin_port = (unsigned short)(((port & 0xFFu) << 8) | ((port >> 8) & 0xFFu));
             addr.sin_addr = 0x0100007Fu; /* 127.0.0.1 in network byte order */
+            int connected = 0;
             int rc = pConnect(sock, &addr, (int)sizeof(addr));
             if(rc == 0) {
-                ready = 1;
+                connected = 1;
             } else {
                 int err = pWSAGetLastError();
                 if(err == 10035 /* WSAEWOULDBLOCK */ || err == 10036 /* WSAEINPROGRESS */) {
+                    ULONGLONG now = GetTickCount64();
+                    unsigned rem = now < deadline ? (unsigned)(deadline - now) : 0u;
                     FSA_FdSet wfds, efds;
                     wfds.fd_count = 1; wfds.fd_array[0] = sock;
                     efds.fd_count = 1; efds.fd_array[0] = sock;
                     FSA_TimeVal tv;
-                    tv.tv_sec = (long)(timeout_ms / 1000u);
-                    tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+                    tv.tv_sec = (long)(rem / 1000u);
+                    tv.tv_usec = (long)((rem % 1000u) * 1000u);
                     if(pSelect(0, NULL, &wfds, &efds, &tv) > 0 && wfds.fd_count > 0) {
                         int so_err = -1;
                         int opt_len = (int)sizeof(so_err);
                         if(pGetSockOpt(sock, 0xFFFF /* SOL_SOCKET */, 0x1007 /* SO_ERROR */, (char *)&so_err, &opt_len) == 0 && so_err == 0) {
-                            ready = 1;
+                            connected = 1;
                         }
                     }
+                }
+            }
+
+            if(connected) {
+                char req[128];
+                size_t req_len = fsa_web_format_status_request(port, req, sizeof(req));
+                size_t sent_total = 0;
+                int send_ok = req_len > 0u;
+                while(send_ok && sent_total < req_len) {
+                    int n = pSend(sock, req + sent_total, (int)(req_len - sent_total), 0);
+                    if(n > 0) {
+                        sent_total += (size_t)n;
+                    } else {
+                        int err = pWSAGetLastError();
+                        if(err != 10035 /* WSAEWOULDBLOCK */) {
+                            send_ok = 0;
+                            break;
+                        }
+                        ULONGLONG now = GetTickCount64();
+                        if(now >= deadline) {
+                            send_ok = 0;
+                            break;
+                        }
+                        unsigned rem = (unsigned)(deadline - now);
+                        FSA_FdSet wfds, efds;
+                        wfds.fd_count = 1; wfds.fd_array[0] = sock;
+                        efds.fd_count = 1; efds.fd_array[0] = sock;
+                        FSA_TimeVal tv;
+                        tv.tv_sec = (long)(rem / 1000u);
+                        tv.tv_usec = (long)((rem % 1000u) * 1000u);
+                        if(pSelect(0, NULL, &wfds, &efds, &tv) <= 0 || wfds.fd_count == 0) {
+                            send_ok = 0;
+                            break;
+                        }
+                    }
+                }
+
+                if(send_ok) {
+                    char resp[64];
+                    size_t resp_len = 0;
+                    while(resp_len < sizeof(resp)) {
+                        ULONGLONG now = GetTickCount64();
+                        if(now >= deadline)break;
+                        unsigned rem = (unsigned)(deadline - now);
+                        FSA_FdSet rfds, efds;
+                        rfds.fd_count = 1; rfds.fd_array[0] = sock;
+                        efds.fd_count = 1; efds.fd_array[0] = sock;
+                        FSA_TimeVal tv;
+                        tv.tv_sec = (long)(rem / 1000u);
+                        tv.tv_usec = (long)((rem % 1000u) * 1000u);
+                        int sel = pSelect(0, &rfds, NULL, &efds, &tv);
+                        if(sel <= 0 || rfds.fd_count == 0)break;
+                        int n = pRecv(sock, resp + resp_len, (int)(sizeof(resp) - resp_len), 0);
+                        if(n > 0) {
+                            resp_len += (size_t)n;
+                            if(resp_len >= 13u || memchr(resp, '\n', resp_len) != NULL)break;
+                        } else if(n == 0) {
+                            break;
+                        } else {
+                            int err = pWSAGetLastError();
+                            if(err != 10035 /* WSAEWOULDBLOCK */)break;
+                        }
+                    }
+                    ready = fsa_web_http_status_is_200(resp, resp_len);
                 }
             }
         }
