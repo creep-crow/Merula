@@ -1227,6 +1227,115 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn binaural_peak_guard_ring_buffer_and_gating_match_reference_gain_decisions() {
+        fn ref_phase_bound<const N: usize>(x: &[f64], h: &[f64; N], m: usize) -> f64 {
+            let mut prefix = [0.; N];
+            let mut sum = 0.;
+            let mut l1 = 0.;
+            for i in 0..N {
+                sum += x[i] * h[i];
+                prefix[i] = sum;
+                let start = if i < m { 0. } else { prefix[i - m] };
+                l1 += (sum - start).abs();
+            }
+            l1 += m.saturating_sub(N) as f64 * sum.abs();
+            for p in &prefix[N.saturating_sub(m)..N - 1] {
+                l1 += (sum - p).abs();
+            }
+            0.5 * (sum.abs() + l1 / m as f64)
+        }
+
+        fn ref_bound(
+            history: &[[f64; BINAURAL_TAPS]; 2],
+            annex: &[[f64; 12]; 4],
+            sinc: &[[f64; BINAURAL_TAPS]; 3],
+            smooth_len: usize,
+        ) -> f64 {
+            let mut bound = 0.0_f64;
+            for x in history {
+                bound = bound.max(x[0].abs());
+                for taps in annex {
+                    bound = bound.max(ref_phase_bound(x, taps, smooth_len));
+                }
+                for taps in sinc {
+                    bound = bound.max(ref_phase_bound(x, taps, smooth_len));
+                }
+            }
+            bound * (1.0 + 4.0 * f64::from(f32::EPSILON))
+        }
+
+        let mut guard = BinauralPeakGuard::new();
+        let annex = guard.annex;
+        let sinc = guard.sinc;
+        let ceilings = [10.0_f64.powf(-1. / 20.), 0.70];
+
+        for smooth_len in [1, 6, 10, 12, 20, 38, 43, 64] {
+            guard.reset_history();
+            let mut ref_history = [[0.0_f64; BINAURAL_TAPS]; 2];
+            let mut rng = 0x51a7_beef_u32;
+
+            for n in 0..512_usize {
+                if n == 256 {
+                    guard.reset_history();
+                    ref_history = [[0.0_f64; BINAURAL_TAPS]; 2];
+                }
+                let ceiling = ceilings[(n / 128) % ceilings.len()];
+                let frame = match n % 96 {
+                    // Pure silence and quiet passages (below L1 gate)
+                    0..=15 => [0.0_f32, 0.0_f32],
+                    16..=31 => [0.15_f32, -0.18_f32],
+                    // Moderate levels straddling the L1 and abs_sum gates
+                    32..=47 => {
+                        let s = if n % 4 < 2 { 0.42_f32 } else { -0.42_f32 };
+                        [s, -s * 0.85]
+                    }
+                    // Broadband transients exceeding ceiling
+                    48..=71 => {
+                        let mut pair = [0.0_f32; 2];
+                        for slot in &mut pair {
+                            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            *slot = (rng as i32 as f32 / i32::MAX as f32) * 2.5;
+                        }
+                        pair
+                    }
+                    // High-frequency inter-sample peak pattern (12 kHz at 48 kHz)
+                    _ => {
+                        let s = if n % 4 < 2 { 0.84_f32 } else { -0.84_f32 };
+                        [s, s * 0.5]
+                    }
+                };
+
+                let opt_bound = guard.push(&frame, smooth_len, ceiling);
+                for (x, &s) in ref_history.iter_mut().zip(&frame) {
+                    x.copy_within(..BINAURAL_TAPS - 1, 1);
+                    x[0] = f64::from(s);
+                }
+                let expected_bound = ref_bound(&ref_history, &annex, &sinc, smooth_len);
+
+                let opt_gain = ceiling / opt_bound.max(ceiling);
+                let ref_gain = ceiling / expected_bound.max(ceiling);
+                assert!(
+                    (opt_gain - ref_gain).abs() <= 1e-15,
+                    "smooth_len={smooth_len}, n={n}, ceiling={ceiling}: \
+                     opt_bound={opt_bound}, expected_bound={expected_bound}, \
+                     opt_gain={opt_gain}, ref_gain={ref_gain}"
+                );
+
+                // Verify direct bound() with a lower ceiling (as in fade_envelope / live publish)
+                let lower_ceiling = ceiling * 0.5;
+                let opt_lower = guard.bound(smooth_len, lower_ceiling);
+                let opt_lower_gain = lower_ceiling / opt_lower.max(lower_ceiling);
+                let ref_lower_gain = lower_ceiling / expected_bound.max(lower_ceiling);
+                assert!(
+                    (opt_lower_gain - ref_lower_gain).abs() <= 1e-15,
+                    "lower ceiling smooth_len={smooth_len}, n={n}: \
+                     opt_lower={opt_lower}, expected_bound={expected_bound}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn short_lookahead_falls_back_to_sample_peak_and_reports_detector_label() {
         let _guard = GAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::limiter_control::set_gain(0.);
@@ -7944,9 +8053,12 @@ const BINAURAL_MIN_LOOKAHEAD: u32 = BINAURAL_TAPS as u32 + 8;
 /// Extra stereo sidechain for the binaural backend. The normal meter still
 /// reports measured input peaks, independent of this gain safety bound.
 struct BinauralPeakGuard {
-    history: [[f64; BINAURAL_TAPS]; 2],
+    history: [[f64; BINAURAL_TAPS * 2]; 2],
+    head: usize,
     sinc: [[f64; BINAURAL_TAPS]; 3],
+    sinc_l1: [f64; 3],
     annex: [[f64; 12]; 4],
+    annex_l1: [f64; 4],
     // The old delay tap stays audible during a live lookahead change. Its
     // attack history must survive re-priming the incoming (possibly much
     // shorter) sidechain from the pending ring.
@@ -8003,16 +8115,26 @@ impl BinauralPeakGuard {
             }
             taps.map(|t| t / (dc - tail_l1))
         });
+        let annex_l1 = annex.map(|taps| taps.iter().map(|v| v.abs()).sum());
+        let sinc_l1 = sinc.map(|taps| taps.iter().map(|v| v.abs()).sum());
         Self {
-            history: [[0.; BINAURAL_TAPS]; 2],
+            history: [[0.; BINAURAL_TAPS * 2]; 2],
+            head: 0,
             sinc,
+            sinc_l1,
             annex,
+            annex_l1,
             fade_buf: Vec::new(),
             fade_len: 0,
             fade_pos: 0,
             fade_sum: 0.,
             fade_gain: 1.,
         }
+    }
+
+    fn reset_history(&mut self) {
+        self.history.fill([0.; BINAURAL_TAPS * 2]);
+        self.head = 0;
     }
 
     /// Bound the *output* of one interpolation phase, even during an attack.
@@ -8023,19 +8145,68 @@ impl BinauralPeakGuard {
     /// (|sum(b)| + sum(|b|))/2, with sum(b) = m * dot(x,h). Hold this bound
     /// until the last sample of the interpolation window leaves the delay.
     #[inline]
-    fn phase_bound<const N: usize>(x: &[f64], h: &[f64; N], m: usize) -> f64 {
+    fn phase_bound<const N: usize>(x: &[f64], h: &[f64; N], m: usize, threshold: f64) -> f64 {
+        let x = &x[..N];
+        let mut prod = [0.; N];
+        let mut s0 = 0.;
+        let mut s1 = 0.;
+        let mut s2 = 0.;
+        let mut s3 = 0.;
+        let mut i = 0;
+        while i + 4 <= N {
+            let p0 = x[i] * h[i];
+            let p1 = x[i + 1] * h[i + 1];
+            let p2 = x[i + 2] * h[i + 2];
+            let p3 = x[i + 3] * h[i + 3];
+            prod[i] = p0;
+            prod[i + 1] = p1;
+            prod[i + 2] = p2;
+            prod[i + 3] = p3;
+            s0 += p0.abs();
+            s1 += p1.abs();
+            s2 += p2.abs();
+            s3 += p3.abs();
+            i += 4;
+        }
+        let mut abs_sum = (s0 + s1) + (s2 + s3);
+        while i < N {
+            let p = x[i] * h[i];
+            prod[i] = p;
+            abs_sum += p.abs();
+            i += 1;
+        }
+        // Each product appears in m sliding windows, so l1 <= m * abs_sum and
+        // |sum| <= abs_sum, which implies phase_bound <= abs_sum unconditionally.
+        if abs_sum <= threshold {
+            return 0.;
+        }
         let mut prefix = [0.; N];
         let mut sum = 0.;
         let mut l1 = 0.;
-        for i in 0..N {
-            sum += x[i] * h[i];
-            prefix[i] = sum;
-            let start = if i < m { 0. } else { prefix[i - m] };
-            l1 += (sum - start).abs();
-        }
-        l1 += m.saturating_sub(N) as f64 * sum.abs();
-        for p in &prefix[N.saturating_sub(m)..N - 1] {
-            l1 += (sum - p).abs();
+        if m >= N {
+            for i in 0..N {
+                sum += prod[i];
+                prefix[i] = sum;
+                l1 += sum.abs();
+            }
+            l1 += (m - N) as f64 * sum.abs();
+            for &p in &prefix[..N - 1] {
+                l1 += (sum - p).abs();
+            }
+        } else {
+            for i in 0..m {
+                sum += prod[i];
+                prefix[i] = sum;
+                l1 += sum.abs();
+            }
+            for i in m..N {
+                sum += prod[i];
+                prefix[i] = sum;
+                l1 += (sum - prefix[i - m]).abs();
+            }
+            for &p in &prefix[N - m..N - 1] {
+                l1 += (sum - p).abs();
+            }
         }
         0.5 * (sum.abs() + l1 / m as f64)
     }
@@ -8043,31 +8214,65 @@ impl BinauralPeakGuard {
     #[inline]
     fn push(&mut self, frame: &[f32], smooth_len: usize, ceiling: f64) -> f64 {
         debug_assert_eq!(frame.len(), 2);
-        for (x, &s) in self.history.iter_mut().zip(frame) {
-            x.copy_within(..BINAURAL_TAPS - 1, 1);
-            x[0] = f64::from(s);
+        let head = if self.head == 0 {
+            BINAURAL_TAPS - 1
+        } else {
+            self.head - 1
+        };
+        self.head = head;
+        for (buf, &s) in self.history.iter_mut().zip(frame) {
+            let v = f64::from(s);
+            buf[head] = v;
+            buf[head + BINAURAL_TAPS] = v;
         }
         self.bound(smooth_len, ceiling)
     }
 
     fn bound(&self, smooth_len: usize, ceiling: f64) -> f64 {
         debug_assert!(smooth_len > 0);
+        const EPS_SCALE: f64 = 1.0 + 4.0 * (f32::EPSILON as f64);
+        let ceiling_threshold = ceiling / EPS_SCALE;
         let mut bound = 0.0_f64;
-        for x in &self.history {
-            // All phase L1 norms are below 3, even with varying gain <= 1.
-            if x.iter().all(|v| v.abs() <= 0.33 * ceiling) {
+        for buf in &self.history {
+            let x = &buf[self.head..self.head + BINAURAL_TAPS];
+            let mut m0 = 0.0_f64;
+            let mut m1 = 0.0_f64;
+            for &[a, b] in x[..12].as_chunks::<2>().0 {
+                m0 = m0.max(a.abs());
+                m1 = m1.max(b.abs());
+            }
+            let max_abs_12 = m0.max(m1);
+            for &[a, b] in x[12..BINAURAL_TAPS].as_chunks::<2>().0 {
+                m0 = m0.max(a.abs());
+                m1 = m1.max(b.abs());
+            }
+            let max_abs_38 = m0.max(m1);
+            if max_abs_38 == 0.0 {
                 continue;
             }
             bound = bound.max(x[0].abs());
-            for taps in &self.annex {
-                bound = bound.max(Self::phase_bound(x, taps, smooth_len));
+            let mut threshold = bound.max(ceiling_threshold);
+            for (taps, &l1) in self.annex.iter().zip(&self.annex_l1) {
+                if max_abs_12 * l1 > threshold {
+                    let pb = Self::phase_bound(x, taps, smooth_len, threshold);
+                    if pb > bound {
+                        bound = pb;
+                        threshold = bound.max(ceiling_threshold);
+                    }
+                }
             }
-            for taps in &self.sinc {
-                bound = bound.max(Self::phase_bound(x, taps, smooth_len));
+            for (taps, &l1) in self.sinc.iter().zip(&self.sinc_l1) {
+                if max_abs_38 * l1 > threshold {
+                    let pb = Self::phase_bound(x, taps, smooth_len, threshold);
+                    if pb > bound {
+                        bound = pb;
+                        threshold = bound.max(ceiling_threshold);
+                    }
+                }
             }
         }
         // Allow for the final f64 -> f32 conversion and dot-product rounding.
-        bound * (1.0 + 4.0 * f64::from(f32::EPSILON))
+        bound * EPS_SCALE
     }
 
     fn fade_envelope(&mut self, ceiling: f64) -> f64 {
@@ -9307,7 +9512,7 @@ impl Processor {
         self.tp_silent_frames = TRUE_PEAK_TAPS_PER_PHASE;
         self.tp_wide_frames = 0;
         if let Some(guard) = self.binaural_guard.as_mut() {
-            guard.history.fill([0.; BINAURAL_TAPS]);
+            guard.reset_history();
         }
         let smooth_seed = if preserve_release_gain {
             self.release_gain.clamp(0.0, 1.0)
