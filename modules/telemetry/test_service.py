@@ -1244,5 +1244,53 @@ class ServiceTests(unittest.TestCase):
                 worker.join(timeout=5)
 
 
+class EpochTests(unittest.TestCase):
+    def test_switch_between_independent_native_pipelines_accepts_sequence_restart(self):
+        # Isolated renderers and random-port service; no Hook or audio device.
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as tmp:
+            a = Path(tmp) / "a"
+            b = Path(tmp) / "b"
+            a.mkdir()
+            b.mkdir()
+            pipelines = [native.NativePipeline(a, DLL), native.NativePipeline(b, DLL)]
+            for p in pipelines:
+                p.prepare(480)
+            try:
+                with TelemetryService() as svc:
+                    previous = None
+                    for step, (p, start) in enumerate(
+                        ((pipelines[0], 0), (pipelines[1], 0), (pipelines[0], 12))
+                    ):
+                        if previous is not None:
+                            previous.set_telemetry(False)
+                        svc.attach(p)
+                        for seq in range(start, start + 12):
+                            p.submit(*audio_packet(seq))
+                            time.sleep(0.004)
+                            svc.pump(p)
+                        deadline = time.monotonic() + 3
+                        while (
+                            svc.query("status")["receivedBlocks"] < (step + 1) * 12
+                            and time.monotonic() < deadline
+                        ):
+                            svc.pump(p)
+                            time.sleep(0.01)
+                        self.assertEqual(
+                            svc.query("status")["receivedBlocks"], (step + 1) * 12
+                        )
+                        time.sleep(0.15)
+                        snapshot = svc.query("snapshot")
+                        self.assertEqual(snapshot["streamEpoch"], step * 2 + 1)
+                        self.assertGreaterEqual(
+                            snapshot["sourceSequenceRange"]["start"], start
+                        )
+                        previous = p
+                    self.assertEqual(svc.query("status")["reorderedBlocks"], 0)
+                    self.assertEqual(svc.query("status")["invalidBlocks"], 0)
+            finally:
+                for p in pipelines:
+                    self.assertTrue(p.finish()["passed"])
+
+
 if __name__ == "__main__":
     unittest.main()
