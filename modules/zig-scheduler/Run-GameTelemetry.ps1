@@ -1,4 +1,4 @@
-﻿# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='python.exe',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -9,9 +9,251 @@ if(-not $Managed){$Managed=$true;if($OwnerPid -le 0){$OwnerPid=$PID}}
 if($Managed -and $OwnerPid -le 0){throw 'Managed mode requires OwnerPid'}
 $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $stopFile="$out.stop"
-if(Test-Path -LiteralPath $out){throw 'Use a new output directory'}
-if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($out))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
+$principal=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+$isElevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if(-not ('MerulaPathGuard' -as [type])){
+ Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Text;
+
+public static class MerulaPathGuard {
+    private const uint FILE_READ_ATTRIBUTES = 0x0080;
+    private const uint READ_CONTROL = 0x00020000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint FILE_SHARE_DELETE = 0x00000004;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+    private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+    private const uint SE_FILE_OBJECT = 1;
+    private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+    private const uint DACL_SECURITY_INFORMATION = 0x00000004;
+    private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+    private const string SID_ADMIN = "S-1-5-32-544";
+    private const string SID_SYSTEM = "S-1-5-18";
+    private const string SID_TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint dwFileAttributes;
+        public FILETIME ftCreationTime;
+        public FILETIME ftLastAccessTime;
+        public FILETIME ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFileAttributesW(string lpFileName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityInfo(
+        IntPtr handle, uint objectType, uint securityInfo,
+        out IntPtr ppsidOwner, out IntPtr ppsidGroup,
+        out IntPtr ppDacl, out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityDescriptorLength(IntPtr pSecurityDescriptor);
+
+    private static bool IsTrustedAdminSid(string sid) {
+        return string.Equals(sid, SID_ADMIN, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(sid, SID_SYSTEM, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(sid, SID_TRUSTED_INSTALLER, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsDenyAceType(AceType aceType) {
+        return aceType == AceType.AccessDenied ||
+            aceType == AceType.AccessDeniedObject ||
+            aceType == AceType.AccessDeniedCallback ||
+            aceType == AceType.AccessDeniedCallbackObject;
+    }
+
+    private static void VerifyAdminOnlyHandleAcl(IntPtr handle, string label) {
+        IntPtr ownerPtr, groupPtr, daclPtr, saclPtr, sdPtr;
+        uint status = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            out ownerPtr, out groupPtr, out daclPtr, out saclPtr, out sdPtr);
+        if (status != 0 || sdPtr == IntPtr.Zero) {
+            throw new IOException("GetSecurityInfo failed for runtime directory: " + label);
+        }
+        try {
+            uint sdLen = GetSecurityDescriptorLength(sdPtr);
+            if (sdLen == 0) {
+                throw new IOException("Empty security descriptor for runtime directory: " + label);
+            }
+            byte[] sdBytes = new byte[sdLen];
+            Marshal.Copy(sdPtr, sdBytes, 0, (int)sdLen);
+            RawSecurityDescriptor rsd = new RawSecurityDescriptor(sdBytes, 0);
+            if ((rsd.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0) {
+                throw new IOException("Runtime directory DACL is not protected: " + label);
+            }
+            if (rsd.Owner == null || !IsTrustedAdminSid(rsd.Owner.Value)) {
+                string actualOwner = rsd.Owner != null ? rsd.Owner.Value : "<null>";
+                throw new IOException("Runtime directory owner is untrusted (" + actualOwner + "): " + label);
+            }
+            if (rsd.DiscretionaryAcl == null) {
+                throw new IOException("Runtime directory has null DACL: " + label);
+            }
+            bool hasAdminAllow = false;
+            foreach (GenericAce ace in rsd.DiscretionaryAcl) {
+                if (IsDenyAceType(ace.AceType)) continue;
+                if (ace.AceType != AceType.AccessAllowed) {
+                    throw new IOException("Runtime directory has unsupported allow ACE type (" + ace.AceType + "): " + label);
+                }
+                CommonAce common = ace as CommonAce;
+                if (common == null || common.SecurityIdentifier == null) {
+                    throw new IOException("Runtime directory has malformed allow ACE: " + label);
+                }
+                string sid = common.SecurityIdentifier.Value;
+                if (!IsTrustedAdminSid(sid)) {
+                    throw new IOException("Runtime directory has untrusted ACE (" + sid + "): " + label);
+                }
+                hasAdminAllow = true;
+            }
+            if (!hasAdminAllow) {
+                throw new IOException("Runtime directory lacks Administrators/SYSTEM ACE: " + label);
+            }
+        } finally {
+            LocalFree(sdPtr);
+        }
+    }
+
+    public static bool ExistsOrReparse(string path) {
+        return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    public static void AssertNotReparseIfExists(string path) {
+        uint attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            throw new IOException("Refusing reparse point: " + path);
+        }
+    }
+
+    public static string VerifyDirectoryNoReparse(string path, string requiredRoot, bool requireAdminOnlyAcl) {
+        string normalized = Path.GetFullPath(path).TrimEnd('\\');
+        string probe = normalized;
+        while (!string.IsNullOrEmpty(probe) && probe.Length > 3) {
+            uint attrs = GetFileAttributesW(probe);
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                throw new IOException("Directory does not exist: " + probe);
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                throw new IOException("Reparse point rejected in ancestor path: " + probe);
+            }
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                throw new IOException("Expected directory: " + probe);
+            }
+            string parent = Path.GetDirectoryName(probe);
+            if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.OrdinalIgnoreCase)) break;
+            probe = parent.TrimEnd('\\');
+        }
+        uint access = FILE_READ_ATTRIBUTES | (requireAdminOnlyAcl ? READ_CONTROL : 0);
+        IntPtr handle = CreateFileW(
+            normalized,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero);
+        if (handle == INVALID_HANDLE_VALUE) {
+            throw new IOException("Failed to open directory for verification: " + normalized);
+        }
+        try {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info)) {
+                throw new IOException("GetFileInformationByHandle failed: " + normalized);
+            }
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                throw new IOException("Directory failed reparse-point verification: " + normalized);
+            }
+            StringBuilder sb = new StringBuilder(1024);
+            uint len = GetFinalPathNameByHandleW(handle, sb, (uint)sb.Capacity, 0);
+            if (len == 0 || len >= sb.Capacity) {
+                throw new IOException("GetFinalPathNameByHandleW failed: " + normalized);
+            }
+            string finalPath = sb.ToString();
+            if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) {
+                throw new IOException("UNC runtime paths are rejected: " + finalPath);
+            }
+            if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal)) {
+                finalPath = finalPath.Substring(4);
+            }
+            finalPath = finalPath.TrimEnd('\\');
+            if (!string.IsNullOrEmpty(requiredRoot)) {
+                string rootClean = requiredRoot.TrimEnd('\\');
+                bool inside = string.Equals(finalPath, rootClean, StringComparison.OrdinalIgnoreCase) ||
+                    (finalPath.Length > rootClean.Length &&
+                     finalPath.StartsWith(rootClean, StringComparison.OrdinalIgnoreCase) &&
+                     finalPath[rootClean.Length] == '\\');
+                if (!inside) {
+                    throw new IOException("Path escaped verified runtime root: " + finalPath);
+                }
+            }
+            if (requireAdminOnlyAcl) {
+                VerifyAdminOnlyHandleAcl(handle, finalPath);
+            }
+            return finalPath;
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+}
+'@
+}
+if($out -notmatch '^[A-Za-z]:\\'){throw 'OutputDirectory must be a local drive path'}
+if($out.Substring(2).Contains(':') -or $out -match '(^|[\\/])\.\.([\\/]|$)'){throw 'OutputDirectory contains disallowed path syntax'}
+$parentDir=[IO.Path]::GetDirectoryName($out)
+if(-not $parentDir){throw 'OutputDirectory must have a parent directory'}
+$verifiedRoot=$null
+if($isElevated){
+ $runtimeRoot=if([IO.Path]::GetFileName($parentDir) -ieq 'sessions'){[IO.Path]::GetDirectoryName($parentDir)}else{$parentDir}
+ if(-not $runtimeRoot){throw 'Unable to resolve Administrator-only runtime root'}
+ $verifiedRoot=[MerulaPathGuard]::VerifyDirectoryNoReparse($runtimeRoot,$null,$true)
+}
+$verifiedParent=[MerulaPathGuard]::VerifyDirectoryNoReparse($parentDir,$verifiedRoot,$isElevated)
+if([MerulaPathGuard]::ExistsOrReparse($out)){throw 'Use a new output directory'}
+[MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
+if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($verifiedParent))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
 New-Item -ItemType Directory -Path $out|Out-Null
+$out=[MerulaPathGuard]::VerifyDirectoryNoReparse($out,$verifiedParent,$isElevated)
+$stopFile="$out.stop"
+[MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
 Start-Transcript -Path "$out/orchestrator.log" | Out-Null
 if($SchedulerExecutable -and -not $Managed){throw 'Zig scheduler requires managed mode'}
 if(-not $Endpoint){throw 'Pass an explicitly verified -Endpoint; no device is selected automatically'}

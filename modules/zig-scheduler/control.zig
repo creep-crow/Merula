@@ -1,6 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const backend = @import("backend.zig");
 const n = @import("native.zig");
 const endpoint_retirement = @import("endpoint_retirement.zig");
@@ -24,12 +25,19 @@ pub fn ensure(args: []const []const u8, root: []const u8, home: []const u8) !voi
         const pid: u32 = @intCast(try u.number(u.field(previous.value, "pid")));
         if (try u.processIdentity(pid) != null) return error.ExistingBackendMustBeStoppedExplicitly;
     }
-    try std.fs.cwd().makePath(home);
+    if (module_guard.isProcessElevated()) {
+        const verified_home = try module_guard.ensureAdminOnlyDirectory(a, home);
+        defer a.free(verified_home);
+    } else {
+        const clean_home = try module_guard.ensureDirNoReparse(a, home, null);
+        defer a.free(clean_home);
+    }
     const exe = try std.fs.selfExePathAlloc(a);
     defer a.free(exe);
     const log = try u.join(&.{ home, "backend.log" });
     defer a.free(log);
-    var child = try u.spawnLog(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", u.option(args, "--python") orelse "python.exe" }, log);
+    const required_root: ?[]const u8 = if (module_guard.isProcessElevated()) home else null;
+    var child = try u.spawnLogUnderRoot(&.{ exe, "serve", "--root", root, "--home", home, "--port", u.option(args, "--port") orelse "8865", "--telemetry-port", u.option(args, "--telemetry-port") orelse "8866", "--python", u.option(args, "--python") orelse "python.exe" }, log, required_root);
     defer child.close();
     const deadline = c.GetTickCount64() + 10000;
     while (c.GetTickCount64() < deadline) {
@@ -186,11 +194,18 @@ fn retireOrphan(root: []const u8, home: []const u8) !bool {
 fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const fn () anyerror!u32) !bool {
     const lock_path = try u.join(&.{ home, "owner.lock" });
     defer a.free(lock_path);
-    const wide = try u.wide(lock_path);
-    defer a.free(wide);
-    const lock = c.CreateFileW(wide.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return false;
-    defer _ = c.CloseHandle(lock);
+    const required_root: ?[]const u8 = if (module_guard.isProcessElevated()) home else null;
+    const lock = module_guard.openFileNoReparse(
+        a,
+        lock_path,
+        module_guard.win.GENERIC_READ | module_guard.win.GENERIC_WRITE,
+        0,
+        null,
+        module_guard.win.OPEN_ALWAYS,
+        module_guard.win.FILE_ATTRIBUTE_NORMAL,
+        required_root,
+    ) catch return false;
+    defer module_guard.closeHandle(lock);
     const path = try u.join(&.{ home, "session.json" });
     defer a.free(path);
     var session = try u.load(path);
@@ -198,7 +213,11 @@ fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const f
     if (!try orphan.proveWithAudio(root, home, session.value, audio_pid)) return false;
     try session.value.object.put("state", .{ .string = "stopped" });
     try session.value.object.put("error", .null);
-    try u.writeJson(path, session.value);
+    if (required_root) |rt| {
+        try u.writeJsonUnderRoot(rt, path, session.value);
+    } else {
+        try u.writeJson(path, session.value);
+    }
     return true;
 }
 fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
@@ -433,7 +452,6 @@ test "orphan retirement ignores replacement runtime and requires dead session pr
 
 test "start with omitted module paths confines paths under root and reports raw-bytes playbackRevision" {
     const SocketIO = @import("socket_io.zig").SocketIO;
-    const module_guard = @import("module_guard.zig");
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     const root = try temp.dir.realpathAlloc(a, ".");
