@@ -84,12 +84,22 @@ test "staticFile allows query options and rejects double-slash and traversal pat
     const index_path = try u.join(&.{ root, "build/nsp-product/web/index.html" });
     defer a.free(index_path);
     try u.write(index_path, "<!doctype html><title>Merula</title>");
+    const license_path = try u.join(&.{ root, "LICENSE" });
+    defer a.free(license_path);
+    try u.write(license_path, "GNU GPL v3\n");
     const ok = try staticFile(root, "/?navigation=off");
     defer a.free(ok.body);
     try std.testing.expectEqualStrings("<!doctype html><title>Merula</title>", ok.body);
+    const notice = try staticFile(root, "/notices/LICENSE");
+    defer a.free(notice.body);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", notice.mime);
+    try std.testing.expectEqualStrings("GNU GPL v3\n", notice.body);
     try std.testing.expectError(error.InvalidPath, staticFile(root, ""));
     try std.testing.expectError(error.InvalidPath, staticFile(root, "//index.html"));
     try std.testing.expectError(error.InvalidPath, staticFile(root, "/../fsa.ini?navigation=off"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/notices/README.md"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/notices/../fsa.ini"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/notices/sub/LICENSE"));
 }
 
 test "hot output control writes only route intent and preserves capture session" {
@@ -2035,6 +2045,33 @@ pub fn staticFile(root: []const u8, target: []const u8) !struct { body: []u8, mi
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     if (path.len == 0 or path[0] != '/' or std.mem.startsWith(u8, path, "//")) return error.InvalidPath;
     if (std.mem.indexOfAny(u8, path, "\\%?#") != null or std.mem.indexOf(u8, path, "..") != null) return error.InvalidPath;
+    if (std.mem.startsWith(u8, path, "/notices/")) {
+        const notice_name = path["/notices/".len..];
+        const notice_allowlist = [_][]const u8{
+            "COPYING",
+            "LICENSE",
+            "NOTICE",
+            "LICENSING.md",
+            "THIRD_PARTY_NOTICES.md",
+            "MODIFICATIONS.md",
+        };
+        var allowed = false;
+        for (notice_allowlist) |entry| {
+            if (std.mem.eql(u8, notice_name, entry)) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return error.InvalidPath;
+        const file = try u.join(&.{ root, notice_name });
+        defer a.free(file);
+        const resolved = try std.fs.cwd().realpathAlloc(a, file);
+        defer a.free(resolved);
+        const resolvedBase = try std.fs.cwd().realpathAlloc(a, root);
+        defer a.free(resolvedBase);
+        if (!std.mem.startsWith(u8, resolved, resolvedBase) or resolved.len <= resolvedBase.len or (resolved[resolvedBase.len] != '\\' and resolved[resolvedBase.len] != '/')) return error.InvalidPath;
+        return .{ .body = try u.read(file), .mime = "text/plain; charset=utf-8" };
+    }
     const base = if (std.mem.startsWith(u8, path, "/contracts/")) "contracts" else if (std.mem.startsWith(u8, path, "/replay/")) "build/wwise-visualization-replay" else "build/nsp-product/web";
     const relative = if (std.mem.startsWith(u8, path, "/contracts/")) path[11..] else if (std.mem.startsWith(u8, path, "/replay/")) path[8..] else if (std.mem.eql(u8, path, "/")) "index.html" else path[1..];
     const directory = try u.join(&.{ root, base });
