@@ -25,9 +25,14 @@ class Tests(unittest.TestCase):
         self.now = 0.11
         self.e.flush()
         s = contract.validate(self.e.latest)
+        self.assertEqual(s["schemaVersion"], "0.3.0")
         self.assertEqual(s["taps"]["decoded-input"]["quality"], "disconnected")
         self.assertEqual(s["taps"]["decoded-input"]["coverage"]["validSamples"], 0)
-        self.assertTrue(s["taps"]["render-ready"]["channels"][0]["meter"]["silent"])
+        ch0_meter = s["taps"]["render-ready"]["channels"][0]["meter"]
+        self.assertEqual(ch0_meter["sampleCount"], 480)
+        self.assertEqual(ch0_meter["sumSquares"], 0.0)
+        self.assertEqual(ch0_meter["samplePeak"], 0.0)
+        self.assertNotIn("silent", ch0_meter)
         self.assertEqual(self.e.history()["coverage"]["validSamples"], 480)
         self.assertAlmostEqual(self.e.history()["coverage"]["ratio"], 0.01 / 600)
 
@@ -39,14 +44,17 @@ class Tests(unittest.TestCase):
         self.e.ingest(raw)
         self.e.flush(True)
         meter = self.e.latest["taps"]["render-ready"]["channels"][0]["meter"]
-        self.assertAlmostEqual(meter["rmsDbfs"], -3.0103, places=4)
+        self.assertAlmostEqual(
+            10 * math.log10(meter["sumSquares"] / meter["sampleCount"]),
+            -3.0103,
+            places=4,
+        )
+        self.assertNotIn("rmsDbfs", meter)
         self.e.ingest(block(1, value=2.0))
         self.e.flush(True)
-        self.assertTrue(
-            self.e.latest["taps"]["render-ready"]["channels"][0]["meter"][
-                "overFullScale"
-            ]
-        )
+        overload_meter = self.e.latest["taps"]["render-ready"]["channels"][0]["meter"]
+        self.assertGreater(overload_meter["samplePeak"], 1.0)
+        self.assertNotIn("overFullScale", overload_meter)
 
     def test_upmix_only_counts_blocks_that_reached_the_renderer(self):
         for seq, scale in enumerate((0.25, 0.5)):
@@ -63,9 +71,13 @@ class Tests(unittest.TestCase):
         bed = snapshot["pcmUpmixedBed"]
         self.assertEqual([c["channelId"] for c in bed], contract.UPMIX_CHANNELS)
         self.assertEqual(bed[0]["meter"]["sampleCount"], 960)
-        self.assertAlmostEqual(bed[0]["meter"]["meanSquare"], (0.25**2 + 0.5**2) / 2)
+        self.assertAlmostEqual(
+            bed[0]["meter"]["sumSquares"] / bed[0]["meter"]["sampleCount"],
+            (0.25**2 + 0.5**2) / 2,
+        )
         self.assertEqual(bed[0]["meter"]["samplePeak"], 0.5)
-        self.assertTrue(bed[3]["meter"]["silent"])
+        self.assertEqual(bed[3]["meter"]["sumSquares"], 0.0)
+        self.assertEqual(bed[3]["meter"]["samplePeak"], 0.0)
         self.assertEqual(
             snapshot["taps"]["render-ready"]["coverage"]["validSamples"], 1440
         )

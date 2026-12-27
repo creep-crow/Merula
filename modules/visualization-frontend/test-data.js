@@ -133,4 +133,120 @@ assert.equal(countErrors(()=>nonDisjointOneOf({kind:'shared',b:2})),0);
 assert.throws(()=>nonDisjointOneOf({kind:'shared'}),{message:/^\$: Data does not match contract$/});
 assert.throws(()=>nonDisjointOneOf({kind:'other'}),{message:/^\$: Data does not match contract$/});
 
+// Schema v0.3.0 validation, rejection of stripped wire fields, and client hydration equivalence.
+const nativeCapsV03=read('fixtures/capabilities.json');
+nativeCapsV03.schemaVersion='0.3.0';
+nativeCapsV03.routes[0].authority='native';
+validate(nativeCapsV03);
+
+function toCompactV03(src){
+  const m=structuredClone(src);
+  m.schemaVersion='0.3.0';
+  const stripMeter=meter=>({sampleCount:meter.sampleCount,sumSquares:meter.sumSquares,samplePeak:meter.samplePeak});
+  const stripSpatial=s=>({position:s.position,positionValid:s.positionValid});
+  const stripKey=k=>({slot:k.slot,generation:k.generation});
+  if(m.pcmUpmixedBed){
+    for(const c of m.pcmUpmixedBed)c.meter=stripMeter(c.meter);
+  }
+  for(const tap of Object.values(m.taps)){
+    tap.objects=tap.objects.map(o=>{
+      const compact={
+        objectKey:stripKey(o.objectKey),
+        sourceIdent:o.sourceIdent,
+        kind:o.kind,
+        spatial:stripSpatial(o.spatial),
+        meter:stripMeter(o.meter),
+      };
+      if(o.staticType!==null)compact.staticType=o.staticType;
+      if(o.applicationName!==null)compact.applicationName=o.applicationName;
+      if(o.sourceCategory!==null)compact.sourceCategory=o.sourceCategory;
+      return compact;
+    });
+    for(const c of tap.channels)c.meter=stripMeter(c.meter);
+  }
+  for(const e of m.events){
+    e.objectKey=stripKey(e.objectKey);
+    e.spatial=stripSpatial(e.spatial);
+  }
+  return m;
+}
+
+// Equivalence check across active, silent, empty, and over-full-scale meters + objectKey + optional metadata.
+for(const fixtureName of ['live-six-axis.json','silence.json','disconnected.json','over-full-scale.json','short-lifecycle.json']){
+  const v02=read('fixtures/'+fixtureName);
+  v02.schemaVersion='0.2.0';
+  validate(v02);
+  const v03=toCompactV03(v02);
+  assert.equal(countErrors(()=>validate(v03)),0,`v0.3.0 ${fixtureName} must construct 0 Error objects`);
+  for(const [tapName,tap02] of Object.entries(v02.taps)){
+    const tap03=v03.taps[tapName];
+    assert.equal(tap03.objects.length,tap02.objects.length);
+    tap02.objects.forEach((o2,i)=>{
+      const o3=tap03.objects[i];
+      assert.deepEqual(o3.objectKey,o2.objectKey);
+      assert.equal(o3.staticType,o2.staticType);
+      assert.equal(o3.applicationName,o2.applicationName);
+      assert.equal(o3.sourceCategory,o2.sourceCategory);
+      for(const k of ['sampleCount','sumSquares','samplePeak','meanSquare','rmsDbfs','peakDbfs','silent','overFullScale']){
+        if(typeof o2.meter[k]==='number'&&typeof o3.meter[k]==='number'){
+          assert.ok(Math.abs(o3.meter[k]-o2.meter[k])<=1e-12,`${fixtureName} object[${i}].meter.${k}`);
+        }else{
+          assert.strictEqual(o3.meter[k],o2.meter[k],`${fixtureName} object[${i}].meter.${k}`);
+        }
+      }
+    });
+    tap02.channels.forEach((c2,i)=>{
+      const c3=tap03.channels[i];
+      for(const k of ['sampleCount','sumSquares','samplePeak','meanSquare','rmsDbfs','peakDbfs','silent','overFullScale']){
+        if(typeof c2.meter[k]==='number'&&typeof c3.meter[k]==='number'){
+          assert.ok(Math.abs(c3.meter[k]-c2.meter[k])<=1e-12,`${fixtureName} channel[${i}].meter.${k}`);
+        }else{
+          assert.strictEqual(c3.meter[k],c2.meter[k],`${fixtureName} channel[${i}].meter.${k}`);
+        }
+      }
+    });
+  }
+  v02.events.forEach((e2,i)=>{
+    assert.deepEqual(v03.events[i].objectKey,e2.objectKey);
+  });
+}
+
+// 128-object v0.3.0 snapshot must validate and hydrate with 0 Error allocations.
+const compact128=toCompactV03(scaleSnapshot(128));
+assert.equal(countErrors(()=>validate(compact128)),0,'128-object v0.3.0 snapshot validation must construct 0 Error objects');
+assert.equal(compact128.taps['decoded-input'].objects[127].objectKey.sessionId,compact128.sessionId);
+assert.equal(compact128.taps['decoded-input'].objects[127].objectKey.streamEpoch,compact128.streamEpoch);
+
+// Reject legacy/derived wire fields on v0.3.0 snapshots.
+function rejectV03(mutator){
+  const m=toCompactV03(read('fixtures/live-six-axis.json'));
+  mutator(m);
+  assert.throws(()=>validate(m));
+  negatives++;
+}
+rejectV03(m=>{m.taps['decoded-input'].objects[0].spatial.rendererPosition=[0,1,0];});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].spatial.coordinateSystem='listener-relative-x-right-y-up-z-back';});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].objectKey.sessionId=m.sessionId;});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].objectKey.streamEpoch=m.streamEpoch;});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].activeDurationUs=0;});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].meter.meanSquare=0;});
+rejectV03(m=>{m.taps['render-ready'].channels[0].meter.rmsDbfs=-3;});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].meter={sampleCount:0,sumSquares:1,samplePeak:null};});
+rejectV03(m=>{m.taps['decoded-input'].objects[0].meter={sampleCount:480,sumSquares:0,samplePeak:0.2};});
+
+// Compact v0.3.0 snapshots must also accept extended NSPO input bed types while keeping layout channels constrained.
+const extendedV03=toCompactV03(stereo);
+const inputV03=extendedV03.taps['decoded-input'].objects[0];
+inputV03.kind='static';
+for(const type of [8192,16384,32768,65536,131072,262144,524288,0x4d500001,0x4d500002,0x4d500003,0x4d500004,0x4d500005]){
+  const copy=structuredClone(extendedV03);
+  copy.taps['decoded-input'].objects[0].staticType=type;
+  assert.equal(countErrors(()=>validate(copy)),0,`v0.3.0 extended staticType ${type} must construct 0 Error objects`);
+  assert.equal(copy.taps['decoded-input'].objects[0].staticType,type);
+}
+const badExtendedV03=structuredClone(extendedV03);
+badExtendedV03.taps['decoded-input'].objects[0].staticType=0x4d500006;
+assert.throws(()=>validate(badExtendedV03));
+negatives++;
+
 console.log(`PASS ${positives} contract fixtures; ${negatives} invalid messages rejected; field-order independence; 0 Error allocations on valid payloads`);

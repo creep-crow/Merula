@@ -1,5 +1,6 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Offline differential probe using the production Rust DSP implementation.
+#![allow(dead_code)]
 #[path = "../src/dsp/convolution.rs"]
 mod convolution;
 #[path = "../src/dsp/limiter_control.rs"]
