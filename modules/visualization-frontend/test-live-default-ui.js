@@ -1088,4 +1088,214 @@ for(const expected of [
   assert.match(observatoryCss,/\.signal-inspector\[data-scroll-more="true"\]::after\s*\{[^}]*linear-gradient/,'.signal-inspector shows bottom scroll-affordance fade when overflowing');
 }
 
-console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, and responsive Observatory layout contracts');
+// Parallel init() static JSON fetches and simulated-delay timing check.
+{
+  const realSetTimeout=globalThis.setTimeout;
+  const sleep=ms=>new Promise(resolve=>realSetTimeout(resolve,ms));
+  const initUrls=[
+    '/contracts/visualization/v0/schema.json',
+    '/contracts/visualization/v0/fixtures/silence.json',
+    '/contracts/visualization/v0/fixtures/layout.json',
+  ];
+  const delayMs=30;
+  const seqStart=performance.now();
+  for(let i=0;i<initUrls.length;i++)await sleep(delayMs);
+  const sequentialMs=performance.now()-seqStart;
+
+  let inFlight=0,maxInFlight=0,firstStart=null,lastEnd=null;
+  const seenInitUrls=new Set();
+  const session=await runAppHarness({
+    search:'?demo=1',
+    locale:'en',
+    fetchHandler:async()=>({ok:false,status:404,json:async()=>({})}),
+    beforeImport(){
+      const baseFetch=globalThis.fetch;
+      globalThis.fetch=async(input,init)=>{
+        const url=String(input);
+        if(initUrls.includes(url)){
+          if(firstStart===null)firstStart=performance.now();
+          seenInitUrls.add(url);
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{
+            await sleep(delayMs);
+            return await baseFetch(input,init);
+          }finally{
+            inFlight--;
+            lastEnd=performance.now();
+          }
+        }
+        return baseFetch(input,init);
+      };
+    },
+  });
+  try{
+    await sleep(delayMs*3);
+    await flushMicrotasks();
+    assert.equal(seenInitUrls.size,3,'init() fetches schema.json, fixtures/silence.json, and fixtures/layout.json');
+    assert.equal(maxInFlight,3,'init() dispatches all three startup JSON fetches concurrently');
+    const parallelMs=lastEnd-firstStart;
+    assert.ok(parallelMs<sequentialMs*0.75,`Parallel init() (${parallelMs.toFixed(1)} ms) must finish well below sequential baseline (${sequentialMs.toFixed(1)} ms)`);
+    assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 · Ideal','init() validates layout after concurrent fetches resolve');
+  }finally{session.cleanup();}
+}
+
+// Parallel loadReplay() fetches (with and without ?voice=probe), ordered assertion messages, and replayGeneration cancellation.
+{
+  const validManifest={
+    replayVersion:1,
+    dataOrigin:'measured',
+    playbackKind:'recorded-source-offline-rerender',
+    frameRateHz:10,
+    frameCount:1,
+    framesPerChunk:10,
+    durationUs:100000,
+    chunks:[{file:'chunk-000.json',firstFrame:0,frames:1,bytes:1024}],
+  };
+  const validVoiceCandidates={
+    version:1,
+    label:'speech-candidate',
+    frameRateHz:10,
+    frameCount:1,
+    analyzedTracks:1,
+    intervalsBySlot:{},
+  };
+  const validChunk=[{...structuredClone(silenceJson),telemetrySeq:0}];
+
+  // 1. With ?voice=probe: lazy probe via #settings opens #loadReplay, then manifest, layout, and voice-candidates are fetched concurrently.
+  {
+    const gates={
+      '/replay/manifest.json':deferred(),
+      '/replay/layout.json':deferred(),
+      '/replay/voice-candidates.json':deferred(),
+    };
+    let inFlight=0,maxInFlight=0;
+    const session=await runAppSession({
+      search:'?demo=1&voice=probe',
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url in gates){
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{return await gates[url].promise;}
+          finally{inFlight--;}
+        }
+        if(url==='/replay/chunk-000.json')return {ok:true,status:200,json:async()=>structuredClone(validChunk)};
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      assert.equal(maxInFlight,0,'init() does not probe /replay/manifest.json on startup');
+      // Open #connection via #settings to trigger the one-time lazy probeReplayAvailability().
+      session.getEl('settings').onclick();
+      await flushMicrotasks(2);
+      assert.equal(maxInFlight,1,'opening #settings triggers lazy probeReplayAvailability() GET /replay/manifest.json');
+      gates['/replay/manifest.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      await flushMicrotasks();
+      assert.equal(session.getEl('loadReplay').hidden,false,'lazy probe reveals #loadReplay when manifest is available');
+
+      inFlight=0;maxInFlight=0;
+      gates['/replay/manifest.json']=deferred();
+      gates['/replay/layout.json']=deferred();
+      gates['/replay/voice-candidates.json']=deferred();
+
+      const loadPromise=session.getEl('loadReplay').onclick();
+      await flushMicrotasks(2);
+      assert.equal(maxInFlight,3,'loadReplay() with ?voice=probe dispatches manifest, layout, and voice-candidates concurrently');
+      gates['/replay/manifest.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      gates['/replay/layout.json'].resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
+      gates['/replay/voice-candidates.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validVoiceCandidates)});
+      await loadPromise;
+      await flushMicrotasks();
+      assert.equal(session.getEl('replayBar').hidden,false,'loadReplay() reveals #replayBar after concurrent fetches succeed');
+      assert.ok(session.noticeHistory.some(msg=>/voice/i.test(msg)),'loadReplay() emits voice candidates loaded notice');
+    }finally{session.cleanup();}
+  }
+
+  // 2. Without ?voice=probe: manifest and layout fetched concurrently; voice-candidates is not fetched.
+  {
+    const gates={
+      '/replay/manifest.json':deferred(),
+      '/replay/layout.json':deferred(),
+    };
+    let inFlight=0,maxInFlight=0,voiceRequested=false;
+    const session=await runAppSession({
+      search:'?demo=1&dev=1',
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url==='/replay/voice-candidates.json'){voiceRequested=true;return {ok:false,status:404,json:async()=>({})};}
+        if(url in gates){
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{return await gates[url].promise;}
+          finally{inFlight--;}
+        }
+        if(url==='/replay/chunk-000.json')return {ok:true,status:200,json:async()=>structuredClone(validChunk)};
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      const loadPromise=session.getEl('loadReplay').onclick();
+      await flushMicrotasks(2);
+      assert.equal(maxInFlight,2,'loadReplay() without ?voice=probe dispatches manifest and layout concurrently');
+      assert.equal(voiceRequested,false,'loadReplay() without ?voice=probe does not fetch voice-candidates.json');
+      gates['/replay/manifest.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      gates['/replay/layout.json'].resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
+      await loadPromise;
+      await flushMicrotasks();
+      assert.equal(session.getEl('replayBar').hidden,false,'loadReplay() completes without voice probe');
+    }finally{session.cleanup();}
+  }
+
+  // 3. Ordered assertion messages preserved when multiple replay files fail simultaneously.
+  for(const [label,search,responses,expectedPattern] of [
+    ['manifest missing before layout missing','?demo=1&dev=1',{manifest:{ok:false,status:404,json:async()=>({})},layout:{ok:false,status:404,json:async()=>({})}},/replay|manifest|not found|unavailable/i],
+    ['origin mismatch before layout missing','?demo=1&dev=1',{manifest:{ok:true,status:200,json:async()=>({...validManifest,dataOrigin:'synthetic'})},layout:{ok:false,status:404,json:async()=>({})}},/measured|origin|recorded/i],
+    ['layout missing before voice labels missing','?demo=1&dev=1&voice=probe',{manifest:{ok:true,status:200,json:async()=>structuredClone(validManifest)},layout:{ok:false,status:404,json:async()=>({})},voice:{ok:false,status:404,json:async()=>({})}},/layout/i],
+  ]){
+    const session=await runAppSession({
+      search,
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url==='/replay/manifest.json')return responses.manifest;
+        if(url==='/replay/layout.json')return responses.layout;
+        if(url==='/replay/voice-candidates.json')return responses.voice;
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      await session.getEl('loadReplay').onclick();
+      await flushMicrotasks();
+      assert.match(session.getEl('notice').textContent,expectedPattern,`Ordered replay assertion preserved (${label})`);
+    }finally{session.cleanup();}
+  }
+
+  // 4. replayGeneration stale-load cancellation when user switches source mid-fetch.
+  {
+    const manifestGate=deferred(),layoutGate=deferred();
+    const session=await runAppSession({
+      search:'?demo=1&dev=1',
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url==='/replay/manifest.json')return manifestGate.promise;
+        if(url==='/replay/layout.json')return layoutGate.promise;
+        if(url==='/replay/chunk-0.json')return {ok:true,status:200,json:async()=>[structuredClone(silenceJson)]};
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      const staleLoad=session.getEl('loadReplay').onclick();
+      await flushMicrotasks(2);
+      // Cancel replay by switching to demo mode while replay fetches are in flight.
+      session.getEl('liveSwitchDemo').click();
+      await flushMicrotasks(2);
+      manifestGate.resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      layoutGate.resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
+      await staleLoad;
+      await flushMicrotasks();
+      assert.equal(session.getEl('replayBar').hidden,true,'Stale loadReplay() response is ignored after replayGeneration advances');
+    }finally{session.cleanup();}
+  }
+}
+
+console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, and parallel init/loadReplay fetches');
