@@ -5673,7 +5673,7 @@
       "path": "modules/zig-scheduler/aoip_resident.zig",
       "sourcePath": "modules/zig-scheduler/aoip_resident.zig",
       "sourceSha256": "846402ae77cda77f69f0014dbad3925f6a43539be3ea2ec3998b512bcdd3e764",
-      "sha256": "a92b964e2d06b826e18c0af8a175f97ed47e67411d1590aff5175e4950940dbf"
+      "sha256": "9ab113736e1ecb881a4a31f5e7614cdddb248368536ba17860277c31ca8b9b04"
     },
     {
       "path": "modules/zig-scheduler/asio_control.zig",

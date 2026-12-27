@@ -3,6 +3,7 @@
 //! FSA-owned audio host. Only control messages cross process boundaries.
 //! Renderer pools and Inferno live in this process across Hook sessions.
 const std = @import("std");
+const builtin = @import("builtin");
 const u = @import("common.zig");
 const a = u.a;
 const c = u.c;
@@ -256,6 +257,9 @@ const Health = struct {
                 };
                 const now = c.GetTickCount64();
                 if (throttle.shouldWrite(now, sample)) {
+                    // Volatile status file only: writeJsonNoSync omits file.sync() and
+                    // MOVEFILE_WRITE_THROUGH, so it must NOT be used for durable control
+                    // or handoff files (ready.json, request.json, result.json).
                     if (u.writeJsonNoSync(self.path, .{
                         .pid = c.GetCurrentProcessId(),
                         .fault = sample.status.fault,
@@ -390,6 +394,10 @@ fn aliveWithFingerprint(home: []const u8, owner: u32, owner_created: u64, expect
     }
     return true;
 }
+// Bounds owner/resident process-exit detection lag in serve() and session() to
+// <= 500 ms (well inside the 3,000 ms graceful stop timeout and 20,000 ms handoff
+// deadline in stopResident()/startFor()); stop-file and result-file checks stay
+// unthrottled at 50 ms / 100 ms.
 const identity_check_interval_ms: u64 = 500;
 const ProcessIdentityGate = struct {
     interval_ms: u64 = identity_check_interval_ms,
@@ -412,12 +420,30 @@ const RequestPollResult = union(enum) {
     skip,
     parsed: std.json.Parsed(Request),
 };
+// FilePollCache detects atomic replacements (new inode/mtime/ctime) on the next
+// tick and bounds equal-length in-place overwrites within the same timestamp
+// granularity to FilePollCache.default_recheck_interval_ms (1,000 ms).
 fn pollRequest(cache: *u.FilePollCache, path: []const u8, now_ms: u64) !RequestPollResult {
+    return pollRequestWithRead(cache, path, now_ms, u.read);
+}
+fn pollRequestWithRead(
+    cache: *u.FilePollCache,
+    path: []const u8,
+    now_ms: u64,
+    comptime readFn: anytype,
+) !RequestPollResult {
     const stamp = switch (cache.check(path, now_ms)) {
         .missing, .unchanged => return .skip,
         .changed => |s| s,
     };
-    const raw = try u.read(path);
+    const raw = readFn(path) catch |err| switch (err) {
+        // Handle statFile -> read TOCTOU if request.json was deleted or renamed concurrently.
+        error.FileNotFound => {
+            cache.reset();
+            return .skip;
+        },
+        else => return err,
+    };
     defer a.free(raw);
     const parsed = try std.json.parseFromSlice(Request, a, raw, .{ .allocate = .alloc_always });
     cache.commit(stamp, now_ms);
@@ -427,11 +453,20 @@ const ResidentIdentity = struct {
     pid: u32,
     created: u64,
 };
+// Uses FilePollCache (1,000 ms forced recheck ceiling for equal-length in-place
+// overwrites; immediate detection on atomic replace/delete) and ProcessIdentityGate
+// (<= 500 ms process-exit detection lag, matching the resident handoff contract).
 const ResidentLivenessMonitor = struct {
     ready_cache: u.FilePollCache = .{},
     identity_gate: ProcessIdentityGate = .{},
     resident: ?ResidentIdentity = null,
-    ready_parses: u64 = 0,
+    ready_parses: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
+
+    fn reset(self: *ResidentLivenessMonitor) void {
+        self.ready_cache.reset();
+        self.resident = null;
+        self.identity_gate.invalidate();
+    }
 
     fn check(
         self: *ResidentLivenessMonitor,
@@ -445,33 +480,28 @@ const ResidentLivenessMonitor = struct {
         var ready_changed = false;
         switch (self.ready_cache.check(ready_path, now_ms)) {
             .missing => {
-                self.resident = null;
-                self.identity_gate.invalidate();
+                self.reset();
                 return false;
             },
             .unchanged => {},
             .changed => |stamp| {
-                self.ready_parses += 1;
+                if (builtin.is_test) self.ready_parses += 1;
                 const parsed = (readReady(ready_path) catch {
-                    self.resident = null;
-                    self.identity_gate.invalidate();
+                    self.reset();
                     return false;
                 }) orelse {
-                    self.resident = null;
-                    self.identity_gate.invalidate();
+                    self.reset();
                     return false;
                 };
                 defer parsed.deinit();
                 const r = parsed.value;
                 if (r.owner != owner or r.ownerCreated != owner_created) {
-                    self.resident = null;
-                    self.identity_gate.invalidate();
+                    self.reset();
                     return false;
                 }
                 if (expected_fingerprint) |fp| {
                     if (!std.mem.eql(u8, r.configFingerprint, fp)) {
-                        self.resident = null;
-                        self.identity_gate.invalidate();
+                        self.reset();
                         return false;
                     }
                 }
@@ -483,17 +513,17 @@ const ResidentLivenessMonitor = struct {
         const resident = self.resident orelse return false;
         if (ready_changed or self.identity_gate.shouldCheck(now_ms)) {
             if ((identityFn(owner) catch {
-                self.identity_gate.invalidate();
+                self.reset();
                 return false;
             }) != owner_created) {
-                self.identity_gate.invalidate();
+                self.reset();
                 return false;
             }
             if ((identityFn(resident.pid) catch {
-                self.identity_gate.invalidate();
+                self.reset();
                 return false;
             }) != resident.created) {
-                self.identity_gate.invalidate();
+                self.reset();
                 return false;
             }
             self.identity_gate.record(now_ms);
@@ -1299,4 +1329,148 @@ test "ResidentLivenessMonitor caches ready.json, throttles processIdentity, and 
         .configFingerprint = "fp-v1",
     });
     try std.testing.expect(monitor.check(ready_path, 100, 1000, "fp-v1", replace_ms + 300, MockIdentity.lookup));
+}
+
+test "pollRequest resets cache and skips on stat-to-read FileNotFound race" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(dir);
+    const req_path = try u.join(&.{ dir, "request.json" });
+    defer a.free(req_path);
+
+    const argv = [_][]const u8{ "merula-scheduler.exe", "--owner-pid", "42" };
+    try u.writeJsonNoSync(req_path, .{ .id = "0123456789abcdef0123456789abcdef", .argv = argv[0..] });
+
+    var request_cache = u.FilePollCache{};
+    switch (try pollRequest(&request_cache, req_path, 1_000)) {
+        .skip => return error.TestUnexpectedResult,
+        .parsed => |p| p.deinit(),
+    }
+    try std.testing.expect(request_cache.last_stamp != null);
+
+    // Simulate concurrent deletion between FilePollCache.check() (statFile) and read().
+    const RacingRead = struct {
+        fn read(path: []const u8) ![]u8 {
+            u.remove(path);
+            return error.FileNotFound;
+        }
+    };
+    const raced = try pollRequestWithRead(&request_cache, req_path, 2_500, RacingRead.read);
+    try std.testing.expect(raced == .skip);
+    try std.testing.expect(request_cache.last_stamp == null);
+    try std.testing.expectEqual(@as(u64, 0), request_cache.last_checked_ms);
+
+    // Recreating request.json parses cleanly after the cache reset.
+    try u.writeJsonNoSync(req_path, .{ .id = "fedcba9876543210fedcba9876543210", .argv = argv[0..] });
+    switch (try pollRequest(&request_cache, req_path, 2_550)) {
+        .skip => return error.TestUnexpectedResult,
+        .parsed => |p| {
+            defer p.deinit();
+            try std.testing.expectEqualStrings("fedcba9876543210fedcba9876543210", p.value.id);
+        },
+    }
+}
+
+test "ResidentLivenessMonitor resets ready_cache and resident on identity failure and mismatch branches" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(dir);
+    const ready_path = try u.join(&.{ dir, "ready.json" });
+    defer a.free(ready_path);
+
+    const MockIdentity = struct {
+        var fail_owner: bool = false;
+        var resident_created: u64 = 2000;
+
+        fn lookup(pid: u32) !?u64 {
+            if (pid == 100) {
+                if (fail_owner) return error.ProcessAccessDenied;
+                return 1000;
+            }
+            if (pid == 200) return resident_created;
+            return null;
+        }
+    };
+    MockIdentity.fail_owner = false;
+    MockIdentity.resident_created = 2000;
+
+    const valid_ready = Ready{
+        .pid = 200,
+        .created = 2000,
+        .owner = 100,
+        .ownerCreated = 1000,
+        .configFingerprint = "fp-v1",
+    };
+    try u.writeJsonNoSync(ready_path, valid_ready);
+
+    var monitor = ResidentLivenessMonitor{};
+    try std.testing.expect(monitor.check(ready_path, 100, 1000, "fp-v1", 10_000, MockIdentity.lookup));
+    try std.testing.expect(monitor.ready_cache.last_stamp != null);
+    try std.testing.expect(monitor.resident != null);
+
+    // identityFn error clears resident, ready_cache, and identity_gate.
+    MockIdentity.fail_owner = true;
+    try std.testing.expect(!monitor.check(ready_path, 100, 1000, "fp-v1", 10_500, MockIdentity.lookup));
+    try std.testing.expect(monitor.resident == null);
+    try std.testing.expect(monitor.ready_cache.last_stamp == null);
+    try std.testing.expect(monitor.identity_gate.last_check_ms == null);
+
+    // Recover once identityFn succeeds again.
+    MockIdentity.fail_owner = false;
+    try std.testing.expect(monitor.check(ready_path, 100, 1000, "fp-v1", 10_600, MockIdentity.lookup));
+    try std.testing.expect(monitor.resident != null);
+
+    // identityFn mismatch clears resident, ready_cache, and identity_gate.
+    MockIdentity.resident_created = 9999;
+    try std.testing.expect(!monitor.check(ready_path, 100, 1000, "fp-v1", 11_100, MockIdentity.lookup));
+    try std.testing.expect(monitor.resident == null);
+    try std.testing.expect(monitor.ready_cache.last_stamp == null);
+    try std.testing.expect(monitor.identity_gate.last_check_ms == null);
+
+    // Recover, then verify owner mismatch resets ready_cache as well as resident/identity_gate.
+    MockIdentity.resident_created = 2000;
+    try std.testing.expect(monitor.check(ready_path, 100, 1000, "fp-v1", 11_200, MockIdentity.lookup));
+    try std.testing.expect(monitor.ready_cache.last_stamp != null);
+
+    try u.writeJsonNoSync(ready_path, Ready{
+        .pid = 200,
+        .created = 2000,
+        .owner = 101,
+        .ownerCreated = 1000,
+        .configFingerprint = "fp-v1",
+    });
+    try std.testing.expect(!monitor.check(ready_path, 100, 1000, "fp-v1", 11_300, MockIdentity.lookup));
+    try std.testing.expect(monitor.resident == null);
+    try std.testing.expect(monitor.ready_cache.last_stamp == null);
+    try std.testing.expect(monitor.identity_gate.last_check_ms == null);
+
+    // Recover, then verify fingerprint mismatch resets ready_cache as well as resident/identity_gate.
+    try u.writeJsonNoSync(ready_path, valid_ready);
+    try std.testing.expect(monitor.check(ready_path, 100, 1000, "fp-v1", 11_400, MockIdentity.lookup));
+    try std.testing.expect(monitor.ready_cache.last_stamp != null);
+
+    try u.writeJsonNoSync(ready_path, Ready{
+        .pid = 200,
+        .created = 2000,
+        .owner = 100,
+        .ownerCreated = 1000,
+        .configFingerprint = "fp-v2",
+    });
+    try std.testing.expect(!monitor.check(ready_path, 100, 1000, "fp-v1", 11_500, MockIdentity.lookup));
+    try std.testing.expect(monitor.resident == null);
+    try std.testing.expect(monitor.ready_cache.last_stamp == null);
+    try std.testing.expect(monitor.identity_gate.last_check_ms == null);
+
+    // Recover, then verify invalid JSON resets previously committed ready_cache.
+    try u.writeJsonNoSync(ready_path, valid_ready);
+    try std.testing.expect(monitor.check(ready_path, 100, 1000, "fp-v1", 11_600, MockIdentity.lookup));
+    try std.testing.expect(monitor.ready_cache.last_stamp != null);
+
+    try u.write(ready_path, "{broken");
+    try std.testing.expect(!monitor.check(ready_path, 100, 1000, "fp-v1", 11_700, MockIdentity.lookup));
+    try std.testing.expect(monitor.resident == null);
+    try std.testing.expect(monitor.ready_cache.last_stamp == null);
+    try std.testing.expect(monitor.identity_gate.last_check_ms == null);
 }
