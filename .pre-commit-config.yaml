@@ -35,6 +35,15 @@ repos:
         language: system
         files: \.md$
         pass_filenames: false
+      - id: js-syntax-check
+        name: Check first-party JavaScript syntax
+        entry: >-
+          python -c "import subprocess, sys;
+          rc = 0;
+          [rc := rc | subprocess.call(['node', '--check', f]) for f in sys.argv[1:]];
+          sys.exit(rc)"
+        language: system
+        files: \.(js|mjs)$
       - id: verify-candidate
         name: Verify core source manifest and public boundary
         entry: python tools/ci/Verify-Candidate.py

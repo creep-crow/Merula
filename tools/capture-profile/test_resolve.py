@@ -38,7 +38,7 @@ def write(path, value):
 
 def main():
     if not os.path.exists(IMAGE):
-        print("SKIP offline import: %s missing" % IMAGE)
+        print(f"SKIP offline import: {IMAGE} missing")
         return 0
     guid, age, _name, _pe = pdb_symbols.read_rsds(IMAGE)
     key = guid + format(age, "X")
@@ -73,15 +73,15 @@ def main():
                     "unused-table.json", IMAGE, work, profile_file=bad
                 )
             except layout.LayoutError:
-                print("OK   rejected %s" % label)
+                print(f"OK   rejected {label}")
             else:
-                print("FAIL accepted %s" % label)
+                print(f"FAIL accepted {label}")
                 failures += 1
 
         pdb_dir = os.path.join(os.environ.get("TEMP", "."), "nsp-pdb-cache")
         cache = os.path.join(pdb_dir, guid + ".pdb")
         if not os.path.exists(cache):
-            print("SKIP PDB import: no cached PDB at %s" % cache)
+            print(f"SKIP PDB import: no cached PDB at {cache}")
         else:
             with open(cache, "rb") as fh:
                 data = fh.read()
@@ -89,8 +89,7 @@ def main():
             identity = pdb_symbols.pdb_identity(data, stream)
             if identity["guid"] == guid:
                 print(
-                    "OK   cached PDB GUID matches the image (image age %X, PDB age %X)"
-                    % (age, identity["age"])
+                    f"OK   cached PDB GUID matches the image (image age {age:X}, PDB age {identity['age']:X})"
                 )
             else:
                 print("FAIL cached PDB GUID mismatch")
@@ -110,7 +109,7 @@ def main():
                     "unused-table.json", IMAGE, work, pdb_file=imported
                 )
             except layout.LayoutError as exc:
-                print("FAIL matching imported PDB was rejected: %s" % exc)
+                print(f"FAIL matching imported PDB was rejected: {exc}")
                 failures += 1
             else:
                 print(
@@ -140,13 +139,13 @@ def main():
                     if "does not match" in str(exc):
                         print("OK   rejected PDB with another identity")
                     else:
-                        print("FAIL unexpected error: %s" % exc)
+                        print(f"FAIL unexpected error: {exc}")
                         failures += 1
                 else:
                     print("FAIL accepted PDB with another identity")
                     failures += 1
 
-    print("failures=%d" % failures)
+    print(f"failures={failures}")
     return 1 if failures else 0
 
 

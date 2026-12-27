@@ -114,6 +114,35 @@ fn read_sized(mut reader: impl Read, length: u64) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
+fn same_profile_name(expected: &str, normalized: &str, short: &str) -> bool {
+    // Compare one component at a time. A valid request can mix long names
+    // with e.g. the RUNNER~1 directory returned by GetTempPathW. Never use
+    // the short spelling for the file itself: .wave can be shortened to .WAV.
+    let mut long = normalized.split('\\');
+    let mut alias = short.split('\\');
+    let mut requested = expected.split('\\');
+    let Some(leaf) = requested.next_back() else {
+        return false;
+    };
+    if !long
+        .next_back()
+        .is_some_and(|s| s.eq_ignore_ascii_case(leaf))
+        || alias.next_back().is_none()
+    {
+        return false;
+    }
+    for (i, part) in requested.enumerate() {
+        let (Some(a), Some(b)) = (long.next(), alias.next()) else {
+            return false;
+        };
+        if !(part.eq_ignore_ascii_case(a) || (i != 0 && part.eq_ignore_ascii_case(b))) {
+            return false;
+        }
+    }
+    long.next().is_none() && alias.next().is_none()
+}
+
+#[cfg(windows)]
 fn open_profile(path: &str) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
@@ -158,11 +187,15 @@ fn open_profile(path: &str) -> io::Result<File> {
         return Err(unsafe_path());
     }
     let actual = nsp_profile_windows::single_link_path(&file)?;
-    if !actual
-        .strip_prefix(r"\\?\")
-        .is_some_and(|p| p.eq_ignore_ascii_case(&expected))
-    {
-        return Err(unsafe_path());
+    let normalized = actual.strip_prefix(r"\\?\").ok_or_else(unsafe_path)?;
+    if !normalized.eq_ignore_ascii_case(&expected) {
+        // All handles are still held. This query supplies names only. The
+        // verified file is never reopened and no ancestor link is followed.
+        let short = nsp_profile_windows::short_path(&actual)?;
+        let short = short.strip_prefix(r"\\?\").ok_or_else(unsafe_path)?;
+        if !same_profile_name(&expected, normalized, short) {
+            return Err(unsafe_path());
+        }
     }
     Ok(file)
 }
@@ -203,6 +236,49 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("merula-{test}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_short_directories_must_still_match_the_handle_and_full_file_name() {
+        let long = r"C:\Users\runneradmin\AppData\Local\Temp\My room\control.wave";
+        let short = r"C:\Users\RUNNER~1\AppData\Local\Temp\MYROOM~1\CONTROL.WAV";
+        assert!(same_profile_name(
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\My room\control.wave",
+            long,
+            short
+        ));
+        assert!(same_profile_name(
+            r"c:\Users\runneradmin\AppData\Local\Temp\MYROOM~1\control.wave",
+            long,
+            short
+        ));
+        for bad in [
+            short,
+            r"C:\Users\RUNNER~2\AppData\Local\Temp\My room\control.wave",
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\control.wave",
+            r"C:\Users\RUNNER~1\AppData\Local\Temp\My room\sub\control.wave",
+            r"D:\Users\RUNNER~1\AppData\Local\Temp\My room\control.wave",
+        ] {
+            assert!(!same_profile_name(bad, long, short), "{bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temporary_directory_short_spelling_opens_the_same_profile() {
+        let dir = working_dir("long-directory-with-an-optional-short-name");
+        let file = dir.join("listening room.wav");
+        fs::write(&file, b"approved").unwrap();
+        let normal = fs::canonicalize(&dir).unwrap();
+        let short = nsp_profile_windows::short_path(normal.to_str().unwrap()).unwrap();
+        let path = Path::new(short.strip_prefix(r"\\?\").unwrap()).join("listening room.wav");
+        assert_eq!(
+            ProfileKind::Brir.read(path.to_str().unwrap()).unwrap(),
+            b"approved"
+        );
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

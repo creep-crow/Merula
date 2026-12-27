@@ -1,13 +1,13 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compile actual reuse/interpreter code; check bounds, opt-in, GC and output history."""
 
-import os
 import argparse
 from pathlib import Path
 import re
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import REPO_ROOT as ROOT, prepend_llvm_to_path
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--source-root", type=Path, default=ROOT / "work/roar")
 parser.add_argument(
@@ -96,8 +96,7 @@ for token, name in [
 ]:
     source = source.replace(token, (OUT / (name + ".rs")).as_posix())
 (OUT / "reuse-test.rs").write_text(source, encoding="utf-8")
-llvm = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-env = dict(os.environ, PATH=str(llvm) + os.pathsep + os.environ["PATH"])
+env = prepend_llvm_to_path(root=ROOT)
 rust = (
     ROOT / "work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe"
 )
