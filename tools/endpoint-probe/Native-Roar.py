@@ -10,30 +10,6 @@ class Library:
     def __init__(self, path):
         self.dll = C.CDLL(str(pathlib.Path(path).resolve()))
         signatures = {
-            "nsp_packet_create": (
-                [
-                    C.c_uint32,
-                    C.c_uint32,
-                    C.c_uint32,
-                    C.c_uint32,
-                    C.c_uint32,
-                    C.c_double,
-                ],
-                C.c_void_p,
-            ),
-            "nsp_packet_destroy": ([C.c_void_p], None),
-            "nsp_packet_render": (
-                [
-                    C.c_void_p,
-                    C.c_uint64,
-                    C.c_uint32,
-                    C.c_char_p,
-                    C.c_size_t,
-                    C.POINTER(C.c_float),
-                    C.c_size_t,
-                ],
-                C.c_int,
-            ),
             "nsp_pipeline_create": (
                 [C.c_uint32, C.c_uint32, C.c_uint32, C.c_uint32, C.c_char_p],
                 C.c_void_p,
@@ -49,64 +25,6 @@ class Library:
             fn = getattr(self.dll, name)
             fn.argtypes = args
             fn.restype = result
-
-
-class PacketRenderer:
-    def __init__(
-        self,
-        dll,
-        frames,
-        mode="individual",
-        gain="passthrough",
-        distance="direction",
-        reference_m=1,
-    ):
-        if (
-            mode not in ("individual", "grouped")
-            or gain not in ("passthrough", "apply")
-            or distance not in ("direction", "scaled")
-        ):
-            raise ValueError("Invalid native policy")
-        self.lib = Library(dll)
-        self.frames = frames
-        self.out = (C.c_float * (12 * frames))()
-        self.handle = self.lib.dll.nsp_packet_create(
-            frames,
-            48000,
-            mode == "grouped",
-            gain == "apply",
-            distance == "scaled",
-            reference_m,
-        )
-        self.failed = False
-        if not self.handle:
-            raise RuntimeError("Native packet engine create failed")
-
-    def render(self, record, data):
-        if self.failed:
-            raise RuntimeError("Native engine failed; rebuild required")
-        if record["frames"] != [self.frames] * record["count"]:
-            raise ValueError("Descriptor frame mismatch")
-        status = self.lib.dll.nsp_packet_render(
-            self.handle,
-            record["sequence"],
-            record["count"],
-            data,
-            len(data),
-            self.out,
-            len(self.out),
-        )
-        if status:
-            self.failed = True
-            raise RuntimeError(
-                f"Native packet failure {status}; invalid data, discontinuity or unstable grouped profile"
-            )
-        return self.out
-
-    def close(self):
-        if self.handle:
-            self.lib.dll.nsp_packet_destroy(self.handle)
-            self.handle = None
 
 
 class NativePipeline:

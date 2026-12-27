@@ -692,6 +692,8 @@ static unsigned __stdcall worker(void *unused) {
                 code=cancelled?NSP_BUSY:SUCCEEDED(selected)?nsp_control(L"start"):NSP_UNKNOWN;
                 al_close_audio_host(audio_host);
                 if(FAILED(selected) && !cancelled)nsp_fault=1;
+            } else if(!request) {
+                code=nsp_poll_status(nsp_locked);
             } else code=nsp_control(request==3?L"emergency-stop":request==2?L"stop":L"status");
             web_nsp_code=code;
             retry_start_after_stop(request,code,nsp_locked);
