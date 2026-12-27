@@ -2599,10 +2599,13 @@ def main():
                 seen_tokens = []
 
                 class TokenCaptureHandler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
                     def log_message(self, format, *args):
                         return
 
                     def do_POST(self):
+                        self.close_connection = True
                         length = int(self.headers.get("Content-Length", "0"))
                         if length:
                             self.rfile.read(length)
@@ -2618,6 +2621,7 @@ def main():
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(payload)))
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         self.wfile.write(payload)
 
@@ -2651,6 +2655,12 @@ def main():
                     )
                     code, body, _ = request("GET", "/api/web/status")
                     assert code == 200, (code, body)
+                    token_status = json.loads(body.decode("utf-8")).get("backend")
+                    assert (
+                        isinstance(token_status, dict)
+                        and token_status.get("scheduler") == "zig"
+                        and token_status.get("sessionState") == "idle"
+                    ), body
                     assert seen_tokens == ["Bearer web-scoped-token"], seen_tokens
                 finally:
                     token_backend.shutdown()
@@ -2675,10 +2685,13 @@ def main():
             no_home_tokens = []
 
             class FallbackTokenHandler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
                 def log_message(self, format, *args):
                     return
 
                 def do_POST(self):
+                    self.close_connection = True
                     length = int(self.headers.get("Content-Length", "0"))
                     if length:
                         self.rfile.read(length)
@@ -2694,6 +2707,7 @@ def main():
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(payload)
 
