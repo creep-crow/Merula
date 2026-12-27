@@ -30,6 +30,10 @@ let registeredDrivers=[],registeredEndpoints=[],endpointPickers=[],endpointsRefr
 const CUSTOM_ENDPOINT_VALUE='__custom__';
 let presets=[],selectedPresetName='',activePresetName=null,previousPresetName=null,presetBusy=false,writeBusy=false;
 let editGeneration=0,tabGeneration=0,writeGeneration=0,pollTimer=null,pollInFlight=false,pollPendingDelay=null;
+const BOOTSTRAP_RETRY_MIN_MS=1000,BOOTSTRAP_RETRY_MAX_MS=15000;
+let bootstrapInFlight=false,bootstrapRetryTimer=null,bootstrapCountdownTimer=null,bootstrapRetryDelayMs=BOOTSTRAP_RETRY_MIN_MS,bootstrapRetryAttempt=0,bootstrapRetryAtMs=0,bootstrapCurrentDelayMs=BOOTSTRAP_RETRY_MIN_MS;
+let offlineUi={statusEl:null,progressEl:null,progressBarEl:null,retryBtn:null};
+let pollRetryAtMs=0,pollCountdownTimer=null;
 let eqScope='Global',eqGraphScaleMode='auto',eqFeedbackEl=null,eqController=null,pendingUndo=null;
 let refreshConvolutionUi=null;
 const TEST_SIGNAL_MIN_LEVEL=-60,TEST_SIGNAL_MAX_LEVEL=-6,TEST_SIGNAL_DEFAULT_LEVEL=-20;
@@ -411,7 +415,7 @@ function updateTestSignalUi(){
  const canRun=sessionReady&&!dspBypassed&&!unconfirmed;
  syncToggleGroup(testSignalUi.waveButtons,btn=>btn.dataset.testWaveform===testSignal.waveform);
  for(const control of [...testSignalUi.waveButtons,testSignalUi.freqInput,testSignalUi.levelInput]){
-  if(control)control.disabled=testSignal.busy||unconfirmed;
+  if(control)control.disabled=!hostConnected||testSignal.busy||unconfirmed;
  }
  if(testSignalUi.freqWrap)testSignalUi.freqWrap.hidden=testSignal.waveform!=='sine';
  if(testSignalUi.indicator){
@@ -431,7 +435,7 @@ function updateTestSignalUi(){
   }
  }
  if(testSignalUi.stopBtn){
-  testSignalUi.stopBtn.disabled=!(testSignal.active||unconfirmed)||testSignal.busy;
+  testSignalUi.stopBtn.disabled=!hostConnected||!(testSignal.active||unconfirmed)||testSignal.busy;
  }
  if(testSignalUi.hintEl){
   let hint='';
@@ -454,7 +458,7 @@ function updateTestSignalUi(){
   const chIndex=binding.getChannel();
   const isRowActive=testSignal.active&&testSignal.channel===chIndex;
   const label=binding.getLabel();
-  binding.button.disabled=(!isRowActive&&!canRun)||testSignal.busy;
+  binding.button.disabled=!hostConnected||(!isRowActive&&!canRun)||testSignal.busy;
   if(binding.active===isRowActive&&binding.label===label&&binding.button.dataset.testChannel===String(chIndex))continue;
   binding.active=isRowActive;
   binding.label=label;
@@ -470,7 +474,7 @@ function updateTestSignalUi(){
  }
 }
 async function startTestSignal(channelIndex,{silent=false}={}){
- if(!sessionRunning||isActiveDspBypassed()||testSignal.busy||testSignal.stopPending||testSignal.stopFailed||testSignal.needsReconcile){
+ if(!hostConnected||!sessionRunning||isActiveDspBypassed()||testSignal.busy||testSignal.stopPending||testSignal.stopFailed||testSignal.needsReconcile){
   updateTestSignalUi();return;
  }
  // Lease refreshes must never play uncommitted keystrokes or drag previews.
@@ -517,7 +521,7 @@ function acceptTestCommand(request,context){
  return false;
 }
 async function stopTestSignal({silent=false}={}){
- if(testSignal.busy)return;
+ if(!hostConnected||testSignal.busy)return;
  const context=writeContext(),request=++testSignalRequest;
  testSignal.busy=true;
  updateTestSignalUi();
@@ -744,6 +748,18 @@ function syncHostConnectionUi(){
  }
  const presetBar=$('presetBar');
  if(presetBar&&!ready)presetBar.hidden=true;
+ const runtimeRawDetails=$('runtimeRawDetails');
+ if(runtimeRawDetails){
+  const hasRuntimePayload=Boolean(hostConnected&&lastStatus);
+  runtimeRawDetails.hidden=!hasRuntimePayload;
+  if(!hasRuntimePayload)runtimeRawDetails.open=false;
+ }
+ const reconnectBanner=$('reconnectBanner');
+ if(reconnectBanner){
+  const showBanner=Boolean(ready&&!hostConnected);
+  reconnectBanner.hidden=!showBanner;
+  if(showBanner)updateReconnectBannerUi();
+ }
  if($('playbackTab'))$('playbackTab').disabled=!ready||loading;
  if($('backendTab'))$('backendTab').disabled=!ready||loading;
  if($('toJson'))$('toJson').disabled=!ready||!working;
@@ -1009,7 +1025,9 @@ function updateActionButtons(){
  syncHostConnectionUi();
  if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
  const repairBlocked=Boolean(loaded?.repairError)||!working;
- if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked;
+ const writeBlocked=!hostConnected||loading||presetBusy||writeBusy||!loaded;
+ if($('save'))$('save').disabled=writeBlocked||repairBlocked;
+ if($('reload'))$('reload').disabled=Boolean(loaded&&!hostConnected)||loading||presetBusy||writeBusy;
  const saveApply=$('saveApply');
  if(saveApply){
   if(id!=='playback'){saveApply.hidden=true;saveApply.disabled=true;}
@@ -1020,7 +1038,7 @@ function updateActionButtons(){
     try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
    }
    saveApply.dataset.structural=String(structural);
-   saveApply.disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked||(sessionRunning&&structural);
+   saveApply.disabled=writeBlocked||repairBlocked||(sessionRunning&&structural);
    if(sessionRunning&&structural){
     saveApply.setAttribute('title',t('config.dirty.structuralTitle'));
     if(dirty){$('dirtyState').dataset.tone='warn';announceStatus($('dirtyState'),'config.dirty.structural');}
@@ -1114,27 +1132,28 @@ function renderPresetBar(){
   select.disabled=loading||presetBusy||writeBusy||presets.length===0;
  }
  const busy=loading||presetBusy||writeBusy;
- if($('confirmSavePreset'))$('confirmSavePreset').disabled=busy;
+ const writeBlocked=busy||!hostConnected;
+ if($('confirmSavePreset'))$('confirmSavePreset').disabled=writeBlocked;
  const sel=selectedPreset();
  const restartRequired=Boolean(sessionRunning&&sel&&sel.liveCompatible===false);
  const applyBtn=$('applyPreset');
  if(applyBtn){
   applyBtn.dataset.restartRequired=String(restartRequired);
   applyBtn.textContent=t(restartRequired?'config.preset.saveNextSession':'config.preset.apply');
-  applyBtn.disabled=busy||!sel||sel.valid===false;
+  applyBtn.disabled=writeBlocked||!sel||sel.valid===false;
  }
  const abTarget=previousPresetName&&previousPresetName!==activePresetName&&presets.some(item=>item.name===previousPresetName)?previousPresetName:null;
  const abBtn=$('abTogglePreset');
  if(abBtn){
-  abBtn.disabled=busy||!abTarget;
+  abBtn.disabled=writeBlocked||!abTarget;
   abBtn.textContent=abTarget?t('config.preset.abToggleTarget',{name:abTarget}):t('config.preset.abToggle');
   abBtn.title=abBtn.textContent;
  }
- if($('savePresetAs'))$('savePresetAs').disabled=busy||!working;
- if($('overwritePreset'))$('overwritePreset').disabled=busy||!sel||!working;
- if($('importPreset'))$('importPreset').disabled=busy||!loaded;
+ if($('savePresetAs'))$('savePresetAs').disabled=writeBlocked||!working;
+ if($('overwritePreset'))$('overwritePreset').disabled=writeBlocked||!sel||!working;
+ if($('importPreset'))$('importPreset').disabled=writeBlocked||!loaded;
  if($('exportPreset'))$('exportPreset').disabled=busy||(!sel&&!working);
- if($('deletePreset'))$('deletePreset').disabled=busy||!sel;
+ if($('deletePreset'))$('deletePreset').disabled=writeBlocked||!sel;
  const hint=$('presetHint');
  if(hint){
   if(restartRequired){
@@ -1175,7 +1194,7 @@ async function loadPresets(preferredName=null){
  }
 }
 async function savePreset(name,configOverride=null,successKey='config.preset.saved',{overwrite=false,allowConfirmOverwrite=false}={}){
- if(!loaded||loading||presetBusy||writeBusy)return false;
+ if(!loaded||!hostConnected||loading||presetBusy||writeBusy)return false;
  const trimmed=String(name??'').trim();
  if(!trimmed){message(t('config.preset.nameRequired'),true,{scope:'preset'});return false;}
  clearFieldErrors();
@@ -1344,7 +1363,7 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
  }finally{setBusy(false);updateActionButtons();flushQueuedSoloSync();}
 }
 async function activatePreset(name){
- if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
+ if(id!=='playback'||!name||!hostConnected||loading||presetBusy||writeBusy||!loaded)return;
  if((dirty||rawDirty)&&!await askBeforeChange('config.preset.confirmDiscardApply','config.confirm.discardAction'))return;
  const startRevision=loaded.revision;
  await runLivePlaybackMutation({
@@ -1380,7 +1399,7 @@ async function activatePreset(name){
  });
 }
 async function deleteSelectedPreset(){
- if(!loaded||loading||presetBusy||writeBusy)return;
+ if(!loaded||!hostConnected||loading||presetBusy||writeBusy)return;
  const sel=selectedPreset();
  if(!sel)return;
  if(!await askBeforeChange('config.preset.confirmDelete','config.confirm.deleteAction'))return;
@@ -1425,7 +1444,7 @@ async function exportSelectedPreset(){
  }
 }
 async function importPresetFile(file){
- if(!file||!loaded||loading||presetBusy||writeBusy)return;
+ if(!file||!loaded||!hostConnected||loading||presetBusy||writeBusy)return;
  try{
   const text=typeof file.text==='function'?await file.text():String(file.content??'');
   const parsed=parseConfigJson(text);
@@ -4625,7 +4644,7 @@ async function load(next=id){
  }catch(error){applyValidationError(error);}finally{loading=false;updateActionButtons();}
 }
 async function applyLive(){
- if(id!=='playback'||!loaded||!working||Boolean(loaded?.repairError)||loading||presetBusy||writeBusy)return;
+ if(id!=='playback'||!loaded||!hostConnected||!working||Boolean(loaded?.repairError)||loading||presetBusy||writeBusy)return;
  let soloSnapshot=null;
  await runLivePlaybackMutation({
   setBusy:busy=>{writeBusy=busy;},
@@ -4679,10 +4698,10 @@ if($('presetNameInput')){
 if($('overwritePreset'))$('overwritePreset').onclick=()=>{if(selectedPresetName)return savePreset(selectedPresetName,null,'config.preset.overwritten',{overwrite:true});};
 if($('deletePreset'))$('deletePreset').onclick=deleteSelectedPreset;
 if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
-if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded)return;clearScopedFeedback('preset');const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
+if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded||!hostConnected)return;clearScopedFeedback('preset');const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 async function saveConfig(){
- if(loading||presetBusy||writeBusy||!loaded||!working||Boolean(loaded?.repairError))return;
+ if(!hostConnected||loading||presetBusy||writeBusy||!loaded||!working||Boolean(loaded?.repairError))return;
  const targetId=id;
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
@@ -4757,7 +4776,7 @@ window.addEventListener('keydown',event=>{
  if(!(event.ctrlKey||event.metaKey)||event.altKey||event.shiftKey)return;
  if(String(event.key??'').toLowerCase()!=='s')return;
  event.preventDefault?.();
- if(!loaded||loading||presetBusy||writeBusy)return;
+ if(!loaded||!hostConnected||loading||presetBusy||writeBusy)return;
  if(!settleNumber(document.activeElement))return;
  const saveApplyBtn=$('saveApply');
  if(id==='playback'&&saveApplyBtn&&!saveApplyBtn.hidden&&!saveApplyBtn.disabled){
@@ -4768,7 +4787,8 @@ window.addEventListener('keydown',event=>{
   return saveConfig();
  }
 });
-$('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
+$('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>{if(!loaded)return bootstrap({manual:true});if(!hostConnected)return;return load();};
+if($('retryNow'))$('retryNow').onclick=()=>{if(!loaded||hostConnected||pollInFlight)return;return poll();};
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
 $('fromJson').onclick=()=>{if(!loaded)return;try{const value=parseConfigJson($('rawConfig').value);working=prepare(value,id);rendererDrafts={};if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}render();rawDirty=false;markDirty();updateActionButtons();message(t('config.result.appliedFromJson'));}catch(error){applyValidationError(error);}};
@@ -4784,33 +4804,145 @@ function setHostOfflineStatus(){
   runtime.textContent=t('config.runtime.hostOffline');
  }
 }
+function clearBootstrapCountdown(){
+ if(bootstrapCountdownTimer!=null){
+  clearInterval(bootstrapCountdownTimer);
+  bootstrapCountdownTimer=null;
+ }
+}
+function clearBootstrapTimers(){
+ if(bootstrapRetryTimer!=null){
+  clearTimeout(bootstrapRetryTimer);
+  bootstrapRetryTimer=null;
+ }
+ clearBootstrapCountdown();
+}
+function clearPollCountdown(){
+ if(pollCountdownTimer!=null){
+  clearInterval(pollCountdownTimer);
+  pollCountdownTimer=null;
+ }
+}
+function updateReconnectBannerUi(){
+ const statusEl=$('reconnectBannerStatus');
+ const retryBtn=$('retryNow');
+ if(retryBtn)retryBtn.disabled=pollInFlight;
+ if(!statusEl)return;
+ if(pollInFlight){
+  statusEl.textContent=t('config.reconnect.statusChecking');
+ }else if(document.hidden){
+  statusEl.textContent=t('config.reconnect.statusPaused');
+ }else{
+  const seconds=Math.max(1,Math.ceil(Math.max(0,pollRetryAtMs-Date.now())/1000));
+  statusEl.textContent=t('config.reconnect.statusCountdown',{seconds});
+ }
+}
+function updateOfflineRecoveryUi(){
+ const {statusEl,progressEl,progressBarEl,retryBtn}=offlineUi;
+ if(retryBtn)retryBtn.disabled=bootstrapInFlight;
+ if(!statusEl)return;
+ const attempt=Math.max(1,bootstrapRetryAttempt);
+ if(bootstrapInFlight){
+  statusEl.textContent=t('config.offline.checking',{attempt});
+  if(progressEl)progressEl.setAttribute('aria-valuenow','100');
+  if(progressBarEl&&progressBarEl.style)progressBarEl.style.width='100%';
+  return;
+ }
+ if(document.hidden||bootstrapRetryAtMs<=0){
+  statusEl.textContent=t('config.offline.paused');
+  if(progressEl)progressEl.setAttribute('aria-valuenow','0');
+  if(progressBarEl&&progressBarEl.style)progressBarEl.style.width='0%';
+  return;
+ }
+ const remainingMs=Math.max(0,bootstrapRetryAtMs-Date.now());
+ const seconds=Math.max(1,Math.ceil(remainingMs/1000));
+ const totalMs=Math.max(1,bootstrapCurrentDelayMs);
+ const percent=Math.min(100,Math.max(0,Math.round(((totalMs-remainingMs)/totalMs)*100)));
+ statusEl.textContent=t('config.offline.retrying',{seconds,attempt});
+ if(progressEl)progressEl.setAttribute('aria-valuenow',String(percent));
+ if(progressBarEl&&progressBarEl.style)progressBarEl.style.width=`${percent}%`;
+}
+function scheduleBootstrapRetry(delay){
+ clearBootstrapTimers();
+ if(loaded)return;
+ bootstrapCurrentDelayMs=delay;
+ if(document.hidden){
+  bootstrapRetryAtMs=0;
+  updateOfflineRecoveryUi();
+  return;
+ }
+ bootstrapRetryAtMs=Date.now()+delay;
+ updateOfflineRecoveryUi();
+ bootstrapRetryTimer=setTimeout(()=>{
+  bootstrapRetryTimer=null;
+  clearBootstrapCountdown();
+  if(loaded)return;
+  if(document.hidden){
+   bootstrapRetryAtMs=0;
+   updateOfflineRecoveryUi();
+   return;
+  }
+  return bootstrap();
+ },delay);
+ if(typeof setInterval==='function'){
+  bootstrapCountdownTimer=setInterval(()=>{
+   if(loaded||document.hidden||bootstrapInFlight){
+    clearBootstrapCountdown();
+    return;
+   }
+   updateOfflineRecoveryUi();
+  },250);
+  bootstrapCountdownTimer?.unref?.();
+ }
+}
 function renderOfflineRecovery(){
  updateNavigator(null);
  updateActionButtons();
  const fields=$('fields');
  if(!fields)return;
- const card=document.createElement('div');
+ const card=document.createElement('section');
  card.className='config-offline';
+ card.setAttribute('aria-labelledby','offlineHeading');
  const heading=document.createElement('h3');
+ heading.id='offlineHeading';
  heading.textContent=t('config.runtime.hostOffline');
  const note=document.createElement('p');
  note.textContent=t('config.offline.description');
+ const backoff=document.createElement('div');
+ backoff.className='config-offline-backoff';
+ const status=document.createElement('p');
+ status.id='offlineBackoffStatus';
+ status.className='config-offline-status';
+ status.setAttribute('role','status');
+ status.setAttribute('aria-live','polite');
+ const progress=document.createElement('div');
+ progress.className='config-offline-progress';
+ progress.setAttribute('role','progressbar');
+ progress.setAttribute('aria-valuemin','0');
+ progress.setAttribute('aria-valuemax','100');
+ progress.setAttribute('aria-valuenow','0');
+ const progressBar=document.createElement('div');
+ progressBar.id='offlineBackoffProgressBar';
+ progressBar.className='config-offline-progress-bar';
+ progress.append(progressBar);
+ backoff.append(status,progress);
  const retry=document.createElement('button');
  retry.type='button';
  retry.id='retryBootstrap';
  retry.className='btn-primary';
  retry.textContent=t('config.offline.retryConnection');
  retry.onclick=async()=>{
-  retry.disabled=true;
   const runtime=$('runtime');
   if(runtime){
    delete runtime.dataset.tone;
    runtime.textContent=t('config.status.reading');
   }
-  await bootstrap();
+  await bootstrap({manual:true});
  };
- card.append(heading,note,retry);
+ offlineUi={statusEl:status,progressEl:progress,progressBarEl:progressBar,retryBtn:retry};
+ card.append(heading,note,backoff,retry);
  fields.replaceChildren(card);
+ updateOfflineRecoveryUi();
 }
 function schedulePoll(delay=2000){
  if(pollInFlight){
@@ -4821,8 +4953,24 @@ function schedulePoll(delay=2000){
   clearTimeout(pollTimer);
   pollTimer=null;
  }
+ clearPollCountdown();
+ pollRetryAtMs=Date.now()+delay;
+ if(loaded&&!hostConnected){
+  updateReconnectBannerUi();
+  if(!document.hidden&&typeof setInterval==='function'){
+   pollCountdownTimer=setInterval(()=>{
+    if(!loaded||hostConnected||document.hidden||pollInFlight){
+     clearPollCountdown();
+     return;
+    }
+    updateReconnectBannerUi();
+   },250);
+   pollCountdownTimer?.unref?.();
+  }
+ }
  pollTimer=setTimeout(()=>{
   pollTimer=null;
+  clearPollCountdown();
   if(document.hidden){schedulePoll(2000);return;}
   return poll();
  },delay);
@@ -4831,15 +4979,29 @@ async function poll(){
  pollStarted=true;
  if(pollInFlight){schedulePoll(250);return;}
  if(pollTimer!=null){clearTimeout(pollTimer);pollTimer=null;}
+ clearPollCountdown();
  pollInFlight=true;
+ if(loaded&&!hostConnected)updateReconnectBannerUi();
  try{
   const prevRunning=sessionRunning,prevActiveRev=activeSessionRevision,startWriteGen=writeGeneration;
   const state=await api('status');
   const recoveredFromOffline=!hostConnected;
-  hostConnected=true;
   if(recoveredFromOffline){
-   try{await refreshWriteToken();}
-   catch(refreshError){if(refreshError?.offline)hostConnected=false;}
+   try{
+    await refreshWriteToken();
+    hostConnected=true;
+   }catch(refreshError){
+    if(refreshError?.offline){
+     hostConnected=false;
+     setHostOfflineStatus();
+     updateActionButtons();
+     updateTestSignalUi();
+     return;
+    }
+    throw refreshError;
+   }
+  }else{
+   hostConnected=true;
   }
   lastStatus=state;
   const fsa=state.fsa;
@@ -4914,7 +5076,7 @@ async function poll(){
   }
   if(id==='playback'&&(prevRunning!==sessionRunning||prevActiveRev!==activeSessionRevision))await loadPresets();
  }catch(error){
-  if(error?.offline){hostConnected=false;setHostOfflineStatus();}
+  if(error?.offline){hostConnected=false;setHostOfflineStatus();updateActionButtons();updateTestSignalUi();}
   else{$('runtime').textContent=t('config.error.statusFetchFailed',{error:error?.message||''});}
  }finally{
   pollInFlight=false;
@@ -4923,7 +5085,18 @@ async function poll(){
   schedulePoll(nextDelay);
  }
 }
-async function bootstrap(){
+async function bootstrap({manual=false}={}){
+ if(bootstrapInFlight)return;
+ if(manual){
+  clearBootstrapTimers();
+  bootstrapRetryDelayMs=BOOTSTRAP_RETRY_MIN_MS;
+  bootstrapRetryAttempt=0;
+  bootstrapRetryAtMs=0;
+ }
+ clearBootstrapTimers();
+ bootstrapInFlight=true;
+ bootstrapRetryAttempt++;
+ if(!loaded&&offlineUi.statusEl)updateOfflineRecoveryUi();
  syncHostConnectionUi();
  try{
   const bootstrapData=await api('bootstrap');
@@ -4934,15 +5107,45 @@ async function bootstrap(){
   for(const driver of registeredDrivers){const option=document.createElement('option');option.value=driver.driver;option.label=driver.name;option.dataset.i18nPreserve='';$('asioDrivers').append(option);}
   await fetchEndpoints();
   await load();
-  if(!loaded)throw Error(t('config.error.bootstrapOffline'));
+  if(!loaded)throw Error(t('config.error.hostOffline'));
+  clearBootstrapTimers();
+  bootstrapRetryDelayMs=BOOTSTRAP_RETRY_MIN_MS;
+  bootstrapRetryAttempt=0;
+  bootstrapRetryAtMs=0;
+  offlineUi={statusEl:null,progressEl:null,progressBarEl:null,retryBtn:null};
   hostConnected=true;
   syncHostConnectionUi();
   if(!pollStarted)await poll();
  }catch(error){
   hostConnected=false;
   setHostOfflineStatus();
+  message('');
+  const nextDelay=bootstrapRetryDelayMs;
+  bootstrapRetryDelayMs=Math.min(BOOTSTRAP_RETRY_MAX_MS,bootstrapRetryDelayMs*2);
   renderOfflineRecovery();
-  message(t('config.error.bootstrapOffline'),true);
+  bootstrapInFlight=false;
+  scheduleBootstrapRetry(nextDelay);
+  return;
+ }finally{
+  bootstrapInFlight=false;
  }
 }
+document.addEventListener?.('visibilitychange',()=>{
+ if(document.hidden){
+  clearBootstrapTimers();
+  clearPollCountdown();
+  if(!loaded){
+   bootstrapRetryAtMs=0;
+   updateOfflineRecoveryUi();
+  }else if(!hostConnected){
+   updateReconnectBannerUi();
+  }
+  return;
+ }
+ if(!loaded){
+  bootstrap({manual:true});
+ }else if(!hostConnected){
+  poll();
+ }
+});
 await bootstrap();

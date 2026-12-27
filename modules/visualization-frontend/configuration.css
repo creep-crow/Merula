@@ -110,11 +110,117 @@
     display: grid;
     justify-items: center;
     gap: 14px;
-    max-width: 45ch;
-    margin: clamp(28px, 10dvh, 108px) auto 0;
+    width: min(100%, 460px);
+    margin: clamp(32px, 12dvh, 120px) auto 0;
+    padding: 36px 32px;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 12px;
+    box-shadow: 0 20px 48px rgb(0 0 0 / 35%);
     font-size: var(--text-body);
     color: var(--ink-secondary);
     text-align: center;
+  }
+  .config-offline h3 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.1875rem;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink-primary);
+  }
+  .config-offline > p {
+    margin: 0;
+    max-width: 40ch;
+    font-size: var(--text-sm);
+    line-height: 1.6;
+    color: var(--ink-secondary);
+  }
+  .config-offline-backoff {
+    display: grid;
+    justify-items: center;
+    gap: 10px;
+    width: 100%;
+    margin-top: 8px;
+  }
+  .config-offline-status {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    color: var(--text-muted);
+    letter-spacing: -0.01em;
+  }
+  .config-offline-progress {
+    width: min(100%, 320px);
+    height: 3px;
+    background-color: var(--border-hairline);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .config-offline-progress-bar {
+    height: 100%;
+    width: 0%;
+    background-color: var(--accent);
+    border-radius: 999px;
+    transition: width 240ms var(--ease-out-sharp);
+  }
+  .config-offline .btn-primary {
+    margin-top: 8px;
+    padding: 8px 20px;
+    min-height: 36px;
+    font-weight: 600;
+  }
+  .reconnect-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    margin-top: 10px;
+    padding: 10px var(--section-pad);
+    background-color: var(--accent-surface);
+    border: 1px solid var(--status-warn);
+    border-radius: var(--radius-panel);
+    color: var(--ink-primary);
+  }
+  .reconnect-banner[hidden] { display: none; }
+  .reconnect-banner-copy {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 260px;
+  }
+  .reconnect-banner-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background-color: var(--status-warn);
+    flex: 0 0 auto;
+  }
+  .reconnect-banner-text {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    min-width: 0;
+  }
+  .reconnect-banner-text strong {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .reconnect-banner-status {
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    color: var(--ink-secondary);
+  }
+  .reconnect-retry-btn {
+    flex: 0 0 auto;
+    min-height: var(--ctl-h);
+    padding-inline: 12px;
+    font-size: var(--text-sm);
+    font-weight: 500;
   }
 
   @media (max-width: 767px) {
