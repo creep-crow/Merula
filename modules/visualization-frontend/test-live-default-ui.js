@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
 import {flushMicrotasks,runAppHarness} from './test-app-harness.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');
+const shellJs=readFileSync(new URL('./shell.js',import.meta.url),'utf8');
+const shellCss=readFileSync(new URL('./shell.css',import.meta.url),'utf8');
+const configurationCss=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
+const observatoryCss=readFileSync(new URL('./observatory.css',import.meta.url),'utf8');
 const webHostZig=readFileSync(new URL('../zig-scheduler/web_host.zig',import.meta.url),'utf8');
 const backendZig=readFileSync(new URL('../zig-scheduler/backend.zig',import.meta.url),'utf8');
 
@@ -154,7 +159,7 @@ function makeCaps(routeId){
   };
 }
 
-// Scenario A: Unified `/` (no hash) defaults to live AND discovers replay via GET even when HEAD returns 405.
+// Scenario A: Unified `/` (no hash) defaults to live without probing replay on startup, and discovers replay via GET when #connection opens even when HEAD returns 405.
 {
   const seen=[];
   const session=await runAppSession({
@@ -173,12 +178,23 @@ function makeCaps(routeId){
     },
   });
   try{
-    assert.ok(seen.includes('GET /replay/manifest.json'),'probes /replay/manifest.json with GET (compatible with Zig web-host)');
-    assert.ok(!seen.includes('HEAD /replay/manifest.json'),'does not rely on HEAD for /replay/manifest.json');
-    assert.equal(session.getEl('loadReplay').hidden,false,'reveals #loadReplay when manifest exists');
+    assert.equal(seen.filter(entry=>entry.endsWith('/replay/manifest.json')).length,0,'does not fetch /replay/manifest.json on initial page load');
+    assert.equal(session.getEl('loadReplay').hidden,true,'keeps #loadReplay hidden until #connection opens');
     assert.equal(session.getEl('navigationControls').hidden,true,'keeps #navigationControls hidden on unified / live launch');
     assert.equal(session.sockets.length,1,'opens live WebSocket on unified / without #live hash');
     assert.equal(session.getEl('liveStatus').textContent,'已连接','reports connected state on /');
+
+    // Opening #connection lazily probes /replay/manifest.json once via GET.
+    session.getEl('settings').click();
+    await flushMicrotasks();
+    assert.ok(seen.includes('GET /replay/manifest.json'),'probes /replay/manifest.json with GET when #connection opens (compatible with Zig web-host)');
+    assert.ok(!seen.includes('HEAD /replay/manifest.json'),'does not rely on HEAD for /replay/manifest.json');
+    assert.equal(session.getEl('loadReplay').hidden,false,'reveals #loadReplay when manifest exists');
+
+    session.getEl('closeConnection').click();
+    session.getEl('settings').click();
+    await flushMicrotasks();
+    assert.equal(seen.filter(entry=>entry.endsWith('/replay/manifest.json')).length,1,'probes /replay/manifest.json at most once across drawer toggles');
   }finally{session.cleanup();}
 }
 
@@ -247,17 +263,23 @@ for(const [backend,adapter,metrics] of [
   }finally{session.cleanup();}
 }
 
-// Scenario B: Missing replay manifest keeps #loadReplay hidden; ?dev=1 reveals #loadReplay in live mode.
+// Scenario B: Missing replay manifest is not probed until drawer open and keeps #loadReplay hidden; ?dev=1 reveals #loadReplay in live mode without fetching.
 {
+  let replayRequests=0;
   const session=await runAppSession({
     search:'',
     hash:'',
     fetchHandler:async(url)=>{
-      if(url==='/replay/manifest.json')return {ok:false,status:404,json:async()=>({error:'NotFound'})};
+      if(url==='/replay/manifest.json'){replayRequests++;return {ok:false,status:404,json:async()=>({error:'NotFound'})};}
       return {ok:false,status:503,json:async()=>({})};
     },
   });
   try{
+    assert.equal(replayRequests,0,'does not fetch /replay/manifest.json on startup when manifest is missing');
+    assert.equal(session.getEl('loadReplay').hidden,true,'keeps #loadReplay hidden before drawer open');
+    session.getEl('settings').click();
+    await flushMicrotasks();
+    assert.equal(replayRequests,1,'probes /replay/manifest.json once when #connection opens');
     assert.equal(session.getEl('loadReplay').hidden,true,'keeps #loadReplay hidden when manifest is missing');
   }finally{session.cleanup();}
 }
@@ -276,6 +298,9 @@ for(const [backend,adapter,metrics] of [
   try{
     assert.equal(session.getEl('loadReplay').hidden,false,'?dev=1 reveals #loadReplay even when manifest is absent');
     assert.equal(replayFetched,false,'?dev=1 does not need to fetch manifest to show #loadReplay');
+    session.getEl('settings').click();
+    await flushMicrotasks();
+    assert.equal(replayFetched,false,'?dev=1 still does not fetch manifest when #connection opens');
     assert.equal(capsFetched,1,'?dev=1 stays in live telemetry mode');
     assert.equal(session.getEl('navigationControls').hidden,true,'?dev=1 keeps #navigationControls hidden');
   }finally{session.cleanup();}
@@ -980,4 +1005,292 @@ for(const expected of [
   }finally{session.cleanup();}
 }
 
-console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches and paused history layouts');
+// Scenario K: Responsive layout, mobile .top-status.source-tag relocation, unwrapped #headingStatus, non-overlapping .scale ticks, and 740px .signal-inspector compaction.
+{
+  // Verify shell.js relocates Observatory's .top-status div into #shellActions on mobile and restores it before #shellMenu on desktop.
+  for(const kind of ['observatory','configuration']){
+    let isCompact=true;
+    let changeHandler=null;
+    let domReady=null;
+    const relocated=[];
+    const themeToggle={setAttribute(){},addEventListener(){}};
+    const toggle={
+      attrs:{},
+      setAttribute(k,v){this.attrs[k]=String(v);},
+      addEventListener(){},
+      focus(){},
+      contains(){return false;},
+      before(node){relocated.push(['before-toggle',node]);},
+    };
+    const tools={
+      inert:false,
+      contains(){return false;},
+      prepend(node){relocated.push(['prepend-tools',node]);},
+    };
+    const statusNode=kind==='configuration'?{tagName:'DETAILS',open:true}:{tagName:'DIV'};
+    const sandbox={
+      document:{
+        documentElement:{dataset:{},classList:{toggle(){},remove(){}}},
+        getElementById(id){
+          if(id==='themeToggle')return themeToggle;
+          if(id==='shellMenu')return toggle;
+          if(id==='shellActions')return tools;
+          if(id==='sessionDetails')return kind==='configuration'?statusNode:null;
+          return null;
+        },
+        querySelector(sel){
+          if(sel==='.merula-topbar > .top-status'&&kind==='observatory')return statusNode;
+          return null;
+        },
+        addEventListener(type,fn){if(type==='DOMContentLoaded')domReady=fn;},
+      },
+      window:{addEventListener(){}},
+      localStorage:{getItem(){return null;},setItem(){}},
+      matchMedia(query){
+        if(query==='(max-width: 767px)'){
+          return {
+            get matches(){return isCompact;},
+            addEventListener(type,fn){if(type==='change')changeHandler=fn;},
+          };
+        }
+        return {matches:false};
+      },
+      setTimeout,
+      clearTimeout,
+    };
+    vm.runInNewContext(shellJs,sandbox);
+    domReady();
+    assert.deepEqual(relocated[0],['prepend-tools',statusNode],`${kind}: mobile prepends status into #shellActions`);
+    if(kind==='configuration')assert.equal(statusNode.open,false,'configuration: closes #sessionDetails on sync');
+    else assert.equal('open' in statusNode,false,'observatory: does not add open property to div.top-status');
+    isCompact=false;
+    changeHandler();
+    assert.deepEqual(relocated[1],['before-toggle',statusNode],`${kind}: desktop restores status before #shellMenu`);
+  }
+
+  // Shared mobile .shell-actions .top-status rule lives in shell.css, not duplicated in configuration.css.
+  assert.match(shellCss,/\.shell-actions\s+\.top-status\s*\{[^}]*display:\s*flex/,'shell.css exposes .top-status inside mobile #shellActions');
+  assert.doesNotMatch(configurationCss,/\.shell-actions\s+\.top-status\s*\{/,'configuration.css relies on shared shell.css mobile .top-status rule');
+
+  // Observatory CSS contracts: unwrapped #headingStatus, non-overlapping .scale ticks, compact 740px inspector, and scroll fade.
+  const summaryValueRule=observatoryCss.match(/\.signal-inspector\s+summary\s*>\s*:nth-child\(2\)\s*\{[^}]*\}/)?.[0]??'';
+  assert.ok(summaryValueRule,'observatory.css defines .signal-inspector summary > :nth-child(2)');
+  assert.match(summaryValueRule,/white-space:\s*normal/,'#headingStatus wraps cleanly');
+  assert.doesNotMatch(summaryValueRule,/text-overflow:\s*ellipsis|white-space:\s*nowrap/,'#headingStatus does not truncate with ellipsis');
+  assert.match(observatoryCss,/#headingPanel\s*>\s*summary\s*\{[^}]*align-items:\s*flex-start/,'#headingPanel > summary aligns Motion label and chevron to top');
+
+  const scaleRule=observatoryCss.match(/^\s*\.scale\s*\{[^}]*\}/m)?.[0]??'';
+  assert.match(scaleRule,/grid-template-columns:\s*40fr\s+30fr\s+20fr\s+10fr\s+auto\s+auto/,'.scale gives 0 and dBFS explicit non-zero auto columns');
+  assert.doesNotMatch(observatoryCss,/\.scale\s+span[^{]*\{[^}]*text-indent:\s*-/,'.scale removes negative text-indent shifts that collided -6 and 0');
+  assert.match(observatoryCss,/\.scale\s+i\s*\{[^}]*grid-column:\s*1\s*\/\s*5/,'.scale gradient bar spans the four proportional dBFS intervals');
+
+  assert.match(observatoryCss,/@media\s*\(min-width:\s*768px\)\s*and\s*\(max-height:\s*740px\)\s*\{/,'.signal-inspector has compact height breakpoint at max-height: 740px');
+  assert.match(observatoryCss,/\.signal-inspector\[data-scroll-more="true"\]::after\s*\{[^}]*linear-gradient/,'.signal-inspector shows bottom scroll-affordance fade when overflowing');
+}
+
+// Parallel init() static JSON fetches verified deterministically via deferred() gates.
+{
+  const initUrls=[
+    '/contracts/visualization/v0/schema.json',
+    '/contracts/visualization/v0/fixtures/silence.json',
+    '/contracts/visualization/v0/fixtures/layout.json',
+  ];
+  const gates=Object.fromEntries(initUrls.map(url=>[url,deferred()]));
+  let inFlight=0,maxInFlight=0;
+  const seenInitUrls=new Set();
+  const session=await runAppHarness({
+    search:'?demo=1',
+    locale:'en',
+    fetchHandler:async()=>({ok:false,status:404,json:async()=>({})}),
+    beforeImport(){
+      const baseFetch=globalThis.fetch;
+      globalThis.fetch=async(input,init)=>{
+        const url=String(input);
+        if(url in gates){
+          seenInitUrls.add(url);
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{
+            await gates[url].promise;
+            return await baseFetch(input,init);
+          }finally{
+            inFlight--;
+          }
+        }
+        return baseFetch(input,init);
+      };
+    },
+  });
+  try{
+    assert.equal(seenInitUrls.size,3,'init() fetches schema.json, fixtures/silence.json, and fixtures/layout.json');
+    assert.equal(inFlight,3,'init() holds all three startup JSON fetches in flight simultaneously before any resolves');
+    assert.equal(maxInFlight,3,'init() dispatches all three startup JSON fetches concurrently');
+    for(const url of initUrls)gates[url].resolve();
+    await flushMicrotasks();
+    assert.equal(inFlight,0,'init() settles all three startup JSON fetches');
+    assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 · Ideal','init() validates layout after concurrent fetches resolve');
+  }finally{
+    for(const url of initUrls)gates[url].resolve();
+    session.cleanup();
+  }
+}
+
+// Parallel loadReplay() fetches (with and without ?voice=probe), ordered assertion messages, and replayGeneration cancellation.
+{
+  const validManifest={
+    replayVersion:1,
+    dataOrigin:'measured',
+    playbackKind:'recorded-source-offline-rerender',
+    frameRateHz:10,
+    frameCount:1,
+    framesPerChunk:10,
+    durationUs:100000,
+    chunks:[{file:'chunk-000.json',firstFrame:0,frames:1,bytes:1024}],
+  };
+  const validVoiceCandidates={
+    version:1,
+    label:'speech-candidate',
+    frameRateHz:10,
+    frameCount:1,
+    analyzedTracks:1,
+    intervalsBySlot:{},
+  };
+  const validChunk=[{...structuredClone(silenceJson),telemetrySeq:0}];
+
+  // 1. With ?voice=probe: lazy probe via #settings opens #loadReplay, then manifest, layout, and voice-candidates are fetched concurrently.
+  {
+    const gates={
+      '/replay/manifest.json':deferred(),
+      '/replay/layout.json':deferred(),
+      '/replay/voice-candidates.json':deferred(),
+    };
+    let inFlight=0,maxInFlight=0;
+    const session=await runAppSession({
+      search:'?demo=1&voice=probe',
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url in gates){
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{return await gates[url].promise;}
+          finally{inFlight--;}
+        }
+        if(url==='/replay/chunk-000.json')return {ok:true,status:200,json:async()=>structuredClone(validChunk)};
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      assert.equal(maxInFlight,0,'init() does not probe /replay/manifest.json on startup');
+      // Open #connection via #settings to trigger the one-time lazy probeReplayAvailability().
+      session.getEl('settings').onclick();
+      await flushMicrotasks(2);
+      assert.equal(maxInFlight,1,'opening #settings triggers lazy probeReplayAvailability() GET /replay/manifest.json');
+      gates['/replay/manifest.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      await flushMicrotasks();
+      assert.equal(session.getEl('loadReplay').hidden,false,'lazy probe reveals #loadReplay when manifest is available');
+
+      inFlight=0;maxInFlight=0;
+      gates['/replay/manifest.json']=deferred();
+      gates['/replay/layout.json']=deferred();
+      gates['/replay/voice-candidates.json']=deferred();
+
+      const loadPromise=session.getEl('loadReplay').onclick();
+      await flushMicrotasks(2);
+      assert.equal(maxInFlight,3,'loadReplay() with ?voice=probe dispatches manifest, layout, and voice-candidates concurrently');
+      gates['/replay/manifest.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      gates['/replay/layout.json'].resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
+      gates['/replay/voice-candidates.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validVoiceCandidates)});
+      await loadPromise;
+      await flushMicrotasks();
+      assert.equal(session.getEl('replayBar').hidden,false,'loadReplay() reveals #replayBar after concurrent fetches succeed');
+      assert.ok(session.noticeHistory.some(msg=>/voice/i.test(msg)),'loadReplay() emits voice candidates loaded notice');
+    }finally{session.cleanup();}
+  }
+
+  // 2. Without ?voice=probe: manifest and layout fetched concurrently; voice-candidates is not fetched.
+  {
+    const gates={
+      '/replay/manifest.json':deferred(),
+      '/replay/layout.json':deferred(),
+    };
+    let inFlight=0,maxInFlight=0,voiceRequested=false;
+    const session=await runAppSession({
+      search:'?demo=1&dev=1',
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url==='/replay/voice-candidates.json'){voiceRequested=true;return {ok:false,status:404,json:async()=>({})};}
+        if(url in gates){
+          inFlight++;
+          maxInFlight=Math.max(maxInFlight,inFlight);
+          try{return await gates[url].promise;}
+          finally{inFlight--;}
+        }
+        if(url==='/replay/chunk-000.json')return {ok:true,status:200,json:async()=>structuredClone(validChunk)};
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      const loadPromise=session.getEl('loadReplay').onclick();
+      await flushMicrotasks(2);
+      assert.equal(maxInFlight,2,'loadReplay() without ?voice=probe dispatches manifest and layout concurrently');
+      assert.equal(voiceRequested,false,'loadReplay() without ?voice=probe does not fetch voice-candidates.json');
+      gates['/replay/manifest.json'].resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      gates['/replay/layout.json'].resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
+      await loadPromise;
+      await flushMicrotasks();
+      assert.equal(session.getEl('replayBar').hidden,false,'loadReplay() completes without voice probe');
+    }finally{session.cleanup();}
+  }
+
+  // 3. Ordered assertion messages preserved when multiple replay files fail simultaneously.
+  for(const [label,search,responses,expectedPattern] of [
+    ['manifest missing before layout missing','?demo=1&dev=1',{manifest:{ok:false,status:404,json:async()=>({})},layout:{ok:false,status:404,json:async()=>({})}},/replay|manifest|not found|unavailable/i],
+    ['origin mismatch before layout missing','?demo=1&dev=1',{manifest:{ok:true,status:200,json:async()=>({...validManifest,dataOrigin:'synthetic'})},layout:{ok:false,status:404,json:async()=>({})}},/measured|origin|recorded/i],
+    ['layout missing before voice labels missing','?demo=1&dev=1&voice=probe',{manifest:{ok:true,status:200,json:async()=>structuredClone(validManifest)},layout:{ok:false,status:404,json:async()=>({})},voice:{ok:false,status:404,json:async()=>({})}},/layout/i],
+  ]){
+    const session=await runAppSession({
+      search,
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url==='/replay/manifest.json')return responses.manifest;
+        if(url==='/replay/layout.json')return responses.layout;
+        if(url==='/replay/voice-candidates.json')return responses.voice;
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      await session.getEl('loadReplay').onclick();
+      await flushMicrotasks();
+      assert.match(session.getEl('notice').textContent,expectedPattern,`Ordered replay assertion preserved (${label})`);
+    }finally{session.cleanup();}
+  }
+
+  // 4. replayGeneration stale-load cancellation when user switches source mid-fetch.
+  {
+    const manifestGate=deferred(),layoutGate=deferred();
+    const session=await runAppSession({
+      search:'?demo=1&dev=1',
+      locale:'en',
+      fetchHandler:async(url)=>{
+        if(url==='/replay/manifest.json')return manifestGate.promise;
+        if(url==='/replay/layout.json')return layoutGate.promise;
+        if(url==='/replay/chunk-0.json')return {ok:true,status:200,json:async()=>[structuredClone(silenceJson)]};
+        return {ok:false,status:404,json:async()=>({})};
+      },
+    });
+    try{
+      const staleLoad=session.getEl('loadReplay').onclick();
+      await flushMicrotasks(2);
+      // Cancel replay by switching to demo mode while replay fetches are in flight.
+      session.getEl('liveSwitchDemo').click();
+      await flushMicrotasks(2);
+      manifestGate.resolve({ok:true,status:200,json:async()=>structuredClone(validManifest)});
+      layoutGate.resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
+      await staleLoad;
+      await flushMicrotasks();
+      assert.equal(session.getEl('replayBar').hidden,true,'Stale loadReplay() response is ignored after replayGeneration advances');
+    }finally{session.cleanup();}
+  }
+}
+
+console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, and parallel init/loadReplay fetches');
