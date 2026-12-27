@@ -9,12 +9,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "tpdf_dither.h"
 #include "wasapi_mock_platform.h"
 
 // Global operator new overrides to prove zero heap allocations during active RT render periods.
@@ -42,6 +44,25 @@ void nsp_wasapi_close(void* context);
 UINT32 nsp_wasapi_abi_version();
 HRESULT nsp_wasapi_last_open_error();
 }
+
+namespace wasapi_pool_test {
+size_t renderRingCapacity() noexcept;
+void* createRenderRing();
+void destroyRenderRing(void* ring);
+size_t renderRingPushBatch(void* ring, const float* stereoPcm, const double* srcPositions, size_t count) noexcept;
+size_t renderRingPopBatch(void* ring, float* stereoPcm, size_t maxFrames, double& lastSrcPos) noexcept;
+uint64_t renderRingAvailable(const void* ring) noexcept;
+uint64_t renderRingFreeSpace(const void* ring) noexcept;
+void renderRingClearConsumer(void* ring) noexcept;
+void convertStereoPcmForTest(BYTE* bytes,
+                             const float* scratch,
+                             UINT32 frames,
+                             UINT32 at,
+                             bool isFloat,
+                             UINT32 bits,
+                             UINT32 validBits,
+                             std::uint64_t ditherState[2]) noexcept;
+}  // namespace wasapi_pool_test
 
 namespace {
 
@@ -2435,6 +2456,11 @@ void testExclusiveControlFullCapacityWrite() {
              cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
          "Exclusive control device did not start");
 
+  auto consumedFrames = [&]() {
+    const std::string cur = getStatsJson(ctx);
+    return parseJsonUint64(cur, "writtenFrames") + parseJsonUint64(cur, "silenceFrames");
+  };
+
   for (uint64_t p = 0; p < 20; ++p) {
     fillSineBlock(block, srcFrame, 128);
     expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 128, 2, 0, &tokens, releaseCallback) == 0,
@@ -2451,15 +2477,18 @@ void testExclusiveControlFullCapacityWrite() {
            "Timed out waiting for resampler to ingest exclusive control block");
 
     const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const uint64_t prevConsumed = consumedFrames();
     cfg.grantSimPeriods(1);
     const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 ||
-            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1) &&
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1 ||
+            consumedFrames() < prevConsumed + 128) &&
            std::chrono::steady_clock::now() < periodDeadline) {
       std::this_thread::yield();
     }
     expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1 &&
-               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1,
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1 &&
+               consumedFrames() >= prevConsumed + 128,
            "Timed out waiting for exclusive control period");
   }
 
@@ -2487,10 +2516,232 @@ void testExclusiveControlFullCapacityWrite() {
   expect(rtAllocs == 0, "Expected zero RT allocations in exclusive control test");
 }
 
+void testRenderPcmRingBatchWrapAround() {
+  const size_t cap = wasapi_pool_test::renderRingCapacity();
+  expect(cap >= 1024 && (cap & (cap - 1)) == 0, "RenderPcmRing capacity must be power-of-two >= 1024");
+  void* ring = wasapi_pool_test::createRenderRing();
+  expect(ring != nullptr, "Failed to create RenderPcmRing for unit test");
+
+  // Empty ring: popBatch returns 0 and leaves lastSrcPos untouched.
+  std::vector<float> out(cap * 2, -99.f);
+  double lastSrc = 1234.5;
+  expect(wasapi_pool_test::renderRingPopBatch(ring, out.data(), 16, lastSrc) == 0,
+         "Expected 0 popped from empty ring");
+  expect(lastSrc == 1234.5, "Expected lastSrcPos unchanged on empty popBatch");
+  expect(wasapi_pool_test::renderRingAvailable(ring) == 0, "Expected available == 0 on fresh ring");
+  expect(wasapi_pool_test::renderRingFreeSpace(ring) == cap, "Expected freeSpace == cap on fresh ring");
+
+  // Zero-count calls are no-ops.
+  std::vector<float> in(cap * 2 + 256, 0.f);
+  std::vector<double> pos(cap + 128, 0.0);
+  expect(wasapi_pool_test::renderRingPushBatch(ring, in.data(), pos.data(), 0) == 0,
+         "Expected 0 pushed for count == 0");
+  expect(wasapi_pool_test::renderRingPopBatch(ring, out.data(), 0, lastSrc) == 0,
+         "Expected 0 popped for maxFrames == 0");
+  expect(lastSrc == 1234.5, "Expected lastSrcPos unchanged on zero-length popBatch");
+
+  // Advance write/read cursors close to ring boundary (cap - 7).
+  const size_t advance = cap - 7;
+  for (size_t i = 0; i < advance; ++i) {
+    in[i * 2] = static_cast<float>(i) * 0.0001f;
+    in[i * 2 + 1] = -static_cast<float>(i) * 0.0001f;
+    pos[i] = static_cast<double>(i + 1);
+  }
+  expect(wasapi_pool_test::renderRingPushBatch(ring, in.data(), pos.data(), advance) == advance,
+         "Expected initial advance pushBatch to succeed");
+  expect(wasapi_pool_test::renderRingAvailable(ring) == advance, "Expected available == advance");
+  expect(wasapi_pool_test::renderRingFreeSpace(ring) == 7, "Expected freeSpace == 7");
+  expect(wasapi_pool_test::renderRingPopBatch(ring, out.data(), advance, lastSrc) == advance,
+         "Expected initial advance popBatch to succeed");
+  expect(lastSrc == static_cast<double>(advance), "Expected lastSrcPos == advance");
+
+  // Push and pop multiple batches that straddle the wrap-around boundary.
+  uint64_t seq = advance;
+  for (int round = 0; round < 5; ++round) {
+    const size_t batch = 512 + static_cast<size_t>(round) * 13;
+    for (size_t i = 0; i < batch; ++i) {
+      const uint64_t id = seq + i;
+      in[i * 2] = static_cast<float>((id % 2048) * 0.0005 - 0.5);
+      in[i * 2 + 1] = static_cast<float>(-((id % 1024) * 0.00075 - 0.3));
+      pos[i] = static_cast<double>(id) + 0.25;
+    }
+    expect(wasapi_pool_test::renderRingPushBatch(ring, in.data(), pos.data(), batch) == batch,
+           "Expected wrap-around pushBatch to succeed");
+    expect(wasapi_pool_test::renderRingAvailable(ring) == batch, "Expected available == batch after wrap push");
+
+    // Pop in two unequal chunks so popBatch also straddles the wrap boundary.
+    const size_t firstPop = 19;
+    const size_t secondPop = batch - firstPop;
+    expect(wasapi_pool_test::renderRingPopBatch(ring, out.data(), firstPop, lastSrc) == firstPop,
+           "Expected first wrap-around popBatch to succeed");
+    expect(lastSrc == pos[firstPop - 1], "Expected lastSrcPos match after first wrap pop");
+    for (size_t i = 0; i < firstPop * 2; ++i) {
+      expect(out[i] == in[i], "PCM mismatch in first wrap-around popBatch");
+    }
+
+    expect(wasapi_pool_test::renderRingPopBatch(ring, out.data(), secondPop + 50, lastSrc) == secondPop,
+           "Expected second wrap-around popBatch to drain exact remainder");
+    expect(lastSrc == pos[batch - 1], "Expected lastSrcPos match after second wrap pop");
+    for (size_t i = 0; i < secondPop * 2; ++i) {
+      expect(out[i] == in[firstPop * 2 + i], "PCM mismatch in second wrap-around popBatch");
+    }
+    expect(wasapi_pool_test::renderRingAvailable(ring) == 0, "Expected empty ring after wrap-around drain");
+    seq += batch;
+  }
+
+  // Full ring clamping and clearConsumer.
+  for (size_t i = 0; i < cap + 32; ++i) {
+    in[i * 2] = static_cast<float>(i & 255) / 255.f;
+    in[i * 2 + 1] = -static_cast<float>(i & 255) / 255.f;
+    pos[i] = static_cast<double>(seq + i + 1);
+  }
+  expect(wasapi_pool_test::renderRingPushBatch(ring, in.data(), pos.data(), cap + 32) == cap,
+         "Expected pushBatch to clamp to ring capacity");
+  expect(wasapi_pool_test::renderRingPushBatch(ring, in.data(), pos.data(), 8) == 0,
+         "Expected pushBatch on full ring to return 0");
+  expect(wasapi_pool_test::renderRingAvailable(ring) == cap, "Expected available == cap on full ring");
+  expect(wasapi_pool_test::renderRingFreeSpace(ring) == 0, "Expected freeSpace == 0 on full ring");
+
+  wasapi_pool_test::renderRingClearConsumer(ring);
+  expect(wasapi_pool_test::renderRingAvailable(ring) == 0, "Expected available == 0 after clearConsumer");
+  expect(wasapi_pool_test::renderRingFreeSpace(ring) == cap, "Expected freeSpace == cap after clearConsumer");
+
+  wasapi_pool_test::destroyRenderRing(ring);
+  std::cout << "[RenderPcmRing Batch Wrap-Around] PASS\n";
+}
+
+void referenceConvertStereoPcm(BYTE* bytes,
+                               const float* scratch,
+                               UINT32 frames,
+                               UINT32 at,
+                               bool isFloat,
+                               UINT32 bits,
+                               UINT32 validBits,
+                               std::uint64_t ditherState[2]) noexcept {
+  auto* floatOutput = isFloat ? reinterpret_cast<float*>(bytes) : nullptr;
+  for (UINT32 i = 0; i < frames; ++i) {
+    const bool have = i < at;
+    if (isFloat) {
+      floatOutput[i * 2] = scratch[i * 2];
+      floatOutput[i * 2 + 1] = scratch[i * 2 + 1];
+    } else {
+      for (UINT32 c = 0; c < 2; ++c) {
+        const UINT32 idx = i * 2 + c;
+        const float sample = std::isfinite(scratch[idx]) ? std::clamp(scratch[idx], -1.f, 1.f) : 0.f;
+        if (bits == 16) {
+          const bool activeSample = have || (sample != 0.f);
+          const int16_t value = activeSample ? spatial::QuantizeInt16Tpdf(sample, ditherState[c]) : 0;
+          std::memcpy(bytes + idx * 2, &value, 2);
+        } else if (validBits == 24) {
+          int32_t value = static_cast<int32_t>(std::llround(static_cast<double>(sample) * 8388607.));
+          if (bits == 32) {
+            value = static_cast<int32_t>(static_cast<int64_t>(value) * 256);
+            std::memcpy(bytes + idx * 4, &value, 4);
+          } else {
+            const uint32_t b24 = static_cast<uint32_t>(value);
+            bytes[idx * 3] = static_cast<BYTE>(b24);
+            bytes[idx * 3 + 1] = static_cast<BYTE>(b24 >> 8);
+            bytes[idx * 3 + 2] = static_cast<BYTE>(b24 >> 16);
+          }
+        } else {
+          const int32_t value = static_cast<int32_t>(std::llround(static_cast<double>(sample) * 2147483647.));
+          std::memcpy(bytes + idx * 4, &value, 4);
+        }
+      }
+    }
+  }
+}
+
+void testFormatConversionBitExactParity() {
+  constexpr UINT32 kFrames = 128;
+  std::vector<float> scratch(kFrames * 2, 0.f);
+  for (UINT32 i = 0; i < kFrames; ++i) {
+    const double t = static_cast<double>(i) / 48000.0;
+    scratch[i * 2] = static_cast<float>(0.85 * std::sin(2.0 * kPi * 997.0 * t));
+    scratch[i * 2 + 1] = static_cast<float>(0.65 * std::cos(2.0 * kPi * 1237.0 * t));
+  }
+  // Edge cases in active region [0, 80).
+  scratch[0] = 0.0f;
+  scratch[1] = -0.0f;
+  scratch[2] = 1.0f;
+  scratch[3] = -1.0f;
+  scratch[4] = 1.75f;
+  scratch[5] = -2.25f;
+  scratch[6] = std::numeric_limits<float>::quiet_NaN();
+  scratch[7] = std::numeric_limits<float>::infinity();
+  scratch[8] = -std::numeric_limits<float>::infinity();
+  scratch[9] = 1e-7f;
+  // Underrun tail [80, 128): [80, 96) has non-zero fade-out samples, [96, 128) is pure silence + NaN check.
+  for (UINT32 i = 80; i < 96; ++i) {
+    const float w = static_cast<float>(96 - i) / 16.0f;
+    scratch[i * 2] = 0.1f * w;
+    scratch[i * 2 + 1] = -0.05f * w;
+  }
+  for (UINT32 i = 96; i < kFrames; ++i) {
+    scratch[i * 2] = 0.0f;
+    scratch[i * 2 + 1] = 0.0f;
+  }
+  scratch[100 * 2] = std::numeric_limits<float>::quiet_NaN();
+
+  struct FormatSpec {
+    const char* name;
+    bool isFloat;
+    UINT32 bits;
+    UINT32 validBits;
+    size_t bytesPerFrame;
+  };
+  const FormatSpec formats[] = {
+      {"float32", true, 32, 32, 8},
+      {"s16-tpdf", false, 16, 16, 4},
+      {"s24-in-32", false, 32, 24, 8},
+      {"packed-s24", false, 24, 24, 6},
+      {"s32", false, 32, 32, 8},
+  };
+  const UINT32 atCases[] = {0u, 80u, kFrames};
+
+  for (const auto& fmt : formats) {
+    for (UINT32 at : atCases) {
+      std::vector<BYTE> expected(kFrames * fmt.bytesPerFrame, 0xA5);
+      std::vector<BYTE> actual(kFrames * fmt.bytesPerFrame, 0x5A);
+      std::uint64_t refDither[2]{spatial::TpdfChannelSeed(0), spatial::TpdfChannelSeed(1)};
+      std::uint64_t actDither[2]{spatial::TpdfChannelSeed(0), spatial::TpdfChannelSeed(1)};
+
+      referenceConvertStereoPcm(expected.data(), scratch.data(), kFrames, at, fmt.isFloat, fmt.bits, fmt.validBits,
+                                refDither);
+      wasapi_pool_test::convertStereoPcmForTest(actual.data(), scratch.data(), kFrames, at, fmt.isFloat, fmt.bits,
+                                                fmt.validBits, actDither);
+
+      expect(std::memcmp(expected.data(), actual.data(), expected.size()) == 0,
+             std::string("Bit-exact format conversion mismatch for ") + fmt.name + " at=" + std::to_string(at));
+      expect(refDither[0] == actDither[0] && refDither[1] == actDither[1],
+             std::string("Dither state mismatch for ") + fmt.name + " at=" + std::to_string(at));
+    }
+  }
+
+  // Verify S16 pure-silence underrun tail produces exact zeros and does not advance dither state.
+  {
+    std::vector<float> zeros(32 * 2, 0.f);
+    std::vector<BYTE> out(32 * 4, 0xFF);
+    std::uint64_t state[2]{spatial::TpdfChannelSeed(0), spatial::TpdfChannelSeed(1)};
+    const std::uint64_t init0 = state[0];
+    const std::uint64_t init1 = state[1];
+    wasapi_pool_test::convertStereoPcmForTest(out.data(), zeros.data(), 32, 0, false, 16, 16, state);
+    for (BYTE b : out) {
+      expect(b == 0, "Expected exact zero bytes for S16 underrun silence");
+    }
+    expect(state[0] == init0 && state[1] == init1,
+           "Expected S16 underrun silence not to advance TPDF dither state");
+  }
+
+  std::cout << "[Format Conversion Bit-Exact Parity (5 formats)] PASS\n";
+}
+
 }  // namespace
 
 int main() {
   expect(nsp_wasapi_abi_version() == 1, "ABI version must remain 1");
+  testRenderPcmRingBatchWrapAround();
+  testFormatConversionBitExactParity();
   testPeriodBoundsAndUnsupportedFormat();
   testOversizedSharedBufferPrerollAndRecovery(1440, 480, 480);
   testOversizedSharedBufferPrerollAndRecovery(2048, 480, 480);

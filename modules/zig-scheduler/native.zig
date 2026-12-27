@@ -7,6 +7,7 @@ const profile_refresh = @import("profile_refresh.zig");
 const a = u.a;
 const c = u.c;
 pub const default_render_bridge = "build/nsp-product/runtime/release/nsp_croksor.dll";
+pub const hook_status_timeout_ms: c.DWORD = 5000;
 /// Capture layout resolved from a build profile. The runtime never derives these
 /// values itself: it consumes a profile and refuses when none is usable.
 const Profile = struct {
@@ -32,9 +33,7 @@ const Profile = struct {
         frameCountOffset: u32 = 4,
     };
 };
-fn applyProfile(cfg: *c.HookConfig, path: []const u8) !void {
-    const bytes = try u.read(path);
-    defer a.free(bytes);
+fn applyProfileBytes(cfg: *c.HookConfig, bytes: []const u8) !void {
     var parsed = try std.json.parseFromSlice(Profile, a, bytes, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const cap = parsed.value.capture;
@@ -64,6 +63,199 @@ fn applyProfile(cfg: *c.HookConfig, path: []const u8) !void {
     cfg.layout.propStride = cap.propStride;
     cfg.layout.frameCountOffset = cap.frameCountOffset;
 }
+fn applyProfile(cfg: *c.HookConfig, path: []const u8) !void {
+    const bytes = try u.read(path);
+    defer a.free(bytes);
+    try applyProfileBytes(cfg, bytes);
+}
+const ProfileCache = struct {
+    pub const default_recheck_interval_ms: u64 = 1000;
+
+    mutex: std.Thread.Mutex = .{},
+    path: ?[]u8 = null,
+    stamp: ?u.FileStamp = null,
+    content_hash: [32]u8 = [_]u8{0} ** 32,
+    last_checked_ms: u64 = 0,
+    recheck_interval_ms: u64 = default_recheck_interval_ms,
+    layout: c.NspCaptureLayout = std.mem.zeroes(c.NspCaptureLayout),
+    valid: bool = false,
+    loads: usize = 0,
+
+    fn clearLocked(self: *ProfileCache) void {
+        if (self.path) |p| a.free(p);
+        self.path = null;
+        self.stamp = null;
+        self.content_hash = [_]u8{0} ** 32;
+        self.last_checked_ms = 0;
+        self.layout = std.mem.zeroes(c.NspCaptureLayout);
+        self.valid = false;
+    }
+
+    fn invalidate(self: *ProfileCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clearLocked();
+    }
+
+    fn apply(self: *ProfileCache, cfg: *c.HookConfig, path: []const u8) !void {
+        return self.applyAt(cfg, path, c.GetTickCount64());
+    }
+
+    fn applyAt(self: *ProfileCache, cfg: *c.HookConfig, path: []const u8, now_ms: u64) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        defer file.close();
+        const stat = file.stat() catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        const current_stamp = u.FileStamp{
+            .inode = stat.inode,
+            .mtime = stat.mtime,
+            .ctime = stat.ctime,
+            .size = stat.size,
+        };
+        const path_matches = if (self.path) |cached_path| std.mem.eql(u8, cached_path, path) else false;
+        const stamp_matches = if (self.stamp) |cached_stamp| cached_stamp.eql(current_stamp) else false;
+        const within_recheck = now_ms >= self.last_checked_ms and (now_ms - self.last_checked_ms) < self.recheck_interval_ms;
+        if (self.valid and path_matches and stamp_matches and within_recheck) {
+            cfg.layout = self.layout;
+            return;
+        }
+        const bytes = file.readToEndAlloc(a, 8 * 1024 * 1024) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        if (self.valid and path_matches and std.mem.eql(u8, &self.content_hash, &digest)) {
+            self.stamp = current_stamp;
+            self.last_checked_ms = now_ms;
+            cfg.layout = self.layout;
+            return;
+        }
+        var parsed_cfg = std.mem.zeroes(c.HookConfig);
+        applyProfileBytes(&parsed_cfg, bytes) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        const dup_path = try a.dupe(u8, path);
+        self.clearLocked();
+        self.path = dup_path;
+        self.stamp = current_stamp;
+        self.content_hash = digest;
+        self.last_checked_ms = now_ms;
+        self.layout = parsed_cfg.layout;
+        self.valid = true;
+        self.loads += 1;
+        cfg.layout = self.layout;
+    }
+};
+var profile_cache = ProfileCache{};
+pub fn resetProfileCacheForTests() void {
+    profile_cache.invalidate();
+}
+const RemoteStatusFlight = struct {
+    const Orphan = struct {
+        pid: u32,
+        target_created: u64,
+        process: c.HANDLE,
+        thread: c.HANDLE,
+        remote: ?*anyopaque,
+    };
+    const WaitFn = *const fn (c.HANDLE, c.DWORD, ?*anyopaque) c.DWORD;
+    const FreeFn = *const fn (c.HANDLE, ?*anyopaque, ?*anyopaque) void;
+    const CloseFn = *const fn (c.HANDLE, ?*anyopaque) void;
+
+    mutex: std.Thread.Mutex = .{},
+    in_flight: bool = false,
+    orphaned: ?Orphan = null,
+    wait_fn: WaitFn = defaultWait,
+    free_fn: FreeFn = defaultFree,
+    close_fn: CloseFn = defaultClose,
+    ctx: ?*anyopaque = null,
+
+    fn defaultWait(handle: c.HANDLE, timeout_ms: c.DWORD, _: ?*anyopaque) c.DWORD {
+        return c.WaitForSingleObject(handle, timeout_ms);
+    }
+    fn defaultFree(process: c.HANDLE, remote: ?*anyopaque, _: ?*anyopaque) void {
+        if (remote) |ptr| {
+            _ = c.VirtualFreeEx(process, ptr, 0, c.MEM_RELEASE);
+        }
+    }
+    fn defaultClose(handle: c.HANDLE, _: ?*anyopaque) void {
+        _ = c.CloseHandle(handle);
+    }
+
+    const Guard = struct {
+        tracker: *RemoteStatusFlight,
+        active: bool = true,
+
+        fn release(self: *Guard) void {
+            if (!self.active) return;
+            self.active = false;
+            self.tracker.mutex.lock();
+            self.tracker.in_flight = false;
+            self.tracker.mutex.unlock();
+        }
+
+        fn handoffOrphan(self: *Guard, pid: u32, target_created: u64, process: c.HANDLE, thread: c.HANDLE, remote: ?*anyopaque) void {
+            self.active = false;
+            self.tracker.mutex.lock();
+            self.tracker.orphaned = .{
+                .pid = pid,
+                .target_created = target_created,
+                .process = process,
+                .thread = thread,
+                .remote = remote,
+            };
+            self.tracker.in_flight = false;
+            self.tracker.mutex.unlock();
+        }
+    };
+
+    fn begin(self: *RemoteStatusFlight) !Guard {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.in_flight) return error.RemoteCallInFlight;
+        if (self.orphaned) |orphan| {
+            if (self.wait_fn(orphan.thread, 0, self.ctx) == c.WAIT_OBJECT_0) {
+                self.free_fn(orphan.process, orphan.remote, self.ctx);
+                self.close_fn(orphan.thread, self.ctx);
+                self.close_fn(orphan.process, self.ctx);
+                self.orphaned = null;
+            } else if (self.wait_fn(orphan.process, 0, self.ctx) == c.WAIT_OBJECT_0) {
+                self.close_fn(orphan.thread, self.ctx);
+                self.close_fn(orphan.process, self.ctx);
+                self.orphaned = null;
+            } else {
+                return error.RemoteCallInFlight;
+            }
+        }
+        self.in_flight = true;
+        return .{ .tracker = self };
+    }
+
+    fn resetForTests(self: *RemoteStatusFlight) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.orphaned) |orphan| {
+            self.close_fn(orphan.thread, self.ctx);
+            self.close_fn(orphan.process, self.ctx);
+            self.orphaned = null;
+        }
+        self.in_flight = false;
+    }
+};
+var remote_status_flight = RemoteStatusFlight{};
+pub fn resetRemoteStatusFlightForTests() void {
+    remote_status_flight.resetForTests();
+}
 test "the native host rejects a cached profile with an empty prologue" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -77,12 +269,141 @@ test "the native host rejects a cached profile with an empty prologue" {
     try std.testing.expectError(error.BadProfile, applyProfile(&config, path));
     try std.testing.expectEqual(@as(u32, 0), config.layout.version);
 }
+test "ProfileCache parses unchanged profile once, reloads on change, and fails closed on invalidation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const valid_profile_1 =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED1","capture":{"entryRva":203056,"vtableRva":[652536],"prologue":"48895C2408"}}
+    ;
+    const valid_profile_2 =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED2","capture":{"entryRva":2048001,"vtableRva":[652536,652600],"prologue":"48895C2410"}}
+    ;
+    const invalid_profile =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED1","capture":{"entryRva":203056,"vtableRva":[652536],"prologue":""}}
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = valid_profile_1 });
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "profile.json");
+    defer std.testing.allocator.free(path);
+
+    var cache = ProfileCache{};
+    defer cache.invalidate();
+
+    var cfg1 = std.mem.zeroes(c.HookConfig);
+    try cache.apply(&cfg1, path);
+    try std.testing.expectEqual(@as(usize, 1), cache.loads);
+    try std.testing.expectEqual(@as(u32, c.NSP_LAYOUT_VERSION), cfg1.layout.version);
+    try std.testing.expectEqual(@as(u32, 203056), cfg1.layout.entryRva);
+
+    // Repeated calls against unchanged file reuse cached layout without re-parsing.
+    var cfg2 = std.mem.zeroes(c.HookConfig);
+    try cache.apply(&cfg2, path);
+    try std.testing.expectEqual(@as(usize, 1), cache.loads);
+    try std.testing.expectEqual(@as(u32, 203056), cfg2.layout.entryRva);
+
+    // Updating the file with same-length in-place overwrite is caught after recheck interval via SHA-256 hash.
+    const valid_profile_1_same_len =
+        \\{"symbolKey":"882DC2C4101A0C7A6008528B0BB73AED9","capture":{"entryRva":203099,"vtableRva":[652536],"prologue":"48895C2408"}}
+    ;
+    try std.testing.expectEqual(valid_profile_1.len, valid_profile_1_same_len.len);
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = valid_profile_1_same_len });
+    var cfg2_recheck = std.mem.zeroes(c.HookConfig);
+    try cache.applyAt(&cfg2_recheck, path, cache.last_checked_ms + ProfileCache.default_recheck_interval_ms + 1);
+    try std.testing.expectEqual(@as(usize, 2), cache.loads);
+    try std.testing.expectEqual(@as(u32, 203099), cfg2_recheck.layout.entryRva);
+
+    // Updating the file triggers a reload.
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = valid_profile_2 });
+    var cfg3 = std.mem.zeroes(c.HookConfig);
+    try cache.apply(&cfg3, path);
+    try std.testing.expectEqual(@as(usize, 3), cache.loads);
+    try std.testing.expectEqual(@as(u32, 2048001), cfg3.layout.entryRva);
+    try std.testing.expectEqual(@as(u32, 2), cfg3.layout.vtableCount);
+
+    // Malformed replacement clears the cache and leaves layout zeroed.
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = invalid_profile });
+    var cfg4 = std.mem.zeroes(c.HookConfig);
+    try std.testing.expectError(error.BadProfile, cache.apply(&cfg4, path));
+    try std.testing.expectEqual(@as(u32, 0), cfg4.layout.version);
+    try std.testing.expect(!cache.valid);
+
+    // Global test reset helper clears shared profile_cache state.
+    try tmp.dir.writeFile(.{ .sub_path = "profile.json", .data = valid_profile_1 });
+    var global_cfg = std.mem.zeroes(c.HookConfig);
+    try profile_cache.apply(&global_cfg, path);
+    try std.testing.expect(profile_cache.valid);
+    resetProfileCacheForTests();
+    try std.testing.expect(!profile_cache.valid);
+
+    try std.testing.expectEqual(@as(c.DWORD, 5000), hook_status_timeout_ms);
+}
+test "RemoteStatusFlight gates concurrent/orphaned calls and reclaims remote memory on thread exit" {
+    const MockOps = struct {
+        thread_done: bool = false,
+        process_done: bool = false,
+        freed_count: usize = 0,
+        closed_count: usize = 0,
+
+        fn wait(handle: c.HANDLE, _: c.DWORD, ctx: ?*anyopaque) c.DWORD {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const tag = @intFromPtr(handle);
+            if (tag == 0x200) return if (self.thread_done) c.WAIT_OBJECT_0 else c.WAIT_TIMEOUT;
+            if (tag == 0x100) return if (self.process_done) c.WAIT_OBJECT_0 else c.WAIT_TIMEOUT;
+            return c.WAIT_FAILED;
+        }
+        fn free(_: c.HANDLE, remote: ?*anyopaque, ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (remote != null) self.freed_count += 1;
+        }
+        fn close(_: c.HANDLE, ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.closed_count += 1;
+        }
+    };
+    var mock = MockOps{};
+    var flight = RemoteStatusFlight{
+        .wait_fn = MockOps.wait,
+        .free_fn = MockOps.free,
+        .close_fn = MockOps.close,
+        .ctx = &mock,
+    };
+
+    const proc_handle: c.HANDLE = @ptrFromInt(0x100);
+    const thread_handle: c.HANDLE = @ptrFromInt(0x200);
+    const remote_ptr: ?*anyopaque = @ptrFromInt(0x300);
+
+    // First call acquires single-flight gate; a second concurrent call is rejected.
+    var guard1 = try flight.begin();
+    try std.testing.expectError(error.RemoteCallInFlight, flight.begin());
+
+    // Simulate timeout handoff: remote thread is still running, so subsequent calls are rejected.
+    guard1.handoffOrphan(42, 99, proc_handle, thread_handle, remote_ptr);
+    try std.testing.expectError(error.RemoteCallInFlight, flight.begin());
+    try std.testing.expectEqual(@as(usize, 0), mock.freed_count);
+    try std.testing.expectEqual(@as(usize, 0), mock.closed_count);
+
+    // Once the timed-out remote thread exits, the next call reclaims remote memory and closes both handles.
+    mock.thread_done = true;
+    var guard2 = try flight.begin();
+    try std.testing.expectEqual(@as(usize, 1), mock.freed_count);
+    try std.testing.expectEqual(@as(usize, 2), mock.closed_count);
+
+    // If a subsequent timed-out thread's target process exits, handles are closed without VirtualFreeEx.
+    mock.thread_done = false;
+    guard2.handoffOrphan(42, 99, proc_handle, thread_handle, remote_ptr);
+    try std.testing.expectError(error.RemoteCallInFlight, flight.begin());
+    mock.process_done = true;
+    var guard3 = try flight.begin();
+    defer guard3.release();
+    try std.testing.expectEqual(@as(usize, 1), mock.freed_count);
+    try std.testing.expectEqual(@as(usize, 4), mock.closed_count);
+}
 /// Refresh the cached single-profile from the shipped table before the hook
 /// reads it. The outcome, including why nothing was refreshed, is recorded in
 /// `capture-profile-status.json`; the hook's own assertions still decide whether
 /// the cached profile may be used.
 pub fn refreshProfile(root: []const u8, python: []const u8) void {
     profile_refresh.refresh(root, python);
+    profile_cache.invalidate();
 }
 pub const Hook = struct {
     root: []const u8,
@@ -129,7 +450,7 @@ pub const Hook = struct {
         const profile: ?[]u8 = profile_refresh.profilePath() catch null;
         if (profile) |path| {
             defer a.free(path);
-            applyProfile(&self.config, path) catch {};
+            profile_cache.apply(&self.config, path) catch {};
         }
         return self;
     }
@@ -157,14 +478,19 @@ pub const Hook = struct {
     }
     fn queryStatusInProcess(self: *Hook) !std.json.Parsed(u.Value) {
         if (!hookConfigValid(&self.config)) return error.InvalidHookConfig;
-        const access: c.DWORD = c.PROCESS_QUERY_INFORMATION | c.PROCESS_CREATE_THREAD | c.PROCESS_VM_OPERATION | c.PROCESS_VM_WRITE | c.PROCESS_VM_READ | c.PROCESS_DUP_HANDLE;
+        var flight_guard = try remote_status_flight.begin();
+        defer flight_guard.release();
+        const access: c.DWORD = c.PROCESS_QUERY_INFORMATION | c.PROCESS_CREATE_THREAD | c.PROCESS_VM_OPERATION | c.PROCESS_VM_WRITE | c.PROCESS_VM_READ | c.PROCESS_DUP_HANDLE | c.SYNCHRONIZE;
         var process = c.OpenProcess(access, 0, self.pid);
         if (process == null and c.GetLastError() == c.ERROR_ACCESS_DENIED) {
             u.debugPrivilege() catch {};
             process = c.OpenProcess(access, 0, self.pid);
         }
         if (process == null) return error.ProcessOpenFailed;
-        defer _ = c.CloseHandle(process);
+        var process_owned = true;
+        defer if (process_owned) {
+            _ = c.CloseHandle(process);
+        };
 
         if (self.config.target_created != 0) {
             var created: c.FILETIME = undefined;
@@ -242,11 +568,19 @@ pub const Hook = struct {
 
         const remote_fn_addr = base + (@intFromPtr(export_addr) - @intFromPtr(local));
         const thread = c.CreateRemoteThread(process, null, 0, @as(c.LPTHREAD_START_ROUTINE, @ptrFromInt(remote_fn_addr)), remote, 0, null) orelse return error.RemoteCallFailed;
-        defer _ = c.CloseHandle(thread);
-        const wait = c.WaitForSingleObject(thread, 30000);
+        var thread_owned = true;
+        defer if (thread_owned) {
+            _ = c.CloseHandle(thread);
+        };
+        const wait = c.WaitForSingleObject(thread, hook_status_timeout_ms);
         var code: c.DWORD = 0;
         if (wait != c.WAIT_OBJECT_0 or c.GetExitCodeThread(thread, &code) == 0) {
             retain_remote = true;
+            if (wait == c.WAIT_TIMEOUT) {
+                flight_guard.handoffOrphan(self.pid, self.config.target_created, process, thread, remote);
+                process_owned = false;
+                thread_owned = false;
+            }
             return error.RemoteCallFailed;
         }
 

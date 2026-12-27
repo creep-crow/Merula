@@ -73,7 +73,7 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         if(test_case>=35){
             if(test_case==36){SendMessageW(popup,WM_KEYDOWN,VK_HOME,0);for(int i=0;i<4;i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;}
             if(!phase){
-                GetWindowRect(popup,&before_removal);SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);SendMessageW(popup,WM_KEYDOWN,VK_END,0);SendMessageW(popup,WM_KEYDOWN,VK_UP,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;
+                GetWindowRect(popup,&before_removal);SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);SendMessageW(popup,WM_KEYDOWN,VK_END,0);SendMessageW(popup,WM_KEYDOWN,VK_UP,0);SendMessageW(popup,WM_KEYDOWN,VK_UP,0);SendMessageW(popup,WM_KEYDOWN,VK_RETURN,0);return 0;
             }
             RECT now;GetWindowRect(popup,&now);
             int delta=(before_removal.bottom-before_removal.top)-(now.bottom-now.top);
@@ -122,7 +122,10 @@ static LRESULT CALLBACK owner_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             for(int i=0;i<down;i++)SendMessageW(popup,WM_KEYDOWN,VK_DOWN,0);
             if(test_case>=26){
                 SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);
+                /* Reset Audio Profiles (row 10) is enabled unless FSA_EDID_BUSY (case 29);
+                   capture-layout rows 8-9 are disabled here (capture==0). */
                 SendMessageW(popup,WM_KEYDOWN,VK_END,0);
+                if(test_case!=29)SendMessageW(popup,WM_KEYDOWN,VK_UP,0);
                 SendMessageW(popup,WM_KEYDOWN,VK_RIGHT,0);
                 HWND child=find_submenu_window(TXT_NS_EXTREME);
                 HWND advanced=find_submenu_window(TXT_SUBMENU_ADVANCED);
