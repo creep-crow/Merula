@@ -1,4 +1,4 @@
-param([ValidateSet('select','notify','query')][string]$Action='query',[string]$Endpoint,[string]$Format='WindowsSonic',[string]$Formats)
+param([ValidateSet('select','notify','query','query-batch','prepare')][string]$Action='query',[string]$Endpoint,[string]$Format='WindowsSonic',[string]$Formats,[switch]$AllowHookBypass)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $ids=@{WindowsSonic='{B53D940C-B846-4831-9F76-D102B9B725A0}';DolbyAtmosForHeadphones='{1459AC38-3875-49BF-BB59-0FE80F4D395D}';DolbyAtmosForSpeakers='{4C81E564-C8EF-4AD9-9F2C-9EF995533790}';DolbyAtmosForHomeTheater='{A289735D-FA3E-4E35-9D7D-B6F896ACB2E7}';DTSHeadphoneX='{4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86}';DTSXUltra='{ADAFD3C6-AC4C-404A-836A-9615E9060564}';DTSXForHomeTheater='{10201B4A-3322-4967-BF40-2CAA9BAFCA44}'}
@@ -12,10 +12,27 @@ if($Action -eq 'notify'){
   }
  };return
 }
-if(-not $ids.ContainsKey($Format) -or $Endpoint -notmatch '^\{0\.0\.0\.00000000\}\.\{[0-9a-fA-F-]+\}$'){throw 'Invalid format/endpoint'}
+if($Endpoint -notmatch '^\{0\.0\.0\.00000000\}\.\{[0-9a-fA-F-]+\}$'){throw 'Invalid format/endpoint'}
+if($Action -eq 'query-batch'){
+ if(-not $Formats){throw 'Formats required'}
+ $names=$Formats.Split(',')
+ foreach($n in $names){if(-not $ids.ContainsKey($n)){throw 'Unknown format'}}
+ $c=[Windows.Media.Audio.SpatialAudioDeviceConfiguration,Windows.Media.Audio,ContentType=WindowsRuntime]::GetForDeviceId(('\\?\SWD#MMDEVAPI#'+$Endpoint+'#{e6327cad-dcec-4949-ae8a-991e976a79d2}'))
+ $supported=[ordered]@{}
+ foreach($n in $names){$supported[$n]=[bool]$c.IsSpatialAudioFormatSupported($ids[$n])}
+ [ordered]@{endpoint=$Endpoint;supported=$supported;active=[string]$c.ActiveSpatialAudioFormat;selected=[string]$c.DefaultSpatialAudioFormat}|ConvertTo-Json -Compress
+ return
+}
+if(-not $ids.ContainsKey($Format)){throw 'Invalid format/endpoint'}
 $c=[Windows.Media.Audio.SpatialAudioDeviceConfiguration,Windows.Media.Audio,ContentType=WindowsRuntime]::GetForDeviceId(('\\?\SWD#MMDEVAPI#'+$Endpoint+'#{e6327cad-dcec-4949-ae8a-991e976a79d2}'))
-$r=[ordered]@{format=$Format;supported=$c.IsSpatialAudioFormatSupported($ids[$Format]);before=[string]$c.ActiveSpatialAudioFormat}
-if($Action -eq 'select'){
+$supported=[bool]$c.IsSpatialAudioFormatSupported($ids[$Format])
+$r=[ordered]@{format=$Format;supported=$supported;before=[string]$c.ActiveSpatialAudioFormat}
+if($Action -eq 'prepare' -and -not $supported -and -not $AllowHookBypass){
+ $r.active=[string]$c.ActiveSpatialAudioFormat;$r.selected=[string]$c.DefaultSpatialAudioFormat;$r.rejected=$true
+ $r|ConvertTo-Json -Compress
+ return
+}
+if($Action -eq 'select' -or $Action -eq 'prepare'){
  $rt=[Windows.Media.Audio.SetDefaultSpatialAudioFormatResult,Windows.Media.Audio,ContentType=WindowsRuntime]
  $op=$c.SetDefaultSpatialAudioFormatAsync($ids[$Format]);$m=[System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object {$_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1}|Select-Object -First 1
  $task=$m.MakeGenericMethod($rt).Invoke($null,@($op));if(-not $task.Wait(10000)){throw 'Mode selection timed out'}
@@ -23,4 +40,4 @@ if($Action -eq 'select'){
 }
 $r.active=[string]$c.ActiveSpatialAudioFormat;$r.selected=[string]$c.DefaultSpatialAudioFormat
 $r|ConvertTo-Json -Compress
-if($Action -eq 'select' -and ($r.result -ne 'Succeeded' -or $r.active -ine $ids[$Format] -or $r.selected -ine $ids[$Format])){exit 1}
+if(($Action -eq 'select' -or $Action -eq 'prepare') -and ($r.result -ne 'Succeeded' -or $r.active -ine $ids[$Format] -or $r.selected -ine $ids[$Format])){exit 1}

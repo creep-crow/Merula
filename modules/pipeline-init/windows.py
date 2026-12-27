@@ -6,12 +6,20 @@ import json
 import os
 import secrets
 import subprocess
+import uuid
 from ctypes import wintypes as W
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MOVEFILE_REPLACE_EXISTING = 0x1
 MOVEFILE_WRITE_THROUGH = 0x8
+_CLSID_MMDEVICE_ENUMERATOR = uuid.UUID("BCDE0395-E52F-467C-8E3D-C4579291692E").bytes_le
+_IID_IMMDEVICE_ENUMERATOR = uuid.UUID("A95664D2-9614-4F35-A746-DE8DB63617E6").bytes_le
+_CLSCTX_ALL = 0x17
+_COINIT_MULTITHREADED = 0x0
+_RPC_E_CHANGED_MODE = -2147417850
+_ERENDER = 0
+_EMULTIMEDIA = 1
 
 if os.name == "nt":
     k = C.WinDLL("kernel32", use_last_error=True)
@@ -76,7 +84,75 @@ def ps(script, *args, timeout=15):
     )
 
 
+def default_endpoint_com(role=_EMULTIMEDIA):
+    if os.name != "nt":
+        raise RuntimeError("Python COM endpoint query requires Windows")
+    ole32 = C.WinDLL("ole32")
+    ole32.CoInitializeEx.argtypes = [C.c_void_p, W.DWORD]
+    ole32.CoInitializeEx.restype = C.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    ole32.CoCreateInstance.argtypes = [
+        C.c_void_p,
+        C.c_void_p,
+        W.DWORD,
+        C.c_void_p,
+        C.POINTER(C.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = C.c_long
+    ole32.CoTaskMemFree.argtypes = [C.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    hr_init = ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
+    should_uninit = hr_init >= 0
+    if hr_init < 0 and hr_init != _RPC_E_CHANGED_MODE:
+        raise OSError(hr_init, f"CoInitializeEx failed (0x{hr_init & 0xFFFFFFFF:08x})")
+    enumerator = C.c_void_p()
+    device = C.c_void_p()
+    endpoint_ptr = C.c_void_p()
+    release_fn = C.WINFUNCTYPE(C.c_ulong, C.c_void_p)
+    try:
+        clsid = C.create_string_buffer(_CLSID_MMDEVICE_ENUMERATOR, 16)
+        iid = C.create_string_buffer(_IID_IMMDEVICE_ENUMERATOR, 16)
+        hr = ole32.CoCreateInstance(
+            C.byref(clsid), None, _CLSCTX_ALL, C.byref(iid), C.byref(enumerator)
+        )
+        if hr < 0 or not enumerator.value:
+            raise OSError(
+                hr,
+                f"CoCreateInstance(MMDeviceEnumerator) failed (0x{hr & 0xFFFFFFFF:08x})",
+            )
+        enum_vtbl = C.cast(enumerator, C.POINTER(C.POINTER(C.c_void_p))).contents
+        get_default = C.WINFUNCTYPE(
+            C.c_long, C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_void_p)
+        )(enum_vtbl[4])
+        hr = get_default(enumerator, _ERENDER, role, C.byref(device))
+        if hr < 0 or not device.value:
+            raise OSError(
+                hr, f"GetDefaultAudioEndpoint failed (0x{hr & 0xFFFFFFFF:08x})"
+            )
+        dev_vtbl = C.cast(device, C.POINTER(C.POINTER(C.c_void_p))).contents
+        get_id = C.WINFUNCTYPE(C.c_long, C.c_void_p, C.POINTER(C.c_void_p))(dev_vtbl[5])
+        hr = get_id(device, C.byref(endpoint_ptr))
+        if hr < 0 or not endpoint_ptr.value:
+            raise OSError(hr, f"IMMDevice::GetId failed (0x{hr & 0xFFFFFFFF:08x})")
+        return C.wstring_at(endpoint_ptr.value)
+    finally:
+        if endpoint_ptr.value:
+            ole32.CoTaskMemFree(endpoint_ptr)
+        if device.value:
+            dev_vtbl = C.cast(device, C.POINTER(C.POINTER(C.c_void_p))).contents
+            release_fn(dev_vtbl[2])(device)
+        if enumerator.value:
+            enum_vtbl = C.cast(enumerator, C.POINTER(C.POINTER(C.c_void_p))).contents
+            release_fn(enum_vtbl[2])(enumerator)
+        if should_uninit:
+            ole32.CoUninitialize()
+
+
 def default_endpoint():
+    if os.name == "nt":
+        return default_endpoint_com(_EMULTIMEDIA)
     return json.loads(ps(ROOT / "modules/pipeline-init/Get-DefaultRenderEndpoint.ps1"))[
         "multimedia"
     ]

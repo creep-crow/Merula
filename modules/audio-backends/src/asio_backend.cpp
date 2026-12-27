@@ -163,7 +163,6 @@ struct AsioRenderer::Impl {
     std::uint64_t primeRendered{},seenClockSequence{},seenClockGapEpoch{};
     std::atomic<std::uint64_t> clockSequence{0},clockNs{0},clockGapEpoch{0};
     std::atomic<double> clockConsumed{0};
-    std::atomic<double> callbackStep{1};
     std::unique_ptr<AsioPcmRing> ring;
     WinHandle wake{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     ASIOCallbacks callbacks{};
@@ -175,7 +174,7 @@ struct AsioRenderer::Impl {
     std::atomic<double> consumed{0};
     Diagnostics* diagnostics{};
     std::atomic<std::uint64_t> callbackCount{0},maxGapNs{0},maxWorkNs{0},resets{0},resyncs{0},rateChanges{0},latencyChanges{0};
-    std::uint64_t previousBeginNs{},clippedOutputSamples{};
+    std::uint64_t previousBeginNs{};
     bool started = false, created = false, outputReady = false, feeding = false;
     static constexpr std::size_t kMaxResetsInWindow = 3;
     static constexpr auto kResetWindow = std::chrono::seconds(5);
@@ -334,14 +333,13 @@ struct AsioRenderer::Impl {
             const bool popped=!silence&&ring->Pop(callbackFrame.data(),nextPosition);
             const bool have=popped&&(!clockSync||nextPosition>position);
             if(have)position=nextPosition;
-            else if(clockSync&&config.advanceOnStarvation&&!silence&&trackStarvation)position+=callbackStep.load(std::memory_order_relaxed);
             if (!have) ++missing;
             const bool ramp=armed&&!resetPending&&(have||held||gapRamp.InGap()||trackStarvation);
             bool activeSample=have;
             if(ramp)activeSample=gapRamp.Process(callbackFrame,have);
             for (std::size_t c = 0; c < channels; ++c) {
                 auto* dest = static_cast<unsigned char*>(buffers[c].buffers[index]) + static_cast<std::size_t>(f) * bytes[c];
-                WriteAsioSample(dest, types[c], activeSample ? callbackFrame[c] : 0, !config.legacyOutputClamp,
+                WriteAsioSample(dest, types[c], activeSample ? callbackFrame[c] : 0,
                                 activeSample ? &ditherStates[c] : nullptr);
             }
         }
@@ -350,10 +348,9 @@ struct AsioRenderer::Impl {
 #endif
         consumed.store(position, std::memory_order_release);
         const bool realStarvation = !silence && missing > 0;
-        const bool starvationAdvanced = clockSync && config.advanceOnStarvation && trackStarvation;
-        const bool skipClock = silence || (realStarvation && !starvationAdvanced);
+        const bool skipClock = silence || realStarvation;
         if (skipClock) {
-            if (clockSync && realStarvation && !starvationAdvanced)
+            if (clockSync && realStarvation)
                 clockGapEpoch.fetch_add(1, std::memory_order_release);
         } else {
             clockSequence.fetch_add(1,std::memory_order_acq_rel);
@@ -420,7 +417,6 @@ struct AsioRenderer::Impl {
             }
         }
         const double step=48000./rate*(clockSync?clockServo.Ratio():1.);
-        callbackStep.store(step,std::memory_order_relaxed);
         // Missing physical output has already elapsed. Keep the virtual sample
         // clock advancing through that silence; never replay it as stale audio
         // or ask the rate servo to erase a large dropout by speeding up.
@@ -442,8 +438,7 @@ struct AsioRenderer::Impl {
                 else if (source >= 0) {
                     sample = queue.Sample(static_cast<std::uint64_t>(source), route.sourceChannelIndices[c]);
                 }
-                if(config.legacyOutputClamp&&std::abs(sample)>1)++clippedOutputSamples;
-                producerFrame[c] = static_cast<float>(config.legacyOutputClamp?std::clamp(sample, -1.0, 1.0):sample);
+                producerFrame[c] = static_cast<float>(sample);
             }
             const double next = source + step;
             if (!ring->Push(producerFrame.data(), next)) break;
@@ -615,7 +610,7 @@ std::vector<EndpointRenderStats> AsioRenderer::Stats() const {
     stats.defaultPeriodFrames = p.preferred; stats.minimumPeriodFrames = p.minimum; stats.selectedPeriodFrames = p.bufferFrames;
     stats.starvationFrames = p.starved.load(); stats.clockSeconds = p.rendered.load() / p.rate;
     stats.callbacks=p.callbackCount.load();stats.callbackMaxGapNs=p.maxGapNs.load();stats.callbackMaxWorkNs=p.maxWorkNs.load();
-    stats.resets=p.resets.load();stats.resyncs=p.resyncs.load();stats.rateChanges=p.rateChanges.load();stats.latencyChanges=p.latencyChanges.load();stats.clippedOutputSamples=p.clippedOutputSamples;
+    stats.resets=p.resets.load();stats.resyncs=p.resyncs.load();stats.rateChanges=p.rateChanges.load();stats.latencyChanges=p.latencyChanges.load();
     stats.asioRingFrames=p.ring ? static_cast<std::uint32_t>(p.ring->Available()) : 0U;stats.sourceFrame=p.source;stats.sampleRate=p.rate;
     if (p.UsesSinc()) {
         stats.resamplerLookaheadMilliseconds = HighQualitySinc::Radius(p.MaximumResampleStep()) / 48.;
