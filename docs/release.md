@@ -21,7 +21,9 @@ The scheduler is `merula-scheduler.exe`. The default home is %LOCALAPPDATA%/Meru
 ## Tag-triggered staged release workflow
 
 Pushing a version tag matching `v*` triggers `.github/workflows/windows-release.yml`
-to produce a draft GitHub Release containing three verifiable staging assets:
+to produce a draft GitHub Release (automatically marked as a prerelease when
+the tag contains a hyphenated SemVer prerelease identifier such as
+`v0.1.0-preview.3`) containing three verifiable staging assets:
 
 - `Merula-<version>-windows-x64.zip`: deterministic binary staging
   archive with verified production DLLs and EXEs, `build/nsp-product/web`
@@ -44,11 +46,13 @@ gh attestation verify Merula-<version>-windows-x64.zip --repo <owner>/<repo>
 gh attestation verify Merula-<version>-corresponding-source.zip --repo <owner>/<repo>
 ```
 
-The workflow creates a **draft** GitHub Release only; maintainers attach the
-separately built formal installer and complete hardware playback checks before
-publishing. A manual `workflow_dispatch` run with `dry_run=true` executes the
-full build, test, packaging, hashing, and attestation pipeline without creating
-a GitHub Release.
+The workflow creates a **draft** GitHub Release only and automatically passes
+`--prerelease` whenever the tag includes a SemVer prerelease identifier after
+`-` (ignoring any `+` build metadata). Maintainers attach the separately built
+formal installer and complete hardware playback checks before publishing. A
+manual `workflow_dispatch` run with `dry_run=true` executes the full build,
+test, packaging, hashing, and attestation pipeline without creating a GitHub
+Release.
 
 
 ## Publication checks
@@ -56,3 +60,4 @@ a GitHub Release.
 1. Check the commit and all hashes in both manifests. Confirm that the declared corresponding source is available from the same download page. Rebuild from the intended source set and verify all required component sources, license texts, scripts and third-party notices. Check the dependency inventory for omissions and review any external artwork, model, codec or patent requirements.
 2. Test the actual delivery on a clean Windows machine, including first run, audio routing, safe shutdown, upgrades, uninstall and coexistence with upstream settings. Publish measured hardware results separately from isolated tests.
 3. If adding an installer, use a distinct Merula application ID and uninstall key, limit changes to Merula-owned paths and include the installation scripts in the matching source package.
+4. Confirm the GitHub Release prerelease status before publishing so preview or release-candidate tags are marked as prereleases and not promoted as the latest stable release.
