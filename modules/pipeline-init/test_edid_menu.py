@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import call, patch, Mock
 import uuid
 import edid_menu as m
 
@@ -66,8 +66,12 @@ class MenuTests(unittest.TestCase):
             self.binding["monitor"],
             self.output / "transaction",
             profile="both",
+            binding=self.binding,
         )
-        mutate.assert_called_once()
+        mutate.assert_called_once_with(
+            str(self.output / "transaction" / "edid-plan.json"),
+            binding=self.binding,
+        )
         self.assertEqual(values["check_default"].call_count, 2)
         self.assertEqual(values["endpoint_binding"].call_count, 2)
         self.assertEqual(
@@ -190,6 +194,178 @@ class MenuTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly one"):
                 m.endpoint_binding(self.endpoint)
             self.assertEqual(query.call_count, 1)
+
+    def test_check_default_uses_com_on_windows_without_powershell(self):
+        with (
+            patch.object(m.os, "name", "nt"),
+            patch.object(
+                m, "default_endpoint_com", return_value=self.endpoint.upper()
+            ) as com,
+            patch.object(m, "ps") as ps_mock,
+        ):
+            m.check_default(self.endpoint)
+        com.assert_called_once_with(0)
+        ps_mock.assert_not_called()
+
+        with (
+            patch.object(m.os, "name", "nt"),
+            patch.object(
+                m,
+                "default_endpoint_com",
+                return_value="{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}",
+            ) as com,
+            patch.object(m, "ps") as ps_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "Default render endpoint changed"):
+                m.check_default(self.endpoint)
+        com.assert_called_once_with(0)
+        ps_mock.assert_not_called()
+
+        with (
+            patch.object(m.os, "name", "posix"),
+            patch.object(
+                m, "ps", return_value=json.dumps({"console": self.endpoint})
+            ) as ps_mock,
+        ):
+            m.check_default(self.endpoint)
+        ps_mock.assert_called_once()
+        self.assertEqual(
+            Path(ps_mock.call_args.args[0]).name, "Get-DefaultRenderEndpoint.ps1"
+        )
+
+    def test_support_uses_single_query_batch_call(self):
+        payload = json.dumps(
+            {
+                "endpoint": self.endpoint,
+                "supported": {
+                    "DolbyAtmosForHomeTheater": True,
+                    "DTSXForHomeTheater": False,
+                },
+                "active": "",
+                "selected": "",
+            }
+        )
+        with patch.object(m, "ps", return_value=payload) as ps_mock:
+            result = m.support(self.endpoint)
+        self.assertEqual(
+            result,
+            {"DolbyAtmosForHomeTheater": True, "DTSXForHomeTheater": False},
+        )
+        ps_mock.assert_called_once()
+        self.assertEqual(Path(ps_mock.call_args.args[0]).name, "Spatial-Format.ps1")
+        self.assertEqual(
+            ps_mock.call_args.args[1:],
+            (
+                "-Action",
+                "query-batch",
+                "-Endpoint",
+                self.endpoint,
+                "-Formats",
+                ",".join(m.HT),
+            ),
+        )
+
+        malformed = json.dumps(
+            {"endpoint": self.endpoint, "supported": {"DolbyAtmosForHomeTheater": True}}
+        )
+        with patch.object(m, "ps", return_value=malformed):
+            with self.assertRaises(KeyError):
+                m.support(self.endpoint)
+
+    def test_enable_spawns_only_five_powershell_calls_for_single_poll(self):
+        sys.path.insert(0, str(m.ROOT / "modules/pipeline-init"))
+        import edid_probe
+        from test_edid_transactions import Registry, fixture
+
+        monitor = r"TEST0001\instance"
+        subkey = (
+            r"SYSTEM\CurrentControlSet\Enum\DISPLAY"
+            + "\\"
+            + monitor
+            + r"\Device Parameters"
+        )
+        container = uuid.UUID("09390aef-9b55-5bf2-bff3-a83a03104203")
+        guid = self.endpoint.split(".")[-1]
+        reg = Registry(subkey, fixture(), {})
+        reg.values[m.PROPS + "\\" + guid + "\\Properties"] = {
+            m.FORM: (9, getattr(m.w, "REG_DWORD", 4)),
+            m.ENUMERATOR: ("HDAUDIO", reg.REG_SZ),
+            m.INSTANCE: (r"{1}.HDAUDIO\device", reg.REG_SZ),
+            m.CONTAINER: (
+                bytes.fromhex("4800000001000000") + container.bytes_le,
+                reg.REG_BINARY,
+            ),
+        }
+        reg.values[r"SYSTEM\CurrentControlSet\Enum\DISPLAY" + "\\" + monitor] = {
+            "ContainerID": (str(container), reg.REG_SZ)
+        }
+
+        ps_calls = []
+        spatial_responses = iter(
+            [
+                {name: False for name in m.HT},
+                {name: True for name in m.HT},
+            ]
+        )
+
+        def fake_ps(script, *args, timeout=15):
+            name = Path(script).name
+            ps_calls.append((name, args))
+            if name == "Spatial-Format.ps1":
+                return json.dumps(
+                    {
+                        "endpoint": self.endpoint,
+                        "supported": next(spatial_responses),
+                        "active": "",
+                        "selected": "",
+                    }
+                )
+            if name == "Resolve-EdidAdapter.ps1":
+                return json.dumps(dict(monitor=monitor, adapter="PCI\\TEST\\GPU"))
+            if name == "Reload-Display.ps1":
+                return "reloaded"
+            raise AssertionError(f"Unexpected PowerShell script: {name} {args}")
+
+        with (
+            patch.object(m.ctypes.windll.shell32, "IsUserAnAdmin", return_value=1),
+            patch.object(
+                m, "default_endpoint_com", return_value=self.endpoint
+            ) as default_com,
+            patch.object(m, "w", reg),
+            patch.dict("sys.modules", winreg=reg),
+            patch.object(
+                edid_probe,
+                "display_snapshot",
+                return_value=[dict(active_in_desktop=True, registry_identity=monitor)],
+            ),
+            patch.object(m, "ps", side_effect=fake_ps),
+        ):
+            result = m.enable(self.endpoint, self.output)
+
+        self.assertTrue(
+            result["verified"] and result["overrideApplied"] and result["reloaded"]
+        )
+        self.assertEqual(default_com.call_args_list, [call(0), call(0)])
+        self.assertEqual(
+            [name for name, _ in ps_calls],
+            [
+                "Spatial-Format.ps1",
+                "Resolve-EdidAdapter.ps1",
+                "Resolve-EdidAdapter.ps1",
+                "Reload-Display.ps1",
+                "Spatial-Format.ps1",
+            ],
+        )
+        expected_query_args = (
+            "-Action",
+            "query-batch",
+            "-Endpoint",
+            self.endpoint,
+            "-Formats",
+            ",".join(m.HT),
+        )
+        self.assertEqual(ps_calls[0][1], expected_query_args)
+        self.assertEqual(ps_calls[4][1], expected_query_args)
 
 
 if __name__ == "__main__":
