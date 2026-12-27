@@ -53,5 +53,11 @@ if(-not $SkipTests){
  if($LASTEXITCODE){throw 'Capture profile command tests failed'}
  & $Zig test "$PSScriptRoot/media_foundation.zig" @flags "-femit-bin=$out/media-foundation-tests.exe"
  if($LASTEXITCODE){throw 'Media Foundation controller guard tests failed'}
+ & $Zig test "$PSScriptRoot/module_guard.zig" @flags "-femit-bin=$out/module-guard-tests.exe"
+ if($LASTEXITCODE){throw 'Module guard path and ACL tests failed'}
+ & $Zig test "$PSScriptRoot/pcm_window_identity.zig" @flags "-femit-bin=$out/pcm-window-identity-tests.exe"
+ if($LASTEXITCODE){throw 'PCM window identity tests failed'}
+ & $Zig test "$PSScriptRoot/primary_election.zig" -target x86_64-windows-gnu -O ReleaseSafe "-femit-bin=$out/primary-election-tests.exe"
+ if($LASTEXITCODE){throw 'Primary election tests failed'}
 }
 Write-Output "Built native scheduler: $out/merula-scheduler.exe"
