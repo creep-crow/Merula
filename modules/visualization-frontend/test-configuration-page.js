@@ -4955,7 +4955,6 @@ console.log('PASS cold-start exponential backoff, deduplicated offline UI, hidde
   outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:false,ceiling:1,releaseMs:50,lookaheadFrames:0}}
  };
  let backendCfg={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
- let presetMaster=0.75;
  const priorConfirm=answerDialog;
  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
  globalThis.window={addEventListener(){}};
@@ -4975,7 +4974,6 @@ console.log('PASS cold-start exponential backoff, deduplicated offline UI, hidde
   if(url.includes('/presets/')&&method==='PUT'){
    presetPutCalls++;
    const body=JSON.parse(options.body);
-   presetMaster=body.config.master;
    return {ok:true,status:200,headers:jsonHeaders,json:async()=>({name:'Studio Reference',config:body.config})};
   }
   if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:curRev,config:structuredClone(cfg),raw:JSON.stringify(cfg),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};

@@ -1675,6 +1675,10 @@ pub const Controller = struct {
             if (c.GetLastError() == c.ERROR_ALREADY_EXISTS) return error.ReadyEventAlreadyExists;
             const script = try u.join(&.{ self.root, "modules/zig-scheduler/Run-GameTelemetry.ps1" });
             defer a.free(script);
+            const verified_script = try module_guard.verifyModulePathWithRoot(a, self.root, script);
+            defer a.free(verified_script);
+            const powershell = try module_guard.systemPowerShellPath(a);
+            defer a.free(powershell);
             const exe = try std.fs.selfExePathAlloc(a);
             defer a.free(exe);
             const ownerText = try u.fmt("{d}", .{owner});
@@ -1687,7 +1691,7 @@ pub const Controller = struct {
             defer a.free(log);
             var launchArgs = std.ArrayList([]const u8).init(a);
             defer launchArgs.deinit();
-            try launchArgs.appendSlice(&.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-OutputDirectory", output, "-SpatialFormat", frontend, "-Managed", "-OwnerPid", ownerText, "-Endpoint", endpoint, "-SchedulerExecutable", exe, "-TelemetryPython", self.python, "-TelemetryPort", tport, "-FrontendOrigin", origin, "-ReadyEvent", ready_name });
+            try launchArgs.appendSlice(&.{ powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", verified_script, "-OutputDirectory", output, "-SpatialFormat", frontend, "-Managed", "-OwnerPid", ownerText, "-Endpoint", endpoint, "-SchedulerExecutable", exe, "-TelemetryPython", self.python, "-TelemetryPort", tport, "-FrontendOrigin", origin, "-ReadyEvent", ready_name });
             if (playback) |settings| {
                 // The existing orchestrator requires a new output directory.
                 // Keep launch settings beside it until the orchestrator creates it.
@@ -2278,7 +2282,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
     var server_open = true;
     defer if (server_open) server.deinit();
-    var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
+    const python = try module_guard.resolvePythonArg(a, u.option(args, "--python"));
+    defer a.free(python);
+    var controller = try Controller.init(root, home, python, server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
     defer controller.clearPendingReloads();
     defer controller.resetTestSignalStatusCache();
     defer if (controller.playback_owner) |*parsed| parsed.deinit();

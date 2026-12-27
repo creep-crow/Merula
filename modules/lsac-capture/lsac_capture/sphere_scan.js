@@ -39,7 +39,6 @@
   function vec(value) { return Array.isArray(value) && value.length >= 3 && value.slice(0, 3).every(Number.isFinite) ? value : null; }
   function text(id, value) { $(id).textContent = value; }
   function disabled(id, value) { $(id).disabled = Boolean(value); }
-  function length3(p) { return Math.hypot(p[0], p[1], p[2]); }
   function distance3(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); }
   function formatTime(seconds) {
     const total = Math.max(0, Math.floor(finite(seconds)));

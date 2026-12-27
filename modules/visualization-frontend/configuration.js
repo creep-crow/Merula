@@ -2040,9 +2040,6 @@ function activeSoloArrayFromSet(set,channelCount){
  const mask=Array.from({length:channelCount},(_,i)=>set.has(i));
  return mask.some(Boolean)?mask:null;
 }
-function activeSoloArray(channelCount){
- return activeSoloArrayFromSet(soloChannels,channelCount);
-}
 function syncCalibrationSoloUi(){
  const count=soloChannels.size;
  const anySolo=count>0;
