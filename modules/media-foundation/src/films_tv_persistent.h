@@ -182,7 +182,7 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
   return 0;
 }
 
-static int disable_persistent_route() {
+static inline int disable_persistent_route() {
   std::wstring staging_root;
   if (!mft_guard::trusted_staging_root(staging_root))
     return 20;
@@ -239,7 +239,7 @@ static int disable_persistent_route() {
 
 // Called by FSA automatically. Reuses the existing native watch implementation;
 // no script, service, task, decoder shortcut or default-device change.
-static int ensure_films_tv() {
+static inline int ensure_films_tv() {
   std::wstring source, vendor_root, home, log_root;
   if (!mft_guard::current_exe_dir(source) ||
       !mft_guard::trusted_staging_vendor_root(vendor_root) ||
@@ -423,7 +423,8 @@ static int ensure_films_tv() {
 
   std::wstring command =
       L"\"" + verified_exe + L"\" watch \"" + verified_config + L"\"";
-  STARTUPINFOW startup{sizeof(startup)};
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
   PROCESS_INFORMATION child{};
   startup.dwFlags |= STARTF_USESTDHANDLES;
   startup.hStdOutput = log.value;

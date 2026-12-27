@@ -261,7 +261,7 @@ try {
   & $spatialExe
   if($LASTEXITCODE){throw 'Offline suite failed: SpatialRenderer (native_scene_gain_ramp_tests.exe)'}
   $spatialPlanarExe = Join-Path $spatialOut 'spatial_renderer_planar_soa_tests.exe'
-  & $clangxxExe -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX `
+  & $clangxxExe -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -DNSP_SPATIAL_BUILD `
    -Imodules/audio-backends/src `
    modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp `
    modules/audio-backends/src/spatial_renderer_c.cpp `

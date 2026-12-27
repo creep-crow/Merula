@@ -10,9 +10,9 @@
 #include <vector>
 using QueryObject=NTSTATUS(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);
 using CompareHandles=BOOL(WINAPI*)(HANDLE,HANDLE);
-static double nowms(){return pcm_qpc_ns()/1000000.0;}
-static double cpums(){FILETIME c,e,k,u;GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u);ULARGE_INTEGER a,b;a.LowPart=k.dwLowDateTime;a.HighPart=k.dwHighDateTime;b.LowPart=u.dwLowDateTime;b.HighPart=u.dwHighDateTime;return (a.QuadPart+b.QuadPart)/10000.0;}
-static PROCESS_MEMORY_COUNTERS_EX mem(){PROCESS_MEMORY_COUNTERS_EX m{};m.cb=sizeof(m);GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&m,sizeof(m));return m;}
+static inline double nowms(){return pcm_qpc_ns()/1000000.0;}
+static inline double cpums(){FILETIME c,e,k,u;GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u);ULARGE_INTEGER a,b;a.LowPart=k.dwLowDateTime;a.HighPart=k.dwHighDateTime;b.LowPart=u.dwLowDateTime;b.HighPart=u.dwHighDateTime;return (a.QuadPart+b.QuadPart)/10000.0;}
+static inline PROCESS_MEMORY_COUNTERS_EX mem(){PROCESS_MEMORY_COUNTERS_EX m{};m.cb=sizeof(m);GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&m,sizeof(m));return m;}
 static HANDLE open_target(DWORD pid,DWORD access){
  HANDLE token=nullptr;TOKEN_PRIVILEGES old{},req{};DWORD size=sizeof(old);bool changed=false;
  if(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES,&token)){
@@ -47,7 +47,7 @@ struct BrowserBindingCore{
    req.PrivilegeCount=1;req.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
    if(LookupPrivilegeValueW(nullptr,SE_DEBUG_NAME,&req.Privileges[0].Luid)){SetLastError(0);changed=AdjustTokenPrivileges(token,FALSE,&req,sizeof(old),&old,&oldSize)&&GetLastError()==0;}
   }
-  HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,host);MODULEENTRY32W mod{sizeof(mod)};
+  HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,host);MODULEENTRY32W mod{};mod.dwSize=sizeof(mod);
   if(snap!=INVALID_HANDLE_VALUE){if(Module32FirstW(snap,&mod))p.image=(uintptr_t)mod.modBaseAddr;CloseHandle(snap);}
   if(changed)AdjustTokenPrivileges(token,FALSE,&old,0,nullptr,nullptr);if(token)CloseHandle(token);
   compare=(CompareHandles)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles");return p.process&&hostDup&&client&&compare&&p.image&&p.select_pcm_profile();

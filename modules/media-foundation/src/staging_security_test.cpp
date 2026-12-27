@@ -109,7 +109,8 @@ static bool read_text_file(const std::wstring &path, std::string &out) {
 
 static bool run_cmd_quiet(const std::wstring &cmd_line) {
   std::wstring mutable_cmd = cmd_line;
-  STARTUPINFOW si{sizeof(si)};
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
                       CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {

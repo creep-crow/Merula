@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 16453,
-      "sha256": "91eadf6970e62bcf05eea2cb40628899366fbbcc0492ebe8298f1a17871e0439"
+      "bytes": 17319,
+      "sha256": "2225d9aea0bf555919b6eba61ad6a1a9f9c31eacfd1b217600f87a0419fc1aaa"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -562,7 +562,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "bfdd82a2009ddbb760a2815c5477887a9cd6e60e771985b2d964244547c2ed10"
+      "sha256": "abf92c77871755e70aff2817e8c7661a22bf9485ad4cb6831573cb4a09be2cb1"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -640,7 +640,7 @@
       "path": "modules/audio-backends/src/diagnostics.cpp",
       "sourcePath": "modules/audio-backends/src/diagnostics.cpp",
       "sourceSha256": "e6ee5befe42703a7ec75015f07c0f8cfd1da91d0cbd8ca48645493a3e77e020e",
-      "sha256": "e6ee5befe42703a7ec75015f07c0f8cfd1da91d0cbd8ca48645493a3e77e020e"
+      "sha256": "9b6bcd16f152e5924390748cbf5372c9d6d5c4da135cc2d0a48b935db9f2f9f9"
     },
     {
       "path": "modules/audio-backends/src/diagnostics.h",
@@ -791,7 +791,7 @@
       "path": "modules/audio-backends/tests/asio_test_driver.h",
       "sourcePath": "modules/audio-backends/tests/asio_test_driver.h",
       "sourceSha256": "91718ec70e046d80c509339fd259e6a19a30b1767bbb00003c671643c836c939",
-      "sha256": "b21a8243304a802ea4c87293dc7e30367b801d530ea9268538094ca76b2a8f82"
+      "sha256": "88a39fd9f2c23cc62d0ea55f1ca8a52b108f24c60fce3c3d654eb63b4fe35ba7"
     },
     {
       "path": "modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp",
@@ -814,7 +814,7 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
-      "sha256": "1f3a77cbd7014e7d26d0721748ce92bd260ea5cc1940efcf8dbf468e743bf1bf",
+      "sha256": "3f7bf084bb166af554ad62faa6ac7c33a757e0ca08723c7bc70dfb28bbcb7503",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1072,13 +1072,13 @@
       "path": "modules/browser-identity/backend.cpp",
       "sourcePath": "modules/browser-identity/backend.cpp",
       "sourceSha256": "888c1f65a727bdd62fdf3839e31225c9d3a8638bd866b2ae9df673595781260f",
-      "sha256": "888c1f65a727bdd62fdf3839e31225c9d3a8638bd866b2ae9df673595781260f"
+      "sha256": "9e51635abd1ad0f3fd8b79254d83f005c4f18b66423f1dd2b0e0693c7aeeead2"
     },
     {
       "path": "modules/browser-identity/binding_core.h",
       "sourcePath": "modules/browser-identity/binding_core.h",
       "sourceSha256": "ce2306908a5f7df702b41a17647322ae25b94e11007f8580c27115189c37f4aa",
-      "sha256": "ce2306908a5f7df702b41a17647322ae25b94e11007f8580c27115189c37f4aa"
+      "sha256": "3ef2e3bbdd7330fcb634283b91abd857877580a0f65ffce5a55f9d8f82e9821a"
     },
     {
       "path": "modules/browser-identity/extension-id.txt",
@@ -4211,7 +4211,7 @@
       "path": "modules/media-foundation/src/decoder.h",
       "sourcePath": "modules/media-foundation/src/decoder.h",
       "sourceSha256": "ecdb3a791bc7a6722b6d11c1474566f119f738e9d094790afa0734a0c541d587",
-      "sha256": "05ac2bfb6adc7329af20e5ebcb749432de9c4b7e4bcb03ef5d3487822076b138"
+      "sha256": "8f3ba334fe9a88831f258adc17c3cb1d1915457a8afdd4c624019cb87a25e118"
     },
     {
       "path": "modules/media-foundation/src/drc_config.h",
@@ -4223,13 +4223,13 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "014e86465f019a380de3ddef7daa85595a5577a0b00ddd8f3c57636def485aba"
+      "sha256": "926e70b3f95e40053a66d3d8ebb0582033c0743f838d07af6ebddf3485e33379"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
       "sourcePath": "modules/media-foundation/src/mft.cpp",
       "sourceSha256": "b7e52f99fb0ec5dbe097ba16fd698a078b087c95e8cb369259328e89578dfbfa",
-      "sha256": "b7e52f99fb0ec5dbe097ba16fd698a078b087c95e8cb369259328e89578dfbfa"
+      "sha256": "6d4fad3b044c59620296c0147363e75a5c1d80aae22fa2a8a1453403a22ac9e3"
     },
     {
       "path": "modules/media-foundation/src/mft_path_guard.h",
@@ -4279,7 +4279,7 @@
       "path": "modules/media-foundation/src/route_control.cpp",
       "sourcePath": "modules/media-foundation/src/route_control.cpp",
       "sourceSha256": "1f3d532d3651f747e72bc86cea3cc1afb5aab7568c2fa353d17b3968e93252e3",
-      "sha256": "1f380f0653ac5e395ec57da6e7baabad99731d8d67d276afd7b9a69e929e8415"
+      "sha256": "96b0688943e4b3294b88ea1041413dc0f9eebe9e0b08a93eaa4ea443eca7f2ce"
     },
     {
       "path": "modules/media-foundation/src/session_clock_route.h",
@@ -4321,7 +4321,7 @@
       "path": "modules/media-foundation/src/staging_security_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "81ec110546678476556a80c24b50b8ef35e3995b7dc3fde6b97157bf6c4dfa12"
+      "sha256": "9bed80ccffb8e1eaed12390c739896f2b044e276f5f764e28b6d6902c3c8703a"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
@@ -4469,14 +4469,14 @@
       "path": "modules/pcm-capture/ingress_test.cpp",
       "sourcePath": "modules/pcm-capture/ingress_test.cpp",
       "sourceSha256": "b2150cc6b7de72fa160ae0b70de84c4366d3507ba834f4509f746717194bf63e",
-      "sha256": "a3bb3bdac4d27caefd29b18aaf0836a36129362af6f09dbc2d586d80b7675bde"
+      "sha256": "429c9d846e444b8251398b30c5b1341581b3e872ee05f3903470439bd4694444"
     },
     {
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "08d5e5c067c96928b2791bb22fcf1637978c3936356797973c2db0d9670590b9",
-      "bytes": 40193
+      "sha256": "96140a1b7f11b1f04f9a65b00a131ceffe82077517c01184eaf28c49db4f2d91",
+      "bytes": 39414
     },
     {
       "path": "modules/pcm-capture/pcm_ingress.cpp",
@@ -6199,10 +6199,10 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "589339c9cba7f29d7e368897111f4c97eb1c0f01f3eeef177e07d3e2df899ef1",
+      "sha256": "5fa21db60f949655838b944783900ad6d70699707a68ae4b1eb78f835f444434",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 16346
+      "size": 17086
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
