@@ -60,6 +60,15 @@ int wmain(void) {
     for(int mode=0;mode<MODE_COUNT;mode++){
         current=mode;update_tray();assert(!spin_timer && last_tray_icon==mode_icons[mode==MODE_NSP?MODE_SONIC:mode]);
     }
+    /* Capture layout refresh drives the tray spinner and bilingual busy tooltip. */
+    current=MODE_STEREO;nsp_starting=0;language=FSA_EN;
+    capture_profile_busy=1;update_tray();
+    assert(spin_timer && last_tray_icon==starting_icons[0]);
+    assert(wcsstr(tray.szTip,fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_BUSY))!=NULL);
+    language=FSA_ZH;update_tray();
+    assert(wcsstr(tray.szTip,fsa_text(FSA_ZH,TXT_CAPTURE_LAYOUT_BUSY))!=NULL);
+    capture_profile_busy=0;language=FSA_EN;update_tray();
+    assert(!spin_timer && last_tray_icon==mode_icons[MODE_STEREO]);
     wchar_t directory[MAX_PATH],temporary[MAX_PATH];GetModuleFileNameW(NULL,directory,MAX_PATH);
     wchar_t *slash=wcsrchr(directory,L'\\');assert(slash);*slash=0;
     assert(GetTempFileNameW(directory,L"rot",0,temporary));wcscpy(ini,temporary);

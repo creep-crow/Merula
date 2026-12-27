@@ -21,16 +21,43 @@ int main(void) {
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_ADVANCED),L"高级"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_WEB_UI),L"Open Web UI"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_WEB_CONFIG),L"Configuration"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_STEREO),L"Stereo"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_STEREO),L"\u7acb\u4f53\u58f0"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_51),L"5.1 Surround"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_51),L"5.1 \u73af\u7ed5\u58f0"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_71),L"7.1 Surround"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_71),L"7.1 \u73af\u7ed5\u58f0"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_ATMOS_HT),L"Dolby Atmos (Home Theater)"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_ATMOS_HT),L"Dolby Atmos\uff08\u5bb6\u5ead\u5f71\u9662\uff09"));
-    assert(!wcscmp(fsa_text(FSA_EN,TXT_HT_SUPPORT),L"HT Support"));
-    assert(!wcscmp(fsa_text(FSA_ZH,TXT_HT_SUPPORT),L"HT \u652f\u6301"));
-    assert(!wcscmp(fsa_text(FSA_EN,TXT_NS_EXTREME),L"NS Extreme"));
-    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NS_EXTREME),L"NS \u6269\u5c55"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_HT_SUPPORT),L"Home Theater Support"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_HT_SUPPORT),L"\u5bb6\u5ead\u5f71\u9662\u652f\u6301"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_NS_EXTREME),L"Extended Modes"));
+    assert(!wcscmp(fsa_text(FSA_ZH,TXT_NS_EXTREME),L"\u6269\u5c55\u6a21\u5f0f"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_LOCK),L"Merula Lock"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_LOCK),L"Merula \u9501\u5b9a"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FRONTEND_VERIFIED),L"Merula frontend: verified"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_FRONTEND_VERIFIED),L"Merula \u524d\u7aef\uff1a\u5df2\u9a8c\u8bc1"));
+    wchar_t filter_en[256]={0}, filter_zh[256]={0};
+    assert(fsa_format_capture_filter(FSA_EN,filter_en,256)>0);
+    assert(fsa_format_capture_filter(FSA_ZH,filter_zh,256)>0);
+    assert(!wcscmp(filter_en,L"Capture profile (*.json)"));
+    assert(!wcscmp(filter_zh,L"\u6355\u83b7\u5e03\u5c40\u914d\u7f6e (*.json)"));
+    wchar_t tip[128]={0};
+    fsa_format_tray_tooltip(tip,128,fsa_text(FSA_EN,TXT_LOCKED_ATMOS_HT),fsa_text(FSA_EN,TXT_MANUAL),fsa_text(FSA_EN,TXT_READY),fsa_text(FSA_EN,TXT_TRAY_WEB_HINT));
+    assert(wcslen(tip)<=127 && wcsstr(tip,fsa_text(FSA_EN,TXT_TRAY_WEB_HINT))!=NULL);
+    fsa_format_tray_tooltip(tip,128,fsa_text(FSA_EN,TXT_LOCKED_ATMOS_HT),fsa_text(FSA_EN,TXT_MANUAL),fsa_text(FSA_EN,TXT_EXIT_AWAITING_STOP),fsa_text(FSA_EN,TXT_TRAY_WEB_HINT));
+    assert(wcslen(tip)<=127 && wcsstr(tip,fsa_text(FSA_EN,TXT_EXIT_AWAITING_STOP))!=NULL);
+    fsa_format_tray_tooltip(tip,128,fsa_text(FSA_EN,TXT_LOCKED_ATMOS_HT),fsa_text(FSA_EN,TXT_MANUAL),
+        L"This is a deliberately long status message with multiple distinct words to verify clean word boundary truncation without mid-word clipping",
+        fsa_text(FSA_EN,TXT_TRAY_WEB_HINT));
+    assert(wcslen(tip)<=127 && wcslen(tip)>=3 && !wcscmp(tip+wcslen(tip)-3,L"..."));
+    fsa_format_tray_tooltip(tip,128,fsa_text(FSA_ZH,TXT_LOCKED_ATMOS_HT),fsa_text(FSA_ZH,TXT_MANUAL),fsa_text(FSA_ZH,TXT_EXIT_AWAITING_STOP),fsa_text(FSA_ZH,TXT_TRAY_WEB_HINT));
+    assert(wcslen(tip)<=127 && wcsstr(tip,fsa_text(FSA_ZH,TXT_LOCKED_ATMOS_HT))!=NULL);
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_BUSY),L"Updating capture layout..."));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_OPEN_LOG),L"Open log"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_RESET_PROFILES),L"Reset Audio Profiles"));
+    assert(*fsa_text(FSA_ZH,TXT_RESET_PROFILES));
+    assert(*fsa_text(FSA_EN,TXT_CP_ERR_SELECTOR_TIMEOUT) && *fsa_text(FSA_ZH,TXT_CP_ERR_SELECTOR_TIMEOUT));
     for(int i=0;i<TXT_COUNT;i++) {
         assert(*fsa_text(FSA_ZH,(FSA_Text)i));
         const wchar_t *en=fsa_text(FSA_EN,(FSA_Text)i);

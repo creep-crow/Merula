@@ -121,15 +121,16 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/media-foundation/decoder/Cargo.toml '--' --check
    ```
-2. **Rust linting** (`clippy` offline with lockfiles, test targets, shipped AoIP features, warnings denied):
+2. **Rust linting** (`clippy` offline with lockfiles, all targets, default and shipped AoIP features for `croksor`, warnings denied):
    ```powershell
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/native-receiver/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --tests --features aoip-output --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/native-receiver/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --all-targets --features aoip-output --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' -D warnings
    $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
    ```
 3. **Zig formatting** (pinned Zig `0.13.0`):
    ```powershell
@@ -162,10 +163,15 @@ Croksor feature and profile coverage split:
   and `Test-Candidate.ps1` runs the full Croksor unit + integration suite with
   `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
   `debug-assertions = true`, `overflow-checks = true`), plus a focused
-  default-feature library test-target build check (`cargo test --lib --no-run`).
+  default-feature library test-target build check (`cargo test --lib --no-run`)
+  in an isolated `build/ci-test/croksor-default` target directory so it does not
+  invalidate `build/ci-test/croksor`. The offline differential DSP probe lives
+  at `modules/croksor/examples/dsp_fixture.rs` (`cargo run --example dsp_fixture`)
+  so `cargo test` runs each unique Croksor test once.
 - **Default-feature coverage**: Checked on every PR by `tools/ci/Test-Candidate.ps1`
-  (`cargo test --lib --no-run` with default features); run `cargo test --lib`
-  locally to execute default-feature unit tests.
+  (`cargo test --lib --no-run --target-dir build/ci-test/croksor-default` with
+  default features); run `cargo test --lib` locally to execute default-feature
+  unit tests.
 - **Release-profile coverage (`--release --features aoip-output`)**: PR CI
   validates the compiled release `nsp_croksor.dll` via ABI export checks
   (`Check-AbiExports.py`), x64 render-stack checks (`Check-BinauralStack.py`),
@@ -247,12 +253,14 @@ Other individual contract suites:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor
-cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --no-run --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --target-dir build/ci-test/croksor
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --no-run --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --target-dir build/ci-test/croksor-default
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product -TestOnly  # omit -TestOnly if merula-scheduler.exe has not been built yet
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"
 python modules/zig-scheduler/Test-Scheduler.py
+python modules/zig-scheduler/Test-NativeLibrary.py --probe build/nsp-product/native_library_probe.exe --module build/backend-relocation-20261022/asio/NSP.AsioOutput.dll --runtime-dir build/backend-relocation-20261022/asio --report build/ci-logs/native-library.json
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python (python -c "import sys; print(sys.executable)") -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
+python modules/zig-scheduler/Test-PlaybackMigration.py --host $env:NSP_SCHEDULER_TEST_EXE --report build/ci-logs/playback-migration.json
 python -m unittest discover -s modules/pipeline-init -p 'test_*.py' -v
 python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
@@ -262,16 +270,24 @@ python tools/capture-profile/test_extract.py
 ```
 
 `./modules/zig-scheduler/Build.ps1` compiles `merula-scheduler.exe` in
-`-O ReleaseSafe` and runs all Zig scheduler unit tests (including
+`-O ReleaseSafe`, runs all Zig scheduler unit tests (including
 `module_guard.zig`, `pcm_window_identity.zig`, and `primary_election.zig`)
 through the unified `modules/zig-scheduler/tests_root.zig` entry point in a
-single `-O Debug` binary (`scheduler-unit-tests.exe`) unless `-SkipTests` is
-passed. Pass `-TestOptimize ReleaseSafe` to run the unified Zig unit test
+single `-O Debug` binary (`scheduler-unit-tests.exe`), and compiles
+`native_library_probe.exe` alongside `merula-scheduler.exe` unless `-SkipTests`
+is passed. Pass `-TestOptimize ReleaseSafe` to run the unified Zig unit test
 binary with `ReleaseSafe` optimization instead of the default `Debug` mode.
 The script stores Zig global and local caches in `build/zig-cache` and
 `build/zig-local-cache`, respectively. The elevated Windows ACL test in
 `module_guard.zig` runs automatically when the shell is elevated (as in
 `tools/ci/Test-Candidate.ps1`) and returns early on non-elevated shells.
+`Test-NativeLibrary.py` requires
+`build/backend-relocation-20261022/asio/NSP.AsioOutput.dll` (built by
+`modules/audio-backends/Build.ps1`) and runs inside the elevated install-layout
+stage when `tools/ci/Test-Candidate.ps1` is elevated. `Test-WebHostUser.ps1`
+runs both `Test-WebHost.py` and `Test-PlaybackMigration.py` under a non-elevated
+user token (run `Test-PlaybackMigration.py` standalone from a non-elevated
+shell).
 
 Node contract tests (cross-platform with Node 22):
 

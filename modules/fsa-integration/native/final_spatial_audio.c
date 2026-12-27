@@ -100,6 +100,48 @@ static void log_line(const wchar_t *message,HRESULT hr);
 #include "films_tv.h"
 static LONG capture_profile_state,capture_profile_busy;
 static HANDLE capture_profile_process;
+static FSA_CaptureStatus capture_profile_last_status;
+static LONG profile_reset_requested,profile_degraded;
+static int capture_profile_data_path(const wchar_t *name,wchar_t out[MAX_PATH]) {
+    wchar_t local[MAX_PATH]={0};
+    out[0]=0;
+    if(!name || !name[0] || !GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return 0;
+    int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\%ls",local,name);
+    return written>0 && written<MAX_PATH;
+}
+static void format_capture_failure_message(FSA_Language lang,const FSA_CaptureStatus *st,wchar_t *out,size_t capacity) {
+    if(!out || capacity==0)return;
+    FSA_Text reason_id=(st && st->valid)?fsa_cp_reason_text_id(st->reason):TXT_CAPTURE_LAYOUT_FAILED;
+    const wchar_t *headline=fsa_text(lang,reason_id);
+    int used=swprintf(out,capacity,L"%ls",headline);
+    if(used<0 || (size_t)used>=capacity){out[capacity-1]=0;return;}
+    size_t pos=(size_t)used;
+    if(st && st->valid && st->has_elapsed_ms && pos+48<capacity) {
+        if(st->elapsed_ms>=1000) {
+            unsigned long long secs=st->elapsed_ms/1000;
+            unsigned long long tenths=(st->elapsed_ms%1000)/100;
+            used=swprintf(out+pos,capacity-pos,lang==FSA_ZH?L"\n\n%ls\uff1a%llu.%llu \u79d2":L"\n\n%ls: %llu.%llu s",
+                          fsa_text(lang,TXT_CAPTURE_LAYOUT_ELAPSED),secs,tenths);
+        } else {
+            used=swprintf(out+pos,capacity-pos,lang==FSA_ZH?L"\n\n%ls\uff1a%llu \u6beb\u79d2":L"\n\n%ls: %llu ms",
+                          fsa_text(lang,TXT_CAPTURE_LAYOUT_ELAPSED),(unsigned long long)st->elapsed_ms);
+        }
+        if(used>0 && pos+(size_t)used<capacity)pos+=(size_t)used;
+    }
+    if(st && st->valid && st->detail[0] && pos+32<capacity) {
+        wchar_t snippet[384];
+        size_t len=wcslen(st->detail);
+        if(len>=sizeof(snippet)/sizeof(snippet[0])) {
+            wcsncpy(snippet,st->detail,sizeof(snippet)/sizeof(snippet[0])-4);
+            wcscpy(snippet+sizeof(snippet)/sizeof(snippet[0])-4,L"...");
+        } else {
+            wcscpy(snippet,st->detail);
+        }
+        used=swprintf(out+pos,capacity-pos,lang==FSA_ZH?L"\n\n%ls\uff1a\n%ls":L"\n\n%ls:\n%ls",
+                      fsa_text(lang,TXT_CAPTURE_LAYOUT_DETAIL),snippet);
+        if(used<0 || pos+(size_t)used>=capacity)out[capacity-1]=0;
+    }
+}
 #define CAPTURE_PROFILE_TABLES 12
 /* Candidate tables for the menu. The product build puts the table beside the
  * scheduler (`<product>/profiles`) or under `build/nsp-product/profiles`; walk a
@@ -151,9 +193,11 @@ static void capture_profile_refresh_state(void) {
 static int capture_profile_pick(wchar_t *path,size_t capacity) {
     OPENFILENAMEW file={0};
     wchar_t selection[MAX_PATH]={0};
+    wchar_t filter[256]={0};
+    fsa_format_capture_filter(language,filter,sizeof(filter)/sizeof(*filter));
     file.lStructSize=sizeof(file);
     file.hwndOwner=window;
-    file.lpstrFilter=L"Capture profile (*.json)\0*.json\0PDB symbols (*.pdb)\0*.pdb\0All files (*.*)\0*.*\0";
+    file.lpstrFilter=filter;
     file.lpstrFile=selection;
     file.nMaxFile=MAX_PATH;
     file.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER;
@@ -305,6 +349,7 @@ static void request_exit(void) {
     InterlockedExchange(&nsp_next_mode,-1);
     InterlockedExchange(&nsp_requested,0);
     InterlockedExchange(&capture_requested,0);
+    InterlockedExchange(&profile_reset_requested,0);
     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
     InterlockedIncrement(&control_generation);
     publish(-1,UI(TXT_EXIT_STOPPING_NSP));
@@ -341,7 +386,13 @@ static unsigned exit_only_worker(void) {
 }
 static int profile_id(const wchar_t *value) {
     for(int i=0;i<MODE_COUNT;i++) if(!_wcsicmp(value,names[i])) return i;
-    if(InterlockedCompareExchange(&route_lock_index,0,0)>=0)for(int i=0;i<7;i++)if(!_wcsicmp(value,fsa_locked_nsp_label(i)))return MODE_NSP;
+    if(InterlockedCompareExchange(&route_lock_index,0,0)>=0) {
+        for(int i=0;i<7;i++) {
+            if(!_wcsicmp(value,fsa_locked_nsp_key(i)) ||
+               !_wcsicmp(value,fsa_locked_nsp_label(FSA_EN,i)) ||
+               !_wcsicmp(value,fsa_locked_nsp_label(FSA_ZH,i))) return MODE_NSP;
+        }
+    }
     if(!_wcsicmp(value,L"Atmos")) return MODE_ATMOS;
     if(!_wcsicmp(value,L"DTS-X")) return MODE_DTS;
     return -1;
@@ -557,11 +608,19 @@ static unsigned __stdcall worker(void *unused) {
     hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
     if(FAILED(hr))log_line(L"Spatial interface unavailable; PCM only",hr);
     int first=0;
-    if(!initialize_profiles(&first)) {InterlockedExchange(&nsp_starting,0);publish(-1,UI(TXT_INIT_FAILED));if(p)p->v->release(p);CoUninitialize();return exit_only_worker();}
-    int profiles_ready=1;
-    route_lock_load();check_capabilities(p);
+    int profiles_ready=initialize_profiles(&first);
+    if(!profiles_ready) {
+        InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&available_modes,0);
+        InterlockedExchange(&profile_degraded,1);
+        publish(-1,UI(TXT_INIT_FAILED));
+        if(!quiet_start)PostMessageW(window,WM_NOTICE,10,0);
+    } else {
+        InterlockedExchange(&profile_degraded,0);
+        route_lock_load();check_capabilities(p);
+        if(first && !(available_modes&24) && !quiet_start)PostMessageW(window,WM_NOTICE,1,0);
+    }
     capture_profile_refresh_state();
-    if(first && !(available_modes&24) && !quiet_start)PostMessageW(window,WM_NOTICE,1,0);
     AL_Snapshot baseline={0};SpatialSettings baseline_spatial={0};int have_baseline=0;
     ULONGLONG capability_due=GetTickCount64()+30000;
     Debounce d={-1,0}; int cached=-1,verified=-1; ULONGLONG audit=0,retry=0; int failed_target=-1;
@@ -589,22 +648,64 @@ static unsigned __stdcall worker(void *unused) {
             if(WaitForSingleObject(capture_profile_process,0)!=WAIT_TIMEOUT) {
                 GetExitCodeProcess(capture_profile_process,&result);
                 CloseHandle(capture_profile_process);capture_profile_process=NULL;
+                FSA_CaptureStatus parsed={0};
+                wchar_t status_path[MAX_PATH];
+                if(capture_profile_data_path(L"capture-profile-status.json",status_path))
+                    fsa_cp_read_status(status_path,&parsed);
+                AcquireSRWLockExclusive(&state_lock);
+                capture_profile_last_status=parsed;
+                ReleaseSRWLockExclusive(&state_lock);
                 InterlockedExchange(&capture_profile_busy,0);
                 capture_profile_refresh_state();
-                log_line(L"Capture layout update",result==0?S_OK:E_FAIL);
+                if(result!=0 && parsed.valid && parsed.reason[0]) {
+                    wchar_t msg[160];
+                    swprintf(msg,160,L"Capture layout update failed: reason=%ls elapsedMs=%llu",
+                             parsed.reason,(unsigned long long)parsed.elapsed_ms);
+                    log_line(msg,E_FAIL);
+                } else {
+                    log_line(L"Capture layout update",result==0?S_OK:E_FAIL);
+                }
                 if(!InterlockedCompareExchange(&exit_requested,0,0))PostMessageW(window,WM_NOTICE,result==0?6:7,0);
                 PostMessageW(window,WM_STATUS,0,0);
             }
         }
         if(InterlockedCompareExchange(&exit_requested,0,0)){
             if(InterlockedExchange(&edid_requested,0)){InterlockedExchange(&edid_busy,0);InterlockedAnd(&edid_menu_state,~(LONG)FSA_EDID_BUSY);}
+            InterlockedExchange(&profile_reset_requested,0);
             if(exit_ready()){
+                if(capture_profile_process){CloseHandle(capture_profile_process);capture_profile_process=NULL;}
                 if(p)p->v->release(p);CoUninitialize();
                 InterlockedExchange(&exit_verified,1);PostMessageW(window,WM_EXIT_READY,0,0);return 0;
             }
             WaitForMultipleObjects(2,events,FALSE,2000);continue;
         }
         if(InterlockedExchange(&reload_requested,0)) { load_rules(); d.pending=-1; }
+        if(InterlockedExchange(&profile_reset_requested,0)) {
+            if(!nsp_locked && !InterlockedCompareExchange(&edid_busy,0,0)) {
+                AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
+                have_baseline=0;cached=-1;verified=-1;d.pending=-1;failed_target=-1;audit=0;
+                if(reset_audio_profiles()) {
+                    profiles_ready=1;
+                    InterlockedExchange(&profile_degraded,0);
+                    route_lock_load();check_capabilities(p);
+                    capability_due=GetTickCount64()+30000;
+                    pipeline_first=1;pipeline_due=0;
+                    publish(-1,UI(TXT_PROFILE_RESET_OK));
+                    PostMessageW(window,WM_STATUS,0,0);
+                } else {
+                    profiles_ready=0;
+                    InterlockedExchange(&profile_degraded,1);
+                    InterlockedExchange(&available_modes,0);
+                    publish(-1,UI(TXT_INIT_FAILED));
+                    if(!InterlockedCompareExchange(&exit_requested,0,0))PostMessageW(window,WM_NOTICE,11,0);
+                    PostMessageW(window,WM_STATUS,0,0);
+                }
+            }
+        }
+        if(InterlockedCompareExchange(&profile_degraded,0,0)) {
+            WaitForMultipleObjects(2,events,FALSE,capture_profile_process?250:1000);
+            continue;
+        }
         /* Sync FSA snapshots before any idle-session hook/query/menu work.
            An active Merula session keeps its original endpoint until it stops. */
         if(!nsp_locked){
@@ -802,15 +903,25 @@ static unsigned __stdcall worker(void *unused) {
                              target>=0 && target==failed_target && retry>after?retry:0);
         if(nsp_configured() && delay>2000)delay=2000;
         if(delay>1000)delay=1000; /* FSA default-device synchronization cadence. */
+        if(capture_profile_process && delay>250)delay=250;
         if(WaitForMultipleObjects(2,events,FALSE,delay)==WAIT_OBJECT_0) break;
     }
+    if(capture_profile_process){CloseHandle(capture_profile_process);capture_profile_process=NULL;}
     if(p)p->v->release(p); CoUninitialize(); return 0;
 }
 static NOTIFYICONDATAW tray;
+static const wchar_t *mode_display_label(int mode) {
+    static const FSA_Text ids[MODE_COUNT]={
+        TXT_STEREO,TXT_51,TXT_71,TXT_ATMOS_HT,TXT_DTS_HT,TXT_SONIC,TXT_NSP,
+        TXT_ATMOS_HEADPHONES,TXT_ATMOS_SPEAKERS,TXT_DTS_HEADPHONES,TXT_DTS_ULTRA
+    };
+    return mode>=0 && mode<MODE_COUNT?UI(ids[mode]):UI(TXT_UNKNOWN);
+}
 static void update_tray(void) {
     AcquireSRWLockShared(&state_lock);
     int known=current>=0 && current<MODE_COUNT;
-    int starting=InterlockedCompareExchange(&nsp_starting,0,0)!=0 || !known;
+    int cp_busy=InterlockedCompareExchange(&capture_profile_busy,0,0)!=0;
+    int starting=InterlockedCompareExchange(&nsp_starting,0,0)!=0 || cp_busy || !known;
     ULONGLONG now=GetTickCount64();int frontend=pipeline_index();
     int source=frontend>=0?pipeline_modes[frontend]:MODE_NSP;
     if(starting || current!=MODE_NSP)success_spinning=0;
@@ -834,8 +945,9 @@ static void update_tray(void) {
     unsigned frame=(unsigned)((GetTickCount64()-spin_started)/FSA_SPIN_INTERVAL_MS%FSA_SPIN_FRAMES);
     tray.hIcon=starting?(starting_icons[frame]?starting_icons[frame]:mode_icons[MODE_STEREO]):
         success_spinning?success_icons[(now-success_started)/FSA_SUCCESS_INTERVAL_MS]:mode_icons[current==MODE_NSP?source:current];
-    const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(frontend):known?names[current]:UI(TXT_UNKNOWN);
-    swprintf(tray.szTip,128,L"Merula: %ls\n%ls - %ls\n%ls",label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),status,UI(TXT_TRAY_WEB_HINT));
+    const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(language,frontend):known?mode_display_label(current):UI(TXT_UNKNOWN);
+    const wchar_t *tip_status=cp_busy?UI(TXT_CAPTURE_LAYOUT_BUSY):status;
+    fsa_format_tray_tooltip(tray.szTip,sizeof(tray.szTip)/sizeof(*tray.szTip),label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),tip_status,UI(TXT_TRAY_WEB_HINT));
     ReleaseSRWLockShared(&state_lock); Shell_NotifyIconW(NIM_MODIFY,&tray);
 }
 static int startup_enabled(void) {
@@ -855,6 +967,151 @@ static void toggle_startup(void) {
 static void open_text(const wchar_t *path) {
     wchar_t argument[2*MAX_PATH];swprintf(argument,2*MAX_PATH,L"\"%ls\"",path);
     ShellExecuteW(window,L"open",L"notepad.exe",argument,NULL,SW_SHOWNORMAL);
+}
+typedef struct {
+    int choice;
+    int done;
+} RecoveryDialogState;
+static LRESULT CALLBACK recovery_dialog_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
+    RecoveryDialogState *st=(RecoveryDialogState*)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
+    if(msg==WM_NCCREATE) {
+        st=(RecoveryDialogState*)((CREATESTRUCTW*)l)->lpCreateParams;
+        SetWindowLongPtrW(hwnd,GWLP_USERDATA,(LONG_PTR)st);
+    }
+    if(msg==WM_COMMAND && st) {
+        WORD id=LOWORD(w);
+        if(id==101 || id==102 || id==IDCANCEL) {
+            st->choice=(id==101)?1:(id==102)?2:0;
+            st->done=1;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+    }
+    if(msg==WM_TIMER && w==1 && st) {
+        if(InterlockedCompareExchange(&exit_requested,0,0)) {
+            st->choice=0;
+            st->done=1;
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    if(msg==WM_CLOSE && st) {
+        st->choice=0;
+        st->done=1;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if(msg==WM_DESTROY && st) {
+        KillTimer(hwnd,1);
+        st->done=1;
+        return 0;
+    }
+    return DefWindowProcW(hwnd,msg,w,l);
+}
+static int show_recovery_dialog(HWND owner,const wchar_t *body,const wchar_t *primary_btn,
+                                const wchar_t *secondary_btn,const wchar_t *close_btn) {
+    if(InterlockedCompareExchange(&exit_requested,0,0))return 0;
+    HINSTANCE instance=(HINSTANCE)GetWindowLongPtrW(owner,GWLP_HINSTANCE);
+    if(!instance)instance=GetModuleHandleW(NULL);
+    WNDCLASSW wc={0};
+    wc.lpfnWndProc=recovery_dialog_proc;
+    wc.hInstance=instance;
+    wc.lpszClassName=L"MerulaRecoveryDialog";
+    wc.hCursor=LoadCursorW(NULL,MAKEINTRESOURCEW(32512));
+    wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);
+    wc.hIcon=app_icon;
+    RegisterClassW(&wc);
+    int dpi=(int)GetDpiForWindow(owner);
+    if(!dpi)dpi=96;
+    int margin=MulDiv(16,dpi,96);
+    int gap=MulDiv(8,dpi,96);
+    int client_w=MulDiv(460,dpi,96);
+    int btn_h=MulDiv(30,dpi,96);
+    HFONT font=CreateFontW(-MulDiv(13,dpi,96),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+    HDC dc=GetDC(NULL);
+    HGDIOBJ old_font=font?SelectObject(dc,font):NULL;
+    RECT text_rc={0,0,client_w-margin*2,0};
+    DrawTextW(dc,body,-1,&text_rc,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+    int max_text_h=MulDiv(300,dpi,96);
+    int text_h=text_rc.bottom-text_rc.top+MulDiv(8,dpi,96);
+    if(text_h<MulDiv(48,dpi,96))text_h=MulDiv(48,dpi,96);
+    if(text_h>max_text_h)text_h=max_text_h;
+    int w1=0,w2=0,w3=0;
+    const wchar_t *labels[3]={primary_btn,secondary_btn,close_btn};
+    int widths[3]={0,0,0};
+    for(int i=0;i<3;i++) {
+        if(!labels[i] || !labels[i][0])continue;
+        SIZE sz={0};
+        GetTextExtentPoint32W(dc,labels[i],(int)wcslen(labels[i]),&sz);
+        int w=sz.cx+MulDiv(28,dpi,96);
+        if(w<MulDiv(92,dpi,96))w=MulDiv(92,dpi,96);
+        widths[i]=w;
+    }
+    w1=widths[0];w2=widths[1];w3=widths[2];
+    if(old_font)SelectObject(dc,old_font);
+    ReleaseDC(NULL,dc);
+    int total_btn_w=w1+w2+w3+gap*2;
+    if(total_btn_w+margin*2>client_w)client_w=total_btn_w+margin*2;
+    int client_h=margin+text_h+margin+btn_h+margin;
+    RECT win_rc={0,0,client_w,client_h};
+    DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU;
+    AdjustWindowRectEx(&win_rc,style,FALSE,WS_EX_DLGMODALFRAME|WS_EX_TOPMOST);
+    int win_w=win_rc.right-win_rc.left;
+    int win_h=win_rc.bottom-win_rc.top;
+    POINT pt={0,0};GetCursorPos(&pt);
+    MONITORINFO mi={.cbSize=sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi);
+    int x=mi.rcWork.left+(mi.rcWork.right-mi.rcWork.left-win_w)/2;
+    int y=mi.rcWork.top+(mi.rcWork.bottom-mi.rcWork.top-win_h)/2;
+    RecoveryDialogState st={0,0};
+    HWND dlg=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_TOPMOST,wc.lpszClassName,L"Merula",style,
+                             x,y,win_w,win_h,owner,NULL,instance,&st);
+    if(!dlg){if(font)DeleteObject(font);return 0;}
+    if(app_icon_small)SendMessageW(dlg,WM_SETICON,ICON_SMALL,(LPARAM)app_icon_small);
+    HWND lbl=CreateWindowExW(0,L"STATIC",body,WS_CHILD|WS_VISIBLE|SS_LEFT|SS_NOPREFIX,
+                             margin,margin,client_w-margin*2,text_h,dlg,NULL,instance,NULL);
+    int btn_y=margin+text_h+margin;
+    int rx=client_w-margin;
+    HWND b3=NULL,b2=NULL,b1=NULL;
+    if(w3) {
+        rx-=w3;
+        b3=CreateWindowExW(0,L"BUTTON",close_btn,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,
+                           rx,btn_y,w3,btn_h,dlg,(HMENU)(INT_PTR)IDCANCEL,instance,NULL);
+        rx-=gap;
+    }
+    if(w2) {
+        rx-=w2;
+        b2=CreateWindowExW(0,L"BUTTON",secondary_btn,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,
+                           rx,btn_y,w2,btn_h,dlg,(HMENU)(INT_PTR)102,instance,NULL);
+        rx-=gap;
+    }
+    if(w1) {
+        rx-=w1;
+        b1=CreateWindowExW(0,L"BUTTON",primary_btn,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON,
+                           rx,btn_y,w1,btn_h,dlg,(HMENU)(INT_PTR)101,instance,NULL);
+    }
+    if(font) {
+        if(lbl)SendMessageW(lbl,WM_SETFONT,(WPARAM)font,FALSE);
+        if(b1)SendMessageW(b1,WM_SETFONT,(WPARAM)font,FALSE);
+        if(b2)SendMessageW(b2,WM_SETFONT,(WPARAM)font,FALSE);
+        if(b3)SendMessageW(b3,WM_SETFONT,(WPARAM)font,FALSE);
+    }
+    SetTimer(dlg,1,200,NULL);
+    ShowWindow(dlg,SW_SHOWNORMAL);
+    SetForegroundWindow(dlg);
+    if(b1)SetFocus(b1);
+    MSG msg;
+    while(!st.done) {
+        if(InterlockedCompareExchange(&exit_requested,0,0)){DestroyWindow(dlg);break;}
+        int r=GetMessageW(&msg,NULL,0,0);
+        if(r<=0){if(!r)PostQuitMessage((int)msg.wParam);break;}
+        if(IsWindow(dlg) && IsDialogMessageW(dlg,&msg))continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if(IsWindow(dlg))DestroyWindow(dlg);
+    if(font)DeleteObject(font);
+    return st.choice;
 }
 static void request_manual_mode(int target) {
     if(InterlockedCompareExchange(&edid_busy,0,0))return;
@@ -947,7 +1204,13 @@ static void menu(void) {
         wchar_t file[MAX_PATH]={0};
         if(command==FSA_CMD_CAPTURE_IMPORT && !capture_profile_pick(file,MAX_PATH))return;
         if(!capture_profile_launch(command==FSA_CMD_CAPTURE_IMPORT?file:NULL))log_line(L"Capture layout action unavailable",E_FAIL);
-        else PostMessageW(window,WM_STATUS,0,0);
+        else {update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
+        return;
+    }
+    if(command==FSA_CMD_RESET_PROFILES){
+        if(InterlockedCompareExchange(&nsp_ui_locked,0,0) || InterlockedCompareExchange(&edid_busy,0,0) || InterlockedCompareExchange(&exit_requested,0,0))return;
+        InterlockedExchange(&profile_reset_requested,1);
+        SetEvent(wake);
         return;
     }
     if(command==209){
@@ -985,7 +1248,38 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_TRAY && (l==WM_RBUTTONUP || l==WM_LBUTTONUP)) {menu();return 0;}
     if(msg==WM_NOTICE) {
         if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Merula",MB_OK|MB_ICONWARNING);return 0;}
-        if(w==6 || w==7){MessageBoxW(hwnd,w==6?UI(TXT_CAPTURE_LAYOUT_UPDATED):UI(TXT_CAPTURE_LAYOUT_FAILED),L"Merula",MB_OK|(w==6?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
+        if(w==6){MessageBoxW(hwnd,UI(TXT_CAPTURE_LAYOUT_UPDATED),L"Merula",MB_OK|MB_ICONINFORMATION);return 0;}
+        if(w==7){
+            FSA_CaptureStatus st;
+            AcquireSRWLockShared(&state_lock);st=capture_profile_last_status;ReleaseSRWLockShared(&state_lock);
+            wchar_t body[1536];
+            format_capture_failure_message(language,&st,body,sizeof(body)/sizeof(body[0]));
+            int choice=show_recovery_dialog(hwnd,body,UI(TXT_CAPTURE_LAYOUT_IMPORT),UI(TXT_CAPTURE_LAYOUT_OPEN_LOG),UI(TXT_CLOSE));
+            if(choice==1 && !InterlockedCompareExchange(&exit_requested,0,0) &&
+               !InterlockedCompareExchange(&nsp_ui_locked,0,0) && !InterlockedCompareExchange(&capture_profile_busy,0,0)) {
+                wchar_t file[MAX_PATH]={0};
+                if(capture_profile_pick(file,MAX_PATH)) {
+                    if(capture_profile_launch(file)){update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
+                    else log_line(L"Capture layout action unavailable",E_FAIL);
+                }
+            } else if(choice==2) {
+                wchar_t refresh_log[MAX_PATH];
+                if(capture_profile_data_path(L"capture-profile-refresh.log",refresh_log))open_text(refresh_log);
+            }
+            return 0;
+        }
+        if(w==10){
+            int choice=show_recovery_dialog(hwnd,UI(TXT_PROFILE_INIT_RECOVERY),UI(TXT_RESET_PROFILES),UI(TXT_LOG),UI(TXT_CLOSE));
+            if(choice==1 && !InterlockedCompareExchange(&exit_requested,0,0) &&
+               !InterlockedCompareExchange(&nsp_ui_locked,0,0) && !InterlockedCompareExchange(&edid_busy,0,0)) {
+                InterlockedExchange(&profile_reset_requested,1);
+                SetEvent(wake);
+            } else if(choice==2) {
+                open_text(logpath);
+            }
+            return 0;
+        }
+        if(w==11){MessageBoxW(hwnd,UI(TXT_PROFILE_RESET_FAILED),L"Merula",MB_OK|MB_ICONWARNING);return 0;}
         if(w==4 || w==5){MessageBoxW(hwnd,UI(w==4?TXT_EDID_VERIFIED_NOTICE:TXT_EDID_FAILED_NOTICE),L"Merula",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
         const wchar_t *message=w==1?UI(TXT_NO_SPATIAL):
             w==2?UI(TXT_CAPTURE_OK):UI(TXT_CAPTURE_FAILED);

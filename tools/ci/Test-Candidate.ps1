@@ -51,9 +51,9 @@ try {
  if (Test-ShouldRun 'Core') {
   # Run full Croksor unit + integration tests once with aoip-output under
   # [profile.test] (opt-level=3, debug-assertions, overflow-checks), plus a
-  # focused default-feature --lib --no-run build check so default-feature
-  # compilation and #[cfg(test)] code remain guarded without repeating all
-  # integration tests.
+  # focused default-feature --lib --no-run build check in an isolated target
+  # directory so default-feature compilation and #[cfg(test)] code remain
+  # guarded without rebuilding build/ci-test/croksor or repeating integration tests.
   $croksorTestArgs = @(
    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
    '--config', "$root/tools/aoip/cargo-official-index.toml",
@@ -71,12 +71,17 @@ try {
    '--lib', '--no-run', '--locked', '--offline',
    '--target', 'x86_64-pc-windows-gnullvm',
    '--manifest-path', 'modules/croksor/Cargo.toml',
-   '--target-dir', (Join-Path $root 'build/ci-test/croksor')
+   '--target-dir', (Join-Path $root 'build/ci-test/croksor-default')
   )
   & $cargoBin @croksorDefaultCheckArgs
   if($LASTEXITCODE){throw 'Croksor default-feature Rust library build check failed'}
   & $Python tools/ci/Check-BinauralStack.py --dll (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --llvm-bin $llvmPath
   if($LASTEXITCODE){throw 'Compiled binaural render chain stack check failed'}
+  $asioRuntimeDir = Join-Path $root 'build/backend-relocation-20261022/asio'
+  $asioModuleDll = Join-Path $asioRuntimeDir 'NSP.AsioOutput.dll'
+  if (-not (Test-Path -LiteralPath $asioModuleDll -PathType Leaf)) {
+   throw "Expected built ASIO module: $asioModuleDll (run modules/audio-backends/Build.ps1 first)"
+  }
   $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
   $principal=[Security.Principal.WindowsPrincipal]::new($identity)
   if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -90,6 +95,7 @@ try {
     & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -Action {
      param($stageRoot)
      $stagedSchedulerExe = Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
+     $stagedProbeExe = Join-Path $stageRoot 'build/nsp-product/native_library_probe.exe'
      $zigBuildArgs = @('-TargetDirectory', (Join-Path $stageRoot 'build/nsp-product'))
      if ($ReuseBuiltScheduler) {
       if (-not (Test-Path -LiteralPath $stagedSchedulerExe -PathType Leaf)) {
@@ -111,6 +117,8 @@ try {
      $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $stageRoot 'build/nsp-product/runtime/release/nsp_croksor.dll'
      & $Python (Join-Path $root 'modules/zig-scheduler/Test-Scheduler.py')
      if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
+     & $Python (Join-Path $root 'modules/zig-scheduler/Test-NativeLibrary.py') --probe $stagedProbeExe --module $asioModuleDll --runtime-dir $asioRuntimeDir --work-dir (Join-Path $stageRoot 'build') --report (Join-Path $root 'build/ci-logs/native-library.json')
+     if($LASTEXITCODE){throw 'Native library loader contracts failed'}
     }
    } finally {
     $env:NSP_SCHEDULER_TEST_ROOT=$savedTestRoot
@@ -121,6 +129,7 @@ try {
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
   } else {
    $schedulerExe = Join-Path $root 'build/nsp-product/merula-scheduler.exe'
+   $probeExe = Join-Path $root 'build/nsp-product/native_library_probe.exe'
    $zigBuildArgs = @('-TargetDirectory', 'build/nsp-product')
    if ($ReuseBuiltScheduler) {
     if (-not (Test-Path -LiteralPath $schedulerExe -PathType Leaf)) {
@@ -134,6 +143,8 @@ try {
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
    & $Python modules/zig-scheduler/Test-Scheduler.py
    if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
+   & $Python modules/zig-scheduler/Test-NativeLibrary.py --probe $probeExe --module $asioModuleDll --runtime-dir $asioRuntimeDir --report (Join-Path $root 'build/ci-logs/native-library.json')
+   if($LASTEXITCODE){throw 'Native library loader contracts failed'}
   }
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/ci/Test-WebHostUser.ps1 -Python $Python -HostExecutable $env:NSP_SCHEDULER_TEST_EXE
   if($LASTEXITCODE){throw 'Web host contracts failed'}

@@ -6,6 +6,7 @@ const config_file = @import("config_file.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const http_request = @import("http_request.zig");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
 const a = u.a;
 const c = u.c;
@@ -84,12 +85,22 @@ test "staticFile allows query options and rejects double-slash and traversal pat
     const index_path = try u.join(&.{ root, "build/nsp-product/web/index.html" });
     defer a.free(index_path);
     try u.write(index_path, "<!doctype html><title>Merula</title>");
+    const license_path = try u.join(&.{ root, "LICENSE" });
+    defer a.free(license_path);
+    try u.write(license_path, "GNU GPL v3\n");
     const ok = try staticFile(root, "/?navigation=off");
     defer a.free(ok.body);
     try std.testing.expectEqualStrings("<!doctype html><title>Merula</title>", ok.body);
+    const notice = try staticFile(root, "/notices/LICENSE");
+    defer a.free(notice.body);
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", notice.mime);
+    try std.testing.expectEqualStrings("GNU GPL v3\n", notice.body);
     try std.testing.expectError(error.InvalidPath, staticFile(root, ""));
     try std.testing.expectError(error.InvalidPath, staticFile(root, "//index.html"));
     try std.testing.expectError(error.InvalidPath, staticFile(root, "/../fsa.ini?navigation=off"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/notices/README.md"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/notices/../fsa.ini"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/notices/sub/LICENSE"));
 }
 
 test "hot output control writes only route intent and preserves capture session" {
@@ -854,9 +865,44 @@ pub const Controller = struct {
     test_signal_status_loads: u64 = 0,
     mutex: std.Thread.Mutex = .{},
     telemetry_live: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    hook_proof_generation: u64 = 1,
+    hook_proof_observation: HookObservation = .{},
+    hook_proof_observed_ms: u64 = 0,
+    hook_proof_observed_generation: u64 = 0,
+    hook_proof_observed_state: []const u8 = "",
+    hook_proof_valid: bool = false,
+    hook_proof_probe_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    hook_proof_wake_mutex: std.Thread.Mutex = .{},
+    hook_proof_wake_cond: std.Thread.Condition = .{},
+    hook_proof_commit_cond: std.Thread.Condition = .{},
+    hook_proof_wake_seq: u64 = 0,
+    hook_proof_latest_generation: u64 = 1,
+    hook_proof_completed_generation: u64 = 0,
+    hook_proof_observer: *const fn (HookProofInput, ?*anyopaque) HookObservation = defaultObserveStatusProof,
+    hook_proof_observer_ctx: ?*anyopaque = null,
     const TelemetryTarget = struct {
         running: bool,
         port: u16,
+    };
+    pub const HookProofInput = struct {
+        generation: u64,
+        state: []const u8,
+        root: []const u8,
+        home: []const u8,
+        has_session: bool,
+        observer: *const fn (HookProofInput, ?*anyopaque) HookObservation = defaultObserveStatusProof,
+        observer_ctx: ?*anyopaque = null,
+    };
+    const HookProofSnapshot = union(enum) {
+        idle: u64,
+        active: struct {
+            input: HookProofInput,
+            wake_seq: u64,
+        },
+    };
+    const CommandResult = union(enum) {
+        immediate: []u8,
+        status_after_proof: ?u64,
     };
     const CommandOutcome = struct {
         body: []u8,
@@ -886,6 +932,122 @@ pub const Controller = struct {
         } else {
             self.telemetry_live.store(false, .release);
         }
+    }
+    fn hasDiskSessionLocked(self: *const Controller) bool {
+        const session_path = u.join(&.{ self.home, "session.json" }) catch return true;
+        defer a.free(session_path);
+        return u.exists(session_path);
+    }
+    fn isIdleFastPathLocked(self: *const Controller) bool {
+        if (self.session != null) return false;
+        if (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped")) return false;
+        return !self.hasDiskSessionLocked();
+    }
+    fn wakeHookProofProbe(self: *Controller) void {
+        self.hook_proof_wake_mutex.lock();
+        self.hook_proof_wake_seq +%= 1;
+        self.hook_proof_wake_cond.broadcast();
+        self.hook_proof_commit_cond.broadcast();
+        self.hook_proof_wake_mutex.unlock();
+    }
+    fn bumpHookProofGenerationLocked(self: *Controller) void {
+        self.hook_proof_generation +%= 1;
+        self.hook_proof_valid = false;
+        self.hook_proof_wake_mutex.lock();
+        self.hook_proof_latest_generation = self.hook_proof_generation;
+        self.hook_proof_wake_seq +%= 1;
+        self.hook_proof_wake_cond.broadcast();
+        self.hook_proof_commit_cond.broadcast();
+        self.hook_proof_wake_mutex.unlock();
+    }
+    fn waitHookProofWake(self: *Controller, seen_seq: u64, timeout_ms: u64, stop_flag: *const std.atomic.Value(bool)) void {
+        self.hook_proof_wake_mutex.lock();
+        defer self.hook_proof_wake_mutex.unlock();
+        if (stop_flag.load(.acquire) or self.hook_proof_wake_seq != seen_seq) return;
+        self.hook_proof_wake_cond.timedWait(&self.hook_proof_wake_mutex, timeout_ms * std.time.ns_per_ms) catch {};
+    }
+    fn snapshotHookProof(self: *Controller) HookProofSnapshot {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const is_idle = self.isIdleFastPathLocked();
+        self.hook_proof_wake_mutex.lock();
+        const wake_seq = self.hook_proof_wake_seq;
+        if (is_idle and self.hook_proof_generation > self.hook_proof_completed_generation) {
+            self.hook_proof_completed_generation = self.hook_proof_generation;
+            self.hook_proof_commit_cond.broadcast();
+        }
+        self.hook_proof_wake_mutex.unlock();
+        if (is_idle) return .{ .idle = wake_seq };
+        return .{ .active = .{
+            .input = .{
+                .generation = self.hook_proof_generation,
+                .state = self.state,
+                .root = self.root,
+                .home = self.home,
+                .has_session = self.session != null,
+                .observer = self.hook_proof_observer,
+                .observer_ctx = self.hook_proof_observer_ctx,
+            },
+            .wake_seq = wake_seq,
+        } };
+    }
+    fn commitHookProof(self: *Controller, generation: u64, state: []const u8, observed: HookObservation, observed_ms: u64) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (generation != self.hook_proof_generation or !std.mem.eql(u8, state, self.state)) return;
+        self.hook_proof_observation = observed;
+        self.hook_proof_observed_ms = observed_ms;
+        self.hook_proof_observed_generation = generation;
+        self.hook_proof_observed_state = state;
+        self.hook_proof_valid = true;
+        self.hook_proof_wake_mutex.lock();
+        if (generation > self.hook_proof_completed_generation) {
+            self.hook_proof_completed_generation = generation;
+        }
+        self.hook_proof_commit_cond.broadcast();
+        self.hook_proof_wake_mutex.unlock();
+    }
+    fn probeHookProofOnce(self: *Controller) void {
+        switch (self.snapshotHookProof()) {
+            .idle => return,
+            .active => |active| {
+                const now = c.GetTickCount64();
+                const observed = active.input.observer(active.input, active.input.observer_ctx);
+                self.commitHookProof(active.input.generation, active.input.state, observed, now);
+            },
+        }
+    }
+    fn syncHookProofOffLock(self: *Controller, target_gen: u64, timeout_ms: u64) void {
+        if (!self.hook_proof_probe_active.load(.acquire)) {
+            self.probeHookProofOnce();
+            return;
+        }
+        const deadline = c.GetTickCount64() + timeout_ms;
+        self.hook_proof_wake_mutex.lock();
+        defer self.hook_proof_wake_mutex.unlock();
+        while (self.hook_proof_probe_active.load(.acquire) and
+            self.hook_proof_completed_generation < target_gen and
+            self.hook_proof_latest_generation == target_gen)
+        {
+            const now = c.GetTickCount64();
+            if (now >= deadline) break;
+            const remaining = deadline - now;
+            self.hook_proof_commit_cond.timedWait(&self.hook_proof_wake_mutex, remaining * std.time.ns_per_ms) catch break;
+        }
+    }
+    fn cachedHookObservationLocked(self: *const Controller, now_ms: u64) HookObservation {
+        if (self.isIdleFastPathLocked()) {
+            return .{ .verified = true, .code = 10 };
+        }
+        if (self.hook_proof_valid and
+            self.hook_proof_observed_generation == self.hook_proof_generation and
+            std.mem.eql(u8, self.hook_proof_observed_state, self.state) and
+            now_ms >= self.hook_proof_observed_ms and
+            (now_ms - self.hook_proof_observed_ms) <= hook_proof_max_age_ms)
+        {
+            return self.hook_proof_observation;
+        }
+        return .{};
     }
     pub fn shouldExit(self: *Controller) bool {
         self.mutex.lock();
@@ -1085,6 +1247,7 @@ pub const Controller = struct {
                 self.state = if (clean) "stopped" else "faulted";
                 self.err = if (clean) null else "Session ended without confirmed clean stop and restore";
                 self.telemetry_live.store(false, .release);
+                self.bumpHookProofGenerationLocked();
                 try self.save();
             } else if (std.mem.eql(u8, self.state, "starting")) {
                 const event = self.ready_event orelse return error.ReadyEventMissing;
@@ -1092,12 +1255,14 @@ pub const Controller = struct {
                 if (wait == c.WAIT_FAILED) return error.ReadyEventWait;
                 if (wait == c.WAIT_OBJECT_0) {
                     self.state = "running";
+                    self.bumpHookProofGenerationLocked();
                     try self.save();
                 }
             } else if (std.mem.eql(u8, self.state, "stopping") and c.GetTickCount64() > self.deadline) {
                 self.state = "faulted";
                 self.err = "Stop timed out; resources retained";
                 self.telemetry_live.store(false, .release);
+                self.bumpHookProofGenerationLocked();
                 try self.save();
             }
         }
@@ -1281,11 +1446,11 @@ pub const Controller = struct {
         defer report.deinit();
         return u.yes(u.field(report.value, "restored")) and u.yes(u.field(report.value, "hookCompleted"));
     }
-    fn observeStatusProof(self: *Controller) HookObservation {
-        const session_path = u.join(&.{ self.home, "session.json" }) catch return .{};
+    fn defaultObserveStatusProof(input: HookProofInput, _: ?*anyopaque) HookObservation {
+        const session_path = u.join(&.{ input.home, "session.json" }) catch return .{};
         defer a.free(session_path);
         if (!u.exists(session_path)) {
-            if (self.session == null and (std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped"))) {
+            if (!input.has_session and (std.mem.eql(u8, input.state, "idle") or std.mem.eql(u8, input.state, "stopped"))) {
                 return .{ .verified = true, .code = 10 };
             }
             return .{};
@@ -1296,8 +1461,8 @@ pub const Controller = struct {
         const marker_path = u.join(&.{ output, "observed/hook-session.json" }) catch return .{};
         defer a.free(marker_path);
         if (!u.exists(marker_path)) {
-            if (std.mem.eql(u8, self.state, "starting") or std.mem.eql(u8, self.state, "stopping")) return .{ .verified = true, .code = 11 };
-            if (std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped")) return .{ .verified = true, .code = 10 };
+            if (std.mem.eql(u8, input.state, "starting") or std.mem.eql(u8, input.state, "stopping")) return .{ .verified = true, .code = 11 };
+            if (std.mem.eql(u8, input.state, "idle") or std.mem.eql(u8, input.state, "stopped")) return .{ .verified = true, .code = 10 };
             return .{};
         }
         var marker = u.load(marker_path) catch return .{};
@@ -1312,7 +1477,7 @@ pub const Controller = struct {
             hook_off = true;
         } else {
             u.debugPrivilege() catch return .{};
-            var hook = n.Hook.init(self.root, self.home, pid, 0, created, false) catch return .{};
+            var hook = n.Hook.init(input.root, input.home, pid, 0, created, false) catch return .{};
             defer {
                 u.remove(hook.path);
                 a.free(hook.path);
@@ -1324,7 +1489,7 @@ pub const Controller = struct {
             hook_off = hook_state == 2 and u.yes(u.field(actual.value, "hookBytesRestored"));
         }
         const teardown_complete = if (hook_off) teardownCompleteForStatus(session.value, output) else false;
-        return evaluateObservedStatus(self.state, hook_enabled, hook_off, teardown_complete);
+        return evaluateObservedStatus(input.state, hook_enabled, hook_off, teardown_complete);
     }
     pub fn status(self: *Controller) ![]u8 {
         self.mutex.lock();
@@ -1335,33 +1500,62 @@ pub const Controller = struct {
         try self.tickLocked();
         const running = std.mem.eql(u8, self.state, "running");
         if (!running) self.telemetry_live.store(false, .release);
-        const observed = self.observeStatusProof();
+        const observed = self.cachedHookObservationLocked(c.GetTickCount64());
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
         return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .@"error" = self.err, .session = self.session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.commandLocked(action, value);
+        var locked = true;
+        defer if (locked) self.mutex.unlock();
+        const result = try self.commandLocked(action, value);
+        switch (result) {
+            .immediate => |body| return body,
+            .status_after_proof => |maybe_gen| {
+                if (maybe_gen) |target_gen| {
+                    self.mutex.unlock();
+                    locked = false;
+                    self.syncHookProofOffLock(target_gen, hook_proof_transition_wait_ms);
+                    self.mutex.lock();
+                    locked = true;
+                }
+                return self.statusLocked();
+            },
+        }
     }
     pub fn executeRequest(self: *Controller, action: []const u8, value: u.Value) !CommandOutcome {
         self.mutex.lock();
-        defer self.mutex.unlock();
+        var locked = true;
+        defer if (locked) self.mutex.unlock();
         const exiting = std.mem.eql(u8, action, "exit");
         const result = try self.commandLocked(if (exiting) "stop-session" else action, value);
         if (exiting) self.exitRequested = true;
+        const body = switch (result) {
+            .immediate => |immediate_body| immediate_body,
+            .status_after_proof => |maybe_gen| blk: {
+                if (maybe_gen) |target_gen| {
+                    self.mutex.unlock();
+                    locked = false;
+                    self.syncHookProofOffLock(target_gen, hook_proof_transition_wait_ms);
+                    self.mutex.lock();
+                    locked = true;
+                }
+                break :blk try self.statusLocked();
+            },
+        };
         const clean = std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped");
         return .{
-            .body = result,
+            .body = body,
             .status_code = if (exiting and !clean) 409 else 200,
             .should_exit = exiting and clean,
         };
     }
-    fn commandLocked(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
+    fn commandLocked(self: *Controller, action: []const u8, value: u.Value) !CommandResult {
         try self.tickLocked();
-        if (std.mem.eql(u8, action, "status")) return self.statusLocked();
-        if (std.mem.eql(u8, action, "test-signal-status")) return self.testSignalStatusJson();
+        if (std.mem.eql(u8, action, "status")) return .{ .immediate = try self.statusLocked() };
+        if (std.mem.eql(u8, action, "test-signal-status")) return .{ .immediate = try self.testSignalStatusJson() };
         if (value != .object) return error.ObjectRequired;
+        var sync_proof_generation: ?u64 = null;
         if (std.mem.eql(u8, action, "start-session")) {
             const owner = std.math.cast(u32, try u.number(u.field(value, "ownerPid"))) orelse return error.InvalidOwnerPid;
             if (owner == 0) return error.OwnerRequired;
@@ -1403,7 +1597,7 @@ pub const Controller = struct {
                 const requested = try u.json(playback);
                 defer a.free(requested);
                 if (!std.mem.eql(u8, prior, requested)) return error.ActivePlaybackConfiguration;
-                return self.statusLocked();
+                return .{ .immediate = try self.statusLocked() };
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
             var nonce: [16]u8 = undefined;
@@ -1420,10 +1614,12 @@ pub const Controller = struct {
             playback_owner = null;
             self.clearPendingReloads();
             self.session.?.config.spatialFormat = try a.dupe(u8, frontend);
+            self.bumpHookProofGenerationLocked();
             try self.save(); // Durable intent precedes endpoint and Hook effects.
             errdefer {
                 self.state = "faulted";
                 self.err = "Launch failed; inspect session logs";
+                self.bumpHookProofGenerationLocked();
                 self.save() catch {};
             }
             const ready_name = try u.fmt("Local\\Merula.Ready.{s}", .{ident});
@@ -1464,6 +1660,8 @@ pub const Controller = struct {
             ready_event = null;
             self.session.?.orchestratorPid = self.process.?.pid;
             try self.save();
+            self.bumpHookProofGenerationLocked();
+            sync_proof_generation = self.hook_proof_generation;
         } else if (std.mem.eql(u8, action, "select-output")) {
             const session = self.session orelse return error.NoOwnedSession;
             if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
@@ -1615,7 +1813,7 @@ pub const Controller = struct {
             self.test_signal_level_dbfs = level;
             self.test_signal_expires_at_ms = c.GetTickCount64() + op.test_signal_default_lease_seconds * 1000;
             self.test_signal_error = null;
-            return self.testSignalStatusJson();
+            return .{ .immediate = try self.testSignalStatusJson() };
         } else if (std.mem.eql(u8, action, "test-signal-stop")) {
             if (self.session) |session| {
                 if (std.mem.eql(u8, self.state, "running")) {
@@ -1629,16 +1827,16 @@ pub const Controller = struct {
                     self.test_signal_pending_stop_revision = target.revision;
                     self.test_signal_error = null;
                     self.syncTestSignalStatus();
-                    return self.testSignalStatusJson();
+                    return .{ .immediate = try self.testSignalStatusJson() };
                 }
             }
             self.test_signal_active = false;
             self.test_signal_pending_stop_revision = null;
             self.test_signal_expires_at_ms = 0;
             self.test_signal_error = null;
-            return self.testSignalStatusJson();
+            return .{ .immediate = try self.testSignalStatusJson() };
         } else if (std.mem.eql(u8, action, "test-signal-status")) {
-            return self.testSignalStatusJson();
+            return .{ .immediate = try self.testSignalStatusJson() };
         } else if (std.mem.eql(u8, action, "stop-session")) {
             // Additive guarded stop for clients. Existing FSA requests retain
             // their original contract; clients must provide both owner and id.
@@ -1655,6 +1853,8 @@ pub const Controller = struct {
                     self.state = "stopping";
                     self.deadline = c.GetTickCount64() + 45000;
                     self.telemetry_live.store(false, .release);
+                    self.bumpHookProofGenerationLocked();
+                    sync_proof_generation = self.hook_proof_generation;
                     try self.save();
                 }
             } else if (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped")) return error.OwnershipUnknown;
@@ -1681,6 +1881,8 @@ pub const Controller = struct {
                 }
                 return err;
             };
+            self.bumpHookProofGenerationLocked();
+            sync_proof_generation = self.hook_proof_generation;
         } else if (std.mem.eql(u8, action, "configure")) {
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.SessionActive;
             var candidate = self.config;
@@ -1706,12 +1908,15 @@ pub const Controller = struct {
             try u.writeJson(path, candidate);
             self.config = candidate;
         } else return error.UnsupportedCommand;
-        return self.statusLocked();
+        return .{ .status_after_proof = sync_proof_generation };
     }
 };
 const backend_worker_threads: u32 = 8;
 const backend_max_active_connections: usize = 32;
 const telemetry_probe_interval_ms: u64 = 500;
+const hook_proof_active_interval_ms: u64 = 1000;
+const hook_proof_max_age_ms: u64 = 5000;
+const hook_proof_transition_wait_ms: u64 = 2500;
 
 const TelemetryProbe = struct {
     controller: *Controller,
@@ -1749,6 +1954,56 @@ const TelemetryProbe = struct {
                 next_probe_at = c.GetTickCount64() + self.interval_ms;
             }
             c.Sleep(25);
+        }
+    }
+};
+
+const HookProofProbe = struct {
+    controller: *Controller,
+    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    interval_ms: u64 = hook_proof_active_interval_ms,
+
+    fn start(self: *HookProofProbe) !void {
+        self.stop_flag.store(false, .release);
+        self.controller.hook_proof_probe_active.store(true, .release);
+        errdefer self.controller.hook_proof_probe_active.store(false, .release);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn stop(self: *HookProofProbe) void {
+        self.stop_flag.store(true, .release);
+        self.controller.hook_proof_probe_active.store(false, .release);
+        self.controller.wakeHookProofProbe();
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+    }
+
+    fn run(self: *HookProofProbe) void {
+        var last_probed_seq: u64 = 0;
+        var next_probe_at: u64 = 0;
+        while (!self.stop_flag.load(.acquire)) {
+            switch (self.controller.snapshotHookProof()) {
+                .idle => |idle_seq| {
+                    next_probe_at = 0;
+                    self.controller.waitHookProofWake(idle_seq, 250, &self.stop_flag);
+                },
+                .active => |active| {
+                    const now = c.GetTickCount64();
+                    if (active.wake_seq != last_probed_seq or now >= next_probe_at) {
+                        const observed = active.input.observer(active.input, active.input.observer_ctx);
+                        const finished_at = c.GetTickCount64();
+                        self.controller.commitHookProof(active.input.generation, active.input.state, observed, now);
+                        last_probed_seq = active.wake_seq;
+                        next_probe_at = finished_at + self.interval_ms;
+                    } else {
+                        const wait_ms = @min(next_probe_at - now, @as(u64, 250));
+                        self.controller.waitHookProofWake(active.wake_seq, wait_ms, &self.stop_flag);
+                    }
+                },
+            }
         }
     }
 };
@@ -1791,6 +2046,33 @@ pub fn staticFile(root: []const u8, target: []const u8) !struct { body: []u8, mi
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     if (path.len == 0 or path[0] != '/' or std.mem.startsWith(u8, path, "//")) return error.InvalidPath;
     if (std.mem.indexOfAny(u8, path, "\\%?#") != null or std.mem.indexOf(u8, path, "..") != null) return error.InvalidPath;
+    if (std.mem.startsWith(u8, path, "/notices/")) {
+        const notice_name = path["/notices/".len..];
+        const notice_allowlist = [_][]const u8{
+            "COPYING",
+            "LICENSE",
+            "NOTICE",
+            "LICENSING.md",
+            "THIRD_PARTY_NOTICES.md",
+            "MODIFICATIONS.md",
+        };
+        var allowed = false;
+        for (notice_allowlist) |entry| {
+            if (std.mem.eql(u8, notice_name, entry)) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) return error.InvalidPath;
+        const file = try u.join(&.{ root, notice_name });
+        defer a.free(file);
+        const resolved = try std.fs.cwd().realpathAlloc(a, file);
+        defer a.free(resolved);
+        const resolvedBase = try std.fs.cwd().realpathAlloc(a, root);
+        defer a.free(resolvedBase);
+        if (!std.mem.startsWith(u8, resolved, resolvedBase) or resolved.len <= resolvedBase.len or (resolved[resolvedBase.len] != '\\' and resolved[resolvedBase.len] != '/')) return error.InvalidPath;
+        return .{ .body = try u.read(file), .mime = "text/plain; charset=utf-8" };
+    }
     const base = if (std.mem.startsWith(u8, path, "/contracts/")) "contracts" else if (std.mem.startsWith(u8, path, "/replay/")) "build/wwise-visualization-replay" else "build/nsp-product/web";
     const relative = if (std.mem.startsWith(u8, path, "/contracts/")) path[11..] else if (std.mem.startsWith(u8, path, "/replay/")) path[8..] else if (std.mem.eql(u8, path, "/")) "index.html" else path[1..];
     const directory = try u.join(&.{ root, base });
@@ -1821,7 +2103,28 @@ pub fn staticFile(root: []const u8, target: []const u8) !struct { body: []u8, mi
         "application/octet-stream";
     return .{ .body = try u.read(file), .mime = mime };
 }
-fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8) !bool {
+const AuthScope = enum {
+    none,
+    web,
+    admin,
+};
+
+pub fn isWebAllowedAction(action: []const u8) bool {
+    return std.mem.eql(u8, action, "status") or
+        std.mem.eql(u8, action, "reload-dsp") or
+        std.mem.eql(u8, action, "test-signal-start") or
+        std.mem.eql(u8, action, "test-signal-stop") or
+        std.mem.eql(u8, action, "test-signal-status");
+}
+
+fn timingSafeEql(lhs: []const u8, rhs: []const u8) bool {
+    if (lhs.len != rhs.len) return false;
+    var diff: u8 = 0;
+    for (lhs, rhs) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, web_token: ?[]const u8) !bool {
     var io = try SocketIO.init(stream, http_request.default_timeout_ms);
     var buffer: [12288]u8 = undefined;
     const head = try http_request.readHead(&io, &buffer);
@@ -1842,20 +2145,34 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
         }
         return false;
     }
-    const expected = try u.fmt("Bearer {s}", .{token});
-    defer a.free(expected);
-    const authorized = if (validated.authorization) |auth| std.mem.eql(u8, auth, expected) else false;
-    if (!std.mem.eql(u8, method, "POST") or !authorized or validated.has_origin) {
+    var auth_scope: AuthScope = .none;
+    if (validated.authorization) |auth| {
+        const expected_admin = try u.fmt("Bearer {s}", .{token});
+        defer a.free(expected_admin);
+        if (timingSafeEql(auth, expected_admin)) {
+            auth_scope = .admin;
+        } else if (web_token) |wt| {
+            const expected_web = try u.fmt("Bearer {s}", .{wt});
+            defer a.free(expected_web);
+            if (timingSafeEql(auth, expected_web)) auth_scope = .web;
+        }
+    }
+    if (!std.mem.eql(u8, method, "POST") or auth_scope == .none or validated.has_origin) {
         try sendResponse(stream, 403, "application/json", "{\"error\":\"unauthorized\"}");
         return false;
     }
+    if (!std.mem.startsWith(u8, path, "/api/backend/")) return error.BadRequest;
+    const action = path[13..];
+    if (auth_scope == .web and !isWebAllowedAction(action)) {
+        try sendResponse(stream, 403, "application/json", "{\"error\":\"forbidden\"}");
+        return false;
+    }
     const size = validated.content_length;
-    if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
+    if (size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
     const body = try http_request.readBodyAlloc(a, &io, head.prefetched, size);
     defer a.free(body);
     var parsed = try Document.parse(a, body);
     defer parsed.deinit();
-    const action = path[13..];
     const outcome = controller.executeRequest(action, parsed.value.root) catch |err| {
         const failure = try u.json(.{ .@"error" = @errorName(err) });
         defer a.free(failure);
@@ -1866,10 +2183,10 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     try sendResponse(stream, outcome.status_code, "application/json", outcome.body);
     return outcome.should_exit;
 }
-fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, active_connections: *std.atomic.Value(usize)) void {
+fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, web_token: ?[]const u8, active_connections: *std.atomic.Value(usize)) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer stream.close();
-    _ = handle(controller, stream, port, token) catch |err| blk: {
+    _ = handle(controller, stream, port, token, web_token) catch |err| blk: {
         if (err == error.BadRequest) {
             sendResponse(stream, 400, "application/json", "{\"error\":\"bad-request\"}") catch {};
         }
@@ -1877,14 +2194,37 @@ fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, 
     };
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
-    try std.fs.cwd().makePath(home);
+    const elevated = module_guard.isProcessElevated();
+    if (elevated) {
+        const verified_home = try module_guard.ensureAdminOnlyDirectory(a, home);
+        defer a.free(verified_home);
+        const sessions_dir = try u.join(&.{ verified_home, "sessions" });
+        defer a.free(sessions_dir);
+        const verified_sessions = try module_guard.ensureAdminOnlyDirectory(a, sessions_dir);
+        a.free(verified_sessions);
+    } else if (module_guard.isWindowsDriveAbsolute(home)) {
+        const clean_home = try module_guard.ensureDirNoReparse(a, home, null);
+        a.free(clean_home);
+    } else {
+        try std.fs.cwd().makePath(home);
+    }
     const lockPath = try u.join(&.{ home, "owner.lock" });
     defer a.free(lockPath);
-    const lockW = try u.wide(lockPath);
-    defer a.free(lockW);
-    const lock = c.CreateFileW(lockW.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.BackendAlreadyOwned;
-    defer _ = c.CloseHandle(lock);
+    const required_root: ?[]const u8 = if (elevated) home else null;
+    const lock = module_guard.openFileNoReparse(
+        a,
+        lockPath,
+        module_guard.win.GENERIC_READ | module_guard.win.GENERIC_WRITE,
+        0,
+        null,
+        module_guard.win.OPEN_ALWAYS,
+        module_guard.win.FILE_ATTRIBUTE_NORMAL,
+        required_root,
+    ) catch |err| switch (err) {
+        error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
+        else => return error.BackendAlreadyOwned,
+    };
+    defer module_guard.closeHandle(lock);
     const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8865", 10);
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
     var server_open = true;
@@ -1900,13 +2240,51 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     std.crypto.random.bytes(&nonce);
     const token = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
     defer a.free(token);
+    var web_nonce: [32]u8 = undefined;
+    std.crypto.random.bytes(&web_nonce);
+    const web_token = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&web_nonce)});
+    defer a.free(web_token);
+    const url = try u.fmt("http://127.0.0.1:{d}", .{controller.port});
+    defer a.free(url);
     const runtime = try u.join(&.{ home, "runtime.json" });
     defer a.free(runtime);
-    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = try u.fmt("http://127.0.0.1:{d}", .{controller.port}), .port = controller.port, .token = token });
+    const runtime_payload = .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = token };
+    if (elevated) {
+        try u.writeJsonUnderRoot(home, runtime, runtime_payload);
+    } else {
+        try u.writeJson(runtime, runtime_payload);
+    }
     defer u.remove(runtime);
+    var publish_in_programdata_web = false;
+    if (elevated) {
+        if (module_guard.defaultElevatedRuntimeHome(a)) |default_rt| {
+            defer a.free(default_rt);
+            if (module_guard.canonicalizeLexical(a, home)) |canon_home| {
+                defer a.free(canon_home);
+                publish_in_programdata_web = std.ascii.eqlIgnoreCase(canon_home, default_rt);
+            } else |_| {}
+        } else |_| {}
+    }
+    const web_runtime_dir = if (publish_in_programdata_web) blk: {
+        const default_web = try module_guard.defaultWebRuntimeDir(a);
+        defer a.free(default_web);
+        break :blk try module_guard.ensureAdminWriteUserReadDirectory(a, default_web);
+    } else try a.dupe(u8, home);
+    defer a.free(web_runtime_dir);
+    const web_runtime = try u.join(&.{ web_runtime_dir, "web-runtime.json" });
+    defer a.free(web_runtime);
+    if (publish_in_programdata_web) {
+        try u.writeJsonUnderRoot(web_runtime_dir, web_runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = web_token, .scope = "web" });
+    } else {
+        try u.writeJson(web_runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = web_token, .scope = "web" });
+    }
+    defer u.remove(web_runtime);
     var telemetry_probe = TelemetryProbe{ .controller = &controller };
     try telemetry_probe.start();
     defer telemetry_probe.stop();
+    var hook_proof_probe = HookProofProbe{ .controller = &controller };
+    try hook_proof_probe.start();
+    defer hook_proof_probe.stop();
     var active_connections = std.atomic.Value(usize).init(0);
     var pool: std.Thread.Pool = undefined;
     try pool.init(.{ .allocator = a, .n_jobs = backend_worker_threads });
@@ -1925,7 +2303,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             connection.stream.close();
             continue;
         }
-        pool.spawn(handleConnection, .{ &controller, connection.stream, controller.port, token, &active_connections }) catch {
+        pool.spawn(handleConnection, .{ &controller, connection.stream, controller.port, token, web_token, &active_connections }) catch {
             _ = active_connections.fetchSub(1, .acq_rel);
             sendBusy(connection.stream);
             connection.stream.close();
@@ -2016,6 +2394,7 @@ const RuntimeCache = struct {
     }
 };
 var runtime_cache = RuntimeCache{};
+var web_runtime_cache = RuntimeCache{};
 fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []const u8) ![]u8 {
     const stream = try std.net.tcpConnectToAddress(try std.net.Address.parseIp4("127.0.0.1", port));
     defer stream.close();
@@ -2030,27 +2409,52 @@ fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []
     const start = (std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.BadResponse) + 4;
     return a.dupe(u8, reply[start..]);
 }
+fn requestWithCache(cache: *RuntimeCache, path: []const u8, action: []const u8, body: []const u8) ![]u8 {
+    var retried = false;
+    while (true) {
+        const endpoint = try cache.get(path, retried);
+        defer endpoint.deinit();
+        const response = sendBackendRequest(endpoint.port, endpoint.token, action, body) catch |err| {
+            const stale_err = err == error.ConnectionRefused or err == error.BackendUnauthorized;
+            if (!retried and endpoint.from_cache and stale_err) {
+                cache.invalidate(path);
+                retried = true;
+                continue;
+            }
+            if (stale_err) cache.invalidate(path);
+            return if (err == error.BackendUnauthorized) error.BackendRejected else err;
+        };
+        return response;
+    }
+}
 pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
     const path = try u.join(&.{ home, "runtime.json" });
     defer a.free(path);
     const body = try u.json(value);
     defer a.free(body);
-    var retried = false;
-    while (true) {
-        const endpoint = try runtime_cache.get(path, retried);
-        defer endpoint.deinit();
-        const response = sendBackendRequest(endpoint.port, endpoint.token, action, body) catch |err| {
-            const stale_err = err == error.ConnectionRefused or err == error.BackendUnauthorized;
-            if (!retried and endpoint.from_cache and stale_err) {
-                runtime_cache.invalidate(path);
-                retried = true;
-                continue;
+    return requestWithCache(&runtime_cache, path, action, body);
+}
+pub fn requestWeb(runtime_dir: []const u8, fallback_web_dir: ?[]const u8, allow_runtime_fallback: bool, action: []const u8, value: anytype) ![]u8 {
+    if (!isWebAllowedAction(action)) return error.BackendRejected;
+    const body = try u.json(value);
+    defer a.free(body);
+    const web_path = try u.join(&.{ runtime_dir, "web-runtime.json" });
+    defer a.free(web_path);
+    return requestWithCache(&web_runtime_cache, web_path, action, body) catch |err| {
+        if (err == error.FileNotFound) {
+            if (fallback_web_dir) |fb_dir| {
+                const fb_web_path = try u.join(&.{ fb_dir, "web-runtime.json" });
+                defer a.free(fb_web_path);
+                return requestWithCache(&web_runtime_cache, fb_web_path, action, body);
             }
-            if (stale_err) runtime_cache.invalidate(path);
-            return if (err == error.BackendUnauthorized) error.BackendRejected else err;
-        };
-        return response;
-    }
+            if (allow_runtime_fallback) {
+                const fallback_path = try u.join(&.{ runtime_dir, "runtime.json" });
+                defer a.free(fallback_path);
+                return requestWithCache(&runtime_cache, fallback_path, action, body);
+            }
+        }
+        return err;
+    };
 }
 
 test "replacement backend retires an orphan and repeated recovery has consistent status" {
@@ -2141,7 +2545,7 @@ test "replacement backend retires an orphan and repeated recovery has consistent
                     continue;
                 };
                 defer connection.stream.close();
-                _ = handle(manager, connection.stream, listener.listen_address.getPort(), "owned-test") catch {};
+                _ = handle(manager, connection.stream, listener.listen_address.getPort(), "owned-test", null) catch {};
             }
         }
     };
@@ -2247,7 +2651,7 @@ test "runtime.json cache parses once and reloads on token or port change" {
                     continue;
                 };
                 defer connection.stream.close();
-                _ = handle(manager, connection.stream, listener.listen_address.getPort(), all_tokens[idx.load(.acquire)]) catch {};
+                _ = handle(manager, connection.stream, listener.listen_address.getPort(), all_tokens[idx.load(.acquire)], null) catch {};
             }
         }
     };
@@ -2561,7 +2965,7 @@ test "handle enforces loopback Host, Origin, and Sec-Fetch-Site validation" {
             };
             break accepted;
         };
-        const result = handle(&controller, connection.stream, port, "secret-token");
+        const result = handle(&controller, connection.stream, port, "secret-token", null);
         connection.stream.close();
         thread.join();
         if (case.expect_bad_request) {
@@ -2727,4 +3131,589 @@ test "evaluateObservedStatus fails closed on backend/hook disagreement and incom
     try std.testing.expect(starting.verified and starting.code == 11);
     const stopping = Controller.evaluateObservedStatus("stopping", false, true, false);
     try std.testing.expect(stopping.verified and stopping.code == 11);
+}
+
+test "split-token authorization allows read/DSP web actions and returns 403 for privileged lifecycle actions" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0 };
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+    const admin_token = "admin-token-0123456789abcdef0123456789abcdef";
+    const web_token = "web-token-fedcba9876543210fedcba9876543210";
+
+    const Client = struct {
+        fn send(address: std.net.Address, payload: []const u8, out: []u8, out_len: *usize) void {
+            const client = std.net.tcpConnectToAddress(address) catch return;
+            defer client.close();
+            client.writeAll(payload) catch return;
+            var total: usize = 0;
+            while (total < out.len) {
+                const bytes_read = client.read(out[total..]) catch break;
+                if (bytes_read == 0) break;
+                total += bytes_read;
+            }
+            out_len.* = total;
+        }
+    };
+
+    const Case = struct {
+        action: []const u8,
+        bearer: []const u8,
+        expected_prefix: []const u8,
+        expected_exit: bool,
+    };
+    const cases = [_]Case{
+        .{ .action = "status", .bearer = web_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
+        .{ .action = "test-signal-status", .bearer = web_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
+        .{ .action = "start-session", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "stop-session", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "recover", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "configure", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "select-output", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "exit", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "status", .bearer = "wrong-token", .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "status", .bearer = admin_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
+        .{ .action = "exit", .bearer = admin_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = true },
+    };
+
+    for (cases) |case| {
+        const payload = try std.fmt.allocPrint(
+            a,
+            "POST /api/backend/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            .{ case.action, port, case.bearer },
+        );
+        defer a.free(payload);
+        var reply_buf: [4096]u8 = undefined;
+        var reply_len: usize = 0;
+        const thread = try std.Thread.spawn(.{}, Client.send, .{ server.listen_address, payload, reply_buf[0..], &reply_len });
+        const connection = while (true) {
+            const accepted = server.accept() catch |err| {
+                if (err != error.WouldBlock) {
+                    thread.join();
+                    return err;
+                }
+                _ = try SocketIO.waitReadable(server.stream, 50);
+                continue;
+            };
+            break accepted;
+        };
+        const result = try handle(&controller, connection.stream, port, admin_token, web_token);
+        connection.stream.close();
+        thread.join();
+        try std.testing.expectEqual(case.expected_exit, result);
+        try std.testing.expect(std.mem.startsWith(u8, reply_buf[0..reply_len], case.expected_prefix));
+    }
+
+    // Duplicate Authorization headers must be rejected as BadRequest even if one matches admin_token.
+    const dup_payload = try std.fmt.allocPrint(
+        a,
+        "POST /api/backend/exit HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nAuthorization: Bearer bogus\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        .{ port, admin_token },
+    );
+    defer a.free(dup_payload);
+    var dup_reply: [1024]u8 = undefined;
+    var dup_len: usize = 0;
+    const dup_thread = try std.Thread.spawn(.{}, Client.send, .{ server.listen_address, dup_payload, dup_reply[0..], &dup_len });
+    const dup_conn = while (true) {
+        const accepted = server.accept() catch |err| {
+            if (err != error.WouldBlock) {
+                dup_thread.join();
+                return err;
+            }
+            _ = try SocketIO.waitReadable(server.stream, 50);
+            continue;
+        };
+        break accepted;
+    };
+    const dup_res = handle(&controller, dup_conn.stream, port, admin_token, web_token);
+    dup_conn.stream.close();
+    dup_thread.join();
+    try std.testing.expectError(error.BadRequest, dup_res);
+}
+
+test "delayed HookProofProbe does not block concurrent status, tick, or test-signal-status calls" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "probe-concurrency" });
+    defer a.free(output);
+
+    const ProbeStub = struct {
+        in_flight: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        delay_ms: u32 = 500,
+
+        fn observe(input: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.in_flight.store(true, .release);
+            c.Sleep(self.delay_ms);
+            self.in_flight.store(false, .release);
+            return if (std.mem.eql(u8, input.state, "running")) .{ .verified = true, .code = 0 } else .{};
+        }
+    };
+    var stub = ProbeStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "probe-concurrency",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture",
+            .orchestratorPid = 456,
+        },
+        .hook_proof_observer = ProbeStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+    defer controller.resetTestSignalStatusCache();
+
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 1000 };
+    try probe.start();
+    defer probe.stop();
+
+    const wait_deadline = c.GetTickCount64() + 2000;
+    while (!stub.in_flight.load(.acquire) and c.GetTickCount64() < wait_deadline) {
+        c.Sleep(5);
+    }
+    try std.testing.expect(stub.in_flight.load(.acquire));
+
+    const Worker = struct {
+        fn run(ctrl: *Controller, max_ns: *std.atomic.Value(i64), failed: *std.atomic.Value(bool)) void {
+            var empty = u.parse("{}") catch {
+                failed.store(true, .release);
+                return;
+            };
+            defer empty.deinit();
+            for (0..10) |_| {
+                const t0 = std.time.nanoTimestamp();
+                const status_json = ctrl.status() catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                a.free(status_json);
+                ctrl.tick() catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                const ts_json = ctrl.command("test-signal-status", empty.value) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                a.free(ts_json);
+                const elapsed: i64 = @intCast(std.time.nanoTimestamp() - t0);
+                var prev = max_ns.load(.acquire);
+                while (elapsed > prev) {
+                    if (max_ns.cmpxchgWeak(prev, elapsed, .acq_rel, .acquire)) |actual| {
+                        prev = actual;
+                    } else break;
+                }
+            }
+        }
+    };
+
+    var max_ns = std.atomic.Value(i64).init(0);
+    var failed = std.atomic.Value(bool).init(false);
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*slot| {
+        slot.* = try std.Thread.spawn(.{}, Worker.run, .{ &controller, &max_ns, &failed });
+    }
+    for (&threads) |*slot| slot.join();
+
+    try std.testing.expect(!failed.load(.acquire));
+    // All 80 concurrent status + tick + test-signal-status batches must complete well below the 500 ms probe delay.
+    try std.testing.expect(@divTrunc(max_ns.load(.acquire), 1_000_000) < 100);
+    // Probe frequency is decoupled from the 80 status polls.
+    try std.testing.expect(stub.calls.load(.acquire) <= 2);
+
+    // Wait for the in-flight probe to finish and commit verified running proof.
+    const commit_deadline = c.GetTickCount64() + 2000;
+    while (c.GetTickCount64() < commit_deadline) {
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        if (u.yes(u.field(parsed.value, "hookVerified")) and (u.number(u.field(parsed.value, "observedCode")) catch 20) == 0) {
+            return;
+        }
+        c.Sleep(15);
+    }
+    return error.ExpectedVerifiedRunningProof;
+}
+
+test "stale or timed-out hook proof fails closed while idle without marker stays verified" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "stale-proof" });
+    defer a.free(output);
+
+    const CountingStub = struct {
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn observe(_: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return .{};
+        }
+    };
+    var stub = CountingStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "idle",
+        .hook_proof_observer = CountingStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+
+    // Idle without a session uses the immediate in-memory fast path without waking or invoking HookProofProbe.
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 50 };
+    try probe.start();
+    defer probe.stop();
+    c.Sleep(80);
+    for ([_][]const u8{ "idle", "stopped" }) |idle_state| {
+        controller.mutex.lock();
+        controller.state = idle_state;
+        controller.mutex.unlock();
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed.value, "observedCode")));
+        try std.testing.expect(u.yes(u.field(parsed.value, "hookVerified")));
+    }
+    try std.testing.expectEqual(@as(u32, 0), stub.calls.load(.acquire));
+
+    // Stop probe so we can deterministically inspect fresh vs stale cached proofs while running.
+    probe.stop();
+
+    controller.mutex.lock();
+    controller.state = "running";
+    controller.session = .{
+        .id = "stale-proof",
+        .outputDirectory = output,
+        .config = .{},
+        .ownerPid = 123,
+        .endpoint = "fixture",
+        .orchestratorPid = 456,
+    };
+    controller.bumpHookProofGenerationLocked();
+    const gen = controller.hook_proof_generation;
+    controller.mutex.unlock();
+
+    // Active running session with no fresh proof fails closed.
+    {
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 20), try u.number(u.field(parsed.value, "observedCode")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "hookVerified")));
+    }
+
+    // Fresh proof within the 5-second bound succeeds.
+    const now = c.GetTickCount64();
+    controller.commitHookProof(gen, "running", .{ .verified = true, .code = 0 }, now);
+    {
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 0), try u.number(u.field(parsed.value, "observedCode")));
+        try std.testing.expect(u.yes(u.field(parsed.value, "hookVerified")));
+    }
+
+    // Proof older than hook_proof_max_age_ms (5000 ms) fails closed.
+    const stale_ms = if (now > hook_proof_max_age_ms + 1) now - (hook_proof_max_age_ms + 1) else 0;
+    controller.commitHookProof(gen, "running", .{ .verified = true, .code = 0 }, stale_ms);
+    {
+        controller.mutex.lock();
+        const stale_obs = controller.cachedHookObservationLocked(stale_ms + hook_proof_max_age_ms + 1);
+        controller.mutex.unlock();
+        try std.testing.expectEqual(@as(u8, 20), stale_obs.code);
+        try std.testing.expect(!stale_obs.verified);
+    }
+}
+
+test "HookProofProbe discards stale generation commits and wakes immediately on state transitions" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "gen-transition" });
+    defer a.free(output);
+
+    const TransitionStub = struct {
+        entered_starting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_starting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn observe(input: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, input.state, "starting")) {
+                self.entered_starting.store(true, .release);
+                while (!self.release_starting.load(.acquire)) {
+                    c.Sleep(5);
+                }
+                return .{ .verified = true, .code = 11 };
+            }
+            if (std.mem.eql(u8, input.state, "running")) {
+                return .{ .verified = true, .code = 0 };
+            }
+            return .{};
+        }
+    };
+    var stub = TransitionStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "starting",
+        .session = .{
+            .id = "gen-transition",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture",
+            .orchestratorPid = 456,
+        },
+        .hook_proof_observer = TransitionStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+
+    // Long periodic interval ensures the second probe only happens because bumpHookProofGenerationLocked wakes it.
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 60_000 };
+    try probe.start();
+    defer probe.stop();
+    defer stub.release_starting.store(true, .release);
+
+    const enter_deadline = c.GetTickCount64() + 2000;
+    while (!stub.entered_starting.load(.acquire) and c.GetTickCount64() < enter_deadline) {
+        c.Sleep(5);
+    }
+    try std.testing.expect(stub.entered_starting.load(.acquire));
+
+    // Transition state while the "starting" probe is still in flight.
+    controller.mutex.lock();
+    controller.state = "running";
+    controller.bumpHookProofGenerationLocked();
+    controller.mutex.unlock();
+
+    // Release the stale "starting" probe; its commit must be dropped and the probe must wake immediately for "running".
+    stub.release_starting.store(true, .release);
+    const wake_deadline = c.GetTickCount64() + 2000;
+    while (c.GetTickCount64() < wake_deadline) {
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        const code = try u.number(u.field(parsed.value, "observedCode"));
+        const verified = u.yes(u.field(parsed.value, "hookVerified"));
+        // Stale "starting" code 11 must never be committed under "running".
+        try std.testing.expect(code != 11);
+        if (verified and code == 0) return;
+        c.Sleep(10);
+    }
+    return error.ExpectedImmediateWakeForRunningGeneration;
+}
+
+test "idle/stopped controller with orphan disk session.json does not bypass HookProofProbe" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const orphan_output = try u.join(&.{ home, "sessions", "orphan-1" });
+    defer a.free(orphan_output);
+    try std.fs.cwd().makePath(orphan_output);
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+    try u.writeJson(session_path, .{
+        .id = "orphan-1",
+        .outputDirectory = orphan_output,
+        .state = "stopped",
+        .orchestratorPid = @as(u32, 0),
+    });
+
+    const OrphanStub = struct {
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn observe(_: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            // Simulate an active/unrestored orphan hook -> fail closed.
+            return .{ .verified = false, .code = 20 };
+        }
+    };
+    var stub = OrphanStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "idle",
+        .session = null,
+        .hook_proof_observer = OrphanStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+
+    // With an orphan session.json on disk, idle/stopped must NOT take the fast path.
+    for ([_][]const u8{ "idle", "stopped" }) |idle_state| {
+        controller.mutex.lock();
+        controller.state = idle_state;
+        const fast = controller.isIdleFastPathLocked();
+        controller.mutex.unlock();
+        try std.testing.expect(!fast);
+
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 20), try u.number(u.field(parsed.value, "observedCode")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "hookVerified")));
+    }
+
+    // HookProofProbe must actually run against the orphan session instead of staying idle.
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 50 };
+    try probe.start();
+    defer probe.stop();
+    const deadline = c.GetTickCount64() + 2000;
+    while (stub.calls.load(.acquire) == 0 and c.GetTickCount64() < deadline) {
+        c.Sleep(10);
+    }
+    try std.testing.expect(stub.calls.load(.acquire) >= 1);
+}
+
+test "defaultObserveStatusProof fails closed on corrupt session.json missing outputDirectory" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+
+    // Missing outputDirectory field in session.json must fail closed even for stopped/starting states.
+    try u.write(session_path, "{\"id\":\"corrupt-1\",\"state\":\"stopped\"}");
+    for ([_][]const u8{ "idle", "stopped", "starting", "running" }) |state| {
+        const obs = Controller.defaultObserveStatusProof(.{
+            .generation = 1,
+            .state = state,
+            .root = home,
+            .home = home,
+            .has_session = true,
+        }, null);
+        try std.testing.expect(!obs.verified);
+        try std.testing.expectEqual(@as(u8, 20), obs.code);
+    }
+
+    // Malformed JSON in session.json must also fail closed.
+    try u.write(session_path, "{not-valid-json");
+    const corrupt_obs = Controller.defaultObserveStatusProof(.{
+        .generation = 1,
+        .state = "stopped",
+        .root = home,
+        .home = home,
+        .has_session = true,
+    }, null);
+    try std.testing.expect(!corrupt_obs.verified);
+    try std.testing.expectEqual(@as(u8, 20), corrupt_obs.code);
+}
+
+test "recover synchronously returns verified hook proof both with and without HookProofProbe" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "recover-sync" });
+    defer a.free(output);
+    try std.fs.cwd().makePath(output);
+    const endpoint_report = try u.join(&.{ output, "endpoint.json" });
+    defer a.free(endpoint_report);
+    try u.writeJson(endpoint_report, .{
+        .restored = true,
+        .hookCompleted = true,
+        .hookExitCode = @as(u32, 0),
+        .@"error" = @as(?[]const u8, null),
+    });
+
+    const RecoverProbeStub = struct {
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn observe(input: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return Controller.defaultObserveStatusProof(input, null);
+        }
+    };
+    var stub = RecoverProbeStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "recovery-required",
+        .err = "Previous session requires confirmed stop and endpoint restore",
+        .session = .{
+            .id = "recover-sync",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture",
+            .orchestratorPid = 0,
+        },
+        .hook_proof_observer = RecoverProbeStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+
+    var empty = try u.parse("{}");
+    defer empty.deinit();
+
+    // Case 1: With HookProofProbe running, recover waits off-lock and synchronously returns verified stopped proof (code 10).
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 60_000 };
+    try probe.start();
+    defer probe.stop();
+
+    const reply1 = try controller.command("recover", empty.value);
+    defer a.free(reply1);
+    var parsed1 = try u.parse(reply1);
+    defer parsed1.deinit();
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(parsed1.value, "sessionState")));
+    try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed1.value, "observedCode")));
+    try std.testing.expect(u.yes(u.field(parsed1.value, "hookVerified")));
+
+    // Case 2: Without HookProofProbe running, recover probes off-lock and still returns verified stopped proof (code 10).
+    probe.stop();
+    controller.mutex.lock();
+    controller.state = "faulted";
+    controller.err = "Simulated fault";
+    controller.bumpHookProofGenerationLocked();
+    controller.mutex.unlock();
+
+    const calls_before = stub.calls.load(.acquire);
+    const reply2 = try controller.command("recover", empty.value);
+    defer a.free(reply2);
+    var parsed2 = try u.parse(reply2);
+    defer parsed2.deinit();
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(parsed2.value, "sessionState")));
+    try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed2.value, "observedCode")));
+    try std.testing.expect(u.yes(u.field(parsed2.value, "hookVerified")));
+    try std.testing.expect(stub.calls.load(.acquire) > calls_before);
 }

@@ -55,7 +55,61 @@ def wait_for(predicate, process=None, timeout=15):
     raise AssertionError("Timed out")
 
 
+_PREPARED_ELEVATED_HOMES = set()
+
+
+def _reset_child_acl(child_path):
+    args = [str(child_path.resolve()), "/reset"]
+    if child_path.is_dir():
+        args.append("/T")
+    args.append("/Q")
+    run_icacls(*args)
+
+
+def prepare_elevated_runtime_home(home):
+    """Provision an Admin-only protected directory for isolated --home tests when elevated."""
+    if not is_windows_elevated():
+        return
+    path = Path(home)
+    key = str(path.resolve()) if path.exists() else str(path)
+    if key in _PREPARED_ELEVATED_HOMES and path.exists():
+        return
+    path.mkdir(parents=True, exist_ok=True)
+    resolved = str(path.resolve())
+    run_icacls(resolved, "/setowner", "*S-1-5-32-544", "/T", "/Q")
+    # Apply the protected Admin/SYSTEM-only DACL to the directory itself (no /T):
+    # passing /T with (OI)(CI) onto existing files strips inherited ACEs via
+    # /inheritance:r without granting file access, causing AccessDenied /
+    # PermissionError on pre-created session.json / runtime.json / endpoint.json.
+    run_icacls(
+        resolved,
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+        "/Q",
+    )
+    for child in path.iterdir():
+        if child.name.lower() == "sessions" and child.is_dir():
+            continue
+        _reset_child_acl(child)
+    sessions = path / "sessions"
+    if sessions.is_dir():
+        run_icacls(
+            str(sessions.resolve()),
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/Q",
+        )
+        for child in sessions.iterdir():
+            _reset_child_acl(child)
+    _PREPARED_ELEVATED_HOMES.add(resolved)
+
+
 def cli(home, *args, **kwargs):
+    prepare_elevated_runtime_home(home)
     kwargs.setdefault("timeout", 15)
     return subprocess.run(
         [str(EXE), *args, "--root", str(ROOT), "--home", str(home)],
@@ -461,6 +515,7 @@ class SchedulerTests(unittest.TestCase):
                 )
             )
             report.write_text(original)
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
                 **FLAGS,
@@ -521,6 +576,7 @@ try {
                 encoding="utf-8",
             )
             backend_stderr = home / "backend.stderr.log"
+            prepare_elevated_runtime_home(home)
             with backend_stderr.open("wb") as stderr_file:
                 backend = subprocess.Popen(
                     [
@@ -627,6 +683,7 @@ try {
             (output / "observed/hook-session.json").write_text(
                 json.dumps(dict(hookGeneration=2, pid=target.pid, created=1))
             )
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
                 **FLAGS,
@@ -662,6 +719,7 @@ try {
             dir=ROOT / "build", prefix="zig-idle-exit-"
         ) as temp:
             home = Path(temp)
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
                 **FLAGS,
@@ -720,6 +778,7 @@ try {
                 host = None
                 try:
                     if reachable:
+                        prepare_elevated_runtime_home(home)
                         host = subprocess.Popen(
                             [
                                 str(EXE),
@@ -792,6 +851,7 @@ try {
                     )
                 )
             )
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
                 **FLAGS,
@@ -826,6 +886,7 @@ try {
             dir=ROOT / "build", prefix="zig-http-timeout-"
         ) as temp:
             home = Path(temp)
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [
                     str(EXE),
@@ -940,6 +1001,7 @@ try {
 
                 mock_thread = threading.Thread(target=mock_telemetry, daemon=True)
                 mock_thread.start()
+                prepare_elevated_runtime_home(home)
                 host = subprocess.Popen(
                     [
                         str(EXE),
@@ -1073,6 +1135,7 @@ try {
             dir=ROOT / "build", prefix="zig-http-host-"
         ) as temp:
             home = Path(temp)
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [
                     str(EXE),
@@ -1241,6 +1304,7 @@ try {
                     )
                 )
             )
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [str(EXE), "serve", "--root", str(ROOT), "--home", temp, "--port", "0"],
                 **FLAGS,
@@ -1284,7 +1348,7 @@ try {
             ini.write_text(
                 "[NSP]\nControlExecutable=" + str(EXE) + "\n", encoding="utf-16"
             )
-            env = dict(os.environ, LOCALAPPDATA=temp)
+            env = dict(os.environ, LOCALAPPDATA=temp, PROGRAMDATA=temp)
             result = subprocess.run(
                 [str(adapter), str(ini)],
                 env=env,
@@ -1294,14 +1358,23 @@ try {
                 **FLAGS,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            marker = Path(temp) / "Merula/hook-status.json"
-            self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
+            if is_windows_elevated():
+                marker = Path(temp) / "Merula/Runtime/hook-status.json"
+                self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
+                self.assertFalse((Path(temp) / "Merula/hook-status.json").exists())
+            else:
+                marker = Path(temp) / "Merula/hook-status.json"
+                self.assertEqual(json.loads(marker.read_text())["scheduler"], "zig")
+                self.assertFalse(
+                    (Path(temp) / "Merula/Runtime/hook-status.json").exists()
+                )
 
     def test_control_http_persistence_auth_and_single_owner(self):
         with tempfile.TemporaryDirectory(
             dir=ROOT / "build", prefix="zig-control-"
         ) as temp:
             home = Path(temp)
+            prepare_elevated_runtime_home(home)
             host = subprocess.Popen(
                 [
                     str(EXE),
@@ -1415,6 +1488,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
 """,
                 encoding="utf-8",
             )
+            prepare_elevated_runtime_home(home)
             backend = subprocess.Popen(
                 [
                     str(EXE),
@@ -2254,6 +2328,194 @@ if(Test-Path -LiteralPath $fault){exit 2}
             )
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("UntrustedModulePath", rejected.stderr)
+
+    def test_split_web_token_scope_and_elevated_programdata_isolation(self):
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="zig-split-auth-"
+        ) as temp:
+            home = Path(temp)
+            prepare_elevated_runtime_home(home)
+            host = subprocess.Popen(
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    str(home),
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
+                **FLAGS,
+            )
+            try:
+                runtime = wait_for(
+                    lambda: json.loads((home / "runtime.json").read_text()), host
+                )
+                web_runtime = wait_for(
+                    lambda: json.loads((home / "web-runtime.json").read_text()), host
+                )
+                self.assertEqual(web_runtime["port"], runtime["port"])
+                self.assertNotEqual(web_runtime["token"], runtime["token"])
+                url = runtime["url"]
+                web_headers = {
+                    "Authorization": "Bearer " + web_runtime["token"],
+                    "Content-Type": "application/json",
+                }
+                for allowed in ("status", "test-signal-status"):
+                    with urlopen(
+                        Request(
+                            f"{url}/api/backend/{allowed}",
+                            data=b"{}",
+                            headers=web_headers,
+                        )
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                for forbidden in (
+                    "start-session",
+                    "stop-session",
+                    "recover",
+                    "configure",
+                    "select-output",
+                    "exit",
+                ):
+                    with self.assertRaises(HTTPError) as err:
+                        urlopen(
+                            Request(
+                                f"{url}/api/backend/{forbidden}",
+                                data=b"{}",
+                                headers=web_headers,
+                            )
+                        )
+                    with err.exception as resp:
+                        self.assertEqual(resp.code, 403, forbidden)
+            finally:
+                cli(home, "request", "--action", "exit")
+                host.wait(timeout=5)
+
+        if not is_windows_elevated():
+            return
+
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="zig-elevated-pd-"
+        ) as temp:
+            base = Path(temp)
+            fake_local = base / "local"
+            fake_pd = base / "programdata"
+            fake_local.mkdir()
+            fake_pd.mkdir()
+            unverified_home = fake_local / "Merula"
+            unverified_home.mkdir()
+            env = dict(
+                os.environ, LOCALAPPDATA=str(fake_local), PROGRAMDATA=str(fake_pd)
+            )
+            # Passing an unverified --home when elevated must fail closed and never
+            # silently redirect to production %ProgramData%\Merula\Runtime.
+            rejected_home = subprocess.run(
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    str(unverified_home),
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                **FLAGS,
+            )
+            self.assertNotEqual(rejected_home.returncode, 0)
+            self.assertEqual(list(unverified_home.iterdir()), [])
+            self.assertFalse((fake_pd / "Merula" / "Runtime").exists())
+
+            # Default elevated launch without --home provisions %ProgramData%\Merula\Runtime
+            # and %ProgramData%\Merula\WebRuntime without writing to %LOCALAPPDATA%.
+            host = subprocess.Popen(
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
+                env=env,
+                **FLAGS,
+            )
+            pd_runtime = fake_pd / "Merula" / "Runtime"
+            pd_web = fake_pd / "Merula" / "WebRuntime"
+            try:
+                runtime = wait_for(
+                    lambda: json.loads((pd_runtime / "runtime.json").read_text()), host
+                )
+                web_runtime = wait_for(
+                    lambda: json.loads((pd_web / "web-runtime.json").read_text()), host
+                )
+                self.assertEqual(web_runtime["port"], runtime["port"])
+                self.assertNotEqual(web_runtime["token"], runtime["token"])
+                self.assertEqual(list(unverified_home.iterdir()), [])
+            finally:
+                subprocess.run(
+                    [
+                        str(EXE),
+                        "request",
+                        "--action",
+                        "exit",
+                        "--root",
+                        str(ROOT),
+                    ],
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                    **FLAGS,
+                )
+                host.wait(timeout=5)
+
+            # Placing an NTFS junction at %ProgramData%\Merula\Runtime must fail closed.
+            junction_base = base / "junction-test"
+            target_dir = junction_base / "victim"
+            target_dir.mkdir(parents=True)
+            pd_junction_root = junction_base / "pd"
+            (pd_junction_root / "Merula").mkdir(parents=True)
+            junction_runtime = pd_junction_root / "Merula" / "Runtime"
+            subprocess.run(
+                [
+                    "cmd.exe",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    str(junction_runtime),
+                    str(target_dir),
+                ],
+                check=True,
+                capture_output=True,
+                **FLAGS,
+            )
+            junction_env = dict(
+                os.environ,
+                LOCALAPPDATA=str(fake_local),
+                PROGRAMDATA=str(pd_junction_root),
+            )
+            rejected = subprocess.run(
+                [str(EXE), "serve", "--root", str(ROOT), "--port", "0"],
+                env=junction_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                **FLAGS,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(list(target_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

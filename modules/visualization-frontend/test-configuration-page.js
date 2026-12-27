@@ -412,6 +412,20 @@ try{
  assert.ok(String(labelSpan('outputProcessing.delayFrames.0').className).split(/\s+/).includes('sr-only'));
  assert.equal(labelSpan('routing.physicalChannels.0').hidden,false);
  assert.ok(String(labelSpan('routing.physicalChannels.0').className).split(/\s+/).includes('sr-only'));
+ // ASIO routing table uses semantic thead, tbody, and scope="col" headers.
+ const routingTable=element('fields').querySelectorAll('details').find(d=>d.dataset.section==='routing')?.querySelector('table');
+ assert.ok(routingTable,'ASIO routing table renders');
+ const routingThead=routingTable.children.find(c=>c.tag==='thead');
+ const routingTbody=routingTable.children.find(c=>c.tag==='tbody');
+ assert.ok(routingThead,'ASIO routing table wraps header row in thead');
+ assert.ok(routingTbody,'ASIO routing table wraps data rows in tbody');
+ const routingHeaderCells=routingThead.querySelectorAll('th');
+ assert.equal(routingHeaderCells.length,4,'ASIO routing table has 4 column headers');
+ for(const th of routingHeaderCells){
+  assert.equal(th.scope,'col','ASIO routing header th sets scope="col" property');
+  assert.equal(th.attrs.scope,'col','ASIO routing header th sets scope="col" attribute');
+ }
+ assert.equal(routingTbody.querySelectorAll('tr').length,12,'ASIO routing tbody holds all 12 channel rows');
  assert.equal(element('playbackTab').attrs['aria-pressed'],'true');
  assert.equal(element('backendTab').attrs['aria-pressed'],'false');
  assert.equal(element('dirtyState').attrs.role,'status');
@@ -826,7 +840,16 @@ try{
  // Editing the invalid field clears aria-invalid and inline error.
  badChannel.value='2';badChannel.listeners.input();
  assert.equal(badChannel.attrs['aria-invalid'],undefined);
+ assert.equal(badChannel.attrs['aria-describedby'],undefined,'Clearing error with no helper removes aria-describedby');
  assert.equal(badChannel.parentElement.querySelector('.field-error'),null);
+ // Preserved helper aria-describedby tokens survive applyValidationError and clearFieldError.
+ badChannel.setAttribute('aria-describedby','customRoutingHint');
+ nextPutError={error:'DuplicatePhysicalChannel',field:'routing.physicalChannels.1',expected:'Unique 1-based physical channel per output slot'};
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(badChannel.attrs['aria-describedby'],'customRoutingHint err-routing-physicalChannels-1','applyValidationError appends error ID without overwriting helper ID');
+ badChannel.value='2';badChannel.listeners.input();
+ assert.equal(badChannel.attrs['aria-describedby'],'customRoutingHint','clearFieldError removes only error ID and preserves helper ID');
+ badChannel.removeAttribute('aria-describedby');
  // Load-time structured validationErrorDetail highlights and focuses the target field.
  focusedElement=null;
  nextGetValidationDetail={code:'AoipRequires48000',field:'sampleRate',expected:'48000'};
@@ -848,7 +871,7 @@ try{
   await element('configForm').listeners.submit({preventDefault(){}});
   assert.equal(periodInput.attrs['aria-invalid'],'true');
   const periodErr=periodInput.parentElement.querySelector('.field-error');
-  assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
+  assert.ok(periodErr&&periodErr.textContent.includes('128')&&periodErr.textContent.includes('1920')&&!periodErr.textContent.includes('128..1920')&&!periodErr.textContent.includes('144'));
   assert.equal(focusedElement,periodInput);
   if(process.env.NSP_SCHEDULER_TEST_EXE){
    assertValidatePlaybackError(
@@ -1553,6 +1576,7 @@ try{
  const convEnable=()=>element('fields').querySelectorAll('button').find(b=>b.dataset?.convEnable==='true');
  const convField=path=>element('fields').querySelectorAll('input').find(i=>i.dataset?.convField===path);
  assert.ok(convEnable(),'FIR convolution toggle renders on ASIO');
+ assert.equal(convEnable().attrs['aria-label'],'Enable FIR Convolution','FIR convolution switch exposes localized accessible name');
  assert.ok(convField('outputProcessing.convolution.gainDb'),'FIR convolution gainDb input renders');
  assert.ok(convField('outputProcessing.convolution.globalFile'),'FIR convolution globalFile input renders');
  assert.ok(convField('outputProcessing.convolution.channelFiles.L'),'FIR convolution per-channel L input renders');
@@ -1562,8 +1586,24 @@ try{
  assert.equal(convField('outputProcessing.convolution.globalFile').value,'C:\\RoomCorrection\\714_48k.wav');
  assert.equal(convField('outputProcessing.convolution.channelFiles.L').value,'D:/RoomCorrection/L_48k.wav');
  const firGain=convField('outputProcessing.convolution.gainDb');
+ const firGainErr=firGain.parentElement.querySelector('.conv-field-error');
+ assert.ok(firGainErr,'FIR gainDb renders inline .conv-field-error');
+ assert.equal(firGainErr.attrs.role,'alert','FIR gainDb error uses role="alert"');
+ assert.equal(firGainErr.id,'err-outputProcessing-convolution-gainDb');
+ // Out-of-range live draft gain shows localized config.conv.errorGainRange and submit reuses single alert node.
+ firGain.value='30';firGain.listeners.input();
+ assert.equal(firGain.attrs['aria-invalid'],'true');
+ assert.equal(firGainErr.hidden,false);
+ assert.equal(firGainErr.textContent,'Gain must be between −24 and +24 dB.');
+ assert.equal(firGain.attrs['aria-describedby'],firGainErr.id);
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(element('result').textContent,'Gain must be between −24 and +24 dB.');
+ assert.equal(firGain.parentElement.querySelectorAll('.field-error').length,0,'Submit reuses .conv-field-error without stacking p.field-error');
+ assert.equal(firGainErr.hidden,false);
  firGain.listeners.focus();
  firGain.value='-3.5';firGain.listeners.input();firGain.listeners.change();
+ assert.equal(firGainErr.hidden,true,'Valid gain clears inline FIR gain error');
+ assert.equal(firGain.attrs['aria-describedby'],undefined);
  firGain.listeners.focus();
  firGain.value='';firGain.listeners.input();firGain.listeners.blur();
  assert.equal(firGain.value,'−3.5','An empty FIR gain cannot become 0 dB');
@@ -1572,16 +1612,37 @@ try{
  assert.equal(playback.outputProcessing.convolution.gainDb,-3.5);
  assert.equal(playback.outputProcessing.convolution.globalFile,'C:\\RoomCorrection\\714_48k.wav');
  assert.equal(playback.outputProcessing.convolution.channelFiles.L,'D:/RoomCorrection/L_48k.wav');
- // Relative path in FIR convolution globalFile must be flagged invalid and block submit.
+ // Relative path in FIR convolution globalFile must be flagged invalid with single role="alert" and block submit.
  const prevConvGlobal=playback.outputProcessing.convolution.globalFile;
- convField('outputProcessing.convolution.globalFile').value='relative/ir.wav';
- convField('outputProcessing.convolution.globalFile').listeners.input();
- assert.equal(convField('outputProcessing.convolution.globalFile').attrs['aria-invalid'],'true');
+ const convGlobalInput=convField('outputProcessing.convolution.globalFile');
+ const convGlobalErr=convGlobalInput.parentElement.querySelector('.conv-field-error');
+ assert.equal(convGlobalErr.attrs.role,'alert');
+ assert.equal(convGlobalErr.id,'err-outputProcessing-convolution-globalFile');
+ convGlobalInput.value='relative/ir.wav';
+ convGlobalInput.listeners.input();
+ assert.equal(convGlobalInput.attrs['aria-invalid'],'true');
+ assert.equal(convGlobalInput.attrs['aria-describedby'],convGlobalErr.id);
+ assert.equal(convGlobalErr.hidden,false);
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.outputProcessing.convolution.globalFile,prevConvGlobal,'Relative FIR path is not saved');
- // Restore valid path and verify WASAPI hides FIR convolution while AoIP shows it.
- convField('outputProcessing.convolution.globalFile').value=prevConvGlobal;
- convField('outputProcessing.convolution.globalFile').listeners.input();
+ assert.equal(convGlobalInput.parentElement.querySelectorAll('.field-error').length,0,'Global path submit reuses .conv-field-error without appending p.field-error');
+ assert.equal(convGlobalInput.parentElement.querySelectorAll('.conv-field-error').length,1);
+ // Restore valid path and verify per-channel path also uses role="alert" and single error node.
+ convGlobalInput.value=prevConvGlobal;
+ convGlobalInput.listeners.input();
+ assert.equal(convGlobalErr.hidden,true);
+ assert.equal(convGlobalInput.attrs['aria-describedby'],undefined);
+ const convChLInput=convField('outputProcessing.convolution.channelFiles.L');
+ const convChLErr=convChLInput.parentElement.querySelector('.conv-field-error');
+ assert.equal(convChLErr.attrs.role,'alert');
+ assert.equal(convChLErr.id,'err-outputProcessing-convolution-channelFiles-L');
+ const prevConvChL=convChLInput.value;
+ convChLInput.value='rel/left.wav';
+ convChLInput.listeners.input();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(convChLInput.parentElement.querySelectorAll('.field-error').length,0,'Per-channel path submit reuses .conv-field-error');
+ convChLInput.value=prevConvChL;
+ convChLInput.listeners.input();
  input('outputBackend').value='wasapi';input('outputBackend').listeners.change();
  assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
@@ -2756,8 +2817,8 @@ try{
 
 // Offline non-JSON 404 bootstrap recovery contract (e.g. serve.py without Web API Host) in both en and zh.
 for(const expected of [
- {locale:'en',hostOffline:'Web API Host offline',retryLabel:'Retry connection'},
- {locale:'zh',hostOffline:'Web API Host 离线',retryLabel:'重试连接'},
+ {locale:'en',hostOffline:'Local Merula service offline',retryLabel:'Retry connection'},
+ {locale:'zh',hostOffline:'本地 Merula 服务离线',retryLabel:'重试连接'},
 ]){
  const previousLanguage=getLanguage();
  setLanguage(expected.locale);
@@ -5062,3 +5123,91 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
  }
 }
+
+// Plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh).
+{
+ const previousLanguage=getLanguage();
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,localStorage:globalThis.localStorage,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout};
+ try{
+  for(const locale of ['en','zh']){
+   setLanguage(locale);
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   const storage=new Map();
+   globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>0;
+   globalThis.clearTimeout=()=>{};
+   let nextError=null;
+   const aoipPlayback={renderer:'roar',outputBackend:'aoip',outputLayout:'7.1.4',sampleRate:48000,bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1,aoip:{interfaceIp:'192.168.1.10',masterIp:'',mac:'001122334455',name:'Merula',txLatencyUs:4000,framesPerPacket:32,prebufferFrames:960},positionMapping:{mode:'scaled',reference:1}};
+   const backendCfg={version:1,spatialFormat:'DolbyAtmosForHomeTheater',fullTiming:false};
+   const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+   globalThis.fetch=async(url,opts={})=>{
+    if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'plain-token'})};
+    if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[]})};
+    if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+    if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+    if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'running',session:{playback:aoipPlayback,endpoint:'ep'}}})};
+    if(url.endsWith('/config/playback')&&(opts.method??'GET')==='GET'){
+     if(nextError)return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-err',config:structuredClone(aoipPlayback),validationError:nextError.code,validationErrorDetail:nextError,formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'rev-1',config:structuredClone(aoipPlayback),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+    }
+    if(url.endsWith('/config/backend')&&(opts.method??'GET')==='GET'){
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'rev-b1',config:structuredClone(backendCfg)})};
+    }
+    throw Error('Unexpected plain-language fixture API '+url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?plain-language=${locale}-${Date.now()}`);
+   const byPath=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+
+   // 1. Session summary uses localized backend label without Inferno AoIP codename.
+   assert.ok(!el('sessionFormat').textContent.includes('Inferno AoIP'),`[${locale}] #sessionFormat must not expose Inferno AoIP`);
+   assert.ok(el('sessionFormat').textContent.includes(locale==='en'?'Native AoIP network output':'原生 AoIP 网络输出'),`[${locale}] #sessionFormat must use localized backend label`);
+
+   // 2. Renderer and positionMapping.mode options show localized labels while keeping wire values.
+   const rendererSel=byPath('renderer');
+   const roarOpt=rendererSel.children.find(o=>o.value==='roar');
+   const liraOpt=rendererSel.children.find(o=>o.value==='lira');
+   assert.equal(roarOpt.textContent,locale==='en'?'ROAR spatial renderer':'ROAR 空间渲染器');
+   assert.equal(liraOpt.textContent,locale==='en'?'LIRA spatial renderer':'LIRA 空间渲染器');
+   const posSel=byPath('positionMapping.mode');
+   const scaledOpt=posSel.children.find(o=>o.value==='scaled');
+   const dirOpt=posSel.children.find(o=>o.value==='direction');
+   assert.equal(scaledOpt.textContent,locale==='en'?'Scaled radius':'按参考值缩放半径');
+   assert.equal(dirOpt.textContent,locale==='en'?'Unit direction only':'仅保留单位方向');
+
+   // 3. Delay frames unit sets locale-neutral data-unit-key="frames" and localized data-compact-unit.
+   const framesBtn=el('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle==='delay'&&b.dataset.unitValue==='frames');
+   assert.ok(framesBtn,`[${locale}] frames unit toggle button rendered`);
+   framesBtn.onclick();
+   const delayInput=byPath('outputProcessing.delayFrames.0');
+   assert.equal(delayInput.parentElement.dataset.unitKey,'frames',`[${locale}] delay wrapper sets locale-neutral data-unit-key="frames"`);
+   assert.equal(delayInput.parentElement.dataset.compactUnit,locale==='en'?'f':'帧',`[${locale}] delay wrapper sets localized data-compact-unit`);
+
+   // 4. Mapped validation errors omit raw backend expected strings; unmapped errors retain expected.
+   nextError={code:'UpmixRequiresUnifiedPcm714',field:'wasapiUpmix.enabled',expected:'sourcePolicy=unified, pcmCapture.enabled=true, outputLayout=7.1.4'};
+   await el('reload').onclick();
+   assert.ok(!el('result').textContent.includes('sourcePolicy=unified'),`[${locale}] mapped UpmixRequiresUnifiedPcm714 omits raw schema expected string`);
+   nextError={code:'InvalidRendererMode',field:'renderer',expected:'roar | lira | binaural'};
+   await el('reload').onclick();
+   assert.ok(!el('result').textContent.includes('roar | lira | binaural'),`[${locale}] mapped InvalidRendererMode omits raw schema expected string`);
+   nextError={code:'UnmappedFutureError',field:null,expected:'1..42'};
+   await el('reload').onclick();
+   assert.ok(el('result').textContent.includes('1..42'),`[${locale}] unmapped fallback error retains expected suffix`);
+
+   // 5. Backend defaults spatialFormat dropdown renders localized labels while preserving wire values.
+   nextError=null;
+   await el('backendTab').onclick();
+   const formatSel=byPath('spatialFormat');
+   const atmosOpt=formatSel.children.find(o=>o.value==='DolbyAtmosForHomeTheater');
+   assert.equal(atmosOpt.textContent,locale==='en'?'Dolby Atmos for Home Theater':'Dolby Atmos（家庭影院）');
+   assert.equal(formatSel.value,'DolbyAtmosForHomeTheater');
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS plain-language validation errors, localized dropdowns, runtime summary, and locale-neutral frame unit key (en & zh)');
