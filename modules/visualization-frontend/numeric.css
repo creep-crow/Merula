@@ -1,0 +1,119 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+@layer components {
+  .numeric-sizer {
+    position: fixed;
+    inset: 0 auto auto 0;
+    inline-size: max-content;
+    white-space: pre;
+    pointer-events: none;
+    visibility: hidden;
+  }
+
+  .configuration input[data-numeric] {
+    min-inline-size: 0;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+  }
+
+  .configuration input[data-scrub] {
+    --numeric-ink: var(--ink-primary);
+    --numeric-tint: transparent;
+    --numeric-shadow: none;
+    background-color: var(--numeric-tint);
+    box-shadow: var(--numeric-shadow);
+    color: var(--numeric-ink);
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding-inline: 5px;
+    inline-size: 100%;
+    cursor: ew-resize;
+    touch-action: none;
+    transition: background-color var(--motion-material) var(--ease-material),
+      box-shadow var(--motion-material) var(--ease-material);
+  }
+
+  /* Outside a matrix, keep the value and its label on the same row. The
+     well belongs to the slot so the editor itself can stay transparent. */
+  .config-fields > .config-field:has(> input[data-scrub]) {
+    --slot: 1 / 2;
+    grid-template-columns: minmax(0, 1fr) min(50%, 11rem);
+    gap: 4px 12px;
+  }
+
+  .config-fields > .config-field:has(> input[data-scrub])::before {
+    content: "";
+    pointer-events: none;
+    grid-area: var(--slot);
+    height: var(--ctl-h);
+    background: var(--bg-well);
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-ctl);
+  }
+
+  .config-fields > .config-field > input[data-scrub] {
+    grid-area: var(--slot);
+    padding-inline: 9px;
+    z-index: 0;
+  }
+
+  @media (max-width: 767px), (pointer: coarse) {
+    .config-fields > .config-field:has(> input[data-scrub]) {
+      grid-template-columns: minmax(0, 1fr) min(60%, 13rem);
+    }
+  }
+  @media (max-width: 420px) {
+    .config-fields > .config-field:has(> input[data-scrub]) {
+      --slot: 2 / 1;
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  /* Compact fields have a fixed parent slot. Use the measured glyph width
+     inside that slot, without moving the adjacent unit or the next field. */
+  .configuration :is(.eq-preamp-box, .test-signal-input-box, .conv-gain-wrap) input[data-scrub] {
+    inline-size: min(100%, max(var(--numeric-width, 8ch), 8ch) + 12px);
+    max-inline-size: 100%;
+    padding-inline: 2px;
+  }
+  @media (max-width: 375px) {
+    .calibration-value .config-field > input[data-scrub] { padding-inline: 2px; }
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .configuration input[data-scrub]:enabled:hover {
+      --numeric-tint: color-mix(in srgb, var(--numeric-ink) 7%, transparent);
+      --numeric-shadow: 0 2px 7px color-mix(in srgb, var(--numeric-ink) 16%, transparent);
+    }
+  }
+
+  .configuration input[data-scrub]:enabled:is(:focus, :focus-visible, [data-dragging]) {
+    --numeric-tint: color-mix(in srgb, var(--numeric-ink) 12%, transparent);
+    outline: none;
+    border-radius: 3px;
+  }
+
+  .configuration input[data-dragging] {
+    caret-color: transparent;
+    user-select: none;
+  }
+
+  .configuration input[data-scrub][aria-invalid="true"] {
+    border-color: var(--clip-border);
+  }
+
+  .configuration input[data-scrub]:disabled {
+    cursor: not-allowed;
+    touch-action: auto;
+    opacity: 0.42;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .configuration input[data-scrub] { transition: none; }
+  }
+
+  @media (forced-colors: active) {
+    .configuration input[data-scrub] { border-color: ButtonBorder; }
+    .configuration input[data-scrub]:enabled:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+  }
+}

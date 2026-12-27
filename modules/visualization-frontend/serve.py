@@ -11,6 +11,12 @@ ROOT = HERE.parents[1]
 REPLAY = ROOT / "build/wwise-visualization-replay"
 
 
+class PreviewServer(ThreadingHTTPServer):
+    # A cold Chromium tab requests the module graph, styles and fonts in
+    # parallel. Keep bursts from overflowing Python 3.12's five-slot queue.
+    request_queue_size = 128
+
+
 class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if urlsplit(self.path).path == "/ui-language.js":
@@ -49,7 +55,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8865)
     args = parser.parse_args()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server = PreviewServer(("127.0.0.1", args.port), Handler)
     print(f"Merula frontend: http://127.0.0.1:{args.port}/", flush=True)
     try:
         server.serve_forever()

@@ -5,55 +5,25 @@ import ctypes as C
 import hashlib
 import json
 import math
-import os
-from pathlib import Path
 import struct
 import time
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import (
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    load_croksor_library,
+)
+
 RUN = ROOT / "build/lira-output-direct/runs" / str(time.time_ns())
 RUN.mkdir(parents=True)
-search = os.add_dll_directory(
-    str(ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin")
-)
+search = add_llvm_dll_directory(root=ROOT)
 LIRA = ROOT / "build/dev16-n10-renderer/standalone/NSP.SpatialRenderer.dll"
 PATHS = [
     ROOT / "build/dev16-n12-closeout/nsp_croksor.dll",
     ROOT / "build/lira-output-direct/release/nsp_croksor.dll",
 ]
 
-
-def load(path):
-    lib = C.CDLL(str(path))
-    lib.nsp_pipeline_create_spatial.argtypes = [
-        C.c_uint32,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_char_p,
-    ]
-    lib.nsp_pipeline_create_spatial.restype = C.c_void_p
-    lib.nsp_pipeline_create_with_position_mapping.argtypes = [C.c_uint32] * 5 + [
-        C.c_double,
-        C.c_char_p,
-    ]
-    lib.nsp_pipeline_create_with_position_mapping.restype = C.c_void_p
-    lib.nsp_pipeline_submit.argtypes = [
-        C.c_void_p,
-        C.c_uint64,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_size_t,
-    ]
-    lib.nsp_pipeline_finish.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-    lib.nsp_pipeline_finish.restype = C.c_size_t
-    lib.nsp_pipeline_destroy.argtypes = [C.c_void_p]
-    lib.nsp_pipeline_telemetry_enable.argtypes = [C.c_void_p, C.c_uint32]
-    lib.nsp_pipeline_tap_read.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-    lib.nsp_pipeline_tap_read.restype = C.c_size_t
-    return lib
-
-
-libs = list(map(load, PATHS))
+libs = [load_croksor_library(path, bind_packet=False) for path in PATHS]
 
 
 def packet(types, seq, n):

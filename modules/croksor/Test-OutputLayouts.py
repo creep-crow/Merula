@@ -8,63 +8,22 @@ import os
 from pathlib import Path
 import struct
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import (
+    Process,
+    Publish,
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    load_croksor_library,
+)
+
 OUT = Path(
     os.environ.get("NSP_LAYOUT_TEST_OUT", str(ROOT / "build/layout-presets-20261023"))
 )
 RUN = OUT / "tests"
 RUN.mkdir(exist_ok=True)
-search = os.add_dll_directory(
-    str(ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin")
-)
+search = add_llvm_dll_directory(root=ROOT)
 catalog = json.loads((ROOT / "contracts/output-layouts.json").read_text())["layouts"]
-bridge = C.CDLL(str(OUT / "rust/release/nsp_croksor.dll"))
-bridge.nsp_pipeline_create_layout.argtypes = [C.c_uint32] * 4 + [
-    C.c_double,
-    C.c_char_p,
-    C.c_char_p,
-]
-bridge.nsp_pipeline_create_layout.restype = C.c_void_p
-bridge.nsp_pipeline_submit.argtypes = [
-    C.c_void_p,
-    C.c_uint64,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_size_t,
-]
-bridge.nsp_pipeline_finish.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-bridge.nsp_pipeline_finish.restype = C.c_size_t
-bridge.nsp_pipeline_destroy.argtypes = [C.c_void_p]
-bridge.nsp_pipeline_telemetry_enable.argtypes = [C.c_void_p, C.c_uint32]
-bridge.nsp_pipeline_tap_read.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-bridge.nsp_pipeline_tap_read.restype = C.c_size_t
-Process = C.CFUNCTYPE(
-    C.c_int,
-    C.c_void_p,
-    C.c_uint32,
-    C.POINTER(C.c_float),
-    C.c_uint32,
-    C.c_uint32,
-    C.POINTER(C.c_uint32),
-)
-Release = C.CFUNCTYPE(None, C.c_void_p)
-Publish = C.CFUNCTYPE(
-    C.c_int,
-    C.c_void_p,
-    C.c_uint64,
-    C.POINTER(C.c_float),
-    C.c_uint32,
-    C.c_uint32,
-    C.c_uint32,
-    C.c_void_p,
-    Release,
-)
-bridge.nsp_pipeline_set_pool_output.argtypes = [
-    C.c_void_p,
-    Process,
-    Publish,
-    C.c_void_p,
-]
+bridge = load_croksor_library(OUT / "rust/release/nsp_croksor.dll", bind_packet=False)
 checks = []
 for row in catalog:
     for renderer in ("roar", "lira"):
@@ -167,22 +126,6 @@ for row in catalog:
 
 
 def legacy714(dll, renderer, bed, tag, lira):
-    dll.nsp_pipeline_create_with_position_mapping.argtypes = [C.c_uint32] * 5 + [
-        C.c_double,
-        C.c_char_p,
-    ]
-    dll.nsp_pipeline_create_with_position_mapping.restype = C.c_void_p
-    dll.nsp_pipeline_create_spatial.argtypes = [
-        C.c_uint32,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_char_p,
-    ]
-    dll.nsp_pipeline_create_spatial.restype = C.c_void_p
-    dll.nsp_pipeline_submit.argtypes = bridge.nsp_pipeline_submit.argtypes
-    dll.nsp_pipeline_finish.argtypes = bridge.nsp_pipeline_finish.argtypes
-    dll.nsp_pipeline_finish.restype = C.c_size_t
-    dll.nsp_pipeline_destroy.argtypes = [C.c_void_p]
     path = RUN / (tag + ".f32")
     path.unlink(missing_ok=True)
     handle = (
@@ -225,7 +168,7 @@ if not reference_lira.exists():
     reference_lira = (
         ROOT / "build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll"
     )
-old = C.CDLL(str(reference_bridge))
+old = load_croksor_library(reference_bridge, bind_packet=False)
 for renderer in ("roar", "lira"):
     for bed in (False, True):
         name = f"714-{renderer}-" + ("bed" if bed else "object")

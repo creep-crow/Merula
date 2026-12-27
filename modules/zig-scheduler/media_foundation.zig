@@ -3,23 +3,30 @@
 const std = @import("std");
 const u = @import("common.zig");
 const profile = @import("desktop_playback.zig");
+const module_guard = @import("module_guard.zig");
 
 pub fn update(args: []const []const u8, home: []const u8) !void {
     try std.fs.cwd().makePath(home);
     const status = try u.join(&.{ home, "mft-status.json" });
     defer u.a.free(status);
-    const controller = u.option(args, "--mft-controller") orelse return error.MftControllerRequired;
+    const controller_arg = u.option(args, "--mft-controller") orelse return error.MftControllerRequired;
     const enabled = desired(args) catch |err| {
         try u.writeJson(status, .{ .enabled = @as(?bool, null), .state = "invalid-config", .errorName = @errorName(err) });
         return err;
     };
-    if (!enabled) {
-        std.fs.cwd().access(controller, .{}) catch |err| {
-            if (err != error.FileNotFound) return err;
-            try u.writeJson(status, .{ .enabled = false, .state = "disabled" });
-            return;
-        };
-    }
+    const controller = module_guard.verifyModulePath(u.a, controller_arg) catch |err| {
+        if (!enabled and err == error.ModulePathOpenFailed) {
+            std.fs.cwd().access(controller_arg, .{}) catch |access_err| {
+                if (access_err == error.FileNotFound) {
+                    try u.writeJson(status, .{ .enabled = false, .state = "disabled" });
+                    return;
+                }
+            };
+        }
+        try u.writeJson(status, .{ .enabled = enabled, .state = "untrusted-controller", .errorName = @errorName(err) });
+        return err;
+    };
+    defer u.a.free(controller);
     var child = std.process.Child.init(&.{ controller, if (enabled) "ensure" else "disable" }, u.a);
     child.stdin_behavior = .Ignore;
     child.stdout_behavior = .Ignore;
@@ -37,6 +44,10 @@ pub fn update(args: []const []const u8, home: []const u8) !void {
     if (!ok) return error.MftControllerFailed;
 }
 
+fn resolveControllerPath(allocator: std.mem.Allocator, root: []const u8, controller_arg: []const u8) ![]u8 {
+    return module_guard.verifyModulePathWithRoot(allocator, root, controller_arg);
+}
+
 fn desired(args: []const []const u8) !bool {
     if (u.flag(args, "--disable")) return false;
     const path = u.option(args, "--playback-config") orelse return false;
@@ -45,4 +56,12 @@ fn desired(args: []const []const u8) !bool {
     var parsed = try profile.parse(u.a, bytes);
     defer parsed.deinit();
     return if (parsed.value.mediaFoundation) |mft| mft.enabled else false;
+}
+
+test "media_foundation rejects untrusted controller paths" {
+    const alloc = std.testing.allocator;
+    const root = "C:\\Program Files\\Merula";
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, resolveControllerPath(alloc, root, "\\\\attacker\\share\\MerulaMftRouteControl.exe"));
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, resolveControllerPath(alloc, root, "C:\\Program Files\\Merula\\..\\evil.exe"));
+    try std.testing.expectError(error.UntrustedModulePath, resolveControllerPath(alloc, root, "C:\\Users\\alice\\AppData\\Local\\Temp\\MerulaMftRouteControl.exe"));
 }
