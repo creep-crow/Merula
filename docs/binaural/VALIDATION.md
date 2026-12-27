@@ -74,6 +74,24 @@ foreach ($order in 3,4) {
 }
 ```
 
+### 5. P0 上游借鉴维护加固复测
+
+合入基于 `905fc9d`（已快进同步 `origin/main`），顺序合入三轨道提交并完成集成收口：
+- 轨道 1（`2fbacf6`）：移植 Win11 AppX `audiodg.exe`/`Audiosrv.dll` 配对身份表（`ef34866`）与离线单测 `first_party_player_identity_test.cpp`，保持 Merula 单位 0 dB 捕获增益（不引入上游 `38a027d` 固定衰减）。
+- 轨道 2（`1a33aa1`）：移植无损配置文档解析（`config_document.zig` 拒绝重键、深度上限 128、`.number_string` 保真）、原子写锁与冲突保护（`config_file.zig`、`.web.lock` `WriteLock`、`publishIfMissing`、`RevisionConflict`）、按后端/模块开关隔离休眠草稿（`desktop_playback.zig`、`media_foundation.zig`）、WebHost `.raw` 透出与前端 `repairError` 安全模式（`efc3439`/`1fc2d36`/`5d167ea`/`902f9d3`），保留 `parseConfined()`、`module_guard`、v4 原子热重载与直接 IPC 缓存。
+- 轨道 3（`5e6bb09`）：移植 `aoip_resident.zig` 双锁交接（`startup.lock`/`resident.lock`/`reuseOrRetire` 精确 PID+创建时间等待，`64bf268`）与 AoIP 备机诊断（`preS24Peak`/`clippedSamples`、16-word `first_error` 预中止快照、单流慢恢复隔离遥测及 3 个 `nsp_aoip_standby_{levels,slow_flows,first_error}_v1` 导出，`3ff0250`），保留 AVX2+FMA 96-tap Kaiser-sinc PI-ASRC、轮次感知淘汰回退、`status_v2` 与 `configFingerprint` 自动重启。
+- 集成收口：在 `aoip_resident.zig:startFor()` 接入 `desktop_playback.wantsAoip()` 短路及回归测试，修复 `aoip.rs` 测试目标 `clippy --tests` 多余 `mut`，同步 `MODIFICATIONS.md`、`FOUNDATION-HANDOFF.md` 与 `docs/core-source-manifest.json`。
+
+实测环境：Windows x64（非提权终端）、Rust `1.97.1-x86_64-pc-windows-gnullvm`、Zig `0.13.0`、未播放到物理音频设备。
+
+| 检查 | 观察结果 |
+|---|---|
+| Windows 原生 lint | `Lint-Windows.ps1` 通过：6 个 Rust crate（`rustfmt` + 离线 `clippy --tests -D warnings`，`croksor` 启用 `--features aoip-output`）、Zig 格式化与第一方 PowerShell 语法全绿。上游三方依赖仍有 `aom-roar` 4 / `searchfire` 3 / `inferno_aoip` 67 条既有警告。 |
+| 产品与组件构建 | `nsp_native_receiver` 25/25、`pcm-capture` 全套（含 `first_party_player_identity_test.cpp` 与 0 dB `test_multi_capture`）、`WASAPI`、`nsp_croksor.dll`（SHA-256 `e729a9bad80230a2125882571e5163b346c9b5a926426a2aae5cce9845e6cd02`）、`merula-scheduler.exe`、`Merula.exe` 与 480 帧 half-hop `FreeSurround` 均构建并验证通过。Media Foundation 已构建全部二进制并通过 `NspMixerTest`/`NspQueueTest`/`NspRecoveryTest`；既有 `NspStagingSecurityTest.exe`（`aa2505b`，本轮未改）需提权令牌，本地 `elevated=0` 在受保护 `Administrators:F` 暂存目录按预期报 `rc=25`（`ERROR_ACCESS_DENIED`）。 |
+| Croksor ABI 与 AoIP 套件 | `Check-AbiExports.py --features aoip-output` 验证 **47 个核心 + 13 个 `aoip-output` = 60 个导出**、`removedExports: 12`、`problems: []`；Croksor Python 套件 `21/21` 通过；`cargo test --lib` 非 AoIP `311 passed; 2 ignored`，`--features aoip-output` `319 passed; 2 ignored`。 |
+| `Test-Candidate.ps1 -Suite All` | 退出码 `0`。`Check-BinauralStack.py`：`process_block` 含被调 `1,952 B`，`process_into` 含工作线程 `9,712 B`，`process_unified` 含工作线程 `10,224 B`（均 `< 16,384 B`）。Zig 调度器全套单测通过（含 `aoip_resident` **14/14**、`desktop_playback_tests` **56/56**、`backend` **36/36**、`control` **36/36**、`host` **20/20**、`media_foundation` **6/6**、`module_guard` **2/2**、`pcm_window_identity` **7/7**、`primary_election` **7/7**）。`Test-Scheduler.py` 25 通过、1 项提权 ACL 跳过；`Test-WebHostUser.ps1` `37/37`（`en`/`zh`/`fr`）；`LsacAdapter` 17、`Binaural` 63、`MediaFoundationDecoder` 16 + 70、`Wasapi`/`SincResampler`/`NativeCapture`/`Asio`/`SpatialRenderer`/`FreeSurround` 全绿；Python 套件 `pipeline-init` 63、`telemetry` 55、`croksor` 21、`edid-probe` 15、`visualization-contract` 19、`tools/ci` 28；前端离线套件（1,036 对 i18n 键 / 913 引用、776 对 WCAG 对比度、`repairError` 安全模式）与 `atomic-file.test.mjs` 全绿。 |
+| 静态检查与源清单 | `ruff check` 与 `ruff format --check`（198 文件）、`Check-MarkdownEncoding.py`（87 文件零告警）、`pre-commit run --all-files` 与 `Verify-Candidate.py`（1,055 个清单项、`problems: []`）均通过。 |
+
 ## 证据边界
 
 用 `git rev-parse HEAD` 标记结果，保存实际命令、测试数、失败项和未运行项。对算法使用合成夹具、对许可明确的实测文件做离线回放分析、在硬件上做端到端测量和完成受控盲听是四类不同证据。P1–P3 的实验目标和商业产品对比不能据此直接宣称达标。

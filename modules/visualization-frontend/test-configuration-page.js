@@ -1,3 +1,4 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // DOM contract fixture only: does not drive a browser or operate the desktop.
 import assert from 'node:assert/strict';
@@ -661,7 +662,8 @@ try{
    assert.deepEqual(asioValidated.physicalChannelIndices,routing);
    assertResolvedInstallModule(asioValidated.playback.bridgeDll,'build/nsp-product/runtime/release/nsp_croksor.dll');
    assertResolvedInstallModule(asioValidated.playback.asioDll,'build/backend-relocation-20261022/asio/NSP.AsioOutput.dll');
-   assert.equal(asioValidated.playback.wasapi.dllPath,'');
+   assert.equal(playback.wasapi.dllPath,'');
+   assert.equal(asioValidated.playback.wasapi,null);
    assert.equal(asioValidated.playback.rendererDll,'');
   }
   await element('reload').onclick();
@@ -830,7 +832,8 @@ try{
  }
  if(process.env.NSP_SCHEDULER_TEST_EXE){
   assertValidatePlaybackError({...playback,bridgeDll:'D:/bridge.dll'},'UntrustedModulePath');
-  assertValidatePlaybackError({...playback,asioDll:'D:/asio.dll'},'UntrustedModulePath');
+  assert.equal(validatePlayback({...playback,asioDll:'D:/asio.dll'}).playback.asioDll,'');
+  assertValidatePlaybackError({...playback,outputBackend:'asio',driver:'asio:{fixture}',lsac:{enabled:false},asioDll:'D:/asio.dll'},'UntrustedModulePath');
   assertValidatePlaybackError({...playback,wasapi:{...playback.wasapi,dllPath:'D:/NSP.WasapiOutput.dll'}},'UntrustedModulePath');
  }
  // Preset Switcher Bar contract: Save As, Overwrite, live-compatible apply, A/B toggle, structural restart-required apply, Import, Export, Delete, and backend tab hiding.
@@ -4272,3 +4275,113 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
  }
 }
 console.log('PASS configuration page live speaker test generator toolbar, inline row buttons, session gating, live apply coexistence, and 403 retry');
+
+// Lossless numeric round-trip safe mode (repairError), DuplicateField guidance, and raw JSON guards.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const safeElements=new Map();
+ const el=id=>{if(!safeElements.has(id))safeElements.set(id,new Element());return safeElements.get(id);};
+ el('configForm').append(el('fields'));
+ el('savePresetInline').hidden=true;
+ el('savePresetAs').setAttribute('aria-expanded','false');
+ const base={outputBackend:'asio',driver:'asio:{fixture}',bridgeDll:'C:/b.dll',asioDll:'C:/a.dll',sampleRate:48000,sourceStream:0,master:1};
+ const lossy='{"outputBackend":"asio","driver":"asio:{fixture}","aoip":{"future":9007199254740993}}';
+ const dupRaw='{"outputBackend":"asio","driver":"asio:{fixture}","aoip":{"port":0,"p\\u006frt":5004}}';
+ const ordinary='{"outputBackend":"asio","driver":"asio:{fixture}","master":0.1,"sampleRate":48000.0,"sourceStream":1e0}';
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ let nextGetReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'precise-rev',config:JSON.parse(lossy),raw:lossy,validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
+ let nextPutReply=null;
+ const putRequests=[];
+ globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+ globalThis.window={addEventListener(){}};
+ globalThis.setTimeout=(fn)=>0;
+ globalThis.clearTimeout=()=>{};
+ globalThis.fetch=async(url,options={})=>{
+  const method=(options.method||'GET').toUpperCase();
+  if(url==='/api/web/bootstrap')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'safe-tok',language:'en',control:false,pid:1,ownerPid:0,elevated:false,configs:['playback','backend']})};
+  if(url==='/api/web/drivers')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[]})};
+  if(url==='/api/web/endpoints')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url==='/api/web/status')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({control:false,fsa:{known:false,stale:true},backend:null})};
+  if(url==='/api/web/presets')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[],sessionRunning:false,activeRevision:null})};
+  if(url==='/api/web/test-signal/status')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({active:false,running:false,stopPending:false})};
+  if(url==='/api/web/config/playback'&&method==='GET'){
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>structuredClone(nextGetReply)};
+  }
+  if(url==='/api/web/config/playback'&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   putRequests.push(body);
+   const reply=nextPutReply??{id:'playback',exists:true,path:'D:/fixture.json',revision:'saved-rev-'+putRequests.length,config:body.config,raw:JSON.stringify(body.config),validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
+   nextPutReply=null;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>structuredClone(reply)};
+  }
+  throw Error(`Unexpected safe-mode API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?lossless-safety=${Date.now()}`);
+  // 1. Lossy raw number on initial GET enters repairError safe mode.
+  assert.equal(el('save').disabled,true,'Save must be disabled in repairError safe mode');
+  assert.equal(el('saveApply').disabled,true,'Save & Apply must be disabled in repairError safe mode');
+  assert.equal(el('rawConfig').value,lossy,'Exact raw file preserved for repair');
+  assert.equal(el('fullJsonDetails').open,true,'Full JSON disclosure opens automatically for repair');
+  assert.match(el('result').textContent,/precision|无损/i);
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putRequests.length,0,'Cannot save while in repairError safe mode');
+
+  // 2. Applying lossy or duplicate-key JSON via #fromJson fails without clearing repairError.
+  el('rawConfig').value='{"sourceStream":1.00000000000000001}';
+  el('fromJson').onclick();
+  assert.equal(el('save').disabled,true,'Lossy raw apply keeps Save disabled');
+  assert.match(el('result').textContent,/precision|无损/i);
+  el('rawConfig').value=dupRaw;
+  el('fromJson').onclick();
+  assert.equal(el('save').disabled,true,'Duplicate-key raw apply keeps Save disabled');
+  assert.match(el('result').textContent,/duplicate|重复/i);
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putRequests.length,0);
+
+  // 3. Applying repaired JSON clears repairError and saves against the preserved revision.
+  el('rawConfig').value=JSON.stringify(base);
+  el('fromJson').onclick();
+  assert.equal(el('save').disabled,false,'Valid repaired JSON re-enables Save');
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putRequests.length,1);
+  assert.equal(putRequests[0].revision,'precise-rev','Repaired save preserves original disk revision');
+
+  // 4. Typing an imprecise number into a form input is rejected before PUT.
+  const srcInput=el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path==='sourceStream');
+  assert.ok(srcInput,'sourceStream field rendered');
+  srcInput.value='1.00000000000000001';
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putRequests.length,1,'Imprecise form input blocked before PUT');
+  assert.match(el('result').textContent,/precision|无损/i);
+
+  // 5. Ordinary lossless raw config pretty-prints and stays saveable.
+  nextGetReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'ordinary-rev',config:JSON.parse(ordinary),raw:ordinary,validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
+  await el('reload').onclick();
+  assert.equal(el('save').disabled,false,'Ordinary lossless config stays saveable');
+  assert.equal(el('rawConfig').value,JSON.stringify(JSON.parse(el('rawConfig').value),null,2),'Valid lossless config renders formatted JSON');
+
+  // 6. Post-save response with lossy raw enters safe mode immediately.
+  nextPutReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'post-save-rev',config:JSON.parse(lossy),raw:lossy,validationError:null,validationErrorDetail:null,formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putRequests.length,2);
+  assert.equal(el('save').disabled,true,'Post-save lossy raw disables Save');
+  assert.equal(el('rawConfig').value,lossy);
+
+  // 7. Server-side DuplicateField response shows localized EN/ZH guidance and keeps raw text for repair.
+  for(const [locale,pattern] of [['en',/duplicate/i],['zh',/重复/]]){
+   setLanguage(locale);
+   nextGetReply={id:'playback',exists:true,path:'D:/fixture.json',revision:'dup-rev',config:null,raw:dupRaw,validationError:'DuplicateField',validationErrorDetail:{code:'DuplicateField',field:null,expected:'Unique keys in every JSON object'},formDefaults:{pcmCapture:{},wasapiUpmix:{}}};
+   await el('reload').onclick();
+   assert.equal(el('save').disabled,true,`[${locale}] DuplicateField disables Save`);
+   assert.equal(el('rawConfig').value,dupRaw,`[${locale}] DuplicateField preserves raw text`);
+   assert.match(el('result').textContent,pattern,`[${locale}] DuplicateField shows localized guidance`);
+   assert.ok(!el('result').textContent.includes('DuplicateField'),`[${locale}] DuplicateField guidance must not leak raw error code`);
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');

@@ -20,7 +20,7 @@ Build individually using [Build.ps1](Build.ps1). The fixed version and patches o
 
 ### Supported exports
 
-The DLL exposes 47 core symbols. Product builds enable `aoip-output` for a total of 57.
+The DLL exposes 47 core symbols. Product builds enable `aoip-output` for a total of 60.
 
 - **Output DSP (7):** `nsp_output_dsp_create`, `nsp_output_dsp_process`, `nsp_output_dsp_set_convolution`, `nsp_output_dsp_destroy`, `nsp_convolution_validate`, `nsp_convolution_snapshot_create`, `nsp_convolution_snapshot_destroy`
 - **Offline packet rendering (3):** `nsp_packet_create`, `nsp_packet_render`, `nsp_packet_destroy`
@@ -28,7 +28,7 @@ The DLL exposes 47 core symbols. Product builds enable `aoip-output` for a total
 - **Pipeline input & lane control (6):** `nsp_pipeline_submit`, `nsp_pipeline_submit_timed`, `nsp_pipeline_input`, `nsp_pipeline_submit_input_leased`, `nsp_pipeline_request_primary_lane`, `nsp_pipeline_unified_stats`
 - **Binaural headphones (5):** `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`
 - **Pipeline output & telemetry (15):** `nsp_pipeline_set_output_sink`, `nsp_pipeline_set_pool_output`, `nsp_pipeline_set_native_pool_output`, `nsp_pipeline_set_native_pool_output_v2`, `nsp_pipeline_update_output_dsp`, `nsp_pipeline_set_output_convolution`, `nsp_pipeline_prepare_output_reload`, `nsp_pipeline_commit_output_reload`, `nsp_pipeline_discard_output_reload`, `nsp_pipeline_set_test_signal`, `nsp_pipeline_set_hardware_volume_db`, `nsp_pipeline_telemetry_enable`, `nsp_pipeline_telemetry_read`, `nsp_pipeline_tap_read`, `nsp_pipeline_object_tap_read`
-- **`aoip-output` feature exports (10, enabled in product builds):** `nsp_aoip_route_create`, `nsp_aoip_route_destroy`, `nsp_aoip_route_select`, `nsp_aoip_standby_create`, `nsp_aoip_standby_destroy`, `nsp_aoip_standby_status`, `nsp_aoip_standby_status_v2`, `nsp_pipeline_set_aoip_output`, `nsp_pipeline_set_aoip_route`, `nsp_pipeline_aoip_fault`
+- **`aoip-output` feature exports (13, enabled in product builds):** `nsp_aoip_route_create`, `nsp_aoip_route_destroy`, `nsp_aoip_route_select`, `nsp_aoip_standby_create`, `nsp_aoip_standby_destroy`, `nsp_aoip_standby_status`, `nsp_aoip_standby_status_v2`, `nsp_aoip_standby_levels_v1`, `nsp_aoip_standby_first_error_v1`, `nsp_aoip_standby_slow_flows_v1`, `nsp_pipeline_set_aoip_output`, `nsp_pipeline_set_aoip_route`, `nsp_pipeline_aoip_fault`
 
 ### Binaural controls
 
@@ -60,4 +60,4 @@ The pipeline serializes coordinated commits and standalone configuration writes 
 
 - Source & manifest check: `python modules/croksor/Check-AbiExports.py`
 - Unit tests: `python -m unittest discover -s modules/croksor -p "test_*.py"`
-- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 57 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
+- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 60 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.

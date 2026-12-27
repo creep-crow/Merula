@@ -1,6 +1,8 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Shared immutable per-session playback settings; also used by FSA/CLI clients.
 const std = @import("std");
+const Document = @import("config_document.zig");
 const processing = @import("output_processing.zig");
 const layout = @import("output_layout.zig");
 const module_guard = @import("module_guard.zig");
@@ -489,7 +491,7 @@ pub const Config = struct {
             if (capture.enabled) {
                 if (!validRenderEndpoint(capture.inputEndpointId)) return error.InvalidPcmInputEndpoint;
                 if (self.wasapi) |sink| {
-                    if (std.ascii.eqlIgnoreCase(sink.endpointId, capture.inputEndpointId))
+                    if (std.mem.eql(u8, self.outputBackend, "wasapi") and std.ascii.eqlIgnoreCase(sink.endpointId, capture.inputEndpointId))
                         return error.PcmInputEqualsOutput;
                 }
             }
@@ -589,9 +591,8 @@ pub const Config = struct {
             return error.UnifiedInputConflictsWithDedicatedPcm;
 
         if (!network and !wasapi and !std.mem.eql(u8, self.outputBackend, "asio")) return error.InvalidOutputBackend;
-        if (self.aoip) |settings| _ = try @import("aoip_config.zig").native(settings);
         if (network) {
-            if (self.aoip == null) return error.AoipConfigRequired;
+            _ = try @import("aoip_config.zig").native(self.aoip orelse return error.AoipConfigRequired);
             // Keep inactive ASIO settings for switching back; native AoIP uses
             // standard renderer channels and its own buffering configuration.
             if (self.sampleRate != 48000) return error.AoipRequires48000;
@@ -609,6 +610,7 @@ pub const Config = struct {
         } else {
             if (!std.mem.startsWith(u8, self.driver, "asio:") or self.driver.len > 4095 or std.mem.indexOfScalar(u8, self.driver, 0) != null) return error.InvalidDesktopPlayback;
             try absolute(self.asioDll);
+            if (self.bufferFrames > 65536 or self.prebufferFrames > 48000) return error.InvalidDesktopPlayback;
         }
         if (self.browserIdentity != null and self.pcmCapture != null and self.pcmCapture.?.browserIdentity != null)
             return error.ConflictingBrowserIdentityConfig;
@@ -635,7 +637,7 @@ pub const Config = struct {
                 if (!unified) {
                     if (!validRenderEndpoint(capture.inputEndpointId)) return error.InvalidPcmInputEndpoint;
                     if (self.wasapi) |sink| {
-                        if (std.ascii.eqlIgnoreCase(sink.endpointId, capture.inputEndpointId))
+                        if (wasapi and std.ascii.eqlIgnoreCase(sink.endpointId, capture.inputEndpointId))
                             return error.PcmInputEqualsOutput;
                     }
                 }
@@ -648,9 +650,9 @@ pub const Config = struct {
             if (custom.measurementFile) |path| try absolute(path);
         }
         if (self.invalidCalibrationField() != null) return error.InvalidCalibrationChannelCount;
-        if (self.sourceStream > 3 or self.bufferFrames > 65536 or !std.math.isFinite(self.sampleRate) or self.sampleRate < 8000 or self.sampleRate > 384000 or
+        if (self.sourceStream > 3 or !std.math.isFinite(self.sampleRate) or self.sampleRate < 8000 or self.sampleRate > 384000 or
             !std.math.isFinite(self.master) or self.master < 0 or self.master > 16 or
-            self.prebufferFrames > 48000 or self.drainTimeoutMs == 0 or
+            self.drainTimeoutMs == 0 or
             (!std.mem.eql(u8, self.channelOrder, "olr") and !std.mem.eql(u8, self.channelOrder, "dvs-speakers") and !std.mem.eql(u8, self.channelOrder, "custom"))) return error.InvalidDesktopPlayback;
         try absolute(self.bridgeDll);
         if (std.mem.eql(u8, self.renderer, "lira")) try absolute(self.rendererDll);
@@ -768,22 +770,181 @@ pub fn validRenderEndpoint(id: []const u8) bool {
     return true;
 }
 
+fn withoutBom(bytes: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+}
+
+const OutputSelector = struct { outputBackend: []const u8 = "asio" };
+const MediaSelector = struct { mediaFoundation: ?MediaFoundation = null };
+
+/// Selector-only checks still consume the entire JSON document. Unknown fields
+/// are skipped only on the outer selector, never inside the requested block.
+fn readSelector(comptime T: type, a: std.mem.Allocator, json: []const u8) !T {
+    var scan = std.json.Scanner.initCompleteInput(a, json);
+    defer scan.deinit();
+    const value = try project(T, a, &scan, "");
+    if (try scan.next() != .end_of_document) return error.UnexpectedToken;
+    return std.json.parseFromValueLeaky(T, a, value, .{});
+}
+
+pub fn wantsAoip(allocator: std.mem.Allocator, bytes: []const u8) !bool {
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
+    const selected = try readSelector(OutputSelector, temp.allocator(), withoutBom(bytes));
+    return std.mem.eql(u8, selected.outputBackend, "aoip");
+}
+
+pub fn mediaEnabled(allocator: std.mem.Allocator, bytes: []const u8) !bool {
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
+    const selected = try readSelector(MediaSelector, temp.allocator(), withoutBom(bytes));
+    return if (selected.mediaFoundation) |settings| settings.enabled else false;
+}
+
+fn inactive(name: []const u8, backend: []const u8) bool {
+    for ([_][]const u8{ "aoip", "wasapi" }) |id| {
+        if (std.mem.eql(u8, name, id)) return !std.mem.eql(u8, backend, id);
+    }
+    for ([_][]const u8{ "driver", "asioDll", "clockSync", "bufferFrames", "prebufferFrames" }) |id| {
+        if (std.mem.eql(u8, name, id)) return !std.mem.eql(u8, backend, "asio");
+    }
+    return false;
+}
+
+/// Look ahead without advancing the main scanner. "enabled" may follow draft
+/// fields. The normal pass still checks every key and all control conflicts.
+fn disabledModule(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner) !bool {
+    const Binaural = @import("binaural.zig").Settings;
+    if (T != PcmCapture and T != Lsac and T != Upmix and T != BrowserIdentity and T != Binaural) return false;
+    var probe = std.json.Scanner.initCompleteInput(a, scan.input[scan.cursor..]);
+    defer probe.deinit();
+    const Switch = if (T == Binaural) struct { enabled: bool = true } else struct { enabled: bool = false };
+    const flag = try std.json.innerParse(Switch, a, &probe, .{
+        .allocate = .alloc_if_needed,
+        .max_value_len = probe.input.len,
+        .ignore_unknown_fields = true,
+    });
+    return !flag.enabled;
+}
+
+fn isControl(name: []const u8) bool {
+    return std.mem.eql(u8, name, "enabled") or std.mem.eql(u8, name, "routeToOutput") or
+        std.mem.eql(u8, name, "browserIdentity");
+}
+
+/// Project only the active transport into the immutable runtime configuration.
+/// Read keys before conversion to Value so duplicate fields still fail. Zig's
+/// typed parser accepts numeric strings and byte arrays as strings, whereas
+/// playback JSON distinguishes these types. Bound traversal by Config's shape.
+fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, backend: []const u8) !std.json.Value {
+    const token = try scan.peekNextTokenType();
+    switch (@typeInfo(T)) {
+        .Optional => |opt| if (token != .null) return project(opt.child, a, scan, backend),
+        .Struct => |info| {
+            if (token != .object_begin) return error.UnexpectedToken;
+            const disabled = try disabledModule(T, a, scan);
+            _ = try scan.next();
+            var map = std.json.ObjectMap.init(a);
+            var seen = [_]bool{false} ** info.fields.len;
+            while (true) {
+                const key = switch (try scan.nextAllocMax(a, .alloc_if_needed, scan.input.len)) {
+                    inline .string, .allocated_string => |s| s,
+                    .object_end => break,
+                    else => return error.UnexpectedToken,
+                };
+                inline for (info.fields, 0..) |field, index| {
+                    if (std.mem.eql(u8, key, field.name)) {
+                        if (seen[index]) return error.DuplicateField;
+                        seen[index] = true;
+                        if ((T == Config and inactive(key, backend)) or (disabled and !isControl(key))) {
+                            try Document.discardValue(a, scan);
+                        } else {
+                            const Type = if (@hasDecl(T, "jsonFieldType")) T.jsonFieldType(field) else field.type;
+                            try map.put(field.name, try project(Type, a, scan, backend));
+                        }
+                        break;
+                    }
+                } else {
+                    if (T != OutputSelector and T != MediaSelector) return error.UnknownField;
+                    try scan.skipValue();
+                }
+            }
+            return .{ .object = map };
+        },
+        .Array => |arr| {
+            if (token != .array_begin) return error.UnexpectedToken;
+            _ = try scan.next();
+            var values = std.json.Array.init(a);
+            while (try scan.peekNextTokenType() != .array_end) {
+                try values.append(try project(arr.child, a, scan, backend));
+            }
+            _ = try scan.next();
+            return .{ .array = values };
+        },
+        .Pointer => |ptr| if (ptr.child == u8) {
+            if (token != .string) return error.UnexpectedToken;
+        } else {
+            if (token != .array_begin) return error.UnexpectedToken;
+            _ = try scan.next();
+            var values = std.json.Array.init(a);
+            while (try scan.peekNextTokenType() != .array_end) {
+                try values.append(try project(ptr.child, a, scan, backend));
+            }
+            _ = try scan.next();
+            return .{ .array = values };
+        },
+        .Bool => if (token != .true and token != .false) return error.UnexpectedToken,
+        .Enum => if (token != .string) return error.UnexpectedToken,
+        .Int => {
+            if (token != .number) return error.UnexpectedToken;
+            // Parse the original spelling with Zig's integer reader (f128 for
+            // decimals/exponents), before a dynamic Value could round to f64.
+            const n = try std.json.innerParse(T, a, scan, .{ .allocate = .alloc_if_needed, .max_value_len = scan.input.len });
+            return .{ .integer = n };
+        },
+        .Float => if (token != .number) return error.UnexpectedToken,
+        else => @compileError("unsupported playback type"),
+    }
+    return std.json.innerParse(std.json.Value, a, scan, .{ .allocate = .alloc_always, .max_value_len = scan.input.len });
+}
+
+/// Projects the active runtime configuration without running semantic validation.
+/// Shared by parse(), parseConfined(), and WebHost validation-error attribution.
+pub fn parseProjected(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
+    const json = withoutBom(bytes);
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
+    const a = temp.allocator();
+    const selection = try readSelector(OutputSelector, a, json);
+    var scan = std.json.Scanner.initCompleteInput(a, json);
+    defer scan.deinit();
+    const active = try project(Config, a, &scan, selection.outputBackend);
+    if (try scan.next() != .end_of_document) return error.UnexpectedToken;
+    return std.json.parseFromValue(Config, allocator, active, .{});
+}
+
 /// Windows editors may write a UTF-8 BOM; it is not part of the JSON document.
 /// The same typed validation is used before endpoint/session side effects.
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
-    const json = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
-    var result = try std.json.parseFromSlice(Config, allocator, json, .{ .allocate = .alloc_always });
+    var result = try parseProjected(allocator, bytes);
     errdefer result.deinit();
     try result.value.validate();
     return result;
+}
+
+/// The controller receives a borrowed JSON tree. Never alter the source or
+/// retain pointers into the request after the controller returns.
+pub fn parseValue(allocator: std.mem.Allocator, value: std.json.Value) !std.json.Parsed(Config) {
+    const bytes = try std.json.stringifyAlloc(allocator, value, .{});
+    defer allocator.free(bytes);
+    return parse(allocator, bytes);
 }
 
 /// Parses playback.json and confines every executable/DLL path to the allowlisted
 /// install root before running full validation. Omitted module paths are resolved
 /// from `root`; legacy paths outside the allowlisted install module are rejected.
 pub fn parseConfined(allocator: std.mem.Allocator, bytes: []const u8, root: []const u8) !std.json.Parsed(Config) {
-    const json = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
-    var result = try std.json.parseFromSlice(Config, allocator, json, .{ .allocate = .alloc_always });
+    var result = try parseProjected(allocator, bytes);
     errdefer result.deinit();
     try result.value.confineToInstallRoot(result.arena.allocator(), root);
     try result.value.validate();
@@ -811,6 +972,7 @@ fn jsonFloat(v: std.json.Value) !f64 {
     return switch (v) {
         .float => v.float,
         .integer => @floatFromInt(v.integer),
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch error.ExpectedNumber,
         else => error.ExpectedNumber,
     };
 }

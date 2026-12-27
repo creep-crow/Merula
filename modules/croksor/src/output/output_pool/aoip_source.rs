@@ -1,4 +1,5 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Adapted from BestGreed/NativeSpatialPipe (commit 3ff0250).
 //! Single-owner pool -> datagram adapter. The writer moves blocks through a
 //! bounded channel; only the network thread touches Source or flow cursors.
 use super::{
@@ -6,7 +7,7 @@ use super::{
     network::{Error, MAX_FLOWS, Prepared, ResampleSpan, SINC_HALF_WIDTH, Source},
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{Receiver, SyncSender, TrySendError},
 };
@@ -66,6 +67,11 @@ pub enum Message {
     },
 }
 #[derive(Default)]
+pub struct SlowFlowStats {
+    pub recoveries: u64,
+    pub skipped_frames: [u64; MAX_FLOWS],
+}
+#[derive(Default)]
 pub struct Metrics {
     pub fault: AtomicU32,
     pub accepted: AtomicU64,
@@ -80,9 +86,16 @@ pub struct Metrics {
     pub clock_jumps: AtomicU64,
     pub mmcss_registered: AtomicBool,
     pub mmcss_reverted: AtomicBool,
+    pub pre_s24_peak_bits: AtomicU32,
+    pub clipped_samples: AtomicU64,
+    first_error: Mutex<Option<[u64; STANDBY_FIRST_ERROR_LEN]>>,
+    pub slow_flows: Mutex<SlowFlowStats>,
 }
 pub const STANDBY_STATUS_V1_LEN: usize = 8;
 pub const STANDBY_STATUS_V2_LEN: usize = 12;
+pub const STANDBY_FIRST_ERROR_MIN_LEN: usize = 12;
+pub const STANDBY_FIRST_ERROR_LEN: usize = 16;
+pub const STANDBY_SLOW_FLOWS_LEN: usize = 2 + MAX_FLOWS;
 pub const CLOCK_MATCHING_ASRC_PI: u64 = 1;
 
 // Output fault codes: 1=handoff unavailable, 2=pool contract,
@@ -93,6 +106,10 @@ impl Metrics {
         let _ = self
             .fault
             .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn first_error(&self) -> Option<[u64; STANDBY_FIRST_ERROR_LEN]> {
+        *self.first_error.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn on_reset_enqueued(&self) {
@@ -154,7 +171,10 @@ pub unsafe fn write_standby_status_v2(
     capacity: usize,
     written: *mut usize,
 ) -> i32 {
-    if capacity > 0 && out.is_null() {
+    if capacity > 0 && (out.is_null() || !out.is_aligned()) {
+        return -1;
+    }
+    if !written.is_null() && !written.is_aligned() {
         return -1;
     }
     let values = metrics.standby_status_v2(active);
@@ -170,6 +190,61 @@ pub unsafe fn write_standby_status_v2(
         }
     }
     0
+}
+
+pub unsafe fn write_standby_levels_v1(metrics: &Metrics, peak: *mut f32, clipped: *mut u64) -> i32 {
+    if peak.is_null() || !peak.is_aligned() || clipped.is_null() || !clipped.is_aligned() {
+        return -1;
+    }
+    unsafe {
+        *peak = f32::from_bits(metrics.pre_s24_peak_bits.load(Ordering::Relaxed));
+        *clipped = metrics.clipped_samples.load(Ordering::Relaxed);
+    }
+    0
+}
+
+pub unsafe fn write_standby_slow_flows_v1(metrics: &Metrics, out: *mut u64, words: u32) -> i32 {
+    if out.is_null() || !out.is_aligned() || (words as usize) < STANDBY_SLOW_FLOWS_LEN {
+        return -1;
+    }
+    let values = {
+        let stats = metrics.slow_flows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut values = [0u64; STANDBY_SLOW_FLOWS_LEN];
+        values[0] = stats.recoveries;
+        values[1] = stats
+            .skipped_frames
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        values[2..].copy_from_slice(&stats.skipped_frames);
+        values
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), out, values.len());
+    }
+    0
+}
+
+pub unsafe fn write_standby_first_error_v1(metrics: &Metrics, out: *mut u64, words: usize) -> i32 {
+    if out.is_null() || !out.is_aligned() || words < STANDBY_FIRST_ERROR_MIN_LEN {
+        return -1;
+    }
+    match metrics.first_error() {
+        None => 1,
+        Some(snapshot) => {
+            unsafe {
+                std::ptr::copy_nonoverlapping(snapshot.as_ptr(), out, words.min(snapshot.len()));
+            }
+            0
+        }
+    }
+}
+
+#[repr(u64)]
+enum Operation {
+    Push = 1,
+    Prepare = 2,
+    Commit = 3,
 }
 pub struct Publisher {
     pub tx: SyncSender<Message>,
@@ -263,6 +338,8 @@ struct Flow {
     started: bool,
     next_ts: Option<u64>,
     fpp: usize,
+    recovering: bool,
+    last_data_end: Option<u64>,
 }
 #[derive(Clone, Copy)]
 struct TimelineSegment {
@@ -530,6 +607,7 @@ impl Adapter {
                     continue;
                 }
                 if let Some(other) = other
+                    && !other.recovering
                     && (other.next_ts.is_none()
                         || other
                             .next_ts
@@ -546,6 +624,7 @@ impl Adapter {
                 continue;
             }
             if let Some(other) = other
+                && !other.recovering
                 && (other.next_ts.is_none()
                     || other
                         .next_ts
@@ -558,7 +637,7 @@ impl Adapter {
         self.round_high_ts = end_ts;
         self.round_pending = mask;
     }
-    fn expire_stale_round_for_prepare(&mut self, flow: usize, timestamp: u64) {
+    fn expire_stale_round_for_prepare(&mut self, flow: usize, timestamp: u64, frames: usize) {
         let stale_lag = self
             .round_ts
             .is_some_and(|rts| timestamp.saturating_sub(rts) > MAX_CATCHUP_LAG_FRAMES);
@@ -566,11 +645,27 @@ impl Adapter {
             && flow < MAX_FLOWS
             && self.prepared[flow].is_some()
             && self.round_pending == (1u32 << flow);
-        if stale_lag || retry_under_pressure {
+        let exhausted_queue_under_pressure = self.source.is_full()
+            && self.is_round_active()
+            && flow < MAX_FLOWS
+            && self.flows[flow].as_ref().is_some_and(|f| {
+                f.started
+                    && !f.recovering
+                    && f.last_data_end.is_some_and(|end| {
+                        self.source
+                            .oldest_block_end()
+                            .is_some_and(|oldest_end| end >= oldest_end)
+                    })
+                    && self
+                        .source
+                        .available(f.index)
+                        .is_ok_and(|avail| avail < frames as u64)
+            });
+        if stale_lag || retry_under_pressure || exhausted_queue_under_pressure {
             self.clear_round();
         }
     }
-    fn sync_timeline_to_oldest(&mut self, oldest: u64) {
+    fn trim_timeline_to_oldest(&mut self, oldest: u64) {
         let oldest_f = oldest as f64;
         for slot in self.timeline.iter_mut() {
             let Some(mut seg) = *slot else {
@@ -632,6 +727,9 @@ impl Adapter {
                 self.anchor = Some((next_net, self.timeline_next_src.floor() as u64));
             }
         }
+    }
+    fn sync_timeline_to_oldest(&mut self, oldest: u64) {
+        self.trim_timeline_to_oldest(oldest);
         for slot in self.prepared.iter_mut().flatten() {
             slot.packet = None;
         }
@@ -719,6 +817,131 @@ impl Adapter {
             self.block_frames = frames;
         }
     }
+    // Only the owner of Source enters this method, and only on a fault. The
+    // cursor/occupancy snapshot must precede abort(), which recycles the pool.
+    #[allow(clippy::too_many_arguments)]
+    fn record_error(
+        &self,
+        op: Operation,
+        kind: Error,
+        first: Option<u64>,
+        frames: u64,
+        flow: Option<usize>,
+        tail: bool,
+        code: u32,
+    ) {
+        let mut frozen = self
+            .metrics
+            .first_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self
+            .metrics
+            .fault
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if frozen.is_none() {
+            let mut min = None;
+            let mut max = None;
+            let mut slowest = None;
+            let mut flows = 0u64;
+            for (id, flow) in self.flows.iter().enumerate() {
+                if let Some(cursor) = flow.as_ref().and_then(|f| self.source.cursor(f.index).ok()) {
+                    if min.is_none_or(|value| cursor < value) {
+                        min = Some(cursor);
+                        slowest = Some(id as u64);
+                    }
+                    max = Some(max.map_or(cursor, |value: u64| value.max(cursor)));
+                    flows += 1;
+                }
+            }
+            let flags = u64::from(tail)
+                | (u64::from(self.source.has_tail()) << 1)
+                | (u64::from(self.source.is_finished()) << 2)
+                | (u64::from(self.source.is_closed()) << 3);
+            *frozen = Some([
+                op as u64,
+                kind as u64,
+                first.unwrap_or(u64::MAX),
+                self.source.next_frame(),
+                frames,
+                self.source.counts().2 as u64,
+                self.capacity as u64,
+                flow.map_or(u64::MAX, |f| f as u64),
+                self.epoch,
+                self.source.oldest_frame(),
+                min.unwrap_or(u64::MAX),
+                flags,
+                slowest.unwrap_or(u64::MAX),
+                max.unwrap_or(u64::MAX),
+                flows,
+                u64::from(code),
+            ]);
+        }
+    }
+    // Only sacrifice PCM on a subscription retaining the oldest block when
+    // a playing peer has actually passed that block. Preserve the peer's
+    // cursor, prepared datagrams, clock and shared ASRC timeline/anchor.
+    fn advance_pinned_flows(&mut self) -> bool {
+        let target = self
+            .flows
+            .iter()
+            .flatten()
+            .filter(|f| f.started && !f.recovering)
+            .filter_map(|f| f.last_data_end)
+            .max();
+        let Some(skipped) = target.and_then(|target| self.source.advance_past_oldest(target))
+        else {
+            return false;
+        };
+        let oldest = self.source.oldest_frame();
+        self.trim_timeline_to_oldest(oldest);
+        let mut stats = self
+            .metrics
+            .slow_flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stats.recoveries += 1;
+        for (id, flow) in self.flows.iter_mut().enumerate() {
+            let Some(flow) = flow else {
+                continue;
+            };
+            if skipped[flow.index] != 0 {
+                stats.skipped_frames[id] += skipped[flow.index];
+                flow.recovering = true;
+                flow.started = false;
+                flow.next_ts = None;
+                self.prepared[id] = None;
+                self.round_pending &= !(1u32 << id);
+            }
+        }
+        drop(stats);
+        self.refresh_round_ts();
+        true
+    }
+    fn record_eviction_skips(&self, skipped: &[u64; MAX_FLOWS]) {
+        let mut any_skipped = false;
+        let mut stats = self
+            .metrics
+            .slow_flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (id, flow) in self.flows.iter().enumerate() {
+            let Some(flow) = flow else {
+                continue;
+            };
+            if skipped[flow.index] != 0 {
+                if !any_skipped {
+                    stats.recoveries += 1;
+                    any_skipped = true;
+                }
+                stats.skipped_frames[id] += skipped[flow.index];
+            }
+        }
+    }
     fn latch_fault(&mut self, code: u32) {
         self.metrics.fail(code);
         self.source.abort();
@@ -742,20 +965,66 @@ impl Adapter {
             Err(rejected) if rejected.error == Error::QueueFull => {
                 debug_assert!(!self.is_round_active());
                 self.metrics.overflows.fetch_add(1, Ordering::Relaxed);
-                if let Some(oldest) = self.source.evict_oldest() {
+                if self.advance_pinned_flows() {
+                    if let Err(retry) = self.source.push(adjusted, frames, tail, rejected.block) {
+                        self.record_error(
+                            Operation::Push,
+                            retry.error,
+                            Some(adjusted),
+                            frames as u64,
+                            None,
+                            tail,
+                            2,
+                        );
+                        recycle(retry.block);
+                        self.latch_fault(2);
+                    } else {
+                        self.record_block_frames(frames, tail);
+                    }
+                    return;
+                }
+                if let Some((oldest, skipped)) = self.source.evict_oldest_tracking() {
+                    self.record_eviction_skips(&skipped);
                     self.sync_timeline_to_oldest(oldest);
                     if let Err(retry) = self.source.push(adjusted, frames, tail, rejected.block) {
+                        self.record_error(
+                            Operation::Push,
+                            retry.error,
+                            Some(adjusted),
+                            frames as u64,
+                            None,
+                            tail,
+                            2,
+                        );
                         recycle(retry.block);
                         self.latch_fault(2);
                     } else {
                         self.record_block_frames(frames, tail);
                     }
                 } else {
+                    self.record_error(
+                        Operation::Push,
+                        rejected.error,
+                        Some(adjusted),
+                        frames as u64,
+                        None,
+                        tail,
+                        2,
+                    );
                     recycle(rejected.block);
                     self.latch_fault(2);
                 }
             }
             Err(rejected) => {
+                self.record_error(
+                    Operation::Push,
+                    rejected.error,
+                    Some(adjusted),
+                    frames as u64,
+                    None,
+                    tail,
+                    2,
+                );
                 recycle(rejected.block);
                 self.latch_fault(2);
             }
@@ -776,7 +1045,28 @@ impl Adapter {
             recycle(block);
         }
     }
-    fn fail_invalid_config<T>(&mut self, code: u32, message: &str) -> Result<T, PrepareError> {
+    fn fail_invalid_config<T>(
+        &mut self,
+        flow: usize,
+        frames: usize,
+        code: u32,
+        kind: Error,
+        message: &str,
+    ) -> Result<T, PrepareError> {
+        let first = self
+            .flows
+            .get(flow)
+            .and_then(Option::as_ref)
+            .and_then(|f| self.source.cursor(f.index).ok());
+        self.record_error(
+            Operation::Prepare,
+            kind,
+            first,
+            frames as u64,
+            Some(flow),
+            false,
+            code,
+        );
         self.latch_fault(code);
         self.update();
         Err(PrepareError::InvalidConfiguration(message.into()))
@@ -849,6 +1139,11 @@ impl Adapter {
                     self.epoch = epoch;
                 }
                 Message::Reset => {
+                    *self
+                        .metrics
+                        .first_error
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = None;
                     self.reset();
                     self.epoch = 0;
                 }
@@ -876,6 +1171,8 @@ impl Adapter {
         for flow in self.flows.iter_mut().flatten() {
             flow.index = self.source.add_flow(0).unwrap();
             flow.started = false;
+            flow.recovering = false;
+            flow.last_data_end = None;
         }
         self.metrics.fault.store(0, Ordering::Release);
     }
@@ -888,7 +1185,7 @@ impl Adapter {
         bytes: usize,
         payload: &mut [u8],
     ) -> Result<bool, PrepareError> {
-        self.expire_stale_round_for_prepare(flow, timestamp);
+        self.expire_stale_round_for_prepare(flow, timestamp, frames);
         self.poll();
         if flow >= MAX_FLOWS
             || bytes != 3
@@ -898,7 +1195,13 @@ impl Adapter {
             || channels.iter().flatten().any(|c| *c >= self.channels)
             || payload.len() < frames * channels.len() * 3
         {
-            return self.fail_invalid_config(5, "Native AoIP requires valid 24-bit packet mapping");
+            return self.fail_invalid_config(
+                flow,
+                frames,
+                5,
+                Error::InvalidPacket,
+                "Native AoIP requires valid 24-bit packet mapping",
+            );
         }
         if self.faulted || self.metrics.fault.load(Ordering::Acquire) != 0 {
             self.faulted = true;
@@ -914,13 +1217,15 @@ impl Adapter {
                 started: false,
                 next_ts: None,
                 fpp: frames,
+                recovering: false,
+                last_data_end: None,
             });
         } else {
             self.flows[flow].as_mut().unwrap().fpp = frames;
         }
         let f = self.flows[flow].as_ref().unwrap();
         let index = f.index;
-        if f.next_ts.is_some_and(|ts| ts != timestamp) {
+        if !f.recovering && f.next_ts.is_some_and(|ts| ts != timestamp) {
             self.metrics.clock_jumps.fetch_add(1, Ordering::Relaxed);
             self.rebuffer();
             for f in self.flows.iter_mut().flatten() {
@@ -928,10 +1233,54 @@ impl Adapter {
             }
         }
         let f = self.flows[flow].as_ref().unwrap();
+        let recovering = f.recovering;
         if self.source.drained() {
             return self.silence(flow, timestamp, frames, payload);
         }
-        if !f.started {
+        if recovering {
+            // A stalled socket can retry its old timestamp. Its expired PCM
+            // interval must stay discarded even if another peer still holds it.
+            let Some((network, _source)) = self.anchor else {
+                return self.silence(flow, timestamp, frames, payload);
+            };
+            if timestamp < network {
+                return self.silence(flow, timestamp, frames, payload);
+            }
+            let Some(pos) = self.lookup_or_extrapolate_src_pos(timestamp) else {
+                return self.silence(flow, timestamp, frames, payload);
+            };
+            if pos < 0.0 {
+                return self.silence(flow, timestamp, frames, payload);
+            }
+            let target = pos.floor() as u64;
+            let cursor = self
+                .source
+                .cursor(index)
+                .map_err(|e| PrepareError::Recoverable(format!("{e:?}")))?;
+            let end = self.source.next_frame();
+            let asrc_active = (self.asrc_ratio - 1.0).abs() != 0.0 || pos.fract() != 0.0;
+            let join_required = if asrc_active {
+                (frames + SINC_HALF_WIDTH + 1) as u64
+            } else {
+                frames as u64
+            };
+            if target < cursor
+                || target >= end
+                || (!self.source.is_finished() && end - target < join_required)
+            {
+                return self.silence(flow, timestamp, frames, payload);
+            }
+            if target > cursor {
+                self.source
+                    .seek(index, target)
+                    .map_err(|e| PrepareError::Recoverable(format!("{e:?}")))?;
+                self.metrics
+                    .slow_flows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .skipped_frames[flow] += target - cursor;
+            }
+        } else if !f.started {
             let asrc_active = (self.asrc_ratio - 1.0).abs() != 0.0
                 || self.anchor.is_some()
                     && self
@@ -986,6 +1335,9 @@ impl Adapter {
         }; MAX_PACKET_FRAMES];
         let Some((span_count, extension)) = self.build_packet_spans(timestamp, frames, &mut spans)
         else {
+            if recovering {
+                return self.silence(flow, timestamp, frames, payload);
+            }
             if !self.source.is_finished() {
                 self.metrics.underflows.fetch_add(1, Ordering::Relaxed);
                 self.rebuffer();
@@ -1010,6 +1362,9 @@ impl Adapter {
             true,
         ) {
             Ok(p) => p,
+            Err(Error::SourceUnavailable) if recovering => {
+                return self.silence(flow, timestamp, frames, payload);
+            }
             Err(Error::SourceUnavailable) if !self.source.is_finished() => {
                 self.metrics.underflows.fetch_add(1, Ordering::Relaxed);
                 self.rebuffer();
@@ -1020,7 +1375,21 @@ impl Adapter {
                 self.update();
                 return self.silence(flow, timestamp, frames, payload);
             }
-            Err(_) => {
+            Err(e) => {
+                let first = self
+                    .flows
+                    .get(flow)
+                    .and_then(Option::as_ref)
+                    .and_then(|f| self.source.cursor(f.index).ok());
+                self.record_error(
+                    Operation::Prepare,
+                    e,
+                    first,
+                    frames as u64,
+                    Some(flow),
+                    false,
+                    2,
+                );
                 self.latch_fault(2);
                 self.update();
                 return self.silence(flow, timestamp, frames, payload);
@@ -1061,9 +1430,25 @@ impl Adapter {
             .filter_map(|f| self.source.cursor(f.index).ok())
             .max()
             .unwrap_or(self.source.next_frame());
-        for f in self.flows.iter_mut().flatten() {
-            let _ = self.source.seek(f.index, cursor);
+        for (id, flow) in self.flows.iter_mut().enumerate() {
+            let Some(f) = flow else {
+                continue;
+            };
+            let old = self.source.cursor(f.index).ok();
+            if self.source.seek(f.index, cursor).is_ok()
+                && f.recovering
+                && let Some(skipped) = old
+                    .and_then(|start| cursor.checked_sub(start))
+                    .filter(|&n| n > 0)
+            {
+                self.metrics
+                    .slow_flows
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .skipped_frames[id] += skipped;
+            }
             f.started = false;
+            f.last_data_end = None;
         }
         self.prepared.fill(None);
         self.clear_round();
@@ -1072,16 +1457,39 @@ impl Adapter {
     }
     pub fn commit(&mut self, flow: usize) {
         if let Some(slot) = self.prepared.get_mut(flow).and_then(Option::take) {
-            if slot
+            if let Some((data, error)) = slot
                 .packet
-                .is_some_and(|packet| self.source.commit(packet).is_err())
+                .and_then(|data| self.source.commit(data).err().map(|err| (data, err)))
             {
+                self.record_error(
+                    Operation::Commit,
+                    error,
+                    Some(data.first),
+                    data.end.saturating_sub(data.first),
+                    Some(flow),
+                    false,
+                    2,
+                );
                 self.latch_fault(2);
             } else {
-                if slot.silence {
+                if let Some(data) = slot.packet {
+                    if let Some(f) = self.flows.get_mut(flow).and_then(Option::as_mut) {
+                        f.started = true;
+                        f.recovering = false;
+                        f.last_data_end = Some(data.end);
+                    }
+                    self.metrics
+                        .pre_s24_peak_bits
+                        .fetch_max(data.peak.to_bits(), Ordering::Relaxed);
+                    if data.clipped_samples != 0 {
+                        self.metrics
+                            .clipped_samples
+                            .fetch_add(u64::from(data.clipped_samples), Ordering::Relaxed);
+                    }
+                } else if slot.silence {
                     self.metrics.silence_packets.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(f) = self.flows[flow].as_mut() {
+                if let Some(f) = self.flows.get_mut(flow).and_then(Option::as_mut) {
                     f.next_ts = Some(slot.next_ts);
                 }
                 self.metrics.sent.fetch_add(1, Ordering::Relaxed);
@@ -1112,9 +1520,16 @@ impl Adapter {
             let _ = self.source.remove_flow(f.index);
         }
         self.refresh_round_ts();
-        if self.flows.iter().all(Option::is_none) {
+        // When the last healthy peer leaves (including when no flows remain),
+        // clear the shared anchor/ASRC state so any remaining recovering flows
+        // establish a clean anchor on their next valid packet.
+        if self.flows.iter().flatten().all(|f| f.recovering) {
             self.anchor = None;
             self.reset_asrc_state();
+            for f in self.flows.iter_mut().flatten() {
+                f.recovering = false;
+                f.next_ts = None;
+            }
         }
         if self.pending_msg.is_some() && !self.is_round_active() {
             self.poll();
@@ -5034,5 +5449,458 @@ mod tests {
             silence_before_reconnect + 1,
             "reconnect must add 0 extra silence ticks after publishing 48 frames"
         );
+    }
+
+    #[test]
+    fn pre_s24_peak_and_clipped_samples_track_committed_datagrams_only() {
+        let (p, mut a, tx, _rx) = setup();
+        assert_eq!(
+            f32::from_bits(p.metrics.pre_s24_peak_bits.load(Ordering::Relaxed)),
+            0.0
+        );
+        assert_eq!(p.metrics.clipped_samples.load(Ordering::Relaxed), 0);
+
+        prepare(&mut a, 0, 0, 32).unwrap();
+        a.commit(0);
+
+        // Publish a block containing clipped samples on 2 samples and a max peak of 1.75.
+        let mut blk = block(&tx, 32);
+        blk.data[0] = 1.25;
+        blk.data[1] = -1.75;
+        p.publish(0, 32, false, blk).unwrap();
+
+        // Preparing without committing must NOT update cumulative resident peak/clipped counters.
+        prepare(&mut a, 0, 32, 32).unwrap();
+        assert_eq!(
+            f32::from_bits(p.metrics.pre_s24_peak_bits.load(Ordering::Relaxed)),
+            0.0
+        );
+        assert_eq!(p.metrics.clipped_samples.load(Ordering::Relaxed), 0);
+
+        // Retry prepare + commit records the exact peak and clip count once.
+        prepare(&mut a, 0, 32, 32).unwrap();
+        a.commit(0);
+        assert_eq!(
+            f32::from_bits(p.metrics.pre_s24_peak_bits.load(Ordering::Relaxed)),
+            1.75
+        );
+        assert_eq!(p.metrics.clipped_samples.load(Ordering::Relaxed), 2);
+
+        // Reset preserves cumulative peak and clipped sample counters across resident lifetime.
+        p.tx.send(Message::Reset).unwrap();
+        a.poll();
+        assert_eq!(
+            f32::from_bits(p.metrics.pre_s24_peak_bits.load(Ordering::Relaxed)),
+            1.75
+        );
+        assert_eq!(p.metrics.clipped_samples.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn first_error_preserves_pre_abort_occupancy_and_slowest_flow_until_reset() {
+        let (p, mut a, tx, _rx) = setup();
+        assert!(p.metrics.first_error().is_none());
+        prepare(&mut a, 7, 0, 32).unwrap();
+        prepare(&mut a, 5, 0, 32).unwrap();
+        for i in 0..4u64 {
+            p.publish(i * 32, 32, false, block(&tx, 32)).unwrap();
+            a.poll();
+        }
+        // Flow 5 consumes 16 frames while Flow 7 stays at 0 -> slowest flow is 7, max cursor is 16.
+        prepare(&mut a, 5, 0, 16).unwrap();
+        a.commit(5);
+
+        // Inject a discontinuity (first=999 when next_frame=128) while 4 blocks are queued.
+        p.publish(999, 32, false, block(&tx, 32)).unwrap();
+        a.poll();
+        let expected = [1, 3, 999, 128, 32, 4, 8, u64::MAX, 0, 0, 0, 0, 7, 16, 2, 2];
+        assert_eq!(p.metrics.first_error(), Some(expected));
+
+        // SelectEpoch clears fault for recovery, but preserves the first forensic error snapshot.
+        p.tx.send(Message::SelectEpoch { epoch: 42 }).unwrap();
+        a.poll();
+        p.try_publish_routed(42, 17, 32, false, block(&tx, 32))
+            .unwrap();
+        a.poll();
+        assert_eq!(p.metrics.first_error(), Some(expected));
+
+        // Explicit Reset clears first_error so a fresh fault can be captured.
+        p.tx.send(Message::Reset).unwrap();
+        a.poll();
+        assert!(p.metrics.first_error().is_none());
+        p.publish(17, 32, true, block(&tx, 32)).unwrap();
+        a.poll();
+        let error = p.metrics.first_error().unwrap();
+        assert_eq!(&error[..12], &[1, 3, 17, 0, 32, 0, 8, u64::MAX, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn prepare_and_commit_record_original_error_and_source_frame() {
+        let (p, mut a, tx, _rx) = setup();
+        prepare(&mut a, 3, 0, 32).unwrap();
+        let mut bad = block(&tx, 64);
+        bad.data[0] = f32::NAN;
+        p.publish(0, 64, false, bad).unwrap();
+        // Merula keeps the flow attached and emits silence on recoverable NonFinite source fault,
+        // while capturing the exact pre-abort 16-word forensic snapshot.
+        assert!(prepare(&mut a, 3, 0, 32).unwrap());
+        assert_eq!(p.metrics.fault.load(Ordering::Acquire), 2);
+        assert_eq!(
+            &p.metrics.first_error().unwrap()[..8],
+            &[2, 10, 0, 64, 32, 1, 8, 3]
+        );
+
+        p.tx.send(Message::Reset).unwrap();
+        a.poll();
+        assert!(p.metrics.first_error().is_none());
+        p.publish(0, 64, false, block(&tx, 64)).unwrap();
+        prepare(&mut a, 3, 0, 32).unwrap();
+        a.source
+            .seek(a.flows[3].as_ref().unwrap().index, 1)
+            .unwrap();
+        a.commit(3);
+        assert_eq!(
+            &p.metrics.first_error().unwrap()[..8],
+            &[3, 11, 0, 64, 32, 1, 8, 3]
+        );
+    }
+
+    #[test]
+    fn full_pool_resynchronizes_only_late_subscription_and_preserves_pcm() {
+        const BLOCK_FRAMES: usize = 128;
+        let (tx, rx) = sync_channel(32);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let (recycle, returned) = sync_channel(65);
+        let mut adapter = Adapter::new(12, 32, 32, rx, metrics.clone()).unwrap();
+        fn value(frame: u64, ch: usize) -> i32 {
+            ((frame as i32) * 12 + ch as i32 + 1) * 8
+        }
+        let publish = |first: u64| {
+            let data = (first..first + BLOCK_FRAMES as u64)
+                .flat_map(|frame| (0..12).map(move |ch| value(frame, ch) as f32 / 8_388_608.))
+                .collect();
+            let block = Box::new(Block {
+                channels: 12,
+                data,
+                recycle: recycle.clone(),
+            });
+            publisher
+                .publish(first, BLOCK_FRAMES, false, block)
+                .unwrap();
+        };
+        let packet = |a: &mut Adapter, flow: usize, ts: u64, first: Option<u64>| {
+            let mapping = std::array::from_fn::<_, 6, _>(|ch| Some(ch + 6 * flow));
+            let mut bytes = [0xff; 32 * 6 * 3];
+            assert!(a.prepare(flow, ts, 32, &mapping, 3, &mut bytes).unwrap());
+            for (i, actual) in bytes.chunks_exact(3).enumerate() {
+                let expected =
+                    first.map_or(0, |start| value(start + (i / 6) as u64, 6 * flow + i % 6));
+                assert_eq!(actual, &expected.to_be_bytes()[1..]);
+            }
+            a.commit(flow);
+        };
+        for flow in 0..2 {
+            packet(&mut adapter, flow, 0, None);
+        }
+        for block_idx in 0..34u64 {
+            let first = block_idx * BLOCK_FRAMES as u64;
+            publish(first);
+            adapter.poll();
+            if block_idx == 33 {
+                // A retry for old network time is silent only on this flow.
+                packet(&mut adapter, 1, 32 + BLOCK_FRAMES as u64, None);
+            }
+            for offset in (0..BLOCK_FRAMES as u64).step_by(32) {
+                let frame = first + offset;
+                packet(&mut adapter, 0, 32 + frame, Some(frame));
+                if block_idx == 0 || (block_idx == 33 && offset >= 64) {
+                    packet(&mut adapter, 1, 32 + frame, Some(frame));
+                }
+            }
+        }
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert!(metrics.first_error().is_none());
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 1);
+        assert_eq!(returned.try_iter().count(), 34);
+        let stats = metrics.slow_flows.lock().unwrap();
+        assert_eq!(stats.recoveries, 1);
+        let mut expected = [0; MAX_FLOWS];
+        expected[1] = 32 * BLOCK_FRAMES as u64 + 64;
+        assert_eq!(stats.skipped_frames, expected);
+        drop(stats);
+        publisher.tx.send(Message::Reset).unwrap();
+        adapter.poll();
+        assert_eq!(metrics.slow_flows.lock().unwrap().skipped_frames, expected);
+    }
+
+    #[test]
+    fn full_pool_slow_flow_isolation_preserves_active_asrc_and_healthy_peer() {
+        const CHANNELS: usize = 12;
+        const BLOCK_FRAMES: usize = 480;
+        const FPP: usize = 32;
+        const CAPACITY: usize = 32;
+        const PREBUFFER: usize = 960;
+
+        let (tx, rx) = sync_channel(CAPACITY);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let (recycle, returned) = sync_channel(64);
+        let mut adapter = Adapter::new(CHANNELS, CAPACITY, PREBUFFER, rx, metrics.clone()).unwrap();
+
+        let map0: [Option<usize>; 6] = std::array::from_fn(Some);
+        let map1: [Option<usize>; 6] = std::array::from_fn(|ch| Some(ch + 6));
+        let mut buf0 = [0u8; FPP * 6 * 3];
+        let mut buf1 = [0u8; FPP * 6 * 3];
+
+        // Register both flows.
+        adapter.prepare(0, 0, FPP, &map0, 3, &mut buf0).unwrap();
+        adapter.commit(0);
+        adapter.prepare(1, 0, FPP, &map1, 3, &mut buf1).unwrap();
+        adapter.commit(1);
+
+        let publish = |first: u64| {
+            let blk = Box::new(Block {
+                channels: CHANNELS,
+                data: vec![0.25; BLOCK_FRAMES * CHANNELS],
+                recycle: recycle.clone(),
+            });
+            publisher.publish(first, BLOCK_FRAMES, false, blk).unwrap();
+        };
+
+        // Pre-fill 2 blocks (960 frames) so Merula's 480-frame ASRC cadence starts cleanly.
+        publish(0);
+        publish(BLOCK_FRAMES as u64);
+        adapter.poll();
+
+        // Both flows stream block 0 together, then Flow 1 stalls while Flow 0 continues for 32 blocks
+        // with active PI-ASRC (asrc_ratio != 1.0).
+        let mut ts = FPP as u64;
+        for _ in 0..(BLOCK_FRAMES / FPP) {
+            adapter.prepare(0, ts, FPP, &map0, 3, &mut buf0).unwrap();
+            adapter.commit(0);
+            adapter.prepare(1, ts, FPP, &map1, 3, &mut buf1).unwrap();
+            adapter.commit(1);
+            ts += FPP as u64;
+        }
+        // Perturb ASRC ratio slightly away from unity to prove active ASRC state is preserved.
+        adapter.asrc_ratio = 1.00005;
+        let ratio_before = adapter.asrc_ratio;
+
+        let mut next_block = 2u64;
+        for _ in 0..33 {
+            publish(next_block * BLOCK_FRAMES as u64);
+            next_block += 1;
+            adapter.poll();
+            for _ in 0..(BLOCK_FRAMES / FPP) {
+                adapter.prepare(0, ts, FPP, &map0, 3, &mut buf0).unwrap();
+                assert!(buf0.iter().any(|&b| b != 0));
+                adapter.commit(0);
+                ts += FPP as u64;
+            }
+        }
+
+        // Slow-flow isolation must have rescued Flow 1 without resetting Flow 0's ASRC or causing underflows/clock jumps.
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.underflows.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+        assert!((adapter.asrc_ratio - 1.0).abs() > 0.0);
+        assert!((adapter.asrc_ratio - ratio_before).abs() < 1e-4);
+        {
+            let stats = metrics.slow_flows.lock().unwrap();
+            assert!(stats.recoveries >= 1);
+            assert!(stats.skipped_frames[1] >= 30 * BLOCK_FRAMES as u64);
+            assert_eq!(stats.skipped_frames[0], 0);
+        }
+
+        // Flow 1 retrying an expired old timestamp emits silence without disrupting Flow 0.
+        buf1.fill(0xff);
+        adapter
+            .prepare(
+                1,
+                FPP as u64 + BLOCK_FRAMES as u64,
+                FPP,
+                &map1,
+                3,
+                &mut buf1,
+            )
+            .unwrap();
+        assert!(buf1.iter().all(|&b| b == 0));
+        adapter.commit(1);
+
+        // Flow 1 resyncs on current live network timestamp and resumes non-zero PCM cleanly.
+        publish(next_block * BLOCK_FRAMES as u64);
+        adapter.poll();
+        adapter.prepare(0, ts, FPP, &map0, 3, &mut buf0).unwrap();
+        adapter.commit(0);
+        adapter.prepare(1, ts, FPP, &map1, 3, &mut buf1).unwrap();
+        assert!(buf1.iter().any(|&b| b != 0));
+        adapter.commit(1);
+        assert_eq!(buf0, buf1);
+        assert_eq!(metrics.clock_jumps.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+
+        adapter.remove(0);
+        adapter.remove(1);
+        assert_eq!(returned.try_iter().count(), (next_block + 1) as usize);
+    }
+
+    #[test]
+    fn recovering_flow_survives_peer_underflow_and_can_become_the_only_sender() {
+        let (p, mut a, tx, _rx) = setup();
+        for flow in 0..2 {
+            prepare(&mut a, flow, 0, 32).unwrap();
+            a.commit(flow);
+        }
+        for i in 0..10 {
+            p.publish(i * 32, 32, false, block(&tx, 32)).unwrap();
+            prepare(&mut a, 0, 32 + i * 32, 32).unwrap();
+            a.commit(0);
+            if i == 0 {
+                prepare(&mut a, 1, 32, 32).unwrap();
+                a.commit(1);
+            }
+        }
+        // No new PCM: healthy flow re-buffers after the slow-flow catch-up.
+        prepare(&mut a, 0, 352, 32).unwrap();
+        a.commit(0);
+        assert_eq!(p.metrics.underflows.load(Ordering::Acquire), 1);
+        let mut payload = [0xff; 192];
+        let map = [Some(0), Some(1)];
+        a.prepare(1, 64, 32, &map, 3, &mut payload).unwrap();
+        a.commit(1);
+        assert_eq!(payload, [0; 192]);
+        assert_eq!(p.metrics.slow_flows.lock().unwrap().skipped_frames[1], 288);
+        // The last healthy peer leaves before establishing another anchor.
+        a.remove(0);
+        p.publish(320, 32, false, block(&tx, 32)).unwrap();
+        a.prepare(1, 7000, 32, &map, 3, &mut payload).unwrap();
+        a.commit(1);
+        assert!(payload.chunks_exact(3).all(|sample| sample == [0x40, 0, 0]));
+        assert_eq!(p.metrics.clock_jumps.load(Ordering::Acquire), 0);
+        assert_eq!(p.metrics.fault.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn eviction_fallback_records_per_flow_skipped_frames_without_fault() {
+        let (tx, rx) = sync_channel(16);
+        let metrics = Arc::new(Metrics::default());
+        let publisher = Publisher {
+            tx,
+            metrics: metrics.clone(),
+        };
+        let mut adapter = Adapter::new(2, 2, 32, rx, metrics.clone()).unwrap();
+        let (free_tx, _free_rx) = sync_channel(8);
+        prepare(&mut adapter, 2, 0, 32).unwrap();
+        prepare(&mut adapter, 5, 0, 32).unwrap();
+        for i in 0..4u64 {
+            publisher
+                .publish(i * 32, 32, false, block(&free_tx, 32))
+                .unwrap();
+        }
+        adapter.poll();
+        assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
+        assert_eq!(metrics.overflows.load(Ordering::Acquire), 2);
+        let stats = metrics.slow_flows.lock().unwrap();
+        assert_eq!(stats.recoveries, 2);
+        assert_eq!(stats.skipped_frames[2], 64);
+        assert_eq!(stats.skipped_frames[5], 64);
+    }
+
+    #[test]
+    fn standby_forensic_abi_writers_validate_null_alignment_and_lengths() {
+        let m = Metrics::default();
+        m.pre_s24_peak_bits
+            .store(1.25_f32.to_bits(), Ordering::Relaxed);
+        m.clipped_samples.store(7, Ordering::Relaxed);
+        {
+            let mut slow = m.slow_flows.lock().unwrap();
+            slow.recoveries = 3;
+            slow.skipped_frames[1] = 480;
+            slow.skipped_frames[4] = 96;
+        }
+
+        let mut peak = 0.0_f32;
+        let mut clipped = 0u64;
+        let mut unaligned = [0u8; 32];
+        let bad_f32 = unsafe { unaligned.as_mut_ptr().add(1).cast::<f32>() };
+        let bad_u64 = unsafe { unaligned.as_mut_ptr().add(1).cast::<u64>() };
+        unsafe {
+            assert_eq!(
+                write_standby_levels_v1(&m, std::ptr::null_mut(), &mut clipped),
+                -1
+            );
+            assert_eq!(
+                write_standby_levels_v1(&m, &mut peak, std::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(write_standby_levels_v1(&m, bad_f32, &mut clipped), -1);
+            assert_eq!(write_standby_levels_v1(&m, &mut peak, bad_u64), -1);
+            assert_eq!(write_standby_levels_v1(&m, &mut peak, &mut clipped), 0);
+        }
+        assert_eq!(peak, 1.25);
+        assert_eq!(clipped, 7);
+
+        let mut slow_buf = [0u64; STANDBY_SLOW_FLOWS_LEN];
+        unsafe {
+            assert_eq!(
+                write_standby_slow_flows_v1(&m, std::ptr::null_mut(), 34),
+                -1
+            );
+            assert_eq!(write_standby_slow_flows_v1(&m, bad_u64, 34), -1);
+            assert_eq!(
+                write_standby_slow_flows_v1(&m, slow_buf.as_mut_ptr(), 33),
+                -1
+            );
+            assert_eq!(
+                write_standby_slow_flows_v1(&m, slow_buf.as_mut_ptr(), 34),
+                0
+            );
+        }
+        assert_eq!(slow_buf[0], 3);
+        assert_eq!(slow_buf[1], 576);
+        assert_eq!(slow_buf[2 + 1], 480);
+        assert_eq!(slow_buf[2 + 4], 96);
+
+        let mut err_buf = [0u64; STANDBY_FIRST_ERROR_LEN];
+        unsafe {
+            assert_eq!(
+                write_standby_first_error_v1(&m, std::ptr::null_mut(), 16),
+                -1
+            );
+            assert_eq!(write_standby_first_error_v1(&m, bad_u64, 16), -1);
+            assert_eq!(
+                write_standby_first_error_v1(&m, err_buf.as_mut_ptr(), 11),
+                -1
+            );
+            // No error recorded yet -> returns 1.
+            assert_eq!(
+                write_standby_first_error_v1(&m, err_buf.as_mut_ptr(), 16),
+                1
+            );
+        }
+        let sample_err = [1, 3, 17, 0, 32, 0, 8, u64::MAX, 0, 0, 0, 1, 7, 16, 2, 2];
+        *m.first_error.lock().unwrap() = Some(sample_err);
+        let mut short_buf = [0u64; STANDBY_FIRST_ERROR_MIN_LEN];
+        unsafe {
+            assert_eq!(
+                write_standby_first_error_v1(&m, short_buf.as_mut_ptr(), 12),
+                0
+            );
+            assert_eq!(
+                write_standby_first_error_v1(&m, err_buf.as_mut_ptr(), 16),
+                0
+            );
+        }
+        assert_eq!(short_buf, sample_err[..12]);
+        assert_eq!(err_buf, sample_err);
     }
 }

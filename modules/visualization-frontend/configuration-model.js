@@ -1,3 +1,4 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {outputLayouts} from './layout-presets.js';
 import {t} from './i18n.js';
@@ -434,6 +435,49 @@ export function parseEqFilterText(text){
 export const orders={olr:[0,1,2,3,4,5,6,7,8,9,10,11],'dvs-speakers':[0,2,1,5,4,7,6,3,10,8,9,11]};
 export function getPath(object,path){return path.split('.').reduce((value,key)=>value?.[key],object);}
 export function setPath(object,path,value){const keys=path.split('.');let target=object;for(const key of keys.slice(0,-1)){target[key]??={};target=target[key];}target[keys.at(-1)]=value;}
+// Compare decimal values, not spelling or binary floating-point accuracy.
+// Keep the exponent separate so large exponents never expand into strings.
+export function decimalKey(text){
+ const [mantissa,exponent='0']=text.toLowerCase().split('e');
+ const [whole,fraction='']=mantissa.replace(/^[+-]/,'').split('.');
+ const digits=(whole+fraction).replace(/^0+/,'');
+ if(!digits)return '0';
+ let end=digits.length;
+ while(digits[end-1]==='0')end--;
+ const power=Number(exponent)-fraction.length+digits.length-end;
+ return (text.startsWith('-')?'-':'')+digits.slice(0,end)+'e'+power;
+}
+export function checkedNumber(text){
+ const number=Number(text);
+ const written=String(number);
+ if(!Number.isFinite(number)||(text!==written&&decimalKey(text)!==decimalKey(written))){
+  const error=Error(t('model.error.lossyNumber',{token:text.slice(0,64)}));
+  error.code='LossyNumber';
+  throw error;
+ }
+ return number;
+}
+// Inspect original tokens before using the parsed object. JSON.parse keeps
+// only the last duplicate key and rounds numbers to JavaScript precision.
+export function parseConfigJson(raw){
+ const text=String(raw??'').replace(/^\uFEFF/,'');
+ const config=JSON.parse(text),objects=[];
+ for(const [token,colon] of text.matchAll(/[{}]|"(?:[^"\\]|\\.)*"(\s*:)?|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)){
+  if(token==='{')objects.push(new Set());
+  else if(token==='}')objects.pop();
+  else if(colon){
+   const key=JSON.parse(token.slice(0,-colon.length)),seen=objects.at(-1);
+   if(seen.has(key)){
+    const error=Error(t('model.error.duplicateJsonKey'));
+    error.code='DuplicateField';
+    throw error;
+   }
+   seen.add(key);
+  }else if(token[0]!=='"')checkedNumber(token);
+ }
+ if(!config||Array.isArray(config)||typeof config!=='object')throw Error(t('config.error.jsonMustBeObject'));
+ return config;
+}
 export function updateSourceSelection(value,backendChanged=false){
  const backend=value.outputBackend;
  if(backendChanged&&value.sourcePolicy!=='unified')value.sourcePolicy=backend==='aoip'?'active':'fixed';
@@ -661,9 +705,10 @@ export function numeric(text,integer=false){
  if(token==='')throw Error(t('model.error.emptyNumber'));
  const invalid=integer?'model.error.invalidInteger':'model.error.invalidNumber';
  if(!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(token))throw Error(t(invalid));
- const number=Number(token);
- const underflow=number===0&&/[1-9]/.test(token.split(/[eE]/)[0]);
- if(!Number.isFinite(number)||underflow||(integer&&!Number.isSafeInteger(number)))throw Error(t(invalid));
+ const rawNumber=Number(token);
+ if(integer&&Number.isFinite(rawNumber)&&!Number.isInteger(rawNumber))throw Error(t(invalid));
+ const number=checkedNumber(token);
+ if(integer&&!Number.isSafeInteger(number))throw Error(t(invalid));
  return number===0?0:number;
 }
 export function finish(value,{preserveInactive=false}={}){

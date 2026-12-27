@@ -2,7 +2,8 @@
 param(
  [Parameter(Mandatory=$true)][string]$Python,
  [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','Binaural','MediaFoundationDecoder','PackageRelease')]
- [string[]]$Suite = @('All')
+ [string[]]$Suite = @('All'),
+ [switch]$ReuseBuiltScheduler
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -48,16 +49,32 @@ try {
  }
 
  if (Test-ShouldRun 'Core') {
+  # Run full Croksor unit + integration tests once with aoip-output under
+  # [profile.test] (opt-level=3, debug-assertions, overflow-checks), plus a
+  # focused default-feature --lib --no-run build check so default-feature
+  # compilation and #[cfg(test)] code remain guarded without repeating all
+  # integration tests.
   $croksorTestArgs = @(
    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
    '--config', "$root/tools/aoip/cargo-official-index.toml",
-   '--lib', '--locked', '--offline',
+   '--locked', '--offline',
    '--target', 'x86_64-pc-windows-gnullvm',
    '--manifest-path', 'modules/croksor/Cargo.toml',
+   '--features', 'aoip-output',
    '--target-dir', (Join-Path $root 'build/ci-test/croksor')
   )
   & $cargoBin @croksorTestArgs
   if($LASTEXITCODE){throw 'Croksor Rust unit tests failed'}
+  $croksorDefaultCheckArgs = @(
+   '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
+   '--config', "$root/tools/aoip/cargo-official-index.toml",
+   '--lib', '--no-run', '--locked', '--offline',
+   '--target', 'x86_64-pc-windows-gnullvm',
+   '--manifest-path', 'modules/croksor/Cargo.toml',
+   '--target-dir', (Join-Path $root 'build/ci-test/croksor')
+  )
+  & $cargoBin @croksorDefaultCheckArgs
+  if($LASTEXITCODE){throw 'Croksor default-feature Rust library build check failed'}
   & $Python tools/ci/Check-BinauralStack.py --dll (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --llvm-bin $llvmPath
   if($LASTEXITCODE){throw 'Compiled binaural render chain stack check failed'}
   $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
@@ -72,15 +89,25 @@ try {
    try {
     & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -Action {
      param($stageRoot)
+     $stagedSchedulerExe = Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
+     $zigBuildArgs = @('-TargetDirectory', (Join-Path $stageRoot 'build/nsp-product'))
+     if ($ReuseBuiltScheduler) {
+      if (-not (Test-Path -LiteralPath $stagedSchedulerExe -PathType Leaf)) {
+       throw "Expected prebuilt merula-scheduler.exe in install stage: $stagedSchedulerExe"
+      }
+      $zigBuildArgs += '-TestOnly'
+     }
      Push-Location -LiteralPath $stageRoot
      try {
-      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'modules/zig-scheduler/Build.ps1') -TargetDirectory (Join-Path $stageRoot 'build/nsp-product')
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'modules/zig-scheduler/Build.ps1') @zigBuildArgs
       if($LASTEXITCODE){throw 'Zig unit tests failed'}
      } finally { Pop-Location }
-     New-Item -ItemType Directory -Force (Join-Path $root 'build/nsp-product') | Out-Null
-     Copy-Item -LiteralPath (Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe') -Destination (Join-Path $root 'build/nsp-product/merula-scheduler.exe') -Force
+     if (-not $ReuseBuiltScheduler) {
+      New-Item -ItemType Directory -Force (Join-Path $root 'build/nsp-product') | Out-Null
+      Copy-Item -LiteralPath $stagedSchedulerExe -Destination (Join-Path $root 'build/nsp-product/merula-scheduler.exe') -Force
+     }
      $env:NSP_SCHEDULER_TEST_ROOT=$stageRoot
-     $env:NSP_SCHEDULER_TEST_EXE=Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
+     $env:NSP_SCHEDULER_TEST_EXE=$stagedSchedulerExe
      $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $stageRoot 'build/nsp-product/runtime/release/nsp_croksor.dll'
      & $Python (Join-Path $root 'modules/zig-scheduler/Test-Scheduler.py')
      if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
@@ -93,9 +120,17 @@ try {
    $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
   } else {
-   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product
+   $schedulerExe = Join-Path $root 'build/nsp-product/merula-scheduler.exe'
+   $zigBuildArgs = @('-TargetDirectory', 'build/nsp-product')
+   if ($ReuseBuiltScheduler) {
+    if (-not (Test-Path -LiteralPath $schedulerExe -PathType Leaf)) {
+     throw "Expected prebuilt merula-scheduler.exe: $schedulerExe"
+    }
+    $zigBuildArgs += '-TestOnly'
+   }
+   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File modules/zig-scheduler/Build.ps1 @zigBuildArgs
    if($LASTEXITCODE){throw 'Zig unit tests failed'}
-   $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
+   $env:NSP_SCHEDULER_TEST_EXE=$schedulerExe
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
    & $Python modules/zig-scheduler/Test-Scheduler.py
    if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
@@ -276,8 +311,6 @@ try {
  if (Test-ShouldRun 'Core') {
   & $Python tools/capture-profile/test_extract.py
   if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
-  & node modules/visualization-frontend/test-contrast.js
-  if($LASTEXITCODE){throw 'Frontend contrast contract failed'}
   Push-Location modules/visualization-frontend
   try {
    $env:NPM_CONFIG_UPDATE_NOTIFIER='false'

@@ -1,6 +1,7 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-param([string]$Zig='', [switch]$SkipTests, [string]$TargetDirectory='build/zig-scheduler')
+param([string]$Zig='', [switch]$SkipTests, [switch]$TestOnly, [string]$TargetDirectory='build/zig-scheduler')
 $ErrorActionPreference='Stop'
+if($SkipTests -and $TestOnly){throw 'Cannot specify both -SkipTests and -TestOnly'}
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 if(-not $Zig){$Zig=Join-Path $root 'work/zig-bootstrap/zig-windows-x86_64-0.13.0/zig.exe'}
 if(-not(Test-Path -LiteralPath $Zig)){throw 'Zig 0.13.0 compiler required; pass -Zig or see README.md'}
@@ -10,8 +11,10 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $env:ZIG_GLOBAL_CACHE_DIR=Join-Path $root 'build/zig-cache'
 $env:ZIG_LOCAL_CACHE_DIR=Join-Path $out 'cache'
 $flags=@('-target','x86_64-windows-gnu','-O','ReleaseSafe','-lc','-lws2_32','-ladvapi32','-luser32','-lole32','-I',"$root/modules/native-capture",'-I',"$root/modules/audio-backends/src")
-& $Zig build-exe "$PSScriptRoot/main.zig" @flags "-femit-bin=$out/merula-scheduler.exe"
-if($LASTEXITCODE){throw 'Zig scheduler build failed'}
+if(-not $TestOnly){
+ & $Zig build-exe "$PSScriptRoot/main.zig" @flags "-femit-bin=$out/merula-scheduler.exe"
+ if($LASTEXITCODE){throw 'Zig scheduler build failed'}
+}
 if(-not $SkipTests){
  & $Zig test "$PSScriptRoot/stop_proof.zig" @flags "-femit-bin=$out/stop-proof-tests.exe"
  if($LASTEXITCODE){throw 'Unmarked startup stop-proof tests failed'}
@@ -60,4 +63,8 @@ if(-not $SkipTests){
  & $Zig test "$PSScriptRoot/primary_election.zig" -target x86_64-windows-gnu -O ReleaseSafe "-femit-bin=$out/primary-election-tests.exe"
  if($LASTEXITCODE){throw 'Primary election tests failed'}
 }
-Write-Output "Built native scheduler: $out/merula-scheduler.exe"
+if($TestOnly){
+ Write-Output "Completed native scheduler unit tests in: $out"
+}else{
+ Write-Output "Built native scheduler: $out/merula-scheduler.exe"
+}

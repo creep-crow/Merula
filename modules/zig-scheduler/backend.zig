@@ -1,5 +1,8 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
+const Document = @import("config_document.zig");
+const config_file = @import("config_file.zig");
 const SocketIO = @import("socket_io.zig").SocketIO;
 const http_request = @import("http_request.zig");
 const u = @import("common.zig");
@@ -8,10 +11,85 @@ const a = u.a;
 const c = u.c;
 pub const Config = struct { version: u32 = 1, spatialFormat: []const u8 = "WindowsSonic", fullTiming: bool = false };
 pub fn validFormat(format: []const u8) bool {
+    return knownFormat(format) != null;
+}
+fn knownFormat(format: []const u8) ?[]const u8 {
     for ([_][]const u8{ "WindowsSonic", "DTSXForHomeTheater", "DolbyAtmosForHomeTheater", "DolbyAtmosForHeadphones", "DolbyAtmosForSpeakers", "DTSHeadphoneX", "DTSXUltra" }) |name| {
-        if (std.mem.eql(u8, format, name)) return true;
+        if (std.mem.eql(u8, format, name)) return name;
     }
-    return false;
+    return null;
+}
+
+/// Only a missing file gets defaults. The editor and the controller must accept
+/// the same complete document. Return a static name independent of parsed JSON.
+pub fn parseConfig(bytes: []const u8) !Config {
+    const Wire = struct { version: u.Value, spatialFormat: u.Value, fullTiming: bool };
+    const json = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) bytes[3..] else bytes;
+    var parsed = try std.json.parseFromSlice(Wire, a, json, .{});
+    defer parsed.deinit();
+    const config = parsed.value;
+    if (config.version != .integer or config.version.integer != 1 or config.spatialFormat != .string) return error.InvalidConfig;
+    return .{
+        .spatialFormat = knownFormat(config.spatialFormat.string) orelse return error.InvalidConfig,
+        .fullTiming = config.fullTiming,
+    };
+}
+
+fn readConfig(path: []const u8) !Config {
+    const bytes = try u.read(path);
+    defer a.free(bytes);
+    return parseConfig(bytes);
+}
+
+test "startup preserves Web revisions and a stale controller cannot overwrite a saved default" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const path = try u.join(&.{ home, "config.json" });
+    defer a.free(path);
+
+    var controller = try Controller.init(home, home, "unused", 0, 0);
+    try std.testing.expect(!controller.config.fullTiming);
+    var patch = try u.parse("{\"spatialFormat\":\"DTSXForHomeTheater\"}");
+    defer patch.deinit();
+    {
+        const editor = try config_file.WriteLock.acquire(path);
+        defer editor.release();
+        try std.testing.expectError(error.ConfigurationBusy, controller.command("configure", patch.value));
+        try u.write(path, "{ \"version\":1, \"spatialFormat\":\"WindowsSonic\", \"fullTiming\":true }\n");
+    }
+    const saved = try u.read(path);
+    defer a.free(saved);
+    try config_file.publishIfMissing(path, "{}");
+    try std.testing.expectError(error.RevisionConflict, controller.command("configure", patch.value));
+    try std.testing.expect(!controller.config.fullTiming);
+    var restarted = try Controller.init(home, home, "unused", 0, 0);
+    try std.testing.expect(restarted.config.fullTiming);
+    const reloaded = try u.read(path);
+    defer a.free(reloaded);
+    try std.testing.expectEqualStrings(saved, reloaded);
+    const response = try restarted.command("configure", patch.value);
+    defer a.free(response);
+    const after = try readConfig(path);
+    try std.testing.expect(after.fullTiming);
+    try std.testing.expectEqualStrings("DTSXForHomeTheater", after.spatialFormat);
+}
+
+test "staticFile allows query options and rejects double-slash and traversal paths" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const index_path = try u.join(&.{ root, "build/nsp-product/web/index.html" });
+    defer a.free(index_path);
+    try u.write(index_path, "<!doctype html><title>Merula</title>");
+    const ok = try staticFile(root, "/?navigation=off");
+    defer a.free(ok.body);
+    try std.testing.expectEqualStrings("<!doctype html><title>Merula</title>", ok.body);
+    try std.testing.expectError(error.InvalidPath, staticFile(root, ""));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "//index.html"));
+    try std.testing.expectError(error.InvalidPath, staticFile(root, "/../fsa.ini?navigation=off"));
 }
 
 test "hot output control writes only route intent and preserves capture session" {
@@ -831,15 +909,15 @@ pub const Controller = struct {
         var self = Controller{ .root = root, .home = home, .python = python, .port = port, .telemetryPort = telemetryPort };
         const config = try self.statePath("config.json");
         defer a.free(config);
-        if (u.exists(config)) {
-            var parsed = try u.load(config);
-            defer parsed.deinit();
-            if ((try u.number(u.field(parsed.value, "version"))) != 1 or u.field(parsed.value, "fullTiming") != .bool) return error.InvalidConfig;
-            const format = try u.string(u.field(parsed.value, "spatialFormat"));
-            if (!validFormat(format)) return error.InvalidConfig;
-            self.config.spatialFormat = try a.dupe(u8, format);
-            self.config.fullTiming = u.yes(u.field(parsed.value, "fullTiming"));
-        }
+        self.config = readConfig(config) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                const defaults = try u.json(Config{});
+                defer a.free(defaults);
+                try config_file.publishIfMissing(config, defaults);
+                break :blk try readConfig(config);
+            },
+            else => return err,
+        };
         const sessionPath = try self.statePath("session.json");
         defer a.free(sessionPath);
         if (u.exists(sessionPath)) {
@@ -864,7 +942,6 @@ pub const Controller = struct {
                 self.err = "Previous session requires confirmed stop and endpoint restore";
             }
         }
-        try u.writeJson(config, self.config);
         return self;
     }
     fn reportClean(self: *Controller, recovery: bool) bool {
@@ -1171,6 +1248,7 @@ pub const Controller = struct {
         return switch (v) {
             .float => v.float,
             .integer => @floatFromInt(v.integer),
+            .number_string => |s| std.fmt.parseFloat(f64, s) catch error.ExpectedNumber,
             else => error.ExpectedNumber,
         };
     }
@@ -1295,7 +1373,7 @@ pub const Controller = struct {
             var playback_owner: ?std.json.Parsed(Playback) = null;
             defer if (playback_owner) |*parsed| parsed.deinit();
             if (u.field(value, "playback") != .null) {
-                playback_owner = try std.json.parseFromValue(Playback, a, u.field(value, "playback"), .{ .allocate = .alloc_always });
+                playback_owner = try @import("desktop_playback.zig").parseValue(a, u.field(value, "playback"));
                 playback = playback_owner.?.value;
             }
             var active_revision: ?[]const u8 = null;
@@ -1419,7 +1497,7 @@ pub const Controller = struct {
             const active_playback = session.playback orelse return error.DspReloadUnavailable;
             if (u.field(value, "playback") == .null) return error.PlaybackRequired;
             if (self.pending_reloads.items.len >= max_pending_reloads) return error.DspReloadBusy;
-            var next_owner: ?std.json.Parsed(Playback) = try std.json.parseFromValue(Playback, a, u.field(value, "playback"), .{ .allocate = .alloc_always });
+            var next_owner: ?std.json.Parsed(Playback) = try @import("desktop_playback.zig").parseValue(a, u.field(value, "playback"));
             defer if (next_owner) |*parsed| parsed.deinit();
             try next_owner.?.value.validate();
             if (!try onlyLiveDspChanged(active_playback, next_owner.?.value)) return error.RestartRequiredForStructuralChange;
@@ -1610,8 +1688,7 @@ pub const Controller = struct {
             while (it.next()) |entry| {
                 if (std.mem.eql(u8, entry.key_ptr.*, "spatialFormat")) {
                     const text = try u.string(entry.value_ptr.*);
-                    if (!validFormat(text)) return error.InvalidConfig;
-                    candidate.spatialFormat = try a.dupe(u8, text);
+                    candidate.spatialFormat = knownFormat(text) orelse return error.InvalidConfig;
                 } else if (std.mem.eql(u8, entry.key_ptr.*, "fullTiming")) {
                     if (entry.value_ptr.* != .bool) return error.InvalidConfig;
                     candidate.fullTiming = entry.value_ptr.bool;
@@ -1619,6 +1696,13 @@ pub const Controller = struct {
             }
             const path = try self.statePath("config.json");
             defer a.free(path);
+            const lock = try config_file.WriteLock.acquire(path);
+            defer lock.release();
+            // A Web save takes effect on restart. Do not overwrite it with a
+            // partial command based on the previous in-memory configuration.
+            const disk = try readConfig(path);
+            if (disk.fullTiming != self.config.fullTiming or
+                !std.mem.eql(u8, disk.spatialFormat, self.config.spatialFormat)) return error.RevisionConflict;
             try u.writeJson(path, candidate);
             self.config = candidate;
         } else return error.UnsupportedCommand;
@@ -1701,7 +1785,11 @@ pub fn sendHead(stream: std.net.Stream, code: u16, mime: []const u8, length: usi
     defer a.free(headers);
     try io.writer().writeAll(headers);
 }
-pub fn staticFile(root: []const u8, path: []const u8) !struct { body: []u8, mime: []const u8 } {
+pub fn staticFile(root: []const u8, target: []const u8) !struct { body: []u8, mime: []const u8 } {
+    // Navigation and replay options are consumed in the browser. API routes
+    // are matched against the original request target before reaching here.
+    const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    if (path.len == 0 or path[0] != '/' or std.mem.startsWith(u8, path, "//")) return error.InvalidPath;
     if (std.mem.indexOfAny(u8, path, "\\%?#") != null or std.mem.indexOf(u8, path, "..") != null) return error.InvalidPath;
     const base = if (std.mem.startsWith(u8, path, "/contracts/")) "contracts" else if (std.mem.startsWith(u8, path, "/replay/")) "build/wwise-visualization-replay" else "build/nsp-product/web";
     const relative = if (std.mem.startsWith(u8, path, "/contracts/")) path[11..] else if (std.mem.startsWith(u8, path, "/replay/")) path[8..] else if (std.mem.eql(u8, path, "/")) "index.html" else path[1..];
@@ -1794,10 +1882,10 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
     const body = try http_request.readBodyAlloc(a, &io, head.prefetched, size);
     defer a.free(body);
-    var parsed = try u.parse(body);
+    var parsed = try Document.parse(a, body);
     defer parsed.deinit();
     const action = path[13..];
-    const outcome = controller.executeRequest(action, parsed.value) catch |err| {
+    const outcome = controller.executeRequest(action, parsed.value.root) catch |err| {
         const failure = try u.json(.{ .@"error" = @errorName(err) });
         defer a.free(failure);
         try sendResponse(stream, 409, "application/json", failure);

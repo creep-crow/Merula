@@ -1,3 +1,4 @@
+// Adapted from BestGreed/NativeSpatialPipe (commit ef34866).
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Ordinary V1 queue reader: no target writes, injection, or audio interception.
 #define NOMINMAX
@@ -276,7 +277,7 @@ struct PcmCapture : QueueProbe {
             if (endpointDevice) { endpointDevice->Release(); endpointDevice = nullptr; }
         }
         std::vector<BYTE> bytes(1024 * 1024);
-        FirstPartyPlayerIdentity playerIdentity;
+        FirstPartyPlayerIdentity playerIdentity(*this);
         std::map<PcmStreamId, uint64_t> lastAppxPositions;
         PcmScanGate gate;
         bool cacheAttempted = false;
@@ -313,7 +314,7 @@ struct PcmCapture : QueueProbe {
             std::vector<QueueInfo> found;
             uint64_t scanned = 0;
             const auto players = sourceTabId ? FirstPartyPlayerIdentity::ActivePlayers{} :
-                FirstPartyPlayerIdentity::active_players(*this, allowed);
+                playerIdentity.active_players(allowed);
             const bool appx = std::any_of(players.begin(), players.end(), [](DWORD pid) { return pid != 0; });
             if (!allowed.empty()) {
                 for (uintptr_t at = 0x10000; at < 0x00007fffffff0000ULL && scanned < PCM_SCAN_BUDGET_BYTES;) {

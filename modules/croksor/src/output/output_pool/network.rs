@@ -1,4 +1,5 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Adapted from BestGreed/NativeSpatialPipe (commit 3ff0250).
 //! Native DSP-output blocks -> packet payload, without an ABI lease or PCM ring.
 //! One owner serializes topology, publication, packet preparation and commit.
 //! PTP scheduling / resampling belong above this source-frame layer.
@@ -819,18 +820,19 @@ fn accumulate_span_scalar(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)] // Stable error kinds for the optional first-error query.
 pub enum Error {
-    InvalidConfig,
-    Closed,
-    Discontinuity,
-    QueueFull,
-    InvalidBlock,
-    InvalidFlow,
-    TooManyFlows,
-    SourceUnavailable,
-    InvalidPacket,
-    NonFinite,
-    StalePacket,
+    InvalidConfig = 1,
+    Closed = 2,
+    Discontinuity = 3,
+    QueueFull = 4,
+    InvalidBlock = 5,
+    InvalidFlow = 6,
+    TooManyFlows = 7,
+    SourceUnavailable = 8,
+    InvalidPacket = 9,
+    NonFinite = 10,
+    StalePacket = 11,
 }
 
 /// Publication failure returns the exact block; the caller still owns it.
@@ -877,6 +879,16 @@ fn quantize_s24(sample: f32) -> [u8; 3] {
     [be[1], be[2], be[3]]
 }
 
+#[inline]
+fn quantize_s24_tracked(sample: f32, peak: &mut f32, clipped_samples: &mut u32) -> [u8; 3] {
+    let abs = sample.abs();
+    if abs > *peak {
+        *peak = abs;
+    }
+    *clipped_samples += u32::from(abs > 1.0);
+    quantize_s24(sample)
+}
+
 /// A prepared payload does not advance consumption. Commit only after a full
 /// successful datagram send. Failed sends can retry while retaining the blocks.
 #[derive(Debug, Clone, Copy)]
@@ -884,11 +896,13 @@ pub struct Prepared {
     source: u64,
     flow: usize,
     generation: u64,
-    first: u64,
-    end: u64,
+    pub(super) first: u64,
+    pub(super) end: u64,
     // Verified by unit tests and part of Prepared metadata.
     #[cfg_attr(not(test), allow(dead_code))]
     pub payload_bytes: usize,
+    pub peak: f32,
+    pub clipped_samples: u32,
 }
 
 pub struct Source {
@@ -962,19 +976,61 @@ impl Source {
 
     /// Evicts and recycles the oldest queued block on queue saturation,
     /// advancing any lagging flow cursors to the new oldest available frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn evict_oldest(&mut self) -> Option<u64> {
+        self.evict_oldest_tracking().map(|(oldest, _)| oldest)
+    }
+
+    /// Evicts and recycles the oldest queued block on queue saturation,
+    /// returning the new oldest frame and exact per-flow skipped frames.
+    pub(super) fn evict_oldest_tracking(&mut self) -> Option<(u64, [u64; MAX_FLOWS])> {
         let stored = self.blocks.pop_front()?;
         self.save_reclaimed_tail(&stored);
         let recycle = stored.block.recycle.clone();
         let _ = recycle.try_send(stored.block);
         self.recycled += 1;
         let oldest = self.blocks.front().map_or(self.next_frame, |b| b.first);
-        for flow in self.flows.iter_mut().flatten() {
-            if flow.cursor < oldest {
+        let mut skipped = [0u64; MAX_FLOWS];
+        for (index, flow) in self.flows.iter_mut().enumerate() {
+            if let Some(flow) = flow.as_mut()
+                && flow.cursor < oldest
+            {
+                skipped[index] = oldest - flow.cursor;
                 flow.cursor = oldest;
             }
         }
-        Some(oldest)
+        Some((oldest, skipped))
+    }
+
+    /// Release the oldest block when a peer has committed through `target`.
+    /// Return the exact skipped frames, indexed by source flow. A single pass
+    /// moves only the subscribers pinning that block, then reclaims storage.
+    pub(super) fn advance_past_oldest(&mut self, target: u64) -> Option<[u64; MAX_FLOWS]> {
+        let oldest_end = self.blocks.front()?.end;
+        if target < oldest_end || target > self.next_frame {
+            return None;
+        }
+        let mut skipped = [0u64; MAX_FLOWS];
+        for (index, flow) in self.flows.iter_mut().enumerate() {
+            if let Some(flow) = flow.as_mut().filter(|f| f.cursor < oldest_end) {
+                skipped[index] = target - flow.cursor;
+                flow.cursor = target;
+            }
+        }
+        self.reclaim();
+        Some(skipped)
+    }
+
+    pub(super) fn oldest_block_end(&self) -> Option<u64> {
+        self.blocks.front().map(|b| b.end)
+    }
+
+    pub(super) fn has_tail(&self) -> bool {
+        self.tail
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed
     }
 
     pub fn oldest_frame(&self) -> u64 {
@@ -1288,6 +1344,8 @@ impl Source {
         let table = sinc_table();
         let plan = MappingPlan::new(mapping);
         let mut output = 0;
+        let mut peak = 0.0_f32;
+        let mut clipped_samples = 0u32;
         let mut block_hint = check_start_idx;
         let history_start = self.reclaimed_end.saturating_sub(self.reclaimed_len as u64);
         let mut remaining_valid = valid_frames;
@@ -1315,7 +1373,15 @@ impl Source {
                     let seg_frames = (span_end.min(stored.end) - frame) as usize;
                     let slice = &stored.block.data
                         [offset * self.channels..(offset + seg_frames) * self.channels];
-                    output = self.encode_s24_slice(slice, mapping, &plan, payload, output);
+                    output = self.encode_s24_slice(
+                        slice,
+                        mapping,
+                        &plan,
+                        payload,
+                        output,
+                        &mut peak,
+                        &mut clipped_samples,
+                    );
                     frame += seg_frames as u64;
                     b_idx += 1;
                 }
@@ -1337,6 +1403,8 @@ impl Source {
                         &mut block_hint,
                         payload,
                         output,
+                        &mut peak,
+                        &mut clipped_samples,
                     )?
                 };
                 continue;
@@ -1438,7 +1506,11 @@ impl Source {
                 }
 
                 for &sample in acc.iter().take(mapping.len()) {
-                    payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                    payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
+                        sample,
+                        &mut peak,
+                        &mut clipped_samples,
+                    ));
                     output += 3;
                 }
             }
@@ -1461,6 +1533,8 @@ impl Source {
             first: flow.cursor,
             end,
             payload_bytes: bytes,
+            peak,
+            clipped_samples,
         })
     }
 
@@ -1480,6 +1554,8 @@ impl Source {
         block_hint: &mut usize,
         payload: &mut [u8],
         mut output: usize,
+        peak: &mut f32,
+        clipped_samples: &mut u32,
     ) -> Result<usize, Error> {
         for k in 0..span_valid {
             let pos = span.base_pos + ((span.base_offset + k) as f64) * span.step;
@@ -1590,7 +1666,11 @@ impl Source {
             // SAFETY: inside target_feature(enable = "avx2,fma").
             let reduced = unsafe { finalize_acc_avx2(plan, self.channels, &acc) };
             for &sample in reduced.iter().take(mapping_len) {
-                payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
+                    sample,
+                    peak,
+                    clipped_samples,
+                ));
                 output += 3;
             }
         }
@@ -1646,6 +1726,8 @@ impl Source {
 
         let plan = MappingPlan::new(mapping);
         let mut output = 0;
+        let mut peak = 0.0_f32;
+        let mut clipped_samples = 0u32;
         let mut b_idx = start_idx;
         let mut frame = flow.cursor;
         while frame < end {
@@ -1654,7 +1736,15 @@ impl Source {
             let seg_frames = (end.min(stored.end) - frame) as usize;
             let slice =
                 &stored.block.data[offset * self.channels..(offset + seg_frames) * self.channels];
-            output = self.encode_s24_slice(slice, mapping, &plan, payload, output);
+            output = self.encode_s24_slice(
+                slice,
+                mapping,
+                &plan,
+                payload,
+                output,
+                &mut peak,
+                &mut clipped_samples,
+            );
             frame += seg_frames as u64;
             b_idx += 1;
         }
@@ -1666,6 +1756,8 @@ impl Source {
             first: flow.cursor,
             end,
             payload_bytes: bytes,
+            peak,
+            clipped_samples,
         })
     }
 
@@ -1780,6 +1872,7 @@ impl Source {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn encode_s24_slice(
         &self,
         slice: &[f32],
@@ -1787,12 +1880,18 @@ impl Source {
         plan: &MappingPlan,
         payload: &mut [u8],
         mut output: usize,
+        peak: &mut f32,
+        clipped_samples: &mut u32,
     ) -> usize {
         match *plan {
             MappingPlan::Contiguous { base, len } => {
                 for frame in slice.chunks_exact(self.channels) {
                     for &sample in &frame[base..base + len] {
-                        payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                        payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
+                            sample,
+                            peak,
+                            clipped_samples,
+                        ));
                         output += 3;
                     }
                 }
@@ -1801,7 +1900,11 @@ impl Source {
                 for frame in slice.chunks_exact(self.channels) {
                     for &channel in mapping {
                         let sample = channel.map_or(0.0, |c| frame[c]);
-                        payload[output..output + 3].copy_from_slice(&quantize_s24(sample));
+                        payload[output..output + 3].copy_from_slice(&quantize_s24_tracked(
+                            sample,
+                            peak,
+                            clipped_samples,
+                        ));
                         output += 3;
                     }
                 }
@@ -3189,5 +3292,114 @@ mod tests {
             let unity_us = t0.elapsed().as_secs_f64() * 1e6 / 20_000.0;
             println!("Unity 16ch (2x8ch, 48fpp, depth={depth}): {unity_us:.2} us/pkt");
         }
+    }
+
+    #[test]
+    fn pre_s24_peak_and_clipped_samples_match_across_direct_scalar_and_avx2_paths() {
+        let (tx, _rx) = pool();
+        let mut s = Source::new(4, 8).unwrap();
+        let f = s.add_flow(0).unwrap();
+        let frames = 160usize;
+        let mut data = vec![0.0_f32; frames * 4];
+        for i in 0..frames {
+            data[i * 4] = 0.5;
+            data[i * 4 + 1] = -1.0; // exact full-scale: peak 1.0, not clipped
+            data[i * 4 + 2] = 1.25; // clipped
+            data[i * 4 + 3] = -1.5; // clipped and max peak
+        }
+        push(&mut s, 0, frames, block(4, data, &tx));
+
+        // Direct contiguous prepare: 4 frames * 4 channels = 16 samples, 8 clipped, peak = 1.5.
+        let map_contig = [Some(0), Some(1), Some(2), Some(3)];
+        let mut payload = [0u8; 4 * 4 * 3];
+        let p_direct = s.prepare_s24(f, 4, &map_contig, &mut payload).unwrap();
+        assert_eq!(p_direct.peak, 1.5);
+        assert_eq!(p_direct.clipped_samples, 8);
+
+        // Direct general mapping with None slot and unclipped channels only.
+        let map_general = [Some(0), None, Some(1)];
+        let mut payload_gen = [0u8; 4 * 3 * 3];
+        let p_gen = s.prepare_s24(f, 4, &map_general, &mut payload_gen).unwrap();
+        assert_eq!(p_gen.peak, 1.0);
+        assert_eq!(p_gen.clipped_samples, 0);
+
+        // Resampled sinc path (scalar vs AVX2+FMA) on DC constants preserves exact peak & clip count.
+        let mut s_sinc = Source::new(4, 8).unwrap();
+        let f_sinc = s_sinc.add_flow(0).unwrap();
+        let mut data_sinc = vec![0.0_f32; frames * 4];
+        for i in 0..frames {
+            data_sinc[i * 4] = 0.5;
+            data_sinc[i * 4 + 1] = -0.75;
+            data_sinc[i * 4 + 2] = 1.25; // clipped
+            data_sinc[i * 4 + 3] = -1.5; // clipped and max peak
+        }
+        push(&mut s_sinc, 0, frames, block(4, data_sinc, &tx));
+        let span = [ResampleSpan {
+            base_pos: 60.25,
+            base_offset: 0,
+            step: 1.0001,
+            frames: 8,
+        }];
+        let mut payload_scalar = [0u8; 8 * 4 * 3];
+        let mut payload_avx2 = [0u8; 8 * 4 * 3];
+        let p_scalar = s_sinc
+            .prepare_s24_resampled_spans_impl(
+                f_sinc,
+                &span,
+                &map_contig,
+                &mut payload_scalar,
+                false,
+                false,
+            )
+            .unwrap();
+        let p_avx2 = s_sinc
+            .prepare_s24_resampled_spans_impl(
+                f_sinc,
+                &span,
+                &map_contig,
+                &mut payload_avx2,
+                false,
+                runtime_avx2_fma(),
+            )
+            .unwrap();
+        assert!((p_scalar.peak - 1.5).abs() < 1e-4);
+        assert_eq!(p_scalar.clipped_samples, 16);
+        assert!((p_avx2.peak - p_scalar.peak).abs() < 1e-5);
+        assert_eq!(p_avx2.clipped_samples, p_scalar.clipped_samples);
+        for (a, b) in payload_avx2
+            .chunks_exact(3)
+            .zip(payload_scalar.chunks_exact(3))
+        {
+            let sa = (((a[0] as i32) << 24) | ((a[1] as i32) << 16) | ((a[2] as i32) << 8)) >> 8;
+            let sb = (((b[0] as i32) << 24) | ((b[1] as i32) << 16) | ((b[2] as i32) << 8)) >> 8;
+            assert!((sa - sb).abs() <= 2, "AVX2 vs scalar diff: {sa} vs {sb}");
+        }
+    }
+
+    #[test]
+    fn advance_past_oldest_and_evict_oldest_tracking_report_exact_skips() {
+        let (tx, rx) = pool();
+        let mut s = Source::new(2, 2).unwrap();
+        let fast = s.add_flow(0).unwrap();
+        let slow = s.add_flow(0).unwrap();
+        push(&mut s, 0, 32, block(2, vec![0.25; 64], &tx));
+        push(&mut s, 32, 32, block(2, vec![0.5; 64], &tx));
+
+        // Fast flow commits past block 0 (cursor = 48 >= oldest_end = 32).
+        s.seek(fast, 48).unwrap();
+        let skipped = s.advance_past_oldest(48).unwrap();
+        assert_eq!(skipped[fast], 0);
+        assert_eq!(skipped[slow], 48);
+        assert_eq!(s.cursor(fast).unwrap(), 48);
+        assert_eq!(s.cursor(slow).unwrap(), 48);
+        assert!(rx.try_recv().is_ok()); // block 0 reclaimed
+
+        // Now test evict_oldest_tracking when both flows lag behind oldest_end.
+        s.seek(slow, 32).unwrap();
+        let (new_oldest, evict_skipped) = s.evict_oldest_tracking().unwrap();
+        assert_eq!(new_oldest, 64);
+        assert_eq!(evict_skipped[fast], 16);
+        assert_eq!(evict_skipped[slow], 32);
+        assert!(rx.try_recv().is_ok()); // block 1 recycled
     }
 }

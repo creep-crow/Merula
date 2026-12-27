@@ -31,6 +31,10 @@ if($Test){
  if($LASTEXITCODE){throw 'PCM profile test build failed'}
  & "$out/profile-select-test.exe"
  if($LASTEXITCODE){throw 'PCM profile test failed'}
+ & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 "$PSScriptRoot/first_party_player_identity_test.cpp" -static-libstdc++ -static-libgcc -o "$out/first-party-player-identity-test.exe"
+ if($LASTEXITCODE){throw 'PCM first-party player identity test build failed'}
+ & "$out/first-party-player-identity-test.exe"
+ if($LASTEXITCODE){throw 'PCM first-party player identity test failed'}
  & "$llvm/clang++.exe" -std=c++20 -O2 "$PSScriptRoot/scan_gate_test.cpp" -static-libstdc++ -static-libgcc -o "$out/scan-gate-test.exe"
  if($LASTEXITCODE){throw 'PCM scan gate test build failed'}
  & "$out/scan-gate-test.exe"
