@@ -241,11 +241,11 @@ static int disable_persistent_route() {
 // Called by FSA automatically. Reuses the existing native watch implementation;
 // no script, service, task, decoder shortcut or default-device change.
 static int ensure_films_tv() {
-  std::wstring source, vendor_root, home, state_root;
+  std::wstring source, vendor_root, home, log_root;
   if (!mft_guard::current_exe_dir(source) ||
       !mft_guard::trusted_staging_vendor_root(vendor_root) ||
       !mft_guard::trusted_staging_root(home) ||
-      !mft_guard::user_state_root(state_root))
+      !mft_guard::trusted_log_root(log_root))
     return 20;
 
   const bool enforce_acl = mft_guard::is_process_elevated();
@@ -414,28 +414,18 @@ static int ensure_films_tv() {
           source + L"\\MerulaMftRouteControl.exe", verified_exe))
     return 40;
 
-  // Store writable runtime log in separate user-state directory, not binary dir.
-  if (!CreateDirectoryW(state_root.c_str(), nullptr) &&
-      GetLastError() != ERROR_ALREADY_EXISTS)
-    return 37;
-  if (!mft_guard::is_not_reparse_point(state_root))
-    return 37;
-  const std::wstring log_path = state_root + L"\\route-watch.jsonl";
-  if (GetFileAttributesW(log_path.c_str()) != INVALID_FILE_ATTRIBUTES &&
-      !mft_guard::is_not_reparse_point(log_path))
+  // Store runtime log in an Administrator-protected log directory under
+  // %ProgramData%\Merula\MftRuntime\Logs and validate the opened handle
+  // before passing it to the elevated watcher process.
+  NativeHandle log;
+  if (!mft_guard::open_protected_log_file(home, log_root, L"route-watch.jsonl",
+                                          enforce_acl, log.value))
     return 37;
 
   std::wstring command =
       L"\"" + verified_exe + L"\" watch \"" + verified_config + L"\"";
   STARTUPINFOW startup{sizeof(startup)};
   PROCESS_INFORMATION child{};
-  SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-  NativeHandle log;
-  log.value = CreateFileW(log_path.c_str(), FILE_APPEND_DATA,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
-                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (log.value == INVALID_HANDLE_VALUE)
-    return 37;
   startup.dwFlags |= STARTF_USESTDHANDLES;
   startup.hStdOutput = log.value;
   startup.hStdError = log.value;

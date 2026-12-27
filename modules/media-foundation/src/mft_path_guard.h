@@ -173,6 +173,19 @@ inline bool filename_equals_ci(const std::wstring &path,
   return iequals_ascii(path.substr(slash + 1), expected_name);
 }
 
+inline bool is_safe_filename(const wchar_t *name) {
+  if (!name || !*name)
+    return false;
+  const std::wstring s(name);
+  if (s == L"." || s == L"..")
+    return false;
+  for (wchar_t c : s) {
+    if (c == L'\\' || c == L'/' || c == L':' || c == L'\0')
+      return false;
+  }
+  return true;
+}
+
 #ifdef _WIN32
 
 struct ScopedHandle {
@@ -294,19 +307,12 @@ inline bool final_path_for_object(const std::wstring &path, bool is_dir,
   return canonicalize_lexical(stripped, out_canonical);
 }
 
-inline bool verify_single_object_acl(const std::wstring &path, bool is_dir) {
-  const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
-                      (is_dir ? FILE_FLAG_BACKUP_SEMANTICS
-                              : FILE_ATTRIBUTE_NORMAL);
-  ScopedHandle handle(CreateFileW(
-      path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, flags, nullptr));
-  if (!handle.valid())
+inline bool verify_handle_acl(HANDLE handle, bool is_dir) {
+  if (!handle || handle == INVALID_HANDLE_VALUE)
     return false;
 
   BY_HANDLE_FILE_INFORMATION info{};
-  if (!GetFileInformationByHandle(handle.value, &info))
+  if (!GetFileInformationByHandle(handle, &info))
     return false;
   if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     return false;
@@ -319,7 +325,7 @@ inline bool verify_single_object_acl(const std::wstring &path, bool is_dir) {
   PACL dacl = nullptr;
   PSECURITY_DESCRIPTOR sd = nullptr;
   const DWORD status = GetSecurityInfo(
-      handle.value, SE_FILE_OBJECT,
+      handle, SE_FILE_OBJECT,
       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sid,
       nullptr, &dacl, nullptr, &sd);
   if (status != ERROR_SUCCESS || !sd)
@@ -372,6 +378,19 @@ inline bool verify_single_object_acl(const std::wstring &path, bool is_dir) {
     return false;
   }
   return true;
+}
+
+inline bool verify_single_object_acl(const std::wstring &path, bool is_dir) {
+  const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT |
+                      (is_dir ? FILE_FLAG_BACKUP_SEMANTICS
+                              : FILE_ATTRIBUTE_NORMAL);
+  ScopedHandle handle(CreateFileW(
+      path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, flags, nullptr));
+  if (!handle.valid())
+    return false;
+  return verify_handle_acl(handle.value, is_dir);
 }
 
 inline bool verify_no_reparse_between(const std::wstring &canonical_root,
@@ -963,6 +982,128 @@ inline bool trusted_staging_root(std::wstring &out) {
   if (!trusted_staging_vendor_root(vendor))
     return false;
   return canonicalize_lexical(vendor + L"\\MftRuntime", out);
+}
+
+inline bool trusted_log_root(std::wstring &out) {
+  std::wstring staging;
+  if (!trusted_staging_root(staging))
+    return false;
+  return canonicalize_lexical(staging + L"\\Logs", out);
+}
+
+/// Ensures `log_dir` exists under `trusted_root` (creating it with protected
+/// staging ACLs when `enforce_acl` is true), opens `filename` directly with
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL` and `OPEN_ALWAYS`,
+/// verifies on the opened handle that it is a single-link regular file
+/// resolving directly under the verified log directory (with trusted owner and
+/// no non-admin write ACEs when `enforce_acl` is true), and duplicates it into
+/// a least-privilege inheritable `FILE_APPEND_DATA | SYNCHRONIZE` handle.
+inline bool open_protected_log_file(const std::wstring &trusted_root,
+                                    const std::wstring &log_dir,
+                                    const wchar_t *filename, bool enforce_acl,
+                                    HANDLE &out_handle) {
+  out_handle = INVALID_HANDLE_VALUE;
+  if (!is_safe_filename(filename))
+    return false;
+
+  std::wstring lexical_root, lexical_log_dir;
+  if (!canonicalize_lexical(trusted_root, lexical_root) ||
+      !canonicalize_lexical(log_dir, lexical_log_dir) ||
+      !is_within_root_lexical(lexical_root, lexical_log_dir)) {
+    return false;
+  }
+
+  if (enforce_acl) {
+    if (!create_protected_staging_directory(lexical_log_dir, true))
+      return false;
+  } else {
+    if (!CreateDirectoryW(lexical_log_dir.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+      return false;
+    }
+  }
+
+  std::wstring verified_log_dir;
+  if (!verify_path_under_trusted_root(lexical_root, lexical_log_dir, true,
+                                      enforce_acl, verified_log_dir, true)) {
+    return false;
+  }
+
+  StagingSecurityDescriptor file_sec;
+  LPSECURITY_ATTRIBUTES open_sa = nullptr;
+  DWORD open_access =
+      FILE_APPEND_DATA | SYNCHRONIZE | FILE_READ_ATTRIBUTES | READ_CONTROL;
+  if (enforce_acl) {
+    if (!file_sec.init(false, true))
+      return false;
+    open_sa = &file_sec.sa; // bInheritHandle == FALSE
+    open_access |= WRITE_DAC | WRITE_OWNER;
+  }
+
+  const std::wstring log_path = verified_log_dir + L"\\" + filename;
+  ScopedHandle file(CreateFileW(
+      log_path.c_str(), open_access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      open_sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr));
+  const DWORD open_err = GetLastError();
+  if (!file.valid())
+    return false;
+  const bool created = (open_err != ERROR_ALREADY_EXISTS);
+
+  BY_HANDLE_FILE_INFORMATION basic_info{};
+  if (!GetFileInformationByHandle(file.value, &basic_info))
+    return false;
+  if ((basic_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (basic_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return false;
+  }
+
+  FILE_STANDARD_INFO std_info{};
+  if (!GetFileInformationByHandleEx(file.value, FileStandardInfo, &std_info,
+                                    sizeof(std_info))) {
+    return false;
+  }
+  if (std_info.NumberOfLinks != 1 || std_info.DeletePending ||
+      std_info.Directory) {
+    return false;
+  }
+
+  wchar_t final_buf[4096]{};
+  const DWORD final_len = GetFinalPathNameByHandleW(
+      file.value, final_buf, 4096, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (final_len == 0 || final_len >= 4096)
+    return false;
+
+  std::wstring stripped_final, canonical_final, final_parent;
+  if (!strip_extended_prefix(std::wstring(final_buf, final_len),
+                             stripped_final) ||
+      !canonicalize_lexical(stripped_final, canonical_final) ||
+      !is_within_root_lexical(verified_log_dir, canonical_final) ||
+      !parent_dir_windows(canonical_final, final_parent) ||
+      !iequals_ascii(final_parent, verified_log_dir) ||
+      !filename_equals_ci(canonical_final, filename)) {
+    return false;
+  }
+
+  if (enforce_acl) {
+    if (created && !apply_staging_security_to_handle(file.value, file_sec, true)) {
+      file.reset();
+      DeleteFileW(canonical_final.c_str());
+      return false;
+    }
+    if (!verify_handle_acl(file.value, false))
+      return false;
+  }
+
+  HANDLE inheritable = INVALID_HANDLE_VALUE;
+  if (!DuplicateHandle(GetCurrentProcess(), file.value, GetCurrentProcess(),
+                       &inheritable, FILE_APPEND_DATA | SYNCHRONIZE, TRUE, 0) ||
+      !inheritable || inheritable == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+
+  out_handle = inheritable;
+  return true;
 }
 
 inline bool user_state_root(std::wstring &out) {

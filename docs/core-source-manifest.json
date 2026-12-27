@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "969513296f925d26a325c3fe17e7b0232760eac0e59388a735e5374eac0b44b2",
+      "sha256": "461f45c99633e85c2856f80e47db683fad56008f78f91c4cdd81f58a661ff974",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3692,7 +3692,7 @@
     },
     {
       "path": "modules/media-foundation/README.md",
-      "sha256": "e5571412519bc133c451052bc36e8d497f3c81225d8ac9f17e4df2244a98e0d1",
+      "sha256": "a65db5b2423f1b0f735fa250d22cc5d961fb8c6aaccbeada2aa75c066ba2b9de",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4223,7 +4223,7 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "38c7265b9a7dd3c2b58c3485cf835461ba3d49e5fa7948c70deec946802fb807"
+      "sha256": "396e8f92aa2b11d7635763b610db0f4e84c61b31f72a9f010a5c2843b4d31020"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
@@ -4235,7 +4235,7 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "76dde29b23e5e66856b37748889c3d0582153b1c538f1d0b618db5189787a6e3"
+      "sha256": "d55f69401da64825082ef0b58e359ad6500f923c23605260a90b6ebb77ba4130"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -4321,7 +4321,7 @@
       "path": "modules/media-foundation/src/staging_security_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "61c281c231fa66267233dad16cfd20d0b5a32e41cb0e8b23b611594be82dbb40"
+      "sha256": "81ec110546678476556a80c24b50b8ef35e3995b7dc3fde6b97157bf6c4dfa12"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
@@ -4854,12 +4854,6 @@
       "sha256": "6808821ce477d80ca6e25edcd3b50bf99d79d8547f535f16e3ae5fff4fb12a26"
     },
     {
-      "path": "modules/telemetry/routing.py",
-      "sourcePath": "modules/telemetry/routing.py",
-      "sourceSha256": "a53bb88b06d15c2507e7b1c06cf650193f3579dcd5c3d7f910a8e7ecf0c0a22d",
-      "sha256": "611987dad7bb96e0eecc6f0abd7ac3e463af17107029fa75864d9ea7fcb09538"
-    },
-    {
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
@@ -4896,16 +4890,10 @@
       "sha256": "69622b39f87162e387ebeff835360b5b4d26e04534fde29b7b9671b0c2712ee0"
     },
     {
-      "path": "modules/telemetry/test_routing.py",
-      "sourcePath": "modules/telemetry/test_routing.py",
-      "sourceSha256": "09660746c503c7273d5755c0227bddf28cd9b0eeb40f9ff32df64ddef1273ddd",
-      "sha256": "e621a2aef84e4d4fb858791b54017fb0b416d2cc38b1049f09056dd54de38106"
-    },
-    {
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
+      "sha256": "e6f0f59841607b349d41206e26282bfc0b788f5b5fb9078d2a2951221e5128c7",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -6194,7 +6182,7 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "9b3598403e0ceca90de70a1ac91496566f615cee0b2c4041f93a340f34580334",
+      "sha256": "d53cd6b16a04be5e5b5004b8ea24bd7e910851653ad5ec6f290b2b4e75869772",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
