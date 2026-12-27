@@ -9,6 +9,8 @@ if($Child) {
         & $Python modules/zig-scheduler/Test-WebHost.py --host $HostExecutable --language $language --report "build/ci-logs/web-host-$language.json"
         if($LASTEXITCODE){exit $LASTEXITCODE}
     }
+    & $Python modules/zig-scheduler/Test-PlaybackMigration.py --host $HostExecutable --report 'build/ci-logs/playback-migration.json'
+    if($LASTEXITCODE){exit $LASTEXITCODE}
     exit 0
 }
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
