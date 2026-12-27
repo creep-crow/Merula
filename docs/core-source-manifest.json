@@ -562,7 +562,7 @@
       "path": "modules/audio-backends/src/asio_backend.cpp",
       "sourcePath": "modules/audio-backends/src/asio_backend.cpp",
       "sourceSha256": "6c2b70065716cf2f1957f24b75b3026ff4997c897ac714e3f2e217f03b92eb76",
-      "sha256": "d50e0570a60f72db6383b0058a68160996f48ce60204a9befeb51d3efe0b0edf"
+      "sha256": "bfdd82a2009ddbb760a2815c5477887a9cd6e60e771985b2d964244547c2ed10"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -580,13 +580,13 @@
       "path": "modules/audio-backends/src/asio_format.cpp",
       "sourcePath": "modules/audio-backends/src/asio_format.cpp",
       "sourceSha256": "924cce039827dc92bf027f051ac1214b34b0870e58ec15cb32b376b548d4e51c",
-      "sha256": "7b9a2705ba85c2f9c23425f29b46644f4fac6f869415389efa2806619f8c1df2"
+      "sha256": "21d3c89a59be4bcf114071edd229dd66a68fb3d328d0314cf2d44f456f4337a6"
     },
     {
       "path": "modules/audio-backends/src/asio_format.h",
       "sourcePath": "modules/audio-backends/src/asio_format.h",
       "sourceSha256": "fe6def2c207c408eaf4e274e9f3fa735e8c645956e9770ff414a4a2b187873c5",
-      "sha256": "b4dbb5ab79978d20993279deb18d21313c270f8d7e888c444ffd594bbcd97722"
+      "sha256": "00a5465a0e4fb383804514d9ff39c25f13897816fa903a5361226466a289781f"
     },
     {
       "path": "modules/audio-backends/src/asio_output_c.cpp",
@@ -755,7 +755,7 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "8d9f6bb8eefee4bd98dc8f1b21f3fbfa2d6ded2bd5b15ff721b0b73b642c5c1c"
+      "sha256": "548988dddf85624bec84e110edc785666063ef3f4a10a43cb778f31bef59db84"
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
