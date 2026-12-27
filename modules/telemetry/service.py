@@ -14,13 +14,87 @@ import struct
 import threading
 import time
 from urllib.parse import urlparse, parse_qs
+import zlib
 from engine import VERSION, contract
 from soundscape import SoundscapeEngine
 from transport import Reassembler
 
+PERMESSAGE_DEFLATE_HEADER = (
+    "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+)
+_DEFLATE_TRAILER = b"\x00\x00\xff\xff"
+_VALID_WINDOW_BITS = frozenset(str(bits) for bits in range(8, 16))
+
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+
+def deflate_payload(data):
+    compressor = zlib.compressobj(level=1, wbits=-15)
+    compressed = compressor.compress(data) + compressor.flush(zlib.Z_SYNC_FLUSH)
+    if compressed.endswith(_DEFLATE_TRAILER):
+        compressed = compressed[:-4]
+    return compressed
+
+
+def inflate_payload(data, max_size=4096):
+    decompressor = zlib.decompressobj(wbits=-15)
+    try:
+        out = decompressor.decompress(data + _DEFLATE_TRAILER, max_size + 1)
+        if len(out) > max_size or decompressor.unconsumed_tail:
+            raise ValueError("oversized compressed frame")
+        tail = decompressor.flush()
+    except zlib.error as exc:
+        raise ValueError("invalid compressed frame") from exc
+    if len(out) + len(tail) > max_size:
+        raise ValueError("oversized compressed frame")
+    return out + tail
+
+
+def negotiate_permessage_deflate(header_values):
+    for header in header_values:
+        for offer in header.split(","):
+            parts = [part.strip() for part in offer.split(";")]
+            if not parts or parts[0].lower() != "permessage-deflate":
+                continue
+            seen = set()
+            valid = True
+            for raw_param in parts[1:]:
+                if not raw_param:
+                    valid = False
+                    break
+                if "=" in raw_param:
+                    name, value = raw_param.split("=", 1)
+                    name = name.strip().lower()
+                    value = value.strip()
+                    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+                        value = value[1:-1]
+                else:
+                    name = raw_param.lower()
+                    value = None
+                if name in seen:
+                    valid = False
+                    break
+                seen.add(name)
+                if name in ("server_no_context_takeover", "client_no_context_takeover"):
+                    if value is not None:
+                        valid = False
+                        break
+                elif name == "server_max_window_bits":
+                    if value != "15":
+                        valid = False
+                        break
+                elif name == "client_max_window_bits":
+                    if value is not None and value not in _VALID_WINDOW_BITS:
+                        valid = False
+                        break
+                else:
+                    valid = False
+                    break
+            if valid:
+                return True
+    return False
 
 
 def _new_lock():
@@ -129,7 +203,7 @@ def run(
     lock = _new_lock()
     slots = threading.BoundedSemaphore(8)
     origins = set(allowed_origins)
-    encoded_key = encoded_body = None
+    encoded_key = encoded_body = compressed_body = None
 
     def snapshot_key(snapshot):
         return (
@@ -141,11 +215,12 @@ def run(
     def snapshot_bytes(snapshot):
         # Called under lock. Published snapshots are immutable: flush pre-encodes
         # and publishes cached bytes atomically with engine.latest.
-        nonlocal encoded_key, encoded_body
+        nonlocal encoded_key, encoded_body, compressed_body
         key = snapshot_key(snapshot)
         if key != encoded_key:
             encoded_body = encode(snapshot)
             encoded_key = key
+            compressed_body = None
         return encoded_body
 
     ingress = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -299,7 +374,7 @@ def run(
             except (ValueError, OverflowError):
                 self.reply({"error": "unsupported-query"}, 400)
 
-        def read_frame(self, buffer):
+        def read_frame(self, buffer, allow_deflate=False):
             def exact(n):
                 while len(buffer) < n:
                     chunk = self.connection.recv(max(4096, n - len(buffer)))
@@ -311,21 +386,29 @@ def run(
                 return data
 
             a, b = exact(2)
-            if a & 0x70 or not a & 0x80 or not b & 0x80:
+            opcode = a & 15
+            compressed = bool(a & 0x40)
+            if a & 0x30 or not a & 0x80 or not b & 0x80:
+                raise ValueError("invalid frame")
+            if compressed and (not allow_deflate or opcode not in (1, 2)):
                 raise ValueError("invalid frame")
             n = b & 127
             if n == 126:
                 n = struct.unpack("!H", exact(2))[0]
             elif n == 127:
                 n = struct.unpack("!Q", exact(8))[0]
-            if n > 4096 or a & 15 >= 8 and n > 125:
+            if n > 4096 or opcode >= 8 and n > 125:
                 raise ValueError("oversized frame")
             mask = exact(4)
             data = exact(n)
-            return a & 15, bytes(v ^ mask[i % 4] for i, v in enumerate(data))
+            payload = bytes(v ^ mask[i % 4] for i, v in enumerate(data))
+            if compressed:
+                payload = inflate_payload(payload, 4096)
+            return opcode, payload
 
-        def send_frame(self, opcode, body):
-            head = bytes([0x80 | opcode])
+        def send_frame(self, opcode, body, compressed=False):
+            rsv1 = 0x40 if compressed and opcode < 8 else 0
+            head = bytes([0x80 | rsv1 | opcode])
             head += (
                 bytes([len(body)])
                 if len(body) < 126
@@ -336,6 +419,7 @@ def run(
             self.connection.sendall(head + body)
 
         def websocket(self):
+            nonlocal compressed_body
             key = self.headers.get("Sec-WebSocket-Key", "")
             try:
                 if (
@@ -346,6 +430,9 @@ def run(
             except Exception:
                 self.reply({"error": "bad-websocket"}, 400)
                 return
+            use_deflate = negotiate_permessage_deflate(
+                self.headers.get_all("Sec-WebSocket-Extensions") or []
+            )
             self.send_response(101)
             self.send_header("Upgrade", "websocket")
             self.send_header("Connection", "Upgrade")
@@ -357,6 +444,8 @@ def run(
                     ).digest()
                 ).decode(),
             )
+            if use_deflate:
+                self.send_header("Sec-WebSocket-Extensions", PERMESSAGE_DEFLATE_HEADER)
             self.end_headers()
             self.close_connection = True
             ws_buffer = bytearray()
@@ -371,7 +460,7 @@ def run(
             finally:
                 self.connection.settimeout(prev_timeout)
             try:
-                opcode, body = self.read_frame(ws_buffer)
+                opcode, body = self.read_frame(ws_buffer, allow_deflate=use_deflate)
                 if opcode != 1:
                     raise ValueError("subscribe required")
                 request = contract.loads(body.decode())
@@ -400,12 +489,27 @@ def run(
                             live = engine.status()["status"] == "live"
                             latest = engine.latest if live else None
                             body = None
+                            raw_for_deflate = None
+                            snap_key = None
                             if latest is not None:
                                 ident = (latest["streamEpoch"], latest["telemetrySeq"])
                                 if ident != last:
-                                    body = snapshot_bytes(latest)
+                                    raw = snapshot_bytes(latest)
+                                    if use_deflate:
+                                        if compressed_body is not None:
+                                            body = compressed_body
+                                        else:
+                                            snap_key = encoded_key
+                                            raw_for_deflate = raw
+                                    else:
+                                        body = raw
+                        if raw_for_deflate is not None:
+                            body = deflate_payload(raw_for_deflate)
+                            with lock:
+                                if encoded_key == snap_key and compressed_body is None:
+                                    compressed_body = body
                         if body is not None:
-                            self.send_frame(1, body)
+                            self.send_frame(1, body, compressed=use_deflate)
                             last = ident
                         deadline = time.monotonic() + 1 / request["publishRateHz"]
                     if not ws_buffer:
@@ -417,7 +521,9 @@ def run(
                         ws_buffer.extend(chunk)
                     closed = False
                     while ws_buffer:
-                        opcode, body = self.read_frame(ws_buffer)
+                        opcode, body = self.read_frame(
+                            ws_buffer, allow_deflate=use_deflate
+                        )
                         if opcode == 8:
                             self.send_frame(8, body)
                             closed = True
@@ -508,6 +614,7 @@ def run(
                     if engine.publish_snapshot(pending, message):
                         encoded_key = key
                         encoded_body = body
+                        compressed_body = None
                 del previous_latest, pending, message
     except (EOFError, BrokenPipeError):
         pass
