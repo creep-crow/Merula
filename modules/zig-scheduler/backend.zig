@@ -2107,7 +2107,28 @@ pub fn staticFile(root: []const u8, target: []const u8) !struct { body: []u8, mi
         "application/octet-stream";
     return .{ .body = try u.read(file), .mime = mime };
 }
-fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8) !bool {
+const AuthScope = enum {
+    none,
+    web,
+    admin,
+};
+
+pub fn isWebAllowedAction(action: []const u8) bool {
+    return std.mem.eql(u8, action, "status") or
+        std.mem.eql(u8, action, "reload-dsp") or
+        std.mem.eql(u8, action, "test-signal-start") or
+        std.mem.eql(u8, action, "test-signal-stop") or
+        std.mem.eql(u8, action, "test-signal-status");
+}
+
+fn timingSafeEql(lhs: []const u8, rhs: []const u8) bool {
+    if (lhs.len != rhs.len) return false;
+    var diff: u8 = 0;
+    for (lhs, rhs) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, web_token: ?[]const u8) !bool {
     var io = try SocketIO.init(stream, http_request.default_timeout_ms);
     var buffer: [12288]u8 = undefined;
     const head = try http_request.readHead(&io, &buffer);
@@ -2128,20 +2149,34 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
         }
         return false;
     }
-    const expected = try u.fmt("Bearer {s}", .{token});
-    defer a.free(expected);
-    const authorized = if (validated.authorization) |auth| std.mem.eql(u8, auth, expected) else false;
-    if (!std.mem.eql(u8, method, "POST") or !authorized or validated.has_origin) {
+    var auth_scope: AuthScope = .none;
+    if (validated.authorization) |auth| {
+        const expected_admin = try u.fmt("Bearer {s}", .{token});
+        defer a.free(expected_admin);
+        if (timingSafeEql(auth, expected_admin)) {
+            auth_scope = .admin;
+        } else if (web_token) |wt| {
+            const expected_web = try u.fmt("Bearer {s}", .{wt});
+            defer a.free(expected_web);
+            if (timingSafeEql(auth, expected_web)) auth_scope = .web;
+        }
+    }
+    if (!std.mem.eql(u8, method, "POST") or auth_scope == .none or validated.has_origin) {
         try sendResponse(stream, 403, "application/json", "{\"error\":\"unauthorized\"}");
         return false;
     }
+    if (!std.mem.startsWith(u8, path, "/api/backend/")) return error.BadRequest;
+    const action = path[13..];
+    if (auth_scope == .web and !isWebAllowedAction(action)) {
+        try sendResponse(stream, 403, "application/json", "{\"error\":\"forbidden\"}");
+        return false;
+    }
     const size = validated.content_length;
-    if (!std.mem.startsWith(u8, path, "/api/backend/") or size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
+    if (size == 0 or size > http_request.max_body_bytes) return error.BadRequest;
     const body = try http_request.readBodyAlloc(a, &io, head.prefetched, size);
     defer a.free(body);
     var parsed = try Document.parse(a, body);
     defer parsed.deinit();
-    const action = path[13..];
     const outcome = controller.executeRequest(action, parsed.value.root) catch |err| {
         const failure = try u.json(.{ .@"error" = @errorName(err) });
         defer a.free(failure);
@@ -2152,10 +2187,10 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     try sendResponse(stream, outcome.status_code, "application/json", outcome.body);
     return outcome.should_exit;
 }
-fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, active_connections: *std.atomic.Value(usize)) void {
+fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, web_token: ?[]const u8, active_connections: *std.atomic.Value(usize)) void {
     defer _ = active_connections.fetchSub(1, .acq_rel);
     defer stream.close();
-    _ = handle(controller, stream, port, token) catch |err| blk: {
+    _ = handle(controller, stream, port, token, web_token) catch |err| blk: {
         if (err == error.BadRequest) {
             sendResponse(stream, 400, "application/json", "{\"error\":\"bad-request\"}") catch {};
         }
@@ -2163,14 +2198,37 @@ fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, 
     };
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
-    try std.fs.cwd().makePath(home);
+    const elevated = module_guard.isProcessElevated();
+    if (elevated) {
+        const verified_home = try module_guard.ensureAdminOnlyDirectory(a, home);
+        defer a.free(verified_home);
+        const sessions_dir = try u.join(&.{ verified_home, "sessions" });
+        defer a.free(sessions_dir);
+        const verified_sessions = try module_guard.ensureAdminOnlyDirectory(a, sessions_dir);
+        a.free(verified_sessions);
+    } else if (module_guard.isWindowsDriveAbsolute(home)) {
+        const clean_home = try module_guard.ensureDirNoReparse(a, home, null);
+        a.free(clean_home);
+    } else {
+        try std.fs.cwd().makePath(home);
+    }
     const lockPath = try u.join(&.{ home, "owner.lock" });
     defer a.free(lockPath);
-    const lockW = try u.wide(lockPath);
-    defer a.free(lockW);
-    const lock = c.CreateFileW(lockW.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (lock == c.INVALID_HANDLE_VALUE) return error.BackendAlreadyOwned;
-    defer _ = c.CloseHandle(lock);
+    const required_root: ?[]const u8 = if (elevated) home else null;
+    const lock = module_guard.openFileNoReparse(
+        a,
+        lockPath,
+        module_guard.win.GENERIC_READ | module_guard.win.GENERIC_WRITE,
+        0,
+        null,
+        module_guard.win.OPEN_ALWAYS,
+        module_guard.win.FILE_ATTRIBUTE_NORMAL,
+        required_root,
+    ) catch |err| switch (err) {
+        error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
+        else => return error.BackendAlreadyOwned,
+    };
+    defer module_guard.closeHandle(lock);
     const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8865", 10);
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
     var server_open = true;
@@ -2188,10 +2246,45 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     std.crypto.random.bytes(&nonce);
     const token = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
     defer a.free(token);
+    var web_nonce: [32]u8 = undefined;
+    std.crypto.random.bytes(&web_nonce);
+    const web_token = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&web_nonce)});
+    defer a.free(web_token);
+    const url = try u.fmt("http://127.0.0.1:{d}", .{controller.port});
+    defer a.free(url);
     const runtime = try u.join(&.{ home, "runtime.json" });
     defer a.free(runtime);
-    try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = try u.fmt("http://127.0.0.1:{d}", .{controller.port}), .port = controller.port, .token = token });
+    const runtime_payload = .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = token };
+    if (elevated) {
+        try u.writeJsonUnderRoot(home, runtime, runtime_payload);
+    } else {
+        try u.writeJson(runtime, runtime_payload);
+    }
     defer u.remove(runtime);
+    var publish_in_programdata_web = false;
+    if (elevated) {
+        if (module_guard.defaultElevatedRuntimeHome(a)) |default_rt| {
+            defer a.free(default_rt);
+            if (module_guard.canonicalizeLexical(a, home)) |canon_home| {
+                defer a.free(canon_home);
+                publish_in_programdata_web = std.ascii.eqlIgnoreCase(canon_home, default_rt);
+            } else |_| {}
+        } else |_| {}
+    }
+    const web_runtime_dir = if (publish_in_programdata_web) blk: {
+        const default_web = try module_guard.defaultWebRuntimeDir(a);
+        defer a.free(default_web);
+        break :blk try module_guard.ensureAdminWriteUserReadDirectory(a, default_web);
+    } else try a.dupe(u8, home);
+    defer a.free(web_runtime_dir);
+    const web_runtime = try u.join(&.{ web_runtime_dir, "web-runtime.json" });
+    defer a.free(web_runtime);
+    if (publish_in_programdata_web) {
+        try u.writeJsonUnderRoot(web_runtime_dir, web_runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = web_token, .scope = "web" });
+    } else {
+        try u.writeJson(web_runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = url, .port = controller.port, .token = web_token, .scope = "web" });
+    }
+    defer u.remove(web_runtime);
     var telemetry_probe = TelemetryProbe{ .controller = &controller };
     try telemetry_probe.start();
     defer telemetry_probe.stop();
@@ -2216,7 +2309,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             connection.stream.close();
             continue;
         }
-        pool.spawn(handleConnection, .{ &controller, connection.stream, controller.port, token, &active_connections }) catch {
+        pool.spawn(handleConnection, .{ &controller, connection.stream, controller.port, token, web_token, &active_connections }) catch {
             _ = active_connections.fetchSub(1, .acq_rel);
             sendBusy(connection.stream);
             connection.stream.close();
@@ -2307,6 +2400,7 @@ const RuntimeCache = struct {
     }
 };
 var runtime_cache = RuntimeCache{};
+var web_runtime_cache = RuntimeCache{};
 fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []const u8) ![]u8 {
     const stream = try std.net.tcpConnectToAddress(try std.net.Address.parseIp4("127.0.0.1", port));
     defer stream.close();
@@ -2321,27 +2415,52 @@ fn sendBackendRequest(port: u16, token: []const u8, action: []const u8, body: []
     const start = (std.mem.indexOf(u8, reply, "\r\n\r\n") orelse return error.BadResponse) + 4;
     return a.dupe(u8, reply[start..]);
 }
+fn requestWithCache(cache: *RuntimeCache, path: []const u8, action: []const u8, body: []const u8) ![]u8 {
+    var retried = false;
+    while (true) {
+        const endpoint = try cache.get(path, retried);
+        defer endpoint.deinit();
+        const response = sendBackendRequest(endpoint.port, endpoint.token, action, body) catch |err| {
+            const stale_err = err == error.ConnectionRefused or err == error.BackendUnauthorized;
+            if (!retried and endpoint.from_cache and stale_err) {
+                cache.invalidate(path);
+                retried = true;
+                continue;
+            }
+            if (stale_err) cache.invalidate(path);
+            return if (err == error.BackendUnauthorized) error.BackendRejected else err;
+        };
+        return response;
+    }
+}
 pub fn request(home: []const u8, action: []const u8, value: anytype) ![]u8 {
     const path = try u.join(&.{ home, "runtime.json" });
     defer a.free(path);
     const body = try u.json(value);
     defer a.free(body);
-    var retried = false;
-    while (true) {
-        const endpoint = try runtime_cache.get(path, retried);
-        defer endpoint.deinit();
-        const response = sendBackendRequest(endpoint.port, endpoint.token, action, body) catch |err| {
-            const stale_err = err == error.ConnectionRefused or err == error.BackendUnauthorized;
-            if (!retried and endpoint.from_cache and stale_err) {
-                runtime_cache.invalidate(path);
-                retried = true;
-                continue;
+    return requestWithCache(&runtime_cache, path, action, body);
+}
+pub fn requestWeb(runtime_dir: []const u8, fallback_web_dir: ?[]const u8, allow_runtime_fallback: bool, action: []const u8, value: anytype) ![]u8 {
+    if (!isWebAllowedAction(action)) return error.BackendRejected;
+    const body = try u.json(value);
+    defer a.free(body);
+    const web_path = try u.join(&.{ runtime_dir, "web-runtime.json" });
+    defer a.free(web_path);
+    return requestWithCache(&web_runtime_cache, web_path, action, body) catch |err| {
+        if (err == error.FileNotFound) {
+            if (fallback_web_dir) |fb_dir| {
+                const fb_web_path = try u.join(&.{ fb_dir, "web-runtime.json" });
+                defer a.free(fb_web_path);
+                return requestWithCache(&web_runtime_cache, fb_web_path, action, body);
             }
-            if (stale_err) runtime_cache.invalidate(path);
-            return if (err == error.BackendUnauthorized) error.BackendRejected else err;
-        };
-        return response;
-    }
+            if (allow_runtime_fallback) {
+                const fallback_path = try u.join(&.{ runtime_dir, "runtime.json" });
+                defer a.free(fallback_path);
+                return requestWithCache(&runtime_cache, fallback_path, action, body);
+            }
+        }
+        return err;
+    };
 }
 
 test "replacement backend retires an orphan and repeated recovery has consistent status" {
@@ -2432,7 +2551,7 @@ test "replacement backend retires an orphan and repeated recovery has consistent
                     continue;
                 };
                 defer connection.stream.close();
-                _ = handle(manager, connection.stream, listener.listen_address.getPort(), "owned-test") catch {};
+                _ = handle(manager, connection.stream, listener.listen_address.getPort(), "owned-test", null) catch {};
             }
         }
     };
@@ -2538,7 +2657,7 @@ test "runtime.json cache parses once and reloads on token or port change" {
                     continue;
                 };
                 defer connection.stream.close();
-                _ = handle(manager, connection.stream, listener.listen_address.getPort(), all_tokens[idx.load(.acquire)]) catch {};
+                _ = handle(manager, connection.stream, listener.listen_address.getPort(), all_tokens[idx.load(.acquire)], null) catch {};
             }
         }
     };
@@ -2852,7 +2971,7 @@ test "handle enforces loopback Host, Origin, and Sec-Fetch-Site validation" {
             };
             break accepted;
         };
-        const result = handle(&controller, connection.stream, port, "secret-token");
+        const result = handle(&controller, connection.stream, port, "secret-token", null);
         connection.stream.close();
         thread.join();
         if (case.expect_bad_request) {
@@ -3018,6 +3137,108 @@ test "evaluateObservedStatus fails closed on backend/hook disagreement and incom
     try std.testing.expect(starting.verified and starting.code == 11);
     const stopping = Controller.evaluateObservedStatus("stopping", false, true, false);
     try std.testing.expect(stopping.verified and stopping.code == 11);
+}
+
+test "split-token authorization allows read/DSP web actions and returns 403 for privileged lifecycle actions" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0 };
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+    const admin_token = "admin-token-0123456789abcdef0123456789abcdef";
+    const web_token = "web-token-fedcba9876543210fedcba9876543210";
+
+    const Client = struct {
+        fn send(address: std.net.Address, payload: []const u8, out: []u8, out_len: *usize) void {
+            const client = std.net.tcpConnectToAddress(address) catch return;
+            defer client.close();
+            client.writeAll(payload) catch return;
+            var total: usize = 0;
+            while (total < out.len) {
+                const bytes_read = client.read(out[total..]) catch break;
+                if (bytes_read == 0) break;
+                total += bytes_read;
+            }
+            out_len.* = total;
+        }
+    };
+
+    const Case = struct {
+        action: []const u8,
+        bearer: []const u8,
+        expected_prefix: []const u8,
+        expected_exit: bool,
+    };
+    const cases = [_]Case{
+        .{ .action = "status", .bearer = web_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
+        .{ .action = "test-signal-status", .bearer = web_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
+        .{ .action = "start-session", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "stop-session", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "recover", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "configure", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "select-output", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "exit", .bearer = web_token, .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "status", .bearer = "wrong-token", .expected_prefix = "HTTP/1.1 403 ", .expected_exit = false },
+        .{ .action = "status", .bearer = admin_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = false },
+        .{ .action = "exit", .bearer = admin_token, .expected_prefix = "HTTP/1.1 200 ", .expected_exit = true },
+    };
+
+    for (cases) |case| {
+        const payload = try std.fmt.allocPrint(
+            a,
+            "POST /api/backend/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+            .{ case.action, port, case.bearer },
+        );
+        defer a.free(payload);
+        var reply_buf: [4096]u8 = undefined;
+        var reply_len: usize = 0;
+        const thread = try std.Thread.spawn(.{}, Client.send, .{ server.listen_address, payload, reply_buf[0..], &reply_len });
+        const connection = while (true) {
+            const accepted = server.accept() catch |err| {
+                if (err != error.WouldBlock) {
+                    thread.join();
+                    return err;
+                }
+                _ = try SocketIO.waitReadable(server.stream, 50);
+                continue;
+            };
+            break accepted;
+        };
+        const result = try handle(&controller, connection.stream, port, admin_token, web_token);
+        connection.stream.close();
+        thread.join();
+        try std.testing.expectEqual(case.expected_exit, result);
+        try std.testing.expect(std.mem.startsWith(u8, reply_buf[0..reply_len], case.expected_prefix));
+    }
+
+    // Duplicate Authorization headers must be rejected as BadRequest even if one matches admin_token.
+    const dup_payload = try std.fmt.allocPrint(
+        a,
+        "POST /api/backend/exit HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nAuthorization: Bearer bogus\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+        .{ port, admin_token },
+    );
+    defer a.free(dup_payload);
+    var dup_reply: [1024]u8 = undefined;
+    var dup_len: usize = 0;
+    const dup_thread = try std.Thread.spawn(.{}, Client.send, .{ server.listen_address, dup_payload, dup_reply[0..], &dup_len });
+    const dup_conn = while (true) {
+        const accepted = server.accept() catch |err| {
+            if (err != error.WouldBlock) {
+                dup_thread.join();
+                return err;
+            }
+            _ = try SocketIO.waitReadable(server.stream, 50);
+            continue;
+        };
+        break accepted;
+    };
+    const dup_res = handle(&controller, dup_conn.stream, port, admin_token, web_token);
+    dup_conn.stream.close();
+    dup_thread.join();
+    try std.testing.expectError(error.BadRequest, dup_res);
 }
 
 test "delayed HookProofProbe does not block concurrent status, tick, or test-signal-status calls" {

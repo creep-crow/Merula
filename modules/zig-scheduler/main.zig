@@ -44,17 +44,31 @@ fn execute() !void {
     // never needs the session home; the cached profile path is fixed.
     if (std.mem.eql(u8, args[1], "profile-resolve")) std.process.exit(try @import("profile_cli.zig").resolve(args, root));
     if (std.mem.eql(u8, args[1], "profile-import")) std.process.exit(try @import("profile_cli.zig").importProfile(args, root));
-    const local = try std.process.getEnvVarOwned(u.a, "LOCALAPPDATA");
-    defer u.a.free(local);
-    const defaultHome = try u.join(&.{ local, "Merula" });
-    defer u.a.free(defaultHome);
-    const home = u.option(args, "--home") orelse defaultHome;
+    const requested_home = u.option(args, "--home");
+    if (std.mem.eql(u8, args[1], "web-host")) {
+        const local = try std.process.getEnvVarOwned(u.a, "LOCALAPPDATA");
+        defer u.a.free(local);
+        const defaultUserHome = try u.join(&.{ local, "Merula" });
+        defer u.a.free(defaultUserHome);
+        const userHome = requested_home orelse defaultUserHome;
+        return @import("web_host.zig").serve(args, root, userHome);
+    }
+    const elevated = module_guard.isProcessElevated();
+    const resolved_home = if (elevated)
+        try module_guard.resolveElevatedRuntimeHome(u.a, requested_home)
+    else blk: {
+        if (requested_home) |override| break :blk try u.a.dupe(u8, override);
+        const local = try std.process.getEnvVarOwned(u.a, "LOCALAPPDATA");
+        defer u.a.free(local);
+        break :blk try u.join(&.{ local, "Merula" });
+    };
+    defer u.a.free(resolved_home);
+    const home = resolved_home;
     if (std.mem.eql(u8, args[1], "verify-hook-baseline")) return @import("stop_proof.zig").printBaseline(root, home);
     if (std.mem.eql(u8, args[1], "media-foundation")) return @import("media_foundation.zig").update(args, home);
     if (std.mem.eql(u8, args[1], "standby-start")) return @import("aoip_resident.zig").start(args, runtime_root, home);
     if (std.mem.eql(u8, args[1], "aoip-resident")) return @import("aoip_resident.zig").serve(args, runtime_root, home);
     if (std.mem.eql(u8, args[1], "resident-session")) std.process.exit(try @import("aoip_resident.zig").session(args, runtime_root, home));
-    if (std.mem.eql(u8, args[1], "web-host")) return @import("web_host.zig").serve(args, root, home);
     if (std.mem.eql(u8, args[1], "serve")) return backend.serve(args, root, home);
     if (std.mem.eql(u8, args[1], "backend-start")) return control.ensure(args, root, home);
     if (std.mem.eql(u8, args[1], "request")) {

@@ -152,6 +152,19 @@ static void test_parse_and_mapping(void) {
     assert(!nsp_verified(NSP_UNKNOWN,1,0));
     assert(!nsp_verified(NSP_RUNNING,0,0));
     assert(!nsp_verified(NSP_RUNNING,1,1));
+
+    /* hook-status.ini handle-read parser tests */
+    int ini_code=-1;
+    uint64_t ini_checked=0;
+    char ini_req[64]={0};
+    assert(nsp_parse_hook_status_ini("[NSP]\r\nCode=10\r\nCheckedAt=1700000000\r\nRequestId=42-99\r\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(ini_code==10 && ini_checked==1700000000ULL && !strcmp(ini_req,"42-99"));
+    assert(nsp_parse_hook_status_ini("\xEF\xBB\xBF[nsp]\nCode = 0\nCheckedAt = 123\nRequestId = abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(ini_code==0 && ini_checked==123ULL && !strcmp(ini_req,"abc"));
+    assert(!nsp_parse_hook_status_ini("[OTHER]\nCode=10\nCheckedAt=123\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(!nsp_parse_hook_status_ini("[NSP]\nCode=999\nCheckedAt=123\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(!nsp_parse_hook_status_ini("[NSP]\nCode=10\nCheckedAt=bad\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    assert(!nsp_parse_hook_status_ini("[NSP]\nCode=10\nCheckedAt=123\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
 }
 
 static void test_dispatch_boundary(void) {
@@ -215,13 +228,16 @@ int wmain(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
     test_path_guard_lexical();
-    wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
+    wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],runtime_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
     assert(GetTempPathW(MAX_PATH,temp_root)>0);
     swprintf(temp_dir,MAX_PATH,L"%lsmerula-nsp-ctl-%lu",temp_root,GetCurrentProcessId());
     CreateDirectoryW(temp_dir,NULL);
     swprintf(merula_dir,MAX_PATH,L"%ls\\Merula",temp_dir);
     CreateDirectoryW(merula_dir,NULL);
+    assert(SetEnvironmentVariableW(L"PROGRAMDATA",temp_dir));
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
+    assert(nsp_runtime_dir(runtime_dir,MAX_PATH));
+    CreateDirectoryW(runtime_dir,NULL);
 
     /* Point ControlExecutable to a nonexistent scheduler so fallback observation fails closed without recursing. */
     swprintf(missing_exe,MAX_PATH,L"%ls\\missing-merula-scheduler.exe",temp_dir);
@@ -240,7 +256,7 @@ int wmain(void) {
     assert(nsp_control_dispatch(L"status")==NSP_UNKNOWN);
 
     /* Session marker present without reachable backend => fail-closed NSP_UNKNOWN. */
-    swprintf(session_path,MAX_PATH,L"%ls\\session.json",merula_dir);
+    swprintf(session_path,MAX_PATH,L"%ls\\session.json",runtime_dir);
     HANDLE sf=CreateFileW(session_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     assert(sf!=INVALID_HANDLE_VALUE);
     DWORD written=0;
@@ -251,17 +267,20 @@ int wmain(void) {
     assert(nsp_poll_status(0)==NSP_UNKNOWN);
     assert(nsp_poll_status(1)==NSP_UNKNOWN);
 
-    /* Overlong LOCALAPPDATA path must fail closed in both path builders. */
+    /* Overlong runtime root env paths must fail closed in both path builders. */
     wchar_t too_long[MAX_PATH];
     for(size_t i=0;i<MAX_PATH-10;i++)too_long[i]=L'a';
     too_long[MAX_PATH-10]=0;
+    assert(SetEnvironmentVariableW(L"PROGRAMDATA",too_long));
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA",too_long));
     assert(nsp_session_marker_exists()==1);
     assert(nsp_status_http()==NSP_UNKNOWN);
+    assert(SetEnvironmentVariableW(L"PROGRAMDATA",temp_dir));
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
 
     DeleteFileW(session_path);
     DeleteFileW(ini);
+    if(wcscmp(runtime_dir,merula_dir))RemoveDirectoryW(runtime_dir);
     RemoveDirectoryW(merula_dir);
     RemoveDirectoryW(temp_dir);
     puts("PASS nsp_control idle short-circuit, locked/no-marker routing, backend/hook disagreement, HTTP/JSON completeness, and path-length checks");
