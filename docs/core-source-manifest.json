@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 18688,
-      "sha256": "57fd688e34aee972841e2e1a45293d31ddce093a94bdacf1c477173bc7017f17"
+      "sha256": "cd8267b2fe03cf005dac4762332b0ef4edfd0471c2636d55dd0eadb1184688b1"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "746e8efbdb1e478c68adbf4290f145eb3439709ce3dfc7fc51efb15cbf3d0d45",
+      "sha256": "206e5c63159fd8667a7626f0341b691b372d8ed9eb40b89c7f77545722234fe2",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5600,7 +5600,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "46db0d9d87bf3311345e40b3dee17e8455e15f12094c5e82dd31ce7208c400dc"
+      "sha256": "6218fdc3ef2df08b2aa42117fdfa838c8477fa34ec060b26870243f9e4cbcb20"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5618,7 +5618,7 @@
       "path": "modules/zig-scheduler/Test-NativeLibrary.py",
       "sourcePath": "modules/zig-scheduler/Test-NativeLibrary.py",
       "sourceSha256": "3107d9085467d1a14df756b05808a57292ceaf6fb3c6743efbba76b58dc55b30",
-      "sha256": "774f49a9768959ca6d8845da02131dfd2d248edf57f8c4c500cd0c0c519012b5"
+      "sha256": "2af9fea63471b20230f23102e0e66c0c8c4b054d01b6b1bd286a500c80644837"
     },
     {
       "path": "modules/zig-scheduler/Test-PlaybackMigration.py",
@@ -6194,7 +6194,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "c4771b98498bfe428a0c3a7bfc4413600801382f857572224aa280d27f231bbb",
+      "sha256": "6b5a06c452e9a52bcfbfb19abec6e1733b8da4eeecba0c2c4dcd63f53139d325",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 16346
@@ -6215,7 +6215,7 @@
       "path": "tools/ci/Test-WebHostUser.ps1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "0fc2eabf78c94b9d22a7f0e917f54ba2bb7b2a283c614556b53881606d344eac"
+      "sha256": "2abd023a3d21a67632464ab547753070843ca158c3ec30fa0cd91d4e5cadfc7f"
     },
     {
       "path": "tools/ci/Verify-Candidate.py",
