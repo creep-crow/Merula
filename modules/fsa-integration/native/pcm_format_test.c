@@ -91,8 +91,31 @@ int wmain(int argc,wchar_t **argv){
     wchar_t backup[MAX_PATH];swprintf(backup,MAX_PATH,L"%ls.before-native-pcm.bak",profile_path);
     assert(GetFileAttributesW(backup)!=INVALID_FILE_ATTRIBUTES);
     assert(!memcmp(&saved_b,&profiles[0],sizeof(saved_b)));
+    /* Corrupt v2 & legacy quarantine + recovery reset + capability reload. */
+    FILE *cf=_wfopen(profile_path,L"wb");assert(cf);fputs("bad-v2-data",cf);fclose(cf);
+    assert(!initialize_profiles(&first));
+    assert(GetFileAttributesW(profile_path)==INVALID_FILE_ATTRIBUTES);
+    assert(last_quarantine_path[0] && wcsstr(last_quarantine_path,L".corrupt.bak"));
+    wchar_t qv2[MAX_PATH];wcscpy(qv2,last_quarantine_path);
+    wchar_t legacy_b[MAX_PATH];wcscpy(legacy_b,profile_path);
+    wchar_t *sfx=wcsstr(legacy_b,L"-nsp-v2.bin");assert(sfx);wcscpy(sfx,L".bin");
+    cf=_wfopen(legacy_b,L"wb");assert(cf);fputs("bad-v1-data",cf);fclose(cf);
+    assert(!initialize_profiles(&first));
+    assert(GetFileAttributesW(legacy_b)==INVALID_FILE_ATTRIBUTES);
+    assert(last_quarantine_path[0] && wcsstr(last_quarantine_path,L".corrupt.bak"));
+    available_modes=0;
+    assert(reset_audio_profiles());
+    assert(initialize_profiles(&first) && !first);
+    check_capabilities(&policy);
+    assert((available_modes&7)==7);
+    assert(GetFileAttributesW(qv2)!=INVALID_FILE_ATTRIBUTES);
+    /* Capture layout busy and profile recovery must never block exit_ready(). */
+    capture_profile_busy=1;profile_degraded=1;exit_requested=1;
+    assert(exit_ready());
+    capture_profile_busy=0;profile_degraded=0;exit_requested=0;
     puts("PASS native PCM default adaptation, channel layout, custom format and endpoint isolation");
     puts("PASS A/B/A snapshot binding, read-only queries, explicit snapshot preservation and backed-up legacy migration");
     puts("PASS local EDID transport filtering, HT checkmark, checked no-op and single manual request");
+    puts("PASS corrupt profile quarantine, recovery reset, capability reload and non-blocking exit");
     return 0;
 }
