@@ -1,0 +1,307 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+@layer components {
+  .channel-bank {
+    min-width: 0;
+    border-top: 1px solid var(--border-hairline);
+    background-color: var(--bg-surface);
+  }
+  .channel-bank .panel-heading {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 16px;
+    white-space: nowrap;
+  }
+  .channel-meta, .channel-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .channel-meta { container: meter-caption / inline-size; }
+  .channel-meta, .meter-axis, .channel {
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .channel-meta, .meter-axis, .meter-pk, .meter-unit, #historyNote {
+    color: var(--text-muted);
+  }
+  .channel-meta > span:empty { display: none; }
+  .channel-meta > span:not(:empty) + span::before {
+    content: "·";
+    padding-inline-end: 8px;
+  }
+  .clip-summary {
+    grid-column: 3;
+    color: var(--clip-text);
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+  .channel-controls { grid-column: 4; }
+  .history-controls button { min-width: 48px; }
+  .channel-meta:has(#historyNote:not(.sr-only)) { flex-wrap: wrap; row-gap: 2px; }
+  .channel-meta:has(#historyNote:not(.sr-only)) .meter-scale { display: none; }
+  #historyNote:not(.sr-only) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font: 500 var(--text-sm)/1.35 var(--font-ui);
+    user-select: text;
+  }
+  @media (min-width: 1200px) {
+    #historyNote:not(.sr-only) {
+      padding-inline-start: 8px;
+      border-inline-start: 1px solid var(--border-control);
+    }
+  }
+
+  /* The ruler and every track use the same physical height and 12 dB steps. */
+  .meter-strip {
+    --track-size: clamp(76px, 8.5dvh, 120px);
+    --lane-inset: 10px;
+    --row-gap: 6px;
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr);
+    padding-inline-end: 6px;
+    background-color: color-mix(in srgb, var(--bg-surface) 25%, var(--bg-canvas));
+    border-top: 1px solid var(--border-hairline);
+  }
+  .channels {
+    display: grid;
+    grid-template-columns: repeat(var(--channel-count), minmax(0, 1fr));
+    padding-inline-start: 6px;
+  }
+  .meter-axis, .channel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 20px var(--track-size) 20px 18px;
+    align-items: center;
+    row-gap: var(--row-gap);
+    padding-block: 6px 8px;
+    white-space: nowrap;
+  }
+  .meter-axis { text-align: right; font-weight: 400; }
+  .meter-ticks { position: relative; align-self: stretch; line-height: 1; }
+  .meter-ticks span { position: absolute; right: 0; transform: translateY(-50%); }
+  .meter-ticks span:nth-child(1) { top: 0; }
+  .meter-ticks span:nth-child(2) { top: 20%; }
+  .meter-ticks span:nth-child(3) { top: 40%; }
+  .meter-ticks span:nth-child(4) { top: 60%; }
+  .meter-ticks span:nth-child(5) { top: 80%; }
+  .meter-ticks span:nth-child(6) { top: 100%; }
+
+  .channel {
+    position: relative;
+    container-type: inline-size;
+    padding-inline: var(--lane-inset);
+    background-color: transparent;
+    border: 0;
+    border-radius: 0;
+    color: var(--ink-primary);
+  }
+  .channel-name, .meter-rms, .meter-pk {
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 5px;
+    font-weight: 600;
+    font-size: var(--text-body);
+    line-height: 1.2;
+  }
+  .channel-name { position: relative; }
+  .meter-pk, .meter-unit { font-size: var(--text-sm); font-weight: 400; }
+  .lfe .channel-name { color: var(--meter-peak-lfe); }
+  .stale .meter-rms { color: var(--text-muted); }
+  .stale .meter-track { opacity: 0.55; }
+
+  /* Live signal is independent of chrome transitions and reduced motion.
+     The faint 3 dB subdivisions and the index lines never move with RMS. */
+  .meter-track {
+    position: relative;
+    align-self: stretch;
+    overflow: clip;
+    isolation: isolate;
+    background: var(--stage-ground);
+    border-radius: 2px;
+  }
+  .meter-track::after {
+    --tick: color-mix(in srgb, var(--meter-zero-line) 36%, transparent);
+    --division: color-mix(in srgb, var(--stage-ground) 15%, transparent);
+    content: "";
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(to bottom,
+        transparent 20%, var(--tick) 20% calc(20% + 1px),
+        transparent calc(20% + 1px) 40%, var(--tick) 40% calc(40% + 1px),
+        transparent calc(40% + 1px) 60%, var(--tick) 60% calc(60% + 1px),
+        transparent calc(60% + 1px) 80%, var(--tick) 80% calc(80% + 1px),
+        transparent calc(80% + 1px)),
+      repeating-linear-gradient(to bottom, var(--division) 0 1px, transparent 1px var(--tick-step, 5%));
+  }
+  .meter-fill, .meter-ramp {
+    position: absolute;
+    inset: 0;
+    transform-origin: bottom;
+  }
+  .meter-fill { overflow: clip; transform: scaleY(0); }
+  .meter-ramp {
+    background: linear-gradient(to top,
+      var(--meter-low), var(--meter-mid) 60%, var(--meter-high) 89%, var(--meter-peak));
+  }
+  .lfe .meter-ramp {
+    background: linear-gradient(to top,
+      color-mix(in srgb, var(--meter-peak-lfe) 50%, var(--stage-ground)),
+      var(--meter-peak-lfe) 82%, var(--meter-high));
+  }
+  .meter-zero-line, .meter-peak {
+    position: absolute;
+    z-index: 1;
+    inset-inline: 0;
+    pointer-events: none;
+  }
+  .meter-zero-line { top: 0; height: 1px; background-color: var(--meter-zero-line); }
+  .meter-peak {
+    /* The 2px peak and its 1px gap translate in track percentages. */
+    --peak-ink: var(--meter-peak);
+    top: calc(100% - 2px);
+    height: calc(100% - 2px);
+    clip-path: inset(0 0 calc(100% - 3px));
+    background: linear-gradient(to bottom, var(--peak-ink) 0 2px, var(--stage-ground) 2px);
+  }
+  .lfe .meter-peak { --peak-ink: var(--meter-peak-lfe); }
+
+  .channel::before {
+    content: "";
+    position: absolute;
+    bottom: 0;
+    inset-inline: var(--lane-inset);
+    height: 2px;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .channel:where(:enabled):hover {
+      background-color: color-mix(in srgb, var(--ink-primary) 5%, transparent);
+    }
+    .channel:where(:enabled):hover::before { background-color: var(--border-control); }
+  }
+  .channel.selected {
+    background-color: color-mix(in srgb, var(--accent) 6%, transparent);
+  }
+  .channel.selected::before { background-color: var(--accent); }
+  .channel.selected .channel-name { color: var(--text-on-active); }
+  .channel.clipped .channel-name { color: var(--clip-text); }
+  .channel.clipped .channel-name::before {
+    content: "";
+    position: absolute;
+    inset: -6px 0 auto;
+    height: 2px;
+    background-color: var(--clip-border);
+  }
+  .clip-badge {
+    color: var(--clip-text);
+    font-size: var(--text-sm);
+    line-height: 1.15;
+    font-weight: 600;
+  }
+
+  @media (min-width: 1200px) {
+    .meter-scale, .meter-unit, .meter-pk-prefix { display: none; }
+    /* Keep a readable signal width at both 2 and 16 channels. Extend the
+       calibrated lines past the moving bar without widening the signal. */
+    .meter-track {
+      justify-self: center;
+      width: min(94%, 96px);
+      border-radius: 0;
+    }
+    .meter-track::after {
+      --division: color-mix(in srgb, var(--stage-ground) 38%, transparent);
+    }
+    .meter-fill { inset-inline: 26%; }
+    .meter-peak { inset-inline: calc(26% - 2px); }
+    .channel-name { font-weight: 550; font-size: var(--text-sm); }
+    .meter-rms { font-weight: 520; }
+    /* Isolate the non-directional low-frequency lane without reducing its
+       width. Other bed and height tracks retain exactly the same pitch. */
+    .channels:has(> .lfe:nth-child(4) + .channel) {
+      grid-template-columns: repeat(4, minmax(0, 1fr)) 12px
+        repeat(calc(var(--channel-count) - 4), minmax(0, 1fr));
+    }
+    .channels:has(> .lfe:nth-child(4) + .channel)::before {
+      content: "";
+      grid-column: 5;
+      grid-row: 1;
+      justify-self: center;
+      margin-block: 8px;
+      width: 1px;
+      background-color: var(--border-hairline);
+    }
+    .channel:is(.lfe, [data-channel="TFL"])::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      inset-block: 8px;
+      width: 1px;
+      background-color: var(--border-hairline);
+    }
+  }
+  @media (min-width: 1200px) and (max-width: 1480px) {
+    .channels:is([data-count="14"], [data-count="16"]) { --lane-inset: 6px; }
+  }
+  @media (max-width: 1199px) {
+    .meter-strip {
+      --track-size: 32px;
+      --lane-inset: 9px;
+      --row-gap: 2px;
+      --tick-step: 10%;
+      display: block;
+      padding-inline: 6px;
+    }
+    .meter-axis { display: none; }
+    .channels { grid-template-columns: repeat(min(var(--channel-count), 6), minmax(0, 1fr)); padding: 0; }
+    .channel { padding-block: 6px; }
+  }
+  @media (min-width: 768px) and (max-width: 1199px) {
+    .channels:is([data-count="8"], [data-count="10"], [data-count="14"], [data-count="16"]) {
+      grid-template-columns: repeat(calc(var(--channel-count) / 2), minmax(0, 1fr));
+    }
+    .panel-heading:has(#historyNote:not(.sr-only)) {
+      grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+      row-gap: 4px;
+    }
+    .channel-meta:has(#historyNote:not(.sr-only)) { display: contents; }
+    #historyNote:not(.sr-only) { grid-column: 1 / -1; grid-row: 2; }
+    .panel-heading:has(#historyNote:not(.sr-only)) .clip-summary { grid-column: 4; }
+    .panel-heading:has(#historyNote:not(.sr-only)) .channel-controls { grid-column: 5; }
+  }
+  @container meter-caption (max-width: 17.5rem) {
+    .meter-scale { display: none; }
+  }
+  @media (max-width: 767px) {
+    .meter-strip { --track-size: 44px; --lane-inset: 6px; padding-inline: 4px; }
+    .channel-bank .panel-heading {
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 6px;
+      padding-inline: 10px;
+    }
+    .channel-meta { grid-row: 2; grid-column: 1 / -1; }
+    .clip-summary { grid-column: 2; grid-row: 1; }
+    .channel-controls { grid-column: 1 / -1; justify-content: space-between; }
+    .channels { grid-template-columns: repeat(min(var(--channel-count), 4), minmax(0, 1fr)); }
+    .history-controls button { padding-inline: 7px; }
+  }
+  @media (max-width: 371px) {
+    .channels { grid-template-columns: repeat(min(var(--channel-count), 3), minmax(0, 1fr)); }
+  }
+  @container (max-width: 76px) {
+    .meter-rms, .channel-name, .meter-pk { font-size: var(--text-sm); gap: 3px; }
+  }
+  @media (prefers-contrast: more) {
+    .stale .meter-track { opacity: 1; }
+  }
+  @media (forced-colors: active) {
+    .channel { outline: 1px solid ButtonBorder; outline-offset: -1px; }
+    .channel.selected, .channel.clipped { outline: 2px solid Highlight; outline-offset: -2px; }
+    .stale .meter-track { opacity: 1; }
+    .meter-ramp, .lfe .meter-ramp { forced-color-adjust: none; background: CanvasText; }
+    .meter-peak, .meter-zero-line { forced-color-adjust: none; background: Highlight; }
+  }
+}

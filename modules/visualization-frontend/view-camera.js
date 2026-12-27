@@ -1,7 +1,9 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 
-export function createViewProjector({yaw,tilt,zoom},aspect){
+// The optional clip-space shift centers the listener between asymmetric HUD
+// insets. It never enters saved camera angles, zoom or the measured pose.
+export function createViewProjector({yaw,tilt,zoom},aspect,offsetY=0){
   const cy=Math.cos(yaw),sy=Math.sin(yaw),cx=Math.cos(tilt),sx=Math.sin(tilt);
   const scale=zoom*.69,invAspect=1/Math.max(.1,aspect),scaleX=scale*invAspect;
   // Camera sits at (-sin(yaw)*cos(tilt), sin(tilt), cos(yaw)*cos(tilt)).
@@ -10,14 +12,14 @@ export function createViewProjector({yaw,tilt,zoom},aspect){
     const x=p[0],y=p[1],z=p[2];
     const xx=x*cy+z*sy,zz=-x*sy+z*cy,yy=y*cx-zz*sx,depth=-y*sx-zz*cx;
     const perspective=3.9/Math.max(.5,3.9+depth);
-    return [xx*scaleX*perspective,yy*scale*perspective,depth];
+    return [xx*scaleX*perspective,yy*scale*perspective+offsetY,depth];
   }
   project.into=(p,out)=>{
     const x=p[0],y=p[1],z=p[2];
     const xx=x*cy+z*sy,zz=-x*sy+z*cy,yy=y*cx-zz*sx,depth=-y*sx-zz*cx;
     const perspective=3.9/Math.max(.5,3.9+depth);
     out[0]=xx*scaleX*perspective;
-    out[1]=yy*scale*perspective;
+    out[1]=yy*scale*perspective+offsetY;
     out[2]=depth;
     return out;
   };
@@ -25,7 +27,7 @@ export function createViewProjector({yaw,tilt,zoom},aspect){
     const xx=x*cy+z*sy,zz=-x*sy+z*cy,yy=y*cx-zz*sx,depth=-y*sx-zz*cx;
     const perspective=3.9/Math.max(.5,3.9+depth);
     out[0]=xx*scaleX*perspective;
-    out[1]=yy*scale*perspective;
+    out[1]=yy*scale*perspective+offsetY;
     out[2]=depth;
     return out;
   };
@@ -36,6 +38,7 @@ export function createViewProjector({yaw,tilt,zoom},aspect){
   project.scale=scale;
   project.invAspect=invAspect;
   project.scaleX=scaleX;
+  project.offsetY=offsetY;
   return project;
 }
 

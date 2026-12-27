@@ -1,15 +1,39 @@
-// A shared, gently eased phase keeps both directions meeting at each junction.
-const flowPhase=time=>time*.73+.30*Math.sin(time*.32)+.11*Math.sin(time*.91+1.4);
-const wave=(x,z,time)=>Math.pow(Math.max(0,Math.sin(flowPhase(time)-(x+z)*2.1)),6);
-
-export function gridFlowOpacity(coordinate,crossingOffset,x,z,time){
-  const cell=(coordinate-crossingOffset)/.5;
-  const distance=Math.abs(cell-Math.round(cell))*.5;
-  const junction=Math.exp(-Math.pow(distance/.085,2));
-  const flow=wave(x,z,time);
-  return Math.min(.53,.07+.27*junction*(.65+.35*flow)+.40*flow);
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// The second column is the rotated plane normal. Project along listener Y,
+// keeping X and Z intact even when the navigation reference pitches.
+export function gridHeightAt(rotation, height, x, z) {
+  return Math.abs(rotation[4]) > 1e-5
+    ? height - (x * rotation[1] + z * rotation[7]) / rotation[4]
+    : height;
 }
 
-export function gridJunctionOpacity(x,z,time){
-  return .08+.10*wave(x,z,time);
+const extent = 3.5;
+const points = [[0, 0, 0], [0, 0, 0]];
+
+// Keep the instrument still between observations. Only the inferred heading
+// and common flow move the lattice. Fade the perimeter before the near plane.
+export function emitGrid(rotation, height, offsetX, offsetZ, opacity, ink, vertex, camera) {
+  for (let axis = 0; axis < 2; axis++) {
+    for (let i = -7; i <= 7; i++) {
+      const lane = i * .5 + (axis ? offsetX : offsetZ);
+      let previousAlpha = 0;
+      for (let j = 0; j <= 28; j++) {
+        const progress = j * .25 - extent;
+        const x = axis ? lane : progress, z = axis ? progress : lane;
+        const edge = Math.min(1, Math.max(0, 1 - (x * x + z * z) / (extent * extent)));
+        const p = points[j % 2];
+        p[0] = rotation[0] * x + rotation[2] * z;
+        p[1] = height + rotation[3] * x + rotation[5] * z;
+        p[2] = rotation[6] * x + rotation[8] * z;
+        const near = camera ? p[1] * camera.sx + (p[2] * camera.cy - p[0] * camera.sy) * camera.cx : 0;
+        const softness = Math.max(.33, Math.min(1, .78 + near * .21));
+        const alpha = opacity * edge * edge * softness;
+        if (j && (alpha || previousAlpha)) {
+          vertex(points[1 - j % 2], ink[0], ink[1], ink[2], previousAlpha);
+          vertex(p, ink[0], ink[1], ink[2], alpha);
+        }
+        previousAlpha = alpha;
+      }
+    }
+  }
 }

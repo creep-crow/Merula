@@ -271,11 +271,9 @@ int main(){
         Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close rejected faulted device");
         Expect(nsp_asio_open(&config,&h)==0&&h&&nsp_asio_stop(h)==0&&nsp_asio_close(&h)==0&&!h&&opens==releases,"Reopen after faulted close failed");
         float floating{};std::int16_t integer{};
-        spatial::WriteAsioSample(&floating,ASIOSTFloat32LSB,2.5,true);
-        Expect(floating==2.5f,"Float format silently limited output");
         spatial::WriteAsioSample(&floating,ASIOSTFloat32LSB,2.5);
-        Expect(floating==1.f,"Legacy format behavior changed");
-        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true);
+        Expect(floating==2.5f,"Float format silently limited output");
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5);
         Expect(integer==32767,"Integer format did not saturate");
         LogStage("asio-c-api", "stage 5/8: prime/hold signal tests, concurrent start-then-prime handoff, and 16-bit hold silence");
         {
@@ -607,13 +605,13 @@ int main(){
         // 16-bit TPDF dither: saturation, idle silence, -80 dBFS harmonic suppression, -98 dBFS tone recovery.
         std::uint64_t dither=spatial::TpdfChannelSeed(0);
         for(int i=0;i<1024;++i){
-            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,true,&dither);
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5,&dither);
             Expect(integer==32767,"Dithered Int16 positive saturation failed");
-            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,true,&dither);
+            spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,-2.5,&dither);
             Expect(integer==-32768,"Dithered Int16 negative saturation failed");
         }
         integer=12345;
-        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,true,nullptr);
+        spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,0.0,nullptr);
         Expect(integer==0,"Idle silence was not exact zero");
         constexpr double sampleRate=48000.0;
         constexpr std::size_t toneFrames=48000;
@@ -634,7 +632,7 @@ int main(){
             for(std::size_t n=0;n<toneFrames;++n){
                 const double x=amp80*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
                 std::int16_t q=0;
-                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,&state);
                 dithered[n]=static_cast<double>(q)/32768.0;
             }
             const double f1=measureBinDbfs(dithered,997.0);
@@ -652,9 +650,9 @@ int main(){
             for(std::size_t n=0;n<toneFrames;++n){
                 const double x=amp98*std::sin(2.0*3.14159265358979323846*997.0*static_cast<double>(n)/sampleRate);
                 std::int16_t raw=0,q=0;
-                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,true,nullptr);
+                spatial::WriteAsioSample(&raw,ASIOSTInt16LSB,x,nullptr);
                 if(raw!=0)unditheredNonZero=true;
-                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,true,&state);
+                spatial::WriteAsioSample(&q,ASIOSTInt16LSB,x,&state);
                 dithered[n]=static_cast<double>(q)/32768.0;
             }
             Expect(!unditheredNonZero,"Undithered -98 dBFS baseline was expected to quantize to zero");
@@ -671,8 +669,8 @@ int main(){
             Expect(f1-noiseFloor>20.0,"Dithered -98 dBFS tone did not rise above noise floor");
         }
         LogStage("asio-c-api", "stage 7/8: C API starvation clock-sync matrix (24 cells)");
-        // Synthetic-signal C API matrix with NSP_ASIO_CLOCK_SYNC enabled
-        // (advanceOnStarvation = false): 1 kHz sine and linear ramp, 48/96 kHz,
+        // Synthetic-signal C API matrix with NSP_ASIO_CLOCK_SYNC enabled:
+        // 1 kHz sine and linear ramp, 48/96 kHz,
         // 64/128/256 buffer frames, full (50.67 ms) and partial underruns.
         {
             constexpr double kTwoPi=6.28318530717958647692;
