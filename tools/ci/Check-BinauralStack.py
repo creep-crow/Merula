@@ -31,7 +31,12 @@ DECODE_HELPERS = {
 }
 ENGINE = "<nsp_binaural::BinauralEngine>::"
 MATRIX = "<nsp_croksor::packet::binaural::Matrix as nsp_binaural::room::MeasuredRoom>::"
-CONVOLVE = "<nsp_croksor::convolution::ConvolverBank>::process_sample"
+CONVOLVE = "<nsp_croksor::convolution::StereoMatrixConvolver>::advance_fft_block"
+CONVOLVE_FFT_OWNERS = {
+    CONVOLVE,
+    "<nsp_croksor::convolution::RealFft512>::forward",
+    "<nsp_croksor::convolution::RealFft512>::inverse_second_half",
+}
 MIX = "<nsp_binaural::mixer::Mixer>::mix"
 COMMIT = "<nsp_binaural::routing::Routes>::commit"
 VOICE = "<nsp_binaural::direct_path::Voice>::render"
@@ -285,7 +290,7 @@ def check(symbols, records):
                     slot[1]
                 ]
                 children.add(named(MATRIX + method))
-            elif fn.name == CONVOLVE and fft_call:
+            elif fn.name in CONVOLVE_FFT_OWNERS and fft_call:
                 fft += 1
             else:
                 raise ValueError(f"unresolved indirect branch {operand} in {fn.name}")
@@ -325,7 +330,10 @@ def check(symbols, records):
         require(
             any(symbols[i].name == key for i in frames), f"missing hot path to {key}"
         )
-    require(fft == 2, f"expected two external RustFFT calls, found {fft}")
+    require(
+        fft in (2, 4),
+        f"expected two or four external RustFFT calls, found {fft}",
+    )
     total, path = longest_path(graph, frames, shim)
     print(
         f"Measured {len(frames)} compiled functions. Frames include return addresses."

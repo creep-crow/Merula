@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "50b9b6086e4fe137810e60a0086aebc450f064eae4f73578f340613d943a307c",
+      "sha256": "032f5433bdf83716265f47c1e69ef66d42c87c72e6898055c7bd63423c367344",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 18250,
-      "sha256": "96b9ae1a0bdc0ff0034f4e1a1654c2de6fcaedddc51908d80e00500409395da7"
+      "bytes": 18688,
+      "sha256": "57fd688e34aee972841e2e1a45293d31ddce093a94bdacf1c477173bc7017f17"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "9d968ae2d021326a01cc2f9a2fd83c43eb0c7b1cdf51f402849a3b59fe16f9b1",
+      "sha256": "746e8efbdb1e478c68adbf4290f145eb3439709ce3dfc7fc51efb15cbf3d0d45",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1306,7 +1306,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "2f501d026f004ebc9ee56cbbffe8d2da034794a573540565f2f4f5a6dcf0ac7e"
+      "sha256": "7425cf14384d63b85d992222a390b5e50290a917473f5e26be8711fe4226d1eb"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -1430,7 +1430,7 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "712f04c1767083d8ca88e99d69d8dfe6a74b60f9d1e50f885f8846cb467fe9cb"
+      "sha256": "9bebe617efad7d1a0c0a36cc63f1ef4b64d7a4b3ca3dd563c2c8369f7ce667be"
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
@@ -4803,7 +4803,7 @@
       "path": "modules/telemetry/benchmark_service.py",
       "sourcePath": "modules/telemetry/benchmark_service.py",
       "sourceSha256": "8706ec80fb226423ddd8c1a5ef8c5c54b83c07e2361b2327dbad2551308f2643",
-      "sha256": "0cdee81eb6593ca5c7d4627222c3a90c763df91a7cc6260375029f88aea63ba5"
+      "sha256": "5b63355ef4026dd87c2d6480a928c2142d8cca175b03ee2d1ff4d773db4fa24a"
     },
     {
       "path": "modules/telemetry/client.py",
@@ -4881,7 +4881,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "718a16186f6fcc3e4eed1ecda28ed1b9db73704e7764d41c6fab4295efdc8383",
+      "sha256": "89bfb60850a6c8792fed95fe7aa7f0fbababe02618d09766232a75b0033a23c2",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -4897,6 +4897,12 @@
       "sourcePath": "modules/telemetry/transport.py",
       "sourceSha256": "dd091f698077cc9f80f42da9c9180829d2e4a76d7c87d6340a24e7677a4e06a9",
       "sha256": "6e9eb22744e7f464e2db81a819e33d517da0c7b27fa7940611fb89de9687b040"
+    },
+    {
+      "path": "modules/telemetry/ws_test_client.py",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "a88c867d53dea062c3c9b38352394e5eff2103e5b1fa0e85b113366e7de0d222"
     },
     {
       "path": "modules/visualization-contract/contract.py",
@@ -5594,7 +5600,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "c0a7d0a1bc19134cffadaf26ec1cc982fd48bf8be2eab2136d3db2b722a8f175"
+      "sha256": "46db0d9d87bf3311345e40b3dee17e8455e15f12094c5e82dd31ce7208c400dc"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5966,6 +5972,12 @@
       "sha256": "2a1405b3c147318f1e89e0731c6e946f41c1a9690b824934f87ce0b22bbbe6d0"
     },
     {
+      "path": "modules/zig-scheduler/tests_root.zig",
+      "sha256": "971db189d963dbca1ac3732a0bc2c1fc0421c4a9fcc55c40f608dfb450e8ff5e",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "modules/zig-scheduler/wasapi_control.zig",
       "sourcePath": "modules/zig-scheduler/wasapi_control.zig",
       "sourceSha256": "dd657524fda4498a0916c14eacf8a9b79e86398ddb21df31ef93854282ecb659",
@@ -6151,7 +6163,7 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "72beb10ef6f396aa5b261d02d96a4895d00eef2d226e227dc8ebb6e71b0f004f",
+      "sha256": "d7b04afdcab51ea1c4f49c795595029f8eba7206b5bc9d7f243bda1b5be32af4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6243,7 +6255,7 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "1d629c18d74bb543645263ce70646341553e9571f7013a5ccc1fd63935cb8d2c",
+      "sha256": "3259399421d020a3d6795a65bddb3489b18e76b99474fff4efad7522443a2516",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
