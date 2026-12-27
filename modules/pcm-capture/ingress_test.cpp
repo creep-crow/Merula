@@ -31,6 +31,12 @@ static int accept_source(void* context, uint64_t seq, uint32_t channels, const u
  return 0;
 }
 
+static int accept_source_leased(void* context, uint64_t seq, uint32_t channels, const unsigned char* data,
+                                size_t bytes, uint64_t captureNs, uint64_t lease) {
+ assert(captureNs == 0 && lease == 1);
+ return accept_source(context, seq, channels, data, bytes);
+}
+
 struct Source {
  wchar_t mappingName[80]{}, eventName[80]{};
  HANDLE mapping, event;
@@ -38,7 +44,7 @@ struct Source {
  Output output;
  void* ingress;
 
- Source(uint32_t lane, float value) : output(value) {
+ Source(uint32_t lane, float value, bool preserve = false, bool leased = false) : output(value) {
   swprintf(mappingName, 80, L"Local\\Merula-ingress-test-%lu-%u", GetCurrentProcessId(), lane);
   swprintf(eventName, 80, L"%ls-ready", mappingName);
   mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(PcmRing), mappingName);
@@ -50,8 +56,14 @@ struct Source {
   ring->version = PCM_RING_VERSION;
   ring->slots = PCM_SLOTS;
   ring->slotBytes = sizeof(PcmSlot);
-  ingress = nsp_pcm_ingress_open(mappingName, eventName, &output, accept_source);
+  if (leased) {
+   ingress = nsp_pcm_ingress_open_binaural_leased(mappingName, eventName, &output, accept_source_leased);
+  } else {
+   ingress = (preserve ? nsp_pcm_ingress_open_binaural : nsp_pcm_ingress_open)(
+       mappingName, eventName, &output, accept_source);
+  }
   assert(ingress);
+  assert(static_cast<PcmIngress*>(ingress)->preserveBed == preserve);
  }
 
  void publish(uint32_t index, uint64_t firstFrame, uint32_t frames) {
@@ -84,6 +96,11 @@ static void test_independent_rings() {
  first.publish(1, 300, 180);
  assert(WaitForSingleObject(first.output.ready, 5000) == WAIT_OBJECT_0);
  assert(first.output.calls == 1 && second.output.calls == 1);
+ Source native(10, 0.25f, true), leased(11, 0.375f, true, true);
+ native.publish(0, 0, 480);
+ leased.publish(0, 0, 480);
+ assert(WaitForSingleObject(native.output.ready, 5000) == WAIT_OBJECT_0);
+ assert(WaitForSingleObject(leased.output.ready, 5000) == WAIT_OBJECT_0);
 }
 
 static int accept_lease(void* context, uint64_t seq, uint32_t, const unsigned char*, size_t,
@@ -284,6 +301,51 @@ static void test_layout_beacons() {
  }
 }
 
+static void test_preserved_pcm_positions() {
+ // WAVE order differs from the AudioObjectType bit order. Test all six
+ // non-7.1.4 positions, including both height centres and BackCenter.
+ const std::array<uint32_t, 18> waveTypes = {
+     2, 4, 8, 16, 128, 256, 0x4d500001, 0x4d500002, 131072,
+     32, 64, 0x4d500003, 512, 0x4d500004, 1024, 2048, 0x4d500005, 4096
+ };
+ for (uint32_t rate : {44100u, 48000u, 96000u}) {
+  for (uint32_t mask : {0x2d6ffu, 0x2d7ffu, 0x2dfffu, 0x3f6ffu}) {
+   std::vector<uint32_t> expected;
+   for (uint32_t i = 0; i < waveTypes.size(); ++i) {
+    if (mask & (1u << i)) expected.push_back(waveTypes[i]);
+   }
+   const auto count = static_cast<uint32_t>(expected.size());
+   assert(count >= 14 && count <= 16);
+   PcmIngress ingress;
+   CapturedPackets captured;
+   ingress.preserveBed = true;
+   ingress.pipeline = &captured;
+   ingress.submitLeased = capture_packet;
+   const uint32_t frames = rate / 100;
+   std::vector<float> pcm(frames * count);
+   for (uint32_t f = 0; f < frames; ++f) {
+    for (uint32_t c = 0; c < count; ++c) pcm[f * count + c] = (c + 1) / 32.0f;
+   }
+   for (uint32_t i = 0; i < 12; ++i) {
+    PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, rate, count, mask, frames, 99, i * frames};
+    assert(ingress.consume(d, pcm.data()));
+   }
+   assert(captured.channels.size() >= 11);
+   assert(ingress.downmixedBlocks == 0 && ingress.gaps == 0 && ingress.unsupported == 0);
+   for (size_t b = 0; b < captured.channels.size(); ++b) {
+    assert(captured.bedTypes[b] == expected && captured.leases[b] == 1);
+    if (rate != 48000 && b == 0) continue; // Skip the resampler startup transient.
+    for (uint32_t c = 0; c < count; ++c) {
+     for (float sample : captured.channels[b][c]) {
+      const float tolerance = rate == 48000 ? 0.0f : 1e-5f;
+      assert(std::abs(sample - pcm[c]) <= tolerance);
+     }
+    }
+   }
+  }
+ }
+}
+
 static void test_resampling_accuracy() {
  constexpr double kTwoPi = 6.283185307179586476925286766559;
  for (uint32_t inRate : {44100u, 96000u}) {
@@ -384,6 +446,7 @@ static void test_nan_inf_continuity() {
 int main(){
  test_source_leases();
  test_layout_beacons();
+ test_preserved_pcm_positions();
  test_resampling_accuracy();
  test_nan_inf_continuity();
  PcmIngress adapter;adapter.submit=accept;adapter.pipeline=(void*)1;
@@ -398,4 +461,5 @@ int main(){
  puts("PASS split-block reassembly, stereo bed labels, bit-exact planar PCM, generation reset and unsupported rate rejection");
  puts("PASS layout beacons (mono, stereo, 5.1, 7.1.4, 9.1.6), 44.1/96 kHz sinc resampling, and NaN/Inf continuity");
  puts("PASS independent named-ring workers assemble and emit separate PCM blocks");
+ puts("PASS binaural 14, 15 and 16 channel PCM identity at 44.1/48/96 kHz");
 }

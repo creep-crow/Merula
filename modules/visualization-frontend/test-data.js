@@ -5,6 +5,7 @@ import {createValidator} from './data.js';
 const root=new URL('../../contracts/visualization/v0/',import.meta.url);
 const read=name=>JSON.parse(readFileSync(new URL(name,root),'utf8'));
 const validate=createValidator(read('schema.json'));
+assert.deepEqual(JSON.parse(readFileSync(new URL('./schema.json',import.meta.url),'utf8')),read('schema.json'),'Packaged and served visualization schemas must agree');
 let positives=0,negatives=0;
 for(const name of readdirSync(new URL('fixtures/',root))){validate(read('fixtures/'+name));positives++;}
 function reject(mutator){const m=read('fixtures/live-six-axis.json');mutator(m);assert.throws(()=>validate(m));negatives++;}
@@ -22,6 +23,18 @@ nativeCaps.schemaVersion='0.1.0';assert.throws(()=>validate(nativeCaps));
 const stereoCaps=read('fixtures/capabilities.json');stereoCaps.routes[0].maxChannels=2;validate(stereoCaps);
 const stereoLayout=read('fixtures/layout.json');stereoLayout.layoutId='nsp-layout20';stereoLayout.layoutRevision='ideal20-v1';stereoLayout.channels=stereoLayout.channels.slice(0,2);validate(stereoLayout);
 const stereo=read('fixtures/live-six-axis.json');stereo.layoutRevision='ideal20-v1';stereo.taps['render-ready'].channels=stereo.taps['render-ready'].channels.slice(0,2);validate(stereo);
+const extended=structuredClone(stereo);
+const input=extended.taps['decoded-input'].objects[0];
+input.kind='static';
+for(const type of [8192,16384,32768,65536,131072,262144,524288,0x4d500001,0x4d500002,0x4d500003,0x4d500004,0x4d500005]){
+  input.staticType=type;
+  validate(extended);
+}
+input.staticType=0x4d500006;
+assert.throws(()=>validate(extended));
+const badLayout=structuredClone(stereoLayout);
+badLayout.channels[0].staticType=8192;
+assert.throws(()=>validate(badLayout),'extended masks are only input object types');
 stereoCaps.routes[0].maxChannels=3;assert.throws(()=>validate(stereoCaps));
 
 // Valid payloads must not construct any Error objects on the compiled fast path.
