@@ -200,6 +200,11 @@ jobs:
             echo "$existing_releases"
             exit 1
           fi
+          prerelease_args=()
+          tag_without_build_meta="${RELEASE_TAG%%+*}"
+          if [[ "$tag_without_build_meta" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
           notes=$(printf '%s\n' \
             "Draft Windows release for \`${RELEASE_TAG}\` built from commit \`${GITHUB_SHA}\`." \
             "" \
@@ -217,6 +222,7 @@ jobs:
             "SHA256SUMS" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
+            "${prerelease_args[@]}" \
             --verify-tag \
             --title "Merula ${RELEASE_TAG}" \
             --notes "$notes"
