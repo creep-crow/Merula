@@ -980,21 +980,15 @@ for(const expected of [
   }finally{session.cleanup();}
 }
 
-// Parallel init() static JSON fetches and simulated-delay timing check.
+// Parallel init() static JSON fetches verified deterministically via deferred() gates.
 {
-  const realSetTimeout=globalThis.setTimeout;
-  const sleep=ms=>new Promise(resolve=>realSetTimeout(resolve,ms));
   const initUrls=[
     '/contracts/visualization/v0/schema.json',
     '/contracts/visualization/v0/fixtures/silence.json',
     '/contracts/visualization/v0/fixtures/layout.json',
   ];
-  const delayMs=30;
-  const seqStart=performance.now();
-  for(let i=0;i<initUrls.length;i++)await sleep(delayMs);
-  const sequentialMs=performance.now()-seqStart;
-
-  let inFlight=0,maxInFlight=0,firstStart=null,lastEnd=null;
+  const gates=Object.fromEntries(initUrls.map(url=>[url,deferred()]));
+  let inFlight=0,maxInFlight=0;
   const seenInitUrls=new Set();
   const session=await runAppHarness({
     search:'?demo=1',
@@ -1004,17 +998,15 @@ for(const expected of [
       const baseFetch=globalThis.fetch;
       globalThis.fetch=async(input,init)=>{
         const url=String(input);
-        if(initUrls.includes(url)){
-          if(firstStart===null)firstStart=performance.now();
+        if(url in gates){
           seenInitUrls.add(url);
           inFlight++;
           maxInFlight=Math.max(maxInFlight,inFlight);
           try{
-            await sleep(delayMs);
+            await gates[url].promise;
             return await baseFetch(input,init);
           }finally{
             inFlight--;
-            lastEnd=performance.now();
           }
         }
         return baseFetch(input,init);
@@ -1022,14 +1014,17 @@ for(const expected of [
     },
   });
   try{
-    await sleep(delayMs*3);
-    await flushMicrotasks();
     assert.equal(seenInitUrls.size,3,'init() fetches schema.json, fixtures/silence.json, and fixtures/layout.json');
+    assert.equal(inFlight,3,'init() holds all three startup JSON fetches in flight simultaneously before any resolves');
     assert.equal(maxInFlight,3,'init() dispatches all three startup JSON fetches concurrently');
-    const parallelMs=lastEnd-firstStart;
-    assert.ok(parallelMs<sequentialMs*0.75,`Parallel init() (${parallelMs.toFixed(1)} ms) must finish well below sequential baseline (${sequentialMs.toFixed(1)} ms)`);
+    for(const url of initUrls)gates[url].resolve();
+    await flushMicrotasks();
+    assert.equal(inFlight,0,'init() settles all three startup JSON fetches');
     assert.equal(session.getEl('layoutLabel').textContent,'7.1.4 · Ideal','init() validates layout after concurrent fetches resolve');
-  }finally{session.cleanup();}
+  }finally{
+    for(const url of initUrls)gates[url].resolve();
+    session.cleanup();
+  }
 }
 
 // Parallel loadReplay() fetches (with and without ?voice=probe), ordered assertion messages, and replayGeneration cancellation.

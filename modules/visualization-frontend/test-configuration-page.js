@@ -4386,12 +4386,12 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
 
-// Parallel startup GET concurrency, simulated-delay before-and-after measurement, and per-route failure semantics.
+// Parallel startup GET concurrency (verified deterministically via deferred() gates) and per-route failure semantics.
 {
  const previousLanguage=getLanguage();
  setLanguage('en');
- const realSetTimeout=prior.setTimeout;
- const sleep=ms=>new Promise(resolve=>realSetTimeout(resolve,ms));
+ const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej;});return {promise,resolve,reject};};
+ const flushTurns=async(turns=20)=>{for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));};
  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
  const startupRoutes=[
   '/api/web/bootstrap',
@@ -4401,7 +4401,6 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   '/api/web/presets',
   '/api/web/status',
  ];
- const routeDelayMs=30;
  const makeStartupReply=(url)=>{
   if(url==='/api/web/bootstrap')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'parallel-tok',language:'en',control:false,pid:1,ownerPid:0,elevated:false,configs:['playback','backend']})};
   if(url==='/api/web/drivers')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Parallel ASIO',driver:'asio:{parallel}'}]})};
@@ -4412,53 +4411,45 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   throw Error(`Unexpected parallel-startup API ${url}`);
  };
  try{
-  // 1. Sequential baseline vs parallel bootstrap() with deterministic 30 ms per-route delay.
-  const seqStart=performance.now();
-  let seqInFlight=0,seqMaxInFlight=0;
-  for(const route of startupRoutes){
-   seqInFlight++;
-   seqMaxInFlight=Math.max(seqMaxInFlight,seqInFlight);
-   await sleep(routeDelayMs);
-   seqInFlight--;
-   makeStartupReply(route);
-  }
-  const sequentialMs=performance.now()-seqStart;
-  assert.equal(seqMaxInFlight,1,'Sequential baseline executes one GET at a time');
-  assert.ok(sequentialMs>=routeDelayMs*startupRoutes.length*0.8,`Sequential baseline scales linearly with 6 delayed GETs (got ${sequentialMs.toFixed(1)} ms)`);
-
+  // 1. Deterministic deferred()-gate concurrency check for all six startup GET routes.
+  const gates=Object.fromEntries(startupRoutes.map(route=>[route,deferred()]));
   const parElements=new Map();
   const parEl=id=>{if(!parElements.has(id))parElements.set(id,new Element());return parElements.get(id);};
   parEl('configForm').append(parEl('fields'));
   parEl('savePresetInline').hidden=true;
   parEl('savePresetAs').setAttribute('aria-expanded','false');
   let parInFlight=0,parMaxInFlight=0,bootstrapCalls=0;
-  let fetchBatchStart=null,fetchBatchEnd=null;
   const seenRoutes=new Set();
   globalThis.document={getElementById:parEl,createElement:tag=>new Element(tag),hidden:false};
   globalThis.window={addEventListener(){}};
   globalThis.setTimeout=()=>0;
   globalThis.clearTimeout=()=>{};
   globalThis.fetch=async(url)=>{
-   if(fetchBatchStart===null)fetchBatchStart=performance.now();
    if(url==='/api/web/bootstrap')bootstrapCalls++;
    seenRoutes.add(url);
    parInFlight++;
    parMaxInFlight=Math.max(parMaxInFlight,parInFlight);
    try{
-    await sleep(routeDelayMs);
+    if(url in gates)await gates[url].promise;
     return makeStartupReply(url);
    }finally{
     parInFlight--;
-    fetchBatchEnd=performance.now();
    }
   };
-  await import(new URL('./configuration.js',import.meta.url).href+`?parallel-startup=${Date.now()}`);
-  const parallelMs=fetchBatchEnd-fetchBatchStart;
-  assert.equal(seenRoutes.size,6,'bootstrap() requests all six startup GET routes');
-  for(const route of startupRoutes)assert.ok(seenRoutes.has(route),`bootstrap() requested ${route}`);
-  assert.equal(parMaxInFlight,6,'bootstrap() dispatches all six startup GET requests concurrently before awaiting completion');
+  const importPromise=import(new URL('./configuration.js',import.meta.url).href+`?parallel-startup=${Date.now()}`);
+  try{
+   await flushTurns();
+   assert.equal(seenRoutes.size,6,'bootstrap() requests all six startup GET routes before any resolves');
+   for(const route of startupRoutes)assert.ok(seenRoutes.has(route),`bootstrap() requested ${route}`);
+   assert.equal(parInFlight,6,'bootstrap() holds all six startup GET requests in flight simultaneously');
+   assert.equal(parMaxInFlight,6,'bootstrap() dispatches all six startup GET requests concurrently before awaiting completion');
+   for(const route of startupRoutes)gates[route].resolve();
+   await importPromise;
+  }finally{
+   for(const route of startupRoutes)gates[route].resolve();
+  }
+  assert.equal(parInFlight,0,'bootstrap() settles all six startup GET requests');
   assert.equal(bootstrapCalls,1,'Initial poll() does not trigger a redundant refreshWriteToken() /bootstrap call');
-  assert.ok(parallelMs<sequentialMs*0.5,`Parallel startup fetch batch (${parallelMs.toFixed(1)} ms) must finish near single-request latency vs sequential baseline (${sequentialMs.toFixed(1)} ms)`);
   assert.equal(parEl('asioDrivers').children.length,1,'ASIO drivers populated before form render');
   assert.ok(parEl('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'Playback form rendered');
   assert.equal(parEl('presetSelect').value,'Studio','Preset bar populated from prefetched presets');
@@ -4540,7 +4531,7 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
    assert.equal(scheduledPoll,false,'config/playback failure does not schedule polling');
   }
 
-  console.log(`PASS configuration page parallel startup (6 concurrent GETs; sequential baseline ${sequentialMs.toFixed(1)} ms vs parallel ${parallelMs.toFixed(1)} ms) and per-route failure semantics`);
+  console.log('PASS configuration page parallel startup (6 concurrent GETs verified via deferred gates) and per-route failure semantics');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
