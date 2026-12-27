@@ -4399,13 +4399,13 @@
       "path": "modules/native-receiver/Cargo.toml",
       "sourcePath": "modules/native-receiver/Cargo.toml",
       "sourceSha256": "31e2d935f819ca5ac3effcd866ce9281bc03ee1ea9e005d11303b0d07c86466d",
-      "sha256": "31e2d935f819ca5ac3effcd866ce9281bc03ee1ea9e005d11303b0d07c86466d"
+      "sha256": "edde5f25f6e5545d6ae069347091cb282d63944ff51b1025e6004ab5dea31996"
     },
     {
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "413a1f8cc09e9c2c334cda2d900f05cd82b26562320ef0fb7b3ebd46fb7894e3"
+      "sha256": "0942a92da4de586d8813ab142adc0a86393b7b0247b7736becc2f05e90d3411f"
     },
     {
       "path": "modules/pcm-capture/Build.ps1",
