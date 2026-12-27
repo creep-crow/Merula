@@ -4748,9 +4748,17 @@ async function saveConfig(){
   if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen&&currentWrite(context))applyValidationError(error);
  }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
 }
+function triggerPrimarySave(){
+ if(!loaded||loading||presetBusy||writeBusy)return;
+ if(!settleNumber(document.activeElement))return;
+ const saveBtn=$('save');
+ if(saveBtn&&!saveBtn.hidden&&!saveBtn.disabled){
+  return saveBtn.onclick?.();
+ }
+}
 $('configForm').addEventListener('submit',event=>{
  event.preventDefault();
- return saveConfig();
+ return triggerPrimarySave();
 });
 function dismissOutsidePanels(event){
  if($('confirmAction').open)return;
@@ -4785,12 +4793,7 @@ window.addEventListener('keydown',event=>{
  if(!(event.ctrlKey||event.metaKey)||event.altKey||event.shiftKey)return;
  if(String(event.key??'').toLowerCase()!=='s')return;
  event.preventDefault?.();
- if(!loaded||loading||presetBusy||writeBusy)return;
- if(!settleNumber(document.activeElement))return;
- const saveBtn=$('save');
- if(saveBtn&&!saveBtn.hidden&&!saveBtn.disabled){
-  return saveBtn.onclick?.();
- }
+ return triggerPrimarySave();
 });
 $('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;updateActionButtons();message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};

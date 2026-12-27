@@ -422,15 +422,15 @@ try{
  assert.equal(playback.outputProcessing.trim.length,12);
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48});
  assert.equal(playback.routing.physicalChannels[0],0);
- input('outputProcessing.limiter.enabled').checked=false;
- input('outputProcessing.limiter.ceiling').value='0.85';
+ input('outputProcessing.limiter.enabled').checked=false;input('outputProcessing.limiter.enabled').listeners.change();
+ input('outputProcessing.limiter.ceiling').value='0.85';input('outputProcessing.limiter.ceiling').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:48});
  input('master').value='0.8';input('master').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.8);
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:48});
- input('outputProcessing.limiter.lookaheadFrames').value='0';
+ input('outputProcessing.limiter.lookaheadFrames').value='0';input('outputProcessing.limiter.lookaheadFrames').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.deepEqual(playback.outputProcessing.limiter,{enabled:false,ceiling:0.85,releaseMs:50,lookaheadFrames:0});
  input('channelOrder').value='dvs-speakers';input('channelOrder').listeners.change();
@@ -860,6 +860,7 @@ try{
  playback={renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',channelOrder:'olr',sampleRate:48000,master:1,positionMapping:{mode:'scaled',reference:1},outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:0}},routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}};
  sessionState='running';currentRevision='fixture-preset-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await element('reload').onclick();
+ input('master').value='1';input('master').listeners.input();
  await element('configForm').listeners.submit({preventDefault(){}});
  await nextPoll();
  await element('reload').onclick();
@@ -1022,7 +1023,7 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'dirty');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.42);
- assert.equal(element('dirtyState').dataset.tone,'saved');
+ assert.equal(element('dirtyState').dataset.tone,'live');
  // An unrelated external revision change after a delayed activation must still produce 409 on Save.
  let releaseConflictGate;
  holdNextActivation=new Promise(resolve=>{releaseConflictGate=resolve;});
@@ -1055,7 +1056,7 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'dirty');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.38);
- assert.equal(element('dirtyState').dataset.tone,'saved');
+ assert.equal(element('dirtyState').dataset.tone,'live');
  // While typing, a same-session ACK can advance the revision but cannot
  // replace the focused draft or make its eventual commit stale.
  let releaseFocusedGate;
@@ -1223,7 +1224,7 @@ try{
  input('master').value='0.85';input('master').listeners.input();
  assert.equal(element('dirtyState').textContent,'有未保存修改');
  await element('configForm').listeners.submit({preventDefault(){}});
- assert.equal(element('dirtyState').textContent,'已保存，请重启会话以应用更改。');
+ assert.equal(element('dirtyState').textContent,'已实时应用到当前会话');
  // Re-import structural preset under zh and verify parameterized option labels, buttons, hints, A/B target, and status messages.
  element('importPresetFile').files=[{name:'Studio Headphone.json',text:async()=>structuralJson}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
@@ -1501,6 +1502,7 @@ try{
  assert.equal(blankEqFreqInputs[0].value,'63');
  assert.equal(curve(),initialCurve);
  assert.equal(element('dirtyState').dataset.tone,originalTone);
+ eqPreamp().value='-2.5';eqPreamp().listeners.input();
  blankEqFreqInputs[0].value='';blankEqFreqInputs[0].listeners.input();
  eqPreamp().value='';eqPreamp().listeners.input();
  assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Cleared EQ frequency input shows aria-invalid');
@@ -1651,6 +1653,7 @@ try{
     assert.equal(checked.sourceChannels,2);
    }
   }
+  input('master').listeners.input();
   for(const [code,field] of [
    ['InvalidBinauralConfig','binaural.headRadiusMm'],
    ['BinauralBrirRequired','binaural.brirFile'],
@@ -3139,9 +3142,11 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   invLfe.onclick();
   assert.equal(invLfe.attrs['aria-pressed'],'true');
   await el('configForm').listeners.submit({preventDefault(){}});
-  assert.equal(savedPuts.length,1);
+  assert.equal(savedPuts.length,0,'Running-session live-applicable submit delegates to applyLive instead of PUT saveConfig');
+  assert.equal(dspRequests.length,1);
+  assert.notEqual(dspRequests[0].persist,false,'Submit live apply persists calibration changes');
   assert.equal(calCfg.outputProcessing.mute[2],true,'Saved mute[2] is true');
-  assert.equal(centerRow.dataset.modified,undefined,'Save Only clears the unsaved rail even before live apply');
+  assert.equal(centerRow.dataset.modified,undefined,'Submit clears the unsaved rail after live apply');
   assert.equal(calCfg.outputProcessing.trim[2],0.912,'Saved trim[2] is preserved losslessly');
   assert.equal(calCfg.outputProcessing.invert[3],true,'Saved invert[3] is true');
   assert.equal(calCfg.outputProcessing.trim[3],1,'Saved trim[3] remains positive');
@@ -3157,10 +3162,10 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Soloed row marked data-solo=true');
   assert.equal(soloBtn(3).parentElement.parentElement.dataset.modified,undefined,'Session-only solo does not mark a row as unsaved');
   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-soloed row dimmed');
-  assert.equal(dspRequests.length,1);
-  assert.equal(dspRequests[0].persist,false,'Solo uses ephemeral persist:false live reload');
-  assert.equal(dspRequests[0].solo[3],true,'Solo mask marks LFE active');
-  assert.equal(dspRequests[0].solo[0],false,'Solo mask leaves L inactive');
+  assert.equal(dspRequests.length,2);
+  assert.equal(dspRequests[1].persist,false,'Solo uses ephemeral persist:false live reload');
+  assert.equal(dspRequests[1].solo[3],true,'Solo mask marks LFE active');
+  assert.equal(dspRequests[1].solo[0],false,'Solo mask leaves L inactive');
   assert.equal(calRev,revBeforeSolo,'Ephemeral solo does not bump persisted revision');
   assert.deepEqual(calCfg.outputProcessing.mute,[false,false,true,false,false,false,false,false,false,false,false,false],'Ephemeral solo does not overwrite saved mute flags');
 
@@ -3181,9 +3186,9 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden after clearing');
   assert.equal(soloBtn(3).attrs['aria-pressed'],'false');
   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined);
-  assert.equal(dspRequests.length,2);
-  assert.equal(dspRequests[1].persist,false);
-  assert.equal(dspRequests[1].solo,null);
+  assert.equal(dspRequests.length,3);
+  assert.equal(dspRequests[2].persist,false);
+  assert.equal(dspRequests[2].solo,null);
 
   // 5. Rapid toggle/clear before awaiting first request serializes and delivers the final cleared mask.
   let releaseRapidGate;
@@ -4387,7 +4392,7 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
   // 4. Typing an imprecise number into a form input is rejected before PUT.
   const srcInput=el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path==='sourceStream');
   assert.ok(srcInput,'sourceStream field rendered');
-  srcInput.value='1.00000000000000001';
+  srcInput.value='1.00000000000000001';srcInput.listeners.input();
   await el('configForm').listeners.submit({preventDefault(){}});
   assert.equal(putRequests.length,1,'Imprecise form input blocked before PUT');
   assert.match(el('result').textContent,/precision|无损/i);
@@ -4570,6 +4575,33 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   answerDialog=text=>{promptSeen=text;return true;};
   await el('overwritePreset').onclick();
   assert.equal(presetPutCalls,putsBeforeDismiss+1,'Accepting overwrite dialog calls PUT presets/<name>');
+
+  // 7. configForm submit aligns with #save / Ctrl+S: respects clean-state disabled guard, settles focused numeric inputs, and delegates to applyLive or saveConfig.
+  activeRev=curRev;
+  await nextTimer();
+  await el('reload').onclick();
+  const putsBeforeSubmit=putCalls,dspBeforeSubmit=dspCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putCalls,putsBeforeSubmit,'Clean form submit does not send PUT');
+  assert.equal(dspCalls,dspBeforeSubmit,'Clean form submit does not send POST dsp/apply');
+  const masterInput=byPath('master');
+  masterInput.value='0.5';masterInput.listeners.input();
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(dspCalls,dspBeforeSubmit+1,'Running-session live-applicable submit delegates to applyLive');
+  assert.equal(putCalls,putsBeforeSubmit,'Running-session live-applicable submit does not bypass applyLive with PUT');
+  const trimInput=byPath('outputProcessing.trim.0');
+  masterInput.value='0.6';masterInput.listeners.input();
+  globalThis.document.activeElement=trimInput;
+  trimInput.listeners.focus();
+  trimInput.value='invalid-num';trimInput.listeners.input();
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(dspCalls,dspBeforeSubmit+1,'Submit settles focused numeric input and aborts on invalid draft');
+  assert.equal(putCalls,putsBeforeSubmit,'Invalid focused numeric draft blocks submit before PUT');
+  delete globalThis.document.activeElement;
+  byPath('outputLayout').value='7.1.4';byPath('outputLayout').listeners.change();
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(putCalls,putsBeforeSubmit+1,'Running-session structural submit delegates to saveConfig PUT');
+  assert.equal(dspCalls,dspBeforeSubmit+1,'Running-session structural submit does not invoke applyLive');
  }finally{
   answerDialog=priorConfirm;
   setLanguage(previousLanguage);
