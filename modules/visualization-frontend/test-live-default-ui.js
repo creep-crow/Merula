@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {MockClassList,MockElement,flushMicrotasks,runAppHarness} from './test-app-harness.js';
+import {flushMicrotasks,runAppHarness} from './test-app-harness.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');

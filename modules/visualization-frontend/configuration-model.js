@@ -89,7 +89,7 @@ export function validateEqConfig(eq,scopes=channelLabels){
  if(eq.channelBands&&typeof eq.channelBands==='object'){
   const orderedScopes=[];
   for(const ch of scopes){
-   if(Object.prototype.hasOwnProperty.call(eq.channelBands,ch))orderedScopes.push(ch);
+   if(Object.hasOwn(eq.channelBands,ch))orderedScopes.push(ch);
   }
   for(const ch of Object.keys(eq.channelBands)){
    if(!orderedScopes.includes(ch))orderedScopes.push(ch);
@@ -228,7 +228,7 @@ export function isSafeBinauralProfilePath(path,extension){
  const file=parts.at(-1);
  if(!file||!file.toLowerCase().endsWith(extension)||!file.slice(0,-extension.length).replace(/[. ]/g,''))return false;
  const device=/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i;
- return parts.every(part=>!/[. ]$|[\x00-\x1f<>:"|?*]/.test(part)&&!device.test(part.split('.')[0].trimEnd()));
+ return parts.every(part=>!/[. ]$|[<>:"|?*]/.test(part)&&![...part].some(ch=>ch.charCodeAt(0)<0x20)&&!device.test(part.split('.')[0].trimEnd()));
 }
 export function binauralErrors(value){
  if(value.renderer!=='binaural')return [];

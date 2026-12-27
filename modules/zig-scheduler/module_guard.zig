@@ -189,7 +189,9 @@ pub fn verifyModulePathWithRoot(allocator: std.mem.Allocator, root: []const u8, 
     defer allocator.free(lexical);
 
     if (diagnostic and !elevated) {
-        return finalPathForFile(allocator, lexical, false);
+        const diag_handle = try openNonReparseObject(allocator, lexical, false, false);
+        defer _ = win.CloseHandle(diag_handle);
+        return finalPathForHandle(allocator, diag_handle);
     }
 
     const lexical_root = try canonicalizeLexical(allocator, root);
@@ -197,20 +199,104 @@ pub fn verifyModulePathWithRoot(allocator: std.mem.Allocator, root: []const u8, 
     if (!isWithinRootLexical(lexical_root, lexical) or lexical.len == lexical_root.len)
         return error.UntrustedModulePath;
 
-    const canonical_target = try finalPathForFile(allocator, lexical, false);
+    const target_handle = try openNonReparseObject(allocator, lexical, false, false);
+    defer _ = win.CloseHandle(target_handle);
+    const canonical_target = try finalPathForHandle(allocator, target_handle);
     errdefer allocator.free(canonical_target);
 
-    const canonical_root = try finalPathForFile(allocator, lexical_root, true);
+    const root_handle = try openNonReparseObject(allocator, lexical_root, true, false);
+    defer _ = win.CloseHandle(root_handle);
+    const canonical_root = try finalPathForHandle(allocator, root_handle);
     defer allocator.free(canonical_root);
 
     if (!isWithinRootLexical(canonical_root, canonical_target) or canonical_target.len == canonical_root.len)
         return error.UntrustedModulePath;
 
     if (elevated) {
-        try verifyHierarchyAcls(allocator, canonical_root, canonical_target);
+        try verifyHandleAcl(target_handle, false);
+        try verifyParentHierarchyAcls(allocator, canonical_root, canonical_target);
     }
 
     return canonical_target;
+}
+
+/// Verifies a Python interpreter executable path.
+/// Rejects relative or bare names (such as `"python.exe"`), UNC/device paths,
+/// traversal segments, Alternate Data Streams, reparse points, and hard links,
+/// resolves the canonical final path via `GetFinalPathNameByHandleW`, and when
+/// elevated verifies Administrator/SYSTEM/TrustedInstaller ownership and absence
+/// of non-admin write ACEs on the open file handle and its ancestor directory hierarchy.
+pub fn verifyPythonExecutable(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const lexical = canonicalizeLexical(allocator, path) catch return error.UntrustedPythonPath;
+    if (builtin.os.tag != .windows) {
+        return lexical;
+    }
+    defer allocator.free(lexical);
+
+    const target_handle = try openNonReparseObject(allocator, lexical, false, false);
+    defer _ = win.CloseHandle(target_handle);
+    const canonical = try finalPathForHandle(allocator, target_handle);
+    errdefer allocator.free(canonical);
+
+    if (isProcessElevated()) {
+        try verifyHandleAcl(target_handle, false);
+        try verifyParentHierarchyAclsToDriveRoot(allocator, canonical);
+    }
+
+    return canonical;
+}
+
+/// Resolves the `--python` CLI argument for scheduler subcommands.
+/// When elevated, fails closed if omitted or if the path fails `verifyPythonExecutable`.
+/// When non-elevated, preserves the `"python.exe"` default for local developer and
+/// unit-test workflows while still validating explicit non-bare paths lexically.
+pub fn resolvePythonArg(allocator: std.mem.Allocator, explicit: ?[]const u8) ![]u8 {
+    if (isProcessElevated()) {
+        const raw = explicit orelse return error.PythonPathRequired;
+        return verifyPythonExecutable(allocator, raw);
+    }
+    const raw = explicit orelse return allocator.dupe(u8, "python.exe");
+    if (std.ascii.eqlIgnoreCase(raw, "python.exe")) return allocator.dupe(u8, raw);
+    return canonicalizeLexical(allocator, raw) catch return error.UntrustedPythonPath;
+}
+
+/// Returns the canonical explicit path to Windows PowerShell
+/// (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), verifying
+/// its final path and ACL hierarchy when elevated.
+pub fn systemPowerShellPath(allocator: std.mem.Allocator) ![]u8 {
+    const sys_root = std.process.getEnvVarOwned(allocator, "SystemRoot") catch
+        try allocator.dupe(u8, "C:\\Windows");
+    defer allocator.free(sys_root);
+    const clean_root = canonicalizeLexical(allocator, sys_root) catch return error.UntrustedExecutablePath;
+    defer allocator.free(clean_root);
+    const sep: []const u8 = if (clean_root[clean_root.len - 1] == '\\') "" else "\\";
+    const joined = try std.fmt.allocPrint(
+        allocator,
+        "{s}{s}System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        .{ clean_root, sep },
+    );
+    defer allocator.free(joined);
+    const lexical = canonicalizeLexical(allocator, joined) catch return error.UntrustedExecutablePath;
+    if (builtin.os.tag != .windows) {
+        return lexical;
+    }
+    defer allocator.free(lexical);
+
+    // Windows CBS/WinSxS services System32 binaries (including powershell.exe)
+    // as NTFS hard links into %SystemRoot%\WinSxS (nNumberOfLinks >= 2).
+    // Reparse points are still rejected, and handle-anchored owner/DACL checks
+    // plus ancestor directory ACL verification still enforce the full boundary.
+    const target_handle = try openNonReparseObject(allocator, lexical, false, true);
+    defer _ = win.CloseHandle(target_handle);
+    const canonical = try finalPathForHandle(allocator, target_handle);
+    errdefer allocator.free(canonical);
+
+    if (isProcessElevated()) {
+        try verifyHandleAcl(target_handle, false);
+        try verifyParentHierarchyAclsToDriveRoot(allocator, canonical);
+    }
+
+    return canonical;
 }
 
 fn isDiagnosticUnconfinedEnabled(allocator: std.mem.Allocator) bool {
@@ -219,10 +305,13 @@ fn isDiagnosticUnconfinedEnabled(allocator: std.mem.Allocator) bool {
     return std.mem.eql(u8, value, "1");
 }
 
-fn finalPathForFile(allocator: std.mem.Allocator, path: []const u8, is_dir: bool) ![]u8 {
+fn openNonReparseObject(allocator: std.mem.Allocator, path: []const u8, is_dir: bool, allow_hard_links: bool) !win.HANDLE {
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
     defer allocator.free(wide);
-    const flags: u32 = if (is_dir) win.FILE_FLAG_BACKUP_SEMANTICS else win.FILE_ATTRIBUTE_NORMAL;
+    const flags: u32 = if (is_dir)
+        (win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT)
+    else
+        (win.FILE_ATTRIBUTE_NORMAL | win.FILE_FLAG_OPEN_REPARSE_POINT);
     const handle = win.CreateFileW(
         wide.ptr,
         win.FILE_READ_ATTRIBUTES | win.READ_CONTROL,
@@ -233,8 +322,21 @@ fn finalPathForFile(allocator: std.mem.Allocator, path: []const u8, is_dir: bool
         null,
     );
     if (handle == win.INVALID_HANDLE_VALUE) return error.ModulePathOpenFailed;
-    defer _ = win.CloseHandle(handle);
+    errdefer _ = win.CloseHandle(handle);
 
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedModulePath;
+    if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.UntrustedModulePath;
+    if (is_dir) {
+        if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.UntrustedModulePath;
+    } else {
+        if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) != 0) return error.UntrustedModulePath;
+        if (!allow_hard_links and info.nNumberOfLinks > 1) return error.UntrustedModulePath;
+    }
+    return handle;
+}
+
+fn finalPathForHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
     var buf: [4096]u16 = undefined;
     const len = win.GetFinalPathNameByHandleW(handle, &buf, buf.len, win.FILE_NAME_NORMALIZED | win.VOLUME_NAME_DOS);
     if (len == 0 or len >= buf.len) return error.UntrustedModulePath;
@@ -244,14 +346,26 @@ fn finalPathForFile(allocator: std.mem.Allocator, path: []const u8, is_dir: bool
     return canonicalizeLexical(allocator, stripped);
 }
 
-fn verifyHierarchyAcls(allocator: std.mem.Allocator, canonical_root: []const u8, canonical_target: []const u8) !void {
-    try verifySingleObjectAcl(allocator, canonical_target, false);
+fn verifyParentHierarchyAcls(allocator: std.mem.Allocator, canonical_root: []const u8, canonical_target: []const u8) !void {
     var current: []const u8 = canonical_target;
     while (true) {
         const parent = parentDirWindows(current) orelse break;
         if (!isWithinRootLexical(canonical_root, parent)) break;
-        try verifySingleObjectAcl(allocator, parent, true);
+        try verifyDirectoryObjectAcl(allocator, parent);
         if (std.ascii.eqlIgnoreCase(parent, canonical_root)) break;
+        current = parent;
+    }
+}
+
+/// Verifies ACLs on every ancestor directory of `canonical_target` up to
+/// (but excluding) the 3-character drive root (`X:\`), which cannot be renamed
+/// and carries standard Windows `BUILTIN\Users:(CI)AD` folder-creation ACEs.
+fn verifyParentHierarchyAclsToDriveRoot(allocator: std.mem.Allocator, canonical_target: []const u8) !void {
+    var current: []const u8 = canonical_target;
+    while (true) {
+        const parent = parentDirWindows(current) orelse break;
+        if (parent.len <= 3) break;
+        try verifyDirectoryObjectAcl(allocator, parent);
         current = parent;
     }
 }
@@ -263,22 +377,16 @@ fn parentDirWindows(path: []const u8) ?[]const u8 {
     return path[0..idx];
 }
 
-fn verifySingleObjectAcl(allocator: std.mem.Allocator, path: []const u8, is_dir: bool) !void {
-    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
-    defer allocator.free(wide);
-    const flags: u32 = if (is_dir) win.FILE_FLAG_BACKUP_SEMANTICS else win.FILE_ATTRIBUTE_NORMAL;
-    const handle = win.CreateFileW(
-        wide.ptr,
-        win.READ_CONTROL,
-        win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE,
-        null,
-        win.OPEN_EXISTING,
-        flags,
-        null,
-    );
-    if (handle == win.INVALID_HANDLE_VALUE) return error.ModuleAclCheckFailed;
+fn verifyDirectoryObjectAcl(allocator: std.mem.Allocator, path: []const u8) !void {
+    const handle = openNonReparseObject(allocator, path, true, false) catch |err| switch (err) {
+        error.ModulePathOpenFailed => return error.ModuleAclCheckFailed,
+        else => return err,
+    };
     defer _ = win.CloseHandle(handle);
+    try verifyHandleAcl(handle, true);
+}
 
+fn verifyHandleAcl(handle: win.HANDLE, is_dir: bool) !void {
     var owner_sid: ?*anyopaque = null;
     var dacl: ?*win.ACL = null;
     var sd: ?*anyopaque = null;
@@ -322,11 +430,47 @@ fn verifySingleObjectAcl(allocator: std.mem.Allocator, path: []const u8, is_dir:
         if (win.GetAce(acl, i, &ace_ptr) == 0 or ace_ptr == null)
             return error.ModuleAclCheckFailed;
         const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
-        if (isDenyAceType(header.AceType)) continue;
-        if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) return error.UntrustedModuleAcl;
-        const allowed: *const win.ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(ace_ptr.?));
-        if ((allowed.Mask & write_mask) == 0) continue;
-        const sid_ptr: *anyopaque = @ptrCast(@constCast(&allowed.SidStart));
+        var mask: u32 = 0;
+        var sid_ptr: *anyopaque = undefined;
+        switch (header.AceType) {
+            win.ACCESS_ALLOWED_ACE_TYPE, win.ACCESS_ALLOWED_CALLBACK_ACE_TYPE => {
+                if (header.AceSize < @sizeOf(win.ACCESS_ALLOWED_ACE)) return error.UntrustedModuleAcl;
+                const allowed: *const win.ACCESS_ALLOWED_ACE = @ptrCast(@alignCast(ace_ptr.?));
+                mask = allowed.Mask;
+                sid_ptr = @ptrCast(@constCast(&allowed.SidStart));
+            },
+            win.ACCESS_ALLOWED_OBJECT_ACE_TYPE, win.ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE => {
+                if (header.AceSize < @sizeOf(win.ACCESS_ALLOWED_OBJECT_ACE_PREFIX)) return error.UntrustedModuleAcl;
+                const obj: *const win.ACCESS_ALLOWED_OBJECT_ACE_PREFIX = @ptrCast(@alignCast(ace_ptr.?));
+                mask = obj.Mask;
+                var sid_offset: usize = @sizeOf(win.ACCESS_ALLOWED_OBJECT_ACE_PREFIX);
+                if ((obj.Flags & win.ACE_OBJECT_TYPE_PRESENT) != 0) sid_offset += 16;
+                if ((obj.Flags & win.ACE_INHERITED_OBJECT_TYPE_PRESENT) != 0) sid_offset += 16;
+                if (header.AceSize < sid_offset + 8) return error.UntrustedModuleAcl;
+                const raw_bytes: [*]const u8 = @ptrCast(ace_ptr.?);
+                sid_ptr = @ptrCast(@constCast(&raw_bytes[sid_offset]));
+            },
+            win.ACCESS_DENIED_ACE_TYPE,
+            win.ACCESS_DENIED_OBJECT_ACE_TYPE,
+            win.ACCESS_DENIED_CALLBACK_ACE_TYPE,
+            win.ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE,
+            win.SYSTEM_AUDIT_ACE_TYPE,
+            win.SYSTEM_ALARM_ACE_TYPE,
+            win.SYSTEM_AUDIT_OBJECT_ACE_TYPE,
+            win.SYSTEM_ALARM_OBJECT_ACE_TYPE,
+            win.SYSTEM_AUDIT_CALLBACK_ACE_TYPE,
+            win.SYSTEM_ALARM_CALLBACK_ACE_TYPE,
+            win.SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE,
+            win.SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE,
+            win.SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+            win.SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE,
+            win.SYSTEM_SCOPED_POLICY_ID_ACE_TYPE,
+            win.SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE,
+            win.SYSTEM_ACCESS_FILTER_ACE_TYPE,
+            => continue,
+            else => return error.UntrustedModuleAcl,
+        }
+        if ((mask & write_mask) == 0) continue;
         if (isTrustedAdminOrSystemSid(sid_ptr)) continue;
         // Standard C:\Program Files directories carry an inherit-only CREATOR OWNER
         // placeholder ACE. It grants no access to the directory itself and can only
@@ -1087,11 +1231,29 @@ pub const win = struct {
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const AclSizeInformation: u32 = 2;
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x0;
-    const ACCESS_DENIED_ACE_TYPE: u8 = 0x1;
-    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x6;
-    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0xA;
-    const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0xC;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
+    const SYSTEM_AUDIT_ACE_TYPE: u8 = 0x02;
+    const SYSTEM_ALARM_ACE_TYPE: u8 = 0x03;
+    const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x05;
+    const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x06;
+    const SYSTEM_AUDIT_OBJECT_ACE_TYPE: u8 = 0x07;
+    const SYSTEM_ALARM_OBJECT_ACE_TYPE: u8 = 0x08;
+    const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 0x09;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 0x0A;
+    const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0x0B;
+    const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 0x0C;
+    const SYSTEM_AUDIT_CALLBACK_ACE_TYPE: u8 = 0x0D;
+    const SYSTEM_ALARM_CALLBACK_ACE_TYPE: u8 = 0x0E;
+    const SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE: u8 = 0x0F;
+    const SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE: u8 = 0x10;
+    const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+    const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 0x12;
+    const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 0x13;
+    const SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE: u8 = 0x14;
+    const SYSTEM_ACCESS_FILTER_ACE_TYPE: u8 = 0x15;
+    const ACE_OBJECT_TYPE_PRESENT: u32 = 0x00000001;
+    const ACE_INHERITED_OBJECT_TYPE_PRESENT: u32 = 0x00000002;
     const INHERIT_ONLY_ACE: u8 = 0x08;
     const GRANT_ACCESS: u32 = 1;
     const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
@@ -1202,6 +1364,11 @@ pub const win = struct {
         Header: ACE_HEADER,
         Mask: u32,
         SidStart: u32,
+    };
+    const ACCESS_ALLOWED_OBJECT_ACE_PREFIX = extern struct {
+        Header: ACE_HEADER,
+        Mask: u32,
+        Flags: u32,
     };
 
     extern "kernel32" fn GetCurrentProcess() callconv(std.os.windows.WINAPI) HANDLE;
@@ -1444,6 +1611,45 @@ test "verifyModulePathWithRoot enforces Windows ACLs on elevated tokens" {
     try runIcaclsForTest(alloc, &.{ "icacls.exe", sub_path, "/reset", "/T", "/Q" });
     try runIcaclsForTest(alloc, &.{ "icacls.exe", dll_path, "/grant", "*S-1-1-0:W", "/Q" });
     try std.testing.expectError(error.UntrustedModuleAcl, verifyModulePathWithRoot(alloc, root_path, dll_path));
+}
+
+test "verifyPythonExecutable rejects bare names, relative paths, UNC, traversal, and ADS" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, ""));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, ".\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "scripts\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "\\\\attacker\\share\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "\\\\?\\C:\\Python312\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "C:\\Python312\\..\\evil\\python.exe"));
+    try std.testing.expectError(error.UntrustedPythonPath, verifyPythonExecutable(alloc, "C:\\Python312\\python.exe:stream"));
+}
+
+test "verifyPythonExecutable enforces Windows ACLs on elevated tokens" {
+    if (builtin.os.tag != .windows or !isProcessElevated()) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("pybin");
+    try tmp.dir.writeFile(.{ .sub_path = "pybin/python.exe", .data = "fixture" });
+
+    const py_dir = try tmp.dir.realpathAlloc(alloc, "pybin");
+    defer alloc.free(py_dir);
+    const py_exe = try tmp.dir.realpathAlloc(alloc, "pybin/python.exe");
+    defer alloc.free(py_exe);
+
+    // User-writable directory under temp must be rejected when elevated.
+    try runIcaclsForTest(alloc, &.{ "icacls.exe", py_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" });
+    try std.testing.expectError(error.UntrustedModuleAcl, verifyPythonExecutable(alloc, py_exe));
+}
+
+test "systemPowerShellPath resolves trusted Windows PowerShell binary" {
+    if (builtin.os.tag != .windows) return;
+    const alloc = std.testing.allocator;
+    const ps = try systemPowerShellPath(alloc);
+    defer alloc.free(ps);
+    try std.testing.expect(std.ascii.endsWithIgnoreCase(ps, "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
 }
 
 test "ensureAdminOnlyDirectory enforces protected Admin/SYSTEM-only DACL and rejects junctions" {

@@ -11,6 +11,7 @@
 //! own output kept in `capture-profile-refresh.log`.
 const std = @import("std");
 const u = @import("common.zig");
+const module_guard = @import("module_guard.zig");
 const c = u.c;
 const a = u.a;
 
@@ -189,6 +190,21 @@ fn evaluate(root: []const u8, profile: []const u8, file: ?[]const u8, extra: []c
         fail(report, .table_missing, "no shipped table under root");
         return;
     }
+    var verified_python_owned: ?[]u8 = null;
+    defer if (verified_python_owned) |p| a.free(p);
+    const effective_python = if (module_guard.isProcessElevated()) blk: {
+        const verified = module_guard.verifyPythonExecutable(a, report.python) catch |err| {
+            fail(report, .python_spawn, @errorName(err));
+            return;
+        };
+        verified_python_owned = verified;
+        break :blk verified;
+    } else report.python;
+    const verified_script = module_guard.verifyModulePathWithRoot(a, root, report.script) catch |err| {
+        fail(report, .python_spawn, @errorName(err));
+        return;
+    };
+    defer a.free(verified_script);
     const log = u.join(&.{ std.fs.path.dirname(profile) orelse ".", log_file }) catch {
         fail(report, .internal_error, "cannot name the selector log");
         return;
@@ -196,7 +212,7 @@ fn evaluate(root: []const u8, profile: []const u8, file: ?[]const u8, extra: []c
     defer a.free(log);
     var args = std.ArrayList([]const u8).init(a);
     defer args.deinit();
-    args.appendSlice(&.{ report.python, report.script, "--select", image }) catch {
+    args.appendSlice(&.{ effective_python, verified_script, "--select", image }) catch {
         fail(report, .internal_error, "cannot build selector arguments");
         return;
     };
@@ -207,7 +223,7 @@ fn evaluate(root: []const u8, profile: []const u8, file: ?[]const u8, extra: []c
         args.appendSlice(&.{ flag, path }) catch return;
     }
     if (extra.len != 0) args.appendSlice(extra) catch return;
-    var child = u.spawnLog(args.items, log) catch |err| {
+    var child = u.spawnLogDeElevated(args.items, log) catch |err| {
         fail(report, .python_spawn, @errorName(err));
         return;
     };

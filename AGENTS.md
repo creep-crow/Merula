@@ -29,11 +29,20 @@ pre-commit install
 
 (`pre-commit` automatically runs pinned `ruff` 0.17.6 via `.pre-commit-config.yaml`.)
 
-Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, JavaScript
-syntax via `js-syntax-check`, and source manifest verification):
+Run all default hooks (hygiene, Ruff lint/format, Biome semantic JavaScript
+linting via `biome-lint`, Markdown encoding, JavaScript syntax via
+`js-syntax-check`, and source manifest verification):
 
 ```bash
 pre-commit run --all-files
+```
+
+To run only the pinned Biome semantic JavaScript linter across all tracked
+first-party `.js` and `.mjs` files (configured by root `biome.json` without
+npm dependencies):
+
+```bash
+pre-commit run biome-lint --all-files
 ```
 
 When Rust and Zig 0.13.0 are on `PATH`, you can also run the manual native
@@ -48,7 +57,8 @@ pre-commit run --hook-stage manual --all-files
 Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
 push and manual dispatch of `.github/workflows/windows-release.yml` via
 `workflow_call`—runs these strict check-only commands on `ubuntu-latest`
-(`pre-commit run --all-files` executes Ruff lint/format, Markdown encoding,
+(`pre-commit run --all-files` executes Ruff lint/format, `biome-lint` for
+semantic JavaScript checks configured by `biome.json`, Markdown encoding,
 `js-syntax-check` via `node --check`, and `Verify-Candidate.py` last):
 
 ```bash

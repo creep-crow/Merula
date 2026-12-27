@@ -1045,7 +1045,7 @@ test "configFingerprint mismatch retires live same-owner resident cleanly" {
     try std.fs.cwd().makePath(dir);
     const ready = try u.join(&.{ dir, "ready.json" });
     defer a.free(ready);
-    var child = try u.spawn(&.{ "ping.exe", "-n", "2", "127.0.0.1" });
+    var child = try u.spawn(&.{ "C:\\Windows\\System32\\PING.EXE", "-n", "2", "127.0.0.1" });
     defer child.close();
     const child_created = (try u.processIdentity(child.pid)) orelse return error.TestUnexpectedResult;
     const self_pid = c.GetCurrentProcessId();

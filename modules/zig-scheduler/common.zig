@@ -245,6 +245,11 @@ pub fn quote(args: []const []const u8) ![]u8 {
     return text.toOwnedSlice();
 }
 pub fn spawnLogUnderRoot(args: []const []const u8, log: ?[]const u8, required_root: ?[]const u8) !Process {
+    if (args.len == 0) return error.ChildSpawn;
+    const explicit_app = module_guard.isWindowsDriveAbsolute(args[0]);
+    if (!explicit_app and module_guard.isProcessElevated()) return error.UntrustedExecutablePath;
+    const app_w = if (explicit_app) try wide(args[0]) else null;
+    defer if (app_w) |val| a.free(val);
     const command = try quote(args);
     defer a.free(command);
     const w = try wide(command);
@@ -310,7 +315,8 @@ pub fn spawnLogUnderRoot(args: []const []const u8, log: ?[]const u8, required_ro
     startup.hStdInput = input;
     startup.hStdOutput = file;
     startup.hStdError = file;
-    if (c.CreateProcessW(null, w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0) return error.ChildSpawn;
+    const app_ptr: ?[*:0]const u16 = if (app_w) |val| val.ptr else null;
+    if (c.CreateProcessW(app_ptr, w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0) return error.ChildSpawn;
     _ = c.CloseHandle(info.hThread);
     return .{ .handle = info.hProcess, .pid = info.dwProcessId };
 }
@@ -320,12 +326,125 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
 pub fn spawn(args: []const []const u8) !Process {
     return spawnLog(args, null);
 }
-/// Spawns a helper process without inheriting Administrator privileges, using
-/// the Explorer shell token pattern from `modules/fsa-integration/native/web_host.h`.
-/// Fails closed if de-elevation fails when the current process is elevated.
-pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
-    if (args.len == 0) return error.ChildSpawn;
-    if (!module_guard.isProcessElevated()) return spawnLog(args, log);
+fn createDeElevatedToken() !c.HANDLE {
+    var current_token: c.HANDLE = null;
+    if (c.OpenProcessToken(
+        c.GetCurrentProcess(),
+        c.TOKEN_DUPLICATE | c.TOKEN_QUERY | c.TOKEN_ASSIGN_PRIMARY | c.TOKEN_ADJUST_DEFAULT,
+        &current_token,
+    ) == 0 or current_token == null) return error.DeElevationUnavailable;
+    defer _ = c.CloseHandle(current_token);
+
+    // BUILTIN\Administrators (S-1-5-32-544) disabled as deny-only in the child token.
+    var nt_authority = c.SID_IDENTIFIER_AUTHORITY{ .Value = .{ 0, 0, 0, 0, 0, 5 } };
+    var admin_sid: c.PSID = null;
+    if (c.AllocateAndInitializeSid(&nt_authority, 2, 32, 544, 0, 0, 0, 0, 0, 0, &admin_sid) == 0 or admin_sid == null)
+        return error.DeElevationUnavailable;
+    defer _ = c.FreeSid(admin_sid);
+
+    var disable_sids = [_]c.SID_AND_ATTRIBUTES{.{
+        .Sid = admin_sid,
+        .Attributes = 0,
+    }};
+    var restricted: c.HANDLE = null;
+    if (c.CreateRestrictedToken(current_token, c.DISABLE_MAX_PRIVILEGE, 1, &disable_sids, 0, null, 0, null, &restricted) == 0 or restricted == null)
+        return error.DeElevationUnavailable;
+    errdefer _ = c.CloseHandle(restricted);
+
+    // Lower token integrity level to Medium IL (S-1-16-8192).
+    var mandatory_authority = c.SID_IDENTIFIER_AUTHORITY{ .Value = .{ 0, 0, 0, 0, 0, 16 } };
+    var medium_sid: c.PSID = null;
+    if (c.AllocateAndInitializeSid(&mandatory_authority, 1, 0x00002000, 0, 0, 0, 0, 0, 0, 0, &medium_sid) == 0 or medium_sid == null)
+        return error.DeElevationUnavailable;
+    defer _ = c.FreeSid(medium_sid);
+
+    var label = c.TOKEN_MANDATORY_LABEL{
+        .Label = .{
+            .Sid = medium_sid,
+            .Attributes = c.SE_GROUP_INTEGRITY,
+        },
+    };
+    if (c.SetTokenInformation(
+        restricted,
+        c.TokenIntegrityLevel,
+        &label,
+        @as(u32, @sizeOf(c.TOKEN_MANDATORY_LABEL)) + c.GetLengthSid(medium_sid),
+    ) == 0) return error.DeElevationUnavailable;
+
+    // On non-split elevated tokens (e.g. CI runneradmin or built-in Administrator),
+    // TokenOwner is BUILTIN\Administrators and TokenDefaultDacl only grants
+    // Administrators and SYSTEM. Once BUILTIN\Administrators is marked deny-only,
+    // reset TokenOwner to TokenUser and grant TokenUser + SYSTEM in TokenDefaultDacl
+    // so the Medium-IL child can access its own kernel objects and sockets.
+    var user_buf: [256]u8 align(@alignOf(c.TOKEN_USER)) = undefined;
+    var user_len: u32 = 0;
+    if (c.GetTokenInformation(restricted, c.TokenUser, &user_buf, @intCast(user_buf.len), &user_len) != 0) {
+        const token_user: *const c.TOKEN_USER = @ptrCast(&user_buf);
+        if (token_user.User.Sid != null) {
+            var owner = c.TOKEN_OWNER{ .Owner = token_user.User.Sid };
+            _ = c.SetTokenInformation(restricted, c.TokenOwner, &owner, @sizeOf(c.TOKEN_OWNER));
+
+            var system_sid: c.PSID = null;
+            if (c.AllocateAndInitializeSid(&nt_authority, 1, 18, 0, 0, 0, 0, 0, 0, 0, &system_sid) != 0 and system_sid != null) {
+                defer _ = c.FreeSid(system_sid);
+                var acl_buf: [512]u8 align(@alignOf(c.ACL)) = undefined;
+                const dacl: c.PACL = @ptrCast(&acl_buf);
+                if (c.InitializeAcl(dacl, @intCast(acl_buf.len), c.ACL_REVISION) != 0 and
+                    c.AddAccessAllowedAce(dacl, c.ACL_REVISION, c.GENERIC_ALL, token_user.User.Sid) != 0 and
+                    c.AddAccessAllowedAce(dacl, c.ACL_REVISION, c.GENERIC_ALL, system_sid) != 0)
+                {
+                    var default_dacl = c.TOKEN_DEFAULT_DACL{ .DefaultDacl = dacl };
+                    _ = c.SetTokenInformation(restricted, c.TokenDefaultDacl, &default_dacl, @sizeOf(c.TOKEN_DEFAULT_DACL));
+                }
+            }
+        }
+    }
+
+    return restricted;
+}
+fn spawnLogWithRestrictedToken(token: c.HANDLE, args: []const []const u8, log: ?[]const u8) !Process {
+    const app_w = try wide(args[0]);
+    defer a.free(app_w);
+    const command = try quote(args);
+    defer a.free(command);
+    const cmd_w = try wide(command);
+    defer a.free(cmd_w);
+    var extended = std.mem.zeroes(c.STARTUPINFOEXW);
+    extended.StartupInfo.cb = @sizeOf(c.STARTUPINFOEXW);
+    const startup = &extended.StartupInfo;
+    var info = std.mem.zeroes(c.PROCESS_INFORMATION);
+    var attrs = std.mem.zeroes(c.SECURITY_ATTRIBUTES);
+    attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
+    attrs.bInheritHandle = 1;
+    const logW = try wide(log orelse "NUL");
+    defer a.free(logW);
+    const file = c.CreateFileW(logW.ptr, c.GENERIC_WRITE, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.CREATE_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (file == c.INVALID_HANDLE_VALUE) return error.ChildLog;
+    defer _ = c.CloseHandle(file);
+    const nul = try wide("NUL");
+    defer a.free(nul);
+    const input = c.CreateFileW(nul.ptr, c.GENERIC_READ, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.OPEN_EXISTING, 0, null);
+    if (input == c.INVALID_HANDLE_VALUE) return error.ChildInput;
+    defer _ = c.CloseHandle(input);
+    var attribute_bytes: usize = 0;
+    _ = c.InitializeProcThreadAttributeList(null, 1, 0, &attribute_bytes);
+    const attribute_storage = try a.alignedAlloc(u8, @alignOf(usize), attribute_bytes);
+    defer a.free(attribute_storage);
+    extended.lpAttributeList = @ptrCast(attribute_storage.ptr);
+    if (c.InitializeProcThreadAttributeList(extended.lpAttributeList, 1, 0, &attribute_bytes) == 0) return error.ChildAttributes;
+    defer c.DeleteProcThreadAttributeList(extended.lpAttributeList);
+    var handles = [_]c.HANDLE{ input, file };
+    if (c.UpdateProcThreadAttribute(extended.lpAttributeList, 0, c.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, @ptrCast(&handles), @sizeOf(@TypeOf(handles)), null, null) == 0) return error.ChildAttributes;
+    startup.dwFlags = c.STARTF_USESTDHANDLES;
+    startup.hStdInput = input;
+    startup.hStdOutput = file;
+    startup.hStdError = file;
+    if (c.CreateProcessAsUserW(token, app_w.ptr, cmd_w.ptr, null, null, 1, c.CREATE_NO_WINDOW | c.EXTENDED_STARTUPINFO_PRESENT, null, null, startup, &info) == 0)
+        return error.ChildSpawn;
+    _ = c.CloseHandle(info.hThread);
+    return .{ .handle = info.hProcess, .pid = info.dwProcessId };
+}
+fn spawnDeElevatedViaShell(args: []const []const u8) !Process {
     var shell_pid: u32 = 0;
     const shell_wnd = c.GetShellWindow();
     if (shell_wnd == null) return error.DeElevationUnavailable;
@@ -362,6 +481,29 @@ pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
         return error.ChildSpawn;
     _ = c.CloseHandle(info.hThread);
     return .{ .handle = info.hProcess, .pid = info.dwProcessId };
+}
+/// Spawns a helper process without inheriting Administrator privileges.
+/// Uses a restricted Medium-IL primary token with `CreateProcessAsUserW` so
+/// de-elevation works in both interactive desktops and headless/elevated CI
+/// sessions (where `GetShellWindow()` is NULL) while preserving inherited
+/// `log` redirection (`hStdOutput`/`hStdError`). Falls back to the non-elevated
+/// Explorer shell token only when `log == null`. Fails closed if de-elevation
+/// is unavailable when elevated.
+pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
+    if (args.len == 0) return error.ChildSpawn;
+    if (!module_guard.isProcessElevated()) return spawnLog(args, log);
+    if (!module_guard.isWindowsDriveAbsolute(args[0])) return error.UntrustedExecutablePath;
+    if (createDeElevatedToken()) |restricted| {
+        defer _ = c.CloseHandle(restricted);
+        if (spawnLogWithRestrictedToken(restricted, args, log)) |proc| {
+            return proc;
+        } else |err| {
+            if (log != null) return err;
+        }
+    } else |err| {
+        if (log != null) return err;
+    }
+    return spawnDeElevatedViaShell(args);
 }
 pub fn done(child: *Process) !?u32 {
     if (c.WaitForSingleObject(child.handle, 0) != c.WAIT_OBJECT_0) return null;
