@@ -407,6 +407,24 @@ def main():
                         assert info["Content-Type"].split(";")[0] == mime, asset
                         assert int(info["Content-Length"]) == len(original), asset
                         assert data == (original if method == "GET" else b""), asset
+                for notice in (
+                    "COPYING",
+                    "LICENSE",
+                    "NOTICE",
+                    "LICENSING.md",
+                    "THIRD_PARTY_NOTICES.md",
+                    "MODIFICATIONS.md",
+                ):
+                    original = (root / notice).read_bytes()
+                    for method in ("HEAD", "GET"):
+                        code, data, info = request(method, f"/notices/{notice}")
+                        assert code == 200, (method, notice, code)
+                        assert info["Content-Type"] == "text/plain; charset=utf-8", (
+                            notice,
+                            info,
+                        )
+                        assert int(info["Content-Length"]) == len(original), notice
+                        assert data == (original if method == "GET" else b""), notice
                 checks.append("offline-brand-fonts-and-notices")
                 for suffix in [
                     "?navigation=off",
@@ -419,6 +437,11 @@ def main():
                     "//index.html",
                     "/../fsa.ini",
                     "/%2e%2e/fsa.ini",
+                    "/notices/README.md",
+                    "/notices/PATENTS",
+                    "/notices/../fsa.ini",
+                    "/notices/%2e%2e/fsa.ini",
+                    "/notices/sub/LICENSE",
                     "/api/backend/status",
                     "/api/web/config/anything",
                     "/api/web/config/playback?path=x",

@@ -1,6 +1,10 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
 import {readFileSync, readdirSync} from 'node:fs';
+import {request as httpRequest} from 'node:http';
+import {createServer} from 'node:net';
+import {fileURLToPath} from 'node:url';
 
 const at = name => new URL(name, import.meta.url);
 const read = name => readFileSync(at(name), 'utf8');
@@ -40,4 +44,91 @@ for (const file of ['index.html', 'configuration.html', 'licenses.html']) {
     assert.ok(symbols.has(id), 'Missing control symbol ' + id);
   }
 }
-console.log('PASS offline typefaces, WOFF2 headers, license links, page assets and control icons');
+
+const noticeFiles = [
+  'COPYING',
+  'LICENSE',
+  'NOTICE',
+  'LICENSING.md',
+  'THIRD_PARTY_NOTICES.md',
+  'MODIFICATIONS.md',
+];
+assert.doesNotMatch(licenses, /<title>[^<]*\/[^<]*<\/title>/, 'licenses.html title is locale-specific');
+assert.match(licenses, /data-lang="en"/, 'licenses.html marks English copy');
+assert.match(licenses, /data-lang="zh"/, 'licenses.html marks Chinese copy');
+for (const name of noticeFiles) {
+  assert.ok(
+    licenses.includes(`href="/notices/${name}"`),
+    'licenses.html must link to /notices/' + name,
+  );
+}
+
+async function freePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const {port} = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+const port = await freePort();
+const serverProc = spawn(python, [fileURLToPath(at('serve.py')), '--port', String(port)], {
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+try {
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('serve.py did not start in time')), 5000);
+    serverProc.stdout.on('data', chunk => {
+      if (String(chunk).includes(`http://127.0.0.1:${port}/`)) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    serverProc.on('exit', code => {
+      clearTimeout(timer);
+      reject(new Error(`serve.py exited early with code ${code}`));
+    });
+  });
+  const rawRequest = (method, path) => new Promise((resolve, reject) => {
+    const req = httpRequest({host: '127.0.0.1', port, method, path}, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  for (const name of noticeFiles) {
+    const expected = readFileSync(at('../../' + name));
+    for (const method of ['HEAD', 'GET']) {
+      const res = await rawRequest(method, `/notices/${name}`);
+      assert.equal(res.status, 200, `${method} /notices/${name}`);
+      assert.equal(res.headers['content-type'], 'text/plain; charset=utf-8', name);
+      if (method === 'GET') {
+        assert.deepEqual(res.body, expected, name);
+      }
+    }
+  }
+  for (const bad of [
+    '/notices/README.md',
+    '/notices/PATENTS',
+    '/notices/../README.md',
+    '/notices/%2e%2e/README.md',
+    '/notices/sub/LICENSE',
+  ]) {
+    const res = await rawRequest('GET', bad);
+    assert.equal(res.status, 404, `Expected 404 for ${bad}`);
+  }
+} finally {
+  serverProc.kill();
+}
+console.log('PASS offline typefaces, WOFF2 headers, license links, notice allowlist, page assets and control icons');
