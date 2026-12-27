@@ -5,6 +5,7 @@ import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -27,6 +28,11 @@ def _new_lock():
 
 
 def signal_path(directory):
+    # A bad measurement must not break strict JSON encoding of the whole route.
+    def finite_value(raw):
+        value = float(raw)
+        return value if math.isfinite(value) else None
+
     def read(path, max_age=3):
         try:
             with path.open("rb") as stream:
@@ -35,15 +41,28 @@ def signal_path(directory):
                     return None
                 data = stream.read(32769)
             if len(data) <= 32768:
-                value = json.loads(data)
+                value = json.loads(
+                    data, parse_float=finite_value, parse_constant=finite_value
+                )
                 if isinstance(value, dict):
                     return value
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         return None
 
     route = read(directory / "telemetry-routing.json") or {}
-    wasapi = read(directory / "wasapi-output.json") or {}
+    # Both ASIO and WASAPI can be stereo. A previous WASAPI status file can
+    # still be fresh during a backend switch. Prefer the active route, even
+    # when it explicitly reports no device, over the legacy file.
+    wasapi = {}
+    backend = route.get("outputBackend")
+    if backend == "wasapi" or "outputBackend" not in route:
+        wasapi = read(directory / "wasapi-output.json") or {}
+        if wasapi and backend is None:
+            backend = "wasapi"
+    metrics = route.get("binauralMetrics")
+    if route.get("adapter") != "Binaural" or not isinstance(metrics, dict):
+        metrics = None
     pcm = read(directory / "pcm-capture.json")
     capture = (pcm.get("capture") or {}) if pcm else {}
     sources = capture.get("sources")
@@ -66,6 +85,8 @@ def signal_path(directory):
         rendererLayout=route.get("rendererLayout"),
         deviceLayout=route.get("deviceLayout"),
         adapter=route.get("adapter"),
+        outputBackend=backend,
+        binauralMetrics=metrics,
         input=route.get("unifiedInput"),
         unifiedSlotProfile=route.get("unifiedSlotProfile"),
         unifiedPrimaryPolicy=route.get("unifiedPrimaryPolicy"),

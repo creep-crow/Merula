@@ -1,0 +1,15 @@
+[package]
+name = "nsp-binaural"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+rustfft = "=6.4.1"
+sofar = { version = "=0.4.2", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+nsp-profile-windows = { path = "profile-windows" }
+
+[profile.test]
+opt-level = 3

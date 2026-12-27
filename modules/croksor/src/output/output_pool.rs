@@ -1,6 +1,10 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Preallocated PCM blocks: native ownership transfer or device ABI leases.
-use std::{ffi::c_void, sync::mpsc::SyncSender};
+use std::{
+    ffi::c_void,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
+    time::Duration,
+};
 pub static RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static RECYCLE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -31,6 +35,42 @@ pub struct Block {
     pub data: Vec<f32>,
     pub recycle: SyncSender<Box<Block>>,
 }
+
+// Both renderer and output DSP drains need a spare block. A stalled device
+// can still own every lease (and hence every sender) even after input stops.
+pub(crate) const TAIL_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) fn receive_tail_block(
+    pool: &Receiver<Box<Block>>,
+    timeout: Duration,
+) -> Result<Box<Block>, String> {
+    pool.recv_timeout(timeout).map_err(|e| match e {
+        RecvTimeoutError::Timeout => format!(
+            "Output pool stalled for {}ms during tail drain",
+            timeout.as_millis()
+        ),
+        RecvTimeoutError::Disconnected => "Output pool closed during tail drain".to_string(),
+    })
+}
+
+/// Only after the last live render. A long room tail can be produced much
+/// faster than the ASIO owner drains its descriptor ring. Retiring surplus
+/// blocks here bounds the sum of queued, borrowed and in-flight blocks,
+/// including live leases still held by the device. Renderer frames keep their
+/// ordinary publish flag so only the post-processor drain counts as DSP tail.
+pub(crate) fn limit_binaural_tail(
+    pool: &Receiver<Box<Block>>,
+    queue_capacity: usize,
+) -> Result<(), String> {
+    // Stream.slots in modules/zig-scheduler/output_stream.zig.
+    const DEVICE_SLOTS: usize = 32;
+    // Pipeline preallocates queue_capacity + 1 blocks, including the writer's.
+    // Smaller pools retain their spare block for double-buffered consumers.
+    for _ in DEVICE_SLOTS..=queue_capacity {
+        drop(receive_tail_block(pool, TAIL_STALL_TIMEOUT)?);
+    }
+    Ok(())
+}
+
 pub type Process = unsafe extern "C" fn(*mut c_void, u32, *mut f32, u32, u32, *mut u32) -> i32;
 pub type Release = unsafe extern "C" fn(*mut c_void);
 pub type Publish =
@@ -147,5 +187,52 @@ impl Sink {
             Destination::RoutedAoip(output) => output.finish(),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn binaural_tail_only_retires_blocks_above_device_capacity() {
+        for capacity in [1, 8, 31, 32, 64, 256] {
+            let (tx, pool) = sync_channel(capacity + 1);
+            for _ in 0..=capacity {
+                tx.send(Box::new(Block {
+                    channels: 2,
+                    data: Vec::new(),
+                    recycle: tx.clone(),
+                }))
+                .unwrap();
+            }
+            limit_binaural_tail(&pool, capacity).unwrap();
+            assert_eq!(pool.try_iter().count(), (capacity + 1).min(32));
+        }
+    }
+
+    #[test]
+    fn tail_pool_times_out_with_unreturned_lease_and_accepts_late_release() {
+        let (recycle, pool) = sync_channel(1);
+        let block = Box::new(Block {
+            channels: 2,
+            data: vec![0.; 960],
+            recycle,
+        });
+        let token = Box::into_raw(block);
+        let timeout = Duration::from_millis(10);
+        assert!(matches!(
+            receive_tail_block(&pool, timeout),
+            Err(message) if message.contains("stalled")
+        ));
+        unsafe { release(token.cast()) };
+        let returned = receive_tail_block(&pool, timeout).unwrap();
+        assert_eq!(std::ptr::from_ref(returned.as_ref()), token.cast_const());
+        drop(returned);
+        assert!(matches!(
+            receive_tail_block(&pool, timeout),
+            Err(message) if message.contains("closed")
+        ));
     }
 }

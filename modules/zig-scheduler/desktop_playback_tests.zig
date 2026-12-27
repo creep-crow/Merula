@@ -801,6 +801,7 @@ test "multichannel FIR convolution validates paths and gain while staying isolat
 }
 
 const live_dp = @import("desktop_playback.zig");
+const LiveHeadphones = @import("binaural.zig").Native;
 
 const FakeLivePipeline = struct {
     pub const ConvolutionSnapshot = struct {
@@ -816,6 +817,7 @@ const FakeLivePipeline = struct {
     pub const PreparedLiveReload = struct {
         pipeline: *FakeLivePipeline,
         cfg: @import("output_processing.zig").Config,
+        headphones: ?LiveHeadphones,
         has_conv: bool,
         conv_enabled: bool,
         global_file: ?[]const u8,
@@ -831,6 +833,12 @@ const FakeLivePipeline = struct {
             }
             self.pipeline.dsp_updates += 1;
             self.pipeline.last_master = self.cfg.master;
+            self.pipeline.last_bypass = self.cfg.bypass;
+            self.pipeline.last_eq = self.cfg.eq_enabled;
+            if (self.headphones) |params| {
+                self.pipeline.binaural_updates += 1;
+                self.pipeline.last_mode = params.mode;
+            }
             const native_cfg = @import("output_processing.zig").NativeConfig.from(self.cfg);
             self.pipeline.last_mute_mask = native_cfg.mute_mask;
             self.pipeline.last_invert_mask = native_cfg.invert_mask;
@@ -850,6 +858,10 @@ const FakeLivePipeline = struct {
     prepares: usize = 0,
     discards: usize = 0,
     last_master: f64 = 1.0,
+    last_bypass: bool = false,
+    last_eq: bool = false,
+    binaural_updates: usize = 0,
+    last_mode: u32 = 1,
     last_mute_mask: u32 = 0,
     last_invert_mask: u32 = 0,
     conv_enabled: bool = true,
@@ -883,18 +895,71 @@ const FakeLivePipeline = struct {
         self: *FakeLivePipeline,
         cfg: @import("output_processing.zig").Config,
         conv_snapshot: ?*const ConvolutionSnapshot,
+        headphones: ?LiveHeadphones,
     ) !PreparedLiveReload {
         self.prepares += 1;
         if (self.fail_prepare_err) |err| return err;
         return .{
             .pipeline = self,
             .cfg = cfg,
+            .headphones = headphones,
             .has_conv = conv_snapshot != null,
             .conv_enabled = if (conv_snapshot) |snap| snap.enabled else self.conv_enabled,
             .global_file = if (conv_snapshot) |snap| snap.global_file else self.last_global_file,
         };
     }
 };
+
+test "mixed headphone reload preflights settings, pipeline holes, profile and native preparation before any publish" {
+    const labels = [_][]const u8{ "L", "R" };
+    const request =
+        \\{"binaural":{"mode":"crossfeed"},"processing":{
+        \\  "channels":2,"sampleRate":48000,"bypass":true,"master":0.5,"limiter":false,
+        \\  "ceiling":0.99,"releaseMs":50,"lookaheadFrames":0,"trim":[1,1],"delayFrames":[0,0],
+        \\  "eq":{"enabled":true,"preampDb":-3},
+        \\  "convolution":{"enabled":true,"globalFile":"C:/room/new.wav"}}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request, .{});
+    defer parsed.deinit();
+    var p0 = FakeLivePipeline{};
+    var p1 = FakeLivePipeline{ .fail_prepare_err = error.InvalidBinauralConfig };
+    const pipelines = [_]?*FakeLivePipeline{ &p0, &p1 };
+    const sparse = [_]?*FakeLivePipeline{ &p0, null };
+    const absent = [_]?*FakeLivePipeline{null};
+    try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&sparse, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&absent, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .sofaFile = "C:/room/current.sofa" }));
+    const settings = parsed.value.object.getPtr("binaural").?;
+    const saved_settings = settings.*;
+    settings.* = .{ .bool = true };
+    try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    settings.* = saved_settings;
+    const mode = settings.object.getPtr("mode").?;
+    mode.* = .{ .string = "brir" };
+    try std.testing.expectError(error.BinauralBrirRequired, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    mode.* = .{ .string = "crossfeed" };
+    try std.testing.expectEqual(@as(usize, 0), p0.conv_validations);
+
+    try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    try std.testing.expectEqual(@as(usize, 1), p0.discards);
+    try std.testing.expectEqual(@as(usize, 1), p0.conv_validations);
+    for (pipelines) |pipe| {
+        const p = pipe.?;
+        try std.testing.expect(p.dsp_updates == 0 and p.conv_updates == 0 and p.binaural_updates == 0);
+        try std.testing.expect(!p.last_bypass and !p.last_eq and p.last_master == 1 and p.last_mode == 1);
+        try std.testing.expectEqualStrings("C:/room/initial.wav", p.last_global_file.?);
+    }
+    p1.fail_prepare_err = null;
+    const applied = try live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{});
+    try std.testing.expect(applied.bypass and applied.eq_enabled and applied.master == 0.5);
+    for (pipelines) |pipe| {
+        const p = pipe.?;
+        try std.testing.expect(p.dsp_updates == 1 and p.conv_updates == 1 and p.binaural_updates == 1);
+        try std.testing.expect(p.last_bypass and p.last_eq and p.last_master == 0.5 and p.last_mode == 0);
+        try std.testing.expectEqualStrings("C:/room/new.wav", p.last_global_file.?);
+    }
+}
 
 test "live DSP reload rejects missing WAV before publishing master gain" {
     const labels = [_][]const u8{ "L", "R" };
@@ -1475,7 +1540,7 @@ test "live DSP reload failure with bypass and missing WAV leaves pipelines uncha
             }
             return .{ .enabled = conv.enabled, .global_file = conv.globalFile };
         }
-        pub fn prepareLiveReload(self: *Self, dsp: op.Config, snapshot: ?*const ConvolutionSnapshot) !PreparedLiveReload {
+        pub fn prepareLiveReload(self: *Self, dsp: op.Config, snapshot: ?*const ConvolutionSnapshot, _: ?LiveHeadphones) !PreparedLiveReload {
             if (self.fail_prepare) return error.OutputDspUpdate;
             return .{
                 .owner = self,
@@ -1599,4 +1664,173 @@ test "live DSP reload failure with bypass and missing WAV leaves pipelines uncha
     try std.testing.expect(p0.last_bypass and p1.last_bypass);
     try std.testing.expectEqual(@as(usize, 1), p0.test_signal_stops);
     try std.testing.expectEqual(@as(usize, 1), p1.test_signal_stops);
+}
+
+test "binaural fixed and unified render to L/R on ASIO and WASAPI with FIR" {
+    for ([_]Config{ valid(), wasapi() }) |initial| {
+        var cfg = initial;
+        cfg.renderer = "binaural";
+        cfg.mode = null;
+        cfg.sampleRate = 48000;
+        if (cfg.lsacEnabled()) try std.testing.expectError(error.BinauralConflictsWithLsac, cfg.validate());
+        cfg.lsac = null;
+        cfg.outputProcessing = .{ .trim = &.{ 1, 0.75 }, .mute = &.{ false, true }, .delayFrames = &.{ 0, 7 } };
+        cfg.routing = .{ .physicalChannels = &.{ 2, 3 } };
+        try cfg.validate();
+        try std.testing.expectEqualStrings("2.0", cfg.deviceLayout());
+        try std.testing.expectEqualStrings("R", (try cfg.labels())[1]);
+        try std.testing.expectEqual(@as(usize, 2), cfg.channelCount());
+        try std.testing.expect((try cfg.liveDspTarget()).convolution_supported);
+        try std.testing.expectEqual(@as(u32, 7), cfg.processingConfig().delay_frames[1]);
+        if (std.mem.eql(u8, cfg.outputBackend, "asio")) try std.testing.expectEqual(@as(u32, 3), (try cfg.physical())[1]);
+        cfg.sourcePolicy = "unified";
+        cfg.unifiedSlotProfile = .dtsxHtCompact;
+        try cfg.validate();
+        cfg.binaural = .{ .mode = .brir };
+        try std.testing.expectError(error.BinauralBrirRequired, cfg.validate());
+        cfg.binaural = .{ .headRadiusMm = 0 };
+        try std.testing.expectError(error.InvalidBinauralConfig, cfg.validate());
+        cfg.binaural = .{ .mode = .crossfeed };
+        cfg.outputProcessing.?.trim = &.{ 1, 1, 1 };
+        try std.testing.expectError(error.InvalidCalibrationChannelCount, cfg.validate());
+    }
+}
+
+test "headphone profile names are local, role-specific, and safe for the native Windows loader" {
+    var cfg = valid();
+    cfg.renderer = "binaural";
+    cfg.binaural = .{ .mode = .brir, .sofaFile = "D:\\个人耳模\\lpt10.SOFA", .brirFile = "c:/studio//session 3.WaV" };
+    try cfg.validate();
+    const profile = cfg.binaural.?;
+    for ([_][]const u8{
+        "",                  "relative.sofa",        "C:drive.sofa",       "//files/share/ears.sofa",
+        "\\\\?\\C:\\a.sofa", "C:/room/../a.sofa",    "C:/./a.sofa",        "C:/a:secret.sofa",
+        "C:/nul.sofa",       "C:/folder./ears.sofa", "C:/PRN ./ears.sofa", "C:/AUX .sofa",
+        "C:/com1.sofa",      "C:/Lpt³.sofa",        "C:/conin$.sofa",     "C:/a.sofa\x00.wav",
+        "C:/a\n.sofa",       "C:/foo*/a.sofa",       "C:/.sofa",           "C:/room.wav",
+        "C:/a.sofa.bak",     "C:/a.sofa/",           "C:/a.sofa ",         "C:/" ++ ("a" ** 1017) ++ ".sofa",
+    }) |bad| {
+        cfg.binaural.?.sofaFile = bad;
+        try std.testing.expectError(error.InvalidDesktopPlaybackPath, cfg.validate());
+        try std.testing.expectEqualStrings("binaural.sofaFile", cfg.binaural.?.validationIssue(true).?.field);
+    }
+    cfg.binaural = profile;
+    for ([_][]const u8{ "C:/room.sofa", "D:/room.wav.exe", "C:/a/room.wav:ads.wav", "D:/.wav", "C:/space /room.wav" }) |bad| {
+        cfg.binaural.?.brirFile = bad;
+        try std.testing.expectError(error.InvalidDesktopPlaybackPath, cfg.validate());
+        try std.testing.expectEqualStrings("binaural.brirFile", cfg.binaural.?.validationIssue(true).?.field);
+    }
+}
+
+test "headphone defaults apply to partial DSP, preserve explicit ceilings, and isolate L/R EQ and IR maps" {
+    for ([_]Config{ valid(), wasapi() }) |initial| {
+        var cfg = initial;
+        try std.testing.expectEqual(@as(f64, 0.99), cfg.processingConfig().ceiling);
+        cfg.lsac = null;
+        cfg.renderer = "binaural";
+        try std.testing.expectEqual(live_dp.binaural_limiter_ceiling, cfg.processingConfig().ceiling);
+        cfg.outputProcessing = .{
+            .eq = .{ .enabled = true, .channelBands = .{ .R = &.{.{ .gainDb = -1 }} } },
+            .convolution = .{ .enabled = true, .channelFiles = .{ .L = "D:/left.wav", .R = "D:/right.wav" } },
+            .limiter = .{ .releaseMs = 75 },
+        };
+        try cfg.validate();
+        const proc = cfg.processingConfig();
+        try std.testing.expect(proc.limiter and proc.conv_enabled and proc.eq_enabled);
+        try std.testing.expectEqual(@as(u32, 48), proc.lookahead_frames);
+        try std.testing.expectApproxEqAbs(@as(f64, -1), 20 * @log10(proc.ceiling), 1e-12);
+        try std.testing.expectEqual(@as(f64, -1), proc.eq_channel_bands[1][0].gain_db);
+        cfg.outputProcessing.?.limiter.ceiling = 0.99;
+        try std.testing.expectEqual(@as(f64, 0.99), cfg.processingConfig().ceiling);
+        cfg.outputProcessing.?.eq.?.channelBands.?.LFE = &.{};
+        try std.testing.expectError(error.BinauralRequiresStereoDsp, cfg.validate());
+        try std.testing.expectEqualStrings("outputProcessing.eq.channelBands.LFE", cfg.invalidStereoDspField().?);
+        cfg.outputProcessing.?.eq.?.channelBands.?.LFE = null;
+        cfg.outputProcessing.?.convolution.?.channelFiles.?.Rtm = "D:/other.wav";
+        try std.testing.expectError(error.BinauralRequiresStereoDsp, cfg.validate());
+        try std.testing.expectEqualStrings("outputProcessing.convolution.channelFiles.Rtm", cfg.invalidStereoDspField().?);
+    }
+}
+
+test "WASAPI supports matched volume profiles and bounds both live and saved stereo calibration" {
+    const profile = live_dp.Loudness{ .referenceSplDb = 80, .levels = &.{
+        .{ .splDb = 40, .lowDb = 3, .highDb = 1 },
+        .{ .splDb = 80, .lowDb = 0, .highDb = 0 },
+    } };
+    var cfg = wasapi();
+    cfg.outputProcessing = .{ .trim = &.{ 1, 0.5 }, .delayFrames = &.{ 0, 10 }, .mute = &.{ false, true }, .invert = &.{ true, false } };
+    cfg.lsac.?.loudness = profile;
+    try cfg.validate();
+    try std.testing.expectEqual(@as(f64, 80), cfg.loudness().?.referenceSplDb);
+    cfg.outputProcessing.?.invert = &.{ false, true, false };
+    try std.testing.expectError(error.InvalidCalibrationChannelCount, cfg.validate());
+    try std.testing.expectEqualStrings("outputProcessing.invert.0", cfg.invalidCalibrationField().?);
+    cfg.outputProcessing.?.invert = null;
+    cfg.lsac.?.mute = &.{true};
+    try std.testing.expectError(error.InvalidCalibrationChannelCount, cfg.validate());
+    try std.testing.expectEqualStrings("lsac.mute.0", cfg.invalidCalibrationField().?);
+    cfg.lsac = null;
+    cfg.notebookFilterFile = "C:/calibration/legacy.nbf";
+    cfg.outputLayout = "2.0";
+    cfg.outputProcessing.?.loudness = profile;
+    try cfg.validate();
+    cfg.outputLayout = "7.1.4";
+    cfg.notebookFilterFile = null;
+    cfg.renderer = "binaural";
+    cfg.wasapi.?.mode = "exclusive";
+    try cfg.validate();
+    cfg.outputProcessing.?.loudness.?.referenceSplDb = 81;
+    try std.testing.expectError(error.InvalidLoudnessProfile, cfg.validate());
+    cfg.outputProcessing.?.loudness = profile;
+    cfg.outputBackend = "asio";
+    try std.testing.expectError(error.LoudnessRequiresWasapi, cfg.validate());
+}
+
+test "stereo routing is checked even while WASAPI uses fixed device routing" {
+    var cfg = wasapi();
+    cfg.lsac = null;
+    cfg.renderer = "binaural";
+    cfg.channelOrder = "custom";
+    cfg.routing = .{ .sourceChannelIndices = &.{ 1, 0 }, .physicalChannels = &.{ 3, 4 } };
+    try cfg.validate();
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, try cfg.physical());
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, try cfg.sources());
+    cfg.routing.?.physicalChannels = &.{ 1, 2, 3 };
+    try std.testing.expectError(error.InvalidPhysicalChannelCount, cfg.validate());
+    cfg.routing.?.physicalChannels = null;
+    cfg.routing.?.sourceChannelIndices = &.{ 0, 2 };
+    try std.testing.expectError(error.InvalidSourceChannel, cfg.validate());
+    cfg.routing.?.sourceChannelIndices = &.{ 0, 1 };
+    cfg.sourcePolicy = "active";
+    try std.testing.expectError(error.InvalidSourcePolicy, cfg.validate());
+}
+
+test "manual reload rejects invalid boolean types and stereo convolution keys before preparation" {
+    const labels = [_][]const u8{ "L", "R" };
+    var pipe = FakeLivePipeline{};
+    const pipelines = [_]?*FakeLivePipeline{&pipe};
+    const prefix =
+        \\{"processing":{"channels":2,"sampleRate":48000,"ceiling":0.89,"releaseMs":50,"lookaheadFrames":48,"master":1,"trim":[1,1],"delayFrames":[0,0],
+    ;
+    for ([_][]const u8{
+        "\"limiter\":0",
+        "\"bypass\":\"true\"",
+        "\"preserveConvolution\":null",
+        "\"mute\":[true,false,true]",
+        "\"invert\":[true]",
+        "\"eq\":{\"enabled\":1}",
+        "\"convolution\":{\"enabled\":1}",
+        "\"convolution\":{\"globalFile\":true}",
+        "\"convolution\":{\"channelFiles\":[]}",
+        "\"convolution\":{\"channelFiles\":{\"L\":false}}",
+        "\"convolution\":{\"channelFiles\":{\"Other\":\"C:/other.wav\"}}",
+        "\"convolution\":{\"channelFiles\":{\"Ls\":\"C:/other.wav\"}}",
+    }, 0..) |field, i| {
+        const json = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, field, "}}" });
+        defer std.testing.allocator.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(if (i == 11) error.BinauralRequiresStereoDsp else error.InvalidOutputConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    }
+    try std.testing.expect(pipe.prepares == 0 and pipe.dsp_updates == 0 and pipe.conv_validations == 0);
 }

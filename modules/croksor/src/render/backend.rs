@@ -17,7 +17,7 @@ impl Default for StageLaneState {
 }
 
 impl StageLaneState {
-    fn should_reset(
+    pub(super) fn should_reset(
         &mut self,
         block: BlockDiscontinuity,
         block_frames: usize,
@@ -61,6 +61,7 @@ pub(super) enum RoarMode {
 }
 pub(super) enum Backend {
     Roar(RoarMode),
+    Binaural(Box<super::binaural::Stage>),
     Lira(crate::spatial_input::Spatial, Mapping),
     Lsac(
         Box<Backend>,
@@ -73,9 +74,9 @@ pub(super) enum Backend {
 impl Backend {
     pub(super) fn layout(&self) -> OutputLayout {
         let preset = match self {
-            Self::Roar(RoarMode::Olr(e)) => e.layout,
+            Self::Roar(RoarMode::Olr(e)) => e.olr.layout,
             Self::Lira(e, _) => crate::layouts::get(e.layout_code).unwrap(),
-            Self::Lsac(..) => {
+            Self::Binaural(_) | Self::Lsac(..) => {
                 return OutputLayout {
                     id: "2.0",
                     channels: 2,
@@ -107,6 +108,9 @@ impl Backend {
     ) -> Result<Option<&'a [f32]>, String> {
         let channels = self.channels();
         match self {
+            Self::Binaural(b) => {
+                b.process(seq, &[(0, count, data, 0)], object_tap, false, None, out)
+            }
             Self::Roar(RoarMode::Olr(e)) => {
                 let pcm = e.process_tapped(seq, count, data, Some(object_tap))?;
                 for i in 0..out.len() / channels {
@@ -133,13 +137,13 @@ impl Backend {
                         None,
                     )?;
                     if lanes.should_reset(
-                        engine.last_block_discontinuity,
-                        engine.n,
+                        engine.ingest.last_block_discontinuity,
+                        engine.ingest.n,
                         stage.tail_frames(),
                     ) {
                         stage.reset();
                     }
-                    stage.process(&mut engine.output)
+                    stage.process(&mut engine.olr.output)
                 } else {
                     let resync_before = if let Self::Lira(spatial, _) = core.as_ref() {
                         Some(spatial.resync_count())
@@ -171,9 +175,13 @@ impl Backend {
     }
     pub(super) fn object_tap_truncation(&self) -> (u64, u64) {
         match self {
+            Self::Binaural(b) => (
+                b.ingest.object_tap_truncated_records,
+                b.ingest.object_tap_truncated_blocks,
+            ),
             Self::Roar(RoarMode::Olr(engine)) => (
-                engine.object_tap_truncated_records,
-                engine.object_tap_truncated_blocks,
+                engine.ingest.object_tap_truncated_records,
+                engine.ingest.object_tap_truncated_blocks,
             ),
             Self::Lsac(core, ..) => core.object_tap_truncation(),
             _ => (0, 0),
@@ -181,7 +189,10 @@ impl Backend {
     }
     pub(super) fn timing(&self) -> (u64, u64, u64) {
         match self {
-            Self::Roar(RoarMode::Olr(e)) => (e.decode_ns, e.metadata_ns, e.dsp_ns),
+            Self::Binaural(b) => (b.ingest.decode_ns, b.ingest.metadata_ns, b.ingest.dsp_ns),
+            Self::Roar(RoarMode::Olr(e)) => {
+                (e.ingest.decode_ns, e.ingest.metadata_ns, e.ingest.dsp_ns)
+            }
             Self::Lsac(core, ..) => core.timing(),
             _ => (0, 0, 0),
         }
@@ -207,9 +218,10 @@ impl Backend {
             len += 1;
         }
         match self {
+            Self::Binaural(b) => b.process(seq, &sources[..len], tap, true, upmixed_bed, output),
             Self::Roar(RoarMode::Olr(engine)) => {
-                let channels = engine.layout.labels.len();
-                let frames = engine.n;
+                let channels = engine.olr.layout.labels.len();
+                let frames = engine.ingest.n;
                 let pcm =
                     engine.process_sources(seq, &sources[..len], Some(tap), true, upmixed_bed)?;
                 for (frame, dst) in output.chunks_exact_mut(channels).enumerate() {
@@ -225,13 +237,13 @@ impl Backend {
                 };
                 engine.process_sources(seq, &sources[..len], Some(tap), true, upmixed_bed)?;
                 if lanes.should_reset(
-                    engine.last_block_discontinuity,
-                    engine.n,
+                    engine.ingest.last_block_discontinuity,
+                    engine.ingest.n,
                     stage.tail_frames(),
                 ) {
                     stage.reset();
                 }
-                let pcm = stage.process(&mut engine.output);
+                let pcm = stage.process(&mut engine.olr.output);
                 let frames = output.len() / 2;
                 for (frame, dst) in output.chunks_exact_mut(2).enumerate() {
                     dst.copy_from_slice(&[pcm[frame], pcm[frames + frame]]);
@@ -243,6 +255,7 @@ impl Backend {
     }
     pub(super) fn finish(&mut self) -> Result<Vec<f32>, String> {
         match self {
+            Self::Binaural(b) => b.finish(),
             Self::Roar(_) => Ok(Vec::new()),
             Self::Lira(e, _) => e.finish(),
             Self::Lsac(core, stage, _, planar, _) => {
@@ -252,13 +265,8 @@ impl Backend {
     }
     pub(super) fn mapping(self) -> Mapping {
         match self {
-            Self::Roar(RoarMode::Olr(mut e)) => {
-                e.mapping.retires += e.states.iter().filter(|s| s.present).count() as u64;
-                e.mapping.discontinuities =
-                    e.discontinuities.load(std::sync::atomic::Ordering::Relaxed);
-                e.mapping.resync_count = e.resync_count.load(std::sync::atomic::Ordering::Relaxed);
-                e.mapping
-            }
+            Self::Binaural(b) => b.ingest.mapping(),
+            Self::Roar(RoarMode::Olr(e)) => e.ingest.mapping(),
             Self::Lira(e, mut m) => {
                 m.discontinuities = e.discontinuities();
                 m.resync_count = e.resync_count();
