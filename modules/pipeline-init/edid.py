@@ -182,19 +182,30 @@ def patch_audio(data, profile="both"):
     return bytes(result)
 
 
-def verify_binding(endpoint, monitor):
-    from edid_menu import endpoint_binding
+def verify_binding(endpoint, monitor, binding=None):
+    if binding is None:
+        from edid_menu import endpoint_binding
 
-    binding = endpoint_binding(endpoint)
-    if binding["monitor"].lower() != monitor.lower():
+        binding = endpoint_binding(endpoint)
+    else:
+        if (
+            not isinstance(binding, dict)
+            or not isinstance(binding.get("endpoint"), str)
+            or binding["endpoint"].lower() != endpoint.lower()
+        ):
+            raise ValueError("Endpoint/monitor binding mismatch")
+    if (
+        not isinstance(binding.get("monitor"), str)
+        or binding["monitor"].lower() != monitor.lower()
+    ):
         raise ValueError("Endpoint/monitor binding mismatch")
     return binding
 
 
-def plan(endpoint, monitor, output, profile="both"):
+def plan(endpoint, monitor, output, profile="both", binding=None):
     import winreg as w
 
-    binding = verify_binding(endpoint, monitor)
+    binding = verify_binding(endpoint, monitor, binding=binding)
     sub = "\\".join(
         ("SYSTEM", "CurrentControlSet", "Enum", "DISPLAY", monitor, "Device Parameters")
     )
@@ -269,7 +280,7 @@ def plan(endpoint, monitor, output, profile="both"):
     return record
 
 
-def mutate(path, restore=False):
+def mutate(path, restore=False, binding=None):
     import winreg as w
 
     path = Path(path).resolve()
@@ -318,7 +329,7 @@ def mutate(path, restore=False):
             return value
 
         if not restore:
-            binding = verify_binding(r["endpoint"], r["monitor"])
+            binding = verify_binding(r["endpoint"], r["monitor"], binding=binding)
             if isinstance(r.get("binding"), dict) and r["binding"] != binding:
                 raise ValueError("Endpoint/monitor binding changed since plan")
         with w.CreateKeyEx(
