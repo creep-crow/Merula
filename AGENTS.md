@@ -65,7 +65,7 @@ ruff format tools modules
 
 In parallel with the `lint` job, the `cross-platform-tests` job on
 `ubuntu-latest` runs all cross-platform Python and Node suites (plus the
-26 Python test modules in `modules/lsac-capture/tests/` with pinned
+25 Python test modules in `modules/lsac-capture/tests/` with pinned
 `numpy==2.5.4`, skipping only the Windows `WinDLL` mutex ownership test on
 non-Windows):
 
