@@ -7,57 +7,51 @@
 #include <stdexcept>
 
 namespace spatial {
-void ValidateNativeHeader(const NativePacketHeader &h) {
+void ValidateNativeHeader(const NativePacketHeader& h) {
     if (h.magic != 0x3150534e || (h.flags & ~NativeStateCheckpoint) || h.sampleRate != 48000 ||
         h.objects < 1 || h.objects > 160 || h.frames < 1 || h.frames > 4096 ||
-        h.bytes != h.objects * (32 + h.frames * 4 + ((h.flags & NativeStateCheckpoint) ? 32 : 0)) ||
-        !h.captureNs)
-        throw std::runtime_error(
-            "Invalid NSP1 header; only 48 kHz float32 basic objects are supported");
+        h.bytes != h.objects * (32 + h.frames * 4 + ((h.flags&NativeStateCheckpoint)?32:0)) || !h.captureNs)
+        throw std::runtime_error("Invalid NSP1 header; only 48 kHz float32 basic objects are supported");
 }
-NativeSpatialScene::NativeSpatialScene(const SpeakerLayout &layout) : layout_(layout) {}
-std::vector<float> NativeSpatialScene::Render(const NativePacket &p) {
+NativeSpatialScene::NativeSpatialScene(const SpeakerLayout& layout) : layout_(layout) {
+
+}
+std::vector<float> NativeSpatialScene::Render(const NativePacket& p) {
     ValidateNativeHeader(p.header);
     std::vector<float> mix(static_cast<std::size_t>(p.header.frames) * layout_.speakers.size());
     RenderInto(p.header, p.properties, p.planar, p.checkpoint, mix);
     return mix;
 }
-void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
+void NativeSpatialScene::RenderInto(const NativePacketHeader& h,
                                     std::span<const NativeProperty> properties,
                                     std::span<const float> planar,
                                     std::span<const NativeProperty> checkpoint,
                                     std::span<float> output) {
     ValidateNativeHeader(h);
-    if (properties.size() != h.objects ||
-        planar.size() != static_cast<std::size_t>(h.objects) * h.frames ||
+    if (properties.size() != h.objects || planar.size() != static_cast<std::size_t>(h.objects) * h.frames ||
         checkpoint.size() != ((h.flags & NativeStateCheckpoint) ? h.objects : 0) ||
         output.size() != static_cast<std::size_t>(h.frames) * layout_.speakers.size())
         throw std::runtime_error("Native packet dimensions do not match its header");
-    for (const auto &v : properties) {
+    for (const auto& v : properties) {
         if (v.frames != h.frames || !std::isfinite(v.x) || !std::isfinite(v.y) ||
             !std::isfinite(v.z) || !std::isfinite(v.gain) || v.gain < 0)
             throw std::runtime_error("Invalid native object property");
     }
     if (h.flags & NativeStateCheckpoint) {
         for (std::size_t i = 0; i < checkpoint.size(); ++i) {
-            const auto &s = checkpoint[i];
-            const auto &v = properties[i];
-            if (s.candidateId != v.candidateId || s.type != v.type || s.frames != h.frames ||
-                (s.flags & ~6U) || !std::isfinite(s.x) || !std::isfinite(s.y) ||
-                !std::isfinite(s.z) || !std::isfinite(s.gain) || s.gain < 0)
+            const auto& s = checkpoint[i];
+            const auto& v = properties[i];
+            if (s.candidateId != v.candidateId || s.type != v.type || s.frames != h.frames || (s.flags & ~6U) ||
+                !std::isfinite(s.x) || !std::isfinite(s.y) || !std::isfinite(s.z) || !std::isfinite(s.gain) || s.gain < 0)
                 throw std::runtime_error("Invalid native metadata checkpoint");
         }
     }
     if (!streams_.contains(h.stream) && streams_.size() >= 16)
         throw std::runtime_error("Native spatial stream limit (16) exceeded");
-    auto &stream = streams_[h.stream];
-    if (stream.seen &&
-        (stream.sequence == ~std::uint64_t{0} || h.sequence != stream.sequence + 1)) {
-        ++stats_.gaps;
-        stats_.retires += stream.slotCount;
-        stream.slotCount = 0;
-        if (stream.renderer)
-            stream.renderer->Reset();
+    auto& stream = streams_[h.stream];
+    if (stream.seen && (stream.sequence == ~std::uint64_t{0} || h.sequence != stream.sequence + 1)) {
+        ++stats_.gaps; stats_.retires += stream.slotCount; stream.slotCount = 0;
+        if (stream.renderer) stream.renderer->Reset();
     }
     if (!stream.renderer) {
         stream.renderer = std::make_unique<MetadataRenderer>(layout_, 48000, 160);
@@ -66,13 +60,12 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
     }
     stream.events.clear();
     stream.ends.clear();
-    stream.seen = true;
-    stream.sequence = h.sequence;
+    stream.seen = true; stream.sequence = h.sequence;
     const auto supported = [](std::uint32_t type) {
         return type != 0 && (type & (type - 1)) == 0 && type <= 524288U;
     };
     constexpr std::uint64_t transient = 1ULL << 63;
-    const auto identity = [](const NativeProperty &v) {
+    const auto identity = [](const NativeProperty& v) {
         return (static_cast<std::uint64_t>(v.type) << 32) | v.candidateId;
     };
     std::array<bool, 160> isSupported{};
@@ -81,7 +74,7 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
     std::array<std::uint32_t, 160> sortedRawIds{};
     std::size_t supCount = 0;
     for (std::size_t i = 0; i < properties.size(); ++i) {
-        const auto &v = properties[i];
+        const auto& v = properties[i];
         if (supported(v.type)) {
             isSupported[i] = true;
             const auto id = identity(v);
@@ -95,10 +88,7 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
     std::sort(sortedRawIds.begin(), sortedRawIds.begin() + supCount);
     bool collision = false;
     for (std::size_t i = 1; i < supCount; ++i) {
-        if (sortedRawIds[i] == sortedRawIds[i - 1]) {
-            collision = true;
-            break;
-        }
+        if (sortedRawIds[i] == sortedRawIds[i - 1]) { collision = true; break; }
     }
     stats_.identityCollisionPackets += collision;
     const auto isDuplicateId = [&](std::uint64_t key) {
@@ -108,18 +98,16 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
     };
     const auto validateSliceFinite = [&](std::span<const float> slice) {
         for (float sample : slice) {
-            if (!std::isfinite(sample))
-                throw std::runtime_error("Nonfinite native object PCM");
+            if (!std::isfinite(sample)) throw std::runtime_error("Nonfinite native object PCM");
         }
     };
-    std::array<std::pair<std::uint64_t, const NativeProperty *>, 160> present{};
+    std::array<std::pair<std::uint64_t, const NativeProperty*>, 160> present{};
     std::size_t presentCount = 0;
     std::array<std::uint64_t, 160> keys{};
     std::array<bool, 160> accepted{};
     for (std::size_t i = 0; i < properties.size(); ++i) {
-        if (!isSupported[i])
-            continue;
-        const auto &v = properties[i];
+        if (!isSupported[i]) continue;
+        const auto& v = properties[i];
         auto key = identities[i];
         if (isDuplicateId(key)) {
             ++stats_.ambiguousObjects;
@@ -128,46 +116,37 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
             // not use a threshold, a stale gain, or a guessed slot association.
             const auto slice = planar.subspan(i * h.frames, h.frames);
             if (std::all_of(slice.begin(), slice.end(), [](float x) { return x == 0.f; })) {
-                ++stats_.silentCollisionBlocks;
-                continue;
+                ++stats_.silentCollisionBlocks; continue;
             }
             // Preserve independently specified audible objects as isolated
             // one-packet lifetimes. Never merge PCM or inherit a sibling's
             // deltas. This cannot reconstruct cross-block position smoothing.
-            const bool complete =
-                (v.flags & 1U) || ((v.flags & 2U) && (v.type != 1 || (v.flags & 4U)));
+            const bool complete = (v.flags & 1U) || ((v.flags & 2U) && (v.type != 1 || (v.flags & 4U)));
             if (!complete) {
                 validateSliceFinite(slice);
-                ++stats_.ambiguousStateBlocks;
-                ++stats_.unknownStateBlocks;
-                continue;
+                ++stats_.ambiguousStateBlocks; ++stats_.unknownStateBlocks; continue;
             }
-            key = transient | i;
-            ++stats_.collisionSnapshotBlocks;
+            key = transient | i; ++stats_.collisionSnapshotBlocks;
         }
-        keys[i] = key;
-        accepted[i] = true;
+        keys[i] = key; accepted[i] = true;
         present[presentCount++] = {key, &v};
     }
     std::sort(present.begin(), present.begin() + presentCount,
-              [](const auto &a, const auto &b) { return a.first < b.first; });
+              [](const auto& a, const auto& b) { return a.first < b.first; });
     std::array<bool, 160> used{};
     std::size_t writeIdx = 0;
     const auto presentEnd = present.begin() + presentCount;
     for (std::size_t idx = 0; idx < stream.slotCount; ++idx) {
-        const auto &entry = stream.slots[idx];
-        const auto current =
-            std::lower_bound(present.begin(), presentEnd, entry.key,
-                             [](const auto &p, std::uint64_t k) { return p.first < k; });
+        const auto& entry = stream.slots[idx];
+        const auto current = std::lower_bound(present.begin(), presentEnd, entry.key,
+            [](const auto& p, std::uint64_t k) { return p.first < k; });
         const bool found = (current != presentEnd && current->first == entry.key);
-        if ((entry.key & transient) || !found || current->second->type != entry.slot.type ||
-            (current->second->flags & 1U)) {
+        if ((entry.key & transient) || !found || current->second->type != entry.slot.type || (current->second->flags & 1U)) {
             stream.events.push_back({0, entry.slot.lane, MetadataEnd});
             ++stats_.retires;
         } else {
             used[entry.slot.lane] = true;
-            if (writeIdx != idx)
-                stream.slots[writeIdx] = entry;
+            if (writeIdx != idx) stream.slots[writeIdx] = entry;
             ++writeIdx;
         }
     }
@@ -178,22 +157,17 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
     std::array<bool, 160> activeNonzero{};
     std::size_t activeCount = 0;
     for (std::size_t i = 0; i < properties.size(); ++i) {
-        const auto &v = properties[i];
+        const auto& v = properties[i];
         const auto slice = planar.subspan(i * h.frames, h.frames);
-        if (!isSupported[i]) {
-            validateSliceFinite(slice);
-            ++stats_.unknownTypes;
-            continue;
-        }
-        if (!accepted[i])
-            continue;
+        if (!isSupported[i]) { validateSliceFinite(slice); ++stats_.unknownTypes; continue; }
+        if (!accepted[i]) continue;
         const auto key = keys[i];
         const auto slotBegin = stream.slots.begin();
         const auto slotEnd = slotBegin + stream.slotCount;
-        const auto pos = std::lower_bound(
-            slotBegin, slotEnd, key, [](const SlotEntry &e, std::uint64_t k) { return e.key < k; });
+        const auto pos = std::lower_bound(slotBegin, slotEnd, key,
+            [](const SlotEntry& e, std::uint64_t k) { return e.key < k; });
         const bool created = (pos == slotEnd || pos->key != key);
-        Slot *slotPtr = nullptr;
+        Slot* slotPtr = nullptr;
         if (created) {
             const auto free = std::find(used.begin(), used.end(), false);
             if (free == used.end() || stream.slotCount >= 160)
@@ -204,61 +178,37 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
             ++stream.slotCount;
             stream.slots[insertIdx] = {key, Slot{}};
             slotPtr = &stream.slots[insertIdx].slot;
-            slotPtr->candidateId = v.candidateId;
-            slotPtr->type = v.type;
-            ++stats_.creates;
-            slotPtr->lane = static_cast<unsigned>(free - used.begin());
-            used[slotPtr->lane] = true;
+            slotPtr->candidateId = v.candidateId; slotPtr->type = v.type; ++stats_.creates;
+            slotPtr->lane = static_cast<unsigned>(free - used.begin()); used[slotPtr->lane] = true;
             // Only a witnessed creation permits public API defaults. Joining
             // an existing life or recovering a packet gap remains unknown.
-            if (v.flags & 1U) {
-                slotPtr->gain = 1;
-                slotPtr->gainKnown = true;
-                slotPtr->positionKnown = true;
-            }
+            if (v.flags & 1U) { slotPtr->gain = 1; slotPtr->gainKnown = true; slotPtr->positionKnown = true; }
             // A dropped packet may have held the only gain/position update or
             // a complete new lifetime. Seed solely from the capture-side
             // checkpoint; continuous lifetimes still use original deltas.
             if (!checkpoint.empty() && !(key & transient)) {
-                const auto &cp = checkpoint[i];
-                if (cp.flags & 2U) {
-                    slotPtr->gain = cp.gain;
-                    slotPtr->gainKnown = true;
-                }
-                if (cp.flags & 4U) {
-                    slotPtr->x = cp.x;
-                    slotPtr->y = cp.y;
-                    slotPtr->z = cp.z;
-                    slotPtr->positionKnown = true;
-                }
+                const auto& cp = checkpoint[i];
+                if (cp.flags & 2U) { slotPtr->gain = cp.gain; slotPtr->gainKnown = true; }
+                if (cp.flags & 4U) { slotPtr->x = cp.x; slotPtr->y = cp.y; slotPtr->z = cp.z; slotPtr->positionKnown = true; }
                 ++stats_.checkpointRestores;
             }
         } else {
             slotPtr = &pos->slot;
         }
-        auto &s = *slotPtr;
-        if (v.flags & ~15U)
-            ++stats_.unknownFlagBlocks;
+        auto& s = *slotPtr;
+        if (v.flags & ~15U) ++stats_.unknownFlagBlocks;
         if ((v.flags & 8U) || (key & transient)) {
             stream.ends.push_back({h.frames, s.lane, MetadataEnd});
             ended[endedCount++] = key;
         }
-        if (v.flags & 2) {
-            s.gain = v.gain;
-            s.gainKnown = true;
-            ++stats_.updates;
-        }
+        if (v.flags & 2) { s.gain = v.gain; s.gainKnown = true; ++stats_.updates; }
         if (v.type == 1 && (v.flags & 4)) {
-            s.x = v.x;
-            s.y = v.y;
-            s.z = v.z;
-            s.positionKnown = true;
+            s.x = v.x; s.y = v.y; s.z = v.z; s.positionKnown = true;
             ++stats_.updates;
         }
         if (!s.gainKnown || (v.type == 1 && !s.positionKnown)) {
             validateSliceFinite(slice);
-            ++stats_.unknownStateBlocks;
-            continue;
+            ++stats_.unknownStateBlocks; continue;
         }
         // Wwise reuses persistent native pool slots: an unused slot can carry
         // an explicit zero-position/zero-gain sentinel before another voice
@@ -267,38 +217,23 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
         // the sentinel and contaminates the next audible voice. Exact silence
         // is required; ordinary silent PCM, muted motion at a real position,
         // omitted delta fields and unknown state are not pool sentinels.
-        const bool parked =
-            v.type == 1 && s.gain == 0.f && s.x == 0.f && s.y == 0.f && s.z == 0.f &&
+        const bool parked = v.type == 1 && s.gain == 0.f && s.x == 0.f && s.y == 0.f && s.z == 0.f &&
             std::all_of(slice.begin(), slice.end(), [](float sample) { return sample == 0.f; });
         if (parked) {
-            if (s.renderStarted)
-                stream.events.push_back({0, s.lane, MetadataEnd});
-            s.renderStarted = false;
-            s.parked = true;
-            ++stats_.parkedObjectBlocks;
+            if (s.renderStarted) stream.events.push_back({0, s.lane, MetadataEnd});
+            s.renderStarted = false; s.parked = true; ++stats_.parkedObjectBlocks;
             continue;
         }
-        if (s.parked) {
-            s.parked = false;
-            ++stats_.parkedObjectRestarts;
-        }
+        if (s.parked) { s.parked = false; ++stats_.parkedObjectRestarts; }
         {
-            constexpr std::uint32_t bedTypes[]{2, 4, 8,   16,   128, 256, 32,   64,
-                                               0, 0, 512, 1024, 0,   0,   2048, 4096};
+            constexpr std::uint32_t bedTypes[]{2,4,8,16,128,256,32,64,0,0,512,1024,0,0,2048,4096};
             int bed = -1;
-            for (int c = 0; c < 16; ++c)
-                if (bedTypes[c] == v.type)
-                    bed = c;
-            if (v.type == 8192 || v.type == 262144)
-                bed = 0;
-            if (v.type == 16384 || v.type == 524288)
-                bed = 1;
-            if (v.type == 32768)
-                bed = 4;
-            if (v.type == 65536)
-                bed = 5;
-            const unsigned flags = MetadataGain | MetadataPosition | MetadataBed |
-                                   (s.renderStarted ? 0U : MetadataBegin);
+            for (int c = 0; c < 16; ++c) if (bedTypes[c] == v.type) bed = c;
+            if (v.type == 8192 || v.type == 262144) bed = 0;
+            if (v.type == 16384 || v.type == 524288) bed = 1;
+            if (v.type == 32768) bed = 4;
+            if (v.type == 65536) bed = 5;
+            const unsigned flags = MetadataGain | MetadataPosition | MetadataBed | (s.renderStarted ? 0U : MetadataBegin);
             // Native coordinates are metres, X right/Y up/Z rear. Project
             // unsupported negative height onto the floor, then scale all
             // supported axes together for positions outside the unit room.
@@ -308,14 +243,13 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
             // this adapter does not add distance attenuation.
             const float height = std::max(s.y, 0.f);
             const float extent = std::max({1.f, std::abs(s.x), height, std::abs(s.z)});
-            stream.events.push_back({0, s.lane, flags, bed, s.x / extent,
-                                     v.type == 131072 ? -1.f : -s.z / extent, height / extent,
-                                     s.gain, h.frames});
+            stream.events.push_back({0, s.lane, flags, bed,
+                s.x / extent, v.type == 131072 ? -1.f : -s.z / extent,
+                height / extent, s.gain, h.frames});
             s.renderStarted = true;
         }
         activeNonzero[activeCount] = false;
-        activeLanes[activeCount] = {s.lane, slice,
-                                    v.type == 1 ? &activeNonzero[activeCount] : nullptr};
+        activeLanes[activeCount] = {s.lane, slice, v.type == 1 ? &activeNonzero[activeCount] : nullptr};
         ++activeCount;
     }
     // EOS applies after the complete captured block. Windows has already
@@ -325,15 +259,14 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
         std::span<const MetadataRenderer::PlanarLaneInput>(activeLanes.data(), activeCount),
         h.frames, stream.events, output);
     for (std::size_t ai = 0; ai < activeCount; ++ai) {
-        if (activeNonzero[ai])
-            ++stats_.nonzeroDynamicBlocks;
+        if (activeNonzero[ai]) ++stats_.nonzeroDynamicBlocks;
     }
     for (std::size_t ei = 0; ei < endedCount; ++ei) {
         const auto id = ended[ei];
         const auto slotBegin = stream.slots.begin();
         const auto slotEnd = slotBegin + stream.slotCount;
-        const auto pos = std::lower_bound(
-            slotBegin, slotEnd, id, [](const SlotEntry &e, std::uint64_t k) { return e.key < k; });
+        const auto pos = std::lower_bound(slotBegin, slotEnd, id,
+            [](const SlotEntry& e, std::uint64_t k) { return e.key < k; });
         if (pos != slotEnd && pos->key == id) {
             const std::size_t eraseIdx = static_cast<std::size_t>(pos - slotBegin);
             for (std::size_t moveIdx = eraseIdx + 1; moveIdx < stream.slotCount; ++moveIdx)
@@ -343,32 +276,27 @@ void NativeSpatialScene::RenderInto(const NativePacketHeader &h,
         ++stats_.retires;
     }
     for (float sample : output) {
-        if (!std::isfinite(sample))
-            throw std::runtime_error("Native spatial mix overflow");
-        if (std::abs(sample) > 1)
-            ++stats_.clippedSamples; // Headroom warning, no pre-gain hard clipping.
+        if (!std::isfinite(sample)) throw std::runtime_error("Native spatial mix overflow");
+        if (std::abs(sample) > 1) ++stats_.clippedSamples; // Headroom warning, no pre-gain hard clipping.
     }
-    ++stats_.packets;
-    stats_.frames += h.frames;
+    ++stats_.packets; stats_.frames += h.frames;
 }
 std::vector<float> NativeSpatialScene::FlushStream(std::uint64_t id) {
-    auto it = streams_.find(id);
-    if (it == streams_.end() || !it->second.renderer)
-        return {};
-    auto &renderer = *it->second.renderer;
-    std::vector<float> result(renderer.Period() * layout_.speakers.size());
-    result.resize(renderer.Flush(result) * layout_.speakers.size());
+    auto it=streams_.find(id);
+    if (it==streams_.end() || !it->second.renderer) return {};
+    auto& renderer=*it->second.renderer;
+    std::vector<float> result(renderer.Period()*layout_.speakers.size());
+    result.resize(renderer.Flush(result)*layout_.speakers.size());
     return result;
 }
 std::vector<float> NativeSpatialScene::BreakRendering(std::uint64_t id) {
-    auto tail = FlushStream(id);
-    if (auto it = streams_.find(id); it != streams_.end()) {
+    auto tail=FlushStream(id);
+    if(auto it=streams_.find(id);it!=streams_.end()) {
         // The sample clock paused, not the object lifetime. Keep witnessed
         // gain/position deltas, but finish the old lookahead before the gap.
         it->second.renderer.reset();
-        for (std::size_t idx = 0; idx < it->second.slotCount; ++idx)
-            it->second.slots[idx].slot.renderStarted = false;
+        for(std::size_t idx=0;idx<it->second.slotCount;++idx)it->second.slots[idx].slot.renderStarted=false;
     }
     return tail;
 }
-} // namespace spatial
+}

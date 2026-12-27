@@ -13,7 +13,7 @@ struct PcmSourceKey {
     uint64_t base = 0, mapping = 0, control = 0, processStarted = 0;
     uint32_t pid = 0, start = 0, capacity = 0, align = 0, channels = 0, mask = 0, sampleRate = 0;
     std::array<uint64_t, 2> streamId{};
-    bool operator==(const PcmSourceKey &) const = default;
+    bool operator==(const PcmSourceKey&) const = default;
 };
 
 struct PcmSourceBinding {
@@ -27,7 +27,7 @@ struct PcmSourcePool {
     uint64_t admissions = 0, retirements = 0, capacityMisses = 0;
 
     void expire(uint64_t now) {
-        for (auto &slot : slots) {
+        for (auto& slot : slots) {
             if (slot.active && now >= slot.lastProgress &&
                 now - slot.lastProgress >= PCM_SOURCE_IDLE_NS) {
                 slot.active = false;
@@ -36,10 +36,9 @@ struct PcmSourcePool {
         }
     }
 
-    int find(const PcmSourceKey &key) const {
+    int find(const PcmSourceKey& key) const {
         for (uint32_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].active && slots[i].key == key)
-                return static_cast<int>(i);
+            if (slots[i].active && slots[i].key == key) return static_cast<int>(i);
         }
         return -1;
     }
@@ -52,11 +51,10 @@ struct PcmSourcePool {
         return -1;
     }
 
-    bool bind(uint32_t index, const PcmSourceKey &key, uint64_t now) {
+    bool bind(uint32_t index, const PcmSourceKey& key, uint64_t now) {
         if (index >= slots.size() || slots[index].active ||
-            slots[index].lease == std::numeric_limits<uint64_t>::max())
-            return false;
-        auto &slot = slots[index];
+            slots[index].lease == std::numeric_limits<uint64_t>::max()) return false;
+        auto& slot = slots[index];
         slot.key = key;
         ++slot.lease;
         slot.lastProgress = now;
@@ -66,7 +64,7 @@ struct PcmSourcePool {
     }
 
     void retire(uint32_t index, uint64_t lease) {
-        auto &slot = slots[index];
+        auto& slot = slots[index];
         if (slot.active && slot.lease == lease) {
             slot.active = false;
             ++retirements;

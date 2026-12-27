@@ -45,21 +45,20 @@ static void populate_endpoint(SyntheticEndpoint *ep, void *image_base, int32_t b
     memset(ep, 0, sizeof(*ep));
     uint8_t *b = ep->storage + block_offset;
     *(uintptr_t *)b = (uintptr_t)image_base + 0x1000;
-    b[8] = 1;                  /* flag */
+    b[8] = 1;  /* flag */
     *(uint32_t *)(b + 12) = 1; /* count = 1 object */
     *(uint32_t *)(b + 16) = 0; /* buffer index = 0 */
     *(uint8_t **)(b + 24) = ep->desc;
 
-    *(uint32_t *)(ep->desc + 0) = 32;      /* prop size */
-    *(uint32_t *)(ep->desc + 4) = 480 * 4; /* stride = 480 frames * 4 bytes */
+    *(uint32_t *)(ep->desc + 0) = 32;        /* prop size */
+    *(uint32_t *)(ep->desc + 4) = 480 * 4;   /* stride = 480 frames * 4 bytes */
     *(uint8_t **)(ep->desc + 16) = ep->props;
     *(uint8_t **)(ep->desc + 32) = (uint8_t *)ep->pcm;
 
     *(uint32_t *)(ep->props + 0) = 1;   /* identity */
     *(uint32_t *)(ep->props + 4) = 480; /* 480 frames (10 ms @ 48 kHz) */
     *(uint32_t *)(ep->props + 8) = 2;   /* FL bed */
-    for (int i = 0; i < 480; i++)
-        ep->pcm[i] = 0.25f;
+    for (int i = 0; i < 480; i++) ep->pcm[i] = 0.25f;
 }
 
 #define MAX_TRACKED_DROPS 10u
@@ -86,13 +85,11 @@ typedef struct {
 
 static int parse_header_u64(const char *header, uint32_t nh, const char *key, uint64_t *out) {
     const uint32_t key_len = (uint32_t)strlen(key);
-    if (!header || !out || nh <= key_len)
-        return 0;
+    if (!header || !out || nh <= key_len) return 0;
     for (uint32_t i = 0; i + key_len < nh; i++) {
         if (memcmp(header + i, key, key_len) == 0) {
             uint32_t pos = i + key_len;
-            if (pos >= nh || header[pos] < '0' || header[pos] > '9')
-                return 0;
+            if (pos >= nh || header[pos] < '0' || header[pos] > '9') return 0;
             uint64_t val = 0;
             while (pos < nh && header[pos] >= '0' && header[pos] <= '9') {
                 val = val * 10ULL + (uint64_t)(header[pos] - '0');
@@ -116,8 +113,7 @@ static void wait_at_least_ms(const LARGE_INTEGER *hz, uint32_t ms) {
     Sleep(ms);
     for (;;) {
         QueryPerformanceCounter(&now);
-        if ((uint64_t)(now.QuadPart - start.QuadPart) >= target_ticks)
-            break;
+        if ((uint64_t)(now.QuadPart - start.QuadPart) >= target_ticks) break;
         SwitchToThread();
     }
 }
@@ -126,8 +122,7 @@ static void enqueue_packet_wait_slot(Capture *c, void *storage) {
     for (int i = 0; i < 5000; i++) {
         uint32_t w = (uint32_t)acquire(&c->write_seq);
         uint32_t r = (uint32_t)acquire(&c->read_seq);
-        if (w - r < CAP)
-            break;
+        if (w - r < CAP) break;
         Sleep(1);
     }
     nsp_capture_packet(c, storage);
@@ -135,8 +130,7 @@ static void enqueue_packet_wait_slot(Capture *c, void *storage) {
 
 static void wait_for_drain(Capture *c, uint32_t expected_read_seq) {
     for (int i = 0; i < 5000; i++) {
-        if ((uint32_t)acquire(&c->read_seq) >= expected_read_seq)
-            return;
+        if ((uint32_t)acquire(&c->read_seq) >= expected_read_seq) return;
         Sleep(1);
     }
 }
@@ -179,8 +173,7 @@ static int stub_send(void *ctx, const char *header, uint32_t nh, const void *dat
             return -2;
         }
     } else if (link->mode == STUB_MODE_FATAL_ON_SECOND_CALL) {
-        if (n == 2)
-            return -1;
+        if (n == 2) return -1;
     }
     InterlockedIncrement(&link->delivered);
     return 0;
@@ -203,8 +196,7 @@ static void test_backpressure_burst_normal_retry_recovery(void) {
     link.first_call_gate = start_gate;
     QueryPerformanceFrequency(&link.qpc_hz);
 
-    Capture *c =
-        nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
     /* Fill CAP slots while the worker is held on ordinal 0's initial send so
@@ -239,8 +231,7 @@ static void test_backpressure_burst_normal_retry_recovery(void) {
             max_attempts = link.tracked_drop_attempts[i];
         }
     }
-    /* At least the queue-full burst packets must complete all 3 extra retries (4 total attempts).
-     */
+    /* At least the queue-full burst packets must complete all 3 extra retries (4 total attempts). */
     assert(max_attempts == 4);
     nsp_capture_destroy(c);
 }
@@ -259,12 +250,10 @@ static void test_backpressure_burst_early_deadline_recovery(void) {
     link.delay_retry_ms = 5; /* Exceeds the 4 ms retry deadline on the first retry. */
     QueryPerformanceFrequency(&link.qpc_hz);
 
-    Capture *c =
-        nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
-    /* Send 10 packets that hit -2 backpressure and early 4 ms cutoff, then 10 post-burst packets.
-     */
+    /* Send 10 packets that hit -2 backpressure and early 4 ms cutoff, then 10 post-burst packets. */
     for (int i = 0; i < 20; i++) {
         enqueue_packet_wait_slot(c, ep.storage);
     }
@@ -315,8 +304,7 @@ static void test_concurrent_callbacks_and_vtable_reprobe(void) {
     StubLink link;
     memset(&link, 0, sizeof(link));
     link.mode = STUB_MODE_NORMAL;
-    Capture *c =
-        nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
     /* Two concurrent producer threads firing into nsp_capture_packet. */
@@ -358,8 +346,7 @@ static void test_fatal_send_error_terminates_drain(void) {
     StubLink link;
     memset(&link, 0, sizeof(link));
     link.mode = STUB_MODE_FATAL_ON_SECOND_CALL;
-    Capture *c =
-        nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
     for (int i = 0; i < 4; i++) {
@@ -379,8 +366,7 @@ typedef struct {
     uint32_t seq_count;
 } SequenceLink;
 
-static int sequence_send(void *ctx, const char *header, uint32_t nh, const void *data,
-                         uint32_t nd) {
+static int sequence_send(void *ctx, const char *header, uint32_t nh, const void *data, uint32_t nd) {
     (void)data;
     (void)nd;
     SequenceLink *link = (SequenceLink *)ctx;
@@ -410,8 +396,7 @@ static void test_ring_overflow_and_budget_rejection_advance_sequence(void) {
     memset(&link, 0, sizeof(link));
     link.first_call_gate = gate;
 
-    Capture *c =
-        nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
     for (int i = 0; i < CAP; i++) {
         nsp_capture_packet(c, ep.storage);
@@ -431,8 +416,7 @@ static void test_ring_overflow_and_budget_rejection_advance_sequence(void) {
     assert(link.seq_count == CAP + 1);
     uint32_t gaps = 0;
     for (uint32_t i = 1; i < link.seq_count; i++) {
-        if (link.sequences[i] != link.sequences[i - 1] + 1)
-            gaps++;
+        if (link.sequences[i] != link.sequences[i - 1] + 1) gaps++;
     }
     assert(link.sequences[CAP - 1] == CAP - 1);
     assert(link.sequences[CAP] == CAP + 5);
@@ -472,8 +456,7 @@ static void test_invalid_descriptors_do_not_consume_source_slots(void) {
 
     SequenceLink link;
     memset(&link, 0, sizeof(link));
-    Capture *c =
-        nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
     for (uint32_t i = 0; i < SOURCE_LIMIT; i++) {

@@ -26,12 +26,11 @@ struct OwnedQueue {
 
     void write_object_and_stat(uint32_t sampleRate, uint32_t channels, uint32_t mask,
                                uint16_t formatTag, uint16_t bits = 32,
-                               uint32_t sub = WAVE_FORMAT_IEEE_FLOAT, uint32_t customCapacity = 0,
-                               uint64_t customMapping = 0, PcmStreamId streamId = {}) {
-        const uint32_t cap =
-            customCapacity ? customCapacity : static_cast<uint32_t>(sizeof(samples));
-        const uint64_t mapAddr =
-            customMapping ? customMapping : reinterpret_cast<uintptr_t>(samples.data());
+                               uint32_t sub = WAVE_FORMAT_IEEE_FLOAT,
+                               uint32_t customCapacity = 0, uint64_t customMapping = 0,
+                               PcmStreamId streamId = {}) {
+        const uint32_t cap = customCapacity ? customCapacity : static_cast<uint32_t>(sizeof(samples));
+        const uint64_t mapAddr = customMapping ? customMapping : reinterpret_cast<uintptr_t>(samples.data());
         const uint32_t align = channels * 4;
         const bool isAppx = (streamId != PcmStreamId{});
         const DWORD pidField = isAppx ? 0u : static_cast<DWORD>(GetCurrentProcessId());
@@ -71,12 +70,12 @@ struct OwnedQueue {
         memcpy(stat.data() + 0xb4, fmt, sizeof(fmt));
     }
 
-    void configure_format(uint32_t sampleRate, uint32_t channels, uint32_t mask, uint16_t formatTag,
-                          uint16_t bits = 32, uint32_t sub = WAVE_FORMAT_IEEE_FLOAT,
+    void configure_format(uint32_t sampleRate, uint32_t channels, uint32_t mask,
+                          uint16_t formatTag, uint16_t bits = 32,
+                          uint32_t sub = WAVE_FORMAT_IEEE_FLOAT,
                           uint32_t customCapacity = 0, uint64_t customMapping = 0,
                           PcmStreamId streamId = {}) {
-        write_object_and_stat(sampleRate, channels, mask, formatTag, bits, sub, customCapacity,
-                              customMapping, streamId);
+        write_object_and_stat(sampleRate, channels, mask, formatTag, bits, sub, customCapacity, customMapping, streamId);
         info.mapping = customMapping ? customMapping : reinterpret_cast<uintptr_t>(samples.data());
         info.capacity = customCapacity ? customCapacity : static_cast<uint32_t>(sizeof(samples));
         info.channels = channels;
@@ -125,11 +124,10 @@ static void test_session_notification_com() {
         int count = 3;
         uint32_t getCountCalls = 0;
 
-        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
-            if (!ppv)
-                return E_POINTER;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
             if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionEnumerator)) {
-                *ppv = static_cast<IAudioSessionEnumerator *>(this);
+                *ppv = static_cast<IAudioSessionEnumerator*>(this);
                 AddRef();
                 return S_OK;
             }
@@ -138,17 +136,14 @@ static void test_session_notification_com() {
         }
         ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++refs); }
         ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--refs); }
-        HRESULT STDMETHODCALLTYPE GetCount(int *sessionCount) override {
+        HRESULT STDMETHODCALLTYPE GetCount(int* sessionCount) override {
             ++getCountCalls;
-            if (FAILED(getCountHr))
-                return getCountHr;
-            if (sessionCount)
-                *sessionCount = count;
+            if (FAILED(getCountHr)) return getCountHr;
+            if (sessionCount) *sessionCount = count;
             return S_OK;
         }
-        HRESULT STDMETHODCALLTYPE GetSession(int, IAudioSessionControl **session) override {
-            if (session)
-                *session = nullptr;
+        HRESULT STDMETHODCALLTYPE GetSession(int, IAudioSessionControl** session) override {
+            if (session) *session = nullptr;
             return E_NOTIMPL;
         }
     };
@@ -157,16 +152,15 @@ static void test_session_notification_com() {
         HRESULT registerHr = S_OK;
         HRESULT getEnumeratorHr = S_OK;
         FakeAudioSessionEnumerator enumerator{};
-        IAudioSessionNotification *registered = nullptr;
+        IAudioSessionNotification* registered = nullptr;
         uint32_t registerCalls = 0;
         uint32_t unregisterCalls = 0;
 
-        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
-            if (!ppv)
-                return E_POINTER;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
             if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioSessionManager) ||
                 riid == __uuidof(IAudioSessionManager2)) {
-                *ppv = static_cast<IAudioSessionManager2 *>(this);
+                *ppv = static_cast<IAudioSessionManager2*>(this);
                 return S_OK;
             }
             *ppv = nullptr;
@@ -174,41 +168,31 @@ static void test_session_notification_com() {
         }
         ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
         ULONG STDMETHODCALLTYPE Release() override { return 1; }
-        HRESULT STDMETHODCALLTYPE GetAudioSessionControl(LPCGUID, DWORD,
-                                                         IAudioSessionControl **out) override {
-            if (out)
-                *out = nullptr;
+        HRESULT STDMETHODCALLTYPE GetAudioSessionControl(LPCGUID, DWORD, IAudioSessionControl** out) override {
+            if (out) *out = nullptr;
             return E_NOTIMPL;
         }
-        HRESULT STDMETHODCALLTYPE GetSimpleAudioVolume(LPCGUID, DWORD,
-                                                       ISimpleAudioVolume **out) override {
-            if (out)
-                *out = nullptr;
+        HRESULT STDMETHODCALLTYPE GetSimpleAudioVolume(LPCGUID, DWORD, ISimpleAudioVolume** out) override {
+            if (out) *out = nullptr;
             return E_NOTIMPL;
         }
-        HRESULT STDMETHODCALLTYPE GetSessionEnumerator(IAudioSessionEnumerator **out) override {
+        HRESULT STDMETHODCALLTYPE GetSessionEnumerator(IAudioSessionEnumerator** out) override {
             if (FAILED(getEnumeratorHr)) {
-                if (out)
-                    *out = nullptr;
+                if (out) *out = nullptr;
                 return getEnumeratorHr;
             }
             enumerator.AddRef();
-            if (out)
-                *out = &enumerator;
+            if (out) *out = &enumerator;
             return S_OK;
         }
-        HRESULT STDMETHODCALLTYPE
-        RegisterSessionNotification(IAudioSessionNotification *n) override {
+        HRESULT STDMETHODCALLTYPE RegisterSessionNotification(IAudioSessionNotification* n) override {
             ++registerCalls;
-            if (FAILED(registerHr))
-                return registerHr;
+            if (FAILED(registerHr)) return registerHr;
             registered = n;
-            if (registered)
-                registered->AddRef();
+            if (registered) registered->AddRef();
             return S_OK;
         }
-        HRESULT STDMETHODCALLTYPE
-        UnregisterSessionNotification(IAudioSessionNotification *n) override {
+        HRESULT STDMETHODCALLTYPE UnregisterSessionNotification(IAudioSessionNotification* n) override {
             ++unregisterCalls;
             if (registered == n && registered) {
                 registered->Release();
@@ -216,12 +200,10 @@ static void test_session_notification_com() {
             }
             return S_OK;
         }
-        HRESULT STDMETHODCALLTYPE
-        RegisterDuckNotification(LPCWSTR, IAudioVolumeDuckNotification *) override {
+        HRESULT STDMETHODCALLTYPE RegisterDuckNotification(LPCWSTR, IAudioVolumeDuckNotification*) override {
             return E_NOTIMPL;
         }
-        HRESULT STDMETHODCALLTYPE
-        UnregisterDuckNotification(IAudioVolumeDuckNotification *) override {
+        HRESULT STDMETHODCALLTYPE UnregisterDuckNotification(IAudioVolumeDuckNotification*) override {
             return E_NOTIMPL;
         }
     };
@@ -230,11 +212,10 @@ static void test_session_notification_com() {
     assert(wake != nullptr);
     std::atomic<uint32_t> wakeFlags{PCM_WAKE_NONE};
 
-    // 1. Success: Register -> GetSessionEnumerator -> GetCount -> Release, then OnSessionCreated
-    // wakes.
+    // 1. Success: Register -> GetSessionEnumerator -> GetCount -> Release, then OnSessionCreated wakes.
     {
         FakeAudioSessionManager2 manager;
-        auto *notification = new PcmSessionNotification(wake, &wakeFlags);
+        auto* notification = new PcmSessionNotification(wake, &wakeFlags);
         assert(enable_session_notifications(&manager, notification));
         assert(manager.registerCalls == 1 && manager.unregisterCalls == 0);
         assert(manager.enumerator.getCountCalls == 1 && manager.enumerator.refs.load() == 0);
@@ -253,7 +234,7 @@ static void test_session_notification_com() {
         ResetEvent(wake);
         FakeAudioSessionManager2 manager;
         manager.getEnumeratorHr = E_FAIL;
-        auto *notification = new PcmSessionNotification(wake, &wakeFlags);
+        auto* notification = new PcmSessionNotification(wake, &wakeFlags);
         assert(!enable_session_notifications(&manager, notification));
         assert(manager.registerCalls == 1 && manager.unregisterCalls == 1);
         assert(manager.registered == nullptr);
@@ -270,7 +251,7 @@ static void test_session_notification_com() {
         ResetEvent(wake);
         FakeAudioSessionManager2 manager;
         manager.enumerator.getCountHr = E_FAIL;
-        auto *notification = new PcmSessionNotification(wake, &wakeFlags);
+        auto* notification = new PcmSessionNotification(wake, &wakeFlags);
         assert(!enable_session_notifications(&manager, notification));
         assert(manager.registerCalls == 1 && manager.unregisterCalls == 1);
         assert(manager.registered == nullptr);
@@ -288,50 +269,41 @@ int main() {
     test_roster();
     test_session_notification_com();
     auto captureOwner = std::make_unique<PcmCapture>();
-    auto &capture = *captureOwner;
+    auto& capture = *captureOwner;
     capture.multi = true;
     capture.process = GetCurrentProcess();
     capture.host = GetCurrentProcessId();
     capture.image = 0x10000000;
     uintptr_t vtable_rva = 0;
-    for (const auto &profile : NSP_PCM_PROFILES)
-        if (profile.level == NSP_PCM_ANCHOR) {
-            vtable_rva = profile.inputVtableRva;
-            break;
-        }
+    for (const auto& profile : NSP_PCM_PROFILES)
+        if (profile.level == NSP_PCM_ANCHOR) { vtable_rva = profile.inputVtableRva; break; }
     assert(vtable_rva);
     capture.inputVtable = capture.image + vtable_rva;
-    capture.baseName = L"Local\\Merula-Multi-Test-" + std::to_wstring(GetCurrentProcessId()) +
-                       L"-" + std::to_wstring(pcm_qpc_ns());
+    capture.baseName = L"Local\\Merula-Multi-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
     capture.baseEvent = capture.baseName + L"-event";
-    for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane)
-        assert(capture.prepare(lane));
+    for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) assert(capture.prepare(lane));
     assert(nsp_pcm_capture_source_mask(&capture) == 15);
     assert(nsp_pcm_capture_activate_source(&capture, 4) == -1);
 
     std::deque<OwnedQueue> sources;
-    for (uint32_t lane = 0; lane < 9; ++lane)
-        sources.emplace_back(capture.inputVtable);
+    for (uint32_t lane = 0; lane < 9; ++lane) sources.emplace_back(capture.inputVtable);
     std::vector<QueueInfo> candidates;
-    for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane)
-        candidates.push_back(sources[lane].info);
+    for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) candidates.push_back(sources[lane].info);
     capture.select_sources(candidates);
     std::array<PcmCapture::ReaderState, PCM_SOURCE_LIMIT> cursors{};
     std::vector<float> scratch(16384, 0.0f);
     auto poll = [&](uint32_t lane) {
-        capture.capture_one(lane, capture.pool.slots[lane], capture.queues[lane], cursors[lane],
-                            scratch.data());
+        capture.capture_one(lane, capture.pool.slots[lane], capture.queues[lane], cursors[lane], scratch.data());
     };
     for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) {
         assert(nsp_pcm_capture_activate_source(&capture, lane) == 0);
         poll(lane);
         sources[lane].append(static_cast<float>(lane + 1));
         poll(lane);
-        auto &block = capture.transports[lane].ring->blocks[0];
+        auto& block = capture.transports[lane].ring->blocks[0];
         assert(block.ready == 1 && block.descriptor.frames == 480);
         assert(block.descriptor.generation == 1);
-        for (uint32_t i = 0; i < 960; ++i)
-            assert(block.pcm[i] == static_cast<float>(lane + 1));
+        for (uint32_t i = 0; i < 960; ++i) assert(block.pcm[i] == static_cast<float>(lane + 1));
         InterlockedExchange(&block.ready, 0);
     }
     for (uint32_t lane = PCM_SOURCE_INITIAL; lane < PCM_SOURCE_LIMIT; ++lane)
@@ -347,7 +319,7 @@ int main() {
     poll(4);
     sources[4].append(6);
     poll(4);
-    auto &fifth = capture.transports[4].ring->blocks[0];
+    auto& fifth = capture.transports[4].ring->blocks[0];
     assert(fifth.ready == 1 && fifth.descriptor.firstSourceFrame == 480);
     assert(fifth.pcm[0] == 6);
 
@@ -364,7 +336,7 @@ int main() {
     poll(0);
     sources[8].append(9);
     poll(0);
-    auto &replacement = capture.transports[0].ring->blocks[1];
+    auto& replacement = capture.transports[0].ring->blocks[1];
     assert(replacement.ready == 1 && replacement.descriptor.generation == 2);
     assert(replacement.pcm[0] == 9);
     // An advancing silent stream remains registered.
@@ -392,8 +364,7 @@ int main() {
     const auto previousLease = capture.pool.slots[1].lease;
     sources[1].configure_format(48000, 2, 12, WAVE_FORMAT_EXTENSIBLE);
     auto changed = sources[1].info;
-    auto found = std::find_if(candidates.begin(), candidates.end(),
-                              [&](const auto &q) { return q.base == changed.base; });
+    auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto& q) { return q.base == changed.base; });
     assert(found != candidates.end());
     *found = changed;
     capture.select_sources(candidates);
@@ -401,9 +372,8 @@ int main() {
     assert(capture.pool.slots[1].key.mask == 12);
 
     // An APPX replay can reuse its queue address, mapping and control block.
-    auto &reused = sources[1];
-    reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0,
-                            {1, 2});
+    auto& reused = sources[1];
+    reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {1, 2});
     changed = reused.info;
     *found = changed;
     capture.select_sources(candidates);
@@ -412,8 +382,7 @@ int main() {
     reused.append(3);
     poll(1);
     const auto packetsBeforeReplay = capture.transports[1].packets.load();
-    reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0,
-                            {3, 4});
+    reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {3, 4});
     changed = reused.info;
     reused.append(4);
     poll(1);
@@ -439,40 +408,35 @@ int main() {
     const auto framesBeforeBurst = capture.transports[1].frames.load();
     const auto firstBlock = cursors[1].index;
     reused.control[2] = 168960;
-    for (unsigned i = 0; i < 3; ++i)
-        poll(1);
+    for (unsigned i = 0; i < 3; ++i) poll(1);
     assert(capture.transports[1].frames == framesBeforeBurst + 5280);
-    auto &blocks = capture.transports[1].ring->blocks;
+    auto& blocks = capture.transports[1].ring->blocks;
     assert(blocks[firstBlock % PCM_SLOTS].descriptor.frames == 2048);
     assert(blocks[(firstBlock + 2) % PCM_SLOTS].descriptor.frames == 1184);
     assert(blocks[(firstBlock + 2) % PCM_SLOTS].pcm[0] == 6);
 
-    // Verify QueueProbe::inspect() accepts mono IEEE float, 44.1/48/96 kHz, 1..16ch, and rejects
-    // invalid headers.
+    // Verify QueueProbe::inspect() accepts mono IEEE float, 44.1/48/96 kHz, 1..16ch, and rejects invalid headers.
     {
         auto probeQueueOwner = std::make_unique<OwnedQueue>(capture.inputVtable);
-        auto &probeQueue = *probeQueueOwner;
+        auto& probeQueue = *probeQueueOwner;
         const std::set<DWORD> allowed{GetCurrentProcessId()};
         QueueInfo inspected{};
 
         probeQueue.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT);
         assert(capture.inspect(probeQueue.info.base, inspected, allowed));
-        assert(inspected.mask == 0x4u && inspected.sampleRate == 44100u &&
-               inspected.channels == 1u && inspected.formatTag == WAVE_FORMAT_IEEE_FLOAT);
+        assert(inspected.mask == 0x4u && inspected.sampleRate == 44100u && inspected.channels == 1u &&
+               inspected.formatTag == WAVE_FORMAT_IEEE_FLOAT);
 
         probeQueue.write_object_and_stat(96000, 12, 0x2d63fu, WAVE_FORMAT_EXTENSIBLE);
         assert(capture.inspect(probeQueue.info.base, inspected, allowed));
-        assert(inspected.mask == 0x2d63fu && inspected.sampleRate == 96000u &&
-               inspected.channels == 12u);
+        assert(inspected.mask == 0x2d63fu && inspected.sampleRate == 96000u && inspected.channels == 12u);
 
         probeQueue.write_object_and_stat(48000, 16, 0x3f6ffu, WAVE_FORMAT_EXTENSIBLE);
         assert(capture.inspect(probeQueue.info.base, inspected, allowed));
-        assert(inspected.mask == 0x3f6ffu && inspected.sampleRate == 48000u &&
-               inspected.channels == 16u);
+        assert(inspected.mask == 0x3f6ffu && inspected.sampleRate == 48000u && inspected.channels == 16u);
 
         const uint64_t rejBefore = capture.formatRejected.load();
-        probeQueue.write_object_and_stat(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 16,
-                                         WAVE_FORMAT_IEEE_FLOAT);
+        probeQueue.write_object_and_stat(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 16, WAVE_FORMAT_IEEE_FLOAT);
         assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
         probeQueue.write_object_and_stat(48000, 2, 3, WAVE_FORMAT_PCM, 32, WAVE_FORMAT_PCM);
         assert(!capture.inspect(probeQueue.info.base, inspected, allowed));
@@ -490,10 +454,9 @@ int main() {
     for (bool isAppx : {false, true}) {
         const PcmStreamId sid = isAppx ? PcmStreamId{0xabc, 0xdef} : PcmStreamId{};
         const std::set<DWORD> allowed{GetCurrentProcessId()};
-        auto &q = sources[1];
+        auto& q = sources[1];
         q.control = {};
-        q.configure_format(44100, 2, 0x3u, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0,
-                           sid);
+        q.configure_format(44100, 2, 0x3u, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
         QueueInfo inspected{};
         assert(capture.inspect(q.info.base, inspected, allowed, isAppx));
         *found = inspected;
@@ -510,11 +473,9 @@ int main() {
         InterlockedExchange(&capture.transports[1].ring->blocks[idx1].ready, 0);
 
         // Switch 1 (active): switch in-place to 48 kHz 5.1 at the exact same q.base address
-        // and advance the cursor. Post-copy/alignment validation must retire immediately without
-        // publishing.
+        // and advance the cursor. Post-copy/alignment validation must retire immediately without publishing.
         const uint64_t packetsBeforeSwitch1 = capture.transports[1].packets.load();
-        q.write_object_and_stat(48000, 6, 0x3fu, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT,
-                                0, 0, sid);
+        q.write_object_and_stat(48000, 6, 0x3fu, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
         assert(!capture.same_queue(capture.queues[1]));
         q.control[2] += 480 * 24;
         poll(1);
@@ -522,8 +483,7 @@ int main() {
         assert(capture.transports[1].packets.load() == packetsBeforeSwitch1);
 
         assert(capture.inspect(q.info.base, inspected, allowed, isAppx));
-        assert(inspected.sampleRate == 48000u && inspected.channels == 6u &&
-               inspected.mask == 0x3fu);
+        assert(inspected.sampleRate == 48000u && inspected.channels == 6u && inspected.mask == 0x3fu);
         q.info = inspected;
         *found = inspected;
         capture.select_sources(candidates);
@@ -540,12 +500,10 @@ int main() {
         InterlockedExchange(&capture.transports[1].ring->blocks[idx2].ready, 0);
 
         // Switch 2 (50 ms idle): switch in-place back to 44.1 kHz mono without advancing cursor.
-        // An immediate idle poll reads only the cursor (<= 1 call); once 50 ms elapses,
-        // revalidation retires it.
+        // An immediate idle poll reads only the cursor (<= 1 call); once 50 ms elapses, revalidation retires it.
         const uint64_t lease2 = capture.pool.slots[1].lease;
         const uint64_t packetsBeforeSwitch2 = capture.transports[1].packets.load();
-        q.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0,
-                                0, sid);
+        q.write_object_and_stat(44100, 1, 0, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, sid);
         assert(!capture.same_queue(capture.queues[1]));
         cursors[1].lastValidatedNs = pcm_qpc_ns();
         const uint64_t readsBeforeIdleSwitch = capture.readCalls.load();
@@ -553,15 +511,13 @@ int main() {
         assert(capture.readCalls.load() - readsBeforeIdleSwitch <= 1);
         assert(capture.transports[1].packets.load() == packetsBeforeSwitch2);
         cursors[1].lastValidatedNs = cursors[1].lastValidatedNs >= PcmCapture::idleRevalidateNs
-                                         ? cursors[1].lastValidatedNs - PcmCapture::idleRevalidateNs
-                                         : 0;
+            ? cursors[1].lastValidatedNs - PcmCapture::idleRevalidateNs : 0;
         poll(1);
         assert(!capture.pool.slots[1].active);
         assert(capture.transports[1].packets.load() == packetsBeforeSwitch2);
 
         assert(capture.inspect(q.info.base, inspected, allowed, isAppx));
-        assert(inspected.sampleRate == 44100u && inspected.channels == 1u &&
-               inspected.mask == 0x4u);
+        assert(inspected.sampleRate == 44100u && inspected.channels == 1u && inspected.mask == 0x4u);
         q.info = inspected;
         *found = inspected;
         capture.select_sources(candidates);
@@ -607,14 +563,13 @@ int main() {
     // (non-wrapping and wrapping), and 1,000 simulated 8-lane idle ticks.
     {
         auto perfOwner = std::make_unique<PcmCapture>();
-        auto &perf = *perfOwner;
+        auto& perf = *perfOwner;
         perf.multi = true;
         perf.process = GetCurrentProcess();
         perf.host = GetCurrentProcessId();
         perf.image = capture.image;
         perf.inputVtable = capture.inputVtable;
-        perf.baseName = L"Local\\Merula-Perf-Test-" + std::to_wstring(GetCurrentProcessId()) +
-                        L"-" + std::to_wstring(pcm_qpc_ns());
+        perf.baseName = L"Local\\Merula-Perf-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
         perf.baseEvent = perf.baseName + L"-event";
 
         std::deque<OwnedQueue> lanes;
@@ -628,8 +583,7 @@ int main() {
         std::vector<float> perfScratch(16384, 0.0f);
         for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
             assert(nsp_pcm_capture_activate_source(&perf, lane) == 0);
-            perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane],
-                             perfScratch.data());
+            perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
             assert(perfCursors[lane].ready);
         }
 
@@ -648,8 +602,7 @@ int main() {
         assert(perf.transports[0].packets.load() == 1);
         InterlockedExchange(&perf.transports[0].ring->blocks[0].ready, 0);
 
-        // Primed non-APPX active tick (wrapping around ring end) must issue at most 7 calls
-        // (expected 7).
+        // Primed non-APPX active tick (wrapping around ring end) must issue at most 7 calls (expected 7).
         const uint64_t nearEnd = lanes[0].info.capacity - 480 * lanes[0].info.align + 16;
         lanes[0].control[2] = nearEnd;
         perfCursors[0].local = nearEnd;
@@ -661,37 +614,32 @@ int main() {
         assert(perf.transports[0].packets.load() == 2);
         InterlockedExchange(&perf.transports[0].ring->blocks[1].ready, 0);
 
-        // 1,000 simulated 8-lane idle ticks (1 ms cadence): ~8,480 readCalls and 0 steady-state
-        // roster locks.
+        // 1,000 simulated 8-lane idle ticks (1 ms cadence): ~8,480 readCalls and 0 steady-state roster locks.
         const uint64_t seenVersion = perf.rosterVersion.load(std::memory_order_acquire);
         uint64_t steadyLocks = 0;
         const uint64_t simBefore = perf.readCalls.load();
         for (uint32_t tick = 0; tick < 1000; ++tick) {
-            if (perf.rosterVersion.load(std::memory_order_acquire) != seenVersion)
-                ++steadyLocks;
+            if (perf.rosterVersion.load(std::memory_order_acquire) != seenVersion) ++steadyLocks;
             for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
                 if (perfCursors[lane].lastValidatedNs >= 1000000ULL)
                     perfCursors[lane].lastValidatedNs -= 1000000ULL;
-                perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane],
-                                 perfScratch.data());
+                perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
             }
         }
         const uint64_t simReads = perf.readCalls.load() - simBefore;
         assert(steadyLocks == 0);
         assert(simReads >= 8000 && simReads <= 9000);
-        printf("PCM 1000x8 idle simulation: readCalls=%llu, steadyRosterLocks=%llu "
-               "(activeCalls=%llu, wrapCalls=%llu)\n",
+        printf("PCM 1000x8 idle simulation: readCalls=%llu, steadyRosterLocks=%llu (activeCalls=%llu, wrapCalls=%llu)\n",
                static_cast<unsigned long long>(simReads),
                static_cast<unsigned long long>(steadyLocks),
                static_cast<unsigned long long>(activeCalls),
                static_cast<unsigned long long>(wrapCalls));
     }
 
-    // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState
-    // caching.
+    // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState caching.
     {
         auto readerOwner = std::make_unique<BrowserIdentityReader>();
-        auto &reader = *readerOwner;
+        auto& reader = *readerOwner;
         // Unstarted reader returns empty immediately.
         assert(!reader.active());
         const auto emptyTag = reader.lookup(1, 2, 3, 4, 5);
@@ -710,21 +658,17 @@ int main() {
         reader.publish_snapshot(&rec, 1);
 
         uint64_t validated = 0, snapGen = 0;
-        auto foundTag =
-            reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
-        assert(foundTag.tabId == 42 && foundTag.browserPid == 300 && validated == now &&
-               snapGen == 1);
+        auto foundTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
+        assert(foundTag.tabId == 42 && foundTag.browserPid == 300 && validated == now && snapGen == 1);
 
         // Expired record returns empty.
-        auto expiredTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000,
-                                           now + reader.leaseNs + 1, validated, snapGen);
+        auto expiredTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + reader.leaseNs + 1, validated, snapGen);
         assert(expiredTag.tabId == 0);
 
         // Ambiguous duplicate records return empty.
         BrowserIdentityRecord dup[2]{rec, rec};
         reader.publish_snapshot(dup, 2);
-        auto ambigTag =
-            reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
+        auto ambigTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, now + 1000, validated, snapGen);
         assert(ambigTag.tabId == 0 && snapGen == 2);
 
         // Deterministic test: hold a reader lease across more than a full 4-slot wrap
@@ -739,8 +683,7 @@ int main() {
                 r.mapping = 0x2000;
                 r.control = 0x3000;
                 r.validatedQpcNs = validatedNs;
-                r.tag = {0x10000ULL + gen, 0x20000ULL + gen, 1000u + gen,
-                         100u + gen,       10u + gen,        gen};
+                r.tag = {0x10000ULL + gen, 0x20000ULL + gen, 1000u + gen, 100u + gen, 10u + gen, gen};
                 return r;
             };
             const uint64_t wrapBaseNow = pcm_qpc_ns();
@@ -765,34 +708,29 @@ int main() {
                 assert(reader.publish_snapshot(batch.data(), batchCount));
             }
 
-            // A fresh lookup must observe the latest generation (g == 9) with all fields
-            // correlated.
+            // A fresh lookup must observe the latest generation (g == 9) with all fields correlated.
             uint64_t latestValidated = 0, latestSnapGen = 0;
-            const auto latestTag =
-                reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000, wrapBaseNow + 1000,
-                                 latestValidated, latestSnapGen);
+            const auto latestTag = reader.lookup_at(100, 200, 0x1000, 0x2000, 0x3000,
+                                                    wrapBaseNow + 1000, latestValidated, latestSnapGen);
             assert(latestSnapGen == heldSnapGen + 8);
             assert(latestValidated == wrapBaseNow + 900ULL);
             assert(latestTag.generation == 9u);
-            assert(latestTag.tabId == 109u && latestTag.browserPid == 1009u &&
-                   latestTag.windowId == 19u);
+            assert(latestTag.tabId == 109u && latestTag.browserPid == 1009u && latestTag.windowId == 19u);
             assert(latestTag.sourceKeyHi == 0x10009ULL && latestTag.sourceKeyLo == 0x20009ULL);
 
             // The held reader's slot must still contain generation 1's untouched correlated fields.
             assert(heldLease.snapshot->generation == heldSnapGen);
             assert(heldLease.snapshot->count == 1u);
-            const auto &kept = heldLease.snapshot->records[0];
+            const auto& kept = heldLease.snapshot->records[0];
             assert(kept.validatedQpcNs == wrapBaseNow);
             assert(kept.tag.generation == 1u);
-            assert(kept.tag.tabId == 101u && kept.tag.browserPid == 1001u &&
-                   kept.tag.windowId == 11u);
+            assert(kept.tag.tabId == 101u && kept.tag.browserPid == 1001u && kept.tag.windowId == 11u);
             assert(kept.tag.sourceKeyHi == 0x10001ULL && kept.tag.sourceKeyLo == 0x20001ULL);
             heldLease.reset();
 
             // Pinning all 4 slots simultaneously must cause publish_snapshot to return false
             // without corrupting any pinned slot; releasing one slot allows publishing again.
-            std::array<BrowserIdentityReader::SnapshotLease, BrowserIdentityReader::kSnapshotSlots>
-                pinned{};
+            std::array<BrowserIdentityReader::SnapshotLease, BrowserIdentityReader::kSnapshotSlots> pinned{};
             for (uint32_t i = 0; i < BrowserIdentityReader::kSnapshotSlots; ++i) {
                 BrowserIdentityRecord pinRec = makeRecord(20u + i, wrapBaseNow + 2000ULL + i);
                 assert(reader.publish_snapshot(&pinRec, 1));
@@ -803,19 +741,16 @@ int main() {
             assert(!reader.publish_snapshot(&blockedRec, 1));
             for (uint32_t i = 0; i < BrowserIdentityReader::kSnapshotSlots; ++i) {
                 const uint32_t expectedGen = 20u + i;
-                const auto &r = pinned[i].snapshot->records[0];
+                const auto& r = pinned[i].snapshot->records[0];
                 assert(r.tag.generation == expectedGen && r.tag.tabId == 100u + expectedGen &&
-                       r.tag.browserPid == 1000u + expectedGen &&
-                       r.tag.windowId == 10u + expectedGen &&
-                       r.tag.sourceKeyHi == 0x10000ULL + expectedGen &&
-                       r.tag.sourceKeyLo == 0x20000ULL + expectedGen);
+                       r.tag.browserPid == 1000u + expectedGen && r.tag.windowId == 10u + expectedGen &&
+                       r.tag.sourceKeyHi == 0x10000ULL + expectedGen && r.tag.sourceKeyLo == 0x20000ULL + expectedGen);
             }
             pinned[0].reset();
             assert(reader.publish_snapshot(&blockedRec, 1));
         }
 
-        // Concurrent writer wrapping the 4-slot ring while readers verify correlated fields per
-        // generation.
+        // Concurrent writer wrapping the 4-slot ring while readers verify correlated fields per generation.
         std::atomic<bool> done{false};
         std::thread writer([&] {
             for (uint32_t i = 1; i <= 2000; ++i) {
@@ -849,20 +784,19 @@ int main() {
     // Verify ReaderState browser-identity caching inside capture_one.
     {
         auto taggedOwner = std::make_unique<PcmCapture>();
-        auto &tagged = *taggedOwner;
+        auto& tagged = *taggedOwner;
         tagged.multi = false;
         tagged.process = GetCurrentProcess();
         tagged.host = GetCurrentProcessId();
         tagged.image = capture.image;
         tagged.inputVtable = capture.inputVtable;
-        tagged.baseName = L"Local\\Merula-Tag-Test-" + std::to_wstring(GetCurrentProcessId()) +
-                          L"-" + std::to_wstring(pcm_qpc_ns());
+        tagged.baseName = L"Local\\Merula-Tag-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
         tagged.baseEvent = tagged.baseName + L"-event";
         assert(tagged.prepare(0));
         assert(nsp_pcm_capture_activate_source(&tagged, 0) == 0);
 
         auto qOwner = std::make_unique<OwnedQueue>(tagged.inputVtable);
-        auto &q = *qOwner;
+        auto& q = *qOwner;
         tagged.select_sources({q.info});
         tagged.browserIdentity.started.store(true, std::memory_order_release);
 
@@ -879,8 +813,7 @@ int main() {
         PcmCapture::ReaderState rs{};
         std::vector<float> buf(16384, 0.0f);
         tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
-        assert(rs.ready && rs.tagCached && rs.tag.tabId == 19 && rs.tagSnapshotGen == 1 &&
-               rs.tagValidatedQpcNs == rec.validatedQpcNs);
+        assert(rs.ready && rs.tagCached && rs.tag.tabId == 19 && rs.tagSnapshotGen == 1 && rs.tagValidatedQpcNs == rec.validatedQpcNs);
         const uint32_t gen1 = rs.generation;
 
         // Second idle poll reuses cached tag without bumping generation and uses <= 1 readCall.
@@ -890,8 +823,7 @@ int main() {
         assert(tagged.readCalls.load() - rBefore <= 1);
         assert(rs.generation == gen1 && rs.tag.tabId == 19);
 
-        // Publishing a new snapshot with an updated tag generation refreshes ReaderState and bumps
-        // generation.
+        // Publishing a new snapshot with an updated tag generation refreshes ReaderState and bumps generation.
         rec.validatedQpcNs = pcm_qpc_ns();
         rec.tag.generation = 2;
         tagged.browserIdentity.publish_snapshot(&rec, 1);
@@ -899,6 +831,5 @@ int main() {
         assert(rs.generation == gen1 + 1 && rs.tag.generation == 2 && rs.tagSnapshotGen == 2);
     }
 
-    puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and "
-         "independent samples passed");
+    puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and independent samples passed");
 }

@@ -11,48 +11,28 @@
 #include <algorithm>
 #include <cwctype>
 namespace spatial {
-inline std::wstring Lowercase(std::wstring s) {
-    std::transform(s.begin(), s.end(), s.begin(), towlower);
-    return s;
-}
+inline std::wstring Lowercase(std::wstring s) { std::transform(s.begin(),s.end(),s.begin(),towlower); return s; }
 #if defined(_WIN32)
 using Microsoft::WRL::ComPtr;
-inline void ThrowIfFailed(HRESULT hr, const char *what) {
-    if (FAILED(hr))
-        throw std::runtime_error(std::string(what) +
-                                 " HRESULT=" + std::to_string(static_cast<unsigned>(hr)));
-}
+inline void ThrowIfFailed(HRESULT hr,const char* what) { if (FAILED(hr)) throw std::runtime_error(std::string(what)+" HRESULT="+std::to_string(static_cast<unsigned>(hr))); }
 class ComApartment {
-  public:
-    explicit ComApartment(DWORD model = COINIT_MULTITHREADED) {
-        ThrowIfFailed(CoInitializeEx(nullptr, model), "COM initialization");
-    }
+public:
+    explicit ComApartment(DWORD model=COINIT_MULTITHREADED) { ThrowIfFailed(CoInitializeEx(nullptr,model),"COM initialization"); }
     ~ComApartment() { CoUninitialize(); }
-    ComApartment(const ComApartment &) = delete;
-    ComApartment &operator=(const ComApartment &) = delete;
+    ComApartment(const ComApartment&)=delete;
+    ComApartment& operator=(const ComApartment&)=delete;
 };
 class WinHandle {
     HANDLE h_{};
-
-  public:
-    explicit WinHandle(HANDLE h = nullptr) : h_(h) {}
-    bool IsValid() const { return h_ && h_ != INVALID_HANDLE_VALUE; }
+public:
+    explicit WinHandle(HANDLE h=nullptr):h_(h){}
+    bool IsValid() const { return h_ && h_!=INVALID_HANDLE_VALUE; }
     HANDLE Get() const { return h_; }
-    ~WinHandle() {
-        if (IsValid())
-            CloseHandle(h_);
-    }
-    WinHandle(WinHandle &&other) noexcept : h_(std::exchange(other.h_, nullptr)) {}
-    WinHandle &operator=(WinHandle &&other) noexcept {
-        if (this != &other) {
-            if (IsValid())
-                CloseHandle(h_);
-            h_ = std::exchange(other.h_, nullptr);
-        }
-        return *this;
-    }
-    WinHandle(const WinHandle &) = delete;
-    WinHandle &operator=(const WinHandle &) = delete;
+    ~WinHandle() { if(IsValid()) CloseHandle(h_); }
+    WinHandle(WinHandle&& other) noexcept:h_(std::exchange(other.h_,nullptr)){}
+    WinHandle& operator=(WinHandle&& other) noexcept { if(this!=&other) { if(IsValid()) CloseHandle(h_); h_=std::exchange(other.h_,nullptr); } return *this; }
+    WinHandle(const WinHandle&)=delete;
+    WinHandle& operator=(const WinHandle&)=delete;
 };
 #endif
-} // namespace spatial
+}

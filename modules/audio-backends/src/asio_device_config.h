@@ -16,4 +16,4 @@ struct AsioDeviceConfig {
     double asioSampleRate{48000};
     bool reopenOnReset{true}; // Legacy policy; NSP's C entry explicitly disables it.
 };
-} // namespace spatial
+}

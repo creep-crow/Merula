@@ -13,16 +13,8 @@ namespace wasapi_trace {
 constexpr uint32_t magic = 0x3154504e;
 constexpr size_t capacity = 65536;
 enum Kind : uint32_t {
-    pcm_submit = 1,
-    render_begin,
-    render_end,
-    writer_begin,
-    dsp_end,
-    sink_publish,
-    device_request,
-    device_write,
-    ingress_drop,
-    render_tick,
+    pcm_submit = 1, render_begin, render_end, writer_begin, dsp_end,
+    sink_publish, device_request, device_write, ingress_drop, render_tick,
     scheduling,
 };
 struct Record {
@@ -40,36 +32,30 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
 struct Trace {
     HANDLE mapping{};
-    Ring *ring{};
+    Ring* ring{};
 
     void open() {
         wchar_t name[64]{};
         swprintf(name, 64, L"Local\\Merula-WasapiTrace-%lu", GetCurrentProcessId());
-        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Ring),
-                                     name);
-        if (!mapping || GetLastError() == ERROR_ALREADY_EXISTS)
-            return;
-        void *view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Ring));
-        if (!view)
-            return;
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Ring), name);
+        if (!mapping || GetLastError() == ERROR_ALREADY_EXISTS) return;
+        void* view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(Ring));
+        if (!view) return;
         ring = new (view) Ring{};
         LARGE_INTEGER frequency{};
         QueryPerformanceFrequency(&frequency);
         ring->qpc_hz = frequency.QuadPart;
     }
     ~Trace() {
-        if (ring)
-            UnmapViewOfFile(ring);
-        if (mapping)
-            CloseHandle(mapping);
+        if (ring) UnmapViewOfFile(ring);
+        if (mapping) CloseHandle(mapping);
     }
     void mark(uint32_t kind, uint64_t sequence, uint64_t a, uint64_t b) const {
-        if (!ring)
-            return;
+        if (!ring) return;
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         uint64_t ordinal = ring->cursor.fetch_add(1, std::memory_order_relaxed) + 1;
-        auto &event = ring->records[(ordinal - 1) % capacity];
+        auto& event = ring->records[(ordinal - 1) % capacity];
         event.committed.store(0, std::memory_order_seq_cst);
         event.qpc.store(now.QuadPart, std::memory_order_relaxed);
         event.kind.store(kind, std::memory_order_relaxed);
@@ -81,4 +67,4 @@ struct Trace {
         event.committed.store(ordinal, std::memory_order_release);
     }
 };
-} // namespace wasapi_trace
+}

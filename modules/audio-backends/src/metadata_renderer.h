@@ -11,12 +11,8 @@ namespace spatial {
 // Stable ABI shared by C++, Cinema and the ADM adapter. Cartesian coordinates:
 // X right [-1,1], Y front [-1,1], Z up [0,1]. Events precede their sample.
 enum MetadataFlags : std::uint32_t {
-    MetadataBegin = 1,
-    MetadataEnd = 2,
-    MetadataPosition = 4,
-    MetadataGain = 8,
-    MetadataInactive = 16,
-    MetadataBed = 32
+    MetadataBegin=1, MetadataEnd=2, MetadataPosition=4, MetadataGain=8,
+    MetadataInactive=16, MetadataBed=32
 };
 struct MetadataEvent {
     std::uint32_t offset{}, object{}, flags{};
@@ -24,7 +20,7 @@ struct MetadataEvent {
     float x{}, y{1}, z{}, gain{1};
     std::uint32_t rampSamples{};
 };
-static_assert(sizeof(MetadataEvent) == 36);
+static_assert(sizeof(MetadataEvent)==36);
 
 SpeakerLayout Canonical916Layout();
 
@@ -35,13 +31,13 @@ SpeakerLayout Canonical916Layout();
 // Call on the decode worker, never the hardware callback. No disk/DLL loading
 // or reference audio access occurs during Process.
 class MetadataRenderer {
-  public:
+public:
     struct PlanarLaneInput {
         unsigned lane{};
         std::span<const float> pcm;
-        bool *nonzero{};
+        bool* nonzero{};
     };
-    MetadataRenderer(const SpeakerLayout &layout, unsigned rate, unsigned objects);
+    MetadataRenderer(const SpeakerLayout& layout, unsigned rate, unsigned objects);
     unsigned Period() const { return period_; }
     unsigned Channels() const { return channels_; }
     unsigned Objects() const { return objects_; }
@@ -51,48 +47,47 @@ class MetadataRenderer {
                        std::span<const MetadataEvent> events, std::span<float> output);
     unsigned Flush(std::span<float> output);
     void Reset();
-
-  private:
+private:
     struct Segment {
         unsigned start{};
         unsigned end{};
         std::uint64_t generation{};
         int bed{-1};
-        std::array<float, 3> position{};
+        std::array<float,3> position{};
     };
     struct Lane {
         bool live{}, inactive{};
         std::uint64_t generation{}, renderedGeneration{}, gainStart{};
         int bed{-1};
-        std::array<float, 3> position{0, 1, 0}, smoothed{};
+        std::array<float,3> position{0,1,0}, smoothed{};
         double initial{1}, target{1};
         unsigned ramp{};
-        std::array<float, 16> old{}, delta{};
-        std::array<unsigned, 16> remaining{};
-        std::array<float, 512> cache{};
+        std::array<float,16> old{}, delta{};
+        std::array<unsigned,16> remaining{};
+        std::array<float,512> cache{};
         std::vector<float> pcm;
         std::vector<Segment> segments;
     };
-    double Amplitude(const Lane &lane) const;
-    void Apply(const MetadataEvent &event);
+    double Amplitude(const Lane& lane) const;
+    void Apply(const MetadataEvent& event);
     void AppendSegment(unsigned object, unsigned start, unsigned end);
     void ValidateEvents(unsigned frames, std::span<const MetadataEvent> events) const;
     template <typename InputSource>
     void ProcessChunks(unsigned frames, std::span<const MetadataEvent> events,
-                       std::span<float> output, InputSource &source);
+                       std::span<float> output, InputSource& source);
     void RenderPeriod(unsigned frames);
-    bool GainBlock(Lane &lane, const std::array<float, 16> &target, bool changed,
-                   std::array<float, 16> &steadyGains, unsigned blockLen);
+    bool GainBlock(Lane& lane, const std::array<float,16>& target, bool changed,
+                   std::array<float,16>& steadyGains, unsigned blockLen);
     SpeakerLayout layout_;
-    std::array<std::array<float, 16>, 16> bedGains_{};
+    std::array<std::array<float,16>,16> bedGains_{};
     std::vector<Lane> lanes_;
     std::vector<float> ready_;
-    std::array<std::uint64_t, 3> liveMask_{};
-    std::array<std::uint64_t, 3> touchedMask_{};
+    std::array<std::uint64_t,3> liveMask_{};
+    std::array<std::uint64_t,3> touchedMask_{};
     unsigned period_, channels_, objects_, fill_{};
     std::uint64_t position_{};
     float oldCoefficient_, newCoefficient_;
     bool finished_{};
     bool postResetFade_{};
 };
-} // namespace spatial
+}

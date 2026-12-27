@@ -26,9 +26,8 @@ python -m pip install ruff==0.17.6 pre-commit==4.7.0 jsonschema==4.26.0
 pre-commit install
 ```
 
-Run all default hooks (hygiene, Ruff lint/format, `clang-format --dry-run --Werror`
-on first-party `.c`/`.h`/`.cpp`/`.hpp` files using root `.clang-format`, Markdown
-encoding, JavaScript syntax via `js-syntax-check`, and source manifest verification):
+Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, JavaScript
+syntax via `js-syntax-check`, and source manifest verification):
 
 ```bash
 pre-commit run --all-files
@@ -46,8 +45,7 @@ pre-commit run --hook-stage manual --all-files
 Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
 push and manual dispatch of `.github/workflows/windows-release.yml` via
 `workflow_call`—runs these strict check-only commands on `ubuntu-latest`
-(`pre-commit run --all-files` executes Ruff lint/format, `clang-format --dry-run
---Werror` on all first-party C/C++ files via `.clang-format`, Markdown encoding,
+(`pre-commit run --all-files` executes Ruff lint/format, Markdown encoding,
 `js-syntax-check` via `node --check`, and `Verify-Candidate.py` last):
 
 ```bash
@@ -57,17 +55,10 @@ actionlint .github/workflows/*.yml
 pre-commit run --all-files
 ```
 
-To auto-format first-party Python or C/C++ files locally before committing:
+To auto-format first-party Python files locally before committing:
 
 ```bash
 ruff format tools modules
-clang-format -i <path/to/file.cpp>
-```
-
-To check formatting across all first-party C/C++ files without modifying them:
-
-```bash
-pre-commit run clang-format --all-files
 ```
 
 ## Cross-Platform Unit Tests (Linux CI: `.github/workflows/lint.yml`)

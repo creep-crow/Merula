@@ -30,8 +30,7 @@ static std::vector<BYTE> image_for_key(const char *key) {
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
     nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0x200;
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size =
-        sizeof(IMAGE_DEBUG_DIRECTORY);
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(IMAGE_DEBUG_DIRECTORY);
     auto *debug = reinterpret_cast<IMAGE_DEBUG_DIRECTORY *>(image.data() + 0x200);
     debug->Type = IMAGE_DEBUG_TYPE_CODEVIEW;
     debug->SizeOfData = 0x20;
@@ -44,8 +43,7 @@ static std::vector<BYTE> image_for_key(const char *key) {
     memcpy(rsds + 4, &d1, 4);
     memcpy(rsds + 8, &d2, 2);
     memcpy(rsds + 10, &d3, 2);
-    for (int i = 0; i < 8; ++i)
-        rsds[12 + i] = (BYTE)hex_value(key + 16 + i * 2, 2);
+    for (int i = 0; i < 8; ++i) rsds[12 + i] = (BYTE)hex_value(key + 16 + i * 2, 2);
     uint32_t age = strtoul(key + 32, nullptr, 16);
     memcpy(rsds + 20, &age, 4);
     return image;
@@ -54,32 +52,27 @@ static std::vector<BYTE> image_for_key(const char *key) {
 int main() {
     const NspPcmProfile *anchor = nullptr, *disabled = nullptr;
     for (const auto &profile : NSP_PCM_PROFILES) {
-        if (!anchor && profile.level == NSP_PCM_ANCHOR && profile.baseOffset == -0x1e0)
-            anchor = &profile;
-        if (!disabled && profile.level != NSP_PCM_ANCHOR)
-            disabled = &profile;
+        if (!anchor && profile.level == NSP_PCM_ANCHOR && profile.baseOffset == -0x1e0) anchor = &profile;
+        if (!disabled && profile.level != NSP_PCM_ANCHOR) disabled = &profile;
     }
     assert(anchor);
     auto image = image_for_key(anchor->symbolKey);
     image.resize(anchor->getInputRva + sizeof(anchor->prologue));
     memcpy(image.data() + anchor->getInputRva, anchor->prologue, sizeof(anchor->prologue));
     auto read = [&](uint64_t offset, void *out, size_t n) {
-        if (offset + n > image.size())
-            return false;
+        if (offset + n > image.size()) return false;
         memcpy(out, image.data() + offset, n);
         return true;
     };
     const NspPcmProfile *found = pcm_profile_select(read);
     assert(found == anchor);
-    assert(found->getInputRva == anchor->getInputRva &&
-           found->inputVtableRva == anchor->inputVtableRva);
+    assert(found->getInputRva == anchor->getInputRva && found->inputVtableRva == anchor->inputVtableRva);
     assert(!memcmp(found->prologue, anchor->prologue, sizeof(found->prologue)));
 
     if (disabled) {
         auto disabled_image = image_for_key(disabled->symbolKey);
         auto read_disabled = [&](uint64_t offset, void *out, size_t n) {
-            if (offset + n > disabled_image.size())
-                return false;
+            if (offset + n > disabled_image.size()) return false;
             memcpy(out, disabled_image.data() + offset, n);
             return true;
         };
@@ -90,16 +83,15 @@ int main() {
 
     auto unknown = image_for_key("000000000000000000000000000000000");
     auto read_unknown = [&](uint64_t offset, void *out, size_t n) {
-        if (offset + n > unknown.size())
-            return false;
+        if (offset + n > unknown.size()) return false;
         memcpy(out, unknown.data() + offset, n);
         return true;
     };
     assert(!pcm_profile_find(read_unknown));
     assert(!pcm_profile_fingerprint(read_unknown));
 
-    const NspPcmProfile *fingerprint_anchor = nullptr;
-    for (const auto &row : NSP_PCM_PROFILES) {
+    const NspPcmProfile* fingerprint_anchor = nullptr;
+    for (const auto& row : NSP_PCM_PROFILES) {
         if (row.level == NSP_PCM_ANCHOR && row.baseOffset == -0x1e0) {
             fingerprint_anchor = &row;
             break;
@@ -110,23 +102,20 @@ int main() {
         const auto size = sizeof(fingerprint_anchor->prologue);
         unknown.resize(offset + size);
         memcpy(unknown.data() + offset, fingerprint_anchor->prologue, size);
-        const auto *fallback = pcm_profile_fingerprint(read_unknown);
+        const auto* fallback = pcm_profile_fingerprint(read_unknown);
         assert(fallback && !strcmp(fallback->layout, fingerprint_anchor->layout));
         assert(pcm_profile_matches(*fallback, read_unknown));
         PcmSymbolKey unknown_key{};
         assert(pcm_symbol_key(read_unknown, unknown_key));
         bool fingerprint = false;
-        const auto miss = [](const char *) -> const NspPcmProfile * { return nullptr; };
-        const auto hit = [&](const char *) { return fallback; };
-        assert(pcm_profile_resolve(unknown_key, read_unknown, miss, fingerprint) == fallback &&
-               fingerprint);
-        assert(pcm_profile_resolve(unknown_key, read_unknown, hit, fingerprint) == fallback &&
-               !fingerprint);
+        const auto miss = [](const char*) -> const NspPcmProfile* { return nullptr; };
+        const auto hit = [&](const char*) { return fallback; };
+        assert(pcm_profile_resolve(unknown_key, read_unknown, miss, fingerprint) == fallback && fingerprint);
+        assert(pcm_profile_resolve(unknown_key, read_unknown, hit, fingerprint) == fallback && !fingerprint);
         if (disabled) {
             PcmSymbolKey disabled_key{};
             strcpy(disabled_key, disabled->symbolKey);
-            assert(!pcm_profile_resolve(disabled_key, read_unknown, hit, fingerprint) &&
-                   !fingerprint);
+            assert(!pcm_profile_resolve(disabled_key, read_unknown, hit, fingerprint) && !fingerprint);
         }
         unknown[offset] ^= 1;
         assert(!pcm_profile_resolve(unknown_key, read_unknown, hit, fingerprint) && !fingerprint);
@@ -134,8 +123,7 @@ int main() {
 
     std::vector<BYTE> truncated(0x10, 0);
     auto read_truncated = [&](uint64_t offset, void *out, size_t n) {
-        if (offset + n > truncated.size())
-            return false;
+        if (offset + n > truncated.size()) return false;
         memcpy(out, truncated.data() + offset, n);
         return true;
     };

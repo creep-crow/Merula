@@ -14,484 +14,545 @@
 #endif
 
 static void test_lexical_path_confinement() {
-    // Reject relative, UNC, extended/device, traversal, and ADS paths.
-    assert(!mft_guard::validate_safe_drive_path(L""));
-    assert(!mft_guard::validate_safe_drive_path(L"NspDolbyMft.dll"));
-    assert(!mft_guard::validate_safe_drive_path(L"\\\\attacker\\share\\NspDolbyMft.dll"));
-    assert(!mft_guard::validate_safe_drive_path(L"//attacker/share/NspDolbyMft.dll"));
-    assert(!mft_guard::validate_safe_drive_path(
-        L"\\\\?\\C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll"));
-    assert(!mft_guard::validate_safe_drive_path(
-        L"\\\\.\\C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll"));
-    assert(
-        !mft_guard::validate_safe_drive_path(L"C:\\ProgramData\\Merula\\MftRuntime\\..\\evil.dll"));
-    assert(!mft_guard::validate_safe_drive_path(
-        L"C:/ProgramData/Merula/MftRuntime/v1/../../evil.dll"));
-    assert(!mft_guard::validate_safe_drive_path(
-        L"C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll:stream"));
+  // Reject relative, UNC, extended/device, traversal, and ADS paths.
+  assert(!mft_guard::validate_safe_drive_path(L""));
+  assert(!mft_guard::validate_safe_drive_path(L"NspDolbyMft.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"\\\\attacker\\share\\NspDolbyMft.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"//attacker/share/NspDolbyMft.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"\\\\?\\C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"\\\\.\\C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"C:\\ProgramData\\Merula\\MftRuntime\\..\\evil.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"C:/ProgramData/Merula/MftRuntime/v1/../../evil.dll"));
+  assert(!mft_guard::validate_safe_drive_path(
+      L"C:\\ProgramData\\Merula\\MftRuntime\\NspDolbyMft.dll:stream"));
 
-    std::wstring canonical;
-    assert(mft_guard::canonicalize_lexical(
-        L"c:/ProgramData//Merula/MftRuntime/abc123/NspDolbyMft.dll", canonical));
-    assert(canonical == L"C:\\ProgramData\\Merula\\MftRuntime\\abc123\\NspDolbyMft.dll");
+  std::wstring canonical;
+  assert(mft_guard::canonicalize_lexical(
+      L"c:/ProgramData//Merula/MftRuntime/abc123/NspDolbyMft.dll", canonical));
+  assert(canonical ==
+         L"C:\\ProgramData\\Merula\\MftRuntime\\abc123\\NspDolbyMft.dll");
 
-    // Prefix boundary checks prevent sibling prefix escapes.
-    assert(mft_guard::is_within_root_lexical(
-        L"C:\\ProgramData\\Merula\\MftRuntime",
-        L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\NspDolbyMft.dll"));
-    assert(!mft_guard::is_within_root_lexical(
-        L"C:\\ProgramData\\Merula\\MftRuntime",
-        L"C:\\ProgramData\\Merula\\MftRuntime-evil\\v1\\NspDolbyMft.dll"));
-    assert(!mft_guard::is_within_root_lexical(
-        L"C:\\ProgramData\\Merula\\MftRuntime",
-        L"C:\\Users\\alice\\AppData\\Local\\Packages\\Microsoft.ZuneVideo_"
-        L"8wekyb3d8bbwe\\LocalState\\Merula-Mft\\v1\\NspDolbyMft.dll"));
+  // Prefix boundary checks prevent sibling prefix escapes.
+  assert(mft_guard::is_within_root_lexical(
+      L"C:\\ProgramData\\Merula\\MftRuntime",
+      L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\NspDolbyMft.dll"));
+  assert(!mft_guard::is_within_root_lexical(
+      L"C:\\ProgramData\\Merula\\MftRuntime",
+      L"C:\\ProgramData\\Merula\\MftRuntime-evil\\v1\\NspDolbyMft.dll"));
+  assert(!mft_guard::is_within_root_lexical(
+      L"C:\\ProgramData\\Merula\\MftRuntime",
+      L"C:\\Users\\alice\\AppData\\Local\\Packages\\Microsoft.ZuneVideo_8wekyb3d8bbwe\\LocalState\\Merula-Mft\\v1\\NspDolbyMft.dll"));
 
-    // Extended prefix stripping rejects \\?\UNC\.
-    std::wstring stripped;
-    assert(!mft_guard::strip_extended_prefix(L"\\\\?\\UNC\\attacker\\share\\NspDolbyMft.dll",
-                                             stripped));
-    assert(mft_guard::strip_extended_prefix(
-        L"\\\\?\\C:\\ProgramData\\Merula\\MftRuntime\\v1\\NspDolbyMft.dll", stripped));
-    assert(stripped == L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\NspDolbyMft.dll");
+  // Extended prefix stripping rejects \\?\UNC\.
+  std::wstring stripped;
+  assert(!mft_guard::strip_extended_prefix(
+      L"\\\\?\\UNC\\attacker\\share\\NspDolbyMft.dll", stripped));
+  assert(mft_guard::strip_extended_prefix(
+      L"\\\\?\\C:\\ProgramData\\Merula\\MftRuntime\\v1\\NspDolbyMft.dll",
+      stripped));
+  assert(stripped ==
+         L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\NspDolbyMft.dll");
 
-    // Filename matching.
-    assert(mft_guard::filename_equals_ci(
-        L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\nspdolbymft.dll", L"NspDolbyMft.dll"));
-    assert(!mft_guard::filename_equals_ci(L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\evil.dll",
-                                          L"NspDolbyMft.dll"));
+  // Filename matching.
+  assert(mft_guard::filename_equals_ci(
+      L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\nspdolbymft.dll",
+      L"NspDolbyMft.dll"));
+  assert(!mft_guard::filename_equals_ci(
+      L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\evil.dll",
+      L"NspDolbyMft.dll"));
 }
 
 #ifdef _WIN32
 
 static bool write_text_file(const std::wstring &path, const std::string &data) {
-    mft_guard::ScopedHandle h(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                          FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!h.valid())
-        return false;
-    DWORD written = 0;
-    return WriteFile(h.value, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) &&
-           written == data.size();
+  mft_guard::ScopedHandle h(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                        nullptr));
+  if (!h.valid())
+    return false;
+  DWORD written = 0;
+  return WriteFile(h.value, data.data(), static_cast<DWORD>(data.size()),
+                   &written, nullptr) &&
+         written == data.size();
 }
 
 static bool run_cmd_quiet(const std::wstring &cmd_line) {
-    std::wstring mutable_cmd = cmd_line;
-    STARTUPINFOW si{sizeof(si)};
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &si, &pi)) {
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    mft_guard::ScopedHandle proc(pi.hProcess);
-    if (WaitForSingleObject(proc.value, 15000) != WAIT_OBJECT_0)
-        return false;
-    DWORD code = 1;
-    return GetExitCodeProcess(proc.value, &code) && code == 0;
+  std::wstring mutable_cmd = cmd_line;
+  STARTUPINFOW si{sizeof(si)};
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  mft_guard::ScopedHandle proc(pi.hProcess);
+  if (WaitForSingleObject(proc.value, 15000) != WAIT_OBJECT_0)
+    return false;
+  DWORD code = 1;
+  return GetExitCodeProcess(proc.value, &code) && code == 0;
 }
 
 static void remove_tree_best_effort(const std::wstring &dir) {
-    run_cmd_quiet(L"cmd.exe /c rmdir /s /q \"" + dir + L"\"");
+  run_cmd_quiet(L"cmd.exe /c rmdir /s /q \"" + dir + L"\"");
 }
 
-static bool has_app_package_rx_without_write(const std::wstring &path, bool is_dir) {
-    const DWORD flags = is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
-    mft_guard::ScopedHandle h(CreateFileW(path.c_str(), READ_CONTROL,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                          nullptr, OPEN_EXISTING, flags, nullptr));
-    if (!h.valid())
-        return false;
+static bool has_app_package_rx_without_write(const std::wstring &path,
+                                             bool is_dir) {
+  const DWORD flags =
+      is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+  mft_guard::ScopedHandle h(CreateFileW(
+      path.c_str(), READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, flags, nullptr));
+  if (!h.valid())
+    return false;
 
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetSecurityInfo(h.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
-                        nullptr, &sd) != ERROR_SUCCESS ||
-        !sd || !dacl) {
-        if (sd)
-            LocalFree(sd);
-        return false;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (GetSecurityInfo(h.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                      nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS ||
+      !sd || !dacl) {
+    if (sd)
+      LocalFree(sd);
+    return false;
+  }
+  struct LocalGuard {
+    PSECURITY_DESCRIPTOR p;
+    ~LocalGuard() {
+      if (p)
+        LocalFree(p);
     }
-    struct LocalGuard {
-        PSECURITY_DESCRIPTOR p;
-        ~LocalGuard() {
-            if (p)
-                LocalFree(p);
-        }
-    } sd_guard{sd};
+  } sd_guard{sd};
 
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD rev = 0;
-    if (!GetSecurityDescriptorControl(sd, &control, &rev))
-        return false;
-    if (is_dir && (control & SE_DACL_PROTECTED) == 0)
-        return false;
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD rev = 0;
+  if (!GetSecurityDescriptorControl(sd, &control, &rev))
+    return false;
+  if (is_dir && (control & SE_DACL_PROTECTED) == 0)
+    return false;
 
-    SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
-    PSID app_pkg_sid = nullptr;
-    if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0, &app_pkg_sid) ||
-        !app_pkg_sid) {
-        return false;
+  SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
+  PSID app_pkg_sid = nullptr;
+  if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0,
+                                &app_pkg_sid) ||
+      !app_pkg_sid) {
+    return false;
+  }
+  struct SidGuard {
+    PSID s;
+    ~SidGuard() {
+      if (s)
+        FreeSid(s);
     }
-    struct SidGuard {
-        PSID s;
-        ~SidGuard() {
-            if (s)
-                FreeSid(s);
-        }
-    } sid_guard{app_pkg_sid};
+  } sid_guard{app_pkg_sid};
 
-    ACL_SIZE_INFORMATION info{};
-    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation))
-        return false;
+  ACL_SIZE_INFORMATION info{};
+  if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation))
+    return false;
 
-    constexpr DWORD kWriteBits = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
-                                 FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
-                                 WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
-    constexpr DWORD kReadExecBits = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+  constexpr DWORD kWriteBits = FILE_WRITE_DATA | FILE_APPEND_DATA |
+                               FILE_WRITE_EA | FILE_DELETE_CHILD |
+                               FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC |
+                               WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+  constexpr DWORD kReadExecBits = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 
-    bool found_rx = false;
-    for (DWORD i = 0; i < info.AceCount; ++i) {
-        LPVOID ace = nullptr;
-        if (!GetAce(dacl, i, &ace) || !ace)
-            return false;
-        const auto *hdr = static_cast<const ACE_HEADER *>(ace);
-        if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE)
-            continue;
-        const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace);
-        PSID sid = const_cast<PSID>(reinterpret_cast<const void *>(&allowed->SidStart));
-        if (!EqualSid(sid, app_pkg_sid))
-            continue;
-        if ((allowed->Mask & kWriteBits) != 0)
-            return false;
-        if ((allowed->Mask & kReadExecBits) == kReadExecBits ||
-            (allowed->Mask & (GENERIC_READ | GENERIC_EXECUTE)) ==
-                (GENERIC_READ | GENERIC_EXECUTE)) {
-            found_rx = true;
-        }
+  bool found_rx = false;
+  for (DWORD i = 0; i < info.AceCount; ++i) {
+    LPVOID ace = nullptr;
+    if (!GetAce(dacl, i, &ace) || !ace)
+      return false;
+    const auto *hdr = static_cast<const ACE_HEADER *>(ace);
+    if (hdr->AceType != ACCESS_ALLOWED_ACE_TYPE)
+      continue;
+    const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace);
+    PSID sid =
+        const_cast<PSID>(reinterpret_cast<const void *>(&allowed->SidStart));
+    if (!EqualSid(sid, app_pkg_sid))
+      continue;
+    if ((allowed->Mask & kWriteBits) != 0)
+      return false;
+    if ((allowed->Mask & kReadExecBits) == kReadExecBits ||
+        (allowed->Mask & (GENERIC_READ | GENERIC_EXECUTE)) ==
+            (GENERIC_READ | GENERIC_EXECUTE)) {
+      found_rx = true;
     }
-    return found_rx;
+  }
+  return found_rx;
 }
 
-static bool has_protected_dacl_without_app_package_ace(const std::wstring &path) {
-    mft_guard::ScopedHandle h(CreateFileW(
-        path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
-    if (!h.valid())
-        return false;
+static bool has_protected_dacl_without_app_package_ace(
+    const std::wstring &path) {
+  mft_guard::ScopedHandle h(CreateFileW(
+      path.c_str(), READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  if (!h.valid())
+    return false;
 
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (GetSecurityInfo(h.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
-                        nullptr, &sd) != ERROR_SUCCESS ||
-        !sd || !dacl) {
-        if (sd)
-            LocalFree(sd);
-        return false;
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (GetSecurityInfo(h.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                      nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS ||
+      !sd || !dacl) {
+    if (sd)
+      LocalFree(sd);
+    return false;
+  }
+  struct LocalGuard {
+    PSECURITY_DESCRIPTOR p;
+    ~LocalGuard() {
+      if (p)
+        LocalFree(p);
     }
-    struct LocalGuard {
-        PSECURITY_DESCRIPTOR p;
-        ~LocalGuard() {
-            if (p)
-                LocalFree(p);
-        }
-    } sd_guard{sd};
+  } sd_guard{sd};
 
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD rev = 0;
-    if (!GetSecurityDescriptorControl(sd, &control, &rev))
-        return false;
-    if ((control & SE_DACL_PROTECTED) == 0)
-        return false;
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD rev = 0;
+  if (!GetSecurityDescriptorControl(sd, &control, &rev))
+    return false;
+  if ((control & SE_DACL_PROTECTED) == 0)
+    return false;
 
-    SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
-    PSID app_pkg_sid = nullptr;
-    if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0, &app_pkg_sid) ||
-        !app_pkg_sid) {
-        return false;
+  SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
+  PSID app_pkg_sid = nullptr;
+  if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0,
+                                &app_pkg_sid) ||
+      !app_pkg_sid) {
+    return false;
+  }
+  struct SidGuard {
+    PSID s;
+    ~SidGuard() {
+      if (s)
+        FreeSid(s);
     }
-    struct SidGuard {
-        PSID s;
-        ~SidGuard() {
-            if (s)
-                FreeSid(s);
-        }
-    } sid_guard{app_pkg_sid};
+  } sid_guard{app_pkg_sid};
 
-    ACL_SIZE_INFORMATION info{};
-    if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation))
-        return false;
+  ACL_SIZE_INFORMATION info{};
+  if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation))
+    return false;
 
-    for (DWORD i = 0; i < info.AceCount; ++i) {
-        LPVOID ace = nullptr;
-        if (!GetAce(dacl, i, &ace) || !ace)
-            return false;
-        const auto *hdr = static_cast<const ACE_HEADER *>(ace);
-        PSID sid = nullptr;
-        if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
-            const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace);
-            sid = const_cast<PSID>(reinterpret_cast<const void *>(&allowed->SidStart));
-        } else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE) {
-            const auto *denied = static_cast<const ACCESS_DENIED_ACE *>(ace);
-            sid = const_cast<PSID>(reinterpret_cast<const void *>(&denied->SidStart));
-        } else {
-            continue;
-        }
-        if (EqualSid(sid, app_pkg_sid))
-            return false;
+  for (DWORD i = 0; i < info.AceCount; ++i) {
+    LPVOID ace = nullptr;
+    if (!GetAce(dacl, i, &ace) || !ace)
+      return false;
+    const auto *hdr = static_cast<const ACE_HEADER *>(ace);
+    PSID sid = nullptr;
+    if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+      const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace);
+      sid = const_cast<PSID>(
+          reinterpret_cast<const void *>(&allowed->SidStart));
+    } else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE) {
+      const auto *denied = static_cast<const ACCESS_DENIED_ACE *>(ace);
+      sid =
+          const_cast<PSID>(reinterpret_cast<const void *>(&denied->SidStart));
+    } else {
+      continue;
     }
-    return true;
+    if (EqualSid(sid, app_pkg_sid))
+      return false;
+  }
+  return true;
 }
 
 static void test_registered_mft_classification() {
-    const std::wstring staging = L"C:\\ProgramData\\Merula\\MftRuntime";
-    const std::wstring local = L"C:\\Users\\alice\\AppData\\Local";
+  const std::wstring staging = L"C:\\ProgramData\\Merula\\MftRuntime";
+  const std::wstring local = L"C:\\Users\\alice\\AppData\\Local";
 
-    assert(classify_registered_mft_path(
-               L"C:\\ProgramData\\Merula\\MftRuntime\\abcd1234\\NspDolbyMft.dll", staging, local) ==
-           RegisteredMftOrigin::TrustedStaged);
-    assert(classify_registered_mft_path(
-               L"C:\\Users\\alice\\AppData\\Local\\Packages\\Microsoft."
-               L"ZuneVideo_8wekyb3d8bbwe\\LocalState\\Merula-Mft\\abcd1234\\NspD"
-               L"olbyMft.dll",
-               staging, local) == RegisteredMftOrigin::LegacyLocalState);
-    assert(classify_registered_mft_path(
-               L"C:\\Users\\alice\\AppData\\Local\\Packages\\Microsoft."
-               L"ZuneVideo_8wekyb3d8bbwe\\LocalState\\NSP-Mft-FSA\\abcd1234\\Nsp"
-               L"DolbyMft.dll",
-               staging, local) == RegisteredMftOrigin::LegacyLocalState);
-    assert(classify_registered_mft_path(L"C:\\Users\\alice\\AppData\\Local\\Temp\\NspDolbyMft.dll",
-                                        staging, local) == RegisteredMftOrigin::Foreign);
-    assert(classify_registered_mft_path(L"C:\\ProgramData\\Merula\\MftRuntime\\abcd1234\\evil.dll",
-                                        staging, local) == RegisteredMftOrigin::Foreign);
+  assert(classify_registered_mft_path(
+             L"C:\\ProgramData\\Merula\\MftRuntime\\abcd1234\\NspDolbyMft.dll",
+             staging, local) == RegisteredMftOrigin::TrustedStaged);
+  assert(classify_registered_mft_path(
+             L"C:\\Users\\alice\\AppData\\Local\\Packages\\Microsoft."
+             L"ZuneVideo_8wekyb3d8bbwe\\LocalState\\Merula-Mft\\abcd1234\\NspD"
+             L"olbyMft.dll",
+             staging, local) == RegisteredMftOrigin::LegacyLocalState);
+  assert(classify_registered_mft_path(
+             L"C:\\Users\\alice\\AppData\\Local\\Packages\\Microsoft."
+             L"ZuneVideo_8wekyb3d8bbwe\\LocalState\\NSP-Mft-FSA\\abcd1234\\Nsp"
+             L"DolbyMft.dll",
+             staging, local) == RegisteredMftOrigin::LegacyLocalState);
+  assert(classify_registered_mft_path(
+             L"C:\\Users\\alice\\AppData\\Local\\Temp\\NspDolbyMft.dll",
+             staging, local) == RegisteredMftOrigin::Foreign);
+  assert(classify_registered_mft_path(
+             L"C:\\ProgramData\\Merula\\MftRuntime\\abcd1234\\evil.dll",
+             staging, local) == RegisteredMftOrigin::Foreign);
 }
 
-static void check_stage_rc(const char *stage_name, int actual, int expected, int line) {
-    if (actual != expected) {
-        std::fprintf(stderr,
-                     "staging_security_test FAIL at line %d [%s]: rc=%d "
-                     "(expected %d, last_error=%lu)\n",
-                     line, stage_name, actual, expected,
-                     static_cast<unsigned long>(GetLastError()));
-        std::fflush(stderr);
-        std::exit(1);
-    }
+static void check_stage_rc(const char *stage_name, int actual, int expected,
+                           int line) {
+  if (actual != expected) {
+    std::fprintf(stderr,
+                 "staging_security_test FAIL at line %d [%s]: rc=%d "
+                 "(expected %d, last_error=%lu)\n",
+                 line, stage_name, actual, expected,
+                 static_cast<unsigned long>(GetLastError()));
+    std::fflush(stderr);
+    std::exit(1);
+  }
 }
 
 static void check_stage_nonzero(const char *stage_name, int actual, int line) {
-    if (actual == 0) {
-        std::fprintf(stderr,
-                     "staging_security_test FAIL at line %d [%s]: rc=0 "
-                     "(expected non-zero failure)\n",
-                     line, stage_name);
-        std::fflush(stderr);
-        std::exit(1);
-    }
+  if (actual == 0) {
+    std::fprintf(stderr,
+                 "staging_security_test FAIL at line %d [%s]: rc=0 "
+                 "(expected non-zero failure)\n",
+                 line, stage_name);
+    std::fflush(stderr);
+    std::exit(1);
+  }
 }
 
 static void check_bool(const char *stage_name, bool cond, int line) {
-    if (!cond) {
-        std::fprintf(stderr,
-                     "staging_security_test FAIL at line %d [%s]: check returned "
-                     "false (last_error=%lu)\n",
-                     line, stage_name, static_cast<unsigned long>(GetLastError()));
-        std::fflush(stderr);
-        std::exit(1);
-    }
+  if (!cond) {
+    std::fprintf(stderr,
+                 "staging_security_test FAIL at line %d [%s]: check returned "
+                 "false (last_error=%lu)\n",
+                 line, stage_name,
+                 static_cast<unsigned long>(GetLastError()));
+    std::fflush(stderr);
+    std::exit(1);
+  }
 }
 
 static void test_windows_staging_acl_reparse_and_hash() {
-    wchar_t temp_buf[MAX_PATH]{};
-    const DWORD n = GetTempPathW(MAX_PATH, temp_buf);
-    check_bool("get_temp_path", n > 0 && n < MAX_PATH, __LINE__);
-    wchar_t long_temp_buf[4096]{};
-    const DWORD ln = GetLongPathNameW(temp_buf, long_temp_buf, 4096);
-    const std::wstring temp_dir =
-        (ln > 0 && ln < 4096) ? std::wstring(long_temp_buf, ln) : std::wstring(temp_buf, n);
-    const std::wstring base =
-        temp_dir + L"merula-mft-sec-test-" + std::to_wstring(GetCurrentProcessId());
-    remove_tree_best_effort(base);
-    check_bool("create_base_dir", CreateDirectoryW(base.c_str(), nullptr) != 0, __LINE__);
+  wchar_t temp_buf[MAX_PATH]{};
+  const DWORD n = GetTempPathW(MAX_PATH, temp_buf);
+  check_bool("get_temp_path", n > 0 && n < MAX_PATH, __LINE__);
+  wchar_t long_temp_buf[4096]{};
+  const DWORD ln = GetLongPathNameW(temp_buf, long_temp_buf, 4096);
+  const std::wstring temp_dir =
+      (ln > 0 && ln < 4096) ? std::wstring(long_temp_buf, ln)
+                            : std::wstring(temp_buf, n);
+  const std::wstring base = temp_dir + L"merula-mft-sec-test-" +
+                            std::to_wstring(GetCurrentProcessId());
+  remove_tree_best_effort(base);
+  check_bool("create_base_dir", CreateDirectoryW(base.c_str(), nullptr) != 0,
+             __LINE__);
 
-    const std::wstring src_dir = base + L"\\src";
-    const std::wstring stage_root = base + L"\\MftRuntime";
-    check_bool("create_src_dir", CreateDirectoryW(src_dir.c_str(), nullptr) != 0, __LINE__);
+  const std::wstring src_dir = base + L"\\src";
+  const std::wstring stage_root = base + L"\\MftRuntime";
+  check_bool("create_src_dir", CreateDirectoryW(src_dir.c_str(), nullptr) != 0,
+             __LINE__);
 
-    const wchar_t *names[] = {L"NspDolbyMft.dll", L"NspMftRoute.dll"};
-    check_bool("write_src_mft", write_text_file(src_dir + L"\\NspDolbyMft.dll", "fixture-mft-v1"),
-               __LINE__);
-    check_bool("write_src_route",
-               write_text_file(src_dir + L"\\NspMftRoute.dll", "fixture-route-v1"), __LINE__);
+  const wchar_t *names[] = {L"NspDolbyMft.dll", L"NspMftRoute.dll"};
+  check_bool("write_src_mft",
+             write_text_file(src_dir + L"\\NspDolbyMft.dll", "fixture-mft-v1"),
+             __LINE__);
+  check_bool(
+      "write_src_route",
+      write_text_file(src_dir + L"\\NspMftRoute.dll", "fixture-route-v1"),
+      __LINE__);
 
-    const bool elevated = mft_guard::is_process_elevated();
-    std::printf("staging_security_test: elevated=%d\n", elevated ? 1 : 0);
-    std::fflush(stdout);
+  const bool elevated = mft_guard::is_process_elevated();
+  std::printf("staging_security_test: elevated=%d\n", elevated ? 1 : 0);
+  std::fflush(stdout);
 
-    // 1. Clean staging into a protected directory succeeds, establishes trusted
-    //    owner + protected DACL, and grants S-1-15-2-1 RX only on dirs & files.
-    std::wstring staged_dir;
-    const int rc_ok =
-        stage_and_verify_binaries(src_dir, stage_root, names, 2, elevated, staged_dir);
-    check_stage_rc("clean_staging", rc_ok, 0, __LINE__);
-    check_bool("clean_staging_root_rx", has_app_package_rx_without_write(stage_root, true),
-               __LINE__);
-    check_bool("clean_staging_dir_rx", has_app_package_rx_without_write(staged_dir, true),
-               __LINE__);
-    check_bool("clean_staging_mft_rx",
-               has_app_package_rx_without_write(staged_dir + L"\\NspDolbyMft.dll", false),
-               __LINE__);
-    check_bool("clean_staging_route_rx",
-               has_app_package_rx_without_write(staged_dir + L"\\NspMftRoute.dll", false),
-               __LINE__);
-    check_bool("clean_staging_root_policy",
-               mft_guard::verify_protected_staging_policy(stage_root, true, elevated), __LINE__);
-    check_bool("clean_staging_dir_policy",
-               mft_guard::verify_protected_staging_policy(staged_dir, true, elevated), __LINE__);
-    check_bool("clean_staging_mft_policy",
-               mft_guard::verify_protected_staging_policy(staged_dir + L"\\NspDolbyMft.dll", false,
-                                                          elevated),
-               __LINE__);
-    check_bool("clean_staging_route_policy",
-               mft_guard::verify_protected_staging_policy(staged_dir + L"\\NspMftRoute.dll", false,
-                                                          elevated),
-               __LINE__);
+  // 1. Clean staging into a protected directory succeeds, establishes trusted
+  //    owner + protected DACL, and grants S-1-15-2-1 RX only on dirs & files.
+  std::wstring staged_dir;
+  const int rc_ok = stage_and_verify_binaries(src_dir, stage_root, names, 2,
+                                              elevated, staged_dir);
+  check_stage_rc("clean_staging", rc_ok, 0, __LINE__);
+  check_bool("clean_staging_root_rx",
+             has_app_package_rx_without_write(stage_root, true), __LINE__);
+  check_bool("clean_staging_dir_rx",
+             has_app_package_rx_without_write(staged_dir, true), __LINE__);
+  check_bool("clean_staging_mft_rx",
+             has_app_package_rx_without_write(
+                 staged_dir + L"\\NspDolbyMft.dll", false),
+             __LINE__);
+  check_bool("clean_staging_route_rx",
+             has_app_package_rx_without_write(
+                 staged_dir + L"\\NspMftRoute.dll", false),
+             __LINE__);
+  check_bool(
+      "clean_staging_root_policy",
+      mft_guard::verify_protected_staging_policy(stage_root, true, elevated),
+      __LINE__);
+  check_bool(
+      "clean_staging_dir_policy",
+      mft_guard::verify_protected_staging_policy(staged_dir, true, elevated),
+      __LINE__);
+  check_bool("clean_staging_mft_policy",
+             mft_guard::verify_protected_staging_policy(
+                 staged_dir + L"\\NspDolbyMft.dll", false, elevated),
+             __LINE__);
+  check_bool("clean_staging_route_policy",
+             mft_guard::verify_protected_staging_policy(
+                 staged_dir + L"\\NspMftRoute.dll", false, elevated),
+             __LINE__);
 
-    // 2. Clean reuse of existing protected staging directory and copied files.
-    std::wstring staged_dir_reuse;
-    const int rc_reuse =
-        stage_and_verify_binaries(src_dir, stage_root, names, 2, elevated, staged_dir_reuse);
-    check_stage_rc("clean_reuse", rc_reuse, 0, __LINE__);
-    check_bool("clean_reuse_same_dir", mft_guard::iequals_ascii(staged_dir, staged_dir_reuse),
-               __LINE__);
-    check_bool("clean_reuse_mft_rx",
-               has_app_package_rx_without_write(staged_dir_reuse + L"\\NspDolbyMft.dll", false),
-               __LINE__);
-    check_bool("clean_reuse_route_rx",
-               has_app_package_rx_without_write(staged_dir_reuse + L"\\NspMftRoute.dll", false),
-               __LINE__);
+  // 2. Clean reuse of existing protected staging directory and copied files.
+  std::wstring staged_dir_reuse;
+  const int rc_reuse = stage_and_verify_binaries(src_dir, stage_root, names, 2,
+                                                 elevated, staged_dir_reuse);
+  check_stage_rc("clean_reuse", rc_reuse, 0, __LINE__);
+  check_bool("clean_reuse_same_dir",
+             mft_guard::iequals_ascii(staged_dir, staged_dir_reuse), __LINE__);
+  check_bool("clean_reuse_mft_rx",
+             has_app_package_rx_without_write(
+                 staged_dir_reuse + L"\\NspDolbyMft.dll", false),
+             __LINE__);
+  check_bool("clean_reuse_route_rx",
+             has_app_package_rx_without_write(
+                 staged_dir_reuse + L"\\NspMftRoute.dll", false),
+             __LINE__);
 
-    // 3. Hash mismatch on a pre-existing staged binary must fail closed (rc == 40).
-    check_bool("tamper_staged_mft",
-               write_text_file(staged_dir + L"\\NspDolbyMft.dll", "tampered-mft"), __LINE__);
-    std::wstring staged_dir_2;
-    const int rc_hash =
-        stage_and_verify_binaries(src_dir, stage_root, names, 2, elevated, staged_dir_2);
-    check_stage_rc("hash_mismatch_reject", rc_hash, 40, __LINE__);
+  // 3. Hash mismatch on a pre-existing staged binary must fail closed (rc == 40).
+  check_bool(
+      "tamper_staged_mft",
+      write_text_file(staged_dir + L"\\NspDolbyMft.dll", "tampered-mft"),
+      __LINE__);
+  std::wstring staged_dir_2;
+  const int rc_hash = stage_and_verify_binaries(src_dir, stage_root, names, 2,
+                                                elevated, staged_dir_2);
+  check_stage_rc("hash_mismatch_reject", rc_hash, 40, __LINE__);
 
-    // Restore clean binary for subsequent checks.
-    check_bool("restore_staged_mft",
-               write_text_file(staged_dir + L"\\NspDolbyMft.dll", "fixture-mft-v1"), __LINE__);
-    const int rc_restore =
-        stage_and_verify_binaries(src_dir, stage_root, names, 2, elevated, staged_dir_2);
-    check_stage_rc("restore_clean_reuse", rc_restore, 0, __LINE__);
+  // Restore clean binary for subsequent checks.
+  check_bool(
+      "restore_staged_mft",
+      write_text_file(staged_dir + L"\\NspDolbyMft.dll", "fixture-mft-v1"),
+      __LINE__);
+  const int rc_restore = stage_and_verify_binaries(src_dir, stage_root, names,
+                                                   2, elevated, staged_dir_2);
+  check_stage_rc("restore_clean_reuse", rc_restore, 0, __LINE__);
 
-    // 4. Reparse point (directory junction) in staging root must be rejected.
-    const std::wstring outside_dir = base + L"\\outside";
-    check_bool("create_outside_dir", CreateDirectoryW(outside_dir.c_str(), nullptr) != 0, __LINE__);
-    check_bool("write_outside_mft",
-               write_text_file(outside_dir + L"\\NspDolbyMft.dll", "fixture-mft-v1"), __LINE__);
-    const std::wstring junction_path = stage_root + L"\\junction-link";
-    if (run_cmd_quiet(L"cmd.exe /c mklink /J \"" + junction_path + L"\" \"" + outside_dir +
-                      L"\"")) {
-        std::wstring resolved;
-        check_bool("reject_junction",
-                   !mft_guard::verify_path_under_trusted_root(
-                       stage_root, junction_path + L"\\NspDolbyMft.dll", false, elevated, resolved),
+  // 4. Reparse point (directory junction) in staging root must be rejected.
+  const std::wstring outside_dir = base + L"\\outside";
+  check_bool("create_outside_dir",
+             CreateDirectoryW(outside_dir.c_str(), nullptr) != 0, __LINE__);
+  check_bool(
+      "write_outside_mft",
+      write_text_file(outside_dir + L"\\NspDolbyMft.dll", "fixture-mft-v1"),
+      __LINE__);
+  const std::wstring junction_path = stage_root + L"\\junction-link";
+  if (run_cmd_quiet(L"cmd.exe /c mklink /J \"" + junction_path + L"\" \"" +
+                    outside_dir + L"\"")) {
+    std::wstring resolved;
+    check_bool("reject_junction",
+               !mft_guard::verify_path_under_trusted_root(
+                   stage_root, junction_path + L"\\NspDolbyMft.dll", false,
+                   elevated, resolved),
+               __LINE__);
+  }
+
+  // 5. Elevated ACL & protected-policy enforcement rejects untrusted objects.
+  if (elevated) {
+    std::wstring dummy_out;
+
+    // 5a. Re-enabling inheritance (clearing SE_DACL_PROTECTED) on reuse must fail.
+    check_bool("clear_dacl_protected",
+               run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                             L"\" /inheritance:e /Q"),
+               __LINE__);
+    check_bool("reject_unprotected_reuse_dir",
+               !mft_guard::create_protected_staging_directory(staged_dir, true),
+               __LINE__);
+    const int rc_unprotected = stage_and_verify_binaries(
+        src_dir, stage_root, names, 2, true, dummy_out);
+    check_stage_rc("reject_unprotected_reuse_stage", rc_unprotected, 25,
                    __LINE__);
-    }
 
-    // 5. Elevated ACL & protected-policy enforcement rejects untrusted objects.
-    if (elevated) {
-        std::wstring dummy_out;
-
-        // 5a. Re-enabling inheritance (clearing SE_DACL_PROTECTED) on reuse must fail.
-        check_bool("clear_dacl_protected",
-                   run_cmd_quiet(L"icacls.exe \"" + staged_dir + L"\" /inheritance:e /Q"),
-                   __LINE__);
-        check_bool("reject_unprotected_reuse_dir",
-                   !mft_guard::create_protected_staging_directory(staged_dir, true), __LINE__);
-        const int rc_unprotected =
-            stage_and_verify_binaries(src_dir, stage_root, names, 2, true, dummy_out);
-        check_stage_rc("reject_unprotected_reuse_stage", rc_unprotected, 25, __LINE__);
-
-        // 5b. Protected dir missing ALL APPLICATION PACKAGES (S-1-15-2-1) RX must fail on reuse.
-        check_bool("remove_app_pkg_rx",
-                   run_cmd_quiet(L"icacls.exe \"" + staged_dir +
-                                 L"\" /inheritance:r /remove *S-1-15-2-1 /Q"),
-                   __LINE__);
-        check_bool("precond_missing_app_pkg_protected_no_ace",
-                   has_protected_dacl_without_app_package_ace(staged_dir), __LINE__);
-        check_bool("precond_missing_app_pkg_no_rx",
-                   !has_app_package_rx_without_write(staged_dir, true), __LINE__);
-        check_bool("reject_missing_app_pkg_reuse_dir",
-                   !mft_guard::create_protected_staging_directory(staged_dir, true), __LINE__);
-        const int rc_no_app_pkg =
-            stage_and_verify_binaries(src_dir, stage_root, names, 2, true, dummy_out);
-        check_stage_rc("reject_missing_app_pkg_reuse_stage", rc_no_app_pkg, 25, __LINE__);
-
-        // 5c. Restore protected ACL and verify reuse succeeds again, then grant BUILTIN\Users
-        // Modify -> must fail closed.
-        check_bool("restore_protected_dir_acl",
-                   run_cmd_quiet(L"icacls.exe \"" + staged_dir +
-                                 L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
-                                 L"/grant:r *S-1-5-32-544:(OI)(CI)F "
-                                 L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
-                                 L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
-                   __LINE__);
-        check_bool("restore_protected_dir_rx", has_app_package_rx_without_write(staged_dir, true),
-                   __LINE__);
-        check_stage_rc("restore_protected_dir_reuse",
-                       stage_and_verify_binaries(src_dir, stage_root, names, 2, true, dummy_out), 0,
-                       __LINE__);
-        check_bool(
-            "grant_users_modify_dir",
-            run_cmd_quiet(L"icacls.exe \"" + staged_dir + L"\" /grant *S-1-5-32-545:(OI)(CI)M /Q"),
-            __LINE__);
-        check_bool("reject_user_writable_dir_path",
-                   !mft_guard::verify_path_under_trusted_root(
-                       stage_root, staged_dir + L"\\NspDolbyMft.dll", false, true, dummy_out),
-                   __LINE__);
-        const int rc_user_dir =
-            stage_and_verify_binaries(src_dir, stage_root, names, 2, true, dummy_out);
-        check_stage_nonzero("reject_user_writable_dir_stage", rc_user_dir, __LINE__);
-
-        // 5d. Reset staged_dir to protected admin-only ACL, then make file writable by Everyone.
-        check_bool("reset_protected_dir_acl",
-                   run_cmd_quiet(L"icacls.exe \"" + staged_dir +
-                                 L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
-                                 L"/grant:r *S-1-5-32-544:(OI)(CI)F "
-                                 L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
-                                 L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
-                   __LINE__);
-        check_bool("grant_everyone_write_file",
-                   run_cmd_quiet(L"icacls.exe \"" + staged_dir +
-                                 L"\\NspDolbyMft.dll\" /grant *S-1-1-0:W /Q"),
-                   __LINE__);
-        check_bool("reject_everyone_writable_file_path",
-                   !mft_guard::verify_path_under_trusted_root(
-                       stage_root, staged_dir + L"\\NspDolbyMft.dll", false, true, dummy_out),
-                   __LINE__);
-        const int rc_everyone_file =
-            stage_and_verify_binaries(src_dir, stage_root, names, 2, true, dummy_out);
-        check_stage_nonzero("reject_everyone_writable_file_stage", rc_everyone_file, __LINE__);
-    }
-
-    // 6. verify_route_dll_path rejects untrusted out-of-root paths.
-    std::wstring route_out;
-    check_bool("reject_out_of_root_route_dll",
-               !mft_guard::verify_route_dll_path(outside_dir + L"\\NspMftRoute.dll", route_out),
+    // 5b. Protected dir missing ALL APPLICATION PACKAGES (S-1-15-2-1) RX must fail on reuse.
+    check_bool(
+        "remove_app_pkg_rx",
+        run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                      L"\" /inheritance:r /remove *S-1-15-2-1 /Q"),
+        __LINE__);
+    check_bool("precond_missing_app_pkg_protected_no_ace",
+               has_protected_dacl_without_app_package_ace(staged_dir),
                __LINE__);
+    check_bool("precond_missing_app_pkg_no_rx",
+               !has_app_package_rx_without_write(staged_dir, true), __LINE__);
+    check_bool("reject_missing_app_pkg_reuse_dir",
+               !mft_guard::create_protected_staging_directory(staged_dir, true),
+               __LINE__);
+    const int rc_no_app_pkg = stage_and_verify_binaries(
+        src_dir, stage_root, names, 2, true, dummy_out);
+    check_stage_rc("reject_missing_app_pkg_reuse_stage", rc_no_app_pkg, 25,
+                   __LINE__);
 
-    remove_tree_best_effort(base);
+    // 5c. Restore protected ACL and verify reuse succeeds again, then grant BUILTIN\Users Modify -> must fail closed.
+    check_bool(
+        "restore_protected_dir_acl",
+        run_cmd_quiet(
+            L"icacls.exe \"" + staged_dir +
+            L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-544:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
+            L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
+        __LINE__);
+    check_bool("restore_protected_dir_rx",
+               has_app_package_rx_without_write(staged_dir, true), __LINE__);
+    check_stage_rc("restore_protected_dir_reuse",
+                   stage_and_verify_binaries(src_dir, stage_root, names, 2,
+                                             true, dummy_out),
+                   0, __LINE__);
+    check_bool("grant_users_modify_dir",
+               run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                             L"\" /grant *S-1-5-32-545:(OI)(CI)M /Q"),
+               __LINE__);
+    check_bool("reject_user_writable_dir_path",
+               !mft_guard::verify_path_under_trusted_root(
+                   stage_root, staged_dir + L"\\NspDolbyMft.dll", false, true,
+                   dummy_out),
+               __LINE__);
+    const int rc_user_dir = stage_and_verify_binaries(
+        src_dir, stage_root, names, 2, true, dummy_out);
+    check_stage_nonzero("reject_user_writable_dir_stage", rc_user_dir,
+                        __LINE__);
+
+    // 5d. Reset staged_dir to protected admin-only ACL, then make file writable by Everyone.
+    check_bool(
+        "reset_protected_dir_acl",
+        run_cmd_quiet(
+            L"icacls.exe \"" + staged_dir +
+            L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-544:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
+            L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
+        __LINE__);
+    check_bool("grant_everyone_write_file",
+               run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                             L"\\NspDolbyMft.dll\" /grant *S-1-1-0:W /Q"),
+               __LINE__);
+    check_bool("reject_everyone_writable_file_path",
+               !mft_guard::verify_path_under_trusted_root(
+                   stage_root, staged_dir + L"\\NspDolbyMft.dll", false, true,
+                   dummy_out),
+               __LINE__);
+    const int rc_everyone_file = stage_and_verify_binaries(
+        src_dir, stage_root, names, 2, true, dummy_out);
+    check_stage_nonzero("reject_everyone_writable_file_stage", rc_everyone_file,
+                        __LINE__);
+  }
+
+  // 6. verify_route_dll_path rejects untrusted out-of-root paths.
+  std::wstring route_out;
+  check_bool("reject_out_of_root_route_dll",
+             !mft_guard::verify_route_dll_path(
+                 outside_dir + L"\\NspMftRoute.dll", route_out),
+             __LINE__);
+
+  remove_tree_best_effort(base);
 }
 
 #endif // _WIN32
 
 int main() {
-    test_lexical_path_confinement();
+  test_lexical_path_confinement();
 #ifdef _WIN32
-    test_registered_mft_classification();
-    test_windows_staging_acl_reparse_and_hash();
+  test_registered_mft_classification();
+  test_windows_staging_acl_reparse_and_hash();
 #endif
-    std::printf("staging_security_test: PASS\n");
-    return 0;
+  std::printf("staging_security_test: PASS\n");
+  return 0;
 }

@@ -11,12 +11,9 @@ enum class SpatialRenderMode { Native, HomeTheaterSource };
 // Stable internal identities also accept the public L/R/C, LW/RW, LS/RS,
 // LRS/RRS and LTF/RTF/LTM/RTM/LTR/RTR notation.
 std::wstring SpeakerKey(std::wstring_view name);
-struct SpeakerDefinition {
-    std::wstring name;
-    double azimuthDegrees{}, elevationDegrees{}, trimDb{};
-};
+struct SpeakerDefinition { std::wstring name; double azimuthDegrees{},elevationDegrees{},trimDb{}; };
 struct OutputRouteDefinition {
-    std::wstring name, endpointFilter;
+    std::wstring name,endpointFilter;
     std::vector<std::size_t> speakerIndices;
     double delayMilliseconds{};
     std::vector<long> physicalChannels;
@@ -31,8 +28,7 @@ struct SpeakerLayout {
     std::size_t masterOutput{};
     std::optional<std::size_t> FindSpeaker(std::wstring_view name) const;
 };
-std::size_t PanAdmOarPointInto(const SpeakerLayout &, double x, double y, double z,
-                               std::array<float, 16> &out, double anchorTolerance = 0);
-std::vector<double> PanAdmOarPoint(const SpeakerLayout &, double x, double y, double z,
-                                   double anchorTolerance = 0);
-} // namespace spatial
+std::size_t PanAdmOarPointInto(const SpeakerLayout&,double x,double y,double z,
+                               std::array<float,16>& out,double anchorTolerance=0);
+std::vector<double> PanAdmOarPoint(const SpeakerLayout&,double x,double y,double z,double anchorTolerance=0);
+}

@@ -20,92 +20,63 @@ class Recorder final : public FakeDriver {
     std::atomic<bool> finished{false};
     std::thread ticker;
 #endif
-  public:
+public:
     ASIOError start() override {
-        ASIOError result;
-        {
-            std::lock_guard<std::mutex> lock(fixtureMutex);
-            result = FakeDriver::start();
-        }
+        ASIOError result;{std::lock_guard<std::mutex> lock(fixtureMutex);result=FakeDriver::start();}
 #ifdef NSP_ASIO_AUTOMATIC_FIXTURE
-        if (result == ASE_OK)
-            ticker = std::thread([this] {
-                spatial::AudioScheduling schedule;
-                auto next = std::chrono::steady_clock::now();
-                const auto period = std::chrono::nanoseconds(
-                    static_cast<long long>(memory[0].size() * 1e9 / driverRate));
-                while (!finished.load()) {
-                    next += period;
-                    std::this_thread::sleep_until(next);
-                    std::lock_guard<std::mutex> lock(fixtureMutex);
-                    if (finished.load() || !running)
-                        break;
-                    Tick();
-                    if (recording.size() < 48000 * 12 * 30)
-                        for (std::size_t f = 0; f < memory[0].size(); ++f)
-                            for (std::size_t ch = 0; ch < buffers.size(); ++ch)
-                                recording.push_back(memory[ch * 2][f]);
-                }
-            });
+        if(result==ASE_OK)ticker=std::thread([this]{
+            spatial::AudioScheduling schedule;
+            auto next=std::chrono::steady_clock::now();
+            const auto period=std::chrono::nanoseconds(static_cast<long long>(memory[0].size()*1e9/driverRate));
+            while(!finished.load()){
+                next+=period;std::this_thread::sleep_until(next);
+                std::lock_guard<std::mutex> lock(fixtureMutex);
+                if(finished.load()||!running)break;
+                Tick();
+                if(recording.size()<48000*12*30)for(std::size_t f=0;f<memory[0].size();++f)
+                    for(std::size_t ch=0;ch<buffers.size();++ch)recording.push_back(memory[ch*2][f]);
+            }
+        });
 #endif
         return result;
     }
     ASIOError stop() override {
 #ifdef NSP_ASIO_AUTOMATIC_FIXTURE
-        finished.store(true);
-        if (ticker.joinable())
-            ticker.join();
+        finished.store(true);if(ticker.joinable())ticker.join();
 #endif
-        std::lock_guard<std::mutex> lock(fixtureMutex);
-        const auto result = FakeDriver::stop();
+        std::lock_guard<std::mutex> lock(fixtureMutex);const auto result=FakeDriver::stop();
 #ifdef NSP_ASIO_AUTOMATIC_FIXTURE
         wchar_t path[32768]{};
-        if (GetEnvironmentVariableW(L"NSP_TEST_CALLBACK_PATH", path, 32768)) {
-            std::ofstream file(std::filesystem::path(path), std::ios::binary);
-            file.write(reinterpret_cast<const char *>(recording.data()),
-                       recording.size() * sizeof(float));
+        if(GetEnvironmentVariableW(L"NSP_TEST_CALLBACK_PATH",path,32768)){
+            std::ofstream file(std::filesystem::path(path),std::ios::binary);
+            file.write(reinterpret_cast<const char*>(recording.data()),recording.size()*sizeof(float));
         }
 #endif
         return result;
     }
     ULONG STDMETHODCALLTYPE Release() override {
-        const auto n = --refs;
-        if (!n) {
-            std::lock_guard<std::mutex> lock(fixtureMutex);
-            current = nullptr;
-            ++releases;
-            delete this;
-        }
+        const auto n=--refs;
+        if(!n){std::lock_guard<std::mutex> lock(fixtureMutex);current=nullptr;++releases;delete this;}
         return n;
     }
 };
-} // namespace
-namespace spatial {
-IASIO *MakeTestAsioDriver() {
-    std::lock_guard<std::mutex> lock(fixtureMutex);
-    ++opens;
-    return current = new Recorder;
 }
-} // namespace spatial
-extern "C" __declspec(dllexport) void nsp_test_tick(unsigned count) {
+namespace spatial { IASIO* MakeTestAsioDriver(){std::lock_guard<std::mutex> lock(fixtureMutex);++opens;return current=new Recorder;} }
+extern "C" __declspec(dllexport) void nsp_test_tick(unsigned count){
     std::lock_guard<std::mutex> lock(fixtureMutex);
-    if (!current || !current->running)
-        return;
-    for (unsigned i = 0; i < count; ++i) {
+    if(!current||!current->running)return;
+    for(unsigned i=0;i<count;++i){
         current->Tick();
-        for (std::size_t f = 0; f < current->memory[0].size(); ++f)
-            for (std::size_t ch = 0; ch < current->buffers.size(); ++ch)
-                recording.push_back(current->memory[ch * 2][f]);
+        for(std::size_t f=0;f<current->memory[0].size();++f)
+            for(std::size_t ch=0;ch<current->buffers.size();++ch)recording.push_back(current->memory[ch*2][f]);
     }
 }
-extern "C" __declspec(dllexport) std::uint64_t nsp_test_copy(float *out, std::uint64_t capacity) {
+extern "C" __declspec(dllexport) std::uint64_t nsp_test_copy(float* out,std::uint64_t capacity){
     std::lock_guard<std::mutex> lock(fixtureMutex);
-    if (out && capacity >= recording.size())
-        std::copy(recording.begin(), recording.end(), out);
+    if(out&&capacity>=recording.size())std::copy(recording.begin(),recording.end(),out);
     return recording.size();
 }
-extern "C" __declspec(dllexport) void nsp_test_reset() {
+extern "C" __declspec(dllexport) void nsp_test_reset(){
     std::lock_guard<std::mutex> lock(fixtureMutex);
-    if (current)
-        current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+    if(current)current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
 }

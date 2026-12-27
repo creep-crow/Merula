@@ -11,13 +11,12 @@ constexpr uint32_t PCM_WAKE_SLOT_RETIRED = 1u << 0;
 constexpr uint32_t PCM_WAKE_SLOT_EXPIRED = 1u << 1;
 constexpr uint32_t PCM_WAKE_SESSION_CREATED = 1u << 2;
 
-inline size_t pcm_scan_chunk_size(size_t bufferBytes, size_t regionRemaining, uint64_t budgetBytes,
-                                  uint64_t scannedBytes) {
-    if (scannedBytes >= budgetBytes || regionRemaining == 0 || bufferBytes == 0)
-        return 0;
+inline size_t pcm_scan_chunk_size(size_t bufferBytes, size_t regionRemaining,
+                                  uint64_t budgetBytes, uint64_t scannedBytes) {
+    if (scannedBytes >= budgetBytes || regionRemaining == 0 || bufferBytes == 0) return 0;
     const uint64_t budgetRemaining = budgetBytes - scannedBytes;
-    const uint64_t regionCap =
-        (std::min)(static_cast<uint64_t>(bufferBytes), static_cast<uint64_t>(regionRemaining));
+    const uint64_t regionCap = (std::min)(static_cast<uint64_t>(bufferBytes),
+                                          static_cast<uint64_t>(regionRemaining));
     return static_cast<size_t>((std::min)(regionCap, budgetRemaining));
 }
 
@@ -28,13 +27,12 @@ inline size_t pcm_scan_chunk_size(size_t bufferBytes, size_t regionRemaining, ui
 // Always releases the enumerator. Rolls back the registration if priming fails.
 template <typename EnumeratorPtr, typename RegisterFn, typename GetEnumeratorFn,
           typename GetCountFn, typename ReleaseEnumeratorFn, typename UnregisterFn>
-inline bool pcm_enable_session_notifications(RegisterFn &&registerNotification,
-                                             GetEnumeratorFn &&getSessionEnumerator,
-                                             GetCountFn &&getSessionCount,
-                                             ReleaseEnumeratorFn &&releaseEnumerator,
-                                             UnregisterFn &&unregisterNotification) {
-    if (!registerNotification())
-        return false;
+inline bool pcm_enable_session_notifications(RegisterFn&& registerNotification,
+                                             GetEnumeratorFn&& getSessionEnumerator,
+                                             GetCountFn&& getSessionCount,
+                                             ReleaseEnumeratorFn&& releaseEnumerator,
+                                             UnregisterFn&& unregisterNotification) {
+    if (!registerNotification()) return false;
     EnumeratorPtr enumerator = nullptr;
     if (!getSessionEnumerator(&enumerator) || !enumerator) {
         unregisterNotification();
@@ -80,12 +78,10 @@ struct PcmScanGate {
         nextScanDueNs = 0;
     }
 
-    bool should_scan(uint64_t nowNs, bool multi, uint32_t activeSlots, uint32_t expiredCount,
-                     uint32_t wakeFlags) {
-        const uint32_t effectiveWake =
-            wakeFlags | (expiredCount ? PCM_WAKE_SLOT_EXPIRED : PCM_WAKE_NONE);
-        if (!hasScanned)
-            return true;
+    bool should_scan(uint64_t nowNs, bool multi, uint32_t activeSlots,
+                     uint32_t expiredCount, uint32_t wakeFlags) {
+        const uint32_t effectiveWake = wakeFlags | (expiredCount ? PCM_WAKE_SLOT_EXPIRED : PCM_WAKE_NONE);
+        if (!hasScanned) return true;
 
         if (effectiveWake != PCM_WAKE_NONE) {
             reset_to_fast();
@@ -98,21 +94,20 @@ struct PcmScanGate {
                 reset_to_fast();
                 return true;
             }
-            if (nowNs >= nextScanDueNs)
-                return true;
+            if (nowNs >= nextScanDueNs) return true;
             ++scansSkipped;
             return false;
         }
 
         (void)multi;
-        if (nowNs >= nextScanDueNs)
-            return true;
+        if (nowNs >= nextScanDueNs) return true;
         ++scansSkipped;
         return false;
     }
 
-    void on_scan_completed(uint64_t nowNs, bool multi, uint32_t activeSlots, bool allowedEmpty,
-                           uint32_t wakeFlags, uint64_t newAdmissions, bool sessionHooksAvailable) {
+    void on_scan_completed(uint64_t nowNs, bool multi, uint32_t activeSlots,
+                           bool allowedEmpty, uint32_t wakeFlags,
+                           uint64_t newAdmissions, bool sessionHooksAvailable) {
         hasScanned = true;
         ++scansRun;
 
@@ -132,34 +127,30 @@ struct PcmScanGate {
             return;
         }
 
-        const uint32_t initialMs = sessionHooksAvailable ? config.steadyInitialMs
-                                                         : (multi ? config.noHooksMultiInitialMs
-                                                                  : config.noHooksSingleInitialMs);
+        const uint32_t initialMs = sessionHooksAvailable
+            ? config.steadyInitialMs
+            : (multi ? config.noHooksMultiInitialMs : config.noHooksSingleInitialMs);
         const uint32_t maxMs = sessionHooksAvailable
-                                   ? config.steadyMaxMs
-                                   : (multi ? config.noHooksMultiMaxMs : config.noHooksSingleMaxMs);
+            ? config.steadyMaxMs
+            : (multi ? config.noHooksMultiMaxMs : config.noHooksSingleMaxMs);
 
         if (!inSteadyBackoff || newAdmissions > 0) {
             inSteadyBackoff = true;
             currentBackoffMs = initialMs;
         } else {
             const uint64_t doubled = static_cast<uint64_t>(currentBackoffMs) * 2ULL;
-            currentBackoffMs =
-                static_cast<uint32_t>((std::min)(doubled, static_cast<uint64_t>(maxMs)));
+            currentBackoffMs = static_cast<uint32_t>((std::min)(doubled, static_cast<uint64_t>(maxMs)));
         }
         nextScanDueNs = nowNs + static_cast<uint64_t>(currentBackoffMs) * ns_per_ms;
     }
 
     uint32_t wait_timeout_ms(uint64_t nowNs, uint32_t activeSlots) const {
-        if (!hasScanned || nowNs >= nextScanDueNs)
-            return 0;
+        if (!hasScanned || nowNs >= nextScanDueNs) return 0;
         const uint64_t remainingNs = nextScanDueNs - nowNs;
         const uint64_t remainingMs = (remainingNs + ns_per_ms - 1) / ns_per_ms;
         if (activeSlots > 0) {
-            return static_cast<uint32_t>(
-                (std::min)(remainingMs, static_cast<uint64_t>(config.expiryCheckIntervalMs)));
+            return static_cast<uint32_t>((std::min)(remainingMs, static_cast<uint64_t>(config.expiryCheckIntervalMs)));
         }
-        return static_cast<uint32_t>(
-            (std::min)(remainingMs, static_cast<uint64_t>(config.fastIntervalMs)));
+        return static_cast<uint32_t>((std::min)(remainingMs, static_cast<uint64_t>(config.fastIntervalMs)));
     }
 };

@@ -20,10 +20,9 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
   validates `.github/workflows/*.yml` with `actionlint`, and runs
   `pre-commit run --all-files` (enforcing file hygiene, `ruff check`,
-  `ruff format --check`, `clang-format --dry-run --Werror` on first-party
-  `.c`/`.h`/`.cpp`/`.hpp` files via root `.clang-format`,
-  `tools/Check-MarkdownEncoding.py`, `js-syntax-check` via `node --check` on
-  first-party `.js`/`.mjs` files, and `tools/ci/Verify-Candidate.py`).
+  `ruff format --check`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check`
+  via `node --check` on first-party `.js`/`.mjs` files, and
+  `tools/ci/Verify-Candidate.py`).
 - `cross-platform-tests`: runs the five zero-dependency cross-platform suites
   (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`, and
   `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run

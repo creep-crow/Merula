@@ -6,20 +6,15 @@
 #include <cstdio>
 #include <vector>
 
-static uint64_t simulate_region_scan(const std::vector<size_t> &regionSizes, size_t chunkBytes,
-                                     uint64_t budgetBytes) {
+static uint64_t simulate_region_scan(const std::vector<size_t>& regionSizes,
+                                     size_t chunkBytes, uint64_t budgetBytes) {
     uint64_t scanned = 0;
     for (size_t regionSize : regionSizes) {
-        if (scanned >= budgetBytes)
-            break;
-        if (regionSize > 32 * 1024 * 1024)
-            continue;
-        for (size_t offset = 0; offset < regionSize && scanned < budgetBytes;
-             offset += chunkBytes) {
-            const size_t n =
-                pcm_scan_chunk_size(chunkBytes, regionSize - offset, budgetBytes, scanned);
-            if (n == 0)
-                break;
+        if (scanned >= budgetBytes) break;
+        if (regionSize > 32 * 1024 * 1024) continue;
+        for (size_t offset = 0; offset < regionSize && scanned < budgetBytes; offset += chunkBytes) {
+            const size_t n = pcm_scan_chunk_size(chunkBytes, regionSize - offset, budgetBytes, scanned);
+            if (n == 0) break;
             assert(n <= chunkBytes);
             assert(n <= regionSize - offset);
             assert(scanned + n <= budgetBytes);
@@ -35,26 +30,21 @@ static void test_exact_256mib_cap() {
 
     // 10 regions of 32 MiB (320 MiB total): must stop at exactly 256 MiB.
     std::vector<size_t> tenThirtyTwo(10, 32 * MiB);
-    assert(simulate_region_scan(tenThirtyTwo, 1 * MiB, PCM_SCAN_BUDGET_BYTES) ==
-           PCM_SCAN_BUDGET_BYTES);
+    assert(simulate_region_scan(tenThirtyTwo, 1 * MiB, PCM_SCAN_BUDGET_BYTES) == PCM_SCAN_BUDGET_BYTES);
 
     // 255 MiB + 512 KiB already scanned, then a 32 MiB region: final chunk must clamp to 512 KiB.
     std::vector<size_t> unaligned = {
-        32 * MiB, 32 * MiB, 32 * MiB, 32 * MiB, 32 * MiB, 32 * MiB, 32 * MiB, 31 * MiB + 512 * KiB,
+        32 * MiB, 32 * MiB, 32 * MiB, 32 * MiB,
+        32 * MiB, 32 * MiB, 32 * MiB, 31 * MiB + 512 * KiB,
         32 * MiB,
     };
-    assert(simulate_region_scan(unaligned, 1 * MiB, PCM_SCAN_BUDGET_BYTES) ==
-           PCM_SCAN_BUDGET_BYTES);
+    assert(simulate_region_scan(unaligned, 1 * MiB, PCM_SCAN_BUDGET_BYTES) == PCM_SCAN_BUDGET_BYTES);
 
     // Edge case: direct chunk size clamping at and beyond budget.
-    assert(pcm_scan_chunk_size(1 * MiB, 32 * MiB, PCM_SCAN_BUDGET_BYTES,
-                               PCM_SCAN_BUDGET_BYTES - 12345) == 12345);
-    assert(pcm_scan_chunk_size(1 * MiB, 4096, PCM_SCAN_BUDGET_BYTES,
-                               PCM_SCAN_BUDGET_BYTES - 12345) == 4096);
-    assert(pcm_scan_chunk_size(1 * MiB, 32 * MiB, PCM_SCAN_BUDGET_BYTES, PCM_SCAN_BUDGET_BYTES) ==
-           0);
-    assert(pcm_scan_chunk_size(1 * MiB, 32 * MiB, PCM_SCAN_BUDGET_BYTES,
-                               PCM_SCAN_BUDGET_BYTES + 1) == 0);
+    assert(pcm_scan_chunk_size(1 * MiB, 32 * MiB, PCM_SCAN_BUDGET_BYTES, PCM_SCAN_BUDGET_BYTES - 12345) == 12345);
+    assert(pcm_scan_chunk_size(1 * MiB, 4096, PCM_SCAN_BUDGET_BYTES, PCM_SCAN_BUDGET_BYTES - 12345) == 4096);
+    assert(pcm_scan_chunk_size(1 * MiB, 32 * MiB, PCM_SCAN_BUDGET_BYTES, PCM_SCAN_BUDGET_BYTES) == 0);
+    assert(pcm_scan_chunk_size(1 * MiB, 32 * MiB, PCM_SCAN_BUDGET_BYTES, PCM_SCAN_BUDGET_BYTES + 1) == 0);
 
     // Audiosrv 64 MiB serviceScanBudget clamp check.
     constexpr uint64_t serviceBudget = 64ULL * MiB;
@@ -116,8 +106,7 @@ static void test_retirement_and_expiry_wakeups() {
     assert(gate.currentBackoffMs == gate.config.fastIntervalMs);
     gate.on_scan_completed(now, false, 1, false, PCM_WAKE_SLOT_RETIRED, 1, true);
 
-    // 2. Stalled source expires via 25 ms lightweight check within 50 ms of PCM_SOURCE_IDLE_NS (500
-    // ms).
+    // 2. Stalled source expires via 25 ms lightweight check within 50 ms of PCM_SOURCE_IDLE_NS (500 ms).
     pool.slots[0].lastProgress = now;
     gate.currentBackoffMs = 60000;
     gate.nextScanDueNs = now + 60000 * ms;
@@ -228,12 +217,11 @@ static void benchmark_steady_60s() {
     // Representative audiodg.exe address space: 9 committed 32 MiB regions (288 MiB).
     const std::vector<size_t> regions(9, 32 * MiB);
 
-    // Baseline: unconditional 500 ms scan with unchecked inner chunk loop (256 MiB + 32 MiB
-    // overshoot possible, use conservative 256 MiB/scan floor for baseline comparison).
+    // Baseline: unconditional 500 ms scan with unchecked inner chunk loop (256 MiB + 32 MiB overshoot possible,
+    // use conservative 256 MiB/scan floor for baseline comparison).
     const uint64_t baselineScans = durationMs / 500;
     const uint64_t baselineBytes = baselineScans * PCM_SCAN_BUDGET_BYTES;
-    const double baselineMiBPerSec =
-        static_cast<double>(baselineBytes) / static_cast<double>(MiB) / 60.0;
+    const double baselineMiBPerSec = static_cast<double>(baselineBytes) / static_cast<double>(MiB) / 60.0;
 
     // Gated steady-state over 60 seconds starting from initial bind at t=0.
     PcmScanGate gate;
@@ -255,8 +243,7 @@ static void benchmark_steady_60s() {
     }
 
     const double gatedMiBPerSec = static_cast<double>(gatedBytes) / static_cast<double>(MiB) / 60.0;
-    const double reductionPct =
-        (1.0 - static_cast<double>(gatedBytes) / static_cast<double>(baselineBytes)) * 100.0;
+    const double reductionPct = (1.0 - static_cast<double>(gatedBytes) / static_cast<double>(baselineBytes)) * 100.0;
 
     printf("PCM scan gate 60s steady-state benchmark:\n");
     printf("  Before: %llu scans, %.2f MiB/s (%llu MiB total)\n",
@@ -294,15 +281,14 @@ static void test_session_notification_init_and_fallback() {
         uint32_t wakeFlags = PCM_WAKE_NONE;
 
         bool enable() {
-            return pcm_enable_session_notifications<FakeEnumerator *>(
+            return pcm_enable_session_notifications<FakeEnumerator*>(
                 [&] {
                     ++registerCalls;
-                    if (failRegister)
-                        return false;
+                    if (failRegister) return false;
                     registered = true;
                     return true;
                 },
-                [&](FakeEnumerator **out) {
+                [&](FakeEnumerator** out) {
                     ++getEnumeratorCalls;
                     if (failGetEnumerator) {
                         *out = nullptr;
@@ -311,16 +297,14 @@ static void test_session_notification_init_and_fallback() {
                     *out = returnNullEnumerator ? nullptr : &enumerator;
                     return true;
                 },
-                [&](FakeEnumerator *e, int *count) {
+                [&](FakeEnumerator* e, int* count) {
                     ++e->getCountCalls;
-                    if (e->failGetCount)
-                        return false;
+                    if (e->failGetCount) return false;
                     *count = e->sessionCountValue;
-                    if (registered)
-                        armed = true;
+                    if (registered) armed = true;
                     return true;
                 },
-                [&](FakeEnumerator *e) { ++e->releaseCalls; },
+                [&](FakeEnumerator* e) { ++e->releaseCalls; },
                 [&] {
                     ++unregisterCalls;
                     registered = false;
@@ -330,8 +314,7 @@ static void test_session_notification_init_and_fallback() {
 
         // Mirrors Windows Core Audio: OnSessionCreated is dropped until GetCount succeeds.
         void emit_session_created() {
-            if (registered && armed)
-                wakeFlags |= PCM_WAKE_SESSION_CREATED;
+            if (registered && armed) wakeFlags |= PCM_WAKE_SESSION_CREATED;
         }
     };
 
@@ -362,8 +345,7 @@ static void test_session_notification_init_and_fallback() {
         assert(gate.should_scan(now, true, 1, 0, mgr.wakeFlags));
     }
 
-    // 2. RegisterSessionNotification failure: does not enumerate or unregister; gate uses short
-    // fallback.
+    // 2. RegisterSessionNotification failure: does not enumerate or unregister; gate uses short fallback.
     {
         FakeSessionManager mgr;
         mgr.failRegister = true;

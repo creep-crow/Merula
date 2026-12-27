@@ -23,7 +23,7 @@ struct NativeProperty {
     float x{}, y{}, z{}, gain{};
 };
 static_assert(sizeof(NativeProperty) == 32);
-inline constexpr std::uint32_t NativeStateCheckpoint = 1;
+inline constexpr std::uint32_t NativeStateCheckpoint=1;
 struct NativePacket {
     NativePacketHeader header;
     std::vector<NativeProperty> properties;
@@ -31,7 +31,7 @@ struct NativePacket {
     // Optional trailer: witnessed metadata, never a replacement for raw evidence.
     std::vector<NativeProperty> checkpoint;
 };
-void ValidateNativeHeader(const NativePacketHeader &header);
+void ValidateNativeHeader(const NativePacketHeader& header);
 struct NativeSpatialStats {
     std::uint64_t packets{}, frames{}, creates{}, retires{}, updates{}, gaps{};
     std::uint64_t unknownStateBlocks{}, unknownTypes{}, unknownFlagBlocks{}, nonzeroDynamicBlocks{};
@@ -42,17 +42,18 @@ struct NativeSpatialStats {
     std::uint64_t parkedObjectBlocks{}, parkedObjectRestarts{};
 };
 class NativeSpatialScene {
-  public:
-    explicit NativeSpatialScene(const SpeakerLayout &layout);
-    void RenderInto(const NativePacketHeader &header, std::span<const NativeProperty> properties,
-                    std::span<const float> planar, std::span<const NativeProperty> checkpoint,
+public:
+    explicit NativeSpatialScene(const SpeakerLayout& layout);
+    void RenderInto(const NativePacketHeader& header,
+                    std::span<const NativeProperty> properties,
+                    std::span<const float> planar,
+                    std::span<const NativeProperty> checkpoint,
                     std::span<float> output);
-    std::vector<float> Render(const NativePacket &packet);
+    std::vector<float> Render(const NativePacket& packet);
     std::vector<float> FlushStream(std::uint64_t stream);
     std::vector<float> BreakRendering(std::uint64_t stream);
-    const NativeSpatialStats &Stats() const { return stats_; }
-
-  private:
+    const NativeSpatialStats& Stats() const { return stats_; }
+private:
     struct Slot {
         std::uint32_t candidateId{}, type{};
         unsigned lane{};
@@ -79,4 +80,4 @@ class NativeSpatialScene {
     std::map<std::uint64_t, Stream> streams_;
     NativeSpatialStats stats_;
 };
-} // namespace spatial
+}
