@@ -4791,13 +4791,19 @@
       "path": "modules/semantic-separator/vocal_model_openvino.h",
       "sourcePath": "modules/semantic-separator/vocal_model_openvino.h",
       "sourceSha256": "e6793ddd0c53f1633fc8dd4db6e2fef9b6803b1b78798f66788d77d1121ac22a",
-      "sha256": "e66192fd10446c320c0e07823c63b59ddda89abdac35936fe809bdcffa9d30a1"
+      "sha256": "bc9b5aa3b9a2e4927a7b412cdb1dc1e7a99589e9989aa2a66d40d06fe1804e28"
+    },
+    {
+      "path": "modules/semantic-separator/vocal_model_openvino_common.h",
+      "sha256": "39d56037a7e913939840ac06bf956bd04af349ab8bd698825d6a7af1e0b054b0",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/semantic-separator/vocal_model_shared_npu.h",
       "sourcePath": "modules/semantic-separator/vocal_model_shared_npu.h",
       "sourceSha256": "f04bc192bd83954b5e3f54a199ed0837df64bc8e8c70f20bc490486455c1b922",
-      "sha256": "f04bc192bd83954b5e3f54a199ed0837df64bc8e8c70f20bc490486455c1b922"
+      "sha256": "28c1a02490e3fb3872494059bf6cf2eef8555e0973564a4490e79b66c46a8dde"
     },
     {
       "path": "modules/telemetry/Build-Meter.ps1",
