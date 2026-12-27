@@ -13,18 +13,18 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 4221,
-      "sha256": "5a551fd353983748d69d1fae668cd8273ad509f14585303c705f3a4a15786092"
+      "bytes": 4396,
+      "sha256": "00fedb153345494eb6bc23f9c670b397f7d311fb0f897598d42bf43121fd279c"
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "3b573a68926501f5250e3b3008ebd502e44f22b60e3a0ded93703b34487c00f9",
+      "sha256": "80b2eeaa3cfb2d5da9867a15b0854555e2b9612b223b5af88da98f9ad31a7e65",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "a4d956ed7f37441d89e264b1c3b37eb898c63bcdf216172b91f5e30b0df20636",
+      "sha256": "c410a14ffcd559c0734604bfb55fb7353ed2842eba0ae839a0631167d9a0704b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 16453,
-      "sha256": "78b3e2d9bd21ea806abb7ce957c016398800f9eba9d9a4b00c0db160eae7f0cf"
+      "bytes": 17901,
+      "sha256": "9a40f2770789ec37323f30ffa47ceb333f3909c0ca91eb69bdef682c3d918588"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "46411c39975fd9426485b2bf7bee1a8e46afa93706873fcee743bf2e830b9c0f",
+      "sha256": "ed57555bf6a762d07748fe036629ac3c2a4c5aa12f5d4e50a2bf75491791eb8e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6230,6 +6230,24 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "tools/ci/requirements-lint.txt",
+      "sha256": "187612454831d046686a105a0a5cc9d7527e577170d4fce807d353e4176ef1d3",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/requirements-lsac-tests.txt",
+      "sha256": "ccda05060f5fc5313a51790b09cf883fa6e33889b1acc4eb09c4c69828cc591c",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/requirements-windows-schema.txt",
+      "sha256": "110b1bf83568a135dc5b8b2cb114f8b63feeed7a2c5d9d8ff1295ca62574bc59",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/ci/test_binaural_stack.py",
       "sha256": "1d629c18d74bb543645263ce70646341553e9571f7013a5ccc1fd63935cb8d2c",
       "origin": "public-maintained",
@@ -6250,6 +6268,12 @@
     {
       "path": "tools/ci/test_toolchain_paths.py",
       "sha256": "c9cf3aeadee7e00f2b575da9f4fafbcaba56a2dc6d4769d348e9b73b09d4412f",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "tools/ci/test_workflow_pip_hashes.py",
+      "sha256": "265774716a064d437cee25d59cb9bc3ef50422757e38633194039924dc8209d5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
