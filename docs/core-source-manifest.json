@@ -466,7 +466,7 @@
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "82857fd5bbfa77657ea0e8f7fe8c2a8879abbd252519cc9686b6e32d31b13bb2"
+      "sha256": "8cfd36dc25be00c4a6f0f57637c2f8405697e44ba42b5d9c64b92a5b6627db05"
     },
     {
       "path": "docs/wasapi-diagnostics.md",
