@@ -25,16 +25,17 @@ extern "C" {
 // No retained input pointers or checkpoints. Windows x64, little endian.
 // No capture, session, clock matching, calibration or device responsibilities.
 NSP_SPATIAL_API uint32_t nsp_spatial_abi(void);
-NSP_SPATIAL_API void* nsp_spatial_create(void);
+NSP_SPATIAL_API void *nsp_spatial_create(void);
 // Additive output presets: 512,514,712,714,716,914,916. Legacy create is 714.
-NSP_SPATIAL_API void* nsp_spatial_create_layout(uint32_t layout);
-NSP_SPATIAL_API int nsp_spatial_process(void*, uint64_t sequence, uint32_t objects,
-    uint32_t frames, const void* properties, const void* planar, float* output);
+NSP_SPATIAL_API void *nsp_spatial_create_layout(uint32_t layout);
+NSP_SPATIAL_API int nsp_spatial_process(void *, uint64_t sequence, uint32_t objects,
+                                        uint32_t frames, const void *properties, const void *planar,
+                                        float *output);
 // Capacity in frames (>=512). Returns 512 once, 0 before any input, -1 on error.
-NSP_SPATIAL_API int nsp_spatial_flush(void*, float* output, uint32_t capacity);
-NSP_SPATIAL_API void nsp_spatial_destroy(void*);
+NSP_SPATIAL_API int nsp_spatial_flush(void *, float *output, uint32_t capacity);
+NSP_SPATIAL_API void nsp_spatial_destroy(void *);
 // Thread-local UTF-8 diagnostic, valid until the next module call on this thread.
-NSP_SPATIAL_API const char* nsp_spatial_error(void);
+NSP_SPATIAL_API const char *nsp_spatial_error(void);
 #ifdef __cplusplus
 }
 #endif

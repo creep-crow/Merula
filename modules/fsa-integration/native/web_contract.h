@@ -8,8 +8,8 @@
 #define FSA_WEB_MAGIC 0x46535731u
 typedef struct FSA_WebSnapshot {
     LONG sequence;
-    DWORD magic,version,size,pid;
-    LONG mode,available,locked,starting,nspCode;
+    DWORD magic, version, size, pid;
+    LONG mode, available, locked, starting, nspCode;
     ULONGLONG observedMs;
     WCHAR endpoint[1024];
     WCHAR status[128];

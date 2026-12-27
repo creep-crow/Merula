@@ -7,7 +7,8 @@
    The Merula build ships no FSA artwork, even in its source archive. */
 static inline HICON merula_stock_icon(int width, int height) {
     HICON shared = LoadIconW(NULL, MAKEINTRESOURCEW(32512)); /* IDI_APPLICATION */
-    if (!shared) return NULL;
+    if (!shared)
+        return NULL;
     return (HICON)CopyImage(shared, IMAGE_ICON, width, height, 0);
 }
 #endif

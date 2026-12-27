@@ -26,8 +26,9 @@ python -m pip install ruff==0.17.6 pre-commit==4.7.0 jsonschema==4.26.0
 pre-commit install
 ```
 
-Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, JavaScript
-syntax via `js-syntax-check`, and source manifest verification):
+Run all default hooks (hygiene, Ruff lint/format, `clang-format --dry-run --Werror`
+on first-party `.c`/`.h`/`.cpp`/`.hpp` files using root `.clang-format`, Markdown
+encoding, JavaScript syntax via `js-syntax-check`, and source manifest verification):
 
 ```bash
 pre-commit run --all-files
@@ -45,7 +46,8 @@ pre-commit run --hook-stage manual --all-files
 Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
 push and manual dispatch of `.github/workflows/windows-release.yml` via
 `workflow_call`—runs these strict check-only commands on `ubuntu-latest`
-(`pre-commit run --all-files` executes Ruff lint/format, Markdown encoding,
+(`pre-commit run --all-files` executes Ruff lint/format, `clang-format --dry-run
+--Werror` on all first-party C/C++ files via `.clang-format`, Markdown encoding,
 `js-syntax-check` via `node --check`, and `Verify-Candidate.py` last):
 
 ```bash
@@ -55,10 +57,17 @@ actionlint .github/workflows/*.yml
 pre-commit run --all-files
 ```
 
-To auto-format first-party Python files locally before committing:
+To auto-format first-party Python or C/C++ files locally before committing:
 
 ```bash
 ruff format tools modules
+clang-format -i <path/to/file.cpp>
+```
+
+To check formatting across all first-party C/C++ files without modifying them:
+
+```bash
+pre-commit run clang-format --all-files
 ```
 
 ## Cross-Platform Unit Tests (Linux CI: `.github/workflows/lint.yml`)
@@ -165,40 +174,47 @@ locally, pass `-Suite` with any combination of `Core`, `Wasapi`, `SincResampler`
 ./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -Suite Asio,SpatialRenderer
 ```
 
-Individual offline suites (exact CI commands):
+Individual offline suites (exact CI commands; all first-party C/C++20 builds and
+test suites enforce `-Wall -Wextra -Werror` via `tools/Get-NativeWarningFlags.ps1`
+and `NATIVE_WARNING_FLAGS` in `tools/asio-output/_asio_harness.py`, while compiling
+vendored objects separately without `-Werror` and passing third-party include
+directories via `-isystem`):
 
 ```powershell
 $llvm = ./tools/Resolve-LlvmBin.ps1 -Tool 'clang.exe','clang++.exe','libunwind.dll'
+$warningFlags = ./tools/Get-NativeWarningFlags.ps1
 $env:PATH = "$llvm;$env:PATH"
 
 # 1. Mock-WASAPI C++20 suite
 New-Item -ItemType Directory -Force build/ci-test/wasapi | Out-Null
-& "$llvm/clang++.exe" -std=c++20 -O2 -DNSP_WASAPI_MOCK_TEST -DNOMINMAX -Imodules/audio-backends/src -Imodules/audio-backends/tests modules/audio-backends/tests/wasapi_pool_tests.cpp modules/audio-backends/src/wasapi_pool.cpp modules/audio-backends/src/sinc_resampler.cpp -o build/ci-test/wasapi/wasapi_pool_tests.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DNSP_WASAPI_MOCK_TEST -DNOMINMAX -Imodules/audio-backends/src -Imodules/audio-backends/tests modules/audio-backends/tests/wasapi_pool_tests.cpp modules/audio-backends/src/wasapi_pool.cpp modules/audio-backends/src/sinc_resampler.cpp -o build/ci-test/wasapi/wasapi_pool_tests.exe
 ./build/ci-test/wasapi/wasapi_pool_tests.exe
 
 # 2. Sinc resampler C++20 deterministic suite
 New-Item -ItemType Directory -Force build/ci-test/sinc-resampler | Out-Null
-& "$llvm/clang++.exe" -std=c++20 -O2 -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/sinc_resampler_tests.cpp modules/audio-backends/src/sinc_resampler.cpp -o build/ci-test/sinc-resampler/sinc_resampler_tests.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/sinc_resampler_tests.cpp modules/audio-backends/src/sinc_resampler.cpp -o build/ci-test/sinc-resampler/sinc_resampler_tests.exe
 ./build/ci-test/sinc-resampler/sinc_resampler_tests.exe --deterministic
 
 # 3. Native-capture synthetic 48 kHz recovery suite
 New-Item -ItemType Directory -Force build/ci-test/native-capture | Out-Null
-& "$llvm/clang.exe" -O2 -fms-extensions -Wall -Wextra -Imodules/native-capture modules/native-capture/test_capture_recovery.c -o build/ci-test/native-capture/test_capture_recovery.exe
+& "$llvm/clang.exe" -O2 -fms-extensions @warningFlags -Imodules/native-capture modules/native-capture/test_capture_recovery.c -o build/ci-test/native-capture/test_capture_recovery.exe
 ./build/ci-test/native-capture/test_capture_recovery.exe
 
 # 4. ASIO fake-driver & Zig host-ABI suite + spatial-renderer gain-ramp & planar-SoA suites
 python tools/asio-output/Test-DeviceModule.py --compiler "$llvm/clang++.exe" --output build/ci-test/asio --host-abi
 New-Item -ItemType Directory -Force build/ci-test/spatial-renderer | Out-Null
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp modules/audio-backends/src/native_scene.cpp modules/audio-backends/src/metadata_renderer.cpp modules/audio-backends/src/point_geometry.cpp modules/audio-backends/src/speaker_identity.cpp -o build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp modules/audio-backends/src/native_scene.cpp modules/audio-backends/src/metadata_renderer.cpp modules/audio-backends/src/point_geometry.cpp modules/audio-backends/src/speaker_identity.cpp -o build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
 ./build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp modules/audio-backends/src/spatial_renderer_c.cpp modules/audio-backends/src/native_scene.cpp modules/audio-backends/src/metadata_renderer.cpp modules/audio-backends/src/point_geometry.cpp modules/audio-backends/src/speaker_identity.cpp -o build/ci-test/spatial-renderer/spatial_renderer_planar_soa_tests.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/spatial_renderer_planar_soa_tests.cpp modules/audio-backends/src/spatial_renderer_c.cpp modules/audio-backends/src/native_scene.cpp modules/audio-backends/src/metadata_renderer.cpp modules/audio-backends/src/point_geometry.cpp modules/audio-backends/src/speaker_identity.cpp -o build/ci-test/spatial-renderer/spatial_renderer_planar_soa_tests.exe
 ./build/ci-test/spatial-renderer/spatial_renderer_planar_soa_tests.exe
 
 # 5. FreeSurround 480-sample half-hop fidelity suite
 New-Item -ItemType Directory -Force build/ci-test/freesurround | Out-Null
 & "$llvm/clang.exe" -O2 -c modules/freesurround/vendor/kissfft/kiss_fft.c -o build/ci-test/freesurround/fft.o
 & "$llvm/clang.exe" -O2 -c modules/freesurround/vendor/kissfft/kiss_fftr.c -o build/ci-test/freesurround/fftr.o
-& "$llvm/clang++.exe" -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP modules/freesurround/test_fidelity.cpp modules/freesurround/freesurround.cpp modules/freesurround/vendor/FreeSurroundDecoder.cpp modules/freesurround/vendor/ChannelMaps.cpp build/ci-test/freesurround/fft.o build/ci-test/freesurround/fftr.o -o build/ci-test/freesurround/test_fidelity.exe
+& "$llvm/clang++.exe" -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP -c modules/freesurround/vendor/FreeSurroundDecoder.cpp -o build/ci-test/freesurround/freesurround_decoder.o
+& "$llvm/clang++.exe" -std=c++20 -O2 -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP -c modules/freesurround/vendor/ChannelMaps.cpp -o build/ci-test/freesurround/channel_maps.o
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DTARGET_WINDOWS -DNSP_FS_WINDOW=480 -DNSP_FS_HALF_HOP -isystem modules/freesurround/vendor modules/freesurround/test_fidelity.cpp modules/freesurround/freesurround.cpp build/ci-test/freesurround/freesurround_decoder.o build/ci-test/freesurround/channel_maps.o build/ci-test/freesurround/fft.o build/ci-test/freesurround/fftr.o -o build/ci-test/freesurround/test_fidelity.exe
 ./build/ci-test/freesurround/test_fidelity.exe
 
 # 6. LSAC adapter Rust unit tests

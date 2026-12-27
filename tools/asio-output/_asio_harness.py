@@ -23,9 +23,15 @@ from toolchain_paths import (  # noqa: E402
     resolve_zig,
 )
 
+NATIVE_WARNING_FLAGS: tuple[str, ...] = (
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+)
 ASIO_COMMON_FLAGS: tuple[str, ...] = (
     "-std=c++20",
     "-O2",
+    *NATIVE_WARNING_FLAGS,
     "-DUNICODE",
     "-D_UNICODE",
     "-DNOMINMAX",
@@ -73,7 +79,7 @@ def asio_compile_flags(
     flags.append("-Imodules/audio-backends/src")
     if include_tests:
         flags.append("-Imodules/audio-backends/tests")
-    flags.append("-Imodules/audio-backends/third_party/asio/common")
+    flags.extend(["-isystem", "modules/audio-backends/third_party/asio/common"])
     return flags
 
 
@@ -193,6 +199,7 @@ __all__ = [
     "ASIO_LIBRARIES",
     "ASIO_PROBE_LIBRARIES",
     "ASIO_RUNTIME_DLLS",
+    "NATIVE_WARNING_FLAGS",
     "REPO_ROOT",
     "add_llvm_dll_directory",
     "asio_backend_sources",

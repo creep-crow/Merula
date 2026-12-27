@@ -9,7 +9,8 @@ extern "C" {
 #define AVRT_PRIORITY_NORMAL 0
 static inline HANDLE AvSetMmThreadCharacteristicsW(LPCWSTR name, DWORD *task_index) {
     (void)name;
-    if (task_index) *task_index = 1;
+    if (task_index)
+        *task_index = 1;
     return (HANDLE)1;
 }
 static inline BOOL AvSetMmThreadPriority(HANDLE task, int priority) {

@@ -3,39 +3,40 @@ param([string]$TargetDirectory='build/pcm-capture-v1',[string]$LlvmBin='',[strin
 $ErrorActionPreference='Stop';$root=(Resolve-Path "$PSScriptRoot/../..").Path
 $out=if([IO.Path]::IsPathRooted($TargetDirectory)){$TargetDirectory}else{Join-Path $root $TargetDirectory}
 $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
+$warningFlags=& "$root/tools/Get-NativeWarningFlags.ps1"
 $table=if([IO.Path]::IsPathRooted($Table)){$Table}else{Join-Path $root $Table}
 if(-not $Python){$command=Get-Command python -ErrorAction SilentlyContinue;if($command){$Python=$command.Source}}
 if(-not $Python -or -not(Test-Path -LiteralPath $Python)){throw 'Python is required to generate profile.generated.h; pass -Python'}
 & $Python (Join-Path $root 'tools/capture-profile/gen_pcm_header.py') --table $table --out "$PSScriptRoot/profile.generated.h"
 if($LASTEXITCODE){throw 'PCM profile generation failed'}
 New-Item -ItemType Directory -Force $out|Out-Null
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -shared "$PSScriptRoot/pcm_capture.cpp" -lole32 -luuid -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmCapture.dll"
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -shared "$PSScriptRoot/pcm_capture.cpp" -lole32 -luuid -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmCapture.dll"
 if($LASTEXITCODE){throw 'PCM capture build failed'}
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -shared "$PSScriptRoot/pcm_ingress.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmIngress.dll"
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -shared "$PSScriptRoot/pcm_ingress.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/NSP.PcmIngress.dll"
 if($LASTEXITCODE){throw 'PCM ingress build failed'}
 Copy-Item -LiteralPath "$llvm/libunwind.dll" -Destination $out -Force
 if($Test){
- & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 "$PSScriptRoot/test_multi_capture.cpp" -lole32 -luuid -lavrt -static-libstdc++ -static-libgcc -o "$out/test_multi_capture.exe"
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 "$PSScriptRoot/test_multi_capture.cpp" -lole32 -luuid -lavrt -static-libstdc++ -static-libgcc -o "$out/test_multi_capture.exe"
  if($LASTEXITCODE){throw 'PCM multi capture test build failed'}
  & "$out/test_multi_capture.exe"
  if($LASTEXITCODE){throw 'PCM multi capture test failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/ingress_test.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/ingress-test.exe"
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE "$PSScriptRoot/ingress_test.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/ingress-test.exe"
  if($LASTEXITCODE){throw 'PCM ingress test build failed'}
  & "$out/ingress-test.exe"
  if($LASTEXITCODE){throw 'PCM ingress test failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/test_pcm_ingress_recovery.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/test-pcm-ingress-recovery.exe"
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE "$PSScriptRoot/test_pcm_ingress_recovery.cpp" "$root/modules/audio-backends/src/sinc_resampler.cpp" -lavrt -static-libstdc++ -static-libgcc -o "$out/test-pcm-ingress-recovery.exe"
  if($LASTEXITCODE){throw 'PCM ingress recovery test build failed'}
  & "$out/test-pcm-ingress-recovery.exe"
  if($LASTEXITCODE){throw 'PCM ingress recovery test failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE "$PSScriptRoot/profile_select_test.cpp" -static-libstdc++ -static-libgcc -o "$out/profile-select-test.exe"
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE "$PSScriptRoot/profile_select_test.cpp" -static-libstdc++ -static-libgcc -o "$out/profile-select-test.exe"
  if($LASTEXITCODE){throw 'PCM profile test build failed'}
  & "$out/profile-select-test.exe"
  if($LASTEXITCODE){throw 'PCM profile test failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 "$PSScriptRoot/first_party_player_identity_test.cpp" -static-libstdc++ -static-libgcc -o "$out/first-party-player-identity-test.exe"
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 "$PSScriptRoot/first_party_player_identity_test.cpp" -static-libstdc++ -static-libgcc -o "$out/first-party-player-identity-test.exe"
  if($LASTEXITCODE){throw 'PCM first-party player identity test build failed'}
  & "$out/first-party-player-identity-test.exe"
  if($LASTEXITCODE){throw 'PCM first-party player identity test failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 "$PSScriptRoot/scan_gate_test.cpp" -static-libstdc++ -static-libgcc -o "$out/scan-gate-test.exe"
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags "$PSScriptRoot/scan_gate_test.cpp" -static-libstdc++ -static-libgcc -o "$out/scan-gate-test.exe"
  if($LASTEXITCODE){throw 'PCM scan gate test build failed'}
  & "$out/scan-gate-test.exe"
  if($LASTEXITCODE){throw 'PCM scan gate test failed'}

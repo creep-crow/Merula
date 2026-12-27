@@ -3,6 +3,7 @@ param([switch]$TestFixtures,[switch]$Managed=$true,[ValidateSet('Auto','Legacy',
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe') 'clang.exe'
+$warningFlags=& "$root/tools/Get-NativeWarningFlags.ps1"
 $mh=Join-Path $root 'work/minhook'
 $out=Join-Path $root 'build/native-hook'
 $hookName='nsp_native_hook.dll'
@@ -15,18 +16,27 @@ if($AudiodgProfile -eq 'Auto'){
 $profileFlags=@()
 if($AudiodgProfile -eq 'Lnl20261102'){$profileFlags+= '-DNSP_AUDIODG_LNL_20261102'}
 New-Item -ItemType Directory -Force -Path $out|Out-Null
-& $clang @profileFlags -O2 -fms-extensions -shared -Wall -Wextra -I "$mh/include" "$PSScriptRoot/Native-Hook.c" "$mh/src/hook.c" "$mh/src/buffer.c" "$mh/src/trampoline.c" "$mh/src/hde/hde64.c" -o "$out/$hookName"
+$mhObjDir=Join-Path $out 'minhook-obj'
+New-Item -ItemType Directory -Force -Path $mhObjDir|Out-Null
+$mhObjs=@()
+foreach($src in @('hook.c','buffer.c','trampoline.c','hde/hde64.c')){
+ $obj=Join-Path $mhObjDir (([IO.Path]::GetFileNameWithoutExtension($src))+'.o')
+ & $clang -O2 -I "$mh/include" -c "$mh/src/$src" -o $obj
+ if($LASTEXITCODE){throw "MinHook object build failed: $src"}
+ $mhObjs+=$obj
+}
+& $clang @profileFlags -O2 -fms-extensions -shared @warningFlags -isystem "$mh/include" "$PSScriptRoot/Native-Hook.c" @mhObjs -o "$out/$hookName"
 if($LASTEXITCODE){throw 'Hook build failed'}
-& $clang @profileFlags -O2 -municode -Wall -Wextra "$PSScriptRoot/Native-Hook-Control.c" -ladvapi32 -o "$out/nsp_hook_control.exe"
+& $clang @profileFlags -O2 -municode @warningFlags "$PSScriptRoot/Native-Hook-Control.c" -ladvapi32 -o "$out/nsp_hook_control.exe"
 if($LASTEXITCODE){throw 'Controller build failed'}
-& $clang -O2 -municode -Wall -Wextra "$root/tools/endpoint-probe/Native-FixtureHost.c" -o "$out/nsp_fixture_host.exe"
+& $clang -O2 -municode @warningFlags "$root/tools/endpoint-probe/Native-FixtureHost.c" -o "$out/nsp_fixture_host.exe"
 if($LASTEXITCODE){throw 'Fixture host build failed'}
 
 if($TestFixtures){
  foreach($kind in @('capture-fixture','capture-fixture-delay','capture-fixture-abi')){
   $fixture=Join-Path $root ('build/'+$kind)
   New-Item -ItemType Directory -Force -Path $fixture|Out-Null
-  $flags=@('-O2','-shared')
+  $flags=@('-O2','-shared') + $warningFlags
   if($kind -eq 'capture-fixture-delay'){$flags+='-DNSP_TEST_BOUNDARY_DELAY'}
   if($kind -eq 'capture-fixture-abi'){$flags+='-DNSP_TEST_HOOK_ABI'}
   & $clang @flags "$root/tools/endpoint-probe/Capture-Fixture.c" -o "$fixture/nsp_fixture.dll"

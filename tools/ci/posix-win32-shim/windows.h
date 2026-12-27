@@ -154,7 +154,8 @@ static inline HANDLE CreateEventW(void *sa, BOOL manual_reset, BOOL initial, LPC
     (void)sa;
     (void)name;
     PosixEvent *ev = (PosixEvent *)calloc(1, sizeof(PosixEvent));
-    if (!ev) return NULL;
+    if (!ev)
+        return NULL;
     pthread_mutex_init(&ev->mu, NULL);
     pthread_cond_init(&ev->cv, NULL);
     ev->manual_reset = manual_reset ? 1 : 0;
@@ -163,7 +164,8 @@ static inline HANDLE CreateEventW(void *sa, BOOL manual_reset, BOOL initial, LPC
     return (HANDLE)ev;
 }
 static inline BOOL SetEvent(HANDLE h) {
-    if (!h) return FALSE;
+    if (!h)
+        return FALSE;
     PosixEvent *ev = (PosixEvent *)h;
     pthread_mutex_lock(&ev->mu);
     ev->signaled = 1;
@@ -206,12 +208,14 @@ static inline HANDLE CreateThread(void *sa, size_t stack, LPTHREAD_START_ROUTINE
         free(st);
         return NULL;
     }
-    if (tid) *tid = (DWORD)(uintptr_t)th->thread;
+    if (tid)
+        *tid = (DWORD)(uintptr_t)th->thread;
     return (HANDLE)th;
 }
 
 static inline DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
-    if (!h) return 0xffffffffu;
+    if (!h)
+        return 0xffffffffu;
     int magic = *(int *)h;
     if (magic == 0x54485244) {
         PosixThread *th = (PosixThread *)h;
@@ -219,7 +223,8 @@ static inline DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
         th->magic = 0x5448444e;
         return WAIT_OBJECT_0;
     }
-    if (magic == 0x5448444e) return WAIT_OBJECT_0;
+    if (magic == 0x5448444e)
+        return WAIT_OBJECT_0;
     PosixEvent *ev = (PosixEvent *)h;
     pthread_mutex_lock(&ev->mu);
     if (!ev->signaled && ms > 0) {
@@ -233,11 +238,13 @@ static inline DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
         }
         while (!ev->signaled) {
             int r = pthread_cond_timedwait(&ev->cv, &ev->mu, &ts);
-            if (r != 0) break;
+            if (r != 0)
+                break;
         }
     }
     DWORD res = ev->signaled ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
-    if (ev->signaled && !ev->manual_reset) ev->signaled = 0;
+    if (ev->signaled && !ev->manual_reset)
+        ev->signaled = 0;
     pthread_mutex_unlock(&ev->mu);
     return res;
 }
@@ -245,23 +252,27 @@ static inline DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
 static inline DWORD WaitForMultipleObjects(DWORD count, const HANDLE *handles, BOOL wait_all,
                                            DWORD ms) {
     (void)wait_all;
-    if (count == 0 || !handles) return WAIT_TIMEOUT;
+    if (count == 0 || !handles)
+        return WAIT_TIMEOUT;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
         for (DWORD i = 0; i < count; i++) {
-            if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0 + i;
+            if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0)
+                return WAIT_OBJECT_0 + i;
         }
         clock_gettime(CLOCK_MONOTONIC, &now);
         uint64_t elapsed_ms = (uint64_t)(now.tv_sec - start.tv_sec) * 1000ULL +
                               (uint64_t)(now.tv_nsec - start.tv_nsec) / 1000000ULL;
-        if (elapsed_ms >= ms) return WAIT_TIMEOUT;
+        if (elapsed_ms >= ms)
+            return WAIT_TIMEOUT;
         usleep(500);
     }
 }
 
 static inline BOOL CloseHandle(HANDLE h) {
-    if (!h) return TRUE;
+    if (!h)
+        return TRUE;
     int magic = *(int *)h;
     if (magic == 0x45564e54) {
         PosixEvent *ev = (PosixEvent *)h;

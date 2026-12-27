@@ -20,9 +20,10 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
   validates `.github/workflows/*.yml` with `actionlint`, and runs
   `pre-commit run --all-files` (enforcing file hygiene, `ruff check`,
-  `ruff format --check`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check`
-  via `node --check` on first-party `.js`/`.mjs` files, and
-  `tools/ci/Verify-Candidate.py`).
+  `ruff format --check`, `clang-format --dry-run --Werror` on first-party
+  `.c`/`.h`/`.cpp`/`.hpp` files via root `.clang-format`,
+  `tools/Check-MarkdownEncoding.py`, `js-syntax-check` via `node --check` on
+  first-party `.js`/`.mjs` files, and `tools/ci/Verify-Candidate.py`).
 - `cross-platform-tests`: runs the five zero-dependency cross-platform suites
   (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`, and
   `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
@@ -44,7 +45,11 @@ registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
 on the first-party Cargo manifests (with `--features aoip-output` on
 `modules/croksor/Cargo.toml`), `zig fmt --check` on `modules/zig-scheduler` and
 `tools/asio-output/Test-HostAbi.zig`, and PowerShell syntax checks on
-first-party `.ps1` scripts. Builds then use their prepared offline cache. Local
+first-party `.ps1` scripts. First-party C and C++20 builds and test suites
+enforce `-Wall -Wextra -Werror` via `tools/Get-NativeWarningFlags.ps1` (and
+`NATIVE_WARNING_FLAGS` in `tools/asio-output/_asio_harness.py`), compiling
+vendored objects separately without `-Werror` and passing third-party include
+directories via `-isystem`. Builds then use their prepared offline cache. Local
 equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
 The Windows build and release jobs use `jsonschema==4.26.0` for the same

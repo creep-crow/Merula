@@ -9,249 +9,298 @@
 #include <assert.h>
 #include <stdio.h>
 
-static int mock_http_calls=0;
-static int mock_http_result=NSP_UNKNOWN;
-static int mock_process_calls=0;
-static int mock_process_result=NSP_UNKNOWN;
+static int mock_http_calls = 0;
+static int mock_http_result = NSP_UNKNOWN;
+static int mock_process_calls = 0;
+static int mock_process_result = NSP_UNKNOWN;
 
 static int fake_http_status(void) {
     mock_http_calls++;
     return mock_http_result;
 }
 static int fake_process_control(const wchar_t *action) {
-    assert(action && !wcscmp(action,L"status"));
+    assert(action && !wcscmp(action, L"status"));
     mock_process_calls++;
     return mock_process_result;
 }
-static void reset_mocks(int http_res,int proc_res) {
-    mock_http_calls=0;
-    mock_http_result=http_res;
-    mock_process_calls=0;
-    mock_process_result=proc_res;
+static void reset_mocks(int http_res, int proc_res) {
+    mock_http_calls = 0;
+    mock_http_result = http_res;
+    mock_process_calls = 0;
+    mock_process_result = proc_res;
 }
 
 static void test_parse_and_mapping(void) {
-    unsigned short port=0;
-    char token[64]={0};
-    assert(nsp_parse_runtime_json("{\"pid\":1234,\"scheduler\":\"zig\",\"port\":8865,\"token\":\"abc123def\"}",&port,token,sizeof(token)));
-    assert(port==8865 && !strcmp(token,"abc123def"));
-    assert(!nsp_parse_runtime_json("{\"port\":0,\"token\":\"abc\"}",&port,token,sizeof(token)));
-    assert(!nsp_parse_runtime_json("{\"port\":70000,\"token\":\"abc\"}",&port,token,sizeof(token)));
-    assert(!nsp_parse_runtime_json("{\"port\":8865,\"token\":\"\"}",&port,token,sizeof(token)));
-    assert(!nsp_parse_runtime_json("{\"port\":8865,\"token\":\"bad\\r\\nheader\"}",&port,token,sizeof(token)));
-    assert(!nsp_parse_runtime_json("{\"nested\":{\"port\":8865,\"token\":\"abc\"}}",&port,token,sizeof(token)));
+    unsigned short port = 0;
+    char token[64] = {0};
+    assert(nsp_parse_runtime_json(
+        "{\"pid\":1234,\"scheduler\":\"zig\",\"port\":8865,\"token\":\"abc123def\"}", &port, token,
+        sizeof(token)));
+    assert(port == 8865 && !strcmp(token, "abc123def"));
+    assert(!nsp_parse_runtime_json("{\"port\":0,\"token\":\"abc\"}", &port, token, sizeof(token)));
+    assert(
+        !nsp_parse_runtime_json("{\"port\":70000,\"token\":\"abc\"}", &port, token, sizeof(token)));
+    assert(!nsp_parse_runtime_json("{\"port\":8865,\"token\":\"\"}", &port, token, sizeof(token)));
+    assert(!nsp_parse_runtime_json("{\"port\":8865,\"token\":\"bad\\r\\nheader\"}", &port, token,
+                                   sizeof(token)));
+    assert(!nsp_parse_runtime_json("{\"nested\":{\"port\":8865,\"token\":\"abc\"}}", &port, token,
+                                   sizeof(token)));
 
-    const char *body=NULL;
-    size_t body_len=0;
-    const char *ok_body="{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0}";
+    const char *body = NULL;
+    size_t body_len = 0;
+    const char *ok_body = "{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,"
+                          "\"observedCode\":0}";
     char ok_resp[256];
-    int ok_len=snprintf(
-        ok_resp,sizeof(ok_resp),
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
-        strlen(ok_body),ok_body);
-    assert(ok_len>0 && ok_len<(int)sizeof(ok_resp));
-    assert(nsp_http_status_ok_body(ok_resp,(size_t)ok_len,&body,&body_len));
-    assert(body_len==strlen(ok_body) && !memcmp(body,ok_body,body_len));
-    assert(nsp_map_status_response(body,body_len,1000)==NSP_RUNNING);
+    int ok_len = snprintf(ok_resp, sizeof(ok_resp),
+                          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                          "%zu\r\nConnection: close\r\n\r\n%s",
+                          strlen(ok_body), ok_body);
+    assert(ok_len > 0 && ok_len < (int)sizeof(ok_resp));
+    assert(nsp_http_status_ok_body(ok_resp, (size_t)ok_len, &body, &body_len));
+    assert(body_len == strlen(ok_body) && !memcmp(body, ok_body, body_len));
+    assert(nsp_map_status_response(body, body_len, 1000) == NSP_RUNNING);
 
-    /* Non-200, missing Content-Length, Transfer-Encoding, Content-Encoding, duplicate Content-Length, truncated body, embedded NUL must fail. */
-    const char *err_resp="HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
-    assert(!nsp_http_status_ok_body(err_resp,strlen(err_resp),&body,&body_len));
-    const char *no_cl="HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0}";
-    assert(!nsp_http_status_ok_body(no_cl,strlen(no_cl),&body,&body_len));
-    const char *chunked="HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}";
-    assert(!nsp_http_status_ok_body(chunked,strlen(chunked),&body,&body_len));
-    const char *gzipped="HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}";
-    assert(!nsp_http_status_ok_body(gzipped,strlen(gzipped),&body,&body_len));
-    const char *dup_cl="HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
-    assert(!nsp_http_status_ok_body(dup_cl,strlen(dup_cl),&body,&body_len));
+    /* Non-200, missing Content-Length, Transfer-Encoding, Content-Encoding, duplicate
+     * Content-Length, truncated body, embedded NUL must fail. */
+    const char *err_resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
+    assert(!nsp_http_status_ok_body(err_resp, strlen(err_resp), &body, &body_len));
+    const char *no_cl = "HTTP/1.1 200 OK\r\nContent-Type: "
+                        "application/"
+                        "json\r\n\r\n{\"checkedAt\":1000,\"sessionState\":\"running\","
+                        "\"hookVerified\":true,\"observedCode\":0}";
+    assert(!nsp_http_status_ok_body(no_cl, strlen(no_cl), &body, &body_len));
+    const char *chunked =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}";
+    assert(!nsp_http_status_ok_body(chunked, strlen(chunked), &body, &body_len));
+    const char *gzipped =
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}";
+    assert(!nsp_http_status_ok_body(gzipped, strlen(gzipped), &body, &body_len));
+    const char *dup_cl = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+    assert(!nsp_http_status_ok_body(dup_cl, strlen(dup_cl), &body, &body_len));
     /* Truncated HTTP body (fewer bytes than Content-Length) must be rejected. */
-    assert(!nsp_http_status_ok_body(ok_resp,(size_t)(ok_len-1),&body,&body_len));
+    assert(!nsp_http_status_ok_body(ok_resp, (size_t)(ok_len - 1), &body, &body_len));
     /* Extra trailing bytes beyond Content-Length must be rejected. */
     char extra_resp[280];
-    int extra_len=snprintf(extra_resp,sizeof(extra_resp),"%sX",ok_resp);
-    assert(extra_len>0 && !nsp_http_status_ok_body(extra_resp,(size_t)extra_len,&body,&body_len));
+    int extra_len = snprintf(extra_resp, sizeof(extra_resp), "%sX", ok_resp);
+    assert(extra_len > 0 &&
+           !nsp_http_status_ok_body(extra_resp, (size_t)extra_len, &body, &body_len));
     /* Embedded NUL inside HTTP response must be rejected. */
     char nul_resp[128];
-    memcpy(nul_resp,"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{\0}",41);
-    assert(!nsp_http_status_ok_body(nul_resp,41,&body,&body_len));
+    memcpy(nul_resp, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{\0}", 41);
+    assert(!nsp_http_status_ok_body(nul_resp, 41, &body, &body_len));
 
-    /* Variable-sized response larger than 16 KiB succeeds when complete and fails when truncated at 16 KiB. */
-    size_t pad_len=20000u;
-    size_t big_cap=pad_len+512u;
-    char *big_body=(char *)malloc(big_cap);
-    char *big_resp=(char *)malloc(big_cap+256u);
+    /* Variable-sized response larger than 16 KiB succeeds when complete and fails when truncated at
+     * 16 KiB. */
+    size_t pad_len = 20000u;
+    size_t big_cap = pad_len + 512u;
+    char *big_body = (char *)malloc(big_cap);
+    char *big_resp = (char *)malloc(big_cap + 256u);
     assert(big_body && big_resp);
-    int prefix_len=snprintf(big_body,big_cap,"{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0,\"session\":{\"pad\":\"");
-    assert(prefix_len>0);
-    memset(big_body+prefix_len,'a',pad_len);
-    int suffix_len=snprintf(big_body+prefix_len+pad_len,big_cap-(size_t)prefix_len-pad_len,"\"}}");
-    assert(suffix_len>0);
-    size_t big_body_len=(size_t)prefix_len+pad_len+(size_t)suffix_len;
-    int big_resp_len=snprintf(
-        big_resp,big_cap+256u,
+    int prefix_len = snprintf(big_body, big_cap,
+                              "{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":"
+                              "true,\"observedCode\":0,\"session\":{\"pad\":\"");
+    assert(prefix_len > 0);
+    memset(big_body + prefix_len, 'a', pad_len);
+    int suffix_len =
+        snprintf(big_body + prefix_len + pad_len, big_cap - (size_t)prefix_len - pad_len, "\"}}");
+    assert(suffix_len > 0);
+    size_t big_body_len = (size_t)prefix_len + pad_len + (size_t)suffix_len;
+    int big_resp_len = snprintf(
+        big_resp, big_cap + 256u,
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
-        big_body_len,big_body);
-    assert(big_resp_len>16384);
-    assert(nsp_http_status_ok_body(big_resp,(size_t)big_resp_len,&body,&body_len));
-    assert(nsp_map_status_response(body,body_len,1000)==NSP_RUNNING);
+        big_body_len, big_body);
+    assert(big_resp_len > 16384);
+    assert(nsp_http_status_ok_body(big_resp, (size_t)big_resp_len, &body, &body_len));
+    assert(nsp_map_status_response(body, body_len, 1000) == NSP_RUNNING);
     /* Simulated 16 KiB truncation must leave the result unknown. */
-    assert(!nsp_http_status_ok_body(big_resp,16383u,&body,&body_len));
-    assert(nsp_map_status_response(big_body,16000u,1000)==NSP_UNKNOWN);
+    assert(!nsp_http_status_ok_body(big_resp, 16383u, &body, &body_len));
+    assert(nsp_map_status_response(big_body, 16000u, 1000) == NSP_UNKNOWN);
     free(big_resp);
     free(big_body);
 
     /* Verified status proof & backend/hook agreement vs disagreement. */
-    const char *run_ok="{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0}";
-    const char *idle_ok="{\"checkedAt\":1000,\"sessionState\":\"idle\",\"hookVerified\":true,\"observedCode\":10}";
-    const char *stop_ok="{\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":10}";
-    const char *start_ok="{\"checkedAt\":1000,\"sessionState\":\"starting\",\"hookVerified\":true,\"observedCode\":11}";
-    const char *stopping_ok="{\"checkedAt\":1000,\"sessionState\":\"stopping\",\"hookVerified\":true,\"observedCode\":11}";
-    assert(nsp_map_status_response(run_ok,strlen(run_ok),1000)==NSP_RUNNING);
-    assert(nsp_map_status_response(run_ok,strlen(run_ok),1005)==NSP_RUNNING);
-    assert(nsp_map_status_response(idle_ok,strlen(idle_ok),1002)==NSP_STOPPED);
-    assert(nsp_map_status_response(stop_ok,strlen(stop_ok),1002)==NSP_STOPPED);
-    assert(nsp_map_status_response(start_ok,strlen(start_ok),1002)==NSP_BUSY);
-    assert(nsp_map_status_response(stopping_ok,strlen(stopping_ok),1002)==NSP_BUSY);
+    const char *run_ok = "{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,"
+                         "\"observedCode\":0}";
+    const char *idle_ok =
+        "{\"checkedAt\":1000,\"sessionState\":\"idle\",\"hookVerified\":true,\"observedCode\":10}";
+    const char *stop_ok = "{\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,"
+                          "\"observedCode\":10}";
+    const char *start_ok = "{\"checkedAt\":1000,\"sessionState\":\"starting\",\"hookVerified\":"
+                           "true,\"observedCode\":11}";
+    const char *stopping_ok = "{\"checkedAt\":1000,\"sessionState\":\"stopping\",\"hookVerified\":"
+                              "true,\"observedCode\":11}";
+    assert(nsp_map_status_response(run_ok, strlen(run_ok), 1000) == NSP_RUNNING);
+    assert(nsp_map_status_response(run_ok, strlen(run_ok), 1005) == NSP_RUNNING);
+    assert(nsp_map_status_response(idle_ok, strlen(idle_ok), 1002) == NSP_STOPPED);
+    assert(nsp_map_status_response(stop_ok, strlen(stop_ok), 1002) == NSP_STOPPED);
+    assert(nsp_map_status_response(start_ok, strlen(start_ok), 1002) == NSP_BUSY);
+    assert(nsp_map_status_response(stopping_ok, strlen(stopping_ok), 1002) == NSP_BUSY);
 
     /* Disagreement between backend state and hook observation must fail closed to NSP_UNKNOWN. */
-    const char *run_unverified="{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":false,\"observedCode\":20}";
-    const char *run_no_proof="{\"checkedAt\":1000,\"sessionState\":\"running\"}";
-    const char *stop_hook_still_on="{\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":false,\"observedCode\":20}";
-    const char *stop_contradicts_code="{\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":0}";
-    const char *run_contradicts_code="{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":10}";
-    const char *faulted="{\"checkedAt\":1000,\"sessionState\":\"faulted\",\"hookVerified\":false,\"observedCode\":20}";
-    const char *recovery="{\"checkedAt\":1000,\"sessionState\":\"recovery-required\",\"hookVerified\":false,\"observedCode\":20}";
-    assert(nsp_map_status_response(run_unverified,strlen(run_unverified),1000)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(run_no_proof,strlen(run_no_proof),1000)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(stop_hook_still_on,strlen(stop_hook_still_on),1000)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(stop_contradicts_code,strlen(stop_contradicts_code),1000)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(run_contradicts_code,strlen(run_contradicts_code),1000)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(faulted,strlen(faulted),1002)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(recovery,strlen(recovery),1002)==NSP_UNKNOWN);
+    const char *run_unverified = "{\"checkedAt\":1000,\"sessionState\":\"running\","
+                                 "\"hookVerified\":false,\"observedCode\":20}";
+    const char *run_no_proof = "{\"checkedAt\":1000,\"sessionState\":\"running\"}";
+    const char *stop_hook_still_on = "{\"checkedAt\":1000,\"sessionState\":\"stopped\","
+                                     "\"hookVerified\":false,\"observedCode\":20}";
+    const char *stop_contradicts_code = "{\"checkedAt\":1000,\"sessionState\":\"stopped\","
+                                        "\"hookVerified\":true,\"observedCode\":0}";
+    const char *run_contradicts_code = "{\"checkedAt\":1000,\"sessionState\":\"running\","
+                                       "\"hookVerified\":true,\"observedCode\":10}";
+    const char *faulted = "{\"checkedAt\":1000,\"sessionState\":\"faulted\",\"hookVerified\":false,"
+                          "\"observedCode\":20}";
+    const char *recovery = "{\"checkedAt\":1000,\"sessionState\":\"recovery-required\","
+                           "\"hookVerified\":false,\"observedCode\":20}";
+    assert(nsp_map_status_response(run_unverified, strlen(run_unverified), 1000) == NSP_UNKNOWN);
+    assert(nsp_map_status_response(run_no_proof, strlen(run_no_proof), 1000) == NSP_UNKNOWN);
+    assert(nsp_map_status_response(stop_hook_still_on, strlen(stop_hook_still_on), 1000) ==
+           NSP_UNKNOWN);
+    assert(nsp_map_status_response(stop_contradicts_code, strlen(stop_contradicts_code), 1000) ==
+           NSP_UNKNOWN);
+    assert(nsp_map_status_response(run_contradicts_code, strlen(run_contradicts_code), 1000) ==
+           NSP_UNKNOWN);
+    assert(nsp_map_status_response(faulted, strlen(faulted), 1002) == NSP_UNKNOWN);
+    assert(nsp_map_status_response(recovery, strlen(recovery), 1002) == NSP_UNKNOWN);
 
-    /* Stale (> 5s), future-skewed, missing checkedAt, truncated JSON, or trailing garbage must fail closed. */
-    assert(nsp_map_status_response(run_ok,strlen(run_ok),1006)==NSP_UNKNOWN);
-    assert(nsp_map_status_response(run_ok,strlen(run_ok),999)==NSP_UNKNOWN);
-    const char *no_checked="{\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0}";
-    assert(nsp_map_status_response(no_checked,strlen(no_checked),1000)==NSP_UNKNOWN);
-    const char *trunc_json="{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0,\"session\":{\"id\":\"abc";
-    assert(nsp_map_status_response(trunc_json,strlen(trunc_json),1000)==NSP_UNKNOWN);
-    const char *trailing_json="{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0} trailing";
-    assert(nsp_map_status_response(trailing_json,strlen(trailing_json),1000)==NSP_UNKNOWN);
+    /* Stale (> 5s), future-skewed, missing checkedAt, truncated JSON, or trailing garbage must fail
+     * closed. */
+    assert(nsp_map_status_response(run_ok, strlen(run_ok), 1006) == NSP_UNKNOWN);
+    assert(nsp_map_status_response(run_ok, strlen(run_ok), 999) == NSP_UNKNOWN);
+    const char *no_checked =
+        "{\"sessionState\":\"running\",\"hookVerified\":true,\"observedCode\":0}";
+    assert(nsp_map_status_response(no_checked, strlen(no_checked), 1000) == NSP_UNKNOWN);
+    const char *trunc_json = "{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":"
+                             "true,\"observedCode\":0,\"session\":{\"id\":\"abc";
+    assert(nsp_map_status_response(trunc_json, strlen(trunc_json), 1000) == NSP_UNKNOWN);
+    const char *trailing_json = "{\"checkedAt\":1000,\"sessionState\":\"running\",\"hookVerified\":"
+                                "true,\"observedCode\":0} trailing";
+    assert(nsp_map_status_response(trailing_json, strlen(trailing_json), 1000) == NSP_UNKNOWN);
 
     /* Nested keys inside session/config must not override top-level fields. */
-    const char *nested="{\"session\":{\"sessionState\":\"running\",\"checkedAt\":1000,\"hookVerified\":true,\"observedCode\":0},\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":10}";
-    assert(nsp_map_status_response(nested,strlen(nested),1000)==NSP_STOPPED);
+    const char *nested = "{\"session\":{\"sessionState\":\"running\",\"checkedAt\":1000,"
+                         "\"hookVerified\":true,\"observedCode\":0},\"checkedAt\":1000,"
+                         "\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":10}";
+    assert(nsp_map_status_response(nested, strlen(nested), 1000) == NSP_STOPPED);
 
     assert(nsp_blocks_rules(NSP_RUNNING));
     assert(nsp_blocks_rules(NSP_BUSY));
     assert(nsp_blocks_rules(NSP_UNKNOWN));
     assert(!nsp_blocks_rules(NSP_STOPPED));
-    assert(nsp_verified(NSP_RUNNING,1,0));
-    assert(!nsp_verified(NSP_UNKNOWN,1,0));
-    assert(!nsp_verified(NSP_RUNNING,0,0));
-    assert(!nsp_verified(NSP_RUNNING,1,1));
+    assert(nsp_verified(NSP_RUNNING, 1, 0));
+    assert(!nsp_verified(NSP_UNKNOWN, 1, 0));
+    assert(!nsp_verified(NSP_RUNNING, 0, 0));
+    assert(!nsp_verified(NSP_RUNNING, 1, 1));
 }
 
 static void test_dispatch_boundary(void) {
-    /* 1. Unlocked + no session marker => idle shortcut (NSP_STOPPED), 0 HTTP calls, 0 process calls. */
-    reset_mocks(NSP_RUNNING,NSP_UNKNOWN);
-    assert(nsp_resolve_status(0,0,0,fake_http_status,fake_process_control)==NSP_STOPPED);
-    assert(mock_http_calls==0 && mock_process_calls==0);
+    /* 1. Unlocked + no session marker => idle shortcut (NSP_STOPPED), 0 HTTP calls, 0 process
+     * calls. */
+    reset_mocks(NSP_RUNNING, NSP_UNKNOWN);
+    assert(nsp_resolve_status(0, 0, 0, fake_http_status, fake_process_control) == NSP_STOPPED);
+    assert(mock_http_calls == 0 && mock_process_calls == 0);
 
-    /* 2. Locked + no session marker => MUST NOT take shortcut; routes to verified observation path. */
-    reset_mocks(NSP_STOPPED,NSP_UNKNOWN);
-    assert(nsp_resolve_status(1,0,0,fake_http_status,fake_process_control)==NSP_UNKNOWN);
-    assert(mock_http_calls==0 && mock_process_calls==1);
+    /* 2. Locked + no session marker => MUST NOT take shortcut; routes to verified observation path.
+     */
+    reset_mocks(NSP_STOPPED, NSP_UNKNOWN);
+    assert(nsp_resolve_status(1, 0, 0, fake_http_status, fake_process_control) == NSP_UNKNOWN);
+    assert(mock_http_calls == 0 && mock_process_calls == 1);
 
-    /* 3. Locked + marked session + verified running => direct IPC without spawning child process. */
-    reset_mocks(NSP_RUNNING,NSP_UNKNOWN);
-    assert(nsp_resolve_status(1,0,1,fake_http_status,fake_process_control)==NSP_RUNNING);
-    assert(mock_http_calls==1 && mock_process_calls==0);
+    /* 3. Locked + marked session + verified running => direct IPC without spawning child process.
+     */
+    reset_mocks(NSP_RUNNING, NSP_UNKNOWN);
+    assert(nsp_resolve_status(1, 0, 1, fake_http_status, fake_process_control) == NSP_RUNNING);
+    assert(mock_http_calls == 1 && mock_process_calls == 0);
 
-    /* 4. Locked + marked session + backend/hook disagreement (HTTP returns NSP_UNKNOWN) => fallback to verified observation path. */
-    reset_mocks(NSP_UNKNOWN,NSP_UNKNOWN);
-    assert(nsp_resolve_status(1,0,1,fake_http_status,fake_process_control)==NSP_UNKNOWN);
-    assert(mock_http_calls==1 && mock_process_calls==1);
+    /* 4. Locked + marked session + backend/hook disagreement (HTTP returns NSP_UNKNOWN) => fallback
+     * to verified observation path. */
+    reset_mocks(NSP_UNKNOWN, NSP_UNKNOWN);
+    assert(nsp_resolve_status(1, 0, 1, fake_http_status, fake_process_control) == NSP_UNKNOWN);
+    assert(mock_http_calls == 1 && mock_process_calls == 1);
 
-    /* 5. Locked + marked session + HTTP reports stopped => routes through verified observation path before clearing lock. */
-    reset_mocks(NSP_STOPPED,NSP_UNKNOWN);
-    assert(nsp_resolve_status(1,0,1,fake_http_status,fake_process_control)==NSP_UNKNOWN);
-    assert(mock_http_calls==1 && mock_process_calls==1);
+    /* 5. Locked + marked session + HTTP reports stopped => routes through verified observation path
+     * before clearing lock. */
+    reset_mocks(NSP_STOPPED, NSP_UNKNOWN);
+    assert(nsp_resolve_status(1, 0, 1, fake_http_status, fake_process_control) == NSP_UNKNOWN);
+    assert(mock_http_calls == 1 && mock_process_calls == 1);
 
     /* 6. Unlocked + marked session + verified stopped => direct IPC returns NSP_STOPPED. */
-    reset_mocks(NSP_STOPPED,NSP_UNKNOWN);
-    assert(nsp_resolve_status(0,0,1,fake_http_status,fake_process_control)==NSP_STOPPED);
-    assert(mock_http_calls==1 && mock_process_calls==0);
+    reset_mocks(NSP_STOPPED, NSP_UNKNOWN);
+    assert(nsp_resolve_status(0, 0, 1, fake_http_status, fake_process_control) == NSP_STOPPED);
+    assert(mock_http_calls == 1 && mock_process_calls == 0);
 
     /* 7. Pending control handle => fail-closed NSP_UNKNOWN without shortcut or spawning. */
-    reset_mocks(NSP_STOPPED,NSP_STOPPED);
-    assert(nsp_resolve_status(0,1,0,fake_http_status,fake_process_control)==NSP_UNKNOWN);
-    assert(mock_http_calls==0 && mock_process_calls==0);
+    reset_mocks(NSP_STOPPED, NSP_STOPPED);
+    assert(nsp_resolve_status(0, 1, 0, fake_http_status, fake_process_control) == NSP_UNKNOWN);
+    assert(mock_http_calls == 0 && mock_process_calls == 0);
 }
 
 #ifdef _WIN32
 int wmain(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
-    wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
-    assert(GetTempPathW(MAX_PATH,temp_root)>0);
-    swprintf(temp_dir,MAX_PATH,L"%lsmerula-nsp-ctl-%lu",temp_root,GetCurrentProcessId());
-    CreateDirectoryW(temp_dir,NULL);
-    swprintf(merula_dir,MAX_PATH,L"%ls\\Merula",temp_dir);
-    CreateDirectoryW(merula_dir,NULL);
-    assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
+    wchar_t temp_root[MAX_PATH], temp_dir[MAX_PATH], merula_dir[MAX_PATH], session_path[MAX_PATH],
+        missing_exe[MAX_PATH];
+    assert(GetTempPathW(MAX_PATH, temp_root) > 0);
+    swprintf(temp_dir, MAX_PATH, L"%lsmerula-nsp-ctl-%lu", temp_root, GetCurrentProcessId());
+    CreateDirectoryW(temp_dir, NULL);
+    swprintf(merula_dir, MAX_PATH, L"%ls\\Merula", temp_dir);
+    CreateDirectoryW(merula_dir, NULL);
+    assert(SetEnvironmentVariableW(L"LOCALAPPDATA", temp_dir));
 
-    /* Point ControlExecutable to a nonexistent scheduler so fallback observation fails closed without recursing. */
-    swprintf(missing_exe,MAX_PATH,L"%ls\\missing-merula-scheduler.exe",temp_dir);
-    swprintf(ini,MAX_PATH,L"%ls\\test.ini",temp_dir);
-    assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Zig",ini));
-    assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
+    /* Point ControlExecutable to a nonexistent scheduler so fallback observation fails closed
+     * without recursing. */
+    swprintf(missing_exe, MAX_PATH, L"%ls\\missing-merula-scheduler.exe", temp_dir);
+    swprintf(ini, MAX_PATH, L"%ls\\test.ini", temp_dir);
+    assert(WritePrivateProfileStringW(L"NSP", L"Scheduler", L"Zig", ini));
+    assert(WritePrivateProfileStringW(L"NSP", L"ControlExecutable", missing_exe, ini));
 
     /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning. */
     assert(!nsp_session_marker_exists());
     assert(nsp_idle_without_session(0));
     assert(!nsp_idle_without_session(1));
-    assert(nsp_poll_status(0)==NSP_STOPPED);
+    assert(nsp_poll_status(0) == NSP_STOPPED);
 
-    /* Locked + no session.json => MUST NOT take idle shortcut; falls through to verified observation path and fails closed. */
-    assert(nsp_poll_status(1)==NSP_UNKNOWN);
-    assert(nsp_control_dispatch(L"status")==NSP_UNKNOWN);
+    /* Locked + no session.json => MUST NOT take idle shortcut; falls through to verified
+     * observation path and fails closed. */
+    assert(nsp_poll_status(1) == NSP_UNKNOWN);
+    assert(nsp_control_dispatch(L"status") == NSP_UNKNOWN);
 
     /* Session marker present without reachable backend => fail-closed NSP_UNKNOWN. */
-    swprintf(session_path,MAX_PATH,L"%ls\\session.json",merula_dir);
-    HANDLE sf=CreateFileW(session_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
-    assert(sf!=INVALID_HANDLE_VALUE);
-    DWORD written=0;
-    assert(WriteFile(sf,"{\"state\":\"running\"}",19,&written,NULL));
+    swprintf(session_path, MAX_PATH, L"%ls\\session.json", merula_dir);
+    HANDLE sf = CreateFileW(session_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(sf != INVALID_HANDLE_VALUE);
+    DWORD written = 0;
+    assert(WriteFile(sf, "{\"state\":\"running\"}", 19, &written, NULL));
     CloseHandle(sf);
     assert(nsp_session_marker_exists());
     assert(!nsp_idle_without_session(0));
-    assert(nsp_poll_status(0)==NSP_UNKNOWN);
-    assert(nsp_poll_status(1)==NSP_UNKNOWN);
+    assert(nsp_poll_status(0) == NSP_UNKNOWN);
+    assert(nsp_poll_status(1) == NSP_UNKNOWN);
 
     /* Overlong LOCALAPPDATA path must fail closed in both path builders. */
     wchar_t too_long[MAX_PATH];
-    for(size_t i=0;i<MAX_PATH-10;i++)too_long[i]=L'a';
-    too_long[MAX_PATH-10]=0;
-    assert(SetEnvironmentVariableW(L"LOCALAPPDATA",too_long));
-    assert(nsp_session_marker_exists()==1);
-    assert(nsp_status_http()==NSP_UNKNOWN);
-    assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
+    for (size_t i = 0; i < MAX_PATH - 10; i++)
+        too_long[i] = L'a';
+    too_long[MAX_PATH - 10] = 0;
+    assert(SetEnvironmentVariableW(L"LOCALAPPDATA", too_long));
+    assert(nsp_session_marker_exists() == 1);
+    assert(nsp_status_http() == NSP_UNKNOWN);
+    assert(SetEnvironmentVariableW(L"LOCALAPPDATA", temp_dir));
 
     DeleteFileW(session_path);
     DeleteFileW(ini);
     RemoveDirectoryW(merula_dir);
     RemoveDirectoryW(temp_dir);
-    puts("PASS nsp_control idle short-circuit, locked/no-marker routing, backend/hook disagreement, HTTP/JSON completeness, and path-length checks");
+    puts("PASS nsp_control idle short-circuit, locked/no-marker routing, backend/hook "
+         "disagreement, HTTP/JSON completeness, and path-length checks");
     return 0;
 }
 #else
 int main(void) {
     test_parse_and_mapping();
     test_dispatch_boundary();
-    puts("PASS nsp_control HTTP/JSON completeness, backend/hook disagreement, and locked/no-marker dispatch tests");
+    puts("PASS nsp_control HTTP/JSON completeness, backend/hook disagreement, and locked/no-marker "
+         "dispatch tests");
     return 0;
 }
 #endif

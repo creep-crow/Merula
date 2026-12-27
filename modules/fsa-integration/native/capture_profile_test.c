@@ -16,7 +16,8 @@ static int setup(void) {
         return 0;
     }
     wchar_t *slash = wcsrchr(self, L'\\');
-    if (!slash) return 0;
+    if (!slash)
+        return 0;
     *slash = 0;
     wcscpy(work, self);
     swprintf(prefix, 64, L"cap-%lu-%llu-", (unsigned long)GetCurrentProcessId(), GetTickCount64());
@@ -28,8 +29,10 @@ static void path_of(const wchar_t *name, wchar_t *out) {
 }
 
 static int write_file(const wchar_t *path, const void *data, DWORD size) {
-    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return 0;
+    HANDLE file =
+        CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return 0;
     DWORD written = 0;
     int ok = WriteFile(file, data, size, &written, NULL) && written == size;
     CloseHandle(file);
@@ -55,7 +58,8 @@ static size_t build_pe(BYTE *pe, size_t capacity) {
     section->PointerToRawData = 0x400;
     section->SizeOfRawData = 0x400;
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0x1000;
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(IMAGE_DEBUG_DIRECTORY);
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size =
+        sizeof(IMAGE_DEBUG_DIRECTORY);
     IMAGE_DEBUG_DIRECTORY *debug = (IMAGE_DEBUG_DIRECTORY *)(pe + 0x400);
     debug->Type = IMAGE_DEBUG_TYPE_CODEVIEW;
     debug->SizeOfData = 0x20;
@@ -107,8 +111,7 @@ int main(void) {
     wchar_t cache_key[FSA_CP_KEY_CHARS], cache_layout[FSA_CP_LAYOUT_CHARS];
     assert(fsa_cp_cache_identity(cache, cache_key, cache_layout));
     assert(!wcscmp(cache_key, key) && !wcscmp(cache_layout, L"L31930_9F4F8"));
-    assert(fsa_cp_cache_identity(stale, cache_key, cache_layout) &&
-           wcscmp(cache_key, key));
+    assert(fsa_cp_cache_identity(stale, cache_key, cache_layout) && wcscmp(cache_key, key));
 
     const wchar_t *tables[] = {table};
     FSA_CaptureProfile profile;
@@ -136,6 +139,7 @@ int main(void) {
     DeleteFileW(table);
     DeleteFileW(cache);
     DeleteFileW(stale);
-    puts("PASS capture-layout state: disk RSDS, table member, cache identity, ready/available/unknown");
+    puts("PASS capture-layout state: disk RSDS, table member, cache identity, "
+         "ready/available/unknown");
     return 0;
 }
