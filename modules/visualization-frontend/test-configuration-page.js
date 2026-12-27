@@ -99,6 +99,7 @@ let endpointsFetchCount=0;
 const presetStore=new Map();
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
+let backendConfig={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
 const formDefaults={pcmCapture:{captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll',inputEndpointId:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}'},
  wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}};
 globalThis.fetch=async(url,options={})=>{
@@ -132,7 +133,13 @@ globalThis.fetch=async(url,options={})=>{
   body={id:'playback',exists:nextPlaybackExists,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
   nextPlaybackExists=true;
  }
- else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
+ else if(url.endsWith('/config/backend')){
+  if(options.method==='PUT'){
+   const request=JSON.parse(options.body);
+   backendConfig=request.config;
+  }
+  body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:structuredClone(backendConfig)};
+ }
  else if(url.endsWith('/presets')){
   const running=sessionState==='running';
   const list=[...presetStore.entries()].sort((a,b)=>a[0].localeCompare(b[0])).map(([name,entry])=>({
@@ -682,12 +689,26 @@ try{
  assert.equal(saves,savesBeforeOffline+1);assert.equal(playback.master,0.82);
  assert.equal(element('dirtyState').textContent,'Saved. Restart the session to apply.');
  assert.equal(element('save').disabled,true);
- // Switch to backend tab: clean form keeps Save for Next Restart disabled.
- await element('backendTab').onclick();assert.ok(input('fullTiming'));assert.equal(input('master'),undefined);
+ // Switch to backend tab: clean form keeps Save for Next Restart disabled, Config version is read-only metadata, and saving preserves version: 1.
+ await element('backendTab').onclick();
+ assert.equal(input('version'),undefined,'Backend defaults must not expose an editable Config version input');
+ assert.ok(input('spatialFormat')&&input('fullTiming'));
+ assert.equal(input('master'),undefined);
  assert.equal(element('save').hidden,false);
  assert.equal(element('save').disabled,true);
  assert.equal(element('save').dataset.mode,'restart');
  assert.equal(element('save').textContent,'Save for Next Restart');
+ assert.equal(element('fields').querySelector('[data-schema-version]')?.textContent,'Schema v1 · Read-only');
+ assert.equal(element('schemaVersionMeta').hidden,false);
+ assert.equal(element('schemaVersionMeta').textContent,'Schema v1 · Read-only');
+ input('fullTiming').checked=true;input('fullTiming').listeners.change();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(backendConfig.version,1,'Saving Backend defaults must preserve version: 1');
+ assert.equal(backendConfig.fullTiming,true);
+ input('fullTiming').checked=false;input('fullTiming').listeners.change();
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(backendConfig.version,1);
+ assert.equal(element('save').disabled,true);
  assert.equal(element('playbackTab').attrs['aria-pressed'],'false');
  assert.equal(element('backendTab').attrs['aria-pressed'],'true');
  // Switch back to playback tab with a running session and test pending, consecutive, failed, and confirmed live apply.
@@ -1593,23 +1614,83 @@ try{
   assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
   assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
   assert.equal(input('binaural.mode').value,'hybrid');
-  change('binaural.mode','brir');
+  // Hybrid mode progressive disclosure: room & loudness at top level, expert geometry collapsed, SOFA only under profiles.
+  assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.externalization')&&input('binaural.rt60MidS')&&input('binaural.lfeGainDb'));
+  assert.ok(input('binaural.sofaFile'));
+  assert.equal(input('binaural.brirFile'),undefined);
+  assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
+  assert.equal(input('binaural.crossfeed.feedDb'),undefined);
+  assert.equal(input('binaural.crossfeed.lowpassHz'),undefined);
+  assert.equal(input('binaural.crossfeed.itdUs'),undefined);
+  const geometryDetails=element('fields').querySelector('[data-section="binaural-geometry"]');
+  assert.ok(geometryDetails&&geometryDetails.open===false,'Acoustic geometry inner disclosure starts collapsed in hybrid mode');
+  assert.ok(input('binaural.headRadiusMm')&&input('binaural.maxDirectObjects')&&input('binaural.hoaOrder'));
+  // Validation error on a collapsed geometry field must expand the inner disclosure before focusing.
   const before=saves,liveBefore=liveApplies;
+  const savedRadius=input('binaural.headRadiusMm').value;
+  input('binaural.headRadiusMm').value='not-a-number';
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(geometryDetails.open,true,'Validation failure on collapsed geometry field expands inner disclosure');
+  assert.equal(focusedElement,input('binaural.headRadiusMm'));
+  input('binaural.headRadiusMm').value=savedRadius;
+  // Reset geometry disclosure to collapsed and validate SOFA path in hybrid mode.
+  geometryDetails.open=false;geometryDetails.listeners.toggle?.();
+  change('binaural.sofaFile','//host/share/head.sofa');
+  await element('save').onclick();
+  assert.equal(liveApplies,liveBefore);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
+  change('binaural.sofaFile','D:/head.SOFA');
+  // Switch to crossfeed mode: focus stays on Listening mode, 4 crossfeed fields shown, profiles hidden.
+  const modeBeforeCrossfeed=input('binaural.mode');
+  document.activeElement=modeBeforeCrossfeed;
+  change('binaural.mode','crossfeed');
+  assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to crossfeed');
+  assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.crossfeed.angleDeg')&&input('binaural.crossfeed.feedDb')&&input('binaural.crossfeed.lowpassHz')&&input('binaural.crossfeed.itdUs'));
+  assert.equal(input('binaural.externalization'),undefined);
+  assert.equal(input('binaural.rt60MidS'),undefined);
+  assert.equal(input('binaural.lfeGainDb'),undefined);
+  assert.equal(input('binaural.headRadiusMm'),undefined);
+  assert.equal(input('binaural.sofaFile'),undefined);
+  assert.equal(input('binaural.brirFile'),undefined);
+  assert.equal(element('fields').querySelector('[data-section="profiles"]'),null,'Head and room profiles group is hidden in crossfeed mode');
+  // Edit crossfeed numbers, switch to hybrid and back, and confirm values are retained.
+  input('binaural.crossfeed.angleDeg').value='35';
+  input('binaural.crossfeed.feedDb').value='-6';
+  input('binaural.crossfeed.lowpassHz').value='850';
+  input('binaural.crossfeed.itdUs').value='260';
+  document.activeElement=input('binaural.mode');
+  change('binaural.mode','hybrid');
+  assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to hybrid');
+  assert.equal(input('binaural.sofaFile').value,'D:/head.SOFA');
+  change('binaural.mode','crossfeed');
+  assert.equal(input('binaural.crossfeed.angleDeg').value,'35');
+  assert.equal(input('binaural.crossfeed.feedDb').value,'−6');
+  assert.equal(input('binaural.crossfeed.lowpassHz').value,'850');
+  assert.equal(input('binaural.crossfeed.itdUs').value,'260');
+  element('toJson').onclick();
+  const savedCrossfeed=JSON.parse(element('rawConfig').value).binaural.crossfeed;
+  assert.deepEqual(savedCrossfeed,{angleDeg:35,feedDb:-6,lowpassHz:850,itdUs:260});
+  // Switch to brir mode: only LFE gain and BRIR WAV file shown; crossfeed, synthetic room, geometry, and SOFA hidden.
+  document.activeElement=input('binaural.mode');
+  change('binaural.mode','brir');
+  assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to brir');
+  assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.lfeGainDb')&&input('binaural.brirFile'));
+  assert.equal(input('binaural.externalization'),undefined);
+  assert.equal(input('binaural.rt60MidS'),undefined);
+  assert.equal(input('binaural.headRadiusMm'),undefined);
+  assert.equal(input('binaural.sofaFile'),undefined);
+  assert.equal(input('binaural.crossfeed.angleDeg'),undefined);
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
   assert.match(element('result').textContent,/four-channel BRIR/);
-  change('binaural.sofaFile','//host/share/head.sofa');
   change('binaural.brirFile','D:/room.sofa');
-  await element('save').onclick();
-  assert.equal(liveApplies,liveBefore);
-  assert.equal(focusedElement,input('binaural.sofaFile'));
-  assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
-  assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
-  change('binaural.sofaFile','D:/head.SOFA');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
+  assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
   assert.match(element('result').textContent,/\.wav/);
   change('binaural.brirFile','D:/room.wav');
   change('renderer','roar');
