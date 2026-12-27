@@ -5679,7 +5679,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "abdd0c84f0b877784fdde7f1e254d6e836c95df9f0563d63d6a786b3f463b779"
+      "sha256": "6b39f1ccd328109b5b45b3b29e139fad4f3ae8b60d94bc7ff57187ee8e2f1fd0"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

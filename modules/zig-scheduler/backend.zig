@@ -1801,6 +1801,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer if (server_open) server.deinit();
     var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
     defer controller.clearPendingReloads();
+    defer controller.resetTestSignalStatusCache();
     defer if (controller.playback_owner) |*parsed| parsed.deinit();
     defer if (controller.ready_event) |event| {
         _ = c.CloseHandle(event);
