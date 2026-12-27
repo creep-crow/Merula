@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 2694,
-      "sha256": "83d4f46e886c2e92e15acd4935e887c440f68ed87553a056e35aa9ea6ec1e9ca"
+      "bytes": 2172,
+      "sha256": "0804f28e60facdb17f822a1dbfb4aebcce6713d9a53d36e400404d33ddf88909"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -38,15 +38,15 @@
       "path": ".pre-commit-config.yaml",
       "sourcePath": ".pre-commit-config.yaml",
       "origin": "public-maintained",
-      "bytes": 2387,
-      "sha256": "53aa7e08e24d320b44b3c8041a78f81828e701f54ab56c2810007d4b2907c3b5"
+      "bytes": 2707,
+      "sha256": "5c085d158da2b12b48b0d9254be588763bbb7f0c9d594038358809a1b12a10aa"
     },
     {
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 15160,
-      "sha256": "ba63a1b34bf9f288cfb546a0f962e33de6a60bcaeff500c815db94829da94982"
+      "bytes": 14971,
+      "sha256": "3f42f864b3435b8b6eb0c86c4e1a781af0c9e306d22c14d527ebe4e8ac69675c"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "28d62e71a7c7fd0dd47414bcea24725d56d42ea10cf55abbcb069ffabb44fd87",
+      "sha256": "1c1782d7270d02a7e8cb37102b8bbecd2dbf3ac12b4b02ded133708f34a93640",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -404,7 +404,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "686891ebc2ed669261df9b8b9dcc141bea0f799e000385e2519ae75afaa2cef4",
+      "sha256": "5ecabc04e71ee54f543153b96e4ab87bba74984a752c91a6509d28e04a8e5727",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5156,12 +5156,6 @@
       "sha256": "c667ad045b310a572a72ecf7f26c27b19efc44f03d85df2eece78cc5f8ab8186"
     },
     {
-      "path": "modules/visualization-frontend/schema.json",
-      "sourcePath": "modules/visualization-frontend/schema.json",
-      "sourceSha256": "6e9e4beca51894602a4591fe4f9398694c5793a9546050add0877d55fb16432f",
-      "sha256": "e1bf94043abec0fe2ce4c4d2732eb96a74f3a977518612ef6ce81bfe763a409f"
-    },
-    {
       "path": "modules/visualization-frontend/serve.py",
       "sourcePath": "modules/visualization-frontend/serve.py",
       "sourceSha256": "7f4a92f881a1f2d060cf30aee0643c1e5f13e57dd6372ddc1efe20cc4cef6e38",
@@ -5218,7 +5212,7 @@
       "path": "modules/visualization-frontend/test-data.js",
       "sourcePath": "modules/visualization-frontend/test-data.js",
       "sourceSha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d",
-      "sha256": "896889a87b3516749e2f2eca13599bbcd67d93699175a8f7fcae3cdbd9796fa3"
+      "sha256": "2c444dcc927eb895ed78a1198c59d8d176c0136c515bd343c25eb0ff7307cd42"
     },
     {
       "path": "modules/visualization-frontend/test-i18n.js",
