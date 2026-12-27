@@ -2492,6 +2492,86 @@ def main():
                     absent_stop["active"] is False and absent_stop["running"] is False
                 )
                 checks.append("test-signal-stop-failure-retry-and-absent-session")
+
+                # Concurrent worker pool regression: a held partial TCP socket and a slow
+                # GET /api/web/status must not block GET /api/web/bootstrap beyond 100 ms.
+                slow_started = threading.Event()
+                slow_release = threading.Event()
+
+                class SlowBackendHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, format, *args):
+                        return
+
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length:
+                            self.rfile.read(length)
+                        slow_started.set()
+                        slow_release.wait(timeout=1.0)
+                        payload = json.dumps(
+                            {
+                                "backend": "ready",
+                                "scheduler": "zig",
+                                "sessionState": "idle",
+                                "dataState": "disconnected",
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+
+                slow_backend = http.server.ThreadingHTTPServer(
+                    ("127.0.0.1", 0), SlowBackendHandler
+                )
+                slow_thread = threading.Thread(
+                    target=slow_backend.serve_forever, daemon=True
+                )
+                slow_thread.start()
+                home.mkdir(parents=True, exist_ok=True)
+                (home / "runtime.json").write_text(
+                    json.dumps(
+                        {
+                            "scheduler": "zig",
+                            "port": slow_backend.server_address[1],
+                            "token": "slow-mock-token",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                slow_status_result = {}
+
+                def run_slow_status():
+                    slow_status_result["reply"] = request("GET", "/api/web/status")
+
+                status_thread = threading.Thread(target=run_slow_status, daemon=True)
+                held = socket.create_connection(("127.0.0.1", port), timeout=2)
+                try:
+                    held.sendall(b"GET /api/web/bootstrap HTTP/1.1\r\n")
+                    status_thread.start()
+                    assert slow_started.wait(timeout=2.0), (
+                        "Slow status request did not reach mock backend"
+                    )
+                    started = time.monotonic()
+                    code, body, _ = request("GET", "/api/web/bootstrap")
+                    elapsed = time.monotonic() - started
+                    assert code == 200, (code, body)
+                    assert elapsed < 0.1, (
+                        f"GET /api/web/bootstrap took {elapsed * 1000:.1f} ms under concurrent load"
+                    )
+                finally:
+                    slow_release.set()
+                    held.close()
+                    status_thread.join(timeout=3.0)
+                    slow_backend.shutdown()
+                    slow_backend.server_close()
+                    slow_thread.join(timeout=2.0)
+                    (home / "runtime.json").unlink(missing_ok=True)
+                assert slow_status_result.get("reply", (0,))[0] == 200
+                checks.append(
+                    "concurrent-requests-do-not-block-on-held-socket-or-slow-status"
+                )
             finally:
                 host.terminate()
                 host.wait(timeout=5)

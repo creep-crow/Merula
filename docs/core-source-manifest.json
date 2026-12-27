@@ -5648,14 +5648,14 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "47afc1e14e3dd98637cd3fca13ea714831e560b6a7e826fc28f4fdb65be6e5d0"
+      "sha256": "24e3eaa2c09f980e9394658e1579980c12aba8e438fe4bc1c8a489b43fcf118f"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "7ec192dfe43508b89e7b2ccec68eff4f6d1b75c5636eb94d413545108077bfb2",
-      "bytes": 119557
+      "sha256": "d4a7b3697f97a7ec063eb19f79895045080fa3d4273296a5cd11f54c60327874",
+      "bytes": 120773
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -5685,7 +5685,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "062d9d9699a93896207141b1cdfe0e5462f779ac0f1f85e6081c47235b11fcbe"
+      "sha256": "06c589539afe90655bfc5942edd44483213453280424f9243d452d5762cb27dc"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -5999,7 +5999,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "c437188c0f8382cabddae598b9cea04bb344a0ae2d87877646324216e28ca827"
+      "sha256": "5f19c3a0926035411417d885a891af4bd31e5d92b3c2439544bd2acf896080db"
     },
     {
       "path": "ruff.toml",

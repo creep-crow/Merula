@@ -852,12 +852,45 @@ pub const Controller = struct {
     test_signal_status_cache: u.FilePollCache = .{},
     test_signal_status_dir: ?[]u8 = null,
     test_signal_status_loads: u64 = 0,
+    mutex: std.Thread.Mutex = .{},
+    telemetry_live: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    const TelemetryTarget = struct {
+        running: bool,
+        port: u16,
+    };
+    const CommandOutcome = struct {
+        body: []u8,
+        status_code: u16,
+        should_exit: bool,
+    };
     fn resetTestSignalStatusCache(self: *Controller) void {
         self.test_signal_status_cache.reset();
         if (self.test_signal_status_dir) |dir| {
             a.free(dir);
             self.test_signal_status_dir = null;
         }
+    }
+    fn telemetryProbeTarget(self: *Controller) TelemetryTarget {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return .{
+            .running = std.mem.eql(u8, self.state, "running"),
+            .port = self.telemetryPort,
+        };
+    }
+    fn updateTelemetryLive(self: *Controller, live: bool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (std.mem.eql(u8, self.state, "running")) {
+            self.telemetry_live.store(live, .release);
+        } else {
+            self.telemetry_live.store(false, .release);
+        }
+    }
+    pub fn shouldExit(self: *Controller) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.exitRequested and (std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped"));
     }
     fn statePath(self: *Controller, name: []const u8) ![]u8 {
         return u.join(&.{ self.home, name });
@@ -1037,6 +1070,11 @@ pub const Controller = struct {
         self.reload_save_pending = true;
     }
     pub fn tick(self: *Controller) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.tickLocked();
+    }
+    fn tickLocked(self: *Controller) !void {
         if (self.process) |*process| {
             if (try u.done(process)) |code| {
                 const clean = code == 0 and self.reportClean(false);
@@ -1046,6 +1084,7 @@ pub const Controller = struct {
                 self.ready_event = null;
                 self.state = if (clean) "stopped" else "faulted";
                 self.err = if (clean) null else "Session ended without confirmed clean stop and restore";
+                self.telemetry_live.store(false, .release);
                 try self.save();
             } else if (std.mem.eql(u8, self.state, "starting")) {
                 const event = self.ready_event orelse return error.ReadyEventMissing;
@@ -1058,8 +1097,12 @@ pub const Controller = struct {
             } else if (std.mem.eql(u8, self.state, "stopping") and c.GetTickCount64() > self.deadline) {
                 self.state = "faulted";
                 self.err = "Stop timed out; resources retained";
+                self.telemetry_live.store(false, .release);
                 try self.save();
             }
+        }
+        if (!std.mem.eql(u8, self.state, "running")) {
+            self.telemetry_live.store(false, .release);
         }
         try self.syncDspReloadStatus();
         // The request file is already live. Retry just the session mirror if
@@ -1284,13 +1327,39 @@ pub const Controller = struct {
         return evaluateObservedStatus(self.state, hook_enabled, hook_off, teardown_complete);
     }
     pub fn status(self: *Controller) ![]u8 {
-        try self.tick();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.statusLocked();
+    }
+    fn statusLocked(self: *Controller) ![]u8 {
+        try self.tickLocked();
+        const running = std.mem.eql(u8, self.state, "running");
+        if (!running) self.telemetry_live.store(false, .release);
         const observed = self.observeStatusProof();
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
+        const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .@"error" = self.err, .session = self.session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
-        try self.tick();
-        if (std.mem.eql(u8, action, "status")) return self.status();
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.commandLocked(action, value);
+    }
+    pub fn executeRequest(self: *Controller, action: []const u8, value: u.Value) !CommandOutcome {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const exiting = std.mem.eql(u8, action, "exit");
+        const result = try self.commandLocked(if (exiting) "stop-session" else action, value);
+        if (exiting) self.exitRequested = true;
+        const clean = std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped");
+        return .{
+            .body = result,
+            .status_code = if (exiting and !clean) 409 else 200,
+            .should_exit = exiting and clean,
+        };
+    }
+    fn commandLocked(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
+        try self.tickLocked();
+        if (std.mem.eql(u8, action, "status")) return self.statusLocked();
         if (std.mem.eql(u8, action, "test-signal-status")) return self.testSignalStatusJson();
         if (value != .object) return error.ObjectRequired;
         if (std.mem.eql(u8, action, "start-session")) {
@@ -1334,7 +1403,7 @@ pub const Controller = struct {
                 const requested = try u.json(playback);
                 defer a.free(requested);
                 if (!std.mem.eql(u8, prior, requested)) return error.ActivePlaybackConfiguration;
-                return self.status();
+                return self.statusLocked();
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
             var nonce: [16]u8 = undefined;
@@ -1585,6 +1654,7 @@ pub const Controller = struct {
                 if (!std.mem.eql(u8, self.state, "stopping")) {
                     self.state = "stopping";
                     self.deadline = c.GetTickCount64() + 45000;
+                    self.telemetry_live.store(false, .release);
                     try self.save();
                 }
             } else if (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped")) return error.OwnershipUnknown;
@@ -1601,6 +1671,7 @@ pub const Controller = struct {
             const prior_error = self.err;
             self.state = "stopped";
             self.err = null;
+            self.telemetry_live.store(false, .release);
             self.save() catch |err| {
                 self.state = prior_state;
                 self.err = prior_error;
@@ -1635,9 +1706,60 @@ pub const Controller = struct {
             try u.writeJson(path, candidate);
             self.config = candidate;
         } else return error.UnsupportedCommand;
-        return self.status();
+        return self.statusLocked();
     }
 };
+const backend_worker_threads: u32 = 8;
+const backend_max_active_connections: usize = 32;
+const telemetry_probe_interval_ms: u64 = 500;
+
+const TelemetryProbe = struct {
+    controller: *Controller,
+    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    interval_ms: u64 = telemetry_probe_interval_ms,
+
+    fn start(self: *TelemetryProbe) !void {
+        self.stop_flag.store(false, .release);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn stop(self: *TelemetryProbe) void {
+        self.stop_flag.store(true, .release);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+    }
+
+    fn run(self: *TelemetryProbe) void {
+        var next_probe_at: u64 = 0;
+        while (!self.stop_flag.load(.acquire)) {
+            const target = self.controller.telemetryProbeTarget();
+            if (!target.running or target.port == 0) {
+                self.controller.telemetry_live.store(false, .release);
+                next_probe_at = 0;
+                c.Sleep(25);
+                continue;
+            }
+            const now = c.GetTickCount64();
+            if (now >= next_probe_at) {
+                const live = telemetryLive(target.port);
+                self.controller.updateTelemetryLive(live);
+                next_probe_at = c.GetTickCount64() + self.interval_ms;
+            }
+            c.Sleep(25);
+        }
+    }
+};
+
+fn sendBusy(stream: std.net.Stream) void {
+    var io = SocketIO.init(stream, 50) catch return;
+    const body = "{\"error\":\"ServerBusy\"}";
+    io.writer().writeAll(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n" ++ body,
+    ) catch {};
+}
 fn telemetryLive(port: u16) bool {
     const address = std.net.Address.parseIp4("127.0.0.1", port) catch return false;
     const stream = std.net.tcpConnectToAddress(address) catch return false;
@@ -1763,18 +1885,25 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     var parsed = try Document.parse(a, body);
     defer parsed.deinit();
     const action = path[13..];
-    const exiting = std.mem.eql(u8, action, "exit");
-    const result = controller.command(if (exiting) "stop-session" else action, parsed.value.root) catch |err| {
+    const outcome = controller.executeRequest(action, parsed.value.root) catch |err| {
         const failure = try u.json(.{ .@"error" = @errorName(err) });
         defer a.free(failure);
         try sendResponse(stream, 409, "application/json", failure);
         return false;
     };
-    defer a.free(result);
-    if (exiting) controller.exitRequested = true;
-    const clean = std.mem.eql(u8, controller.state, "idle") or std.mem.eql(u8, controller.state, "stopped");
-    try sendResponse(stream, if (exiting and !clean) 409 else 200, "application/json", result);
-    return exiting and clean;
+    defer a.free(outcome.body);
+    try sendResponse(stream, outcome.status_code, "application/json", outcome.body);
+    return outcome.should_exit;
+}
+fn handleConnection(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, active_connections: *std.atomic.Value(usize)) void {
+    defer _ = active_connections.fetchSub(1, .acq_rel);
+    defer stream.close();
+    _ = handle(controller, stream, port, token) catch |err| blk: {
+        if (err == error.BadRequest) {
+            sendResponse(stream, 400, "application/json", "{\"error\":\"bad-request\"}") catch {};
+        }
+        break :blk false;
+    };
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     try std.fs.cwd().makePath(home);
@@ -1787,9 +1916,11 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer _ = c.CloseHandle(lock);
     const port = try std.fmt.parseInt(u16, u.option(args, "--port") orelse "8865", 10);
     var server = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{ .force_nonblocking = true });
-    defer server.deinit();
+    var server_open = true;
+    defer if (server_open) server.deinit();
     var controller = try Controller.init(root, home, u.option(args, "--python") orelse "python.exe", server.listen_address.getPort(), try std.fmt.parseInt(u16, u.option(args, "--telemetry-port") orelse "8866", 10));
     defer controller.clearPendingReloads();
+    defer controller.resetTestSignalStatusCache();
     defer if (controller.playback_owner) |*parsed| parsed.deinit();
     defer if (controller.ready_event) |event| {
         _ = c.CloseHandle(event);
@@ -1802,23 +1933,35 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     defer a.free(runtime);
     try u.writeJson(runtime, .{ .pid = c.GetCurrentProcessId(), .scheduler = "zig", .url = try u.fmt("http://127.0.0.1:{d}", .{controller.port}), .port = controller.port, .token = token });
     defer u.remove(runtime);
+    var telemetry_probe = TelemetryProbe{ .controller = &controller };
+    try telemetry_probe.start();
+    defer telemetry_probe.stop();
+    var active_connections = std.atomic.Value(usize).init(0);
+    var pool: std.Thread.Pool = undefined;
+    try pool.init(.{ .allocator = a, .n_jobs = backend_worker_threads });
+    defer pool.deinit();
     while (true) {
         try controller.tick();
-        if (controller.exitRequested and (std.mem.eql(u8, controller.state, "idle") or std.mem.eql(u8, controller.state, "stopped"))) break;
+        if (controller.shouldExit()) break;
         const connection = server.accept() catch |err| {
             if (err != error.WouldBlock) return err;
             _ = try SocketIO.waitReadable(server.stream, 50);
             continue;
         };
-        defer connection.stream.close();
-        const should_exit = handle(&controller, connection.stream, controller.port, token) catch |err| blk: {
-            if (err == error.BadRequest) {
-                sendResponse(connection.stream, 400, "application/json", "{\"error\":\"bad-request\"}") catch {};
-            }
-            break :blk false;
+        if (active_connections.fetchAdd(1, .acq_rel) >= backend_max_active_connections) {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            sendBusy(connection.stream);
+            connection.stream.close();
+            continue;
+        }
+        pool.spawn(handleConnection, .{ &controller, connection.stream, controller.port, token, &active_connections }) catch {
+            _ = active_connections.fetchSub(1, .acq_rel);
+            sendBusy(connection.stream);
+            connection.stream.close();
         };
-        if (should_exit) break;
     }
+    server.deinit();
+    server_open = false;
 }
 const RuntimeEndpoint = struct {
     port: u16,
@@ -2203,6 +2346,181 @@ test "SocketIO.waitReadable wakes immediately on connect and honors timeout" {
     try std.testing.expect(elapsed_ms < 500);
     const connection = try server.accept();
     connection.stream.close();
+}
+
+test "Controller.status reads cached atomic telemetry flag without blocking and resets on non-running state" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    // Open a listening socket that accepts connections and never replies (stalled telemetry).
+    var stalled = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer stalled.deinit();
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = stalled.listen_address.getPort(),
+        .state = "running",
+    };
+    const before = std.time.nanoTimestamp();
+    const initial = try controller.status();
+    defer a.free(initial);
+    const elapsed_ms = @divTrunc(std.time.nanoTimestamp() - before, 1_000_000);
+    try std.testing.expect(elapsed_ms < 100);
+    var parsed_initial = try u.parse(initial);
+    defer parsed_initial.deinit();
+    try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed_initial.value, "dataState")));
+
+    controller.updateTelemetryLive(true);
+    const live_json = try controller.status();
+    defer a.free(live_json);
+    var parsed_live = try u.parse(live_json);
+    defer parsed_live.deinit();
+    try std.testing.expectEqualStrings("live", try u.string(u.field(parsed_live.value, "dataState")));
+
+    // Leaving running state resets telemetry_live immediately and reports disconnected.
+    controller.mutex.lock();
+    controller.state = "stopped";
+    controller.mutex.unlock();
+    const stopped_json = try controller.status();
+    defer a.free(stopped_json);
+    var parsed_stopped = try u.parse(stopped_json);
+    defer parsed_stopped.deinit();
+    try std.testing.expectEqualStrings("disconnected", try u.string(u.field(parsed_stopped.value, "dataState")));
+    try std.testing.expect(!controller.telemetry_live.load(.acquire));
+}
+
+test "TelemetryProbe updates Controller.telemetry_live asynchronously while running" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    var stop_mock = std.atomic.Value(bool).init(false);
+    const MockTelemetry = struct {
+        fn run(listener: *std.net.Server, stop: *std.atomic.Value(bool)) void {
+            const reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"status\":\"live\"}";
+            while (!stop.load(.acquire)) {
+                const connection = listener.accept() catch |err| {
+                    if (err != error.WouldBlock) break;
+                    _ = SocketIO.waitReadable(listener.stream, 20) catch break;
+                    continue;
+                };
+                defer connection.stream.close();
+                var io = SocketIO.init(connection.stream, 500) catch continue;
+                var req: [256]u8 = undefined;
+                _ = io.read(&req) catch continue;
+                io.writer().writeAll(reply) catch continue;
+            }
+        }
+    };
+    const mock_thread = try std.Thread.spawn(.{}, MockTelemetry.run, .{ &server, &stop_mock });
+    defer {
+        stop_mock.store(true, .release);
+        mock_thread.join();
+    }
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = server.listen_address.getPort(),
+        .state = "running",
+    };
+    var probe = TelemetryProbe{ .controller = &controller, .interval_ms = 50 };
+    try probe.start();
+    defer probe.stop();
+    const deadline = c.GetTickCount64() + 2000;
+    while (!controller.telemetry_live.load(.acquire) and c.GetTickCount64() < deadline) {
+        c.Sleep(10);
+    }
+    try std.testing.expect(controller.telemetry_live.load(.acquire));
+    controller.mutex.lock();
+    controller.state = "stopped";
+    controller.mutex.unlock();
+    const reset_deadline = c.GetTickCount64() + 1000;
+    while (controller.telemetry_live.load(.acquire) and c.GetTickCount64() < reset_deadline) {
+        c.Sleep(10);
+    }
+    try std.testing.expect(!controller.telemetry_live.load(.acquire));
+}
+
+test "Controller.status does not block while TelemetryProbe request is stalled in flight" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{ .force_nonblocking = true });
+    defer server.deinit();
+    var probe_in_flight = std.atomic.Value(bool).init(false);
+    var release_probe = std.atomic.Value(bool).init(false);
+    var saw_bound_host = std.atomic.Value(bool).init(false);
+    const StalledTelemetry = struct {
+        fn run(
+            listener: *std.net.Server,
+            in_flight: *std.atomic.Value(bool),
+            release: *std.atomic.Value(bool),
+            bound_host: *std.atomic.Value(bool),
+        ) void {
+            const expected_head = u.fmt("GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n", .{listener.listen_address.getPort()}) catch return;
+            defer a.free(expected_head);
+            while (!release.load(.acquire)) {
+                const connection = listener.accept() catch |err| {
+                    if (err != error.WouldBlock) break;
+                    _ = SocketIO.waitReadable(listener.stream, 20) catch break;
+                    continue;
+                };
+                defer connection.stream.close();
+                var io = SocketIO.init(connection.stream, 500) catch continue;
+                var req: [256]u8 = undefined;
+                const count = io.read(&req) catch continue;
+                if (std.mem.startsWith(u8, req[0..count], expected_head)) {
+                    bound_host.store(true, .release);
+                }
+                in_flight.store(true, .release);
+                while (!release.load(.acquire)) {
+                    c.Sleep(5);
+                }
+            }
+        }
+    };
+    const mock_thread = try std.Thread.spawn(.{}, StalledTelemetry.run, .{ &server, &probe_in_flight, &release_probe, &saw_bound_host });
+    defer {
+        release_probe.store(true, .release);
+        mock_thread.join();
+    }
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = server.listen_address.getPort(),
+        .state = "running",
+    };
+    var probe = TelemetryProbe{ .controller = &controller, .interval_ms = 50 };
+    try probe.start();
+    defer probe.stop();
+    defer release_probe.store(true, .release);
+    const deadline = c.GetTickCount64() + 2000;
+    while (!probe_in_flight.load(.acquire) and c.GetTickCount64() < deadline) {
+        c.Sleep(5);
+    }
+    try std.testing.expect(probe_in_flight.load(.acquire));
+    try std.testing.expect(saw_bound_host.load(.acquire));
+    for (0..5) |_| {
+        const before = std.time.nanoTimestamp();
+        const status_json = try controller.status();
+        defer a.free(status_json);
+        const elapsed_ms = @divTrunc(std.time.nanoTimestamp() - before, 1_000_000);
+        try std.testing.expect(elapsed_ms < 100);
+        var parsed = try u.parse(status_json);
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("running", try u.string(u.field(parsed.value, "sessionState")));
+        try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed.value, "dataState")));
+    }
 }
 
 test "handle enforces loopback Host, Origin, and Sec-Fetch-Site validation" {

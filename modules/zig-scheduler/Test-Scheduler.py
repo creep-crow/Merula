@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from urllib.error import HTTPError
@@ -877,6 +878,183 @@ try {
             finally:
                 cli(home, "request", "--action", "exit")
                 host.wait(timeout=5)
+
+    def test_concurrent_backend_requests_and_stalled_telemetry_do_not_block(self):
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="zig-backend-concurrency-"
+        ) as temp:
+            base = Path(temp)
+            home = base / "home"
+            (home / "sessions").mkdir(parents=True)
+            script = base / "modules/zig-scheduler/Run-GameTelemetry.ps1"
+            script.parent.mkdir(parents=True)
+            script.write_text(
+                r"""
+param([string]$OutputDirectory,[string]$ReadyEvent)
+$ErrorActionPreference='Stop'
+$observed=Join-Path $OutputDirectory 'observed'
+New-Item -ItemType Directory -Path $observed -Force | Out-Null
+$event=[Threading.EventWaitHandle]::OpenExisting($ReadyEvent)
+try {
+    if(-not $event.Set()){throw 'Ready event failed'}
+    while(-not(Test-Path -LiteralPath "$OutputDirectory.stop")){
+        Start-Sleep -Milliseconds 25
+    }
+} finally {$event.Dispose()}
+@{restored=$true;hookCompleted=$true;hookExitCode=0} | ConvertTo-Json | Set-Content -LiteralPath "$OutputDirectory/endpoint.json"
+""",
+                encoding="utf-8",
+            )
+            probe_in_flight = threading.Event()
+            release_probe = threading.Event()
+            stop_mock = threading.Event()
+            probe_requests = []
+            with socket.socket() as stalled_telemetry:
+                stalled_telemetry.bind(("127.0.0.1", 0))
+                stalled_telemetry.listen(4)
+                stalled_telemetry.settimeout(0.1)
+                stalled_port = stalled_telemetry.getsockname()[1]
+
+                def mock_telemetry():
+                    while not stop_mock.is_set():
+                        try:
+                            conn, _ = stalled_telemetry.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        with conn:
+                            conn.settimeout(1.0)
+                            chunks = []
+                            while b"\r\n\r\n" not in b"".join(chunks):
+                                try:
+                                    chunk = conn.recv(1024)
+                                except OSError:
+                                    break
+                                if not chunk:
+                                    break
+                                chunks.append(chunk)
+                            probe_requests.append(b"".join(chunks))
+                            probe_in_flight.set()
+                            release_probe.wait(timeout=2.0)
+
+                mock_thread = threading.Thread(target=mock_telemetry, daemon=True)
+                mock_thread.start()
+                host = subprocess.Popen(
+                    [
+                        str(EXE),
+                        "serve",
+                        "--root",
+                        temp,
+                        "--home",
+                        str(home),
+                        "--port",
+                        "0",
+                        "--telemetry-port",
+                        str(stalled_port),
+                        "--python",
+                        sys.executable,
+                    ],
+                    **FLAGS,
+                )
+                try:
+                    runtime = wait_for(
+                        lambda: json.loads((home / "runtime.json").read_text()), host
+                    )
+                    # 1. Idle controller with a deliberately incomplete held HTTP connection.
+                    with socket.create_connection(
+                        ("127.0.0.1", runtime["port"]), timeout=2
+                    ) as held:
+                        held.sendall(
+                            b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        )
+                        time.sleep(0.05)
+                        for _ in range(5):
+                            started = time.monotonic()
+                            with urlopen(
+                                runtime["url"] + "/api/backend/status", timeout=2
+                            ) as reply:
+                                payload = json.load(reply)
+                            elapsed = time.monotonic() - started
+                            self.assertEqual(payload["sessionState"], "idle")
+                            self.assertEqual(payload["dataState"], "disconnected")
+                            self.assertLess(
+                                elapsed,
+                                0.1,
+                                f"GET /api/backend/status took {elapsed * 1000:.1f} ms while another connection was held",
+                            )
+
+                    # 2. Running controller with a telemetry probe actively stalled in flight.
+                    start_req = Request(
+                        runtime["url"] + "/api/backend/start-session",
+                        data=json.dumps(
+                            dict(ownerPid=os.getpid(), endpoint="fixture")
+                        ).encode(),
+                        headers={"Authorization": "Bearer " + runtime["token"]},
+                    )
+                    with urlopen(start_req, timeout=10) as response:
+                        json.load(response)
+
+                    def session_state():
+                        with urlopen(
+                            runtime["url"] + "/api/backend/status", timeout=2
+                        ) as reply:
+                            return json.load(reply)["sessionState"]
+
+                    wait_for(lambda: session_state() == "running", host)
+                    self.assertTrue(
+                        probe_in_flight.wait(timeout=5.0),
+                        "TelemetryProbe did not send a probe while controller was running",
+                    )
+                    self.assertTrue(probe_requests)
+                    expected_prefix = (
+                        f"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{stalled_port}\r\n"
+                    ).encode("ascii")
+                    self.assertTrue(
+                        probe_requests[0].startswith(expected_prefix),
+                        probe_requests[0],
+                    )
+                    with socket.create_connection(
+                        ("127.0.0.1", runtime["port"]), timeout=2
+                    ) as held:
+                        held.sendall(
+                            b"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        )
+                        time.sleep(0.02)
+                        for _ in range(5):
+                            started = time.monotonic()
+                            with urlopen(
+                                runtime["url"] + "/api/backend/status", timeout=2
+                            ) as reply:
+                                payload = json.load(reply)
+                            elapsed = time.monotonic() - started
+                            self.assertEqual(payload["sessionState"], "running")
+                            self.assertEqual(payload["dataState"], "waiting-or-stale")
+                            self.assertLess(
+                                elapsed,
+                                0.1,
+                                f"GET /api/backend/status took {elapsed * 1000:.1f} ms while telemetry probe was stalled in flight",
+                            )
+                    release_probe.set()
+                    stop_mock.set()
+                    stop_result = cli(home, "request", "--action", "stop-session")
+                    self.assertEqual(stop_result.returncode, 0, stop_result.stderr)
+                    wait_for(lambda: session_state() == "stopped", host)
+                    exit_result = cli(home, "request", "--action", "exit")
+                    self.assertEqual(exit_result.returncode, 0, exit_result.stderr)
+                    self.assertEqual(host.wait(timeout=5), 0)
+                finally:
+                    release_probe.set()
+                    stop_mock.set()
+                    if host.poll() is None:
+                        cli(home, "request", "--action", "stop-session")
+                        cli(home, "request", "--action", "exit")
+                        try:
+                            host.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            host.kill()
+                            host.wait(timeout=5)
+                    mock_thread.join(timeout=3.0)
 
     def test_backend_status_enforces_loopback_host_and_fetch_headers(self):
         def send_raw(port, raw_request):
