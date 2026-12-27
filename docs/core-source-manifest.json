@@ -5762,7 +5762,7 @@
     },
     {
       "path": "modules/zig-scheduler/http_request.zig",
-      "sha256": "054d98fd73c2c0ca5f069ce3e7d9376cca7175d29d78226f96a46339aa8deded",
+      "sha256": "2cc97786184a0ba36ac9aacfe99d97330c749d950122b4499d49c28ec0e9ccaa",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
