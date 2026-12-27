@@ -66,17 +66,21 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
+            work/roar-product-1.1
             build/ci-lint
             build/nsp-product/receiver
             build/nsp-product/runtime
             build/media-foundation/decoder
-          key: rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/patches/roar-1.1-validated.patch') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-${{ hashFiles('modules/native-receiver/Cargo.toml', 'modules/native-receiver/src/**/*.rs', 'modules/croksor/Cargo.toml', 'modules/croksor/src/**/*.rs', 'modules/croksor/tests/**/*.rs', 'modules/croksor/examples/**/*.rs', 'modules/lsac-adapter/Cargo.toml', 'modules/lsac-adapter/src/**/*.rs', 'modules/binaural-renderer/Cargo.toml', 'modules/binaural-renderer/src/**/*.rs', 'modules/binaural-renderer/tests/**/*.rs', 'modules/binaural-renderer/profile-windows/Cargo.toml', 'modules/binaural-renderer/profile-windows/src/**/*.rs', 'modules/media-foundation/decoder/Cargo.toml', 'modules/media-foundation/decoder/src/**/*.rs') }}
           restore-keys: |
-            rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+            rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/patches/roar-1.1-validated.patch') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-
+            rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/patches/roar-1.1-validated.patch') }}-
       - name: Cache incremental Zig build outputs
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: build/zig-cache
+          path: |
+            build/zig-cache
+            build/zig-local-cache
           key: zig-cache-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/zig-scheduler/**/*.zig', 'modules/zig-scheduler/Build.ps1', 'modules/native-capture/*.h', 'modules/audio-backends/src/*.h') }}
           restore-keys: |
             zig-cache-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
@@ -209,10 +213,14 @@ jobs:
         if: ${{ matrix.shard == 'core' }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: build/ci-test/croksor
-          key: rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}
+          path: |
+            work/roar-product-1.1
+            build/ci-test/croksor
+            build/ci-test/croksor-default
+          key: rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/patches/roar-1.1-validated.patch') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}-${{ hashFiles('modules/croksor/Cargo.toml', 'modules/croksor/src/**/*.rs', 'modules/croksor/tests/**/*.rs', 'modules/croksor/examples/**/*.rs') }}
           restore-keys: |
-            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/patches/roar-1.1-validated.patch') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}-
+            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/patches/roar-1.1-validated.patch') }}-
       - name: Cache incremental Rust test outputs (rust-offline)
         if: ${{ matrix.shard == 'rust-offline' }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -222,14 +230,17 @@ jobs:
             build/ci-test/binaural-renderer
             build/ci-test/profile-windows
             build/ci-test/media-foundation-decoder
-          key: rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-${{ hashFiles('modules/lsac-adapter/Cargo.toml', 'modules/lsac-adapter/src/**/*.rs', 'modules/binaural-renderer/Cargo.toml', 'modules/binaural-renderer/src/**/*.rs', 'modules/binaural-renderer/tests/**/*.rs', 'modules/binaural-renderer/profile-windows/Cargo.toml', 'modules/binaural-renderer/profile-windows/src/**/*.rs', 'modules/media-foundation/decoder/Cargo.toml', 'modules/media-foundation/decoder/src/**/*.rs') }}
           restore-keys: |
+            rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-
             rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
       - name: Cache incremental Zig test outputs
         if: ${{ matrix.needs_zig }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: build/zig-cache
+          path: |
+            build/zig-cache
+            build/zig-local-cache
           key: zig-cache-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/zig-scheduler/**/*.zig', 'modules/zig-scheduler/Build.ps1', 'modules/native-capture/*.h', 'modules/audio-backends/src/*.h', 'tools/asio-output/Test-HostAbi.zig') }}
           restore-keys: |
             zig-cache-${{ matrix.shard }}-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
