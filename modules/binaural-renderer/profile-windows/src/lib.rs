@@ -17,6 +17,7 @@ struct FileStandardInfo {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetShortPathNameW(path: *const u16, out: *mut u16, count: u32) -> u32;
     fn GetFinalPathNameByHandleW(
         handle: *mut c_void,
         buffer: *mut u16,
@@ -29,6 +30,33 @@ unsafe extern "system" {
         output: *mut FileStandardInfo,
         size: u32,
     ) -> i32;
+}
+
+/// Query the aliases assigned by this volume. A volume without 8.3 names
+/// may return exactly the input. Never invent an alias by truncating a name.
+pub fn short_path(path: &str) -> io::Result<String> {
+    if !path.starts_with(r"\\?\") || path.contains('\0') || path.len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid DOS name",
+        ));
+    }
+    let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let mut buf = [0_u16; 1024 + 4 + 1];
+    // SAFETY: wide has a trailing NUL and both nonoverlapping buffers remain
+    // valid for the entire call. The length is expressed in UTF-16 units.
+    let n =
+        unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n >= buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Alias too long",
+        ));
+    }
+    String::from_utf16(&buf[..n]).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Also reject mapped network drives, unknown devices, and unavailable roots.
