@@ -272,9 +272,9 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
             const recovered = try backend.request(home, "recover", empty_request);
             a.free(recovered);
         }
-        if (playback == null and owner != 0) return error.OutputConfigurationRequired;
         const frontend = u.option(args, "--spatial-format") orelse "WindowsSonic";
         if (!backend.validFormat(frontend)) return error.InvalidConfig;
+        if (playback == null and owner != 0) return error.OutputConfigurationRequired;
         const reply = try backend.request(home, "start-session", .{ .ownerPid = owner, .endpoint = endpoint, .spatialFormat = frontend, .playback = if (playback) |settings| @as(?Playback, settings.value) else null, .playbackRevision = if (playback_revision) |*rev| @as(?[]const u8, rev) else null });
         a.free(reply);
         return 11;

@@ -51,14 +51,16 @@ int wmain(void) {
     current=-1;nsp_starting=1;update_tray();assert(spin_timer && last_tray_icon==starting_icons[0]);
     spin_started-=FSA_SPIN_INTERVAL_MS*4;wndproc(window,WM_TIMER,TIMER_NSP_SPIN,0);
     assert(IsWindow(window) && last_tray_icon!=starting_icons[0]);
-    nsp_starting=0;current=MODE_NSP;update_tray();assert(!spin_timer && last_tray_icon==mode_icons[MODE_SONIC]);
+    nsp_starting=0;current=MODE_NSP;update_tray();assert(!spin_timer && last_tray_icon==tray_icon_running);
+    nsp_fault_state=1;update_tray();assert(!spin_timer && last_tray_icon==tray_icon_fault);
+    nsp_fault_state=0;
     nsp_starting=1;current=-1;update_tray();assert(spin_timer);
     nsp_starting=0;update_tray();assert(spin_timer); /* Unknown remains animated after initialization fails. */
     spin_started-=FSA_SPIN_INTERVAL_MS*4;wndproc(window,WM_TIMER,TIMER_NSP_SPIN,0);
     assert(last_tray_icon==starting_icons[(GetTickCount64()-spin_started)/FSA_SPIN_INTERVAL_MS%FSA_SPIN_FRAMES]);
     current=MODE_COUNT;update_tray();assert(spin_timer); /* Invalid modes are unknown too. */
     for(int mode=0;mode<MODE_COUNT;mode++){
-        current=mode;update_tray();assert(!spin_timer && last_tray_icon==mode_icons[mode==MODE_NSP?MODE_SONIC:mode]);
+        current=mode;update_tray();assert(!spin_timer && last_tray_icon==(mode==MODE_NSP?tray_icon_running:tray_icon_idle));
     }
     wchar_t directory[MAX_PATH],temporary[MAX_PATH];GetModuleFileNameW(NULL,directory,MAX_PATH);
     wchar_t *slash=wcsrchr(directory,L'\\');assert(slash);*slash=0;
@@ -75,7 +77,7 @@ int wmain(void) {
         assert(gdi==GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS) && objects==GetGuiResources(GetCurrentProcess(),GR_USEROBJECTS));
         success_started-=FSA_SPIN_FRAMES*FSA_SUCCESS_INTERVAL_MS;update_tray();
     }
-    assert(!success_spinning && !spin_timer && last_tray_icon==mode_icons[MODE_DTS_SP]);
+    assert(!success_spinning && !spin_timer && last_tray_icon==tray_icon_running);
     update_tray();assert(!success_spinning && !spin_timer);
     assert(DeleteFileW(temporary));ini[0]=0;
     DestroyWindow(window);CloseHandle(stop);release_icons();

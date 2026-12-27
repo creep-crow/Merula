@@ -57,9 +57,22 @@ int wmain(void){
     route_lock_busy=0;route_lock_requested=0;route_lock_index=5;
     pipeline_menu_action(311);assert(route_lock_requested==2);
     available_modes=1u<<MODE_NSP;nsp_requested=0;current=MODE_STEREO;automatic=1;
-    request_manual_mode(MODE_ATMOS);assert(nsp_requested==1 && !automatic);
-    nsp_requested=0;current=MODE_NSP;request_manual_mode(MODE_DTS);assert(nsp_requested==0);
-    available_modes|=1u<<MODE_STEREO;nsp_ui_locked=1;request_manual_mode(MODE_STEREO);assert(nsp_requested==2 && nsp_next_mode==MODE_STEREO);
+    ini[0]=0;quiet_start=1;
+    request_manual_mode(MODE_ATMOS);assert(nsp_requested==0 && automatic);
+    {
+        wchar_t temp_pb[MAX_PATH];
+        assert(GetTempFileNameW(directory,L"lpb",0,temp_pb));
+        assert(GetTempFileNameW(directory,L"lki",0,temporary));
+        FILE *f=_wfopen(temp_pb,L"wb");assert(f);
+        fputs("{\"outputBackend\":\"asio\",\"driver\":\"asio:fixture\"}",f);fclose(f);
+        assert(WritePrivateProfileStringW(L"NSP",L"PlaybackConfig",temp_pb,temporary));
+        wcscpy(ini,temporary);
+        request_manual_mode(MODE_ATMOS);assert(nsp_requested==1 && !automatic);
+        nsp_requested=0;current=MODE_NSP;request_manual_mode(MODE_DTS);assert(nsp_requested==0);
+        available_modes|=1u<<MODE_STEREO;nsp_ui_locked=1;request_manual_mode(MODE_STEREO);assert(nsp_requested==2 && nsp_next_mode==MODE_STEREO);
+        assert(DeleteFileW(temporary));assert(DeleteFileW(temp_pb));
+    }
+    quiet_start=0;
     CloseHandle(wake);ini[0]=0;
     puts("PASS seven lock snapshots, required hooks, endpoint binding, spatial rule remap, PCM preservation and live-session reuse");return 0;
 }

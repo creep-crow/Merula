@@ -113,6 +113,31 @@ static int rule_count,fallback=MODE_STEREO;
 static unsigned debounce_ms=500;
 static void log_line(const wchar_t *message,HRESULT hr);
 #include "nsp_control.h"
+static int nsp_playback_output_ready(const wchar_t *configuration) {
+    wchar_t path[1024];
+    int found=0;
+    if(!nsp_resolve_playback_path(configuration,path,1024,&found) || !found)return 0;
+    HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(file==INVALID_HANDLE_VALUE)return 0;
+    LARGE_INTEGER size;
+    if(!GetFileSizeEx(file,&size) || size.QuadPart<=0 || size.QuadPart>262144){
+        CloseHandle(file);
+        return 0;
+    }
+    size_t cap=(size_t)size.QuadPart;
+    char *buf=(char *)malloc(cap+1u);
+    if(!buf){CloseHandle(file);return 0;}
+    DWORD bytes_read=0;
+    BOOL ok=ReadFile(file,buf,(DWORD)cap,&bytes_read,NULL);
+    CloseHandle(file);
+    int ready=0;
+    if(ok && bytes_read==(DWORD)cap){
+        buf[bytes_read]=0;
+        ready=nsp_playback_json_output_ready(buf,(size_t)bytes_read);
+    }
+    free(buf);
+    return ready;
+}
 #include "capture_profile.h"
 #include "pipeline_init.h"
 #include "edid_menu.h"
