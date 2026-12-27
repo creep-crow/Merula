@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "8fca463a36aaad84e1d483e09801ebf1cdf1420bcfb4d7a6f92bd21d7eec95f9",
+      "sha256": "032f5433bdf83716265f47c1e69ef66d42c87c72e6898055c7bd63423c367344",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 18685,
-      "sha256": "fd788c9f6c469ae1f6449eda775f642a7f558af701b98302fe62dcbb8a444e85"
+      "bytes": 19034,
+      "sha256": "75a8591eb73075fca7b92dc990501fbf95338b963f3ae92345b9070e5a034ea4"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "b2d403bdcda755acfb5adf6e9d68a3dabc6d8ef157e53c7c19b537e28758a168",
+      "sha256": "06252aa92d0552d9ef74bcfcc80bbc95271d99462509d4c1271115901aa340f8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -416,7 +416,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "d4ec3f3c3a2e83c71ac1d1a3f8d56315761d0a91e2f2dc4a97220bbfbd6d4668",
+      "sha256": "907008a037159a9f28a1c5e65b8b9e281c0598926792fa4aa180c473eb8ce16f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1243,6 +1243,12 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/croksor/examples/dsp_fixture.rs",
+      "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
+      "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
+      "sha256": "25a012d0721eb0aac1950c5099ef9db84967c9bdc9fb09f93c5743dadd33fc7d"
+    },
+    {
       "path": "modules/croksor/patches/README.md",
       "sha256": "08f89361e9b13204d13ebacbbf3b5c86693473a16b8b4824b06bf6174d78c6ef",
       "origin": "public-maintained",
@@ -1483,18 +1489,6 @@
     {
       "path": "modules/croksor/test_pcm_ingress_unified.py",
       "sha256": "5d26f3cbfb0c560ee8f39a72bc58ac64c6859f504b7543c1a9280d1de9d5abb1"
-    },
-    {
-      "path": "modules/croksor/tests/aoip_pool_native.rs",
-      "sourcePath": "modules/croksor/tests/aoip_pool_native.rs",
-      "sourceSha256": "5acd7235410550928309ed1e483c4112e37305123b040506d6cba71c47aba15b",
-      "sha256": "d4f6e8bb0d63e578f4500f0bba6fff1c11755b8a853bd8b34c5e360f9943a62f"
-    },
-    {
-      "path": "modules/croksor/tests/dsp_fixture.rs",
-      "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
-      "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
-      "sha256": "25a012d0721eb0aac1950c5099ef9db84967c9bdc9fb09f93c5743dadd33fc7d"
     },
     {
       "path": "modules/croksor/tests/olr_prepared_elements.rs",
@@ -4833,7 +4827,7 @@
       "path": "modules/telemetry/engine.py",
       "sourcePath": "modules/telemetry/engine.py",
       "sourceSha256": "656854e8822bfc44c157a4a1f5cd2454e4ab892b2dd6bb66c908dd33108b6be7",
-      "sha256": "8e1816e2ae52ef8ab5e846f97844e9566cbfedfec2e0b5583ac480f78b72035f"
+      "sha256": "279c8e5c74b59d829638fe790674131dd6f3adfdebc31e0a9e67b549df8da36c"
     },
     {
       "path": "modules/telemetry/layout_presets.py",
@@ -4857,13 +4851,13 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "7391f1fa80425736cc658a2fc272286e9b5e0d89371b9ae29c867351b893aa43"
+      "sha256": "53bcfe69d0f7f7ae9ef98c5bf50e0fd9632693c9afa2e3e11d1abda9b79b03ad"
     },
     {
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "659cbffb661cdad852a6f89ff1ab5ea02d6d33421ab7d6779e35d74dbd4ff15b"
+      "sha256": "3d2f656d8ebe01d193b21f70525ae49d7d8e26dc3af30a65e068a7d8e57efdac"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4875,7 +4869,7 @@
       "path": "modules/telemetry/test_engine.py",
       "sourcePath": "modules/telemetry/test_engine.py",
       "sourceSha256": "7a14a71e274a6bde2642f75a66d136dbc5feeb1047bd03fa7c4cf9f0f15b9521",
-      "sha256": "61d816cb86e9ef1deb00a6880be4afb873601d856614aa9aee2efa971f915763"
+      "sha256": "6641083d9c36229482fb74014d362ebe2a2322ba0f5e635aac4c8c391f290d3c"
     },
     {
       "path": "modules/telemetry/test_metering.py",
@@ -4893,7 +4887,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "89bfb60850a6c8792fed95fe7aa7f0fbababe02618d09766232a75b0033a23c2",
+      "sha256": "467b4df891eab4c187c6283094cc831304f984d3a4c16234750294358403efac",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -4902,7 +4896,7 @@
       "path": "modules/telemetry/test_soundscape.py",
       "sourcePath": "modules/telemetry/test_soundscape.py",
       "sourceSha256": "937ea0d29c9f6aafd4363788fb2876950210276ce6167ab74ca9f857d879b3af",
-      "sha256": "123ee869d5e3efe29f68431eb86671030d579a009240d2b76cafd735b8098178"
+      "sha256": "752c00fb2f78e8e564439618d78bafc62453b87bdc6a8077a6ea6ec14917b9a4"
     },
     {
       "path": "modules/telemetry/transport.py",
@@ -5679,7 +5673,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "00ed1a8bcac714323cddaa20b9bfd15cf68d727cc414a46474f494969a2be8fd"
+      "sha256": "c244a3d5556810d33fa3342c41341ce66980cb8f996f58720890deaa96c59460"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -5788,7 +5782,7 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "bc65825126547f0db24f728e8bfbf5974031ec40f91f411712e980d336a4c610"
+      "sha256": "0eb920942b9d187a9519a009632df79e7f9b82752e5028a4e496d975bcc8f2a2"
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
@@ -6200,13 +6194,13 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "33ae652f93f34f64eb0a616b6fb1bebc04106b54b586b1e932bb89fa0a9e196e",
+      "sha256": "2652367729ac1107664e7369476c9f5c1252ffb53963ea298738cfcadfacaae0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "9bc1c86dda4c985ff106a0b1b349259a67af350d7bb95d58f84fcc4b36aaa3ec",
+      "sha256": "c4771b98498bfe428a0c3a7bfc4413600801382f857572224aa280d27f231bbb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 16346
@@ -6219,7 +6213,7 @@
     },
     {
       "path": "tools/ci/Test-PrepareWindows.ps1",
-      "sha256": "7b3b411cfacaee70d1e1d21496c569695b7bbe3678ddda9000934773f712053c",
+      "sha256": "9cc215b49cfd547e52ef0b34e29cb39558a65655ea9f31bd7f3fe6d55e623504",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
