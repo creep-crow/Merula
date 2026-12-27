@@ -174,7 +174,7 @@
       <details id="fullJsonDetails" data-section="json" class="config-disclosure" hidden>
         <summary data-i18n="config.fullJson.summary">高级：完整 JSON</summary>
         <div class="disclosure-body">
-          <p data-i18n="config.fullJson.note">保留已暴露字段；未知字段由后端拒绝。应用到表单后，再点“保存并实时应用”或“仅保存”。</p>
+          <p data-i18n="config.fullJson.note">保留已暴露字段；未知字段由后端拒绝。应用到表单后再保存。</p>
           <textarea id="rawConfig" spellcheck="false" aria-label="完整 JSON 配置" data-i18n-attr="aria-label:config.fullJson.aria"></textarea>
           <div class="config-actions">
             <button type="button" id="toJson" data-i18n="config.fullJson.toJson">将表单同步到 JSON</button>
@@ -186,8 +186,7 @@
       <div id="configDock" class="config-dock">
         <div id="configActions" class="config-actions" hidden>
           <div class="config-actions-buttons">
-            <button type="button" id="saveApply" class="btn-primary" disabled data-i18n="config.actions.saveApply">保存并实时应用</button>
-            <button type="submit" id="save" disabled data-i18n="config.actions.saveOnly">仅保存</button>
+            <button type="button" id="save" class="btn-primary" disabled data-i18n="config.actions.saveNextRestart">保存供下次重启</button>
             <button type="button" id="reload" data-i18n="config.actions.reload">重新读取文件</button>
           </div>
           <span id="dirtyState" role="status" aria-live="polite"></span>
