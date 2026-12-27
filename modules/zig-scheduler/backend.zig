@@ -771,6 +771,16 @@ pub const Controller = struct {
     test_signal_level_dbfs: f64 = -20.0,
     test_signal_expires_at_ms: u64 = 0,
     test_signal_error: ?[]const u8 = null,
+    test_signal_status_cache: u.FilePollCache = .{},
+    test_signal_status_dir: ?[]u8 = null,
+    test_signal_status_loads: u64 = 0,
+    fn resetTestSignalStatusCache(self: *Controller) void {
+        self.test_signal_status_cache.reset();
+        if (self.test_signal_status_dir) |dir| {
+            a.free(dir);
+            self.test_signal_status_dir = null;
+        }
+    }
     fn statePath(self: *Controller, name: []const u8) ![]u8 {
         return u.join(&.{ self.home, name });
     }
@@ -1014,58 +1024,71 @@ pub const Controller = struct {
             self.test_signal_pending_stop_revision = null;
             self.test_signal_expires_at_ms = 0;
             self.test_signal_error = null;
+            self.resetTestSignalStatusCache();
             return;
         }
-        const session = self.session orelse return;
+        const session = self.session orelse {
+            self.resetTestSignalStatusCache();
+            return;
+        };
+        if (self.test_signal_status_dir == null or !std.mem.eql(u8, self.test_signal_status_dir.?, session.outputDirectory)) {
+            self.resetTestSignalStatusCache();
+            self.test_signal_status_dir = a.dupe(u8, session.outputDirectory) catch null;
+        }
         const status_path = u.join(&.{ session.outputDirectory, "observed", "test-signal-status.json" }) catch return;
         defer a.free(status_path);
         var synced_from_host = false;
-        if (u.exists(status_path)) {
-            if (u.load(status_path)) |parsed_val| {
-                var parsed = parsed_val;
-                defer parsed.deinit();
-                if (u.number(u.field(parsed.value, "revision"))) |rev| {
-                    if (rev >= self.test_signal_revision) {
-                        synced_from_host = true;
-                        const host_active = u.yes(u.field(parsed.value, "active"));
-                        self.test_signal_active = host_active;
-                        if (host_active) {
-                            if (u.number(u.field(parsed.value, "remainingMs"))) |host_rem_ms| {
-                                self.test_signal_expires_at_ms = if (host_rem_ms > 0) now + host_rem_ms else now;
-                            } else |_| {}
-                            if (u.string(u.field(parsed.value, "waveform"))) |wf| {
-                                if (std.mem.eql(u8, wf, "pink")) {
-                                    self.test_signal_waveform = "pink";
-                                } else if (std.mem.eql(u8, wf, "white")) {
-                                    self.test_signal_waveform = "white";
-                                } else if (std.mem.eql(u8, wf, "sine")) {
-                                    self.test_signal_waveform = "sine";
+        switch (self.test_signal_status_cache.check(status_path, now)) {
+            .missing, .unchanged => {},
+            .changed => |stamp| {
+                if (u.load(status_path)) |parsed_val| {
+                    var parsed = parsed_val;
+                    defer parsed.deinit();
+                    self.test_signal_status_loads += 1;
+                    self.test_signal_status_cache.commit(stamp, now);
+                    if (u.number(u.field(parsed.value, "revision"))) |rev| {
+                        if (rev >= self.test_signal_revision) {
+                            synced_from_host = true;
+                            const host_active = u.yes(u.field(parsed.value, "active"));
+                            self.test_signal_active = host_active;
+                            if (host_active) {
+                                if (u.number(u.field(parsed.value, "remainingMs"))) |host_rem_ms| {
+                                    self.test_signal_expires_at_ms = if (host_rem_ms > 0) now + host_rem_ms else now;
+                                } else |_| {}
+                                if (u.string(u.field(parsed.value, "waveform"))) |wf| {
+                                    if (std.mem.eql(u8, wf, "pink")) {
+                                        self.test_signal_waveform = "pink";
+                                    } else if (std.mem.eql(u8, wf, "white")) {
+                                        self.test_signal_waveform = "white";
+                                    } else if (std.mem.eql(u8, wf, "sine")) {
+                                        self.test_signal_waveform = "sine";
+                                    }
+                                } else |_| {}
+                                if (u.number(u.field(parsed.value, "channel"))) |ch| {
+                                    if (std.math.cast(u32, ch)) |ch32| self.test_signal_channel = ch32;
+                                } else |_| {}
+                            } else {
+                                self.test_signal_expires_at_ms = 0;
+                            }
+                            if (u.string(u.field(parsed.value, "error"))) |err_msg| {
+                                self.test_signal_error = if (std.mem.eql(u8, err_msg, "NoDspPipelineAvailable"))
+                                    "NoDspPipelineAvailable"
+                                else if (std.mem.eql(u8, err_msg, "TestSignalBlockedByBypass"))
+                                    "TestSignalBlockedByBypass"
+                                else
+                                    "TestSignalUpdateFailed";
+                            } else |_| {
+                                self.test_signal_error = null;
+                            }
+                            if (self.test_signal_pending_stop_revision) |pending_rev| {
+                                if (rev >= pending_rev) {
+                                    self.test_signal_pending_stop_revision = null;
                                 }
-                            } else |_| {}
-                            if (u.number(u.field(parsed.value, "channel"))) |ch| {
-                                if (std.math.cast(u32, ch)) |ch32| self.test_signal_channel = ch32;
-                            } else |_| {}
-                        } else {
-                            self.test_signal_expires_at_ms = 0;
-                        }
-                        if (u.string(u.field(parsed.value, "error"))) |err_msg| {
-                            self.test_signal_error = if (std.mem.eql(u8, err_msg, "NoDspPipelineAvailable"))
-                                "NoDspPipelineAvailable"
-                            else if (std.mem.eql(u8, err_msg, "TestSignalBlockedByBypass"))
-                                "TestSignalBlockedByBypass"
-                            else
-                                "TestSignalUpdateFailed";
-                        } else |_| {
-                            self.test_signal_error = null;
-                        }
-                        if (self.test_signal_pending_stop_revision) |pending_rev| {
-                            if (rev >= pending_rev) {
-                                self.test_signal_pending_stop_revision = null;
                             }
                         }
-                    }
+                    } else |_| {}
                 } else |_| {}
-            } else |_| {}
+            },
         }
         if (!synced_from_host and self.test_signal_pending_stop_revision == null and self.test_signal_active and self.test_signal_expires_at_ms > 0 and now >= self.test_signal_expires_at_ms) {
             self.test_signal_active = false;
@@ -1242,6 +1265,7 @@ pub const Controller = struct {
             const output = try u.join(&.{ self.home, "sessions", ident });
             self.state = "starting";
             self.err = null;
+            self.resetTestSignalStatusCache();
             self.session = .{ .playback = playback, .activeConfigurationRevision = active_revision, .id = ident, .outputDirectory = output, .config = self.config, .ownerPid = owner, .endpoint = try a.dupe(u8, endpoint) };
             active_revision = null;
             if (self.playback_owner) |*prior| prior.deinit();
@@ -2054,6 +2078,98 @@ test "SocketIO.waitReadable wakes immediately on connect and honors timeout" {
     try std.testing.expect(elapsed_ms < 500);
     const connection = try server.accept();
     connection.stream.close();
+}
+
+test "syncTestSignalStatus caches unchanged status file, reloads on change, and resets on session stop" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output1 = try u.join(&.{ home, "sessions", "cache-session-1" });
+    defer a.free(output1);
+    const output2 = try u.join(&.{ home, "sessions", "cache-session-2" });
+    defer a.free(output2);
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{
+            .id = "cache-session-1",
+            .outputDirectory = output1,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture",
+            .orchestratorPid = 456,
+        },
+    };
+    defer controller.resetTestSignalStatusCache();
+
+    // Missing status file performs zero loads.
+    for (0..10) |_| controller.syncTestSignalStatus();
+    try std.testing.expectEqual(@as(u64, 0), controller.test_signal_status_loads);
+
+    // Writing test-signal-status.json parses once across repeated 50 ms ticks.
+    const status_path1 = try u.join(&.{ output1, "observed", "test-signal-status.json" });
+    defer a.free(status_path1);
+    try u.writeJson(status_path1, .{
+        .revision = @as(u64, 1),
+        .active = true,
+        .waveform = "pink",
+        .channel = @as(u32, 0),
+        .remainingMs = @as(u64, 10_000),
+        .@"error" = @as(?[]const u8, null),
+    });
+    for (0..20) |_| controller.syncTestSignalStatus();
+    try std.testing.expectEqual(@as(u64, 1), controller.test_signal_status_loads);
+    try std.testing.expect(controller.test_signal_active);
+
+    // Local lease-expiry fallback still fires when file is unchanged and lease expires.
+    controller.test_signal_expires_at_ms = 1;
+    controller.syncTestSignalStatus();
+    try std.testing.expectEqual(@as(u64, 1), controller.test_signal_status_loads);
+    try std.testing.expect(!controller.test_signal_active);
+
+    // Updating the file triggers an immediate reload.
+    try u.writeJson(status_path1, .{
+        .revision = @as(u64, 2),
+        .active = true,
+        .waveform = "sine",
+        .channel = @as(u32, 1),
+        .remainingMs = @as(u64, 12_345),
+        .@"error" = @as(?[]const u8, null),
+    });
+    controller.syncTestSignalStatus();
+    try std.testing.expectEqual(@as(u64, 2), controller.test_signal_status_loads);
+    try std.testing.expect(controller.test_signal_active);
+    try std.testing.expectEqualStrings("sine", controller.test_signal_waveform);
+
+    // Stopping session resets cache so restarting on the same directory reloads.
+    controller.state = "stopped";
+    controller.syncTestSignalStatus();
+    try std.testing.expect(controller.test_signal_status_dir == null);
+    controller.state = "running";
+    controller.syncTestSignalStatus();
+    try std.testing.expectEqual(@as(u64, 3), controller.test_signal_status_loads);
+
+    // Changing outputDirectory resets cache and loads the new session's status file.
+    const status_path2 = try u.join(&.{ output2, "observed", "test-signal-status.json" });
+    defer a.free(status_path2);
+    try u.writeJson(status_path2, .{
+        .revision = @as(u64, 3),
+        .active = true,
+        .waveform = "white",
+        .channel = @as(u32, 2),
+        .remainingMs = @as(u64, 15_000),
+        .@"error" = @as(?[]const u8, null),
+    });
+    controller.session.?.outputDirectory = output2;
+    controller.syncTestSignalStatus();
+    try std.testing.expectEqual(@as(u64, 4), controller.test_signal_status_loads);
+    try std.testing.expectEqualStrings("white", controller.test_signal_waveform);
 }
 
 test "HTTP status observation returns checkedAt without flushing hook-status markers" {

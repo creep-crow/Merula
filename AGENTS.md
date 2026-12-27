@@ -81,19 +81,19 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/media-foundation/decoder/Cargo.toml '--' --check
    ```
-2. **Rust linting** (`clippy` offline with lockfiles, warnings denied):
+2. **Rust linting** (`clippy` offline with lockfiles, test targets, shipped AoIP features, warnings denied):
    ```powershell
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/native-receiver/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/native-receiver/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --config tools/aoip/cargo-official-index.toml --tests --features aoip-output --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' -D warnings
    $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
-   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --tests --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
    ```
 3. **Zig formatting** (pinned Zig `0.13.0`):
    ```powershell
-   & $env:NSP_ZIG fmt --check modules/zig-scheduler
+   & $env:NSP_ZIG fmt --check modules/zig-scheduler tools/asio-output/Test-HostAbi.zig
    ```
 4. **PowerShell syntax check**:
    Parses every first-party tracked `.ps1` file with

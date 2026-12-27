@@ -1,6 +1,6 @@
 # Merula 双耳引擎工程交接
 
-[架构规格](./ARCHITECTURE.md)定义声学模型和 G1–G9，本文负责接口、文件和验收步骤。[验证记录](./VALIDATION.md)保存实测值和未覆盖项。[研究报告](./RESEARCH-REPORT.md)与[审计升级方案](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md)分别记录初版设计和 `2576ba1` 工作区的审计依据。旧设计中的示例签名、行号及“待新增”清单已由下面的源文件和接口约定取代。
+[架构规格](./ARCHITECTURE.md)定义声学模型和 G1–G9，本文负责接口、文件和验收步骤。[验证记录](./VALIDATION.md)保存实测值和未覆盖项。[研究报告](./RESEARCH-REPORT.md)、[审计升级方案](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md)与[上游三分支全栈审计](./UPSTREAM-3BRANCH-AUDIT.md)分别记录初版设计、`2576ba1` 工作区审计及 `BestGreed/Native_Spatial_pipe`（`alpha-dev`/`OBR`/`codex/experimental-hoa-object-ingress`）的分期借鉴与避坑清单。旧设计中的示例签名、行号及“待新增”清单已由下面的源文件和接口约定取代。
 
 ## 1. 阶段与责任
 
@@ -39,7 +39,18 @@
 | 3 · `RKawVBD_8hk` | T7、T8 输出、G5 校准、G7 和 G9。交出校准前后测点、用户授权、诊断与无障碍证据。 |
 | 4 · `IVUmqCctgM0` | 汇总三个领域、下游实际接收、原有路径和发布条件。每阶段给出 `PASS`、`BLOCKED` 或 `NOT READY` 之一，附具体缺口和下一步。 |
 
-交接报告记录 `phase`、`owner`、`changed_paths`、`handoffs`、`commands`、`expected`、`observed`、`blockers`、`next_gate`。标明提交与未提交改动、夹具来源及哈希、目标平台、测试和失败样例。审计 §4.5 的文件分工见 §2–3。§6 未取得的硬件、论文、许可证和数据结论见[研究报告 §7](./RESEARCH-REPORT.md)。
+交接报告记录 `phase`、`owner`、`changed_paths`、`handoffs`、`commands`、`expected`、`observed`、`blockers`、`next_gate`。标明提交与未提交改动、夹具来源及哈希、目标平台、测试和失败样例。审计 §4.5 的文件分工见 §2–3。§6 未取得的硬件、论文、许可证和数据结论见[研究报告 §7](./RESEARCH-REPORT.md)与[上游三分支审计 §6](./UPSTREAM-3BRANCH-AUDIT.md)。
+
+### 1.5 上游三分支分期借鉴与避坑映射
+
+下表将[上游三分支全栈审计](./UPSTREAM-3BRANCH-AUDIT.md)核验后的可借鉴资产与硬性护栏落入 Merula 现有 P0–P3 阶段；不局限双耳渲染，同步覆盖 PCM、配置安全、AoIP、ASIO、ROAR OLR、IAMF 与 AES67：
+
+| 阶段 | 借鉴 / 改造项（来源分支） | 目标模块 | 主责 | 硬性注意事项（避坑护栏） |
+|---|---|---|---|---|
+| **P0 维护加固** | Win11 AppX 配对身份表（`alpha-dev` `ef34866`）；配置文档隔离 + 防重键/无损 `.number_string` + `.web.lock` `WriteLock`（`1fc2d36`/`5d167ea`/`902f9d3`）；`aoip_resident` 双锁交接 + `preS24Peak`/`first_error`/慢流取证（`hoa-object` `3ff0250`） | `pcm-capture`、`zig-scheduler`、`croksor/output/network.rs`、`visualization-frontend` | Loop 4 `IVUmqCctgM0` | **保留** `parseConfined()`、`module_guard`、v4 原子热重载与 `configFingerprint`；**暂缓 `38a027d` 硬编码 `-10 dB` AppX 衰减**（与 Merula 默认限幅器冲突）。 |
+| **P1 核心定位与平台协同** | `tears-adapter` 投影后 Blackman-sinc 8–192 kHz、负/分数 `Data.Delay`、ARI<=1.1 兼容与 `Arc<Profile>`/UPOLA 骨架（`OBR`）；10-in-11 CI 留出法与 LFE 头转不变性；扬声器 OLR 升级 `ROAR 1.2.1` 7-Patch Opt5（`c9449e6`）+ `dda6464` PCM 切空间节拍重置 + ASIO `buffersReady`/8ms/`nsp_asio_service_wait`；规划 `SceneFrame::hoa_scenes` + 零分配 `libiamf` v2（LPCM/Opus/FLAC）+ `oar_reference/` 对拍（`hoa-object`） | `binaural-renderer`、`croksor`、`audio-backends`、`zig-scheduler`、`tools/hoa-adm/` | Loop 1 `zpm0_WtiI6Y`（空间）+ Loop 4 `IVUmqCctgM0`（平台/OLR） | **修复上游 `ListenerUp` 球坐标 Bug**；用 **Tikhonov (`cond<100`) + BiMagLS + SVD CovConst** 替代未正则 Cholesky 与标量群延迟；**绝不合入 `roar-1.2.1-obr.patch`**；**必须消除 `iamf.rs`/`lfe_band.rs` 实时线程 `Vec`/`Cow` 堆分配**，排除 `fdk-aac` 与 `experimental-opus-flac.patch`。 |
+| **P2 外化、追踪与开放网络** | OpenTrack 环回 48 B UDP Producer（`OBR` `obr/tracking.rs`）；`measure_scene_loudness.py` BS.1770-5 7.1.4 独立校验（`hoa-object`）；WASAPI 排空/设备失效离线夹具（`OBR`）；Apache-2.0 `modules/aes67/` 开放网络输出（`alpha-dev`） | `binaural-renderer/pose.rs`、`audio-backends/tests/`、`zig-scheduler`、新增 `modules/aes67/` | Loop 2 `HqZTNO6vfrA`（外化/追踪）+ Loop 4 `IVUmqCctgM0`（AES67） | **禁用上游 10 ms 超时暴力甩回与 ROAR 1.0° 死区**；同时补齐**双方均缺失的 Win11 双重空间化检测**；**严禁原样上线 `aes67` 2 点线性 `clock_servo.rs`**，必须替换为 Merula AVX2 96-tap Kaiser-sinc 多相 ASRC（覆盖 1/4 ms）、暴露 `pinnedGm` + `module_guard` 并优化混合自旋降核耗。 |
+| **P3 体验、配置与遥测** | `OutputDrafts` 跨输出草稿隔离与 JSON 冲突确认（`alpha-dev` `363116d`/`6b51c7b`）；`validate-binaural` 离线诊断 CLI（参考 `validate-tears`）；泛化 0–4OA `hoaInput`/`iamfIngress`/`lastBlockFrames` 可视化契约（`hoa-object`） | `visualization-frontend`、`zig-scheduler/main.zig`、`contracts/visualization/v0/schema.json`、`telemetry` | Loop 3 `RKawVBD_8hk` | 与现有 `rendererDrafts`、EN/ZH 100% 键对齐及 WCAG 2.2 AA 保持一致。 |
 
 ## 2. 双耳核心库
 
@@ -87,8 +98,8 @@
 ### 2.3 依赖、许可证与资源
 
 - 根据 `Cargo.toml`、`Cargo.lock` 和构建目标核对实际依赖，包括传递特征和 Windows 专用库。控制线程解析目标为 `netcdf-reader 0.13.1` 加纯 Rust HDF5 后端，重采样目标为 `rubato`，FFT 为 `rustfft` / `realfft`。要求目标工具链可离线编译，不依赖系统 C HDF5。旧 `sofar 0.4.2` 能力有限。替代方案须在验证记录注明覆盖差距和原因。
-- Apache-2.0、MIT、ISC 等代码移植逐文件保留版权、许可证及适用的 NOTICE。SAF 只考虑许可明确的 ISC 核心。禁止把 GPL、LGPL、EUPL、非商用、无许可代码或其受限核资产引入双耳库，涉及 IEM、SPARTA、SAM、BinauralSH、SAF tracker/hades、FFTW、3DTI、OpenAL Soft、Real-time-SDN、DVN、Mesh2HRTF、bayesian_listener、eMagLS 和无授权 AirPods 实现等。按论文独立实现算法，现有隔离后端的规则不变。
-- `aom-roar` OBR 只作离线比较。不得把其 Rice 核当已知算法真值或未经审查直接打包。另行评估 AOM 专利条款和生成来源。
+- Apache-2.0、MIT、ISC 等代码移植逐文件保留版权、许可证及适用的 NOTICE。上游 `BestGreed/NativeSpatialPipe` 的 `modules/tears-adapter/`、`modules/aes67/`（零外部 crate，`ModerRAS` PR #1）、配置安全栈、`ef34866`、`dda6464`、`aoip_resident` 锁与离线工具均为 Apache-2.0，净室适配时按 Apache-2.0 §4 保留署名与变更记录。SAF 只考虑许可明确的 ISC 核心。禁止把 GPL、LGPL、EUPL、非商用、无许可代码或其受限核资产引入双耳库或 Apache-2.0 核心（包括 `modules/media-foundation/iamf/`、`modules/inferno-windows/` 的 GPL 边界，非自由 `fdk-aac`，以及 IEM、SPARTA、SAM、BinauralSH、SAF tracker/hades、FFTW、3DTI、OpenAL Soft、Real-time-SDN、DVN、Mesh2HRTF、bayesian_listener、eMagLS、无授权 AirPods 实现等）。按论文独立实现算法，现有隔离后端的规则不变。
+- `aom-roar` 仅允许在扬声器 OLR 路径升级至 `v1.2.1` + 前 7 份 Opt5 补丁（保留 `BSD-3-Clause-Clear` + `AOM Patent License 1.0` 声明）；`roar-1.2.1-obr.patch` 禁止合入耳机路径，`aom-roar` OBR 仅作离线比较。不得把其 Rice 核当已知算法真值或未经审查直接打包。另行评估 AOM 专利条款和生成来源。
 - SADIE II 目标为已核对 v2-2 原始包和文件内许可的真人档。旧镜像的非商业条款不得按新版许可覆盖。HUTUBS 为可选、须署名的扩展。保留来源、版本、主体 ID、原始与派生资产哈希、授权和修改记录。KEMAR 可作对照。不要默认捆绑 ARI、FABIAN、许可冲突的 SONICOM、KU100 镜像或没有许可依据的联合聚类、测具与耳机曲线。用户自有文件导入不能自动取得再分发权。完整冲突清单见[研究报告 §5、§7](./RESEARCH-REPORT.md)。
 
 ## 3. 跨层集成与故障验证
@@ -97,10 +108,10 @@
 
 | 文件 | 交付责任与反例 |
 |---|---|
-| `modules/pcm-capture/pcm_ingress.cpp`、`modules/zig-scheduler/pcm_capture.zig` | P0 以能力位决定是否在包内保留额外 PCM 位置。逐列激励 14–16 路，验证复合掩码、前中左/右、顶中、顶前中、顶后中、后中置以及旧 7.1.4 的折叠结果。旧桥缺少能力时保留原行为。 |
-| `modules/croksor/src/input/scene_ingest.rs`、`src/packet.rs` | P0 同时检查统一输入、compact、断流租约、代次、上混床和 NSPO。插入未知静态位后仍可消费后续合法对象。覆盖 17 路原生床、PCM 额外位置和立体声别名，不以布局字符串决定静态位合法性。 |
-| `src/render/backend.rs`、`src/render/binaural.rs`、`src/output/output_pool.rs` | P0 交接 `DecodedBlock` → `SceneFrame` → 平面 L/R 与 NSPT → 交错 `Block`。校验无重复增益、缺失槽、反相或尾音截断。双耳拒绝 `nsp_pipeline_set_aoip_output` 与 `nsp_pipeline_set_aoip_route`。P1 按实测延迟报告 `rendererDelayFrames`。 |
-| `src/dsp/output_processing.rs`、`src/dsp/convolution.rs` | P0 双声道 EQ、卷积、延迟和限幅。实测房间与校准不能重复卷积。P2 单独准备 BRIR 能量归一化和多级 NUPOLS。P3 独立部署左右耳 HpTF，验证 65,536 taps 上限与头尾交接。 |
+| `modules/pcm-capture/pcm_ingress.cpp`、`first_party_player_identity.h`、`modules/zig-scheduler/pcm_capture.zig` | P0 以能力位决定是否在包内保留额外 PCM 位置；逐列激励 14–16 路，验证旧 7.1.4 折叠与旧桥兼容；**P0 维护同步补齐 `first_party_player_identity.h` Win11 `F531DD3F...`/`B850EA82...` AppX 配对表（保持默认 0 dB，不硬编码 `-10 dB`）**。 |
+| `modules/croksor/src/input/scene_ingest.rs`、`unified_input.rs`、`src/packet.rs` | P0 同时检查统一输入、compact、断流租约、代次、上混床和 NSPO，覆盖 17 路原生床、PCM 额外位置和立体声别名。P1 合入 `dda6464` PCM 切空间接管节拍重置（`SpatialCadence` + `reset_pcm_cadence`）与 `ROAR 1.2.1` 7-Patch Opt5（仅 OLR），并预留零分配 `libiamf` v2 元素接入（`SceneFrame::hoa_scenes`）。 |
+| `src/render/backend.rs`、`src/render/binaural.rs`、`src/output/{output_pool.rs,network.rs}` | P0 交接 `DecodedBlock` → `SceneFrame` → 平面 L/R 与 NSPT → 交错 `Block`，双耳拒绝 AoIP 输出/路由；**P0 维护在 `network.rs` 补齐 `preS24Peak`/`clippedSamples`/`first_error` 与慢流遥测**。P1 按实测延迟报告 `rendererDelayFrames`。 |
+| `src/dsp/output_processing.rs`、`src/dsp/convolution.rs` | P0 双声道 EQ、向量化实数 FFT 错相 UPOLS 卷积（`2954822`）、延迟和限幅。实测房间与校准不能重复卷积。P2 单独准备 BRIR 能量归一化和多级 NUPOLS。P3 独立部署左右耳 HpTF，验证 65,536 taps 上限与头尾交接。 |
 | `abi-exports.json`、`Check-AbiExports.py`、`test_abi_exports.py`、`README.md` | P0 核对 Rust 源码、清单、文档、生成 DLL 与 Zig 的符号及布局。确认旧导出仍在、已移除导出未恢复、未声明的 `nsp_*` 会失败。 |
 
 **导出核对。** 审计中 42/52 是过期断言，46/56 只含新增的四个双耳操作。加入能力查询后的清单为 **47 个核心符号，启用 `aoip-output` 共 57 个**。后续以[导出清单](../../modules/croksor/abi-exports.json)与实际 DLL 的完整集合为准。功能测试还要验证以下调用。
@@ -119,7 +130,7 @@
 
 以下路径相对 `modules/zig-scheduler/`。`contracts/output-layouts.json` 的 `deviceLayouts` 定义 `2.0`，原有扬声器布局与其分开。
 
-1. **P0 配置与布局。** `playback.schema.json`、`desktop_playback.zig`、`binaural.zig` 和 `native.zig` 共同限定 `renderer=binaural` 与 LSAC 互斥。核对 fixed/unified、上混、物理通道映射与出界索引。`outputProcessing.trim/delayFrames/mute/invert` 对双声道按 L/R 长度校验，同时保留旧 WASAPI+LSAC 双声道校准。扬声器阵列按各自布局验证。ASIO 不允许依赖设备硬件音量的 `loudness`。P1 的资源和输出采样率分开校验，CLI、Schema 和前端应一致。
+1. **P0 配置、布局与文档安全。** `playback.schema.json`、`desktop_playback.zig`、`binaural.zig` 和 `native.zig` 共同限定 `renderer=binaural` 与 LSAC 互斥。核对 fixed/unified、上混、物理通道映射与出界索引。`outputProcessing.trim/delayFrames/mute/invert` 对双声道按 L/R 长度校验，同时保留旧 WASAPI+LSAC 双声道校准。扬声器阵列按各自布局验证。ASIO 不允许依赖设备硬件音量的 `loudness`。**P0 维护引入 `config_document.zig` 与 `config_file.zig`（休眠段隔离投影、全层级重键拒绝、`.number_string`/`raw` 无损精度、共享 `.web.lock` `WriteLock` 与 `RevisionConflict`）及 `aoip_resident.zig` `startup.lock`/`resident.lock`/`reuseOrRetire` 交接锁，保留 `parseConfined()` 与 `module_guard`。** P1 的资源和输出采样率分开校验，CLI、Schema 和前端应一致；立体声 ASIO 补齐 `buffersReady`、`>48 kHz` 8 ms 队列下限与 `nsp_asio_service_wait`。
 2. **P0 事务。** `host.zig` 的 `applyLiveDspReload` 和 `native.zig` 先确认全部目标管线、能力和参数。普通 DSP 使用 v3。联合重载用 v4 `NativeOutputReloadConfig` 封装 v3 DSP 与双耳配置，通过 `nsp_pipeline_prepare_output_reload` 连同可选卷积快照准备。任何准备失败均 `discard` 已准备的资源，全部就绪才 `commit`。测试空管线、旧 DLL、最后一路失败、无效滤波器和失败后的再次成功。核对 `dsp-reload-status.json`、修订号、读回参数与输出。控制侧失败原子性和不同回调在同一采样点切换是两件事，分别记录测量范围。
 3. **P0 状态。** `host.zig`、`wasapi_control.zig`、`pcm_capture.zig` 和输出 JSON 应区分 `rendererLayout` 与 `deviceLayout`。ASIO 双耳的 `outputLayout` 为 `2.0`，`outputChannels` 为 2，双耳录制使用 `binaural-stereo.f32`。核对 `outputBackend`、`adapter=Binaural`、指标、延迟和文件名。保留旧 ROAR 路径。
 4. **P0 错误归因。** `web_host.zig`、`backend.zig` 与 `i18n-messages.js` 对齐 `InvalidBinauralConfig`、`BinauralBrirRequired`、`BinauralConflictsWithLsac`、`BinauralRequiresStereo48000`、`ExternalTrackerUnavailable` 以及新增的采样率或声道错误。双耳校准定位到 `outputProcessing.*`，非法资源定位到 `binaural.sofaFile` 或 `binaural.brirFile`。旧设备错误只在对应路径显示。拒绝未接通的跟踪器，不发送伪姿态。
@@ -131,7 +142,7 @@
 - **P0**。`modules/telemetry/service.py` 与 `modules/visualization-frontend/app.js` 用 `outputBackend === 'wasapi'` 区分设备。ASIO 双耳不得因设备为 `2.0` 而显示等待 WASAPI。核对模式、L/R、指标缺失/过期和非双耳回归。`configuration-model.js`、`configuration.js` 和 `i18n-messages.js` 统一互斥、路径错误、双声道 EQ/卷积及实时或重启分类。
 - **P1**。配置页的采样率选择与实际适配能力联动。验证 SOFA 文件错误、头径单位、K、阶数、路由和采样率的往返读写，禁止显示运行时不支持的成功状态。
 - **P2**。表明真实房间准备情况、设备风险和姿态时钟，文件切换失败继续显示当前资源。外设降级时报告原因。
-- **P3**。把完整 10 Hz 指标、`ITD_hist`、`ILR_hist`、`ITD_spect_diff` 与 `directPose` 传到 `listener-follow.js` 和 WebGL2 Observatory。覆盖 −35 dBFS 门限两侧、静音、左右反转、延迟和掉线。验证房间尺寸、前方保护、头追、响度、路径、预设、校准、采样率和 6–8 轮选耳流程。要求 `test-i18n.js`、`test-contrast.js`、`test-configuration-page.js`、Python 服务和端到端 DOM/Playwright 证据，核对 EN/ZH 占位符及 WCAG 2.2 AA。
+- **P3**。把完整 10 Hz 指标、`ITD_hist`、`ILR_hist`、`ITD_spect_diff` 与 `directPose` 传到 `listener-follow.js` 和 WebGL2 Observatory。覆盖 −35 dBFS 门限两侧、静音、左右反转、延迟和掉线。验证房间尺寸、前方保护、头追、响度、路径、预设、校准、采样率、`OutputDrafts` 跨输出草稿隔离、`validate-binaural` 诊断 CLI、泛化 0–4OA `hoaInput`/`iamfIngress` 遥测和 6–8 轮选耳流程。要求 `test-i18n.js`、`test-contrast.js`、`test-configuration-page.js`、Python 服务和端到端 DOM/Playwright 证据，核对 EN/ZH 占位符及 WCAG 2.2 AA。
 
 ### 3.4 构建与 CI
 

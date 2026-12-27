@@ -4986,12 +4986,8 @@ pub(crate) mod tests {
             "L during Solo: {}",
             solo_last[0]
         );
-        for ch in 1..channels {
-            assert!(
-                solo_last[ch].abs() < 1e-6,
-                "ch {ch} muted during Solo: {}",
-                solo_last[ch]
-            );
+        for (ch, &sample) in solo_last.iter().enumerate().take(channels).skip(1) {
+            assert!(sample.abs() < 1e-6, "ch {ch} muted during Solo: {sample}");
         }
 
         // Swap IR A (-1.0) -> IR B (-0.5) while Solo remains active.

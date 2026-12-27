@@ -15,7 +15,7 @@ import {Replay} from "./replay.js";
 import {Navigation,VisualHeading,rotation,unit,norm,direction,rad} from './navigation.js';
 import {NavigationForecast} from './navigation-forecast.js';
 import {SpatialPattern} from './spatial-pattern.js';
-import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPoint,createWeakEcho,sampleWeakEcho,weakMembraneBetween,weakMembraneFromFilaments} from './weak-field.js';
+import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPointsInPlace,createWeakEcho,sampleWeakEcho,emitWeakMembraneBetween,emitWeakMembraneFromFilaments} from './weak-field.js';
 import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegments} from './voice-visual.js';
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
@@ -43,7 +43,7 @@ const $ = id => document.getElementById(id);
 let channelIds = ['FL','FR','C','LFE','SL','SR','BL','BR','TFL','TFR','TBL','TBR'];
 const fixtureRoot = '/contracts/visualization/v0/';
 const qualityLabel = q => t(`app.quality.${q}`);
-const keyOf = k => JSON.stringify([k.sessionId,k.streamEpoch,k.slot,k.generation]);
+const keyOf = k => {const sid=String(k.sessionId);return `${sid.length}:${sid}:${k.streamEpoch}:${k.slot}:${k.generation}`;};
 const clamp = (x,a=0,b=1) => Math.max(a,Math.min(b,x));
 const dbText = meterDbText;
 const displayNumber=(value,precision=2)=>Number.isFinite(value)?value.toFixed(precision).replace('-','−'):'–';
@@ -60,6 +60,42 @@ const readCanvasShortcuts=()=>{try{return localStorage.getItem('merula.canvasSho
 let defaultView=namedView('oblique',readDefaultView(),[],1);
 const state = {mode:'navigation', source:'socket', connectionState:'connecting', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
   snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
+const objectKeyBySlot = new Map(), weakEchoKeyBySlot = new Map();
+function setObjectEntry(key,entry){
+  const slot=entry.object.objectKey.slot,prev=objectKeyBySlot.get(slot);
+  if(prev!==undefined&&prev!==key){state.objects.delete(prev);state.transientUntil.delete(prev);}
+  state.objects.set(key,entry);objectKeyBySlot.set(slot,key);
+}
+function deleteObjectEntry(key){
+  const entry=state.objects.get(key);
+  if(!entry)return false;
+  state.objects.delete(key);
+  const slot=entry.object.objectKey.slot;
+  if(objectKeyBySlot.get(slot)===key)objectKeyBySlot.delete(slot);
+  return true;
+}
+function evictObjectSlot(slot,keepKey){
+  const prev=objectKeyBySlot.get(slot);
+  if(prev!==undefined&&prev!==keepKey){state.objects.delete(prev);state.transientUntil.delete(prev);objectKeyBySlot.delete(slot);}
+}
+function clearObjects(){state.objects.clear();objectKeyBySlot.clear();}
+function setWeakEcho(key,echo){
+  const prev=weakEchoKeyBySlot.get(echo.slot);
+  if(prev!==undefined&&prev!==key)state.weakEchoes.delete(prev);
+  state.weakEchoes.set(key,echo);weakEchoKeyBySlot.set(echo.slot,key);
+}
+function deleteWeakEcho(key){
+  const echo=state.weakEchoes.get(key);
+  if(!echo)return false;
+  state.weakEchoes.delete(key);
+  if(weakEchoKeyBySlot.get(echo.slot)===key)weakEchoKeyBySlot.delete(echo.slot);
+  return true;
+}
+function evictWeakEchoSlot(slot,keepKey){
+  const prev=weakEchoKeyBySlot.get(slot);
+  if(prev!==undefined&&prev!==keepKey){state.weakEchoes.delete(prev);weakEchoKeyBySlot.delete(slot);}
+}
+function clearWeakEchoes(){state.weakEchoes.clear();weakEchoKeyBySlot.clear();}
 // The receiver and clipping latches keep running during visual inspection.
 // Freeze the data and its clock together, inheriting only interactive state
 // such as the camera, selection and history controls from the live view.
@@ -147,7 +183,7 @@ function accept(m,{validated=false}={}){
     setPaused(false);
     const historyIncompatible=state.history&&!(state.source==='socket'?historyMatchesSnapshot(state.history,m):historyMatchesScope(state.history,m));
     if(state.scope!==''||historyIncompatible||(state.window&&!state.history))invalidateHistory();
-    lastSpectrumSignature=null;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
+    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
   }else if(state.source==='socket'&&(state.window||state.history||pendingHistory)&&((state.snapshot&&(state.snapshot.meterRevision!==m.meterRevision||state.snapshot.layoutRevision!==m.layoutRevision))||(state.history&&!historyMatchesSnapshot(state.history,m)))){
     invalidateHistory();
   }
@@ -178,17 +214,17 @@ function accept(m,{validated=false}={}){
   for(const e of visibleOnsets(m.sourceTimeUs))if(e.objectKey){
     const k=keyOf(e.objectKey);
     state.transientUntil.set(k,Math.max(state.transientUntil.get(k)||0,e.expiresTimeUs+200000));
-    state.weakEchoes.delete(k);
+    deleteWeakEcho(k);
   }
   for(const [k,until] of state.transientUntil)if(until<=m.sourceTimeUs)state.transientUntil.delete(k);
   const seen=new Set();
   const windowMs=1000*(m.audioSampleRange.endExclusive-m.audioSampleRange.start)/m.sampleRate;
   if(spaceScale===null)spaceScale=referenceScale(tap.objects);
   for(const o of tap.objects){const k=keyOf(o.objectKey);seen.add(k);
-    for(const [old,echo] of state.weakEchoes)if(echo.slot===o.objectKey.slot&&old!==k)state.weakEchoes.delete(old);
-    for(const [old,value]of state.objects)if(value.object.objectKey.slot===o.objectKey.slot&&old!==k){state.objects.delete(old);state.transientUntil.delete(old);}
+    evictWeakEchoSlot(o.objectKey.slot,k);
+    evictObjectSlot(o.objectKey.slot,k);
     const previous=state.objects.get(k),trail=previous?.trail||[];
-    if(o.spatial.positionValid&&o.spatial.position&&Math.hypot(...o.spatial.position)){const r=Math.hypot(...o.spatial.position);trail.push(o.spatial.position.map(x=>x/r));if(trail.length>10)trail.shift();}
+    if(o.spatial.positionValid&&o.spatial.position&&Math.hypot(o.spatial.position[0],o.spatial.position[1],o.spatial.position[2])){const r=Math.hypot(o.spatial.position[0],o.spatial.position[1],o.spatial.position[2]);trail.push([o.spatial.position[0]/r,o.spatial.position[1]/r,o.spatial.position[2]/r]);if(trail.length>10)trail.shift();}
     const continuous=previous&&sourceContinuous&&tap.quality==='live'&&tap.snapshotComplete;
     const activityInterval=continuous?interval:Math.min(interval,windowMs);
     const sustained=o.meter.rmsDbfs!==null&&o.meter.rmsDbfs>-42?(continuous?(previous.sustained||0)+activityInterval:activityInterval):0;
@@ -197,22 +233,22 @@ function accept(m,{validated=false}={}){
     const transient=(state.transientUntil.get(k)||0)>m.sourceTimeUs;
     const cloud=updateCloudEnvelope(previous,o.meter.rmsDbfs,activityInterval,continuous,sustained,transient);
     const weakField=updateWeakField(previous,o,interval,continuous,spaceScale,transient);
-    if(weakField.active)state.weakEchoes.delete(k);
+    if(weakField.active)deleteWeakEcho(k);
     else if(!transient&&continuous&&previous?.weakField?.active&&(o.meter.rmsDbfs===null||o.meter.rmsDbfs<-64||!o.spatial.positionValid)){
       const p=mapPosition(previous.object.spatial.position,spaceScale),from=previous.from?mapPosition(previous.from,spaceScale):null;
       const echo=createWeakEcho({p,from,intervalMs:previous.interval,weakField:previous.weakField,slot:o.objectKey.slot,startUs:m.sourceTimeUs});
-      if(echo)state.weakEchoes.set(k,echo);
+      if(echo)setWeakEcho(k,echo);
     }
-    state.objects.set(k,{object:o,seen:state.received,trail,from:continuous?previous.object.spatial.position:o.spatial.position,interval,sustained,visualEnergy,weakField,cloud,cloudFrom:continuous?previous.cloud?.mix||0:0});}
+    setObjectEntry(k,{object:o,seen:state.received,trail,from:continuous?previous.object.spatial.position:o.spatial.position,interval,sustained,visualEnergy,weakField,cloud,cloudFrom:continuous?previous.cloud?.mix||0:0});}
   if(tap.snapshotComplete&&tap.quality==='live')for(const [k,v] of state.objects)if(!seen.has(k)){
     const p=v.object.spatial.positionValid?mapPosition(v.object.spatial.position,spaceScale):null;
     const from=v.from?mapPosition(v.from,spaceScale):null;
     const echo=state.received-v.seen<=300&&(state.transientUntil.get(k)||0)<=m.sourceTimeUs?createWeakEcho({p,from,intervalMs:v.interval,weakField:v.weakField,slot:v.object.objectKey.slot,startUs:m.sourceTimeUs}):null;
-    if(echo)state.weakEchoes.set(k,echo);
-    state.objects.delete(k);
+    if(echo)setWeakEcho(k,echo);
+    deleteObjectEntry(k);
   }
-  while(state.weakEchoes.size>32)state.weakEchoes.delete(state.weakEchoes.keys().next().value);
-  for(const [k,v]of state.objects)if(state.received-v.seen>2000)state.objects.delete(k);
+  while(state.weakEchoes.size>32)deleteWeakEcho(state.weakEchoes.keys().next().value);
+  for(const [k,v]of state.objects)if(state.received-v.seen>2000)deleteObjectEntry(k);
   if(!state.paused)updateUI();
 }
 function quality(name){const state=presented();if(!state.snapshot)return 'disconnected';if(state.source==='socket'&&(!socket||socket.readyState!==WebSocket.OPEN))return 'disconnected';if(state.source==='socket'&&presentationTime()-state.received>1500)return 'stale';return state.snapshot.taps[name].quality;}
@@ -573,9 +609,32 @@ function posedReference(){
 }
 const tintScratch=[0,0,0],ringPrev=[0,0,0],ringCurr=[0,0,0],burstPoint=[0,0,0];
 const cloudPuffPool=Array.from({length:192},()=>({x:0,y:0,depth:0,energy:0,size:0,opacity:0,r:0,g:0,b:0}));
+function vertexXYZ(x,y,z,r,g,b,a,size=1){
+  frameProject.xyz(x,y,z,projected);
+  vertexScreen(projected[0],projected[1],r,g,b,a,size);
+}
 function vertex(p,r,g,b,a,size=1){
   frameProject.into(p,projected);
   vertexScreen(projected[0],projected[1],r,g,b,a,size);
+}
+let weakMembraneBuf=new Float32Array(2048*4),weakStrokeBuf=new Float32Array(2048*10),weakMembraneLen=0,weakStrokeLen=0;
+function pushWeakStroke(a,b,r,g,bl,al){
+  const needed=weakStrokeLen+10;
+  if(needed>weakStrokeBuf.length){let cap=weakStrokeBuf.length;while(cap<needed)cap*=2;const next=new Float32Array(cap);next.set(weakStrokeBuf);weakStrokeBuf=next;}
+  const o=weakStrokeLen;
+  weakStrokeBuf[o]=a[0];weakStrokeBuf[o+1]=a[1];weakStrokeBuf[o+2]=a[2];
+  weakStrokeBuf[o+3]=b[0];weakStrokeBuf[o+4]=b[1];weakStrokeBuf[o+5]=b[2];
+  weakStrokeBuf[o+6]=r;weakStrokeBuf[o+7]=g;weakStrokeBuf[o+8]=bl;weakStrokeBuf[o+9]=al;
+  weakStrokeLen=needed;
+}
+function pushWeakMembraneTriangle(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2,weight){
+  const needed=weakMembraneLen+12;
+  if(needed>weakMembraneBuf.length){let cap=weakMembraneBuf.length;while(cap<needed)cap*=2;const next=new Float32Array(cap);next.set(weakMembraneBuf);weakMembraneBuf=next;}
+  const o=weakMembraneLen;
+  weakMembraneBuf[o]=x0;weakMembraneBuf[o+1]=y0;weakMembraneBuf[o+2]=z0;weakMembraneBuf[o+3]=a0*weight;
+  weakMembraneBuf[o+4]=x1;weakMembraneBuf[o+5]=y1;weakMembraneBuf[o+6]=z1;weakMembraneBuf[o+7]=a1*weight;
+  weakMembraneBuf[o+8]=x2;weakMembraneBuf[o+9]=y2;weakMembraneBuf[o+10]=z2;weakMembraneBuf[o+11]=a2*weight;
+  weakMembraneLen=needed;
 }
 function vertexScreen(x,y,r,g,b,a,size=1){const i=vertexCount*7;if(i+7>vertices.length)return;vertices[i]=x;vertices[i+1]=y;vertices[i+2]=r;vertices[i+3]=g;vertices[i+4]=b;vertices[i+5]=a;vertices[i+6]=size;vertexCount++;}
 function line(a,b,r,g,bCol,alpha){vertex(a,r,g,bCol,alpha);vertex(b,r,g,bCol,alpha);}
@@ -614,66 +673,74 @@ function drawWeakField(now,dpr,alpha,haloKeys){
   for(const [key,echo] of state.weakEchoes){
     const candidate=sampleWeakEcho(echo,visualUs);
     if(candidate?.mix>=.12)candidates.push(candidate);
-    else if(!candidate)state.weakEchoes.delete(key);
+    else if(!candidate){if(!pausedFrame)deleteWeakEcho(key);else state.weakEchoes.delete(key);}
   }
   const anchors=selectWeakAnchors(candidates);
   const time=state.reduced?0:now/1000;
-  const strands=[],strokes=[],membranes=[],incident=new Map();
-  const trace=(a,b,r,g,bl,al)=>strokes.push({a,b,r,g,bl,al});
+  const strands=[],incident=new Map();
+  weakMembraneLen=0;weakStrokeLen=0;
+  let membraneWeight=1;
+  const emitMembrane=(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>pushWeakMembraneTriangle(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2,membraneWeight);
   for(const a of anchors){
     const growth=a.echo?a.reach:clamp((a.dwell-650)/1150);
     const maturity=state.reduced?0:clamp((a.dwell-950)/850),roots=[a.p];
     const peripheralGain=1-.30*clamp((a.outer-.4)/.6);
-    const glow=a.mix*alpha*peripheralGain,paths=growWeakFilaments(a.p,a.slot,growth,time)
-      .map(path=>({...path,points:path.points.map(p=>swimWeakPoint(p,roots,time,a.outer,maturity,weakInertia))}));
+    const glow=a.mix*alpha*peripheralGain,paths=growWeakFilaments(a.p,a.slot,growth,time);
+    const apx=a.p[0],apy=a.p[1],apz=a.p[2];
     for(const path of paths){
-      const points=path.points;
+      const points=swimWeakPointsInPlace(path.points,roots,time,a.outer,maturity,weakInertia);
       for(let i=0;i<points.length-1;i++){
-        const midpoint=points[i].map((x,j)=>(x+points[i+1][j])*.5);
-        const distance=Math.hypot(...midpoint.map((x,j)=>x-a.p[j]));
-        trace(points[i],points[i+1],ink[0],ink[1],ink[2],weakFilamentBrightness(distance,path)*glow);
+        const p0=points[i],p1=points[i+1];
+        const distance=Math.hypot((p0[0]+p1[0])*.5-apx,(p0[1]+p1[1])*.5-apy,(p0[2]+p1[2])*.5-apz);
+        pushWeakStroke(p0,p1,ink[0],ink[1],ink[2],weakFilamentBrightness(distance,path)*glow);
       }
       if(!path.branch&&!path.outward)strands.push({points,glow});
     }
     const membraneGrowth=clamp((a.dwell-1700)/300);
-    if(membraneGrowth>0)for(const triangle of weakMembraneFromFilaments(paths,a.outer,membraneGrowth))
-      membranes.push(triangle.map(({p,alpha:opacity})=>({p,opacity:opacity*glow})));
+    if(membraneGrowth>0){membraneWeight=glow;emitWeakMembraneFromFilaments(paths,a.outer,membraneGrowth,emitMembrane);}
   }
   for(const {i:ia,j:ib,block,component} of weakNetworkBlocks(anchors,buildWeakNetwork(anchors))){
     const a=anchors[ia],b=anchors[ib],reach=clamp(Math.min(a.reach??1,b.reach??1,(Math.min(a.dwell,b.dwell)-650)/1050));
     const flash=state.reduced?0:weakBlockFlash(block,component,time);
-    const peripheralGain=1-.30*clamp((Math.min(a.outer,b.outer)-.4)/.6);
+    const outer=Math.min(a.outer,b.outer);
+    const peripheralGain=1-.30*clamp((outer-.4)/.6);
     const weight=Math.min(a.mix,b.mix)*alpha*peripheralGain;
     const raw=exploreWeakConnection(a.p,b.p,a.slot*37+b.slot*19,reach,time);
-    const maturity=state.reduced?0:clamp((Math.min(a.dwell,b.dwell)-950)/850),roots=[a.p,b.p];
-    const outer=Math.min(a.outer,b.outer);
-    const points=raw.points.map(p=>swimWeakPoint(p,roots,time,outer,maturity,weakInertia));
-    const bridge={connected:raw.connected,points,left:points.slice(0,raw.left.length),right:points.slice(points.length-raw.right.length)};
-    const pulseAt=bridge.connected&&!state.reduced?(time*.18+(a.slot*3+b.slot)*.071)%1:null;
-    for(const [side,path] of [bridge.left,bridge.right].entries())for(let i=0;i<path.length-1;i++){
-      const segment=side===0?i:points.length-path.length+i;
-      const t=(segment+.5)/(points.length-1);
-      const brightness=weakConnectionBrightness(t,flash,pulseAt);
-      trace(path[i],path[i+1],bright[0],bright[1],bright[2],brightness*weight);
+    const maturity=state.reduced?0:clamp((Math.min(a.dwell,b.dwell)-950)/850);
+    const points=swimWeakPointsInPlace(raw.points,[a.p,b.p],time,outer,maturity,weakInertia);
+    const pulseAt=raw.connected&&!state.reduced?(time*.18+(a.slot*3+b.slot)*.071)%1:null;
+    const denom=points.length-1;
+    for(let i=0;i<raw.left.length-1;i++){
+      const brightness=weakConnectionBrightness((i+.5)/denom,flash,pulseAt);
+      pushWeakStroke(raw.left[i],raw.left[i+1],bright[0],bright[1],bright[2],brightness*weight);
     }
-    if(bridge.connected){
-      strands.push({points:bridge.points,glow:weight*.30,bridge:true});
-      if(Math.min(a.outer,b.outer)>=.5){
-        for(const [index,points] of [[ia,bridge.points],[ib,[...bridge.points].reverse()]]){
-          if(!incident.has(index))incident.set(index,[]);
-          incident.get(index).push({points,outer:Math.min(a.outer,b.outer),weight,flash});
-        }
+    const rightOffset=points.length-raw.right.length;
+    for(let i=0;i<raw.right.length-1;i++){
+      const brightness=weakConnectionBrightness((rightOffset+i+.5)/denom,flash,pulseAt);
+      pushWeakStroke(raw.right[i],raw.right[i+1],bright[0],bright[1],bright[2],brightness*weight);
+    }
+    if(raw.connected){
+      strands.push({points,glow:weight*.30,bridge:true});
+      if(outer>=.5){
+        if(!incident.has(ia))incident.set(ia,[]);
+        incident.get(ia).push({points,outer,weight,flash});
+        if(!incident.has(ib))incident.set(ib,[]);
+        incident.get(ib).push({points:[...points].reverse(),outer,weight,flash});
       }
     }
   }
   for(const paths of incident.values())for(let i=0;i<paths.length;i++)for(let j=i+1;j<paths.length;j++){
-    const a=paths[i],b=paths[j],weight=Math.min(a.weight,b.weight)*(.72+.28*Math.max(a.flash,b.flash));
-    for(const triangle of weakMembraneBetween(a.points,b.points,Math.min(a.outer,b.outer)))
-      membranes.push(triangle.map(({p,alpha:opacity})=>({p,opacity:opacity*weight})));
+    const a=paths[i],b=paths[j];
+    membraneWeight=Math.min(a.weight,b.weight)*(.72+.28*Math.max(a.flash,b.flash));
+    emitWeakMembraneBetween(a.points,b.points,Math.min(a.outer,b.outer),emitMembrane);
   }
-  for(const triangle of membranes)for(const {p,opacity} of triangle)vertex(p,ink[0],ink[1],ink[2],opacity);
+  for(let i=0;i<weakMembraneLen;i+=4)vertexXYZ(weakMembraneBuf[i],weakMembraneBuf[i+1],weakMembraneBuf[i+2],ink[0],ink[1],ink[2],weakMembraneBuf[i+3]);
   flush('triangles');
-  for(const stroke of strokes)line(stroke.a,stroke.b,stroke.r,stroke.g,stroke.bl,stroke.al);
+  for(let i=0;i<weakStrokeLen;i+=10){
+    const r=weakStrokeBuf[i+6],g=weakStrokeBuf[i+7],bl=weakStrokeBuf[i+8],al=weakStrokeBuf[i+9];
+    vertexXYZ(weakStrokeBuf[i],weakStrokeBuf[i+1],weakStrokeBuf[i+2],r,g,bl,al);
+    vertexXYZ(weakStrokeBuf[i+3],weakStrokeBuf[i+4],weakStrokeBuf[i+5],r,g,bl,al);
+  }
   flush(false);
   for(const strand of strands)for(const fraction of [.24,.5]){
     const point=strand.points[Math.min(strand.points.length-1,Math.floor(fraction*(strand.points.length-1)))];
@@ -1279,7 +1346,7 @@ function syncHistoryWindow(seconds){
   syncToggleGroup(historyButtons,b=>Number(b.dataset.window)===seconds,'active');
   updateHistoryControls();
 }
-function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);updateLiveBar();}
+function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastHeadingYaw=lastHeadingPitch=0;lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';syncHistoryWindow(0);updateLiveBar();}
 if($('resetClip'))$('resetClip').onclick=()=>{state.channelLatches.clear();pausedFrame?.channelLatches.clear();updateUI();};
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
@@ -1363,7 +1430,7 @@ async function loadReplay(){
     }
     replayManifest=manifest;state.layout=loadedLayout;
     const player=new Replay(manifest,async file=>{const r=await fetch(`/replay/${file}`);assert(r.ok,t('app.error.replayChunkFailed'));const frames=await r.json();for(const frame of frames)validate(overlay(frame));return frames;},
-      (frame,seek,previousFrames=[])=>{if(generation!==replayGeneration)return;if(seek){state.scope='';state.snapshot=null;state.objects.clear();state.weakEchoes.clear();state.transientUntil.clear();state.onsetHistory.clear();state.events.clear();state.channelLatches.clear();state.selected=null;}accept(frame,{validated:true});
+      (frame,seek,previousFrames=[])=>{if(generation!==replayGeneration)return;if(seek){state.scope='';state.snapshot=null;clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.events.clear();state.channelLatches.clear();state.selected=null;}accept(frame,{validated:true});
         if(seek&&!baseline){pattern.reset();for(const previous of previousFrames)pattern.ingest(previous);pattern.ingest(frame);}
       },
       (status,position,error)=>{if(generation===replayGeneration)replayStatus(status,position,error);});
