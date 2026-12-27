@@ -144,6 +144,7 @@ class BinauralStackTests(unittest.TestCase):
         for accepted in (
             ["*0x38(%r10)", "*0x38(%r9)"],
             ["*0x38(%r10)", "*%r10"],
+            ["*0x38(%r10)", "*0x38(%r9)", "*0x38(%rax)", "*%rdi"],
         ):
             with self.subTest(accepted=accepted):
                 self.assertEqual(
@@ -156,10 +157,11 @@ class BinauralStackTests(unittest.TestCase):
         for wrong_count in (
             ["*0x38(%r10)"],
             ["*0x38(%r10)", "*0x38(%r9)", "*0x38(%rax)"],
+            ["*0x38(%r10)", "*0x38(%r9)", "*0x38(%rax)", "*0x38(%rcx)", "*0x38(%rdx)"],
         ):
             with self.subTest(wrong_count=len(wrong_count)):
                 with self.assertRaisesRegex(
-                    ValueError, "expected two external RustFFT"
+                    ValueError, "expected two or four external RustFFT"
                 ):
                     self.run_gate(*fixture(convolve_calls=wrong_count))
 
