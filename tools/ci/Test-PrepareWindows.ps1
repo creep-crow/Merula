@@ -377,8 +377,46 @@ try {
                 $heldStream.Dispose()
             }
 
-            # 8k. Demonstrably abandoned .git/index.lock (old, not held open, no active Git process) recovers cleanly on revision change
-            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            # 8k. Backdated, unlocked .git/index.lock with an active Git process must still be treated as active
+            & {
+                $expectedCheckoutPath = Get-NormalizedPath 'work/minhook'
+                $checkedPaths = New-Object 'System.Collections.Generic.List[string]'
+                function Test-ActiveGitProcess([string]$CheckoutPath) {
+                    $checkedPaths.Add((Get-NormalizedPath $CheckoutPath))
+                    return $true
+                }
+                $activeProcErr = $null
+                try {
+                    Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+                } catch {
+                    $activeProcErr = $_.Exception.Message
+                }
+                if (($null -eq $activeProcErr) -or ($activeProcErr -notlike '*Active Git lock detected*') -or ($activeProcErr -notlike '*active Git process*')) {
+                    throw "Expected active-Git-process lock error, got: $activeProcErr"
+                }
+                if (($checkedPaths.Count -lt 1) -or ($checkedPaths[0] -ne $expectedCheckoutPath)) {
+                    throw "Expected Test-ActiveGitProcess to be checked for '$expectedCheckoutPath', got: $($checkedPaths -join ', ')"
+                }
+                Assert-FileContent $indexLockPath 'active-lock-sentinel' 'Active-process lock file must not be deleted'
+                if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after active-process lock rejection').Trim() -ne $rev2) {
+                    throw 'Checkout must remain unmodified when an active Git process is detected'
+                }
+            }
+
+            # 8l. Demonstrably abandoned .git/index.lock (old, not held open, no active Git process) recovers cleanly on revision change.
+            # Stub Test-ActiveGitProcess in a child scope so unrelated host Git processes cannot make this fixture flaky while keeping the production check conservative.
+            & {
+                $expectedCheckoutPath = Get-NormalizedPath 'work/minhook'
+                $checkedPaths = New-Object 'System.Collections.Generic.List[string]'
+                function Test-ActiveGitProcess([string]$CheckoutPath) {
+                    $checkedPaths.Add((Get-NormalizedPath $CheckoutPath))
+                    return $false
+                }
+                Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+                if (($checkedPaths.Count -lt 1) -or ($checkedPaths -notcontains $expectedCheckoutPath)) {
+                    throw "Expected abandoned-lock recovery to consult Test-ActiveGitProcess for '$expectedCheckoutPath', got: $($checkedPaths -join ', ')"
+                }
+            }
             if (Test-Path -LiteralPath $indexLockPath) {
                 throw 'Demonstrably abandoned lock recovery did not clear stale index.lock'
             }
@@ -391,7 +429,7 @@ try {
                 throw "Unexpected leftover staging directories under work/: $($leftoverStaging.FullName -join ', ')"
             }
 
-            # 8l. Assert-WorkPath boundary enforcement in Checkout-Pinned
+            # 8m. Assert-WorkPath boundary enforcement in Checkout-Pinned
             foreach ($badPath in @('../escape-checkout', 'work')) {
                 $escapedErr = $null
                 try {
