@@ -1,21 +1,282 @@
 <!doctype html>
 <!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
-<html lang="en" data-ui-language="pending">
-<head><meta charset="utf-8"><script src="/ui-language.js"></script><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title data-i18n="app.pageTitle">Merula</title><link rel="icon" href="data:,"><link rel="stylesheet" href="style.css"></head>
-<body>
-<header><a class="brand" href="./"><span class="mark">m<span>er</span></span><span><span data-i18n="app.brandTitle">空间音频观察台</span><small>MERULA</small></span></a><nav aria-label="可视化模式" data-i18n-attr="aria-label:app.navModesAria"><button class="mode active" data-mode="navigation" aria-pressed="true" title="基于对象的声景可视化" data-i18n-attr="title:app.mode.navigationTitle"><span data-i18n="app.mode.navigationName">声航</span> <small data-i18n="app.mode.navigationSub">对象声景</small></button><button class="mode" data-mode="spectrum" aria-pressed="false"><span data-i18n="app.mode.spectrumName">声谱</span> <small data-i18n="app.mode.spectrumSub">声道能量</small></button></nav><div class="source-tag"><i></i><span id="sourceLabel" data-i18n="app.source.liveTelemetry">实时遥测</span></div></header>
-<main>
-<section class="toolbar"><div><span class="eyebrow">SPATIAL OBSERVATORY / 01</span><h1 id="title"><em style="font-style:normal" data-i18n="app.title.navigation">感受声场的流动</em><span data-i18n="app.mode.navigationName">声航</span></h1><p id="subtitle" data-i18n="app.subtitle.navigation">开放空间中的声音向量、能量云雾与局部瞬态。</p></div><div class="actions"><a class="config-link" href="configuration.html" data-i18n="app.action.config">&#37197;&#32622;</a><button id="reset" title="聚焦画布时按 R 或 0 复位视角" data-i18n="app.action.reset" data-i18n-attr="title:app.action.resetTitle">↺ 复位视角</button><button id="saveView" title="将当前角度、缩放和监听者高度保存为斜侧视角及复位目标" data-i18n="app.action.saveView" data-i18n-attr="title:app.action.saveViewTitle">保存斜侧视角</button><button id="pause" aria-pressed="false" title="聚焦画布时按 Space 暂停或继续" data-i18n="app.action.pause" data-i18n-attr="title:app.action.pauseTitle">Ⅱ 暂停画面</button><button id="settings" aria-expanded="false" data-i18n="app.action.settings">数据源 ↗</button></div></section>
-<section id="liveBar" class="live-bar" aria-label="实时遥测连接状态" data-i18n-attr="aria-label:app.liveBar.aria"><div class="live-bar-info"><span id="liveBarDot" class="live-bar-dot" aria-hidden="true"></span><b id="liveStatus" data-i18n="app.liveBar.connecting">正在连接</b><span id="liveBarSep" class="live-bar-sep" aria-hidden="true">·</span><code id="liveEndpoint" data-i18n-preserve>ws://127.0.0.1:8866/v1/telemetry</code><span id="liveDetail" class="live-bar-detail" hidden></span></div><div class="live-bar-actions"><button type="button" id="liveReconnect" hidden data-i18n="app.liveBar.reconnect">重新连接</button><button type="button" id="liveDisconnect" hidden data-i18n="app.liveBar.disconnect">断开</button><button type="button" id="liveEditEndpoint" hidden data-i18n="app.liveBar.editEndpoint">编辑地址</button><button type="button" id="liveSwitchDemo" data-i18n="app.liveBar.switchDemo">切换到演示</button><button type="button" id="liveConnectLive" hidden data-i18n="app.liveBar.connectLive">连接实时</button></div></section>
-<section id="connection" class="connection" hidden><div><label for="endpoint" data-i18n="app.connection.endpointLabel">遥测 WebSocket 地址</label><input id="endpoint" value="ws://127.0.0.1:8866/v1/telemetry" spellcheck="false"><button id="connect" data-i18n="app.connection.connect">连接</button><button id="demo" data-i18n="app.connection.demo">返回模拟</button></div><div><button id="loadReplay" hidden><span data-i18n="app.connection.loadReplay">加载 Wwise 一分钟记录</span></button><label class="file-button"><span data-i18n="app.connection.importJson">导入契约 JSON</span><input id="file" class="sr-only" type="file" accept=".json,application/json" multiple></label><span data-i18n="app.connection.importHint">可导入 snapshot、layout 或 history；此页面仅订阅，不启动音频。</span></div><div><label class="shortcut-toggle"><input id="canvasShortcuts" type="checkbox" checked> <span data-i18n="app.connection.shortcuts">启用三维视图单键快捷键（聚焦画布时生效）</span></label></div></section>
-<section id="replayBar" class="replay-bar" hidden aria-label="录制数据回放" data-i18n-attr="aria-label:app.replay.aria"><div><b data-i18n="app.replay.title">Wwise 一分钟源数据</b><span data-i18n="app.replay.subtitle">录制对象 PCM · ROAR 离线重渲染 · 不播放声音</span></div><button id="replayPlay" data-i18n="app.replay.pause">暂停回放</button><button id="replayRestart" data-i18n="app.replay.restart">从头回放</button><input id="replaySeek" type="range" min="0" max="60" step="0.1" value="0" aria-label="回放进度（秒）" data-i18n-attr="aria-label:app.replay.seekAria"><output id="replayTime">00:00 / 01:00</output><span id="replayStatus" role="status" data-i18n="app.replay.waitingLoad">等待加载</span></section>
-<section id="navigationControls" class="navigation-controls" hidden><label for="scenario" data-i18n="app.navControls.label">可控运动演示</label><select id="scenario"></select><span data-i18n="app.navControls.note">平移仅在已知稳定尺度的模拟中启用</span></section>
-<section id="headingPanel" class="heading-panel" aria-label="声航参考" data-i18n-attr="aria-label:app.heading.aria"><b id="headingStatus" data-i18n="app.heading.waitingRef">等待连续参考</b><span id="flowStatus" data-i18n="app.heading.flowUndetermined">平移：不可判定</span><span id="energyStatus" data-i18n="app.heading.energyStill">能量方位流：静止</span><span id="patternStatus" hidden title="只表示活动对象的同帧空间排列及测得强度，不表示声波传播或弹道" data-i18n="app.heading.patternDefault" data-i18n-attr="title:app.heading.patternTitle">纵深点列</span><small id="headingNote" data-i18n="app.heading.noteDefault">共同旋转候选，不能证明真实观测者运动</small></section>
-<section class="workspace">
-<div class="scene-panel"><div class="scene-top"><div><span class="live-dot"></span><b id="quality" data-i18n="app.scene.waitingConnection">等待连接</b><span id="sceneContext" data-i18n="app.scene.contextNavigation">监听者相对方位</span></div><div class="scene-top-actions"><span id="frameLabel" data-i18n="app.scene.frameRate" data-i18n-params='{"rate":10}'>10 Hz 数据 / 30 fps 画面</span><button type="button" id="sceneFullscreen" aria-label="三维视图全屏" aria-pressed="false" data-i18n="app.scene.fullscreen" data-i18n-attr="aria-label:app.scene.fullscreenAria">⛶ 全屏</button></div></div><div class="view-switch" id="viewSwitch" role="group" aria-label="声航视角" data-i18n-attr="aria-label:app.scene.viewSwitchAria"><button type="button" data-view="oblique" class="active" aria-pressed="true" data-i18n="app.scene.view.oblique">斜侧</button><button type="button" data-view="front" aria-pressed="false" data-i18n="app.scene.view.front">正前</button><button type="button" data-view="top" aria-pressed="false" data-i18n="app.scene.view.top">正上</button><button type="button" data-view="left" aria-pressed="false" data-i18n="app.scene.view.left">左侧</button></div><canvas id="scene" tabindex="0" aria-label="三维空间视图，可拖动或使用方向键旋转，滚轮或加减键缩放，按 0 或 R 复位视角，按 Space 暂停或继续，单击选择对象" data-i18n-attr="aria-label:app.scene.canvasAria"></canvas><div id="offlineOverlay" class="offline-overlay" hidden><div class="offline-card" role="region" aria-label="等待实时遥测" data-i18n-attr="aria-label:app.offline.title"><h2 data-i18n="app.offline.title">等待实时遥测</h2><p data-i18n="app.offline.description">启动 Merula 音频会话以接收实时对象，或切换到模拟数据浏览观察台。</p><div class="offline-actions"><button type="button" id="offlineSwitchDemo" class="offline-primary" data-i18n="app.liveBar.switchDemo">切换到演示</button><button type="button" id="offlineRetryNow" data-i18n="app.liveBar.retryNow">立即重试</button></div></div></div><div id="fallback" hidden data-i18n="app.scene.webglFallback">当前环境无法创建 WebGL2。仍可在下方声道表与右侧详情查看数据。</div><div class="scene-footer"><span data-i18n="app.scene.footerHint">拖动或方向键旋转 · 滚轮或 +/− 缩放 · 0/R 复位 · 点击选择</span><div><label><input id="motion" type="checkbox"> <span data-i18n="app.scene.reduceMotion">减少动态</span></label><button id="clearSelection" data-i18n="app.scene.clearSelection">取消选择</button></div></div><div class="scale"><span>−60</span><i></i><span>0 dBFS</span></div><div id="pausedBadge" role="status" aria-live="polite"></div></div>
-<aside><div class="aside-heading"><span class="eyebrow">SIGNAL INSPECTOR</span><h2 data-i18n="app.aside.overview">空间概览</h2></div><div class="metrics"><div><strong id="objectCount">—</strong><span data-i18n="app.aside.activeObjects">活动对象</span></div><div><strong id="coverage">—</strong><span data-i18n="app.aside.coverage">当前覆盖率</span></div></div><details id="pcmUpmixedBed" hidden title="蓝点为 ROAR 输入的理想声道方向；LFE 不定向" data-i18n-attr="title:app.aside.upmixTitle"><summary><span data-i18n="app.aside.upmixSummary">PCM 上混声床 · 7.1</span> <span id="pcmUpmixedBedStatus"></span></summary><div id="pcmUpmixedBedRows"></div></details><div class="divider"></div><h3 id="selectionTitle" data-i18n="app.aside.selectionTitle">选中对象</h3><select id="objectSelect" aria-label="选择对象" data-i18n-attr="aria-label:app.aside.selectObjectAria"><option value="" data-i18n="app.aside.selectObjectOption">选择对象（含未定位对象）</option></select><div id="inspector" class="inspector empty" data-i18n="app.aside.inspectorEmpty">选择场景中的光点或下方声道，查看位置与信号详情</div><div class="divider"></div><div class="status-row"><span data-i18n="app.aside.inputStatus">输入状态</span><b id="inputQuality">—</b></div><div class="status-row"><span data-i18n="app.aside.outputStatus">输出状态</span><b id="outputQuality">—</b></div><div class="status-row"><span data-i18n="app.aside.drops">遥测缺块 / 事件溢出</span><b id="drops">0 / 0</b></div><div class="status-row"><span data-i18n="app.aside.layout">布局</span><b id="layoutLabel" data-i18n="app.aside.layoutIdeal" data-i18n-params='{"layout":"7.1.4"}'>7.1.4 · 理想方向</b></div><p class="aside-note" id="meaning" data-i18n="app.aside.meaningNavigation">开放声场 · 原始向量压缩映射；云雾为能量意象，不代表真实距离或声压。</p><section id="signalPath" hidden aria-label="统一音频链路" data-i18n-attr="aria-label:app.aside.signalPathAria"><div class="divider"></div><h3 data-i18n="app.aside.signalPathTitle">统一音频链路</h3><div id="signalPathSummary"></div><details id="signalPathDiagnostics" class="signal-path-details"><summary><span data-i18n="app.aside.pipelineDiagnostics">管线诊断</span><span id="signalPathDiagMeta"></span></summary><div id="signalPathRows"></div></details></section><div id="notice" role="status" aria-live="polite" data-i18n="app.aside.initialNotice">正在连接实时遥测…</div></aside>
+<html lang="en" data-ui-language="pending" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <script src="/ui-language.js"></script>
+  <script src="shell.js"></script>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title data-i18n="app.pageTitle">Merula</title>
+  <link rel="icon" type="image/svg+xml" href="assets/merula-micro.svg">
+  <link rel="preload" href="assets/fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/sora-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="shell.css">
+  <link rel="stylesheet" href="observatory.css">
+  <link rel="stylesheet" href="meters.css">
+</head>
+<body class="observatory">
+<header class="merula-topbar">
+  <a class="brand" href="./">
+    <img width="30" height="30" alt="" src="assets/merula.svg"><span lang="en">Merula</span>
+  </a>
+  <nav class="workspace-nav" aria-label="可视化模式" data-i18n-attr="aria-label:app.navModesAria">
+    <div class="segmented">
+      <button class="mode active" data-mode="navigation" aria-pressed="true" data-i18n-attr="title:app.mode.navigationTitle"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#field"/></svg><span data-i18n="app.mode.navigationName">声航</span></button>
+      <button class="mode" data-mode="spectrum" aria-pressed="false" data-i18n-attr="title:app.mode.spectrumSub"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#spectrum"/></svg><span data-i18n="app.mode.spectrumName">声谱</span></button>
+    </div>
+    <a class="config-link" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#settings"/></svg><span data-i18n="app.action.config">配置</span></a>
+  </nav>
+  <div class="top-status source-tag">
+    <i class="status-dot" aria-hidden="true"></i>
+    <span id="sourceLabel" data-i18n="app.source.liveTelemetry">实时遥测</span>
+    <span class="source-rate">48 kHz / 480f</span>
+    <code class="source-endpoint" id="sourceAddress" data-i18n-preserve></code>
+  </div>
+  <button type="button" class="icon-button" id="shellMenu" aria-expanded="false" aria-controls="shellActions"
+      aria-label="更多选项" data-i18n-attr="aria-label:common.menu">
+    <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+  </button>
+  <div id="shellActions" class="shell-actions">
+    <a class="config-link" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#settings"/></svg><span data-i18n="app.action.config">配置</span></a>
+    <button id="settings" aria-expanded="false" aria-controls="connection"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#source"/></svg><span data-i18n="app.action.settings">数据源</span></button>
+    <button type="button" id="themeToggle" class="icon-button" aria-pressed="false" aria-label="浅色主题" data-i18n-attr="aria-label:common.theme;title:common.theme">
+      <svg class="icon when-off" viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="10" cy="10" r="3.5"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M3.6 3.6 5 5m10 10 1.4 1.4m0-12.8L15 5M5 15l-1.4 1.4"/>
+      </svg>
+      <svg class="icon when-on" viewBox="0 0 20 20" aria-hidden="true"><path d="M17.6 11.6A8 8 0 0 1 8.4 2.4a7.9 7.9 0 1 0 9.2 9.2Z"/></svg>
+      <span class="menu-label" data-i18n="common.theme">浅色主题</span>
+    </button>
+  </div>
+</header>
+<section id="connection" class="connection" aria-labelledby="sourceHeading" hidden inert>
+  <div class="drawer-title">
+    <h2 id="sourceHeading" data-i18n="app.action.settings">数据源</h2>
+    <button type="button" class="icon-button" id="closeConnection" aria-label="关闭" data-i18n-attr="aria-label:common.close;title:common.close">
+      <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3l10 10M13 3 3 13"/></svg>
+    </button>
+  </div>
+  <section id="liveBar" class="live-bar" aria-label="实时遥测连接状态" data-i18n-attr="aria-label:app.liveBar.aria">
+    <div class="live-bar-info">
+      <span id="liveBarDot" class="live-bar-dot" aria-hidden="true"></span>
+      <b id="liveStatus" data-i18n="app.liveBar.connecting">正在连接</b><span id="liveBarSep" aria-hidden="true">·</span>
+      <code id="liveEndpoint" data-i18n-preserve></code>
+    </div>
+    <p id="liveDetail" hidden></p>
+    <div class="live-bar-actions">
+      <button type="button" id="liveReconnect" hidden data-i18n="app.liveBar.reconnect">重新连接</button>
+      <button type="button" id="liveDisconnect" hidden data-i18n="app.liveBar.disconnect">断开</button>
+      <button type="button" id="liveEditEndpoint" hidden data-i18n="app.liveBar.editEndpoint">编辑地址</button>
+      <button type="button" id="liveSwitchDemo" data-i18n="app.liveBar.switchDemo">切换到演示</button>
+      <button type="button" id="liveConnectLive" hidden data-i18n="app.liveBar.connectLive">连接实时</button>
+    </div>
+  </section>
+  <div class="endpoint-editor">
+    <label for="endpoint" data-i18n="app.connection.endpointLabel">遥测 WebSocket 地址</label>
+    <input id="endpoint" aria-describedby="endpointError" type="text" value="ws://127.0.0.1:8866/v1/telemetry" autocomplete="off" spellcheck="false">
+    <button id="connect" data-i18n="app.connection.connect">连接</button>
+    <span id="endpointError" role="alert" hidden></span>
+  </div>
+  <section id="navigationControls" class="navigation-controls" hidden>
+    <label for="scenario" data-i18n="app.navControls.label">可控运动演示</label>
+    <select id="scenario"></select>
+    <small data-i18n="app.navControls.note">平移仅在已知稳定尺度的模拟中启用</small>
+  </section>
+  <div class="drawer-section">
+    <button id="loadReplay" hidden><span data-i18n="app.connection.loadReplay">加载 Wwise 一分钟记录</span></button>
+    <label class="file-button"><span data-i18n="app.connection.importJson">导入契约 JSON</span><input id="file" class="sr-only" type="file" accept=".json,application/json" multiple></label>
+    <button id="demo" data-i18n="app.connection.demo">重新演示</button>
+    <small data-i18n="app.connection.importHint">可导入 snapshot、layout 或 history；此页面仅订阅，不启动音频。</small>
+  </div>
+  <div class="drawer-section">
+    <label class="shortcut-toggle"><input id="canvasShortcuts" type="checkbox" checked> <span data-i18n="app.connection.shortcuts">启用三维视图单键快捷键（聚焦画布时生效）</span></label>
+    <small id="shortcutHelp" data-i18n="app.scene.footerHint">拖动或方向键旋转 · 滚轮或 +/− 缩放 · R 复位 · 空格暂停</small>
+  </div>
+  <footer>
+    <span id="footerState" data-i18n="app.footer.stateDefault">实时遥测 · 48 kHz / 480 帧 · 全带</span>
+    <a href="licenses.html" data-i18n="app.footer.licenses">开源许可</a>
+  </footer>
 </section>
-<section class="channel-panel"><div class="panel-heading"><div><span class="eyebrow">RENDER-READY / FULL BAND</span><h2><span data-i18n="app.channel.heading">声道能量</span> <small id="channelCaption" data-i18n="app.channel.caption" data-i18n-params='{"count":12}'>12 声道 · 固定色标</small></h2></div><div class="channel-controls"><span id="clipSummary" class="clip-summary" role="status" aria-live="polite" hidden></span><button type="button" id="resetClip" class="reset-clip" title="清除削波" data-i18n="app.channel.resetClip" data-i18n-attr="title:app.channel.resetClip" disabled>清除削波</button><div class="history-controls"><button data-window="0" class="active" aria-pressed="true" data-i18n="app.channel.windowLive">实时</button><button data-window="600" aria-pressed="false" data-i18n="app.channel.window10m">10 分钟</button><button data-window="3600" aria-pressed="false" data-i18n="app.channel.window1h">1 小时</button></div></div></div><div id="channels" class="channels"></div><div class="panel-bottom"><span id="historyNote" data-i18n="app.channel.historyRmsNote">RMS · 幅值 1 为满刻度，满幅正弦约 −3.01 dBFS</span><span data-i18n="app.channel.historyLfeNote">LFE 单独计量，不生成定向热点</span></div></section>
-<footer><span data-i18n="app.footer.brand">Merula · 空间音频观察台</span><a href="licenses.html" data-i18n="app.footer.licenses">开源许可</a><span id="footerState" data-i18n="app.footer.stateDefault">实时遥测 · 48 kHz / 480 帧 · 全带</span></footer>
-</main><script type="module" src="app.js"></script>
-</body></html>
+<main>
+  <h1 id="title" class="sr-only" data-i18n="app.title.navigation">空间声航</h1>
+  <section id="replayBar" class="replay-bar" hidden aria-label="录制数据回放" data-i18n-attr="aria-label:app.replay.aria">
+    <div><b data-i18n="app.replay.title">Wwise 一分钟源数据</b><small data-i18n="app.replay.subtitle">录制对象 PCM · ROAR 离线重渲染 · 不播放声音</small></div>
+    <button id="replayPlay" data-i18n="app.replay.pause">暂停回放</button>
+    <button id="replayRestart" data-i18n="app.replay.restart">从头回放</button>
+    <input id="replaySeek" type="range" min="0" max="60" step="0.1" value="0" aria-label="回放进度（秒）" data-i18n-attr="aria-label:app.replay.seekAria">
+    <output id="replayTime">00:00 / 01:00</output><span id="replayStatus" role="status" data-i18n="app.replay.waitingLoad">等待加载</span>
+  </section>
+  <section class="workspace">
+    <div class="scene-panel observatory-stage">
+      <div class="scene-top">
+        <div class="stage-status hud">
+          <span class="live-dot" aria-hidden="true"></span><b id="quality" data-i18n="app.scene.waitingConnection">等待连接</b>
+          <span id="sceneContext" data-i18n="app.scene.contextNavigation">监听者相对方位</span>
+          <span id="frameLabel" data-i18n="app.scene.frameRate" data-i18n-params='{"rate":10}'>10 Hz / 30 fps</span>
+        </div>
+        <div class="scene-top-actions">
+          <div class="view-switch segmented" id="viewSwitch" role="group" aria-label="声航视角" data-i18n-attr="aria-label:app.scene.viewSwitchAria">
+            <button type="button" data-view="oblique" class="active" aria-pressed="true" data-i18n="app.scene.view.oblique">斜侧</button>
+            <button type="button" data-view="front" aria-pressed="false" data-i18n="app.scene.view.front">正前</button>
+            <button type="button" data-view="top" aria-pressed="false" data-i18n="app.scene.view.top">正上</button>
+            <button type="button" data-view="left" aria-pressed="false" data-i18n="app.scene.view.left">左侧</button>
+          </div>
+          <button id="reset" class="icon-button" aria-label="复位视角" data-i18n-attr="title:app.action.resetTitle;aria-label:app.action.reset">
+            <svg class="icon" aria-hidden="true"><use href="assets/controls.svg#reset"/></svg>
+          </button>
+          <button id="saveView" class="icon-button" title="将当前角度、缩放和监听者高度保存为斜侧视角及复位目标" aria-label="保存斜侧视角" data-i18n-attr="title:app.action.saveViewTitle;aria-label:app.action.saveView">
+            <svg class="icon" aria-hidden="true"><use href="assets/controls.svg#bookmark"/></svg>
+          </button>
+          <button id="pause" class="icon-button" aria-pressed="false" aria-label="暂停画面" data-i18n-attr="aria-label:app.action.pause;title:app.action.pauseTitle">
+            <svg class="icon when-off" aria-hidden="true"><use href="assets/controls.svg#pause"/></svg>
+            <svg class="icon when-on" aria-hidden="true"><use href="assets/controls.svg#play"/></svg>
+          </button>
+          <button type="button" class="icon-button" id="sceneFullscreen" aria-label="三维视图全屏" aria-pressed="false" data-i18n-attr="aria-label:app.scene.fullscreenAria;title:app.scene.fullscreen">
+            <svg class="icon when-off" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg>
+            <svg class="icon when-on" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7h4V3m6 0v4h4m0 6h-4v4m-6 0v-4H3"/></svg>
+          </button>
+        </div>
+      </div>
+      <canvas id="scene" tabindex="0" aria-label="三维空间视图" data-i18n-attr="aria-label:app.scene.canvasAria"></canvas>
+      <div id="offlineOverlay" class="offline-overlay" hidden>
+        <div class="offline-card" role="region" aria-labelledby="offlineHeading">
+          <h2 id="offlineHeading" data-i18n="app.offline.title">等待实时遥测</h2>
+          <p data-i18n="app.offline.description">启动 Merula 音频会话以接收实时对象，或切换到模拟数据浏览观察台。</p>
+          <div class="offline-actions">
+            <button type="button" id="offlineSwitchDemo" class="btn-primary"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#play"/></svg><span data-i18n="app.liveBar.switchDemo">切换到演示</span></button>
+            <button type="button" id="offlineRetryNow"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#reset"/></svg><span data-i18n="app.liveBar.retryNow">立即重试</span></button>
+          </div>
+        </div>
+      </div>
+      <div id="fallback" class="hud" hidden data-i18n="app.scene.webglFallback">当前环境无法启用 WebGL2，已切换到简化投影。</div>
+      <div class="scene-footer">
+        <div class="hud scene-hint">
+          <svg class="icon" aria-hidden="true"><use href="assets/controls.svg#rotate"/></svg><span data-i18n="app.scene.hintRotate">拖动旋转</span>
+          <svg class="icon" aria-hidden="true"><use href="assets/controls.svg#zoom"/></svg><span data-i18n="app.scene.hintZoom">滚轮缩放</span>
+          <span class="keyboard-hint" data-i18n="app.scene.hintReset">R 复位</span>
+          <span id="pauseHint" class="keyboard-hint" data-i18n="app.scene.hintPause">空格暂停</span>
+        </div>
+        <div class="scene-options hud">
+          <label><input id="motion" type="checkbox"> <span data-i18n="app.scene.reduceMotion">减少动态</span></label>
+          <button id="clearSelection" data-i18n-attr="title:app.scene.clearSelection"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#dismiss"/></svg><span data-i18n="app.scene.clearSelection">取消选择</span></button>
+        </div>
+        <div class="scale hud" aria-label="能量范围（dBFS）" data-i18n-attr="aria-label:app.scene.qualityScale">
+          <i></i><span>−60</span><span>−36</span><span>−18</span><span>−6</span><span>0</span><b>dBFS</b>
+        </div>
+      </div>
+      <div id="pausedBadge" role="status" aria-live="polite"></div>
+      <div id="viewFeedback" role="status" aria-live="polite"></div>
+    </div>
+    <aside class="signal-inspector" aria-labelledby="overviewHeading">
+      <div class="overview-heading">
+        <h2 id="overviewHeading" data-i18n="app.aside.overview">空间概览</h2>
+        <span id="layoutLabel" data-i18n="app.aside.referenceLayout" data-i18n-params='{"layout":"7.1.4"}'>7.1.4 参考布局</span>
+      </div>
+      <div class="spatial-readout">
+        <figure class="azimuth-display" aria-labelledby="azimuthCaption">
+          <button id="azimuthPicker" type="button" aria-describedby="azimuthCaption" aria-label="在方位图中选择声源" data-i18n-attr="aria-label:app.aside.azimuthPick;title:app.aside.azimuthPick" disabled>
+          <svg viewBox="-66 -66 132 132" id="azimuthPlot" aria-hidden="true">
+            <g class="azimuth-grid" fill="none" stroke="currentColor" stroke-width="1">
+              <circle r="47"/><circle r="30"/><circle r="14"/>
+              <path d="M-48 0H48M0-48V48"/>
+              <path id="azimuthTicks"/>
+            </g>
+            <path id="azimuthRay" class="azimuth-ray" d=""/>
+            <circle r="2.8" class="azimuth-center"/>
+            <path id="azimuthDots" class="azimuth-dots"/>
+            <g id="azimuthCursor" visibility="hidden">
+              <circle r="5.5" class="azimuth-target"/><circle r="2.2" fill="currentColor"/>
+            </g>
+            <path class="azimuth-north" d="M0-58l-3.5 6h7z"/>
+          </svg>
+          </button>
+          <figcaption id="azimuthCaption">
+            <span data-i18n="app.aside.azimuthPlane">水平方位</span>
+            <output id="azimuthValue" aria-live="off"></output>
+          </figcaption>
+        </figure>
+        <div class="metrics">
+          <div><strong id="objectCount">–</strong><span id="countTitle" data-i18n="app.aside.activeObjects">活动对象</span></div>
+          <div><strong id="coverage">–</strong><span id="coverageTitle" data-i18n="app.aside.coverage">覆盖率</span></div>
+          <span id="locatedCount" data-i18n="common.waitingData">等待数据</span>
+        </div>
+      </div>
+      <section class="selection-section">
+        <h3 class="inspector-heading"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#crosshair"/></svg><span id="selectionTitle" data-i18n="app.aside.selectionTitle">声源详情</span></h3>
+        <select id="objectSelect" aria-label="选择对象" data-i18n-attr="aria-label:app.aside.selectObjectAria">
+          <option value="" data-i18n="app.aside.selectObjectOption">选择对象</option>
+        </select>
+        <div id="inspector" class="inspector empty" data-i18n="app.aside.inspectorEmpty">选择声场中的对象或下方声道，查看位置和信号详情。</div>
+        <details id="objectDetails" hidden>
+          <summary data-i18n="app.aside.details">来源详情</summary><div id="objectMetadata"></div>
+        </details>
+      </section>
+      <div class="io-status">
+        <div class="status-row"><span data-i18n="app.aside.inputStatus">输入状态</span><b id="inputQuality">–</b></div>
+        <div class="status-row"><span data-i18n="app.aside.outputStatus">输出状态</span><b id="outputQuality">–</b></div>
+        <div class="status-row"><span data-i18n="app.aside.drops">遥测缺块 / 事件溢出</span><b id="drops">–</b></div>
+      </div>
+      <details id="headingPanel" class="heading-panel">
+        <summary><span data-i18n="app.aside.reference">运动参考</span><b id="headingStatus" data-i18n="app.heading.waitingRef">等待连续参考</b></summary>
+        <p id="flowStatus" data-i18n="app.heading.flowUndetermined">平移：不可判定</p>
+        <p id="energyStatus" data-i18n="app.heading.energyStill">能量方位流：静止</p>
+        <p id="patternStatus" hidden data-i18n="app.heading.patternDefault" data-i18n-attr="title:app.heading.patternTitle">纵深点列</p>
+        <small id="headingNote" data-i18n="app.heading.noteDefault">共同旋转候选，不能证明真实观测者运动</small>
+      </details>
+      <details id="pcmUpmixedBed" hidden data-i18n-attr="title:app.aside.upmixTitle">
+        <summary><span data-i18n="app.aside.upmixSummary">PCM 上混声床 · 7.1</span><span id="pcmUpmixedBedStatus"></span></summary>
+        <div id="pcmUpmixedBedRows"></div>
+      </details>
+      <details id="signalPath" hidden aria-label="统一音频链路" data-i18n-attr="aria-label:app.aside.signalPathAria">
+        <summary>
+          <span class="inspector-heading"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#chain"/></svg><span data-i18n="app.aside.signalPathTitle">信号链路</span></span>
+          <span id="signalPathPreview"></span>
+        </summary>
+        <div id="signalPathSummary"></div>
+        <details id="signalPathDiagnostics" class="signal-path-details">
+          <summary><span data-i18n="app.aside.pipelineDiagnostics">管线诊断</span><span id="signalPathDiagMeta"></span></summary>
+          <div id="signalPathRows"></div>
+        </details>
+      </details>
+      <div class="inspector-notes">
+        <p class="aside-note" id="meaning" data-i18n="app.aside.meaningNavigation">原始向量按比例压缩。云雾表示相对能量，LFE 单独计量。</p>
+        <p id="notice" role="status" aria-live="polite" data-i18n="app.aside.initialNotice">正在连接实时遥测…</p>
+      </div>
+    </aside>
+  </section>
+  <section class="channel-panel channel-bank" aria-labelledby="channelHeading">
+    <div class="panel-heading">
+      <h2 id="channelHeading" data-i18n="app.channel.heading">声道能量</h2>
+      <div class="channel-meta">
+        <span id="channelLayout"></span>
+        <span id="channelCaption" data-i18n="app.channel.caption" data-i18n-params='{"count":12}'>12 声道</span>
+        <span class="meter-scale">−60 … 0 dBFS</span>
+        <div id="historyNote" class="sr-only" role="status" data-i18n="app.channel.historyRmsNote">RMS · 幅值 1 为满刻度，满幅正弦约 −3.01 dBFS</div>
+      </div>
+      <span id="clipSummary" class="clip-summary" role="status" aria-live="polite" hidden></span>
+      <div class="channel-controls">
+        <button type="button" id="resetClip" class="reset-clip" title="清除削波" data-i18n="app.channel.resetClip" data-i18n-attr="title:app.channel.resetClip" disabled>清除削波</button>
+        <div class="history-controls segmented" role="group" aria-labelledby="channelHeading">
+          <button type="button" data-window="0" class="active" aria-pressed="true" data-i18n="app.channel.windowLive">实时</button>
+          <button type="button" data-window="600" aria-pressed="false" data-i18n="app.channel.window10m">10 分钟</button>
+          <button type="button" data-window="3600" aria-pressed="false" data-i18n="app.channel.window1h">1 小时</button>
+        </div>
+      </div>
+    </div>
+    <div class="meter-strip">
+      <div class="meter-axis" aria-hidden="true">
+        <span>dBFS</span>
+        <div class="meter-ticks"><span>0</span><span>−12</span><span>−24</span><span>−36</span><span>−48</span><span>−60</span></div>
+        <span>RMS</span>
+        <span data-i18n="app.channel.peak">峰值</span>
+      </div>
+      <div id="channels" class="channels" role="group" aria-labelledby="channelHeading" aria-describedby="historyNote lfeNote"></div>
+    </div>
+    <div id="lfeNote" class="sr-only" data-i18n="app.channel.historyLfeNote">LFE 单独计量，不生成定向热点</div>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,119 +1,192 @@
-# Merula sound navigation / sound spectrum front end
+# Merula spatial audio observatory and configuration
 <!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
-The web host takes its language from Merula at startup and defaults to English.
-Both languages share the same pages, configuration model and responsive layout.
-`i18n.js` applies keyed English and Chinese templates from `i18n-messages.js`, including dynamic
-messages; configuration values and user device names keep their original text.
-Run `node test-i18n.js` for the language contract.
+In the FSA tray menu, choose [Open Web UI](http://127.0.0.1:8867/) to inspect
+a session or [Configuration](http://127.0.0.1:8867/configuration.html) to
+edit settings. Both pages run on the local Zig web host. Use FSA to start
+and stop audio sessions.
 
-2026-10-24 playback location: `%LOCALAPPDATA%/Merula/playback.json` is now the default. The old installation-adjacent default is copied without replacing existing user data; explicit custom paths remain supported. See [migration](../../docs/archive/core/playback-user-location-20261024.md).
+The host selects English or Simplified Chinese at startup. Both pages remember
+the theme locally. On narrow screens, open **More options** for secondary
+commands. Device names, paths and JSON keep their original text.
+The [local fonts](assets/README.md#merula-artwork-and-local-type) keep the
+wordmark, bilingual headings and text separate from fixed-width readings.
+All five typefaces ship with the application.
 
-## Current entry and configuration
+## Preview without audio
 
-The playback configuration area of 2026-11-08 shows the core layout and the two-channel device configuration of LSAC respectively. The signal chain panel shows rendering and device layout, MFT status, PCM capture, browser identity, Joint backend and fallback, and WASAPI writes. For fields and constraints of optional modules, see [Playback Configuration](../../docs/archive/core/playback-json-configuration-20261022.md#radius-recovery-and-new-switches).
-
-The independent Zig Web API Host that comes with Merula uses `http://127.0.0.1:8867/` by default, and the tray is opened by the default browser with three consecutive clicks. The "Configuration" on the homepage supports playback/backend JSON forms, renderer, seven layouts, DSP/bypass, device wiring displayed by channel name, and two diagnostic recording switches. PCM side-recording and telemetry snapshots are turned off by default. Turning off archiving does not affect real-time telemetry, memory history, and visualization. Device channels start at 1 in the interface and 0 in JSON.
-
-The configuration is read by `/api/web/`, verified and saved according to revision. The browser does not save the master copy; the playback settings take effect the next time the session is started, and the backend default value requires a backend restart. Web does not control Merula, Hook, EDID or playback. Layout switching migrates calibration/wiring by channel name, ROAR 6DoF slots are not selectable. See [Web Contract](../../docs/archive/decisions/web-configuration-host-20261023.md), [Layout](../../docs/archive/core/output-layout-presets-20261023.md), [Sidenote](../../docs/archive/core/recording-isolation-20261024.md).
-
-`8865` of `serve.py` below is an independent preview entrance, which does not start configuration API, capture or ASIO; do not let the preview service occupy `8867` when Merula Web Host is running. The original simulation, playback and sonar/sound spectrum entries are maintained.
-
-2026-10-18. Supports simulation, Wwise one-minute playback and independent real-time telemetry service, contract 0.2 capability negotiation, both subscription, decoded-input/render-ready. Wwise run-05 has observed the sound navigation/sound spectrum and 140 object details in the browser; all final effects, independent frame rates and long-term resources are yet to be tested. For the latest fix, see Joint Debugging Overview (reference outside this source tree).
-
-Start the warehouse root directory:
+From the repository root, run the static server and open
+[the demo](http://127.0.0.1:8865/?demo=1). Stop it with Ctrl+C.
 
 ```powershell
 python modules/visualization-frontend/serve.py
 ```
 
-Browser access console prints `http://127.0.0.1:8865/`; when the port is occupied, add `--port 8867`. The server only monitors the local machine, provides front-end and read-only contract files, does not list directories, and does not expose other project files. The page requires HTTP access, and HTML cannot be double-clicked directly. No npm installation, external CDN or web fonts required.
+The English preview serves the working tree over HTTP without an npm install.
+It has no configuration API, so **Configuration** shows a connection prompt.
+If the Zig control service uses port 8865, add `--port 8870` and open that
+port instead. The [product build](../../docs/build.md) stages its web files
+in `build/nsp-product/web`.
 
-## Wwise one minute recording playback
+## Choose a data source
 
-There is real source data playback adaptation, see Verification Record (reference outside this source tree). First run `python modules/visualization-frontend/prepare-replay.py`, which reads the original one-minute source capture retained, measures all 6000 packets, and re-renders 12 channels using the existing ROAR DLL. Generate 600 10 Hz snapshots and 60-second history summary, and write them to `build/wwise-visualization-replay`; if the manifest already exists, repeated generation will be refused.
+The default page opens **Navigation** and tries the last telemetry endpoint,
+initially `ws://127.0.0.1:8866/v1/telemetry`. If the service is offline,
+choose **Switch to demo** or **Retry now**. Open **Data source** to change
+the address, stop retries, disconnect or return to live telemetry. Escape
+closes the drawer and returns focus to its trigger.
 
-After starting the above local service, visit `/?replay=wwise-minute`, or click "Data Source → Load Wwise One Minute Record". Supports pause playback, playback from the beginning and progress bar, caching up to 3 second-by-second data blocks. The page is clearly marked for recording and playback, and does not take over the audio, does not rerun Wwise, and does not play PCM. The historical window uses a complete 60-second record: 10% coverage in 10 minutes and 1.67% coverage in 1 hour.
+- For [live telemetry](../../docs/telemetry-visualization.md), the client
+  reads `/v1/capabilities` and the first route's layout, then subscribes
+  over WebSocket. It requests full-band data, prefers 10 Hz and waits for
+  `negotiated` before accepting snapshots. The service must allow the page
+  origin. Retries pause after five unsuccessful attempts. A snapshot becomes
+  stale after 1.5 seconds without an update.
+- Use `/?demo=1` or `/#demo` for simulation. Choose a motion scenario in
+  **Data source** or open `/?demo=1&mode=spectrum` for channel energy.
+- Choose **Import contract JSON** to load one or more `layout`, `snapshot` or
+  `history` files, up to 2 MiB each. A layout alone updates the reference
+  layout. A snapshot or history switches to the imported data. Try
+  `layout.json` and `live-six-axis.json` from the
+  [contract fixtures](../../contracts/visualization/v0/fixtures). The browser
+  checks the [schema](../../contracts/visualization/v0/schema.json), object
+  identities, sample ranges, levels and coverage.
 
-## Realized
+### Recorded replay
 
-- Sound Navigation: Object direction shell, relative trajectory, short transient light spot, rotation/zoom/reset, mouse selection and keyboard object selection. Unknown positions remain in the object selector and are not crammed into the center; zero vectors do not fake directions.
-- Sound spectrum: Ideal Layout714's smooth energy sphere, speaker marks, 12-channel full-band RMS meter; fixed −60~0 dBFS color scale, LFE displayed separately. The unknown layout still displays the channel table and does not apply the default space layout.
-- Object/channel details, gap/stale/disconnected status, coverage, telemetry missing blocks and event overflows; clearly differentiate between simulated and measured sources.
-- Simulation data 10 Hz, WebGL screen upper limit 30 fps; pause to freeze the screen while continuing to receive data; reduce dynamic shutdown of short trajectories and transients. Hiding the page stops drawing and simulation advancement.
-- Real-time/10 minutes/1 hour switching. The demo history is an independent fixed fixture, and the page continues to prompt that it is not the cumulative result of the demo animation; the browser history collector is not implemented.
-- The data source panel supports importing snapshot/layout/history JSON, or connecting the capabilities, layout, history HTTP interface and WebSocket snapshot of the same service. The event cache has a maximum of 256 items and a maximum of 10 points per object trajectory; objects are removed based on absence only in complete snapshots, and generation changes do not change trajectories.
+Place a prepared Wwise replay in `build/wwise-visualization-replay/` with
+`manifest.json`, `layout.json` and numbered chunks starting at `chunk-000.json`.
+The host serves them under `/replay/`. Choose **Load Wwise 1-minute recording**
+in **Data source** or open `/?replay=wwise-minute`. The player displays the
+offline render silently at 10 Hz and caches up to three one-second chunks.
 
-Shortcut keys: Space to pause/continue, R to reset, Esc to cancel selection; buttons and object selectors can all be operated by the keyboard. The narrow screen changes to a top-bottom layout and a two-line channel table; channel data is still provided when WebGL2 is not supported.
+Use **Pause replay**, **Restart** and the timeline to control the recording
+clock. **Pause view** freezes the displayed frame independently while the
+source continues. Hiding the tab suspends drawing and demo updates, and
+pauses a playing recording until the tab is visible again.
 
-## Access real services
+For optional speech-activity labels, [probe-voice.py](probe-voice.py) reads
+`work/wwise-minute/sources/Slot*.wav` and the one-minute manifest. It needs
+FFmpeg on PATH and NumPy, ONNX Runtime and Silero VAD 6.2.1 under
+`build/voice-vad-deps`. The `&voice=probe` option loads the resulting
+`voice-candidates.json`. These labels indicate possible speech activity only.
 
-Click "Data Source", enter `ws://127.0.0.1:<service port>/v1/telemetry` and connect. The front end first reads the same host `/v1/capabilities`, selects the first route and gets the corresponding layout, and then sends subscribe. By default, it applies for 10 Hz, full band and supported modes. The service must first return negotiated before sending the snapshot; the independent service has implemented these endpoints, and the connection must meet the service Origin policy. Multiple routing UI, automatic reconnection, authentication and complete error codes have not yet been implemented; users must manually reconnect after disconnection in this version.
+## Inspect the sound field
 
-The JSON structure is checked against the schema generated by the repository, and the browser additionally checks for key values, coverage, identity, location transformations, and event semantics. External text is only displayed with textContent. The upper limit of single message/file temporary protection is 2 MiB, which has nothing to do with the old 64 KiB original performance target. The browser structure validator only supports the schema vocabulary of this project, and the server should still use the complete contract verification.
+**Navigation** shows listener-relative objects from `decoded-input`. The
+reference ring marks azimuth, and drop lines connect elevated sources to the
+grid. The 3D view compresses radii. Open **Source details** for raw coordinates
+and metadata. Motion estimates describe common movement among sources.
+Use `?navigation=off` for the baseline view without automatic heading.
 
-The original 64 KiB/snapshot, 0.5 MB/s budget is not blocking front-end development. Keep the complete JSON according to user confirmation, verify the real resource overhead first, and then decide whether to optimize. Audio does not wait for the interface and bounded queue requirements remain.
+On WebGL2, clouds and filaments trace sustained energy. The display shows
+up to six strong onset rings plus one near the listener. These visual cues
+leave the source data unchanged. See [transient selection](transient-visual.js)
+and [weak sources](weak-field.js) for the thresholds.
 
-## Authentication and restrictions
+**Spectrum** maps full-band `render-ready` energy onto the ideal speaker
+directions for the matching route and layout revision. LFE has its own meter
+and no direction. Check the meters and coverage when the layout is unknown.
+These views cannot establish room sound pressure, physical distance or
+successful playback at the device.
 
-Run when Node.js is available (no dependencies required):
+| Control | Action |
+| --- | --- |
+| Stage | Drag or use arrows to rotate. Shift increases the arrow step. Scroll or press `+` / `-` to zoom. |
+| Navigation views | Choose Angled, Front, Top or Left. **Save angled view** sets the reset target. Double-click the stage or press `R` or `0` to reset. |
+| Pause view | Space freezes the view for rotation and inspection. Reception and clip detection continue. Press Space again for the latest frame. |
+| Selection | Click a source, speaker or meter, or use the inspector selector. Escape on the stage cancels a drag or clears selection. |
+| Azimuth plane | Click a point or focus the plot and use arrows to browse. Enter advances to the next target. Escape clears selection. |
+
+On the azimuth plane, forward is up and positive angles point right. The outer
+ring is the horizon. Increasing absolute elevation moves points inward.
+A vertical source has no azimuth. Missing and zero vectors have no bearing,
+so the selector can list more objects than the plot shows.
+
+Single-key zoom, reset and pause commands require stage focus and can be
+disabled under **Data source**. Arrow rotation remains available. The stage
+draws at up to 30 fps with a simplified Canvas 2D projection when WebGL2 is
+unavailable. **Reduce motion** and the system motion preference suppress
+transient animation while keeping meters and clip indicators active.
+
+### Channel energy
+
+The meter bank follows the channel layout. A 7.1.4 output has 12 lanes that
+wrap on smaller screens. RMS bars span −60 to 0 dBFS with a 12 ms attack and
+280 ms release. Each peak line holds for 800 ms, then falls at 18 dB/s.
+Select a lane for sample peak, held peak and clip details.
+
+A sample peak at or above full scale latches **CLIP**. **Clear clip**
+resets live peak holds and clip counts. **10 min** and **1 hour** show
+windowed channel data and coverage, with clearing disabled. The live source
+supplies history, the demo uses fixed fixtures, and replay reads
+`history-600.json` and `history-3600.json`. Imported history enables only its
+matching window. Choose **Live** to return to the current snapshot.
+
+## Configure playback
+
+The web host reads and validates settings through `/api/web/` and checks
+revisions on writes. Playback defaults to `%LOCALAPPDATA%/Merula/playback.json`.
+Session details show the endpoint, configuration path and revision. See the
+[playback schema](../zig-scheduler/playback.schema.json) for supported fields.
+
+- With a new playback file, select **Choose an output before saving** to
+  configure an ASIO driver or pick another output backend.
+- On a wide desktop, the section list follows the editor. Pick a speaker on
+  the map or focus the plot, move with the arrow keys and press Enter to
+  jump to its calibration row. Squares mark bed channels and triangles mark
+  height channels. LFE sits outside the plot. The map follows the draft
+  layout, so it can differ from the active session. Selecting a position
+  leaves audio unchanged.
+- Select ASIO, AoIP or WASAPI under **Output backend**. Changing the speaker
+  layout migrates calibration and wiring by speaker identity. Device channel
+  numbers start at 1 in the form and 0 in JSON.
+- Drag a number right or up to increase it after a 3 px threshold. Hold Shift
+  for fine adjustment. Use Up and Down to step, Page Up and Page Down for
+  larger changes, or double-click to reset. Enter or leaving the field commits
+  valid input. Escape or an invalid entry restores the previous value.
+- In **Parametric EQ**, choose Global or a channel. The solid curve includes
+  preamp, global bands and any selected channel bands. The dashed curve
+  isolates the channel. Hover to inspect the response or focus the graph
+  and press Left or Right. Drag a handle or use Left and Right for frequency
+  and Up and Down for adjustable gain. Expand the band table to edit Q.
+  Choose Auto, ±12 dB or ±24 dB. REW and Equalizer APO text import is
+  available. LSAC uses its own filters in place of the FIR convolution editor.
+- In **Channel calibration**, set trim in dB or linear gain and delay in ms,
+  metres, centimetres or frames. Distance uses 343 m/s and rounds to whole
+  frames. Drag along an S or M column to apply the first button's target
+  state across rows. Solo is session-only. Mute and polarity (Ø) persist
+  with saved settings. Toggle polarity one row at a time.
+- **Speaker tests produce audio.** In an active session with DSP bypass off,
+  choose pink noise, white noise or a sine wave. Start at a low level and
+  select **Test** on the intended row. Use **Stop** and check the status,
+  even if Solo or Mute makes that channel silent.
+- Open **Manage presets** to import or export JSON. Use **A/B**
+  to switch back to the previously activated preset. When editing the full
+  playback or backend JSON, choose **Apply JSON to form** before saving.
+
+**Save & apply live** writes compatible DSP changes and requests a running
+session update. Check the result and revision for confirmation. Without a
+session, the saved settings apply at the next start. For structural changes,
+choose **Save only** and restart the session in FSA. **Backend defaults**
+require a backend restart. Ctrl+S or Cmd+S uses live apply when available
+and otherwise saves the file. **Reload file** reads the stored revision.
+
+## Checks
+
+Run from the repository root with Node.js 22. The offline tests use contract
+fixtures, simulated browser APIs and DOM controls. They require no audio device.
 
 ```powershell
-node modules/visualization-frontend/test-data.js
+npm --prefix modules/visualization-frontend run test:offline
 ```
 
-This front-end JavaScript verification: 17 existing fixtures passed, 9 error messages were rejected, covering field order irrelevance; app script syntax passed. Use the available JavaScript runtime environment to execute, without system node command dependency. 13 groups passed the original Python contract test.
+The separate `npm --prefix modules/visualization-frontend run test:spatial-pattern`
+check requires the original one-minute Wwise replay. It verifies specific
+object slots in the final frame.
 
-The browser has verified: simulated first screen, two-mode switching, 12 channels, LFE details, 10 minutes/1 hour fixed history, importing six-axis fixtures and selecting unknown positions, pause logo; 390px narrow screen check without horizontal overflow. This section is for early simulation acceptance; see the joint debugging overview for the subsequent connection between real WS and Wwise on-site browser. Band FFT, object long history, complete nebula/light cone, WebView2 shell, GPU context recovery and one-hour resource testing are yet to be followed.
-
-Current display direction and energy diagrams are for observation and are not proof of actual sound pressure, sound beam, room simulation, or device playback. For the first real access, you should first check the channel table and coverage, and then verify the spatial effect.
-
-## Sound Navigation V0.2 Prototype
-
-See Review, Algorithm, and Input Limitations (reference outside this source tree). The controllable movement drop-down box on the page covers steering, panning, mixing sound sources, identity multiplexing and interruption. Real playback uses 100 ms snapshots and updates the visual state in about 50 ms; no translation is generated when there is no credible scale. Test: `node modules/visualization-frontend/test-navigation.js`.
-
-## Weak continuous sound source screen
-
-Acoustic Navigation's weak continuous sound source wire mesh grows by a path: each object first explores laterally and bends slightly inward. The number and angle of the main filaments change according to the object, and shorter side branches emerge from the middle of the filament bundle. Objects that are adjacent and of similar duration are gradually connected from both ends along a concave local curved path, and the connected section is brighter. The proximity relationship only selects connectable local object groups and does not directly draw straight lines between points; deep field mist is distributed along the tow. Special depth point series no longer draw straight lines between objects.
-
-Some peripheral seeds grow another shorter, darker outward probe filament. The number of outward layers is less than that of the inward main filament. There is only a weak haze along the line to form a thickness without restoring a neat radial outline.
-
-Mature peripheral filaments, connecting sections and membrane surfaces share a slowly changing spatial deformation field, resulting in bounded swimming; each path remains fixed at the real object point, and nearby filaments and the "reduce dynamic" mode do not swim. This animation only affects visual vertices and does not participate in object position, trajectory or heading calculations.
-
-Connected local network segments are briefly highlighted in tile order. Nearby low-pitched objects still retain darker filaments and local connections; only adjacent paths judged peripheral relative to conversational scale will generate transparent diaphragms concave toward the listener side. When peripheral low-pitched objects disappear or fall to silence, the visual layer predicts up to 0.5 seconds along the last continuous displacement (the display displacement is capped), and then fades out and converges in 0.5 seconds; this afterimage is not included in the solution of active objects and heading. This distance is a relative visual scale without metric calibration.
-
-Objects that actually display transient aperture will exit the screen and ordinary clouds within the validity period of the event and 0.2 seconds thereafter; if low-loud activity continues thereafter, they can only enter the network after meeting the continuous condition for about 0.65 seconds again. Normal clouds also require at least 0.35 seconds of continuous activity, so the short sound will not leave a cloud behind. The onset in the playback is a high-frequency candidate event. Only the strongest 6 apertures are displayed in each frame. All undisplayed candidates cannot be regarded as confirmed transients. The light blue depth point column markers are another spatial distribution cue and do not represent transient classification.
-
-On-site objects may be long-lived, while server-side onset is only triggered when an identity is created or when the source flag appears. Between consecutive and complete measured snapshots, if the window RMS of the same dynamic object increases by at least 10 dB, the current RMS is not less than −42 dBFS, and the peak value is at least 0.05, a **visual transient candidate** with 450 ms cooling can be added to the front end; existing events on the server will be given priority. Candidates only enter the front-end aperture and short-term visual exclusive state, do not write back telemetry, motion estimation or game semantics, and do not infer broken frames and first frames. By default, the 6 strongest apertures are displayed; if there are no candidates near the center of the listening position, the strongest 1 in the area will be retained, with a limit of 7. The center area is judged by a session-fixed visual radial scale, without pretending to be metric distances; the exact origin also draws the aperture toward the camera. Reduce Dynamics turns off transient animation.
-
-Normal clouds are driven by dynamic objects that last for at least 0.35 seconds and have an RMS higher than about −42 dBFS, with size, diffusion, and transparency adjusted based on their relative radial position in the frame. The clouds near the center of the picture tighten and become lighter, while the outer edges maintain their original intensity; this level is not a judgment of actual sound source distance or acoustic category.
-
-The RMS intensity of the same object for the first 0.35 seconds is taken when the clouds and fog enter: the early stronger continuous sound enters with a brighter initial fog layer and a shorter fade-in time; the medium loudness slowly unfolds with medium brightness. After entering, the steady-state intensity of the clouds and fog still follows the current measured energy, and the early intensity does not permanently cover subsequent changes; the short sound and transient aperture period do not enter.
-
-The original position on the system side of the one-minute playback is consistent with the first frame of export. The Windows interface stipulates that the coordinate unit is meters, and Wwise can convert from the game unit according to `fGameUnitsToMeters`; the acquisition does not include the game conversion coefficient or independent physical scale, so the front-end contract is still marked as `source-unverified`. The median length of the entire object position modulus is about 18.67 interface units, the maximum is 152; about 3,152/76,800 dynamic object snapshots are the precise origin. The reason for the large cloud in the center is that the original rules expand the continuously loud objects close to the origin into four large fogs, which are not large sound sources inferred from the distance data.
-
-## Original audio track vocal candidate test
-
-First install `onnxruntime` and `silero-vad==6.2.1` to `build/voice-vad-deps`, and then run `python modules/visualization-frontend/probe-voice.py`. The script reads `work/wwise-minute/sources/Slot*.wav` and generates an independent `voice-candidates.json` in the original playback directory without changing the WAV or measured playback chunks. Open `/?replay=wwise-minute&voice=probe` to see the arc surface corresponding to the candidate interval; remove `voice=probe` to return to the original playback. This label is only a hypothesis of offline voice activity and cannot prove that it is a human voice or corresponding person, nor can it infer the content of the speech from VAD.
-
-```powershell
-python -m pip install --target build/voice-vad-deps onnxruntime silero-vad==6.2.1
-python modules/visualization-frontend/probe-voice.py
-```
-
-## Sound Navigation V0.3 motion estimation
-
-The current default is to use short-term stable reference filtering, weighted Procrustes, RANSAC/IRLS, and source-independent residual streams; Wwise playback estimates relative steering and common flow direction using internally consistent source coordinates, and the units are not calibrated to metric. See V0.3 Review and Validation (reference outside this source tree) for details and input boundaries. Add `?navigation=off` after the page address (add `&navigation=off` if there are parameters) to turn off automatic heading. Run `node modules/visualization-frontend/test-registration.js`, `test-navigation-core.js`, `test-navigation.js`, and `test-navigation-recording.js` verification after one minute of ready playback.
-
-## Peripheral grid connection and inertial feedback
-
-The curved connections between objects are colored according to the path position: the endpoints of the two objects are brighter, and the middle section is only faintly visible when stationary; the block flashing retains the gradient of the endpoints, and the middle section is briefly brightened where the flowing current passes. The fog of the connected segment is also attenuated according to the endpoint position. Brightness changes follow existing line segments and do not increase the WebGL draw batch or vertex count.
-
-Peripheral tows and connecting paths produce small, stable visual lags for credible co-flow and relative rotation; original object coordinates and their connecting endpoints remain fixed. The controller has three translational and three rotational responses, but playback has no true listener 6DoF attitude and no reliable metric scale; missing or untrustworthy motion axes remain at zero input. Stabilizes when manually observing, low-confidence states, and reducing dynamic effects. This feedback is for vision only and does not write back pose estimates.
-
-The native QuickJS synthesis test repeats 190,000 point calculations on a 19-point connection curve, and the single-point processing time after adding inertia increases from approximately 2.04 microseconds to 2.55 microseconds; this is an interpreter stress test, not a browser CPU/GPU frame time. Real browser performance and visual strength still need to be observed on the replay page.
-## Merula configuration portal (2026-10-23)
-
-After Merula automatically starts the independent Web API Host, visit `http://127.0.0.1:8867/`, or click the Merula tray icon three times in a row. A new "Configuration" link is added to the visual homepage to enter `configuration.html`, which provides graphic editing and complete JSON editing of existing playback, ASIO, DSP, routing, radius mapping and back-end JSON. Saving the configuration does not control the operation, and the original drawing and telemetry logic remain unchanged. When using the old read-only preview service alone, the configuration page will prompt that the API is unavailable. See [Web Host Contract](../../docs/archive/decisions/web-configuration-host-20261023.md) for details.
-
-Pure model/DOM contract validation: `npm run test:configuration` and `npm run test:configuration-page`; no browser automation required.
+For a browser check, test both themes and languages at widths of 320, 375,
+390, 768, 1024 and 1440 px. Check the disconnected state, keyboard focus,
+demo selection, pause, history and reduced motion. Use the Zig web host for
+the configuration editor. Verify numeric cancellation, EQ handles, calibration
+and the distinction between live and restart-required changes.

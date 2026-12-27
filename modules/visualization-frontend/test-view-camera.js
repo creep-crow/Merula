@@ -48,7 +48,8 @@ for(const radius of [.01,.2,1,2]){
   assert(projectViewPoint([0,0,-radius],top,1.5)[1]>0,'forward appears above listener');
   assert(projectViewPoint([0,0,radius],top,1.5)[1]<0,'back appears below listener');
 }
-const diagonal=namedView('oblique',{yaw:-.28,tilt:.36,zoom:1},points,1.5);
+const diagonal=namedView('oblique',{yaw:.43,tilt:.52,zoom:1.08},points,1.5);
+const savedDiagonal=namedView('oblique',{yaw:-.28,tilt:.36,zoom:1},points,1.5);
 for(const yaw of [Math.PI+.28,-Math.PI+.28,Math.PI*3+.28]){
   const restored=namedView('oblique',{yaw,tilt:.36,zoom:1,toiletHeight:.2},points,1.5);
   assert.equal(restored.yaw,yaw,'saved camera must never be flipped automatically');
@@ -56,7 +57,8 @@ for(const yaw of [Math.PI+.28,-Math.PI+.28,Math.PI*3+.28]){
 }
 for(const radius of [.01,.2,1,2]){
   assert(projectViewPoint([radius,0,0],diagonal,1.5)[0]>0,'default diagonal: right axis points right');
-  assert(projectViewPoint([0,0,-radius],diagonal,1.5)[0]>0,'default diagonal: model forward points screen-right');
+  assert(projectViewPoint([0,0,-radius],diagonal,1.5)[0]<0,'default diagonal: model forward points screen-left');
+  assert(projectViewPoint([0,0,-radius],savedDiagonal,1.5)[0]>0,'former diagonal: saved forward orientation stays screen-right');
   assert(projectViewPoint([-radius,0,0],diagonal,1.5)[0]<0,'default diagonal: left axis points left');
   assert(projectViewPoint([0,radius,0],diagonal,1.5)[1]>0,'default diagonal: up axis points up');
   assert(projectViewPoint([0,0,-radius],diagonal,1.5)[1]>0,'default diagonal: forward projects toward screen-top');
@@ -108,6 +110,19 @@ for(const yaw of [-Math.PI,-1.1,-.28,0,.72,Math.PI/2,Math.PI]){
         }
       }
     }
+  }
+}
+// A narrower, asymmetric stage shifts both the labels and WebGL points by
+// exactly the same amount, without changing orientation or projected depth.
+const centered=createViewProjector(diagonal,.9);
+for(const shift of [-.31,.11]){
+  const shifted=createViewProjector(diagonal,.9,shift);
+  for(const p of samplePoints){
+    const expected=centered(p);
+    expected[1]+=shift;
+    assert.deepEqual(shifted(p),expected);
+    assert.deepEqual(shifted.into(p,out),expected);
+    assert.deepEqual(shifted.xyz(...p,xyzOut),expected);
   }
 }
 console.log('view camera tests passed');
