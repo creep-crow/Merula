@@ -1713,7 +1713,7 @@
       "path": "modules/fsa-integration/native/build.ps1",
       "sourcePath": "modules/fsa-integration/native/build.ps1",
       "sourceSha256": "066d12218378d267c427a9b6fcdaad1cd218e201c48d6c85b6393ca026504f15",
-      "sha256": "3632f0f71aaa1257763e09be0cad860a21d3f324250b81fdbb6c771eca1e76cb"
+      "sha256": "1e301407e766c7eea3720eeefa99ff6179b391050a4bd68fb912b6140853a4e9"
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
@@ -1743,7 +1743,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "07fbae9aaa6fbc9d751c735f26d3353f72dfc45ffcc78b5db960c1a4a2244103"
+      "sha256": "f4206d76f59ff0cfd3a83713dc1679fb257115b092499e2b5f4a4333851d7b0b"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1833,7 +1833,11 @@
       "path": "modules/fsa-integration/native/nsp_control.h",
       "sourcePath": "modules/fsa-integration/native/nsp_control.h",
       "sourceSha256": "db054ad648583da8a9da7d7566e2de0b7e972b774da6dd730deb5d009a7ca19b",
-      "sha256": "f9a05f9ddb9b98cd657cd1419fee019cc3c9cb6afbf497c42fbdef164790b23d"
+      "sha256": "83ceb9aafd1143bb8dc42b07cf75d7182af7b55f0bac2bed8474975a79b1ced8"
+    },
+    {
+      "path": "modules/fsa-integration/native/nsp_control_test.c",
+      "sha256": "fdbfc3ed697e34b8b1f09ce3864b3e875ba80ff380a86f78fb2899a1e17ca545"
     },
     {
       "path": "modules/fsa-integration/native/nsp_exit_test.c",
@@ -4583,7 +4587,7 @@
       "path": "modules/pipeline-init/Spatial-Format.ps1",
       "sourcePath": "modules/pipeline-init/Spatial-Format.ps1",
       "sourceSha256": "54eaaf1aed4b6d57a2e7d837b1e3e2e7c11fbfaac03f8e11a060e8c02c121668",
-      "sha256": "54eaaf1aed4b6d57a2e7d837b1e3e2e7c11fbfaac03f8e11a060e8c02c121668"
+      "sha256": "f2fe77d7d11b1e0213a110e3dfa8a6cde147f9c26d37a25084b6fd3dd8d670d2"
     },
     {
       "path": "modules/pipeline-init/Validate-EndpointChange.ps1",
@@ -4658,7 +4662,7 @@
       "path": "modules/pipeline-init/pipeline.py",
       "sourcePath": "modules/pipeline-init/pipeline.py",
       "sourceSha256": "316daf638df9793ae929349b46df70cf23f37b5f158a18f67ff6ba43ecad6c28",
-      "sha256": "fb96c1c34727c352bb1038c6f8fc623dcd07e46c21a0aa783d95351cedccab1c",
+      "sha256": "3e54abd889241b36c9c3267efcc784ce21ecfa2704771729e5ea874365453ddc",
       "adaptations": [
         "Reject private enumeration groups before endpoint preparation"
       ]
@@ -4691,7 +4695,7 @@
       "path": "modules/pipeline-init/test_pipeline.py",
       "sourcePath": "modules/pipeline-init/test_pipeline.py",
       "sourceSha256": "d7ad9358b61f5812387d68bbe882a5e686a140088aa01ab5c1c5fccd8efbf956",
-      "sha256": "244d8bfd9669eeb62b82ecb5b80b42c01de29adace4ea99ef5187c0b7794f56b"
+      "sha256": "9ae005ce392cbdd070b9e8755629635901b767d4069839c21a0a06bee94acc12"
     },
     {
       "path": "modules/pipeline-init/test_runtime_dependencies.py",
@@ -4703,7 +4707,7 @@
       "path": "modules/pipeline-init/windows.py",
       "sourcePath": "modules/pipeline-init/windows.py",
       "sourceSha256": "115615f7e1d470afa64678085958a87689edad2d716524a50977330331b1c99a",
-      "sha256": "cfd96ef9c9cabc8bd295d5a1e62b6eb30b1870159c7de5c5486e249035287699"
+      "sha256": "96fae47de3bebaa2e328c416a5b3526ec4af814481d259f9a62689017d26d1d8"
     },
     {
       "path": "modules/semantic-separator/Build-DeadlineProbe.ps1",
@@ -5408,6 +5412,13 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/visualization-frontend/test-app-harness.js",
+      "sha256": "d02e9ff96b4aff321e1129001df8b0428f0f45f560cbf33e8e6b787a903c81e9",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 8287
+    },
+    {
       "path": "modules/visualization-frontend/test-cloud-field.js",
       "sourcePath": "modules/visualization-frontend/test-cloud-field.js",
       "sourceSha256": "60edab8a5956930323c71c97e72f705ceb2280bd42fc5d776c2f51ae7a84ffd6",
@@ -5452,9 +5463,9 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "bb87d321032acc368c48ac125c5ee1bba907308dfc656068bc06e02cad184163",
+      "sha256": "63e4746ce71ab5b2640e57513fb569cbb04f4f50af1c981c1ac244e53fa338c4",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 60749
+      "bytes": 54732
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
@@ -5513,8 +5524,8 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "d6cf3781eb1cd30cdb3d1e6282e630f8cfb1e1a42a24568df05ea04e617d6456",
-      "bytes": 27250
+      "sha256": "32f16540551271131ef6ab3733267b600cdeef820ce93cd416a560fc546b4bcd",
+      "bytes": 21071
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -5701,7 +5712,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "9fbd17f5c9d6d0ca0b402a0d0c40a6115fc1789fb91b2e16e05dd4439e2f4103"
+      "sha256": "8a48f8a9741e351541935c22905cba6c15df1deb8819a631ef31e1cddc1705ba"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -5719,7 +5730,7 @@
       "path": "modules/zig-scheduler/control.zig",
       "sourcePath": "modules/zig-scheduler/control.zig",
       "sourceSha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3",
-      "sha256": "e86564c2bbbdd5b398708b3a4df663fa9c5e5933efd364c67f42bc42f9632c64"
+      "sha256": "38c0cb1229f9a2ef8b801a88b6dd29d137b479e0ca0afa24f2ab0339306d2899"
     },
     {
       "path": "modules/zig-scheduler/desktop_playback.zig",
@@ -5798,7 +5809,7 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "bb259650a98dc1f33c21493c411b79f6015fd38caa46fd17def9ab29bf95ea95"
+      "sha256": "48195c1f99399c789ff2726e2068a7090a29fe41e7da7e06e3eb11dd91760dc9"
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",

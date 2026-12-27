@@ -22,20 +22,25 @@ try {
     & $Zig rc /fo "$root/bin/final_spatial_audio.res" "$root/final_spatial_audio.rc"
     if ($LASTEXITCODE -ne 0) { throw 'Icon resource build failed' }
 } finally { Pop-Location }
-& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/final_spatial_audio.c" "$root/fluent_menu.c" "$root/bin/final_spatial_audio.res" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode "-Wl,--subsystem,windows" -o "$root/bin/$AppName"
+$win10Flags = @('-U_WIN32_WINNT', '-D_WIN32_WINNT=0x0A00', '-DNTDDI_VERSION=0x0A000005')
+& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror @win10Flags "$root/final_spatial_audio.c" "$root/fluent_menu.c" "$root/bin/final_spatial_audio.res" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode "-Wl,--subsystem,windows" -o "$root/bin/$AppName"
 if ($LASTEXITCODE -ne 0) { throw 'Merula build failed' }
 & $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/icon_test.c" -luser32 -lgdi32 -municode -o "$root/bin/icon-test.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Icon test build failed' }
 & "$root/bin/icon-test.exe" "$root/bin/$AppName"
 if ($LASTEXITCODE -ne 0) { throw 'Icon resource tests failed' }
-& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/popup_test.c" "$root/fluent_menu.c" -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -o "$root/bin/popup-test.exe"
+& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror @win10Flags "$root/popup_test.c" "$root/fluent_menu.c" -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -o "$root/bin/popup-test.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Popup test build failed' }
-& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/profile_test.c" "$root/fluent_menu.c" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$root/bin/profile-test.exe"
+& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror @win10Flags "$root/profile_test.c" "$root/fluent_menu.c" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$root/bin/profile-test.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Profile test build failed' }
-& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/material_test.c" "$root/fluent_menu.c" -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -o "$root/bin/material-test.exe"
+& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror @win10Flags "$root/material_test.c" "$root/fluent_menu.c" -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -o "$root/bin/material-test.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Material test build failed' }
 
 & $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror "$root/language_test.c" -luser32 -lgdi32 -o "$root/bin/language-test.exe"
 if ($LASTEXITCODE -ne 0) { throw "Language test build failed" }
 & "$root/bin/language-test.exe"
 if ($LASTEXITCODE -ne 0) { throw "Language tests failed" }
+& $Zig cc -target x86_64-windows-gnu -std=c11 -O2 -g0 -s -Wall -Wextra -Werror -UNDEBUG @win10Flags "$root/nsp_control_test.c" "$root/fluent_menu.c" -lole32 -luuid -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$root/bin/nsp-control-test.exe"
+if ($LASTEXITCODE -ne 0) { throw "NSp control test build failed" }
+& "$root/bin/nsp-control-test.exe"
+if ($LASTEXITCODE -ne 0) { throw "NSp control tests failed" }
