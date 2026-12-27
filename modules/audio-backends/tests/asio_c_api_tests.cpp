@@ -275,6 +275,107 @@ int main(){
         Expect(floating==2.5f,"Float format silently limited output");
         spatial::WriteAsioSample(&integer,ASIOSTInt16LSB,2.5);
         Expect(integer==32767,"Integer format did not saturate");
+        // Verify AsioPcmRing::PopBatch() wrap-around, partial reads, and position fidelity.
+        {
+            constexpr std::size_t kCap = 10;
+            constexpr std::size_t kCh = 4;
+            spatial::AsioPcmRing ring(kCap, kCh);
+            std::vector<float> batch(kCap * kCh, -999.f);
+            std::vector<double> pos(kCap, -999.0);
+            Expect(ring.PopBatch(batch.data(), pos.data(), kCap) == 0, "Empty ring PopBatch returned nonzero");
+            Expect(ring.PopBatch(batch.data(), pos.data(), 0) == 0, "Zero maxFrames PopBatch returned nonzero");
+            auto pushSeq = [&](std::size_t seq) {
+                float frame[kCh];
+                for (std::size_t c = 0; c < kCh; ++c) frame[c] = static_cast<float>(seq * 10 + c);
+                Expect(ring.Push(frame, static_cast<double>(seq) * 0.5 + 1.0), "Ring Push failed in PopBatch test");
+            };
+            for (std::size_t i = 0; i < 7; ++i) pushSeq(i);
+            Expect(ring.PopBatch(batch.data(), pos.data(), 5) == 5 && ring.Available() == 2,
+                   "Initial PopBatch count mismatch");
+            for (std::size_t f = 0; f < 5; ++f) {
+                Expect(pos[f] == static_cast<double>(f) * 0.5 + 1.0, "Initial PopBatch position mismatch");
+                for (std::size_t c = 0; c < kCh; ++c)
+                    Expect(batch[f * kCh + c] == static_cast<float>(f * 10 + c), "Initial PopBatch sample mismatch");
+            }
+            for (std::size_t i = 7; i < 15; ++i) pushSeq(i);
+            Expect(ring.Available() == kCap && ring.Free() == 0, "Ring not full before wrap PopBatch");
+            Expect(ring.PopBatch(batch.data(), pos.data(), 8) == 8 && ring.Available() == 2,
+                   "Wrapped PopBatch count mismatch");
+            for (std::size_t f = 0; f < 8; ++f) {
+                const std::size_t seq = 5 + f;
+                Expect(pos[f] == static_cast<double>(seq) * 0.5 + 1.0, "Wrapped PopBatch position mismatch");
+                for (std::size_t c = 0; c < kCh; ++c)
+                    Expect(batch[f * kCh + c] == static_cast<float>(seq * 10 + c), "Wrapped PopBatch sample mismatch");
+            }
+            Expect(ring.PopBatch(batch.data(), pos.data(), 6) == 2 && ring.Available() == 0,
+                   "Partial PopBatch count mismatch");
+            for (std::size_t f = 0; f < 2; ++f) {
+                const std::size_t seq = 13 + f;
+                Expect(pos[f] == static_cast<double>(seq) * 0.5 + 1.0, "Partial PopBatch position mismatch");
+                for (std::size_t c = 0; c < kCh; ++c)
+                    Expect(batch[f * kCh + c] == static_cast<float>(seq * 10 + c), "Partial PopBatch sample mismatch");
+            }
+        }
+        // Verify byte-for-byte parity between ResolveAsioChannelWriter() and WriteAsioSample()
+        // across all ASIO PCM formats, NaN/Inf/-0.0, clamping, and 16-bit TPDF dither.
+        {
+            constexpr long kAllAsioFormats[] = {
+                ASIOSTInt16MSB, ASIOSTInt24MSB, ASIOSTInt32MSB, ASIOSTFloat32MSB, ASIOSTFloat64MSB,
+                ASIOSTInt32MSB16, ASIOSTInt32MSB18, ASIOSTInt32MSB20, ASIOSTInt32MSB24,
+                ASIOSTInt16LSB, ASIOSTInt24LSB, ASIOSTInt32LSB, ASIOSTFloat32LSB, ASIOSTFloat64LSB,
+                ASIOSTInt32LSB16, ASIOSTInt32LSB18, ASIOSTInt32LSB20, ASIOSTInt32LSB24,
+            };
+            std::vector<float> testSamples = {
+                std::numeric_limits<float>::quiet_NaN(),
+                std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -0.0f, 0.0f, 1e-30f, -1e-30f,
+                -3.5f, -2.0f, -1.5f, -1.0f, -0.99999994f, -0.5f, -0.25f,
+                -1.0f / 65536.0f, 1.0f / 65536.0f, 3.0f / 65536.0f, -3.0f / 65536.0f,
+                0.49999994f / 32768.0f, -0.49999994f / 32768.0f,
+                1.0f / 16777216.0f, -1.0f / 16777216.0f,
+                0.25f, 0.5f, 0.99999994f, 1.0f, 1.5f, 2.0f, 3.5f,
+            };
+            for (int i = 0; i < 64; ++i) {
+                testSamples.push_back(static_cast<float>(1.2 * std::sin(0.173 * i) + 0.05 * std::cos(1.91 * i)));
+            }
+            constexpr std::size_t kStride = 5;
+            constexpr std::size_t kChan = 2;
+            const std::size_t nFrames = testSamples.size();
+            std::vector<float> interleaved(nFrames * kStride, 0.12345f);
+            for (std::size_t f = 0; f < nFrames; ++f) interleaved[f * kStride + kChan] = testSamples[f];
+            for (long fmt : kAllAsioFormats) {
+                const int sampleBytes = spatial::AsioSampleBytes(fmt);
+                const auto writer = spatial::ResolveAsioChannelWriter(fmt);
+                Expect(writer != nullptr, "ResolveAsioChannelWriter returned null");
+                for (bool useDither : {false, true}) {
+                    std::vector<unsigned char> expected(nFrames * static_cast<std::size_t>(sampleBytes), 0xA5);
+                    std::vector<unsigned char> actual(nFrames * static_cast<std::size_t>(sampleBytes), 0x5A);
+                    std::uint64_t expDither = spatial::TpdfChannelSeed(3);
+                    std::uint64_t actDither = spatial::TpdfChannelSeed(3);
+                    for (std::size_t f = 0; f < nFrames; ++f) {
+                        spatial::WriteAsioSample(
+                            expected.data() + f * static_cast<std::size_t>(sampleBytes),
+                            fmt, interleaved[f * kStride + kChan],
+                            useDither ? &expDither : nullptr);
+                    }
+                    writer(actual.data(), interleaved.data() + kChan, kStride, nFrames,
+                           useDither ? &actDither : nullptr);
+                    Expect(expected == actual, "ResolveAsioChannelWriter byte parity mismatch");
+                    Expect(expDither == actDither, "ResolveAsioChannelWriter dither state mismatch");
+                }
+            }
+            // Verify specialized float writers preserve headroom above +/-1.0.
+            {
+                const float headroom[2] = {-2.5f, 2.5f};
+                float f32Out[2]{};
+                double f64Out[2]{};
+                spatial::ResolveAsioChannelWriter(ASIOSTFloat32LSB)(f32Out, headroom, 1, 2, nullptr);
+                Expect(f32Out[0] == -2.5f && f32Out[1] == 2.5f, "Float32LSB writer did not preserve headroom");
+                spatial::ResolveAsioChannelWriter(ASIOSTFloat64LSB)(f64Out, headroom, 1, 2, nullptr);
+                Expect(f64Out[0] == -2.5 && f64Out[1] == 2.5, "Float64LSB writer did not preserve headroom");
+            }
+        }
         LogStage("asio-c-api", "stage 5/8: prime/hold signal tests, concurrent start-then-prime handoff, and 16-bit hold silence");
         {
             constexpr double kTwoPi = 6.283185307179586476925286766559;

@@ -302,8 +302,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/pipeline-init/windows.py`
 - `modules/semantic-separator/Build-DeadlineProbe.ps1`
 - `modules/semantic-separator/Build-JointLive.ps1`
-- `modules/semantic-separator/Build-Npu.ps1`
-- `modules/semantic-separator/Build.ps1`
 - `modules/semantic-separator/joint_live.cpp`
 - `modules/semantic-separator/joint_pipeline.h`
 - `modules/telemetry/Build-Meter.ps1`
