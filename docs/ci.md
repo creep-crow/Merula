@@ -14,8 +14,15 @@ A fast Linux workflow (`.github/workflows/lint.yml`) runs two parallel jobs on
 waiting for the Windows build, and also exposes `workflow_call` so release
 workflows can reuse the same Linux lint and cross-platform test gate:
 
-- `lint`: runs `tools/ci` unit tests
-  (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), Croksor ABI
+- `lint`: caches pip wheels keyed on `tools/ci/requirements-lint.txt`, installs
+  pinned `pre-commit==4.7.0` with
+  `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lint.txt`,
+  runs `tools/ci` unit tests
+  (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`, including
+  `test_workflow_pip_hashes.py` which verifies every workflow `pip install` uses
+  `--require-hashes --only-binary=:all: --no-deps` and keeps
+  `tools/ci/requirements-lsac-tests.txt` aligned with
+  `modules/lsac-capture/upstreams.lock.json`), Croksor ABI
   export tests
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
   validates `.github/workflows/*.yml` with `actionlint`, and runs
@@ -28,7 +35,9 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
   test:offline` in `modules/visualization-frontend`; and
   `node --test modules/browser-identity/atomic-file.test.mjs`), then installs
-  cached, pinned `numpy==2.5.4` (matching
+  cached, hash-locked `numpy==2.5.4` via
+  `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt`
+  (keyed on `tools/ci/requirements-lsac-tests.txt` and matching
   `modules/lsac-capture/upstreams.lock.json`) and executes all 25 Python test
   modules in `modules/lsac-capture/tests/` via
   `PYTHONPATH=modules/lsac-capture python -m unittest discover -s
@@ -68,8 +77,11 @@ status check for branch protection:
   run/attempt-scoped log artifacts
   (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
   - `core` (`-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`): downloads
-    the built product outputs, installs `jsonschema==4.26.0` using a cached
-    Windows pip wheel directory (`~/AppData/Local/pip/Cache`), runs the full
+    the built product outputs, caches pip wheels keyed on
+    `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
+    installs `jsonschema==4.26.0` via
+    `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
+    for the playback fixtures tested by the scheduler, runs the full
     Croksor unit and integration test suite once with `--features aoip-output`
     under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
     `overflow-checks = true`, skipping the `#[ignore]` external-model test)
@@ -105,6 +117,13 @@ passes `-SkipCrossPlatform` to `tools/ci/Test-Candidate.ps1` and omits
 `actions/setup-node`. Omitting `-SkipCrossPlatform` (the default for local runs
 and `.github/workflows/windows-release.yml`) continues to execute all suites
 including those five cross-platform suites.
+
+To refresh any of the three `tools/ci/requirements-*.txt` lockfiles when
+upgrading a pinned Python tool, regenerate the affected file with
+`uv pip compile --universal --python-version 3.12 --generate-hashes` (see
+[AGENTS.md](../AGENTS.md)), update `docs/core-source-manifest.json`, and
+verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
+`python tools/ci/Verify-Candidate.py`.
 
 In `build-and-lint`, `tools/Build-Product.ps1 -SkipCroksorTests` builds the
 release `nsp_croksor.dll` (`--release --features aoip-output`) and executes the

@@ -19,12 +19,15 @@ Do not strip trailing whitespace or rewrite line endings in `.patch` files.
 
 ## Pre-commit Setup
 
-Install the pinned hooks once per clone (Python 3.12+):
+Install the hash-verified CI Python toolsets once per clone (Python 3.12):
 
 ```bash
-python -m pip install ruff==0.17.6 pre-commit==4.7.0 jsonschema==4.26.0
+python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lint.txt
+python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt
 pre-commit install
 ```
+
+(`pre-commit` automatically runs pinned `ruff` 0.17.6 via `.pre-commit-config.yaml`.)
 
 Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, JavaScript
 syntax via `js-syntax-check`, and source manifest verification):
@@ -75,9 +78,28 @@ python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
 python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
 (cd modules/visualization-frontend && NPM_CONFIG_UPDATE_NOTIFIER=false npm run test:offline)
 node --test modules/browser-identity/atomic-file.test.mjs
-python -m pip install numpy==2.5.4
+python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt
 PYTHONPATH=modules/lsac-capture python -m unittest discover -s modules/lsac-capture/tests -p 'test_*.py' -v
 ```
+
+### Refreshing Hash-Locked CI Requirements
+
+All CI `pip install` steps install wheels from committed hash-locked files under
+`tools/ci/` (`requirements-lint.txt`, `requirements-lsac-tests.txt`, and
+`requirements-windows-schema.txt`), enforced by
+`tools/ci/test_workflow_pip_hashes.py`. When upgrading a pinned Python tool
+version (keep `requirements-lsac-tests.txt` aligned with
+`modules/lsac-capture/upstreams.lock.json`):
+
+```bash
+printf 'pre-commit==4.7.0\n' | uv pip compile --universal --python-version 3.12 --generate-hashes --no-header --no-annotate - -o tools/ci/requirements-lint.txt
+printf 'numpy==2.5.4\n' | uv pip compile --universal --python-version 3.12 --generate-hashes --no-header --no-annotate - -o tools/ci/requirements-lsac-tests.txt
+printf 'jsonschema==4.26.0\n' | uv pip compile --universal --python-version 3.12 --generate-hashes --no-header --no-annotate - -o tools/ci/requirements-windows-schema.txt
+```
+
+Restore the file header comment, update `docs/core-source-manifest.json`, and
+verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
+`python tools/ci/Verify-Candidate.py`.
 
 ## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`, `.github/workflows/windows-release.yml`)
 
@@ -135,7 +157,8 @@ protection:
    shards with shard-scoped incremental caches and run/attempt-scoped log
    artifacts (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
    - `core`: `-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform` (downloads
-     built runtime outputs and installs cached `jsonschema==4.26.0`)
+     built runtime outputs and installs cached, hash-locked `jsonschema==4.26.0`
+     via `tools/ci/requirements-windows-schema.txt`)
    - `rust-offline`: `-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
    - `native-cpp`: `-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`
 3. **`source-and-contracts` (`ubuntu-latest`, `if: always()`)**: aggregates
