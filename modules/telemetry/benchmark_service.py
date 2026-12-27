@@ -136,7 +136,7 @@ def main():
                 raise RuntimeError(response)
             body = json.dumps(
                 dict(
-                    schemaVersion="0.2.0",
+                    schemaVersion="0.3.0",
                     messageType="subscribe",
                     routeId="native-route",
                     mode="both",

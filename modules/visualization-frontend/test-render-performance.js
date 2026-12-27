@@ -1,95 +1,16 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
 import {listenerFaces} from './assets/toilet-wire.js';
+import {readFileSync} from 'node:fs';
 import {createViewProjector,projectViewPoint} from './view-camera.js';
 import {ProjectedField} from './field-surface.js';
-import {getLanguage,setLanguage} from './i18n.js';
 import {emitGrid,gridHeightAt} from './ground-grid.js';
 import {rotation} from './navigation.js';
 import {spectrumColor} from './stage-overlay.js';
 import {MeterBank} from './meters.js';
+import {MockElement,runAppHarness} from './test-app-harness.js';
 
-const schemaJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/schema.json',import.meta.url),'utf8'));
-const silenceJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/silence.json',import.meta.url),'utf8'));
 const layout714Json=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/layout.json',import.meta.url),'utf8'));
-
-class MockClassList {
-  constructor(){this.set=new Set();}
-  add(...names){for(const n of names)this.set.add(n);}
-  remove(...names){for(const n of names)this.set.delete(n);}
-  toggle(name,force){
-    if(force===undefined){
-      if(this.set.has(name)){this.set.delete(name);return false;}
-      this.set.add(name);return true;
-    }
-    if(force)this.set.add(name);else this.set.delete(name);
-    return Boolean(force);
-  }
-  contains(name){return this.set.has(name);}
-}
-
-class MockElement {
-  constructor(tag='div',id=''){
-    this.tagName=tag.toUpperCase();
-    this.id=id;
-    this.className='';
-    this.classList=new MockClassList();
-    this.dataset={};
-    this.style={};
-    this.attrs={};
-    this.children=[];
-    this.listeners={};
-    this.textContent='';
-    this.title='';
-    this.value='';
-    this.hidden=false;
-    this.checked=false;
-    this.open=false;
-    this.clientWidth=800;
-    this.clientHeight=600;
-    this.width=800;
-    this.height=600;
-    this._gl=null;
-  }
-  append(...nodes){for(const n of nodes)this.children.push(n);}
-  replaceChildren(...nodes){this.children=[...nodes];}
-  setAttribute(k,v){this.attrs[k]=String(v);}
-  getAttribute(k){return this.attrs[k]??null;}
-  addEventListener(type,fn){(this.listeners[type]??=[]).push(fn);}
-  dispatch(type,event={}){
-    const ev={target:this,preventDefault(){},...event};
-    const handler=this[`on${type}`];
-    if(typeof handler==='function')handler(ev);
-    for(const fn of this.listeners[type]??[])fn(ev);
-  }
-  click(){this.dispatch('click');}
-  getBoundingClientRect(){return {left:0,top:0,width:this.clientWidth,height:this.clientHeight};}
-  setPointerCapture(){}
-  getContext(type){return type==='webgl2'?this._gl:null;}
-  querySelector(selector){
-    if(selector.startsWith('.')){
-      const cls=selector.slice(1);
-      const find=node=>{
-        for(const child of node.children??[]){
-          if(typeof child==='object'&&child){
-            const classes=(child.className||'').split(/\s+/).filter(Boolean);
-            if(classes.includes(cls)||child.classList?.contains(cls))return child;
-            const nested=find(child);
-            if(nested)return nested;
-          }
-        }
-        return null;
-      };
-      const found=find(this);
-      if(found)return found;
-    }
-    if(selector==='.meter-fill')return this._meterFill??(this._meterFill=new MockElement('div'));
-    if(selector==='.value')return this._valueNode??(this._valueNode=new MockElement('div'));
-    return null;
-  }
-  querySelectorAll(){return [];}
-}
 
 function createMockWebGL2(){
   const draws=[];
@@ -185,157 +106,69 @@ function trackPropertyWrites(obj,prop,counterMap,label){
   });
 }
 
-async function flushMicrotasks(turns=10){
-  for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));
-}
-
 async function runHarness({search='',hash='',webgl=true}={}){
-  const previousLanguage=getLanguage();
-  setLanguage('en');
-  const elements=new Map();
-  const getEl=id=>{
-    if(!elements.has(id))elements.set(id,new MockElement('div',id));
-    return elements.get(id);
-  };
   const gl=createMockWebGL2();
-  const sceneEl=getEl('scene');
-  sceneEl._gl=gl;
   const overlay=createAnnotationCanvas();
   const projection=createAnnotationCanvas();
-  if(!webgl){
-    sceneEl.getContext=projection.getContext;
-    sceneEl.getContext('2d').canvas=sceneEl;
-  }
-  getEl('fallback').hidden=true;
-  sceneEl.after=node=>assert.equal(node,overlay,'overlay shares the scene panel');
-  getEl('endpoint').value='ws://127.0.0.1:8866/v1/telemetry';
-  getEl('connection').hidden=true;
-  getEl('navigationControls').hidden=true;
-  getEl('loadReplay').hidden=true;
-  getEl('replayBar').hidden=true;
-  getEl('signalPath').hidden=true;
-  getEl('signalPathDiagnostics').open=false;
-
-  const sourceTag=new MockElement('div');
-  const liveDot=new MockElement('span');
-  const scenePanel=new MockElement('div');
-  const modeButtons=['navigation','spectrum'].map(mode=>{const b=new MockElement('button');b.dataset.mode=mode;return b;});
-  const viewButtons=['oblique','front','top','left'].map(v=>{const b=new MockElement('button');b.dataset.view=v;return b;});
-  const windowButtons=[0,600,3600].map(w=>{const b=new MockElement('button');b.dataset.window=String(w);return b;});
-
-  const storage=new Map();
   let rafCallback=null;
   let fakeNow=1000;
   const perfNowOrig=performance.now.bind(performance);
-  const prior={
-    document:globalThis.document,
-    window:globalThis.window,
-    location:globalThis.location,
-    localStorage:globalThis.localStorage,
-    matchMedia:globalThis.matchMedia,
-    requestAnimationFrame:globalThis.requestAnimationFrame,
-    devicePixelRatio:globalThis.devicePixelRatio,
-    WebSocket:globalThis.WebSocket,
-    fetch:globalThis.fetch,
-    setTimeout:globalThis.setTimeout,
-    clearTimeout:globalThis.clearTimeout,
-    setInterval:globalThis.setInterval,
-    clearInterval:globalThis.clearInterval,
-    Element:globalThis.Element,
-  };
-
-  let nextTimerId=1;
-  globalThis.setTimeout=()=>nextTimerId++;
-  globalThis.clearTimeout=()=>{};
-  globalThis.setInterval=()=>nextTimerId++;
-  globalThis.clearInterval=()=>{};
-  performance.now=()=>fakeNow;
-  globalThis.devicePixelRatio=1;
-  globalThis.Element=MockElement;
-  globalThis.location={search,hash};
-  globalThis.localStorage={
-    getItem:k=>storage.has(k)?storage.get(k):null,
-    setItem:(k,v)=>storage.set(k,String(v)),
-  };
-  globalThis.matchMedia=()=>({matches:false});
-  globalThis.requestAnimationFrame=cb=>{rafCallback=cb;return 1;};
-  globalThis.window={addEventListener(){}};
-  globalThis.WebSocket=class {
-    static OPEN=1;
-    constructor(){this.readyState=0;}
-    close(){this.readyState=3;}
-  };
-  globalThis.fetch=async url=>{
-    const s=String(url);
-    if(s.endsWith('schema.json'))return {ok:true,status:200,json:async()=>structuredClone(schemaJson)};
-    if(s.endsWith('fixtures/silence.json'))return {ok:true,status:200,json:async()=>structuredClone(silenceJson)};
-    if(s.endsWith('fixtures/layout.json'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
-    return {ok:false,status:404,json:async()=>({})};
-  };
-  globalThis.document={
-    hidden:false,
-    fullscreenElement:null,
-    documentElement:{lang:'en',dataset:{}},
-    getElementById:getEl,
-    createElement:tag=>tag==='canvas'?overlay:new MockElement(tag),
-    createTextNode:text=>({nodeValue:String(text)}),
-    addEventListener(){},
-    querySelector(selector){
-      if(selector==='.source-tag')return sourceTag;
-      if(selector==='.live-dot')return liveDot;
-      if(selector==='.scene-panel')return scenePanel;
-      const m=selector.match(/^\[data-channel="([^"]+)"\]$/);
-      if(m)return getEl('channels').children.find(ch=>ch?.dataset?.channel===m[1])??getEl(`channel:${m[1]}`);
-      return null;
-    },
-    querySelectorAll(selector){
-      if(selector==='[data-mode]')return modeButtons;
-      if(selector==='[data-view]')return viewButtons;
-      if(selector==='[data-window]')return windowButtons;
-      return [];
-    },
-  };
-
-  // Track prepareListenerOccluders calls via iteration of listenerFaces.
   let occlusionCalls=0;
   const origFacesIterator=listenerFaces[Symbol.iterator];
-  Object.defineProperty(listenerFaces,Symbol.iterator,{
-    configurable:true,
-    value(){
-      occlusionCalls++;
-      return origFacesIterator.call(listenerFaces);
+  const domWrites={};
+  let sceneEl=null;
+
+  const session=await runAppHarness({
+    search,
+    hash,
+    locale:'en',
+    requestAnimationFrame:cb=>{rafCallback=cb;return 1;},
+    flushTurns:20,
+    beforeImport({getEl}){
+      sceneEl=getEl('scene');
+      sceneEl._gl=gl;
+      if(!webgl){
+        sceneEl.getContext=projection.getContext;
+        sceneEl.getContext('2d').canvas=sceneEl;
+      }
+      getEl('fallback').hidden=true;
+      sceneEl.after=node=>assert.equal(node,overlay,'overlay shares the scene panel');
+      globalThis.document.createElement=tag=>tag==='canvas'?overlay:new MockElement(tag);
+      performance.now=()=>fakeNow;
+
+      // Track prepareListenerOccluders calls via iteration of listenerFaces.
+      Object.defineProperty(listenerFaces,Symbol.iterator,{
+        configurable:true,
+        value(){
+          occlusionCalls++;
+          return origFacesIterator.call(listenerFaces);
+        },
+      });
+
+      // Track DOM property writes and dataset writes on navigation elements.
+      const headingStatus=getEl('headingStatus');
+      const flowStatus=getEl('flowStatus');
+      const energyStatus=getEl('energyStatus');
+      const patternStatus=getEl('patternStatus');
+      const headingNote=getEl('headingNote');
+      trackPropertyWrites(headingStatus,'textContent',domWrites,'headingStatus.textContent');
+      trackPropertyWrites(flowStatus,'textContent',domWrites,'flowStatus.textContent');
+      trackPropertyWrites(energyStatus,'textContent',domWrites,'energyStatus.textContent');
+      trackPropertyWrites(energyStatus,'title',domWrites,'energyStatus.title');
+      trackPropertyWrites(patternStatus,'hidden',domWrites,'patternStatus.hidden');
+      trackPropertyWrites(patternStatus,'textContent',domWrites,'patternStatus.textContent');
+      trackPropertyWrites(headingNote,'textContent',domWrites,'headingNote.textContent');
+      trackPropertyWrites(headingStatus.dataset,'relocations',domWrites,'headingStatus.dataset.relocations');
+      trackPropertyWrites(headingStatus.dataset,'estimate',domWrites,'headingStatus.dataset.estimate');
+      trackPropertyWrites(flowStatus.dataset,'flow',domWrites,'flowStatus.dataset.flow');
+      trackPropertyWrites(patternStatus.dataset,'pattern',domWrites,'patternStatus.dataset.pattern');
+    },
+    afterCleanup(){
+      delete listenerFaces[Symbol.iterator];
+      performance.now=perfNowOrig;
     },
   });
 
-  // Track DOM property writes and dataset writes on navigation elements.
-  const domWrites={};
-  const headingStatus=getEl('headingStatus');
-  const flowStatus=getEl('flowStatus');
-  const energyStatus=getEl('energyStatus');
-  const patternStatus=getEl('patternStatus');
-  const headingNote=getEl('headingNote');
-  trackPropertyWrites(headingStatus,'textContent',domWrites,'headingStatus.textContent');
-  trackPropertyWrites(flowStatus,'textContent',domWrites,'flowStatus.textContent');
-  trackPropertyWrites(energyStatus,'textContent',domWrites,'energyStatus.textContent');
-  trackPropertyWrites(energyStatus,'title',domWrites,'energyStatus.title');
-  trackPropertyWrites(patternStatus,'hidden',domWrites,'patternStatus.hidden');
-  trackPropertyWrites(patternStatus,'textContent',domWrites,'patternStatus.textContent');
-  trackPropertyWrites(headingNote,'textContent',domWrites,'headingNote.textContent');
-  trackPropertyWrites(headingStatus.dataset,'relocations',domWrites,'headingStatus.dataset.relocations');
-  trackPropertyWrites(headingStatus.dataset,'estimate',domWrites,'headingStatus.dataset.estimate');
-  trackPropertyWrites(flowStatus.dataset,'flow',domWrites,'flowStatus.dataset.flow');
-  trackPropertyWrites(patternStatus.dataset,'pattern',domWrites,'patternStatus.dataset.pattern');
-
-  const cleanup=()=>{
-    delete listenerFaces[Symbol.iterator];
-    performance.now=perfNowOrig;
-    for(const [k,v] of Object.entries(prior))globalThis[k]=v;
-    setLanguage(previousLanguage);
-  };
-
-  const token=`perf-${Date.now()}-${Math.random()}`;
-  await import(`./app.js?${token}`);
-  await flushMicrotasks(20);
   assert.equal(typeof rafCallback,'function','app.js registers animation loop');
 
   const tick=nowMs=>{
@@ -346,10 +179,20 @@ async function runHarness({search='',hash='',webgl=true}={}){
   const totalDomWrites=()=>Object.values(domWrites).reduce((a,b)=>a+b,0);
 
   return {
-    getEl,sceneEl,gl,viewButtons,modeButtons,overlay,projection,domWrites,
+    getEl:session.getEl,
+    sceneEl,
+    gl,
+    viewButtons:session.viewButtons,
+    modeButtons:session.modeButtons,
+    overlay,
+    projection,
+    domWrites,
     getOcclusionCalls:()=>occlusionCalls,
     resetOcclusionCalls:()=>{occlusionCalls=0;},
-    resetDomWrites,totalDomWrites,tick,cleanup,
+    resetDomWrites,
+    totalDomWrites,
+    tick,
+    cleanup:session.cleanup,
   };
 }
 

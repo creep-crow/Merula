@@ -113,6 +113,204 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(set(hp), {"DolbyAtmosForHeadphones", "DTSHeadphoneX"})
         self.assertFalse(mask_for(hp) & mask_for(GROUPS["speakers"]))
 
+    def test_prepare_batches_query_and_select_into_single_powershell_call(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        import pipeline
+        from model import FORMATS
+
+        endpoint = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}"
+        ps_calls = []
+
+        def fake_ps(script, *args, timeout=15):
+            ps_calls.append((Path(script).name, args))
+            return json.dumps(
+                {
+                    "format": "WindowsSonic",
+                    "supported": True,
+                    "before": "",
+                    "result": "Succeeded",
+                    "active": "{" + FORMATS["WindowsSonic"].upper() + "}",
+                    "selected": "{" + FORMATS["WindowsSonic"].upper() + "}",
+                }
+            )
+
+        with (
+            patch.object(pipeline, "default_endpoint", return_value=endpoint),
+            patch.object(pipeline, "ps", side_effect=fake_ps),
+            patch("manager.status", return_value={"live": False}),
+        ):
+            result = pipeline.prepare(endpoint, "WindowsSonic", False, [])
+
+        self.assertTrue(result["prepared"])
+        self.assertEqual(len(ps_calls), 1)
+        self.assertEqual(ps_calls[0][0], "Spatial-Format.ps1")
+        self.assertEqual(ps_calls[0][1][0:2], ("-Action", "prepare"))
+        self.assertNotIn("-AllowHookBypass", ps_calls[0][1])
+
+    def test_prepare_rejects_unsupported_format_without_live_hook_in_single_call(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        import pipeline
+
+        endpoint = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}"
+        ps_calls = []
+
+        def fake_ps(script, *args, timeout=15):
+            ps_calls.append((Path(script).name, args))
+            return json.dumps(
+                {
+                    "format": "DolbyAtmosForHomeTheater",
+                    "supported": False,
+                    "before": "",
+                    "active": "",
+                    "selected": "",
+                    "rejected": True,
+                }
+            )
+
+        with (
+            patch.object(pipeline, "default_endpoint", return_value=endpoint),
+            patch.object(pipeline, "ps", side_effect=fake_ps),
+            patch("manager.status", return_value={"live": False}),
+        ):
+            with self.assertRaisesRegex(
+                ValueError,
+                "Unsupported format without a live matching enumeration hook",
+            ):
+                pipeline.prepare(endpoint, "DolbyAtmosForHomeTheater", False, [])
+
+        self.assertEqual(len(ps_calls), 1)
+        self.assertEqual(ps_calls[0][0], "Spatial-Format.ps1")
+        self.assertNotIn("-AllowHookBypass", ps_calls[0][1])
+
+    def test_prepare_allows_hook_bypass_only_when_live_hook_matches(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        import pipeline
+        from model import FORMATS
+
+        endpoint = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}"
+        ps_calls = []
+
+        def fake_ps(script, *args, timeout=15):
+            ps_calls.append((Path(script).name, args))
+            return json.dumps(
+                {
+                    "format": "DolbyAtmosForHeadphones",
+                    "supported": False,
+                    "before": "",
+                    "result": "Succeeded",
+                    "active": "{" + FORMATS["DolbyAtmosForHeadphones"] + "}",
+                    "selected": "{" + FORMATS["DolbyAtmosForHeadphones"] + "}",
+                }
+            )
+
+        live_state = {
+            "live": True,
+            "endpoint": endpoint.upper(),
+            "formats": ["DolbyAtmosForHeadphones"],
+        }
+        with (
+            patch.object(pipeline, "default_endpoint", return_value=endpoint),
+            patch.object(pipeline, "ps", side_effect=fake_ps),
+            patch("manager.status", return_value=live_state),
+        ):
+            result = pipeline.prepare(endpoint, "DolbyAtmosForHeadphones", False, [])
+
+        self.assertTrue(result["prepared"])
+        self.assertEqual(len(ps_calls), 1)
+        self.assertIn("-AllowHookBypass", ps_calls[0][1])
+
+    def test_prepare_verifies_default_endpoint_before_spawning_powershell(self):
+        from unittest.mock import patch
+        import pipeline
+
+        ps_calls = []
+        with (
+            patch.object(
+                pipeline,
+                "default_endpoint",
+                return_value="{0.0.0.00000000}.{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}",
+            ),
+            patch.object(
+                pipeline, "ps", side_effect=lambda *a, **kw: ps_calls.append(a)
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "Preferred endpoint changed"):
+                pipeline.prepare(
+                    "{0.0.0.00000000}.{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}",
+                    "WindowsSonic",
+                    False,
+                    [],
+                )
+        self.assertEqual(ps_calls, [])
+
+    def test_inspect_batches_all_format_queries_into_single_powershell_call(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        import pipeline
+
+        endpoint = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}"
+        ps_calls = []
+
+        def fake_ps(script, *args, timeout=15):
+            ps_calls.append((Path(script).name, args))
+            return json.dumps(
+                {
+                    "endpoint": endpoint,
+                    "supported": {
+                        "WindowsSonic": True,
+                        "DTSXForHomeTheater": False,
+                        "DolbyAtmosForHomeTheater": False,
+                    },
+                    "active": "",
+                    "selected": "",
+                }
+            )
+
+        fake_probe = json.dumps(
+            {"endpoints": [{"id": endpoint, "name": "NVIDIA High Definition Audio"}]}
+        )
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(pipeline, "run", return_value=fake_probe),
+            patch.object(pipeline, "ps", side_effect=fake_ps),
+            patch(
+                "edid_probe.display_snapshot",
+                return_value=[{"id": "mon1", "active_in_desktop": True}],
+            ),
+        ):
+            result = pipeline.inspect_endpoint(endpoint)
+
+        self.assertEqual(len(ps_calls), 1)
+        self.assertEqual(ps_calls[0][0], "Spatial-Format.ps1")
+        self.assertEqual(
+            ps_calls[0][1],
+            (
+                "-Action",
+                "query-batch",
+                "-Endpoint",
+                endpoint,
+                "-Formats",
+                "WindowsSonic,DTSXForHomeTheater,DolbyAtmosForHomeTheater",
+            ),
+        )
+        self.assertTrue(result["gpuOutput"])
+        self.assertTrue(result["recommendEdidInitialization"])
+        self.assertEqual(
+            result["nativeSupport"],
+            {
+                "WindowsSonic": True,
+                "DTSXForHomeTheater": False,
+                "DolbyAtmosForHomeTheater": False,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Exercise the production Block and native source without loading a renderer,
 //! ASIO DLL, network device, Python callback or foreign pool implementation.
+#![allow(dead_code)]
 #[path = "../src/dsp/convolution.rs"]
 mod convolution;
 #[path = "../src/dsp/limiter_control.rs"]
