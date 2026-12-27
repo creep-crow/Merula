@@ -2,14 +2,33 @@
 const std = @import("std");
 const u = @import("common.zig");
 const n = @import("native.zig");
+const binaural = @import("binaural.zig");
+const output_processing = @import("output_processing.zig");
 const routing = @import("routing.zig");
 const primary_election = @import("primary_election.zig");
 const playback = @import("output_playback.zig");
 const asio = @import("asio_control.zig");
 const teardown = @import("host_teardown.zig");
+const PcmSession = @import("pcm_capture.zig").Session;
 const SocketIO = @import("socket_io.zig").SocketIO;
 const a = u.a;
 const c = u.c;
+
+// Common non-LFE reference in 48 kHz scene frames. Intentional room
+// predelay and output limiter lookahead are separate from renderer latency.
+fn rendererDelayFrames(headphones: bool, lira: bool) u32 {
+    return if (headphones) 48 else if (lira) 512 else 0;
+}
+
+test "binaural centre latency is separate from the output limiter" {
+    try std.testing.expectEqual(@as(u32, 48), rendererDelayFrames(true, false));
+    try std.testing.expectEqual(@as(u32, 512), rendererDelayFrames(false, true));
+    try std.testing.expectEqual(@as(u32, 0), rendererDelayFrames(false, false));
+}
+
+fn pcmRecordingName(headphones: bool) []const u8 {
+    return if (headphones) "binaural-stereo.f32" else "roar-714.f32";
+}
 
 fn tickMs() u64 {
     return c.GetTickCount64();
@@ -142,7 +161,10 @@ const Bridge = struct {
     renderer_layout: []const u8,
     device_layout: []const u8,
     lsac_enabled: bool,
-    binaural_enabled: bool = false,
+    startup_binaural: ?binaural.Settings = null,
+    output_backend: ?[]const u8 = null,
+    asio_dsp: ?*output_processing.Config = null,
+    dspStatusPending: bool = false,
     audioSelected: ?usize = null,
     routeRevision: u64 = 0,
     routeError: ?[]const u8 = null,
@@ -153,8 +175,8 @@ const Bridge = struct {
     dspLabels: [16][]const u8 = [_][]const u8{""} ** 16,
     dspRevision: u64 = 0,
     dspAppliedRevision: u64 = 0,
-    dspAppliedConfigRevisionBuf: [64]u8 = undefined,
-    dspAppliedConfigRevisionLen: usize = 0,
+    dspRequestedConfigRevision: ?[64]u8 = null,
+    dspAppliedConfigRevision: ?[64]u8 = null,
     dspError: ?[]const u8 = null,
     dspBypassed: bool = false,
     testSignalRevision: u64 = 0,
@@ -240,76 +262,15 @@ const Bridge = struct {
                         if (request) |parsed| {
                             if (u.number(u.field(parsed.value, "revision"))) |revision| {
                                 if (revision > self.dspRevision) {
-                                    const config_rev: ?[]const u8 = u.string(u.field(parsed.value, "configRevision")) catch null;
-                                    var apply_err: ?anyerror = null;
-                                    var next_bypass: ?bool = null;
-                                    if (@import("desktop_playback.zig").applyLiveDspReload(
-                                        self.dspPipelines[0..self.dspPipelineCount],
-                                        parsed.value,
-                                        self.dspLabels[0..self.dspChannels],
-                                        self.dspChannels,
-                                        self.dspConvolutionSupported,
-                                    )) |_| {
-                                        const proc = u.field(parsed.value, "processing");
-                                        if (proc == .object) {
-                                            next_bypass = u.yes(u.field(proc, "bypass"));
-                                        }
-                                    } else |err| {
-                                        apply_err = err;
-                                    }
-                                    if (apply_err == null and self.binaural_enabled and u.field(parsed.value, "binaural") == .object) {
-                                        const holder = std.json.parseFromValue(@import("binaural.zig").Settings, a, u.field(parsed.value, "binaural"), .{}) catch null;
-                                        if (holder) |settings| {
-                                            defer settings.deinit();
-                                            for (self.dspPipelines[0..self.dspPipelineCount]) |pipeline| {
-                                                pipeline.?.updateBinauralConfig(settings.value) catch |err| {
-                                                    apply_err = err;
-                                                };
-                                            }
-                                        } else apply_err = error.InvalidBinauralConfig;
-                                    }
-                                    self.dspRevision = revision;
-                                    self.dspError = if (apply_err) |err| @errorName(err) else null;
-                                    if (apply_err == null) {
-                                        self.dspAppliedRevision = revision;
-                                        if (next_bypass) |bypassed| {
-                                            self.dspBypassed = bypassed;
-                                            if (bypassed and self.testSignalActive) {
-                                                const stop_cfg = @import("output_processing.zig").TestSignalConfig{ .active = 0 };
-                                                for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
-                                                    if (maybe_pipeline) |pipeline| {
-                                                        pipeline.setTestSignal(stop_cfg) catch {};
-                                                    }
-                                                }
-                                                self.testSignalActive = false;
-                                                self.testSignalExpiresAtMs = 0;
-                                                self.testSignalError = null;
-                                                self.writeTestSignalStatus(now);
-                                            }
-                                        }
-                                        if (config_rev) |rev| {
-                                            if (rev.len <= self.dspAppliedConfigRevisionBuf.len) {
-                                                @memcpy(self.dspAppliedConfigRevisionBuf[0..rev.len], rev);
-                                                self.dspAppliedConfigRevisionLen = rev.len;
-                                            }
-                                        }
-                                    }
-                                    const status_path = try u.join(&.{ self.out, "dsp-reload-status.json" });
-                                    defer a.free(status_path);
-                                    const applied_cfg_rev: ?[]const u8 = if (self.dspAppliedConfigRevisionLen > 0) self.dspAppliedConfigRevisionBuf[0..self.dspAppliedConfigRevisionLen] else null;
-                                    u.writeJson(status_path, .{
-                                        .revision = self.dspRevision,
-                                        .configRevision = config_rev,
-                                        .applied = apply_err == null,
-                                        .@"error" = self.dspError,
-                                        .appliedRevision = if (self.dspAppliedRevision > 0) @as(?u64, self.dspAppliedRevision) else null,
-                                        .appliedConfigRevision = applied_cfg_rev,
-                                    }) catch {};
+                                    self.applyDspReload(parsed.value, revision, now);
                                     nextReport = 0;
                                 }
                             } else |_| {}
                         }
                     }
+                    // Retry a failed atomic status write from the captured request.
+                    // A retry must never reapply the configuration.
+                    if (self.dspStatusPending) self.writeDspStatus() catch {};
                 }
                 {
                     const test_path = try u.join(&.{ self.out, "test-signal-request.json" });
@@ -400,6 +361,73 @@ const Bridge = struct {
             c.Sleep(5);
         }
     }
+    fn prepareAndCommit(self: *Bridge, request: u.Value) !output_processing.Config {
+        self.dspRequestedConfigRevision = null;
+        const revision = u.field(request, "configRevision");
+        if (revision != .null) {
+            if (revision != .string or revision.string.len != 64) return error.InvalidConfigurationRevision;
+            for (revision.string) |ch| if (!std.ascii.isHex(ch)) return error.InvalidConfigurationRevision;
+            self.dspRequestedConfigRevision = revision.string[0..64].*;
+        }
+        return @import("desktop_playback.zig").applyLiveOutputReload(
+            self.dspPipelines[0..self.dspPipelineCount],
+            request,
+            self.dspLabels[0..self.dspChannels],
+            self.dspChannels,
+            self.dspConvolutionSupported,
+            self.startup_binaural,
+        );
+    }
+    fn applyDspReload(self: *Bridge, request: u.Value, revision: u64, now: u64) void {
+        self.dspRevision = revision;
+        self.dspStatusPending = true;
+        const applied = self.prepareAndCommit(request) catch |err| {
+            self.dspError = @errorName(err);
+            return;
+        };
+        self.dspError = null;
+        self.dspAppliedRevision = revision;
+        self.dspAppliedConfigRevision = self.dspRequestedConfigRevision;
+        if (self.asio_dsp) |processing| {
+            const previous_ir = processing.conv_enabled;
+            processing.* = applied;
+            if (u.yes(u.field(u.field(request, "processing"), "preserveConvolution"))) processing.conv_enabled = previous_ir;
+        }
+        self.dspBypassed = applied.bypass;
+        if (applied.bypass and self.testSignalActive) {
+            const stop_cfg = output_processing.TestSignalConfig{ .active = 0 };
+            for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+                if (maybe_pipeline) |pipeline| pipeline.setTestSignal(stop_cfg) catch {};
+            }
+            self.testSignalActive = false;
+            self.testSignalExpiresAtMs = 0;
+            self.testSignalError = null;
+            self.writeTestSignalStatus(now);
+        }
+    }
+    fn appliedConfigRevision(self: *const Bridge) ?[]const u8 {
+        return if (self.dspAppliedConfigRevision) |*revision| revision else null;
+    }
+    fn writeDspStatus(self: *Bridge) !void {
+        const path = try u.join(&.{ self.out, "dsp-reload-status.json" });
+        defer a.free(path);
+        try u.writeJson(path, .{
+            .revision = self.dspRevision,
+            .configRevision = if (self.dspRequestedConfigRevision) |*revision| @as(?[]const u8, revision) else null,
+            .applied = self.dspError == null,
+            .@"error" = self.dspError,
+            .appliedRevision = if (self.dspAppliedRevision > 0) @as(?u64, self.dspAppliedRevision) else null,
+            .appliedConfigRevision = self.appliedConfigRevision(),
+        });
+        self.dspStatusPending = false;
+    }
+    fn currentBinauralMetrics(self: *Bridge) ?binaural.Metrics {
+        if (self.startup_binaural == null) return null;
+        for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
+            if (maybe_pipeline) |pipeline| return pipeline.binauralMetrics() catch null;
+        }
+        return null;
+    }
     fn report(self: *Bridge, now: u64) !void {
         const Row = struct { pipeline: usize, outputBytes: ?u64, ageSeconds: ?f64, progressUpdates: u64, @"error": ?[]const u8 };
         var rows: [4]Row = undefined;
@@ -412,8 +440,7 @@ const Bridge = struct {
         var receiver_buffer: [2048]u8 = undefined;
         var receiver_status = self.receiver.routeStatus(&receiver_buffer) catch null;
         defer if (receiver_status) |*parsed| parsed.deinit();
-        const applied_cfg_rev: ?[]const u8 = if (self.dspAppliedConfigRevisionLen > 0) self.dspAppliedConfigRevisionBuf[0..self.dspAppliedConfigRevisionLen] else null;
-        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = applied_cfg_rev, .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .binauralMetrics = if (self.binaural_enabled and self.dspPipelineCount > 0) self.dspPipelines[0].?.binauralMetrics() catch null else null, .adapter = if (self.binaural_enabled) "Binaural" else if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
+        try u.writeJson(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralMetrics = self.currentBinauralMetrics(), .adapter = if (self.startup_binaural != null) "Binaural" else if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
     }
     fn jsonFloat(v: u.Value) !f64 {
         return switch (v) {
@@ -541,6 +568,42 @@ fn publishReady(out: []const u8, event: c.HANDLE) !void {
     try u.write(path, "ready");
 }
 
+fn finishBoundAsio(pipeline: anytype, session: anytype, can_retry: bool) bool {
+    if (!teardown.ensurePipelineFinished(
+        pipeline,
+        can_retry,
+        teardown.default_finish_timeout_ms,
+        teardown.default_finish_poll_ms,
+        tickMs,
+        sleepMs,
+    )) {
+        std.debug.print("host teardown fault: asio pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
+        return false;
+    }
+    session.finish();
+    return true;
+}
+
+/// Own the session through startup. A bound pipeline can call publishPool
+/// during finish even if the first input block never arrived.
+fn bindAsioSession(pipeline: anytype, session: anytype, processing: ?@import("desktop_playback.zig").OutputProcessing, labels: []const []const u8) !void {
+    errdefer if (finishBoundAsio(pipeline, session, true)) session.destroy();
+    try pipeline.bindOutput(session.stream);
+    if (processing) |op| if (op.convolution) |conv| {
+        if (conv.enabled and conv.hasAnyFile()) _ = try pipeline.setOutputConvolution(conv, labels);
+    };
+}
+
+/// A fixed WASAPI PCM route lends its own pipeline to the bridge for DSP,
+/// test signals and metrics. Retire that borrower before native finish.
+fn stopBridgeAndPcm(bridge: anytype, thread: *?std.Thread, pcm: anytype) void {
+    const worker = thread.* orelse return;
+    bridge.stop.store(true, .release);
+    worker.join();
+    thread.* = null;
+    if (pcm.*) |*session| session.stopAndFinish();
+}
+
 pub fn run(args: []const []const u8, root: []const u8) !void {
     const out = u.option(args, "--out") orelse return error.OutputRequired;
     const pid = try std.fmt.parseInt(u32, u.option(args, "--pid") orelse return error.PidRequired, 10);
@@ -576,6 +639,8 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const output_layout = if (desktop) |settings| (try settings.value.preset()).id else u.option(args, "--output-layout") orelse "7.1.4";
     const preset = @import("layout_presets.zig").get(output_layout) orelse return error.UnsupportedOutputLayout;
     const headphones = if (desktop) |settings| settings.value.binauralEnabled() else false;
+    const device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout;
+    const recording_name = pcmRecordingName(headphones);
     const stereo = [_][]const u8{ "L", "R" };
     const render_labels: []const []const u8 = if (headphones) &stereo else preset.labels;
     const output_channels = render_labels.len;
@@ -612,13 +677,13 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const first = try u.fmt("{s}/stream-0", .{out});
     defer a.free(first);
     try std.fs.cwd().makePath(first);
-    const firstPath = try u.join(&.{ first, "roar-714.f32" });
+    const firstPath = try u.join(&.{ first, recording_name });
     defer a.free(firstPath);
     const notebook_file = if (desktop) |settings| settings.value.filterFile() else null;
     const notebook_bass = if (desktop) |settings| settings.value.virtualBass() else null;
     pipelines[0] = if (headphones) try n.Pipeline.initBinaural(dll, firstPath, 64, desktop.?.value, recording.pcm) else if (unified) try n.Pipeline.initUnified(dll, firstPath, radius_scaled, radius_reference, desktop.?.value) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, firstPath, 128, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, firstPath, 64, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
     initialized_pipelines = 1;
-    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8866", u.option(args, "--origin") orelse "http://127.0.0.1:8865", if (desktop) |settings| settings.value.deviceLayout() else output_layout, out);
+    var telemetry = try Telemetry.start(root, u.option(args, "--python") orelse "python.exe", u.option(args, "--telemetry-port") orelse "8866", u.option(args, "--origin") orelse "http://127.0.0.1:8865", device_layout, out);
     defer telemetry.close();
     const infoPath = try u.join(&.{ out, "telemetry-service.json" });
     defer a.free(infoPath);
@@ -627,13 +692,13 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         const directory = try u.fmt("{s}/stream-{d}", .{ out, i });
         defer a.free(directory);
         try std.fs.cwd().makePath(directory);
-        const path = try u.join(&.{ directory, "roar-714.f32" });
+        const path = try u.join(&.{ directory, recording_name });
         defer a.free(path);
         pipelines[i] = if (headphones) try n.Pipeline.initBinaural(dll, path, 8, desktop.?.value, recording.pcm) else if (notebook_file) |file| try n.Pipeline.initNotebookLive(dll, path, 32, radius_scaled, radius_reference, file, recording.pcm, notebook_bass, lira_dll) else try n.Pipeline.initLive(dll, path, 8, radius_scaled, radius_reference, lira_dll, preset.code, recording.pcm);
         initialized_pipelines += 1;
     }
     const pcm_settings = if (desktop) |settings| settings.value.pcmCapture else null;
-    var pcm: ?@import("pcm_capture.zig").Session = null;
+    var pcm: ?PcmSession = null;
     if (pcm_settings) |settings| {
         if (settings.enabled) {
             if (@import("pcm_capture.zig").Session.init(settings, desktop.?.value, pid, out, radius_scaled, radius_reference, lira_dll, preset.code, if (unified) &pipelines[0] else null)) |session| {
@@ -659,8 +724,14 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const aoip_enabled = aoip_path != null or aoip_profile != null;
     const wasapi_profile = if (desktop) |settings| (if (std.mem.eql(u8, settings.value.outputBackend, "wasapi")) settings.value.wasapi else null) else null;
     var wasapi: ?@import("wasapi_control.zig").Session = null;
-    const wasapi_source: usize = if (desktop) |settings| @intCast(settings.value.sourceStream) else 0;
-    const wasapi_pipeline = if (pcm_settings != null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput) &pcm.?.pipeline.? else &pipelines[wasapi_source];
+    const wasapi_source: usize = if (wasapi_profile != null) @intCast(desktop.?.value.sourceStream) else 0;
+    if (wasapi_source >= pipelines.len) return error.InvalidWasapiStream;
+    const wasapi_pipeline = if (wasapi_profile != null and pcm_settings != null and pcm_settings.?.enabled and pcm_settings.?.routeToOutput) blk: {
+        if (pcm) |*session| {
+            if (session.pipeline) |*pipeline| break :blk pipeline;
+        }
+        return error.NoDspPipelineAvailable;
+    } else &pipelines[wasapi_source];
     const wasapi_report = try u.join(&.{ out, "wasapi-output.json" });
     defer a.free(wasapi_report);
     if (wasapi_profile) |settings| {
@@ -668,7 +739,6 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         for ([_][]const u8{ "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
             if (u.option(args, key) != null) return error.DuplicateOutputBackend;
         }
-        if (wasapi_source >= pipelines.len) return error.InvalidWasapiStream;
         wasapi = try @import("wasapi_control.zig").Session.init(settings.dllPath, settings.endpointId, desktop.?.value.drainTimeoutMs, settings.mode, settings.periodFrames);
         wasapi.?.bind(&wasapi_pipeline.lib, wasapi_pipeline.handle, desktop.?.value.processingConfig(), desktop.?.value.loudness()) catch |err| {
             wasapi.?.deinit();
@@ -697,17 +767,11 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             std.debug.print("host teardown fault: wasapi pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
         }
     };
-    defer if (pcm) |*session| session.stopAndFinish();
     var aoip_source: ?usize = null;
     var aoip_selected: ?usize = null;
     const aoip_automatic = if (desktop) |settings| std.mem.eql(u8, settings.value.sourcePolicy, "active") else false;
     var outputRoute: ?@import("output_route.zig").Route = null;
     defer if (outputRoute) |*route| route.deinit();
-    if (headphones and wasapi_profile != null) {
-        if (desktop.?.value.outputProcessing) |op| if (op.convolution) |conv| {
-            if (conv.enabled and conv.hasAnyFile()) _ = try wasapi_pipeline.setOutputConvolution(conv, render_labels);
-        };
-    }
     if (aoip_enabled) {
         if (aoip_path != null and aoip_profile != null) return error.DuplicateOutputBackend;
         for ([_][]const u8{ "--asio-driver", "--asio-dll", "--asio-stream", "--asio-channel-order" }) |key| {
@@ -759,50 +823,34 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (source >= pipelines.len) return error.InvalidAsioStream;
         audio_source = source;
         audio_config = config;
-        audio = try playback.Session.create(a, config);
-        pipelines[source].bindOutput(audio.?.stream) catch |err| {
-            audio.?.finish();
-            audio.?.destroy();
-            audio = null;
-            return err;
-        };
-        if (desktop) |settings| {
-            if (settings.value.outputProcessing) |op| {
-                if (op.convolution) |conv| {
-                    if (conv.enabled and conv.hasAnyFile()) {
-                        _ = pipelines[source].setOutputConvolution(conv, render_labels) catch |err| {
-                            audio.?.finish();
-                            audio.?.destroy();
-                            audio = null;
-                            return err;
-                        };
-                    }
-                }
-            }
-        }
+        const session = try playback.Session.create(a, config);
+        try bindAsioSession(&pipelines[source], session, if (desktop) |settings| settings.value.outputProcessing else null, render_labels);
+        audio = session;
     }
     defer if (audio) |session| {
         const can_retry = !capture_may_have_started or producer_stopped;
-        if (teardown.ensurePipelineFinished(
-            &pipelines[audio_source],
-            can_retry,
-            teardown.default_finish_timeout_ms,
-            teardown.default_finish_poll_ms,
-            tickMs,
-            sleepMs,
-        )) {
-            session.finish();
+        if (finishBoundAsio(&pipelines[audio_source], session, can_retry)) {
             const status = session.stream.snapshot();
             const path = u.join(&.{ out, "asio-output.json" }) catch null;
             if (path) |p| {
                 defer a.free(p);
-                u.writeJson(p, .{ .outputLayout = output_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = @as(u32, if (lira_dll != null) 512 else 0), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = audio_config.?.processing.bypass, .effectiveBypass = status.dsp_bypassed, .placement = "rust-output-pool", .master = audio_config.?.processing.master, .trim = audio_config.?.processing.trim[0..output_channels], .delayFrames = audio_config.?.processing.delay_frames[0..output_channels], .limiter = .{ .enabled = audio_config.?.processing.limiter, .ceiling = audio_config.?.processing.ceiling, .releaseMs = audio_config.?.processing.release_ms, .lookaheadFrames = audio_config.?.processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = status.calibration_max_frames, .lookaheadFrames = status.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
+                // The stream snapshot carries the startup DSP policy. Report
+                // the latest successfully committed configuration at teardown.
+                const processing = &audio_config.?.processing;
+                const timing = processing.timing();
+                u.writeJson(p, .{ .outputLayout = device_layout, .outputChannels = output_channels, .renderer = renderer, .rendererMode = selection.mode, .rendererDelayFrames = rendererDelayFrames(headphones, lira_dll != null), .state = @tagName(status.state), .receivedFrames = status.received_frames, .outputOrder = audio_order, .outputChannelLabels = audio_labels[0..output_channels], .sourceChannelIndices = audio_sources[0..output_channels], .physicalChannelIndices = audio_physical[0..output_channels], .outputHandoff = .{ .mode = "rust-pool-lease", .pcmCopiesBeforeAsioSubmit = @as(u32, 0), .poolBlocksReceived = status.pool_blocks_received, .poolBlocksReleased = status.pool_blocks_released, .dspTailFrames = status.dsp_tail_frames }, .outputProcessing = .{ .bypass = processing.bypass, .effectiveBypass = processing.bypass or processing.neutral(), .placement = "rust-output-pool", .master = processing.master, .trim = processing.trim[0..output_channels], .delayFrames = processing.delay_frames[0..output_channels], .limiter = .{ .enabled = processing.limiter, .ceiling = processing.ceiling, .releaseMs = processing.release_ms, .lookaheadFrames = processing.lookahead_frames } }, .playbackPolicy = .{ .lifetime = "session", .noInput = "silence", .clockSync = audio_config.?.clock_sync, .prebufferFrames = audio_config.?.prebuffer_frames, .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = audio_config.?.drain_timeout_ms }, .submittedFrames = status.submitted_frames, .callbacks = status.callbacks, .starvationFrames = status.starvation_frames, .rebuffers = status.rebuffers, .deviceSampleRate = status.device_sample_rate, .deviceBufferFrames = status.device_buffer_frames, .bufferedSourceFrames = status.buffered_source_frames, .sourceFrame = status.source_frame, .calibrationMaxFrames = timing.calibration_max_frames, .lookaheadFrames = timing.lookahead_frames, .prebufferFrames = status.prebuffer_frames, .rebufferWaitNs = status.rebuffer_wait_ns, .errorDetail = std.mem.sliceTo(&session.detail, 0), .failure = if (status.failure) |err| @errorName(err) else @as(?[]const u8, null) }) catch {};
             }
             session.destroy();
-        } else {
-            std.debug.print("host teardown fault: asio pipeline did not finish within {d}ms; retaining session context\n", .{teardown.default_finish_timeout_ms});
         }
     };
+    // On early unwind stop PCM ingress before either output guard joins a
+    // shared renderer. The bridge, if started, is joined by its later defer.
+    defer if (pcm) |*session| session.stopAndFinish();
+    if (headphones and wasapi_profile != null) {
+        if (desktop.?.value.outputProcessing) |op| if (op.convolution) |conv| {
+            if (conv.enabled and conv.hasAnyFile()) _ = try wasapi_pipeline.setOutputConvolution(conv, render_labels);
+        };
+    }
     const auto_primary = unified and (desktop.?.value.unifiedPrimaryPolicy == .objectCount or
         u.flag(args, "--experimental-auto-primary"));
     var receiver = try n.Receiver.init(root, pid, pipelines, u.flag(args, "--full-timing"), unified, auto_primary, recording.rawStreamStats);
@@ -870,7 +918,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = if (desktop) |settings| settings.value.deviceLayout() else output_layout, .lsac_enabled = notebook_file != null, .binaural_enabled = headphones, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (desktop) |settings| {
         const dsp_target = try settings.value.liveDspTarget();
         bridge.dspLabels = dsp_target.labels;
@@ -885,20 +933,21 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         }
         bridge.dspPipelineCount = pipelines.len;
         bridge.dspConvolutionSupported = true;
+        bridge.output_backend = "aoip";
     } else if (wasapi_profile != null) {
+        bridge.output_backend = "wasapi";
         bridge.dspPipelines[0] = wasapi_pipeline;
         bridge.dspPipelineCount = 1;
         bridge.dspConvolutionSupported = headphones;
     } else if (audio != null) {
+        bridge.output_backend = "asio";
+        bridge.asio_dsp = &audio_config.?.processing;
         bridge.dspPipelines[0] = &pipelines[audio_source];
         bridge.dspPipelineCount = 1;
         bridge.dspConvolutionSupported = true;
     }
-    var thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
-    errdefer if (!capture_may_have_started) {
-        bridge.stop.store(true, .release);
-        thread.join();
-    };
+    var thread: ?std.Thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
+    defer stopBridgeAndPcm(&bridge, &thread, &pcm);
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };
     var recordThread: ?std.Thread = if (recording.telemetrySnapshots) try std.Thread.spawn(.{}, Recorder.run, .{&recorder}) else null;
     defer teardown.joinRecordThread(&recorder, &recordThread);
@@ -910,14 +959,12 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             defer a.free(path);
             u.writeJson(path, .{ .errorName = @errorName(err) }) catch {};
         }
-        if (pcm) |*session| session.stopAndFinish();
-        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
+        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &pcm, &recorder, &recordThread, out, &producer_stopped);
         return err;
     };
     activation.deinit();
     publishReady(out, ready_event) catch |err| {
-        if (pcm) |*session| session.stopAndFinish();
-        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
+        try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &pcm, &recorder, &recordThread, out, &producer_stopped);
         return err;
     };
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
@@ -972,8 +1019,7 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         }
         c.Sleep(100);
     }
-    if (pcm) |*session| session.stopAndFinish();
-    try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &recorder, &recordThread, out, &producer_stopped);
+    try shutdown(&hook, &receiver, pipelines, &bridge, &thread, &pcm, &recorder, &recordThread, out, &producer_stopped);
     if (wasapi) |*session| {
         try session.drain();
         if (session.failed()) return error.WasapiOutputFailed;
@@ -983,7 +1029,8 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
         if (session.stream.snapshot().failure != null) return error.AsioOutputFailed;
     }
 }
-fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *std.Thread, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8, producer_stopped: *bool) !void {
+fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *?std.Thread, pcm: *?PcmSession, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8, producer_stopped: *bool) !void {
+    stopBridgeAndPcm(bridge, thread, pcm);
     // Never free a mapping/renderer until Hook stop and receiver join are proven.
     var first_err: ?anyerror = null;
     var stats: ?std.json.Parsed(u.Value) = null;
@@ -1023,10 +1070,6 @@ fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridg
     if (stats) |v| expected = u.number(u.field(v.value, "copies")) catch expected;
     const deadline = c.GetTickCount64() + 5000;
     while (receiver.received(receiver.handle) < expected and c.GetTickCount64() < deadline) c.Sleep(5);
-    // The bridge queries receiver diagnostics. Join it before finishing or
-    // destroying that handle; the final tap drain below covers pending output.
-    bridge.stop.store(true, .release);
-    thread.join();
     var report = while (true) {
         const r = receiver.finish() catch {
             c.Sleep(1000);
@@ -1118,6 +1161,189 @@ fn finalTelemetry(bridge: *Bridge) ![]u8 {
     return u.fmt("{{\"status\":{s},\"snapshot\":{s},\"history600\":{s},\"history3600\":{s},\"bridgeForwardedOutputBlocks\":{d},\"bridgeSendErrors\":{d}}}", .{ status, snapshot, history600, history3600, bridge.forwarded, bridge.dropped });
 }
 
+test "ASIO missing startup IR joins the empty renderer before draining and destroying its callback stream" {
+    const pool = @import("output_stream.zig");
+    const Phase = enum { bound, missing_ir, tail, joined, drain, released, destroyed };
+    const FakeAsio = struct {
+        stream: *pool.Stream,
+        phases: [7]Phase = undefined,
+        count: usize = 0,
+        status: pool.Status = .{},
+
+        fn mark(self: *@This(), phase: Phase) void {
+            self.phases[self.count] = phase;
+            self.count += 1;
+        }
+        fn released(token: ?*anyopaque) callconv(.C) void {
+            const self: *@This() = @ptrCast(@alignCast(token.?));
+            self.mark(.released);
+        }
+        fn finish(self: *@This()) void {
+            self.mark(.drain);
+            self.stream.finish();
+            while (self.stream.popLease()) |lease| self.stream.releaseLease(lease);
+            self.status = self.stream.snapshot();
+        }
+        fn destroy(self: *@This()) void {
+            self.mark(.destroyed);
+            self.stream.destroy();
+        }
+    };
+    const Pipeline = struct {
+        const Summary = struct {
+            pub fn deinit(_: *@This()) void {}
+        };
+        device: *FakeAsio,
+        legacy_tail: bool,
+        finished: bool = false,
+        silent: [128 * 2]f32 = [_]f32{0} ** (128 * 2),
+
+        fn bindOutput(self: *@This(), stream: *pool.Stream) !void {
+            try std.testing.expect(stream == self.device.stream);
+            self.device.mark(.bound);
+        }
+        fn setOutputConvolution(self: *@This(), conv: @import("desktop_playback.zig").ConvolutionConfig, labels: []const []const u8) !u32 {
+            try std.testing.expect(conv.enabled and labels.len == 2);
+            try std.testing.expectEqualStrings("C:/missing.wav", conv.globalFile.?);
+            self.device.mark(.missing_ir);
+            return error.ConvolutionFileReadFailed;
+        }
+        pub fn finish(self: *@This()) !Summary {
+            if (self.legacy_tail) {
+                // Older renderers can send a silent tail even with no ingress.
+                self.device.mark(.tail);
+                _ = pool.publishPool(self.device.stream, 0, &self.silent, 128, 2, 0, self.device, FakeAsio.released);
+            }
+            self.finished = true;
+            self.device.mark(.joined);
+            return .{};
+        }
+    };
+    for ([_]bool{ false, true }) |legacy_tail| {
+        var device = FakeAsio{ .stream = try pool.Stream.create(std.testing.allocator) };
+        try device.stream.configure(.{ .channels = 2 });
+        var pipeline = Pipeline{ .device = &device, .legacy_tail = legacy_tail };
+        try std.testing.expectError(error.ConvolutionFileReadFailed, bindAsioSession(
+            &pipeline,
+            &device,
+            .{ .convolution = .{ .enabled = true, .globalFile = "C:/missing.wav" } },
+            &.{ "L", "R" },
+        ));
+        const expected: []const Phase = if (legacy_tail)
+            &.{ .bound, .missing_ir, .tail, .joined, .drain, .released, .destroyed }
+        else
+            &.{ .bound, .missing_ir, .joined, .drain, .destroyed };
+        try std.testing.expectEqualSlices(Phase, expected, device.phases[0..device.count]);
+        try std.testing.expect(pipeline.finished and device.status.failure == null);
+        try std.testing.expectEqual(@as(u64, @intFromBool(legacy_tail)), device.status.pool_blocks_received);
+        try std.testing.expectEqual(device.status.pool_blocks_received, device.status.pool_blocks_released);
+    }
+}
+
+test "fixed WASAPI PCM ownership returns from the bridge before finish on normal and early exits" {
+    const FakeBridge = struct {
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        borrowed: std.Thread.ResetEvent = .{},
+        returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            self.borrowed.set();
+            while (!self.stop.load(.acquire)) sleepMs(1);
+            self.returned.store(true, .release);
+        }
+    };
+    const FakePcm = struct {
+        borrower: *FakeBridge,
+        safe: bool = false,
+        finish_calls: usize = 0,
+
+        fn stopAndFinish(self: *@This()) void {
+            self.safe = self.borrower.returned.load(.acquire);
+            self.finish_calls += 1;
+        }
+    };
+    const exercise = struct {
+        fn run(bridge: *FakeBridge, pcm: *?FakePcm, abort: bool) !void {
+            var worker: ?std.Thread = try std.Thread.spawn(.{}, FakeBridge.run, .{bridge});
+            defer stopBridgeAndPcm(bridge, &worker, pcm);
+            try bridge.borrowed.timedWait(std.time.ns_per_s);
+            if (abort) return error.StartupFailed;
+            stopBridgeAndPcm(bridge, &worker, pcm);
+            try std.testing.expect(worker == null);
+        }
+    }.run;
+    for ([_]bool{ false, true }) |abort| {
+        var bridge = FakeBridge{};
+        var pcm: ?FakePcm = .{ .borrower = &bridge };
+        if (abort) {
+            try std.testing.expectError(error.StartupFailed, exercise(&bridge, &pcm, abort));
+        } else {
+            try exercise(&bridge, &pcm, abort);
+        }
+        try std.testing.expect(pcm.?.safe);
+        try std.testing.expectEqual(@as(usize, 1), pcm.?.finish_calls);
+    }
+}
+
+test "headphone reload failure reports the last applied revision without changing ASIO or test signals" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(out);
+    var asio_dsp = output_processing.Config{ .channels = 2, .master = 0.75 };
+    const bridge = try a.create(Bridge);
+    defer a.destroy(bridge);
+    bridge.* = .{
+        .pipelines = &.{},
+        .receiver = undefined,
+        .telemetry = undefined,
+        .out = out,
+        .renderer_layout = "7.1.4",
+        .device_layout = "2.0",
+        .lsac_enabled = false,
+        .startup_binaural = .{},
+        .output_backend = "asio",
+        .asio_dsp = &asio_dsp,
+        .dspPipelineCount = 1,
+        .dspChannels = 2,
+        .dspAppliedRevision = 41,
+        .dspAppliedConfigRevision = [_]u8{'a'} ** 64,
+        .testSignalActive = true,
+        .testSignalExpiresAtMs = 5000,
+    };
+    try std.testing.expect(bridge.currentBinauralMetrics() == null);
+    const req = try u.parse(
+        \\{"configRevision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        \\ "binaural":{"mode":"crossfeed"},"processing":{"bypass":true,"master":0.5}}
+    );
+    defer req.deinit();
+    bridge.applyDspReload(req.value, 42, 2000);
+    try std.testing.expect(bridge.dspStatusPending);
+    req.value.object.getPtr("configRevision").?.* = .{ .string = "c" ** 65 };
+    try bridge.writeDspStatus();
+    try std.testing.expect(!bridge.dspStatusPending);
+    try std.testing.expect(!bridge.dspBypassed and bridge.testSignalActive and bridge.testSignalExpiresAtMs == 5000);
+    try std.testing.expect(!asio_dsp.bypass and asio_dsp.master == 0.75);
+    const status_path = try u.join(&.{ out, "dsp-reload-status.json" });
+    defer a.free(status_path);
+    const status = try u.load(status_path);
+    defer status.deinit();
+    try std.testing.expect(!u.yes(u.field(status.value, "applied")));
+    try std.testing.expectEqualStrings("NoDspPipelineAvailable", try u.string(u.field(status.value, "error")));
+    try std.testing.expectEqual(@as(u64, 42), try u.number(u.field(status.value, "revision")));
+    try std.testing.expectEqual(@as(u64, 41), try u.number(u.field(status.value, "appliedRevision")));
+    try std.testing.expectEqualStrings("b" ** 64, try u.string(u.field(status.value, "configRevision")));
+    try std.testing.expectEqualStrings("a" ** 64, try u.string(u.field(status.value, "appliedConfigRevision")));
+    bridge.applyDspReload(req.value, 43, 2001);
+    try std.testing.expectEqualStrings("InvalidConfigurationRevision", bridge.dspError.?);
+    try std.testing.expectEqualStrings("a" ** 64, bridge.appliedConfigRevision().?);
+}
+
+test "headphones and legacy renderers use distinct PCM recording names" {
+    try std.testing.expectEqualStrings("binaural-stereo.f32", pcmRecordingName(true));
+    try std.testing.expectEqualStrings("roar-714.f32", pcmRecordingName(false));
+}
+
 test "Process.terminateAndClose terminates hung child and clears handle" {
     var child = try u.spawn(&.{ "python.exe", "-c", "import time; time.sleep(30)" });
     const pid = child.pid;
@@ -1125,6 +1351,22 @@ test "Process.terminateAndClose terminates hung child and clears handle" {
     child.terminateAndClose(0);
     try std.testing.expect(child.handle == null);
     try std.testing.expect((try u.processIdentity(pid)) == null);
+}
+
+fn expectTelemetryPortReleased(port: u16) !void {
+    // Winsock can briefly retain an exclusive listener after the terminated
+    // child has been reaped. Require an actual bind, with no SO_REUSEADDR.
+    const address = try std.net.Address.parseIp4("127.0.0.1", port);
+    const deadline = tickMs() + 500;
+    while (true) {
+        var rebound = address.listen(.{}) catch |err| {
+            if (err != error.AddressInUse or tickMs() >= deadline) return err;
+            sleepMs(10);
+            continue;
+        };
+        rebound.deinit();
+        return;
+    }
 }
 
 test "Telemetry.start terminates child and releases port on authentication failure" {
@@ -1171,8 +1413,7 @@ test "Telemetry.start terminates child and releases port on authentication failu
     defer a.free(pid_bytes);
     const child_pid = try std.fmt.parseInt(u32, std.mem.trim(u8, pid_bytes, " \r\n\t"), 10);
     try std.testing.expect((try u.processIdentity(child_pid)) == null);
-    var rebound = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{});
-    rebound.deinit();
+    try expectTelemetryPortReleased(port);
 }
 
 test "Telemetry.close terminates hung child and releases port after timeout" {
@@ -1218,6 +1459,5 @@ test "Telemetry.close terminates hung child and releases port after timeout" {
     try std.testing.expect(elapsed_ms >= 4_000 and elapsed_ms < 15_000);
     try std.testing.expect(telemetry.process.handle == null);
     try std.testing.expect((try u.processIdentity(child_pid)) == null);
-    var rebound = try (try std.net.Address.parseIp4("127.0.0.1", port)).listen(.{});
-    rebound.deinit();
+    try expectTelemetryPortReleased(port);
 }

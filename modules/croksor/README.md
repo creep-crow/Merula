@@ -6,7 +6,7 @@ Croksor, which means Crossover, is responsible for NSp’s real-time audio proce
 | Source code location | Responsibilities |
 | --- | --- |
 | `src/input/` | Capture data interpretation, unified input alignment, deadlines and render wake-up |
-| `src/render/` | Rendering backend dispatch, ROAR OLR input adaptation, LIRA DLL adaptation and layout definition |
+| `src/render/` | Rendering backend dispatch, binaural headphone rendering, ROAR OLR input adaptation, LIRA DLL adaptation and layout definition |
 | `src/dsp/` | Common output processing, limiting, optional upmixing and LSAC adaptation |
 | `src/output/` | Pool block leasing and returning, output routing and AoIP handover |
 | `src/observability/` | Telemetry tap and recording bypass |
@@ -20,12 +20,31 @@ Build individually using [Build.ps1](Build.ps1). The fixed version and patches o
 
 ### Supported exports
 
+The DLL exposes 47 core symbols. Product builds enable `aoip-output` for a total of 57.
+
 - **Output DSP (7):** `nsp_output_dsp_create`, `nsp_output_dsp_process`, `nsp_output_dsp_set_convolution`, `nsp_output_dsp_destroy`, `nsp_convolution_validate`, `nsp_convolution_snapshot_create`, `nsp_convolution_snapshot_destroy`
 - **Offline packet rendering (3):** `nsp_packet_create`, `nsp_packet_render`, `nsp_packet_destroy`
 - **Pipeline creation & lifecycle (11):** `nsp_pipeline_create`, `nsp_pipeline_create_with_position_mapping`, `nsp_pipeline_create_spatial`, `nsp_pipeline_create_layout`, `nsp_pipeline_create_live`, `nsp_pipeline_create_lsac_live`, `nsp_pipeline_create_unified_v2`, `nsp_pipeline_create_unified_v3`, `nsp_pipeline_progress`, `nsp_pipeline_finish`, `nsp_pipeline_destroy`
 - **Pipeline input & lane control (6):** `nsp_pipeline_submit`, `nsp_pipeline_submit_timed`, `nsp_pipeline_input`, `nsp_pipeline_submit_input_leased`, `nsp_pipeline_request_primary_lane`, `nsp_pipeline_unified_stats`
+- **Binaural headphones (5):** `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`
 - **Pipeline output & telemetry (15):** `nsp_pipeline_set_output_sink`, `nsp_pipeline_set_pool_output`, `nsp_pipeline_set_native_pool_output`, `nsp_pipeline_set_native_pool_output_v2`, `nsp_pipeline_update_output_dsp`, `nsp_pipeline_set_output_convolution`, `nsp_pipeline_prepare_output_reload`, `nsp_pipeline_commit_output_reload`, `nsp_pipeline_discard_output_reload`, `nsp_pipeline_set_test_signal`, `nsp_pipeline_set_hardware_volume_db`, `nsp_pipeline_telemetry_enable`, `nsp_pipeline_telemetry_read`, `nsp_pipeline_tap_read`, `nsp_pipeline_object_tap_read`
 - **`aoip-output` feature exports (10, enabled in product builds):** `nsp_aoip_route_create`, `nsp_aoip_route_destroy`, `nsp_aoip_route_select`, `nsp_aoip_standby_create`, `nsp_aoip_standby_destroy`, `nsp_aoip_standby_status`, `nsp_aoip_standby_status_v2`, `nsp_pipeline_set_aoip_output`, `nsp_pipeline_set_aoip_route`, `nsp_pipeline_aoip_fault`
+
+### Binaural controls
+
+`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bit 0 indicates extended static bed and PCM support. Bit 1 indicates coordinated output reloads. Treat a missing symbol as zero and ignore unknown bits.
+
+`nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. The optional SOFA and BRIR paths are read during creation. The headphone pipeline supports native device output and rejects both AoIP bindings.
+
+On a live binaural handle, the following calls return zero on success. A failed call leaves the previous settings, pose or caller's metrics buffer unchanged. Serialize control calls with pipeline setup, finish and destruction. Supply aligned, valid buffers that remain accessible for the duration of each call.
+
+- `nsp_pipeline_set_head_pose` takes an XYZW quaternion and position in metres, both in right/front/up axes. Use monotonic Windows QPC nanoseconds for the acquisition timestamp. Future samples and stale active samples are rejected. A zero timestamp means that pose age is unavailable. Set flag bit 0 for active tracking, bit 1 for translation and bit 2 for a recenter pulse.
+- `nsp_pipeline_update_binaural_config` publishes scalar changes for the next block. Pass null for both paths. BRIR mode requires a room loaded at creation.
+- `nsp_pipeline_binaural_metrics` reads the most recent rendered block. It returns an error before the first successful block or if the snapshot is unavailable. The pose age is reported in microseconds.
+
+For a coordinated reload, the DSP argument to `nsp_pipeline_prepare_output_reload` accepts either the existing DSP `Config` v3 or a v4 `NativeOutputReloadConfig` containing `size`, `version`, a pointer to the v3 DSP config and a pointer to the binaural config, in that order. Use v4 for simultaneous binaural and DSP changes, with an optional convolution snapshot. Preparation returns `-109` for invalid or unavailable binaural settings. Older DLLs reject the v4 header. Other DSP calls continue to use v3.
+
+The pipeline serializes coordinated commits and standalone configuration writes on the control thread. The renderer and output writer each pick up changes at their own block boundaries. If audio is already queued, the first source frame processed with the new settings can differ between stages.
 
 ### Migration from v0.1.0 (ABI v1)
 
@@ -41,4 +60,4 @@ Build individually using [Build.ps1](Build.ps1). The fixed version and patches o
 
 - Source & manifest check: `python modules/croksor/Check-AbiExports.py`
 - Unit tests: `python -m unittest discover -s modules/croksor -p "test_*.py"`
-- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 52 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
+- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 57 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.

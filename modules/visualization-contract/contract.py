@@ -14,6 +14,14 @@ MAX_INT = 2**53 - 1
 CHANNELS = ["FL", "FR", "C", "LFE", "SL", "SR", "BL", "BR", "TFL", "TFR", "TBL", "TBR"]
 UPMIX_CHANNELS = CHANNELS[:8]
 BED_TYPES = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+# NSPO input objects can carry the full Windows 8.1.4.4 bed, stereo
+# aliases and Merula's five PCM-only identities. Output layout channels
+# retain the legacy mapping above, independently of the input bed.
+INPUT_BED_TYPES = [
+    *BED_TYPES,
+    *(1 << bit for bit in range(13, 20)),
+    *range(0x4D50_0001, 0x4D50_0006),
+]
 _CATALOG = json.loads(
     (ROOT / "contracts/output-layouts.json").read_text(encoding="utf-8")
 )
@@ -60,7 +68,9 @@ IDEAL_SPEAKER_ANGLES = {
     "TML": (-90, 45),
     "TMR": (90, 45),
 }
-_BED_TYPE_BY_CHANNEL = dict(zip(CHANNELS, BED_TYPES))
+# Output layout channels map only to the legacy 12-channel BED_TYPES,
+# separate from the extended INPUT_BED_TYPES carried by NSPO objects.
+_OUTPUT_BED_TYPE_BY_CHANNEL = dict(zip(CHANNELS, BED_TYPES))
 
 
 def output_channels(message):
@@ -77,6 +87,14 @@ def build_meter(n=0, energy=0.0, peak=None):
         peakDbfs=20 * math.log10(peak) if peak else None,
         silent=bool(n and energy == 0),
         overFullScale=bool(peak and peak > 1),
+    )
+
+
+def build_compact_meter(n=0, energy=0.0, peak=None):
+    return dict(
+        sampleCount=n,
+        sumSquares=energy,
+        samplePeak=peak,
     )
 
 
@@ -104,6 +122,13 @@ def build_spatial(raw):
     )
 
 
+def build_compact_spatial(raw):
+    return dict(
+        position=raw,
+        positionValid=raw is not None,
+    )
+
+
 def build_layout_channels(channels=CHANNELS, output_layout="7.1.4"):
     angles = dict(IDEAL_SPEAKER_ANGLES)
     if output_layout.startswith("5."):
@@ -122,7 +147,7 @@ def build_layout_channels(channels=CHANNELS, output_layout="7.1.4"):
         rows.append(
             dict(
                 channelId=name,
-                staticType=_BED_TYPE_BY_CHANNEL.get(name),
+                staticType=_OUTPUT_BED_TYPE_BY_CHANNEL.get(name),
                 direction=direction,
             )
         )
@@ -208,7 +233,7 @@ OBJECT = obj(
     objectKey=ref("identity"),
     sourceIdent=dict(type="integer", minimum=0, maximum=2**32 - 1),
     kind=enum("dynamic", "static"),
-    staticType=nullable(enum(*BED_TYPES)),
+    staticType=nullable(enum(*INPUT_BED_TYPES)),
     spatial=ref("position"),
     meter=ref("meter"),
     activeDurationUs=UINT,

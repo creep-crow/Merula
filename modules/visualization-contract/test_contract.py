@@ -4,7 +4,12 @@ import math
 import unittest
 
 from contract import (
+    ALL_CHANNELS,
+    BED_TYPES,
+    INPUT_BED_TYPES,
     SCHEMA,
+    build_compact_meter,
+    build_compact_spatial,
     build_coverage,
     build_layout_channels,
     build_meter,
@@ -216,17 +221,51 @@ class ContractTests(unittest.TestCase):
         self.reject(m)
 
     def test_shared_payload_builders(self):
-        check_meter(build_meter())
-        check_meter(build_meter(480, 480 * 0.25, 0.5))
+        full_empty = build_meter()
+        full_signal = build_meter(480, 480 * 0.25, 0.5)
+        check_meter(full_empty)
+        check_meter(full_signal)
+
+        compact_empty = build_compact_meter()
+        compact_signal = build_compact_meter(480, 480 * 0.25, 0.5)
+        self.assertEqual(
+            compact_empty,
+            dict(sampleCount=0, sumSquares=0.0, samplePeak=None),
+        )
+        self.assertEqual(
+            compact_signal,
+            dict(sampleCount=480, sumSquares=480 * 0.25, samplePeak=0.5),
+        )
+        self.assertEqual(
+            set(compact_signal), {"sampleCount", "sumSquares", "samplePeak"}
+        )
+        for derived in ("meanSquare", "rmsDbfs", "peakDbfs", "silent", "overFullScale"):
+            self.assertNotIn(derived, compact_empty)
+            self.assertNotIn(derived, compact_signal)
+            self.assertIn(derived, full_signal)
+
         self.assertEqual(build_coverage(0, 0)["ratio"], 0)
         self.assertEqual(build_coverage(240, 480)["ratio"], 0.5)
         check_position(build_spatial(None))
         check_position(build_spatial([0, 0, -2]))
+        self.assertEqual(
+            build_compact_spatial(None), dict(position=None, positionValid=False)
+        )
+        self.assertEqual(
+            build_compact_spatial([0, 0, -2]),
+            dict(position=[0, 0, -2], positionValid=True),
+        )
 
-        extended = build_layout_channels(["FL", "LFE", "FWL", "FWR", "TML", "TMR"])
+        extended = build_layout_channels(ALL_CHANNELS)
         by_id = {row["channelId"]: row for row in extended}
         self.assertIsNone(by_id["LFE"]["direction"])
-        self.assertIsNone(by_id["FWL"]["staticType"])
+        for ch in ("FWL", "FWR", "TML", "TMR"):
+            self.assertIsNone(by_id[ch]["staticType"])
+        assigned_types = {
+            row["staticType"] for row in extended if row["staticType"] is not None
+        }
+        self.assertEqual(assigned_types, set(BED_TYPES))
+        self.assertTrue(assigned_types < set(INPUT_BED_TYPES))
         self.assertAlmostEqual(
             by_id["FWL"]["direction"][0], -math.sin(math.radians(60))
         )

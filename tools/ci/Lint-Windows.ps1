@@ -29,6 +29,7 @@ $crates = @(
     @{ Name = 'croksor'; Manifest = 'modules/croksor/Cargo.toml'; Config = @('--config', "$root/tools/aoip/cargo-official-index.toml"); Env = @{} },
     @{ Name = 'lsac-adapter'; Manifest = 'modules/lsac-adapter/Cargo.toml'; Config = @(); Env = @{} },
     @{ Name = 'binaural-renderer'; Manifest = 'modules/binaural-renderer/Cargo.toml'; Config = @(); Env = @{} },
+    @{ Name = 'profile-windows'; Manifest = 'modules/binaural-renderer/profile-windows/Cargo.toml'; Config = @(); Env = @{} },
     @{ Name = 'mf-decoder'; Manifest = 'modules/media-foundation/decoder/Cargo.toml'; Config = @(); Env = @{ HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0' } }
 )
 
