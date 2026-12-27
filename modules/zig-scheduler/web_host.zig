@@ -1399,9 +1399,9 @@ fn queryBackendStatusRaw(ctx: Context) ?[]u8 {
     return backend.request(ctx.home, "status", .{}) catch null;
 }
 
-fn finalPathFromHandle(alloc: std.mem.Allocator, handle: u.c.HANDLE) ?[]u8 {
+fn finalPathFromHandle(alloc: std.mem.Allocator, file_handle: u.c.HANDLE) ?[]u8 {
     var buf: [4096]u16 = undefined;
-    const len = u.c.GetFinalPathNameByHandleW(handle, &buf, @intCast(buf.len), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    const len = u.c.GetFinalPathNameByHandleW(file_handle, &buf, @intCast(buf.len), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (len == 0 or len >= buf.len) return null;
     const utf8 = std.unicode.utf16LeToUtf8Alloc(alloc, buf[0..len]) catch return null;
     defer alloc.free(utf8);
@@ -1413,7 +1413,7 @@ fn verifyNoReparseDir(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
     const wide_path = std.unicode.utf8ToUtf16LeAllocZ(alloc, path) catch return null;
     defer alloc.free(wide_path);
     const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
-    const handle = u.c.CreateFileW(
+    const dir_handle = u.c.CreateFileW(
         wide_path.ptr,
         FILE_READ_ATTRIBUTES,
         share,
@@ -1422,13 +1422,13 @@ fn verifyNoReparseDir(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
-    if (handle == u.c.INVALID_HANDLE_VALUE) return null;
-    defer _ = u.c.CloseHandle(handle);
+    if (dir_handle == u.c.INVALID_HANDLE_VALUE) return null;
+    defer _ = u.c.CloseHandle(dir_handle);
     var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
-    if (u.c.GetFileInformationByHandle(handle, &info) == 0) return null;
+    if (u.c.GetFileInformationByHandle(dir_handle, &info) == 0) return null;
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return null;
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
-    return finalPathFromHandle(alloc, handle);
+    return finalPathFromHandle(alloc, dir_handle);
 }
 
 fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ?[]u8 {
@@ -1459,7 +1459,7 @@ fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, 
     const wide_cand = std.unicode.utf8ToUtf16LeAllocZ(alloc, lex_cand) catch return null;
     defer alloc.free(wide_cand);
     const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
-    const handle = u.c.CreateFileW(
+    const file_handle = u.c.CreateFileW(
         wide_cand.ptr,
         u.c.GENERIC_READ,
         share,
@@ -1468,15 +1468,15 @@ fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, 
         FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
-    if (handle == u.c.INVALID_HANDLE_VALUE) return null;
-    defer _ = u.c.CloseHandle(handle);
+    if (file_handle == u.c.INVALID_HANDLE_VALUE) return null;
+    defer _ = u.c.CloseHandle(file_handle);
 
     var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
-    if (u.c.GetFileInformationByHandle(handle, &info) == 0) return null;
+    if (u.c.GetFileInformationByHandle(file_handle, &info) == 0) return null;
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return null;
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
 
-    const real_cand = finalPathFromHandle(alloc, handle) orelse return null;
+    const real_cand = finalPathFromHandle(alloc, file_handle) orelse return null;
     if (!module_guard.isWithinRootLexical(real_root, real_cand) or real_cand.len == real_root.len) {
         alloc.free(real_cand);
         return null;
@@ -1586,7 +1586,7 @@ fn systemNotepadPath(alloc: std.mem.Allocator) ![]u8 {
     const wide_path = try std.unicode.utf8ToUtf16LeAllocZ(alloc, clean);
     defer alloc.free(wide_path);
     const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
-    const handle = u.c.CreateFileW(
+    const file_handle = u.c.CreateFileW(
         wide_path.ptr,
         FILE_READ_ATTRIBUTES,
         share,
@@ -1595,10 +1595,10 @@ fn systemNotepadPath(alloc: std.mem.Allocator) ![]u8 {
         FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
-    if (handle == u.c.INVALID_HANDLE_VALUE) return error.LogViewerUnavailable;
-    defer _ = u.c.CloseHandle(handle);
+    if (file_handle == u.c.INVALID_HANDLE_VALUE) return error.LogViewerUnavailable;
+    defer _ = u.c.CloseHandle(file_handle);
     var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
-    if (u.c.GetFileInformationByHandle(handle, &info) == 0) return error.LogViewerUnavailable;
+    if (u.c.GetFileInformationByHandle(file_handle, &info) == 0) return error.LogViewerUnavailable;
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return error.LogViewerUnavailable;
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.LogViewerUnavailable;
     return clean;

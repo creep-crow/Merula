@@ -5987,7 +5987,7 @@
       "path": "modules/zig-scheduler/web_host.zig",
       "sourcePath": "modules/zig-scheduler/web_host.zig",
       "sourceSha256": "a4881cb0ab9d5105bddf2605edca9073bc1615b0107f60fc3a0a3b8ca29b2dfb",
-      "sha256": "20a1ec4e4b5667d3486603c6220c3dcf4fe80065d86e26b9499f4e614c0c1ee6"
+      "sha256": "672dd5988b4a9bfa983e44ef5ff19e3815c1197add0ff950f89d9196deb77dd4"
     },
     {
       "path": "ruff.toml",
