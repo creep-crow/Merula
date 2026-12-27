@@ -1,4 +1,4 @@
-﻿// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 /* Integration test: reads hardware, writes only its isolated fixture directory.
    Never invokes switch_mode/al_apply/spatial set. */
 #include "final_spatial_audio.c"
@@ -47,8 +47,31 @@ int wmain(int argc,wchar_t **argv) {
     assert(DeleteFileW(profile_path));assert(initialize_profiles(&first));assert(!memcmp(legacy.pcm,profiles,sizeof(profiles)));
     assert(spatial_captured==legacy.captured);
     f=_wfopen(old_path,L"rb");assert(f);assert(fgetc(f)==0x50);fclose(f);
+    /* Corrupt v2 profile is quarantined to timestamped .corrupt.bak without data loss. */
     f=_wfopen(profile_path,L"wb");assert(f);fputs("invalid snapshot",f);fclose(f);
     assert(!initialize_profiles(&first));
-    f=_wfopen(profile_path,L"rb");assert(f);assert(fgetc(f)=='i');fclose(f);
-    CoUninitialize();puts("PASS first-run 24/48 defaults, profile reload, actual-state capture, no audio writes, corrupt-file preservation");return 0;
+    assert(GetFileAttributesW(profile_path)==INVALID_FILE_ATTRIBUTES);
+    assert(last_quarantine_path[0] && wcsstr(last_quarantine_path,L".corrupt.bak"));
+    wchar_t v2_backup[MAX_PATH];wcscpy(v2_backup,last_quarantine_path);
+    f=_wfopen(v2_backup,L"rb");assert(f);
+    char buf[32]={0};assert(fread(buf,1,16,f)==16 && !memcmp(buf,"invalid snapshot",16));fclose(f);
+    /* Corrupt legacy profile is also quarantined to timestamped .corrupt.bak. */
+    f=_wfopen(old_path,L"wb");assert(f);fputs("corrupt legacy",f);fclose(f);
+    assert(!initialize_profiles(&first));
+    assert(GetFileAttributesW(old_path)==INVALID_FILE_ATTRIBUTES);
+    assert(last_quarantine_path[0] && wcsstr(last_quarantine_path,L".corrupt.bak"));
+    wchar_t legacy_backup[MAX_PATH];wcscpy(legacy_backup,last_quarantine_path);
+    f=_wfopen(legacy_backup,L"rb");assert(f);
+    memset(buf,0,sizeof(buf));assert(fread(buf,1,14,f)==14 && !memcmp(buf,"corrupt legacy",14));fclose(f);
+    /* Recovery reset rebuilds valid 24-bit 48-kHz defaults while keeping backups intact. */
+    assert(reset_audio_profiles());
+    assert(initialize_profiles(&first) && !first);
+    for(int i=0;i<3;i++) {
+        assert(al_valid(&profiles[i]));
+        WAVEFORMATEXTENSIBLE *d=(WAVEFORMATEXTENSIBLE*)profiles[i].device;
+        assert(d->Format.nSamplesPerSec==48000 && d->Samples.wValidBitsPerSample==24);
+    }
+    assert(GetFileAttributesW(v2_backup)!=INVALID_FILE_ATTRIBUTES);
+    assert(GetFileAttributesW(legacy_backup)!=INVALID_FILE_ATTRIBUTES);
+    CoUninitialize();puts("PASS first-run 24/48 defaults, profile reload, actual-state capture, no audio writes, corrupt-file quarantine and recovery reset");return 0;
 }
