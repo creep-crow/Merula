@@ -159,7 +159,8 @@ pub const Session = struct {
         }
     }
     /// Control-plane discovery attaches a consumer only after its source ring exists.
-    fn syncSources(self: *Session) !void {
+    pub fn syncSources(self: *Session) !void {
+        if (self.stopped) return;
         const query = self.sourceMask orelse return;
         const ready = query(self.capture);
         for (0..pcm_sources) |source| {
@@ -174,6 +175,13 @@ pub const Session = struct {
             };
             self.ingressErrors[source] = null;
         }
+    }
+    pub fn attachedSourceMask(self: *const Session) u32 {
+        var mask: u32 = 0;
+        for (self.ingress, 0..) |handle, source| {
+            if (handle != null) mask |= @as(u32, 1) << @intCast(source);
+        }
+        return mask;
     }
     /// A source ring has one consumer and retains its own 480-frame assembly state.
     /// Called by the control thread after the source has created its mapping.
@@ -195,6 +203,34 @@ pub const Session = struct {
                 self.ingress[source] = null;
                 return error.PcmSourceActivation;
             }
+        }
+    }
+    pub fn refreshWindowLabels(self: *Session, capture_stats: u.Value, now: u64) !void {
+        const sources = u.field(capture_stats, "sources");
+        var batch_keys: [pcm_sources]window_identity.ProcessKey = undefined;
+        var batch_slots: [pcm_sources]usize = undefined;
+        var batch_count: usize = 0;
+        for (&self.windowLabels, 0..) |*label, source| {
+            const row = if (sources == .array and source < sources.array.items.len) sources.array.items[source] else .null;
+            const pid_value = if (self.sourceMask != null) u.field(row, "pid") else if (source == 0) u.field(capture_stats, "selectedPid") else .null;
+            const started_value = if (self.sourceMask != null) u.field(row, "processStarted") else if (source == 0) u.field(capture_stats, "selectedProcessStarted") else .null;
+            const pid = std.math.cast(u32, u.number(pid_value) catch 0) orelse 0;
+            const started = u.number(started_value) catch 0;
+            if (label.* == null or label.*.?.pid != pid or label.*.?.created_filetime != started or
+                now -| label.*.?.observed_monotonic_ms >= 500)
+            {
+                batch_keys[batch_count] = .{ .pid = pid, .created_filetime = started };
+                batch_slots[batch_count] = source;
+                batch_count += 1;
+            }
+        }
+        if (batch_count == 0) return;
+        var batch_results: [pcm_sources]window_identity.Result = undefined;
+        try window_identity.resolveBatch(u.a, batch_keys[0..batch_count], batch_results[0..batch_count]);
+        for (0..batch_count) |idx| {
+            const source = batch_slots[idx];
+            if (self.windowLabels[source]) |*previous| previous.deinit(u.a);
+            self.windowLabels[source] = batch_results[idx];
         }
     }
     pub fn report(self: *Session, out: []const u8, settings: d.PcmCapture) !void {
@@ -220,25 +256,10 @@ pub const Session = struct {
             reports[source] = try u.parse(std.mem.sliceTo(&buffer, 0));
             ingress[source] = reports[source].?.value;
         }
-        const sources = u.field(cs.value, "sources");
-        const now = u.c.GetTickCount64();
-        for (&self.windowLabels, 0..) |*label, source| {
-            const row = if (sources == .array and source < sources.array.items.len) sources.array.items[source] else .null;
-            const pid_value = if (self.sourceMask != null) u.field(row, "pid") else if (source == 0) u.field(cs.value, "selectedPid") else .null;
-            const started_value = if (self.sourceMask != null) u.field(row, "processStarted") else if (source == 0) u.field(cs.value, "selectedProcessStarted") else .null;
-            const pid = std.math.cast(u32, u.number(pid_value) catch 0) orelse 0;
-            const started = u.number(started_value) catch 0;
-            if (label.* == null or label.*.?.pid != pid or label.*.?.created_filetime != started or
-                now -| label.*.?.observed_monotonic_ms >= 500)
-            {
-                const resolved = try window_identity.resolve(u.a, .{ .pid = pid, .created_filetime = started });
-                if (label.*) |*previous| previous.deinit(u.a);
-                label.* = resolved;
-            }
-        }
+        try self.refreshWindowLabels(cs.value, u.c.GetTickCount64());
         const path = try u.join(&.{ out, "pcm-capture.json" });
         defer u.a.free(path);
-        try u.writeJson(path, .{ .inputEndpointId = settings.inputEndpointId, .routeToOutput = settings.routeToOutput, .sharedMemoryVersion = @as(u32, 3), .browserIdentity = if (self.identity) |identity| identity.enabled else false, .capture = cs.value, .ingress = ingress[0], .ingressSources = ingress, .ingressErrors = errors, .attachedSources = attached, .applicationWindow = self.windowLabels[0], .applicationWindows = self.windowLabels, .rendererProgress = if (self.shared) |p| p.progress() else self.pipeline.?.progress(), .mixesSpatialAndPcm = self.shared != null, .appliesWindowsSessionVolume = false });
+        try u.writeJsonNoSync(path, .{ .inputEndpointId = settings.inputEndpointId, .routeToOutput = settings.routeToOutput, .sharedMemoryVersion = @as(u32, 3), .browserIdentity = if (self.identity) |identity| identity.enabled else false, .capture = cs.value, .ingress = ingress[0], .ingressSources = ingress, .ingressErrors = errors, .attachedSources = attached, .applicationWindow = self.windowLabels[0], .applicationWindows = self.windowLabels, .rendererProgress = if (self.shared) |p| p.progress() else self.pipeline.?.progress(), .mixesSpatialAndPcm = self.shared != null, .appliesWindowsSessionVolume = false });
     }
     pub fn stopAndFinish(self: *Session) void {
         if (self.stopped) return;

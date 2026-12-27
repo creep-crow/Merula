@@ -154,8 +154,11 @@ struct AsioRenderer::Impl {
     std::vector<ASIOBufferInfo> buffers;
     std::vector<long> types;
     std::vector<int> bytes;
+    std::vector<AsioChannelWriter> writers;
     std::vector<std::uint64_t> ditherStates;
-    std::vector<float> producerFrame, callbackFrame;
+    std::vector<float> producerFrame, callbackBatch;
+    std::vector<double> callbackPositions;
+    std::vector<std::uint8_t> activeMask;
     std::array<float,32> sincFrame{};
     ClockRateServo clockServo;
     AudioGapRamp gapRamp;
@@ -210,8 +213,9 @@ struct AsioRenderer::Impl {
         if (channels == 0 || channels > 32 || channels > static_cast<std::size_t>(outputs))
             throw std::runtime_error("ASIO：驱动输出声道数不足以容纳此布局。");
         buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels);
+        writers.resize(channels);
         ditherStates.resize(channels);
-        producerFrame.resize(channels); callbackFrame.resize(channels);
+        producerFrame.resize(channels);
         std::set<long> unique;
         for (std::size_t i = 0; i < channels; ++i) {
             ditherStates[i] = TpdfChannelSeed(i);
@@ -223,6 +227,7 @@ struct AsioRenderer::Impl {
             ASIOChannelInfo info{}; info.channel = physical;
             Check(driver->api->getChannelInfo(&info), "getChannelInfo");
             types[i] = info.type; bytes[i] = AsioSampleBytes(info.type);
+            writers[i] = ResolveAsioChannelWriter(info.type);
         }
         Check(driver->api->getSampleRate(&rate), "getSampleRate");
         const double signaledRate = pendingRate.exchange(0.0, std::memory_order_acq_rel);
@@ -249,6 +254,10 @@ struct AsioRenderer::Impl {
         Check(driver->api->getBufferSize(&minimum, &maximum, &preferred, &granularity), "getBufferSize");
         bufferFrames = SelectAsioBuffer(minimum, maximum, preferred, granularity,
             adoptDriverFormat ? 0 : route.asioBufferFrames);
+        const auto batchFrames = static_cast<std::size_t>(bufferFrames);
+        callbackBatch.resize(batchFrames * channels);
+        callbackPositions.resize(batchFrames);
+        activeMask.resize(batchFrames);
         if (adoptDriverFormat && primeSilent) gapRamp.ResetPrimedSilent(rate);
         else gapRamp.Reset(rate);
         // A zero size follows the driver's control panel; explicit sizes are validated.
@@ -328,19 +337,48 @@ struct AsioRenderer::Impl {
         const bool resetPending=(pending.load(std::memory_order_acquire) & 1) != 0;
         const bool silence = !armed||held||resetPending;
         const bool trackStarvation = countStarvation.load(std::memory_order_relaxed);
-        for (long f = 0; f < bufferFrames; ++f) {
-            double nextPosition=position;
-            const bool popped=!silence&&ring->Pop(callbackFrame.data(),nextPosition);
-            const bool have=popped&&(!clockSync||nextPosition>position);
-            if(have)position=nextPosition;
+        const auto frames = static_cast<std::size_t>(bufferFrames);
+        const std::size_t poppedCount = silence ? 0 : ring->PopBatch(callbackBatch.data(), callbackPositions.data(), frames);
+        std::size_t activeCount = 0;
+        for (std::size_t f = 0; f < frames; ++f) {
+            const bool popped = f < poppedCount;
+            const double nextPosition = popped ? callbackPositions[f] : position;
+            const bool have = popped && (!clockSync || nextPosition > position);
+            if (have) position = nextPosition;
             if (!have) ++missing;
-            const bool ramp=armed&&!resetPending&&(have||held||gapRamp.InGap()||trackStarvation);
-            bool activeSample=have;
-            if(ramp)activeSample=gapRamp.Process(callbackFrame,have);
+            const bool ramp = armed && !resetPending && (have || held || gapRamp.InGap() || trackStarvation);
+            bool activeSample = have;
+            if (ramp) activeSample = gapRamp.Process({callbackBatch.data() + f * channels, channels}, have);
+            activeMask[f] = activeSample ? 1U : 0U;
+            if (activeSample) ++activeCount;
+        }
+        if (activeCount == frames) {
             for (std::size_t c = 0; c < channels; ++c) {
-                auto* dest = static_cast<unsigned char*>(buffers[c].buffers[index]) + static_cast<std::size_t>(f) * bytes[c];
-                WriteAsioSample(dest, types[c], activeSample ? callbackFrame[c] : 0,
-                                activeSample ? &ditherStates[c] : nullptr);
+                writers[c](buffers[c].buffers[index], callbackBatch.data() + c, channels,
+                           frames, &ditherStates[c]);
+            }
+        } else if (activeCount == 0) {
+            for (std::size_t c = 0; c < channels; ++c) {
+                std::memset(buffers[c].buffers[index], 0, frames * static_cast<std::size_t>(bytes[c]));
+            }
+        } else {
+            for (std::size_t c = 0; c < channels; ++c) {
+                auto* chanBuf = static_cast<unsigned char*>(buffers[c].buffers[index]);
+                const auto sampleBytes = static_cast<std::size_t>(bytes[c]);
+                std::size_t f = 0;
+                while (f < frames) {
+                    const std::uint8_t state = activeMask[f];
+                    const std::size_t runStart = f;
+                    while (f < frames && activeMask[f] == state) ++f;
+                    const std::size_t runLen = f - runStart;
+                    if (state) {
+                        writers[c](chanBuf + runStart * sampleBytes,
+                                   callbackBatch.data() + runStart * channels + c,
+                                   channels, runLen, &ditherStates[c]);
+                    } else {
+                        std::memset(chanBuf + runStart * sampleBytes, 0, runLen * sampleBytes);
+                    }
+                }
             }
         }
 #ifdef NSP_ASIO_NETWORK_RETURN_TEST
@@ -377,9 +415,10 @@ struct AsioRenderer::Impl {
             std::array<DiagnosticPart,33> parts{};parts[0]={&info,sizeof(info)};
             for(std::size_t c=0;c<channels;++c){info.sampleTypes[c]=types[c];parts[c+1]={buffers[c].buffers[index],static_cast<std::size_t>(bufferFrames)*bytes[c]};}
             diagnostics->Record(Diagnostics::Asio,3,begin,{parts.data(),channels+1});
+            const auto complete=Diagnostics::NowNs();
+            if(complete-begin>maxWorkNs.load(std::memory_order_relaxed))maxWorkNs.store(complete-begin,std::memory_order_relaxed);
         }
         previousBeginNs=begin;
-        const auto complete=Diagnostics::NowNs();if(complete-begin>maxWorkNs.load(std::memory_order_relaxed))maxWorkNs.store(complete-begin,std::memory_order_relaxed);
         SetEvent(wake.Get());
     }
     unsigned SoftwarePeriods() const {return clockSync?3U:2U;}

@@ -94,6 +94,66 @@ test "prepared PCM rings attach once before activation and retry a late source i
     try std.testing.expect(test_sources.order_valid);
     try std.testing.expectEqual(@as(usize, 0), test_sources.close_calls);
     try std.testing.expectError(error.PcmSourceUnavailable, session.attachSource(8, name, event));
+    try std.testing.expectEqual(@as(u32, 0xff), session.attachedSourceMask());
     var report = try pipeline.finish();
     report.deinit();
+}
+
+test "refreshWindowLabels batches inactive slots without EnumWindows and respects 500 ms TTL" {
+    const window_identity = @import("pcm_window_identity.zig");
+    var session = Session{
+        .captureLib = undefined,
+        .ingressLib = undefined,
+        .capture = null,
+        .closeCapture = undefined,
+        .closeIngress = undefined,
+        .captureStats = undefined,
+        .ingressStats = undefined,
+        .pipeline = null,
+        .shared = null,
+        .openIngress = undefined,
+        .ingressName = undefined,
+        .ingressEvent = undefined,
+        .sourceMask = testSourceMask,
+    };
+    defer for (&session.windowLabels) |*label| {
+        if (label.*) |*value| value.deinit(u.a);
+    };
+
+    var stats = try u.parse("{\"sources\":[{\"pid\":0,\"processStarted\":0},{\"pid\":0,\"processStarted\":0}]}");
+    defer stats.deinit();
+
+    const calls_before = window_identity.enum_windows_calls_for_test;
+    try session.refreshWindowLabels(stats.value, 1000);
+    try std.testing.expectEqual(calls_before, window_identity.enum_windows_calls_for_test);
+    try std.testing.expect(session.windowLabels[0] != null);
+    try std.testing.expectEqual(window_identity.Reason.invalid_identity, session.windowLabels[0].?.reason);
+
+    // Within 500 ms TTL with unchanged PID/processStarted, refreshWindowLabels is a no-op.
+    const observed = session.windowLabels[0].?.observed_monotonic_ms;
+    try session.refreshWindowLabels(stats.value, observed + 100);
+    try std.testing.expectEqual(observed, session.windowLabels[0].?.observed_monotonic_ms);
+    try std.testing.expectEqual(calls_before, window_identity.enum_windows_calls_for_test);
+}
+
+test "writeJsonNoSync produces readable atomic status snapshots" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(dir);
+    const wasapi_path = try u.join(&.{ dir, "wasapi-output.json" });
+    defer u.a.free(wasapi_path);
+    const pcm_path = try u.join(&.{ dir, "pcm-capture.json" });
+    defer u.a.free(pcm_path);
+
+    try u.writeJsonNoSync(wasapi_path, .{ .outputBackend = "wasapi", .state = "running" });
+    try u.writeJsonNoSync(pcm_path, .{ .attachedSources = @as(u32, 2), .sharedMemoryVersion = @as(u32, 3) });
+
+    var wasapi_parsed = try u.load(wasapi_path);
+    defer wasapi_parsed.deinit();
+    try std.testing.expectEqualStrings("running", try u.string(u.field(wasapi_parsed.value, "state")));
+
+    var pcm_parsed = try u.load(pcm_path);
+    defer pcm_parsed.deinit();
+    try std.testing.expectEqual(@as(u64, 2), try u.number(u.field(pcm_parsed.value, "attachedSources")));
 }

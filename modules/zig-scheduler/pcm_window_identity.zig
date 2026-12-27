@@ -76,14 +76,31 @@ const Candidates = struct {
     }
 };
 
-fn enumerate(window: c.HWND, parameter: c.LPARAM) callconv(std.os.windows.WINAPI) c.BOOL {
-    const candidates: *Candidates = @ptrFromInt(@as(usize, @bitCast(parameter)));
+const BatchCandidates = struct {
+    items: []Candidates,
+
+    fn observe(self: *BatchCandidates, hwnd: usize, owner_pid: u32, visible: bool, top_level: bool) void {
+        if (!visible or !top_level) return;
+        for (self.items) |*item| {
+            if (item.pid == owner_pid) {
+                item.observe(hwnd, owner_pid, visible, top_level);
+                return;
+            }
+        }
+    }
+};
+
+pub var enum_windows_calls_for_test: usize = 0;
+
+fn enumerateBatch(window: c.HWND, parameter: c.LPARAM) callconv(std.os.windows.WINAPI) c.BOOL {
+    const batch: *BatchCandidates = @ptrFromInt(@as(usize, @bitCast(parameter)));
+    if (c.IsWindowVisible(window) == 0) return 1;
     var pid: c.DWORD = 0;
     if (c.GetWindowThreadProcessId(window, &pid) == 0) return 1;
     // EnumWindows enumerates top-level windows. Check GA_ROOT as well so the
     // final revalidation uses exactly the same predicate. Owned dialogs also
     // count; a title, owner-chain or foreground preference must not break a tie.
-    candidates.observe(@intFromPtr(window), pid, c.IsWindowVisible(window) != 0, c.GetAncestor(window, c.GA_ROOT) == window);
+    batch.observe(@intFromPtr(window), pid, true, c.GetAncestor(window, c.GA_ROOT) == window);
     return 1;
 }
 
@@ -129,38 +146,16 @@ fn sameWindow(window: c.HWND, pid: u32) bool {
         c.GetWindowThreadProcessId(window, &owner) != 0 and owner == pid;
 }
 
-/// Control thread only. Does not inspect window titles to select a process,
-/// search parent/child processes, activate windows, or change process rights.
-/// The caller owns Result.title and releases it with Result.deinit(allocator).
-/// OS uncertainty is returned explicitly; allocation failure is an error.
-pub fn resolve(allocator: std.mem.Allocator, key: ProcessKey) !Result {
-    var result = Result{ .pid = key.pid, .created_filetime = key.created_filetime, .observed_monotonic_ms = c.GetTickCount64() };
-    if (key.pid == 0 or key.created_filetime == 0) return result;
-    const process = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, key.pid);
-    if (process == null) {
-        result.reason = .process_unavailable;
-        result.os_error = c.GetLastError();
-        return result;
-    }
-    defer _ = c.CloseHandle(process);
-    if (!verifyProcess(process, key, &result)) return result;
-
-    var candidates = Candidates{ .pid = key.pid };
-    c.SetLastError(0);
-    if (c.EnumWindows(enumerate, @bitCast(@intFromPtr(&candidates))) == 0) {
-        result.reason = .enumeration_failed;
-        result.os_error = c.GetLastError();
-        return result;
-    }
+fn finalizeCandidate(allocator: std.mem.Allocator, process: c.HANDLE, key: ProcessKey, candidates: Candidates, result: *Result) !void {
     // Recheck the held process handle: an exited process cannot provide a
     // trustworthy label even if a recycled HWND/PID appeared in enumeration.
-    if (!verifyProcess(process, key, &result)) return result;
-    candidates.apply(&result);
-    const handle = candidates.only orelse return result;
+    if (!verifyProcess(process, key, result)) return;
+    candidates.apply(result);
+    const handle = candidates.only orelse return;
     const window = opaqueWindowHandle(handle);
     if (!sameWindow(window, key.pid)) {
         result.reason = .window_changed;
-        return result;
+        return;
     }
 
     var text: [4096]u16 = undefined;
@@ -169,22 +164,22 @@ pub fn resolve(allocator: std.mem.Allocator, key: ProcessKey) !Result {
     if (length <= 0) {
         result.reason = .title_unavailable;
         result.os_error = c.GetLastError();
-        return result;
+        return;
     }
     if (length >= text.len - 1) {
         result.reason = .title_too_long;
-        return result;
+        return;
     }
     if (!sameWindow(window, key.pid)) {
         result.reason = .window_changed;
-        return result;
+        return;
     }
-    if (!verifyProcess(process, key, &result)) return result;
+    if (!verifyProcess(process, key, result)) return;
     const title = std.unicode.utf16LeToUtf8Alloc(allocator, text[0..@intCast(length)]) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             result.reason = .invalid_title_encoding;
-            return result;
+            return;
         },
     };
     result.state = .matched;
@@ -192,7 +187,105 @@ pub fn resolve(allocator: std.mem.Allocator, key: ProcessKey) !Result {
     result.hwnd = handle;
     result.title = title;
     result.observed_monotonic_ms = c.GetTickCount64();
-    return result;
+}
+
+/// Control thread only. Resolves all active unique PIDs in `keys` using at most
+/// one Win32 `EnumWindows` pass while preserving exact per-slot process
+/// generation, window revalidation, and ambiguity rules.
+/// The caller owns each `Result.title` and releases it with `Result.deinit(allocator)`.
+pub fn resolveBatch(allocator: std.mem.Allocator, keys: []const ProcessKey, results: []Result) !void {
+    std.debug.assert(keys.len == results.len);
+    const started_ms = c.GetTickCount64();
+    for (keys, results) |key, *result| {
+        result.* = .{ .pid = key.pid, .created_filetime = key.created_filetime, .observed_monotonic_ms = started_ms };
+    }
+    if (keys.len == 0) return;
+
+    errdefer for (results) |*result| result.deinit(allocator);
+
+    const stack_cap = 16;
+    var stack_handles: [stack_cap]c.HANDLE = undefined;
+    var stack_candidates: [stack_cap]Candidates = undefined;
+    var stack_slot_idx: [stack_cap]?usize = undefined;
+
+    const heap_handles: ?[]c.HANDLE = if (keys.len > stack_cap) try allocator.alloc(c.HANDLE, keys.len) else null;
+    defer if (heap_handles) |buf| allocator.free(buf);
+    const heap_candidates: ?[]Candidates = if (keys.len > stack_cap) try allocator.alloc(Candidates, keys.len) else null;
+    defer if (heap_candidates) |buf| allocator.free(buf);
+    const heap_slot_idx: ?[]?usize = if (keys.len > stack_cap) try allocator.alloc(?usize, keys.len) else null;
+    defer if (heap_slot_idx) |buf| allocator.free(buf);
+
+    const handles = if (heap_handles) |buf| buf else stack_handles[0..keys.len];
+    const unique_candidates = if (heap_candidates) |buf| buf else stack_candidates[0..keys.len];
+    const slot_candidate_idx = if (heap_slot_idx) |buf| buf else stack_slot_idx[0..keys.len];
+
+    @memset(handles, null);
+    @memset(slot_candidate_idx, null);
+    defer for (handles) |handle| {
+        if (handle != null) _ = c.CloseHandle(handle);
+    };
+
+    var unique_count: usize = 0;
+    for (keys, 0..) |key, i| {
+        if (key.pid == 0 or key.created_filetime == 0) continue;
+        const process = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, key.pid);
+        if (process == null) {
+            results[i].reason = .process_unavailable;
+            results[i].os_error = c.GetLastError();
+            continue;
+        }
+        if (!verifyProcess(process, key, &results[i])) {
+            _ = c.CloseHandle(process);
+            continue;
+        }
+        handles[i] = process;
+        var found: ?usize = null;
+        for (unique_candidates[0..unique_count], 0..) |cand, idx| {
+            if (cand.pid == key.pid) {
+                found = idx;
+                break;
+            }
+        }
+        if (found) |idx| {
+            slot_candidate_idx[i] = idx;
+        } else {
+            unique_candidates[unique_count] = .{ .pid = key.pid };
+            slot_candidate_idx[i] = unique_count;
+            unique_count += 1;
+        }
+    }
+
+    if (unique_count == 0) return;
+
+    var batch = BatchCandidates{ .items = unique_candidates[0..unique_count] };
+    if (@import("builtin").is_test) enum_windows_calls_for_test += 1;
+    c.SetLastError(0);
+    if (c.EnumWindows(enumerateBatch, @bitCast(@intFromPtr(&batch))) == 0) {
+        const err_code = c.GetLastError();
+        for (handles, 0..) |handle, i| {
+            if (handle == null) continue;
+            results[i].reason = .enumeration_failed;
+            results[i].os_error = err_code;
+        }
+        return;
+    }
+
+    for (keys, 0..) |key, i| {
+        const process = handles[i] orelse continue;
+        const cand_idx = slot_candidate_idx[i] orelse continue;
+        try finalizeCandidate(allocator, process, key, unique_candidates[cand_idx], &results[i]);
+    }
+}
+
+/// Control thread only. Does not inspect window titles to select a process,
+/// search parent/child processes, activate windows, or change process rights.
+/// The caller owns Result.title and releases it with Result.deinit(allocator).
+/// OS uncertainty is returned explicitly; allocation failure is an error.
+pub fn resolve(allocator: std.mem.Allocator, key: ProcessKey) !Result {
+    const keys = [_]ProcessKey{key};
+    var results: [1]Result = undefined;
+    try resolveBatch(allocator, &keys, &results);
+    return results[0];
 }
 
 test "only the exact PID and visible top-level window enter the candidate set" {
@@ -274,4 +367,92 @@ test "native enumeration labels one owned window and rejects two identical title
     try std.testing.expectEqual(State.ambiguous, multiple.state);
     try std.testing.expectEqual(@as(u32, 2), multiple.window_count);
     try std.testing.expect(multiple.title == null and multiple.hwnd == null);
+}
+
+test "BatchCandidates tracks multiple PIDs in a single pass" {
+    var items = [_]Candidates{
+        .{ .pid = 44 },
+        .{ .pid = 55 },
+        .{ .pid = 66 },
+    };
+    var batch = BatchCandidates{ .items = &items };
+    batch.observe(100, 44, true, true);
+    batch.observe(101, 55, false, true); // invisible ignored
+    batch.observe(102, 55, true, false); // non-root ignored
+    batch.observe(103, 55, true, true);
+    batch.observe(104, 55, true, true);
+    batch.observe(105, 99, true, true); // unrelated PID ignored
+
+    var r44 = Result{ .pid = 44, .created_filetime = 1 };
+    items[0].apply(&r44);
+    try std.testing.expectEqual(@as(u32, 1), r44.window_count);
+    try std.testing.expectEqual(@as(?usize, 100), items[0].only);
+
+    var r55 = Result{ .pid = 55, .created_filetime = 2 };
+    items[1].apply(&r55);
+    try std.testing.expectEqual(State.ambiguous, r55.state);
+    try std.testing.expectEqual(Reason.multiple_visible_top_level, r55.reason);
+    try std.testing.expectEqual(@as(u32, 2), r55.window_count);
+    try std.testing.expect(items[1].only == null);
+
+    var r66 = Result{ .pid = 66, .created_filetime = 3 };
+    items[2].apply(&r66);
+    try std.testing.expectEqual(State.unknown, r66.state);
+    try std.testing.expectEqual(Reason.no_visible_top_level, r66.reason);
+}
+
+test "resolveBatch skips EnumWindows when no active slots exist and matches resolve in one EnumWindows pass" {
+    const empty_keys = [_]ProcessKey{
+        .{ .pid = 0, .created_filetime = 0 },
+        .{ .pid = c.GetCurrentProcessId(), .created_filetime = 0 },
+    };
+    var empty_results: [2]Result = undefined;
+    const calls_before_empty = enum_windows_calls_for_test;
+    try resolveBatch(std.testing.allocator, &empty_keys, &empty_results);
+    defer for (&empty_results) |*r| r.deinit(std.testing.allocator);
+    try std.testing.expectEqual(calls_before_empty, enum_windows_calls_for_test);
+    try std.testing.expectEqual(Reason.invalid_identity, empty_results[0].reason);
+    try std.testing.expectEqual(Reason.invalid_identity, empty_results[1].reason);
+
+    const class = std.unicode.utf8ToUtf16LeStringLiteral("STATIC");
+    const title = std.unicode.utf8ToUtf16LeStringLiteral("PCM batch identity fixture");
+    const style = c.WS_POPUP | c.WS_VISIBLE;
+    const extended = c.WS_EX_TOOLWINDOW | c.WS_EX_NOACTIVATE;
+    const wnd = c.CreateWindowExW(extended, class, title, style, -32000, -32000, 1, 1, null, null, c.GetModuleHandleW(null), null);
+    try std.testing.expect(wnd != null);
+    defer _ = c.DestroyWindow(wnd);
+
+    var created: c.FILETIME = undefined;
+    var exited: c.FILETIME = undefined;
+    var kernel: c.FILETIME = undefined;
+    var user: c.FILETIME = undefined;
+    try std.testing.expect(c.GetProcessTimes(c.GetCurrentProcess(), &created, &exited, &kernel, &user) != 0);
+    const generation = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+    const pid = c.GetCurrentProcessId();
+
+    const keys = [_]ProcessKey{
+        .{ .pid = pid, .created_filetime = generation },
+        .{ .pid = 0, .created_filetime = 0 },
+        .{ .pid = pid, .created_filetime = generation + 1 },
+        .{ .pid = pid, .created_filetime = generation },
+    };
+    var batch_results: [keys.len]Result = undefined;
+    const calls_before = enum_windows_calls_for_test;
+    try resolveBatch(std.testing.allocator, &keys, &batch_results);
+    defer for (&batch_results) |*r| r.deinit(std.testing.allocator);
+    try std.testing.expectEqual(calls_before + 1, enum_windows_calls_for_test);
+
+    for (keys, batch_results) |key, batch_res| {
+        var single = try resolve(std.testing.allocator, key);
+        defer single.deinit(std.testing.allocator);
+        try std.testing.expectEqual(single.state, batch_res.state);
+        try std.testing.expectEqual(single.reason, batch_res.reason);
+        try std.testing.expectEqual(single.window_count, batch_res.window_count);
+        try std.testing.expectEqual(single.hwnd, batch_res.hwnd);
+        if (single.title) |expected_title| {
+            try std.testing.expectEqualStrings(expected_title, batch_res.title.?);
+        } else {
+            try std.testing.expect(batch_res.title == null);
+        }
+    }
 }
