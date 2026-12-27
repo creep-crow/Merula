@@ -239,9 +239,15 @@ python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
 python tools/capture-profile/test_extract.py
 ```
 
-`./modules/zig-scheduler/Build.ps1` runs all Zig scheduler unit tests (including
+`./modules/zig-scheduler/Build.ps1` compiles `merula-scheduler.exe` in
+`-O ReleaseSafe` and runs all Zig scheduler unit tests (including
 `module_guard.zig`, `pcm_window_identity.zig`, and `primary_election.zig`)
-unless `-SkipTests` is passed. The elevated Windows ACL test in
+through the unified `modules/zig-scheduler/tests_root.zig` entry point in a
+single `-O Debug` binary (`scheduler-unit-tests.exe`) unless `-SkipTests` is
+passed. Pass `-TestOptimize ReleaseSafe` to run the unified Zig unit test
+binary with `ReleaseSafe` optimization instead of the default `Debug` mode.
+The script stores Zig global and local caches in `build/zig-cache` and
+`build/zig-local-cache`, respectively. The elevated Windows ACL test in
 `module_guard.zig` runs automatically when the shell is elevated (as in
 `tools/ci/Test-Candidate.ps1`) and returns early on non-elevated shells.
 
