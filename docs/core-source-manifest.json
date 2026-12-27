@@ -4962,7 +4962,8 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "13d4e4afd1d8833b6bfe3dabecb7ac9c949f1c764cbe526d4fa6ae5bcad348ab"
+      "sha256": "b1ed53a211994faf5bcee47cb169c38990f3194b9898a2053471144ff76728a7",
+      "bytes": 116221
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -5488,8 +5489,8 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "32f16540551271131ef6ab3733267b600cdeef820ce93cd416a560fc546b4bcd",
-      "bytes": 21071
+      "sha256": "83453e7adceefc5669d521ea20c58df2e8247c5d5dec54834f53c0ab45ed1e54",
+      "bytes": 30281
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
@@ -5561,7 +5562,8 @@
       "path": "modules/visualization-frontend/test-weak-field.js",
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
-      "sha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119"
+      "sha256": "763f8504b0b3a035aac9a729d0f1887a5b7de6bab1e6a46b27df80341704f9c2",
+      "bytes": 15256
     },
     {
       "path": "modules/visualization-frontend/tokens.css",
@@ -5603,7 +5605,8 @@
       "path": "modules/visualization-frontend/weak-field.js",
       "sourcePath": "modules/visualization-frontend/weak-field.js",
       "sourceSha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703",
-      "sha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703"
+      "sha256": "1dabbc7f9715843d59a0787c724ed5e8867c6821d24b2e82b8ac65d6330df885",
+      "bytes": 21136
     },
     {
       "path": "modules/zig-scheduler/Build.ps1",
