@@ -291,9 +291,8 @@ int main() {
     for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) candidates.push_back(sources[lane].info);
     capture.select_sources(candidates);
     std::array<PcmCapture::ReaderState, PCM_SOURCE_LIMIT> cursors{};
-    std::vector<float> scratch(16384, 0.0f);
     auto poll = [&](uint32_t lane) {
-        capture.capture_one(lane, capture.pool.slots[lane], capture.queues[lane], cursors[lane], scratch.data());
+        capture.capture_one(lane, capture.pool.slots[lane], capture.queues[lane], cursors[lane]);
     };
     for (uint32_t lane = 0; lane < PCM_SOURCE_INITIAL; ++lane) {
         assert(nsp_pcm_capture_activate_source(&capture, lane) == 0);
@@ -524,6 +523,55 @@ int main() {
         assert(capture.pool.slots[1].active && capture.pool.slots[1].lease == lease2 + 1);
     }
 
+    // Active same-size format switch on a non-APPX queue:
+    // within activeRevalidateNs, steady-state packets skip same_queue (<= 3 readCalls);
+    // once activeRevalidateNs elapses, the next active packet validates and retires without publishing.
+    {
+        const std::set<DWORD> allowed{GetCurrentProcessId()};
+        auto& q = sources[1];
+        q.control = {};
+        q.configure_format(48000, 2, 0x3u, WAVE_FORMAT_EXTENSIBLE);
+        QueueInfo inspected{};
+        assert(capture.inspect(q.info.base, inspected, allowed, false));
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active);
+        poll(1);
+        q.append(0.25f, 480);
+        poll(1);
+        const uint32_t prevIdx = (cursors[1].index - 1) % PCM_SLOTS;
+        assert(capture.transports[1].ring->blocks[prevIdx].descriptor.channelMask == 0x3u);
+        InterlockedExchange(&capture.transports[1].ring->blocks[prevIdx].ready, 0);
+
+        // Mutate channel mask in-place with identical sample rate, channel count, and byte delta.
+        q.write_object_and_stat(48000, 2, 0xcu, WAVE_FORMAT_EXTENSIBLE);
+        assert(!capture.same_queue(capture.queues[1]));
+        cursors[1].lastValidatedNs = pcm_qpc_ns();
+        q.append(0.35f, 480);
+        const uint64_t readsBeforeSameSize = capture.readCalls.load();
+        poll(1);
+        assert(capture.readCalls.load() - readsBeforeSameSize <= 3);
+        assert(capture.pool.slots[1].active);
+        const uint32_t midIdx = (cursors[1].index - 1) % PCM_SLOTS;
+        InterlockedExchange(&capture.transports[1].ring->blocks[midIdx].ready, 0);
+
+        const uint64_t packetsBeforeCadenceRetire = capture.transports[1].packets.load();
+        cursors[1].lastValidatedNs = cursors[1].lastValidatedNs >= PcmCapture::activeRevalidateNs
+            ? cursors[1].lastValidatedNs - PcmCapture::activeRevalidateNs : 0;
+        q.append(0.45f, 480);
+        poll(1);
+        assert(!capture.pool.slots[1].active);
+        assert(capture.transports[1].packets.load() == packetsBeforeCadenceRetire);
+        assert(capture.transports[1].ring->blocks[cursors[1].index % PCM_SLOTS].ready == 0);
+
+        assert(capture.inspect(q.info.base, inspected, allowed, false));
+        assert(inspected.sampleRate == 48000u && inspected.channels == 2u && inspected.mask == 0xcu);
+        q.info = inspected;
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active);
+    }
+
     char stats[8192]{};
     capture.stats(stats, sizeof(stats));
     assert(strstr(stats, "\"capacityMisses\":1"));
@@ -580,38 +628,39 @@ int main() {
         }
         perf.select_sources(perfCandidates);
         std::array<PcmCapture::ReaderState, PCM_SOURCE_LIMIT> perfCursors{};
-        std::vector<float> perfScratch(16384, 0.0f);
         for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
             assert(nsp_pcm_capture_activate_source(&perf, lane) == 0);
-            perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
+            perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane]);
             assert(perfCursors[lane].ready);
         }
 
         // Primed idle tick must issue at most 1 ReadProcessMemory call.
         perfCursors[0].lastValidatedNs = pcm_qpc_ns();
         const uint64_t idleBefore = perf.readCalls.load();
-        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
+        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0]);
         assert(perf.readCalls.load() - idleBefore <= 1);
 
-        // Primed non-APPX active tick (non-wrapping) must issue at most 7 calls (expected 6).
+        // Primed non-APPX active tick (non-wrapping) must issue at most 3 calls.
         lanes[0].append(0.75f, 480);
         const uint64_t activeBefore = perf.readCalls.load();
-        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
+        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0]);
         const uint64_t activeCalls = perf.readCalls.load() - activeBefore;
-        assert(activeCalls <= 7);
+        assert(activeCalls <= 3);
         assert(perf.transports[0].packets.load() == 1);
+        for (uint32_t i = 0; i < 960; ++i) assert(perf.transports[0].ring->blocks[0].pcm[i] == 0.75f);
         InterlockedExchange(&perf.transports[0].ring->blocks[0].ready, 0);
 
-        // Primed non-APPX active tick (wrapping around ring end) must issue at most 7 calls (expected 7).
+        // Primed non-APPX active tick (wrapping around ring end) must issue at most 4 calls.
         const uint64_t nearEnd = lanes[0].info.capacity - 480 * lanes[0].info.align + 16;
         lanes[0].control[2] = nearEnd;
         perfCursors[0].local = nearEnd;
         lanes[0].append(0.5f, 480);
         const uint64_t wrapBefore = perf.readCalls.load();
-        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0], perfScratch.data());
+        perf.capture_one(0, perf.pool.slots[0], perf.queues[0], perfCursors[0]);
         const uint64_t wrapCalls = perf.readCalls.load() - wrapBefore;
-        assert(wrapCalls <= 7);
+        assert(wrapCalls <= 4);
         assert(perf.transports[0].packets.load() == 2);
+        for (uint32_t i = 0; i < 960; ++i) assert(perf.transports[0].ring->blocks[1].pcm[i] == 0.5f);
         InterlockedExchange(&perf.transports[0].ring->blocks[1].ready, 0);
 
         // 1,000 simulated 8-lane idle ticks (1 ms cadence): ~8,480 readCalls and 0 steady-state roster locks.
@@ -623,7 +672,7 @@ int main() {
             for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
                 if (perfCursors[lane].lastValidatedNs >= 1000000ULL)
                     perfCursors[lane].lastValidatedNs -= 1000000ULL;
-                perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane], perfScratch.data());
+                perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane]);
             }
         }
         const uint64_t simReads = perf.readCalls.load() - simBefore;
@@ -634,6 +683,49 @@ int main() {
                static_cast<unsigned long long>(steadyLocks),
                static_cast<unsigned long long>(activeCalls),
                static_cast<unsigned long long>(wrapCalls));
+
+        // 1,000 simulated 8-lane active ticks (1 ms poll, 10 ms packet period = 800 active packets):
+        // steady-state active packets issue 3 readCalls + periodic 50 ms revalidation (~2,880 active packet reads).
+        for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+            lanes[lane].control[2] = 0;
+            perfCursors[lane].local = 0;
+            perfCursors[lane].lastPacketBytes = 0;
+            perfCursors[lane].lastValidatedNs = pcm_qpc_ns();
+        }
+        const uint64_t activePacketsBefore = perf.packets.load();
+        const uint64_t activeSimStartReads = perf.readCalls.load();
+        uint64_t activePacketReads = 0;
+        uint64_t activeSteadyLocks = 0;
+        for (uint32_t tick = 0; tick < 1000; ++tick) {
+            if (perf.rosterVersion.load(std::memory_order_acquire) != seenVersion) ++activeSteadyLocks;
+            const bool emitPacket = ((tick + 1) % 10 == 0);
+            for (uint32_t lane = 0; lane < PCM_SOURCE_LIMIT; ++lane) {
+                if (perfCursors[lane].lastValidatedNs >= 1000000ULL)
+                    perfCursors[lane].lastValidatedNs -= 1000000ULL;
+                if (emitPacket) {
+                    lanes[lane].append(static_cast<float>(lane + 1) * 0.1f, 480);
+                    const uint64_t r0 = perf.readCalls.load();
+                    perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane]);
+                    activePacketReads += perf.readCalls.load() - r0;
+                    const uint32_t publishedIdx = (perfCursors[lane].index - 1) % PCM_SLOTS;
+                    auto& published = perf.transports[lane].ring->blocks[publishedIdx];
+                    assert(published.ready == 1 && published.descriptor.frames == 480);
+                    InterlockedExchange(&published.ready, 0);
+                } else {
+                    perf.capture_one(lane, perf.pool.slots[lane], perf.queues[lane], perfCursors[lane]);
+                }
+            }
+        }
+        const uint64_t activeSimTotalReads = perf.readCalls.load() - activeSimStartReads;
+        const uint64_t activeSimPackets = perf.packets.load() - activePacketsBefore;
+        assert(activeSteadyLocks == 0);
+        assert(activeSimPackets == 800);
+        assert(activePacketReads >= 2400 && activePacketReads <= 3200);
+        printf("PCM 1000x8 active simulation (10 ms period): packets=%llu, activePacketReadCalls=%llu, totalReadCalls=%llu, steadyRosterLocks=%llu\n",
+               static_cast<unsigned long long>(activeSimPackets),
+               static_cast<unsigned long long>(activePacketReads),
+               static_cast<unsigned long long>(activeSimTotalReads),
+               static_cast<unsigned long long>(activeSteadyLocks));
     }
 
     // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState caching.
@@ -811,15 +903,14 @@ int main() {
         tagged.browserIdentity.publish_snapshot(&rec, 1);
 
         PcmCapture::ReaderState rs{};
-        std::vector<float> buf(16384, 0.0f);
-        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
+        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs);
         assert(rs.ready && rs.tagCached && rs.tag.tabId == 19 && rs.tagSnapshotGen == 1 && rs.tagValidatedQpcNs == rec.validatedQpcNs);
         const uint32_t gen1 = rs.generation;
 
         // Second idle poll reuses cached tag without bumping generation and uses <= 1 readCall.
         rs.lastValidatedNs = pcm_qpc_ns();
         const uint64_t rBefore = tagged.readCalls.load();
-        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
+        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs);
         assert(tagged.readCalls.load() - rBefore <= 1);
         assert(rs.generation == gen1 && rs.tag.tabId == 19);
 
@@ -827,7 +918,7 @@ int main() {
         rec.validatedQpcNs = pcm_qpc_ns();
         rec.tag.generation = 2;
         tagged.browserIdentity.publish_snapshot(&rec, 1);
-        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs, buf.data());
+        tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs);
         assert(rs.generation == gen1 + 1 && rs.tag.generation == 2 && rs.tagSnapshotGen == 2);
     }
 
