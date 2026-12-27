@@ -45,10 +45,11 @@
       if (restore) toggle.focus();
     }
     // One set of live session readings, also reachable from the phone menu.
-    const status = document.getElementById('sessionDetails');
+    const status = document.getElementById('sessionDetails') ||
+      document.querySelector('.merula-topbar > .top-status');
     function syncTools() {
       if (status) {
-        status.open = false;
+        if ('open' in status) status.open = false;
         if (compact.matches) tools.prepend(status);
         else toggle.before(status);
       }

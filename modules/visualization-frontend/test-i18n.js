@@ -79,6 +79,22 @@ assert.equal(
   t('config.result.liveApplied', {}, 'en'),
   'Applied live to the active session.',
 );
+assert.equal(t('config.actions.applyLive', {}, 'en'), 'Apply Live');
+assert.equal(t('config.actions.applyLive', {}, 'zh'), '实时应用');
+assert.equal(t('config.actions.saveNextRestart', {}, 'en'), 'Save for Next Restart');
+assert.equal(t('config.actions.saveNextRestart', {}, 'zh'), '保存供下次重启');
+assert.equal(t('config.dirty.structural', {}, 'en'), 'Structural changes apply on next session restart');
+assert.equal(t('config.dirty.structural', {}, 'zh'), '结构性变更将在下次重启会话后生效');
+assert.equal(t('config.dirty.savedManual', {}, 'en'), 'Saved. Restart the session to apply.');
+assert.equal(t('config.dirty.savedManual', {}, 'zh'), '已保存，请重启会话以应用更改。');
+assert.equal(
+  t('config.preset.confirmOverwrite', {name: 'Studio Reference'}, 'en'),
+  'Overwrite preset "Studio Reference" with the current settings?',
+);
+assert.equal(
+  t('config.preset.confirmOverwrite', {name: 'Studio Reference'}, 'zh'),
+  '是否使用当前配置覆盖预设“Studio Reference”？',
+);
 
 // Route preview separator and whitespace check
 const enPreview = t('config.route.preview', {
