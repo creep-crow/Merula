@@ -820,7 +820,7 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "36a62d9b9632d81271a3dc797723bc5b2cf197488bfc0a4a71a3794a5313939c",
+      "sha256": "81f471eeec4b3496a19fb00397460ebaa9c7aac85be8c7f6ee252ce5e852792a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493

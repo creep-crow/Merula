@@ -2456,6 +2456,11 @@ void testExclusiveControlFullCapacityWrite() {
              cfg.releaseBufferCalls.load(std::memory_order_acquire) >= 1,
          "Exclusive control device did not start");
 
+  auto consumedFrames = [&]() {
+    const std::string cur = getStatsJson(ctx);
+    return parseJsonUint64(cur, "writtenFrames") + parseJsonUint64(cur, "silenceFrames");
+  };
+
   for (uint64_t p = 0; p < 20; ++p) {
     fillSineBlock(block, srcFrame, 128);
     expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), 128, 2, 0, &tokens, releaseCallback) == 0,
@@ -2472,15 +2477,18 @@ void testExclusiveControlFullCapacityWrite() {
            "Timed out waiting for resampler to ingest exclusive control block");
 
     const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const uint64_t prevConsumed = consumedFrames();
     cfg.grantSimPeriods(1);
     const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 ||
-            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1) &&
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1 ||
+            consumedFrames() < prevConsumed + 128) &&
            std::chrono::steady_clock::now() < periodDeadline) {
       std::this_thread::yield();
     }
     expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1 &&
-               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1,
+               cfg.releaseBufferCalls.load(std::memory_order_acquire) >= prevReleases + 1 &&
+               consumedFrames() >= prevConsumed + 128,
            "Timed out waiting for exclusive control period");
   }
 
