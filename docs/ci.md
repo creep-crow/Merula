@@ -13,10 +13,15 @@ A fast Linux workflow (`.github/workflows/lint.yml`) runs two parallel jobs on
 `ubuntu-latest` with commit-pinned actions and read-only permissions without
 waiting for the Windows build:
 
-- `lint`: enforces `ruff check`, `ruff format --check`, `node --check` on
-  tracked first-party JS and MJS, packaging and Croksor ABI tests,
-  `tools/Check-MarkdownEncoding.py`, `pre-commit run --all-files`, and
-  `tools/ci/Verify-Candidate.py`.
+- `lint`: runs `tools/ci` unit tests
+  (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), Croksor ABI
+  export tests
+  (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
+  validates `.github/workflows/*.yml` with `actionlint`, and runs
+  `pre-commit run --all-files` (enforcing file hygiene, `ruff check`,
+  `ruff format --check`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check`
+  via `node --check` on first-party `.js`/`.mjs` files, and
+  `tools/ci/Verify-Candidate.py`).
 - `cross-platform-tests`: runs the five zero-dependency cross-platform suites
   (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`, and
   `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run

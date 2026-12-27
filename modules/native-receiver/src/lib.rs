@@ -13,11 +13,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-const CAP: usize = if cfg!(feature = "phase-probe") {
-    32
-} else {
-    16
-};
+const CAP: usize = 16;
 const HEADER: usize = 8192;
 const MAX_RECORDS: usize = 160;
 const PAYLOAD: usize = MAX_RECORDS * (32 + 4096 * 4);
@@ -37,18 +33,6 @@ pub extern "C" fn nsp_receiver_start_error() -> u64 {
 type Submit = unsafe extern "C" fn(*mut c_void, u64, u32, *const u8, usize) -> i32;
 type SubmitTimed = unsafe extern "C" fn(*mut c_void, u64, u32, *const u8, usize, u64) -> i32;
 type SubmitLeased = unsafe extern "C" fn(*mut c_void, u64, u32, *const u8, usize, u64, u64) -> i32;
-#[cfg(feature = "phase-probe")]
-#[unsafe(no_mangle)]
-pub extern "C" fn nsp_receiver_phase_sink(
-    _: *mut c_void,
-    _: u64,
-    _: u32,
-    _: *const u8,
-    _: usize,
-    _: u64,
-) -> i32 {
-    0
-}
 #[derive(Clone, Copy)]
 enum Submission {
     Plain(Submit),
@@ -672,12 +656,6 @@ impl Histogram {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Trace {
-    #[cfg(feature = "phase-probe")]
-    source_copy_done_qpc_ns: u64,
-    #[cfg(feature = "phase-probe")]
-    shared_copy_start_qpc_ns: u64,
-    #[cfg(feature = "phase-probe")]
-    shared_copy_end_qpc_ns: u64,
     block: u64,
     sequence: u64,
     capture_qpc_ns: u64,
@@ -705,11 +683,7 @@ impl Statistics {
     fn new() -> Self {
         Self {
             hist: std::array::from_fn(|_| Histogram::new()),
-            tails: Vec::with_capacity(if cfg!(feature = "phase-probe") {
-                4096
-            } else {
-                256
-            }),
+            tails: Vec::with_capacity(256),
             tails_overflow: 0,
             error: None,
             block: None,
@@ -961,27 +935,9 @@ fn run(
                     ]) {
                         h.add(ns);
                     }
-                    if cfg!(feature = "phase-probe") || end - d.capture_qpc_ns >= 5_000_000 {
+                    if end - d.capture_qpc_ns >= 5_000_000 {
                         if stats.tails.len() < stats.tails.capacity() {
                             stats.tails.push(Trace {
-                                #[cfg(feature = "phase-probe")]
-                                source_copy_done_qpc_ns: d.copy_done_qpc_ns,
-                                #[cfg(feature = "phase-probe")]
-                                shared_copy_start_qpc_ns: ((unsafe {
-                                    ptr.add(12 + HEADER - 16).cast::<u64>().read_unaligned()
-                                }
-                                    as u128
-                                    * 1_000_000_000)
-                                    / hz as u128)
-                                    as u64,
-                                #[cfg(feature = "phase-probe")]
-                                shared_copy_end_qpc_ns: ((unsafe {
-                                    ptr.add(12 + HEADER - 8).cast::<u64>().read_unaligned()
-                                }
-                                    as u128
-                                    * 1_000_000_000)
-                                    / hz as u128)
-                                    as u64,
                                 block,
                                 sequence: d.sequence,
                                 capture_qpc_ns: d.capture_qpc_ns,
