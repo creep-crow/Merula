@@ -1294,7 +1294,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "354b3a14d69350a368fa4d0a9df1054986d9a0cf40de4c4553e5aecb2b9afadd"
+      "sha256": "85ebf7ac2f5a4a39b30bc432f2cbd49d420e2474ea3de1289cd0c4fa39009811"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -1312,8 +1312,8 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "52be3b02f78b7f1f31598b175820601eaa1bb3f02ba022e2aa9e22dbdad61f87",
-      "bytes": 485923
+      "sha256": "ad7dac714081fc8c0af6ba341faf4e9059f1c6c233e933d0b9ee304f53c839c4",
+      "bytes": 493555
     },
     {
       "path": "modules/croksor/src/input/capture_input.rs",
@@ -6179,7 +6179,7 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "edb7f8209e98a47431091b0f14eeee919b9c84ec48897f486139dc547d08f104",
+      "sha256": "72beb10ef6f396aa5b261d02d96a4895d00eef2d226e227dc8ebb6e71b0f004f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6253,7 +6253,7 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "ea7a8839c28c5909d2ee8698fea99a809dda0d4eba7f32a5878c11a5e4682623",
+      "sha256": "1d629c18d74bb543645263ce70646341553e9571f7013a5ccc1fd63935cb8d2c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
