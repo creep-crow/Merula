@@ -66,6 +66,16 @@ static void test_lexical_path_confinement() {
   assert(!mft_guard::filename_equals_ci(
       L"C:\\ProgramData\\Merula\\MftRuntime\\v1\\evil.dll",
       L"NspDolbyMft.dll"));
+
+  // Safe filename validation for log files.
+  assert(mft_guard::is_safe_filename(L"route-watch.jsonl"));
+  assert(!mft_guard::is_safe_filename(nullptr));
+  assert(!mft_guard::is_safe_filename(L""));
+  assert(!mft_guard::is_safe_filename(L"."));
+  assert(!mft_guard::is_safe_filename(L".."));
+  assert(!mft_guard::is_safe_filename(L"sub\\route-watch.jsonl"));
+  assert(!mft_guard::is_safe_filename(L"sub/route-watch.jsonl"));
+  assert(!mft_guard::is_safe_filename(L"route-watch.jsonl:ads"));
 }
 
 #ifdef _WIN32
@@ -80,6 +90,21 @@ static bool write_text_file(const std::wstring &path, const std::string &data) {
   return WriteFile(h.value, data.data(), static_cast<DWORD>(data.size()),
                    &written, nullptr) &&
          written == data.size();
+}
+
+static bool read_text_file(const std::wstring &path, std::string &out) {
+  out.clear();
+  mft_guard::ScopedHandle h(CreateFileW(
+      path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (!h.valid())
+    return false;
+  char buf[4096];
+  DWORD n = 0;
+  while (ReadFile(h.value, buf, sizeof(buf), &n, nullptr) && n > 0) {
+    out.append(buf, n);
+  }
+  return true;
 }
 
 static bool run_cmd_quiet(const std::wstring &cmd_line) {
@@ -545,6 +570,198 @@ static void test_windows_staging_acl_reparse_and_hash() {
   remove_tree_best_effort(base);
 }
 
+static void test_windows_protected_log_open() {
+  wchar_t temp_buf[MAX_PATH]{};
+  const DWORD n = GetTempPathW(MAX_PATH, temp_buf);
+  check_bool("log_get_temp_path", n > 0 && n < MAX_PATH, __LINE__);
+  wchar_t long_temp_buf[4096]{};
+  const DWORD ln = GetLongPathNameW(temp_buf, long_temp_buf, 4096);
+  const std::wstring temp_dir =
+      (ln > 0 && ln < 4096) ? std::wstring(long_temp_buf, ln)
+                            : std::wstring(temp_buf, n);
+  const std::wstring base = temp_dir + L"merula-mft-log-test-" +
+                            std::to_wstring(GetCurrentProcessId());
+  remove_tree_best_effort(base);
+  check_bool("log_create_base_dir",
+             CreateDirectoryW(base.c_str(), nullptr) != 0, __LINE__);
+
+  const bool elevated = mft_guard::is_process_elevated();
+  const std::wstring trusted_root = base + L"\\MftRuntime";
+  const std::wstring log_dir = trusted_root + L"\\Logs";
+  const std::wstring outside_dir = base + L"\\outside";
+
+  if (elevated) {
+    check_bool("log_create_trusted_root_protected",
+               mft_guard::create_protected_staging_directory(trusted_root, true),
+               __LINE__);
+  } else {
+    check_bool("log_create_trusted_root",
+               CreateDirectoryW(trusted_root.c_str(), nullptr) != 0, __LINE__);
+  }
+  check_bool("log_create_outside_dir",
+             CreateDirectoryW(outside_dir.c_str(), nullptr) != 0, __LINE__);
+
+  // 1. Normal log creation, inheritable handle, and append across opens.
+  HANDLE raw_h1 = INVALID_HANDLE_VALUE;
+  check_bool("log_open_create",
+             mft_guard::open_protected_log_file(
+                 trusted_root, log_dir, L"route-watch.jsonl", elevated, raw_h1),
+             __LINE__);
+  {
+    mft_guard::ScopedHandle h1(raw_h1);
+    check_bool("log_h1_valid", h1.valid(), __LINE__);
+    DWORD flags = 0;
+    check_bool("log_h1_inheritable",
+               GetHandleInformation(h1.value, &flags) != 0 &&
+                   (flags & HANDLE_FLAG_INHERIT) != 0,
+               __LINE__);
+    const char line1[] = "{\"event\":\"start\"}\n";
+    DWORD written = 0;
+    check_bool("log_h1_write",
+               WriteFile(h1.value, line1, sizeof(line1) - 1, &written,
+                         nullptr) != 0 &&
+                   written == sizeof(line1) - 1,
+               __LINE__);
+  }
+
+  HANDLE raw_h2 = INVALID_HANDLE_VALUE;
+  check_bool("log_open_append",
+             mft_guard::open_protected_log_file(
+                 trusted_root, log_dir, L"route-watch.jsonl", elevated, raw_h2),
+             __LINE__);
+  {
+    mft_guard::ScopedHandle h2(raw_h2);
+    check_bool("log_h2_valid", h2.valid(), __LINE__);
+    const char line2[] = "{\"event\":\"attached\"}\n";
+    DWORD written = 0;
+    check_bool("log_h2_write",
+               WriteFile(h2.value, line2, sizeof(line2) - 1, &written,
+                         nullptr) != 0 &&
+                   written == sizeof(line2) - 1,
+               __LINE__);
+  }
+
+  std::string contents;
+  check_bool("log_read_back",
+             read_text_file(log_dir + L"\\route-watch.jsonl", contents),
+             __LINE__);
+  check_bool("log_contents_appended",
+             contents == "{\"event\":\"start\"}\n{\"event\":\"attached\"}\n",
+             __LINE__);
+
+  // 2. Reject a directory junction as the log parent directory.
+  const std::wstring junction_logs = trusted_root + L"\\LogsJunction";
+  if (run_cmd_quiet(L"cmd.exe /c mklink /J \"" + junction_logs + L"\" \"" +
+                    outside_dir + L"\"")) {
+    HANDLE raw_bad = INVALID_HANDLE_VALUE;
+    check_bool("log_reject_junction_parent",
+               !mft_guard::open_protected_log_file(
+                   trusted_root, junction_logs, L"route-watch.jsonl", elevated,
+                   raw_bad),
+               __LINE__);
+    check_bool("log_reject_junction_handle_invalid",
+               raw_bad == INVALID_HANDLE_VALUE, __LINE__);
+    check_bool("log_reject_junction_no_outside_file",
+               GetFileAttributesW((outside_dir + L"\\route-watch.jsonl")
+                                      .c_str()) == INVALID_FILE_ATTRIBUTES,
+               __LINE__);
+  }
+
+  // 3. Reject a symlinked log file without touching the symlink target.
+  const std::wstring outside_victim = outside_dir + L"\\victim.txt";
+  check_bool("log_create_outside_victim",
+             write_text_file(outside_victim, "untouched"), __LINE__);
+  const std::wstring symlink_log = log_dir + L"\\symlink-watch.jsonl";
+  const DWORD sym_flags = elevated ? 0u : 0x2u; // ALLOW_UNPRIVILEGED_CREATE
+  if (CreateSymbolicLinkW(symlink_log.c_str(), outside_victim.c_str(),
+                          sym_flags) != 0) {
+    HANDLE raw_sym = INVALID_HANDLE_VALUE;
+    check_bool("log_reject_symlink_file",
+               !mft_guard::open_protected_log_file(
+                   trusted_root, log_dir, L"symlink-watch.jsonl", elevated,
+                   raw_sym),
+               __LINE__);
+    check_bool("log_reject_symlink_handle_invalid",
+               raw_sym == INVALID_HANDLE_VALUE, __LINE__);
+    std::string victim_contents;
+    check_bool("log_read_victim", read_text_file(outside_victim, victim_contents),
+               __LINE__);
+    check_bool("log_victim_untouched", victim_contents == "untouched", __LINE__);
+  }
+
+  // 4. Reject a hard-linked log file (NumberOfLinks > 1).
+  const std::wstring hardlink_log = log_dir + L"\\hardlink-watch.jsonl";
+  if (CreateHardLinkW(hardlink_log.c_str(), outside_victim.c_str(), nullptr) !=
+      0) {
+    HANDLE raw_hl = INVALID_HANDLE_VALUE;
+    check_bool("log_reject_hardlink_file",
+               !mft_guard::open_protected_log_file(
+                   trusted_root, log_dir, L"hardlink-watch.jsonl", elevated,
+                   raw_hl),
+               __LINE__);
+    check_bool("log_reject_hardlink_handle_invalid",
+               raw_hl == INVALID_HANDLE_VALUE, __LINE__);
+  }
+
+  // 5. Elevated ACL enforcement on log directory and log file.
+  if (elevated) {
+    check_bool("log_dir_protected_policy",
+               mft_guard::verify_protected_staging_policy(log_dir, true, true),
+               __LINE__);
+    check_bool("log_file_acl_valid",
+               mft_guard::verify_single_object_acl(
+                   log_dir + L"\\route-watch.jsonl", false),
+               __LINE__);
+
+    // Granting BUILTIN\Users Modify on log_dir must fail closed.
+    check_bool("log_grant_users_modify_dir",
+               run_cmd_quiet(L"icacls.exe \"" + log_dir +
+                             L"\" /grant *S-1-5-32-545:(OI)(CI)M /Q"),
+               __LINE__);
+    HANDLE raw_acl = INVALID_HANDLE_VALUE;
+    check_bool("log_reject_user_writable_dir",
+               !mft_guard::open_protected_log_file(
+                   trusted_root, log_dir, L"route-watch.jsonl", true, raw_acl),
+               __LINE__);
+    check_bool("log_reject_user_writable_dir_handle_invalid",
+               raw_acl == INVALID_HANDLE_VALUE, __LINE__);
+
+    // Restore protected ACL on log_dir and verify open succeeds again.
+    check_bool("log_restore_dir_acl",
+               run_cmd_quiet(L"icacls.exe \"" + log_dir +
+                             L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
+                             L"/grant:r *S-1-5-32-544:(OI)(CI)F "
+                             L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
+                             L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
+               __LINE__);
+    HANDLE raw_restored = INVALID_HANDLE_VALUE;
+    check_bool("log_open_after_restore",
+               mft_guard::open_protected_log_file(
+                   trusted_root, log_dir, L"route-watch.jsonl", true,
+                   raw_restored),
+               __LINE__);
+    mft_guard::ScopedHandle restored(raw_restored);
+    check_bool("log_restored_handle_valid", restored.valid(), __LINE__);
+    restored.reset();
+
+    // Granting Everyone Write on route-watch.jsonl must fail closed.
+    check_bool("log_grant_everyone_write_file",
+               run_cmd_quiet(L"icacls.exe \"" + log_dir +
+                             L"\\route-watch.jsonl\" /grant *S-1-1-0:W /Q"),
+               __LINE__);
+    HANDLE raw_file_acl = INVALID_HANDLE_VALUE;
+    check_bool("log_reject_everyone_writable_file",
+               !mft_guard::open_protected_log_file(trusted_root, log_dir,
+                                                   L"route-watch.jsonl", true,
+                                                   raw_file_acl),
+               __LINE__);
+    check_bool("log_reject_everyone_writable_file_handle_invalid",
+               raw_file_acl == INVALID_HANDLE_VALUE, __LINE__);
+  }
+
+  remove_tree_best_effort(base);
+}
+
 #endif // _WIN32
 
 int main() {
@@ -552,6 +769,7 @@ int main() {
 #ifdef _WIN32
   test_registered_mft_classification();
   test_windows_staging_acl_reparse_and_hash();
+  test_windows_protected_log_open();
 #endif
   std::printf("staging_security_test: PASS\n");
   return 0;

@@ -141,6 +141,71 @@ class Tests(unittest.TestCase):
             contract.validate(bad)
         self.assertFalse(self.e.ingest(b"bad"))
 
+    def test_split_ingest_matches_direct_ingest_across_packet_cases(self):
+        now_a = [0.0]
+        now_b = [0.0]
+        direct = Engine(clock=lambda: now_a[0], meter_backend="python")
+        split = Engine(clock=lambda: now_b[0], meter_backend="python")
+        split.session = direct.session
+
+        def feed(raw, t):
+            now_a[0] = now_b[0] = t
+            direct_ok = direct.ingest(raw)
+            prepared = split.prepare_ingest(raw)
+            split_ok = split.commit_ingest(prepared)
+            if split_ok:
+                split.flush()
+            self.assertEqual(split_ok, direct_ok)
+            return direct_ok
+
+        # 1. Valid silent block preserves float 0.0 peak values.
+        self.assertTrue(feed(block(seq=0, epoch=1, value=0.0), 0.0))
+        self.assertIs(type(direct.batch["peak"][0]), float)
+        self.assertEqual(direct.batch["peak"][0], 0.0)
+        self.assertIs(type(split.batch["peak"][0]), float)
+        self.assertEqual(split.batch["peak"][0], 0.0)
+        self.assertIs(type(split.buckets[0]["peak"][0]), float)
+        self.assertEqual(split.buckets[0]["peak"][0], 0.0)
+
+        # 2. Invalid short / malformed header packets.
+        self.assertFalse(feed(b"bad", 0.01))
+        self.assertFalse(feed(block(seq=1, epoch=2), 0.02))
+
+        # 3. Valid v2 packet with UPMIX_METERS and invalid v2 UPMIX_METERS packet.
+        valid_v2 = (
+            HEADER.pack(b"NSPT", 2, 12, 480, 48000, 1, 1)
+            + block(1, value=0.5)[32:]
+            + UPMIX_METERS.pack(480 * 0.25**2, 0.25, *([0.0] * 14))
+        )
+        self.assertTrue(feed(valid_v2, 0.03))
+        bad_upmix_v2 = (
+            HEADER.pack(b"NSPT", 2, 12, 480, 48000, 1, 2)
+            + block(2, value=0.25)[32:]
+            + UPMIX_METERS.pack(float("nan"), 0.25, *([0.0] * 14))
+        )
+        self.assertTrue(feed(bad_upmix_v2, 0.04))
+
+        # 4. Reordered same-epoch packet and non-finite sample packet.
+        self.assertFalse(feed(block(seq=2, epoch=1, value=0.5), 0.05))
+        self.assertTrue(feed(block(seq=4, epoch=1, value=float("nan")), 0.06))
+        self.assertTrue(feed(block(seq=5, epoch=1, value=0.75), 0.12))
+
+        self.assertEqual(split.latest, direct.latest)
+        self.assertEqual(split.status(), direct.status())
+        self.assertEqual(split.history(), direct.history())
+
+        # 5. Epoch rollover resets state and rejects stale epoch packets.
+        self.assertTrue(feed(block(seq=0, epoch=3, value=0.5), 0.20))
+        self.assertFalse(feed(block(seq=10, epoch=1, value=0.5), 0.21))
+        direct.flush(True)
+        split.flush(True)
+        self.assertEqual(split.latest, direct.latest)
+        self.assertEqual(split.status(), direct.status())
+        self.assertEqual(split.history(), direct.history())
+        self.assertEqual(split.invalid, 4)
+        self.assertEqual(split.reordered, 2)
+        self.assertEqual(split.epoch, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
