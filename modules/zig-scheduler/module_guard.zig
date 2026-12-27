@@ -455,6 +455,22 @@ fn finalPathFromHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
     return canonicalizeLexical(allocator, stripped);
 }
 
+/// Expands Windows 8.3 short filename components (e.g. `RUNNER~1`) to their
+/// long names via `GetLongPathNameW` without resolving NTFS junctions or
+/// symlinks, so `finalPathFromHandle` comparisons do not false-positive on
+/// short paths in `%LOCALAPPDATA%` or `%TEMP%`.
+fn expectedLongPath(allocator: std.mem.Allocator, lexical: []const u8) ![]u8 {
+    if (builtin.os.tag != .windows) return allocator.dupe(u8, lexical);
+    const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, lexical);
+    defer allocator.free(wide);
+    var buf: [4096]u16 = undefined;
+    const len = win.GetLongPathNameW(wide.ptr, &buf, buf.len);
+    if (len == 0 or len >= buf.len) return allocator.dupe(u8, lexical);
+    const utf8 = try std.unicode.utf16LeToUtf8Alloc(allocator, buf[0..len]);
+    defer allocator.free(utf8);
+    return canonicalizeLexical(allocator, utf8);
+}
+
 fn resolveCurrentUserSid(out_sid: *[68]u8) bool {
     var token: ?win.HANDLE = null;
     if (win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &token) == 0 or token == null) return false;
@@ -591,7 +607,9 @@ fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, 
 
     const final_path = try finalPathFromHandle(allocator, handle);
     defer allocator.free(final_path);
-    if (!std.ascii.eqlIgnoreCase(final_path, lexical)) return error.ReparsePointRejected;
+    const expected_long = try expectedLongPath(allocator, lexical);
+    defer allocator.free(expected_long);
+    if (!std.ascii.eqlIgnoreCase(final_path, expected_long)) return error.ReparsePointRejected;
 
     var owner_sid: ?*anyopaque = null;
     var dacl: ?*win.ACL = null;
@@ -869,11 +887,15 @@ pub fn ensureDirNoReparse(allocator: std.mem.Allocator, dir_path: []const u8, re
 
     const final_path = try finalPathFromHandle(allocator, handle);
     defer allocator.free(final_path);
-    if (!std.ascii.eqlIgnoreCase(final_path, lexical)) return error.ReparsePointRejected;
+    const expected_long = try expectedLongPath(allocator, lexical);
+    defer allocator.free(expected_long);
+    if (!std.ascii.eqlIgnoreCase(final_path, expected_long)) return error.ReparsePointRejected;
     if (required_root) |root| {
         const clean_root = try canonicalizeLexical(allocator, root);
         defer allocator.free(clean_root);
-        if (!isWithinRootLexical(clean_root, final_path)) return error.UntrustedRuntimePath;
+        const expected_root = try expectedLongPath(allocator, clean_root);
+        defer allocator.free(expected_root);
+        if (!isWithinRootLexical(expected_root, final_path)) return error.UntrustedRuntimePath;
     }
     return lexical;
 }
@@ -951,11 +973,15 @@ pub fn openFileNoReparse(
 
     const final_path = try finalPathFromHandle(allocator, handle);
     defer allocator.free(final_path);
-    if (!std.ascii.eqlIgnoreCase(final_path, lexical)) return error.ReparsePointRejected;
+    const expected_long = try expectedLongPath(allocator, lexical);
+    defer allocator.free(expected_long);
+    if (!std.ascii.eqlIgnoreCase(final_path, expected_long)) return error.ReparsePointRejected;
     if (required_root) |root| {
         const clean_root = try canonicalizeLexical(allocator, root);
         defer allocator.free(clean_root);
-        if (!isWithinRootLexical(clean_root, final_path)) return error.UntrustedRuntimePath;
+        const expected_root = try expectedLongPath(allocator, clean_root);
+        defer allocator.free(expected_root);
+        if (!isWithinRootLexical(expected_root, final_path)) return error.UntrustedRuntimePath;
     }
 
     return handle;
@@ -1227,6 +1253,11 @@ pub const win = struct {
         lpszFilePath: [*]u16,
         cchFilePath: DWORD,
         dwFlags: DWORD,
+    ) callconv(std.os.windows.WINAPI) DWORD;
+    extern "kernel32" fn GetLongPathNameW(
+        lpszShortPath: [*:0]const u16,
+        lpszLongPath: [*]u16,
+        cchBuffer: DWORD,
     ) callconv(std.os.windows.WINAPI) DWORD;
 
     extern "advapi32" fn OpenProcessToken(

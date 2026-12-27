@@ -5636,7 +5636,7 @@
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
-      "sha256": "12d65a2be61da856adb70e31aab7b3865fe8013094b0b4f52c213726039d82e4",
+      "sha256": "fdb78910efc23d9d770b0cbe1fcdfb599073d39f4816fae03869d9d25da5af04",
       "bytes": 120773
     },
     {
@@ -5768,7 +5768,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "ac21360e2ebcecf6306d004c8c6937d232bb6882141d90e6900fd20a0494ca5e",
+      "sha256": "eb72f834f490e98fa4a10a248e506043cd23cc85025eb58966da4d5f2c0b52aa",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

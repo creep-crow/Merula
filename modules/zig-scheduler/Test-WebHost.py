@@ -2641,8 +2641,10 @@ def main():
                 host.wait(timeout=5)
         # Non-elevated web-host without --home must fall back to %LOCALAPPDATA%\Merula\web-runtime.json
         # when %ProgramData%\Merula\WebRuntime\web-runtime.json is absent.
-        with tempfile.TemporaryDirectory() as no_home_tmp:
-            no_home_base = Path(no_home_tmp)
+        with tempfile.TemporaryDirectory(
+            prefix="web-no-home-", dir=root / "build"
+        ) as no_home_tmp:
+            no_home_base = Path(no_home_tmp).resolve()
             fake_local = no_home_base / "local"
             fake_pd = no_home_base / "pd"
             (fake_local / "Merula").mkdir(parents=True)
@@ -2710,6 +2712,7 @@ def main():
                     stderr=subprocess.PIPE,
                 ) as no_home_host:
                     try:
+                        status_body = None
                         for _ in range(60):
                             if no_home_host.poll() is not None:
                                 raise RuntimeError(
@@ -2724,11 +2727,23 @@ def main():
                                 body = resp.read()
                                 conn.close()
                                 assert resp.status == 200, (resp.status, body)
+                                status_body = body
                                 break
                             except OSError:
                                 time.sleep(0.05)
+                        assert status_body is not None, (
+                            "web-host without --home did not respond to /api/web/status"
+                        )
+                        status_payload = json.loads(status_body.decode("utf-8"))
+                        backend_status = status_payload.get("backend")
+                        assert (
+                            isinstance(backend_status, dict)
+                            and backend_status.get("scheduler") == "zig"
+                            and backend_status.get("sessionState") == "idle"
+                        ), status_payload
                         assert no_home_tokens == ["Bearer non-elevated-web-token"], (
-                            no_home_tokens
+                            no_home_tokens,
+                            status_payload,
                         )
                         checks.append("web-host-no-home-discovers-user-web-runtime")
                     finally:
