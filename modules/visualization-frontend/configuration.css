@@ -130,8 +130,8 @@
     .config-status > summary::after { margin-inline-start: auto; }
     .config-fields { grid-template-columns: minmax(0, 1fr); }
     .config-dock { margin-inline: calc(-1 * var(--page-edge)); display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
-    .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.8fr 1fr 1.2fr; gap: 6px; }
-    .config-dock .config-actions-buttons:has([hidden]) { grid-template-columns: 1fr 1fr; }
+    .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.5fr 1fr; gap: 6px; }
+    .config-dock .config-actions-buttons:has([hidden]) { grid-template-columns: 1fr; }
     .config-dock .config-actions-buttons button { padding-inline: 4px; }
     .config-dock .result-bar, .config-dock #dirtyState { justify-content: start; text-align: start; }
   }
@@ -166,7 +166,8 @@
   .inline-feedback[data-tone="live"], #result[data-error="false"] { color: var(--ink-live); }
   #runtime[data-tone="offline"], .field-warning, .runtime-value[data-tone="stale"],
   .session-revision:is([data-state="drift"], [data-state="pending"]),
-  #dirtyState[data-tone="dirty"], .inline-feedback[data-tone="warn"] { color: var(--ink-warning); }
+  #dirtyState:is([data-tone="dirty"], [data-tone="warn"]),
+  #result[data-tone="warn"], .inline-feedback[data-tone="warn"] { color: var(--ink-warning); }
   :is(.config-dock p, .inline-feedback, .field-warning, #endpointInfo, #dirtyState):empty { display: none; }
   #result, #dirtyState { overflow-wrap: anywhere; }
   .session-revision { color: var(--ink-secondary); }
