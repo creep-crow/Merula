@@ -3682,7 +3682,7 @@
       "path": "modules/media-foundation/Build.ps1",
       "sourcePath": "modules/media-foundation/Build.ps1",
       "sourceSha256": "24fcda961ff01027f23e7223366a1e45245b2fca2fe735b15db3a6644076a02e",
-      "sha256": "c358ec35d81d905f4ff9ad8525b6c66d3f5d0af5d6b54d7d4281a8f976329918"
+      "sha256": "9c6c10095684420bba52804900af081c0ae679e887f2a5b9e97ffaa3eccdfcab"
     },
     {
       "path": "modules/media-foundation/LICENSING.md",
@@ -4223,7 +4223,7 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "05df5406b4e6253ffb873614d68cd0dbfebb1a7ebaf64491a40c7e156ba24ab3"
+      "sha256": "38c7265b9a7dd3c2b58c3485cf835461ba3d49e5fa7948c70deec946802fb807"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
@@ -4235,7 +4235,7 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "87b4f33c0f1302d92ab39f414a2bc618cd928f3cbef591a2108c0cbdc3dd09c2"
+      "sha256": "76dde29b23e5e66856b37748889c3d0582153b1c538f1d0b618db5189787a6e3"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",

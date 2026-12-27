@@ -4,7 +4,7 @@
 #include <mfapi.h>
 #include <mferror.h>
 #include <mmdeviceapi.h>
-#include <wincrypt.h>
+#include <bcrypt.h>
 #include <memory>
 #include "mft_path_guard.h"
 
@@ -26,18 +26,18 @@ static constexpr wchar_t kMftClassKey[] =
 static constexpr wchar_t kMftInprocKey[] =
     L"SOFTWARE\\Classes\\CLSID\\{173E4427-2284-4AF4-8930-CEEF38EF8425}\\InprocServer32";
 
-static bool file_hash(HCRYPTHASH hash, const std::wstring &path) {
+static bool file_hash(BCRYPT_HASH_HANDLE hash, const std::wstring &path) {
   NativeHandle file;
   file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, 0, nullptr);
   if (file.value == INVALID_HANDLE_VALUE)
     return false;
   BYTE bytes[65536];
-  DWORD n;
+  DWORD n = 0;
   do {
     if (!ReadFile(file.value, bytes, sizeof(bytes), &n, nullptr))
       return false;
-    if (n && !CryptHashData(hash, bytes, n, 0))
+    if (n && !BCRYPT_SUCCESS(BCryptHashData(hash, bytes, n, 0)))
       return false;
   } while (n);
   return true;
@@ -119,23 +119,24 @@ static int stage_and_verify_binaries(const std::wstring &source_dir,
                                      const wchar_t *const *names, size_t count,
                                      bool enforce_acl,
                                      std::wstring &out_stage_dir) {
-  HCRYPTPROV provider = 0;
-  HCRYPTHASH hash = 0;
-  if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES,
-                            CRYPT_VERIFYCONTEXT))
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
+          &alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
     return 21;
-  if (!CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash)) {
-    CryptReleaseContext(provider, 0);
+  if (!BCRYPT_SUCCESS(
+          BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0))) {
+    BCryptCloseAlgorithmProvider(alg, 0);
     return 22;
   }
   bool valid = true;
   for (size_t i = 0; i < count; ++i)
     valid = valid && file_hash(hash, source_dir + L"\\" + names[i]);
-  BYTE digest[32];
-  DWORD size = 32;
-  valid = valid && CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0);
-  CryptDestroyHash(hash);
-  CryptReleaseContext(provider, 0);
+  BYTE digest[32]{};
+  valid = valid && BCRYPT_SUCCESS(BCryptFinishHash(
+                       hash, digest, static_cast<ULONG>(sizeof(digest)), 0));
+  BCryptDestroyHash(hash);
+  BCryptCloseAlgorithmProvider(alg, 0);
   if (!valid)
     return 23;
 
