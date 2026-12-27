@@ -742,7 +742,7 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "d87bb60a91acc11ba714b8bd1076428ba0bc17095648ab416b06c384863b40bb",
+      "sha256": "e99cccdc9d7c6cb34b991a10562addbf1d700d254bf7fd98cc292e42ee553f8d",
       "size": 50978
     },
     {
@@ -820,10 +820,10 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "dcddff3365c871a4fc2032327616c93cdc606c219a6218fb8e48105543bbac6d",
+      "sha256": "81f471eeec4b3496a19fb00397460ebaa9c7aac85be8c7f6ee252ce5e852792a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 126894
+      "size": 138493
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
