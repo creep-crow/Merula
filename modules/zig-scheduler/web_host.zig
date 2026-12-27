@@ -110,7 +110,7 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
+const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
@@ -682,8 +682,8 @@ const BackendStatus = struct {
     running: bool = false,
     active_revision: ?[]const u8 = null,
     active_playback: ?std.json.Parsed(playback.Config) = null,
-    fn query(home: []const u8) BackendStatus {
-        const reply = backend.request(home, "status", .{}) catch return .{};
+    fn query(ctx: Context) BackendStatus {
+        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch return .{};
         defer a.free(reply);
         var observed = u.parse(reply) catch return .{};
         if (!std.mem.eql(u8, u.string(u.field(observed.value, "sessionState")) catch "", "running")) {
@@ -708,8 +708,8 @@ const LiveReloadResult = struct {
     applied_live: bool = false,
     pending_live: bool = false,
     apply_state: []const u8 = "next-session",
-    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
-        const reloaded = try backend.request(home, "reload-dsp", .{
+    fn request(ctx: Context, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
+        const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
             .playback = next_playback,
             .revision = new_rev,
             .preserveConvolution = preserve_convolution,
@@ -903,7 +903,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     defer lock.release();
     const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
     defer prior.deinit();
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     var active_matches_live = false;
     if (backend_status.running) {
@@ -931,7 +931,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     if (!parsed.value.persist) {
         if (active_matches_live) {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
-            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+            var reload = LiveReloadResult.request(ctx, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
             return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, reload, any_solo));
         }
@@ -940,7 +940,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        var reload = LiveReloadResult.request(ctx, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
@@ -983,7 +983,7 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
             .expected = "-60..-6",
         });
     }
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     if (!backend_status.running) {
         return send(stream, 409, .{ .@"error" = "SessionNotRunning" });
@@ -1001,7 +1001,7 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
             .expected = "0..(channelCount-1)",
         });
     }
-    const reply = backend.request(ctx.home, "test-signal-start", .{
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-start", .{
         .waveform = wf.toName(),
         .channel = parsed.value.channel,
         .frequencyHz = parsed.value.frequencyHz,
@@ -1026,8 +1026,8 @@ fn sendInactiveTestSignal(stream: std.net.Stream) !void {
         .@"error" = @as(?[]const u8, null),
     });
 }
-fn sessionConfirmedAbsent(home: []const u8) bool {
-    const reply = backend.request(home, "status", .{}) catch |err| {
+fn sessionConfirmedAbsent(ctx: Context) bool {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch |err| {
         return err == error.FileNotFound;
     };
     defer a.free(reply);
@@ -1038,8 +1038,8 @@ fn sessionConfirmedAbsent(home: []const u8) bool {
     return !std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting");
 }
 fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
-    const reply = backend.request(ctx.home, "test-signal-stop", .{}) catch |err| {
-        if (err == error.FileNotFound or sessionConfirmedAbsent(ctx.home)) {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-stop", .{}) catch |err| {
+        if (err == error.FileNotFound or sessionConfirmedAbsent(ctx)) {
             return sendInactiveTestSignal(stream);
         }
         return send(stream, 503, .{ .@"error" = "TestSignalStopFailed" });
@@ -1048,7 +1048,7 @@ fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
-    const reply = backend.request(ctx.home, "test-signal-status", .{}) catch |err| {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-status", .{}) catch |err| {
         if (err == error.FileNotFound) {
             return sendInactiveTestSignal(stream);
         }
@@ -1090,7 +1090,7 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
 
     const playback_path = try configPath(ctx, "playback");
@@ -1349,12 +1349,12 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     const new_rev = revision(preset_bytes);
     const suggestions = try formDefaults(ctx, arena.allocator());
 
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev, false) catch {
+            var reload = LiveReloadResult.request(ctx, next_playback.value, &new_rev, false) catch {
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
                 return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, failed_reload, false, true));
             };
@@ -1396,7 +1396,7 @@ const FILE_NAME_NORMALIZED = 0x0;
 const VOLUME_NAME_DOS = 0x0;
 
 fn queryBackendStatusRaw(ctx: Context) ?[]u8 {
-    return backend.request(ctx.home, "status", .{}) catch null;
+    return backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
 }
 
 fn finalPathFromHandle(alloc: std.mem.Allocator, file_handle: u.c.HANDLE) ?[]u8 {
@@ -1978,7 +1978,26 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const token = std.fmt.bytesToHex(nonce, .lower);
     const requested_language = u.option(args, "--ui-language") orelse "en";
     const language: []const u8 = if (std.mem.eql(u8, requested_language, "zh")) "zh" else "en";
-    const ctx = Context{ .root = root, .home = home, .ini = ini, .port = port, .token = &token, .owner = owner, .language = language, .isolated_preview = u.flag(args, "--isolated-preview") };
+    const explicit_home = u.option(args, "--home") != null;
+    const backend_runtime_dir = if (explicit_home)
+        try a.dupe(u8, home)
+    else
+        module_guard.defaultWebRuntimeDir(a) catch try a.dupe(u8, home);
+    defer a.free(backend_runtime_dir);
+    const fallback_web_dir: ?[]const u8 = if (explicit_home or std.ascii.eqlIgnoreCase(backend_runtime_dir, home)) null else home;
+    const ctx = Context{
+        .root = root,
+        .home = home,
+        .backend_runtime_dir = backend_runtime_dir,
+        .fallback_web_dir = fallback_web_dir,
+        .allow_runtime_fallback = explicit_home,
+        .ini = ini,
+        .port = port,
+        .token = &token,
+        .owner = owner,
+        .language = language,
+        .isolated_preview = u.flag(args, "--isolated-preview"),
+    };
     try migratePlayback(ctx);
     const process = if (owner != 0) c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, owner) else null;
     if (owner != 0 and process == null) return error.OwnerUnavailable;
