@@ -69,9 +69,14 @@ During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
 once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
 `debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
 external-model test) plus a focused default-feature library build check
-(`cargo test --lib --no-run`), Zig unit tests via `-TestOnly` (reusing the
-prebuilt `merula-scheduler.exe`), scheduler and web contracts, the isolated
-`MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
+(`cargo test --lib --no-run`), Zig unit tests and `native_library_probe.exe`
+compilation via `-TestOnly` (reusing the prebuilt `merula-scheduler.exe`),
+scheduler lifecycle (`Test-Scheduler.py`), native ASIO loader
+(`Test-NativeLibrary.py` inside the elevated install-layout stage, writing
+`build/ci-logs/native-library.json`), and non-elevated web-host and playback
+migration contracts (`Test-WebHostUser.ps1`, running `Test-WebHost.py` and
+`Test-PlaybackMigration.py` and writing `build/ci-logs/playback-migration.json`),
+the isolated `MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
 `bridge-family-dolby` unit tests, without `--features upstream-fixtures`),
 Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
 `modules/croksor`, `tools/edid-probe`, and `modules/visualization-contract`,

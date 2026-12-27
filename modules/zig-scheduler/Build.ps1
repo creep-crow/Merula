@@ -62,6 +62,8 @@ if(-not $SkipTests){
  if($LASTEXITCODE){throw 'PCM window identity tests failed'}
  & $Zig test "$PSScriptRoot/primary_election.zig" -target x86_64-windows-gnu -O ReleaseSafe "-femit-bin=$out/primary-election-tests.exe"
  if($LASTEXITCODE){throw 'Primary election tests failed'}
+ & $Zig build-exe "$PSScriptRoot/native_library_probe.zig" @flags "-femit-bin=$out/native_library_probe.exe"
+ if($LASTEXITCODE){throw 'Native library probe build failed'}
 }
 if($TestOnly){
  Write-Output "Completed native scheduler unit tests in: $out"

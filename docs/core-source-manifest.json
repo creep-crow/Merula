@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 16453,
-      "sha256": "689fc19f4d8c42ccc812fec1939cb608cf1fb6946e42de8e44f55fc1f9644807"
+      "bytes": 17352,
+      "sha256": "e94db639c39c9615d0dd4439c54281b14c52309d30a993aafc5c64df4b319d7f"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "41cb1af85802df61900b47e293ed53dab5c119cab25fe16b7ab2c504eb845368",
+      "sha256": "35febac3128f6431a4032aaf53120abf534f9d4c2d24911f7599fdb14ae89477",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5618,7 +5618,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "c0a7d0a1bc19134cffadaf26ec1cc982fd48bf8be2eab2136d3db2b722a8f175"
+      "sha256": "bcfc61862b54f077ef9e68a3b3d61aea9212cb968ba7e2cc7fefe77057838fcf"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -6206,7 +6206,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "9bc1c86dda4c985ff106a0b1b349259a67af350d7bb95d58f84fcc4b36aaa3ec",
+      "sha256": "5350fa272b00f962fe0f466ddc90ac73da262f0fac1c6613d67df543cfc446d6",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 16346
@@ -6227,7 +6227,7 @@
       "path": "tools/ci/Test-WebHostUser.ps1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "0fc2eabf78c94b9d22a7f0e917f54ba2bb7b2a283c614556b53881606d344eac"
+      "sha256": "2abd023a3d21a67632464ab547753070843ca158c3ec30fa0cd91d4e5cadfc7f"
     },
     {
       "path": "tools/ci/Verify-Candidate.py",
