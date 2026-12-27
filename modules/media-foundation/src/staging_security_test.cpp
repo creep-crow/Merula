@@ -186,6 +186,81 @@ static bool has_app_package_rx_without_write(const std::wstring &path,
   return found_rx;
 }
 
+static bool has_protected_dacl_without_app_package_ace(
+    const std::wstring &path) {
+  mft_guard::ScopedHandle h(CreateFileW(
+      path.c_str(), READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  if (!h.valid())
+    return false;
+
+  PACL dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (GetSecurityInfo(h.value, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                      nullptr, nullptr, &dacl, nullptr, &sd) != ERROR_SUCCESS ||
+      !sd || !dacl) {
+    if (sd)
+      LocalFree(sd);
+    return false;
+  }
+  struct LocalGuard {
+    PSECURITY_DESCRIPTOR p;
+    ~LocalGuard() {
+      if (p)
+        LocalFree(p);
+    }
+  } sd_guard{sd};
+
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD rev = 0;
+  if (!GetSecurityDescriptorControl(sd, &control, &rev))
+    return false;
+  if ((control & SE_DACL_PROTECTED) == 0)
+    return false;
+
+  SID_IDENTIFIER_AUTHORITY app_pkg_authority = {{0, 0, 0, 0, 0, 15}};
+  PSID app_pkg_sid = nullptr;
+  if (!AllocateAndInitializeSid(&app_pkg_authority, 2, 2, 1, 0, 0, 0, 0, 0, 0,
+                                &app_pkg_sid) ||
+      !app_pkg_sid) {
+    return false;
+  }
+  struct SidGuard {
+    PSID s;
+    ~SidGuard() {
+      if (s)
+        FreeSid(s);
+    }
+  } sid_guard{app_pkg_sid};
+
+  ACL_SIZE_INFORMATION info{};
+  if (!GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation))
+    return false;
+
+  for (DWORD i = 0; i < info.AceCount; ++i) {
+    LPVOID ace = nullptr;
+    if (!GetAce(dacl, i, &ace) || !ace)
+      return false;
+    const auto *hdr = static_cast<const ACE_HEADER *>(ace);
+    PSID sid = nullptr;
+    if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+      const auto *allowed = static_cast<const ACCESS_ALLOWED_ACE *>(ace);
+      sid = const_cast<PSID>(
+          reinterpret_cast<const void *>(&allowed->SidStart));
+    } else if (hdr->AceType == ACCESS_DENIED_ACE_TYPE) {
+      const auto *denied = static_cast<const ACCESS_DENIED_ACE *>(ace);
+      sid =
+          const_cast<PSID>(reinterpret_cast<const void *>(&denied->SidStart));
+    } else {
+      continue;
+    }
+    if (EqualSid(sid, app_pkg_sid))
+      return false;
+  }
+  return true;
+}
+
 static void test_registered_mft_classification() {
   const std::wstring staging = L"C:\\ProgramData\\Merula\\MftRuntime";
   const std::wstring local = L"C:\\Users\\alice\\AppData\\Local";
@@ -392,6 +467,11 @@ static void test_windows_staging_acl_reparse_and_hash() {
         run_cmd_quiet(L"icacls.exe \"" + staged_dir +
                       L"\" /inheritance:r /remove *S-1-15-2-1 /Q"),
         __LINE__);
+    check_bool("precond_missing_app_pkg_protected_no_ace",
+               has_protected_dacl_without_app_package_ace(staged_dir),
+               __LINE__);
+    check_bool("precond_missing_app_pkg_no_rx",
+               !has_app_package_rx_without_write(staged_dir, true), __LINE__);
     check_bool("reject_missing_app_pkg_reuse_dir",
                !mft_guard::create_protected_staging_directory(staged_dir, true),
                __LINE__);
@@ -400,7 +480,7 @@ static void test_windows_staging_acl_reparse_and_hash() {
     check_stage_rc("reject_missing_app_pkg_reuse_stage", rc_no_app_pkg, 25,
                    __LINE__);
 
-    // 5c. Restore protected ACL, then grant BUILTIN\Users Modify -> must fail closed.
+    // 5c. Restore protected ACL and verify reuse succeeds again, then grant BUILTIN\Users Modify -> must fail closed.
     check_bool(
         "restore_protected_dir_acl",
         run_cmd_quiet(
@@ -410,6 +490,12 @@ static void test_windows_staging_acl_reparse_and_hash() {
             L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
             L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
         __LINE__);
+    check_bool("restore_protected_dir_rx",
+               has_app_package_rx_without_write(staged_dir, true), __LINE__);
+    check_stage_rc("restore_protected_dir_reuse",
+                   stage_and_verify_binaries(src_dir, stage_root, names, 2,
+                                             true, dummy_out),
+                   0, __LINE__);
     check_bool("grant_users_modify_dir",
                run_cmd_quiet(L"icacls.exe \"" + staged_dir +
                              L"\" /grant *S-1-5-32-545:(OI)(CI)M /Q"),
