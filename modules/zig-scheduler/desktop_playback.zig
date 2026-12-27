@@ -50,59 +50,78 @@ pub const EqBand = struct {
     }
 };
 
-pub const EqChannelBands = struct {
-    L: ?[]const EqBand = null,
-    R: ?[]const EqBand = null,
-    C: ?[]const EqBand = null,
-    LFE: ?[]const EqBand = null,
-    Ls: ?[]const EqBand = null,
-    Rs: ?[]const EqBand = null,
-    Lrs: ?[]const EqBand = null,
-    Rrs: ?[]const EqBand = null,
-    Ltf: ?[]const EqBand = null,
-    Rtf: ?[]const EqBand = null,
-    Ltr: ?[]const EqBand = null,
-    Rtr: ?[]const EqBand = null,
-    Lw: ?[]const EqBand = null,
-    Rw: ?[]const EqBand = null,
-    Ltm: ?[]const EqBand = null,
-    Rtm: ?[]const EqBand = null,
+pub fn SpeakerChannelMap(comptime T: type) type {
+    return struct {
+        L: ?T = null,
+        R: ?T = null,
+        C: ?T = null,
+        LFE: ?T = null,
+        Ls: ?T = null,
+        Rs: ?T = null,
+        Lrs: ?T = null,
+        Rrs: ?T = null,
+        Ltf: ?T = null,
+        Rtf: ?T = null,
+        Ltr: ?T = null,
+        Rtr: ?T = null,
+        Lw: ?T = null,
+        Rw: ?T = null,
+        Ltm: ?T = null,
+        Rtm: ?T = null,
 
-    pub fn get(self: EqChannelBands, label: []const u8) ?[]const EqBand {
-        if (std.mem.eql(u8, label, "L")) return self.L;
-        if (std.mem.eql(u8, label, "R")) return self.R;
-        if (std.mem.eql(u8, label, "C")) return self.C;
-        if (std.mem.eql(u8, label, "LFE")) return self.LFE;
-        if (std.mem.eql(u8, label, "Ls")) return self.Ls;
-        if (std.mem.eql(u8, label, "Rs")) return self.Rs;
-        if (std.mem.eql(u8, label, "Lrs")) return self.Lrs;
-        if (std.mem.eql(u8, label, "Rrs")) return self.Rrs;
-        if (std.mem.eql(u8, label, "Ltf")) return self.Ltf;
-        if (std.mem.eql(u8, label, "Rtf")) return self.Rtf;
-        if (std.mem.eql(u8, label, "Ltr")) return self.Ltr;
-        if (std.mem.eql(u8, label, "Rtr")) return self.Rtr;
-        if (std.mem.eql(u8, label, "Lw")) return self.Lw;
-        if (std.mem.eql(u8, label, "Rw")) return self.Rw;
-        if (std.mem.eql(u8, label, "Ltm")) return self.Ltm;
-        if (std.mem.eql(u8, label, "Rtm")) return self.Rtm;
-        return null;
-    }
+        const Self = @This();
 
-    pub fn validate(self: EqChannelBands) !void {
-        const all = [_]?[]const EqBand{
-            self.L,   self.R,   self.C,   self.LFE,
-            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
-            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
-            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
-        };
-        for (all) |maybe_bands| {
-            if (maybe_bands) |bands| {
-                if (bands.len > processing.max_eq_bands) return error.InvalidOutputConfig;
-                for (bands) |band| _ = try band.toNative();
+        pub fn get(self: Self, label: []const u8) ?T {
+            inline for (std.meta.fields(Self)) |field| {
+                if (std.mem.eql(u8, label, field.name)) return @field(self, field.name);
             }
+            return null;
         }
-    }
+
+        pub fn values(self: Self) [std.meta.fields(Self).len]?T {
+            var all: [std.meta.fields(Self).len]?T = undefined;
+            inline for (std.meta.fields(Self), 0..) |field, i| {
+                all[i] = @field(self, field.name);
+            }
+            return all;
+        }
+
+        pub usingnamespace if (T == []const EqBand) struct {
+            pub fn validate(self: Self) !void {
+                for (self.values()) |maybe_bands| {
+                    if (maybe_bands) |bands| {
+                        if (bands.len > processing.max_eq_bands) return error.InvalidOutputConfig;
+                        for (bands) |band| _ = try band.toNative();
+                    }
+                }
+            }
+        } else if (T == []const u8) struct {
+            pub fn hasAnyFile(self: Self) bool {
+                for (self.values()) |maybe_path| {
+                    if (maybe_path) |path| if (path.len != 0) return true;
+                }
+                return false;
+            }
+
+            pub fn validate(self: Self) !void {
+                for (self.values()) |maybe_path| {
+                    if (maybe_path) |path| {
+                        if (path.len != 0) try module_guard.validateSafeDrivePath(path);
+                    }
+                }
+            }
+        } else struct {};
+    };
+}
+
+pub const speaker_channel_names: [std.meta.fields(SpeakerChannelMap(void)).len][]const u8 = blk: {
+    const fields = std.meta.fields(SpeakerChannelMap(void));
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |field, i| names[i] = field.name;
+    break :blk names;
 };
+
+pub const EqChannelBands = SpeakerChannelMap([]const EqBand);
 
 pub const EqConfig = struct {
     enabled: bool = false,
@@ -121,71 +140,7 @@ pub const EqConfig = struct {
     }
 };
 
-pub const ConvolutionChannelFiles = struct {
-    L: ?[]const u8 = null,
-    R: ?[]const u8 = null,
-    C: ?[]const u8 = null,
-    LFE: ?[]const u8 = null,
-    Ls: ?[]const u8 = null,
-    Rs: ?[]const u8 = null,
-    Lrs: ?[]const u8 = null,
-    Rrs: ?[]const u8 = null,
-    Ltf: ?[]const u8 = null,
-    Rtf: ?[]const u8 = null,
-    Ltr: ?[]const u8 = null,
-    Rtr: ?[]const u8 = null,
-    Lw: ?[]const u8 = null,
-    Rw: ?[]const u8 = null,
-    Ltm: ?[]const u8 = null,
-    Rtm: ?[]const u8 = null,
-
-    pub fn get(self: ConvolutionChannelFiles, label: []const u8) ?[]const u8 {
-        if (std.mem.eql(u8, label, "L")) return self.L;
-        if (std.mem.eql(u8, label, "R")) return self.R;
-        if (std.mem.eql(u8, label, "C")) return self.C;
-        if (std.mem.eql(u8, label, "LFE")) return self.LFE;
-        if (std.mem.eql(u8, label, "Ls")) return self.Ls;
-        if (std.mem.eql(u8, label, "Rs")) return self.Rs;
-        if (std.mem.eql(u8, label, "Lrs")) return self.Lrs;
-        if (std.mem.eql(u8, label, "Rrs")) return self.Rrs;
-        if (std.mem.eql(u8, label, "Ltf")) return self.Ltf;
-        if (std.mem.eql(u8, label, "Rtf")) return self.Rtf;
-        if (std.mem.eql(u8, label, "Ltr")) return self.Ltr;
-        if (std.mem.eql(u8, label, "Rtr")) return self.Rtr;
-        if (std.mem.eql(u8, label, "Lw")) return self.Lw;
-        if (std.mem.eql(u8, label, "Rw")) return self.Rw;
-        if (std.mem.eql(u8, label, "Ltm")) return self.Ltm;
-        if (std.mem.eql(u8, label, "Rtm")) return self.Rtm;
-        return null;
-    }
-
-    pub fn hasAnyFile(self: ConvolutionChannelFiles) bool {
-        const all = [_]?[]const u8{
-            self.L,   self.R,   self.C,   self.LFE,
-            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
-            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
-            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
-        };
-        for (all) |maybe_path| {
-            if (maybe_path) |path| if (path.len != 0) return true;
-        }
-        return false;
-    }
-
-    pub fn validate(self: ConvolutionChannelFiles) !void {
-        const all = [_]?[]const u8{
-            self.L,   self.R,   self.C,   self.LFE,
-            self.Ls,  self.Rs,  self.Lrs, self.Rrs,
-            self.Ltf, self.Rtf, self.Ltr, self.Rtr,
-            self.Lw,  self.Rw,  self.Ltm, self.Rtm,
-        };
-        for (all) |maybe_path| {
-            if (maybe_path) |path| {
-                if (path.len != 0) try module_guard.validateSafeDrivePath(path);
-            }
-        }
-    }
-};
+pub const ConvolutionChannelFiles = SpeakerChannelMap([]const u8);
 
 pub const ConvolutionConfig = struct {
     enabled: bool = false,
