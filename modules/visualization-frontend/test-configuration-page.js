@@ -4437,6 +4437,9 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
    if(recoverMode==='blocked'){
     return {ok:false,status:409,json:async()=>({error:'StopEvidenceRequired',fault:mockFault})};
    }
+   if(recoverMode==='desktop-only'){
+    return {ok:false,status:403,json:async()=>({error:'DesktopControlRequired',recovered:false,requiresDesktopControl:true,fault:mockFault})};
+   }
    mockSessionState='stopped';
    mockFault=null;
    mockRecovery={available:false,canRecover:false,canOpenLog:false};
@@ -4493,6 +4496,29 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.equal(el('sessionDetails').dataset.fault,undefined,'sessionDetails fault attribute cleared');
   assert.notEqual(el('statusDot').dataset.state,'error','statusDot leaves error state after recovery');
   assert.ok(el('sessionFormat').textContent.includes('已停止'),'sessionFormat updates to stopped in ZH');
+
+  // 6. De-elevated web host isolation (#202): requiresDesktopControl disables Stop & Recover, keeps Open Log enabled, and displays localized tray guidance.
+  setLanguage('en');
+  mockSessionState='faulted';
+  mockFault={code:'AoipOutputFault',category:'aoip_output',summary:'AoIP output stream fault',detail:'transport failed',recoverable:true,logPath:'C:/Users/Test/Merula/backend.log',occurredAt:'2026-12-27T10:10:00Z'};
+  mockRecovery={available:true,canRecover:false,requiresDesktopControl:true,canOpenLog:true};
+  await scheduledPoll();
+  assert.equal(el('faultRecoveryBanner').hidden,false,'Banner is visible for de-elevated web host fault');
+  assert.equal(el('faultRecoverBtn').disabled,true,'Stop & Recover is disabled when desktop control is required');
+  assert.equal(el('faultOpenLogBtn').disabled,false,'Open Log remains enabled when desktop control is required');
+  assert.match(el('faultRecoveryFeedback').textContent,/tray icon/i,'Displays EN desktop tray guidance');
+  assert.ok(!el('faultRecoveryFeedback').textContent.includes('DesktopControlRequired'),'Must not leak raw DesktopControlRequired code');
+
+  recoverMode='desktop-only';
+  await el('faultRecoverBtn').onclick();
+  assert.equal(recoverCalls.length,3);
+  assert.match(el('faultRecoveryFeedback').textContent,/desktop tray/i,'403 DesktopControlRequired renders localized blocked reason');
+  assert.ok(!el('faultRecoveryFeedback').textContent.includes('DesktopControlRequired'),'403 feedback must not leak raw DesktopControlRequired');
+
+  setLanguage('zh');
+  mockFault={code:'AoipOutputFault',category:'aoip_output',summary:'AoIP output stream fault',detail:'transport failed',recoverable:true,logPath:'C:/Users/Test/Merula/backend.log',occurredAt:'2026-12-27T10:11:00Z'};
+  await scheduledPoll();
+  assert.match(el('faultRecoveryFeedback').textContent,/托盘/,'Displays ZH desktop tray guidance');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

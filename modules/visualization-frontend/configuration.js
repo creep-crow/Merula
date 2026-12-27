@@ -902,7 +902,7 @@ function formatSessionState(code){
  return String(code);
 }
 const FAULT_CATEGORIES=new Set(['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','process_lock','unknown']);
-const FAULT_REASONS=new Set(['StopEvidenceRequired','OwnershipUnknown','OwnerConflict','SessionNotFaulted','BackendUnavailable']);
+const FAULT_REASONS=new Set(['StopEvidenceRequired','OwnershipUnknown','OwnerConflict','SessionNotFaulted','BackendUnavailable','DesktopControlRequired']);
 function normalizeFaultCategory(sessionState,fault){
  if(fault&&typeof fault.category==='string'&&FAULT_CATEGORIES.has(fault.category))return fault.category;
  if(sessionState==='recovery-required')return 'recovery_required';
@@ -956,16 +956,17 @@ function renderFaultRecoveryBanner(state){
  if(titleEl)titleEl.textContent=copy.title;
  const detailEl=$('faultRecoveryDetail');
  if(detailEl)detailEl.textContent=copy.detail;
+ const desktopControlRequired=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
  const feedbackEl=$('faultRecoveryFeedback');
  if(feedbackEl){
-  feedbackEl.textContent=faultFeedbackText;
+  feedbackEl.textContent=faultFeedbackText||(desktopControlRequired?t('config.fault.desktopControlHint'):'');
   if(faultFeedbackTone)feedbackEl.dataset.tone=faultFeedbackTone;
   else delete feedbackEl.dataset.tone;
  }
  const recoverBtn=$('faultRecoverBtn');
  if(recoverBtn){
   recoverBtn.textContent=t(faultActionBusy&&faultActionKind==='recover'?'config.fault.recovering':'config.fault.stopRecover');
-  recoverBtn.disabled=faultActionBusy||recovery?.canRecover===false;
+  recoverBtn.disabled=faultActionBusy||desktopControlRequired;
  }
  const openLogBtn=$('faultOpenLogBtn');
  if(openLogBtn){
@@ -989,7 +990,7 @@ async function triggerFaultRecover(){
   announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
  }catch(error){
   const code=error?.code;
-  if(error?.status===409||FAULT_REASONS.has(code)){
+  if(error?.status===409||error?.status===403||FAULT_REASONS.has(code)){
    faultFeedbackText=t('config.fault.recoveryBlocked',{reason:localizeFaultReason(code)});
   }else{
    faultFeedbackText=t('config.fault.recoveryFailed',{error:error?.message||localizeFaultReason(code)});
@@ -1012,11 +1013,11 @@ async function triggerOpenLog(){
  renderFaultRecoveryBanner(lastStatus);
  try{
   const result=await ensureAuthorizedWrite('session/open-log',{method:'POST',body:'{}'});
-  faultFeedbackText=t('config.fault.logOpened',{path:result?.logPath||''});
+  faultFeedbackText=t('config.fault.logOpened',{path:result?.logPath||result?.path||''});
   faultFeedbackTone='success';
   announceStatus($('faultRecoveryFeedback'),faultFeedbackText);
  }catch(error){
-  if(error?.status===404||error?.code==='LogNotFound'){
+  if(error?.status===404||error?.code==='LogNotFound'||error?.code==='LogFileNotFound'){
    faultFeedbackText=t('config.fault.logUnavailable');
   }else{
    faultFeedbackText=t('config.fault.logOpenFailed',{error:error?.message||''});

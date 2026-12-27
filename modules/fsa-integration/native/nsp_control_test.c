@@ -144,6 +144,14 @@ static void test_parse_and_mapping(void) {
     const char *nested="{\"session\":{\"sessionState\":\"running\",\"checkedAt\":1000,\"hookVerified\":true,\"observedCode\":0},\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":10}";
     assert(nsp_map_status_response(nested,strlen(nested),1000)==NSP_STOPPED);
 
+    /* Fault category extraction from structured fault payload. */
+    char fault_cat[64]={0};
+    const char *with_fault="{\"checkedAt\":1000,\"sessionState\":\"faulted\",\"fault\":{\"code\":\"HookActivationFailed\",\"category\":\"hook_activation\"}}";
+    assert(nsp_extract_fault_category(with_fault,fault_cat,sizeof(fault_cat)));
+    assert(!strcmp(fault_cat,"hook_activation"));
+    assert(!nsp_extract_fault_category(run_ok,fault_cat,sizeof(fault_cat)));
+    assert(fault_cat[0]==0);
+
     assert(nsp_blocks_rules(NSP_RUNNING));
     assert(nsp_blocks_rules(NSP_BUSY));
     assert(nsp_blocks_rules(NSP_UNKNOWN));

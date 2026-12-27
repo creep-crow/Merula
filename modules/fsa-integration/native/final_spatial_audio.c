@@ -743,7 +743,9 @@ static unsigned __stdcall worker(void *unused) {
                     if(code==11){
                         publish(-1,UI(TXT_NSP_STARTING_STOPPING));
                     } else {
-                        FSA_Text fault_txt=nsp_fault_text_id(nsp_fault_category);
+                        wchar_t fault_cat[64];
+                        nsp_get_fault_category(fault_cat,64);
+                        FSA_Text fault_txt=nsp_fault_text_id(fault_cat);
                         publish(-1,UI(fault_txt));
                         if(!nsp_fault_notified){
                             nsp_fault_notified=1;
