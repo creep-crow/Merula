@@ -117,12 +117,8 @@ try {
      $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $stageRoot 'build/nsp-product/runtime/release/nsp_croksor.dll'
      & $Python (Join-Path $root 'modules/zig-scheduler/Test-Scheduler.py')
      if($LASTEXITCODE){throw 'Scheduler lifecycle contracts failed'}
-     $stagedCiLogs = Join-Path $stageRoot 'build/ci-logs'
-     New-Item -ItemType Directory -Force $stagedCiLogs | Out-Null
-     $stagedNativeReport = Join-Path $stagedCiLogs 'native-library.json'
-     & $Python (Join-Path $root 'modules/zig-scheduler/Test-NativeLibrary.py') --probe $stagedProbeExe --module $asioModuleDll --runtime-dir $asioRuntimeDir --report $stagedNativeReport
+     & $Python (Join-Path $root 'modules/zig-scheduler/Test-NativeLibrary.py') --probe $stagedProbeExe --module $asioModuleDll --runtime-dir $asioRuntimeDir --work-dir (Join-Path $stageRoot 'build') --report (Join-Path $root 'build/ci-logs/native-library.json')
      if($LASTEXITCODE){throw 'Native library loader contracts failed'}
-     Copy-Item -LiteralPath $stagedNativeReport -Destination (Join-Path $root 'build/ci-logs/native-library.json') -Force
     }
    } finally {
     $env:NSP_SCHEDULER_TEST_ROOT=$savedTestRoot

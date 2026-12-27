@@ -5618,7 +5618,7 @@
       "path": "modules/zig-scheduler/Test-NativeLibrary.py",
       "sourcePath": "modules/zig-scheduler/Test-NativeLibrary.py",
       "sourceSha256": "3107d9085467d1a14df756b05808a57292ceaf6fb3c6743efbba76b58dc55b30",
-      "sha256": "774f49a9768959ca6d8845da02131dfd2d248edf57f8c4c500cd0c0c519012b5"
+      "sha256": "2af9fea63471b20230f23102e0e66c0c8c4b054d01b6b1bd286a500c80644837"
     },
     {
       "path": "modules/zig-scheduler/Test-PlaybackMigration.py",
@@ -6188,7 +6188,7 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "sha256": "5350fa272b00f962fe0f466ddc90ac73da262f0fac1c6613d67df543cfc446d6",
+      "sha256": "4ad0e6754428617a5f60ddc99dd4089f1056f1235f06561f25f0a6eda2217efe",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 16346
