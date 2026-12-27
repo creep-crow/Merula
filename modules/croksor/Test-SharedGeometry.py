@@ -5,11 +5,10 @@ import ctypes as C
 import hashlib
 import importlib.util
 import json
-import os
-from pathlib import Path
 import struct
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import REPO_ROOT as ROOT, add_llvm_dll_directory
+
 OUT = ROOT / "build/roar-shared-geometry-20261022"
 spec = importlib.util.spec_from_file_location(
     "startup", ROOT / "tools/endpoint-probe/Profile-RoarStartup.py"
@@ -22,7 +21,7 @@ spec = importlib.util.spec_from_file_location(
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 packets, source = audit.packets()
-search = os.add_dll_directory(str(audit.LLVM))
+search = add_llvm_dll_directory(root=ROOT)
 diag = startup.load(OUT / "profile/startup.dll")
 reference = startup.load(OUT / "reference.dll")
 diag.nsp_startup_geometry.argtypes = [C.c_void_p, C.c_void_p]

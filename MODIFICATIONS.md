@@ -348,7 +348,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/visualization-frontend/package.json`
 - `modules/visualization-frontend/probe-voice.py`
 - `modules/visualization-frontend/replay.js`
-- `modules/visualization-frontend/schema.json`
 - `modules/visualization-frontend/serve.py`
 - `modules/visualization-frontend/style.css`
 - `modules/visualization-frontend/test-configuration-page.js`

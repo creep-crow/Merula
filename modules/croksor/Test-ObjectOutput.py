@@ -4,11 +4,11 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import REPO_ROOT as ROOT, prepend_llvm_to_path
+
 OUT = ROOT / "build/roar-direct-output-20261022/object-tests"
 OUT.mkdir(parents=True, exist_ok=True)
 parser = argparse.ArgumentParser(description=__doc__)
@@ -21,8 +21,7 @@ parser.add_argument(
     "--candidate-deps", type=Path, default=ROOT / "build/roar-native/release/deps"
 )
 args = parser.parse_args()
-llvm = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-env = dict(os.environ, PATH=str(llvm) + os.pathsep + os.environ["PATH"])
+env = prepend_llvm_to_path(root=ROOT)
 source = r"""
 use aom_roar::*;
 use std::io::Write;
