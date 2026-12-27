@@ -4,15 +4,22 @@
 import argparse
 import json
 import os
-from pathlib import Path
-import subprocess
 import time
-import shutil
 
-ROOT = Path(__file__).absolute().parents[2]
+from _asio_harness import (
+    ASIO_PROBE_LIBRARIES,
+    REPO_ROOT as ROOT,
+    build_asio_clang_command,
+    build_zig_env,
+    copy_llvm_runtime_dlls,
+    resolve_llvm_bin,
+    resolve_zig,
+    run_logged,
+)
+
 OUT = ROOT / "build/dev16-n08-device"
-LLVM = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-ZIG = ROOT / "work/zig-bootstrap/zig-windows-x86_64-0.13.0/zig.exe"
+LLVM = resolve_llvm_bin(ROOT, tools=("clang++.exe",))
+ZIG = resolve_zig(ROOT)
 parser = argparse.ArgumentParser()
 parser.add_argument("--driver", required=True)
 parser.add_argument("--play-silence", action="store_true")
@@ -29,67 +36,35 @@ parser.add_argument(
 parser.add_argument("--output-order", choices=["olr", "dvs-speakers"], default=None)
 args = parser.parse_args()
 OUT.mkdir(parents=True, exist_ok=True)
-for runtime in ("libc++.dll", "libunwind.dll"):
-    shutil.copyfile(LLVM / runtime, OUT / runtime)
+copy_llvm_runtime_dlls(LLVM, OUT)
 run_dir = OUT / "runs" / str(time.time_ns())
 run_dir.mkdir(parents=True)
-env = dict(
-    os.environ,
-    PATH=str(LLVM) + os.pathsep + os.environ["PATH"],
-    ZIG_GLOBAL_CACHE_DIR=str(OUT / "global"),
-    ZIG_LOCAL_CACHE_DIR=str(OUT / "cache"),
-)
+env = build_zig_env(OUT / "global", OUT / "cache", llvm_bin=LLVM)
 
 
 def run(command, name, timeout=90):
-    result = subprocess.run(
-        list(map(str, command)),
+    return run_logged(
+        command,
         cwd=ROOT,
         env=env,
-        capture_output=True,
-        text=True,
+        timeout=timeout,
+        stdout_file=run_dir / (name + ".stdout.txt"),
+        stderr_file=run_dir / (name + ".stderr.txt"),
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    (run_dir / (name + ".stdout.txt")).write_text(result.stdout, encoding="utf-8")
-    (run_dir / (name + ".stderr.txt")).write_text(result.stderr, encoding="utf-8")
-    print(result.stdout + result.stderr, end="", flush=True)
-    result.check_returncode()
-    return result.stdout
+    ).stdout
 
 
 probe = OUT / "probe-driver.exe"
 run(
-    [
+    build_asio_clang_command(
         LLVM / "clang++.exe",
-        "-std=c++20",
-        "-O2",
-        "-DUNICODE",
-        "-D_UNICODE",
-        "-DNOMINMAX",
-        '-DSPATIALASIO_VERSION="n08-probe"',
-        "-Imodules/audio-backends/src",
-        "-Imodules/audio-backends/third_party/asio/common",
-        ROOT / "tools/asio-output/Probe-Driver.cpp",
-        *[
-            ROOT / "modules/audio-backends/src" / p
-            for p in [
-                "asio_backend.cpp",
-                "asio_format.cpp",
-                "diagnostics.cpp",
-                "sinc_resampler.cpp",
-            ]
-        ],
-        "-lole32",
-        "-ladvapi32",
-        "-luser32",
-        "-luuid",
-        "-municode",
-        "-o",
-        probe,
-    ],
+        version="n08-probe",
+        output=probe,
+        sources=[ROOT / "tools/asio-output/Probe-Driver.cpp"],
+        libraries=(*ASIO_PROBE_LIBRARIES, "-municode"),
+        root=ROOT,
+    ),
     "build-probe",
 )
 dll = OUT / (
@@ -98,43 +73,22 @@ dll = OUT / (
 player = OUT / "real-device-probe.exe"
 if args.play_silence or args.network_return or args.build_only:
     run(
-        [
+        build_asio_clang_command(
             LLVM / "clang++.exe",
-            "-std=c++20",
-            "-O2",
-            "-DUNICODE",
-            "-D_UNICODE",
-            "-DNOMINMAX",
-            '-DSPATIALASIO_VERSION="n08-device"',
-            "-DNSP_ASIO_BUILD",
-            "-shared",
-            *(["-DNSP_ASIO_NETWORK_RETURN_TEST"] if args.network_return else []),
-            "-Imodules/audio-backends/src",
-            "-Imodules/audio-backends/third_party/asio/common",
-            *[
-                ROOT / "modules/audio-backends/src" / p
-                for p in [
-                    "asio_output_c.cpp",
-                    "asio_backend.cpp",
-                    "asio_format.cpp",
-                    "diagnostics.cpp",
-                    "sinc_resampler.cpp",
-                ]
-            ],
-            *(
+            version="n08-device",
+            output=dll,
+            include_c_api=True,
+            shared=True,
+            extra_flags=(
+                ["-DNSP_ASIO_NETWORK_RETURN_TEST"] if args.network_return else []
+            ),
+            post_sources=(
                 [ROOT / "modules/audio-backends/tests/asio_network_return.cpp"]
                 if args.network_return
                 else []
             ),
-            "-lole32",
-            "-ladvapi32",
-            "-luser32",
-            "-luuid",
-            "-lavrt",
-            "-lwinmm",
-            "-o",
-            dll,
-        ],
+            root=ROOT,
+        ),
         "build-device",
     )
     run(

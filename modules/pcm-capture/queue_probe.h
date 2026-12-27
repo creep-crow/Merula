@@ -40,9 +40,9 @@ struct QueueProbe {
  bool pcmFingerprint=false;
  std::wstring endpoint;
  ~QueueProbe(){if(process)CloseHandle(process);}
- std::atomic<uint64_t> eligibleCount{0},vtableHits{0},scanBytes{0},ownerMatches{0},formatRejected{0};
+ std::atomic<uint64_t> eligibleCount{0},vtableHits{0},scanBytes{0},ownerMatches{0},formatRejected{0},readCalls{0};
  std::atomic<uint32_t> lastCandidatePid{0},lastOwnerPid{0},pidMatches{0};
- bool read(uint64_t at,void*out,size_t n){SIZE_T got=0;return ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;}
+ bool read(uint64_t at,void*out,size_t n){readCalls.fetch_add(1,std::memory_order_relaxed);SIZE_T got=0;return ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;}
  template<class T>bool value(uint64_t at,T&out){return read(at,&out,sizeof(out));}
  /* Identity and the 32-byte entry prologue come from the loaded image, not a
     disk hash: the same build may be reached through different files, and a

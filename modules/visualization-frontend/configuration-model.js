@@ -572,6 +572,9 @@ export const MAX_GAIN_DB=20*Math.log10(MAX_LINEAR_GAIN);
 export const MIN_DELAY_FRAMES=0;
 export const MAX_DELAY_FRAMES=48000;
 export const MAX_DELAY_MS=(MAX_DELAY_FRAMES*1000)/DSP_SAMPLE_RATE;
+// A delay is always stored as whole frames on the 48 kHz DSP bus. The
+// distance controls express that delay as propagation in air at 343 m/s.
+export const DELAY_UNITS=Object.freeze({ms:1000,m:343,cm:34300,frames:DSP_SAMPLE_RATE});
 export const MUTE_DB_TOKEN='-inf';
 export function linearToDb(linear){
  const value=Number(linear);
@@ -611,8 +614,16 @@ export function formatMsInput(frames,sampleRate=DSP_SAMPLE_RATE){
  const rounded=Math.round(framesToMs(value,sampleRate)*1000)/1000;
  return String(rounded===0?0:rounded);
 }
+export function formatDelayInput(frames,unit){
+ if(unit==='frames')return String(Math.round(frames));
+ if(unit==='ms')return formatMsInput(frames);
+ // Both distances use the same tenth-of-a-millimetre resolution. Round
+ // once before converting units so that 72 frames reads 0.5145 m / 51.45 cm.
+ const tenthsMm=Math.round(frames*DELAY_UNITS.m*10000/DSP_SAMPLE_RATE);
+ return String(tenthsMm/(unit==='m'?10000:100));
+}
 export function isMuteDbText(text){
- const normalized=String(text??'').trim().toLowerCase().replace(/\s*db$/,'').trim();
+ const normalized=String(text??'').trim().toLowerCase().replace(/^−/,'-').replace(/\s*db$/,'').trim();
  return normalized==='-inf'||normalized==='-infinity'||normalized==='-∞';
 }
 export function parseGainInput(text,unit='db'){
@@ -620,12 +631,13 @@ export function parseGainInput(text,unit='db'){
  if(trimmed==='')throw Error(t('model.error.emptyNumber'));
  if(unit==='db'){
   if(isMuteDbText(trimmed))return 0;
-  const db=Number(trimmed);
-  if(!Number.isFinite(db))throw Error(t('model.error.invalidDb'));
-  if(db>MAX_GAIN_DB+1e-6)throw Error(t('model.error.gainOutOfRange'));
+  let db;
+  try{db=numeric(trimmed);}catch{throw Error(t('model.error.invalidDb'));}
+  if(db>MAX_GAIN_DB)throw Error(t('model.error.gainOutOfRange'));
+  if(db===MAX_GAIN_DB)return MAX_LINEAR_GAIN;
   const linear=dbToLinear(db);
-  if(!Number.isFinite(linear)||linear<MIN_LINEAR_GAIN)throw Error(t('model.error.gainOutOfRange'));
-  return Math.min(MAX_LINEAR_GAIN,linear);
+  if(!Number.isFinite(linear)||linear<=MIN_LINEAR_GAIN)throw Error(t('model.error.gainOutOfRange'));
+  return linear;
  }
  const linear=numeric(trimmed,false);
  if(linear<MIN_LINEAR_GAIN||linear>MAX_LINEAR_GAIN)throw Error(t('model.error.gainOutOfRange'));
@@ -634,17 +646,26 @@ export function parseGainInput(text,unit='db'){
 export function parseDelayInput(text,unit='ms',sampleRate=DSP_SAMPLE_RATE){
  const trimmed=String(text??'').trim();
  if(trimmed==='')throw Error(t('model.error.emptyNumber'));
- if(unit==='ms'){
-  const ms=numeric(trimmed,false);
-  const maxMs=framesToMs(MAX_DELAY_FRAMES,sampleRate);
-  if(ms<0||ms>maxMs+1e-9)throw Error(t('model.error.delayOutOfRange'));
-  return Math.min(MAX_DELAY_FRAMES,Math.max(MIN_DELAY_FRAMES,msToFrames(ms,sampleRate)));
+ if(unit!=='frames'){
+  const value=numeric(trimmed);
+  if(!Object.hasOwn(DELAY_UNITS,unit)||!Number.isFinite(sampleRate)||sampleRate<=0||
+     value<0||value>MAX_DELAY_FRAMES*DELAY_UNITS[unit]/sampleRate)throw Error(t('model.error.delayOutOfRange'));
+  return Math.round(value*sampleRate/DELAY_UNITS[unit]);
  }
  const frames=numeric(trimmed,true);
  if(frames<MIN_DELAY_FRAMES||frames>MAX_DELAY_FRAMES)throw Error(t('model.error.delayOutOfRange'));
  return frames===0?0:frames;
 }
-export function numeric(text,integer=false){if(text.trim()==='')throw Error(t('model.error.emptyNumber'));const number=Number(text);if(!Number.isFinite(number)||(integer&&!Number.isInteger(number)))throw Error(t(integer?'model.error.invalidInteger':'model.error.invalidNumber'));return number;}
+export function numeric(text,integer=false){
+ const token=String(text??'').trim().replaceAll('−','-');
+ if(token==='')throw Error(t('model.error.emptyNumber'));
+ const invalid=integer?'model.error.invalidInteger':'model.error.invalidNumber';
+ if(!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(token))throw Error(t(invalid));
+ const number=Number(token);
+ const underflow=number===0&&/[1-9]/.test(token.split(/[eE]/)[0]);
+ if(!Number.isFinite(number)||underflow||(integer&&!Number.isSafeInteger(number)))throw Error(t(invalid));
+ return number===0?0:number;
+}
 export function finish(value,{preserveInactive=false}={}){
  if(value.sourcePolicy==='unified'&&value.pcmCapture)delete value.pcmCapture.inputEndpointId;
  if(value.outputBackend!=='aoip'&&!value.aoip?.interfaceIp&&!value.aoip?.masterIp&&!value.aoip?.mac)value.aoip=null;
@@ -726,6 +747,11 @@ function canonicalize(value){
 
 function stripLiveDspFields(config){
  const copy=finish(prepare(config,'playback'));
+ // The form renders omitted paths as empty strings. Both select the
+ // scheduler's install defaults, but any explicit module change is structural.
+ if(copy.bridgeDll==='')delete copy.bridgeDll;
+ if(copy.asioDll==='')delete copy.asioDll;
+ if(copy.wasapi?.dllPath==='')delete copy.wasapi.dllPath;
  delete copy.master;
  if(copy.outputProcessing){
   delete copy.outputProcessing.bypass;

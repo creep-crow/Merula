@@ -1,9 +1,15 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,MAX_LINEAR_GAIN,MAX_DELAY_FRAMES,MAX_DELAY_MS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
+import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
+import {attachResponseProbe} from './eq-probe.js';
+import {createConfigNavigator} from './configuration-nav.js';
+import {speakerLabel} from './speaker-map.js';
+import {bindCalibrationBrush} from './calibration-brush.js';
 await uiReady;
 const $=id=>document.getElementById(id);
+const updateNavigator=createConfigNavigator(document.querySelector?.('#configNavigator'),$('fields'));
 const GAIN_UNIT_STORAGE_KEY='merula.config.gainUnit';
 const DELAY_UNIT_STORAGE_KEY='merula.config.delayUnit';
 function readStoredUnit(key,allowed,fallback){
@@ -13,7 +19,7 @@ function writeStoredUnit(key,value){
  try{globalThis.localStorage?.setItem?.(key,value);}catch{}
 }
 let gainUnit=readStoredUnit(GAIN_UNIT_STORAGE_KEY,['db','linear'],'db');
-let delayUnit=readStoredUnit(DELAY_UNIT_STORAGE_KEY,['ms','frames'],'ms');
+let delayUnit=readStoredUnit(DELAY_UNIT_STORAGE_KEY,Object.keys(DELAY_UNITS),'ms');
 let gainUnitButtons=[],delayUnitButtons=[],unitFieldBindings=[];
 let rendererDrafts={};
 let masterLabelEl=null,trimHeaderEl=null,delayHeaderEl=null;
@@ -29,14 +35,14 @@ const TEST_SIGNAL_MIN_LEVEL=-60,TEST_SIGNAL_MAX_LEVEL=-6,TEST_SIGNAL_DEFAULT_LEV
 const TEST_SIGNAL_MIN_FREQ=20,TEST_SIGNAL_MAX_FREQ=20000,TEST_SIGNAL_DEFAULT_FREQ=1000;
 const TEST_SIGNAL_LEASE_SECONDS=60,TEST_SIGNAL_KEEPALIVE_MS=30000;
 const testSignal={active:false,busy:false,stopPending:false,stopFailed:false,needsReconcile:false,waveform:'pink',channel:null,frequencyHz:TEST_SIGNAL_DEFAULT_FREQ,levelDbfs:TEST_SIGNAL_DEFAULT_LEVEL,remainingSeconds:0,expiresAtMs:0,lastLeaseRefreshMs:0};
-let testSignalCountdownTimer=null;
+let testSignalCountdownTimer=null,testSignalRequest=0;
 let testSignalUi={waveButtons:[],freqWrap:null,freqInput:null,levelInput:null,indicator:null,indicatorLabel:null,countdownEl:null,stopBtn:null,hintEl:null,rowBindings:[]};
 const soloChannels=new Set();
 const confirmedSoloChannels=new Set();
 let pendingSoloChannels=null;
 let soloSyncPromise=null,soloSyncInFlight=false,soloSyncQueued=false,soloTransitionContext=null,lastPlaybackRevision=null,transientSoloPending=false;
 let clearSoloBtnEl=null,calibrationRows=[];
-const openDisclosures=new Set();
+const openDisclosures=new Set(['calibration']);
 const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
 const errorGuidance={
  RevisionConflict:{key:'config.err.RevisionConflict'},
@@ -168,6 +174,7 @@ function message(text,error=false,options={}){
  const result=$('result');
  if(result){
   result.textContent=text;
+  result.dataset.loaded=String(id==='playback'&&text===t('config.result.loaded'));
   result.dataset.error=String(error);
  }
  pendingUndo=options?.undo?{...options.undo,generation:editGeneration}:null;
@@ -333,8 +340,15 @@ function applyTestSignalServerState(data){
   testSignal.needsReconcile=stopPending||failedApply;
   if(typeof data.waveform==='string'&&['pink','white','sine'].includes(data.waveform))testSignal.waveform=data.waveform;
   if(Number.isInteger(data.channel)&&data.channel>=0)testSignal.channel=data.channel;
-  if(Number.isFinite(Number(data.frequencyHz)))testSignal.frequencyHz=Number(data.frequencyHz);
-  if(Number.isFinite(Number(data.levelDbfs)))testSignal.levelDbfs=Number(data.levelDbfs);
+  const {freqInput,levelInput}=testSignalUi;
+  if(Number.isFinite(data.frequencyHz)&&data.frequencyHz>=TEST_SIGNAL_MIN_FREQ&&data.frequencyHz<=TEST_SIGNAL_MAX_FREQ){
+   testSignal.frequencyHz=data.frequencyHz;
+   if(freqInput&&freqInput!==document.activeElement)setNumberText(freqInput,testSignal.frequencyHz);
+  }
+  if(Number.isFinite(data.levelDbfs)&&data.levelDbfs>=TEST_SIGNAL_MIN_LEVEL&&data.levelDbfs<=TEST_SIGNAL_MAX_LEVEL){
+   testSignal.levelDbfs=data.levelDbfs;
+   if(levelInput&&levelInput!==document.activeElement)setNumberText(levelInput,testLevelText(testSignal.levelDbfs));
+  }
   const rem=Number.isFinite(Number(data.remainingSeconds))?Math.max(0,Math.round(Number(data.remainingSeconds))):TEST_SIGNAL_LEASE_SECONDS;
   testSignal.remainingSeconds=rem;
   testSignal.expiresAtMs=Date.now()+rem*1000;
@@ -351,24 +365,17 @@ function applyTestSignalServerState(data){
  updateTestSignalUi();
 }
 async function reconcileTestSignalStatus(){
+ const context=writeContext(),request=++testSignalRequest;
  try{
   const tsStatus=await ensureAuthorizedGet('test-signal/status');
+  if(request!==testSignalRequest||!currentWrite(context))return false;
   applyTestSignalServerState(tsStatus);
   return true;
  }catch{
   return false;
  }
 }
-function parsedTestSignalLevel(){
- const raw=Number(testSignalUi.levelInput?.value??testSignal.levelDbfs);
- if(!Number.isFinite(raw))return null;
- return Math.min(TEST_SIGNAL_MAX_LEVEL,Math.max(TEST_SIGNAL_MIN_LEVEL,raw));
-}
-function parsedTestSignalFreq(){
- const raw=Number(testSignalUi.freqInput?.value??testSignal.frequencyHz);
- if(!Number.isFinite(raw))return null;
- return Math.min(TEST_SIGNAL_MAX_FREQ,Math.max(TEST_SIGNAL_MIN_FREQ,raw));
-}
+const testLevelText=value=>Number.isInteger(value)?value.toFixed(1):String(value);
 function activeTestChannelLabel(){
  if(!testSignal.active||testSignal.channel==null)return '';
  const labels=working&&id==='playback'?deviceChannels(working):[];
@@ -391,53 +398,60 @@ function activeTestChannelSilenceReason(){
 function updateTestSignalUi(){
  const sessionReady=Boolean(sessionRunning&&hostConnected&&id==='playback');
  const dspBypassed=isActiveDspBypassed();
- const canRun=Boolean(sessionReady&&!dspBypassed);
+ const unconfirmed=testSignal.stopPending||testSignal.stopFailed||testSignal.needsReconcile;
+ const canRun=sessionReady&&!dspBypassed&&!unconfirmed;
  syncToggleGroup(testSignalUi.waveButtons,btn=>btn.dataset.testWaveform===testSignal.waveform);
+ for(const control of [...testSignalUi.waveButtons,testSignalUi.freqInput,testSignalUi.levelInput]){
+  if(control)control.disabled=testSignal.busy||unconfirmed;
+ }
  if(testSignalUi.freqWrap)testSignalUi.freqWrap.hidden=testSignal.waveform!=='sine';
  if(testSignalUi.indicator){
   testSignalUi.indicator.dataset.active=String(testSignal.active);
+  testSignalUi.indicator.dataset.pending=String(unconfirmed);
  }
  if(testSignalUi.indicatorLabel){
-  testSignalUi.indicatorLabel.textContent=testSignal.active
+  const label=unconfirmed?t('config.testSignal.stoppingLabel'):testSignal.active
    ?t('config.testSignal.activeLabel',{channel:activeTestChannelLabel()})
    :t('config.testSignal.idleLabel');
+  if(testSignalUi.indicatorLabel.textContent!==label)testSignalUi.indicatorLabel.textContent=label;
  }
  if(testSignalUi.countdownEl){
-  testSignalUi.countdownEl.hidden=!testSignal.active;
+  testSignalUi.countdownEl.hidden=!testSignal.active||unconfirmed;
   if(testSignal.active){
    testSignalUi.countdownEl.textContent=t('config.testSignal.countdown',{seconds:testSignal.remainingSeconds});
   }
  }
  if(testSignalUi.stopBtn){
-  testSignalUi.stopBtn.disabled=!(testSignal.active||testSignal.stopPending||testSignal.needsReconcile)||testSignal.busy;
+  testSignalUi.stopBtn.disabled=!(testSignal.active||unconfirmed)||testSignal.busy;
  }
  if(testSignalUi.hintEl){
+  let hint='';
   if(!sessionReady){
-   testSignalUi.hintEl.hidden=false;
-   testSignalUi.hintEl.textContent=t('config.testSignal.sessionRequiredHint');
+   hint=t('config.testSignal.sessionRequiredHint');
   }else if(dspBypassed){
-   testSignalUi.hintEl.hidden=false;
-   testSignalUi.hintEl.textContent=t((testSignal.active||testSignal.stopPending||testSignal.needsReconcile)?'config.testSignal.bypassStoppingHint':'config.testSignal.bypassBlockedHint');
+   hint=t((testSignal.active||unconfirmed)?'config.testSignal.bypassStoppingHint':'config.testSignal.bypassBlockedHint');
   }else{
    const silenceReason=activeTestChannelSilenceReason();
    if(silenceReason==='solo'){
-    testSignalUi.hintEl.hidden=false;
-    testSignalUi.hintEl.textContent=t('config.testSignal.silencedBySoloHint',{channel:activeTestChannelLabel()});
+    hint=t('config.testSignal.silencedBySoloHint',{channel:activeTestChannelLabel()});
    }else if(silenceReason==='mute'){
-    testSignalUi.hintEl.hidden=false;
-    testSignalUi.hintEl.textContent=t('config.testSignal.silencedByMuteHint',{channel:activeTestChannelLabel()});
-   }else{
-    testSignalUi.hintEl.hidden=true;
-    testSignalUi.hintEl.textContent='';
+    hint=t('config.testSignal.silencedByMuteHint',{channel:activeTestChannelLabel()});
    }
   }
+  testSignalUi.hintEl.hidden=!hint;
+  if(testSignalUi.hintEl.textContent!==hint)testSignalUi.hintEl.textContent=hint;
  }
  for(const binding of testSignalUi.rowBindings){
   const chIndex=binding.getChannel();
   const isRowActive=testSignal.active&&testSignal.channel===chIndex;
   const label=binding.getLabel();
-  binding.button.disabled=(isRowActive?false:!canRun)||testSignal.busy;
-  binding.button.textContent=t(isRowActive?'config.testSignal.stop':'config.testSignal.test');
+  binding.button.disabled=(!isRowActive&&!canRun)||testSignal.busy;
+  if(binding.active===isRowActive&&binding.label===label&&binding.button.dataset.testChannel===String(chIndex))continue;
+  binding.active=isRowActive;
+  binding.label=label;
+  binding.button.dataset.testChannel=String(chIndex);
+  binding.caption.textContent=t(isRowActive?'config.testSignal.stop':'config.testSignal.test');
+  binding.glyph.setAttribute('d',isRowActive?'M3 3H13V13H3Z':'M2 6H4.5L8 3V13L4.5 10H2Z M11 5Q14 8 11 11');
   binding.button.setAttribute('aria-pressed',String(isRowActive));
   binding.button.setAttribute('aria-label',t(isRowActive?'config.testSignal.stopChannelAria':'config.testSignal.testChannelAria',{channel:label}));
   if(binding.row?.dataset){
@@ -447,15 +461,14 @@ function updateTestSignalUi(){
  }
 }
 async function startTestSignal(channelIndex,{silent=false}={}){
- if(!sessionRunning||isActiveDspBypassed()){updateTestSignalUi();return;}
- const level=parsedTestSignalLevel();
- if(level==null){message(t('config.err.InvalidTestSignalLevel'),true);return;}
- const freq=parsedTestSignalFreq();
- if(testSignal.waveform==='sine'&&freq==null){message(t('config.err.InvalidTestSignalFrequency'),true);return;}
- testSignal.levelDbfs=level;
- if(freq!=null)testSignal.frequencyHz=freq;
- if(testSignalUi.levelInput)testSignalUi.levelInput.value=level.toFixed(1);
- if(testSignalUi.freqInput&&freq!=null)testSignalUi.freqInput.value=String(Math.round(freq));
+ if(!sessionRunning||isActiveDspBypassed()||testSignal.busy||testSignal.stopPending||testSignal.stopFailed||testSignal.needsReconcile){
+  updateTestSignalUi();return;
+ }
+ // Lease refreshes must never play uncommitted keystrokes or drag previews.
+ const {levelDbfs:level,frequencyHz:freq}=testSignal;
+ if(!Number.isFinite(level)||level<TEST_SIGNAL_MIN_LEVEL||level>TEST_SIGNAL_MAX_LEVEL){message(t('config.err.InvalidTestSignalLevel'),true);return;}
+ if(!Number.isFinite(freq)||freq<TEST_SIGNAL_MIN_FREQ||freq>TEST_SIGNAL_MAX_FREQ){message(t('config.err.InvalidTestSignalFrequency'),true);return;}
+ const context=writeContext(),request=++testSignalRequest;
  testSignal.busy=true;
  updateTestSignalUi();
  try{
@@ -466,12 +479,14 @@ async function startTestSignal(channelIndex,{silent=false}={}){
    levelDbfs:testSignal.levelDbfs
   };
   const reply=await ensureAuthorizedWrite('test-signal/start',{method:'POST',body:JSON.stringify(payload)});
+  if(!acceptTestCommand(request,context))return;
   testSignal.stopPending=false;
   testSignal.stopFailed=false;
   testSignal.needsReconcile=false;
   testSignal.lastLeaseRefreshMs=Date.now();
   applyTestSignalServerState({...reply,running:true,active:reply.active??true,channel:reply.channel??channelIndex});
  }catch(error){
+  if(!acceptTestCommand(request,context))return;
   if(!silent)applyValidationError(error);
   if(error?.code==='SessionNotRunning'){
    clearTestSignalState();
@@ -484,11 +499,22 @@ async function startTestSignal(channelIndex,{silent=false}={}){
   updateTestSignalUi();
  }
 }
+function acceptTestCommand(request,context){
+ if(request===testSignalRequest&&currentWrite(context))return true;
+ // A routing change makes the old ACK ambiguous. Keep Stop available and
+ // ask the current session instead of claiming that playback has ended.
+ testSignal.needsReconcile=true;
+ schedulePoll(250);
+ return false;
+}
 async function stopTestSignal({silent=false}={}){
+ if(testSignal.busy)return;
+ const context=writeContext(),request=++testSignalRequest;
  testSignal.busy=true;
  updateTestSignalUi();
  try{
   const reply=await ensureAuthorizedWrite('test-signal/stop',{method:'POST',body:'{}'});
+  if(!acceptTestCommand(request,context))return;
   const stopPending=Boolean(reply&&typeof reply==='object'&&reply.stopPending&&reply.running!==false);
   const confirmedSilent=Boolean(reply&&typeof reply==='object'&&!stopPending&&(reply.active===false||reply.running===false));
   if(confirmedSilent){
@@ -505,6 +531,7 @@ async function stopTestSignal({silent=false}={}){
    if(!silent)applyValidationError({code:'TestSignalStopFailed'});
   }
  }catch(error){
+  if(!acceptTestCommand(request,context))return;
   if(error?.code==='SessionNotRunning'){
    clearTestSignalState();
   }else{
@@ -522,8 +549,10 @@ function renderTestSignalToolbar(container){
  testSignalUi={waveButtons:[],freqWrap:null,freqInput:null,levelInput:null,indicator:null,indicatorLabel:null,countdownEl:null,stopBtn:null,hintEl:null,rowBindings:[]};
  const bar=document.createElement('div');
  bar.className='test-signal-toolbar';
- bar.setAttribute('role','region');
- bar.setAttribute('aria-label',t('config.testSignal.toolbarAria'));
+ const parameters=document.createElement('div');
+ parameters.className='test-signal-parameters';
+ parameters.setAttribute('role','group');
+ parameters.setAttribute('aria-label',t('config.testSignal.toolbarAria'));
 
  const waveGroup=document.createElement('div');
  waveGroup.className='test-signal-group';
@@ -531,7 +560,7 @@ function renderTestSignalToolbar(container){
  waveLabel.className='test-signal-label';
  waveLabel.textContent=t('config.testSignal.label');
  const seg=document.createElement('div');
- seg.className='test-signal-segmented';
+ seg.className='test-signal-segmented segmented';
  seg.setAttribute('role','group');
  seg.setAttribute('aria-label',t('config.testSignal.waveformAria'));
  for(const [value,key] of [['pink','config.testSignal.pink'],['white','config.testSignal.white'],['sine','config.testSignal.sine']]){
@@ -543,7 +572,7 @@ function renderTestSignalToolbar(container){
   btn.textContent=t(key);
   btn.setAttribute('aria-pressed',String(testSignal.waveform===value));
   btn.onclick=()=>{
-   if(testSignal.waveform===value)return;
+   if(btn.disabled||testSignal.waveform===value)return;
    testSignal.waveform=value;
    updateTestSignalUi();
    if(testSignal.active&&testSignal.channel!=null&&sessionRunning){
@@ -566,18 +595,15 @@ function renderTestSignalToolbar(container){
  freqBox.className='test-signal-input-box';
  const freqInput=document.createElement('input');
  freqInput.id='testSignalFreq';
- freqInput.type='number';
- freqInput.min=String(TEST_SIGNAL_MIN_FREQ);
- freqInput.max=String(TEST_SIGNAL_MAX_FREQ);
- freqInput.step='10';
- freqInput.value=String(Math.round(testSignal.frequencyHz));
- freqInput.addEventListener('change',()=>{
-  const v=parsedTestSignalFreq();
-  if(v==null)return;
-  testSignal.frequencyHz=v;
-  freqInput.value=String(Math.round(v));
-  if(testSignal.active&&testSignal.waveform==='sine'&&testSignal.channel!=null&&sessionRunning){
-   return startTestSignal(testSignal.channel);
+ setNumberText(freqInput,testSignal.frequencyHz);
+ bindNumber(freqInput,{
+  spec:{min:TEST_SIGNAL_MIN_FREQ,max:TEST_SIGNAL_MAX_FREQ,step:10,fine:1,reset:TEST_SIGNAL_DEFAULT_FREQ,unit:'Hz'},
+  identity:()=>numberContext(freqInput),raw:()=>testSignal.frequencyHz,
+  commit(value){
+   testSignal.frequencyHz=value;
+   if(testSignal.active&&testSignal.waveform==='sine'&&testSignal.channel!=null&&sessionRunning){
+    return startTestSignal(testSignal.channel);
+   }
   }
  });
  const freqUnit=document.createElement('span');
@@ -598,18 +624,16 @@ function renderTestSignalToolbar(container){
  levelBox.className='test-signal-input-box';
  const levelInput=document.createElement('input');
  levelInput.id='testSignalLevel';
- levelInput.type='number';
- levelInput.min=String(TEST_SIGNAL_MIN_LEVEL);
- levelInput.max=String(TEST_SIGNAL_MAX_LEVEL);
- levelInput.step='0.5';
- levelInput.value=testSignal.levelDbfs.toFixed(1);
- levelInput.addEventListener('change',()=>{
-  const v=parsedTestSignalLevel();
-  if(v==null)return;
-  testSignal.levelDbfs=v;
-  levelInput.value=v.toFixed(1);
-  if(testSignal.active&&testSignal.channel!=null&&sessionRunning){
-   return startTestSignal(testSignal.channel);
+ setNumberText(levelInput,testLevelText(testSignal.levelDbfs));
+ bindNumber(levelInput,{
+  spec:{min:TEST_SIGNAL_MIN_LEVEL,max:TEST_SIGNAL_MAX_LEVEL,step:0.25,fine:0.05,reset:TEST_SIGNAL_DEFAULT_LEVEL,unit:'dBFS'},
+  identity:()=>numberContext(levelInput),raw:()=>testSignal.levelDbfs,
+  commit(value){
+   testSignal.levelDbfs=value;
+   setNumberText(levelInput,testLevelText(value));
+   if(testSignal.active&&testSignal.channel!=null&&sessionRunning){
+    return startTestSignal(testSignal.channel);
+   }
   }
  });
  const levelUnit=document.createElement('span');
@@ -618,7 +642,9 @@ function renderTestSignalToolbar(container){
  levelBox.append(levelInput,levelUnit);
  const ceilingNote=document.createElement('span');
  ceilingNote.className='test-signal-ceiling';
+ ceilingNote.id='testSignalCeiling';
  ceilingNote.textContent=t('config.testSignal.safetyCeiling');
+ levelInput.setAttribute('aria-describedby',ceilingNote.id);
  levelGroup.append(levelLabel,levelBox,ceilingNote);
  testSignalUi.levelInput=levelInput;
 
@@ -627,33 +653,41 @@ function renderTestSignalToolbar(container){
  const indicator=document.createElement('div');
  indicator.className='test-signal-indicator';
  indicator.id='testSignalIndicator';
- indicator.setAttribute('role','status');
- indicator.setAttribute('aria-live','polite');
  const dot=document.createElement('span');
  dot.className='test-signal-dot';
  dot.setAttribute('aria-hidden','true');
  const indLabel=document.createElement('span');
  indLabel.id='testSignalActiveLabel';
+ indLabel.setAttribute('role','status');
+ indLabel.setAttribute('aria-live','polite');
  const countdown=document.createElement('span');
  countdown.className='test-signal-countdown';
  countdown.id='testSignalCountdown';
+ countdown.setAttribute('role','timer');
+ countdown.setAttribute('aria-live','off');
  indicator.append(dot,indLabel,countdown);
  const stopBtn=document.createElement('button');
  stopBtn.type='button';
  stopBtn.id='testSignalStopBtn';
  stopBtn.className='test-signal-stop-btn';
  stopBtn.textContent=t('config.testSignal.stop');
- stopBtn.onclick=()=>stopTestSignal();
+ stopBtn.setAttribute('aria-describedby',indLabel.id);
+ const stopIcon=svgEl('svg',{viewBox:'0 0 16 16',width:16,height:16,'aria-hidden':'true',fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round'});
+ stopIcon.append(svgEl('rect',{x:3,y:3,width:10,height:10,rx:1}));
+ stopBtn.append(stopIcon);
+ stopBtn.onclick=()=>{if(!stopBtn.disabled)return stopTestSignal();};
  statusArea.append(indicator,stopBtn);
  testSignalUi.indicator=indicator;
  testSignalUi.indicatorLabel=indLabel;
  testSignalUi.countdownEl=countdown;
  testSignalUi.stopBtn=stopBtn;
 
- bar.append(waveGroup,freqWrap,levelGroup,statusArea);
+ parameters.append(waveGroup,freqWrap,levelGroup);
+ bar.append(parameters,statusArea);
  const hint=document.createElement('p');
  hint.className='test-signal-hint';
  hint.id='testSignalSessionHint';
+ hint.setAttribute('role','status');
  testSignalUi.hintEl=hint;
  container.append(bar,hint);
 }
@@ -663,14 +697,20 @@ function createRowTestCell(row,getChannel,getLabel){
  const btn=document.createElement('button');
  btn.type='button';
  btn.className='row-test-btn';
- btn.dataset.testChannel=String(getChannel());
+ const icon=svgEl('svg',{viewBox:'0 0 16 16',width:16,height:16,'aria-hidden':'true',fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round','stroke-linejoin':'round'});
+ const glyph=svgEl('path');
+ const caption=document.createElement('span');
+ icon.append(glyph);
+ btn.append(icon,caption);
+ btn.setAttribute('aria-describedby','testSignalSessionHint testSignalCeiling');
  btn.onclick=()=>{
+  if(btn.disabled)return;
   const chIndex=getChannel();
   if(testSignal.active&&testSignal.channel===chIndex)return stopTestSignal();
   return startTestSignal(chIndex);
  };
  td.append(btn);
- testSignalUi.rowBindings.push({row,button:btn,getChannel,getLabel});
+ testSignalUi.rowBindings.push({row,button:btn,caption,glyph,getChannel,getLabel});
  return td;
 }
 function syncHostConnectionUi(){
@@ -831,14 +871,14 @@ function applyValidationError(detail,options={}){
   row.append(errEl);
  }
  expandAncestors(focusTarget);
- focusTarget.scrollIntoView?.({block:'center',behavior:'smooth'});
+ focusTarget.scrollIntoView?.({block:'center'});
  focusTarget.focus?.();
 }
 function formatBackendLabel(backend){
  if(backend==='asio')return t('config.backend.asio');
  if(backend==='aoip')return t('config.backend.aoip');
  if(backend==='wasapi')return t('config.backend.wasapi');
- return backend?String(backend):'—';
+ return backend?String(backend):'–';
 }
 function formatSessionState(code){
  if(!code)return t('config.sessionState.offline');
@@ -858,10 +898,19 @@ function renderRuntimeSummary(state){
  const fsaLabel=t(fsa?.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown');
  const modeLabel=formatBackendLabel(activePlayback?.outputBackend);
  const layoutId=activePlayback?.outputLayout;
- const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'—';
+ const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'–';
  const rateVal=activePlayback?.sampleRate;
- const rateLabel=Number.isFinite(Number(rateVal))&&Number(rateVal)>0?`${Number(rateVal).toLocaleString('en-US')} Hz`:'—';
- const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'—';
+ const rateLabel=Number.isFinite(Number(rateVal))&&Number(rateVal)>0?`${Number(rateVal).toLocaleString('en-US')} Hz`:'–';
+ const format=$('sessionFormat');
+ if(format){
+  const name={asio:'ASIO',wasapi:'WASAPI',aoip:'Inferno AoIP'}[activePlayback?.outputBackend];
+  const rate=Number(rateVal);
+  const parts=[formatSessionState(state?.backend?.sessionState),name,
+   activePlayback?.renderer==='binaural'?'2.0':layoutId,
+   Number.isFinite(rate)&&rate>0?(rate/1000)+' kHz':null];
+  format.textContent=parts.filter(Boolean).join(' · ');
+ }
+ const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'–';
  const items=[
   {label:t('config.runtime.fsaStatus'),value:fsaLabel,tone:fsaTone},
   {label:t('config.runtime.outputBackend'),value:modeLabel},
@@ -889,6 +938,7 @@ function renderRuntimeSummary(state){
 }
 function updateSyncStatus(){
  const sessionEl=$('sessionRevision');
+ if(sessionEl)sessionEl.hidden=id!=='playback';
  const revisionEl=$('revisionInfo');
  if(id==='playback'){
   if(sessionRunning&&pendingSessionRevision){
@@ -933,8 +983,22 @@ function updateSyncStatus(){
   if(revisionEl&&loaded){revisionEl.textContent=t('config.sync.fileBackend',{file:loaded.revision});}
  }
 }
+// An unsaved playback template has no ASIO driver by design. Keep the first
+// visit at the EQ. Persisted errors and explicit save attempts still use
+// normal field validation and take focus to the rejected control.
+function needsFirstOutput(){
+ return id==='playback'&&loaded?.exists===false&&working?.outputBackend==='asio'
+  &&!findInput('driver')?.value;
+}
+const chooseOutput=$('chooseOutput');
+if(chooseOutput)chooseOutput.onclick=()=>{
+ const field=findInput(registeredDrivers.length?'driver':'outputBackend')??findInput('outputBackend');
+ field?.scrollIntoView?.({block:'center'});
+ field?.focus?.({preventScroll:true});
+};
 function updateActionButtons(){
  syncHostConnectionUi();
+ if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
  if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded;
  const saveApply=$('saveApply');
  if(saveApply){
@@ -957,6 +1021,28 @@ function updateActionButtons(){
  }
  renderPresetBar();
 }
+// Destructive actions always require an explicit response. Escape and stale
+// answers are cancellations, including if the host changed session meanwhile.
+async function askBeforeChange(messageKey,actionKey){
+ const dialog=$('confirmAction');
+ if(dialog.open||!dialog.showModal)return false;
+ const previous=document.activeElement;
+ const generation=editGeneration,revision=loaded?.revision,session=activeSessionRevision;
+ $('confirmText').textContent=t(messageKey);
+ $('confirmAccept').textContent=t(actionKey);
+ dialog.returnValue='';
+ dialog.inert=false;
+ const accepted=await new Promise(resolve=>{
+  dialog.onclose=()=>{
+   dialog.inert=true;
+   dialog.onclose=null;
+   if(previous?.isConnected)previous.focus({preventScroll:true});
+   resolve(dialog.returnValue==='accept');
+  };
+  dialog.showModal();
+ });
+ return accepted&&editGeneration===generation&&loaded?.revision===revision&&activeSessionRevision===session;
+}
 function presetUrl(name){return 'presets/'+encodeURIComponent(name);}
 function recordActivatedPreset(name){
  if(!name)return;
@@ -964,7 +1050,7 @@ function recordActivatedPreset(name){
  activePresetName=name;
 }
 function selectedPreset(){return presets.find(item=>item.name===selectedPresetName)??null;}
-function closeSavePresetInline(){
+function closeSavePresetInline(restoreFocus=true){
  const inline=$('savePresetInline');
  const wasOpen=Boolean(inline&&!inline.hidden);
  if(inline)inline.hidden=true;
@@ -972,13 +1058,14 @@ function closeSavePresetInline(){
  if(input)input.value='';
  const trigger=$('savePresetAs');
  if(trigger)trigger.setAttribute('aria-expanded','false');
- if(wasOpen&&trigger&&!$('presetBar')?.hidden&&!trigger.disabled)trigger.focus?.();
+ if(restoreFocus&&wasOpen&&trigger&&!$('presetBar')?.hidden&&!trigger.disabled)trigger.focus?.();
 }
 function renderPresetBar(){
  const bar=$('presetBar');
  if(!bar)return;
- if(!loaded||id!=='playback'){bar.hidden=true;return;}
+ if(!loaded||id!=='playback'){bar.hidden=true;$('presetManager').open=false;return;}
  bar.hidden=false;
+ bar.dataset.empty=String(presets.length===0);
  const select=$('presetSelect');
  if(select){
   const nextOptions=presets.length===0
@@ -1017,6 +1104,7 @@ function renderPresetBar(){
   select.disabled=loading||presetBusy||writeBusy||presets.length===0;
  }
  const busy=loading||presetBusy||writeBusy;
+ if($('confirmSavePreset'))$('confirmSavePreset').disabled=busy;
  const sel=selectedPreset();
  const restartRequired=Boolean(sessionRunning&&sel&&sel.liveCompatible===false);
  const applyBtn=$('applyPreset');
@@ -1030,6 +1118,7 @@ function renderPresetBar(){
  if(abBtn){
   abBtn.disabled=busy||!abTarget;
   abBtn.textContent=abTarget?t('config.preset.abToggleTarget',{name:abTarget}):t('config.preset.abToggle');
+  abBtn.title=abBtn.textContent;
  }
  if($('savePresetAs'))$('savePresetAs').disabled=busy||!working;
  if($('overwritePreset'))$('overwritePreset').disabled=busy||!sel||!working;
@@ -1090,7 +1179,7 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
    saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite})});
   }catch(error){
    if(!overwrite&&allowConfirmOverwrite&&error?.code==='PresetAlreadyExists'){
-    if(!confirm(t('config.preset.confirmOverwrite')))throw error;
+    if(!await askBeforeChange('config.preset.confirmOverwrite','config.confirm.overwriteAction'))throw error;
     saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite:true})});
    }else{
     throw error;
@@ -1108,16 +1197,33 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
   if(shouldCloseInline)closeSavePresetInline();
  }
 }
+function writeContext(){
+ return {
+  revision:loaded?.revision,active:activeSessionRevision,
+  target:JSON.stringify([id,lastStatus?.backend?.session?.endpoint,sessionRunning,
+   working?.outputBackend,working?.renderer,working?.outputLayout])
+ };
+}
+function currentWrite(start,result){
+ const now=writeContext();
+ // Polling may observe our own live revision before the HTTP reply.
+ return now.target===start.target&&now.revision===start.revision&&
+  (now.active===start.active||now.active===result?.revision);
+}
 async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRequired=false,onAppliedOrPending,syncUi,reloadPresetName=null,feedbackScope='global'}){
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
  const startWriteGen=++writeGeneration;
+ const context=writeContext();
  clearFieldErrors();
  setBusy(true);$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
   const result=await request();
   const currentRequest=id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
-  const newerEdits=editGeneration!==startEditGen;
+  if(currentRequest&&!currentWrite(context,result)){schedulePoll(250);return;}
+  if(reloadPresetName)recordActivatedPreset(reloadPresetName);
+  const preserve=pendingNumber(document.activeElement);
+  const newerEdits=editGeneration!==startEditGen||Boolean(preserve);
   if(result.appliedLive||result.pendingLive)onAppliedOrPending?.(result);
   if(!currentRequest){
    if(result.appliedLive){
@@ -1173,6 +1279,7 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
    transientSoloPending=false;
   }
   if(newerEdits){
+   preserve?.();
    if(result.path)$('fileInfo').textContent=t('config.file.existing',{path:result.path});
    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
    await loadPresets();
@@ -1213,19 +1320,17 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
   }
   await loadPresets(reloadPresetName);
  }catch(error){
-  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error,{scope:feedbackScope});
+  if(id==='playback'&&tabGeneration===startTabGen&&writeGeneration===startWriteGen&&currentWrite(context))applyValidationError(error,{scope:feedbackScope});
  }finally{setBusy(false);updateActionButtons();flushQueuedSoloSync();}
 }
 async function activatePreset(name){
  if(id!=='playback'||!name||loading||presetBusy||writeBusy||!loaded)return;
- if((dirty||rawDirty)&&!confirm(t('config.preset.confirmDiscardApply')))return;
+ if((dirty||rawDirty)&&!await askBeforeChange('config.preset.confirmDiscardApply','config.confirm.discardAction'))return;
  const startRevision=loaded.revision;
  await runLivePlaybackMutation({
   setBusy:busy=>{presetBusy=busy;},
   request:async()=>{
-   const activated=await ensureAuthorizedWrite(presetUrl(name)+'/activate',{method:'POST',body:JSON.stringify({revision:startRevision})});
-   recordActivatedPreset(name);
-   return activated;
+   return ensureAuthorizedWrite(presetUrl(name)+'/activate',{method:'POST',body:JSON.stringify({revision:startRevision})});
   },
   messages:{
    liveApplied:'config.preset.liveApplied',
@@ -1258,7 +1363,7 @@ async function deleteSelectedPreset(){
  if(!loaded||loading||presetBusy||writeBusy)return;
  const sel=selectedPreset();
  if(!sel)return;
- if(!confirm(t('config.preset.confirmDelete')))return;
+ if(!await askBeforeChange('config.preset.confirmDelete','config.confirm.deleteAction'))return;
  presetBusy=true;renderPresetBar();
  try{
   await ensureAuthorizedWrite(presetUrl(sel.name),{method:'DELETE'});
@@ -1311,15 +1416,30 @@ async function importPresetFile(file){
   applyValidationError(error,{scope:'preset'});
  }
 }
+function numberContext(input){
+ // The host has no page-global edit lock. A late event must still belong
+ // to the same session, revision, device layout, and parameter.
+ return JSON.stringify([
+  id,tabGeneration,lastStatus?.backend?.session?.endpoint,sessionRunning,
+  loaded?.revision,activeSessionRevision,working?.renderer,working?.outputBackend,working?.outputLayout,
+  input.dataset.path??input.dataset.eqField??input.dataset.convField??input.id,input.dataset.displayUnit
+ ]);
+}
+function delayHeader(){
+ return t({ms:'config.table.delayMs',m:'config.table.delayM',cm:'config.table.delayCm',frames:'config.table.delay'}[delayUnit]);
+}
 function formatUnitValue(unitKind,rawValue){
  const value=Number(rawValue);
  if(!Number.isFinite(value))return '';
- if(unitKind==='gain')return gainUnit==='db'?formatDbInput(value):String(value);
- return delayUnit==='ms'?formatMsInput(value):String(Math.round(value));
+ if(unitKind==='gain'){
+  if(gainUnit==='db')return formatDbInput(value);
+  return value>0&&value<0.0001?value.toExponential(2):String(Number(value.toPrecision(6)));
+ }
+ return formatDelayInput(value,delayUnit);
 }
 function formatAlternateReadout(unitKind,rawValue){
  const value=Number(rawValue);
- if(!Number.isFinite(value))return '—';
+ if(!Number.isFinite(value))return t('common.unavailable');
  if(unitKind==='gain'){
   if(gainUnit==='db'){
    if(value===0)return t('config.unit.readoutLinearMute');
@@ -1329,33 +1449,16 @@ function formatAlternateReadout(unitKind,rawValue){
   const db=linearToDb(value);
   const rounded=Math.round(db*100)/100;
   const formatted=rounded>0?`+${rounded.toFixed(2)}`:(rounded===0?'0.00':rounded.toFixed(2));
-  return t('config.unit.readoutDb',{value:formatted});
+  return t('config.unit.readoutDb',{value:formatted.replace('-','−')});
  }
  if(delayUnit==='ms')return t('config.unit.readoutFrames',{frames:Math.round(value)});
  return t('config.unit.readoutMs',{value:formatMsInput(value)});
 }
-function configureUnitInputElement(input,unitKind){
- if(unitKind==='gain'){
-  if(gainUnit==='db'){
-   input.type='text';
-   input.inputMode='decimal';
-   input.step='';
-   input.min='';
-   input.max='';
-  }else{
-   input.type='number';
-   input.inputMode='decimal';
-   input.step='any';
-   input.min='0';
-   input.max=String(MAX_LINEAR_GAIN);
-  }
- }else{
-  input.type='number';
-  input.inputMode=delayUnit==='ms'?'decimal':'numeric';
-  input.step=delayUnit==='ms'?'any':'1';
-  input.min='0';
-  input.max=String(delayUnit==='ms'?MAX_DELAY_MS:MAX_DELAY_FRAMES);
- }
+function setUnitValue(input,unitKind,raw){
+ input._rawValue=raw;
+ input._edited=false;
+ setNumberText(input,formatUnitValue(unitKind,raw));
+ input._renderedValue=input.value;
 }
 function resolveUnitRawValue(input,unitKind,activeUnit=unitKind==='gain'?gainUnit:delayUnit){
  if(!input._edited&&input.value===input._renderedValue&&Number.isFinite(input._rawValue))return input._rawValue;
@@ -1367,7 +1470,7 @@ function updateUnitReadout(binding){
   const raw=resolveUnitRawValue(binding.input,binding.unitKind);
   binding.readout.textContent=formatAlternateReadout(binding.unitKind,raw);
  }catch{
-  binding.readout.textContent='—';
+  binding.readout.textContent=t('common.unavailable');
  }
 }
 function syncUnitInputsFromWorking(){
@@ -1377,16 +1480,14 @@ function syncUnitInputsFromWorking(){
  for(const binding of unitFieldBindings){
   const raw=getPath(working,binding.input.dataset.path);
   if(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw))){
-   binding.input._rawValue=Number(raw);
-   binding.input._edited=false;
-   binding.input._renderedValue=binding.input.value;
+   setUnitValue(binding.input,binding.unitKind,Number(raw));
    updateUnitReadout(binding);
   }
  }
 }
 function setDisplayUnit(unitKind,nextUnit){
  const isGain=unitKind==='gain';
- const allowed=isGain?['db','linear']:['ms','frames'];
+ const allowed=isGain?['db','linear']:Object.keys(DELAY_UNITS);
  const prevUnit=isGain?gainUnit:delayUnit;
  if(!allowed.includes(nextUnit)||nextUnit===prevUnit)return;
  const converted=new Map();
@@ -1411,20 +1512,13 @@ function setDisplayUnit(unitKind,nextUnit){
   delayUnit=nextUnit;
   writeStoredUnit(DELAY_UNIT_STORAGE_KEY,delayUnit);
   syncToggleGroup(delayUnitButtons,btn=>btn.dataset.unitValue===delayUnit);
-  if(delayHeaderEl)delayHeaderEl.textContent=t(delayUnit==='ms'?'config.table.delayMs':'config.table.delay');
+  if(delayHeaderEl)delayHeaderEl.textContent=delayHeader();
  }
  for(const binding of unitFieldBindings){
   if(binding.unitKind!==unitKind)continue;
   const {input}=binding;
-  configureUnitInputElement(input,unitKind);
   clearFieldError(input);
-  if(converted.has(binding)){
-   const raw=converted.get(binding);
-   input._rawValue=raw;
-   input._edited=false;
-   input.value=formatUnitValue(unitKind,raw);
-   input._renderedValue=input.value;
-  }
+  if(converted.has(binding))setUnitValue(input,unitKind,converted.get(binding));
   updateUnitReadout(binding);
  }
  updateCalibrationHighlights();
@@ -1437,12 +1531,12 @@ function createUnitToggle(unitKind){
  label.className='unit-toggle-label';
  label.textContent=t(isGain?'config.unit.gainLabel':'config.unit.delayLabel');
  const groupEl=document.createElement('div');
- groupEl.className='unit-toggle-group';
+ groupEl.className='unit-toggle-group segmented';
  groupEl.setAttribute('role','group');
  groupEl.setAttribute('aria-label',label.textContent);
  const options=isGain
   ?[{value:'db',label:t('config.unit.db')},{value:'linear',label:t('config.unit.linear')}]
-  :[{value:'ms',label:t('config.unit.ms')},{value:'frames',label:t('config.unit.frames')}];
+  :[{value:'ms',label:t('config.unit.ms')},{value:'m',label:'m'},{value:'cm',label:'cm'},{value:'frames',label:t('config.unit.frames')}];
  const current=isGain?gainUnit:delayUnit;
  const list=isGain?gainUnitButtons:delayUnitButtons;
  for(const opt of options){
@@ -1451,6 +1545,7 @@ function createUnitToggle(unitKind){
   btn.className='unit-toggle';
   btn.dataset.unitToggle=unitKind;
   btn.dataset.unitValue=opt.value;
+  if(opt.value==='m'||opt.value==='cm')btn.setAttribute('title',t('config.unit.distanceHint'));
   btn.textContent=opt.label;
   btn.onclick=()=>setDisplayUnit(unitKind,opt.value);
   list.push(btn);
@@ -1461,7 +1556,10 @@ function createUnitToggle(unitKind){
  return wrap;
 }
 function field(container,path,label,type='number',options=null,note='',offset=0,unitKind=null){
- const row=document.createElement('label');row.className='config-field';const title=document.createElement('span');title.textContent=label;row.append(title);
+ const row=document.createElement('label');row.className='config-field';
+ const protocol=path==='outputBackend'?working.outputBackend:path==='driver'?'asio':path.split('.')[0];
+ if(['aoip','asio','wasapi','lsac'].includes(protocol))row.dataset.protocol=protocol;
+ const title=document.createElement('span');title.textContent=label;row.append(title);
  const input=document.createElement(options?'select':'input');input.dataset.path=path;input.dataset.kind=type;input._titleEl=title;
  if(options){
   for(const value of options){
@@ -1474,9 +1572,8 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
   }
  }else if(unitKind){
   input.dataset.unitKind=unitKind;
-  configureUnitInputElement(input,unitKind);
  }else{
-  input.type=type==='integer'?'number':type;if(type==='number')input.step='any';if(type==='integer')input.step='1';
+  input.type=type==='integer'||type==='number'?'text':type;
  }
  const configured=getPath(working,path);
  const suggestion=getPath(loaded?.formDefaults,path);
@@ -1486,33 +1583,28 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
   const rawVal=value==null||value===''?(unitKind==='gain'?1:0):Number(value);
   input._rawValue=Number.isFinite(rawVal)?rawVal:null;
   input._edited=false;
-  input.value=Number.isFinite(rawVal)?formatUnitValue(unitKind,rawVal):'';
+  setNumberText(input,Number.isFinite(rawVal)?formatUnitValue(unitKind,rawVal):'');
   input._renderedValue=input.value;
  }else if(type==='checkbox')input.checked=value??false;else input.value=value==null?'':offset?value+offset:value;
- if(offset){input.dataset.offset=String(offset);input.min=String(offset);input.max='256';}
- input.addEventListener('input',()=>{
-  clearFieldError(input);
-  if(unitBinding){
-   input._edited=input.value!==input._renderedValue;
-   updateUnitReadout(unitBinding);
-  }
-  markDirty();
+ if(offset)input.dataset.offset=String(offset);
+ const spec=unitKind
+  ?()=>unitKind==='gain'?gainNumber(gainUnit):delayNumber(delayUnit)
+  :!options&&(type==='integer'||type==='number')&&fieldNumber(path,type==='integer',working.renderer==='binaural');
+ const refreshDraft=()=>{
+  if(unitBinding)updateUnitReadout(unitBinding);
   if(path.startsWith('routing.'))updateRoutePreview();
   if(isCalibrationPath(path))updateCalibrationHighlights();
- });
- input.addEventListener('change',()=>{
+ };
+ const fieldEdited=()=>{
   clearFieldError(input);
-  if(!['outputBackend','renderer','sourcePolicy','channelOrder','outputLayout'].includes(path)){
-   if(unitBinding){
-    input._edited=input.value!==input._renderedValue;
-    updateUnitReadout(unitBinding);
-   }
-   markDirty();
-   if(path.startsWith('routing.'))updateRoutePreview();
-   if(isCalibrationPath(path))updateCalibrationHighlights();
-   updateActionButtons();
-   return;
-  }
+  if(unitBinding)input._edited=input.value!==input._renderedValue;
+  refreshDraft();
+  markDirty();
+ };
+ if(!spec)input.addEventListener('input',fieldEdited);
+ if(!spec)input.addEventListener('change',()=>{
+  clearFieldError(input);
+  if(!['outputBackend','renderer','sourcePolicy','channelOrder','outputLayout'].includes(path))return fieldEdited();
   try{
    let next=collect({preserveInactive:true});
    const backendChanged=path==='outputBackend'&&next.outputBackend!==working.outputBackend;
@@ -1550,10 +1642,34 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
     if(hadSolo&&sessionRunning)void scheduleSoloSync();
    }
    if(backendChanged||path==='renderer'||path==='sourcePolicy'||path==='outputLayout')updateSourceSelection(next,backendChanged);
+   const keepFocus=document.activeElement===input;
    working=prepare(next,id);render();markDirty();
+   if(keepFocus){
+    const replacement=findInput(path);
+    if(replacement&&!replacement.disabled){
+     replacement.focus({preventScroll:true});
+     replacement.scrollIntoView?.({block:'nearest'});
+    }
+   }
   }catch(error){input.value=getPath(working,path);applyValidationError(error);}
  });
  row.append(input);
+ if(spec){
+  setNumberText(input,input.value);
+  bindNumber(input,{
+   spec,identity:()=>numberContext(input),raw:unitKind?()=>input._rawValue:null,
+   draft:fieldEdited,preview:refreshDraft,
+   commit(next){
+    if(unitKind){
+     const original=input._rawValue;
+     const raw=unitKind==='gain'?parseGainInput(String(next),gainUnit):parseDelayInput(String(next),delayUnit);
+     setUnitValue(input,unitKind,raw);
+     if(raw===original){refreshDraft();return;}
+    }
+    fieldEdited();
+   }
+  });
+ }
  if(unitKind){
   const readout=document.createElement('small');
   readout.className='unit-readout';
@@ -1566,10 +1682,22 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
  if(note){const small=document.createElement('small');small.textContent=note;row.append(small);}container.append(row);
  return input;
 }
-function group(title,liveApply=false,parent=$('fields')){
+function scopeLabel(live){
+ const label=document.createElement('span');
+ label.className='apply-scope';
+ label.textContent=t(live?'config.apply.live':'config.apply.restart');
+ return label;
+}
+function group(title,liveApply=false,parent=$('fields'),section=null){
  const fieldset=document.createElement('fieldset');
  const legend=document.createElement('legend');
+ if(section)fieldset.dataset.section=section;
  legend.textContent=title;
+ if(parent===$('fields')){
+  const scope=scopeLabel(liveApply);
+  if(id==='backend')scope.textContent=t('config.nav.backendRestart');
+  legend.append(scope);
+ }
  if(liveApply){fieldset.dataset.liveApply='true';legend.dataset.liveApply='true';}
  fieldset.append(legend);
  const body=document.createElement('div');
@@ -1587,6 +1715,7 @@ function disclosure(key,title,liveApply=false){
  details.addEventListener('toggle',()=>{if(details.open)openDisclosures.add(key);else openDisclosures.delete(key);});
  const summary=document.createElement('summary');
  summary.textContent=title;
+ summary.append(scopeLabel(liveApply));
  details.append(summary);
  const body=document.createElement('div');
  body.className='disclosure-body';
@@ -1843,42 +1972,44 @@ async function drainSoloSync(){
  }
 }
 function updateCalibrationHighlights(){
- const base=activePlaybackBaseline??loaded?.config;
+ // This rail marks edits not yet saved. The runtime status reports drift
+ // independently when the active session still uses an earlier revision.
+ const base=loaded?.config??activePlaybackBaseline;
  if(!base||id!=='playback')return;
- const rows=new Set();
- for(const input of Array.from($('fields').querySelectorAll('[data-path]'))){
-  const path=input.dataset.path;
-  if(!isCalibrationPath(path))continue;
-  let modified=false;
-  if(input.dataset.kind==='toggle'){
-   const rawBase=getPath(base,path);
-   const baseBool=Boolean(rawBase);
-   modified=isButtonPressed(input)!==baseBool;
-  }else{
-   const fallback=path.includes('.trim.')?1:0;
-   const rawBase=getPath(base,path);
-   const baseVal=rawBase===undefined||rawBase===null?fallback:Number(rawBase);
-   let current=Number.NaN;
-   if(input.value!==''){
-    if(input.dataset.unitKind){
-     try{current=resolveUnitRawValue(input,input.dataset.unitKind);}catch{current=Number.NaN;}
-    }else{
-     current=Number(input.value);
-    }
+ // A numeric drag can preview every pointer sample. Only visit the matrix
+ // bindings, and skip attribute writes for rows that have not changed.
+ const mark=(element,modified)=>{
+  if((element.dataset.modified==='true')===modified)return;
+  if(modified)element.dataset.modified='true';
+  else delete element.dataset.modified;
+ };
+ // 9.x inserts the wide pair before L/R. Match by loudspeaker identity,
+ // just as migrateLayout does when it moves trims and delays between buses.
+ const storedLayout=base.outputBackend==='wasapi'?base.preservedOutputLayout??base.outputLayout:base.outputLayout;
+ const stereo=base.renderer==='binaural'||base.outputProcessing?.trim?.length===2;
+ const storedChannels=stereo?['L','R']:layoutFor(storedLayout).channels;
+ for(const {index,row,controls} of calibrationRows){
+  let rowModified=false;
+  const source=storedChannels.indexOf(row.dataset.channel);
+  for(const input of controls){
+   const [bank,param]=input.dataset.path.split('.');
+   const legacyPair=bank==='lsac'&&base.outputProcessing?.[param]?.length===2?base.outputProcessing[param]:null;
+   const saved=bank==='lsac'?(base.lsac?.[param]??legacyPair)?.[index]:base.outputProcessing?.[param]?.[source];
+   let modified=false;
+   if(input.dataset.kind==='toggle'){
+    modified=isButtonPressed(input)!==Boolean(saved);
+   }else if(input.value!==''){
+    const unit=input.dataset.unitKind;
+    const reference=Number(saved??(unit==='gain'?1:0));
+    try{
+     const value=resolveUnitRawValue(input,unit);
+     modified=Number.isFinite(value)&&Number.isFinite(reference)&&value!==reference;
+    }catch{ /* An incomplete typed value has not been committed. */ }
    }
-   const tol=path.includes('.trim.')?1e-6:0;
-   modified=input.value!==''&&Number.isFinite(current)&&Number.isFinite(baseVal)&&Math.abs(current-baseVal)>tol;
+   mark(input,modified);
+   rowModified||=modified;
   }
-  if(modified)input.dataset.modified='true';
-  else delete input.dataset.modified;
-  let tr=input.parentElement;
-  while(tr&&tr.tagName!=='TR'&&tr.tag!=='tr')tr=tr.parentElement;
-  if(tr)rows.add(tr);
- }
- for(const tr of rows){
-  const anyModified=Array.from(tr.querySelectorAll('[data-path]')).some(item=>item.dataset.modified==='true');
-  if(anyModified)tr.dataset.modified='true';
-  else delete tr.dataset.modified;
+  mark(row,rowModified);
  }
 }
 async function fetchEndpoints(){
@@ -1908,6 +2039,7 @@ function syncAllEndpointCollisions(){
 function endpointField(container,path,label,note='',{checkCollision=false}={}){
  const row=document.createElement('div');
  row.className='config-field endpoint-field';
+ if(path.startsWith('wasapi.'))row.dataset.protocol='wasapi';
  const fieldId='field-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-');
  const labelEl=document.createElement('label');
  labelEl.setAttribute('for',fieldId);
@@ -2099,7 +2231,9 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  return input;
 }
 function render(){
- routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();if(!working)return;
+ routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
+ if(!working||id!=='playback')updateNavigator(null);
+ if(!working)return;
  if(id==='backend'){
   const body=group(t('config.group.backendDefaults'));
   field(body,'version',t('config.field.version'),'integer');
@@ -2108,87 +2242,12 @@ function render(){
   updateActionButtons();return;
  }
  const channelLabels=deviceChannels(working);
+ const outputPlan=channelLabels.length===2?'2.0':layoutFor(working.outputLayout).id;
 
- // 1. Essential: Output & Device
- let body=group(t('config.group.outputDevice'));
- field(body,'outputBackend',t('config.field.outputBackend'),'text',[
-  {value:'asio',label:t('config.backend.asio')},
-  {value:'aoip',label:t('config.backend.aoip')},
-  {value:'wasapi',label:t('config.backend.wasapi')}
- ],t('config.note.outputBackend'));
- if(working.outputBackend==='asio'){
-  field(body,'driver',t('config.field.driver'),'text',driverOptions(),t('config.note.driver'));
- }
- if(working.outputBackend==='wasapi'){
-  endpointField(body,'wasapi.endpointId',t('config.field.wasapiEndpoint'),t('config.note.wasapiEndpoint'));
-  const wasapiMode=field(body,'wasapi.mode',t('config.field.wasapiMode'),'text',[{value:'shared',label:t('config.option.wasapiShared')},{value:'exclusive',label:t('config.option.wasapiExclusive')}]);
-  if(!wasapiMode.value)wasapiMode.value='shared';
-  const wasapiPeriod=field(body,'wasapi.periodFrames',t('config.field.wasapiPeriod'),'integer',null,t('config.note.wasapiPeriod'));
-  if(wasapiPeriod.value==='')wasapiPeriod.value='480';
-  const updateWasapiPeriod=()=>{wasapiPeriod.disabled=wasapiMode.value!=='exclusive';};
-  wasapiMode.addEventListener('change',updateWasapiPeriod);updateWasapiPeriod();
-  if(working.renderer!=='binaural')field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
- }
- const headphones=working.renderer==='binaural';
- const sampleRate=field(body,'sampleRate',t('config.field.sampleRate'),'number',null,headphones?t('config.binaural.rate'):'');
- // Keep invalid imported values editable so they can be repaired.
- sampleRate.disabled=headphones&&working.sampleRate===DSP_SAMPLE_RATE;
- field(body,'renderer',t('config.field.renderer'),'text',['roar','lira',{value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}],t('config.note.renderer'));
-
- if(working.renderer==='binaural'){
-  body=group(t('config.binaural.title'),true);
-  field(body,'binaural.mode',t('config.binaural.mode'),'text',[
-   {value:'crossfeed',label:t('config.binaural.crossfeed')},
-   {value:'hybrid',label:t('config.binaural.hybrid')},
-   {value:'brir',label:t('config.binaural.brir')}
-  ],t('config.binaural.note'));
-  field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
-  const depth=field(body,'binaural.externalization',t('config.binaural.depth'));
-  depth.min='0';depth.max='1';depth.step='0.01';
-  field(body,'binaural.headRadiusMm',t('config.binaural.radius'));
-  field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
-  field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
-  field(body,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
-  field(body,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
-  field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
-  field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
-  field(body,'binaural.crossfeed.lowpassHz',t('config.binaural.lowpass'));
-  field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
-  body=group(t('config.binaural.profiles'));
-  field(body,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
-  field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
- }else{
- // 2. Essential: Speaker Layout (without unimplemented 6DoF placeholder)
- body=group(t('config.group.speakerLayout'));
- field(body,'outputLayout',t('config.field.outputLayout'),'text',outputLayouts.map(p=>({value:p.id,label:t('config.runtime.layoutValue',{layout:p.id,count:p.channels.length}),disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),t(working.outputBackend==='wasapi'?'config.note.outputLayoutWasapi':'config.note.outputLayoutDefault'));
-
- }
- // 3. Essential: Master Volume & Limiter (Live Apply)
- body=group(t('config.group.masterLimiter'),true);
- const masterUnitBar=document.createElement('div');
- masterUnitBar.className='unit-toolbar';
- masterUnitBar.append(createUnitToggle('gain'));
- body.parentElement.insertBefore?body.parentElement.insertBefore(masterUnitBar,body):body.append(masterUnitBar);
- const lsacGain=working.lsac?.enabled&&working.lsac.gain!=null;
- const limiterPath=working.lsac?.enabled&&working.lsac.limiter?'lsac.limiter':'outputProcessing.limiter';
- const masterInput=field(body,lsacGain?'lsac.gain':'master',t(gainUnit==='db'?'config.field.masterDb':'config.field.master'),'number',null,'',0,'gain');
- masterLabelEl=masterInput._titleEl;
- field(body,'outputProcessing.bypass',t('config.field.bypass'),'checkbox',null,t('config.note.bypass'));
- field(body,limiterPath+'.enabled',t('config.field.limiterEnabled'),'checkbox');
- field(body,limiterPath+'.ceiling',t('config.field.limiterCeiling'));
- field(body,limiterPath+'.releaseMs',t('config.field.limiterRelease'));
- field(body,limiterPath+'.lookaheadFrames',t('config.field.limiterLookahead'),'integer','',t('config.note.limiterLookahead'));
-
- // 3b. Essential: Parametric EQ (Live Apply)
  renderParametricEq(channelLabels);
 
- // LSAC owns its own filter bank.
- if(!working.lsac?.enabled){
-  renderConvolution(channelLabels);
- }
-
- // 4. Collapsed Disclosure: Channel Calibration (Live Apply)
- const calibrationPanel=disclosure('calibration',t('config.group.calibration',{count:channelLabels.length}),true);
+ // Keep keyboard traversal in the same order as the visible DSP sections.
+ const calibrationPanel=disclosure('calibration',t('config.nav.calibration'),true);
  const calibrationPrefix=working.lsac?.enabled?'lsac':'outputProcessing';
  const calUnitBar=document.createElement('div');
  calUnitBar.className='unit-toolbar calibration-toolbar';
@@ -2201,6 +2260,9 @@ function render(){
  resetCalBtn.className='cal-reset-btn';
  resetCalBtn.dataset.calReset='true';
  resetCalBtn.textContent=t('config.calibration.reset');
+ const resetIcon=svgEl('svg',{viewBox:'0 0 16 16',width:16,height:16,'aria-hidden':'true',fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round','stroke-linejoin':'round'});
+ resetIcon.append(svgEl('path',{d:'M2 2.5V7h4.5 M2.3 6.9A5.7 5.7 0 1 1 3 11'}));
+ resetCalBtn.append(resetIcon);
  clearSoloBtnEl=document.createElement('button');
  clearSoloBtnEl.type='button';
  clearSoloBtnEl.id='clearSolo';
@@ -2215,24 +2277,77 @@ function render(){
   syncCalibrationSoloUi();
   void scheduleSoloSync();
  };
- calUnitBar.append(calUnitLeft,resetCalBtn,clearSoloBtnEl);
+ const calActions=document.createElement('div');
+ calActions.className='calibration-actions';
+ calActions.append(clearSoloBtnEl,resetCalBtn);
+ calUnitBar.append(calUnitLeft,calActions);
  calibrationPanel.append(calUnitBar);
  renderTestSignalToolbar(calibrationPanel);
- const wrap=document.createElement('div');wrap.className='config-channels';const table=document.createElement('table');const head=document.createElement('tr');
- const stdTh=document.createElement('th');stdTh.textContent=t('config.table.standardChannel');head.append(stdTh);
+ const wrap=document.createElement('div');wrap.className='config-channels calibration-matrix';
+ const table=document.createElement('table');
+ table.setAttribute('aria-label',t('config.group.calibration',{count:channelLabels.length}));
+ table.setAttribute('aria-describedby','calibrationHint');
+ const thead=document.createElement('thead');
+ const tbody=document.createElement('tbody');
+ const head=document.createElement('tr');
+ const stdTh=document.createElement('th');stdTh.textContent=t('config.table.channel');stdTh.title=t('config.table.standardChannel');head.append(stdTh);
  trimHeaderEl=document.createElement('th');trimHeaderEl.textContent=t(gainUnit==='db'?'config.table.trimDb':'config.table.trim');head.append(trimHeaderEl);
- delayHeaderEl=document.createElement('th');delayHeaderEl.textContent=t(delayUnit==='ms'?'config.table.delayMs':'config.table.delay');head.append(delayHeaderEl);
- for(const key of ['config.table.mute','config.table.solo','config.table.polarity']){
-  const th=document.createElement('th');th.className='cal-toggle-col';th.textContent=t(key);head.append(th);
+ delayHeaderEl=document.createElement('th');delayHeaderEl.textContent=delayHeader();head.append(delayHeaderEl);
+ trimHeaderEl.id='calGainHeader';
+ delayHeaderEl.id='calDelayHeader';
+ for(const [glyph,key] of [['S','config.table.solo'],['M','config.table.mute'],['Ø','config.table.polarity']]){
+  const th=document.createElement('th');th.className='cal-toggle-col';th.textContent=glyph;
+  th.title=t(key);th.setAttribute('aria-label',th.title);head.append(th);
  }
  const calTestTh=document.createElement('th');calTestTh.className='test-col-head';calTestTh.textContent=t('config.table.test');head.append(calTestTh);
- table.append(head);
+ for(const th of head.children)th.scope='col';
+ thead.append(head);
+ table.append(thead,tbody);
+
+ // Apply one update per pointer sample, even when the brush crosses several
+ // rows. Solo lives in the session; mute and polarity belong to the preset.
+ const setCalibrationFlags=(buttons,pressed)=>{
+  if(buttons[0].dataset.calToggle==='solo'){
+   for(const button of buttons){
+    const index=Number(button.dataset.channelIndex);
+    if(pressed)soloChannels.add(index);
+    else soloChannels.delete(index);
+   }
+   syncCalibrationSoloUi();
+   void scheduleSoloSync();
+   return;
+  }
+  for(const button of buttons){
+   setButtonPressed(button,pressed);
+   setPath(working,button.dataset.path,pressed);
+  }
+  markDirty();
+  updateCalibrationHighlights();
+  updateTestSignalUi();
+ };
+ bindCalibrationBrush(table,setCalibrationFlags);
  calibrationRows=[];
  for(let i=0;i<channelLabels.length;i++){
   const label=channelLabels[i];
-  const row=document.createElement('tr');const name=document.createElement('th');name.scope='row';name.textContent=label;row.append(name);
+  const row=document.createElement('tr');const name=document.createElement('th');name.scope='row';row.append(name);
+  const code=document.createElement('span');
+  code.className='channel-code';
+  code.textContent=label;
+  name.append(code);
+  row.dataset.channel=label;
+  name.id=`calChannel${i}`;
+  const position=document.createElement('span');
+  position.className='channel-position';
+  position.textContent=speakerLabel(outputPlan,label);
+  name.append(position);
   for(const [key,kind,unitKind] of [['trim','number','gain'],['delayFrames','integer','delay']]){
-   const cell=document.createElement('td');field(cell,`${calibrationPrefix}.${key}.${i}`,`${label} ${key}`,kind,null,'',0,unitKind);visuallyHideLabel(cell);row.append(cell);
+   const cell=document.createElement('td');
+   cell.className='calibration-value';
+   const header=unitKind==='gain'?trimHeaderEl:delayHeaderEl;
+   const input=field(cell,`${calibrationPrefix}.${key}.${i}`,`${label} ${header.textContent}`,kind,null,'',0,unitKind);
+   input.setAttribute('aria-labelledby',`${name.id} ${header.id}`);
+   visuallyHideLabel(cell);
+   row.append(cell);
   }
   const createFlagButton=(fieldKey,glyph,ariaKey,toggleClass)=>{
    const cell=document.createElement('td');cell.className='cal-toggle-cell';
@@ -2242,40 +2357,27 @@ function render(){
    btn.textContent=glyph;
    btn.dataset.calToggle=fieldKey;
    btn.dataset.channelIndex=String(i);
-   btn.setAttribute('aria-label',t(ariaKey,{channel:label}));
+   btn.title=t(ariaKey,{channel:label});
+   btn.setAttribute('aria-label',btn.title);
+   btn.onclick=()=>{if(!btn.disabled)setCalibrationFlags([btn],!isButtonPressed(btn));};
    if(fieldKey==='mute'||fieldKey==='invert'){
     const path=`${calibrationPrefix}.${fieldKey}.${i}`;
     btn.dataset.path=path;
     btn.dataset.kind='toggle';
     setButtonPressed(btn,Boolean(getPath(working,path)));
-    btn.onclick=()=>{
-     const next=!isButtonPressed(btn);
-     setButtonPressed(btn,next);
-     setPath(working,path,next);
-     markDirty();
-     updateCalibrationHighlights();
-     updateActionButtons();
-     updateTestSignalUi();
-    };
    }else{
     setButtonPressed(btn,soloChannels.has(i));
-    btn.onclick=()=>{
-     if(soloChannels.has(i))soloChannels.delete(i);
-     else soloChannels.add(i);
-     syncCalibrationSoloUi();
-     void scheduleSoloSync();
-    };
    }
    cell.append(btn);
    row.append(cell);
    return btn;
   };
-  createFlagButton('mute','M','config.calibration.muteAria','cal-toggle-mute');
   const soloBtn=createFlagButton('solo','S','config.calibration.soloAria','cal-toggle-solo');
+  createFlagButton('mute','M','config.calibration.muteAria','cal-toggle-mute');
   createFlagButton('invert','Ø','config.calibration.polarityAria','cal-toggle-polarity');
-  calibrationRows.push({index:i,row,soloBtn});
+  calibrationRows.push({index:i,row,soloBtn,controls:row.querySelectorAll('[data-path]')});
   row.append(createRowTestCell(row,()=>i,()=>channelLabels[i]));
-  table.append(row);
+  tbody.append(row);
  }
  resetCalBtn.addEventListener('click',()=>{
   const calBindings=unitFieldBindings.filter(b=>isCalibrationPath(b.input.dataset.path)&&b.input.dataset.path.startsWith(`${calibrationPrefix}.`));
@@ -2301,10 +2403,7 @@ function render(){
   for(const b of calBindings){
    const neutral=b.unitKind==='gain'?1:0;
    clearFieldError(b.input);
-   b.input._rawValue=neutral;
-   b.input._edited=false;
-   b.input.value=formatUnitValue(b.unitKind,neutral);
-   b.input._renderedValue=b.input.value;
+   setUnitValue(b.input,b.unitKind,neutral);
    updateUnitReadout(b);
   }
   updateCalibrationHighlights();
@@ -2325,10 +2424,7 @@ function render(){
       if(!saved)continue;
       clearFieldError(b.input);
       if(saved.rawValue!==null&&Number.isFinite(saved.rawValue)){
-       b.input._rawValue=saved.rawValue;
-       b.input._edited=false;
-       b.input.value=formatUnitValue(b.unitKind,saved.rawValue);
-       b.input._renderedValue=b.input.value;
+       setUnitValue(b.input,b.unitKind,saved.rawValue);
       }else{
        b.input._rawValue=null;
        b.input._edited=saved.edited;
@@ -2348,10 +2444,85 @@ function render(){
  wrap.append(table);calibrationPanel.append(wrap);
  const soloHint=document.createElement('p');
  soloHint.className='config-footnote cal-solo-hint';
+ soloHint.id='calibrationHint';
  soloHint.textContent=t('config.calibration.soloHint');
  calibrationPanel.append(soloHint);
  syncCalibrationSoloUi();
 
+ // Runtime levels and limiter.
+ let body=group(t('config.group.masterLimiter'),true,$('fields'),'master');
+ const masterUnitBar=document.createElement('div');
+ masterUnitBar.className='unit-toolbar';
+ masterUnitBar.append(createUnitToggle('gain'));
+ body.parentElement.insertBefore?body.parentElement.insertBefore(masterUnitBar,body):body.append(masterUnitBar);
+ const lsacGain=working.lsac?.enabled&&working.lsac.gain!=null;
+ const limiterPath=working.lsac?.enabled&&working.lsac.limiter?'lsac.limiter':'outputProcessing.limiter';
+ const masterInput=field(body,lsacGain?'lsac.gain':'master',t(gainUnit==='db'?'config.field.masterDb':'config.field.master'),'number',null,'',0,'gain');
+ masterLabelEl=masterInput._titleEl;
+ field(body,'outputProcessing.bypass',t('config.field.bypass'),'checkbox',null,t('config.note.bypass'));
+ field(body,limiterPath+'.enabled',t('config.field.limiterEnabled'),'checkbox');
+ field(body,limiterPath+'.ceiling',t('config.field.limiterCeiling'));
+ field(body,limiterPath+'.releaseMs',t('config.field.limiterRelease'));
+ field(body,limiterPath+'.lookaheadFrames',t('config.field.limiterLookahead'),'integer','',t('config.note.limiterLookahead'));
+
+ // LSAC owns its own filter bank.
+ if(!working.lsac?.enabled){
+  renderConvolution(channelLabels);
+ }
+
+ // Session routing and device configuration.
+ body=group(t('config.group.outputDevice'),false,$('fields'),'device');
+ field(body,'outputBackend',t('config.field.outputBackend'),'text',[
+  {value:'asio',label:t('config.backend.asio')},
+  {value:'aoip',label:t('config.backend.aoip')},
+  {value:'wasapi',label:t('config.backend.wasapi')}
+ ],t('config.note.outputBackend'));
+ if(working.outputBackend==='asio'){
+  field(body,'driver',t('config.field.driver'),'text',driverOptions(),t('config.note.driver'));
+ }
+ if(working.outputBackend==='wasapi'){
+  endpointField(body,'wasapi.endpointId',t('config.field.wasapiEndpoint'),t('config.note.wasapiEndpoint'));
+  const wasapiMode=field(body,'wasapi.mode',t('config.field.wasapiMode'),'text',[{value:'shared',label:t('config.option.wasapiShared')},{value:'exclusive',label:t('config.option.wasapiExclusive')}]);
+  if(!wasapiMode.value)wasapiMode.value='shared';
+  const wasapiPeriod=field(body,'wasapi.periodFrames',t('config.field.wasapiPeriod'),'integer',null,t('config.note.wasapiPeriod'));
+  if(wasapiPeriod.value==='')wasapiPeriod.value='480';
+  const updateWasapiPeriod=()=>{wasapiPeriod.disabled=wasapiMode.value!=='exclusive';};
+  wasapiMode.addEventListener('change',updateWasapiPeriod);updateWasapiPeriod();
+  if(working.renderer!=='binaural')field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
+ }
+ const headphones=working.renderer==='binaural';
+ const sampleRate=field(body,'sampleRate',t('config.field.sampleRate'),'number',null,headphones?t('config.binaural.rate'):'');
+ // Keep invalid imported values editable so they can be repaired.
+ sampleRate.disabled=headphones&&working.sampleRate===DSP_SAMPLE_RATE;
+ field(body,'renderer',t('config.field.renderer'),'text',['roar','lira',{value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}],t('config.note.renderer'));
+
+ if(working.renderer==='binaural'){
+  body=group(t('config.binaural.title'),true,$('fields'),'binaural');
+  field(body,'binaural.mode',t('config.binaural.mode'),'text',[
+   {value:'crossfeed',label:t('config.binaural.crossfeed')},
+   {value:'hybrid',label:t('config.binaural.hybrid')},
+   {value:'brir',label:t('config.binaural.brir')}
+  ],t('config.binaural.note'));
+  field(body,'binaural.equalLoudnessMatch',t('config.binaural.match'),'checkbox');
+  field(body,'binaural.externalization',t('config.binaural.depth'));
+  field(body,'binaural.headRadiusMm',t('config.binaural.radius'));
+  field(body,'binaural.lfeGainDb',t('config.binaural.lfe'));
+  field(body,'binaural.rt60MidS',t('config.binaural.rt60'));
+  field(body,'binaural.maxDirectObjects',t('config.binaural.objects'),'integer');
+  field(body,'binaural.hoaOrder',t('config.binaural.order'),'integer',[3,4]);
+  field(body,'binaural.crossfeed.angleDeg',t('config.binaural.angle'));
+  field(body,'binaural.crossfeed.feedDb',t('config.binaural.feed'));
+  field(body,'binaural.crossfeed.lowpassHz',t('config.binaural.lowpass'));
+  field(body,'binaural.crossfeed.itdUs',t('config.binaural.delay'));
+  body=group(t('config.binaural.profiles'),false,$('fields'),'profiles');
+  field(body,'binaural.sofaFile',t('config.binaural.sofa'),'text',null,t('config.binaural.sofaNote'));
+  field(body,'binaural.brirFile',t('config.binaural.wav'),'text',null,t('config.binaural.wavNote'));
+ }else{
+
+ body=group(t('config.group.speakerLayout'),false,$('fields'),'layout');
+ field(body,'outputLayout',t('config.field.outputLayout'),'text',outputLayouts.map(p=>({value:p.id,label:t('config.runtime.layoutValue',{layout:p.id,count:p.channels.length}),disabled:working.outputBackend==='wasapi'&&p.id!=='7.1.4'})),t(working.outputBackend==='wasapi'?'config.note.outputLayoutWasapi':'config.note.outputLayoutDefault'));
+
+ }
  // 5. Collapsed Disclosure: Device Routing (ASIO only)
  if(working.outputBackend==='asio'){
   const routingPanel=disclosure('routing',t('config.group.routingDisclosure'));
@@ -2488,6 +2659,7 @@ function render(){
  if(working.outputBackend==='wasapi')field(body,'wasapi.dllPath',t('config.field.wasapiDll'),'text');
  field(body,'rendererDll',t('config.field.rendererDll'),'text');
 
+ updateNavigator(outputPlan,channelLabels);
  updateRoutePreview();
  updateCalibrationHighlights();
  updateActionButtons();
@@ -2537,20 +2709,29 @@ function eqFilterTypeLabel(type){
 function formatSignedDb(db){
  const val=Number.isFinite(Number(db))?Number(db):0;
  const normalized=Math.abs(val)<0.05?0:val;
- return `${normalized>0?'+':''}${normalized.toFixed(1)}`;
+ return `${normalized>0?'+':''}${normalized.toFixed(1).replace('-','−')}`;
 }
 function formatEqFreq(hz){
  const val=Number.isFinite(Number(hz))?Number(hz):1000;
  if(val>=1000){
-  const khz=Number((val/1000).toFixed(val>=10000?1:2));
+  const khz=Number((val/1000).toFixed(4));
   return `${khz} kHz`;
  }
  return `${Number(val.toFixed(1))} Hz`;
 }
 function renderParametricEq(channelLabels){
  if(eqScope!=='Global'&&!channelLabels.includes(eqScope))eqScope='Global';
- const eqBody=group(t('config.group.eq'),true);
- if(eqBody.parentElement)eqBody.parentElement.className='eq-section';
+ function captureTarget(element){
+  const target=working,context=numberContext(element),scope=eqScope,generation=editGeneration;
+  return ()=>element.isConnected!==false&&working===target&&eqScope===scope&&
+   editGeneration===generation&&numberContext(element)===context;
+ }
+ const eqBody=group(t('config.group.eq'),true,$('fields'),'eq');
+ if(eqBody.parentElement){
+  eqBody.parentElement.className='eq-section';
+  const legend=eqBody.parentElement.querySelector('legend');
+  if(legend)legend.className='sr-only';
+ }
 
  const eq=working.outputProcessing?.eq??null;
  const eqEnabled=Boolean(eq?.enabled);
@@ -2561,6 +2742,10 @@ function renderParametricEq(channelLabels){
  header.className='eq-header';
  const headerLeft=document.createElement('div');
  headerLeft.className='eq-header-left';
+ const heading=document.createElement('h2');
+ heading.textContent=t('config.group.eq');
+ heading.append(scopeLabel(true));
+ headerLeft.append(heading);
 
  const toggleWrap=document.createElement('label');
  toggleWrap.className='eq-toggle-label';
@@ -2576,7 +2761,7 @@ function renderParametricEq(channelLabels){
  knob.className='eq-toggle-knob';
  toggleBtn.append(knob);
  const toggleText=document.createElement('span');
- toggleText.textContent=t('config.eq.enabled');
+ toggleText.setAttribute('aria-hidden','true');
  toggleWrap.append(toggleBtn,toggleText);
  headerLeft.append(toggleWrap);
 
@@ -2587,14 +2772,10 @@ function renderParametricEq(channelLabels){
  const preampBox=document.createElement('span');
  preampBox.className='eq-preamp-box';
  const preampInput=document.createElement('input');
- preampInput.type='number';
- preampInput.step='any';
- preampInput.min='-24';
- preampInput.max='24';
  preampInput.id='eqPreampDb';
  preampInput.dataset.eqPreamp='true';
  preampInput.dataset.eqField='outputProcessing.eq.preampDb';
- preampInput.value=String(preampVal);
+ setNumberText(preampInput,preampVal);
  preampInput.setAttribute('aria-label',t('config.eq.preamp'));
  const preampUnit=document.createElement('span');
  preampUnit.className='eq-unit';
@@ -2633,8 +2814,8 @@ function renderParametricEq(channelLabels){
  addBtn.className='eq-add-btn';
  addBtn.dataset.eqAddBand='true';
  addBtn.textContent=t('config.eq.addBand');
- headerActions.append(importBtn,importFile,resetScopeBtn,resetAllBtn,addBtn);
- header.append(headerLeft,headerActions);
+ headerActions.append(addBtn,importBtn,importFile,resetScopeBtn,resetAllBtn);
+ header.append(headerLeft);
  eqBody.append(header);
 
  const preampErrorSlot=document.createElement('div');
@@ -2644,7 +2825,7 @@ function renderParametricEq(channelLabels){
 
  // Scope selector strip
  const scopeStrip=document.createElement('div');
- scopeStrip.className='eq-scope-strip';
+ scopeStrip.className='segmented eq-scope-strip';
  scopeStrip.setAttribute('role','group');
  scopeStrip.setAttribute('aria-label',t('config.eq.scopeAria'));
  const scopes=['Global',...channelLabels];
@@ -2731,6 +2912,7 @@ function renderParametricEq(channelLabels){
   const errRow=findBandErrorRow(input.dataset?.eqRow);
   const errTd=errRow?.querySelector?.('td');
   if(!errRow||!errTd)return;
+  setTableOpen(true);
   for(const existing of Array.from(errTd.children??[])){
    if(existing.dataset?.eqErrorFor===path){
     if(typeof existing.remove==='function')existing.remove();
@@ -2828,54 +3010,43 @@ function renderParametricEq(channelLabels){
   scopePills.push(pill);
   scopeStrip.append(pill);
  }
- eqBody.append(scopeStrip);
+ header.append(scopeStrip);
 
  // Interactive logarithmic frequency-response graph
  const graphWrap=document.createElement('div');
  graphWrap.className='eq-graph-wrap';
- const graphHeader=document.createElement('div');
- graphHeader.className='eq-graph-header';
  const legendEl=document.createElement('div');
  legendEl.className='eq-graph-legend';
  legendEl.dataset.eqLegend='true';
  const scaleGroup=document.createElement('div');
- scaleGroup.className='eq-scale-toggle';
+ scaleGroup.className='segmented eq-scale-toggle';
  scaleGroup.setAttribute('role','group');
  scaleGroup.setAttribute('aria-label',t('config.eq.scaleAria'));
- const scaleAutoBtn=document.createElement('button');
- scaleAutoBtn.type='button';
- scaleAutoBtn.className='eq-scale-btn';
- scaleAutoBtn.dataset.eqScale='auto';
- scaleAutoBtn.setAttribute('aria-pressed','true');
- scaleAutoBtn.textContent=t('config.eq.scaleAuto');
- const scale15Btn=document.createElement('button');
- scale15Btn.type='button';
- scale15Btn.className='eq-scale-btn';
- scale15Btn.dataset.eqScale='15';
- scale15Btn.setAttribute('aria-pressed','false');
- scale15Btn.textContent=t('config.eq.scale15');
- const scale24Btn=document.createElement('button');
- scale24Btn.type='button';
- scale24Btn.className='eq-scale-btn';
- scale24Btn.dataset.eqScale='24';
- scale24Btn.setAttribute('aria-pressed','false');
- scale24Btn.textContent=t('config.eq.scale24');
- const scaleButtons=[scaleAutoBtn,scale15Btn,scale24Btn];
- scaleAutoBtn.addEventListener('click',()=>{
-  eqGraphScaleMode='auto';
-  drawGraph();
+ const scaleButtons=['auto','12','24'].map(mode=>{
+  const button=document.createElement('button');
+  button.type='button';
+  button.className='eq-scale-btn';
+  button.dataset.eqScale=mode;
+  if(mode==='auto'){
+   button.textContent=t('config.eq.scaleAuto');
+  }else{
+   const label=t(mode==='12'?'config.eq.scale12':'config.eq.scale24');
+   button.setAttribute('aria-label',label);
+   const unit=document.createElement('span');
+   unit.className='eq-scale-unit';
+   unit.textContent=' dB';
+   button.textContent=label.replace(/\s*dB$/,'');
+   button.append(unit);
+  }
+  button.addEventListener('click',()=>{
+   eqGraphScaleMode=mode;
+   drawGraph();
+  });
+  return button;
  });
- scale15Btn.addEventListener('click',()=>{
-  eqGraphScaleMode='15';
-  drawGraph();
- });
- scale24Btn.addEventListener('click',()=>{
-  eqGraphScaleMode='24';
-  drawGraph();
- });
- scaleGroup.append(scaleAutoBtn,scale15Btn,scale24Btn);
- graphHeader.append(legendEl,scaleGroup);
- const svg=svgEl('svg',{class:'eq-graph-svg',viewBox:'0 0 920 240',role:'img','aria-label':t('config.eq.graphAria')});
+ scaleGroup.append(...scaleButtons);
+ header.append(scaleGroup);
+ const svg=svgEl('svg',{class:'eq-graph-svg',viewBox:'0 0 920 240',role:'group',tabindex:'0','aria-label':t('config.eq.graphAria')});
  const scaleNotice=document.createElement('div');
  scaleNotice.className='eq-scale-notice';
  scaleNotice.dataset.eqScaleNotice='true';
@@ -2905,20 +3076,36 @@ function renderParametricEq(channelLabels){
  });
  scaleNoticeActions.append(scaleNotice24Btn,scaleNoticeAutoBtn);
  scaleNotice.append(scaleNoticeText,scaleNoticeActions);
- graphWrap.append(graphHeader,svg,scaleNotice);
+ graphWrap.append(svg,legendEl,scaleNotice);
  eqBody.append(graphWrap);
 
- // Band table container
- const tableWrap=document.createElement('div');
- tableWrap.className='eq-table-wrap';
- eqBody.append(tableWrap);
-
- // Status summary line and scoped inline feedback
- const eqFooter=document.createElement('div');
- eqFooter.className='eq-footer';
- const statusEl=document.createElement('p');
- statusEl.className='eq-status';
+ // Keep all bands editable without displacing the calibration matrix at rest.
+ const editorTools=document.createElement('div');
+ editorTools.className='eq-editor-tools';
+ const tableToggle=document.createElement('button');
+ tableToggle.type='button';
+ tableToggle.className='eq-table-toggle';
+ tableToggle.setAttribute('aria-controls','eqBandEditor');
+ const disclosureIcon=svgEl('svg',{viewBox:'0 0 16 16',width:16,height:16,fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'});
+ disclosureIcon.append(svgEl('path',{d:'M6 3.5 10.5 8 6 12.5'}));
+ const statusEl=document.createElement('span');
  statusEl.id='eqStatusText';
+ tableToggle.append(disclosureIcon,statusEl);
+ editorTools.append(tableToggle,headerActions);
+ const tableWrap=document.createElement('div');
+ tableWrap.id='eqBandEditor';
+ tableWrap.className='eq-table-wrap';
+ eqBody.append(editorTools,tableWrap);
+ function setTableOpen(open){
+  tableWrap.hidden=!open;
+  tableToggle.setAttribute('aria-expanded',String(open));
+  if(open)openDisclosures.add('eqBands');
+  else openDisclosures.delete('eqBands');
+ }
+ setTableOpen(openDisclosures.has('eqBands'));
+ tableToggle.addEventListener('click',()=>setTableOpen(tableWrap.hidden));
+
+ // Scoped inline feedback
  const eqLiveStatusEl=document.createElement('span');
  eqLiveStatusEl.id='eqLiveStatus';
  eqLiveStatusEl.className='sr-only';
@@ -2929,14 +3116,15 @@ function renderParametricEq(channelLabels){
  feedbackEl.className='inline-feedback eq-feedback';
  feedbackEl.id='eqFeedback';
  eqFeedbackEl=feedbackEl;
- eqFooter.append(statusEl,feedbackEl);
- eqBody.append(eqFooter,eqLiveStatusEl);
+ eqBody.append(feedbackEl,eqLiveStatusEl);
 
- const svgViewW=920,svgViewH=240;
- const plotX0=48,plotX1=900,plotW=plotX1-plotX0;
- const plotY0=16,plotY1=212,plotMidY=114,plotHalfH=98;
+ // SVG units map 1:1 to CSS pixels after layout, even in narrow WebViews.
+ let svgViewW=920,svgViewH=240;
+ let plotX0=48,plotX1=900,plotW=plotX1-plotX0;
+ const plotY0=16;
+ let plotY1=212,plotMidY=114,plotHalfH=98;
  const logMin=Math.log10(20),logMax=Math.log10(20000);
- let activeScaleDb=15;
+ let activeScaleDb=12;
  let activeDragBandIndex=null;
  let activeKeyboardBandIndex=null;
  let pendingFocusBandIndex=null;
@@ -2945,13 +3133,13 @@ function renderParametricEq(channelLabels){
   const fInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
   const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
   if(updateFreq&&fInput){
-   fInput.value=String(target.frequencyHz);
+   setNumberText(fInput,target.frequencyHz);
    if(!fInput.disabled){
     try{validateEqNumber('frequencyHz',fInput.value);clearFieldError(fInput);}catch{}
    }
   }
   if(updateGain&&gInput){
-   gInput.value=String(target.gainDb);
+   setNumberText(gInput,target.gainDb);
    if(!gInput.disabled){
     try{validateEqNumber('gainDb',gInput.value);clearFieldError(gInput);}catch{}
    }
@@ -2959,16 +3147,24 @@ function renderParametricEq(channelLabels){
   syncScopeErrorIndicators();
  }
  const freqToX=hz=>plotX0+plotW*((Math.log10(Math.min(20000,Math.max(20,hz)))-logMin)/(logMax-logMin));
- const xToFreq=x=>20*10**(((Math.min(plotX1,Math.max(plotX0,x))-plotX0)/plotW)*(logMax-logMin));
+ const xToFreq=x=>Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,
+  20*10**(((x-plotX0)/plotW)*(logMax-logMin))));
  const dbToY=(db,scaleDb=activeScaleDb)=>plotMidY-(Math.min(scaleDb,Math.max(-scaleDb,db))/scaleDb)*plotHalfH;
  const yToDb=(y,scaleDb=activeScaleDb)=>((plotMidY-y)/plotHalfH)*scaleDb;
+ // Updating a band replaces SVG children. Cache screen geometry for the
+ // gesture so reading the next pointer position never forces a plot reflow.
+ let dragInverse=null;
+ function invalidateDragGeometry(){dragInverse=null;}
+ const readoutWidths=new Map();
+ const plotProbe=attachResponseProbe(svg,svgEl,clientToSvgPoint);
+ const frequencyFormat=new Intl.NumberFormat('en-US',{maximumFractionDigits:1});
  function clientToSvgPoint(clientX,clientY){
   if(!Number.isFinite(clientX)||!Number.isFinite(clientY))return null;
   if(typeof svg.getScreenCTM==='function'){
    try{
-    const ctm=svg.getScreenCTM();
-    if(ctm&&typeof ctm.inverse==='function'){
-     const inv=ctm.inverse();
+    const inv=dragInverse??svg.getScreenCTM()?.inverse();
+    if(inv){
+     if(activeDragBandIndex!==null)dragInverse=inv;
      if(typeof svg.createSVGPoint==='function'){
       const pt=svg.createSVGPoint();
       pt.x=clientX;
@@ -3015,8 +3211,7 @@ function renderParametricEq(channelLabels){
   legendEl.append(item);
  }
 
- function drawGraph(){
-  const curEq=working.outputProcessing?.eq??null;
+ function drawGraph(curEq=working.outputProcessing?.eq??null){
   const globalBands=getEqBandsForScope(curEq,'Global',false);
   const bands=getEqBandsForScope(curEq,eqScope,false);
   const isChannelScope=eqScope!=='Global';
@@ -3024,64 +3219,56 @@ function renderParametricEq(channelLabels){
   const curPreamp=Number.isFinite(Number(curEq?.preampDb))?Number(curEq.preampDb):0;
   const sr=DSP_SAMPLE_RATE;
 
-  const steps=140;
-  const effectiveSamples=[];
-  const channelSamples=[];
-  let exceeds14Db=Math.abs(curPreamp)>14;
-  let clipTop=curPreamp>15;
-  let clipBottom=curPreamp<-15;
+  // Include each centre frequency so a high-Q notch cannot disappear
+  // between logarithmic sample points, even on a compact plot.
+  const steps=Math.max(140,Math.ceil(plotW/3));
+  const sampleFreqs=Array.from({length:steps+1},(_,i)=>20*10**((i/steps)*(logMax-logMin)));
+  let upper=curPreamp,lower=curPreamp;
   for(const band of effectiveBands){
    if(!band||band.enabled===false)continue;
-   if(eqBandUsesGain(band.type)){
-    const gDb=Number(band.gainDb)||0;
-    if(Math.abs(gDb)>14)exceeds14Db=true;
-    if(gDb>15)clipTop=true;
-    if(gDb<-15)clipBottom=true;
+   const hz=Number(band.frequencyHz);
+   if(hz>20&&hz<20000)sampleFreqs.push(hz);
+   const gain=Number(band.gainDb);
+   if(eqBandUsesGain(band.type)&&Number.isFinite(gain)){
+    upper=Math.max(upper,gain);
+    lower=Math.min(lower,gain);
    }
   }
-  for(const band of bands){
-   if(!band||band.enabled===false||!eqBandUsesGain(band.type))continue;
-   const gDb=Number(band.gainDb);
-   if(Number.isFinite(gDb)){
-    if(gDb>15)clipTop=true;
-    if(gDb<-15)clipBottom=true;
-   }
-  }
-  for(let i=0;i<=steps;i++){
-   const hz=20*10**((i/steps)*(logMax-logMin));
+  sampleFreqs.sort((a,b)=>a-b);
+  const effectiveSamples=[];
+  const channelSamples=[];
+  for(const hz of sampleFreqs){
    const effDb=evaluateEqMagnitudeDb(effectiveBands,hz,curPreamp,sr);
    effectiveSamples.push([hz,effDb]);
-   if(Math.abs(effDb)>14)exceeds14Db=true;
-   if(effDb>15)clipTop=true;
-   if(effDb<-15)clipBottom=true;
+   upper=Math.max(upper,effDb);
+   lower=Math.min(lower,effDb);
    if(isChannelScope){
     const chDb=evaluateEqMagnitudeDb(bands,hz,0,sr);
     channelSamples.push([hz,chDb]);
-    if(Math.abs(chDb)>14)exceeds14Db=true;
-    if(chDb>15)clipTop=true;
-    if(chDb<-15)clipBottom=true;
+    upper=Math.max(upper,chDb);
+    lower=Math.min(lower,chDb);
    }
   }
 
-  activeScaleDb=eqGraphScaleMode==='24'?24:(eqGraphScaleMode==='15'?15:(exceeds14Db?24:15));
-  scaleAutoBtn.textContent=t('config.eq.scaleAuto');
+  activeScaleDb=eqGraphScaleMode==='auto'?(upper>12||lower< -12?24:12):Number(eqGraphScaleMode);
+  toggleText.textContent=t(curEq?.enabled?'config.eq.on':'config.eq.off');
+  graphWrap.dataset.enabled=String(Boolean(curEq?.enabled));
+  scaleButtons[0].textContent=t('config.eq.scaleAuto');
   syncToggleGroup(scaleButtons,button=>button.dataset.eqScale===eqGraphScaleMode);
   svg.setAttribute('data-scale-db',String(activeScaleDb));
   svg.setAttribute('data-scale-mode',eqGraphScaleMode);
-  const manualClipTop=eqGraphScaleMode==='15'&&clipTop;
-  const manualClipBottom=eqGraphScaleMode==='15'&&clipBottom;
-  const hasManualClip=manualClipTop||manualClipBottom;
-  if(hasManualClip){
-   svg.setAttribute('data-off-scale',manualClipTop&&manualClipBottom?'both':(manualClipTop?'top':'bottom'));
+  const clipTop=upper>activeScaleDb;
+  const clipBottom=lower< -activeScaleDb;
+  if(clipTop||clipBottom){
+   svg.setAttribute('data-off-scale',clipTop&&clipBottom?'both':(clipTop?'top':'bottom'));
   }else{
    svg.removeAttribute?.('data-off-scale');
    if(svg.attrs)delete svg.attrs['data-off-scale'];
   }
-  scaleNotice.hidden=!hasManualClip;
+  scaleNotice.hidden=eqGraphScaleMode!=='12'||!(clipTop||clipBottom);
   scaleNoticeText.textContent=t('config.eq.scaleNoticeClipped');
   scaleNotice24Btn.textContent=t('config.eq.scaleNoticeSwitch24');
   scaleNoticeAutoBtn.textContent=t('config.eq.scaleNoticeSwitchAuto');
-
   let restoreBandIndex=pendingFocusBandIndex;
   if(restoreBandIndex===null){
    const activeEl=document.activeElement;
@@ -3093,6 +3280,12 @@ function renderParametricEq(channelLabels){
   pendingFocusBandIndex=null;
 
   legendEl.replaceChildren();
+  if(!curEq?.enabled){
+   const preview=document.createElement('span');
+   preview.className='eq-preview';
+   preview.textContent=t('config.eq.previewOnly');
+   legendEl.append(preview);
+  }
   appendLegendItem(
    'eq-legend-swatch-effective',
    isChannelScope
@@ -3120,108 +3313,85 @@ function renderParametricEq(channelLabels){
    restoringHandleFocus=false;
   }
 
-  const defs=svgEl('defs');
-  const grad=svgEl('linearGradient',{id:'eqCurveFill',x1:'0',x2:'0',y1:'0',y2:'1'});
-  grad.append(
-   svgEl('stop',{offset:'0%','stop-color':'#2dd4bf','stop-opacity':'0.20'}),
-   svgEl('stop',{offset:'50%','stop-color':'#2dd4bf','stop-opacity':'0.04'}),
-   svgEl('stop',{offset:'100%','stop-color':'#2dd4bf','stop-opacity':'0.20'})
-  );
-  defs.append(grad);
-  svg.append(defs);
-
-  // Horizontal dB gridlines
-  const hGrid=svgEl('g',{stroke:'#3c4a46','stroke-width':'1'});
-  const yLabels=svgEl('g',{fill:'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'end'});
-  const gridSteps=activeScaleDb===24?[24,18,12,6,0,-6,-12,-18,-24]:[15,10,5,0,-5,-10,-15];
+  // The neutral ruler is in screen space. Keep every frequency grid line, but
+  // thin the labels on narrow displays instead of scaling text below 13 px.
+  const grid=svgEl('g',{class:'eq-grid','aria-hidden':'true'});
+  const axes=svgEl('g',{class:'eq-axes','aria-hidden':'true'});
+  const gridSteps=activeScaleDb===24?[24,18,12,6,0,-6,-12,-18,-24]:[12,6,0,-6,-12];
+  const bothSides=svgViewW-plotX1>=48;
   for(const db of gridSteps){
    const y=dbToY(db);
-   hGrid.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y.toFixed(1),y2:y.toFixed(1),'stroke-opacity':db===0?'0.75':'0.35'}));
-   const label=svgEl('text',{x:'40',y:(y+3.5).toFixed(1)});
-   label.textContent=db===0?'0 dB':(db>0?`+${db}`:String(db));
-   yLabels.append(label);
+   grid.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y,y2:y,class:db===0?'eq-zero-line':'eq-grid-line'}));
+   const value=db===0?'0 dB':(db>0?`+${db}`:`−${Math.abs(db)}`);
+   const left=svgEl('text',{x:plotX0-9,y:y+4.5,'text-anchor':'end'});
+   left.textContent=value;
+   axes.append(left);
+   if(bothSides){
+    const right=svgEl('text',{x:plotX1+9,y:y+4.5});
+    right.textContent=value;
+    axes.append(right);
+   }
   }
-  svg.append(hGrid,yLabels);
-
-  // Vertical log frequency gridlines
-  const vGrid=svgEl('g',{stroke:'#3c4a46','stroke-opacity':'0.35','stroke-width':'1'});
-  const xLabels=svgEl('g',{fill:'#8fa4aa','font-size':'11','font-family':'Consolas, monospace','text-anchor':'middle'});
-  for(const [hz,labelText] of [[20,'20'],[50,'50'],[100,'100'],[200,'200'],[500,'500'],[1000,'1k'],[2000,'2k'],[5000,'5k'],[10000,'10k'],[20000,'20k']]){
+  const ticks=[20,50,100,200,500,1000,2000,5000,10000,20000];
+  if(plotW>=600){
+   for(const decade of [10,100,1000]){
+    for(const multiple of [3,4,6,7,8,9]){
+     const x=freqToX(decade*multiple);
+     grid.append(svgEl('line',{x1:x,x2:x,y1:plotY0,y2:plotY1,class:'eq-minor-line'}));
+    }
+   }
+  }
+  for(const hz of ticks){
    const x=freqToX(hz);
-   vGrid.append(svgEl('line',{x1:x.toFixed(1),x2:x.toFixed(1),y1:plotY0,y2:plotY1}));
-   const txt=svgEl('text',{x:x.toFixed(1),y:'230'});
-   txt.textContent=labelText;
-   xLabels.append(txt);
+   grid.append(svgEl('line',{x1:x,x2:x,y1:plotY0,y2:plotY1,class:'eq-grid-line'}));
+   if(plotW<600&&![20,100,500,2000,20000].includes(hz))continue;
+   const last=hz===20000;
+   const txt=svgEl('text',{x:last&&bothSides?x+10:x,y:plotY1+22,'text-anchor':last?'end':'middle'});
+   txt.textContent=last?'20k Hz':hz>=1000?`${hz/1000}k`:String(hz);
+   axes.append(txt);
   }
-  svg.append(vGrid,xLabels);
+  svg.append(grid,axes);
 
-  // Subtle dashed preamp reference baseline
-  const preampY=dbToY(curPreamp);
+  plotProbe({
+   left:plotX0,right:plotX1,top:plotY0,bottom:plotY1,
+   x:freqToX,y:dbToY,hz:xToFreq,
+   response:hz=>evaluateEqMagnitudeDb(effectiveBands,hz,curPreamp,sr),
+   editing:()=>activeDragBandIndex!==null||activeKeyboardBandIndex!==null
+  });
+
+  // Effective curves are evaluated at the DSP rate and are never tinted by
+  // an area fill. Preamp and channel contributions remain distinguishable.
   svg.append(svgEl('line',{
-   'data-eq-curve':'preamp',
-   x1:plotX0,
-   x2:plotX1,
-   y1:preampY.toFixed(1),
-   y2:preampY.toFixed(1),
-   stroke:'#859490',
-   'stroke-dasharray':'3 4',
-   'stroke-opacity':'0.7',
-   'stroke-width':'1'
+   'data-eq-curve':'preamp',x1:plotX0,x2:plotX1,y1:dbToY(curPreamp),y2:dbToY(curPreamp),
+   'stroke-dasharray':'1 4','stroke-linecap':'round','stroke-width':1
   }));
-
-  // Secondary dashed curve for isolated channel bands on per-channel scopes
+  const curvePath=samples=>samples.map(([hz,db],i)=>
+   `${i===0?'M':'L'} ${freqToX(hz).toFixed(2)},${dbToY(db).toFixed(2)}`
+  ).join(' ');
   if(isChannelScope){
-   const chPath=channelSamples.map(([hz,db],i)=>`${i===0?'M':'L'} ${freqToX(hz).toFixed(1)},${dbToY(db).toFixed(1)}`).join(' ');
    svg.append(svgEl('path',{
-    'data-eq-curve':'channel',
-    d:chPath,
-    fill:'none',
-    stroke:curEq?.enabled?'#4fdbc8':'#6d8085',
-    'stroke-dasharray':'5 4',
-    'stroke-opacity':'0.55',
-    'stroke-width':'1.5',
-    'stroke-linecap':'round'
+    'data-eq-curve':'channel',d:curvePath(channelSamples),fill:'none',
+    'stroke-dasharray':'5 4','stroke-width':1.5
    }));
   }
+  svg.append(svgEl('path',{
+   'data-eq-curve':'effective',d:curvePath(effectiveSamples),fill:'none',
+   'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'
+  }));
 
-  // Primary effective cascaded curve
-  const linePath=effectiveSamples.map(([hz,db],i)=>`${i===0?'M':'L'} ${freqToX(hz).toFixed(1)},${dbToY(db).toFixed(1)}`).join(' ');
-  const fillPath=`${linePath} L ${plotX1},${plotMidY} L ${plotX0},${plotMidY} Z`;
-  svg.append(
-   svgEl('path',{'data-eq-curve':'effective-fill',d:fillPath,fill:'url(#eqCurveFill)'}),
-   svgEl('path',{'data-eq-curve':'effective',d:linePath,fill:'none',stroke:curEq?.enabled?'#57f1db':'#6d8085','stroke-width':'2.2','stroke-linecap':'round'})
-  );
-
-  // Off-scale clipping indicators when manual ±15 dB scale clips response, preamp, or handles
-  if(manualClipTop){
-   const topG=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':'top','pointer-events':'none'});
-   topG.append(
-    svgEl('line',{x1:plotX0,x2:plotX1,y1:plotY0,y2:plotY0,stroke:'#f6c96b','stroke-width':'2','stroke-dasharray':'4 3'}),
-    svgEl('rect',{x:(plotX1-76).toFixed(1),y:(plotY0+3).toFixed(1),width:'74',height:'18',rx:'4',fill:'#171c1f',stroke:'#f6c96b','stroke-width':'1'}),
-    (()=>{
-     const txt=svgEl('text',{x:(plotX1-39).toFixed(1),y:(plotY0+15.5).toFixed(1),fill:'#f6c96b','font-size':'10','font-family':'Consolas, monospace','font-weight':'600','text-anchor':'middle'});
-     txt.textContent=`▲ ${t('config.eq.offScaleTop')}`;
-     return txt;
-    })()
-   );
-   svg.append(topG);
+  function drawOffScale(top){
+   const y=top?plotY0:plotY1;
+   const g=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':top?'top':'bottom','pointer-events':'none'});
+   const text=svgEl('text',{x:plotX1-6,y:y+(top?17:-7),'text-anchor':'end'});
+   text.textContent=t(top?'config.eq.offScaleTop':'config.eq.offScaleBottom',{scale:activeScaleDb});
+   g.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y,y2:y,'stroke-width':2,'stroke-dasharray':'4 3'}),text);
+   svg.append(g);
   }
-  if(manualClipBottom){
-   const botG=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':'bottom','pointer-events':'none'});
-   botG.append(
-    svgEl('line',{x1:plotX0,x2:plotX1,y1:plotY1,y2:plotY1,stroke:'#f6c96b','stroke-width':'2','stroke-dasharray':'4 3'}),
-    svgEl('rect',{x:(plotX1-76).toFixed(1),y:(plotY1-21).toFixed(1),width:'74',height:'18',rx:'4',fill:'#171c1f',stroke:'#f6c96b','stroke-width':'1'}),
-    (()=>{
-     const txt=svgEl('text',{x:(plotX1-39).toFixed(1),y:(plotY1-8.5).toFixed(1),fill:'#f6c96b','font-size':'10','font-family':'Consolas, monospace','font-weight':'600','text-anchor':'middle'});
-     txt.textContent=`▼ ${t('config.eq.offScaleBottom')}`;
-     return txt;
-    })()
-   );
-   svg.append(botG);
-  }
+  if(clipTop)drawOffScale(true);
+  if(clipBottom)drawOffScale(false);
 
-  // Vertical connector stems from each handle to the effective composite curve
-  const stemGroup=svgEl('g',{class:'eq-band-stems',stroke:'#bacac5','stroke-dasharray':'2 3','stroke-width':'1'});
+  // Vertical connector stems from each handle to the effective composite curve.
+  const stemGroup=svgEl('g',{class:'eq-band-stems','stroke-dasharray':'2 3','stroke-width':'1'});
   const handleMeta=bands.map((band,idx)=>{
    const usesGain=eqBandUsesGain(band.type);
    const rawFreq=Number(band.frequencyHz);
@@ -3231,7 +3401,7 @@ function renderParametricEq(channelLabels){
     ||!Number.isFinite(Number(band.gainDb))||Number(band.gainDb)<EQ_BOUNDS.gainDb.min||Number(band.gainDb)>EQ_BOUNDS.gainDb.max
     ||!Number.isFinite(Number(band.q))||Number(band.q)<EQ_BOUNDS.q.min||Number(band.q)>EQ_BOUNDS.q.max;
    const handleDb=usesGain?(Number.isFinite(Number(band.gainDb))?Number(band.gainDb):0):0;
-   const handleOffScale=eqGraphScaleMode==='15'&&usesGain&&band.enabled!==false?(handleDb>15?'top':(handleDb<-15?'bottom':null)):null;
+   const handleOffScale=usesGain&&band.enabled!==false?(handleDb>activeScaleDb?'top':(handleDb< -activeScaleDb?'bottom':null)):null;
    const hx=freqToX(safeFreq);
    const hy=dbToY(handleDb);
    const curveY=dbToY(evaluateEqMagnitudeDb(effectiveBands,clampedFreq,curPreamp,sr));
@@ -3265,152 +3435,178 @@ function renderParametricEq(channelLabels){
     tabindex:'0',
     role:'slider',
     'aria-label':handleTooltip,
-    'aria-valuetext':valueText,
+    'aria-valuetext':Number.isFinite(Number(band.q))?`${valueText} · Q ${Number(band.q).toFixed(2)}`:valueText,
     'aria-valuemin':String(EQ_BOUNDS.frequencyHz.min),
     'aria-valuemax':String(EQ_BOUNDS.frequencyHz.max),
     'aria-valuenow':String(Math.round(clampedFreq*10)/10)
    };
    if(handleOffScale)handleAttrs['data-off-scale']=handleOffScale;
    const g=svgEl('g',handleAttrs);
-   const titleEl=svgEl('title');
-   titleEl.textContent=handleTooltip;
-   g.append(titleEl);
+   g.setAttribute('data-band-enabled',String(band.enabled!==false));
+   if(bandOutOfRange)g.setAttribute('aria-invalid','true');
+   if(!usesGain){
+    const title=svgEl('title');
+    title.textContent=handleTooltip;
+    g.append(title);
+   }
+   // The hit area is independent of the visible node. A hollow, dashed node
+   // has no gain control and moves horizontally only.
+   const hit=svgEl('rect',{class:'eq-handle-hit',x:-22,y:-Math.min(22,hy),width:44,height:44,fill:'transparent'});
+   const node=svgEl('circle',{
+    class:'eq-handle-node',r:idx>=9?12:10,fill:'var(--eq-node-fill)',stroke:'var(--eq-node-rim)',
+    'stroke-width':1.5
+   });
+   if(!usesGain)node.setAttribute('stroke-dasharray','3 2');
+   const label=svgEl('text',{'font-weight':600,'text-anchor':'middle',y:4.5});
+   label.textContent=String(idx+1);
+   g.append(hit,node,label);
    let haloCircle=null;
-   if(isActive){
-    haloCircle=svgEl('circle',{r:'13',fill:'#2dd4bf','fill-opacity':'0.2'});
+   const showHighlight=()=>{
+    if(haloCircle)return;
+    haloCircle=svgEl('circle',{class:'eq-handle-ring',r:idx>=9?15:14,fill:'none','stroke-width':2});
     g.append(haloCircle);
-   }
-   let mainCircle,labelEl;
-   if(usesGain){
-    mainCircle=svgEl('circle',{
-     r:'10',
-     fill:(!bandOutOfRange&&isActive)?'#2dd4bf':'#181c1f',
-     stroke:bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(isActive?'#57f1db':(band.enabled!==false?'#4fdbc8':'#6d8085'))),
-     'stroke-width':isActive?'2':'1.5'
-    });
-    labelEl=svgEl('text',{
-     fill:bandOutOfRange?'#ffb4ab':(isActive?'#00201c':(handleOffScale?'#f6c96b':(band.enabled!==false?'#e0e3e7':'#8fa4aa'))),
-     'font-size':'11',
-     'font-family':'Consolas, monospace',
-     'font-weight':isActive?'700':'600',
-     'text-anchor':'middle',
-     y:'3.5'
-    });
-    labelEl.textContent=String(idx+1);
-   }else{
-    mainCircle=svgEl('circle',{
-     r:'10',
-     fill:'#0a0f13',
-     stroke:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#bccac1':'#6d8085')),
-     'stroke-width':'1.75',
-     'stroke-dasharray':'3 2'
-    });
-    labelEl=svgEl('text',{
-     fill:bandOutOfRange?'#ffb4ab':(isActive?'#57f1db':(band.enabled!==false?'#dfe3e7':'#8fa4aa')),
-     'font-size':'11',
-     'font-family':'Consolas, monospace',
-     'font-weight':'600',
-     'text-anchor':'middle',
-     y:'3.5'
-    });
-    labelEl.textContent=String(idx+1);
-   }
-   g.append(mainCircle,labelEl);
-   const clearHandleHighlightInPlace=()=>{
-    if(haloCircle){haloCircle.remove();haloCircle=null;}
-    if(usesGain){
-     mainCircle.setAttribute('fill','#181c1f');
-     mainCircle.setAttribute('stroke',bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(band.enabled!==false?'#4fdbc8':'#6d8085')));
-     mainCircle.setAttribute('stroke-width','1.5');
-     labelEl.setAttribute('fill',bandOutOfRange?'#ffb4ab':(handleOffScale?'#f6c96b':(band.enabled!==false?'#e0e3e7':'#8fa4aa')));
-     labelEl.setAttribute('font-weight','600');
-    }else{
-     mainCircle.setAttribute('stroke',bandOutOfRange?'#ffb4ab':(band.enabled!==false?'#bccac1':'#6d8085'));
-     labelEl.setAttribute('fill',bandOutOfRange?'#ffb4ab':(band.enabled!==false?'#dfe3e7':'#8fa4aa'));
-    }
    };
+   const clearHandleHighlightInPlace=()=>{
+    haloCircle?.remove();
+    haloCircle=null;
+   };
+   if(isActive)showHighlight();
+   g.addEventListener('focus',()=>{
+    if(restoringHandleFocus||activeDragBandIndex!==null)return;
+    activeKeyboardBandIndex=idx;
+    showHighlight();
+    showReadout(handleMeta[idx]);
+   });
+   g.addEventListener('pointerenter',event=>{
+    if(activeDragBandIndex!==null||activeKeyboardBandIndex!==null||event.pointerType!=='mouse')return;
+    showReadout(handleMeta[idx]);
+   });
+   g.addEventListener('pointerleave',()=>{
+    if(activeDragBandIndex===null&&activeKeyboardBandIndex===null)clearReadout();
+   });
    g.addEventListener('pointerdown',event=>{
+    if(activeDragBandIndex!==null||event.isPrimary===false||(event.button!==undefined&&event.button!==0))return;
     const startPt=clientToSvgPoint(event.clientX,event.clientY);
     if(!startPt)return;
-    const startBand=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-    if(!startBand)return;
     event.preventDefault?.();
+    document.activeElement?.blur?.();
+    const scope=eqScope;
+    const current=working.outputProcessing?.eq;
+    const target=getEqBandsForScope(current,scope)[idx];
+    if(!target)return;
+    // Preview locally. Cancellation never writes a rounded value, mutates an
+    // undo record or marks the form dirty, even if the view was resized.
+    const preview=structuredClone(current);
+    const draft=getEqBandsForScope(preview,scope)[idx];
+    const currentPlot=captureTarget(svg);
+    const stillCurrent=()=>currentPlot()&&getEqBandsForScope(working?.outputProcessing?.eq,scope)[idx]===target;
     const pointerId=event.pointerId;
+    const samePointer=other=>other?.pointerId===undefined||pointerId===undefined||other.pointerId===pointerId;
     if(pointerId!==undefined&&typeof svg.setPointerCapture==='function'){
      try{svg.setPointerCapture(pointerId);}catch{}
     }
-    const anchorFreqHz=Number.isFinite(Number(startBand.frequencyHz))?Number(startBand.frequencyHz):1000;
-    const anchorFreqX=freqToX(anchorFreqHz);
-    const anchorPointerX=startPt.x;
-    let anchorGainDb=Number.isFinite(Number(startBand.gainDb))?Number(startBand.gainDb):0;
-    let anchorPointerDb=yToDb(startPt.y,activeScaleDb);
-    let finished=false;
+    const startHz=Number.isFinite(Number(target.frequencyHz))?Number(target.frequencyHz):1000;
+    const startGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
+    const startX=freqToX(startHz);
+    let dx=0,db=0,previous=startPt,started=false,finished=false;
     activeKeyboardBandIndex=null;
     activeDragBandIndex=idx;
-    drawGraph();
+    showHighlight();
+    showReadout(handleMeta[idx]);
     const onMove=moveEvent=>{
-     if(finished)return;
+     if(finished||!samePointer(moveEvent))return;
+     if(!stillCurrent()){cancelDrag();return;}
+     if(!started&&Math.hypot(moveEvent.clientX-event.clientX,moveEvent.clientY-event.clientY)<3)return;
      const pt=clientToSvgPoint(moveEvent.clientX,moveEvent.clientY);
      if(!pt)return;
-     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-     if(!target)return;
-     const dx=pt.x-anchorPointerX;
-     if(Math.abs(dx)<1e-6){
-      target.frequencyHz=anchorFreqHz;
-     }else{
-      const nextFreq=Math.round(xToFreq(anchorFreqX+dx)*10)/10;
-      target.frequencyHz=Math.min(23900,Math.max(10,nextFreq));
+     started=true;
+     const gear=moveEvent.shiftKey?0.2:1;
+     dx+=(pt.x-previous.x)*gear;
+     db+=(yToDb(pt.y)-yToDb(previous.y))*gear;
+     previous=pt;
+     draft.frequencyHz=Math.abs(dx)<1e-6?target.frequencyHz:Math.round(xToFreq(startX+dx)*10)/10;
+     if(usesGain){
+      const gain=Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,startGain+db));
+      draft.gainDb=Math.abs(db)<1e-6?target.gainDb:Math.round(gain*10)/10;
      }
-     const bandUsesGain=eqBandUsesGain(target.type);
-     if(bandUsesGain){
-      const pointerDb=yToDb(pt.y,activeScaleDb);
-      const nextGain=Math.round(Math.min(24,Math.max(-24,anchorGainDb+(pointerDb-anchorPointerDb)))*10)/10;
-      target.gainDb=nextGain;
-     }
-     syncBandInputsFromGraph(idx,target,{updateFreq:true,updateGain:bandUsesGain});
-     clearScopedFeedback('eq');
-     const prevScale=activeScaleDb;
-     drawGraph();
-     if(activeScaleDb!==prevScale&&bandUsesGain){
-      anchorGainDb=target.gainDb;
-      anchorPointerDb=yToDb(pt.y,activeScaleDb);
-     }
-     markDirty();
+     syncBandInputsFromGraph(idx,draft,{updateGain:usesGain});
+     drawGraph(preview);
     };
-    const finishDrag=()=>{
+    function finishDrag(cancelled){
      if(finished)return;
      finished=true;
      window.removeEventListener?.('pointermove',onMove);
-     window.removeEventListener?.('pointerup',finishDrag);
-     window.removeEventListener?.('pointercancel',finishDrag);
-     svg.removeEventListener?.('lostpointercapture',finishDrag);
+     window.removeEventListener?.('pointerup',commitDrag);
+     window.removeEventListener?.('pointercancel',cancelDrag);
+     window.removeEventListener?.('keydown',onDragKey,true);
+     window.removeEventListener?.('scroll',invalidateDragGeometry,true);
+     window.removeEventListener?.('resize',cancelDrag);
+     window.removeEventListener?.('blur',cancelDrag);
+     svg.removeEventListener?.('lostpointercapture',cancelDrag);
      if(pointerId!==undefined&&typeof svg.releasePointerCapture==='function'){
       try{svg.releasePointerCapture(pointerId);}catch{}
      }
      activeDragBandIndex=null;
+     invalidateDragGeometry();
+     if(svg.isConnected===false)return;
+     const valid=stillCurrent();
+     const changed=started&&(draft.frequencyHz!==target.frequencyHz||draft.gainDb!==target.gainDb);
+     if(valid&&changed&&!cancelled){
+      target.frequencyHz=draft.frequencyHz;
+      if(usesGain)target.gainDb=draft.gainDb;
+      clearScopedFeedback('eq');
+      markDirty();
+     }else if(started&&scope===eqScope&&getEqBandsForScope(working?.outputProcessing?.eq,scope)[idx]===target){
+      syncBandInputsFromGraph(idx,target,{updateGain:usesGain});
+     }
      syncScopeErrorIndicators();
      drawGraph();
      updateActionButtons();
-    };
+    }
+    function commitDrag(other){if(samePointer(other))finishDrag(false);}
+    function cancelDrag(other){if(samePointer(other))finishDrag(true);}
+    function onDragKey(keyEvent){
+     if((keyEvent.ctrlKey||keyEvent.metaKey)&&keyEvent.key?.toLowerCase()==='s'){
+      finishDrag(false);
+      return;
+     }
+     if(keyEvent.key!=='Escape')return;
+     keyEvent.preventDefault?.();
+     keyEvent.stopPropagation?.();
+     cancelDrag();
+    }
     window.addEventListener?.('pointermove',onMove);
-    window.addEventListener?.('pointerup',finishDrag);
-    window.addEventListener?.('pointercancel',finishDrag);
-    svg.addEventListener?.('lostpointercapture',finishDrag);
+    window.addEventListener?.('pointerup',commitDrag);
+    window.addEventListener?.('pointercancel',cancelDrag);
+    window.addEventListener?.('keydown',onDragKey,true);
+    window.addEventListener?.('scroll',invalidateDragGeometry,true);
+    window.addEventListener?.('resize',cancelDrag);
+    window.addEventListener?.('blur',cancelDrag);
+    svg.addEventListener?.('lostpointercapture',cancelDrag);
    });
    g.addEventListener('keydown',event=>{
     const key=event?.key;
-    if(key!=='ArrowLeft'&&key!=='ArrowRight'&&key!=='ArrowUp'&&key!=='ArrowDown')return;
+    if(key==='Escape'){
+     event.preventDefault?.();
+     svg.focus?.({preventScroll:true});
+     return;
+    }
+    if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(key))return;
     event.preventDefault?.();
     const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
     if(!target)return;
     const bandUsesGain=eqBandUsesGain(target.type);
     const fine=Boolean(event.shiftKey);
-    const isHorizontal=key==='ArrowLeft'||key==='ArrowRight';
-    if(isHorizontal){
+    const isPage=key==='PageUp'||key==='PageDown';
+    const isHorizontal=key==='ArrowLeft'||key==='ArrowRight'||key==='Home'||key==='End'||(isPage&&!bandUsesGain);
+    const originalValue=isHorizontal?target.frequencyHz:target.gainDb;
+    if(key==='Home'||key==='End'){
+     target.frequencyHz=key==='Home'?EQ_BOUNDS.frequencyHz.min:EQ_BOUNDS.frequencyHz.max;
+    }else if(isHorizontal){
      const curFreq=Number.isFinite(Number(target.frequencyHz))
       ?Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,Number(target.frequencyHz)))
       :1000;
-     const deltaLog=(key==='ArrowRight'?1:-1)*(fine?0.004:0.02);
+     const deltaLog=(key==='ArrowRight'||key==='PageUp'?1:-1)*(isPage?0.1:fine?0.004:0.02);
      let nextFreq=Math.round((curFreq*(10**deltaLog))*10)/10;
      if(key==='ArrowRight'&&nextFreq<=curFreq&&curFreq<EQ_BOUNDS.frequencyHz.max){
       nextFreq=Math.round((curFreq+0.1)*10)/10;
@@ -3420,11 +3616,12 @@ function renderParametricEq(channelLabels){
      target.frequencyHz=Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,nextFreq));
     }else if(bandUsesGain){
      const curGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
-     const deltaDb=(key==='ArrowUp'?1:-1)*(fine?0.1:0.5);
+     const deltaDb=(key==='ArrowUp'||key==='PageUp'?1:-1)*(isPage?3:fine?0.1:0.5);
      target.gainDb=Math.round(Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,curGain+deltaDb))*10)/10;
     }else{
      return;
     }
+    if((isHorizontal?target.frequencyHz:target.gainDb)===originalValue)return;
     syncBandInputsFromGraph(idx,target,{updateFreq:isHorizontal,updateGain:!isHorizontal&&bandUsesGain});
     clearScopedFeedback('eq');
     activeKeyboardBandIndex=idx;
@@ -3451,73 +3648,80 @@ function renderParametricEq(channelLabels){
     if(activeKeyboardBandIndex===idx){
      activeKeyboardBandIndex=null;
      if(activeDragBandIndex!==idx)clearHandleHighlightInPlace();
-     if(activeDragBandIndex===null){
-      for(const readoutEl of svg.querySelectorAll('.eq-drag-readout'))readoutEl.remove();
-     }
+     if(activeDragBandIndex===null)clearReadout();
     }
    });
    svg.append(g);
   });
 
-  // Live frequency & gain readout pill during pointer drag or keyboard adjustment
-  const activeReadoutBandIndex=activeDragBandIndex!==null?activeDragBandIndex:activeKeyboardBandIndex;
-  const activeMeta=activeReadoutBandIndex!==null?handleMeta[activeReadoutBandIndex]:null;
-  if(activeMeta){
-   const readoutText=activeMeta.usesGain
-    ?t('config.eq.readoutGain',{index:activeMeta.idx+1,freq:formatEqFreq(activeMeta.safeFreq),gain:formatSignedDb(activeMeta.handleDb)})
-    :t('config.eq.readoutNoGain',{index:activeMeta.idx+1,type:activeMeta.band.type,freq:formatEqFreq(activeMeta.safeFreq)});
-   const pillH=22;
-   const pillW=Math.max(116,Math.min(220,Math.round(readoutText.length*6.8+18)));
-   const preferredY=activeMeta.hy-14-pillH>=plotY0+2?activeMeta.hy-14-pillH:activeMeta.hy+14;
-   const pillX=Math.min(plotX1-pillW-2,Math.max(plotX0+2,activeMeta.hx-pillW/2));
-   const pillY=Math.min(plotY1-pillH-2,Math.max(plotY0+2,preferredY));
-   const readoutG=svgEl('g',{
-    class:'eq-drag-readout',
-    'data-eq-readout':'true',
-    'data-band-index':String(activeMeta.idx),
-    'pointer-events':'none'
-   });
-   readoutG.append(
-    svgEl('rect',{
-     x:pillX.toFixed(1),
-     y:pillY.toFixed(1),
-     width:String(pillW),
-     height:String(pillH),
-     rx:'4',
-     fill:'#171c1f',
-     stroke:'#4fd1a5',
-     'stroke-width':'1.2'
-    }),
-    (()=>{
-     const txt=svgEl('text',{
-      x:(pillX+pillW/2).toFixed(1),
-      y:(pillY+14.5).toFixed(1),
-      fill:'#e0e3e7',
-      'font-size':'11',
-      'font-family':'Consolas, monospace',
-      'font-weight':'600',
-      'text-anchor':'middle'
-     });
-     txt.textContent=readoutText;
-     return txt;
-    })()
-   );
-   svg.append(readoutG);
+  function clearReadout(){
+   svg.querySelector('.eq-drag-readout')?.remove();
   }
-
+  function showReadout({idx,safeFreq,usesGain,band,handleDb,hx,hy}){
+   clearReadout();
+   const freq=frequencyFormat.format(safeFreq).replaceAll(',',' ');
+   const label=t(usesGain?'config.eq.readoutGain':'config.eq.readoutNoGain',{
+    index:idx+1,type:band.type,freq:`${freq} Hz`,gain:formatSignedDb(handleDb),
+    q:Number.isFinite(Number(band.q))?Number(band.q).toFixed(2):t('common.unavailable')
+   });
+   const group=svgEl('g',{
+    class:'eq-drag-readout','data-eq-readout':'true','data-band-index':idx,
+    'pointer-events':'none','aria-hidden':'true'
+   });
+   const box=svgEl('rect',{rx:4,'stroke-width':1});
+   group.append(box);
+   const parts=label.split(' · ');
+   const lines=plotW<344?[parts.slice(0,2).join(' · '),parts.slice(2).join(' · ')]:[label];
+   const texts=lines.map(line=>{
+    const text=svgEl('text',{'text-anchor':'middle'});
+    text.textContent=line;
+    group.append(text);
+    return text;
+   });
+   svg.append(group);
+   const height=10+17*lines.length;
+   // Tabular digits have equal advances. Only measure a new label shape
+   // when the number of digits or the localized units change.
+   const shape=lines.join('\n').replace(/\d/g,'0');
+   if(!readoutWidths.has(shape)){
+    readoutWidths.set(shape,Math.ceil(Math.max(...texts.map(text=>text.getComputedTextLength?.()??300)))+20);
+   }
+   const width=Math.min(plotW-4,readoutWidths.get(shape));
+   const x=Math.max(plotX0+2,Math.min(plotX1-width-2,hx-width/2));
+   const gap=idx>=9?18:16;
+   const y=hy-gap-height>=plotY0?hy-gap-height:hy+gap;
+   box.setAttribute('width',String(width));
+   box.setAttribute('height',String(height));
+   box.setAttribute('x',x.toFixed(1));
+   box.setAttribute('y',y.toFixed(1));
+   texts.forEach((text,i)=>{
+    text.setAttribute('x',(x+width/2).toFixed(1));
+    text.setAttribute('y',(y+18+i*17).toFixed(1));
+   });
+  }
+  const activeMeta=handleMeta[activeDragBandIndex??activeKeyboardBandIndex];
+  if(activeMeta)showReadout(activeMeta);
   if(restoreBandIndex!==null&&Number.isInteger(restoreBandIndex)){
    const nextHandle=Array.from(svg.querySelectorAll('.eq-band-handle')).find(
     el=>(el.getAttribute?.('data-band-index')??el.attrs?.['data-band-index'])===String(restoreBandIndex)
    );
    if(nextHandle){
     restoringHandleFocus=true;
-    try{nextHandle.focus?.();}finally{restoringHandleFocus=false;}
+    try{nextHandle.focus?.({preventScroll:true});}finally{restoringHandleFocus=false;}
    }
   }
 
   const activeCount=bands.filter(b=>b.enabled!==false).length;
   statusEl.textContent=t('config.eq.statusSummary',{count:activeCount,scope:scopeDisplayLabel(eqScope)});
   addBtn.disabled=bands.length>=EQ_MAX_BANDS;
+  if(addBtn.disabled){
+   const limit=t('config.eq.maxBandsReached',{scope:scopeDisplayLabel(eqScope)});
+   addBtn.setAttribute('title',limit);
+   addBtn.setAttribute('aria-description',limit);
+  }else{
+   addBtn.removeAttribute?.('title');
+   addBtn.removeAttribute?.('aria-description');
+  }
   syncScopeBadges();
  }
 
@@ -3550,7 +3754,6 @@ function renderParametricEq(channelLabels){
   const tbody=document.createElement('tbody');
   const fieldPrefix=eqScope==='Global'?'outputProcessing.eq.globalBands':`outputProcessing.eq.channelBands.${eqScope}`;
 
-  const isIntermediateNumeric=trimmed=>trimmed===''||trimmed==='-'||trimmed==='+'||trimmed==='.'||trimmed==='-.'||trimmed==='+.';
   const showInlineEqInputError=(input,error)=>{
    const path=input.dataset.eqField;
    const errId='err-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-');
@@ -3606,12 +3809,9 @@ function renderParametricEq(channelLabels){
 
    // Freq input
    const tdFreq=document.createElement('td');
+   tdFreq.dataset.label=t('config.eq.colFreq');
    const freqIn=document.createElement('input');
-   freqIn.type='number';
-   freqIn.step='any';
-   freqIn.min='10';
-   freqIn.max='23900';
-   freqIn.value=String(band.frequencyHz);
+   setNumberText(freqIn,band.frequencyHz);
    freqIn.dataset.eqRow=String(idx);
    freqIn.dataset.eqProp='frequencyHz';
    freqIn.dataset.eqField=`${fieldPrefix}.${idx}.frequencyHz`;
@@ -3621,12 +3821,9 @@ function renderParametricEq(channelLabels){
 
    // Gain input
    const tdGain=document.createElement('td');
+   tdGain.dataset.label=t('config.eq.colGain');
    const gainIn=document.createElement('input');
-   gainIn.type='number';
-   gainIn.step='any';
-   gainIn.min='-24';
-   gainIn.max='24';
-   gainIn.value=String(band.gainDb);
+   setNumberText(gainIn,band.gainDb);
    gainIn.dataset.eqRow=String(idx);
    gainIn.dataset.eqProp='gainDb';
    gainIn.dataset.eqField=`${fieldPrefix}.${idx}.gainDb`;
@@ -3665,12 +3862,9 @@ function renderParametricEq(channelLabels){
 
    // Q input
    const tdQ=document.createElement('td');
+   tdQ.dataset.label=t('config.eq.colQ');
    const qIn=document.createElement('input');
-   qIn.type='number';
-   qIn.step='any';
-   qIn.min='0.1';
-   qIn.max='30';
-   qIn.value=String(band.q);
+   setNumberText(qIn,band.q);
    qIn.dataset.eqRow=String(idx);
    qIn.dataset.eqProp='q';
    qIn.dataset.eqField=`${fieldPrefix}.${idx}.q`;
@@ -3685,12 +3879,16 @@ function renderParametricEq(channelLabels){
    delBtn.className='eq-delete-btn';
    delBtn.dataset.eqDelete=String(idx);
    delBtn.setAttribute('aria-label',t('config.eq.deleteBandAria',{index:idx+1}));
-   delBtn.textContent='×';
+   const deleteIcon=svgEl('svg',{viewBox:'0 0 16 16',width:16,height:16,fill:'none',stroke:'currentColor','stroke-width':1.75,'stroke-linecap':'round','aria-hidden':'true'});
+   deleteIcon.append(svgEl('path',{d:'M4 4 12 12 M12 4 4 12'}));
+   delBtn.append(deleteIcon);
    delBtn.addEventListener('click',()=>{
     clearScopedFeedback('eq');
     const list=getEqBandsForScope(ensureEqState(),eqScope,true);
     list.splice(idx,1);
     renderBandTable();markDirty();updateActionButtons();
+    const next=tableWrap.querySelector(`[data-eq-delete="${Math.min(idx,list.length-1)}"]`);
+    (next??addBtn).focus?.({preventScroll:true});
    });
    tdDel.append(delBtn);
    tr.append(tdDel);
@@ -3704,52 +3902,16 @@ function renderParametricEq(channelLabels){
      if(!eqBandUsesGain(target.type)){
       clearFieldError(gainIn);
       target.gainDb=0;
-      gainIn.value='0';
+      setNumberText(gainIn,0);
      }
      syncGainLock(target.type);
     }
     syncScopeErrorIndicators();
     drawGraph();markDirty();updateActionButtons();
    });
-   const bindNum=(input,prop)=>{
-    input.addEventListener('input',()=>{
-     clearFieldError(input);
-     clearScopedFeedback('eq');
-     const trimmed=input.value.trim();
-     if(isIntermediateNumeric(trimmed)){
-      input.setAttribute('aria-invalid','true');
-      if(input.parentElement?.dataset)input.parentElement.dataset.invalid='true';
-     }else{
-      try{
-       const num=validateEqNumber(prop,trimmed);
-       const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-       if(target)target[prop]=num;
-      }catch(error){
-       if(error?.eqOutOfRange){
-        const rawNum=Number(trimmed);
-        const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-        if(target&&Number.isFinite(rawNum))target[prop]=rawNum;
-       }
-       showInlineEqInputError(input,error);
-      }
-     }
-     syncScopeErrorIndicators();
-     drawGraph();markDirty();
-    });
-    input.addEventListener('blur',()=>{
-     if(input.disabled)return;
-     try{
-      validateEqNumber(prop,input.value);
-     }catch(error){
-      showInlineEqInputError(input,error);
-      syncScopeErrorIndicators();
-     }
-    });
-    input.addEventListener('change',()=>{updateActionButtons();});
-   };
-   bindNum(freqIn,'frequencyHz');
-   bindNum(gainIn,'gainDb');
-   bindNum(qIn,'q');
+   for(const input of [freqIn,gainIn,qIn]){
+    bindEqNumber(input,input.dataset.eqProp,error=>showInlineEqInputError(input,error));
+   }
 
    const errTr=document.createElement('tr');
    errTr.className='eq-band-error-row';
@@ -3776,7 +3938,38 @@ function renderParametricEq(channelLabels){
   drawGraph();
  }
 
- const isIntermediatePreamp=trimmed=>trimmed===''||trimmed==='-'||trimmed==='+'||trimmed==='.'||trimmed==='-.'||trimmed==='+.';
+ function bindEqNumber(input,prop,showError){
+  const path=input.dataset.eqField.slice('outputProcessing.eq.'.length);
+  const commit=value=>{
+   clearFieldError(input);
+   clearScopedFeedback('eq');
+   setPath(ensureEqState(),path,value);
+   syncScopeErrorIndicators();
+   drawGraph();markDirty();
+  };
+  bindNumber(input,{
+   spec:eqNumbers[prop],identity:()=>numberContext(input),commit,
+   preview(value){
+    if(value===null){drawGraph();return;}
+    const draft=structuredClone(working.outputProcessing?.eq??defaultEqConfig());
+    setPath(draft,path,value);
+    drawGraph(draft);
+   },
+   draft(){
+    clearFieldError(input);
+    let value;
+    try{value=validateEqNumber(prop,input.value);}catch(error){
+     if(/^[+−-]?\.?$/.test(input.value.trim())){
+      input.setAttribute('aria-invalid','true');
+      if(input.parentElement?.dataset)input.parentElement.dataset.invalid='true';
+     }else showError(error);
+     syncScopeErrorIndicators();
+     return;
+    }
+    commit(value);
+   }
+  });
+ }
  const showInlinePreampError=error=>{
   const path=preampInput.dataset.eqField;
   const errId='err-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-');
@@ -3792,38 +3985,9 @@ function renderParametricEq(channelLabels){
   toggleBtn.setAttribute('aria-checked',String(state.enabled));
   drawGraph();markDirty();updateActionButtons();
  });
- preampInput.addEventListener('input',()=>{
-  clearFieldError(preampInput);
-  clearScopedFeedback('eq');
-  const trimmed=preampInput.value.trim();
-  if(isIntermediatePreamp(trimmed)){
-   preampInput.setAttribute('aria-invalid','true');
-   if(preampBox.dataset)preampBox.dataset.invalid='true';
-  }else{
-   try{
-    const num=validateEqNumber('preampDb',trimmed);
-    ensureEqState().preampDb=num;
-   }catch(error){
-    if(error?.eqOutOfRange){
-     const rawNum=Number(trimmed);
-     if(Number.isFinite(rawNum))ensureEqState().preampDb=rawNum;
-    }
-    showInlinePreampError(error);
-   }
-  }
-  drawGraph();markDirty();
- });
- preampInput.addEventListener('blur',()=>{
-  if(preampInput.disabled)return;
-  try{
-   validateEqNumber('preampDb',preampInput.value);
-  }catch(error){
-   showInlinePreampError(error);
-  }
- });
- preampInput.addEventListener('change',()=>{updateActionButtons();});
+ bindEqNumber(preampInput,'preampDb',showInlinePreampError);
 
- addBtn.addEventListener('click',()=>{
+ addBtn.addEventListener('click',event=>{
   if(!validateActiveEqBandFields())return;
   const state=ensureEqState();
   const list=getEqBandsForScope(state,eqScope,true);
@@ -3835,7 +3999,13 @@ function renderParametricEq(channelLabels){
   state.enabled=true;
   toggleBtn.setAttribute('aria-checked','true');
   list.push({enabled:true,type:'PK',frequencyHz:1000,gainDb:0,q:1.41});
+  setTableOpen(true);
   renderBandTable();markDirty();updateActionButtons();
+  if(event?.detail===0){
+   const freq=tableWrap.querySelector(`[data-eq-row="${list.length-1}"][data-eq-prop="frequencyHz"]`);
+   freq?.focus?.();
+   freq?.select?.();
+  }
  });
 
  function captureEqSnapshot(includeConv=false){
@@ -3875,7 +4045,7 @@ function renderParametricEq(channelLabels){
     eqScope=snapshot.scope;
     const restoredEq=working.outputProcessing?.eq??null;
     toggleBtn.setAttribute('aria-checked',String(Boolean(restoredEq?.enabled)));
-    preampInput.value=String(Number.isFinite(Number(restoredEq?.preampDb))?Number(restoredEq.preampDb):0);
+    setNumberText(preampInput,Number.isFinite(Number(restoredEq?.preampDb))?Number(restoredEq.preampDb):0);
     clearFieldError(preampInput);
     clearAllEqErrors();
     syncScopePills();
@@ -3931,7 +4101,7 @@ function renderParametricEq(channelLabels){
   state.globalBands=[];
   state.channelBands={};
   state.preampDb=0;
-  preampInput.value='0';
+  setNumberText(preampInput,0);
   clearFieldError(preampInput);
   clearAllEqErrors();
   renderBandTable();
@@ -3943,9 +4113,24 @@ function renderParametricEq(channelLabels){
  importBtn.addEventListener('click',()=>{importFile.value='';importFile.click?.();});
  importFile.addEventListener('change',async()=>{
   const file=importFile.files?.[0];
-  if(!file)return;
+  if(!file||importBtn.disabled)return;
+  // Reading a filter file is asynchronous. Never apply its bands to a
+  // different scope, newly loaded session, or a more recent edit.
+  const isCurrent=captureTarget(importFile);
+  importBtn.disabled=true;
+  importBtn.setAttribute('aria-busy','true');
+  let text;
   try{
-   const text=typeof file.text==='function'?await file.text():String(file.content??'');
+   text=typeof file.text==='function'?await file.text():String(file.content??'');
+  }catch(error){
+   if(isCurrent())applyValidationError(error,{scope:'eq'});
+   return;
+  }finally{
+   importBtn.disabled=false;
+   importBtn.removeAttribute?.('aria-busy');
+  }
+  if(!isCurrent())return;
+  try{
    const parsed=parseEqFilterText(text);
    if(parsed.unsupportedDirectives.length>0){
     message(t('config.eq.importUnsupported',{directives:parsed.unsupportedDirectives.join(', ')}),true,{scope:'eq'});
@@ -3993,7 +4178,7 @@ function renderParametricEq(channelLabels){
     toggleBtn.setAttribute('aria-checked','true');
     if(parsed.preampDb!==null){
      state.preampDb=parsed.preampDb;
-     preampInput.value=String(parsed.preampDb);
+     setNumberText(preampInput,parsed.preampDb);
      clearFieldError(preampInput);
     }
     if(parsed.hasChannelDirectives){
@@ -4026,6 +4211,7 @@ function renderParametricEq(channelLabels){
     }
     refreshConvolutionUi?.();
    }
+   if(importedCount>0)setTableOpen(true);
    renderBandTable();
    markDirty();updateActionButtons();
    const warningParts=[];
@@ -4074,6 +4260,26 @@ function renderParametricEq(channelLabels){
   syncScopeErrorIndicators
  };
  renderBandTable();
+ if(typeof ResizeObserver==='function'){
+  const fitGraph=new ResizeObserver(([entry])=>{
+   if(!svg.isConnected){fitGraph.disconnect();return;}
+   const {width,height}=entry.contentRect;
+   if(width<=80||height<=90)return;
+   invalidateDragGeometry();
+   readoutWidths.clear();
+   svgViewW=width;
+   svgViewH=height;
+   plotX0=width>=640?52:46;
+   plotX1=width-(width>=640?52:22);
+   plotW=plotX1-plotX0;
+   plotY1=height-28;
+   plotMidY=(plotY0+plotY1)/2;
+   plotHalfH=(plotY1-plotY0)/2;
+   svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
+   drawGraph();
+  });
+  fitGraph.observe(svg);
+ }
  if(eq&&eq.preampDb!==undefined){
   try{
    validateEqNumber('preampDb',preampInput.value);
@@ -4115,11 +4321,7 @@ function renderConvolution(channelLabels){
  const gainTitle=document.createElement('span');
  gainTitle.textContent=t('config.conv.gainDb');
  const gainInput=document.createElement('input');
- gainInput.type='number';
- gainInput.step='0.1';
- gainInput.min='-24';
- gainInput.max='24';
- gainInput.value=String(conv.gainDb??0);
+ setNumberText(gainInput,conv.gainDb??0);
  gainInput.dataset.convField='outputProcessing.convolution.gainDb';
  gainWrap.append(gainTitle,gainInput);
 
@@ -4205,7 +4407,7 @@ function renderConvolution(channelLabels){
  refreshConvolutionUi=()=>{
   const cur=working.outputProcessing?.convolution??{enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
   toggleBtn.setAttribute('aria-checked',cur.enabled?'true':'false');
-  gainInput.value=String(cur.gainDb??0);
+  setNumberText(gainInput,cur.gainDb??0);
   globalInput.value=cur.globalFile??'';
   validatePathInput(globalInput,globalErr);
   for(const [ch,{input,err}] of chInputs.entries()){
@@ -4221,18 +4423,18 @@ function renderConvolution(channelLabels){
   toggleBtn.setAttribute('aria-checked',state.enabled?'true':'false');
   syncStatus();markDirty();updateActionButtons();
  });
- gainInput.addEventListener('input',()=>{
-  const state=ensureConvState();
-  const v=Number(gainInput.value);
-  if(Number.isFinite(v)&&v>=-24&&v<=24){
-   state.gainDb=v;
-   gainInput.removeAttribute('aria-invalid');
-  }else{
-   gainInput.setAttribute('aria-invalid','true');
-  }
+ const setConvolutionGain=value=>{
+  ensureConvState().gainDb=value;
+  clearFieldError(gainInput);
   markDirty();
+ };
+ bindNumber(gainInput,{
+  spec:eqNumbers.gainDb,identity:()=>numberContext(gainInput),commit:setConvolutionGain,
+  draft(){
+   try{setConvolutionGain(validateEqNumber('gainDb',gainInput.value));}
+   catch{gainInput.setAttribute('aria-invalid','true');}
+  }
  });
- gainInput.addEventListener('change',()=>{updateActionButtons();});
  globalInput.addEventListener('input',()=>{
   const state=ensureConvState();
   const v=globalInput.value.trim();
@@ -4364,7 +4566,8 @@ function collect(options){
  return id==='playback'?finish(value,options):value;
 }
 async function load(next=id){
- if(loading)return;if((dirty||rawDirty)&&!confirm(t('config.confirm.discard')))return;
+ if(loading)return;
+ if((dirty||rawDirty)&&!await askBeforeChange('config.confirm.discard','config.confirm.discardAction'))return;
  const shouldClearSolo=id==='playback'&&sessionRunning&&(soloChannels.size>0||confirmedSoloChannels.size>0||(pendingSoloChannels!==null&&pendingSoloChannels.size>0)||soloSyncInFlight);
  const transitionContext=shouldClearSolo?{revision:activeSoloRevision(),config:activeSoloBaseConfig()}:null;
  clearScopedFeedback('all');
@@ -4383,11 +4586,14 @@ async function load(next=id){
   if(id==='playback'&&sessionRunning&&activeSessionRevision&&value.revision===activeSessionRevision){setActivePlaybackBaseline(activeSessionRevision,value.config);}
   $('configTitle').textContent=t(id==='playback'?'config.tabs.playback':'config.tabs.backend');syncToggleGroup([$('playbackTab'),$('backendTab')],button=>button===$(id==='playback'?'playbackTab':'backendTab'));
   $('applyInfo').textContent=t(id==='playback'?'config.applyInfo.playback':'config.applyInfo.backend');
+  $('configFootnote').textContent=t(id==='playback'?'config.footnote':'config.applyInfo.backend');
   $('fileInfo').textContent=t(value.exists?'config.file.existing':'config.file.new',{path:value.path});
   $('dirtyState').dataset.tone='';announceStatus($('dirtyState'),'');
   render();updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);rawDirty=false;$('rawConfig').value=value.raw??JSON.stringify(working??value.config,null,2);
-  if(value.validationErrorDetail||value.validationError){
-   applyValidationError(value.validationErrorDetail??{code:value.validationError});
+  const detail=value.validationErrorDetail;
+  const newDriver=detail?.code==='InvalidDesktopPlayback'&&detail.field==='driver'&&needsFirstOutput();
+  if((detail||value.validationError)&&!newDriver){
+   applyValidationError(detail??{code:value.validationError});
   }else{
    clearFieldErrors();
    message(t('config.result.loaded'),false);
@@ -4441,7 +4647,7 @@ if($('savePresetAs'))$('savePresetAs').onclick=()=>{
  const input=$('presetNameInput');
  if(input){input.value='';input.focus?.();}
 };
-if($('cancelSavePreset'))$('cancelSavePreset').onclick=closeSavePresetInline;
+if($('cancelSavePreset'))$('cancelSavePreset').onclick=()=>closeSavePresetInline();
 if($('confirmSavePreset'))$('confirmSavePreset').onclick=()=>savePreset($('presetNameInput')?.value??'',null,'config.preset.saved',{overwrite:false,allowConfirmOverwrite:true});
 if($('presetNameInput')){
  $('presetNameInput').addEventListener('input',()=>{clearScopedFeedback('preset');});
@@ -4458,16 +4664,19 @@ async function saveConfig(){
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
  const startWriteGen=++writeGeneration;
+ const context=writeContext();
  clearFieldErrors();writeBusy=true;$('save').disabled=true;if($('saveApply'))$('saveApply').disabled=true;renderPresetBar();
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
   const config=collect();
   const saved=await ensureAuthorizedWrite('config/'+targetId,{method:'PUT',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
-  if(!currentRequest)return;
+  if(!currentRequest||!currentWrite(context,saved))return;
+  const preserve=pendingNumber(document.activeElement);
   loaded=saved;
   if(targetId==='playback'&&saved?.revision)lastPlaybackRevision=saved.revision;
-  if(editGeneration!==startEditGen){
+  if(editGeneration!==startEditGen||preserve){
+   preserve?.();
    if(saved.path)$('fileInfo').textContent=t('config.file.existing',{path:saved.path});
    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
    if(targetId==='playback')await loadPresets();
@@ -4475,18 +4684,48 @@ async function saveConfig(){
   }
   working=prepare(saved.config,targetId);dirty=false;editGeneration++;syncUnitInputsFromWorking();$('dirtyState').dataset.tone='saved';announceStatus($('dirtyState'),'config.dirty.savedManual');$('fileInfo').textContent=t('config.file.existing',{path:saved.path});$('rawConfig').value=JSON.stringify(saved.config,null,2);updateSyncStatus();updateCalibrationHighlights();if(lastStatus)renderRuntimeSummary(lastStatus);if(targetId==='playback')await loadPresets();message(t(targetId==='playback'?'config.result.savedPlayback':'config.result.savedBackend'));
  }catch(error){
-  if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen)applyValidationError(error);
+  if(id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen&&currentWrite(context))applyValidationError(error);
  }finally{writeBusy=false;updateActionButtons();flushQueuedSoloSync();}
 }
 $('configForm').addEventListener('submit',event=>{
  event.preventDefault();
  return saveConfig();
 });
+function dismissOutsidePanels(event){
+ if($('confirmAction').open)return;
+ const status=$('sessionDetails');
+ if(status.open&&!status.contains(event.target))status.open=false;
+ const manager=$('presetManager');
+ if(manager.open&&!manager.contains(event.target)){
+  manager.open=false;
+  closeSavePresetInline(false);
+ }
+}
+document.addEventListener?.('pointerdown',dismissOutsidePanels);
+document.addEventListener?.('focusin',dismissOutsidePanels);
 window.addEventListener('keydown',event=>{
+ const manager=$('presetManager');
+ if($('confirmAction').open)return;
+ if(event.key==='Escape'&&manager?.open){
+  if(event.target===$('presetNameInput'))return;
+  manager.open=false;
+  closeSavePresetInline(false);
+  manager.querySelector('summary')?.focus();
+  event.preventDefault();
+  return;
+ }
+ const status=$('sessionDetails');
+ if(event.key==='Escape'&&status?.open){
+  status.open=false;
+  status.querySelector('summary')?.focus();
+  event.preventDefault();
+  return;
+ }
  if(!(event.ctrlKey||event.metaKey)||event.altKey||event.shiftKey)return;
  if(String(event.key??'').toLowerCase()!=='s')return;
  event.preventDefault?.();
  if(!loaded||loading||presetBusy||writeBusy)return;
+ if(!settleNumber(document.activeElement))return;
  const saveApplyBtn=$('saveApply');
  if(id==='playback'&&saveApplyBtn&&!saveApplyBtn.hidden&&!saveApplyBtn.disabled){
   return applyLive();
@@ -4503,6 +4742,7 @@ $('fromJson').onclick=()=>{if(!loaded)return;try{const value=JSON.parse($('rawCo
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 let pollStarted=false;
 function setHostOfflineStatus(){
+ $('sessionFormat').textContent=t('config.runtime.hostOffline');
  const dot=$('statusDot');
  if(dot)dot.dataset.state='offline';
  const runtime=$('runtime');
@@ -4512,6 +4752,7 @@ function setHostOfflineStatus(){
  }
 }
 function renderOfflineRecovery(){
+ updateNavigator(null);
  updateActionButtons();
  const fields=$('fields');
  if(!fields)return;

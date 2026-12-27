@@ -106,7 +106,7 @@ def pcm_section(publics, sections, pe, entry_rva):
         else:
             return {
                 "level": "unavailable",
-                "reason": "symbols missing: %s" % found["missing"],
+                "reason": f"symbols missing: {found['missing']}",
             }
     section = {
         "getInputRva": found["entryRva"],
@@ -123,7 +123,7 @@ def pcm_section(publics, sections, pe, entry_rva):
         section["prologue"] = resolve.prologue_of(pe, found["entryRva"], PROLOGUE_BYTES)
     except layout.LayoutError as exc:
         section["level"] = "address"
-        section["reason"] = "entry prologue unavailable: %s" % exc
+        section["reason"] = f"entry prologue unavailable: {exc}"
     else:
         section["level"] = "anchor"
     return section
@@ -184,23 +184,20 @@ def main(argv=None):
             publics = pdb_symbols.public_symbols(pdb)
             lid = table["members"].get(key)
             if lid is None:
-                print("SKIP %s: not in members" % key)
+                print(f"SKIP {key}: not in members")
                 continue
             existing = table["layouts"][lid].get("pcm", {})
             computed = pcm_section(
                 publics, sections, pe, table["layouts"][lid]["capture"]["entryRva"]
             )
             table["layouts"][lid]["pcm"] = merge_pcm(existing, computed)
-            print(
-                "OK   %s -> %s pcm=%s"
-                % (key, lid, table["layouts"][lid]["pcm"]["level"])
-            )
+            print(f"OK   {key} -> {lid} pcm={table['layouts'][lid]['pcm']['level']}")
         except Exception as exc:  # noqa: BLE001
-            print("FAIL %s: %s" % (exe, exc))
+            print(f"FAIL {exe}: {exc}")
             failures += 1
     if not args.dry_run and not failures:
         resolve.save_table(args.table, table)
-        print("wrote %s" % args.table)
+        print(f"wrote {args.table}")
     return 1 if failures else 0
 
 

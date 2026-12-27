@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="64" height="64">
+  <rect x="30" y="30" width="964" height="964" rx="224" fill="#151412" stroke="#4A4740" stroke-width="38"/>
+  <circle cx="512" cy="512" r="408" fill="#0D0C0B" stroke="#6E6960" stroke-width="34"/>
+  <!-- Sweeping NW & SE Dawn Bone Astrolabe Arcs -->
+  <path d="M 168.8 536.0 A 344 344 0 0 1 452.3 173.2 L 470.0 273.7 A 242 242 0 0 0 270.6 528.9 Z" fill="#EAE6DF"/>
+  <path d="M 855.2 488.0 A 344 344 0 0 1 571.7 850.8 L 554.0 750.3 A 242 242 0 0 0 753.4 495.1 Z"  fill="#EAE6DF"/>
+  <!-- SW Counterweight Anchor Dot -->
+  <circle cx="246.7" cy="690.9" r="46" fill="#EAE6DF"/>
+  <!-- Monolithic Orbital Amber Hub & 3-Point Compass (12h / 6h / 45° NE Spear) -->
+  <g fill="#0D0C0B" stroke="#0D0C0B" stroke-width="36" stroke-linejoin="round">
+    <circle cx="512" cy="512" r="168"/>
+    <path d="M 554.0 370.0 L 512.0 78.0 L 470.0 370.0 Z"/>
+    <path d="M 470.0 654.0 L 512.0 946.0 L 554.0 654.0 Z"/>
+    <path d="M 643.5 442.7 L 811.8 212.2 L 581.3 380.5 Z"/>
+  </g>
+  <g fill="#E39E38">
+    <circle cx="512" cy="512" r="168"/>
+    <path d="M 552.0 370.0 L 512.0 82.0 L 472.0 370.0 Z"/>
+    <path d="M 472.0 654.0 L 512.0 942.0 L 552.0 654.0 Z"/>
+    <path d="M 642.1 441.3 L 809.0 215.0 L 582.7 381.9 Z"/>
+  </g>
+  <circle cx="512" cy="512" r="88" fill="#0D0C0B"/>
+  <circle cx="512" cy="512" r="36" fill="#E39E38"/>
+</svg>

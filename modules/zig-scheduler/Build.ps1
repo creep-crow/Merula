@@ -51,5 +51,7 @@ if(-not $SkipTests){
  if($LASTEXITCODE){throw 'Capture profile refresh tests failed'}
  & $Zig test "$PSScriptRoot/profile_cli_tests.zig" @flags "-femit-bin=$out/profile-cli-tests.exe"
  if($LASTEXITCODE){throw 'Capture profile command tests failed'}
+ & $Zig test "$PSScriptRoot/media_foundation.zig" @flags "-femit-bin=$out/media-foundation-tests.exe"
+ if($LASTEXITCODE){throw 'Media Foundation controller guard tests failed'}
 }
 Write-Output "Built native scheduler: $out/merula-scheduler.exe"
