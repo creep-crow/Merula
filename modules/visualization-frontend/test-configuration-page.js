@@ -1406,6 +1406,141 @@ try{
  assert.equal(convEnable(),undefined,'FIR convolution controls hidden on WASAPI (LSAC isolated)');
  input('outputBackend').value='aoip';input('outputBackend').listeners.change();
  assert.ok(convEnable(),'FIR convolution controls render on AoIP');
+ // Exercise the actual form and serializer for both headphone output paths.
+ {
+  const change=(path,value)=>{const control=input(path);control.value=value;control.listeners.change();};
+  const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
+  const applyJson=config=>{
+   element('rawConfig').value=JSON.stringify(config);
+   element('rawConfig').listeners.input();
+   element('fromJson').onclick();
+  };
+  const band={enabled:true,type:'PK',frequencyHz:1000,gainDb:-2,q:1};
+  const speakerConfig={
+   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'9.1.6',sampleRate:96000,
+   driver:'asio:{fixture}',wasapi:{endpointId:speakerId},
+   routing:{physicalChannels:Array.from({length:16},(_,i)=>15-i)},
+   outputProcessing:{
+    trim:Array.from({length:16},(_,i)=>0.6+i/100),
+    eq:{enabled:true,channelBands:{C:[band],R:[band]}},
+    convolution:{enabled:true,channelFiles:{C:'D:/center.wav',L:'D:/left.wav'}},
+   },
+  };
+  applyJson(speakerConfig);
+  change('renderer','binaural');
+  assert.equal(input('sampleRate').disabled,true);
+  assert.equal(input('sampleRate').value,'48000');
+  assert.equal(input('outputLayout'),undefined);
+  assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
+  assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
+  assert.equal(input('binaural.mode').value,'hybrid');
+  change('binaural.mode','brir');
+  const before=saves,liveBefore=liveApplies;
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.brirFile'));
+  assert.match(element('result').textContent,/four-channel BRIR/);
+  change('binaural.sofaFile','//host/share/head.sofa');
+  change('binaural.brirFile','D:/room.sofa');
+  await element('saveApply').onclick();
+  assert.equal(liveApplies,liveBefore);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
+  assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
+  change('binaural.sofaFile','D:/head.SOFA');
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.brirFile'));
+  assert.match(element('result').textContent,/\.wav/);
+  change('binaural.brirFile','D:/room.wav');
+  change('renderer','roar');
+  assert.equal(input('sampleRate').value,'96000');
+  assert.ok(!input('sampleRate').disabled);
+  assert.equal(input('outputLayout').value,'9.1.6');
+  element('toJson').onclick();
+  const restored=JSON.parse(element('rawConfig').value);
+  assert.deepEqual(restored.outputProcessing.trim,speakerConfig.outputProcessing.trim);
+  assert.deepEqual(restored.routing,speakerConfig.routing);
+  assert.equal(restored.outputProcessing.convolution.channelFiles.C,'D:/center.wav');
+  assert.deepEqual(restored.outputProcessing.eq.channelBands.C,[band]);
+  change('renderer','binaural');
+  assert.equal(input('binaural.brirFile').value,'D:/room.wav');
+  assert.equal(input('binaural.mode').value,'brir');
+  for(const backend of ['asio','wasapi']){
+   if(backend==='wasapi')change('outputBackend',backend);
+   assert.equal(input('renderer').value,'binaural');
+   assert.equal(input('sampleRate').disabled,true);
+   assert.equal(input('lsac.filterFile'),undefined);
+   assert.ok(input('outputProcessing.trim.0')&&input('outputProcessing.delayFrames.1'));
+   assert.equal(input('outputProcessing.trim.2'),undefined);
+   assert.equal(input('lsac.trim.0'),undefined);
+   assert.ok(eqScopeBtn('L')&&eqScopeBtn('R')&&!eqScopeBtn('C'));
+   assert.ok(convEnable()&&convField('outputProcessing.convolution.channelFiles.R'));
+   assert.equal(convField('outputProcessing.convolution.channelFiles.C'),undefined);
+   await submit();
+   assert.equal(playback.outputBackend,backend);
+   assert.equal(playback.outputLayout,'7.1.4');
+   assert.equal(playback.renderer,'binaural');
+   assert.equal(playback.mode,null);
+   assert.equal(playback.binaural.brirFile,'D:/room.wav');
+   assert.deepEqual(playback.outputProcessing.trim,speakerConfig.outputProcessing.trim.slice(6,8));
+   assert.deepEqual(playback.outputProcessing.eq.channelBands,{R:[band]});
+   assert.deepEqual(playback.outputProcessing.convolution.channelFiles,{L:'D:/left.wav'});
+   assert.deepEqual(playback.routing.physicalChannels,[9,8]);
+   for(const key of ['delayFrames','mute','invert'])assert.equal(playback.outputProcessing[key].length,2);
+   const checked=validatePlayback(playback);
+   if(checked){
+    assert.equal(checked.deviceOutputLayout,'2.0');
+    assert.equal(checked.sourceChannels,2);
+   }
+  }
+  for(const [code,field] of [
+   ['InvalidBinauralConfig','binaural.headRadiusMm'],
+   ['BinauralBrirRequired','binaural.brirFile'],
+   ['BinauralConflictsWithLsac','lsac.enabled'],
+   ['BinauralRequiresStereo48000','sampleRate'],
+   ['ExternalTrackerUnavailable','binaural.headTracking.enabled'],
+   ['InvalidDesktopPlaybackPath','binaural.sofaFile'],
+   ['InvalidCalibrationChannelCount','outputProcessing.trim.0'],
+  ]){
+   nextPutError={error:code,field};
+   await submit();
+   const feedback=element('result').textContent;
+   assert.ok(feedback&&!feedback.includes(code),code);
+   assert.equal(focusedElement,input(field)??element('rawConfig'),code);
+   assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
+  }
+  const raw={...playback,sampleRate:96000};
+  applyJson(raw);
+  assert.equal(input('sampleRate').value,'96000');
+  assert.ok(!input('sampleRate').disabled,'an invalid imported rate remains repairable');
+  await submit();
+  assert.equal(focusedElement,input('sampleRate'));
+  change('sampleRate','48000');
+  await submit();
+  assert.equal(playback.sampleRate,48000);
+  assert.equal(input('sampleRate').disabled,true);
+  const bad=structuredClone(playback);
+  bad.outputProcessing.eq.channelBands.C=[band];
+  applyJson(bad);
+  const savesBeforeBad=saves;
+  await submit();
+  assert.equal(saves,savesBeforeBad);
+  assert.equal(focusedElement,element('rawConfig'));
+  assert.deepEqual(JSON.parse(element('rawConfig').value),bad);
+  assert.match(element('result').textContent,/only L and R/);
+  const loudness={referenceSplDb:80,levels:[{splDb:40,lowDb:2,highDb:0.5},{splDb:80,lowDb:0,highDb:0}]};
+  applyJson({...playback,outputProcessing:{...playback.outputProcessing,loudness}});
+  change('outputBackend','asio');element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).outputProcessing.loudness,undefined);
+  change('outputBackend','wasapi');element('toJson').onclick();
+  assert.deepEqual(JSON.parse(element('rawConfig').value).outputProcessing.loudness,loudness);
+  change('outputBackend','aoip');
+  assert.equal(input('renderer').value,'roar');
+  assert.equal(input('binaural.mode'),undefined);
+  assert.equal(input('renderer').children.find(o=>o.value==='binaural').disabled,true);
+  console.log('PASS binaural ASIO/WASAPI stereo form, channel migration, FIR/EQ, profile and error attribution');
+ }
  // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, auto-expanding to ±24 dB with y=179.4, not 96 kHz -7.27 dB / y~161.5).
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,

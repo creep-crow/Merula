@@ -305,6 +305,7 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   await flushMicrotasks(20);
   assert.equal(typeof rafCallback,'function','app.js registers animation loop');
 
+  const setNow=nowMs=>{fakeNow=nowMs;};
   const tick=nowMs=>{
     fakeNow=nowMs;
     rafCallback(nowMs);
@@ -318,7 +319,7 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
     resetOcclusionCalls:()=>{occlusionCalls=0;},
     getChannelQueries:()=>({doc:channelDocQueries,node:channelNodeQueries}),
     resetChannelQueries:()=>{channelDocQueries=0;channelNodeQueries=0;},
-    resetDomWrites,totalDomWrites,tick,cleanup,
+    resetDomWrites,totalDomWrites,setNow,tick,cleanup,
   };
 }
 
@@ -497,8 +498,13 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
       };
     };
 
-    // Send 10 snapshots with 12 channels and verify ZERO channel querySelector calls.
+    const weakAnchorCount=()=>h.gl.draws
+      .filter(d=>d.mode===h.gl.POINTS&&d.count>0&&Math.abs(d.data[2]-0.32)<1e-3&&Math.abs(d.data[3]-0.72)<1e-3&&Math.abs(d.data[4]-0.66)<1e-3)
+      .reduce((sum,d)=>sum+d.count,0);
+
+    // Send 10 snapshots with 12 channels at controlled 100ms timestamps and verify ZERO channel querySelector calls.
     for(let seq=1;seq<=10;seq++){
+      h.setNow(1000+seq*100);
       const objs=[
         makeObj('sess-A',0,1,1,-48,15),
         makeObj('sess-A',0,2,1,-46,16),
@@ -516,6 +522,7 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
 
     // Test 5: Slot eviction on generation bump, weak-echo eviction, scope reset, and layout rebuild.
     // Bump generation on slot 1 from 1 -> 2: slot 1 gen 1 must be evicted, leaving exactly 2 objects in objectSelect.
+    h.setNow(2100);
     ws.onmessage({data:JSON.stringify(makeSnapshot(11,'sess-A',0,[
       makeObj('sess-A',0,1,2,-48,15),
       makeObj('sess-A',0,2,1,-46,16),
@@ -524,12 +531,21 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
     assert.equal(optsAfterBump.length,2,'generation bump evicts prior slot entry without duplicates');
     assert(optsAfterBump.some(v=>v.endsWith(':0:1:2')),'new generation 2 for slot 1 is present');
     assert(!optsAfterBump.some(v=>v.endsWith(':0:1:1')),'old generation 1 for slot 1 was evicted');
+    h.tick(2150);
+    assert.equal(weakAnchorCount(),1,'slot 2 gen 1 is active in the weak-field render set while slot 1 gen 2 is still below dwell threshold');
 
-    // Drop slot 2 so it enters weakEchoes (it has >=650ms dwell at outer radius), then re-introduce slot 2 with gen 2.
+    // Drop slot 2 so it enters weakEchoes (it has >=650ms dwell at outer radius), then render at a controlled
+    // timestamp well within the 1s echo lifetime (age = 50ms) to verify the echo is actively rendered.
+    h.setNow(2200);
     ws.onmessage({data:JSON.stringify(makeSnapshot(12,'sess-A',0,[
       makeObj('sess-A',0,1,2,-48,15),
     ]))});
-    h.tick(2300);
+    h.tick(2250);
+    assert.equal(weakAnchorCount(),1,'dropped slot 2 gen 1 enters the weak-field render set as a live weak echo');
+
+    // Re-introduce slot 2 with gen 2 while the old echo would still be alive (age = 150ms < 1s) and verify
+    // both selector deduplication and that the old echo left the render set.
+    h.setNow(2300);
     ws.onmessage({data:JSON.stringify(makeSnapshot(13,'sess-A',0,[
       makeObj('sess-A',0,1,2,-48,15),
       makeObj('sess-A',0,2,2,-46,16),
@@ -537,6 +553,8 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
     const optsAfterReintroduce=h.getEl('objectSelect').children.slice(1).map(o=>o.value);
     assert.equal(optsAfterReintroduce.length,2,'re-introducing slot 2 with gen 2 keeps exact 2 entries');
     assert(optsAfterReintroduce.some(v=>v.endsWith(':0:2:2')),'slot 2 gen 2 is active');
+    h.tick(2350);
+    assert.equal(weakAnchorCount(),0,'re-introducing slot 2 with gen 2 evicts the prior weak echo from the render set before expiry');
 
     // Scope switch (new sessionId) clears slot index and objects cleanly.
     ws.onmessage({data:JSON.stringify(makeSnapshot(1,'sess-B',0,[

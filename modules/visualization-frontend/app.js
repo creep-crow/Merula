@@ -1,7 +1,7 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import {assert, createValidator} from "./data.js";
 import {outputLayouts,deviceLayouts} from './layout-presets.js';
-import {mapPosition,referenceScale,cloudDepthStyle,burstOffset} from './visual-space.js';
+import {mapPosition,referenceScale,cloudDepthStyle,burstOffset,staticBedDirection} from './visual-space.js';
 import {updateCloudEnvelope} from './cloud-field.js';
 import {SPECTRUM_POINT_COUNT,getSpectrumField,evaluateSpectrumField,spectrumLayoutSignature,spectrumFrameSignature} from './spectrum-field.js';
 import {gridFlowOpacity,gridJunctionOpacity} from './ground-grid.js';
@@ -815,7 +815,7 @@ function draw(now){
       flush(false);
     }
     for(const [key,value]of state.objects){const {object:o,seen}=value;let p=positionAt(value,now);
-      if(o.kind==='static'&&layoutOk)p=state.layout.channels.find(c=>c.staticType===o.staticType)?.direction;
+      if(o.kind==='static')p=staticBedDirection(o.staticType,layoutOk?state.layout.channels:null);
       if((o.kind==='dynamic'&&!o.spatial.positionValid)||!p)continue;
       const strength=clamp(((o.meter.rmsDbfs??-60)+60)/60),fade=now-seen>1500&&state.source==='socket'?.15:alpha;
       const weak=baseline?0:value.weakField?.mix||0,voice=!baseline&&visualLayer(o)==='voice',transient=haloKeys.has(key)||(state.transientUntil.get(key)||0)>m.sourceTimeUs;
@@ -854,8 +854,8 @@ function viewFitPoints(now){
   }
   for(const value of state.objects.values()){
     const object=value.object;
-    const p=object.kind==='static'&&state.layout?.channels
-      ?state.layout.channels.find(channel=>channel.staticType===object.staticType)?.direction
+    const p=object.kind==='static'
+      ?staticBedDirection(object.staticType,state.layout?.channels)
       :object.spatial.positionValid?positionAt(value,now):null;
     if(p?.every(Number.isFinite))points.push(p);
   }
@@ -1037,6 +1037,21 @@ function canDisconnectCurrentEndpoint(){return Boolean((socket||(liveWanted&&(re
 function syncConnectButton(){if($('connect'))$('connect').textContent=canDisconnectCurrentEndpoint()?(socket?t('app.connection.disconnect'):t('app.liveBar.stopRetrying')):t('app.connection.connect');}
 function stopLiveConnection(){const wasConnected=socket?.readyState===WebSocket.OPEN;liveWanted=false;activeEndpoint='';rememberConnection();resetReconnectState();disconnect();state.connectionState='disconnected';state.error=wasConnected?t('app.notice.userDisconnected'):t('app.notice.stoppedRetrying');notice(state.error);updateUI();}
 let signalPathTimer;
+function binauralDiagnostics(metrics){
+  const missing=t('common.unavailable');
+  if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')]];
+  const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'—';
+  const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
+  // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
+  // are raw block readings and can both legitimately be zero.
+  return [
+    [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
+    [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
+    [t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing],
+    [t('app.signal.interauralLevel'),Number.isFinite(ild_db)?`${ild_db.toFixed(2)} dB`:missing],
+    [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?ic.toFixed(3):missing],
+  ];
+}
 function watchSignalPath(http, generation) {
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
   const url = new URL('/v1/routes/native-route/signal-path', http);
@@ -1050,17 +1065,24 @@ function watchSignalPath(http, generation) {
       if (generation !== socketGeneration) return;
       const input = status?.input;
       $('signalPath').hidden = !status;
-      const output = status?.output?.stats;
-      const spatial = input?.spatialBlocks.reduce((total, value) => total + value, 0) ?? 0;
-      const activity = (count, prior) => t('app.signal.activity', {state: prior === undefined ? t('common.waitingSample') : count > prior ? t('common.active') : t('common.idle'), count: count.toLocaleString()});
-      const meter = input?.limiter;
-      const loudness = status?.output?.loudness;
+      const wasapi = status?.outputBackend === 'wasapi';
+      const output = wasapi ? status.output?.stats : null;
+      const spatial = Array.isArray(input?.spatialBlocks) ? input.spatialBlocks.reduce((total, value) => total + value, 0) : undefined;
+      const activity = (count, prior) => !Number.isFinite(count) ? t('common.waitingSample') : t('app.signal.activity', {state: prior === undefined ? t('common.waitingSample') : count > prior ? t('common.active') : t('common.idle'), count: count.toLocaleString()});
+      const limiter = input?.limiter;
+      const meter = [limiter?.masterDb,limiter?.appliedGainDb,limiter?.postPeakDbfs,limiter?.reductionDb].every(Number.isFinite) ? limiter : null;
+      const loudness = wasapi ? status.output?.loudness : null;
       const gain = meter ? (meter.masterDb + meter.appliedGainDb).toFixed(1) : null;
       const worker = input?.pcmUpmixWorker;
       const mft = status?.mediaFoundation;
       const pcmCapture = status?.pcm;
       const browser = status?.browserIdentity;
-      const outputPathLabel=[status?.rendererLayout,status?.adapter,status?.deviceLayout].filter(Boolean).join(' → ')||'—';
+      const binaural=status?.adapter==='Binaural';
+      const mode=status?.binauralMetrics?.mode;
+      const modeKey=Number.isInteger(mode)&&['config.binaural.crossfeed','config.binaural.hybrid','config.binaural.brir'][mode];
+      const adapter=binaural?t(modeKey||'config.binaural.title'):status?.adapter;
+      const backend=wasapi?'WASAPI':status?.outputBackend==='asio'?'ASIO':status?.outputBackend==='aoip'?'AoIP':null;
+      const outputPathLabel=[status?.rendererLayout,adapter,status?.deviceLayout,backend].filter(Boolean).join(' → ')||'—';
       const peakLabel=meter?`${meter.postPeakDbfs.toFixed(1)} dBFS`:'—';
       rows($('signalPathSummary'), [
         [t('app.signal.outputChain'), outputPathLabel],
@@ -1069,7 +1091,8 @@ function watchSignalPath(http, generation) {
       ]);
       $('signalPathDiagMeta').textContent=[status?.rendererLayout||'7.1.4','48 kHz',peakLabel].join(' · ');
       rows($('signalPathRows'), [
-        ...(status?.rendererLayout ? [[t('app.signal.outputChain'), [status.rendererLayout,status.adapter,status.deviceLayout].filter(Boolean).join(' → ')]] : []),
+        ...(status?.rendererLayout ? [[t('app.signal.outputChain'),outputPathLabel]] : []),
+        ...(binaural ? binauralDiagnostics(status.binauralMetrics) : []),
         ['Media Foundation', mft?.state ?? t('common.notReceived')],
         [t('app.signal.pcmCapture'), pcmCapture?.state ?? (pcmCapture ? t('common.loaded') : t('common.notReceived'))],
         ...(pcmCapture?.activeSources == null ? [] : [
@@ -1080,14 +1103,14 @@ function watchSignalPath(http, generation) {
         ...(worker ? [[t('app.signal.inferenceDevice'),worker.inferenceBackend ?? worker.configuredBackend],
           [t('app.signal.jointScheduling'), [worker.cpuFailover ? t('app.signal.cpuFallback') : '', worker.inferenceMmcssRegistered || worker.mmcssRegistered ? 'MMCSS' : '', worker.inferenceEfficientCorePreferred ? t('app.signal.ecorePreferred') : ''].filter(Boolean).join(' / ') || t('app.signal.defaultScheduling')]] : []),
         ...(input ? [
-        [t('app.signal.roarInstances'), String(status.rendererInstances)],
+        [t('app.signal.rendererInstances'), String(status.rendererInstances??'—')],
         [t('app.signal.spatialStream'), activity(spatial, previous?.spatial)],
         [t('app.signal.regularPcm'), activity(input.pcmBlocks, previous?.pcm)],
-        [t('app.signal.upmix480'), input.pcmUpmixLoaded ? t('app.signal.upmixBlocks', {blocks: input.upmixedPcmBlocks.toLocaleString(), fallback: input.pcmUpmixFallbackBlocks}) : t('common.notEnabled')],
+        [t('app.signal.upmix480'), input.pcmUpmixLoaded ? t('app.signal.upmixBlocks', {blocks: input.upmixedPcmBlocks?.toLocaleString()??'—', fallback: input.pcmUpmixFallbackBlocks??'—'}) : t('common.notEnabled')],
         ...(input.pcmUpmixWorker?.nonfiniteVocalHops == null ? [] : [
           [t('app.signal.vocalProtection'), t('app.signal.timesCount', {count: input.pcmUpmixWorker.nonfiniteVocalHops.toLocaleString()})],
         ]),
-        [t('app.signal.upmixWithSpatial'), t('app.signal.blocksCount', {count: input.upmixedWithSpatialBlocks.toLocaleString()})],
+        [t('app.signal.upmixWithSpatial'), t('app.signal.blocksCount', {count: input.upmixedWithSpatialBlocks?.toLocaleString()??'—'})],
         ...(Array.isArray(input.pcmBlocksByLane) ? [
           [t('app.signal.pcmBlocksByLane'), input.pcmBlocksByLane.map((count, lane) => `${lane + 1}: ${count.toLocaleString()}`).join(' / ')],
         ] : []),
@@ -1115,13 +1138,13 @@ function watchSignalPath(http, generation) {
           [t('app.signal.captureRecycled'), status.receiverRoutes.recycledRoutes.toLocaleString()],
           [t('app.signal.captureStaleDrops'), status.receiverRoutes.staleSourceDrops.toLocaleString()],
         ] : []),
-        [t('app.signal.ingressDrops'), `${input.discardedBlocks} / ${input.queueRejected}`],
+        [t('app.signal.ingressDrops'), `${input.discardedBlocks??'—'} / ${input.queueRejected??'—'}`],
         ] : []),
-        ...(status?.deviceLayout === '2.0' ? [['WASAPI', !output ? t('app.signal.wasapiWaiting') : output.hr ? t('app.signal.wasapiError', {hr: output.hr}) : t('app.signal.wasapiWritten', {frames: output.writtenFrames.toLocaleString()})]] : []),
+        ...(wasapi ? [['WASAPI', output?.hr ? t('app.signal.wasapiError', {hr: output.hr}) : Number.isFinite(output?.writtenFrames) ? t('app.signal.wasapiWritten', {frames: output.writtenFrames.toLocaleString()}) : t('app.signal.wasapiWaiting')]] : []),
         [t('app.signal.gainLimiter'), meter ? `${gain} dB / −${meter.reductionDb.toFixed(1)} dB` : t('common.waitingLevel')],
         ...(loudness ? [
-          [t('app.signal.hardwareAttenuation'), loudness.hardwareAttenuationDb == null ? t('common.unavailable') : `${loudness.hardwareAttenuationDb.toFixed(1)} dB`],
-          [t('app.signal.loudnessGain'), meter?.loudnessGainDb ? meter.loudnessGainDb.map(db=>`+${db.toFixed(1)} dB`).join(' / ') : t('common.waitingLevel')],
+          [t('app.signal.hardwareAttenuation'), Number.isFinite(loudness.hardwareAttenuationDb) ? `${loudness.hardwareAttenuationDb.toFixed(1)} dB` : t('common.unavailable')],
+          [t('app.signal.loudnessGain'), Array.isArray(meter?.loudnessGainDb)&&meter.loudnessGainDb.every(Number.isFinite) ? meter.loudnessGainDb.map(db=>`+${db.toFixed(1)} dB`).join(' / ') : t('common.waitingLevel')],
         ] : []),
         [t('app.signal.postLimiterPeak'), meter ? `${meter.postPeakDbfs.toFixed(1)} dBFS` : '—'],
       ]);
