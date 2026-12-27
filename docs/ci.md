@@ -133,8 +133,9 @@ splits work into four least-privilege jobs with all actions pinned to full
   with `dry_run: false` (skipped completely on dry runs). Downloads the staged
   artifact, verifies `SHA256SUMS`, queries existing GitHub Releases (including
   drafts) for the release tag so re-runs fail safely instead of creating a
-  duplicate draft, and creates a draft GitHub Release attaching both ZIP
-  archives and `SHA256SUMS`.
+  duplicate draft, passes `--prerelease` when the tag includes a hyphenated
+  SemVer prerelease identifier (after stripping any `+` build metadata), and
+  creates a draft GitHub Release attaching both ZIP archives and `SHA256SUMS`.
 
 Installer creation and audio hardware playback verification remain manual steps
 outside hosted CI; see [release preparation](release.md).

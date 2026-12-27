@@ -127,7 +127,6 @@ RUNTIME_FILES = (
     "modules/telemetry/layout_presets.py",
     "modules/telemetry/metering.py",
     "modules/telemetry/transport.py",
-    "modules/telemetry/routing.py",
     "modules/browser-identity/agent.mjs",
     "modules/browser-identity/atomic-file.mjs",
     "modules/browser-identity/extension-id.txt",
