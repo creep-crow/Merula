@@ -2,6 +2,8 @@
 /* Worker-only bridge. Files are observations, never proof that Hook is off. */
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <wchar.h>
 static const char *nsp_json_skip_ws(const char *p) {
     while(*p==' ' || *p=='\t' || *p=='\r' || *p=='\n')p++;
     return p;
@@ -77,6 +79,144 @@ static int nsp_json_find_u64(const char *json,const char *key,uint64_t *out) {
     *out=value;
     return 1;
 }
+static int nsp_json_find_bool(const char *json,const char *key,int *out) {
+    if(!out)return 0;
+    const char *p=nsp_json_find_value(json,key);
+    if(!p)return 0;
+    if(!strncmp(p,"true",4)){
+        char next=p[4];
+        if(next==0 || next==' ' || next=='\t' || next=='\r' || next=='\n' || next==',' || next=='}' || next==']'){*out=1;return 1;}
+    }
+    if(!strncmp(p,"false",5)){
+        char next=p[5];
+        if(next==0 || next==' ' || next=='\t' || next=='\r' || next=='\n' || next==',' || next=='}' || next==']'){*out=0;return 1;}
+    }
+    return 0;
+}
+static int nsp_is_hex(char ch) {
+    return (ch>='0' && ch<='9') || (ch>='a' && ch<='f') || (ch>='A' && ch<='F');
+}
+static const char *nsp_json_skip_ws_end(const char *p,const char *end) {
+    while(p<end && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n'))p++;
+    return p;
+}
+static int nsp_json_validate_string(const char **cursor,const char *end) {
+    const char *p=*cursor;
+    if(p>=end || *p!='"')return 0;
+    p++;
+    while(p<end){
+        unsigned char ch=(unsigned char)*p;
+        if(ch=='"'){*cursor=p+1;return 1;}
+        if(ch<0x20)return 0;
+        if(ch=='\\'){
+            p++;
+            if(p>=end)return 0;
+            switch(*p){
+                case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
+                    p++;
+                    break;
+                case 'u':
+                    if((size_t)(end-p)<5)return 0;
+                    if(!nsp_is_hex(p[1]) || !nsp_is_hex(p[2]) || !nsp_is_hex(p[3]) || !nsp_is_hex(p[4]))return 0;
+                    p+=5;
+                    break;
+                default:
+                    return 0;
+            }
+            continue;
+        }
+        p++;
+    }
+    return 0;
+}
+static int nsp_json_validate_number(const char **cursor,const char *end) {
+    const char *p=*cursor;
+    if(p<end && *p=='-')p++;
+    if(p>=end)return 0;
+    if(*p=='0'){
+        p++;
+    } else if(*p>='1' && *p<='9'){
+        while(p<end && *p>='0' && *p<='9')p++;
+    } else {
+        return 0;
+    }
+    if(p<end && *p=='.'){
+        p++;
+        if(p>=end || *p<'0' || *p>'9')return 0;
+        while(p<end && *p>='0' && *p<='9')p++;
+    }
+    if(p<end && (*p=='e' || *p=='E')){
+        p++;
+        if(p<end && (*p=='+' || *p=='-'))p++;
+        if(p>=end || *p<'0' || *p>'9')return 0;
+        while(p<end && *p>='0' && *p<='9')p++;
+    }
+    *cursor=p;
+    return 1;
+}
+static int nsp_json_validate_value(const char **cursor,const char *end,int depth) {
+    if(depth>32)return 0;
+    const char *p=nsp_json_skip_ws_end(*cursor,end);
+    if(p>=end)return 0;
+    if(*p=='"'){
+        *cursor=p;
+        return nsp_json_validate_string(cursor,end);
+    }
+    if(*p=='{'){
+        p=nsp_json_skip_ws_end(p+1,end);
+        if(p<end && *p=='}'){*cursor=p+1;return 1;}
+        for(;;){
+            if(!nsp_json_validate_string(&p,end))return 0;
+            p=nsp_json_skip_ws_end(p,end);
+            if(p>=end || *p!=':')return 0;
+            p++;
+            if(!nsp_json_validate_value(&p,end,depth+1))return 0;
+            p=nsp_json_skip_ws_end(p,end);
+            if(p>=end)return 0;
+            if(*p=='}'){*cursor=p+1;return 1;}
+            if(*p!=',')return 0;
+            p=nsp_json_skip_ws_end(p+1,end);
+        }
+    }
+    if(*p=='['){
+        p=nsp_json_skip_ws_end(p+1,end);
+        if(p<end && *p==']'){*cursor=p+1;return 1;}
+        for(;;){
+            if(!nsp_json_validate_value(&p,end,depth+1))return 0;
+            p=nsp_json_skip_ws_end(p,end);
+            if(p>=end)return 0;
+            if(*p==']'){*cursor=p+1;return 1;}
+            if(*p!=',')return 0;
+            p=nsp_json_skip_ws_end(p+1,end);
+        }
+    }
+    if((size_t)(end-p)>=4 && !memcmp(p,"true",4)){*cursor=p+4;return 1;}
+    if((size_t)(end-p)>=5 && !memcmp(p,"false",5)){*cursor=p+5;return 1;}
+    if((size_t)(end-p)>=4 && !memcmp(p,"null",4)){*cursor=p+4;return 1;}
+    *cursor=p;
+    return nsp_json_validate_number(cursor,end);
+}
+static int nsp_json_validate_object(const char *body,size_t len) {
+    if(!body || len<2)return 0;
+    const char *end=body+len;
+    const char *p=nsp_json_skip_ws_end(body,end);
+    if(p>=end || *p!='{')return 0;
+    if(!nsp_json_validate_value(&p,end,0))return 0;
+    p=nsp_json_skip_ws_end(p,end);
+    return p==end;
+}
+static int nsp_ascii_ieql(const char *a,size_t a_len,const char *b) {
+    size_t b_len=strlen(b);
+    if(a_len!=b_len)return 0;
+    for(size_t i=0;i<a_len;i++){
+        unsigned char ca=(unsigned char)a[i];
+        unsigned char cb=(unsigned char)b[i];
+        if(ca>='A' && ca<='Z')ca=(unsigned char)(ca+'a'-'A');
+        if(cb>='A' && cb<='Z')cb=(unsigned char)(cb+'a'-'A');
+        if(ca!=cb)return 0;
+    }
+    return 1;
+}
 static int nsp_parse_runtime_json(const char *json,unsigned short *port,char *token,size_t token_cap) {
     uint64_t raw_port=0;
     if(!port || !nsp_json_find_u64(json,"port",&raw_port) || raw_port==0 || raw_port>65535ULL)return 0;
@@ -88,25 +228,86 @@ static int nsp_parse_runtime_json(const char *json,unsigned short *port,char *to
     *port=(unsigned short)raw_port;
     return 1;
 }
-static int nsp_http_status_ok_body(const char *response,size_t len,const char **body_out) {
-    if(!response || !body_out || len<16)return 0;
+static const char *nsp_find_bytes(const char *hay,const char *end,const char *needle,size_t nlen) {
+    if(!hay || !end || !needle || nlen==0 || (size_t)(end-hay)<nlen)return NULL;
+    const char *limit=end-nlen;
+    for(const char *p=hay;p<=limit;p++){
+        if(*p==needle[0] && !memcmp(p,needle,nlen))return p;
+    }
+    return NULL;
+}
+static int nsp_http_status_ok_body(const char *response,size_t len,const char **body_out,size_t *body_len_out) {
+    if(!response || !body_out || !body_len_out || len<16)return 0;
+    if(memchr(response,'\0',len)!=NULL)return 0;
     if(memcmp(response,"HTTP/1.1 200",12) && memcmp(response,"HTTP/1.0 200",12))return 0;
     if(response[12]!=' ' && response[12]!='\r')return 0;
-    const char *sep=strstr(response,"\r\n\r\n");
+    const char *end=response+len;
+    const char *status_end=nsp_find_bytes(response,end,"\r\n",2);
+    if(!status_end)return 0;
+    const char *sep=nsp_find_bytes(status_end,end,"\r\n\r\n",4);
     if(!sep)return 0;
-    *body_out=sep+4;
+
+    int have_content_length=0;
+    size_t content_length=0;
+    const char *line=status_end+2;
+    while(line<sep){
+        const char *line_end=nsp_find_bytes(line,sep+2,"\r\n",2);
+        if(!line_end || line_end>sep)return 0;
+        const char *colon=(const char *)memchr(line,':',(size_t)(line_end-line));
+        if(!colon || colon==line)return 0;
+        size_t name_len=(size_t)(colon-line);
+        const char *val=colon+1;
+        const char *val_end=line_end;
+        while(val<val_end && (*val==' ' || *val=='\t'))val++;
+        while(val_end>val && (val_end[-1]==' ' || val_end[-1]=='\t'))val_end--;
+        if(nsp_ascii_ieql(line,name_len,"transfer-encoding"))return 0;
+        if(nsp_ascii_ieql(line,name_len,"content-encoding"))return 0;
+        if(nsp_ascii_ieql(line,name_len,"content-length")){
+            if(have_content_length || val==val_end)return 0;
+            size_t parsed=0;
+            for(const char *p=val;p<val_end;p++){
+                if(*p<'0' || *p>'9')return 0;
+                size_t digit=(size_t)(*p-'0');
+                if(parsed>(SIZE_MAX-digit)/10u)return 0;
+                parsed=parsed*10u+digit;
+            }
+            content_length=parsed;
+            have_content_length=1;
+        }
+        line=line_end+2;
+    }
+    if(!have_content_length)return 0;
+    const char *body=sep+4;
+    size_t body_len=(size_t)(end-body);
+    if(body_len!=content_length)return 0;
+    *body_out=body;
+    *body_len_out=body_len;
     return 1;
 }
-static int nsp_map_status_response(const char *body,uint64_t now_seconds) {
+static int nsp_map_status_response(const char *body,size_t body_len,uint64_t now_seconds) {
+    if(!nsp_json_validate_object(body,body_len))return NSP_UNKNOWN;
     uint64_t checked=0;
     if(!nsp_json_find_u64(body,"checkedAt",&checked))return NSP_UNKNOWN;
     if(now_seconds<checked || now_seconds-checked>5ULL)return NSP_UNKNOWN;
     char state[48];
     if(!nsp_json_find_string(body,"sessionState",state,sizeof(state)))return NSP_UNKNOWN;
-    if(!strcmp(state,"running"))return NSP_RUNNING;
-    if(!strcmp(state,"idle") || !strcmp(state,"stopped"))return NSP_STOPPED;
-    if(!strcmp(state,"starting") || !strcmp(state,"stopping"))return NSP_BUSY;
+    int hook_verified=0;
+    if(!nsp_json_find_bool(body,"hookVerified",&hook_verified) || !hook_verified)return NSP_UNKNOWN;
+    uint64_t observed_code=NSP_UNKNOWN;
+    if(!nsp_json_find_u64(body,"observedCode",&observed_code))return NSP_UNKNOWN;
+    if(observed_code==NSP_RUNNING && !strcmp(state,"running"))return NSP_RUNNING;
+    if(observed_code==NSP_STOPPED && (!strcmp(state,"idle") || !strcmp(state,"stopped")))return NSP_STOPPED;
+    if(observed_code==NSP_BUSY && (!strcmp(state,"starting") || !strcmp(state,"stopping")))return NSP_BUSY;
     return NSP_UNKNOWN;
+}
+static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
+    if(has_pending)return NSP_UNKNOWN;
+    if(!locked && !marker_exists)return NSP_STOPPED;
+    if(!marker_exists)return process_fn?process_fn(L"status"):NSP_UNKNOWN;
+    int code=http_fn?http_fn():NSP_UNKNOWN;
+    if(code==NSP_RUNNING || code==NSP_BUSY)return code;
+    if(code==NSP_STOPPED && !locked)return NSP_STOPPED;
+    return process_fn?process_fn(L"status"):NSP_UNKNOWN;
 }
 #ifdef _WIN32
 #include "nsp_playback.h"
@@ -168,10 +369,16 @@ static void nsp_standby_dispatch(void) {
         CloseHandle(child.hThread);CloseHandle(child.hProcess);
     }
 }
+static int nsp_local_merula_path(const wchar_t *leaf,wchar_t *out,size_t cap) {
+    wchar_t local[MAX_PATH];
+    DWORD env_len=GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH);
+    if(env_len==0 || env_len>=MAX_PATH)return 0;
+    int path_len=swprintf(out,cap,L"%ls\\Merula\\%ls",local,leaf);
+    return path_len>0 && (size_t)path_len<cap;
+}
 static int nsp_session_marker_exists(void) {
-    wchar_t local[MAX_PATH],session_path[MAX_PATH];
-    if(!GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return 1;
-    swprintf(session_path,MAX_PATH,L"%ls\\Merula\\session.json",local);
+    wchar_t session_path[MAX_PATH];
+    if(!nsp_local_merula_path(L"session.json",session_path,MAX_PATH))return 1;
     DWORD attrs=GetFileAttributesW(session_path);
     if(attrs==INVALID_FILE_ATTRIBUTES){
         DWORD err=GetLastError();
@@ -199,9 +406,8 @@ typedef struct NSP_TimeVal {
     long tv_usec;
 } NSP_TimeVal;
 static int nsp_status_http(void) {
-    wchar_t local[MAX_PATH],runtime_path[MAX_PATH];
-    if(!GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return NSP_UNKNOWN;
-    swprintf(runtime_path,MAX_PATH,L"%ls\\Merula\\runtime.json",local);
+    wchar_t runtime_path[MAX_PATH];
+    if(!nsp_local_merula_path(L"runtime.json",runtime_path,MAX_PATH))return NSP_UNKNOWN;
     HANDLE file=CreateFileW(runtime_path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
     if(file==INVALID_HANDLE_VALUE)return NSP_UNKNOWN;
     char runtime_buf[4096];
@@ -310,28 +516,43 @@ static int nsp_status_http(void) {
                 sent+=n;
             }
             if(send_ok){
-                char response[16384];
+                size_t cap=16384u;
+                const size_t max_cap=262144u;
+                char *response=(char *)malloc(cap);
                 size_t total=0;
-                for(;;){
-                    NSP_FdSet rfds;rfds.fd_count=1;rfds.fd_array[0]=sock;
-                    NSP_TimeVal tv={2,0};
-                    int ready=pSelect(0,&rfds,NULL,NULL,&tv);
-                    if(ready<=0){total=0;break;}
-                    int n=pRecv(sock,response+total,(int)(sizeof(response)-1-total),0);
-                    if(n<0){total=0;break;}
-                    if(n==0)break;
-                    total+=(size_t)n;
-                    if(total>=sizeof(response)-1)break;
-                }
-                if(total>0){
-                    response[total]=0;
-                    const char *body=NULL;
-                    if(nsp_http_status_ok_body(response,total,&body)){
-                        FILETIME ft;GetSystemTimeAsFileTime(&ft);
-                        ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
-                        uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
-                        result=nsp_map_status_response(body,seconds);
+                int eof_seen=0;
+                if(response){
+                    for(;;){
+                        if(total>=cap-1u){
+                            if(cap>=max_cap){eof_seen=0;break;}
+                            size_t next_cap=cap*2u;
+                            if(next_cap>max_cap)next_cap=max_cap;
+                            char *grown=(char *)realloc(response,next_cap);
+                            if(!grown){eof_seen=0;break;}
+                            response=grown;
+                            cap=next_cap;
+                        }
+                        NSP_FdSet rfds;rfds.fd_count=1;rfds.fd_array[0]=sock;
+                        NSP_TimeVal tv={2,0};
+                        int ready=pSelect(0,&rfds,NULL,NULL,&tv);
+                        if(ready<=0){eof_seen=0;break;}
+                        int n=pRecv(sock,response+total,(int)(cap-1u-total),0);
+                        if(n<0){eof_seen=0;break;}
+                        if(n==0){eof_seen=1;break;}
+                        total+=(size_t)n;
                     }
+                    if(eof_seen && total>0){
+                        response[total]=0;
+                        const char *body=NULL;
+                        size_t body_len=0;
+                        if(nsp_http_status_ok_body(response,total,&body,&body_len)){
+                            FILETIME ft;GetSystemTimeAsFileTime(&ft);
+                            ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
+                            uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
+                            result=nsp_map_status_response(body,body_len,seconds);
+                        }
+                    }
+                    free(response);
                 }
             }
         }
@@ -348,10 +569,9 @@ static int nsp_control_process(const wchar_t *action) {
         if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)return NSP_UNKNOWN;
         CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
     }
-    wchar_t program[MAX_PATH],command[4096],local[MAX_PATH],marker[MAX_PATH],request_id[80],reply_id[80];
+    wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80],reply_id[80];
     if(!nsp_program(program))return 20;
-    if(!GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return 20;
-    swprintf(marker,MAX_PATH,L"%ls\\Merula\\hook-status.ini",local);
+    if(!nsp_local_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
     swprintf(request_id,80,L"%lu-%llu",GetCurrentProcessId(),GetTickCount64());
     swprintf(command,4096,L"\"%ls\" %ls --owner-pid %lu --endpoint \"%ls\" --request-id %ls",program,action,GetCurrentProcessId(),profiles[0].endpoint,request_id);
     if(!wcscmp(action,L"start")){
@@ -383,17 +603,19 @@ static int nsp_control_process(const wchar_t *action) {
     if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic Merula %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
     return (int)code;
 }
-static int nsp_control_dispatch(const wchar_t *action) {
-    if(!wcscmp(action,L"status")){
-        if(nsp_pending_control){
-            if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)return NSP_UNKNOWN;
-            CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
-        }
-        wchar_t program[MAX_PATH];
-        if(!nsp_program(program))return NSP_UNKNOWN;
-        if(!nsp_session_marker_exists())return NSP_STOPPED;
-        return nsp_status_http();
+static int nsp_poll_status(int locked) {
+    int has_pending=0;
+    if(nsp_pending_control){
+        if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)has_pending=1;
+        else {CloseHandle(nsp_pending_control);nsp_pending_control=NULL;}
     }
+    wchar_t program[MAX_PATH];
+    if(!nsp_program(program))return NSP_UNKNOWN;
+    if(nsp_idle_without_session(locked))return NSP_STOPPED;
+    return nsp_resolve_status(locked,has_pending,nsp_session_marker_exists(),nsp_status_http,nsp_control_process);
+}
+static int nsp_control_dispatch(const wchar_t *action) {
+    if(!wcscmp(action,L"status"))return nsp_poll_status(1);
     return nsp_control_process(action);
 }
 #ifdef FSA_CONTROL_TEST

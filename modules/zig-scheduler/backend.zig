@@ -1081,9 +1081,84 @@ pub const Controller = struct {
             else => error.ExpectedNumber,
         };
     }
+    pub const HookObservation = struct {
+        verified: bool = false,
+        code: u8 = 20,
+    };
+    pub fn evaluateObservedStatus(backend_state: []const u8, hook_enabled: bool, hook_off: bool, teardown_complete: bool) HookObservation {
+        if (hook_enabled) {
+            if (std.mem.eql(u8, backend_state, "running")) return .{ .verified = true, .code = 0 };
+            if (std.mem.eql(u8, backend_state, "starting") or std.mem.eql(u8, backend_state, "stopping")) return .{ .verified = true, .code = 11 };
+            return .{ .verified = false, .code = 20 };
+        }
+        if (hook_off) {
+            if (std.mem.eql(u8, backend_state, "idle") or std.mem.eql(u8, backend_state, "stopped")) {
+                return if (teardown_complete) .{ .verified = true, .code = 10 } else .{ .verified = false, .code = 20 };
+            }
+            if (std.mem.eql(u8, backend_state, "starting") or std.mem.eql(u8, backend_state, "stopping")) return .{ .verified = true, .code = 11 };
+            return .{ .verified = false, .code = 20 };
+        }
+        return .{ .verified = false, .code = 20 };
+    }
+    fn teardownCompleteForStatus(session: u.Value, output: []const u8) bool {
+        const owner = u.number(u.field(session, "orchestratorPid")) catch return false;
+        const pid = std.math.cast(u32, owner) orelse return false;
+        if (pid == 0 or (u.processIdentity(pid) catch return false) != null) return false;
+        const path = u.join(&.{ output, "endpoint.json" }) catch return false;
+        defer a.free(path);
+        var report = u.load(path) catch return false;
+        defer report.deinit();
+        return u.yes(u.field(report.value, "restored")) and u.yes(u.field(report.value, "hookCompleted"));
+    }
+    fn observeStatusProof(self: *Controller) HookObservation {
+        const session_path = u.join(&.{ self.home, "session.json" }) catch return .{};
+        defer a.free(session_path);
+        if (!u.exists(session_path)) {
+            if (self.session == null and (std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped"))) {
+                return .{ .verified = true, .code = 10 };
+            }
+            return .{};
+        }
+        var session = u.load(session_path) catch return .{};
+        defer session.deinit();
+        const output = u.string(u.field(session.value, "outputDirectory")) catch return .{};
+        const marker_path = u.join(&.{ output, "observed/hook-session.json" }) catch return .{};
+        defer a.free(marker_path);
+        if (!u.exists(marker_path)) {
+            if (std.mem.eql(u8, self.state, "starting") or std.mem.eql(u8, self.state, "stopping")) return .{ .verified = true, .code = 11 };
+            if (std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped")) return .{ .verified = true, .code = 10 };
+            return .{};
+        }
+        var marker = u.load(marker_path) catch return .{};
+        defer marker.deinit();
+        if ((u.number(u.field(marker.value, "hookGeneration")) catch 0) != 2) return .{};
+        const pid = std.math.cast(u32, u.number(u.field(marker.value, "pid")) catch return .{}) orelse return .{};
+        const created = u.number(u.field(marker.value, "created")) catch return .{};
+        const target_identity = u.inspectProcessIdentity(pid) catch return .{};
+        var hook_enabled = false;
+        var hook_off = false;
+        if (target_identity != created) {
+            hook_off = true;
+        } else {
+            u.debugPrivilege() catch return .{};
+            var hook = n.Hook.init(self.root, self.home, pid, 0, created, false) catch return .{};
+            defer {
+                u.remove(hook.path);
+                a.free(hook.path);
+            }
+            var actual = hook.call("status") catch return .{};
+            defer actual.deinit();
+            const hook_state = u.number(u.field(actual.value, "state")) catch 0;
+            hook_enabled = hook_state == 1 and u.yes(u.field(actual.value, "hookEnabled"));
+            hook_off = hook_state == 2 and u.yes(u.field(actual.value, "hookBytesRestored"));
+        }
+        const teardown_complete = if (hook_off) teardownCompleteForStatus(session.value, output) else false;
+        return evaluateObservedStatus(self.state, hook_enabled, hook_off, teardown_complete);
+    }
     pub fn status(self: *Controller) ![]u8 {
         try self.tick();
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
+        const observed = self.observeStatusProof();
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = if (std.mem.eql(u8, self.state, "running")) (if (telemetryLive(self.telemetryPort)) "live" else "waiting-or-stale") else "disconnected", .@"error" = self.err, .session = self.session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         try self.tick();
@@ -1979,10 +2054,54 @@ test "HTTP status observation returns checkedAt without flushing hook-status mar
     defer parsed.deinit();
     try std.testing.expectEqualStrings("idle", try u.string(u.field(parsed.value, "sessionState")));
     try std.testing.expect((try u.number(u.field(parsed.value, "checkedAt"))) > 0);
+    try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed.value, "observedCode")));
+    try std.testing.expect(u.yes(u.field(parsed.value, "hookVerified")));
     const json_marker = try u.join(&.{ home, "hook-status.json" });
     defer a.free(json_marker);
     const ini_marker = try u.join(&.{ home, "hook-status.ini" });
     defer a.free(ini_marker);
     try std.testing.expect(!u.exists(json_marker));
     try std.testing.expect(!u.exists(ini_marker));
+
+    // Running controller without a session marker must fail closed instead of proving stopped/running.
+    controller.state = "running";
+    const missing_marker_reply = try controller.status();
+    defer a.free(missing_marker_reply);
+    var missing_parsed = try u.parse(missing_marker_reply);
+    defer missing_parsed.deinit();
+    try std.testing.expectEqual(@as(u64, 20), try u.number(u.field(missing_parsed.value, "observedCode")));
+    try std.testing.expect(!u.yes(u.field(missing_parsed.value, "hookVerified")));
+}
+
+test "evaluateObservedStatus fails closed on backend/hook disagreement and incomplete teardown" {
+    // Agreement: running + hook enabled -> verified 0 (NSP_RUNNING).
+    const running_ok = Controller.evaluateObservedStatus("running", true, false, false);
+    try std.testing.expect(running_ok.verified and running_ok.code == 0);
+    // Disagreement: backend says running, hook is off -> fail closed (20).
+    const running_hook_off = Controller.evaluateObservedStatus("running", false, true, true);
+    try std.testing.expect(!running_hook_off.verified and running_hook_off.code == 20);
+    // Disagreement: backend says stopped/idle, hook is still enabled -> fail closed (20).
+    const stopped_hook_on = Controller.evaluateObservedStatus("stopped", true, false, true);
+    try std.testing.expect(!stopped_hook_on.verified and stopped_hook_on.code == 20);
+    const idle_hook_on = Controller.evaluateObservedStatus("idle", true, false, true);
+    try std.testing.expect(!idle_hook_on.verified and idle_hook_on.code == 20);
+    // Incomplete teardown: backend stopped + hook off, teardown incomplete -> fail closed (20).
+    const incomplete_teardown = Controller.evaluateObservedStatus("stopped", false, true, false);
+    try std.testing.expect(!incomplete_teardown.verified and incomplete_teardown.code == 20);
+    // Complete teardown: backend stopped + hook off + teardown complete -> verified 10 (NSP_STOPPED).
+    const stopped_ok = Controller.evaluateObservedStatus("stopped", false, true, true);
+    try std.testing.expect(stopped_ok.verified and stopped_ok.code == 10);
+    // Faulted/recovery-required must remain unverified so control.zig handles recovery.
+    const faulted = Controller.evaluateObservedStatus("faulted", false, true, true);
+    try std.testing.expect(!faulted.verified and faulted.code == 20);
+    const recovery = Controller.evaluateObservedStatus("recovery-required", false, true, true);
+    try std.testing.expect(!recovery.verified and recovery.code == 20);
+    // Ambiguous hook state (neither enabled nor off, e.g. state 0) -> fail closed (20).
+    const ambiguous = Controller.evaluateObservedStatus("running", false, false, false);
+    try std.testing.expect(!ambiguous.verified and ambiguous.code == 20);
+    // Transitions: starting/stopping -> verified 11 (NSP_BUSY).
+    const starting = Controller.evaluateObservedStatus("starting", true, false, false);
+    try std.testing.expect(starting.verified and starting.code == 11);
+    const stopping = Controller.evaluateObservedStatus("stopping", false, true, false);
+    try std.testing.expect(stopping.verified and stopping.code == 11);
 }
