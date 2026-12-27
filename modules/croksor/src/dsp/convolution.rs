@@ -34,36 +34,6 @@ pub const FFT_SIZE: usize = PART_SIZE * 2;
 pub const HALF_BINS: usize = PART_SIZE + 1;
 const HALF_PART: usize = PART_SIZE / 2;
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2_fma() -> bool {
-    use std::sync::atomic::AtomicU8;
-    // 0 = unknown, 1 = unavailable, 2 = available
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    match CACHED.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let detected = std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma");
-            CACHED.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
-            detected
-        }
-    }
-}
-
-#[inline]
-fn runtime_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        has_avx2_fma()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
 #[inline]
 fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
@@ -1154,7 +1124,7 @@ impl ConvolverBank {
             fft_buf,
             accum: Box::new(SplitSpectrum::default()),
             scratch,
-            use_avx2: runtime_avx2_fma(),
+            use_avx2: crate::has_avx2_fma(),
             enabled: effective_enabled,
             max_taps,
             fingerprint,
@@ -1874,7 +1844,7 @@ mod tests {
                 out
             };
 
-            let out_avx = run_pass(&mut short_bank, runtime_avx2_fma(), false);
+            let out_avx = run_pass(&mut short_bank, crate::has_avx2_fma(), false);
             short_bank.reset();
             let out_scalar_blk = run_pass(&mut short_bank, false, true);
             for ch in 0..4 {

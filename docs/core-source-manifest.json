@@ -1300,7 +1300,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "53fbec962403c41b053d960e917763e296a75879e4d287ae4df63a6f634f6591"
+      "sha256": "2f501d026f004ebc9ee56cbbffe8d2da034794a573540565f2f4f5a6dcf0ac7e"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -1361,7 +1361,7 @@
       "path": "modules/croksor/src/lib.rs",
       "sourcePath": "modules/croksor/src/lib.rs",
       "sourceSha256": "994064a4b6b6706dd39729733329c828f9389f722e3e39d05df85c0df2c06692",
-      "sha256": "e370f2131541390c9867fcd5270c743d958c21a1e15f0ac8bb2500ac33ecce68"
+      "sha256": "98fe38a8b0ee1ad1bd0a7446795c0cbc0e654e2eb31d2978b3e30a84367f4173"
     },
     {
       "path": "modules/croksor/src/observability/raw_tap.rs",
@@ -1399,7 +1399,7 @@
       "path": "modules/croksor/src/output/output_pool/network.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/network.rs",
       "sourceSha256": "a61dc8b453daa8ca0727f5b0f5e3a2ebb93f1dd5daeab8ab572b47429262276f",
-      "sha256": "361c2a3c09a0d5d47e0eb5421ac772c43e7afb0ac9244fce9f7cbe125e8e41dc"
+      "sha256": "541b0a269c17e9f768ffc6a9913f6940a5562129ab85b4eb758ae0daf3edd6ca"
     },
     {
       "path": "modules/croksor/src/output/output_pool/output_route.rs",
@@ -1445,6 +1445,12 @@
       "sha256": "c60d825475e0813da25a6084092a532b1d11860a0c4ec32a60168742bc11ffeb"
     },
     {
+      "path": "modules/croksor/src/simd.rs",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "45e1e6cb3244e322f7a039c96bfb1ab5354125d1a66c85f224937f0f0972ca9a"
+    },
+    {
       "path": "modules/croksor/test_abi_exports.py",
       "sha256": "2fdc841081c15da7b9704f10f3480db0657b3e0a098f8e11490877fa2c381f54",
       "origin": "public-maintained",
@@ -1476,13 +1482,13 @@
       "path": "modules/croksor/tests/aoip_pool_native.rs",
       "sourcePath": "modules/croksor/tests/aoip_pool_native.rs",
       "sourceSha256": "5acd7235410550928309ed1e483c4112e37305123b040506d6cba71c47aba15b",
-      "sha256": "2b7b880d69cbb4efa0efcaa6780a97d5d1b35727f06761045f12c2b2f73c5cc1"
+      "sha256": "d4f6e8bb0d63e578f4500f0bba6fff1c11755b8a853bd8b34c5e360f9943a62f"
     },
     {
       "path": "modules/croksor/tests/dsp_fixture.rs",
       "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
       "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
-      "sha256": "e6b22b5c6433932c64dbccac76fa32dce7a0868a5b309c7091cc48bcdc665c7a"
+      "sha256": "25a012d0721eb0aac1950c5099ef9db84967c9bdc9fb09f93c5743dadd33fc7d"
     },
     {
       "path": "modules/croksor/tests/olr_prepared_elements.rs",
