@@ -860,9 +860,13 @@ pub const Controller = struct {
     hook_proof_observed_generation: u64 = 0,
     hook_proof_observed_state: []const u8 = "",
     hook_proof_valid: bool = false,
+    hook_proof_probe_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     hook_proof_wake_mutex: std.Thread.Mutex = .{},
     hook_proof_wake_cond: std.Thread.Condition = .{},
+    hook_proof_commit_cond: std.Thread.Condition = .{},
     hook_proof_wake_seq: u64 = 0,
+    hook_proof_latest_generation: u64 = 1,
+    hook_proof_completed_generation: u64 = 0,
     hook_proof_observer: *const fn (HookProofInput, ?*anyopaque) HookObservation = defaultObserveStatusProof,
     hook_proof_observer_ctx: ?*anyopaque = null,
     const TelemetryTarget = struct {
@@ -875,16 +879,19 @@ pub const Controller = struct {
         root: []const u8,
         home: []const u8,
         has_session: bool,
-        session_output_dir: ?[]u8 = null,
         observer: *const fn (HookProofInput, ?*anyopaque) HookObservation = defaultObserveStatusProof,
         observer_ctx: ?*anyopaque = null,
-
-        pub fn deinit(self: *HookProofInput) void {
-            if (self.session_output_dir) |dir| {
-                a.free(dir);
-                self.session_output_dir = null;
-            }
-        }
+    };
+    const HookProofSnapshot = union(enum) {
+        idle: u64,
+        active: struct {
+            input: HookProofInput,
+            wake_seq: u64,
+        },
+    };
+    const CommandResult = union(enum) {
+        immediate: []u8,
+        status_after_proof: ?u64,
     };
     const CommandOutcome = struct {
         body: []u8,
@@ -915,24 +922,32 @@ pub const Controller = struct {
             self.telemetry_live.store(false, .release);
         }
     }
+    fn hasDiskSessionLocked(self: *const Controller) bool {
+        const session_path = u.join(&.{ self.home, "session.json" }) catch return true;
+        defer a.free(session_path);
+        return u.exists(session_path);
+    }
     fn isIdleFastPathLocked(self: *const Controller) bool {
-        return self.session == null and (std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped"));
+        if (self.session != null) return false;
+        if (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped")) return false;
+        return !self.hasDiskSessionLocked();
     }
     fn wakeHookProofProbe(self: *Controller) void {
         self.hook_proof_wake_mutex.lock();
         self.hook_proof_wake_seq +%= 1;
         self.hook_proof_wake_cond.broadcast();
+        self.hook_proof_commit_cond.broadcast();
         self.hook_proof_wake_mutex.unlock();
     }
     fn bumpHookProofGenerationLocked(self: *Controller) void {
         self.hook_proof_generation +%= 1;
         self.hook_proof_valid = false;
-        self.wakeHookProofProbe();
-    }
-    fn currentHookProofWakeSeq(self: *Controller) u64 {
         self.hook_proof_wake_mutex.lock();
-        defer self.hook_proof_wake_mutex.unlock();
-        return self.hook_proof_wake_seq;
+        self.hook_proof_latest_generation = self.hook_proof_generation;
+        self.hook_proof_wake_seq +%= 1;
+        self.hook_proof_wake_cond.broadcast();
+        self.hook_proof_commit_cond.broadcast();
+        self.hook_proof_wake_mutex.unlock();
     }
     fn waitHookProofWake(self: *Controller, seen_seq: u64, timeout_ms: u64, stop_flag: *const std.atomic.Value(bool)) void {
         self.hook_proof_wake_mutex.lock();
@@ -940,21 +955,30 @@ pub const Controller = struct {
         if (stop_flag.load(.acquire) or self.hook_proof_wake_seq != seen_seq) return;
         self.hook_proof_wake_cond.timedWait(&self.hook_proof_wake_mutex, timeout_ms * std.time.ns_per_ms) catch {};
     }
-    fn snapshotHookProofInput(self: *Controller) !?HookProofInput {
+    fn snapshotHookProof(self: *Controller) HookProofSnapshot {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.isIdleFastPathLocked()) return null;
-        const output_dir: ?[]u8 = if (self.session) |session| try a.dupe(u8, session.outputDirectory) else null;
-        return .{
-            .generation = self.hook_proof_generation,
-            .state = self.state,
-            .root = self.root,
-            .home = self.home,
-            .has_session = self.session != null,
-            .session_output_dir = output_dir,
-            .observer = self.hook_proof_observer,
-            .observer_ctx = self.hook_proof_observer_ctx,
-        };
+        const is_idle = self.isIdleFastPathLocked();
+        self.hook_proof_wake_mutex.lock();
+        const wake_seq = self.hook_proof_wake_seq;
+        if (is_idle and self.hook_proof_generation > self.hook_proof_completed_generation) {
+            self.hook_proof_completed_generation = self.hook_proof_generation;
+            self.hook_proof_commit_cond.broadcast();
+        }
+        self.hook_proof_wake_mutex.unlock();
+        if (is_idle) return .{ .idle = wake_seq };
+        return .{ .active = .{
+            .input = .{
+                .generation = self.hook_proof_generation,
+                .state = self.state,
+                .root = self.root,
+                .home = self.home,
+                .has_session = self.session != null,
+                .observer = self.hook_proof_observer,
+                .observer_ctx = self.hook_proof_observer_ctx,
+            },
+            .wake_seq = wake_seq,
+        } };
     }
     fn commitHookProof(self: *Controller, generation: u64, state: []const u8, observed: HookObservation, observed_ms: u64) void {
         self.mutex.lock();
@@ -965,6 +989,40 @@ pub const Controller = struct {
         self.hook_proof_observed_generation = generation;
         self.hook_proof_observed_state = state;
         self.hook_proof_valid = true;
+        self.hook_proof_wake_mutex.lock();
+        if (generation > self.hook_proof_completed_generation) {
+            self.hook_proof_completed_generation = generation;
+        }
+        self.hook_proof_commit_cond.broadcast();
+        self.hook_proof_wake_mutex.unlock();
+    }
+    fn probeHookProofOnce(self: *Controller) void {
+        switch (self.snapshotHookProof()) {
+            .idle => return,
+            .active => |active| {
+                const now = c.GetTickCount64();
+                const observed = active.input.observer(active.input, active.input.observer_ctx);
+                self.commitHookProof(active.input.generation, active.input.state, observed, now);
+            },
+        }
+    }
+    fn syncHookProofOffLock(self: *Controller, target_gen: u64, timeout_ms: u64) void {
+        if (!self.hook_proof_probe_active.load(.acquire)) {
+            self.probeHookProofOnce();
+            return;
+        }
+        const deadline = c.GetTickCount64() + timeout_ms;
+        self.hook_proof_wake_mutex.lock();
+        defer self.hook_proof_wake_mutex.unlock();
+        while (self.hook_proof_probe_active.load(.acquire) and
+            self.hook_proof_completed_generation < target_gen and
+            self.hook_proof_latest_generation == target_gen)
+        {
+            const now = c.GetTickCount64();
+            if (now >= deadline) break;
+            const remaining = deadline - now;
+            self.hook_proof_commit_cond.timedWait(&self.hook_proof_wake_mutex, remaining * std.time.ns_per_ms) catch break;
+        }
     }
     fn cachedHookObservationLocked(self: *const Controller, now_ms: u64) HookObservation {
         if (self.isIdleFastPathLocked()) {
@@ -1388,7 +1446,7 @@ pub const Controller = struct {
         }
         var session = u.load(session_path) catch return .{};
         defer session.deinit();
-        const output = u.string(u.field(session.value, "outputDirectory")) catch (input.session_output_dir orelse return .{});
+        const output = u.string(u.field(session.value, "outputDirectory")) catch return .{};
         const marker_path = u.join(&.{ output, "observed/hook-session.json" }) catch return .{};
         defer a.free(marker_path);
         if (!u.exists(marker_path)) {
@@ -1437,27 +1495,56 @@ pub const Controller = struct {
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
-        defer self.mutex.unlock();
-        return self.commandLocked(action, value);
+        var locked = true;
+        defer if (locked) self.mutex.unlock();
+        const result = try self.commandLocked(action, value);
+        switch (result) {
+            .immediate => |body| return body,
+            .status_after_proof => |maybe_gen| {
+                if (maybe_gen) |target_gen| {
+                    self.mutex.unlock();
+                    locked = false;
+                    self.syncHookProofOffLock(target_gen, hook_proof_transition_wait_ms);
+                    self.mutex.lock();
+                    locked = true;
+                }
+                return self.statusLocked();
+            },
+        }
     }
     pub fn executeRequest(self: *Controller, action: []const u8, value: u.Value) !CommandOutcome {
         self.mutex.lock();
-        defer self.mutex.unlock();
+        var locked = true;
+        defer if (locked) self.mutex.unlock();
         const exiting = std.mem.eql(u8, action, "exit");
         const result = try self.commandLocked(if (exiting) "stop-session" else action, value);
         if (exiting) self.exitRequested = true;
+        const body = switch (result) {
+            .immediate => |immediate_body| immediate_body,
+            .status_after_proof => |maybe_gen| blk: {
+                if (maybe_gen) |target_gen| {
+                    self.mutex.unlock();
+                    locked = false;
+                    self.syncHookProofOffLock(target_gen, hook_proof_transition_wait_ms);
+                    self.mutex.lock();
+                    locked = true;
+                }
+                break :blk try self.statusLocked();
+            },
+        };
         const clean = std.mem.eql(u8, self.state, "idle") or std.mem.eql(u8, self.state, "stopped");
         return .{
-            .body = result,
+            .body = body,
             .status_code = if (exiting and !clean) 409 else 200,
             .should_exit = exiting and clean,
         };
     }
-    fn commandLocked(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
+    fn commandLocked(self: *Controller, action: []const u8, value: u.Value) !CommandResult {
         try self.tickLocked();
-        if (std.mem.eql(u8, action, "status")) return self.statusLocked();
-        if (std.mem.eql(u8, action, "test-signal-status")) return self.testSignalStatusJson();
+        if (std.mem.eql(u8, action, "status")) return .{ .immediate = try self.statusLocked() };
+        if (std.mem.eql(u8, action, "test-signal-status")) return .{ .immediate = try self.testSignalStatusJson() };
         if (value != .object) return error.ObjectRequired;
+        var sync_proof_generation: ?u64 = null;
         if (std.mem.eql(u8, action, "start-session")) {
             const owner = std.math.cast(u32, try u.number(u.field(value, "ownerPid"))) orelse return error.InvalidOwnerPid;
             if (owner == 0) return error.OwnerRequired;
@@ -1499,7 +1586,7 @@ pub const Controller = struct {
                 const requested = try u.json(playback);
                 defer a.free(requested);
                 if (!std.mem.eql(u8, prior, requested)) return error.ActivePlaybackConfiguration;
-                return self.statusLocked();
+                return .{ .immediate = try self.statusLocked() };
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
             var nonce: [16]u8 = undefined;
@@ -1563,6 +1650,7 @@ pub const Controller = struct {
             self.session.?.orchestratorPid = self.process.?.pid;
             try self.save();
             self.bumpHookProofGenerationLocked();
+            sync_proof_generation = self.hook_proof_generation;
         } else if (std.mem.eql(u8, action, "select-output")) {
             const session = self.session orelse return error.NoOwnedSession;
             if (!std.mem.eql(u8, self.state, "running")) return error.SessionNotRunning;
@@ -1714,7 +1802,7 @@ pub const Controller = struct {
             self.test_signal_level_dbfs = level;
             self.test_signal_expires_at_ms = c.GetTickCount64() + op.test_signal_default_lease_seconds * 1000;
             self.test_signal_error = null;
-            return self.testSignalStatusJson();
+            return .{ .immediate = try self.testSignalStatusJson() };
         } else if (std.mem.eql(u8, action, "test-signal-stop")) {
             if (self.session) |session| {
                 if (std.mem.eql(u8, self.state, "running")) {
@@ -1728,16 +1816,16 @@ pub const Controller = struct {
                     self.test_signal_pending_stop_revision = target.revision;
                     self.test_signal_error = null;
                     self.syncTestSignalStatus();
-                    return self.testSignalStatusJson();
+                    return .{ .immediate = try self.testSignalStatusJson() };
                 }
             }
             self.test_signal_active = false;
             self.test_signal_pending_stop_revision = null;
             self.test_signal_expires_at_ms = 0;
             self.test_signal_error = null;
-            return self.testSignalStatusJson();
+            return .{ .immediate = try self.testSignalStatusJson() };
         } else if (std.mem.eql(u8, action, "test-signal-status")) {
-            return self.testSignalStatusJson();
+            return .{ .immediate = try self.testSignalStatusJson() };
         } else if (std.mem.eql(u8, action, "stop-session")) {
             // Additive guarded stop for clients. Existing FSA requests retain
             // their original contract; clients must provide both owner and id.
@@ -1755,6 +1843,7 @@ pub const Controller = struct {
                     self.deadline = c.GetTickCount64() + 45000;
                     self.telemetry_live.store(false, .release);
                     self.bumpHookProofGenerationLocked();
+                    sync_proof_generation = self.hook_proof_generation;
                     try self.save();
                 }
             } else if (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped")) return error.OwnershipUnknown;
@@ -1782,6 +1871,7 @@ pub const Controller = struct {
                 return err;
             };
             self.bumpHookProofGenerationLocked();
+            sync_proof_generation = self.hook_proof_generation;
         } else if (std.mem.eql(u8, action, "configure")) {
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.SessionActive;
             var candidate = self.config;
@@ -1807,7 +1897,7 @@ pub const Controller = struct {
             try u.writeJson(path, candidate);
             self.config = candidate;
         } else return error.UnsupportedCommand;
-        return self.statusLocked();
+        return .{ .status_after_proof = sync_proof_generation };
     }
 };
 const backend_worker_threads: u32 = 8;
@@ -1815,6 +1905,7 @@ const backend_max_active_connections: usize = 32;
 const telemetry_probe_interval_ms: u64 = 500;
 const hook_proof_active_interval_ms: u64 = 1000;
 const hook_proof_max_age_ms: u64 = 5000;
+const hook_proof_transition_wait_ms: u64 = 2500;
 
 const TelemetryProbe = struct {
     controller: *Controller,
@@ -1864,11 +1955,14 @@ const HookProofProbe = struct {
 
     fn start(self: *HookProofProbe) !void {
         self.stop_flag.store(false, .release);
+        self.controller.hook_proof_probe_active.store(true, .release);
+        errdefer self.controller.hook_proof_probe_active.store(false, .release);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
     fn stop(self: *HookProofProbe) void {
         self.stop_flag.store(true, .release);
+        self.controller.hook_proof_probe_active.store(false, .release);
         self.controller.wakeHookProofProbe();
         if (self.thread) |t| {
             t.join();
@@ -1880,28 +1974,24 @@ const HookProofProbe = struct {
         var last_probed_seq: u64 = 0;
         var next_probe_at: u64 = 0;
         while (!self.stop_flag.load(.acquire)) {
-            var snapshot = (self.controller.snapshotHookProofInput() catch {
-                c.Sleep(25);
-                continue;
-            }) orelse {
-                next_probe_at = 0;
-                const idle_seq = self.controller.currentHookProofWakeSeq();
-                self.controller.waitHookProofWake(idle_seq, 250, &self.stop_flag);
-                continue;
-            };
-            defer snapshot.deinit();
-
-            const wake_seq = self.controller.currentHookProofWakeSeq();
-            const now = c.GetTickCount64();
-            if (wake_seq != last_probed_seq or now >= next_probe_at) {
-                const observed = snapshot.observer(snapshot, snapshot.observer_ctx);
-                const finished_at = c.GetTickCount64();
-                self.controller.commitHookProof(snapshot.generation, snapshot.state, observed, now);
-                last_probed_seq = wake_seq;
-                next_probe_at = finished_at + self.interval_ms;
-            } else {
-                const wait_ms = @min(next_probe_at - now, @as(u64, 250));
-                self.controller.waitHookProofWake(last_probed_seq, wait_ms, &self.stop_flag);
+            switch (self.controller.snapshotHookProof()) {
+                .idle => |idle_seq| {
+                    next_probe_at = 0;
+                    self.controller.waitHookProofWake(idle_seq, 250, &self.stop_flag);
+                },
+                .active => |active| {
+                    const now = c.GetTickCount64();
+                    if (active.wake_seq != last_probed_seq or now >= next_probe_at) {
+                        const observed = active.input.observer(active.input, active.input.observer_ctx);
+                        const finished_at = c.GetTickCount64();
+                        self.controller.commitHookProof(active.input.generation, active.input.state, observed, now);
+                        last_probed_seq = active.wake_seq;
+                        next_probe_at = finished_at + self.interval_ms;
+                    } else {
+                        const wait_ms = @min(next_probe_at - now, @as(u64, 250));
+                        self.controller.waitHookProofWake(active.wake_seq, wait_ms, &self.stop_flag);
+                    }
+                },
             }
         }
     }
@@ -3212,4 +3302,188 @@ test "HookProofProbe discards stale generation commits and wakes immediately on 
         c.Sleep(10);
     }
     return error.ExpectedImmediateWakeForRunningGeneration;
+}
+
+test "idle/stopped controller with orphan disk session.json does not bypass HookProofProbe" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const orphan_output = try u.join(&.{ home, "sessions", "orphan-1" });
+    defer a.free(orphan_output);
+    try std.fs.cwd().makePath(orphan_output);
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+    try u.writeJson(session_path, .{
+        .id = "orphan-1",
+        .outputDirectory = orphan_output,
+        .state = "stopped",
+        .orchestratorPid = @as(u32, 0),
+    });
+
+    const OrphanStub = struct {
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn observe(_: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            // Simulate an active/unrestored orphan hook -> fail closed.
+            return .{ .verified = false, .code = 20 };
+        }
+    };
+    var stub = OrphanStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "idle",
+        .session = null,
+        .hook_proof_observer = OrphanStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+
+    // With an orphan session.json on disk, idle/stopped must NOT take the fast path.
+    for ([_][]const u8{ "idle", "stopped" }) |idle_state| {
+        controller.mutex.lock();
+        controller.state = idle_state;
+        const fast = controller.isIdleFastPathLocked();
+        controller.mutex.unlock();
+        try std.testing.expect(!fast);
+
+        const reply = try controller.status();
+        defer a.free(reply);
+        var parsed = try u.parse(reply);
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 20), try u.number(u.field(parsed.value, "observedCode")));
+        try std.testing.expect(!u.yes(u.field(parsed.value, "hookVerified")));
+    }
+
+    // HookProofProbe must actually run against the orphan session instead of staying idle.
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 50 };
+    try probe.start();
+    defer probe.stop();
+    const deadline = c.GetTickCount64() + 2000;
+    while (stub.calls.load(.acquire) == 0 and c.GetTickCount64() < deadline) {
+        c.Sleep(10);
+    }
+    try std.testing.expect(stub.calls.load(.acquire) >= 1);
+}
+
+test "defaultObserveStatusProof fails closed on corrupt session.json missing outputDirectory" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+
+    // Missing outputDirectory field in session.json must fail closed even for stopped/starting states.
+    try u.write(session_path, "{\"id\":\"corrupt-1\",\"state\":\"stopped\"}");
+    for ([_][]const u8{ "idle", "stopped", "starting", "running" }) |state| {
+        const obs = Controller.defaultObserveStatusProof(.{
+            .generation = 1,
+            .state = state,
+            .root = home,
+            .home = home,
+            .has_session = true,
+        }, null);
+        try std.testing.expect(!obs.verified);
+        try std.testing.expectEqual(@as(u8, 20), obs.code);
+    }
+
+    // Malformed JSON in session.json must also fail closed.
+    try u.write(session_path, "{not-valid-json");
+    const corrupt_obs = Controller.defaultObserveStatusProof(.{
+        .generation = 1,
+        .state = "stopped",
+        .root = home,
+        .home = home,
+        .has_session = true,
+    }, null);
+    try std.testing.expect(!corrupt_obs.verified);
+    try std.testing.expectEqual(@as(u8, 20), corrupt_obs.code);
+}
+
+test "recover synchronously returns verified hook proof both with and without HookProofProbe" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "recover-sync" });
+    defer a.free(output);
+    try std.fs.cwd().makePath(output);
+    const endpoint_report = try u.join(&.{ output, "endpoint.json" });
+    defer a.free(endpoint_report);
+    try u.writeJson(endpoint_report, .{
+        .restored = true,
+        .hookCompleted = true,
+        .hookExitCode = @as(u32, 0),
+        .@"error" = @as(?[]const u8, null),
+    });
+
+    const RecoverProbeStub = struct {
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn observe(input: Controller.HookProofInput, ctx: ?*anyopaque) Controller.HookObservation {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return Controller.defaultObserveStatusProof(input, null);
+        }
+    };
+    var stub = RecoverProbeStub{};
+
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "recovery-required",
+        .err = "Previous session requires confirmed stop and endpoint restore",
+        .session = .{
+            .id = "recover-sync",
+            .outputDirectory = output,
+            .config = .{},
+            .ownerPid = 123,
+            .endpoint = "fixture",
+            .orchestratorPid = 0,
+        },
+        .hook_proof_observer = RecoverProbeStub.observe,
+        .hook_proof_observer_ctx = &stub,
+    };
+
+    var empty = try u.parse("{}");
+    defer empty.deinit();
+
+    // Case 1: With HookProofProbe running, recover waits off-lock and synchronously returns verified stopped proof (code 10).
+    var probe = HookProofProbe{ .controller = &controller, .interval_ms = 60_000 };
+    try probe.start();
+    defer probe.stop();
+
+    const reply1 = try controller.command("recover", empty.value);
+    defer a.free(reply1);
+    var parsed1 = try u.parse(reply1);
+    defer parsed1.deinit();
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(parsed1.value, "sessionState")));
+    try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed1.value, "observedCode")));
+    try std.testing.expect(u.yes(u.field(parsed1.value, "hookVerified")));
+
+    // Case 2: Without HookProofProbe running, recover probes off-lock and still returns verified stopped proof (code 10).
+    probe.stop();
+    controller.mutex.lock();
+    controller.state = "faulted";
+    controller.err = "Simulated fault";
+    controller.bumpHookProofGenerationLocked();
+    controller.mutex.unlock();
+
+    const calls_before = stub.calls.load(.acquire);
+    const reply2 = try controller.command("recover", empty.value);
+    defer a.free(reply2);
+    var parsed2 = try u.parse(reply2);
+    defer parsed2.deinit();
+    try std.testing.expectEqualStrings("stopped", try u.string(u.field(parsed2.value, "sessionState")));
+    try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed2.value, "observedCode")));
+    try std.testing.expect(u.yes(u.field(parsed2.value, "hookVerified")));
+    try std.testing.expect(stub.calls.load(.acquire) > calls_before);
 }

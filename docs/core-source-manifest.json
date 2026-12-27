@@ -5685,7 +5685,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "87220dac80be3034ba0bdfb0b467a75f14972c3aa9ca412e7a33c57068747ee5"
+      "sha256": "9528365911a671274875517e974acffb5cfef09267a078d5ca3923a9c0513678"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -5794,7 +5794,7 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "29318c08e96640d00cd62c500964564269b4e6e35d64b5783f692649e456c8f3"
+      "sha256": "2e817431eb1922177f4c27b751352de02ed0cb9f0ee2ce68df830e859ac4d763"
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",
