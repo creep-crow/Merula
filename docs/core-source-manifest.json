@@ -4003,7 +4003,7 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "adaf6507ab280118176651511c019a061a5be7b8091b5c4b2f24dc6b678566b9"
+      "sha256": "87b4f33c0f1302d92ab39f414a2bc618cd928f3cbef591a2108c0cbdc3dd09c2"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",

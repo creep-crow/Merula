@@ -729,6 +729,27 @@ inline bool verify_protected_staging_policy(const std::wstring &path,
   return has_users_rx && has_app_pkg_rx;
 }
 
+/// Explicitly applies the protected staging owner (when `enforce_acl` is true)
+/// and protected DACL (`PROTECTED_DACL_SECURITY_INFORMATION`) to a newly
+/// created object handle. Windows `CreateDirectoryW`/`CreateFileW` ignore the
+/// owner field in `SECURITY_ATTRIBUTES` and assign `TokenOwner` instead, so
+/// calling `SetSecurityInfo` on the handle is required to establish
+/// `BUILTIN\Administrators` / `NT AUTHORITY\SYSTEM` ownership on non-split
+/// elevated admin tokens.
+inline bool apply_staging_security_to_handle(HANDLE handle,
+                                             StagingSecurityDescriptor &sec,
+                                             bool enforce_acl) {
+  SECURITY_INFORMATION info =
+      DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+  PSID owner = nullptr;
+  if (enforce_acl) {
+    info |= OWNER_SECURITY_INFORMATION;
+    owner = sec.owner_sid;
+  }
+  return SetSecurityInfo(handle, SE_FILE_OBJECT, info, owner, nullptr, sec.dacl,
+                         nullptr) == ERROR_SUCCESS;
+}
+
 /// Creates `dir_path` with an explicit trusted owner (when `enforce_acl` is
 /// true) and a protected NTFS DACL (`SE_DACL_PROTECTED`):
 /// - BUILTIN\Administrators: Full Control (OI)(CI)
@@ -747,8 +768,30 @@ inline bool create_protected_staging_directory(const std::wstring &dir_path,
   if (!sec.init(true, enforce_acl))
     return false;
 
-  if (!CreateDirectoryW(lexical.c_str(), &sec.sa)) {
-    if (GetLastError() != ERROR_ALREADY_EXISTS)
+  const bool created = CreateDirectoryW(lexical.c_str(), &sec.sa) != FALSE;
+  if (!created && GetLastError() != ERROR_ALREADY_EXISTS)
+    return false;
+
+  if (created) {
+    const DWORD access =
+        WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES |
+        (enforce_acl ? static_cast<DWORD>(WRITE_OWNER) : 0u);
+    ScopedHandle dir_handle(CreateFileW(
+        lexical.c_str(), access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!dir_handle.valid())
+      return false;
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(dir_handle.value, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      return false;
+    }
+
+    if (!apply_staging_security_to_handle(dir_handle.value, sec, enforce_acl))
       return false;
   }
 
@@ -768,10 +811,19 @@ inline bool create_protected_staging_file(const std::wstring &dst_path,
   if (!sec.init(false, enforce_acl))
     return false;
 
-  ScopedHandle dst(CreateFileW(lexical.c_str(), GENERIC_WRITE, 0, &sec.sa,
-                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (dst.valid())
+  const DWORD access =
+      GENERIC_WRITE | WRITE_DAC |
+      (enforce_acl ? static_cast<DWORD>(WRITE_OWNER) : 0u);
+  ScopedHandle dst(CreateFileW(lexical.c_str(), access, 0, &sec.sa, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, nullptr));
+  if (dst.valid()) {
+    if (!apply_staging_security_to_handle(dst.value, sec, enforce_acl)) {
+      dst.reset();
+      DeleteFileW(lexical.c_str());
+      return false;
+    }
     return true;
+  }
   return GetLastError() == ERROR_FILE_EXISTS;
 }
 
@@ -795,10 +847,19 @@ inline bool copy_file_with_protected_acl(const std::wstring &src_path,
   if (!sec.init(false, enforce_acl))
     return false;
 
-  ScopedHandle dst(CreateFileW(lexical_dst.c_str(), GENERIC_WRITE, 0, &sec.sa,
+  const DWORD access =
+      GENERIC_WRITE | WRITE_DAC |
+      (enforce_acl ? static_cast<DWORD>(WRITE_OWNER) : 0u);
+  ScopedHandle dst(CreateFileW(lexical_dst.c_str(), access, 0, &sec.sa,
                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!dst.valid())
     return false;
+
+  if (!apply_staging_security_to_handle(dst.value, sec, enforce_acl)) {
+    dst.reset();
+    DeleteFileW(lexical_dst.c_str());
+    return false;
+  }
 
   BYTE buf[65536];
   DWORD read_bytes = 0;
