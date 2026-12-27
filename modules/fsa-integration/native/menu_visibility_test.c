@@ -23,10 +23,16 @@ int main(void){
     assert(enabled(&main,row(106)) && fsa_nsp_toggle_request(&main.state)==2);
     assert(!wcscmp(main_label(&main.state,row(106)),fsa_text(main.state.language,TXT_NSP_STOP)));
     main.state.nsp_locked=0;assert(!enabled(&main,row(106)));
-    Popup advanced={0};advanced.advanced=1;assert(count(&advanced)==10);
+    Popup advanced={0};advanced.advanced=1;assert(count(&advanced)==11);
     int emergency=0;for(int i=0;i<count(&advanced);i++){assert(command_at(&advanced,i)!=208);emergency+=command_at(&advanced,i)==209;}
     assert(emergency==1 && submenu_row(&advanced,7));
-    assert(command_at(&advanced,8)==FSA_CMD_CAPTURE_LAYOUT && command_at(&advanced,9)==FSA_CMD_CAPTURE_IMPORT);
+    assert(command_at(&advanced,8)==FSA_CMD_CAPTURE_LAYOUT && command_at(&advanced,9)==FSA_CMD_CAPTURE_IMPORT && command_at(&advanced,10)==FSA_CMD_RESET_PROFILES);
+    assert(!wcscmp(advanced_label(FSA_EN,10),fsa_text(FSA_EN,TXT_RESET_PROFILES)));
+    assert(!wcscmp(advanced_label(FSA_ZH,10),fsa_text(FSA_ZH,TXT_RESET_PROFILES)));
+    assert(enabled(&advanced,10));
+    advanced.state.nsp_locked=1;assert(!enabled(&advanced,10));
+    advanced.state.nsp_locked=0;advanced.state.edid=FSA_EDID_BUSY;assert(!enabled(&advanced,10));
+    advanced.state.edid=0;assert(enabled(&advanced,10));
     FSA_MenuState capture_state={0};
     Popup capture_popup={0};capture_popup.advanced=1;capture_popup.state=capture_state;
     assert(!enabled(&capture_popup,8) && !enabled(&capture_popup,9));

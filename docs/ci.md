@@ -14,8 +14,15 @@ A fast Linux workflow (`.github/workflows/lint.yml`) runs two parallel jobs on
 waiting for the Windows build, and also exposes `workflow_call` so release
 workflows can reuse the same Linux lint and cross-platform test gate:
 
-- `lint`: runs `tools/ci` unit tests
-  (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), Croksor ABI
+- `lint`: caches pip wheels keyed on `tools/ci/requirements-lint.txt`, installs
+  pinned `pre-commit==4.7.0` with
+  `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lint.txt`,
+  runs `tools/ci` unit tests
+  (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`, including
+  `test_workflow_pip_hashes.py` which verifies every workflow `pip install` uses
+  `--require-hashes --only-binary=:all: --no-deps` and keeps
+  `tools/ci/requirements-lsac-tests.txt` aligned with
+  `modules/lsac-capture/upstreams.lock.json`), Croksor ABI
   export tests
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
   validates `.github/workflows/*.yml` with `actionlint`, and runs
@@ -28,7 +35,9 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
   test:offline` in `modules/visualization-frontend`; and
   `node --test modules/browser-identity/atomic-file.test.mjs`), then installs
-  cached, pinned `numpy==2.5.4` (matching
+  cached, hash-locked `numpy==2.5.4` via
+  `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt`
+  (keyed on `tools/ci/requirements-lsac-tests.txt` and matching
   `modules/lsac-capture/upstreams.lock.json`) and executes all 25 Python test
   modules in `modules/lsac-capture/tests/` via
   `PYTHONPATH=modules/lsac-capture python -m unittest discover -s
@@ -47,8 +56,15 @@ on the first-party Cargo manifests (with `--features aoip-output` on
 first-party `.ps1` scripts. Builds then use their prepared offline cache. Local
 equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
-The Windows build and release jobs use `jsonschema==4.26.0` for the same
-playback fixtures tested by the scheduler. The Binaural suite runs offline
+The Windows build and release jobs cache pip wheels keyed on
+`tools/ci/requirements-windows-schema.txt` and install `jsonschema==4.26.0` via
+`python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
+for the same playback fixtures tested by the scheduler. To refresh any of the
+three `tools/ci/requirements-*.txt` lockfiles when upgrading a pinned Python
+tool, regenerate the affected file with `uv pip compile --universal --python-version 3.12 --generate-hashes`
+(see [AGENTS.md](../AGENTS.md)), update `docs/core-source-manifest.json`, and
+verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
+`python tools/ci/Verify-Candidate.py`. The Binaural suite runs offline
 renderer and profile tests. Core also reads the unstripped x64 Croksor DLL
 with LLVM to check the combined first-party render stack against 16 KiB.
 This static estimate includes the thread wrapper and render worker. It
@@ -69,8 +85,13 @@ During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
 once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
 `debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
 external-model test) plus a focused default-feature library build check
-(`cargo test --lib --no-run`), Zig unit tests via `-TestOnly` (reusing the
-prebuilt `merula-scheduler.exe`), scheduler and web contracts, the isolated
+(`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
+target directory so `build/ci-test/croksor` is not invalidated), Zig unit tests
+via `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
+and executing the unified `modules/zig-scheduler/tests_root.zig` suite in
+`-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
+optimized unit test runs and `build/zig-local-cache` cached alongside
+`build/zig-cache`), scheduler and web contracts, the isolated
 `MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
 `bridge-family-dolby` unit tests, without `--features upstream-fixtures`),
 Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
@@ -80,9 +101,19 @@ synthetic profile extraction, all offline frontend JavaScript tests via
 `test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
 and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
+In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also
+preserves `work/roar-product-1.1` and `build/ci-test/croksor-default`, keyed on
+`tools/ci/Prepare-Windows.ps1`, `modules/croksor/patches/roar-1.1-validated.patch`,
+Cargo lockfiles, and first-party Rust sources, while `tools/ci/Prepare-Windows.ps1`
+keeps verified `work/roar-product-1.1` checkouts and their file timestamps intact
+so Cargo reuses cached `aom-roar` and `nsp-croksor` artifacts on warm runs. The
+offline differential DSP probe lives at `modules/croksor/examples/dsp_fixture.rs`
+(`cargo run --example dsp_fixture`) rather than under `modules/croksor/tests/`.
+
 Default-feature Croksor code is checked in `windows-build.yml` by
-`tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` with default
-features). Release-profile (`--release --features aoip-output`) Croksor
+`tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` in
+`build/ci-test/croksor-default` with default features). Release-profile
+(`--release --features aoip-output`) Croksor
 behavior is exercised in `windows-build.yml` via the compiled release
 `nsp_croksor.dll` (COFF export verification, `Check-BinauralStack.py`,
 `Test-Scheduler.py`, and `Test-WebHostUser.ps1`), while full release-profile
