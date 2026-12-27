@@ -13,9 +13,11 @@
 #ifndef FSA_CAPTURE_PROFILE_H
 #define FSA_CAPTURE_PROFILE_H
 #include <windows.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "language.h"
 
 #define FSA_CP_READABLE 1u   /* the disk image RSDS could be read */
 #define FSA_CP_AVAILABLE 2u  /* table member exists or the cache already matches */
@@ -24,6 +26,8 @@
 
 #define FSA_CP_KEY_CHARS 40
 #define FSA_CP_LAYOUT_CHARS 64
+#define FSA_CP_REASON_CHARS 64
+#define FSA_CP_DETAIL_CHARS 1024
 
 typedef struct {
     unsigned state;
@@ -32,6 +36,14 @@ typedef struct {
     wchar_t layout[FSA_CP_LAYOUT_CHARS];
     wchar_t table[MAX_PATH];
 } FSA_CaptureProfile;
+
+typedef struct {
+    int valid;
+    wchar_t reason[FSA_CP_REASON_CHARS];
+    wchar_t detail[FSA_CP_DETAIL_CHARS];
+    ULONGLONG elapsed_ms;
+    int has_elapsed_ms;
+} FSA_CaptureStatus;
 
 static inline int fsa_cp_read_file(const wchar_t *path, BYTE **data, DWORD *size) {
     *data = NULL;
@@ -182,6 +194,156 @@ static inline int fsa_cp_table_member(const wchar_t *path, const wchar_t *key,
     int ok = fsa_cp_json_value((const char *)data, size, ascii, layout, FSA_CP_LAYOUT_CHARS);
     free(data);
     return ok;
+}
+
+/* Find "<key>" followed by optional whitespace and ':' in a JSON buffer.
+ * Returns a pointer to the first non-whitespace byte of the value, or NULL. */
+static inline const char *fsa_cp_json_find_value(const char *text, size_t size, const char *key) {
+    char pattern[64];
+    int used = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    if (used <= 0 || (size_t)used >= sizeof(pattern)) return NULL;
+    const char *end = text + size;
+    for (size_t i = 0; i + (size_t)used <= size; i++) {
+        if (i > 0 && text[i - 1] == '\\') continue;
+        if (memcmp(text + i, pattern, (size_t)used) != 0) continue;
+        const char *p = text + i + used;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p < end && *p == ':') {
+            p++;
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/* Decode a JSON string value for "<key>" into a UTF-16 buffer, truncating
+ * gracefully if the decoded text exceeds capacity - 1. Returns 1 when the key
+ * exists with a JSON string value (even if empty), 0 otherwise. */
+static inline int fsa_cp_json_text(const char *text, size_t size, const char *key,
+                                   wchar_t *out, size_t capacity) {
+    if (!out || capacity == 0) return 0;
+    out[0] = 0;
+    const char *p = fsa_cp_json_find_value(text, size, key);
+    const char *end = text + size;
+    if (!p || p >= end || *p != '"') return 0;
+    p++;
+    char decoded[FSA_CP_DETAIL_CHARS * 2];
+    size_t dlen = 0;
+    while (p < end && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\') {
+            if (p >= end) return 0;
+            char esc = *p++;
+            switch (esc) {
+            case 'n': ch = '\n'; break;
+            case 'r': ch = '\r'; break;
+            case 't': ch = '\t'; break;
+            case '"': ch = '"'; break;
+            case '\\': ch = '\\'; break;
+            case '/': ch = '/'; break;
+            case 'u':
+                /* Skip 4 hex digits; emit ASCII if in range, otherwise '?'. */
+                if (p + 4 <= end) {
+                    unsigned code = 0;
+                    int hex_ok = 1;
+                    for (int h = 0; h < 4; h++) {
+                        char c = p[h];
+                        code <<= 4;
+                        if (c >= '0' && c <= '9') code |= (unsigned)(c - '0');
+                        else if (c >= 'a' && c <= 'f') code |= (unsigned)(c - 'a' + 10);
+                        else if (c >= 'A' && c <= 'F') code |= (unsigned)(c - 'A' + 10);
+                        else { hex_ok = 0; break; }
+                    }
+                    if (hex_ok) {
+                        p += 4;
+                        ch = (code >= 0x20 && code < 0x7f) ? (char)code : '?';
+                        break;
+                    }
+                }
+                ch = '?';
+                break;
+            default: ch = esc; break;
+            }
+        }
+        if (dlen + 1 < sizeof(decoded)) decoded[dlen++] = ch;
+    }
+    if (p >= end || *p != '"') return 0;
+    decoded[dlen] = 0;
+    if (dlen == 0) {
+        out[0] = 0;
+        return 1;
+    }
+    int wide = MultiByteToWideChar(CP_UTF8, 0, decoded, (int)dlen, out, (int)(capacity - 1));
+    if (wide > 0) {
+        out[wide] = 0;
+        return 1;
+    }
+    /* Truncate UTF-8 input safely if it exceeds destination capacity. */
+    size_t count = 0;
+    for (size_t i = 0; i < dlen && count + 1 < capacity; i++) {
+        out[count++] = (wchar_t)(unsigned char)decoded[i];
+    }
+    out[count] = 0;
+    return 1;
+}
+
+/* Parse an unsigned 64-bit integer value for "<key>" from a JSON buffer. */
+static inline int fsa_cp_json_uint64(const char *text, size_t size, const char *key,
+                                     ULONGLONG *out) {
+    if (!out) return 0;
+    *out = 0;
+    const char *p = fsa_cp_json_find_value(text, size, key);
+    const char *end = text + size;
+    if (!p || p >= end || *p < '0' || *p > '9') return 0;
+    ULONGLONG value = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (value > (ULLONG_MAX - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return 1;
+}
+
+/* Parse reason, detail and elapsedMs from capture-profile-status.json. */
+static inline int fsa_cp_parse_status(const char *text, size_t size, FSA_CaptureStatus *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!text || size == 0) return 0;
+    if (!fsa_cp_json_text(text, size, "reason", out->reason, FSA_CP_REASON_CHARS) || !out->reason[0])
+        return 0;
+    fsa_cp_json_text(text, size, "detail", out->detail, FSA_CP_DETAIL_CHARS);
+    out->has_elapsed_ms = fsa_cp_json_uint64(text, size, "elapsedMs", &out->elapsed_ms);
+    out->valid = 1;
+    return 1;
+}
+
+static inline int fsa_cp_read_status(const wchar_t *path, FSA_CaptureStatus *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!path || !path[0]) return 0;
+    BYTE *data = NULL;
+    DWORD size = 0;
+    if (!fsa_cp_read_file(path, &data, &size)) return 0;
+    int ok = fsa_cp_parse_status((const char *)data, size, out);
+    free(data);
+    return ok;
+}
+
+/* Map all 9 structured failure codes from profile_refresh.zig to language.h IDs. */
+static inline FSA_Text fsa_cp_reason_text_id(const wchar_t *reason) {
+    if (!reason || !reason[0]) return TXT_CAPTURE_LAYOUT_FAILED;
+    if (!wcscmp(reason, L"script-missing")) return TXT_CP_ERR_SCRIPT_MISSING;
+    if (!wcscmp(reason, L"table-missing")) return TXT_CP_ERR_TABLE_MISSING;
+    if (!wcscmp(reason, L"python-spawn")) return TXT_CP_ERR_PYTHON_SPAWN;
+    if (!wcscmp(reason, L"selector-timeout")) return TXT_CP_ERR_SELECTOR_TIMEOUT;
+    if (!wcscmp(reason, L"selector-failed")) return TXT_CP_ERR_SELECTOR_FAILED;
+    if (!wcscmp(reason, L"profile-missing")) return TXT_CP_ERR_PROFILE_MISSING;
+    if (!wcscmp(reason, L"profile-invalid")) return TXT_CP_ERR_PROFILE_INVALID;
+    if (!wcscmp(reason, L"input-missing")) return TXT_CP_ERR_INPUT_MISSING;
+    if (!wcscmp(reason, L"internal-error")) return TXT_CP_ERR_INTERNAL_ERROR;
+    return TXT_CAPTURE_LAYOUT_FAILED;
 }
 
 /* Fill the menu state from the image, cache and ordered table candidates. */

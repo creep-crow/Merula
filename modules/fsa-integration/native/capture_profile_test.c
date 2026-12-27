@@ -132,10 +132,43 @@ int main(void) {
     fsa_cp_compute(&profile, missing, cache, tables, 1);
     assert(profile.state == 0);
 
+    /* Status JSON parsing and 9-reason bilingual mapping. */
+    const char *reasons[9] = {
+        "script-missing", "table-missing", "python-spawn",
+        "selector-timeout", "selector-failed", "profile-missing",
+        "profile-invalid", "input-missing", "internal-error"
+    };
+    wchar_t status_file[MAX_PATH];
+    path_of(L"capture-profile-status.json", status_file);
+    for (int i = 0; i < 9; i++) {
+        char json[512];
+        snprintf(json, sizeof(json),
+                 "{\n  \"schema\": 1,\n  \"ok\": false,\n  \"reason\": \"%s\",\n"
+                 "  \"detail\": \"line1\\n\\\"quoted\\\" path\\\\file\",\n"
+                 "  \"elapsedMs\": %u\n}\n",
+                 reasons[i], (unsigned)(i * 5000 + 123));
+        assert(write_file(status_file, json, (DWORD)strlen(json)));
+        FSA_CaptureStatus st;
+        assert(fsa_cp_read_status(status_file, &st));
+        assert(st.valid && st.has_elapsed_ms && st.elapsed_ms == (ULONGLONG)(i * 5000 + 123));
+        assert(wcsstr(st.detail, L"line1\n\"quoted\" path\\file") != NULL);
+        FSA_Text tid = fsa_cp_reason_text_id(st.reason);
+        assert(tid != TXT_CAPTURE_LAYOUT_FAILED);
+        assert(*fsa_text(FSA_EN, tid) && *fsa_text(FSA_ZH, tid));
+    }
+    /* Empty detail and missing elapsedMs still parse cleanly; unknown reason falls back. */
+    const char *empty_detail_json = "{\"reason\":\"unknown-future-code\",\"detail\":\"\"}";
+    FSA_CaptureStatus st;
+    assert(fsa_cp_parse_status(empty_detail_json, strlen(empty_detail_json), &st));
+    assert(st.valid && st.detail[0] == 0 && !st.has_elapsed_ms);
+    assert(fsa_cp_reason_text_id(st.reason) == TXT_CAPTURE_LAYOUT_FAILED);
+    assert(!fsa_cp_parse_status("{\"ok\":false}", 12, &st));
+
+    DeleteFileW(status_file);
     DeleteFileW(image);
     DeleteFileW(table);
     DeleteFileW(cache);
     DeleteFileW(stale);
-    puts("PASS capture-layout state: disk RSDS, table member, cache identity, ready/available/unknown");
+    puts("PASS capture-layout state: disk RSDS, table member, cache identity, ready/available/unknown, status JSON parsing and 9 bilingual reasons");
     return 0;
 }

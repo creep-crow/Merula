@@ -13,6 +13,7 @@ typedef struct { int selected,automatic,startup; unsigned available; FSA_Languag
 #define FSA_CMD_WEB_CONFIG 211
 #define FSA_CMD_CAPTURE_LAYOUT 415
 #define FSA_CMD_CAPTURE_IMPORT 416
+#define FSA_CMD_RESET_PROFILES 417
 static inline const wchar_t *fsa_locked_nsp_label(int frontend){
     static const wchar_t *labels[]={L"Sonic Merula",L"Dolby Atmos B Merula",L"Dolby Atmos L Merula",L"Dolby Atmos HT Merula",L"DTS:X B Merula",L"DTS:X L Merula",L"DTS:X HT Merula"};
     return frontend>=0 && frontend<7?labels[frontend]:L"Merula";
