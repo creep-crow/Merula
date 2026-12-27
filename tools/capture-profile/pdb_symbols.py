@@ -47,7 +47,7 @@ def read_rsds(image_path):
     if data[:4] != RSDS:
         raise ProfileError("first debug entry is not CodeView RSDS")
     d1, d2, d3 = struct.unpack_from("<IHH", data, 4)
-    guid_hex = "%08X%04X%04X%s" % (d1, d2, d3, data[12:20].hex().upper())
+    guid_hex = f"{d1:08X}{d2:04X}{d3:04X}{data[12:20].hex().upper()}"
     age = struct.unpack_from("<I", data, 20)[0]
     name = data[24:].split(b"\0")[0].decode("ascii", "replace")
     return guid_hex, age, name, pe
@@ -77,10 +77,10 @@ def _msf_streams(pdb):
     block, _, _, dir_bytes, _, dir_block = struct.unpack_from("<IIIIII", pdb, 32)
     n_dir = (dir_bytes + block - 1) // block
     mapping = pdb[dir_block * block : dir_block * block + n_dir * 4]
-    blocks = struct.unpack_from("<%dI" % n_dir, mapping)
+    blocks = struct.unpack_from(f"<{n_dir}I", mapping)
     dirstream = b"".join(pdb[b * block : (b + 1) * block] for b in blocks)[:dir_bytes]
     count = struct.unpack_from("<I", dirstream, 0)[0]
-    sizes = struct.unpack_from("<%dI" % count, dirstream, 4)
+    sizes = struct.unpack_from(f"<{count}I", dirstream, 4)
     pos = 4 + count * 4
     layout = []
     for size in sizes:
@@ -88,7 +88,7 @@ def _msf_streams(pdb):
             layout.append([])
             continue
         n = (size + block - 1) // block
-        layout.append(struct.unpack_from("<%dI" % n, dirstream, pos))
+        layout.append(struct.unpack_from(f"<{n}I", dirstream, pos))
         pos += n * 4
 
     def stream(i):
@@ -105,7 +105,7 @@ def pdb_identity(pdb, stream):
         raise ProfileError("PDB info stream missing")
     version, signature, age = struct.unpack_from("<III", info, 0)
     d1, d2, d3 = struct.unpack_from("<IHH", info, 12)
-    guid = "%08X%04X%04X%s" % (d1, d2, d3, info[20:28].hex().upper())
+    guid = f"{d1:08X}{d2:04X}{d3:04X}{info[20:28].hex().upper()}"
     return {"version": version, "signature": signature, "age": age, "guid": guid}
 
 

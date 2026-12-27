@@ -1,14 +1,40 @@
-# Listener wireframe model
+# Listener reference and stage projection
 <!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
-Geometry source: `toilet-wire.js` generates the geometric acoustic listener glyph procedurally via `buildListenerGlyph()` — an orientation ring, inner center marker, and forward directional chevron pointing along `-Z` (listener front) — without external 3D model files or a glTF runtime.
+[`toilet-wire.js`](toilet-wire.js) keeps the legacy asset path. It builds the listener's circular head, short ear axis and directional vane procedurally. The vane points toward `−Z`, the front of the listener. The mesh exposes `listenerLines`, `listenerFaces`, `listenerConeFaces` and `listenerCore`. Covered edges dim according to projected triangles. With a stationary camera and listener, the renderer reuses its occlusion mask.
 
-`toilet-wire.js` exports `listenerLines`, `listenerFaces`, `listenerConeFaces`, and `listenerCore` for the visualization frontend and offline tests.
+The ring spans `y = −0.377` to `−0.363` around the core at `[0, −0.37, 0]`. The default display offset of `+0.20` places the reference at `y = −0.17`. The view still restores `merula.defaultView` and `merula.listenerHeight`, including the old `toiletHeight` property and `merula.toiletHeight` key. These coordinates use relative visual units. Display offsets and inferred motion leave the audio origin and the underlying telemetry unchanged.
 
-In `buildListenerGlyph()`, the procedural orientation ring and forward chevron span `y = -0.80` (base) to `y = -0.748` (ring top, with `listenerCore` at `[0, -0.774, 0]`) in reference-grid coordinates. The frontend offsets the glyph upward by `+0.20` units by default (`listenerHeight = 0.20`, placing the base at `y = -0.60`); saved heights from `merula.listenerHeight` / `merula.defaultView` (and legacy `merula.toiletHeight` / `toiletHeight` keys) continue to be read and clamped to `[-0.2, 0.55]`, while no height slider is displayed in the interface. The listener coordinate origin remains fixed at `y = 0`, with the glyph positioned below it as a visual reference marker. These are relative scales within the frame and do not claim that Wwise object coordinates have metric calibration. The interface does not display additional listener text labels.
+[`stage-overlay.js`](../stage-overlay.js) uses the WebGL camera projection for the calibrated direction ring, object dots, elevation guides and selection labels. A speaker with an elevated direction uses a triangle. Bed speakers use squares. LFE has no direction and stays in the channel bank. Object projections intersect the current reference grid along listener Y. With a narrow viewport or a shallow viewing angle, crowded labels yield to the source positions.
 
-The current perspective can be saved by "Set Current as Default", and the saved horizontal angle, pitch angle, zoom, and listener height are restored when resetting. The listener glyph only visually follows credible relative flow and steering candidates within a few degrees and rotates around the bounds center of its wireframe; it does not represent a measured six-degree-of-freedom listener pose.
+The oblique view restores the saved camera. Front, top and left views fit the available sources, speaker directions and listener. The annotation canvas accepts no input. Pointer hit tests on the underlying scene use the same projected coordinates, even when the display reserves extra space for the touch controls.
 
-Viewing angle switching provides oblique, front, top, and left views. Front is defined according to the direction of the listener: looking from behind the listener glyph (`+Z`) toward the front of the sound field (`-Z`). The oblique view uses the saved default perspective; the front, top, and left views are automatically scaled according to the projection range of the active objects and the listener glyph wireframe. Horizontal and vertical mouse dragging remain inverted relative to the legacy camera controls.
+Before telemetry arrives, the instrument shows the loaded reference directions without assigning levels. After the first snapshot, speaker positions require a matching route and layout revision. Selecting a located source draws its signed bearing from the listener's forward axis. A source directly above or below the listener has no horizontal bearing.
 
-The listener glyph wireframe (`167` line segments) uses the screen projection of the `266` procedural triangles in `listenerFaces` to determine occlusion: edges covered by closer triangles are still drawn, with their alpha reduced from `0.78` to `0.14`. Occlusion is updated at about 20 Hz (every 50 ms) while the wireframe maintains the render frame rate, and is recalculated immediately when switching or dragging perspectives. Only the visual lines are modified here; telemetry and heading estimation are not affected.
+When WebGL2 is unavailable, [`projected-canvas.js`](../projected-canvas.js) draws the same projected vertices on Canvas 2D. Camera controls, selection, channel samples and the spectrum keep working. The shader-based density field, cloud shading and weak-source filaments require WebGL2.
+
+## Merula artwork and local type
+
+The interface uses the project's `01-icon-master.svg` as [merula.svg](merula.svg) and `01-icon-micro-16px.svg` as [merula-micro.svg](merula-micro.svg). Both originate in `docs/assets/merula-art-review-01/`. Only whitespace was normalized in the frontend copies.
+
+[fonts.css](../fonts.css) loads seven local WOFF2 files for the five families below. The [license page](../licenses.html) links directly to their copyright and license texts. The host needs no network font service.
+
+| Family and role | Source | Packaged files in `fonts/` | Copyright and license |
+| --- | --- | --- | --- |
+| Sora 2.000, wordmark and headings | [@fontsource-variable/sora 6.0.0](https://registry.npmjs.org/@fontsource-variable/sora/-/sora-6.0.0.tgz) | `sora-latin.woff2` | [SIL OFL 1.1](fonts/sora-OFL.txt) |
+| DM Sans 4.004, labels and body text | [@fontsource-variable/dm-sans 6.0.0](https://registry.npmjs.org/@fontsource-variable/dm-sans/-/dm-sans-6.0.0.tgz) | `dm-sans-latin.woff2`, `dm-sans-extra.woff2` | [SIL OFL 1.1](fonts/dm-sans-OFL.txt) |
+| Geist Mono 1.701, measurements and units | [@fontsource-variable/geist-mono 6.0.0](https://registry.npmjs.org/@fontsource-variable/geist-mono/-/geist-mono-6.0.0.tgz) | `geist-mono-latin.woff2`, `geist-mono-extra.woff2` | [SIL OFL 1.1](fonts/geist-mono-OFL.txt) |
+| Merula Han UI, Chinese labels and body text | [Noto Sans SC 2.004](https://github.com/google/fonts/tree/main/ofl/notosanssc) | `merula-han-ui.woff2` | [SIL OFL 1.1](fonts/merula-han-ui-OFL.txt) |
+| Merula Han Motion, Chinese headings | [Smiley Sans (得意黑) 2.0.1](https://github.com/atelier-anchor/smiley-sans/releases/tag/v2.0.1) | `merula-han-motion.woff2` | [SIL OFL 1.1](fonts/merula-han-motion-OFL.txt) |
+
+Each Fontsource file comes unchanged from `package/files/<family>-<subset>-wght-normal.woff2` in the corresponding archive. The Latin subsets contain U+2212 (minus). DM Sans and Geist Mono load their additional symbols, including U+221E (infinity), on demand. Local Arial and Consolas fallback metrics align text baselines and digit widths while the files load.
+
+### Updating the Chinese subsets
+
+After adding Chinese text to the interface, run the following from the repository root. [Build-UiFonts.py](../../../tools/Build-UiFonts.py) lists the pinned Python dependencies, upstream URLs, required input filenames and expected SHA-256 digests. Place the two original TTF fonts and their two OFL texts in a local directory. This example uses `work/ui-font-sources`.
+
+```sh
+python tools/Build-UiFonts.py --source work/ui-font-sources
+```
+
+The script verifies all four inputs and collects the Chinese characters and punctuation used in frontend source files. It renames the resulting subsets to Merula Han UI and Merula Han Motion, retains the original copyright and license records, and writes the WOFF2 files and their OFL texts to `assets/fonts/`. System fonts cover other characters in user-supplied text.

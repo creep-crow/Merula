@@ -44,9 +44,9 @@ for (const key of enKeys) {
 assert.equal(hasMessage('nonexistent.key'), false);
 
 // 3. Plural formatting and parameterized templates
-assert.equal(t('app.channel.caption', {count: 1}, 'en'), '1 channel · Fixed color scale');
-assert.equal(t('app.channel.caption', {count: 12}, 'en'), '12 channels · Fixed color scale');
-assert.equal(t('app.channel.caption', {count: 12}, 'zh'), '12 声道 · 固定色标');
+assert.equal(t('app.channel.caption', {count: 1}, 'en'), '1 channel');
+assert.equal(t('app.channel.caption', {count: 12}, 'en'), '12 channels');
+assert.equal(t('app.channel.caption', {count: 12}, 'zh'), '12 声道');
 assert.ok(t('app.channel.historyCoverage', {percent: '100.00', seconds: 1}, 'en').includes('1 second'));
 assert.ok(t('app.channel.historyCoverage', {percent: '100.00', seconds: 2}, 'en').includes('2 seconds'));
 assert.equal(t('config.runtime.layoutValue', {layout: '7.1.4', count: 1}, 'en'), '7.1.4 · 1 channel');
@@ -102,14 +102,14 @@ assert.ok(!t('config.sync.runningUnknown', {}, 'zh').includes('· ·'));
 // Per-channel peak/clip latch labels (#58)
 assert.equal(t('app.channel.clipSummary', {count: 1}, 'en'), '1 clipped');
 assert.equal(t('app.channel.clipSummary', {count: 1}, 'zh'), '1 路削波');
-assert.equal(t('app.channel.resetClip', {}, 'en'), 'Reset clip');
+assert.equal(t('app.channel.resetClip', {}, 'en'), 'Clear clip');
 assert.equal(t('app.channel.resetClip', {}, 'zh'), '清除削波');
 assert.equal(t('app.inspector.peakHold', {}, 'en'), 'Peak hold');
 assert.equal(t('app.inspector.peakHold', {}, 'zh'), '峰值保持');
 assert.equal(t('app.inspector.clippingStatus', {}, 'en'), 'Clipping');
 assert.equal(t('app.inspector.clippingStatus', {}, 'zh'), '削波状态');
-assert.equal(t('app.inspector.clippingOver', {}, 'en'), 'Over 0 dBFS');
-assert.equal(t('app.inspector.clippingOver', {}, 'zh'), '超过 0 dBFS');
+assert.equal(t('app.inspector.clippingOver', {}, 'en'), '0 dBFS or above');
+assert.equal(t('app.inspector.clippingOver', {}, 'zh'), '达到或超过 0 dBFS');
 assert.equal(t('app.inspector.clippingOk', {}, 'en'), 'OK');
 assert.equal(t('app.inspector.clippingOk', {}, 'zh'), '正常');
 assert.equal(t('app.inspector.clipSnapshots', {}, 'en'), 'Clipped snapshots');
@@ -182,10 +182,10 @@ assert.ok(
 );
 
 // Calibration dB / ms unit controls and live readouts across EN and ZH
-assert.equal(t('config.field.masterDb', {}, 'en'), 'Master volume (dB, 0 = unity, -inf = mute)');
-assert.equal(t('config.field.masterDb', {}, 'zh'), '主音量（dB，0 为原值，-inf 为静音）');
+assert.equal(t('config.field.masterDb', {}, 'en'), 'Master volume (dB, 0 = unity, −∞ = mute)');
+assert.equal(t('config.field.masterDb', {}, 'zh'), '主音量（dB，0 为原值，−∞ 为静音）');
 assert.equal(t('config.table.trimDb', {}, 'en'), 'Trim (dB)');
-assert.equal(t('config.table.trimDb', {}, 'zh'), 'Trim（dB）');
+assert.equal(t('config.table.trimDb', {}, 'zh'), '增益（dB）');
 assert.equal(t('config.table.delayMs', {}, 'en'), 'Delay (ms)');
 assert.equal(t('config.table.delayMs', {}, 'zh'), '延迟（ms）');
 assert.equal(t('config.unit.readoutLinear', {value: '0.5'}, 'en'), '≈ 0.5× linear');
@@ -256,7 +256,7 @@ const root = {
   },
 };
 localize(root, 'en');
-assert.equal(textNode.textContent, '12 channels · Fixed color scale');
+assert.equal(textNode.textContent, '12 channels');
 assert.equal(attrNode.attrs.title, 'Press R or 0 while the canvas is focused to reset the view');
 assert.equal(attrNode.attrs['aria-label'], 'Visualization mode');
 assert.equal(preservedNode.textContent, 'asio:{1234} 48000 7.1.4');

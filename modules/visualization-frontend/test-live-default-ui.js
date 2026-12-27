@@ -136,6 +136,7 @@ async function runAppSession({search='',hash='',fetchHandler,autoOpenSocket=true
   return {
     getEl:session.getEl,
     sockets,
+    modeButtons:session.modeButtons,
     windowButtons:session.windowButtons,
     cleanup:session.cleanup,
     timers,
@@ -224,7 +225,7 @@ for(const [backend,adapter,metrics] of [
       assert.equal(rows.get('Direct / overflow / bed channels'),'16 / 3 / 16');
       assert.equal(rows.get('Mode crossfade'),'Active');
       assert.equal(rows.get('Head pose age'),'1250 µs');
-      assert.equal(rows.get('Interaural level difference'),'-2.25 dB');
+      assert.equal(rows.get('Interaural level difference'),'−2.25 dB');
       assert.equal(rows.get('Interaural correlation'),'0.625');
     }else if(metrics?.mode===0){
       assert.ok(chain.includes('Reference crossfeed'));
@@ -238,7 +239,7 @@ for(const [backend,adapter,metrics] of [
       assert.ok(!chain.includes('Reference crossfeed'));
     }else{
       assert.ok(chain.includes(metrics.mode===2?'Measured room':'Binaural headphones'));
-      assert.equal(rows.get('Direct / overflow / bed channels'),'— / — / —');
+      assert.equal(rows.get('Direct / overflow / bed channels'),'– / – / –');
       for(const key of ['Head pose age','Mode crossfade','Interaural level difference','Interaural correlation']){
         assert.equal(rows.get(key),'Unavailable',key);
       }
@@ -365,7 +366,7 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
   }finally{session.cleanup();}
 }
 
-// Scenario E: Generation race guard — delayed layout resolve and delayed failure from stale connection A do not corrupt B.
+// Scenario E: Generation race guard – delayed layout resolve and delayed failure from stale connection A do not corrupt B.
 {
   const delayedLayoutA=deferred();
   const delayedErrorC=deferred();
@@ -393,14 +394,14 @@ for(const entry of [{search:'?demo=1',hash:''},{search:'',hash:'#demo'}]){
     assert.equal(session.sockets.length,1);
     assert.equal(session.sockets[0].url,'ws://127.0.0.1:9999/v1/telemetry');
     assert.equal(session.getEl('liveStatus').textContent,'已连接');
-    assert.equal(session.getEl('channelCaption').textContent,'6 声道 · 固定色标','connected to B with 6-channel layout');
+    assert.equal(session.getEl('channelCaption').textContent,'6 声道','connected to B with 6-channel layout');
 
     // Now resolve A's delayed 12-channel layout response.
     delayedLayoutA.resolve({ok:true,status:200,json:async()=>structuredClone(layout714Json)});
     await flushMicrotasks();
     assert.equal(session.sockets.length,1,'stale A does not open a second WebSocket');
     assert.equal(session.sockets[0].url,'ws://127.0.0.1:9999/v1/telemetry','WebSocket remains pointed at B');
-    assert.equal(session.getEl('channelCaption').textContent,'6 声道 · 固定色标','stale A layout does not overwrite B layout');
+    assert.equal(session.getEl('channelCaption').textContent,'6 声道','stale A layout does not overwrite B layout');
     assert.equal(session.getEl('liveStatus').textContent,'已连接');
 
     // Now start C (which will fail later), immediately switch to D (which connects), then reject C.
@@ -690,10 +691,15 @@ for(const expected of [
     const fl=channelNode('FL');
     const fr=channelNode('FR');
     assert.ok(fl.querySelector('.meter-zero-line'),'channel meter renders 0 dBFS reference line');
-    assert.equal(fl.querySelector('.meter-fill').style.height,'100%','RMS fill clamps to 100% when > 0 dBFS');
+    assert.equal(fl.querySelector('.meter-fill').style.transform,'scaleY(1)','RMS fill clamps to 100% when > 0 dBFS');
     assert.equal(fl.querySelector('.meter-peak').hidden,false,'FL peak bar is visible');
-    assert.equal(fl.querySelector('.meter-peak').style.bottom,'100%','FL peak bar clamps to 100% at 0 dBFS');
-    assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','FL prints exact positive peak dBFS');
+    assert.equal(fl.querySelector('.meter-peak').style.transform,'translateY(-100%)','FL peak bar clamps to 100% at 0 dBFS');
+    assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','FL prints exact positive peak dBFS');
+    assert.equal(fl.getAttribute('aria-describedby'),'channel-rms-FL channel-peak-FL');
+    assert.equal(fl.querySelector('.meter-rms').id,'channel-rms-FL');
+    assert.equal(fl.querySelector('.meter-pk').id,'channel-peak-FL');
+    assert.equal(fl.querySelector('.meter-rms-label').textContent.trim(),'RMS dBFS');
+    assert.equal(fl.querySelector('.meter-pk-label').textContent.trim(),'峰值保持 dBFS');
     assert.equal(fl.classList.contains('clipped'),true,'FL latches .clipped class');
     assert.equal(fl.querySelector('.clip-badge').hidden,false,'FL reveals CLIP badge');
     assert.equal(fl.querySelector('.channel-role').hidden,true,'FL hides role tag while CLIP badge is shown');
@@ -703,14 +709,14 @@ for(const expected of [
 
     assert.equal(fr.querySelector('.meter-peak').hidden,true,'silent channel FR hides peak marker');
     assert.equal(fr.classList.contains('clipped'),false,'silent channel FR is not clipped');
-    assert.equal(fr.querySelector('.peak-value').textContent,'Pk —','silent channel FR has no latched peak');
+    assert.equal(fr.querySelector('.peak-value').textContent,'−∞','silent channel FR has no latched peak');
 
     // Select FL and inspect clipping rows.
     fl.click();
     let rows=inspectorRows();
-    assert.equal(rows['Sample peak'],'+6.0 dBFS','inspector shows signed positive Sample peak');
+    assert.equal(rows['采样峰值'],'+6.0 dBFS','inspector shows signed positive Sample peak');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows Peak hold');
-    assert.equal(rows['削波状态'],'超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
+    assert.equal(rows['削波状态'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
     assert.equal(rows['削波快照'],'1','inspector shows live Clipped snapshots count');
 
     // Second clipped snapshot in same scope increments live Clipped snapshots count.
@@ -733,9 +739,9 @@ for(const expected of [
     quietNext.publishedTimeUs=151000;
     sendMsg(quietNext);
 
-    assert.equal(fl.querySelector('.meter-peak').hidden,true,'quiet snapshot hides live peak bar on FL');
+    assert.equal(fl.querySelector('.meter-peak').hidden,false,'quiet snapshot retains peak marker during hold on FL');
     assert.equal(fl.classList.contains('clipped'),true,'FL preserves .clipped latch across silent snapshot');
-    assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','FL preserves peak-hold readout');
+    assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','FL preserves peak-hold readout');
     assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip count stays latched');
     rows=inspectorRows();
     assert.equal(rows['削波快照'],'2','silent snapshot does not alter latched Clipped snapshots count');
@@ -768,11 +774,11 @@ for(const expected of [
     assert.equal(fl.classList.contains('clipped'),false,'Reset clip clears .clipped on FL');
     assert.equal(fl.querySelector('.clip-badge').hidden,true,'Reset clip hides CLIP badge');
     assert.equal(fl.querySelector('.channel-role').hidden,false,'Reset clip restores role tag');
-    assert.equal(fl.querySelector('.peak-value').textContent,'Pk —','Reset clip clears peak-hold readout');
+    assert.equal(fl.querySelector('.peak-value').textContent,'–','Reset clip clears peak-hold readout');
     assert.equal(session.getEl('clipSummary').hidden,true,'Reset clip hides panel clip summary');
     assert.equal(session.getEl('resetClip').disabled,true,'Reset clip disables itself after reset');
     rows=inspectorRows();
-    assert.equal(rows['峰值保持'],'— dBFS','inspector clears Peak hold after reset');
+    assert.equal(rows['峰值保持'],'– dBFS','inspector clears Peak hold after reset');
     assert.equal(rows['削波状态'],'正常','inspector shows OK after reset');
     assert.equal(rows['削波快照'],'0','inspector resets Clipped snapshots to 0');
 
@@ -799,11 +805,11 @@ for(const expected of [
     fl.click();
     assert.equal(fl.classList.contains('clipped'),true,'history window derives overFullScale from samplePeak > 1');
     assert.equal(fl.querySelector('.meter-peak').hidden,false,'history window displays peak marker');
-    assert.equal(fl.querySelector('.meter-peak').style.bottom,'100%','history peak marker clamps at 100%');
-    assert.equal(fl.querySelector('.peak-value').textContent,'Pk +6.0 dB','history peak readout shows signed positive dBFS');
+    assert.equal(fl.querySelector('.meter-peak').style.transform,'translateY(-100%)','history peak marker clamps at 100%');
+    assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','history peak readout shows signed positive dBFS');
     assert.equal(session.getEl('clipSummary').textContent,'1 路削波','history clip summary reflects overFullScale channels');
     rows=inspectorRows();
-    assert.equal(rows['削波状态'],'超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
+    assert.equal(rows['削波状态'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows derived history Peak hold');
     assert.equal(rows['削波快照'],'≥1','clipped history channel reports ≥1 instead of exact count 1');
 
@@ -832,7 +838,7 @@ for(const expected of [
     assert.equal(session.windowButtons[0].getAttribute('aria-pressed'),'true','epoch switch while history is selected resets window back to live');
     assert.equal(session.windowButtons[1].getAttribute('aria-pressed'),'false','epoch switch deactivates prior history window button');
     assert.equal(fl.classList.contains('clipped'),false,'epoch switch clears clipped state from old epoch history');
-    assert.equal(fl.querySelector('.peak-value').textContent,'Pk —','epoch switch clears peak-hold readout from old epoch history');
+    assert.equal(fl.querySelector('.peak-value').textContent,'−∞','epoch switch clears peak-hold readout from old epoch history');
     assert.equal(session.getEl('clipSummary').hidden,true,'epoch switch hides clip summary from old epoch history');
     fl.click();
     rows=inspectorRows();
@@ -858,4 +864,120 @@ for(const expected of [
   }finally{session.cleanup();}
 }
 
-console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, and channel meter peak/clip latches');
+// A snapshot and an imported history window can belong to different routes.
+// Only the layout matching the active view may supply spatial coordinates.
+{
+  const session=await runAppSession({
+    search:'?demo=1&mode=spectrum',locale:'en',
+    fetchHandler:async()=>({ok:false,status:404,json:async()=>({})}),
+  });
+  try{
+    const {getEl,modeButtons:[navigation,spectrum],windowButtons:[instant,tenMinutes]}=session;
+    const load=(...messages)=>getEl('file').onchange({target:{files:messages.map(message=>{
+      const data=JSON.stringify(message);
+      return {size:data.length,text:async()=>data};
+    })}});
+    const text=id=>getEl(id).textContent;
+    const select=id=>getEl('objectSelect').dispatch('change',{target:{value:id}});
+    const inspector=()=>Object.fromEntries(getEl('inspector').children.map(row=>row.children.map(node=>node.textContent)));
+    const history={...historyPartial600Json,routeId:'archive-route',channels:[...historyPartial600Json.channels].reverse()};
+    const archiveLayout={...layout714Json,routeId:history.routeId};
+    await load(layout714Json,silenceJson,history);
+    assert.equal(text('layoutLabel'),'Unknown layout · Channel table');
+    assert.equal(text('locatedCount'),'0 directional');
+    assert.equal(getEl('azimuthPicker').disabled,true);
+    assert.equal(text('coverageTitle'),'Window coverage');
+    assert.equal(text('coverage'),'0.3%');
+    assert.match(text('footerState'),/^archive-route /);
+    assert.equal(getEl('channels').children[0].dataset.channel,'TBR','unmatched layout cannot reorder the history table');
+    select('FL');
+    assert.equal(inspector().Spatialization,'Unknown');
+    assert.equal(inspector().RMS,'−3.0 dBFS','unmatched history still supplies measured channel energy');
+    assert.equal(text('azimuthValue'),'');
+    select('LFE');
+    assert.equal(inspector().Spatialization,'Non-directional');
+    select('FL');
+    navigation.click();
+    assert.equal(text('layoutLabel'),'7.1.4 · Ideal');
+    assert.equal(text('coverage'),'100%');
+    assert.match(text('footerState'),/^fixture-route /);
+    assert.equal(inspector().Spatialization,'Unknown','meter bank remains on the history window');
+    spectrum.click();
+    assert.equal(text('layoutLabel'),'Unknown layout · Channel table');
+    getEl('pause').click();
+    instant.click();
+    assert.equal(text('layoutLabel'),'7.1.4 · Ideal');
+    assert.equal(text('coverageTitle'),'Coverage');
+    assert.equal(text('locatedCount'),'11 directional');
+    assert.equal(text('azimuthValue'),'L · −30.0°');
+    assert.equal(inspector().Spatialization,'Ideal direction');
+    assert.equal(inspector().RMS,'−∞ dBFS');
+    assert.equal(getEl('channels').children[0].dataset.channel,'FL');
+    tenMinutes.click();
+    assert.equal(text('layoutLabel'),'Unknown layout · Channel table','cached import can be reselected while paused');
+    await load(archiveLayout);
+    assert.equal(text('layoutLabel'),'Unknown layout · Channel table','pause retains its frozen layout');
+    getEl('pause').click();
+    assert.equal(text('layoutLabel'),'7.1.4 · Ideal','matching history wins over the unrelated snapshot');
+    assert.equal(text('azimuthValue'),'L · −30.0°');
+    assert.equal(inspector().Spatialization,'Ideal direction');
+    instant.click();
+    assert.equal(text('layoutLabel'),'Unknown layout · Channel table');
+    assert.equal(text('azimuthValue'),'');
+    assert.equal(inspector().Spatialization,'Unknown');
+    await load(archiveLayout,history);
+    assert.equal(instant.disabled,true,'history-only imports do not fabricate a snapshot');
+    assert.equal(text('locatedCount'),'11 directional');
+    getEl('azimuthPicker').dispatch('keydown',{key:'ArrowRight'});
+    assert.equal(getEl('objectSelect').value,'FL');
+    getEl('azimuthPicker').dispatch('keydown',{key:'ArrowLeft'});
+    assert.equal(getEl('objectSelect').value,'TBR');
+    navigation.click();
+    assert.equal(getEl('azimuthPicker').disabled,true);
+    assert.equal(getEl('objectSelect').disabled,true);
+  }finally{session.cleanup();}
+}
+
+// Pending requests never replace a frozen view until validated. Returning to
+// the snapshot invalidates any later response for the abandoned window.
+{
+  const first=deferred(),second=deferred();
+  const session=await runAppSession({
+    search:'?demo=1&mode=spectrum',locale:'en',
+    fetchHandler:async url=>{
+      if(url.endsWith('history-partial-600.json'))return first.promise;
+      if(url.endsWith('history-silent-3600.json'))return second.promise;
+      return {ok:false,status:404,json:async()=>({})};
+    },
+  });
+  try{
+    const {getEl,windowButtons:[instant,tenMinutes,hour]}=session;
+    getEl('pause').click();
+    getEl('azimuthPicker').click();
+    tenMinutes.click();
+    assert.equal(tenMinutes.getAttribute('aria-busy'),'true');
+    assert.equal(instant.getAttribute('aria-pressed'),'true');
+    assert.equal(getEl('sceneContext').textContent,'Channel energy view');
+    assert.equal(getEl('azimuthValue').textContent,'L · −30.0°');
+    first.resolve({ok:true,json:async()=>structuredClone(historyPartial600Json)});
+    await flushMicrotasks();
+    assert.equal(tenMinutes.getAttribute('aria-pressed'),'true');
+    assert.equal(getEl('coverage').textContent,'0.3%');
+    assert.equal(getEl('sceneContext').textContent,'10 min · Channel energy');
+    hour.click();
+    assert.equal(getEl('historyNote').textContent,'Loading history…');
+    assert.equal(tenMinutes.getAttribute('aria-pressed'),'true');
+    assert.equal(getEl('coverage').textContent,'0.3%');
+    assert.equal(getEl('azimuthValue').textContent,'L · −30.0°');
+    instant.click();
+    second.resolve({ok:true,json:async()=>JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/history-silent-3600.json',import.meta.url),'utf8'))});
+    await flushMicrotasks();
+    assert.equal(hour.getAttribute('aria-busy'),'false');
+    assert.equal(instant.getAttribute('aria-pressed'),'true');
+    assert.equal(getEl('sceneContext').textContent,'Channel energy view');
+    assert.equal(getEl('coverage').textContent,'100%');
+    assert.equal(getEl('azimuthValue').textContent,'L · −30.0°');
+  }finally{session.cleanup();}
+}
+
+console.log('PASS live-default telemetry, unified / routing, replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches and paused history layouts');

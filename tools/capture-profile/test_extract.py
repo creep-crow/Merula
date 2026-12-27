@@ -47,7 +47,7 @@ def synthetic_image(guid, age):
 
 def key_of(guid, age):
     d1, d2, d3 = struct.unpack("<IHH", guid[:8])
-    return "%08X%04X%04X%s%X" % (d1, d2, d3, guid[8:16].hex().upper(), age)
+    return f"{d1:08X}{d2:04X}{d3:04X}{guid[8:16].hex().upper()}{age:X}"
 
 
 def make_cab(directory, name, entries):
@@ -59,7 +59,7 @@ def make_cab(directory, name, entries):
         ".Set Compress=on",
     ]
     for source, destination in entries:
-        lines.append('"%s" "%s"' % (source, destination))
+        lines.append(f'"{source}" "{destination}"')
     with open(ddf, "w", encoding="ascii", newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")
     result = subprocess.run(
@@ -70,7 +70,7 @@ def make_cab(directory, name, entries):
         timeout=300,
     )
     if result.returncode:
-        raise RuntimeError("makecab failed: %s" % (result.stderr or result.stdout))
+        raise RuntimeError(f"makecab failed: {result.stderr or result.stdout}")
     return os.path.join(directory, name)
 
 
@@ -147,7 +147,7 @@ def main():
         failures += 1
 
     shutil.rmtree(WORK, ignore_errors=True)
-    print("failures=%d" % failures)
+    print(f"failures={failures}")
     return 1 if failures else 0
 
 
