@@ -11,7 +11,7 @@ from engine import Engine, HEADER, UPMIX_METERS, meter, cov, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
-VALID_TYPES = frozenset((1, *contract.BED_TYPES))
+OBJECT_TYPES = frozenset((1, *contract.INPUT_BED_TYPES))
 
 
 def spatial(raw):
@@ -194,7 +194,7 @@ class SoundscapeEngine(Engine):
         mode = None
         unpack_row = ROW.unpack_from
         isfinite = math.isfinite
-        valid_types = VALID_TYPES
+        valid_types = OBJECT_TYPES
         for i in range(count):
             at = 32 + i * STRIDE
             slot, ident, typ, flags, gen, x, y, z, valid, gain, applied = unpack_row(

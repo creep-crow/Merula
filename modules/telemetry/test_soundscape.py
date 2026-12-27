@@ -4,7 +4,7 @@ import struct
 import unittest
 from unittest import mock
 from engine import HEADER, contract
-from soundscape import SoundscapeEngine, ROW
+from soundscape import SoundscapeEngine, ROW, STRIDE
 from transport import Reassembler, fragments
 from test_engine import block
 
@@ -27,6 +27,34 @@ class Tests(unittest.TestCase):
     def feed(self, seq=0, **kwargs):
         self.e.ingest(block(seq, epoch=kwargs.get("epoch", 1)))
         self.e.ingest_objects(objects(seq, **kwargs))
+
+    def test_extended_nspo_bed_survives_stereo_output_and_contract(self):
+        engine = SoundscapeEngine(output_layout="2.0")
+        # One moving source, 17 Windows positions, two stereo aliases, and
+        # the PCM front-of-centre pair and three upper centre positions.
+        types = [1 << bit for bit in range(20)] + list(range(0x4D500001, 0x4D500006))
+        raw = bytearray(objects(count=len(types)))
+        for slot, kind in enumerate(types):
+            struct.pack_into("<I", raw, HEADER.size + slot * STRIDE + 8, kind)
+        self.assertTrue(engine.ingest_objects(raw))
+        self.assertTrue(
+            engine.ingest(
+                HEADER.pack(b"NSPT", 1, 2, 480, 48000, 1, 0) + bytes(2 * 480 * 4)
+            )
+        )
+        engine.flush(True)
+        taps = contract.validate(engine.latest)["taps"]
+        self.assertEqual(taps["decoded-input"]["quality"], "live")
+        rows = taps["decoded-input"]["objects"]
+        self.assertEqual([row["staticType"] for row in rows], [None, *types[1:]])
+        self.assertTrue(all(row["meter"]["samplePeak"] == 0.25 for row in rows))
+        self.assertEqual(
+            [c["channelId"] for c in taps["render-ready"]["channels"]], ["FL", "FR"]
+        )
+        for unknown in [3, 1 << 20, 0x4D500006]:
+            packet = bytearray(objects(seq=1, gen=2))
+            struct.pack_into("<I", packet, HEADER.size + 8, unknown)
+            self.assertFalse(engine.ingest_objects(packet))
 
     def test_measured_positions_meter_gain_and_capability(self):
         self.feed()

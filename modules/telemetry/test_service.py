@@ -27,6 +27,99 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class SignalPathTests(unittest.TestCase):
+    def test_stereo_signal_path_http_uses_active_backend_and_metrics(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            TelemetryService(output_layout="2.0", observed_dir=directory) as svc,
+        ):
+            root = Path(directory)
+            route_file = root / "telemetry-routing.json"
+            metrics = dict(
+                mode=1,
+                direct=15,
+                overflow=4,
+                beds=16,
+                fading=1,
+                age_us=1200,
+                ild_db=-2.25,
+                ic=0.75,
+            )
+            route = dict(
+                rendererLayout="7.1.4",
+                deviceLayout="2.0",
+                adapter="Binaural",
+                binauralMetrics=metrics,
+                outputBackend="wasapi",
+            )
+            url = svc.info["url"] + "/v1/routes/native-route/"
+            with urlopen(url + "layout", timeout=2) as reply:
+                layout = contract.validate(json.load(reply))
+                self.assertEqual(
+                    [c["channelId"] for c in layout["channels"]], ["FL", "FR"]
+                )
+
+            def status():
+                route_file.write_text(json.dumps(route))
+                with urlopen(url + "signal-path", timeout=2) as reply:
+                    return json.load(reply)
+
+            first = status()
+            self.assertEqual(first["outputBackend"], "wasapi")
+            self.assertIsNone(first["output"]["stats"])
+            (root / "wasapi-output.json").write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="wasapi",
+                        stats=dict(writtenFrames=480),
+                        loudness=dict(hardwareAttenuationDb=-4),
+                    )
+                )
+            )
+            self.assertEqual(status()["output"]["stats"]["writtenFrames"], 480)
+            # The WASAPI report is still fresh after the backend changes.
+            route["outputBackend"] = "asio"
+            asio = status()
+            for key, value in route.items():
+                self.assertEqual(asio[key], value)
+            self.assertIsNone(asio["output"]["stats"])
+            self.assertIsNone(asio["output"]["loudness"])
+            route["outputBackend"] = None
+            self.assertIsNone(status()["outputBackend"])
+            route["adapter"] = "LSAC"
+            del route["outputBackend"]
+            legacy = status()
+            self.assertEqual(legacy["outputBackend"], "wasapi")
+            self.assertIsNone(legacy["binauralMetrics"])
+
+    def test_missing_invalid_and_stale_metrics_are_not_reported_as_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "telemetry-routing.json"
+            for metrics in (None, [], False):
+                path.write_text(
+                    json.dumps(
+                        dict(
+                            adapter="Binaural",
+                            deviceLayout="2.0",
+                            binauralMetrics=metrics,
+                        )
+                    )
+                )
+                status = signal_path(root)
+                self.assertIsNone(status["binauralMetrics"])
+                self.assertIsNone(status["outputBackend"])
+            path.write_text(
+                '{"adapter":"Binaural","binauralMetrics":{"mode":0,"direct":0,'
+                '"ild_db":1e400,"ic":NaN}}'
+            )
+            clean = json.loads(telemetry_service.encode(signal_path(root)))
+            self.assertEqual(
+                clean["binauralMetrics"], dict(mode=0, direct=0, ild_db=None, ic=None)
+            )
+            os.utime(path, (1, 1))
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": directory}):
+                self.assertIsNone(signal_path(root))
+
     def test_live_route_and_tap_loss_diagnostics_survive_control_plane(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -639,13 +732,23 @@ class ServiceTests(unittest.TestCase):
         secret = b"S" * 32
         encoded_messages = []
         real_encode = telemetry_service.encode
+        # Hold freshness constant across the HTTP requests even when the CI
+        # worker is descheduled longer than the live window. Exercise expiry
+        # explicitly after checking byte reuse.
+        now = 0.0
+        engine = telemetry_service.SoundscapeEngine(clock=lambda: now)
 
         def spy_encode(value):
             if isinstance(value, dict):
                 encoded_messages.append(value.get("messageType"))
             return real_encode(value)
 
-        with mock.patch.object(telemetry_service, "encode", side_effect=spy_encode):
+        with (
+            mock.patch.object(telemetry_service, "encode", side_effect=spy_encode),
+            mock.patch.object(
+                telemetry_service, "SoundscapeEngine", return_value=engine
+            ),
+        ):
             worker = threading.Thread(
                 target=telemetry_service.run,
                 args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
@@ -661,6 +764,17 @@ class ServiceTests(unittest.TestCase):
                 udp.sendto(secret + block(seq=0), info["udp"])
                 for part in fragments(objects(count=140), 1):
                     udp.sendto(secret + part, info["udp"])
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    parent.send("status")
+                    self.assertTrue(parent.poll(2))
+                    counts = parent.recv()
+                    if counts["receivedBlocks"] == counts["objectBlocks"] == 1:
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("Did not receive both tap blocks")
+                now = 0.11
                 deadline = time.monotonic() + 2.0
                 snapshot = None
                 while time.monotonic() < deadline:
@@ -704,8 +818,14 @@ class ServiceTests(unittest.TestCase):
                     second_bytes = second.read()
                     self.assertEqual(second.headers.get("Cache-Control"), "no-store")
                 self.assertEqual(first_bytes, second_bytes)
-                contract.validate(json.loads(first_bytes))
+                decoded = contract.validate(json.loads(first_bytes))
+                self.assertEqual(len(decoded["taps"]["decoded-input"]["objects"]), 140)
                 self.assertEqual(encoded_messages.count("snapshot"), 0)
+                now = 0.251
+                with self.assertRaises(HTTPError) as stale:
+                    urlopen(snap_url, timeout=2)
+                with stale.exception as error:
+                    self.assertEqual(error.code, 404)
             finally:
                 udp.close()
                 try:
