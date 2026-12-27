@@ -9,6 +9,16 @@ from urllib.parse import unquote, urlsplit
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 REPLAY = ROOT / "build/wwise-visualization-replay"
+NOTICE_ALLOWLIST = frozenset(
+    {
+        "COPYING",
+        "LICENSE",
+        "NOTICE",
+        "LICENSING.md",
+        "THIRD_PARTY_NOTICES.md",
+        "MODIFICATIONS.md",
+    }
+)
 
 
 class PreviewServer(ThreadingHTTPServer):
@@ -18,6 +28,32 @@ class PreviewServer(ThreadingHTTPServer):
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def _serve_notice(self, *, send_body: bool) -> bool:
+        raw_path = urlsplit(self.path).path
+        if not raw_path.startswith("/notices/"):
+            return False
+        name = raw_path.removeprefix("/notices/")
+        if name not in NOTICE_ALLOWLIST:
+            self.send_error(404, "Notice not found")
+            return True
+        target = (ROOT / name).resolve()
+        if not target.is_relative_to(ROOT.resolve()) or not target.is_file():
+            self.send_error(404, "Notice not found")
+            return True
+        body = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+        return True
+
+    def do_HEAD(self):
+        if self._serve_notice(send_body=False):
+            return
+        super().do_HEAD()
+
     def do_GET(self):
         if urlsplit(self.path).path == "/ui-language.js":
             body = b'document.documentElement.lang="en";'
@@ -26,6 +62,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if self._serve_notice(send_body=True):
             return
         super().do_GET()
 
