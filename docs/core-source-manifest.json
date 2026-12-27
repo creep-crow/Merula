@@ -5679,7 +5679,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "9a106ae1aedb4e66b97419d946e99f14e6cb67bc852776c9d8155c5e602e0310"
+      "sha256": "01b4a9402c7a2252cb249283d176935a4b6171b4779ec72c418cc6554cfc9c94"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
@@ -5691,7 +5691,7 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "0454b176918b8c43371e788ecd0c8c1546b56d51cdc38a0f21dd2a5f45e38b85"
+      "sha256": "258ab1dc95173e295501e5eec4205e1206c134b0a0142ee7b9870b765f145658"
     },
     {
       "path": "modules/zig-scheduler/control.zig",
@@ -5734,7 +5734,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "c942ba2770775030c2474d1a56f7ddb1df2cf05d40b0990571871ddda6925249"
+      "sha256": "b9b77348e063eaa901872e5a5f753f5a534fa1e206042864d5f7fe020e7408df"
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
@@ -5860,13 +5860,13 @@
       "path": "modules/zig-scheduler/pcm_capture.zig",
       "sourcePath": "modules/zig-scheduler/pcm_capture.zig",
       "sourceSha256": "bd823a6e086d183df28c3e283233649b2e6f1df94d8a20af581a1b7d6d98c65d",
-      "sha256": "879bb85392b63ca855a7045d0e5cc9291cae72591aa4d5fff23e99f157e3171a"
+      "sha256": "548a598ec8f639cac11dfdd27ad8d43044360a1372b048885fb9aeee18d2add6"
     },
     {
       "path": "modules/zig-scheduler/pcm_capture_tests.zig",
       "sourcePath": "modules/zig-scheduler/pcm_capture_tests.zig",
       "sourceSha256": "018dce72cc75d505738a3bb18e9f521cfdbed727e19e3a56e77ffb0483897dc2",
-      "sha256": "093e5c83303f06d847ed66138b97c68ccccc7901d0672bf0c4ea2080ba431ed7",
+      "sha256": "770e6a0f812b5b40d576f28bd3a8f34798df04ee8bb5f2de3cff294bc269ea0c",
       "adaptations": [
         "Point isolated PCM test at the current product bridge output"
       ]
@@ -5875,7 +5875,7 @@
       "path": "modules/zig-scheduler/pcm_window_identity.zig",
       "sourcePath": "modules/zig-scheduler/pcm_window_identity.zig",
       "sourceSha256": "2883c8f9bff6bd6a0bf6c2846b94579af9ca19dee947fe1f01f1cf1b660bd679",
-      "sha256": "8563b034406eda4e97ad4ad8d80c14312aa7104f9b99c79cf53d0129bb25e11a"
+      "sha256": "bd54ade0baea09e10a84fbdca5c1a84a5a809a9022dcd6683fb1f07a741c8834"
     },
     {
       "path": "modules/zig-scheduler/playback.example.json",
@@ -5975,7 +5975,7 @@
       "path": "modules/zig-scheduler/wasapi_control.zig",
       "sourcePath": "modules/zig-scheduler/wasapi_control.zig",
       "sourceSha256": "dd657524fda4498a0916c14eacf8a9b79e86398ddb21df31ef93854282ecb659",
-      "sha256": "b7c284dc96c708d8a860065001e46613bf53859d06a2f1486dd8e8ca603ef9f0"
+      "sha256": "a76f73da71227f2da99dbeb1c8465ced05c65cdd2e47feef675384a022236ee2"
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",

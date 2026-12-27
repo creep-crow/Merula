@@ -83,6 +83,9 @@ pub const Session = struct {
         }
         return self.errorFn(self.handle) < 0;
     }
+    pub fn hardwareAttenuation(self: *const Session) ?f64 {
+        return if (self.volume) |volume| volume.attenuation else null;
+    }
     pub fn stateName(self: *Session) []const u8 {
         if (self.failed()) return "faulted";
         if (self.recovering()) return "recovering";
@@ -99,7 +102,7 @@ pub const Session = struct {
             .referenceSplDb = volume.reference,
             .estimatedSplDb = if (volume.attenuation) |db| volume.reference + db else null,
         } else null;
-        try u.writeJson(path, .{ .outputBackend = "wasapi", .endpointId = endpoint, .mode = self.mode, .outputLayout = "2.0", .sourceStream = source, .state = self.stateName(), .stats = stats.value, .loudness = loudness });
+        try u.writeJsonNoSync(path, .{ .outputBackend = "wasapi", .endpointId = endpoint, .mode = self.mode, .outputLayout = "2.0", .sourceStream = source, .state = self.stateName(), .stats = stats.value, .loudness = loudness });
     }
     /// Caller must finish every bound Rust producer before draining or closing.
     pub fn drain(self: *Session) !void {
