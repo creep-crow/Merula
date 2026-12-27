@@ -59,7 +59,7 @@ def check_headphone_errors(request, headers, revision, saved_path):
     }
     original = saved_path.read_bytes()
 
-    def reject(changes, error, field, *, solo=None):
+    def reject(changes, error, field, *, solo=None, expect_expected=True):
         payload = {"revision": revision, "config": {**headphones, **changes}}
         if solo is not None:
             payload["solo"] = solo
@@ -72,7 +72,11 @@ def check_headphone_errors(request, headers, revision, saved_path):
             status, body, _ = request(method, endpoint, json.dumps(payload), headers)
             detail = json.loads(body)
             assert status == 400 and detail["error"] == error, (changes, status, detail)
-            assert detail["field"] == field and detail["expected"], (changes, detail)
+            assert detail["field"] == field, (changes, detail)
+            if expect_expected:
+                assert detail["expected"], (changes, detail)
+            else:
+                assert detail["expected"] is None, (changes, detail)
             assert saved_path.read_bytes() == original
 
     for field, value in (
@@ -104,22 +108,36 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "ExternalTrackerUnavailable",
         "binaural.headTracking.enabled",
     )
-    reject({"lsac": lsac}, "BinauralConflictsWithLsac", "lsac.enabled")
+    reject(
+        {"lsac": lsac},
+        "BinauralConflictsWithLsac",
+        "lsac.enabled",
+        expect_expected=False,
+    )
     reject(
         {"notebookFilterFile": "C:/studio/old.nbf"},
         "BinauralConflictsWithLsac",
         "notebookFilterFile",
+        expect_expected=False,
     )
     reject(
-        {"notebookVirtualBass": {}}, "BinauralConflictsWithLsac", "notebookVirtualBass"
+        {"notebookVirtualBass": {}},
+        "BinauralConflictsWithLsac",
+        "notebookVirtualBass",
+        expect_expected=False,
     )
-    for field, value in (
-        ("sampleRate", 44100),
-        ("outputBackend", "aoip"),
-        ("outputLayout", "5.1.4"),
-        ("channelOrder", "dvs-speakers"),
+    for field, value, expect_expected in (
+        ("sampleRate", 44100, True),
+        ("outputBackend", "aoip", False),
+        ("outputLayout", "5.1.4", False),
+        ("channelOrder", "dvs-speakers", False),
     ):
-        reject({field: value}, "BinauralRequiresStereo48000", field)
+        reject(
+            {field: value},
+            "BinauralRequiresStereo48000",
+            field,
+            expect_expected=expect_expected,
+        )
     for field, path in (
         ("sofaFile", r"\\server\profiles\a.sofa"),
         ("sofaFile", "D:/studio/wrong.wav"),
@@ -148,7 +166,12 @@ def check_headphone_errors(request, headers, revision, saved_path):
             f"lsac.{key}.0",
         )
     reject({}, "InvalidCalibrationChannelCount", "solo.0", solo=[True])
-    reject({"renderer": "roar"}, "WasapiRequiresLsac48000", "renderer")
+    reject(
+        {"renderer": "roar"},
+        "WasapiRequiresLsac48000",
+        "renderer",
+        expect_expected=False,
+    )
     reject(
         {"renderer": "roar", "lsac": lsac, "sampleRate": 96000},
         "WasapiRequiresLsac48000",
@@ -162,16 +185,19 @@ def check_headphone_errors(request, headers, revision, saved_path):
         },
         "LoudnessRequiresWasapi",
         "outputProcessing.loudness",
+        expect_expected=False,
     )
     reject(
         {"outputProcessing": {"loudness": {**loudness, "referenceSplDb": 81}}},
         "InvalidLoudnessProfile",
         "outputProcessing.loudness",
+        expect_expected=False,
     )
     reject(
         {"outputProcessing": {"eq": {"channelBands": {"Ls": []}}}},
         "BinauralRequiresStereoDsp",
         "outputProcessing.eq.channelBands.Ls",
+        expect_expected=False,
     )
     reject(
         {"outputProcessing": {"convolution": {"globalFile": "relative.wav"}}},
@@ -191,6 +217,7 @@ def check_headphone_errors(request, headers, revision, saved_path):
         },
         "BinauralRequiresStereoDsp",
         "outputProcessing.convolution.channelFiles.C",
+        expect_expected=False,
     )
 
 
