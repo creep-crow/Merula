@@ -6,6 +6,7 @@ const backend = @import("backend.zig");
 const n = @import("native.zig");
 const endpoint_retirement = @import("endpoint_retirement.zig");
 const endpoint_presence = @import("endpoint_presence.zig");
+const fault_mod = @import("fault.zig");
 const a = u.a;
 const c = u.c;
 // Anonymous .{} is an empty tuple and encodes as [], not the HTTP API's {}.
@@ -367,7 +368,31 @@ pub fn runObserved(args: []const []const u8, root: []const u8, home: []const u8,
         break :blk exitCodeForError(err);
     };
     const checked = std.time.timestamp();
-    const value = .{ .code = code, .checkedAt = checked, .action = args[1], .scheduler = "zig", .@"error" = failure };
+    var fault_arena = std.heap.ArenaAllocator.init(a);
+    defer fault_arena.deinit();
+    const structured_fault: ?fault_mod.Fault = if (code == 20) blk: {
+        const last_error_path = try u.join(&.{ home, "last-error.json" });
+        defer a.free(last_error_path);
+        if (failure) |err_name| {
+            break :blk try fault_mod.classifyError(err_name, "last-error", last_error_path, checked).clone(fault_arena.allocator());
+        }
+        var output_dir: ?[]const u8 = null;
+        var session_parsed: ?std.json.Parsed(u.Value) = null;
+        defer if (session_parsed) |*parsed| parsed.deinit();
+        const session_path = try u.join(&.{ home, "session.json" });
+        defer a.free(session_path);
+        if (u.exists(session_path)) {
+            session_parsed = u.load(session_path) catch null;
+            if (session_parsed) |parsed| {
+                output_dir = u.string(u.field(parsed.value, "outputDirectory")) catch null;
+            }
+        }
+        if (fault_mod.readSessionFault(fault_arena.allocator(), home, output_dir) catch null) |found| {
+            break :blk found;
+        }
+        break :blk try fault_mod.classifyError("SessionFaulted", "last-error", last_error_path, checked).clone(fault_arena.allocator());
+    } else null;
+    const value = .{ .code = code, .checkedAt = checked, .action = args[1], .scheduler = "zig", .@"error" = failure, .fault = structured_fault };
     if (shouldWriteMarkers(args[1], read_only_http)) {
         const marker = try u.join(&.{ home, "hook-status.json" });
         defer a.free(marker);
@@ -379,7 +404,10 @@ pub fn runObserved(args: []const []const u8, root: []const u8, home: []const u8,
         }
         const ident = u.option(args, "--request-id") orelse "manual";
         if (std.mem.indexOfAny(u8, ident, "\r\n") != null) return error.InvalidRequestId;
-        const text = try u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\n", .{ code, checked, ident });
+        const text = if (structured_fault) |info|
+            try u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\nFaultCategory={s}\nFaultCode={s}\n", .{ code, checked, ident, info.category, info.code })
+        else
+            try u.fmt("[NSP]\nCode={d}\nCheckedAt={d}\nRequestId={s}\n", .{ code, checked, ident });
         defer a.free(text);
         const disk = try u.join(&.{ home, "hook-status.ini" });
         defer a.free(disk);

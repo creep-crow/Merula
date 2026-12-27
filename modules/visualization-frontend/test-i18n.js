@@ -318,6 +318,8 @@ const dynamicKeyPrefixes = [
   'app.replay.status.',
   'channels.',
   'config.err.',
+  'config.fault.category.',
+  'config.fault.reason.',
 ];
 const strayCjk = [];
 let keyRefs = 0;

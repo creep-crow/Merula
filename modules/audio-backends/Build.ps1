@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $out = if ([IO.Path]::IsPathRooted($TargetDirectory)) { $TargetDirectory } else { Join-Path $root $TargetDirectory }
 $llvm = & "$root/tools/Resolve-LlvmBin.ps1" -Root $root -LlvmBin $LlvmBin -Tool 'clang++.exe'
+$warningFlags = & "$root/tools/Get-NativeWarningFlags.ps1"
 
 & "$root/tools/spatial-renderer/Build.ps1" -TargetDirectory (Join-Path $out 'lira') -LlvmBin $llvm
 if ($LASTEXITCODE) { throw 'LIRA build failed' }
@@ -18,7 +19,7 @@ $versionHeader = Join-Path $asioOut 'nsp-build-version.h'
 # Same production sources as NSP.AsioDevice plus NSP.AsioOutput in CMakeLists.txt.
 $sources = @('asio_output_c.cpp', 'asio_backend.cpp', 'asio_format.cpp', 'diagnostics.cpp', 'sinc_resampler.cpp') |
     ForEach-Object { Join-Path $PSScriptRoot "src/$_" }
-& "$llvm/clang++.exe" -std=c++20 -O2 -DUNICODE -D_UNICODE -DNOMINMAX -DNSP_ASIO_BUILD -include $versionHeader -shared "-I$PSScriptRoot/src" "-I$PSScriptRoot/third_party/asio/common" @sources -lole32 -ladvapi32 -luser32 -luuid -lavrt -lwinmm -o "$asioOut/NSP.AsioOutput.dll"
+& "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -DNSP_ASIO_BUILD -include $versionHeader -shared "-I$PSScriptRoot/src" -isystem "$PSScriptRoot/third_party/asio/common" @sources -lole32 -ladvapi32 -luser32 -luuid -lavrt -lwinmm -o "$asioOut/NSP.AsioOutput.dll"
 if ($LASTEXITCODE) { throw 'ASIO build failed' }
 foreach ($runtime in @('libc++.dll', 'libunwind.dll')) {
     Copy-Item -LiteralPath (Join-Path $llvm $runtime) -Destination $asioOut -Force

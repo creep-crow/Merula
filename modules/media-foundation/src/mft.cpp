@@ -12,10 +12,10 @@ HRESULT STDMETHODCALLTYPE GetStreamCount(
         DWORD *inputs,
         DWORD *outputs)override{if(!inputs||!outputs)return E_POINTER;*inputs=*outputs=1;return S_OK;}
 HRESULT STDMETHODCALLTYPE GetStreamIDs(
-        DWORD input_size,
-        DWORD *inputs,
-        DWORD output_size,
-        DWORD *outputs)override{return E_NOTIMPL;}
+        DWORD,
+        DWORD *,
+        DWORD,
+        DWORD *)override{return E_NOTIMPL;}
 HRESULT STDMETHODCALLTYPE GetInputStreamInfo(
         DWORD id,
         MFT_INPUT_STREAM_INFO *info)override{if(HRESULT hr=access();FAILED(hr))return hr;if(id)return MF_E_INVALIDSTREAMNUMBER;if(!info)return E_POINTER;*info={};info->dwFlags=MFT_INPUT_STREAM_WHOLE_SAMPLES;return S_OK;}
@@ -31,10 +31,10 @@ HRESULT STDMETHODCALLTYPE GetOutputStreamAttributes(
         DWORD id,
         IMFAttributes **attributes)override{if(HRESULT hr=access();FAILED(hr))return hr;if(id)return MF_E_INVALIDSTREAMNUMBER;if(!attributes)return E_POINTER;*attributes=nullptr;return E_NOTIMPL;}
 HRESULT STDMETHODCALLTYPE DeleteInputStream(
-        DWORD id)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
+        DWORD)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
 HRESULT STDMETHODCALLTYPE AddInputStreams(
-        DWORD streams,
-        DWORD *ids)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
+        DWORD,
+        DWORD *)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
 HRESULT STDMETHODCALLTYPE GetInputAvailableType(
         DWORD id,
         DWORD index,
@@ -63,11 +63,11 @@ HRESULT STDMETHODCALLTYPE GetInputStatus(
 HRESULT STDMETHODCALLTYPE GetOutputStatus(
         DWORD *flags)override{if(HRESULT hr=access();FAILED(hr))return hr;if(!flags)return E_POINTER;std::lock_guard lock(mutex);*flags=(async?async->haveOutput:decoder.ready())?MFT_OUTPUT_STATUS_SAMPLE_READY:0;return S_OK;}
 HRESULT STDMETHODCALLTYPE SetOutputBounds(
-        LONGLONG lower,
-        LONGLONG upper)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
+        LONGLONG,
+        LONGLONG)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
 HRESULT STDMETHODCALLTYPE ProcessEvent(
-        DWORD id,
-        IMFMediaEvent *event)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
+        DWORD,
+        IMFMediaEvent *)override{if(HRESULT hr=access();FAILED(hr))return hr;return E_NOTIMPL;}
 HRESULT STDMETHODCALLTYPE ProcessMessage(
         MFT_MESSAGE_TYPE message,
         ULONG_PTR param)override{if(HRESULT hr=access();FAILED(hr))return hr;return handleMessage(message,param);}

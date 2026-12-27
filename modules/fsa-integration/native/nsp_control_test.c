@@ -144,6 +144,14 @@ static void test_parse_and_mapping(void) {
     const char *nested="{\"session\":{\"sessionState\":\"running\",\"checkedAt\":1000,\"hookVerified\":true,\"observedCode\":0},\"checkedAt\":1000,\"sessionState\":\"stopped\",\"hookVerified\":true,\"observedCode\":10}";
     assert(nsp_map_status_response(nested,strlen(nested),1000)==NSP_STOPPED);
 
+    /* Fault category extraction from structured fault payload. */
+    char fault_cat[64]={0};
+    const char *with_fault="{\"checkedAt\":1000,\"sessionState\":\"faulted\",\"fault\":{\"code\":\"HookActivationFailed\",\"category\":\"hook_activation\"}}";
+    assert(nsp_extract_fault_category(with_fault,fault_cat,sizeof(fault_cat)));
+    assert(!strcmp(fault_cat,"hook_activation"));
+    assert(!nsp_extract_fault_category(run_ok,fault_cat,sizeof(fault_cat)));
+    assert(fault_cat[0]==0);
+
     assert(nsp_blocks_rules(NSP_RUNNING));
     assert(nsp_blocks_rules(NSP_BUSY));
     assert(nsp_blocks_rules(NSP_UNKNOWN));
@@ -188,6 +196,11 @@ static void test_parse_and_mapping(void) {
     assert(!nsp_parse_hook_status_ini("[NSP]\nCode=999\nCheckedAt=123\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
     assert(!nsp_parse_hook_status_ini("[NSP]\nCode=10\nCheckedAt=bad\nRequestId=abc\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
     assert(!nsp_parse_hook_status_ini("[NSP]\nCode=10\nCheckedAt=123\n",&ini_code,&ini_checked,ini_req,sizeof(ini_req)));
+    char ini_fault_cat[64]={0};
+    assert(nsp_parse_hook_status_ini_fault_category("[NSP]\r\nCode=20\r\nFaultCategory=hook_activation\r\n",ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!strcmp(ini_fault_cat,"hook_activation"));
+    assert(!nsp_parse_hook_status_ini_fault_category("[OTHER]\nFaultCategory=aoip_output\n",ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!nsp_parse_hook_status_ini_fault_category("[NSP]\nCode=20\n",ini_fault_cat,sizeof(ini_fault_cat)));
 }
 
 static void test_dispatch_boundary(void) {

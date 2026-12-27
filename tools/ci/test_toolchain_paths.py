@@ -316,13 +316,25 @@ class AsioHarnessTests(unittest.TestCase):
             shared=True,
             include_tests=True,
         )
+        self.assertEqual(
+            self.asio_harness.NATIVE_WARNING_FLAGS,
+            ("-Wall", "-Wextra", "-Werror"),
+        )
         self.assertEqual(cmd[0], str(Path("/llvm/clang++.exe")))
         self.assertIn("-std=c++20", cmd)
+        for flag in self.asio_harness.NATIVE_WARNING_FLAGS:
+            self.assertIn(flag, cmd)
         self.assertIn("-DSPATIAL_AUDIO_ASIO_TESTING", cmd)
         self.assertIn('-DSPATIALASIO_VERSION="unit-test"', cmd)
         self.assertIn("-DNSP_ASIO_BUILD", cmd)
         self.assertIn("-shared", cmd)
         self.assertIn("-Imodules/audio-backends/tests", cmd)
+        isystem_idx = cmd.index("-isystem")
+        self.assertEqual(
+            cmd[isystem_idx + 1],
+            "modules/audio-backends/third_party/asio/common",
+        )
+        self.assertNotIn("-Imodules/audio-backends/third_party/asio/common", cmd)
         self.assertIn("modules/audio-backends/src/asio_output_c.cpp", cmd)
         self.assertIn("modules/audio-backends/src/asio_backend.cpp", cmd)
         self.assertEqual(cmd[-2:], ["-o", str(Path("/out/test.dll"))])

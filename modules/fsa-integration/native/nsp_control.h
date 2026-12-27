@@ -65,6 +65,13 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     out[n]=0;
     return 1;
 }
+static int nsp_extract_fault_category(const char *json,char *out,size_t out_cap) {
+    if(!out || out_cap<2)return 0;
+    out[0]=0;
+    const char *fault_obj=nsp_json_find_value(json,"fault");
+    if(!fault_obj || *fault_obj!='{')return 0;
+    return nsp_json_find_string(fault_obj,"category",out,out_cap);
+}
 static int nsp_json_find_u64(const char *json,const char *key,uint64_t *out) {
     if(!out)return 0;
     const char *p=nsp_json_find_value(json,key);
@@ -381,6 +388,44 @@ static int nsp_parse_hook_status_ini(const char *text,int *code_out,uint64_t *ch
     }
     return have_code && have_checked && have_req;
 }
+static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
+    if(!out || cap<2)return 0;
+    out[0]=0;
+    if(!text)return 0;
+    int in_nsp=0;
+    const char *p=text;
+    if((unsigned char)p[0]==0xEF && (unsigned char)p[1]==0xBB && (unsigned char)p[2]==0xBF)p+=3;
+    while(*p){
+        const char *line_end=p;
+        while(*line_end && *line_end!='\r' && *line_end!='\n')line_end++;
+        const char *s=p;
+        const char *e=line_end;
+        while(s<e && (*s==' ' || *s=='\t'))s++;
+        while(e>s && (e[-1]==' ' || e[-1]=='\t'))e--;
+        if(s<e && *s=='[' && e[-1]==']'){
+            in_nsp=nsp_ascii_ieql(s+1,(size_t)((e-1)-(s+1)),"NSP");
+        } else if(in_nsp && s<e && *s!=';' && *s!='#'){
+            const char *eq=(const char *)memchr(s,'=',(size_t)(e-s));
+            if(eq && eq>s){
+                const char *k_end=eq;
+                while(k_end>s && (k_end[-1]==' ' || k_end[-1]=='\t'))k_end--;
+                const char *v=eq+1;
+                while(v<e && (*v==' ' || *v=='\t'))v++;
+                size_t klen=(size_t)(k_end-s);
+                size_t vlen=(size_t)(e-v);
+                if(nsp_ascii_ieql(s,klen,"FaultCategory")){
+                    if(vlen==0 || vlen>=cap)return 0;
+                    memcpy(out,v,vlen);
+                    out[vlen]=0;
+                    return 1;
+                }
+            }
+        }
+        p=line_end;
+        while(*p=='\r' || *p=='\n')p++;
+    }
+    return 0;
+}
 static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
     if(has_pending)return NSP_UNKNOWN;
     if(!locked && !marker_exists)return NSP_STOPPED;
@@ -397,6 +442,34 @@ static LONG nsp_ui_locked;
 static LONG nsp_next_mode=-1;
 static HANDLE nsp_emergency_process;
 static HANDLE nsp_pending_control;
+static SRWLOCK nsp_fault_lock=SRWLOCK_INIT;
+static wchar_t nsp_fault_category[64];
+static void nsp_clear_fault_category(void) {
+    AcquireSRWLockExclusive(&nsp_fault_lock);
+    nsp_fault_category[0]=0;
+    ReleaseSRWLockExclusive(&nsp_fault_lock);
+}
+static void nsp_set_fault_category_w(const wchar_t *category) {
+    AcquireSRWLockExclusive(&nsp_fault_lock);
+    if(!category || !category[0]){nsp_fault_category[0]=0;}
+    else {wcsncpy(nsp_fault_category,category,63);nsp_fault_category[63]=0;}
+    ReleaseSRWLockExclusive(&nsp_fault_lock);
+}
+static void nsp_record_fault_category_ascii(const char *category) {
+    wchar_t wide[64];
+    size_t i=0;
+    if(!category || !category[0]){nsp_clear_fault_category();return;}
+    for(;category[i] && i<63;i++)wide[i]=(wchar_t)(unsigned char)category[i];
+    wide[i]=0;
+    nsp_set_fault_category_w(wide);
+}
+static void nsp_get_fault_category(wchar_t *out,size_t cap) {
+    if(!out || !cap)return;
+    AcquireSRWLockShared(&nsp_fault_lock);
+    wcsncpy(out,nsp_fault_category,cap-1);
+    out[cap-1]=0;
+    ReleaseSRWLockShared(&nsp_fault_lock);
+}
 static void nsp_queue_request(LONG request) {
     LONG previous=InterlockedCompareExchange(&nsp_requested,0,0);
     while(previous<request){
@@ -687,6 +760,12 @@ static int nsp_status_http(void) {
                             ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
                             uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
                             result=nsp_map_status_response(body,body_len,seconds);
+                            if(result==NSP_UNKNOWN){
+                                char cat[64];
+                                if(nsp_extract_fault_category(body,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
+                            } else if(result==NSP_RUNNING || result==NSP_STOPPED){
+                                nsp_clear_fault_category();
+                            }
                         }
                     }
                     free(response);
@@ -749,6 +828,13 @@ static int nsp_control_process(const wchar_t *action) {
     FILETIME ft;GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
     uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
     if(seconds<checked || seconds-checked>5ULL || disk!=(int)code)return 20;
+    if(code==20){
+        char cat[64]={0};
+        if(nsp_parse_hook_status_ini_fault_category(marker_buf,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);
+        else nsp_clear_fault_category();
+    } else if(code==0 || code==10){
+        nsp_clear_fault_category();
+    }
     if(wcscmp(action,L"status")){wchar_t message[128];swprintf(message,128,L"Sonic Merula %ls result=%lu",action,code);log_line(message,code==20?E_FAIL:S_OK);}
     return (int)code;
 }

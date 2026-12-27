@@ -21,7 +21,7 @@
 
 namespace {
 void Expect(bool value, const char* text) { if (!value) throw std::runtime_error(text); }
-void LogStage(const char* prefix, const std::string& message) {
+inline void LogStage(const char* prefix, const std::string& message) {
     static const auto kStartTime = std::chrono::steady_clock::now();
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - kStartTime).count();
     std::ostringstream out;
@@ -45,7 +45,7 @@ bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout) {
     }
     return true;
 }
-void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::exception_ptr& ex) {
+inline void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::exception_ptr& ex) {
     if (exited.load(std::memory_order_acquire) && ex) std::rethrow_exception(ex);
 }
 long preferred=128, failCreate=0, failStop=0, driverSampleType=ASIOSTFloat32LSB;
@@ -55,7 +55,7 @@ std::uint64_t testClockNs=0;
 bool slowStart=false, earlyResetOnCreate=false;
 double earlyResetRate=96000;
 int opens=0, releases=0, disposes=0, stops=0;
-class FakeDriver : public IASIO {
+class FakeDriver final : public IASIO {
 public:
     ASIOCallbacks callbacks{};
     std::vector<ASIOBufferInfo> buffers;

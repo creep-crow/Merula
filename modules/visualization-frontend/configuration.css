@@ -29,6 +29,7 @@
   }
   .config-status { min-width: 0; justify-self: end; max-width: 100%; }
   .config-status > summary { justify-content: end; gap: 6px; min-height: max(38px, var(--ctl-h)); }
+  .config-status[data-fault="true"] > summary { color: var(--clip-text); }
   .config-status > summary::after { margin-left: 0; }
   #runtime { color: var(--ink-secondary); }
   .session-panel {
@@ -279,6 +280,85 @@
   }
   #rawConfig { resize: vertical; height: 20rem; margin-block: 12px; }
   .config-editor :is(.field-error, .conv-field-error, [data-tone="error"], [data-error="true"]) { color: var(--clip-text); }
+  .fault-recovery-banner[hidden] { display: none; }
+  .fault-recovery-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 16px;
+    flex-wrap: wrap;
+    margin: 12px 0 4px;
+    padding: 10px 14px;
+    border-radius: var(--radius-panel);
+    background: var(--clip-surface);
+    border: 1px solid color-mix(in srgb, var(--clip-border) 60%, transparent);
+    border-inline-start: 4px solid var(--clip-border);
+  }
+  .fault-recovery-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+  .fault-recovery-icon {
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    flex: none;
+    color: var(--clip-border);
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+  }
+  .fault-recovery-copy { min-width: 0; }
+  .fault-recovery-title {
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--ink-primary);
+  }
+  .fault-recovery-detail {
+    margin: 2px 0 0;
+    font-size: var(--text-micro);
+    line-height: 1.45;
+    color: var(--clip-text);
+    overflow-wrap: anywhere;
+  }
+  .fault-recovery-feedback {
+    margin: 6px 0 0;
+    font-size: var(--text-micro);
+    line-height: 1.4;
+    color: var(--ink-secondary);
+    overflow-wrap: anywhere;
+  }
+  .fault-recovery-feedback:empty { display: none; }
+  .fault-recovery-feedback[data-tone="error"] { color: var(--clip-text); }
+  .fault-recovery-feedback[data-tone="ok"] { color: var(--ink-live); }
+  .fault-recovery-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .btn-fault-recover {
+    background: var(--clip-border);
+    border-color: var(--clip-border);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .btn-fault-recover:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+  .btn-fault-log {
+    background: var(--bg-raised);
+    border-color: var(--border-control);
+    color: var(--ink-primary);
+  }
   .runtime-value[data-tone="online"], .session-revision[data-state="synced"],
   .inline-feedback[data-tone="live"], #result[data-error="false"] { color: var(--ink-live); }
   #runtime[data-tone="offline"], .field-warning, .runtime-value[data-tone="stale"],
