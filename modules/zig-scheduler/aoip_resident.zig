@@ -1,4 +1,5 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Adapted from BestGreed/NativeSpatialPipe (commits 3ff0250, 64bf268).
 //! FSA-owned audio host. Only control messages cross process boundaries.
 //! Renderer pools and Inferno live in this process across Hook sessions.
 const std = @import("std");
@@ -15,6 +16,99 @@ const Ready = struct {
 };
 const StatusV1 = *const fn (?*anyopaque, *[8]u64) callconv(.C) c_int;
 const StatusV2 = *const fn (?*anyopaque, [*]u64, usize, ?*usize) callconv(.C) c_int;
+const Levels = *const fn (?*anyopaque, *f32, *u64) callconv(.C) c_int;
+const FirstError = *const fn (?*anyopaque, [*]u64, usize) callconv(.C) c_int;
+const SlowFlows = *const fn (?*anyopaque, [*]u64, u32) callconv(.C) c_int;
+const LevelSnapshot = struct {
+    peak: f32,
+    clipped: u64,
+
+    fn read(query: ?Levels, service: ?*anyopaque) ?LevelSnapshot {
+        const get = query orelse return null;
+        var peak: f32 = 0;
+        var clipped: u64 = 0;
+        if (get(service, &peak, &clipped) != 0) return null;
+        if (!std.math.isFinite(peak)) return null;
+        return .{ .peak = peak, .clipped = clipped };
+    }
+};
+const FlowRecovery = struct {
+    events: u64,
+    skippedFrames: u64,
+    skippedFramesByFlow: [32]u64,
+
+    fn read(query: ?SlowFlows, service: ?*anyopaque) ?FlowRecovery {
+        const get = query orelse return null;
+        var v: [34]u64 = undefined;
+        if (get(service, &v, v.len) != 0) return null;
+        return .{ .events = v[0], .skippedFrames = v[1], .skippedFramesByFlow = v[2..34].* };
+    }
+};
+const PoolError = struct {
+    operation: []const u8,
+    reason: []const u8,
+    firstFrame: ?u64,
+    expectedNextFrame: u64,
+    frames: u64,
+    queuedBlocks: u64,
+    capacityBlocks: u64,
+    flowIndex: ?u64,
+    epoch: u64,
+    oldestFrame: ?u64,
+    minimumFlowCursor: ?u64,
+    flags: u64,
+    slowestFlowIndex: ?u64,
+    maximumFlowCursor: ?u64,
+    flowCount: u64,
+    faultCode: u64,
+
+    fn optional(value: u64) ?u64 {
+        return if (value == std.math.maxInt(u64)) null else value;
+    }
+
+    fn read(query: ?FirstError, service: ?*anyopaque) ?PoolError {
+        const get = query orelse return null;
+        var words: [16]u64 = undefined;
+        if (get(service, &words, words.len) != 0) return null;
+        const reasons = [_][]const u8{
+            "unknown",
+            "invalidConfig",
+            "closed",
+            "discontinuity",
+            "queueFull",
+            "invalidBlock",
+            "invalidFlow",
+            "tooManyFlows",
+            "sourceUnavailable",
+            "invalidPacket",
+            "nonFinite",
+            "stalePacket",
+        };
+        return .{
+            .operation = switch (words[0]) {
+                1 => "push",
+                2 => "prepare",
+                3 => "commit",
+                else => "unknown",
+            },
+            .reason = if (words[1] < reasons.len) reasons[@intCast(words[1])] else "unknown",
+            .firstFrame = optional(words[2]),
+            .expectedNextFrame = words[3],
+            .frames = words[4],
+            .queuedBlocks = words[5],
+            .capacityBlocks = words[6],
+            .flowIndex = optional(words[7]),
+            .epoch = words[8],
+            .oldestFrame = optional(words[9]),
+            .minimumFlowCursor = optional(words[10]),
+            .flags = words[11],
+            .slowestFlowIndex = optional(words[12]),
+            .maximumFlowCursor = optional(words[13]),
+            .flowCount = words[14],
+            .faultCode = words[15],
+        };
+    }
+};
 const StatusSnapshot = struct {
     fault: u64 = 0,
     sentPackets: u64 = 0,
@@ -65,10 +159,14 @@ const Health = struct {
     service: ?*anyopaque,
     status_v2: ?StatusV2 = null,
     status_v1: ?StatusV1 = null,
+    levels: ?Levels = null,
+    first_error: ?FirstError = null,
+    slow_flows: ?SlowFlows = null,
     path: []const u8,
     fn run(self: *Health) void {
         while (!self.stop.load(.acquire)) {
             if (readStatus(self.status_v2, self.status_v1, self.service)) |s| {
+                const measured = LevelSnapshot.read(self.levels, self.service);
                 u.writeJson(self.path, .{
                     .pid = c.GetCurrentProcessId(),
                     .fault = s.fault,
@@ -83,6 +181,10 @@ const Health = struct {
                     .mmcssRegistered = s.mmcssRegistered,
                     .mmcssReverted = s.mmcssReverted,
                     .clockMatching = s.clockMatching,
+                    .preS24Peak = if (measured) |m| @as(?f32, m.peak) else null,
+                    .clippedSamples = if (measured) |m| @as(?u64, m.clipped) else null,
+                    .firstPoolError = PoolError.read(self.first_error, self.service),
+                    .flowRecovery = FlowRecovery.read(self.slow_flows, self.service),
                 }) catch {};
             }
             c.Sleep(500);
@@ -120,34 +222,88 @@ fn configFingerprint(profile: @import("desktop_playback.zig").Config) ![]u8 {
     std.crypto.hash.sha2.Sha256.hash(canonical, &digest, .{});
     return u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&digest)});
 }
-fn readReady(home: []const u8) ?std.json.Parsed(Ready) {
-    const path = u.join(&.{ home, "aoip-resident", "ready.json" }) catch return null;
+fn openProcessForObservation(pid: u32) !?c.HANDLE {
+    const h = c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.SYNCHRONIZE, 0, pid);
+    if (h == null) {
+        if (c.GetLastError() == c.ERROR_INVALID_PARAMETER) return null;
+        return error.ProcessAccessDenied;
+    }
+    return h;
+}
+fn processCreationTime(h: c.HANDLE) !u64 {
+    var created: c.FILETIME = undefined;
+    var exited: c.FILETIME = undefined;
+    var kernel: c.FILETIME = undefined;
+    var user: c.FILETIME = undefined;
+    if (c.GetProcessTimes(h, &created, &exited, &kernel, &user) == 0) return error.ProcessIdentityFailed;
+    return (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+fn waitForProcessExit(pid: u32, created: u64, timeout_ms: u32) !bool {
+    const h = (try openProcessForObservation(pid)) orelse return true;
+    defer _ = c.CloseHandle(h);
+    // Compare creation time and wait on the same handle so PID reuse cannot
+    // make the caller wait on a different process.
+    if (try processCreationTime(h) != created) return true;
+    return switch (c.WaitForSingleObject(h, timeout_ms)) {
+        c.WAIT_OBJECT_0 => true,
+        c.WAIT_TIMEOUT => false,
+        else => error.ProcessWaitFailed,
+    };
+}
+fn remaining(deadline: u64) u32 {
+    return @intCast(deadline -| c.GetTickCount64());
+}
+fn acquireLock(dir: []const u8, name: []const u8, deadline: u64) !c.HANDLE {
+    const path = try u.join(&.{ dir, name });
     defer a.free(path);
-    const bytes = u.read(path) catch return null;
+    const wide = try u.wide(path);
+    defer a.free(wide);
+    while (true) {
+        const lock = c.CreateFileW(wide.ptr, c.GENERIC_READ | c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
+        if (lock != c.INVALID_HANDLE_VALUE) return lock;
+        if (c.GetLastError() != c.ERROR_SHARING_VIOLATION) return error.AoipResidentLockUnavailable;
+        const timeout = remaining(deadline);
+        if (timeout == 0) return error.AoipResidentBusy;
+        c.Sleep(@min(timeout, 50));
+    }
+}
+fn readReady(path: []const u8) !?std.json.Parsed(Ready) {
+    const bytes = u.read(path) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
     defer a.free(bytes);
-    return std.json.parseFromSlice(Ready, a, bytes, .{
+    const parsed = try std.json.parseFromSlice(Ready, a, bytes, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
-    }) catch null;
+    });
+    const r = parsed.value;
+    if (r.pid == 0 or r.created == 0 or r.owner == 0 or r.ownerCreated == 0) {
+        parsed.deinit();
+        return error.InvalidAoipResidentIdentity;
+    }
+    return parsed;
 }
-fn aliveWithFingerprint(home: []const u8, owner: u32, expected: ?[]const u8) bool {
-    const parsed = readReady(home) orelse return false;
+fn aliveWithFingerprint(home: []const u8, owner: u32, owner_created: u64, expected: ?[]const u8) bool {
+    const path = u.join(&.{ home, "aoip-resident", "ready.json" }) catch return false;
+    defer a.free(path);
+    const parsed = (readReady(path) catch return false) orelse return false;
     defer parsed.deinit();
     const r = parsed.value;
-    if (r.owner != owner) return false;
-    if ((u.processIdentity(owner) catch return false) != r.ownerCreated) return false;
+    if (r.owner != owner or r.ownerCreated != owner_created) return false;
+    if ((u.processIdentity(owner) catch return false) != owner_created) return false;
     if ((u.processIdentity(r.pid) catch return false) != r.created) return false;
     if (expected) |fp| {
         if (!std.mem.eql(u8, r.configFingerprint, fp)) return false;
     }
     return true;
 }
-fn stopResident(home: []const u8, r: Ready) !void {
+fn stopResident(home: []const u8, r: Ready, deadline: u64) !void {
     const dir = try directory(home);
     defer a.free(dir);
     const ready = try u.join(&.{ dir, "ready.json" });
     defer a.free(ready);
-    if ((u.processIdentity(r.pid) catch null) != r.created) {
+    if ((try u.processIdentity(r.pid)) != r.created) {
         u.remove(ready);
         return;
     }
@@ -155,22 +311,41 @@ fn stopResident(home: []const u8, r: Ready) !void {
     defer a.free(stopPath);
     defer u.remove(stopPath);
     try u.write(stopPath, "stop");
-    const deadline = c.GetTickCount64() + 3000;
-    while (c.GetTickCount64() < deadline) {
-        if ((u.processIdentity(r.pid) catch null) != r.created) {
-            u.remove(ready);
-            return;
-        }
-        c.Sleep(50);
+    if (try waitForProcessExit(r.pid, r.created, @min(remaining(deadline), 3000))) {
+        u.remove(ready);
+        return;
     }
-    if (c.OpenProcess(c.PROCESS_TERMINATE | c.SYNCHRONIZE, 0, r.pid)) |h| {
+    if (c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION | c.PROCESS_TERMINATE | c.SYNCHRONIZE, 0, r.pid)) |h| {
         defer _ = c.CloseHandle(h);
-        _ = c.TerminateProcess(h, 0);
-        _ = c.WaitForSingleObject(h, 2000);
+        if ((processCreationTime(h) catch 0) == r.created) {
+            _ = c.TerminateProcess(h, 0);
+            _ = c.WaitForSingleObject(h, @min(remaining(deadline), 2000));
+        }
     }
+    if (!(try waitForProcessExit(r.pid, r.created, remaining(deadline)))) return error.AoipResidentHandoffTimeout;
     u.remove(ready);
 }
+fn reuseOrRetire(home: []const u8, prior: Ready, owner: u32, owner_created: u64, expected_fingerprint: ?[]const u8, deadline: u64) !bool {
+    if ((try u.processIdentity(prior.pid)) != prior.created) return false;
+    if (prior.owner == owner and prior.ownerCreated == owner_created) {
+        if (expected_fingerprint) |fp| {
+            if (!std.mem.eql(u8, prior.configFingerprint, fp)) {
+                try stopResident(home, prior, deadline);
+                return false;
+            }
+        }
+        return true;
+    }
+    if ((try u.processIdentity(prior.owner)) == prior.ownerCreated) return error.AoipResidentOwnerBusy;
+    // The old owner has gone, but its resident may still be releasing sockets.
+    // Continue only after the exact resident process has exited.
+    if (!(try waitForProcessExit(prior.pid, prior.created, remaining(deadline)))) return error.AoipResidentHandoffTimeout;
+    return false;
+}
 pub fn start(args: []const []const u8, root: []const u8, home: []const u8) !void {
+    try startFor(args, root, home, null);
+}
+fn startFor(args: []const []const u8, root: []const u8, home: []const u8, expected_owner_created: ?u64) !void {
     const path = u.option(args, "--playback-config") orelse return;
     const bytes = try u.read(path);
     defer a.free(bytes);
@@ -179,40 +354,76 @@ pub fn start(args: []const []const u8, root: []const u8, home: []const u8) !void
     if (!std.mem.eql(u8, profile.value.outputBackend, "aoip")) return;
     const ownerText = u.option(args, "--owner-pid") orelse return error.OwnerRequired;
     const owner = try std.fmt.parseInt(u32, ownerText, 10);
+    const owner_created = (try u.processIdentity(owner)) orelse return error.OwnerExited;
+    if (expected_owner_created) |created| {
+        if (owner_created != created) return error.OwnerExited;
+    }
     const fingerprint = try configFingerprint(profile.value);
     defer a.free(fingerprint);
-    if (aliveWithFingerprint(home, owner, fingerprint)) return;
-    if (readReady(home)) |existing| {
-        defer existing.deinit();
-        if (existing.value.owner == owner and (u.processIdentity(owner) catch null) == existing.value.ownerCreated) {
-            try stopResident(home, existing.value);
-        }
-    }
     const dir = try directory(home);
     defer a.free(dir);
     try std.fs.cwd().makePath(dir);
+    const deadline = c.GetTickCount64() + 20000;
+    // FSA's standby launch and its first renderer session can request the
+    // same resident concurrently. Both use the same ready marker and log.
+    const startup_lock = try acquireLock(dir, "startup.lock", deadline);
+    defer _ = c.CloseHandle(startup_lock);
+    const ready = try u.join(&.{ dir, "ready.json" });
+    defer a.free(ready);
+    if (try readReady(ready)) |prior| {
+        defer prior.deinit();
+        if (try reuseOrRetire(home, prior.value, owner, owner_created, fingerprint, deadline)) return;
+    }
+    if ((try u.processIdentity(owner)) != owner_created) return error.OwnerExited;
+    if (remaining(deadline) == 0) return error.AoipResidentTimeout;
     const exe = try std.fs.selfExePathAlloc(a);
     defer a.free(exe);
     const log = try u.join(&.{ dir, "resident.log" });
     defer a.free(log);
-    var child = try u.spawnLog(&.{ exe, "aoip-resident", "--root", root, "--home", home, "--owner-pid", ownerText, "--playback-config", path }, log);
+    const created_text = try u.fmt("{d}", .{owner_created});
+    defer a.free(created_text);
+    var child = try u.spawnLog(&.{
+        exe,
+        "aoip-resident",
+        "--root",
+        root,
+        "--home",
+        home,
+        "--owner-pid",
+        ownerText,
+        "--owner-created",
+        created_text,
+        "--playback-config",
+        path,
+    }, log);
     defer child.close();
-    const deadline = c.GetTickCount64() + 20000;
     while (c.GetTickCount64() < deadline) {
-        if (aliveWithFingerprint(home, owner, fingerprint)) return;
+        if (aliveWithFingerprint(home, owner, owner_created, fingerprint)) return;
         if (try u.done(&child)) |_| return error.AoipResidentStartup;
-        c.Sleep(50);
+        c.Sleep(@min(remaining(deadline), 50));
     }
     return error.AoipResidentTimeout;
 }
 pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void {
     const owner = try std.fmt.parseInt(u32, u.option(args, "--owner-pid") orelse return error.OwnerRequired, 10);
     const ownerCreated = (try u.processIdentity(owner)) orelse return error.OwnerExited;
+    if (u.option(args, "--owner-created")) |created| {
+        if ((try std.fmt.parseInt(u64, created, 10)) != ownerCreated) return error.OwnerExited;
+    }
     const mutexName = try u.fmt("Local\\Merula.AoipResident.{d}.{d}", .{ owner, ownerCreated });
     defer a.free(mutexName);
-    const mutex = c.CreateMutexW(null, 0, (try u.wide(mutexName)).ptr) orelse return error.ResidentMutex;
+    const mutexNameW = try u.wide(mutexName);
+    defer a.free(mutexNameW);
+    const mutex = c.CreateMutexW(null, 0, mutexNameW.ptr) orelse return error.ResidentMutex;
     defer _ = c.CloseHandle(mutex);
     if (c.GetLastError() == c.ERROR_ALREADY_EXISTS) return;
+    const dir = try directory(home);
+    defer a.free(dir);
+    try std.fs.cwd().makePath(dir);
+    // Also exclude a child that has not yet published ready or was invoked
+    // directly. Keep this handle until after the network service is destroyed.
+    const resident_lock = try acquireLock(dir, "resident.lock", c.GetTickCount64());
+    defer _ = c.CloseHandle(resident_lock);
     const bytes = try u.read(u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired);
     defer a.free(bytes);
     var profile = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
@@ -228,16 +439,21 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const destroy = try u.symbol(Destroy, &lib, "nsp_aoip_standby_destroy");
     const service = create(&network, @intCast(profile.value.channelCount())) orelse return error.AoipStandbyCreate;
     defer destroy(service);
-    const dir = try directory(home);
-    defer a.free(dir);
-    try std.fs.cwd().makePath(dir);
     const ready = try u.join(&.{ dir, "ready.json" });
     defer a.free(ready);
     const healthPath = try u.join(&.{ dir, "health.json" });
     defer a.free(healthPath);
     const status_v2 = lib.lookup(StatusV2, "nsp_aoip_standby_status_v2");
     const status_v1: ?StatusV1 = if (status_v2 == null) try u.symbol(StatusV1, &lib, "nsp_aoip_standby_status") else null;
-    var health = Health{ .service = service, .status_v2 = status_v2, .status_v1 = status_v1, .path = healthPath };
+    var health = Health{
+        .service = service,
+        .status_v2 = status_v2,
+        .status_v1 = status_v1,
+        .levels = lib.lookup(Levels, "nsp_aoip_standby_levels_v1"),
+        .first_error = lib.lookup(FirstError, "nsp_aoip_standby_first_error_v1"),
+        .slow_flows = lib.lookup(SlowFlows, "nsp_aoip_standby_slow_flows_v1"),
+        .path = healthPath,
+    };
     const healthThread = try std.Thread.spawn(.{}, Health.run, .{&health});
     defer {
         health.stop.store(true, .release);
@@ -247,13 +463,6 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const selfCreated = (try u.processIdentity(selfPid)).?;
     const stopPath = try u.fmt("{s}/stop-{d}-{d}", .{ dir, selfPid, selfCreated });
     defer a.free(stopPath);
-    try u.writeJson(ready, Ready{
-        .pid = selfPid,
-        .created = selfCreated,
-        .owner = owner,
-        .ownerCreated = ownerCreated,
-        .configFingerprint = fingerprint,
-    });
     const request = try u.join(&.{ dir, "request.json" });
     defer a.free(request);
     if (u.exists(request)) {
@@ -261,6 +470,13 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
         defer a.free(previous);
         try std.fs.cwd().rename(request, previous);
     }
+    try u.writeJson(ready, Ready{
+        .pid = selfPid,
+        .created = selfCreated,
+        .owner = owner,
+        .ownerCreated = ownerCreated,
+        .configFingerprint = fingerprint,
+    });
     var last: []const u8 = "";
     defer if (last.len != 0) a.free(last);
     while ((try u.processIdentity(owner)) == ownerCreated) {
@@ -304,8 +520,9 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     }
 }
 pub fn session(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
-    try start(args, root, home);
     const owner = try std.fmt.parseInt(u32, u.option(args, "--owner-pid") orelse return error.OwnerRequired, 10);
+    const owner_created = (try u.processIdentity(owner)) orelse return error.OwnerExited;
+    try startFor(args, root, home, owner_created);
     const path = u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired;
     const bytes = try u.read(path);
     defer a.free(bytes);
@@ -313,6 +530,7 @@ pub fn session(args: []const []const u8, root: []const u8, home: []const u8) !u8
     defer profile.deinit();
     const fingerprint = try configFingerprint(profile.value);
     defer a.free(fingerprint);
+    if (!aliveWithFingerprint(home, owner, owner_created, fingerprint)) return error.AoipResidentExited;
     const dir = try directory(home);
     defer a.free(dir);
     const request = try u.join(&.{ dir, "request.json" });
@@ -332,7 +550,7 @@ pub fn session(args: []const []const u8, root: []const u8, home: []const u8) !u8
     const result = try u.fmt("{s}/{s}.result.json", .{ dir, id });
     defer a.free(result);
     try u.writeJson(request, .{ .id = id, .argv = args });
-    while (aliveWithFingerprint(home, owner, fingerprint)) {
+    while (aliveWithFingerprint(home, owner, owner_created, fingerprint)) {
         if (u.exists(result)) {
             var parsed = try u.load(result);
             defer parsed.deinit();
@@ -426,4 +644,176 @@ test "standby status v2 defaults unwritten extended fields and rejects truncated
 
     try std.testing.expect(readStatus(&Mock.truncated, null, null) == null);
     try std.testing.expect(readStatus(&Mock.failed, null, null) == null);
+}
+
+test "forensic level, first error, and flow recovery readers decode and degrade cleanly" {
+    const Mock = struct {
+        fn levelsOk(_: ?*anyopaque, peak: *f32, clipped: *u64) callconv(.C) c_int {
+            peak.* = 1.25;
+            clipped.* = 9;
+            return 0;
+        }
+        fn levelsNan(_: ?*anyopaque, peak: *f32, clipped: *u64) callconv(.C) c_int {
+            peak.* = std.math.nan(f32);
+            clipped.* = 1;
+            return 0;
+        }
+        fn firstErrNone(_: ?*anyopaque, _: [*]u64, _: usize) callconv(.C) c_int {
+            return 1;
+        }
+        fn firstErrSome(_: ?*anyopaque, out: [*]u64, words: usize) callconv(.C) c_int {
+            const snap = [_]u64{
+                1,
+                3,
+                17,
+                128,
+                32,
+                4,
+                8,
+                std.math.maxInt(u64),
+                2,
+                0,
+                0,
+                1,
+                7,
+                16,
+                2,
+                2,
+            };
+            const count = @min(words, snap.len);
+            @memcpy(out[0..count], snap[0..count]);
+            return 0;
+        }
+        fn slowFlowsOk(_: ?*anyopaque, out: [*]u64, words: u32) callconv(.C) c_int {
+            if (words < 34) return -1;
+            @memset(out[0..34], 0);
+            out[0] = 2;
+            out[1] = 512;
+            out[2 + 1] = 480;
+            out[2 + 3] = 32;
+            return 0;
+        }
+    };
+
+    try std.testing.expect(LevelSnapshot.read(null, null) == null);
+    try std.testing.expect(LevelSnapshot.read(&Mock.levelsNan, null) == null);
+    const lv = LevelSnapshot.read(&Mock.levelsOk, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f32, 1.25), lv.peak);
+    try std.testing.expectEqual(@as(u64, 9), lv.clipped);
+
+    try std.testing.expect(PoolError.read(null, null) == null);
+    try std.testing.expect(PoolError.read(&Mock.firstErrNone, null) == null);
+    const pe = PoolError.read(&Mock.firstErrSome, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("push", pe.operation);
+    try std.testing.expectEqualStrings("discontinuity", pe.reason);
+    try std.testing.expectEqual(@as(?u64, 17), pe.firstFrame);
+    try std.testing.expectEqual(@as(u64, 128), pe.expectedNextFrame);
+    try std.testing.expectEqual(@as(?u64, null), pe.flowIndex);
+    try std.testing.expectEqual(@as(?u64, 7), pe.slowestFlowIndex);
+    try std.testing.expectEqual(@as(?u64, 16), pe.maximumFlowCursor);
+    try std.testing.expectEqual(@as(u64, 2), pe.flowCount);
+    try std.testing.expectEqual(@as(u64, 2), pe.faultCode);
+
+    try std.testing.expect(FlowRecovery.read(null, null) == null);
+    const fr = FlowRecovery.read(&Mock.slowFlowsOk, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 2), fr.events);
+    try std.testing.expectEqual(@as(u64, 512), fr.skippedFrames);
+    try std.testing.expectEqual(@as(u64, 480), fr.skippedFramesByFlow[1]);
+    try std.testing.expectEqual(@as(u64, 32), fr.skippedFramesByFlow[3]);
+}
+
+test "matching FSA identity and fingerprint reuses a live resident" {
+    const pid = c.GetCurrentProcessId();
+    const created = (try u.processIdentity(pid)).?;
+    const prior = Ready{
+        .pid = pid,
+        .created = created,
+        .owner = pid,
+        .ownerCreated = created,
+        .configFingerprint = "abc123",
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    try std.testing.expect(try reuseOrRetire(home, prior, pid, created, "abc123", c.GetTickCount64()));
+    try std.testing.expect(try reuseOrRetire(home, prior, pid, created, null, c.GetTickCount64()));
+    try std.testing.expectError(error.AoipResidentOwnerBusy, reuseOrRetire(home, prior, 0, 0, "abc123", c.GetTickCount64()));
+}
+
+test "handoff waits only for the exact resident after its owner has left" {
+    const pid = c.GetCurrentProcessId();
+    const created = (try u.processIdentity(pid)).?;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    // A mismatched creation time simulates an old owner PID now in use again.
+    var prior = Ready{ .pid = pid, .created = created, .owner = pid, .ownerCreated = created - 1 };
+    try std.testing.expectError(error.AoipResidentHandoffTimeout, reuseOrRetire(home, prior, pid, created, "fp", c.GetTickCount64()));
+    prior.created -= 1;
+    try std.testing.expect(!(try reuseOrRetire(home, prior, pid, created, "fp", c.GetTickCount64())));
+    try std.testing.expect(try waitForProcessExit(pid, prior.created, 0));
+    try std.testing.expect(!(try waitForProcessExit(pid, created, 0)));
+}
+
+test "startup and resident locks exclude overlap and can be reacquired after release" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(dir);
+    const startup = try acquireLock(dir, "startup.lock", c.GetTickCount64());
+    try std.testing.expectError(error.AoipResidentBusy, acquireLock(dir, "startup.lock", c.GetTickCount64()));
+    _ = c.CloseHandle(startup);
+    const startup_next = try acquireLock(dir, "startup.lock", c.GetTickCount64());
+    _ = c.CloseHandle(startup_next);
+
+    const resident = try acquireLock(dir, "resident.lock", c.GetTickCount64());
+    try std.testing.expectError(error.AoipResidentBusy, acquireLock(dir, "resident.lock", c.GetTickCount64()));
+    _ = c.CloseHandle(resident);
+    const resident_next = try acquireLock(dir, "resident.lock", c.GetTickCount64());
+    _ = c.CloseHandle(resident_next);
+}
+
+test "readReady rejects zero identity fields and handles missing marker" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(dir);
+    const missing = try u.join(&.{ dir, "missing.json" });
+    defer a.free(missing);
+    try std.testing.expect((try readReady(missing)) == null);
+
+    const bad = try u.join(&.{ dir, "bad.json" });
+    defer a.free(bad);
+    try u.write(bad, "{\"pid\":0,\"created\":1,\"owner\":2,\"ownerCreated\":3}");
+    try std.testing.expectError(error.InvalidAoipResidentIdentity, readReady(bad));
+}
+
+test "configFingerprint mismatch retires live same-owner resident cleanly" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const dir = try directory(home);
+    defer a.free(dir);
+    try std.fs.cwd().makePath(dir);
+    const ready = try u.join(&.{ dir, "ready.json" });
+    defer a.free(ready);
+    var child = try u.spawn(&.{ "ping.exe", "-n", "2", "127.0.0.1" });
+    defer child.close();
+    const child_created = (try u.processIdentity(child.pid)) orelse return error.TestUnexpectedResult;
+    const self_pid = c.GetCurrentProcessId();
+    const self_created = (try u.processIdentity(self_pid)).?;
+    const prior = Ready{
+        .pid = child.pid,
+        .created = child_created,
+        .owner = self_pid,
+        .ownerCreated = self_created,
+        .configFingerprint = "old-fp",
+    };
+    try u.writeJson(ready, prior);
+    try std.testing.expect(!(try reuseOrRetire(home, prior, self_pid, self_created, "new-fp", c.GetTickCount64() + 5000)));
+    try std.testing.expect(!u.exists(ready));
+    try std.testing.expect(try waitForProcessExit(child.pid, child_created, 0));
 }

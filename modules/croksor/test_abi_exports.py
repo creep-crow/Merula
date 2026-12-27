@@ -37,8 +37,20 @@ class AbiExportsContractTests(unittest.TestCase):
         native = MODULE_DIR.parent / "zig-scheduler" / "native.zig"
         lookups = set(re.findall(r'"(nsp_pipeline_\w+)"', native.read_text("utf-8")))
         self.assertLessEqual(set(BINAURAL_EXPORTS), lookups)
+        resident = MODULE_DIR.parent / "zig-scheduler" / "aoip_resident.zig"
+        aoip_lookups = set(re.findall(r'"(nsp_aoip_\w+)"', resident.read_text("utf-8")))
+        self.assertLessEqual(
+            {
+                "nsp_aoip_standby_levels_v1",
+                "nsp_aoip_standby_first_error_v1",
+                "nsp_aoip_standby_slow_flows_v1",
+            },
+            aoip_lookups,
+        )
         manifest = MOD.load_manifest(MODULE_DIR)
-        self.assertLessEqual(lookups, MOD.expected_exports(manifest, ["aoip-output"]))
+        expected = MOD.expected_exports(manifest, ["aoip-output"])
+        self.assertLessEqual(lookups, expected)
+        self.assertLessEqual(aoip_lookups, expected)
 
     def test_core_build_rejects_aoip_routes_even_when_supported_by_other_builds(
         self,
@@ -95,7 +107,7 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertEqual(result["crateVersion"], "0.2.0")
         self.assertEqual(result["abiVersion"], 2)
         self.assertEqual(result["coreExports"], 47)
-        self.assertEqual(result["featureExports"].get("aoip-output"), 10)
+        self.assertEqual(result["featureExports"].get("aoip-output"), 13)
         self.assertEqual(result["removedExports"], 12)
         manifest = MOD.load_manifest(MODULE_DIR)
         core_exports = set(manifest["coreExports"])
@@ -114,15 +126,18 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertIn("nsp_pipeline_set_test_signal", core_exports)
         self.assertIn("nsp_aoip_standby_status", aoip_exports)
         self.assertIn("nsp_aoip_standby_status_v2", aoip_exports)
+        self.assertIn("nsp_aoip_standby_levels_v1", aoip_exports)
+        self.assertIn("nsp_aoip_standby_first_error_v1", aoip_exports)
+        self.assertIn("nsp_aoip_standby_slow_flows_v1", aoip_exports)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
-        self.assertEqual(len(expected), 57)
+        self.assertEqual(len(expected), 60)
         readme = (MODULE_DIR / "README.md").read_text(encoding="utf-8")
         supported = readme.partition("### Supported exports")[2].partition("\n### ")[0]
         self.assertCountEqual(re.findall(r"`(nsp_\w+)`", supported), expected)
 
     def test_coff_export_table_exact_match_passes(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
-        for features, count in [([], 47), (["aoip-output"], 57)]:
+        for features, count in [([], 47), (["aoip-output"], 60)]:
             with self.subTest(features=features):
                 expected = sorted(MOD.expected_exports(manifest, features))
                 self.assertEqual(len(expected), count)

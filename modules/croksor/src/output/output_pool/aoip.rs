@@ -1,4 +1,5 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Adapted from BestGreed/NativeSpatialPipe (commit 3ff0250).
 //! Opt-in in-process Inferno backend. Control configuration crosses the ABI;
 //! PCM ownership stays inside Rust from DSP through packet encoding.
 use super::{
@@ -173,6 +174,41 @@ mod config_tests {
         n.tx_latency_us = 4000;
         n.version = 1;
         assert!(Config::from_native(n).is_err());
+    }
+
+    #[test]
+    fn standby_forensic_c_abi_rejects_null_and_misaligned_handles() {
+        let mut peak = 0.0_f32;
+        let mut clipped = 0u64;
+        let mut words = [0u64; 34];
+        let mut scratch = [0u8; 32];
+        let misaligned = unsafe { scratch.as_ptr().add(1).cast::<std::ffi::c_void>() };
+        unsafe {
+            assert_eq!(
+                nsp_aoip_standby_levels_v1(std::ptr::null(), &mut peak, &mut clipped),
+                -1
+            );
+            assert_eq!(
+                nsp_aoip_standby_levels_v1(misaligned, &mut peak, &mut clipped),
+                -1
+            );
+            assert_eq!(
+                nsp_aoip_standby_slow_flows_v1(std::ptr::null(), words.as_mut_ptr(), 34),
+                -1
+            );
+            assert_eq!(
+                nsp_aoip_standby_slow_flows_v1(misaligned, words.as_mut_ptr(), 34),
+                -1
+            );
+            assert_eq!(
+                nsp_aoip_standby_first_error_v1(std::ptr::null(), words.as_mut_ptr(), 16),
+                -1
+            );
+            assert_eq!(
+                nsp_aoip_standby_first_error_v1(misaligned, words.as_mut_ptr(), 16),
+                -1
+            );
+        }
     }
 }
 impl PacketSource for NativeSource {
@@ -549,17 +585,21 @@ pub unsafe extern "C" fn nsp_aoip_standby_status(
     handle: *const std::ffi::c_void,
     out: *mut u64,
 ) -> i32 {
-    if handle.is_null() || out.is_null() {
-        return -1;
-    }
-    let r = &unsafe { &*handle.cast::<Standby>() }._runtime;
-    unsafe {
-        super::aoip_source::write_standby_status_v1(
-            &r.publisher.metrics,
-            r.active.load(Ordering::Acquire),
-            out,
-        )
-    }
+    std::panic::catch_unwind(|| {
+        let standby = handle.cast::<Standby>();
+        if standby.is_null() || !standby.is_aligned() || out.is_null() || !out.is_aligned() {
+            return -1;
+        }
+        let r = &unsafe { &*standby }._runtime;
+        unsafe {
+            super::aoip_source::write_standby_status_v1(
+                &r.publisher.metrics,
+                r.active.load(Ordering::Acquire),
+                out,
+            )
+        }
+    })
+    .unwrap_or(-1)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_aoip_standby_status_v2(
@@ -568,19 +608,83 @@ pub unsafe extern "C" fn nsp_aoip_standby_status_v2(
     capacity: usize,
     written: *mut usize,
 ) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    let r = &unsafe { &*handle.cast::<Standby>() }._runtime;
-    unsafe {
-        super::aoip_source::write_standby_status_v2(
-            &r.publisher.metrics,
-            r.active.load(Ordering::Acquire),
-            out,
-            capacity,
-            written,
-        )
-    }
+    std::panic::catch_unwind(|| {
+        let standby = handle.cast::<Standby>();
+        if standby.is_null() || !standby.is_aligned() {
+            return -1;
+        }
+        let r = &unsafe { &*standby }._runtime;
+        unsafe {
+            super::aoip_source::write_standby_status_v2(
+                &r.publisher.metrics,
+                r.active.load(Ordering::Acquire),
+                out,
+                capacity,
+                written,
+            )
+        }
+    })
+    .unwrap_or(-1)
+}
+/// Maximum absolute sample at S24 conversion and out-of-range samples across
+/// committed datagrams during this resident transmitter's lifetime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_aoip_standby_levels_v1(
+    handle: *const std::ffi::c_void,
+    peak: *mut f32,
+    clipped: *mut u64,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        let standby = handle.cast::<Standby>();
+        if standby.is_null() || !standby.is_aligned() {
+            return -1;
+        }
+        let m = &unsafe { &*standby }._runtime.publisher.metrics;
+        unsafe { super::aoip_source::write_standby_levels_v1(m, peak, clipped) }
+    })
+    .unwrap_or(-1)
+}
+/// Cumulative since resident startup. Words 0 and 1 count recovered full-pool
+/// events and skipped source frames across subscriptions. Words 2..33 give
+/// skipped source frames by Inferno TX flow slot (including later slot reuse).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_aoip_standby_slow_flows_v1(
+    handle: *const std::ffi::c_void,
+    out: *mut u64,
+    words: u32,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        let standby = handle.cast::<Standby>();
+        if standby.is_null() || !standby.is_aligned() {
+            return -1;
+        }
+        let m = &unsafe { &*standby }._runtime.publisher.metrics;
+        unsafe { super::aoip_source::write_standby_slow_flows_v1(m, out, words) }
+    })
+    .unwrap_or(-1)
+}
+/// First pool error since explicit reset. 0 = snapshot, 1 = no error,
+/// -1 = invalid arguments. The caller provides >=12 u64 slots. Fields:
+/// op (push=1, prepare=2, commit=3), Error kind, first frame, next source
+/// frame, frames, occupied blocks, capacity, flow, epoch, oldest frame,
+/// minimum flow cursor, flags (request tail / source tail / finished / closed).
+/// Optional words 12..15 are slowest flow, maximum flow cursor, flow count,
+/// and legacy fault code. Unknown frame/flow is u64::MAX.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsp_aoip_standby_first_error_v1(
+    handle: *const std::ffi::c_void,
+    out: *mut u64,
+    words: usize,
+) -> i32 {
+    std::panic::catch_unwind(|| {
+        let standby = handle.cast::<Standby>();
+        if standby.is_null() || !standby.is_aligned() {
+            return -1;
+        }
+        let m = &unsafe { &*standby }._runtime.publisher.metrics;
+        unsafe { super::aoip_source::write_standby_first_error_v1(m, out, words) }
+    })
+    .unwrap_or(-1)
 }
 
 #[cfg(test)]
