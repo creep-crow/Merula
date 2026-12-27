@@ -179,7 +179,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/lsac-capture/lsac_capture/direction_validation.py`
 - `modules/lsac-capture/lsac_capture/field_model.py`
 - `modules/lsac-capture/lsac_capture/field_viewer.py`
-- `modules/lsac-capture/lsac_capture/fractional_gpu.py`
 - `modules/lsac-capture/lsac_capture/multisource_model.py`
 - `modules/lsac-capture/lsac_capture/music_noise.py`
 - `modules/lsac-capture/lsac_capture/ownership.py`
@@ -217,7 +216,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/lsac-capture/tests/test_direction_validation.py`
 - `modules/lsac-capture/tests/test_field_model.py`
 - `modules/lsac-capture/tests/test_field_viewer.py`
-- `modules/lsac-capture/tests/test_fractional_gpu.py`
 - `modules/lsac-capture/tests/test_multisource_model.py`
 - `modules/lsac-capture/tests/test_music_noise.py`
 - `modules/lsac-capture/tests/test_playback.py`

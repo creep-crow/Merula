@@ -29,7 +29,7 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   test:offline` in `modules/visualization-frontend`; and
   `node --test modules/browser-identity/atomic-file.test.mjs`), then installs
   cached, pinned `numpy==2.5.4` (matching
-  `modules/lsac-capture/upstreams.lock.json`) and executes all 26 Python test
+  `modules/lsac-capture/upstreams.lock.json`) and executes all 25 Python test
   modules in `modules/lsac-capture/tests/` via
   `PYTHONPATH=modules/lsac-capture python -m unittest discover -s
   modules/lsac-capture/tests -p 'test_*.py' -v` (skipping only the Windows

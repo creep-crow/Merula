@@ -7,7 +7,10 @@ mod convolution;
 mod limiter_control;
 #[path = "../src/dsp/output_processing.rs"]
 mod output_processing;
+#[path = "../src/simd.rs"]
+mod simd;
 use output_processing::{Config, Processor};
+pub(crate) use simd::has_avx2_fma;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<_> = std::env::args().collect();
     assert_eq!(a.len(), 6);
