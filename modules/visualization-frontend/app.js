@@ -432,6 +432,7 @@ function updateUI(){
     $('footerState').textContent=t('app.footer.state',{source:state.source==='socket'?t('app.source.liveTelemetry'):t('app.source.demo')});
     updateUpmixPanel();
     updateInspector();
+    syncInspectorScroll();
     return;
   }
   const simulated=m.dataOrigin==='simulated';
@@ -487,6 +488,7 @@ function updateUI(){
   if(selector.value!==(current?state.selected:''))selector.value=current?state.selected:'';
   updateUpmixPanel();
   updateInspector();
+  syncInspectorScroll();
 }
 function updateInspector(){
   const state=presented();
@@ -1086,6 +1088,22 @@ function setNamedView(name){
 }
 document.querySelectorAll('[data-view]').forEach(button=>button.onclick=()=>setNamedView(button.dataset.view));
 const scenePanel=document.querySelector('.scene-panel');
+const inspectorRail=document.querySelector('.signal-inspector');
+function syncInspectorScroll(){
+  if(!inspectorRail||typeof inspectorRail.scrollHeight!=='number')return;
+  const more=inspectorRail.scrollHeight>inspectorRail.clientHeight+2&&
+    inspectorRail.scrollTop+inspectorRail.clientHeight<inspectorRail.scrollHeight-2;
+  const next=more?'true':'';
+  if((inspectorRail.dataset.scrollMore||'')!==next){
+    if(more)inspectorRail.dataset.scrollMore='true';
+    else delete inspectorRail.dataset.scrollMore;
+  }
+}
+if(inspectorRail){
+  inspectorRail.addEventListener('scroll',syncInspectorScroll,{passive:true});
+  inspectorRail.addEventListener('toggle',syncInspectorScroll,true);
+  if(typeof ResizeObserver==='function')new ResizeObserver(syncInspectorScroll).observe(inspectorRail);
+}
 const fullscreenButton=$('sceneFullscreen');
 function syncSceneFullscreen(){
   const active=document.fullscreenElement===scenePanel;
@@ -1297,7 +1315,10 @@ function showSources(open,restore=true){
   panel.inert=!open;
   panel.hidden=!open;
   $('settings').setAttribute('aria-expanded',String(open));
-  if(open)$('closeConnection').focus();
+  if(open){
+    probeReplayAvailability();
+    $('closeConnection').focus();
+  }
   else if(restore){
     const trigger=matchMedia('(max-width: 767px)').matches?$('shellMenu'):$('settings');
     trigger.focus();
@@ -1404,7 +1425,10 @@ function replayStatus(status,position,error){
   $('replayPlay').textContent=status==='playing'?t('app.replay.pause'):status==='ended'?t('app.replay.replayAgain'):t('app.replay.play');
   if(error){state.error=error;notice(error);}
 }
-async function probeReplayAvailability(query){
+let replayAvailabilityProbed=false;
+async function probeReplayAvailability(query=new URLSearchParams(location.search)){
+  if(replayAvailabilityProbed)return;
+  replayAvailabilityProbed=true;
   if(query.get('dev')==='1'){$('loadReplay').hidden=false;return;}
   try{
     const response=await fetch('/replay/manifest.json',{method:'GET',signal:AbortSignal.timeout(2000),cache:'no-store'});
@@ -1739,7 +1763,7 @@ async function init(){try{schema=await fetchJSON('schema.json');validate=createV
   const query = new URLSearchParams(location.search);
   try{const saved=JSON.parse(localStorage.getItem('merula.liveConnection'));if(typeof saved?.endpoint==='string'&&saved.endpoint.trim())$('endpoint').value=saved.endpoint.trim();}catch{}
   if(query.get('mode')==='spectrum')setMode('spectrum');
-  probeReplayAvailability(query);
+  if(query.get('dev')==='1'){replayAvailabilityProbed=true;$('loadReplay').hidden=false;}
   const demoRequested=location.hash==='#demo'||query.get('demo')==='1';
   if(query.get('replay')==='wwise-minute')await loadReplay();
   else if(demoRequested)await enterDemoMode();
