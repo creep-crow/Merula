@@ -210,7 +210,7 @@ static int capture_profile_pick(wchar_t *path,size_t capacity) {
  * offline modes, so FSA never rebuilds that logic. */
 static int capture_profile_launch(const wchar_t *file) {
     if(InterlockedCompareExchange(&capture_profile_busy,0,0))return 0;
-    wchar_t program[MAX_PATH],python[MAX_PATH],command[4096];
+    wchar_t program[MAX_PATH],python[MAX_PATH],verified_python[MAX_PATH],command[4096];
     if(!nsp_program(program) || !program[0])return 0;
     GetPrivateProfileStringW(L"NSP",L"Python",L"",python,MAX_PATH,ini);
     if(file && file[0]) {
@@ -218,9 +218,12 @@ static int capture_profile_launch(const wchar_t *file) {
         swprintf(command,4096,L"\"%ls\" profile-import --file \"%ls\"",program,file);
     } else swprintf(command,4096,L"\"%ls\" profile-resolve",program);
     if(python[0]) {
+        if(!nsp_verify_trusted_file_w(python,verified_python,MAX_PATH))return 0;
         size_t used=wcslen(command);
-        if(wcschr(python,L'"') || used+wcslen(python)+12>=4096)return 0;
-        swprintf(command+used,4096-used,L" --python \"%ls\"",python);
+        if(used+wcslen(verified_python)+12>=4096)return 0;
+        swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
+    } else if(nsp_process_is_elevated()) {
+        return 0;
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
     if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return 0;

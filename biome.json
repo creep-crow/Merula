@@ -1,0 +1,223 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+  "formatter": {
+    "enabled": false
+  },
+  "assist": {
+    "enabled": false
+  },
+  "files": {
+    "includes": [
+      "**",
+      "!modules/inferno-windows",
+      "!modules/media-foundation/decoder/vendor",
+      "!modules/audio-backends/third_party",
+      "!modules/freesurround/vendor"
+    ]
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "none",
+      "correctness": {
+        "noConstAssign": "error",
+        "noConstantCondition": "error",
+        "noEmptyCharacterClassInRegex": "error",
+        "noEmptyPattern": "error",
+        "noGlobalObjectCalls": "error",
+        "noInvalidBuiltinInstantiation": "error",
+        "noInvalidConstructorSuper": "error",
+        "noNonoctalDecimalEscape": "error",
+        "noPrecisionLoss": "error",
+        "noSelfAssign": "error",
+        "noSetterReturn": "error",
+        "noSwitchDeclarations": "error",
+        "noUndeclaredVariables": "error",
+        "noUnreachable": "error",
+        "noUnreachableSuper": "error",
+        "noUnsafeFinally": "error",
+        "noUnsafeOptionalChaining": "error",
+        "noUnusedImports": "error",
+        "noUnusedLabels": "error",
+        "noUnusedPrivateClassMembers": "error",
+        "noUnusedVariables": "error",
+        "useIsNan": "error",
+        "useValidForDirection": "error",
+        "useValidTypeof": "error",
+        "useYield": "error"
+      },
+      "suspicious": {
+        "noAsyncPromiseExecutor": "error",
+        "noCatchAssign": "error",
+        "noClassAssign": "error",
+        "noCompareNegZero": "error",
+        "noControlCharactersInRegex": "error",
+        "noDebugger": "error",
+        "noDuplicateCase": "error",
+        "noDuplicateClassMembers": "error",
+        "noDuplicateObjectKeys": "error",
+        "noDuplicateParameters": "error",
+        "noFallthroughSwitchClause": "error",
+        "noFunctionAssign": "error",
+        "noGlobalAssign": "error",
+        "noImportAssign": "error",
+        "noMisleadingCharacterClass": "error",
+        "noPrototypeBuiltins": "error",
+        "noRedeclare": "error",
+        "noSelfCompare": "error",
+        "noShadowRestrictedNames": "error",
+        "noSparseArray": "error",
+        "noUnsafeNegation": "error",
+        "useGetterReturn": "error"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "modules/visualization-frontend/**/*.js",
+        "modules/lsac-capture/lsac_capture/sphere_scan.js"
+      ],
+      "javascript": {
+        "globals": [
+          "AbortController",
+          "Blob",
+          "CanvasRenderingContext2D",
+          "CustomEvent",
+          "DOMParser",
+          "Document",
+          "Element",
+          "Event",
+          "EventTarget",
+          "File",
+          "FileReader",
+          "FormData",
+          "HTMLElement",
+          "Headers",
+          "Image",
+          "Location",
+          "MouseEvent",
+          "MutationObserver",
+          "Navigator",
+          "Node",
+          "Performance",
+          "PointerEvent",
+          "Request",
+          "ResizeObserver",
+          "Response",
+          "Storage",
+          "TextDecoder",
+          "TextEncoder",
+          "URL",
+          "URLSearchParams",
+          "WebSocket",
+          "Window",
+          "alert",
+          "atob",
+          "btoa",
+          "cancelAnimationFrame",
+          "clearInterval",
+          "clearTimeout",
+          "confirm",
+          "console",
+          "crypto",
+          "devicePixelRatio",
+          "document",
+          "fetch",
+          "getComputedStyle",
+          "history",
+          "localStorage",
+          "location",
+          "matchMedia",
+          "navigator",
+          "performance",
+          "prompt",
+          "queueMicrotask",
+          "requestAnimationFrame",
+          "screen",
+          "sessionStorage",
+          "setInterval",
+          "setTimeout",
+          "structuredClone",
+          "window"
+        ]
+      }
+    },
+    {
+      "includes": [
+        "modules/visualization-frontend/test-*.js",
+        "modules/browser-identity/*.mjs"
+      ],
+      "javascript": {
+        "globals": [
+          "AbortController",
+          "Buffer",
+          "Event",
+          "EventTarget",
+          "Headers",
+          "Request",
+          "Response",
+          "TextDecoder",
+          "TextEncoder",
+          "URL",
+          "URLSearchParams",
+          "WebSocket",
+          "clearImmediate",
+          "clearInterval",
+          "clearTimeout",
+          "console",
+          "crypto",
+          "fetch",
+          "global",
+          "performance",
+          "process",
+          "queueMicrotask",
+          "setImmediate",
+          "setInterval",
+          "setTimeout",
+          "structuredClone"
+        ]
+      }
+    },
+    {
+      "includes": [
+        "modules/lsac-capture/lsac_capture/fractional_source_worker.js"
+      ],
+      "javascript": {
+        "globals": [
+          "clearInterval",
+          "clearTimeout",
+          "close",
+          "console",
+          "importScripts",
+          "performance",
+          "postMessage",
+          "self",
+          "setInterval",
+          "setTimeout"
+        ]
+      }
+    },
+    {
+      "includes": [
+        "modules/browser-identity/extension/worker.js"
+      ],
+      "javascript": {
+        "globals": [
+          "URL",
+          "URLSearchParams",
+          "WebSocket",
+          "chrome",
+          "clearInterval",
+          "clearTimeout",
+          "console",
+          "crypto",
+          "fetch",
+          "self",
+          "setInterval",
+          "setTimeout"
+        ]
+      }
+    }
+  ]
+}

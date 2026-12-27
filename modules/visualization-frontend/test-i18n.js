@@ -53,8 +53,8 @@ assert.equal(t('config.runtime.layoutValue', {layout: '7.1.4', count: 1}, 'en'),
 assert.equal(t('config.runtime.layoutValue', {layout: '7.1.4', count: 12}, 'en'), '7.1.4 · 12 channels');
 
 // 4. Keyed template rendering across EN and ZH
-assert.equal(t('config.brandTitle', {}, 'en'), 'Configuration and status');
-assert.equal(t('config.brandTitle', {}, 'zh'), '配置与状态');
+assert.equal(t('config.pageTitle', {}, 'en'), 'Merula · Configuration');
+assert.equal(t('config.pageTitle', {}, 'zh'), 'Merula · 配置');
 assert.equal(t('config.field.slotDeviceChannel', {slot: 3}, 'en'), 'Output slot 3 device output channel');
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'en'), 'C → Channel 2');
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'zh'), 'C → 第 2 路');
@@ -63,18 +63,8 @@ assert.equal(t('config.binaural.geometryDisclosure', {}, 'en'), 'Acoustic geomet
 assert.equal(t('config.binaural.geometryDisclosure', {}, 'zh'), '声学几何参数（头部半径、直达对象数、Ambisonics 阶数）');
 assert.equal(t('config.meta.schemaVersion', {version: 1}, 'en'), 'Schema v1 · Read-only');
 assert.equal(t('config.meta.schemaVersion', {version: 1}, 'zh'), '架构 v1 · 只读');
-assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'en'), 'Slot 3 / Generation 7');
-assert.equal(t('app.object.identity', {slot: 3, generation: 7}, 'zh'), '槽位 3 / 代次 7');
 assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'en'), 'Select FL channel');
 assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'zh'), '选择 FL 声道');
-assert.equal(
-  t('app.error.capabilitiesFailed', {}, 'en'),
-  'Unable to read capabilities; check the service and CORS configuration',
-);
-assert.equal(
-  t('config.error.bootstrapHost', {error: 'Failed to fetch'}, 'en'),
-  'Unable to connect to the local Merula service: Failed to fetch. Open this page using the Web address from Merula.',
-);
 assert.equal(
   t('config.result.liveApplied', {}, 'en'),
   'Applied live to the active session.',
@@ -267,10 +257,10 @@ assert.ok(!calibrationCssSource.includes('[data-display-unit="Frames"]'), 'calib
 const previousLanguage = getLanguage();
 setLanguage('zh');
 assert.equal(getLanguage(), 'zh');
-assert.equal(t('config.brandTitle'), '配置与状态');
+assert.equal(t('config.pageTitle'), 'Merula · 配置');
 setLanguage('en');
 assert.equal(getLanguage(), 'en');
-assert.equal(t('config.brandTitle'), 'Configuration and status');
+assert.equal(t('config.pageTitle'), 'Merula · Configuration');
 setLanguage(previousLanguage);
 
 // 6. DOM localize() binding check
@@ -289,7 +279,7 @@ const makeNode = (attrs = {}) => ({
 
 const textNode = makeNode({'data-i18n': 'app.channel.caption', 'data-i18n-params': '{"count":12}'});
 const attrNode = makeNode({'data-i18n-attr': 'title:app.action.resetTitle;aria-label:app.navModesAria'});
-const preservedNode = makeNode({'data-i18n': 'config.brandTitle', 'data-i18n-preserve': ''});
+const preservedNode = makeNode({'data-i18n': 'config.pageTitle', 'data-i18n-preserve': ''});
 preservedNode.textContent = 'asio:{1234} 48000 7.1.4';
 const root = {
   querySelectorAll(selector) {
@@ -318,9 +308,17 @@ assert.ok(!i18nSource.includes('\\u3400-\\u9fff'), 'i18n.js must not use CJK reg
 assert.equal(existsSync(new URL('./i18n-en.js', import.meta.url)), false, 'Legacy i18n-en.js must be removed');
 
 // 8. Static audit: every t('key'), data-i18n, and data-i18n-attr key exists in both catalogs,
+//    every catalog key has at least one production caller (or matches a dynamic prefix),
 //    and no hardcoded CJK remains in runtime JS modules outside i18n-messages.js.
 const directory = fileURLToPath(new URL('.', import.meta.url));
 const missingKeys = new Set();
+const usedKeys = new Set();
+const dynamicKeyPrefixes = [
+  'app.quality.',
+  'app.replay.status.',
+  'channels.',
+  'config.err.',
+];
 const strayCjk = [];
 let keyRefs = 0;
 
@@ -336,6 +334,9 @@ for (const name of readdirSync(directory)) {
         missingKeys.add(`${name}:${key}`);
       }
     }
+    for (const match of source.matchAll(/(['"`])([a-zA-Z0-9._-]+)\1/g)) {
+      usedKeys.add(match[2]);
+    }
     if (/[\u3400-\u9fff]/.test(source)) {
       strayCjk.push(name);
     }
@@ -343,6 +344,7 @@ for (const name of readdirSync(directory)) {
     for (const match of source.matchAll(/data-i18n="([^"]+)"/g)) {
       keyRefs++;
       const key = match[1];
+      usedKeys.add(key);
       if (!Object.hasOwn(messages.en, key) || !Object.hasOwn(messages.zh, key)) {
         missingKeys.add(`${name}:${key}`);
       }
@@ -353,6 +355,7 @@ for (const name of readdirSync(directory)) {
         if (idx <= 0) continue;
         keyRefs++;
         const key = pair.slice(idx + 1).trim();
+        usedKeys.add(key);
         if (!Object.hasOwn(messages.en, key) || !Object.hasOwn(messages.zh, key)) {
           missingKeys.add(`${name}:${key}`);
         }
@@ -361,8 +364,13 @@ for (const name of readdirSync(directory)) {
   }
 }
 
+const unusedKeys = enKeys.filter(
+  (key) => !usedKeys.has(key) && !dynamicKeyPrefixes.some((prefix) => key.startsWith(prefix)),
+);
+
 assert.deepEqual([...missingKeys], [], 'Found undefined i18n keys in frontend sources');
+assert.deepEqual(unusedKeys, [], 'Found unused i18n keys in i18n-messages.js');
 assert.deepEqual(strayCjk, [], 'Found hardcoded CJK characters in runtime JS files');
 assert.ok(keyRefs >= 200, `Expected >=200 keyed references, scanned ${keyRefs}`);
 
-console.log(`PASS keyed i18n: ${enKeys.length} paired keys, ${keyRefs} references, plural & placeholder parity verified`);
+console.log(`PASS keyed i18n: ${enKeys.length} paired keys, ${keyRefs} references, 0 missing, 0 unused, plural & placeholder parity verified`);
