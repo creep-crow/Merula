@@ -349,7 +349,9 @@ fn startFor(args: []const []const u8, root: []const u8, home: []const u8, expect
     const path = u.option(args, "--playback-config") orelse return;
     const bytes = try u.read(path);
     defer a.free(bytes);
-    var profile = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
+    const playback = @import("desktop_playback.zig");
+    if (!try playback.wantsAoip(a, bytes)) return;
+    var profile = try playback.parseConfined(a, bytes, root);
     defer profile.deinit();
     if (!std.mem.eql(u8, profile.value.outputBackend, "aoip")) return;
     const ownerText = u.option(args, "--owner-pid") orelse return error.OwnerRequired;
@@ -816,4 +818,44 @@ test "configFingerprint mismatch retires live same-owner resident cleanly" {
     try std.testing.expect(!(try reuseOrRetire(home, prior, self_pid, self_created, "new-fp", c.GetTickCount64() + 5000)));
     try std.testing.expect(!u.exists(ready));
     try std.testing.expect(try waitForProcessExit(child.pid, child_created, 0));
+}
+
+test "start short-circuits non-AoIP configs even with invalid dormant fields" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root);
+    const wasapi_cfg = try u.join(&.{ root, "wasapi-with-bad-dormant.json" });
+    defer a.free(wasapi_cfg);
+    try u.write(wasapi_cfg,
+        \\{"outputBackend":"wasapi","wasapi":{"endpointId":"not-a-guid","dllPath":"C:\\evil\\wasapi.dll"},"aoip":{"interfaceIp":"999.0.0.1","masterIp":"bad","mac":"zz"}}
+    );
+    try start(&.{ "merula-scheduler.exe", "standby-start", "--playback-config", wasapi_cfg }, root, root);
+
+    const default_asio_cfg = try u.join(&.{ root, "default-asio-with-bad-dormant.json" });
+    defer a.free(default_asio_cfg);
+    try u.write(default_asio_cfg,
+        \\{"driver":"invalid-driver","aoip":{"interfaceIp":"not-an-ip","framesPerPacket":1}}
+    );
+    try start(&.{ "merula-scheduler.exe", "standby-start", "--playback-config", default_asio_cfg }, root, root);
+
+    const dup_selector_cfg = try u.join(&.{ root, "dup-selector.json" });
+    defer a.free(dup_selector_cfg);
+    try u.write(dup_selector_cfg,
+        \\{"outputBackend":"wasapi","outputBackend":"aoip"}
+    );
+    try std.testing.expectError(
+        error.DuplicateField,
+        start(&.{ "merula-scheduler.exe", "standby-start", "--playback-config", dup_selector_cfg }, root, root),
+    );
+
+    const bad_aoip_cfg = try u.join(&.{ root, "bad-aoip.json" });
+    defer a.free(bad_aoip_cfg);
+    try u.write(bad_aoip_cfg,
+        \\{"outputBackend":"aoip","bridgeDll":"C:\\evil\\nsp_croksor.dll","aoip":{"interfaceIp":"10.0.0.2","masterIp":"10.0.0.1","mac":"02:00:00:00:00:01"}}
+    );
+    try std.testing.expectError(
+        error.UntrustedModulePath,
+        start(&.{ "merula-scheduler.exe", "standby-start", "--playback-config", bad_aoip_cfg }, root, root),
+    );
 }

@@ -181,7 +181,7 @@ mod config_tests {
         let mut peak = 0.0_f32;
         let mut clipped = 0u64;
         let mut words = [0u64; 34];
-        let mut scratch = [0u8; 32];
+        let scratch = [0u8; 32];
         let misaligned = unsafe { scratch.as_ptr().add(1).cast::<std::ffi::c_void>() };
         unsafe {
             assert_eq!(
