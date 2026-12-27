@@ -38,7 +38,7 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   cached, hash-locked `numpy==2.5.4` via
   `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-lsac-tests.txt`
   (keyed on `tools/ci/requirements-lsac-tests.txt` and matching
-  `modules/lsac-capture/upstreams.lock.json`) and executes all 26 Python test
+  `modules/lsac-capture/upstreams.lock.json`) and executes all 25 Python test
   modules in `modules/lsac-capture/tests/` via
   `PYTHONPATH=modules/lsac-capture python -m unittest discover -s
   modules/lsac-capture/tests -p 'test_*.py' -v` (skipping only the Windows

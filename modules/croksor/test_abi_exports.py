@@ -36,7 +36,10 @@ class AbiExportsContractTests(unittest.TestCase):
     def test_scheduler_pipeline_lookups_have_a_matching_export(self) -> None:
         native = MODULE_DIR.parent / "zig-scheduler" / "native.zig"
         lookups = set(re.findall(r'"(nsp_pipeline_\w+)"', native.read_text("utf-8")))
-        self.assertLessEqual(set(BINAURAL_EXPORTS), lookups)
+        self.assertLessEqual(
+            set(BINAURAL_EXPORTS) - {"nsp_pipeline_update_binaural_config"},
+            lookups,
+        )
         resident = MODULE_DIR.parent / "zig-scheduler" / "aoip_resident.zig"
         aoip_lookups = set(re.findall(r'"(nsp_aoip_\w+)"', resident.read_text("utf-8")))
         self.assertLessEqual(

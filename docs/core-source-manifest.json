@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 17901,
-      "sha256": "ca358588a7f83a1dcda3c533778de23cec8040f2991545e5b2dd56c922aa8dc9"
+      "sha256": "9a40f2770789ec37323f30ffa47ceb333f3909c0ca91eb69bdef682c3d918588"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "461f45c99633e85c2856f80e47db683fad56008f78f91c4cdd81f58a661ff974",
+      "sha256": "b2d403bdcda755acfb5adf6e9d68a3dabc6d8ef157e53c7c19b537e28758a168",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "7d777404d31abe11a9d6ee46e30b62e584ef226f58a502cf0fc4ff31c827ad44",
+      "sha256": "ed57555bf6a762d07748fe036629ac3c2a4c5aa12f5d4e50a2bf75491791eb8e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1054,19 +1054,19 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "69820d9e9c204d95270597b2b78fcac3a6379bfb997f2e74e6bca8eac8fca419"
+      "sha256": "a12465a90338b007dad3213f7b878533151c330aa5e9a5ad6f223b22fd53f0fe"
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
       "sourcePath": "modules/browser-identity/atomic-file.mjs",
       "sourceSha256": "ae9bbd269b69e4335ea6e00c848834f317fc2839742f39289fd202da238ab952",
-      "sha256": "ae9bbd269b69e4335ea6e00c848834f317fc2839742f39289fd202da238ab952"
+      "sha256": "717f48bb575e7f1381b4e0fe6506e209243a28e7054ae9477eba208af1c44c3f"
     },
     {
       "path": "modules/browser-identity/atomic-file.test.mjs",
       "sourcePath": "modules/browser-identity/atomic-file.test.mjs",
       "sourceSha256": "d0315ccf2b6082b1f9ef6aae1f5458deafa718ab7e38e0741b805452b9ff6bc7",
-      "sha256": "d0315ccf2b6082b1f9ef6aae1f5458deafa718ab7e38e0741b805452b9ff6bc7"
+      "sha256": "edebc5191fb72c582d411e5ba69090982fbea0e5f3da026e86b84fa5dc5a2182"
     },
     {
       "path": "modules/browser-identity/backend.cpp",
@@ -1102,7 +1102,7 @@
       "path": "modules/browser-identity/extension/worker.js",
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
-      "sha256": "3ef24c9fb621e0b3a31d9501d73ed7054ab75d85d045c15cb9daaf63a2d9b1bf"
+      "sha256": "22020cb477768965f652ecc6895df1a02b9faf9d2f333da7877c2ac88fda9cab"
     },
     {
       "path": "modules/browser-identity/registry.h",
@@ -1300,7 +1300,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "53fbec962403c41b053d960e917763e296a75879e4d287ae4df63a6f634f6591"
+      "sha256": "2f501d026f004ebc9ee56cbbffe8d2da034794a573540565f2f4f5a6dcf0ac7e"
     },
     {
       "path": "modules/croksor/src/dsp/joint.rs",
@@ -1318,7 +1318,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "7b97a307460629b2961c57ff0ce5ae3d8b0f8fab624516ebdfaf9baf1e842a1e",
+      "sha256": "0e70b0a5326a9c77db62b623948f035fb3ea6af67738aabaa2a1f50057484cda",
       "bytes": 493528
     },
     {
@@ -1361,7 +1361,7 @@
       "path": "modules/croksor/src/lib.rs",
       "sourcePath": "modules/croksor/src/lib.rs",
       "sourceSha256": "994064a4b6b6706dd39729733329c828f9389f722e3e39d05df85c0df2c06692",
-      "sha256": "e370f2131541390c9867fcd5270c743d958c21a1e15f0ac8bb2500ac33ecce68"
+      "sha256": "98fe38a8b0ee1ad1bd0a7446795c0cbc0e654e2eb31d2978b3e30a84367f4173"
     },
     {
       "path": "modules/croksor/src/observability/raw_tap.rs",
@@ -1399,7 +1399,7 @@
       "path": "modules/croksor/src/output/output_pool/network.rs",
       "sourcePath": "modules/croksor/src/output/output_pool/network.rs",
       "sourceSha256": "a61dc8b453daa8ca0727f5b0f5e3a2ebb93f1dd5daeab8ab572b47429262276f",
-      "sha256": "361c2a3c09a0d5d47e0eb5421ac772c43e7afb0ac9244fce9f7cbe125e8e41dc"
+      "sha256": "541b0a269c17e9f768ffc6a9913f6940a5562129ab85b4eb758ae0daf3edd6ca"
     },
     {
       "path": "modules/croksor/src/output/output_pool/output_route.rs",
@@ -1445,8 +1445,14 @@
       "sha256": "c60d825475e0813da25a6084092a532b1d11860a0c4ec32a60168742bc11ffeb"
     },
     {
+      "path": "modules/croksor/src/simd.rs",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "45e1e6cb3244e322f7a039c96bfb1ab5354125d1a66c85f224937f0f0972ca9a"
+    },
+    {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "2fdc841081c15da7b9704f10f3480db0657b3e0a098f8e11490877fa2c381f54",
+      "sha256": "bc948d4281821ac31a528b63ae2111b471e066c043a1567e473b1089d0205330",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1476,13 +1482,13 @@
       "path": "modules/croksor/tests/aoip_pool_native.rs",
       "sourcePath": "modules/croksor/tests/aoip_pool_native.rs",
       "sourceSha256": "5acd7235410550928309ed1e483c4112e37305123b040506d6cba71c47aba15b",
-      "sha256": "2b7b880d69cbb4efa0efcaa6780a97d5d1b35727f06761045f12c2b2f73c5cc1"
+      "sha256": "d4f6e8bb0d63e578f4500f0bba6fff1c11755b8a853bd8b34c5e360f9943a62f"
     },
     {
       "path": "modules/croksor/tests/dsp_fixture.rs",
       "sourcePath": "modules/croksor/tests/dsp_fixture.rs",
       "sourceSha256": "e1bc4f6877babc71d349ee4eb74b23d763adfbd63aed29c6d679e9e56a95132b",
-      "sha256": "e6b22b5c6433932c64dbccac76fa32dce7a0868a5b309c7091cc48bcdc665c7a"
+      "sha256": "25a012d0721eb0aac1950c5099ef9db84967c9bdc9fb09f93c5743dadd33fc7d"
     },
     {
       "path": "modules/croksor/tests/olr_prepared_elements.rs",
@@ -3283,12 +3289,6 @@
       "sha256": "88011140ce8076c7fbd6aaeb53d505884bbb0bbb365c9a4716d09ee491618beb"
     },
     {
-      "path": "modules/lsac-capture/lsac_capture/fractional_gpu.py",
-      "sourcePath": "modules/lsac-capture/lsac_capture/fractional_gpu.py",
-      "sourceSha256": "74ab518e6e8cffb21c565ad870b4d3f107347641f1e91cb44a69487065d59523",
-      "sha256": "173cf11b7d461e8fc9bee37940b4fd1b167c14a06315211d3de1fd0b0b17ff01"
-    },
-    {
       "path": "modules/lsac-capture/lsac_capture/fractional_source_worker.js",
       "sourcePath": "modules/lsac-capture/lsac_capture/fractional_source_worker.js",
       "sourceSha256": "3022b556bb8b1795a049c2789a006f37dacc81b669c71095af098a00fd5c8308",
@@ -3557,12 +3557,6 @@
       "sourcePath": "modules/lsac-capture/tests/test_field_viewer.py",
       "sourceSha256": "7be58dde172d29f6f07f775b639a582b97c2c5327f27f245406f747d14a300a0",
       "sha256": "8c6f0571c772eee66a2f865c5091d1168db1f6019453a07e3fc3e7eb7d3135c9"
-    },
-    {
-      "path": "modules/lsac-capture/tests/test_fractional_gpu.py",
-      "sourcePath": "modules/lsac-capture/tests/test_fractional_gpu.py",
-      "sourceSha256": "ad5bef3c42759120f03068c6ede457fbb9030be01bc17e546ba0551a1a305b17",
-      "sha256": "50ad410f73b956e6abbbfbeb7d0839cebddb5f6f274c6e0350806693fdc8976c"
     },
     {
       "path": "modules/lsac-capture/tests/test_multisource_model.py",
@@ -4475,7 +4469,7 @@
       "path": "modules/pcm-capture/pcm_capture.cpp",
       "sourcePath": "modules/pcm-capture/pcm_capture.cpp",
       "sourceSha256": "d14c81c5df4b07c492b33248c33ecba3106b10181692948f54699702e5368354",
-      "sha256": "08d5e5c067c96928b2791bb22fcf1637978c3936356797973c2db0d9670590b9",
+      "sha256": "3f01ffe99707549a37101b5f355035b98365a53ae045bc1a896ef4f8624516c8",
       "bytes": 40193
     },
     {
@@ -4538,7 +4532,7 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "6dcb3ab77f571c5946c9144ced60f470a44ed24fc00254b8ae97d5df0280f00d",
+      "sha256": "9aec33a8526c78e20279193a181304aa18242e9f8ba815f80acbaba12790d1aa",
       "bytes": 26334
     },
     {
@@ -4956,8 +4950,8 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "b1ed53a211994faf5bcee47cb169c38990f3194b9898a2053471144ff76728a7",
-      "bytes": 116221
+      "sha256": "a63a8ee0edaf63258a3494c958cea5bb0e3e287efd61e803ea3f7cec6bc16e0f",
+      "bytes": 117446
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -5113,19 +5107,19 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "dfcd812601c1fe5ad4ef6a6c3a8fff311e1243a9b95a2f70e3de04dc34e5d4fe"
+      "sha256": "ca00a0471c858005a4d667f64a07b02abfcf4a1fb7626c877829df85ebb4fb33"
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "c9799037bfb0bd919361be764c264479e290ec6f80fff8c37fa7d10602d7184e"
+      "sha256": "86be387affac1c9326a9b13e89c802958ed9c331829b1c382980e1f6e8c8a517"
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "bddcd236e446a5e84ee78928561d6efd4fc593f72ca8d8a08d96eb8470201af5"
+      "sha256": "b6628d9ada65727d58daeb2cccd535afd9e60a9c3c03785d621145425d1a996d"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5173,7 +5167,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "654ff52fc26372fed0fce38a76bfa02734a83c9a896d3a8bee9a72475c975740"
+      "sha256": "1a80166e1d482fac8fc4546d4ef3c610d75dee94505fb607e502aedcb0514c0e"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -5273,7 +5267,7 @@
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
-      "sha256": "6af9cb7de3bf7230abaf40dabbc544861c47bc5d3a2d77643757726eca75b744",
+      "sha256": "d14e62f0fc6f3033839e8b7bb49670249a01b7de18c4ee1a904a373ab1574084",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5312,13 +5306,13 @@
     },
     {
       "path": "modules/visualization-frontend/shell.css",
-      "sha256": "0981565b4f4b7d376e479d701143529f2b45e8213de6dd3a1c3d127ccec8d051",
+      "sha256": "23d5703c76eb6a8654f148278f0edca64bd625f6fbf2e901da8b4908984016c5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/visualization-frontend/shell.js",
-      "sha256": "a736fa4dcbc135bf10fb08dae746c998ab4c73619567a96f2a8c36943e57cc89",
+      "sha256": "dac30606d106629fd20c0eac6119e23bb5ef897d870fd5007d058b2123f4de11",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5326,7 +5320,7 @@
       "path": "modules/visualization-frontend/spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/spatial-pattern.js",
       "sourceSha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f",
-      "sha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f"
+      "sha256": "4baeafc6bdb864a8f206ec019db9c3129b9d3631ca80ee487dae3371b939ae8b"
     },
     {
       "path": "modules/visualization-frontend/speaker-map.js",
@@ -5387,7 +5381,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "83bd99be266377184d719d50713fedfc820d56cc0944fdb616c2fe79cda2e93d",
+      "sha256": "b72938bf6e7ef24ddd8888554178a93a3e5ca3ac39f363ba3a8b70d5d1eba69a",
       "bytes": 303101
     },
     {
@@ -5416,15 +5410,15 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "6d1ed74a08189661e6866dd25b3b5c1d753e185508ecbe0630deaa9bf0f3b227",
+      "sha256": "20cd2844eff991b7039f5c21679e438b9a410dfe0a5380f04a1a7039a08f6ca6",
       "bytes": 17099
     },
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "63e4746ce71ab5b2640e57513fb569cbb04f4f50af1c981c1ac244e53fa338c4",
+      "sha256": "d82721d05cf4a51b9cef1073a029816016ad719bd227d5278ac00fc90ac5df9e",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 54732
+      "bytes": 70666
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
@@ -5490,7 +5484,7 @@
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourceSha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7",
-      "sha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7"
+      "sha256": "3ce66df44bc57e1311934f96fa5b1b3eb9a2afba0704aec2badc5d911d196e82"
     },
     {
       "path": "modules/visualization-frontend/test-speaker-map.js",
@@ -5782,7 +5776,7 @@
       "path": "modules/zig-scheduler/native.zig",
       "sourcePath": "modules/zig-scheduler/native.zig",
       "sourceSha256": "f42bc29d5ee6e4faf188ed910c894614d2d6930f97696f1d6be3e7d9c2f499fa",
-      "sha256": "bcc160f4a904fabdb48378c866cd0d982feb0eb0074a6a1bd29aa9d0a6023f13"
+      "sha256": "bc65825126547f0db24f728e8bfbf5974031ec40f91f411712e980d336a4c610"
     },
     {
       "path": "modules/zig-scheduler/native_library.zig",

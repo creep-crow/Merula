@@ -32,7 +32,10 @@ mod raw_tap;
 mod recording;
 #[path = "input/render_wake.rs"]
 mod render_wake;
+mod simd;
 #[path = "render/spatial_input.rs"]
 mod spatial_input;
 #[path = "input/unified_input.rs"]
 mod unified_input;
+
+pub(crate) use simd::has_avx2_fma;

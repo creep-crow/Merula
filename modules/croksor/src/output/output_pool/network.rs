@@ -111,36 +111,6 @@ impl MappingPlan {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2_fma() -> bool {
-    use std::sync::atomic::AtomicU8;
-    // 0 = unknown, 1 = unavailable, 2 = available
-    static CACHED: AtomicU8 = AtomicU8::new(0);
-    match CACHED.load(Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let detected = std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma");
-            CACHED.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
-            detected
-        }
-    }
-}
-
-#[inline]
-fn runtime_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        has_avx2_fma()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
 #[inline]
 fn mapping_channel_mask(mapping: &[Option<usize>]) -> u16 {
     let mut mask = 0u16;
@@ -1209,7 +1179,7 @@ impl Source {
             mapping,
             payload,
             pad_tail,
-            runtime_avx2_fma(),
+            crate::has_avx2_fma(),
         )
     }
 
@@ -1389,7 +1359,7 @@ impl Source {
             }
             #[cfg(target_arch = "x86_64")]
             if use_avx2_fma {
-                // SAFETY: caller verified AVX2+FMA support via runtime_avx2_fma().
+                // SAFETY: caller verified AVX2+FMA support via crate::has_avx2_fma().
                 output = unsafe {
                     self.render_resampled_span_avx2(
                         span,
@@ -2918,7 +2888,7 @@ mod tests {
                 mapping,
                 &mut out_simd,
                 false,
-                runtime_avx2_fma(),
+                crate::has_avx2_fma(),
             )
             .unwrap();
 
@@ -3214,7 +3184,7 @@ mod tests {
                             m,
                             &mut payload,
                             false,
-                            runtime_avx2_fma(),
+                            crate::has_avx2_fma(),
                         )
                         .unwrap();
                     black_box(p.payload_bytes);
@@ -3244,7 +3214,7 @@ mod tests {
                             m,
                             &mut payload,
                             false,
-                            runtime_avx2_fma(),
+                            crate::has_avx2_fma(),
                         )
                         .unwrap();
                     black_box(p.payload_bytes);
@@ -3359,7 +3329,7 @@ mod tests {
                 &map_contig,
                 &mut payload_avx2,
                 false,
-                runtime_avx2_fma(),
+                crate::has_avx2_fma(),
             )
             .unwrap();
         assert!((p_scalar.peak - 1.5).abs() < 1e-4);
