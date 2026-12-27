@@ -6,73 +6,34 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).absolute().parents[2]
+from _test_harness import (
+    CALLBACK,
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    build_croksor,
+    build_zig_env,
+    load_croksor_library,
+    prepend_llvm_to_path,
+    resolve_llvm_bin,
+    resolve_zig,
+)
+
 sys.path.insert(0, str(ROOT / "work/consumer-deps"))
 import numpy as np  # noqa: E402
 
 OUT = ROOT / "build/dev16-n09-radius"
 RUN = OUT / "pipeline-runs" / str(time.time_ns())
 RUN.mkdir(parents=True)
-subprocess.run(
-    [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(ROOT / "modules/croksor/Build.ps1"),
-        "-TargetDirectory",
-        "build/dev16-n09-radius",
-    ],
-    cwd=ROOT,
-    check=True,
-    timeout=120,
-    creationflags=subprocess.CREATE_NO_WINDOW,
-)
-search = os.add_dll_directory(
-    str(ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin")
-)
+build_croksor("build/dev16-n09-radius", root=ROOT, timeout=120)
+LLVM = resolve_llvm_bin(ROOT)
+search = add_llvm_dll_directory(LLVM)
 os.environ["NSP_RENDER_MMCSS"] = "1"
-lib = C.CDLL(str(OUT / "release/nsp_croksor.dll"))
-lib.nsp_packet_create.argtypes = [C.c_uint32] * 5 + [C.c_double]
-lib.nsp_packet_create.restype = C.c_void_p
-lib.nsp_packet_render.argtypes = [
-    C.c_void_p,
-    C.c_uint64,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_size_t,
-    C.POINTER(C.c_float),
-    C.c_size_t,
-]
-lib.nsp_packet_destroy.argtypes = [C.c_void_p]
-lib.nsp_pipeline_create.argtypes = [C.c_uint32] * 4 + [C.c_char_p]
-lib.nsp_pipeline_create.restype = C.c_void_p
-lib.nsp_pipeline_create_with_position_mapping.argtypes = [C.c_uint32] * 5 + [
-    C.c_double,
-    C.c_char_p,
-]
-lib.nsp_pipeline_create_with_position_mapping.restype = C.c_void_p
-lib.nsp_pipeline_submit.argtypes = [
-    C.c_void_p,
-    C.c_uint64,
-    C.c_uint32,
-    C.c_char_p,
-    C.c_size_t,
-]
-lib.nsp_pipeline_finish.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-lib.nsp_pipeline_finish.restype = C.c_size_t
-lib.nsp_pipeline_destroy.argtypes = [C.c_void_p]
-CALLBACK = C.CFUNCTYPE(
-    C.c_int, C.c_void_p, C.c_uint64, C.POINTER(C.c_float), C.c_uint32, C.c_uint32
-)
-lib.nsp_pipeline_set_output_sink.argtypes = [C.c_void_p, CALLBACK, C.c_void_p]
+lib = load_croksor_library(OUT / "release/nsp_croksor.dll", require_packet=True)
 results = []
 
 
@@ -180,13 +141,9 @@ for name, mode, reference in [("bad-mode", 2, 1.0), ("ignored-reference", 0, 10.
         480, 64, 0, 0, mode, reference, str(path).encode()
     )
     assert not path.exists()
-zig = ROOT / "work/zig-bootstrap/zig-windows-x86_64-0.13.0/zig.exe"
+zig = resolve_zig(ROOT)
 probe = OUT / "radius-host-probe.exe"
-env = dict(
-    os.environ,
-    ZIG_GLOBAL_CACHE_DIR=str(OUT / "zig-global"),
-    ZIG_LOCAL_CACHE_DIR=str(OUT / "zig-cache"),
-)
+env = build_zig_env(OUT / "zig-global", OUT / "zig-cache")
 compiled = subprocess.run(
     [
         str(zig),
@@ -217,11 +174,7 @@ compiled = subprocess.run(
 (RUN / "zig-build.log").write_text(compiled.stdout + compiled.stderr, encoding="utf-8")
 print(compiled.stdout + compiled.stderr, end="", flush=True)
 compiled.check_returncode()
-env["PATH"] = (
-    str(ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin")
-    + os.pathsep
-    + env["PATH"]
-)
+env = prepend_llvm_to_path(LLVM, env=env)
 for mode, reference in [("direction", 1), ("scaled", 1), ("scaled", 10)]:
     checked = subprocess.run(
         [

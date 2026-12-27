@@ -1,0 +1,162 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+@layer layout {
+  .config-navigator { display: none; }
+
+  @media (min-width: 1260px) {
+    /* Keep the DSP editor at its calibrated 1120px maximum; the extra room
+       is for a persistent map and direct access to the slower setup tasks. */
+    .configuration main:has(.config-navigator:not([hidden])) {
+      --map-width: clamp(220px, 17.3vw, 260px);
+      --rail-gap: clamp(22px, 2.2vw, 40px);
+      width: min(1120px + var(--map-width) + var(--rail-gap), 100% - 2 * var(--page-edge));
+      display: grid;
+      grid-template-columns: var(--map-width) minmax(0, 1fr);
+      grid-template-rows: auto 1fr;
+      column-gap: var(--rail-gap);
+      align-items: start;
+    }
+    .config-navigator {
+      grid-area: 1 / 1 / 3 / 2;
+      display: grid;
+      position: sticky;
+      top: calc(var(--topbar-h) + 6px);
+      max-height: calc(100dvh - var(--topbar-h) - 14px);
+      padding-block: 6px 12px;
+      gap: clamp(10px, 1.8dvh, 24px);
+      overflow-y: auto;
+      scrollbar-width: thin;
+    }
+    .config-toolbar, .config-editor { grid-column: 2; }
+    #configForm > [data-section], #fields > [data-section] {
+      scroll-margin-top: calc(var(--topbar-h) + 12px);
+    }
+  }
+}
+
+@layer components {
+  .speaker-map { padding-inline: 6px; }
+  .map-heading {
+    display: flex;
+    align-items: center;
+    padding-inline-start: 6px;
+    gap: 10px;
+    color: var(--ink-secondary);
+    min-height: 38px;
+    line-height: 1.25;
+  }
+  .map-heading strong {
+    font: 550 1.6rem/1.2 var(--font-display);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.045em;
+    color: var(--ink-primary);
+  }
+  .map-lfe {
+    flex: none;
+    margin-inline-start: auto;
+    font: 500 var(--text-sm)/1 var(--font-mono);
+    background: transparent;
+    color: var(--ink-secondary);
+    border-color: transparent;
+    padding-inline: 6px;
+  }
+  .map-lfe::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1px solid currentColor;
+  }
+
+  .speaker-plot {
+    width: 100%;
+    max-height: max(204px, 29dvh);
+    margin: 10px auto 4px;
+    overflow: visible;
+    color: var(--ink-secondary);
+    font: 500 15px/1 var(--font-mono);
+    fill: none;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+  }
+  .speaker-scale {
+    stroke: color-mix(in srgb, var(--border-control) 72%, var(--bg-canvas));
+    stroke-width: 1;
+  }
+  .speaker-axes { stroke-dasharray: 2 4; }
+  .speaker-origin { stroke: var(--accent); fill: var(--bg-canvas); }
+  .listener-heading { stroke: var(--ink-primary); fill: var(--bg-canvas); stroke-width: 1.5; }
+  .speaker-point { cursor: pointer; color: var(--ink-secondary); }
+  .speaker-point text { fill: currentColor; stroke: var(--bg-canvas); stroke-width: 3; paint-order: stroke; }
+  .speaker-hit { stroke: transparent; stroke-width: 24; pointer-events: stroke; }
+  .speaker-mark { fill: var(--bg-canvas); stroke: currentColor; stroke-width: 1.5; }
+  .speaker-ray { stroke: var(--accent); stroke-dasharray: 2 3; stroke-width: 1; pointer-events: none; }
+  .speaker-point:is([data-lit], :focus-visible), .map-lfe[data-lit] { color: var(--ink-accent); }
+  .speaker-point[data-lit] .speaker-mark { fill: currentColor; }
+  .speaker-point:focus-visible .speaker-mark { stroke-width: 3; }
+  .map-caption {
+    color: var(--text-muted);
+    font: 450 var(--text-sm)/1.45 var(--font-ui);
+    min-height: 1.5em;
+    display: grid;
+    place-items: start center;
+    text-align: center;
+    text-wrap: balance;
+  }
+  .map-heading span, .map-caption { font-size: var(--text-sm); }
+  .map-caption[data-reading] { color: var(--ink-primary); font-variant-numeric: tabular-nums; }
+  .config-navigator nav { display: grid; }
+  .config-navigator nav button {
+    position: relative;
+    width: 100%;
+    justify-content: start;
+    gap: 14px;
+    padding-inline: 16px 6px;
+    min-height: clamp(32px, 4.25dvh, 42px);
+    background: transparent;
+    color: var(--ink-secondary);
+    border: 0;
+    font-weight: 475;
+    text-align: start;
+  }
+  .config-navigator nav button .icon { color: var(--text-muted); width: 18px; height: 18px; }
+  .config-navigator nav button[aria-current] { color: var(--ink-primary); font-weight: 600; }
+  .config-navigator nav button[aria-current] .icon { color: var(--ink-accent); }
+  .config-navigator nav button[aria-current]::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    height: 18px;
+    width: 2px;
+    background-color: var(--accent);
+  }
+  .config-navigator nav :is([data-jump="device"], [data-jump="advanced-audio"]) {
+    margin-top: 14px;
+  }
+  .config-navigator nav :is([data-jump="device"], [data-jump="advanced-audio"])::after {
+    content: "";
+    position: absolute;
+    inset: -8px 12px auto;
+    border-block-start: 1px solid var(--border-hairline);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .config-navigator nav button:enabled:hover {
+      background: var(--bg-surface);
+      color: var(--ink-primary);
+    }
+    .config-navigator nav button:enabled:hover .icon { color: var(--ink-accent); }
+  }
+  @media (max-height: 800px) {
+    .speaker-plot { margin-block: 4px; }
+    .config-navigator { gap: 4px; }
+    .config-navigator nav button { min-height: 32px; }
+  }
+  @media (forced-colors: active) {
+    .speaker-plot { forced-color-adjust: none; }
+    .speaker-scale, .listener-heading { stroke: CanvasText; }
+    .speaker-origin, .speaker-mark, .listener-heading { fill: Canvas; }
+    .speaker-point { color: CanvasText; }
+    .speaker-point text { stroke: Canvas; }
+    .speaker-point[data-lit], .speaker-point:focus-visible { color: Highlight; }
+    .config-navigator nav button[aria-current] { border-left: 2px solid Highlight; }
+  }
+}

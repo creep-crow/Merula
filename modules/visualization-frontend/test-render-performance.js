@@ -1,8 +1,14 @@
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {listenerFaces} from './assets/toilet-wire.js';
-import {projectViewPoint} from './view-camera.js';
+import {createViewProjector,projectViewPoint} from './view-camera.js';
+import {ProjectedField} from './field-surface.js';
 import {getLanguage,setLanguage} from './i18n.js';
+import {emitGrid,gridHeightAt} from './ground-grid.js';
+import {rotation} from './navigation.js';
+import {spectrumColor,stagePalette} from './stage-overlay.js';
+import {MeterBank} from './meters.js';
 
 const schemaJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/schema.json',import.meta.url),'utf8'));
 const silenceJson=JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/silence.json',import.meta.url),'utf8'));
@@ -129,12 +135,43 @@ function createMockWebGL2(){
     blendFunc(){},
     viewport(){},
     clearColor(){},
-    clear(){draws.length=0;},
+    frames:0,
+    clear(){this.frames++;draws.length=0;},
     uniform1i(){},
     uniform1f(){},
-    bufferSubData(_,__,view){lastSubData=new Float32Array(view);},
+    bufferSubData(_,__,view,start=0,count=view.length){lastSubData=view.slice(start,start+count);},
     drawArrays(mode,first,count){draws.push({mode,first,count,data:lastSubData});},
   };
+}
+
+function createAnnotationCanvas(){
+  const overlay=new MockElement('canvas');
+  const frame={labels:[],boxes:[],triangles:0,callouts:[],paints:0,arcs:0};
+  const ctx={
+    setTransform(){},setLineDash(){},beginPath(){},moveTo(){},lineTo(){},
+    arc(x,y,r){
+      assert([x,y,r].every(Number.isFinite)&&r>=0,'finite projected point');
+      frame.arcs++;
+    },
+    fill(){},stroke(){},fillRect(){},strokeText(){},
+    clearRect(){
+      frame.paints++;
+      frame.labels.length=frame.boxes.length=frame.callouts.length=frame.triangles=0;
+    },
+    createRadialGradient(){return {addColorStop(){}};},
+    createLinearGradient(){return {addColorStop(){}};},
+    closePath(){frame.triangles++;},
+    rect(x,y,w,h){frame.boxes.push([x+w/2,y+h/2]);},
+    roundRect(x,y,w,h){frame.callouts.push([x,y,w,h]);},
+    measureText(label){return {width:label.length*8};},
+    fillText(label,x,y){
+      assert(Number.isFinite(x)&&Number.isFinite(y),'annotation coordinates are finite');
+      frame.labels.push(label);
+    },
+  };
+  overlay.getContext=type=>type==='2d'?ctx:null;
+  overlay.frame=frame;
+  return overlay;
 }
 
 function trackPropertyWrites(obj,prop,counterMap,label){
@@ -154,7 +191,7 @@ async function flushMicrotasks(turns=10){
   for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));
 }
 
-async function runHarness({search='',hash='',enableLiveSocket=false}={}){
+async function runHarness({search='',hash='',webgl=true,enableLiveSocket=false}={}){
   const previousLanguage=getLanguage();
   setLanguage('en');
   const elements=new Map();
@@ -165,6 +202,14 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   const gl=createMockWebGL2();
   const sceneEl=getEl('scene');
   sceneEl._gl=gl;
+  const overlay=createAnnotationCanvas();
+  const projection=createAnnotationCanvas();
+  if(!webgl){
+    sceneEl.getContext=projection.getContext;
+    sceneEl.getContext('2d').canvas=sceneEl;
+  }
+  getEl('fallback').hidden=true;
+  sceneEl.after=node=>assert.equal(node,overlay,'overlay shares the scene panel');
   getEl('endpoint').value='ws://127.0.0.1:8866/v1/telemetry';
   getEl('connection').hidden=true;
   getEl('navigationControls').hidden=true;
@@ -244,7 +289,7 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
     fullscreenElement:null,
     documentElement:{lang:'en',dataset:{}},
     getElementById:getEl,
-    createElement:tag=>{const el=new MockElement(tag);el.querySelector=countChannelNodeQuery;return el;},
+    createElement:tag=>{if(tag==='canvas')return overlay;const el=new MockElement(tag);el.querySelector=countChannelNodeQuery;return el;},
     createTextNode:text=>({nodeValue:String(text)}),
     addEventListener(){},
     querySelector(selector){
@@ -314,7 +359,7 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   const totalDomWrites=()=>Object.values(domWrites).reduce((a,b)=>a+b,0);
 
   return {
-    getEl,sceneEl,gl,viewButtons,domWrites,sockets,
+    getEl,sceneEl,gl,viewButtons,modeButtons,overlay,projection,domWrites,sockets,
     getOcclusionCalls:()=>occlusionCalls,
     resetOcclusionCalls:()=>{occlusionCalls=0;},
     getChannelQueries:()=>({doc:channelDocQueries,node:channelNodeQueries}),
@@ -330,11 +375,19 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   try{
     h.tick(1000);
     assert.equal(h.getOcclusionCalls(),1,'first frame computes listener occlusion once');
+    assert.equal(h.overlay.frame.boxes.length,7,'the passive reference exposes all bed directions while offline');
+    assert.equal(h.overlay.frame.triangles,4,'the passive reference exposes all height directions while offline');
+    assert(!h.overlay.frame.labels.some(s=>s.includes('dBFS')),'the reference never invents energy readings');
+    for(const label of ['0°','−30°','+30°','−90°','+90°','−110°','+110°','180°']){
+      assert(h.overlay.frame.labels.includes(label),'reference azimuth '+label);
+    }
 
     // Advance 10 idle frames spaced 60ms apart (600ms total > 50ms throttle): zero occlusion calls.
     h.resetOcclusionCalls();
     for(let i=1;i<=10;i++)h.tick(1000+i*60);
     assert.equal(h.getOcclusionCalls(),0,'idle frames skip prepareListenerOccluders even across 50ms intervals');
+    assert.equal(h.gl.frames,1,'idle camera does not resubmit the stage');
+    assert.equal(h.overlay.frame.paints,1,'idle camera does not redraw annotations');
 
     // Pointer drag changes camera yaw/tilt -> recomputes immediately on next draw (>=50ms since last).
     h.sceneEl.dispatch('pointerdown',{clientX:100,clientY:100,pointerId:1});
@@ -452,7 +505,127 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   }
 }
 
-// Test 4: Channel meter DOM caching avoids querySelector lookups on snapshots and refreshes cleanly on layout switches.
+// Test 4: geometry and tint use the same calibration as the instruments.
+{
+  const palette=[[.1,.09,.08],[.4,.39,.37],[.7,.68,.65],[.9,.86,.83]];
+  for(const [db,index] of [[-100,0],[-60,0],[-24,1],[-12,2],[0,3],[6,3]]){
+    const out=[0,0,0];
+    spectrumColor(db,palette,out);
+    assert(out.every((value,i)=>Math.abs(value-palette[index][i])<1e-12),'calibrated spectrum color at '+db);
+  }
+  for(const ref of [rotation(0,0),rotation(.4,-.32),rotation(-1,.21)]){
+    let lines=0;
+    emitGrid(ref,-.17,.25,-.18,.16,palette[2],([x,y,z],r,g,b,alpha)=>{
+      assert(Math.abs(y-gridHeightAt(ref,-.17,x,z))<1e-12,'drop meets the actual pitched ground');
+      assert(alpha>=0&&alpha<=.16,'grid stays behind the signal');
+      lines++;
+    });
+    assert(lines>0&&lines%2===0&&lines<=1680,'bounded line pass');
+  }
+}
+
+// Test 5: directional speakers, frozen picks and DPI-independent hit testing.
+{
+  const h=await runHarness({search:'?demo=1'});
+  try{
+    globalThis.devicePixelRatio=2;
+    h.tick(1000);
+    const frame=h.overlay.frame;
+    assert.equal(h.overlay.getAttribute('aria-hidden'),'true');
+    assert.equal(h.overlay.width,1600,'sharp text on a 2x display');
+    assert.equal(h.sceneEl.width,1200,'the heavier WebGL pass stays capped at 1.5x');
+    assert.equal(frame.boxes.length,7,'seven bottom speakers and no directional LFE');
+    assert.equal(frame.triangles,4,'four elevated speakers');
+    assert(!frame.labels.includes('LFE'));
+    assert(frame.labels.some(label=>label.endsWith('°')),'azimuth scale uses projected ticks');
+    h.modeButtons[1].click();
+    h.tick(1100);
+    assert(!frame.labels.some(label=>label.endsWith('°')),'switching mode clears the reticle');
+    assert.equal(frame.boxes.length,7,'speaker picks remain in spectrum mode');
+    const [clientX,clientY]=frame.boxes[0];
+    h.getEl('pause').click();
+    const frozen=h.gl.frames;
+    for(const type of ['pointerdown','pointerup'])h.sceneEl.dispatch(type,{clientX,clientY,pointerId:1});
+    assert.equal(h.gl.frames,frozen,'a frozen pick repaints only the annotation layer');
+    assert.equal(frame.callouts.length,1);
+    assert(frame.labels.some(s=>s.startsWith('L · −')&&s.endsWith('dBFS')),'picked FL speaker shows the measured level with a true minus');
+    h.getEl('clearSelection').click();
+    assert.equal(frame.callouts.length,0,'clearing a frozen pick releases its label');
+    assert.equal(h.gl.frames,frozen);
+  }finally{
+    h.cleanup();
+  }
+}
+
+// Density follows the same projected source position as the overlay. The
+// low-frequency channel, unknown positions and old envelopes must stay dark.
+{
+  const field=new ProjectedField();
+  const values=field.values;
+  const camera=createViewProjector({yaw:.43,tilt:.52,zoom:1.08},1.9,.06);
+  const source={
+    kind:'dynamic',
+    spatial:{positionValid:true,position:[.5,.3,-.5]},
+    meter:{sampleCount:4800,rmsDbfs:-20,silent:false},
+  };
+  const positionAt=({object})=>object.spatial.position;
+  const sample=(object,energy=.7,now=0)=>field.sample(
+    camera,[{object,visualEnergy:energy}],layout714Json.channels,positionAt,now,
+  );
+  assert(sample(source));
+  const frame=values.slice();
+  const peak=Math.max(...frame);
+  assert(peak>0&&peak<=.7*.7,'density is bounded by the squared display envelope');
+  assert(sample(source,.7,2000));
+  assert.deepEqual(values,frame,'a stationary source has no decorative drift');
+  assert(sample({...source,spatial:{...source.spatial,position:[-.5,.3,-.5]}}));
+  assert.notDeepEqual(values,frame,'the display follows the measured source vector');
+  assert(sample(source,.35));
+  assert(Math.abs(peak-4*Math.max(...values))<1e-6,'lower input energy dims the field');
+  assert(sample({...source,kind:'static',staticType:2}),'static bed is placed by speaker direction');
+  for(const silent of [
+    {...source,kind:'static',staticType:16},
+    {...source,spatial:{positionValid:false,position:null}},
+    {...source,meter:{sampleCount:0,rmsDbfs:null,silent:false}},
+    {...source,meter:{sampleCount:4800,rmsDbfs:null,silent:true}},
+    {...source,meter:{sampleCount:4800,rmsDbfs:-60,silent:false}},
+  ]){
+    assert(!sample(silent));
+    assert(values.every(v=>v===0),'no residual density on inaudible or non-directional input');
+  }
+  sample(source);
+  assert(!field.sample(camera,null));
+  assert.equal(values,field.values,'the projection reuses its fixed grid');
+  assert(values.every(v=>v===0),'clears previous energy when disconnected');
+}
+
+// Test 6: the 2D path consumes the same projections, labels and hit targets.
+{
+  const h=await runHarness({search:'?demo=1',webgl:false});
+  try{
+    h.tick(1000);
+    assert.equal(h.getEl('fallback').hidden,false,'announce the simplified view');
+    assert.equal(h.gl.frames,0);
+    assert(h.projection.frame.arcs>0,'project real object positions');
+    assert.equal(h.overlay.frame.boxes.length,7);
+    const first=h.overlay.frame.boxes[0];
+    h.viewButtons[2].click();
+    h.tick(1100);
+    assert.notDeepEqual(h.overlay.frame.boxes[0],first,'named views use the shared camera');
+    const before=h.projection.frame.arcs;
+    h.modeButtons[1].click();
+    h.tick(1200);
+    assert(h.projection.frame.arcs>=before+1300,'software projection retains spectrum samples');
+    const [clientX,clientY]=h.overlay.frame.boxes[0];
+    for(const type of ['pointerdown','pointerup'])h.sceneEl.dispatch(type,{clientX,clientY,pointerId:3});
+    h.tick(1300);
+    assert(h.overlay.frame.labels.some(s=>s.startsWith('L · −')&&s.endsWith('dBFS')));
+  }finally{
+    h.cleanup();
+  }
+}
+
+// Test 7: Channel meter DOM caching avoids querySelector lookups on snapshots, and slot/echo eviction stays O(1).
 {
   const h=await runHarness({enableLiveSocket:true});
   try{
@@ -498,8 +671,9 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
       };
     };
 
+    const bright=stagePalette(h.sceneEl).main;
     const weakAnchorCount=()=>h.gl.draws
-      .filter(d=>d.mode===h.gl.POINTS&&d.count>0&&Math.abs(d.data[2]-0.32)<1e-3&&Math.abs(d.data[3]-0.72)<1e-3&&Math.abs(d.data[4]-0.66)<1e-3)
+      .filter(d=>d.mode===h.gl.POINTS&&d.count>0&&Math.abs(d.data[2]-bright[0])<1e-3&&Math.abs(d.data[3]-bright[1])<1e-3&&Math.abs(d.data[4]-bright[2])<1e-3&&d.data[5]<=0.22&&d.data[6]>=4&&d.data[6]<=9)
       .reduce((sum,d)=>sum+d.count,0);
 
     // Send 10 snapshots with 12 channels at controlled 100ms timestamps and verify ZERO channel querySelector calls.
@@ -520,7 +694,6 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
     assert(flCard,'FL channel card exists');
     assert(flCard.classList.contains('clipped'),'cached FL channel card reflects clipped latch');
 
-    // Test 5: Slot eviction on generation bump, weak-echo eviction, scope reset, and layout rebuild.
     // Bump generation on slot 1 from 1 -> 2: slot 1 gen 1 must be evicted, leaving exactly 2 objects in objectSelect.
     h.setNow(2100);
     ws.onmessage({data:JSON.stringify(makeSnapshot(11,'sess-A',0,[
@@ -564,16 +737,16 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
     assert.equal(optsAfterScope.length,1,'scope reset clears prior session objects and slot indexes');
     assert(optsAfterScope[0].includes('sess-B')&&optsAfterScope[0].endsWith(':0:5:1'),'new scope object is indexed cleanly');
 
-    // Layout switch rebuilds channelDomById and still performs zero querySelector lookups.
-    const layout51=structuredClone(layout714Json);
-    layout51.layoutRevision='ideal51-v1';
-    layout51.channels=layout51.channels.slice(0,6);
-    ws.onmessage({data:JSON.stringify(layout51)});
-    assert.equal(h.getEl('channels').children.length,6,'layout change rebuilds channel buttons');
-    const snap51=makeSnapshot(2,'sess-B',0,[makeObj('sess-B',0,5,1,-45,14)],0.4);
-    snap51.layoutRevision='ideal51-v1';
-    snap51.taps['render-ready'].channels=snap51.taps['render-ready'].channels.slice(0,6);
-    ws.onmessage({data:JSON.stringify(snap51)});
+    // Layout switch rebuilds channel bank and still performs zero querySelector lookups.
+    const layout20=structuredClone(layout714Json);
+    layout20.layoutRevision='ideal20-v1';
+    layout20.channels=layout20.channels.slice(0,2);
+    ws.onmessage({data:JSON.stringify(layout20)});
+    const snap20=makeSnapshot(2,'sess-B',0,[makeObj('sess-B',0,5,1,-45,14)],0.4);
+    snap20.layoutRevision='ideal20-v1';
+    snap20.taps['render-ready'].channels=snap20.taps['render-ready'].channels.slice(0,2);
+    ws.onmessage({data:JSON.stringify(snap20)});
+    assert.equal(h.getEl('channels').children.length,2,'layout change rebuilds channel buttons');
     const qAfterLayout=h.getChannelQueries();
     assert.equal(qAfterLayout.doc,0,'post-layout-change updateUI performs zero document channel queries');
     assert.equal(qAfterLayout.node,0,'post-layout-change updateUI performs zero node channel queries');
@@ -582,4 +755,40 @@ async function runHarness({search='',hash='',enableLiveSocket=false}={}){
   }
 }
 
-console.log('render performance and dirty-gating tests passed');
+// Quantized refresh timestamps must neither starve the scene nor throttle
+// signal meters. After a long pause, skip missed periods instead of replaying them.
+for(const hz of [60,75,120,144]){
+  const h=await runHarness({search:'?demo=1'});
+  const original=MeterBank.prototype.frame;
+  let metered=0;
+  MeterBank.prototype.frame=function(now){metered++;return original.call(this,now);};
+  try{
+    for(let tick=0;tick<hz*2;tick++){
+      const time=1000+Math.round(tick*10000/hz)/10;
+      h.tick(time);
+      assert(h.gl.frames<=1+Math.floor((time-1000+.1)*.03),'never ahead of the 30 fps phase at '+hz+' Hz');
+    }
+    assert.equal(h.gl.frames,60,'two seconds of actual scene submissions at '+hz+' Hz');
+    assert.equal(metered,2*hz,'meters follow every display tick at '+hz+' Hz');
+    document.hidden=true;
+    h.tick(3000);
+    h.tick(3100);
+    assert.equal(metered,2*hz,'no meter updates while hidden');
+    assert.equal(h.gl.frames,60,'no hidden stage submissions');
+    document.hidden=false;
+    h.tick(5500);
+    h.tick(5510);
+    h.tick(5530);
+    assert.equal(h.gl.frames,61,'no accumulated work after visibility resumes');
+    h.tick(5533.3);
+    assert.equal(h.gl.frames,62,'rounded 33.3 ms is a valid frame boundary');
+    h.tick(8700);
+    h.tick(8710);
+    assert.equal(h.gl.frames,63,'a main-thread stall does not produce catch-up frames');
+  }finally{
+    MeterBank.prototype.frame=original;
+    h.cleanup();
+  }
+}
+
+console.log('render performance, 30 Hz cadence, calibration and dirty-gating tests passed');

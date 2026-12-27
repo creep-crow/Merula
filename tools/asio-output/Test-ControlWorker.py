@@ -2,84 +2,47 @@
 """N05 only: fake driver DLL + actual Zig owner-thread adapter; no real ASIO."""
 
 import json
-import os
-from pathlib import Path
-import subprocess
-import shutil
 
-ROOT = Path(__file__).absolute().parents[2]
+from _asio_harness import (
+    REPO_ROOT as ROOT,
+    build_asio_clang_command,
+    build_zig_env,
+    copy_llvm_runtime_dlls,
+    resolve_llvm_bin,
+    resolve_zig,
+    run_logged,
+)
+
 OUT = ROOT / "build/dev16-n05-control"
-LLVM = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
-ZIG = ROOT / "work/zig-bootstrap/zig-windows-x86_64-0.13.0/zig.exe"
+LLVM = resolve_llvm_bin(ROOT, tools=("clang++.exe",))
+ZIG = resolve_zig(ROOT)
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "checks.json").unlink(missing_ok=True)
 (OUT / "test.log").write_text("", encoding="utf-8")
-env = dict(
-    os.environ,
-    PATH=str(LLVM) + os.pathsep + os.environ["PATH"],
-    ZIG_GLOBAL_CACHE_DIR=str(OUT / "global"),
-    ZIG_LOCAL_CACHE_DIR=str(OUT / "cache"),
-)
+env = build_zig_env(OUT / "global", OUT / "cache", llvm_bin=LLVM)
 fixture = OUT / "fake-driver.cpp"
 fixture.write_text('#include "asio_test_driver.h"\n', encoding="utf-8")
 dll = OUT / "NSP.AsioOutput.Fake.dll"
 
 
 def run(args):
-    result = subprocess.run(
-        list(map(str, args)),
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=90,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    print(result.stdout + result.stderr, end="", flush=True)
-    with (OUT / "test.log").open("a", encoding="utf-8") as log:
-        log.write(result.stdout + result.stderr)
-    result.check_returncode()
-    return result
+    return run_logged(args, cwd=ROOT, env=env, log_file=OUT / "test.log")
 
 
 run(
-    [
+    build_asio_clang_command(
         LLVM / "clang++.exe",
-        "-std=c++20",
-        "-O2",
-        "-DUNICODE",
-        "-D_UNICODE",
-        "-DNOMINMAX",
-        "-DSPATIAL_AUDIO_ASIO_TESTING",
-        '-DSPATIALASIO_VERSION="n05-control-test"',
-        "-DNSP_ASIO_BUILD",
-        "-shared",
-        "-Imodules/audio-backends/src",
-        "-Imodules/audio-backends/tests",
-        "-Imodules/audio-backends/third_party/asio/common",
-        fixture,
-        *[
-            ROOT / "modules/audio-backends/src" / name
-            for name in (
-                "asio_output_c.cpp",
-                "asio_backend.cpp",
-                "asio_format.cpp",
-                "diagnostics.cpp",
-                "sinc_resampler.cpp",
-            )
-        ],
-        "-lole32",
-        "-ladvapi32",
-        "-luser32",
-        "-luuid",
-        "-lavrt",
-        "-lwinmm",
-        "-o",
-        dll,
-    ]
+        version="n05-control-test",
+        output=dll,
+        sources=[fixture],
+        include_c_api=True,
+        testing=True,
+        shared=True,
+        include_tests=True,
+        root=ROOT,
+    )
 )
-for runtime in ("libc++.dll", "libunwind.dll"):
-    shutil.copyfile(LLVM / runtime, OUT / runtime)
+copy_llvm_runtime_dlls(LLVM, OUT)
 env["NSP_ASIO_CONTROL_TEST_DLL"] = str(dll)
 run(
     [

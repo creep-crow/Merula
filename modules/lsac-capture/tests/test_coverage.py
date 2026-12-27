@@ -1,9 +1,16 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+import contextlib
+import io
+import json
 import math
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from lsac_capture.calibration import B_SERIAL
-from lsac_capture.coverage import Coverage, validate_plan
+from lsac_capture.coverage import Coverage, Observer, serve, validate_plan
 
 
 def calibration():
@@ -144,6 +151,154 @@ class CoverageTests(unittest.TestCase):
         self.assertAlmostEqual(c.trajectory.region_bounds[1][1], 0.3)
         self.assertIsNone(c.locate([0, 0, 0.45]))
         self.assertIsNotNone(c.locate([0, 0.2, 0.45]))
+
+    def test_http_host_allowlist_and_origin_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "capture"
+            capture.mkdir()
+            (capture / "session.json").write_text(
+                json.dumps(dict(config=dict(world_id="test-world"))),
+                encoding="utf-8",
+            )
+            (capture / "live-status.json").write_text(
+                json.dumps(dict(phase="ready")),
+                encoding="utf-8",
+            )
+            (capture / "events.jsonl").write_text("", encoding="utf-8")
+            (capture / "audio.pcm").write_bytes(b"")
+            observer = Observer(capture, calibration())
+
+            bound_port = 45123
+            captured = {}
+
+            def fake_server(address, handler):
+                server = SimpleNamespace(
+                    server_port=bound_port,
+                    RequestHandlerClass=handler,
+                    serve_forever=lambda: None,
+                    server_close=lambda: None,
+                    shutdown=lambda: None,
+                )
+                captured["server"] = server
+                return server
+
+            with (
+                patch(
+                    "lsac_capture.coverage.ThreadingHTTPServer",
+                    side_effect=fake_server,
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                serve(observer, port=0)
+
+            server = captured["server"]
+
+            class Transport:
+                def __init__(self, payload):
+                    self.input = io.BytesIO(payload)
+                    self.output = bytearray()
+
+                def makefile(self, *args):
+                    return self.input
+
+                def sendall(self, data):
+                    self.output.extend(data)
+
+            def request(method, path, host=None, origin=None):
+                headers = [f"{method} {path} HTTP/1.0"]
+                if host is not None:
+                    host_values = host if isinstance(host, (list, tuple)) else (host,)
+                    for value in host_values:
+                        headers.append(f"Host: {value}")
+                if origin is not None:
+                    origin_values = (
+                        origin if isinstance(origin, (list, tuple)) else (origin,)
+                    )
+                    for value in origin_values:
+                        headers.append(f"Origin: {value}")
+                headers.append("Content-Length: 0")
+                transport = Transport(("\r\n".join(headers) + "\r\n\r\n").encode())
+                server.RequestHandlerClass(transport, ("127.0.0.1", 12345), server)
+                raw = bytes(transport.output)
+                status = int(raw.split(b" ", 2)[1])
+                head = raw.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+                return status, head
+
+            valid_host = f"127.0.0.1:{bound_port}"
+            valid_origin = f"http://{valid_host}"
+            rebind_host = f"rebind.invalid:{bound_port}"
+            for path in ("/state.json", "/", "/index.html"):
+                self.assertEqual(request("GET", path, rebind_host)[0], 403)
+                self.assertEqual(request("GET", path, None)[0], 403)
+                self.assertEqual(
+                    request("GET", path, f"127.0.0.1:{bound_port + 1}")[0], 403
+                )
+                self.assertEqual(request("GET", path, "127.0.0.1:0")[0], 403)
+                self.assertEqual(request("GET", path, [valid_host, valid_host])[0], 403)
+                self.assertEqual(
+                    request("GET", path, [valid_host, rebind_host])[0], 403
+                )
+
+            self.assertEqual(
+                request("POST", "/scan/stop", rebind_host, f"http://{rebind_host}")[0],
+                403,
+            )
+            self.assertEqual(request("POST", "/scan/stop", rebind_host)[0], 403)
+            self.assertEqual(
+                request(
+                    "POST",
+                    "/scan/stop",
+                    valid_host,
+                    "https://remote.invalid",
+                )[0],
+                403,
+            )
+            self.assertEqual(request("POST", "/scan/stop", valid_host)[0], 403)
+            self.assertEqual(
+                request("POST", "/scan/stop", [valid_host, valid_host], valid_origin)[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                request("POST", "/scan/stop", [valid_host, rebind_host], valid_origin)[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                request("POST", "/scan/stop", valid_host, [valid_origin, valid_origin])[
+                    0
+                ],
+                403,
+            )
+            self.assertEqual(
+                request(
+                    "POST",
+                    "/scan/stop",
+                    valid_host,
+                    [valid_origin, "https://remote.invalid"],
+                )[0],
+                403,
+            )
+            self.assertFalse((capture / "FINISH.json").exists())
+
+            for host in (f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"):
+                status, head = request("GET", "/state.json", host)
+                self.assertEqual(status, 200)
+                self.assertIn("X-Content-Type-Options: nosniff", head)
+
+                status, head = request("GET", "/", host)
+                self.assertEqual(status, 200)
+                self.assertIn("X-Content-Type-Options: nosniff", head)
+
+                finish_path = capture / "FINISH.json"
+                if finish_path.exists():
+                    finish_path.unlink()
+                status, head = request("POST", "/scan/stop", host, f"http://{host}")
+                self.assertEqual(status, 200)
+                self.assertIn("X-Content-Type-Options: nosniff", head)
+                self.assertTrue(finish_path.exists())
 
 
 if __name__ == "__main__":

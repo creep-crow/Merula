@@ -49,10 +49,109 @@ OUTPUT_CHANNELS = {
     for p in OUTPUT_LAYOUTS
 }
 ALL_CHANNELS = list(dict.fromkeys(CHANNELS + ["FWL", "FWR", "TML", "TMR"]))
+# Presentation choices, not measured speaker locations or claimed ROAR angles.
+IDEAL_SPEAKER_ANGLES = {
+    "FL": (-30, 0),
+    "FR": (30, 0),
+    "C": (0, 0),
+    "LFE": None,
+    "SL": (-90, 0),
+    "SR": (90, 0),
+    "BL": (-150, 0),
+    "BR": (150, 0),
+    "TFL": (-30, 45),
+    "TFR": (30, 45),
+    "TBL": (-150, 45),
+    "TBR": (150, 45),
+    "FWL": (-60, 0),
+    "FWR": (60, 0),
+    "TML": (-90, 45),
+    "TMR": (90, 45),
+}
+# Output layout channels map only to the legacy 12-channel BED_TYPES,
+# separate from the extended INPUT_BED_TYPES carried by NSPO objects.
+_OUTPUT_BED_TYPE_BY_CHANNEL = dict(zip(CHANNELS, BED_TYPES))
 
 
 def output_channels(message):
     return OUTPUT_CHANNELS.get(message["layoutRevision"], CHANNELS)
+
+
+def build_meter(n=0, energy=0.0, peak=None):
+    return dict(
+        sampleCount=n,
+        sumSquares=energy,
+        meanSquare=energy / n if n else None,
+        samplePeak=peak,
+        rmsDbfs=10 * math.log10(energy / n) if energy else None,
+        peakDbfs=20 * math.log10(peak) if peak else None,
+        silent=bool(n and energy == 0),
+        overFullScale=bool(peak and peak > 1),
+    )
+
+
+def build_compact_meter(n=0, energy=0.0, peak=None):
+    return dict(
+        sampleCount=n,
+        sumSquares=energy,
+        samplePeak=peak,
+    )
+
+
+def build_coverage(valid, expected):
+    return dict(
+        expectedSamples=expected,
+        validSamples=valid,
+        ratio=valid / expected if expected else 0,
+    )
+
+
+def build_spatial(raw):
+    radius = math.sqrt(sum(x * x for x in raw)) if raw is not None else 0
+    scale = 1 / radius if radius else 1
+    return dict(
+        position=raw,
+        positionValid=raw is not None,
+        coordinateSystem="listener-relative-x-right-y-up-z-back",
+        provenance="raw",
+        units="source-unverified",
+        rendererTransform="normalize-x-negz-y",
+        rendererPosition=[raw[0] * scale, -raw[2] * scale, raw[1] * scale]
+        if raw is not None
+        else None,
+    )
+
+
+def build_compact_spatial(raw):
+    return dict(
+        position=raw,
+        positionValid=raw is not None,
+    )
+
+
+def build_layout_channels(channels=CHANNELS, output_layout="7.1.4"):
+    angles = dict(IDEAL_SPEAKER_ANGLES)
+    if output_layout.startswith("5."):
+        angles.update(SL=(-110, 0), SR=(110, 0))
+    rows = []
+    for name in channels:
+        angle = angles[name]
+        direction = None
+        if angle is not None:
+            az, el = map(math.radians, angle)
+            direction = [
+                math.sin(az) * math.cos(el),
+                math.sin(el),
+                -math.cos(az) * math.cos(el),
+            ]
+        rows.append(
+            dict(
+                channelId=name,
+                staticType=_OUTPUT_BED_TYPE_BY_CHANNEL.get(name),
+                direction=direction,
+            )
+        )
+    return rows
 
 
 BANDS = [
