@@ -20,6 +20,8 @@ if(-not $TestOnly){
 if(-not $SkipTests){
  & $Zig test "$PSScriptRoot/tests_root.zig" @testFlags "-femit-bin=$out/scheduler-unit-tests.exe"
  if($LASTEXITCODE){throw 'Zig scheduler unit tests failed'}
+ & $Zig build-exe "$PSScriptRoot/native_library_probe.zig" @buildFlags "-femit-bin=$out/native_library_probe.exe"
+ if($LASTEXITCODE){throw 'Native library probe build failed'}
 }
 if($TestOnly){
  Write-Output "Completed native scheduler unit tests in: $out"
