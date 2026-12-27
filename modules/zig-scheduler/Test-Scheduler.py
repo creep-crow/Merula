@@ -104,6 +104,222 @@ def stage_trusted_install_subtree(path):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_binaural_playback_schema_and_cli(self):
+        """Run the same profiles through Draft 2020-12 and the real Zig CLI."""
+        from jsonschema import Draft202012Validator
+
+        schema = json.loads(
+            Path(__file__).with_name("playback.schema.json").read_text(encoding="utf-8")
+        )
+        Draft202012Validator.check_schema(schema)
+        validator = Draft202012Validator(schema)
+        asio = {"renderer": "binaural", "outputBackend": "asio", "driver": "asio:test"}
+        sink = {
+            "outputBackend": "wasapi",
+            "wasapi": {
+                "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"
+            },
+        }
+        wasapi = {**sink, "renderer": "binaural"}
+        lsac = {
+            **sink,
+            "lsac": {"enabled": True, "filterFile": "C:/fixture/filter.nbf"},
+        }
+        legacy = {
+            **sink,
+            "outputLayout": "2.0",
+            "notebookFilterFile": "C:/fixture/filter.nbf",
+        }
+        loudness = {
+            "referenceSplDb": 75,
+            "levels": [
+                {"splDb": 25, "lowDb": 4, "highDb": 1},
+                {"splDb": 75, "lowDb": 0, "highDb": 0},
+            ],
+        }
+        calibration = {
+            "trim": [1, 0.5],
+            "delayFrames": [0, 5],
+            "mute": [False, True],
+            "invert": [True, False],
+        }
+        routes = {
+            "channelOrder": "custom",
+            "routing": {"sourceChannelIndices": [1, 0], "physicalChannels": [3, 2]},
+        }
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="headphone-playback-"
+        ) as tmp:
+            fixture = Path(tmp)
+            path = fixture / "playback.json"
+
+            def check(config, error=None):
+                failures = [e.message for e in validator.iter_errors(config)]
+                self.assertEqual(bool(failures), error is not None, (config, failures))
+                path.write_text(json.dumps(config), encoding="utf-8")
+                result = cli(
+                    fixture / "home",
+                    "validate-playback",
+                    "--playback-config",
+                    str(path),
+                    encoding="utf-8",
+                )
+                if error:
+                    self.assertNotEqual(result.returncode, 0, config)
+                    self.assertIn(error, result.stderr, config)
+                    return None
+                self.assertEqual(result.returncode, 0, (config, result.stderr))
+                return json.loads(result.stdout)
+
+            for base in (asio, wasapi):
+                check({**base, "binaural": {"sofaFile": None, "brirFile": None}})
+                for dsp in (None, calibration, {"limiter": {"enabled": True}}):
+                    result = check({**base, "outputProcessing": dsp})
+                    self.assertEqual(result["sourceChannels"], 2)
+                    self.assertEqual(result["outputLayout"], "7.1.4")
+                    self.assertEqual(result["deviceOutputLayout"], "2.0")
+                    self.assertEqual(result["outputChannelLabels"], ["L", "R"])
+                    limiter = result["effectiveOutputProcessing"]["limiter"]
+                    self.assertTrue(limiter["enabled"])
+                    self.assertAlmostEqual(limiter["ceiling"], 10 ** (-1 / 20))
+                    self.assertEqual(limiter["configuredLookaheadFrames"], 48)
+                routed = check(
+                    {
+                        **base,
+                        **routes,
+                        "sourcePolicy": "unified",
+                        "pcmCapture": {"enabled": True},
+                        "wasapiUpmix": {"enabled": True},
+                        "binaural": {
+                            "mode": "brir",
+                            "sofaFile": "D:/耳模/Studio.SOFA",
+                            "brirFile": r"C:\Studio\Test.WaV",
+                        },
+                        "outputProcessing": {
+                            **calibration,
+                            "limiter": {"ceiling": 0.99},
+                            "eq": {"channelBands": {"L": [], "R": []}},
+                            "convolution": {"channelFiles": {"R": "D:/right.wav"}},
+                        },
+                    }
+                )
+                self.assertEqual(
+                    routed["physicalChannelIndices"],
+                    [3, 2] if base is asio else [0, 1],
+                )
+                self.assertEqual(
+                    routed["effectiveOutputProcessing"]["limiter"]["ceiling"], 0.99
+                )
+                for field in calibration:
+                    check(
+                        {**base, "outputProcessing": {field: calibration[field] * 2}},
+                        "InvalidCalibrationChannelCount",
+                    )
+                for changes, error in (
+                    ({"sampleRate": 96000}, "BinauralRequiresStereo48000"),
+                    ({"outputLayout": "5.1.2"}, "BinauralRequiresStereo48000"),
+                    ({"channelOrder": "dvs-speakers"}, "BinauralRequiresStereo48000"),
+                    ({"sourcePolicy": "active"}, "InvalidSourcePolicy"),
+                    ({"outputBackend": "aoip"}, "BinauralRequiresStereo48000"),
+                    ({"lsac": lsac["lsac"]}, "BinauralConflictsWithLsac"),
+                    ({"binaural": {"mode": "brir"}}, "BinauralBrirRequired"),
+                    ({"binaural": {"enabled": False}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"hoaOrder": 5}}, "InvalidBinauralConfig"),
+                    (
+                        {"binaural": {"headTracking": {"enabled": True}}},
+                        "ExternalTrackerUnavailable",
+                    ),
+                    (
+                        {"outputProcessing": {"eq": {"channelBands": {"C": []}}}},
+                        "BinauralRequiresStereoDsp",
+                    ),
+                    (
+                        {
+                            "outputProcessing": {
+                                "convolution": {"channelFiles": {"LFE": "D:/sub.wav"}}
+                            }
+                        },
+                        "BinauralRequiresStereoDsp",
+                    ),
+                    (
+                        {
+                            "channelOrder": "custom",
+                            "routing": {"sourceChannelIndices": [0, 2]},
+                        },
+                        "InvalidSourceChannel",
+                    ),
+                ):
+                    check({**base, **changes}, error)
+
+            for field, bad in (
+                ("sofaFile", "C:/ears.wav"),
+                ("sofaFile", r"\\server\profiles\one.sofa"),
+                ("sofaFile", "C:/head/../escape.sofa"),
+                ("sofaFile", "C:/a.sofa:other.sofa"),
+                ("sofaFile", "C:/con.sofa"),
+                ("sofaFile", "C:/ . /other.sofa"),
+                ("sofaFile", "C:/a\x00.sofa"),
+                ("sofaFile", "C:/.sofa"),
+                ("sofaFile", "C:/..sofa"),
+                ("brirFile", "room.wav"),
+                ("brirFile", "C:/ .wav"),
+                ("brirFile", "C:/room.sofa"),
+                ("brirFile", "C:/room.wav.backup"),
+            ):
+                check({**asio, "binaural": {field: bad}}, "InvalidDesktopPlaybackPath")
+            check(
+                {**asio, "outputProcessing": {"loudness": loudness}},
+                "LoudnessRequiresWasapi",
+            )
+            for base in (wasapi, legacy):
+                check(
+                    {**base, "outputProcessing": {**calibration, "loudness": loudness}}
+                )
+            check(
+                {**lsac, "outputProcessing": {"loudness": loudness}},
+                "ConflictingLsacConfig",
+            )
+            check({**lsac, "lsac": {**lsac["lsac"], "loudness": loudness}})
+            check(sink, "WasapiRequiresLsac48000")
+            for base in (lsac, legacy):
+                result = check({**base, "outputProcessing": calibration})
+                for key, value in calibration.items():
+                    self.assertEqual(result["effectiveOutputProcessing"][key], value)
+                check(
+                    {**base, "outputProcessing": {"trim": [1] * 3}},
+                    "InvalidCalibrationChannelCount",
+                )
+            for layout, count in (
+                ("5.1.2", 8),
+                ("5.1.4", 10),
+                ("7.1.2", 10),
+                ("7.1.4", 12),
+                ("9.1.4", 14),
+                ("7.1.6", 14),
+                ("9.1.6", 16),
+            ):
+                saved = {**lsac, "preservedOutputLayout": layout}
+                check({**saved, "outputProcessing": {"trim": [1] * count}})
+                mismatch = 12 if count != 12 else 8
+                check(
+                    {**saved, "outputProcessing": {"trim": [1] * mismatch}},
+                    "InvalidCalibrationChannelCount",
+                )
+
+            # A retained speaker map can have channels 12..15. Only the two
+            # LSAC channels are ever used by the WASAPI device.
+            speakers = {
+                "channelOrder": "custom",
+                "routing": {"sourceChannelIndices": list(range(16))},
+                "outputProcessing": {"trim": [1] * 16},
+            }
+            preserved = check({**lsac, **speakers, "preservedOutputLayout": "9.1.6"})
+            self.assertEqual(preserved["sourceChannels"], 2)
+            restored = check(
+                {**speakers, "driver": "asio:test", "outputLayout": "9.1.6"}
+            )
+            self.assertEqual(restored["sourceChannelIndices"], list(range(16)))
+
     def test_endpoint_reconfirmation_requires_same_native_baseline(self):
         helper = ROOT / "tools/zig-scheduler/Confirm-EndpointRestore.ps1"
         for case in ("missing", "replaced", "mismatch", "verified"):
