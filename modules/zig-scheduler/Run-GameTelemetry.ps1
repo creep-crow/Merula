@@ -241,10 +241,10 @@ function Resolve-TrustedTelemetryPython([string]$Candidate, [bool]$Elevated) {
  if(-not $Elevated -and $Candidate -ieq 'python.exe'){return 'python.exe'}
  return Resolve-CanonicalTrustedPath -Candidate $Candidate -IsDirectory $false -VerifyAcl $Elevated
 }
-$isElevated=Test-IsProcessElevated
-$TelemetryPython=Resolve-TrustedTelemetryPython -Candidate $TelemetryPython -Elevated $isElevated
 if(-not $SchedulerExecutable){$SchedulerExecutable=Join-Path $root 'build/zig-scheduler/merula-scheduler.exe'}
 if(-not(Test-Path -LiteralPath $SchedulerExecutable -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
+$isElevated=Test-IsProcessElevated
+$TelemetryPython=Resolve-TrustedTelemetryPython -Candidate $TelemetryPython -Elevated $isElevated
 if(-not $Managed){$Managed=$true;if($OwnerPid -le 0){$OwnerPid=$PID}}
 if($Managed -and $OwnerPid -le 0){throw 'Managed mode requires OwnerPid'}
 $out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)

@@ -18,13 +18,13 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "ec3bc7dc5771933a304c6dd2df7dbc8118c3fbf099c2c3f397c667c43088e58f",
+      "sha256": "de5e45355ef0dc9b389b225548c4d3919e11c3a57411606fcba9fb9ed820f9d0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "01dde13e269b16c6347b649c0b5b5f29ac2ccedd3892d0d434c3d81f31dbc993",
+      "sha256": "f5b6546314601115b37fb79bb8ffed92b451241b82849b2a1f6dfeddac03e989",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5636,7 +5636,7 @@
       "path": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourcePath": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourceSha256": "d788a01b8afff077751c1c7c9f5d4141b1c906a6671c4e1bd8f1dc90f652e1da",
-      "sha256": "60a5a580c5d472992ba85b064afc4ec1a3e75a5b4467c910d230255848d1ad1c"
+      "sha256": "858b640197c1eb3659395ee99a80bc45fa1d0d5328f6ed459626e8cca2375667"
     },
     {
       "path": "modules/zig-scheduler/Test-NativeLibrary.py",
@@ -5654,7 +5654,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "24e3eaa2c09f980e9394658e1579980c12aba8e438fe4bc1c8a489b43fcf118f"
+      "sha256": "3d8ec63cc9f8a44834f788909e826b8556773b86928c6aeeb2d665c02a987249"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -6018,7 +6018,7 @@
       "path": "tools/Build-Product.ps1",
       "sourcePath": "tools/Build-Product.ps1",
       "sourceSha256": "92f7dcab8f98edc5abe71c3524975ca717fcb240faf3dda9e1a6216e221b9ffd",
-      "sha256": "7959e6cf30b92c0ffb61c544080b1e6e3760212e14270e479e38b1442ff5ad00",
+      "sha256": "6ed552617f81a4faf9f1b0ca898745c4364ac64181ea9954a589d52f1b54d5e7",
       "adaptations": [
         "Omit private AudioSrv enumeration build and reuse switch"
       ]

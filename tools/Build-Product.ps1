@@ -57,7 +57,7 @@ if(-not(Test-Path -LiteralPath $ini)){
  New-Item -ItemType Directory -Force (Split-Path $ini)|Out-Null
  Copy-Item -LiteralPath "$root/modules/fsa-integration/native/merula.example.ini" -Destination $ini
 }
-$fsaOptions=@('-FsaOnly');if($MediaFoundation){$fsaOptions+='-MediaFoundation'}
+$fsaOptions=@('-FsaOnly','-TelemetryPython',$Python);if($MediaFoundation){$fsaOptions+='-MediaFoundation'}
 Build-Step 'modules/fsa-integration/Build-Integration.ps1' $fsaOptions
 Build-Step 'modules/fsa-integration/Configure-Scheduler.ps1' @('-Configuration',$ini,'-TelemetryPython',$Python,'-ControlExecutable',"$root/build/nsp-product/merula-scheduler.exe")
 Write-Output 'Product build complete; no audio session started and no installed user configuration deployed.'
