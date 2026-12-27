@@ -153,7 +153,21 @@ try {
     if ($parseErrors -and $parseErrors.Count -gt 0) {
         throw "Prepare-Windows.ps1 failed to parse: $($parseErrors[0].Message)"
     }
-    $helperNames = @('Get-NormalizedPath', 'Assert-WorkPath', 'Invoke-GitProbe', 'Checkout-Pinned', 'Reset-RoarProduct')
+    $helperNames = @(
+        'Get-NormalizedPath',
+        'Assert-WorkPath',
+        'Move-Toolchain',
+        'Invoke-GitProbe',
+        'Find-GitLockFiles',
+        'Test-FileLocked',
+        'Test-ActiveGitProcess',
+        'Get-GitLockState',
+        'Assert-NoActiveGitLocks',
+        'Sync-PinnedRepository',
+        'Restore-FreshManagedCheckout',
+        'Checkout-Pinned',
+        'Reset-RoarProduct'
+    )
     $helperDefs = @{}
     foreach ($fn in $prepareAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
         if ($helperNames -contains $fn.Name) {
@@ -289,7 +303,95 @@ try {
                 throw "Expected recovered origin '$upstreamPrimaryUri', got '$recoveredOrigin'"
             }
 
-            # 8g. Assert-WorkPath boundary enforcement in Checkout-Pinned
+            # 8g. Recovery from truncated .git/index
+            $minhookIndex = Join-Path $minhookDir '.git/index'
+            if (-not (Test-Path -LiteralPath $minhookIndex -PathType Leaf)) {
+                throw "Expected .git/index to exist before truncation test: $minhookIndex"
+            }
+            [IO.File]::WriteAllBytes($minhookIndex, [byte[]]@(0x44, 0x49, 0x52, 0x43))
+            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after truncated index recovery').Trim() -ne $rev1) {
+                throw 'Truncated index recovery did not check out rev1'
+            }
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Truncated index recovery content mismatch'
+            $postTruncStatus = (Invoke-GitChecked @('-C', $minhookDir, 'status', '--porcelain') 'Failed to run status after truncated index recovery') -join "`n"
+            if (-not [string]::IsNullOrWhiteSpace($postTruncStatus)) {
+                throw "Expected clean status after truncated index recovery, got: $postTruncStatus"
+            }
+
+            # 8h. Recovery from corrupt loose HEAD object
+            $headObjPath = Join-Path $minhookDir (Join-Path '.git/objects' (Join-Path $rev1.Substring(0, 2) $rev1.Substring(2)))
+            if (-not (Test-Path -LiteralPath $headObjPath -PathType Leaf)) {
+                throw "Expected loose HEAD object to exist before corruption test: $headObjPath"
+            }
+            $headObjItem = Get-Item -LiteralPath $headObjPath
+            $headObjItem.Attributes = $headObjItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+            [IO.File]::WriteAllText($headObjPath, 'corrupt-loose-head-object')
+            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev2 | Out-Null
+            if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after corrupt loose object recovery').Trim() -ne $rev2) {
+                throw 'Corrupt loose HEAD object recovery did not check out rev2'
+            }
+            Assert-NormalizedFileContent $minhookFile "roar-v2`n" 'Corrupt loose HEAD object recovery content mismatch'
+            $postCorruptStatus = (Invoke-GitChecked @('-C', $minhookDir, 'status', '--porcelain') 'Failed to run status after corrupt loose object recovery') -join "`n"
+            if (-not [string]::IsNullOrWhiteSpace($postCorruptStatus)) {
+                throw "Expected clean status after corrupt loose HEAD object recovery, got: $postCorruptStatus"
+            }
+
+            # 8i. Active (recent) .git/index.lock must be reported clearly without deleting lock or checkout
+            $indexLockPath = Join-Path $minhookDir '.git/index.lock'
+            New-SentinelFile $indexLockPath 'active-lock-sentinel'
+            foreach ($targetRev in @($rev1, $rev2)) {
+                $activeLockErr = $null
+                try {
+                    Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $targetRev | Out-Null
+                } catch {
+                    $activeLockErr = $_.Exception.Message
+                }
+                if (($null -eq $activeLockErr) -or ($activeLockErr -notlike '*Active Git lock detected*') -or ($activeLockErr -notlike '*index.lock*')) {
+                    throw "Expected clear active-lock error for target '$targetRev', got: $activeLockErr"
+                }
+                Assert-FileContent $indexLockPath 'active-lock-sentinel' 'Active lock file must not be deleted'
+                if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after active lock rejection').Trim() -ne $rev2) {
+                    throw 'Checkout must remain unmodified when an active lock is detected'
+                }
+            }
+
+            # 8j. Backdated .git/index.lock that is still held open must be treated as active
+            $lockItem = Get-Item -LiteralPath $indexLockPath
+            $lockItem.LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-30)
+            $heldStream = [IO.File]::Open($indexLockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            try {
+                $heldLockErr = $null
+                try {
+                    Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+                } catch {
+                    $heldLockErr = $_.Exception.Message
+                }
+                if (($null -eq $heldLockErr) -or ($heldLockErr -notlike '*Active Git lock detected*') -or ($heldLockErr -notlike '*held open*')) {
+                    throw "Expected held-open active-lock error, got: $heldLockErr"
+                }
+                if (-not (Test-Path -LiteralPath $indexLockPath -PathType Leaf)) {
+                    throw 'Held-open lock file must not be deleted'
+                }
+            } finally {
+                $heldStream.Dispose()
+            }
+
+            # 8k. Demonstrably abandoned .git/index.lock (old, not held open, no active Git process) recovers cleanly on revision change
+            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            if (Test-Path -LiteralPath $indexLockPath) {
+                throw 'Demonstrably abandoned lock recovery did not clear stale index.lock'
+            }
+            if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after abandoned lock recovery').Trim() -ne $rev1) {
+                throw 'Demonstrably abandoned lock recovery did not check out rev1'
+            }
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Demonstrably abandoned lock recovery content mismatch'
+            $leftoverStaging = @(Get-ChildItem -LiteralPath (Join-Path $root 'work') -Filter '.*.staging-*' -Force -ErrorAction SilentlyContinue)
+            if ($leftoverStaging.Count -gt 0) {
+                throw "Unexpected leftover staging directories under work/: $($leftoverStaging.FullName -join ', ')"
+            }
+
+            # 8l. Assert-WorkPath boundary enforcement in Checkout-Pinned
             foreach ($badPath in @('../escape-checkout', 'work')) {
                 $escapedErr = $null
                 try {

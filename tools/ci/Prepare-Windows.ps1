@@ -207,50 +207,195 @@ function Invoke-GitProbe([string[]]$Arguments) {
         $ErrorActionPreference=$previousErrorAction
     }
 }
-function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision) {
-    Assert-WorkPath $Path 'source checkout'
-    $normalizedPath=Get-NormalizedPath $Path
-    $isGitRepo=$false
-    if(Test-Path -LiteralPath $normalizedPath) {
-        $gitMarker=Join-Path $normalizedPath '.git'
-        if((Test-Path -LiteralPath $normalizedPath -PathType Container) -and (Test-Path -LiteralPath $gitMarker)) {
-            $insideProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--is-inside-work-tree')
-            if(($insideProbe.ExitCode -eq 0) -and ($insideProbe.Output -eq 'true')) {
-                $isGitRepo=$true
+function Find-GitLockFiles([string]$GitDir) {
+    if(-not (Test-Path -LiteralPath $GitDir -PathType Container)) { return @() }
+    return @(Get-ChildItem -LiteralPath $GitDir -Filter '*.lock' -File -Recurse -ErrorAction SilentlyContinue)
+}
+function Test-FileLocked([string]$FilePath) {
+    $stream=$null
+    try {
+        $stream=[IO.File]::Open($FilePath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        return $false
+    } catch [IO.IOException] {
+        return $true
+    } catch [UnauthorizedAccessException] {
+        return $true
+    } finally {
+        if($null -ne $stream) { $stream.Dispose() }
+    }
+}
+function Test-ActiveGitProcess([string]$CheckoutPath) {
+    $normalizedTarget=Get-NormalizedPath $CheckoutPath
+    $slashTarget=$normalizedTarget.Replace('\','/')
+    $normalizedRoot=(Get-NormalizedPath $root).Replace('\','/')
+    $relativeTarget=''
+    if($slashTarget.StartsWith("$normalizedRoot/",[StringComparison]::OrdinalIgnoreCase)) {
+        $relativeTarget=$slashTarget.Substring($normalizedRoot.Length+1)
+    }
+    if([IO.Path]::DirectorySeparatorChar -eq '\') {
+        try {
+            $gitProcs=@(Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE 'git%'" -ErrorAction Stop)
+            foreach($proc in $gitProcs) {
+                $cmdLine=[string]$proc.CommandLine
+                if([string]::IsNullOrWhiteSpace($cmdLine)) { return $true }
+                $normCmd=$cmdLine.Replace('\','/')
+                if($normCmd.IndexOf($slashTarget,[StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+                if((-not [string]::IsNullOrWhiteSpace($relativeTarget)) -and ($normCmd.IndexOf($relativeTarget,[StringComparison]::OrdinalIgnoreCase) -ge 0)) { return $true }
             }
-        }
-        if($isGitRepo) {
-            $headProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--verify','HEAD')
-            $statusProbe=Invoke-GitProbe @('-C',$normalizedPath,'status','--porcelain')
-            if(($headProbe.ExitCode -eq 0) -and ($headProbe.Output -eq $Revision) -and ($statusProbe.ExitCode -eq 0) -and [string]::IsNullOrWhiteSpace($statusProbe.Output)) {
-                Write-Output "Using cached source checkout: $Path ($Revision)"
-                return
-            }
-        } else {
-            Write-Output "Source checkout is partial or invalid; removing directory: $Path"
-            Remove-Item -LiteralPath $normalizedPath -Recurse -Force
+            return $false
+        } catch {
+            return (@(Get-Process -Name 'git*' -ErrorAction SilentlyContinue).Count -gt 0)
         }
     }
-    if(-not $isGitRepo) {
-        New-Item -ItemType Directory -Force $normalizedPath | Out-Null
-        & git -C $normalizedPath init -q
-        if ($LASTEXITCODE) { throw 'Dependency init failed' }
+    $gitProcs=@(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'git*' })
+    foreach($proc in $gitProcs) {
+        $procCmdPath="/proc/$($proc.Id)/cmdline"
+        $procCwdPath="/proc/$($proc.Id)/cwd"
+        if(-not (Test-Path -LiteralPath $procCmdPath)) { continue }
+        try {
+            $rawCmd=([IO.File]::ReadAllText($procCmdPath) -replace "`0",' ').Replace('\','/')
+            if([string]::IsNullOrWhiteSpace($rawCmd)) { return $true }
+            if($rawCmd.IndexOf($slashTarget,[StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+            if((-not [string]::IsNullOrWhiteSpace($relativeTarget)) -and ($rawCmd.IndexOf($relativeTarget,[StringComparison]::OrdinalIgnoreCase) -ge 0)) { return $true }
+            if(Test-Path -LiteralPath $procCwdPath) {
+                $cwdItem=Get-Item -LiteralPath $procCwdPath -ErrorAction SilentlyContinue
+                $cwdTarget=if($null -ne $cwdItem -and $cwdItem.Target){[string]($cwdItem.Target | Select-Object -First 1)}else{''}
+                if((-not [string]::IsNullOrWhiteSpace($cwdTarget)) -and $cwdTarget.Replace('\','/').StartsWith($slashTarget,[StringComparison]::OrdinalIgnoreCase)) { return $true }
+            }
+        } catch {
+            return $true
+        }
     }
-    $remoteProbe=Invoke-GitProbe @('-C',$normalizedPath,'remote','get-url','origin')
+    return $false
+}
+function Get-GitLockState([IO.FileInfo]$LockFile,[string]$CheckoutPath,[int]$StaleLockSeconds=900) {
+    $ageSeconds=([DateTime]::UtcNow-$LockFile.LastWriteTimeUtc).TotalSeconds
+    if($ageSeconds -lt $StaleLockSeconds) {
+        return @{
+            Abandoned=$false
+            Reason="lock file was modified $([Math]::Max(0,[int][Math]::Floor($ageSeconds)))s ago (stale threshold: ${StaleLockSeconds}s)"
+        }
+    }
+    if(Test-FileLocked $LockFile.FullName) {
+        return @{
+            Abandoned=$false
+            Reason='lock file is currently held open by another process'
+        }
+    }
+    if(Test-ActiveGitProcess $CheckoutPath) {
+        return @{
+            Abandoned=$false
+            Reason='an active Git process appears to be using this checkout'
+        }
+    }
+    return @{
+        Abandoned=$true
+        Reason="lock file is $([int][Math]::Floor($ageSeconds))s old with no active handle or Git process"
+    }
+}
+function Assert-NoActiveGitLocks([string]$NormalizedPath,[string]$PathLabel,[int]$StaleLockSeconds=900) {
+    $gitMarker=Join-Path $NormalizedPath '.git'
+    $lockFiles=@(Find-GitLockFiles $gitMarker)
+    if($lockFiles.Count -eq 0) { return $false }
+    foreach($lock in $lockFiles) {
+        $lockState=Get-GitLockState $lock $NormalizedPath $StaleLockSeconds
+        if(-not $lockState.Abandoned) {
+            throw "Active Git lock detected in '$PathLabel' ($($lock.FullName)): $($lockState.Reason). Wait for the active Git process to finish or remove the stale lock manually."
+        }
+    }
+    return $true
+}
+function Sync-PinnedRepository([string]$Url,[string]$TargetPath,[string]$Revision) {
+    Assert-WorkPath $TargetPath 'source checkout'
+    $remoteProbe=Invoke-GitProbe @('-C',$TargetPath,'remote','get-url','origin')
     if($remoteProbe.ExitCode -eq 0) {
-        & git -C $normalizedPath remote set-url origin $Url
+        & git -C $TargetPath remote set-url origin $Url
         if ($LASTEXITCODE) { throw 'Dependency remote update failed' }
     } else {
-        & git -C $normalizedPath remote add origin $Url
+        & git -C $TargetPath remote add origin $Url
         if ($LASTEXITCODE) { throw 'Dependency remote failed' }
     }
-    & git -C $normalizedPath fetch --depth 1 origin $Revision
+    & git -C $TargetPath fetch --depth 1 origin $Revision
     if ($LASTEXITCODE) { throw "Dependency fetch failed: $Url" }
-    & git -C $normalizedPath checkout --detach --force FETCH_HEAD
+    & git -C $TargetPath checkout --detach --force FETCH_HEAD
     if ($LASTEXITCODE) { throw 'Dependency checkout failed' }
-    & git -C $normalizedPath clean -fdx -q
+    & git -C $TargetPath clean -fdx -q
     if ($LASTEXITCODE) { throw 'Dependency clean failed' }
-    if ((& git -C $normalizedPath rev-parse HEAD).Trim() -ne $Revision) { throw 'Dependency revision mismatch' }
+    $headCheck=Invoke-GitProbe @('-C',$TargetPath,'rev-parse','--verify','HEAD^{commit}')
+    if(($headCheck.ExitCode -ne 0) -or ($headCheck.Output -ne $Revision)) { throw 'Dependency revision mismatch' }
+    $statusCheck=Invoke-GitProbe @('-C',$TargetPath,'status','--porcelain')
+    if(($statusCheck.ExitCode -ne 0) -or (-not [string]::IsNullOrWhiteSpace($statusCheck.Output))) { throw 'Dependency checkout validation failed' }
+}
+function Restore-FreshManagedCheckout([string]$Url,[string]$NormalizedPath,[string]$PathLabel,[string]$Revision,[int]$StaleLockSeconds=900) {
+    Assert-WorkPath $NormalizedPath 'source checkout'
+    $parentDir=Split-Path -Parent $NormalizedPath
+    $leafName=Split-Path -Leaf $NormalizedPath
+    $stagingPath=Get-NormalizedPath (Join-Path $parentDir ('.'+$leafName+'.staging-'+[Guid]::NewGuid().ToString('N')))
+    Assert-WorkPath $stagingPath 'source checkout staging'
+    try {
+        New-Item -ItemType Directory -Force $stagingPath | Out-Null
+        & git -C $stagingPath init -q
+        if ($LASTEXITCODE) { throw 'Dependency init failed' }
+        Sync-PinnedRepository $Url $stagingPath $Revision
+        if(Test-Path -LiteralPath $NormalizedPath) {
+            $null=Assert-NoActiveGitLocks $NormalizedPath $PathLabel $StaleLockSeconds
+            Remove-Item -LiteralPath $NormalizedPath -Recurse -Force
+        }
+        Move-Toolchain $stagingPath $NormalizedPath
+    } finally {
+        if(Test-Path -LiteralPath $stagingPath) {
+            Remove-Item -LiteralPath $stagingPath -Recurse -Force
+        }
+    }
+}
+function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision,[int]$StaleLockSeconds=900) {
+    Assert-WorkPath $Path 'source checkout'
+    $normalizedPath=Get-NormalizedPath $Path
+    $needsFresh=$true
+    if(Test-Path -LiteralPath $normalizedPath) {
+        $gitMarker=Join-Path $normalizedPath '.git'
+        if((Test-Path -LiteralPath $normalizedPath -PathType Container) -and (Test-Path -LiteralPath $gitMarker -PathType Container)) {
+            $hasAbandonedLock=Assert-NoActiveGitLocks $normalizedPath $Path $StaleLockSeconds
+            if($hasAbandonedLock) {
+                Write-Output "Source checkout has demonstrably abandoned Git lock(s); rebuilding managed checkout: $Path"
+            } else {
+                $insideProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--is-inside-work-tree')
+                $statusProbe=if(($insideProbe.ExitCode -eq 0) -and ($insideProbe.Output -eq 'true')){Invoke-GitProbe @('-C',$normalizedPath,'status','--porcelain')}else{@{ExitCode=1;Output=''}}
+                if(($insideProbe.ExitCode -eq 0) -and ($insideProbe.Output -eq 'true') -and ($statusProbe.ExitCode -eq 0)) {
+                    $headRefProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--verify','HEAD')
+                    if($headRefProbe.ExitCode -eq 0) {
+                        $headCommitProbe=Invoke-GitProbe @('-C',$normalizedPath,'rev-parse','--verify','HEAD^{commit}')
+                        if($headCommitProbe.ExitCode -eq 0) {
+                            if(($headCommitProbe.Output -eq $Revision) -and [string]::IsNullOrWhiteSpace($statusProbe.Output)) {
+                                Write-Output "Using cached source checkout: $Path ($Revision)"
+                                return
+                            }
+                            $needsFresh=$false
+                        } else {
+                            Write-Output "Source checkout has unreadable HEAD metadata; rebuilding managed checkout: $Path"
+                        }
+                    } else {
+                        $needsFresh=$false
+                    }
+                } else {
+                    Write-Output "Source checkout metadata is unreadable or corrupt; rebuilding managed checkout: $Path"
+                }
+            }
+        } else {
+            Write-Output "Source checkout is partial or invalid; rebuilding managed checkout: $Path"
+        }
+    }
+    if($needsFresh) {
+        Restore-FreshManagedCheckout $Url $normalizedPath $Path $Revision $StaleLockSeconds
+        return
+    }
+    try {
+        Sync-PinnedRepository $Url $normalizedPath $Revision
+    } catch {
+        $null=Assert-NoActiveGitLocks $normalizedPath $Path $StaleLockSeconds
+        Write-Output "Source checkout update failed ($($_.Exception.Message)); attempting bounded recovery with a fresh checkout: $Path"
+        Restore-FreshManagedCheckout $Url $normalizedPath $Path $Revision $StaleLockSeconds
+    }
 }
 function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Revision,[string]$PatchPath) {
     Assert-WorkPath $ProductPath 'ROAR product reset'

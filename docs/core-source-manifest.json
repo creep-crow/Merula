@@ -5820,7 +5820,7 @@
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
-      "sha256": "48a850f7e6820267d4d63363c3bfd1967fb880c1486894ec0b15e4ef14c89e85",
+      "sha256": "33ae652f93f34f64eb0a616b6fb1bebc04106b54b586b1e932bb89fa0a9e196e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5839,7 +5839,7 @@
     },
     {
       "path": "tools/ci/Test-PrepareWindows.ps1",
-      "sha256": "957a10cbc0a79e8f1154a29f49b52ca104ca1752cc51d99acd7fc231d412cb0b",
+      "sha256": "e4b5001cabfd2c52311594a7a31c2552ad96412f87916a995021a51937f61a45",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
