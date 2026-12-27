@@ -5185,7 +5185,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "654ff52fc26372fed0fce38a76bfa02734a83c9a896d3a8bee9a72475c975740"
+      "sha256": "25e7565d4d9d8a217929c93ae0631b338395ac1b491abb839d3b6ee6394b2c29"
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -5428,7 +5428,7 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "6d1ed74a08189661e6866dd25b3b5c1d753e185508ecbe0630deaa9bf0f3b227",
+      "sha256": "ae5f0d0a39176d76c978aeaa1a0522e34b711163ec72d76edb7d09fe13dbfda7",
       "bytes": 17099
     },
     {
