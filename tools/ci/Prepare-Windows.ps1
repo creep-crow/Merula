@@ -400,7 +400,51 @@ function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision,[int]$Stal
 function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Revision,[string]$PatchPath) {
     Assert-WorkPath $ProductPath 'ROAR product reset'
     $normalizedProduct=Get-NormalizedPath $ProductPath
+    $expectedPatchHash=if(Test-Path -LiteralPath $PatchPath -PathType Leaf){(Get-FileHash -Algorithm SHA256 -LiteralPath $PatchPath).Hash.ToLowerInvariant()}else{$null}
+    $stateFile=Join-Path $normalizedProduct '.git/merula-roar-state.json'
+    $getDiffHash={
+        param([string]$RepoDir)
+        $tempDiff=Join-Path ([IO.Path]::GetTempPath()) ('merula-roar-diff-'+[Guid]::NewGuid().ToString('N')+'.tmp')
+        try {
+            $diffProbe=Invoke-GitProbe @('-C',$RepoDir,'diff','--binary',"--output=$tempDiff",'HEAD')
+            if(($diffProbe.ExitCode -eq 0) -and (Test-Path -LiteralPath $tempDiff -PathType Leaf)) {
+                return (Get-FileHash -Algorithm SHA256 -LiteralPath $tempDiff).Hash.ToLowerInvariant()
+            }
+            return $null
+        } finally {
+            if(Test-Path -LiteralPath $tempDiff) {
+                Remove-Item -LiteralPath $tempDiff -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
     if(Test-Path -LiteralPath $normalizedProduct) {
+        $gitMarker=Join-Path $normalizedProduct '.git'
+        if((Test-Path -LiteralPath $normalizedProduct -PathType Container) -and (Test-Path -LiteralPath $gitMarker -PathType Container)) {
+            $hasAbandonedLock=Assert-NoActiveGitLocks $normalizedProduct $ProductPath
+            if($hasAbandonedLock) {
+                Write-Output "ROAR product checkout has demonstrably abandoned Git lock(s); rebuilding: $ProductPath"
+            } elseif(($null -ne $expectedPatchHash) -and (Test-Path -LiteralPath $stateFile -PathType Leaf)) {
+                $recordedState=$null
+                try {
+                    $recordedState=(Get-Content -LiteralPath $stateFile -Raw -Encoding Ascii) | ConvertFrom-Json
+                } catch {
+                    $recordedState=$null
+                }
+                if(($null -ne $recordedState) -and ($recordedState.revision -eq $Revision) -and ($recordedState.patchSha256 -eq $expectedPatchHash) -and (-not [string]::IsNullOrWhiteSpace([string]$recordedState.diffSha256))) {
+                    $insideProbe=Invoke-GitProbe @('-C',$normalizedProduct,'rev-parse','--is-inside-work-tree')
+                    $headProbe=if(($insideProbe.ExitCode -eq 0) -and ($insideProbe.Output -eq 'true')){Invoke-GitProbe @('-C',$normalizedProduct,'rev-parse','--verify','HEAD^{commit}')}else{@{ExitCode=1;Output=''}}
+                    $untrackedProbe=if(($headProbe.ExitCode -eq 0) -and ($headProbe.Output -eq $Revision)){Invoke-GitProbe @('-C',$normalizedProduct,'ls-files','--others')}else{@{ExitCode=1;Output='dirty'}}
+                    $stagedProbe=if(($untrackedProbe.ExitCode -eq 0) -and [string]::IsNullOrWhiteSpace($untrackedProbe.Output)){Invoke-GitProbe @('-C',$normalizedProduct,'diff','--cached','--name-only')}else{@{ExitCode=1;Output='dirty'}}
+                    if(($stagedProbe.ExitCode -eq 0) -and [string]::IsNullOrWhiteSpace($stagedProbe.Output)) {
+                        $actualDiffHash=& $getDiffHash $normalizedProduct
+                        if(($null -ne $actualDiffHash) -and ($actualDiffHash -eq [string]$recordedState.diffSha256)) {
+                            Write-Output "Using cached ROAR product checkout: $ProductPath ($Revision)"
+                            return
+                        }
+                    }
+                }
+            }
+        }
         Remove-Item -LiteralPath $normalizedProduct -Recurse -Force
     }
     & git clone --shared --no-checkout $SourceRepo $normalizedProduct
@@ -409,6 +453,16 @@ function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Rev
     if ($LASTEXITCODE) { throw 'ROAR pin checkout failed' }
     & git -C $normalizedProduct apply --ignore-space-change $PatchPath
     if ($LASTEXITCODE) { throw 'ROAR product patch failed' }
+    if(($null -ne $expectedPatchHash) -and (Test-Path -LiteralPath (Join-Path $normalizedProduct '.git') -PathType Container)) {
+        $appliedDiffHash=& $getDiffHash $normalizedProduct
+        if($null -eq $appliedDiffHash) { throw 'ROAR product diff verification failed' }
+        $stateJson=(@{
+            revision=$Revision
+            patchSha256=$expectedPatchHash
+            diffSha256=$appliedDiffHash
+        } | ConvertTo-Json -Compress)
+        Set-Content -LiteralPath $stateFile -Value $stateJson -NoNewline -Encoding Ascii
+    }
 }
 if($Stage -in @('All','Sources')) {
 Checkout-Pinned 'https://github.com/TsudaKageyu/minhook.git' 'work/minhook' 'c3fcafdc10146beb5919319d0683e44e3c30d537'

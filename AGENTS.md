@@ -140,10 +140,15 @@ Croksor feature and profile coverage split:
   and `Test-Candidate.ps1` runs the full Croksor unit + integration suite with
   `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
   `debug-assertions = true`, `overflow-checks = true`), plus a focused
-  default-feature library test-target build check (`cargo test --lib --no-run`).
+  default-feature library test-target build check (`cargo test --lib --no-run`)
+  in an isolated `build/ci-test/croksor-default` target directory so it does not
+  invalidate `build/ci-test/croksor`. The offline differential DSP probe lives
+  at `modules/croksor/examples/dsp_fixture.rs` (`cargo run --example dsp_fixture`)
+  so `cargo test` runs each unique Croksor test once.
 - **Default-feature coverage**: Checked on every PR by `tools/ci/Test-Candidate.ps1`
-  (`cargo test --lib --no-run` with default features); run `cargo test --lib`
-  locally to execute default-feature unit tests.
+  (`cargo test --lib --no-run --target-dir build/ci-test/croksor-default` with
+  default features); run `cargo test --lib` locally to execute default-feature
+  unit tests.
 - **Release-profile coverage (`--release --features aoip-output`)**: PR CI
   validates the compiled release `nsp_croksor.dll` via ABI export checks
   (`Check-AbiExports.py`), x64 render-stack checks (`Check-BinauralStack.py`),
@@ -225,7 +230,7 @@ Other individual contract suites:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/Test-ResolveLlvmBin.ps1
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --features aoip-output --target-dir build/ci-test/croksor
-cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --no-run --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --target-dir build/ci-test/croksor
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --config tools/aoip/cargo-official-index.toml --lib --no-run --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/croksor/Cargo.toml --target-dir build/ci-test/croksor-default
 ./modules/zig-scheduler/Build.ps1 -TargetDirectory build/nsp-product -TestOnly  # omit -TestOnly if merula-scheduler.exe has not been built yet
 $env:NSP_SCHEDULER_TEST_EXE = "$PWD/build/nsp-product/merula-scheduler.exe"
 $env:NSP_RENDER_BRIDGE_TEST_DLL = "$PWD/build/nsp-product/runtime/release/nsp_croksor.dll"

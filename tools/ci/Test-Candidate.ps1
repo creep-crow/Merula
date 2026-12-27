@@ -51,9 +51,9 @@ try {
  if (Test-ShouldRun 'Core') {
   # Run full Croksor unit + integration tests once with aoip-output under
   # [profile.test] (opt-level=3, debug-assertions, overflow-checks), plus a
-  # focused default-feature --lib --no-run build check so default-feature
-  # compilation and #[cfg(test)] code remain guarded without repeating all
-  # integration tests.
+  # focused default-feature --lib --no-run build check in an isolated target
+  # directory so default-feature compilation and #[cfg(test)] code remain
+  # guarded without rebuilding build/ci-test/croksor or repeating integration tests.
   $croksorTestArgs = @(
    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
    '--config', "$root/tools/aoip/cargo-official-index.toml",
@@ -71,7 +71,7 @@ try {
    '--lib', '--no-run', '--locked', '--offline',
    '--target', 'x86_64-pc-windows-gnullvm',
    '--manifest-path', 'modules/croksor/Cargo.toml',
-   '--target-dir', (Join-Path $root 'build/ci-test/croksor')
+   '--target-dir', (Join-Path $root 'build/ci-test/croksor-default')
   )
   & $cargoBin @croksorDefaultCheckArgs
   if($LASTEXITCODE){throw 'Croksor default-feature Rust library build check failed'}

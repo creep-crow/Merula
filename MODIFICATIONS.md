@@ -95,6 +95,7 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/croksor/Test-SharedGeometry.py`
 - `modules/croksor/Test-SpatialRenderer.py`
 - `modules/croksor/Test-ZeroGain.py`
+- `modules/croksor/examples/dsp_fixture.rs`
 - `modules/croksor/src/dsp/joint.rs`
 - `modules/croksor/src/dsp/limiter_control.rs`
 - `modules/croksor/src/dsp/output_processing.rs`
@@ -116,8 +117,6 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/croksor/src/render/layouts.rs`
 - `modules/croksor/src/render/olr_input.rs`
 - `modules/croksor/src/render/spatial_input.rs`
-- `modules/croksor/tests/aoip_pool_native.rs`
-- `modules/croksor/tests/dsp_fixture.rs`
 - `modules/croksor/tests/olr_prepared_elements.rs`
 - `modules/freesurround/Build.ps1`
 - `modules/freesurround/README.md`
