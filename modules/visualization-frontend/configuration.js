@@ -3,7 +3,7 @@
 import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {t,uiReady} from './i18n.js';
-import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
+import {visuallyHideLabel,syncToggleGroup,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
 import {createConfigNavigator} from './configuration-nav.js';
 import {speakerLabel} from './speaker-map.js';
@@ -794,11 +794,13 @@ function formatEqValidationMessage(detail,fallbackText=''){
  return t('config.eq.err.bandInvalid',{scope,band,param:t(paramKey),reason:detail?.message||fallbackText});
 }
 function findInput(path){if(!path)return null;return Array.from($('fields').querySelectorAll('[data-path]')).find(item=>item.dataset.path===path)??Array.from($('fields').querySelectorAll('input')).concat(Array.from($('fields').querySelectorAll('select'))).find(item=>item.dataset?.eqField===path||item.dataset?.convField===path)??null;}
+function fieldErrorId(path){return path?'err-'+String(path).replace(/[^a-zA-Z0-9_-]/g,'-'):'';}
 function clearFieldError(input){
  if(!input)return;
+ const errId=fieldErrorId(input.dataset?.path||input.dataset?.eqField||input.dataset?.convField||'');
  input.removeAttribute?.('aria-invalid');
- input.removeAttribute?.('aria-describedby');
- if(input.attrs){delete input.attrs['aria-invalid'];delete input.attrs['aria-describedby'];}
+ if(input.attrs)delete input.attrs['aria-invalid'];
+ if(errId)removeDescribedBy(input,errId);
  if(input.dataset?.eqField){
   if(input.parentElement?.dataset)delete input.parentElement.dataset.invalid;
   eqController?.clearEqErrorForInput?.(input);
@@ -810,11 +812,21 @@ function clearFieldError(input){
   const sel=row.querySelector?.('select');
   if(sel&&sel!==input){
    sel.removeAttribute?.('aria-invalid');
-   sel.removeAttribute?.('aria-describedby');
-   if(sel.attrs){delete sel.attrs['aria-invalid'];delete sel.attrs['aria-describedby'];}
+   if(sel.attrs)delete sel.attrs['aria-invalid'];
+   if(errId)removeDescribedBy(sel,errId);
+  }
+  const convErr=input.dataset?.convField?(row.querySelector?.('.conv-field-error')??Array.from(row.children??[]).find(c=>c.className==='conv-field-error')):null;
+  if(convErr){
+   convErr.textContent='';
+   convErr.hidden=true;
+   if(convErr.id&&convErr.id!==errId)removeDescribedBy(input,convErr.id);
   }
   const existing=row.querySelector?.('.field-error')??Array.from(row.children??[]).find(c=>c.className==='field-error');
   if(existing){
+   if(existing.id&&existing.id!==errId){
+    removeDescribedBy(input,existing.id);
+    if(sel&&sel!==input)removeDescribedBy(sel,existing.id);
+   }
    if(typeof existing.remove==='function')existing.remove();
    else if(Array.isArray(row.children))row.children=row.children.filter(c=>c!==existing);
   }
@@ -877,24 +889,36 @@ function applyValidationError(detail,options={}){
  const target=findInput(targetPath);
  if(!target)return;
  target.setAttribute('aria-invalid','true');
- const errId='err-'+String(targetPath).replace(/[^a-zA-Z0-9_-]/g,'-');
- target.setAttribute('aria-describedby',errId);
+ const errId=fieldErrorId(targetPath);
+ addDescribedBy(target,errId);
  const row=target.parentElement;
  const focusTarget=(target.hidden&&row?.querySelector?.('select'))||target;
  if(focusTarget!==target){
   focusTarget.setAttribute('aria-invalid','true');
-  focusTarget.setAttribute('aria-describedby',errId);
+  addDescribedBy(focusTarget,errId);
  }
  if(target.dataset?.eqField&&eqController){
   eqController.showEqErrorForInput(target,errId,fullText);
  }else if(row){
   if(row.dataset)row.dataset.invalid='true';
-  const errEl=document.createElement('p');
-  errEl.className='field-error';
-  errEl.id=errId;
-  errEl.setAttribute('role','alert');
-  errEl.textContent=fullText;
-  row.append(errEl);
+  const existingConvErr=row.querySelector?.('.conv-field-error')??Array.from(row.children??[]).find(c=>c.className==='conv-field-error');
+  if(existingConvErr){
+   if(!existingConvErr.id)existingConvErr.id=errId;
+   existingConvErr.setAttribute('role','alert');
+   existingConvErr.textContent=fullText;
+   existingConvErr.hidden=false;
+   if(existingConvErr.id!==errId){
+    removeDescribedBy(target,errId);
+    addDescribedBy(target,existingConvErr.id);
+   }
+  }else{
+   const errEl=document.createElement('p');
+   errEl.className='field-error';
+   errEl.id=errId;
+   errEl.setAttribute('role','alert');
+   errEl.textContent=fullText;
+   row.append(errEl);
+  }
  }
  expandAncestors(focusTarget);
  focusTarget.scrollIntoView?.({block:'center'});
@@ -2659,10 +2683,11 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
   const standard=channelLabels.map((_,i)=>i);
   const source=working.channelOrder==='custom'?(working.routing.sourceChannelIndices??standard):working.channelOrder==='olr'?standard:orders[working.channelOrder];
   if(working.channelOrder==='custom')working.routing.sourceChannelIndices??=standard.slice();
-  const routeWrap=document.createElement('div');routeWrap.className='config-channels';const routeTable=document.createElement('table');const routeHead=document.createElement('tr');
-  for(const title of [t('config.table.outputSlot'),t('config.table.channel'),t('config.table.asioDeviceChannel')]){const th=document.createElement('th');th.textContent=title;routeHead.append(th);}
-  const routeTestTh=document.createElement('th');routeTestTh.className='test-col-head';routeTestTh.textContent=t('config.table.test');routeHead.append(routeTestTh);
-  routeTable.append(routeHead);
+  const routeWrap=document.createElement('div');routeWrap.className='config-channels';const routeTable=document.createElement('table');const routeThead=document.createElement('thead');const routeTbody=document.createElement('tbody');const routeHead=document.createElement('tr');
+  for(const title of [t('config.table.outputSlot'),t('config.table.channel'),t('config.table.asioDeviceChannel')]){const th=document.createElement('th');th.scope='col';th.setAttribute('scope','col');th.textContent=title;routeHead.append(th);}
+  const routeTestTh=document.createElement('th');routeTestTh.scope='col';routeTestTh.setAttribute('scope','col');routeTestTh.className='test-col-head';routeTestTh.textContent=t('config.table.test');routeHead.append(routeTestTh);
+  routeThead.append(routeHead);
+  routeTable.append(routeThead,routeTbody);
   for(let i=0;i<channelLabels.length;i++){
    const row=document.createElement('tr');const slot=document.createElement('th');slot.scope='row';slot.textContent=String(i+1);row.append(slot);
    const speaker=document.createElement('td');
@@ -2679,7 +2704,7 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
     return Number.isInteger(idx)&&idx>=0&&idx<channelLabels.length?idx:i;
    };
    row.append(createRowTestCell(row,getLogicalChannel,()=>channelLabels[getLogicalChannel()]??`Ch ${i+1}`));
-   routeTable.append(row);
+   routeTbody.append(row);
   }
   routeWrap.append(routeTable);route.parentElement.append(routeWrap);
  }
@@ -4430,6 +4455,7 @@ function renderConvolution(channelLabels){
  toggleBtn.type='button';
  toggleBtn.className='eq-toggle-switch';
  toggleBtn.setAttribute('role','switch');
+ toggleBtn.setAttribute('aria-label',t('config.conv.enable'));
  toggleBtn.setAttribute('aria-checked',conv.enabled?'true':'false');
  toggleBtn.dataset.convEnable='true';
  const toggleKnob=document.createElement('span');
@@ -4446,7 +4472,12 @@ function renderConvolution(channelLabels){
  const gainInput=document.createElement('input');
  setNumberText(gainInput,conv.gainDb??0);
  gainInput.dataset.convField='outputProcessing.convolution.gainDb';
- gainWrap.append(gainTitle,gainInput);
+ const gainErr=document.createElement('small');
+ gainErr.className='conv-field-error';
+ gainErr.id=fieldErrorId(gainInput.dataset.convField);
+ gainErr.setAttribute('role','alert');
+ gainErr.hidden=true;
+ gainWrap.append(gainTitle,gainInput,gainErr);
 
  const statusEl=document.createElement('span');
  statusEl.className='conv-status';
@@ -4468,6 +4499,8 @@ function renderConvolution(channelLabels){
  globalNote.textContent=t('config.conv.globalFileNote');
  const globalErr=document.createElement('small');
  globalErr.className='conv-field-error';
+ globalErr.id=fieldErrorId(globalInput.dataset.convField);
+ globalErr.setAttribute('role','alert');
  globalErr.hidden=true;
  globalWrap.append(globalTitle,globalInput,globalNote,globalErr);
  panel.append(globalWrap);
@@ -4493,6 +4526,8 @@ function renderConvolution(channelLabels){
   chInput.dataset.convField=`outputProcessing.convolution.channelFiles.${ch}`;
   const chErr=document.createElement('small');
   chErr.className='conv-field-error';
+  chErr.id=fieldErrorId(chInput.dataset.convField);
+  chErr.setAttribute('role','alert');
   chErr.hidden=true;
   row.append(chTag,chInput,chErr);
   chGrid.append(row);
@@ -4500,17 +4535,53 @@ function renderConvolution(channelLabels){
  }
  panel.append(chGrid);
 
+ function setGainError(msg){
+  gainErr.textContent=msg;
+  gainErr.hidden=!msg;
+  if(msg){
+   gainInput.setAttribute('aria-invalid','true');
+   addDescribedBy(gainInput,gainErr.id);
+  }else{
+   gainInput.removeAttribute('aria-invalid');
+   if(gainInput.attrs)delete gainInput.attrs['aria-invalid'];
+   removeDescribedBy(gainInput,gainErr.id);
+  }
+ }
+
+ function validateGainDraft(){
+  try{
+   validateEqNumber('gainDb',gainInput.value);
+   setGainError('');
+   return true;
+  }catch(err){
+   if(err?.eqOutOfRange){
+    setGainError(t('config.conv.errorGainRange'));
+    return false;
+   }
+   const trimmed=String(gainInput.value??'').trim();
+   if(!trimmed||trimmed==='-'||trimmed==='+'||trimmed==='−'||trimmed==='.'||trimmed==='-.'||trimmed==='+.'||trimmed==='−.'){
+    setGainError('');
+    return false;
+   }
+   setGainError(t('config.conv.errorGainRange'));
+   return false;
+  }
+ }
+
  function validatePathInput(input,errEl){
   const val=input.value.trim();
   if(val&&!isAbsoluteFilePath(val)){
    errEl.textContent=t('config.conv.errorRelativePath');
    errEl.hidden=false;
    input.setAttribute('aria-invalid','true');
+   addDescribedBy(input,errEl.id);
    return false;
   }
   errEl.textContent='';
   errEl.hidden=true;
   input.removeAttribute('aria-invalid');
+  if(input.attrs)delete input.attrs['aria-invalid'];
+  removeDescribedBy(input,errEl.id);
   return true;
  }
 
@@ -4531,6 +4602,7 @@ function renderConvolution(channelLabels){
   const cur=working.outputProcessing?.convolution??{enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
   toggleBtn.setAttribute('aria-checked',cur.enabled?'true':'false');
   setNumberText(gainInput,cur.gainDb??0);
+  setGainError('');
   globalInput.value=cur.globalFile??'';
   validatePathInput(globalInput,globalErr);
   for(const [ch,{input,err}] of chInputs.entries()){
@@ -4553,9 +4625,10 @@ function renderConvolution(channelLabels){
  };
  bindNumber(gainInput,{
   spec:eqNumbers.gainDb,identity:()=>numberContext(gainInput),commit:setConvolutionGain,
+  preview(){validateGainDraft();},
   draft(){
    try{setConvolutionGain(validateEqNumber('gainDb',gainInput.value));}
-   catch{gainInput.setAttribute('aria-invalid','true');}
+   catch{validateGainDraft();}
   }
  });
  globalInput.addEventListener('input',()=>{
@@ -4637,7 +4710,7 @@ function collect(options){
    let parsed;
    try{
     parsed=numeric(input.value,false);
-    if(parsed<-24||parsed>24)throw Error(t('config.conv.gainDb')+' (-24..24 dB)');
+    if(parsed<-24||parsed>24)throw Error(t('config.conv.errorGainRange'));
    }catch(error){
     error.field=path;
     errors.push(error);
