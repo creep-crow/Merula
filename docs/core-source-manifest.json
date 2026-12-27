@@ -1882,7 +1882,7 @@
       "path": "modules/fsa-integration/native/nsp_playback.h",
       "sourcePath": "modules/fsa-integration/native/nsp_playback.h",
       "sourceSha256": "cd80bfc0d418a1611983394f3b24cc306718e343f6bf02f29547a4b1f5ca244a",
-      "sha256": "0c3eec73afe62f1740b01849357e5b2ea023ce37686d4122e3b983a6684210a9"
+      "sha256": "a98c925b34893795bf01cc047c9b0210cb2e644381334ff4c8182d734970d9df"
     },
     {
       "path": "modules/fsa-integration/native/nsp_playback_test.c",
@@ -1924,7 +1924,7 @@
       "path": "modules/fsa-integration/native/playback_location_test.c",
       "sourcePath": "modules/fsa-integration/native/playback_location_test.c",
       "sourceSha256": "e04d22b596f7d1316693db78c084e3a8e43d3ce224a2fced26c7da45d865f904",
-      "sha256": "2ae6600f6dd2615bbf7f46be3d8c2ef8f7dfdb0f78a596256a457acc6b4a58b3"
+      "sha256": "975de2ecf1c6107a9069bc69166070b101250da422f6a8a1c5199f75b78fef80"
     },
     {
       "path": "modules/fsa-integration/native/popup_test.c",

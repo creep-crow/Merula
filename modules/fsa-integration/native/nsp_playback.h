@@ -2,7 +2,7 @@
 /* Optional immutable playback profile. No audio/device operations in FSA. */
 #ifndef FSA_NSP_PLAYBACK_H
 #define FSA_NSP_PLAYBACK_H
-static int nsp_is_safe_local_playback_path(const wchar_t *path) {
+static inline int nsp_is_safe_local_playback_path(const wchar_t *path) {
     if(!path || !path[0])return 0;
     int drive=((path[0]>=L'A' && path[0]<=L'Z') || (path[0]>=L'a' && path[0]<=L'z')) &&
         path[1]==L':' && (path[2]==L'\\' || path[2]==L'/');
@@ -18,7 +18,7 @@ static int nsp_is_safe_local_playback_path(const wchar_t *path) {
     }
     return 1;
 }
-static int nsp_resolve_playback_path(const wchar_t *configuration,wchar_t *out,size_t cap,int *found) {
+static inline int nsp_resolve_playback_path(const wchar_t *configuration,wchar_t *out,size_t cap,int *found) {
     if(found)*found=0;
     if(!configuration || !out || cap<16)return 0;
     wchar_t path[1024];
@@ -65,12 +65,12 @@ static int nsp_resolve_playback_path(const wchar_t *configuration,wchar_t *out,s
     if(found)*found=1;
     return 1;
 }
-static int nsp_playback_exists(const wchar_t *configuration) {
+static inline int nsp_playback_exists(const wchar_t *configuration) {
     wchar_t path[1024];
     int found=0;
     return nsp_resolve_playback_path(configuration,path,1024,&found) && found;
 }
-static int nsp_append_playback(wchar_t *command,size_t capacity,const wchar_t *configuration) {
+static inline int nsp_append_playback(wchar_t *command,size_t capacity,const wchar_t *configuration) {
     wchar_t path[1024];
     int found=0;
     if(!nsp_resolve_playback_path(configuration,path,1024,&found))return 0;
