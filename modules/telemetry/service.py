@@ -262,34 +262,38 @@ def run(
             try:
                 raw_body = None
                 value = None
-                with lock:
-                    if path.path == "/v1/capabilities":
-                        value = engine.capabilities()
-                    elif path.path == "/v1/status":
-                        status = engine.status()
-                        value = status if status["status"] == "live" else None
-                    elif path.path == "/v1/routes/native-route/layout":
-                        value = engine.layout()
-                    elif path.path == "/v1/routes/native-route/history":
-                        args = parse_qs(path.query)
-                        if set(args) - {"window", "band"} or any(
-                            len(v) != 1 for v in args.values()
-                        ):
-                            raise ValueError()
-                        value = engine.history(
-                            int(args.get("window", ["600"])[0]),
-                            args.get("band", ["all"])[0],
-                        )
-                    elif path.path == "/v1/routes/native-route/snapshot":
-                        latest = (
-                            engine.latest
-                            if engine.status()["status"] == "live"
-                            else None
-                        )
-                        if latest is not None:
-                            raw_body = snapshot_bytes(latest)
-                    elif path.path == "/internal/status" and debug:
-                        value = engine.status()
+                if path.path == "/v1/routes/native-route/history":
+                    args = parse_qs(path.query)
+                    if set(args) - {"window", "band"} or any(
+                        len(v) != 1 for v in args.values()
+                    ):
+                        raise ValueError()
+                    window = int(args.get("window", ["600"])[0])
+                    band = args.get("band", ["all"])[0]
+                    with lock:
+                        history_snapshot = engine.snapshot_history(window, band)
+                    value = engine.build_history(history_snapshot)
+                    if debug:
+                        contract.validate(value)
+                else:
+                    with lock:
+                        if path.path == "/v1/capabilities":
+                            value = engine.capabilities()
+                        elif path.path == "/v1/status":
+                            status = engine.status()
+                            value = status if status["status"] == "live" else None
+                        elif path.path == "/v1/routes/native-route/layout":
+                            value = engine.layout()
+                        elif path.path == "/v1/routes/native-route/snapshot":
+                            latest = (
+                                engine.latest
+                                if engine.status()["status"] == "live"
+                                else None
+                            )
+                            if latest is not None:
+                                raw_body = snapshot_bytes(latest)
+                        elif path.path == "/internal/status" and debug:
+                            value = engine.status()
                 if raw_body is not None:
                     self.reply_bytes(raw_body)
                 elif value is None:
@@ -461,6 +465,7 @@ def run(
         while running:
             if connection.poll():
                 command = connection.recv()
+                history_snapshot = None
                 with lock:
                     if command == "stop":
                         running = False
@@ -470,9 +475,13 @@ def run(
                     elif command == "snapshot":
                         value = engine.latest
                     elif command in ("history600", "history3600"):
-                        value = engine.history(int(command[7:]))
+                        history_snapshot = engine.snapshot_history(int(command[7:]))
                     else:
                         value = {"error": "unsupported command"}
+                if history_snapshot is not None:
+                    value = engine.build_history(history_snapshot)
+                    if debug:
+                        contract.validate(value)
                 connection.send(value)
             if select.select([ingress], [], [], 0.01)[0]:
                 for _ in range(32):

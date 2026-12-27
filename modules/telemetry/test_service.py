@@ -986,6 +986,134 @@ class ServiceTests(unittest.TestCase):
                         child.close()
                         worker.join(timeout=5)
 
+    def test_history_builds_and_validates_outside_global_lock_and_is_debug_gated(self):
+        from soundscape import SoundscapeEngine
+
+        for debug in (False, True):
+            with self.subTest(debug=debug):
+                parent, child = multiprocessing.Pipe()
+                secret = b"H" * 32
+                service_lock = threading.Lock()
+                snapshot_lock_states = []
+                build_lock_states = []
+                validate_lock_states = []
+                real_snapshot_history = SoundscapeEngine.snapshot_history
+                real_build_history = SoundscapeEngine.build_history
+                real_validate = contract.validate
+
+                def spy_snapshot_history(engine_self, window=600, band="all"):
+                    snapshot_lock_states.append(service_lock.locked())
+                    return real_snapshot_history(engine_self, window=window, band=band)
+
+                def spy_build_history(engine_self, snapshot):
+                    build_lock_states.append(service_lock.locked())
+                    return real_build_history(engine_self, snapshot)
+
+                def spy_validate(message):
+                    if (
+                        isinstance(message, dict)
+                        and message.get("messageType") == "history"
+                    ):
+                        validate_lock_states.append(service_lock.locked())
+                    return real_validate(message)
+
+                with (
+                    mock.patch.object(
+                        telemetry_service, "_new_lock", return_value=service_lock
+                    ),
+                    mock.patch.object(
+                        SoundscapeEngine,
+                        "snapshot_history",
+                        autospec=True,
+                        side_effect=spy_snapshot_history,
+                    ),
+                    mock.patch.object(
+                        SoundscapeEngine,
+                        "build_history",
+                        autospec=True,
+                        side_effect=spy_build_history,
+                    ),
+                    mock.patch.object(contract, "validate", side_effect=spy_validate),
+                ):
+                    worker = threading.Thread(
+                        target=telemetry_service.run,
+                        args=(child, secret, ("http://127.0.0.1:8865",), debug, 0),
+                        daemon=True,
+                    )
+                    worker.start()
+                    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    try:
+                        self.assertTrue(
+                            parent.poll(5), "Telemetry thread startup timeout"
+                        )
+                        info = parent.recv()
+                        self.assertNotIn("error", info)
+
+                        udp.sendto(secret + block(seq=0), info["udp"])
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            parent.send("status")
+                            self.assertTrue(parent.poll(2))
+                            if parent.recv()["receivedBlocks"] >= 1:
+                                break
+                            time.sleep(0.01)
+
+                        # HTTP /v1/routes/native-route/history?window=3600&band=all
+                        history_url = (
+                            info["url"]
+                            + "/v1/routes/native-route/history?window=3600&band=all"
+                        )
+                        with urlopen(history_url, timeout=2) as response:
+                            self.assertEqual(response.status, 200)
+                            http_history = json.load(response)
+                        real_validate(http_history)
+                        self.assertEqual(
+                            http_history["meterRevision"],
+                            "linear-v2-object-and-output",
+                        )
+                        self.assertEqual(http_history["coverage"]["validSamples"], 480)
+
+                        # IPC history3600
+                        parent.send("history3600")
+                        self.assertTrue(parent.poll(2))
+                        ipc_history = parent.recv()
+                        real_validate(ipc_history)
+                        self.assertEqual(
+                            ipc_history["meterRevision"],
+                            "linear-v2-object-and-output",
+                        )
+                        self.assertEqual(ipc_history["coverage"]["validSamples"], 480)
+
+                        # Invalid query parameters still return HTTP 400
+                        with self.assertRaises(HTTPError) as bad_query:
+                            urlopen(
+                                info["url"]
+                                + "/v1/routes/native-route/history?window=601&band=all",
+                                timeout=2,
+                            )
+                        with bad_query.exception as error:
+                            self.assertEqual(error.code, 400)
+
+                        # snapshot_history ran under lock (2 valid + 1 invalid HTTP),
+                        # build_history ran unlocked for both valid queries.
+                        self.assertEqual(snapshot_lock_states, [True, True, True])
+                        self.assertEqual(build_lock_states, [False, False])
+                        if debug:
+                            self.assertEqual(validate_lock_states, [False, False])
+                        else:
+                            self.assertEqual(validate_lock_states, [])
+                    finally:
+                        udp.close()
+                        try:
+                            parent.send("stop")
+                            if parent.poll(2):
+                                parent.recv()
+                        except OSError:
+                            pass
+                        parent.close()
+                        child.close()
+                        worker.join(timeout=5)
+
     def test_coalesced_subscribe_and_ping_replies_promptly(self):
         def mask_frame(opcode, body, mask=b"abcd"):
             head = bytes([0x80 | opcode])

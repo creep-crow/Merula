@@ -302,52 +302,105 @@ class Engine:
         contract.validate(message)
         self.publish_snapshot(pending, message)
 
-    def history(self, window=600, band="all"):
+    def snapshot_history(self, window=600, band="all"):
         if type(window) is not int or window not in (600, 3600) or band != "all":
             raise ValueError("Unsupported history query")
+        buckets = list(self.buckets.values())
+        if buckets:
+            last_bucket = buckets[-1]
+            buckets[-1] = dict(
+                first=last_bucket["first"],
+                end=last_bucket["end"],
+                n=last_bucket["n"],
+                energy=list(last_bucket["energy"]),
+                peak=list(last_bucket["peak"]),
+            )
+        return dict(
+            epoch=self.epoch,
+            origin=self.origin,
+            base=self.base,
+            last_end=self.last_end,
+            now_us=self.us(),
+            window=window,
+            band=band,
+            buckets=buckets,
+        )
+
+    def build_history(self, snapshot):
+        epoch = snapshot["epoch"]
+        origin = snapshot["origin"]
+        base = snapshot["base"]
+        last_end = snapshot["last_end"]
+        now_us = snapshot["now_us"]
+        window = snapshot["window"]
+        band = snapshot["band"]
+        buckets = snapshot["buckets"]
+
         end = (
-            max((self.last_end - self.origin) * 10000, self.us() - self.base)
-            if self.epoch is not None
-            else 0
+            max((last_end - origin) * 10000, now_us - base) if epoch is not None else 0
         )
         start = max(0, end - window * 1000000)
         request_end = start + window * 1000000
-        selected = [
-            b
-            for tag, b in self.buckets.items()
-            if tag * 1000000 >= start
-            and (b["end"] - self.origin) * 10000 <= request_end
-        ]
-        n = sum(b["n"] for b in selected)
-        energy = [
-            math.fsum(b["energy"][c] for b in selected)
-            for c in range(self.channel_count)
-        ]
-        total = math.fsum(energy)
-        actual = None
-        if selected:
+
+        channel_count = self.channel_count
+        min_first_seq = origin + ((start + 999999) // 1000000) * 100
+        max_end_seq = origin + request_end // 10000
+        n = 0
+        min_first = None
+        max_end = None
+        energy_flat = []
+        peak_flat = []
+        energy_extend = energy_flat.extend
+        peak_extend = peak_flat.extend
+
+        for b in buckets:
+            b_first = b["first"]
+            if b_first < min_first_seq:
+                continue
+            b_end = b["end"]
+            if b_end > max_end_seq:
+                continue
+            n += b["n"]
+            if min_first is None:
+                min_first = b_first
+                max_end = b_end
+            else:
+                if b_first < min_first:
+                    min_first = b_first
+                if b_end > max_end:
+                    max_end = b_end
+            energy_extend(b["energy"])
+            peak_extend(b["peak"])
+
+        if min_first is not None:
+            energy = [
+                math.fsum(energy_flat[c::channel_count]) for c in range(channel_count)
+            ]
+            peaks = [max(peak_flat[c::channel_count]) for c in range(channel_count)]
             actual = dict(
-                start=self.base
-                + (min(b["first"] for b in selected) - self.origin) * 10000,
-                endExclusive=self.base
-                + (max(b["end"] for b in selected) - self.origin) * 10000,
+                start=base + (min_first - origin) * 10000,
+                endExclusive=base + (max_end - origin) * 10000,
             )
-        message = dict(
+        else:
+            energy = [0.0] * channel_count
+            peaks = [None] * channel_count
+            actual = None
+        total = math.fsum(energy)
+
+        return dict(
             schemaVersion=VERSION,
             messageType="history",
             dataOrigin="measured",
             routeId=self.route,
             sessionId=self.session,
-            streamEpoch=self.epoch or 0,
+            streamEpoch=epoch or 0,
             layoutRevision=self.layout_revision,
             meterRevision="render-ready-linear-v1",
             tap="render-ready",
             sampleRate=48000,
-            band="all",
+            band=band,
             requestedWindowSeconds=window,
-            requestedRangeUs=dict(
-                start=self.base + start, endExclusive=self.base + request_end
-            ),
+            requestedRangeUs=dict(start=base + start, endExclusive=base + request_end),
             actualRangeUs=actual,
             bucketWidthUs=1000000,
             boundaryErrorUs=1000000,
@@ -357,7 +410,7 @@ class Engine:
                     channelId=name,
                     sumSquares=energy[c],
                     validSamples=n,
-                    samplePeak=max((b["peak"][c] for b in selected), default=None),
+                    samplePeak=peaks[c],
                     meanSquare=energy[c] / n if n else None,
                     energyIntegral=energy[c] / 48000,
                     contribution=energy[c] / total if total else 0,
@@ -365,7 +418,11 @@ class Engine:
                 for c, name in enumerate(self.channels)
             ],
         )
-        return contract.validate(message)
+
+    def history(self, window=600, band="all", validate=True):
+        snapshot = self.snapshot_history(window=window, band=band)
+        message = self.build_history(snapshot)
+        return contract.validate(message) if validate else message
 
     def status(self):
         age = (

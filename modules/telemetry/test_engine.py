@@ -141,6 +141,119 @@ class Tests(unittest.TestCase):
             contract.validate(bad)
         self.assertFalse(self.e.ingest(b"bad"))
 
+    def test_snapshot_history_and_build_history_equivalence_and_isolation(self):
+        def reference_history(engine, window=600, band="all"):
+            end = (
+                max(
+                    (engine.last_end - engine.origin) * 10000, engine.us() - engine.base
+                )
+                if engine.epoch is not None
+                else 0
+            )
+            start = max(0, end - window * 1000000)
+            request_end = start + window * 1000000
+            selected = [
+                b
+                for tag, b in engine.buckets.items()
+                if tag * 1000000 >= start
+                and (b["end"] - engine.origin) * 10000 <= request_end
+            ]
+            n = sum(b["n"] for b in selected)
+            energy = [
+                math.fsum(b["energy"][c] for b in selected)
+                for c in range(engine.channel_count)
+            ]
+            total = math.fsum(energy)
+            actual = None
+            if selected:
+                actual = dict(
+                    start=engine.base
+                    + (min(b["first"] for b in selected) - engine.origin) * 10000,
+                    endExclusive=engine.base
+                    + (max(b["end"] for b in selected) - engine.origin) * 10000,
+                )
+            return contract.validate(
+                dict(
+                    schemaVersion="0.3.0",
+                    messageType="history",
+                    dataOrigin="measured",
+                    routeId=engine.route,
+                    sessionId=engine.session,
+                    streamEpoch=engine.epoch or 0,
+                    layoutRevision=engine.layout_revision,
+                    meterRevision="render-ready-linear-v1",
+                    tap="render-ready",
+                    sampleRate=48000,
+                    band=band,
+                    requestedWindowSeconds=window,
+                    requestedRangeUs=dict(
+                        start=engine.base + start,
+                        endExclusive=engine.base + request_end,
+                    ),
+                    actualRangeUs=actual,
+                    bucketWidthUs=1000000,
+                    boundaryErrorUs=1000000,
+                    coverage=contract.build_coverage(n, window * 48000),
+                    channels=[
+                        dict(
+                            channelId=name,
+                            sumSquares=energy[c],
+                            validSamples=n,
+                            samplePeak=max(
+                                (b["peak"][c] for b in selected), default=None
+                            ),
+                            meanSquare=energy[c] / n if n else None,
+                            energyIntegral=energy[c] / 48000,
+                            contribution=energy[c] / total if total else 0,
+                        )
+                        for c, name in enumerate(engine.channels)
+                    ],
+                )
+            )
+
+        # 1. Empty history
+        for window in (600, 3600):
+            snap = self.e.snapshot_history(window)
+            built = self.e.build_history(snap)
+            self.assertEqual(built, reference_history(self.e, window))
+            self.assertEqual(built, self.e.history(window))
+
+        # 2. Partial history + active bucket mutation isolation
+        self.e.ingest(block(0, value=0.25))
+        self.e.ingest(block(1, value=0.5))
+        partial_snap = self.e.snapshot_history(600)
+        expected_partial = reference_history(self.e, 600)
+        # Mutate the same newest bucket (tag 0) after taking the snapshot.
+        self.e.ingest(block(2, value=0.9))
+        self.assertEqual(self.e.build_history(partial_snap), expected_partial)
+        self.assertEqual(self.e.history(600), reference_history(self.e, 600))
+
+        # 3. Full 600s and 3600s histories across 3,601 seconds
+        for second in range(1, 3601):
+            self.e.ingest(block(second * 100, value=0.25 + (second % 5) * 0.05))
+        self.now = 3601.0
+        for window in (600, 3600):
+            snap = self.e.snapshot_history(window)
+            built = self.e.build_history(snap)
+            self.assertEqual(built, reference_history(self.e, window))
+            self.assertEqual(built, self.e.history(window))
+
+        # 4. Epoch reset history
+        self.now = 3602.0
+        self.e.ingest(block(0, epoch=3, value=0.75))
+        for window in (600, 3600):
+            snap = self.e.snapshot_history(window)
+            built = self.e.build_history(snap)
+            self.assertEqual(built, reference_history(self.e, window))
+            self.assertEqual(built, self.e.history(window))
+
+        # 5. Invalid arguments raise ValueError in snapshot_history
+        for window in (1, True, 601):
+            with self.assertRaises(ValueError):
+                self.e.snapshot_history(window)
+        with self.assertRaises(ValueError):
+            self.e.snapshot_history(band="20-120")
+
 
 if __name__ == "__main__":
     unittest.main()
