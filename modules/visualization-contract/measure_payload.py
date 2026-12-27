@@ -2,16 +2,16 @@
 """Wire-size screening only. Does not measure realtime, CPU, IPC or GPU budgets."""
 
 import json
-from fixtures import snapshot, object_item
+from fixtures import compact_snapshot, compact_object_item
 from contract import validate
 
 
 def measure():
     rows = []
     for count in (0, 140, 160):
-        m = snapshot()
+        m = compact_snapshot()
         m["taps"]["decoded-input"]["objects"] = [
-            object_item(i, raw=[0, 0, -1]) for i in range(count)
+            compact_object_item(i, raw=[0, 0, -1]) for i in range(count)
         ]
         validate(m)
         size = len(

@@ -220,7 +220,7 @@
       "path": "contracts/visualization/v0/schema.json",
       "sourcePath": "contracts/visualization/v0/schema.json",
       "sourceSha256": "35663d42dcc42652dfee24da42a193f4b4949509031eb754be4bafb5a8dea7d8",
-      "sha256": "e1bf94043abec0fe2ce4c4d2732eb96a74f3a977518612ef6ce81bfe763a409f"
+      "sha256": "095d1ae7dce928e87ba2d012b11ad0048d4ab0a9ca19355162e3cb4925628956"
     },
     {
       "path": "docs/README.md",
@@ -4851,7 +4851,7 @@
       "path": "modules/telemetry/benchmark_service.py",
       "sourcePath": "modules/telemetry/benchmark_service.py",
       "sourceSha256": "8706ec80fb226423ddd8c1a5ef8c5c54b83c07e2361b2327dbad2551308f2643",
-      "sha256": "d834274475b3ae84b81b520bdac8bdcb2d92eb7f9ab81afda62b2a1e5f03d609"
+      "sha256": "0cdee81eb6593ca5c7d4627222c3a90c763df91a7cc6260375029f88aea63ba5"
     },
     {
       "path": "modules/telemetry/client.py",
@@ -4869,7 +4869,7 @@
       "path": "modules/telemetry/engine.py",
       "sourcePath": "modules/telemetry/engine.py",
       "sourceSha256": "656854e8822bfc44c157a4a1f5cd2454e4ab892b2dd6bb66c908dd33108b6be7",
-      "sha256": "c7ed8e6a1bcc09b2965df68cfc6f689f684fd1c9798be3a44e1189e63e7d2c2a"
+      "sha256": "0bbbdfefb2cb1d0cd9b3381c81f456a6ae96afe05b04538b1994c8afa47b1b68"
     },
     {
       "path": "modules/telemetry/layout_presets.py",
@@ -4905,7 +4905,7 @@
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "f856aded3919ca1f6e4042751f4745138dfe1534f314d7811ef8e95491926bef"
+      "sha256": "73494aeb27654e2ac9da0f807f74517821be44e826bcbfb9210ad373b87e00ea"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4917,7 +4917,7 @@
       "path": "modules/telemetry/test_engine.py",
       "sourcePath": "modules/telemetry/test_engine.py",
       "sourceSha256": "7a14a71e274a6bde2642f75a66d136dbc5feeb1047bd03fa7c4cf9f0f15b9521",
-      "sha256": "1f9a6f5574d949415b9fb99b86f6ed733d3e87a9b83c206f94ea2a39f1242312"
+      "sha256": "05523bfcd8826305e01075d23b0f1f7cd30c537d7b08f9e18ecc96fb66166ff1"
     },
     {
       "path": "modules/telemetry/test_metering.py",
@@ -4941,7 +4941,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "683310d10c353a6e60085e12b5d4ccc63c2614e5638312e3049329bc1e06269d",
+      "sha256": "3471ace770317dc249714cffdad9ba16cc4a294300de2840d093656ac6fad70d",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -4950,7 +4950,7 @@
       "path": "modules/telemetry/test_soundscape.py",
       "sourcePath": "modules/telemetry/test_soundscape.py",
       "sourceSha256": "937ea0d29c9f6aafd4363788fb2876950210276ce6167ab74ca9f857d879b3af",
-      "sha256": "938c42baad218034fc93db149fbe464a1a38cb620eeb2011abb9344beb9a0eee"
+      "sha256": "123ee869d5e3efe29f68431eb86671030d579a009240d2b76cafd735b8098178"
     },
     {
       "path": "modules/telemetry/transport.py",
@@ -4962,31 +4962,31 @@
       "path": "modules/visualization-contract/contract.py",
       "sourcePath": "modules/visualization-contract/contract.py",
       "sourceSha256": "69139d8b4d9a9bb0353fae0c180ca47a19e260608edca301649d88f1b8e1d7ea",
-      "sha256": "378d908504571eb946efeaf27c04846eab7b75173ad1844f7375db7821d3bb0f"
+      "sha256": "285fb4420329b401a44c503ef783ac9007d11c452bcb9368b048f4caa73fbc9a"
     },
     {
       "path": "modules/visualization-contract/fixtures.py",
       "sourcePath": "modules/visualization-contract/fixtures.py",
       "sourceSha256": "007c1dde455b2a94bdf609328e4a9e640c5cb4f2c5fd51eaf5b2cca90a61c55b",
-      "sha256": "8bd2a0b25f2446ecc8f3adf9e75abfae7e2242bdc4aad0bc38c94e41da4552cc"
+      "sha256": "4598f07022b46bb9ca1b2f170569c843103464f916c014b6c022e5a8bd019b90"
     },
     {
       "path": "modules/visualization-contract/measure_payload.py",
       "sourcePath": "modules/visualization-contract/measure_payload.py",
       "sourceSha256": "a85ed95c1b21cf92547dc3d51b93035cf379a783c2b83923ab7b1d4026f66cf1",
-      "sha256": "e6dd03e81cc2c27574bff51c3c59d8733e7bc66ea98a6ae313a048dee43806e6"
+      "sha256": "d6eb46ac5a96f3fd1d4136810270e3c327eed5d8166ec5b82b9d78dcea8a13db"
     },
     {
       "path": "modules/visualization-contract/test_compiled_shape.py",
       "sourcePath": "modules/visualization-contract/test_compiled_shape.py",
       "sourceSha256": "5bf7eb9df52bcc78ab037ed8f70f24f986bc1b040fa191d950d87ab1bcb3dbe7",
-      "sha256": "27e3c9fda5c17a4763e21f510aadae1e20fc7cbce5f0df4417c82029cfcefe16"
+      "sha256": "b8df6b0c3d10ab9120a0479d2cfaef334b4f904fa0b0f1d708bc93bd1f2f2ff2"
     },
     {
       "path": "modules/visualization-contract/test_contract.py",
       "sourcePath": "modules/visualization-contract/test_contract.py",
       "sourceSha256": "0740caa1fcf8fa824c25cbd976aea3e48361c36a4cbc05f82d6ec5430e7bf525",
-      "sha256": "857891582d6e86326af6f25b5bb2251e05e56d52ad4963cb08446bf0600ee6e4"
+      "sha256": "a1e7c9b640617918e05180ef03ebaf0c5c33b57c22f25b0b42b2cb52f8669127"
     },
     {
       "path": "modules/visualization-frontend/README.md",
@@ -5178,7 +5178,7 @@
       "path": "modules/visualization-frontend/data.js",
       "sourcePath": "modules/visualization-frontend/data.js",
       "sourceSha256": "6d8ccb5e4313eabcb92c92cdb4091a5003e11afd0e71183d0a02a9c95e2ad211",
-      "sha256": "b0dcfc1f22ddc13bf3ce8ccc611e960afef33ebfedc0b13a2289bb7c18a39a21"
+      "sha256": "210d5ac46defbd607e459b0f6f463c86cbc75dafcd3f8260d87e67e1623c86d3"
     },
     {
       "path": "modules/visualization-frontend/diagnostics.js",
@@ -5451,7 +5451,7 @@
       "path": "modules/visualization-frontend/test-data.js",
       "sourcePath": "modules/visualization-frontend/test-data.js",
       "sourceSha256": "89d4d2e024ab5c1f487982e3346ddde812c558bb84d6f4cf30fed774bc986e3d",
-      "sha256": "2c444dcc927eb895ed78a1198c59d8d176c0136c515bd343c25eb0ff7307cd42"
+      "sha256": "029e05392e874983d0fe467f9eb6ba80f86d2562f0debee79ec3ca171bc927b5"
     },
     {
       "path": "modules/visualization-frontend/test-eq-probe.js",
