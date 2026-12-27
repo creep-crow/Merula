@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "ec3bc7dc5771933a304c6dd2df7dbc8118c3fbf099c2c3f397c667c43088e58f",
+      "sha256": "3b573a68926501f5250e3b3008ebd502e44f22b60e3a0ded93703b34487c00f9",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
