@@ -128,6 +128,7 @@ struct PcmCapture : QueueProbe {
     std::array<QueueInfo, PCM_SOURCE_LIMIT> queues{};
     std::array<PcmSourceTransport, PCM_SOURCE_LIMIT> transports;
     std::atomic<uint32_t> preparedMask{0}, activatedMask{0};
+    std::atomic<uint64_t> rosterVersion{0};
     BrowserIdentityReader browserIdentity;
     std::atomic<uint32_t> sourceTabId{0};
     std::atomic<uint64_t> polls{0}, packets{0}, frames{0}, early{0}, dropped{0}, resets{0}, errors{0}, discoveries{0};
@@ -169,6 +170,7 @@ struct PcmCapture : QueueProbe {
         }
         {
             std::lock_guard guard(lock);
+            const uint64_t beforeRetirements = pool.retirements;
             for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
                 auto& binding = pool.slots[i];
                 const bool replaced = binding.active && std::any_of(keys.begin(), keys.end(), [&](const auto& current) {
@@ -186,6 +188,8 @@ struct PcmCapture : QueueProbe {
             for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
                 if (!pool.slots[i].active) transports[i].activeLease.store(0, std::memory_order_release);
             }
+            if (pool.retirements != beforeRetirements)
+                rosterVersion.fetch_add(1, std::memory_order_release);
         }
         if (!multi && advancing.size() != 1) return;
         for (size_t candidate = 0; candidate < keys.size(); ++candidate) {
@@ -204,6 +208,7 @@ struct PcmCapture : QueueProbe {
                 queues[slot] = advancing[candidate];
                 transports[slot].lastProgress.store(now);
                 transports[slot].activeLease.store(pool.slots[slot].lease, std::memory_order_release);
+                rosterVersion.fetch_add(1, std::memory_order_release);
             }
         }
     }
@@ -228,6 +233,8 @@ struct PcmCapture : QueueProbe {
         }
         pool.expire(now);
         summary.expiredCount = static_cast<uint32_t>(pool.retirements - beforeRetirements);
+        if (summary.expiredCount > 0)
+            rosterVersion.fetch_add(1, std::memory_order_release);
         const uint32_t limit = multi ? PCM_SOURCE_LIMIT : 1;
         for (uint32_t i = 0; i < PCM_SOURCE_LIMIT; ++i) {
             if (!pool.slots[i].active) {
@@ -410,16 +417,20 @@ struct PcmCapture : QueueProbe {
             const uint64_t before = pool.retirements;
             pool.retire(slot, lease);
             retired = pool.retirements != before;
+            if (retired) rosterVersion.fetch_add(1, std::memory_order_release);
             if (!pool.slots[slot].active)
                 transports[slot].activeLease.store(0, std::memory_order_release);
         }
         if (retired) wake_discovery(PCM_WAKE_SLOT_RETIRED);
     }
 
+    static constexpr uint64_t idleRevalidateNs = 50000000ULL;
+
     struct ReaderState {
-        uint64_t lease = 0, local = 0;
+        uint64_t lease = 0, local = 0, lastValidatedNs = 0;
+        uint64_t tagValidatedQpcNs = 0, tagSnapshotGen = 0;
         uint32_t generation = 0, index = 0;
-        bool ready = false;
+        bool ready = false, tagCached = false;
         BrowserIdentityTag tag{};
     };
 
@@ -451,11 +462,16 @@ struct PcmCapture : QueueProbe {
         if (q.streamId == PcmStreamId{}) {
             uintptr_t owner = 0;
             memcpy(&owner, object.data(), sizeof(owner));
+            std::array<BYTE, 0x10 + sizeof(uintptr_t)> ownerBlock{};
+            if (!matches(0x1cc, static_cast<DWORD>(q.pid)) || !owner ||
+                !read(owner + 0x10, ownerBlock.data(), ownerBlock.size())) {
+                return false;
+            }
             DWORD ownerPid = 0;
             uintptr_t association = 0;
-            if (!matches(0x1cc, static_cast<DWORD>(q.pid)) || !owner ||
-                !value(owner + 0x10, ownerPid) || ownerPid != q.pid ||
-                !value(owner + 0x20, association) || association != q.base + 0x1c0) {
+            memcpy(&ownerPid, ownerBlock.data(), sizeof(ownerPid));
+            memcpy(&association, ownerBlock.data() + 0x10, sizeof(association));
+            if (ownerPid != q.pid || association != q.base + 0x1c0) {
                 return false;
             }
         } else {
@@ -481,36 +497,98 @@ struct PcmCapture : QueueProbe {
         auto& transport = transports[lane];
         if (!binding.active || !(activatedMask.load(std::memory_order_acquire) & (1u << lane))) {
             active.ready = false;
+            active.tagCached = false;
             return;
         }
-        const auto tag = browserIdentity.lookup(host, q.pid, q.base, q.mapping, q.control);
-        if (sourceTabId && tag.tabId != sourceTabId) { active.ready = false; return; }
-        if (!same_queue(q)) {
-            ++errors; active.ready = false; retire(lane, binding.lease); return;
+        uint64_t nowNs = 0;
+        auto get_now = [&]() -> uint64_t {
+            if (!nowNs) nowNs = pcm_qpc_ns();
+            return nowNs;
+        };
+        const bool identityActive = browserIdentity.active();
+        BrowserIdentityTag tag{};
+        uint64_t tagValidatedQpcNs = 0;
+        uint64_t tagSnapGen = 0;
+        if (identityActive) {
+            const uint64_t currentGen = browserIdentity.snapshot_generation();
+            if (active.tagCached && active.lease == binding.lease && active.tagSnapshotGen == currentGen) {
+                if (active.tag.tabId != 0) {
+                    const uint64_t now = get_now();
+                    if (active.tagValidatedQpcNs <= now && now - active.tagValidatedQpcNs <= browserIdentity.leaseNs) {
+                        tag = active.tag;
+                        tagValidatedQpcNs = active.tagValidatedQpcNs;
+                    }
+                }
+                tagSnapGen = currentGen;
+            } else {
+                tag = browserIdentity.lookup_at(host, q.pid, q.base, q.mapping, q.control,
+                                                get_now(), tagValidatedQpcNs, tagSnapGen);
+            }
+        }
+        if (sourceTabId && tag.tabId != sourceTabId) {
+            active.ready = false;
+            active.tagCached = false;
+            return;
+        }
+        const bool primed = active.ready && active.lease == binding.lease;
+        if (!primed) {
+            if (!same_queue(q)) {
+                ++errors; active.ready = false; active.tagCached = false; retire(lane, binding.lease); return;
+            }
+            active.lastValidatedNs = get_now();
         }
         uint64_t cursors[2]{};
         ++polls;
         if (!read(q.control + 0x10, cursors, sizeof(cursors))) {
-            ++errors; active.ready = false; retire(lane, binding.lease); return;
+            ++errors; active.ready = false; active.tagCached = false; retire(lane, binding.lease); return;
         }
         const uint64_t producerWrite = cursors[0];
         uint64_t write = producerWrite;
         const bool changedTag = active.tag.sourceKeyHi != tag.sourceKeyHi || active.tag.sourceKeyLo != tag.sourceKeyLo ||
             active.tag.browserPid != tag.browserPid || active.tag.tabId != tag.tabId || active.tag.generation != tag.generation;
-        if (!active.ready || active.lease != binding.lease || write < active.local || changedTag) {
+        const bool resetState = !primed || write < active.local || changedTag;
+        if (resetState) {
+            if (primed && write < active.local) {
+                if (!same_queue(q)) {
+                    ++errors; active.ready = false; active.tagCached = false; retire(lane, binding.lease); return;
+                }
+                active.lastValidatedNs = get_now();
+            }
             if (!next_generation(lane, active, binding.lease)) return;
             active.lease = binding.lease;
             active.tag = tag;
+            active.tagValidatedQpcNs = tagValidatedQpcNs;
+            active.tagSnapshotGen = tagSnapGen;
+            active.tagCached = identityActive;
             active.local = write;
             active.ready = true;
+        } else if (identityActive) {
+            active.tagValidatedQpcNs = tagValidatedQpcNs;
+            active.tagSnapshotGen = tagSnapGen;
+            active.tagCached = true;
         }
-        if (write == active.local) return;
+        if (write == active.local) {
+            if (primed && !resetState) {
+                const uint64_t now = get_now();
+                if (now >= active.lastValidatedNs && now - active.lastValidatedNs >= idleRevalidateNs) {
+                    if (!same_queue(q)) {
+                        ++errors; active.ready = false; active.tagCached = false; retire(lane, binding.lease); return;
+                    }
+                    active.lastValidatedNs = now;
+                }
+            }
+            return;
+        }
         const uint64_t available = write - active.local;
         const uint64_t observed = pcm_qpc_ns();
         transport.lastProgress.store(observed);
         const uint64_t maxBlock = (std::min)(copyBufferBytes / q.align, PCM_MAX_FRAMES) * q.align;
         if (available > q.capacity || available % q.align ||
             (q.streamId == PcmStreamId{} && available > maxBlock)) {
+            if (!same_queue(q)) {
+                ++errors; active.ready = false; active.tagCached = false; retire(lane, binding.lease); return;
+            }
+            active.lastValidatedNs = observed;
             ++dropped; active.local = write; next_generation(lane, active, binding.lease); return;
         }
         // Drain each verified APPX burst in bounded blocks over successive reader polls.
@@ -520,18 +598,20 @@ struct PcmCapture : QueueProbe {
         const uint32_t first = (std::min)(static_cast<uint32_t>(count), q.capacity - offset);
         if (!read(q.mapping + q.start + offset, data, first) ||
             (count > first && !read(q.mapping + q.start, reinterpret_cast<BYTE*>(data) + first, count - first))) {
-            ++errors; active.ready = false; retire(lane, binding.lease); return;
+            ++errors; active.ready = false; active.tagCached = false; retire(lane, binding.lease); return;
         }
         uint64_t after[2]{};
         const bool sameAfter = same_queue(q);
         if (!read(q.control + 0x10, after, sizeof(after)) || !sameAfter ||
             after[0] < producerWrite || after[0] - active.local > q.capacity) {
-            ++dropped; active.ready = false;
+            ++dropped; active.ready = false; active.tagCached = false;
             if (!sameAfter) retire(lane, binding.lease);
             return;
         }
+        active.lastValidatedNs = observed;
         if (transport.activeLease.load(std::memory_order_acquire) != binding.lease) {
             active.ready = false;
+            active.tagCached = false;
             return;
         }
         auto& slot = transport.ring->blocks[active.index % PCM_SLOTS];
@@ -566,14 +646,17 @@ struct PcmCapture : QueueProbe {
             return;
         }
         std::array<ReaderState, PCM_SOURCE_LIMIT> cursors{};
+        std::array<PcmSourceBinding, PCM_SOURCE_LIMIT> bindings{};
+        std::array<QueueInfo, PCM_SOURCE_LIMIT> snapshot{};
+        uint64_t seenRosterVersion = 0;
         std::vector<float> data(copyBufferBytes / sizeof(float));
         while (WaitForSingleObject(stop, 0) != WAIT_OBJECT_0) {
-            std::array<PcmSourceBinding, PCM_SOURCE_LIMIT> bindings;
-            std::array<QueueInfo, PCM_SOURCE_LIMIT> snapshot;
-            {
+            const uint64_t currentRosterVersion = rosterVersion.load(std::memory_order_acquire);
+            if (currentRosterVersion != seenRosterVersion) {
                 std::lock_guard guard(lock);
                 bindings = pool.slots;
                 snapshot = queues;
+                seenRosterVersion = rosterVersion.load(std::memory_order_relaxed);
             }
             bool active = false;
             for (uint32_t lane = 0; lane < (multi ? PCM_SOURCE_LIMIT : 1); ++lane) {

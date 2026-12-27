@@ -105,6 +105,34 @@ class MeterTests(unittest.TestCase):
         else:
             self.assertEqual(left, right)
 
+    def test_python_reference_rejects_nonfinite_in_every_position(self):
+        meter = Metering("python")
+        for value in (float("nan"), float("inf"), -float("inf")):
+            for sample in (0, 239, 479, 480, 480 * 159 + 479):
+                raw = bytearray(160 * 480 * 4)
+                struct.pack_into("<f", raw, sample * 4, value)
+                self.assertIsNone(meter.rows(raw, 0, 1920, 160))
+
+    def test_python_reference_negative_zero_peak_is_positive_zero(self):
+        meter = Metering("python")
+        raw = struct.pack("<480f", *([-0.0] * 480))
+        result = meter.rows(raw, 0, 1920, 1)
+        self.assertEqual(result, [(0.0, 0.0)])
+        energy, peak = result[0]
+        self.assertEqual(math.copysign(1.0, energy), 1.0)
+        self.assertEqual(math.copysign(1.0, peak), 1.0)
+
+    def test_python_reference_extremes_and_negative_peak(self):
+        meter = Metering("python")
+        values = [-3.5] + [0.25] * 478 + [1.25]
+        raw = struct.pack("<480f", *values)
+        energy, peak = meter.rows(raw, 0, 1920, 1)[0]
+        expected_energy = math.fsum(v * v for v in values)
+        self.assertTrue(
+            math.isclose(energy, expected_energy, rel_tol=1e-14, abs_tol=0.0)
+        )
+        self.assertEqual(peak, 3.5)
+
 
 if __name__ == "__main__":
     unittest.main()

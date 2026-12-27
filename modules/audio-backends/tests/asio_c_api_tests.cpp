@@ -770,8 +770,8 @@ int main(){
             Expect(f1-noiseFloor>20.0,"Dithered -98 dBFS tone did not rise above noise floor");
         }
         LogStage("asio-c-api", "stage 7/8: C API starvation clock-sync matrix (24 cells)");
-        // Synthetic-signal C API matrix with NSP_ASIO_CLOCK_SYNC enabled
-        // (advanceOnStarvation = false): 1 kHz sine and linear ramp, 48/96 kHz,
+        // Synthetic-signal C API matrix with NSP_ASIO_CLOCK_SYNC enabled:
+        // 1 kHz sine and linear ramp, 48/96 kHz,
         // 64/128/256 buffer frames, full (50.67 ms) and partial underruns.
         {
             constexpr double kTwoPi=6.28318530717958647692;

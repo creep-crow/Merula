@@ -1,0 +1,430 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+@layer components {
+  .calibration-toolbar,
+  .calibration-toolbar-units,
+  .calibration-actions,
+  .test-signal-parameters,
+  .test-signal-group,
+  .test-signal-status-area,
+  .test-signal-indicator {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .calibration-toolbar.unit-toolbar,
+  .test-signal-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin: 0;
+    padding-block: 8px;
+    font-size: var(--text-sm);
+  }
+  .calibration-toolbar-units,
+  .test-signal-parameters {
+    flex-wrap: wrap;
+    gap: 8px 18px;
+  }
+  .cal-reset-btn svg,
+  .test-signal-stop-btn svg,
+  .row-test-btn svg {
+    order: -1;
+    flex: none;
+    pointer-events: none;
+  }
+  .cal-reset-btn, .test-signal-stop-btn:disabled { border-color: transparent; }
+  .cal-clear-solo {
+    color: var(--ink-accent);
+    border-color: var(--accent);
+  }
+
+  /* The stop control stays within reach all the way down the matrix. */
+  .test-signal-toolbar {
+    position: sticky;
+    z-index: 5;
+    top: var(--topbar-h);
+    border-top: 1px solid var(--border-hairline);
+    background: var(--bg-surface);
+  }
+  .test-signal-group { flex-wrap: wrap; }
+  .test-signal-label,
+  .test-signal-unit,
+  .test-signal-indicator,
+  .test-signal-ceiling {
+    color: var(--ink-secondary);
+    font-size: var(--text-sm);
+  }
+  .test-signal-segmented > .test-signal-wave-btn { padding-inline: 8px; }
+  .test-signal-input-box {
+    display: grid;
+    align-items: center;
+    grid-template-columns: minmax(0, 1fr) auto;
+    inline-size: calc(12ch + 20px);
+    gap: 2px;
+    padding-inline-end: 7px;
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-ctl);
+    background: var(--bg-well);
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+  }
+  .test-signal-input-box:focus-within { border-color: var(--border-control-active); }
+  .test-signal-freq .test-signal-input-box { inline-size: calc(10ch + 20px); }
+  .test-signal-input-box:has([aria-invalid="true"]) { border-color: var(--clip-border); }
+  .test-signal-input-box input {
+    max-width: calc(7ch + 12px);
+    font-family: var(--font-mono);
+    text-align: end;
+  }
+  .test-signal-ceiling { white-space: nowrap; }
+  .test-signal-status-area { gap: 12px; justify-content: end; }
+  .test-signal-dot {
+    flex: 0 0 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .test-signal-indicator[data-active="true"] { color: var(--ink-live); }
+  .test-signal-indicator[data-pending="true"] { color: var(--ink-warning); }
+  .test-signal-countdown {
+    min-width: 3ch;
+    text-align: end;
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+  }
+  .test-signal-stop-btn:enabled,
+  .row-test-btn[aria-pressed="true"] {
+    color: var(--clip-text);
+    background-color: var(--clip-surface);
+    border-color: var(--clip-border);
+    font-weight: 600;
+  }
+  .test-signal-hint,
+  .cal-solo-hint.config-footnote {
+    max-width: none;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+  }
+  .test-signal-hint { color: var(--ink-warning); margin-block: 0 8px; }
+  .cal-solo-hint.config-footnote { margin-block: 8px 0; }
+
+  /* Stable column widths keep live state and edit feedback in their slots. */
+  .config-channels.calibration-matrix {
+    --matrix-rule: color-mix(in srgb, var(--border-hairline) 65%, var(--bg-surface));
+    --matrix-key: color-mix(in srgb, var(--ink-primary) 4.5%, var(--bg-surface));
+    --matrix-highlight: color-mix(in srgb, var(--ink-primary) 3%, var(--bg-surface));
+    min-width: 0;
+    overflow: visible;
+    margin: 0;
+  }
+  .calibration-matrix table {
+    border-collapse: collapse;
+    table-layout: fixed;
+    width: 100%;
+    min-width: 0;
+  }
+  .calibration-matrix :is(th, td) {
+    padding: 3px 4px;
+    border-bottom: 1px solid var(--matrix-rule);
+    vertical-align: middle;
+    font-size: var(--text-sm);
+  }
+  .calibration-matrix thead th {
+    padding-block: 7px;
+    background: color-mix(in srgb, var(--bg-surface) 35%, var(--bg-raised));
+    color: var(--ink-secondary);
+    text-align: center;
+    font-weight: 500;
+  }
+  .calibration-matrix tr > th:first-child {
+    text-align: start;
+    padding-inline-start: 12px;
+  }
+  .calibration-matrix thead :is(#calGainHeader, #calDelayHeader) {
+    width: 24%;
+    padding-inline-end: 14px;
+    text-align: end;
+  }
+  .calibration-matrix .cal-toggle-col { width: clamp(52px, 5vw, 64px); }
+  .calibration-matrix .test-col-head { width: 84px; }
+  .calibration-matrix tbody th {
+    color: var(--ink-primary);
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+  }
+  .calibration-matrix .channel-position {
+    display: none;
+    color: var(--text-muted);
+    font: 430 var(--text-sm)/1.4 var(--font-ui);
+  }
+  @media (min-width: 1150px) {
+    .calibration-matrix .channel-code { display: inline-block; min-width: 5ch; }
+    .calibration-matrix .channel-position {
+      display: inline;
+    }
+    .calibration-matrix tbody th {
+      white-space: nowrap;
+      font-weight: 580;
+    }
+  }
+  @media (min-width: 1260px) {
+    .calibration-matrix tbody tr[data-located] { background-color: var(--matrix-highlight); }
+    .calibration-matrix tbody tr[data-located] > th,
+    .calibration-matrix tbody tr[data-located] .channel-position { color: var(--ink-accent); }
+  }
+  .calibration-matrix tr[data-channel="LFE"] > th { color: var(--meter-peak-lfe); }
+  .calibration-matrix tbody tr:focus-within { background-color: var(--matrix-highlight); }
+  @media (min-width: 621px) {
+    /* Keep the directional, surround and height runs legible across layouts. */
+    .calibration-matrix tr:is([data-channel="LFE"], :has(+ [data-channel="Ltf"])) > * {
+      padding-bottom: 6px;
+      border-bottom-color: var(--border-hairline);
+    }
+    .calibration-matrix tr[data-channel="LFE"] + tr > *,
+    .calibration-matrix tr[data-channel="Ltf"] > * { padding-top: 6px; }
+  }
+  .calibration-matrix tbody tr[data-modified="true"] > th {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .calibration-matrix tr:not([data-testing="true"]):is([data-solo-dimmed="true"], :has(.cal-toggle-mute[aria-pressed="true"])) > th {
+    color: var(--text-muted);
+  }
+  .config-channels tr[data-testing="true"] > th { color: var(--ink-live); }
+  .calibration-matrix .calibration-value { padding-inline-end: 14px; }
+  .calibration-value .config-field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0;
+    position: relative;
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+  }
+  .calibration-value .config-field::after {
+    content: attr(data-display-unit);
+    grid-area: 1 / 2;
+    color: var(--ink-secondary);
+    pointer-events: none;
+  }
+  .calibration-value input {
+    grid-area: 1 / 1;
+    justify-self: end;
+    max-inline-size: min(100%, 14ch);
+  }
+  .calibration-value .field-error {
+    grid-column: 1 / -1;
+    font-family: var(--font-ui);
+    overflow-wrap: anywhere;
+  }
+  .calibration-value .unit-readout {
+    position: absolute;
+    z-index: 3;
+    bottom: calc(100% + 2px);
+    right: 0;
+    visibility: hidden;
+    pointer-events: none;
+    white-space: nowrap;
+    padding: 3px 6px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-ctl);
+    background: var(--bg-surface);
+    color: var(--ink-secondary);
+    font: 500 var(--text-sm)/1.35 var(--font-mono);
+  }
+  .calibration-value .config-field:focus-within .unit-readout { visibility: visible; }
+  .cal-toggle,
+  .calibration-matrix .row-test-btn {
+    width: 100%;
+    padding-inline: 4px;
+  }
+  .cal-toggle {
+    min-height: var(--ctl-h-sm);
+    border-color: transparent;
+    color: var(--ink-secondary);
+    background-color: var(--matrix-key);
+    font-weight: 500;
+  }
+  .cal-toggle-solo {
+    --state-bg: var(--state-solo-bg);
+    --state-ink: var(--state-solo-ink);
+  }
+  .cal-toggle-mute {
+    --state-bg: var(--state-mute-bg);
+    --state-ink: var(--state-mute-ink);
+  }
+  .cal-toggle-polarity {
+    --state-bg: var(--state-polarity-bg);
+    --state-ink: var(--state-polarity-ink);
+  }
+  .cal-toggle-solo, .cal-toggle-mute { touch-action: none; }
+  .cal-toggle[aria-pressed="true"] {
+    --focus-color: var(--state-ink);
+    color: var(--state-ink);
+    border-color: var(--state-bg);
+    background-color: var(--state-bg);
+    font-weight: 700;
+  }
+  .config-channels :is(.test-col-cell, .test-col-head) { text-align: center; }
+  .row-test-btn { min-width: 60px; min-height: var(--ctl-h-sm); }
+  .row-test-btn[aria-pressed="false"] {
+    border-color: transparent;
+    background-color: transparent;
+    color: var(--ink-secondary);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .calibration-matrix tbody tr:hover { background-color: var(--matrix-highlight); }
+    .calibration-value .config-field:hover .unit-readout { visibility: visible; }
+    .cal-toggle[aria-pressed="false"]:enabled:hover,
+    .row-test-btn[aria-pressed="false"]:enabled:hover,
+    .cal-reset-btn:enabled:hover {
+      color: var(--ink-primary);
+      border-color: var(--border-control-active);
+      background-color: color-mix(in srgb, var(--ink-primary) 7%, var(--bg-raised));
+    }
+    .cal-toggle[aria-pressed="true"]:enabled:hover { border-color: var(--state-ink); }
+    .test-signal-stop-btn:enabled:hover,
+    .row-test-btn[aria-pressed="true"]:enabled:hover {
+      background-color: var(--clip-badge-bg);
+      border-color: var(--clip-text);
+    }
+  }
+
+  /* Keep the disclosure and commands as separate keyboard targets, sharing
+     one row where the host supports laying out the open details content. */
+  @supports selector(details::details-content) {
+    @media (min-width: 70rem) and (pointer: fine) {
+      .config-disclosure[data-section="calibration"][open] {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+      }
+      .config-disclosure[data-section="calibration"][open]::details-content,
+      .config-disclosure[data-section="calibration"][open] > .disclosure-body {
+        display: contents;
+      }
+      .config-disclosure[data-section="calibration"][open] > summary { grid-area: 1 / 1; }
+      .config-disclosure[data-section="calibration"][open] > .disclosure-body > * {
+        grid-column: 1 / -1;
+        margin-inline: var(--section-pad);
+      }
+      .config-disclosure[data-section="calibration"][open] > .disclosure-body > .calibration-toolbar {
+        grid-area: 1 / 2;
+        margin-inline-start: 0;
+      }
+      .calibration-toolbar .unit-toggle-label { display: none; }
+      .calibration-actions {
+        display: grid;
+        grid-template-columns: 8.75rem auto;
+      }
+      .cal-reset-btn { grid-column: 2; }
+      .cal-solo-hint.config-footnote { margin-bottom: 14px; }
+    }
+  }
+  @media (max-width: 1050px), (pointer: coarse) {
+    .test-signal-toolbar { display: contents; }
+    .test-signal-parameters {
+      padding-block: 8px;
+      border-top: 1px solid var(--border-hairline);
+    }
+    .test-signal-status-area {
+      position: sticky;
+      z-index: 5;
+      top: var(--topbar-h);
+      justify-content: space-between;
+      padding-block: 6px;
+      background: var(--bg-surface);
+    }
+  }
+  @media (max-width: 900px) {
+    .calibration-toolbar-units, .calibration-actions { width: 100%; }
+  }
+  @media (max-width: 767px), (pointer: coarse) {
+    .test-signal-level .test-signal-input-box { inline-size: calc(12ch + 28px); }
+  }
+  @media (min-width: 621px) and (max-width: 767px) {
+    .calibration-matrix .cal-toggle-col { width: 52px; }
+    .calibration-matrix .test-col-head { width: 72px; }
+  }
+  @media (max-width: 620px) {
+    .calibration-toolbar-units .unit-toggle-wrap,
+    .calibration-actions,
+    .test-signal-group {
+      width: 100%;
+      justify-content: space-between;
+    }
+    .calibration-actions > button { flex: 1 1 0; padding-inline: 4px; }
+    .calibration-toolbar-units .segmented button { padding-inline: 5px; }
+    .test-signal-segmented { flex: 1; }
+    .test-signal-segmented > .test-signal-wave-btn { padding-inline: 4px; flex: 1 1 auto; }
+    .test-signal-parameters { gap: 6px; }
+    .test-signal-status-area { gap: 6px; }
+    .test-signal-stop-btn { flex: none; }
+    .test-signal-indicator { flex-wrap: wrap; gap: 4px; }
+
+    /* Keep the channel name and editable measurements on one line. The
+       second line is a continuous, four-column touch and brush surface. */
+    .calibration-matrix :is(table, thead, tbody) { display: block; }
+    .calibration-matrix tr {
+      display: grid;
+      grid-template-columns: repeat(20, minmax(0, 1fr));
+      gap: 4px 0;
+      align-items: center;
+      border-bottom: 1px solid var(--matrix-rule);
+    }
+    .calibration-matrix thead tr { background: var(--bg-raised); }
+    .calibration-matrix tbody tr { padding-block: 4px; }
+    .calibration-matrix :is(th, td) { border: 0; padding: 0 2px; min-width: 0; }
+    .calibration-matrix tr > th:first-child {
+      grid-column: span 4;
+      padding-inline-start: 4px;
+      white-space: nowrap;
+    }
+    .calibration-matrix .calibration-value,
+    .calibration-matrix thead :is(#calGainHeader, #calDelayHeader) {
+      grid-column: span 8;
+      width: auto;
+      padding-inline-end: 4px;
+    }
+    .calibration-matrix thead :is(.cal-toggle-col, .test-col-head) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    .calibration-matrix :is(.cal-toggle-cell, .test-col-cell) { grid-column: span 5; }
+    .calibration-matrix tbody tr[data-modified="true"] { box-shadow: inset 2px 0 0 var(--accent); }
+    .calibration-matrix tbody tr[data-modified="true"] > th { box-shadow: none; }
+  }
+  @media (max-width: 420px) {
+    .test-signal-segmented { flex-basis: 100%; }
+    .test-signal-group { gap: 4px; }
+    .calibration-toolbar-units .unit-toggle-wrap { flex-wrap: wrap; gap: 4px; }
+  }
+  @media (max-width: 360px) {
+    .calibration-value .config-field[data-display-unit="Frames"]::after { content: "f"; }
+  }
+}
+
+@layer overrides {
+  @media (prefers-contrast: more) {
+    .cal-toggle[aria-pressed="false"], .row-test-btn[aria-pressed="false"],
+    .test-signal-input-box, .cal-reset-btn { border-color: var(--border-control); }
+  }
+  @media (forced-colors: active) {
+    .cal-toggle[aria-pressed="true"],
+    .row-test-btn[aria-pressed="true"],
+    .test-signal-stop-btn:enabled {
+      forced-color-adjust: none;
+      background: Highlight;
+      color: HighlightText;
+      border-color: Highlight;
+    }
+    :is(.cal-toggle[aria-pressed="true"], .row-test-btn[aria-pressed="true"], .test-signal-stop-btn:enabled):focus-visible {
+      outline-color: HighlightText;
+    }
+    .calibration-matrix tr[data-modified="true"] > th { border-inline-start: 2px solid Highlight; }
+  }
+}

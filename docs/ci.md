@@ -10,11 +10,17 @@ repository permissions.
 ## Jobs and inputs
 
 A fast Linux workflow (`.github/workflows/lint.yml`) runs on `ubuntu-latest`
-with commit-pinned actions and read-only permissions to enforce `ruff check`,
-`ruff format --check`, `node --check` on tracked first-party JS and MJS,
-packaging and Croksor ABI tests, `tools/Check-MarkdownEncoding.py`,
-`pre-commit run --all-files`, and
-`tools/ci/Verify-Candidate.py` without waiting for the Windows build.
+with commit-pinned actions and read-only permissions to run `tools/ci` unit
+tests (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), Croksor
+ABI export tests
+(`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
+validate `.github/workflows/*.yml` with `actionlint`, and run
+`pre-commit run --all-files` (enforcing file hygiene, `ruff check`,
+`ruff format --check`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check`
+via `node --check` on first-party `.js`/`.mjs` files, and
+`tools/ci/Verify-Candidate.py`) without waiting for the Windows build. It also
+exposes `workflow_call` so release workflows can reuse the same static lint
+gate.
 
 The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
@@ -61,24 +67,36 @@ published.
 `.github/workflows/windows-release.yml` runs on `push` tags matching `v*` and
 manual `workflow_dispatch` (with an optional `dry_run` boolean input, defaulting
 to `true`). It keeps top-level permissions read-only (`contents: read`) and
-splits work into two least-privilege jobs with all actions pinned to full
+splits work into four least-privilege jobs with all actions pinned to full
 40-character commit SHAs:
 
-- `build-and-package` (`windows-2022`, `contents: read`): runs the same source
-  verification, pinned bootstrap, product and FreeSurround build, isolated
+- `static-lint` (reusable `.github/workflows/lint.yml` on `ubuntu-latest`,
+  `contents: read`): runs the full static Linux lint suite before any Windows
+  build or packaging begins, blocking downstream jobs on any lint or manifest
+  failure.
+- `build-and-package` (`windows-2022`, `needs: static-lint`, `contents: read`):
+  runs source verification, pinned bootstrap
+  (`tools/ci/Prepare-Windows.ps1 -Stage All`), native Windows linting
+  (`tools/ci/Lint-Windows.ps1`), product and FreeSurround build, isolated
   contracts, and post-build manifest verification, then runs
   `tools/ci/Package-Release.py` to produce deterministic binary and
   corresponding-source ZIP archives plus `SHA256SUMS`, uploads them under a
   run-scoped artifact name (`release-bundle-<run_id>-<run_attempt>`), and
   exports the uploaded artifact name and ID as job outputs.
-- `publish-release` (`ubuntu-latest`, `contents: write`, `id-token: write`,
-  `attestations: write`): downloads the staged artifact using the name exported
-  by `build-and-package` (so re-running only a failed `publish-release` job
-  still fetches the original bundle), verifies `SHA256SUMS` via
-  `sha256sum -c SHA256SUMS`, attests both ZIP archives and `SHA256SUMS` with
-  `actions/attest-build-provenance`, and on `v*` tag pushes (when not a dry
-  run) creates a draft GitHub Release attaching both ZIP archives and
-  `SHA256SUMS`.
+- `attest-release` (`ubuntu-latest`, `needs: build-and-package`,
+  `contents: read`, `id-token: write`, `attestations: write`): downloads the
+  staged artifact using the name exported by `build-and-package`, verifies
+  `SHA256SUMS` via `sha256sum -c SHA256SUMS`, and attests both ZIP archives and
+  `SHA256SUMS` with `actions/attest-build-provenance`. This job runs on both tag
+  pushes and dry runs without ever requesting `contents: write`.
+- `create-draft-release` (`ubuntu-latest`,
+  `needs: [build-and-package, attest-release]`, `contents: write`): gated at the
+  job level to `v*` tag pushes and manual `workflow_dispatch` runs on `v*` tags
+  with `dry_run: false` (skipped completely on dry runs). Downloads the staged
+  artifact, verifies `SHA256SUMS`, queries existing GitHub Releases (including
+  drafts) for the release tag so re-runs fail safely instead of creating a
+  duplicate draft, and creates a draft GitHub Release attaching both ZIP
+  archives and `SHA256SUMS`.
 
 Installer creation and audio hardware playback verification remain manual steps
 outside hosted CI; see [release preparation](release.md).
