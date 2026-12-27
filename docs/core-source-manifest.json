@@ -45,8 +45,8 @@
       "path": "AGENTS.md",
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
-      "bytes": 13201,
-      "sha256": "5c96cfcb8d6a319b788b9c4c2b8667376ed19a5cbd29334dcc8eb9f51caa5829"
+      "bytes": 13567,
+      "sha256": "b2e9e9617ed2550adac3b33307ec275fc486cc56c37bba350bcafffcc7a99631"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -4857,7 +4857,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "9ea7941a3b7fad8b3bd39e0f752a2b6a8fa5eabd3f9ac06bf39af19a394fec7b"
+      "sha256": "7d4073c4442d4f5c0e7b39bca01c7686a21441d1125f5ef2180c6fc797387661"
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -4899,7 +4899,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "3471ace770317dc249714cffdad9ba16cc4a294300de2840d093656ac6fad70d",
+      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -5612,7 +5612,7 @@
       "path": "modules/zig-scheduler/Build.ps1",
       "sourcePath": "modules/zig-scheduler/Build.ps1",
       "sourceSha256": "4e216057935a29ae9f5fc71c48cc3086502e12ebeb7d16dc078a551fd84f7f2a",
-      "sha256": "d32012128ae7bd4214ece98f5ccfd4ee9dcf45934a495a7197ac5d7e2cfa56f3"
+      "sha256": "d0b59bfe1b52c2998d24f0a1a9029e1518dd926f07b48a6eedd37705e1a0e3cc"
     },
     {
       "path": "modules/zig-scheduler/README.md",
@@ -5642,14 +5642,14 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "9874062d8cfcf67ad6665c0f8b2a3992a75dd45d816f50a664dc731f7ab7981c"
+      "sha256": "24e3eaa2c09f980e9394658e1579980c12aba8e438fe4bc1c8a489b43fcf118f"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
       "sourcePath": "modules/zig-scheduler/Test-WebHost.py",
       "sourceSha256": "2af6aabba4ccd5f87bdf88f4d6da7adda11c8518ae42d781be52ee496a3c96ff",
       "sha256": "17101fc0c427382fba5b1a35ffd503312b89d17a9e775b6cfb46c5084eff21e0",
-      "bytes": 114513
+      "bytes": 110761
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
@@ -5679,7 +5679,7 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "6b39f1ccd328109b5b45b3b29e139fad4f3ae8b60d94bc7ff57187ee8e2f1fd0"
+      "sha256": "dcbfa3aa872dcd42531225aaf5cb536bf34344854c2d5b8111476445bf02356a"
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",

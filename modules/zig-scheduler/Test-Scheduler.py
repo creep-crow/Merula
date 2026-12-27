@@ -849,7 +849,7 @@ try {
                     b"",
                     b"GET / HTTP/1.1\r\nHost: localhost\r\n",
                     (
-                        "POST /api/backend/configure HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+                        f"POST /api/backend/configure HTTP/1.1\r\nHost: 127.0.0.1:{runtime['port']}\r\nAuthorization: Bearer "
                         + runtime["token"]
                         + "\r\nContent-Length: 100\r\n\r\n{"
                     ).encode(),
@@ -1055,6 +1055,68 @@ try {
                             host.kill()
                             host.wait(timeout=5)
                     mock_thread.join(timeout=3.0)
+
+    def test_backend_status_enforces_loopback_host_and_fetch_headers(self):
+        def send_raw(port, raw_request):
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                sock.sendall(raw_request.encode("ascii"))
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            status_line = b"".join(chunks).split(b"\r\n", 1)[0].decode("iso-8859-1")
+            return int(status_line.split(" ", 2)[1])
+
+        with tempfile.TemporaryDirectory(
+            dir=ROOT / "build", prefix="zig-http-host-"
+        ) as temp:
+            home = Path(temp)
+            host = subprocess.Popen(
+                [
+                    str(EXE),
+                    "serve",
+                    "--root",
+                    str(ROOT),
+                    "--home",
+                    temp,
+                    "--port",
+                    "0",
+                    "--python",
+                    sys.executable,
+                ],
+                **FLAGS,
+            )
+            try:
+                runtime = wait_for(
+                    lambda: json.loads((home / "runtime.json").read_text()), host
+                )
+                port = runtime["port"]
+                self.assertEqual(
+                    send_raw(
+                        port,
+                        f"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                    ),
+                    200,
+                )
+                for bad_req in (
+                    f"GET /api/backend/status HTTP/1.1\r\nHost: rebind.example:{port}\r\nConnection: close\r\n\r\n",
+                    "GET /api/backend/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+                    f"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+                    f"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n",
+                ):
+                    self.assertEqual(send_raw(port, bad_req), 403)
+                self.assertEqual(
+                    send_raw(
+                        port,
+                        f"GET /api/backend/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                    ),
+                    400,
+                )
+            finally:
+                cli(home, "request", "--action", "exit")
+                host.wait(timeout=5)
 
     def test_control_client_times_out_when_server_never_replies(self):
         with tempfile.TemporaryDirectory(
