@@ -43,7 +43,7 @@ try {
  }
  & "$llvm/clang++.exe" -std=c++20 -shared -O2 @warningFlags -static-libstdc++ -static-libgcc -Wno-deprecated -isystem "$mh/include" modules/media-foundation/src/route.cpp @mhObjs -o "$out/NspMftRoute.dll" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
  if($LASTEXITCODE){throw 'Route DLL build failed'}
- & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/MerulaMftRouteControl.exe" -lmfplat -ladvapi32 -lole32
+ & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/route_control.cpp -o "$out/MerulaMftRouteControl.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
  if($LASTEXITCODE){throw 'Route controller build failed'}
  if($Tests){
   & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -municode -static-libstdc++ -static-libgcc modules/media-foundation/src/test_host.cpp -o "$out/NspMftTest.exe" -lmf -lmfplat -lmfuuid -lole32 -ladvapi32 -luuid -lavrt
@@ -62,7 +62,7 @@ try {
   if($LASTEXITCODE){throw 'Recovery regression host build failed'}
   & "$out/NspRecoveryTest.exe"
   if($LASTEXITCODE){throw 'Recovery regression tests failed'}
-  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -static-libstdc++ -static-libgcc modules/media-foundation/src/staging_security_test.cpp -o "$out/NspStagingSecurityTest.exe" -lmfplat -ladvapi32 -lole32
+  & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -static-libstdc++ -static-libgcc modules/media-foundation/src/staging_security_test.cpp -o "$out/NspStagingSecurityTest.exe" -lmfplat -ladvapi32 -lole32 -lbcrypt
   if($LASTEXITCODE){throw 'Staging security regression host build failed'}
   & "$out/NspStagingSecurityTest.exe"
   if($LASTEXITCODE){throw 'Staging security regression tests failed'}

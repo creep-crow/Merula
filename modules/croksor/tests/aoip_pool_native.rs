@@ -10,3 +10,6 @@ mod limiter_control;
 mod output_pool;
 #[path = "../src/dsp/output_processing.rs"]
 mod output_processing;
+#[path = "../src/simd.rs"]
+mod simd;
+pub(crate) use simd::has_avx2_fma;
