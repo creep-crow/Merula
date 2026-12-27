@@ -5125,7 +5125,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "bddcd236e446a5e84ee78928561d6efd4fc593f72ca8d8a08d96eb8470201af5"
+      "sha256": "34c950242074c6b406b45e235657d77cc0052265d3e8a5c9edfcb2a1c1ec9360"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5326,7 +5326,7 @@
       "path": "modules/visualization-frontend/spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/spatial-pattern.js",
       "sourceSha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f",
-      "sha256": "f9ea8d25e51d4d181bc83226e13847e09263db02fc192658808501d026fa3f9f"
+      "sha256": "4baeafc6bdb864a8f206ec019db9c3129b9d3631ca80ee487dae3371b939ae8b"
     },
     {
       "path": "modules/visualization-frontend/speaker-map.js",
@@ -5387,7 +5387,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "83bd99be266377184d719d50713fedfc820d56cc0944fdb616c2fe79cda2e93d",
+      "sha256": "6ce3278c147cb3950706774b8e727bc88d38aaa51e94b6c7dcc872a4d49309c1",
       "bytes": 303101
     },
     {
@@ -5422,9 +5422,9 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "a95599a9a1912236be67ed7ae92d1613465760cae4cd71bd85dd8b3446908d1f",
+      "sha256": "d82721d05cf4a51b9cef1073a029816016ad719bd227d5278ac00fc90ac5df9e",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 70919
+      "bytes": 70666
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
@@ -5490,7 +5490,7 @@
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourcePath": "modules/visualization-frontend/test-spatial-pattern.js",
       "sourceSha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7",
-      "sha256": "befc63417e7cb72f3c66ff12209df8b773fa09adef64c3865f704f805c7f03f7"
+      "sha256": "3ce66df44bc57e1311934f96fa5b1b3eb9a2afba0704aec2badc5d911d196e82"
     },
     {
       "path": "modules/visualization-frontend/test-speaker-map.js",
