@@ -473,6 +473,34 @@ pub const Pipeline = struct {
             };
         }
     };
+    // Only mixed reloads use this envelope. Keep ordinary DSP callers on v3.
+    const NativeOutputReloadConfig = extern struct {
+        size: u32 = @sizeOf(NativeOutputReloadConfig),
+        version: u32 = 4,
+        dsp: *const @import("output_processing.zig").NativeConfig,
+        headphones: *const binaural.Native,
+    };
+    const Capabilities = *const fn () callconv(.C) u32;
+    fn requireMixedReload(capabilities: ?Capabilities) !void {
+        const get = capabilities orelse return error.BinauralReloadUnavailable;
+        if (get() & 2 == 0) return error.BinauralReloadUnavailable;
+    }
+    test "mixed reload ABI requires explicit support from the loaded bridge" {
+        const Fake = struct {
+            fn legacy() callconv(.C) u32 {
+                return 1;
+            }
+            fn mixed() callconv(.C) u32 {
+                return 0x82;
+            }
+        };
+        try std.testing.expectEqual(@as(usize, 24), @sizeOf(NativeOutputReloadConfig));
+        try std.testing.expectEqual(@as(usize, 8), @offsetOf(NativeOutputReloadConfig, "dsp"));
+        try std.testing.expectEqual(@as(usize, 16), @offsetOf(NativeOutputReloadConfig, "headphones"));
+        try std.testing.expectError(error.BinauralReloadUnavailable, requireMixedReload(null));
+        try std.testing.expectError(error.BinauralReloadUnavailable, requireMixedReload(&Fake.legacy));
+        try requireMixedReload(&Fake.mixed);
+    }
     pub fn loadConvolutionSnapshot(
         self: *Pipeline,
         conv: @import("desktop_playback.zig").ConvolutionConfig,
@@ -489,6 +517,7 @@ pub const Pipeline = struct {
         var handle: ?*anyopaque = null;
         const rc = create_snap(&native_cfg, @intCast(marshaled.count), &max_taps, &handle);
         if (rc != 0) return mapConvolutionError(rc);
+        if (handle == null) return error.OutputConvolutionUpdate;
         return .{
             .handle = handle,
             .destroy_fn = destroy_snap,
@@ -499,19 +528,29 @@ pub const Pipeline = struct {
         self: *Pipeline,
         processing: @import("output_processing.zig").Config,
         conv_snapshot: ?*const ConvolutionSnapshot,
+        headphones: ?binaural.Native,
     ) !PreparedLiveReload {
         const Config = @import("output_processing.zig").NativeConfig;
-        const Prepare = *const fn (?*anyopaque, *const Config, ?*const anyopaque, *?*anyopaque) callconv(.C) c_int;
+        const Prepare = *const fn (?*anyopaque, *const anyopaque, ?*const anyopaque, *?*anyopaque) callconv(.C) c_int;
         const Commit = *const fn (?*anyopaque) callconv(.C) c_int;
         const Discard = *const fn (?*anyopaque) callconv(.C) void;
+        if (self.handle == null) return error.NoDspPipelineAvailable;
+        if (headphones != null) {
+            try requireMixedReload(self.lib.lookup(Capabilities, "nsp_pipeline_binaural_capabilities"));
+        }
         const prepare_fn = try u.symbol(Prepare, &self.lib, "nsp_pipeline_prepare_output_reload");
         const commit_fn = try u.symbol(Commit, &self.lib, "nsp_pipeline_commit_output_reload");
         const discard_fn = try u.symbol(Discard, &self.lib, "nsp_pipeline_discard_output_reload");
         const config = Config.from(processing);
-        const snap_handle: ?*const anyopaque = if (conv_snapshot) |snap| snap.handle else null;
+        const snap_handle: ?*const anyopaque = if (conv_snapshot) |snap| snap.handle orelse return error.OutputConvolutionUpdate else null;
         var prepared_handle: ?*anyopaque = null;
-        const rc = prepare_fn(self.handle, &config, snap_handle, &prepared_handle);
+        const rc = if (headphones) |*params| blk: {
+            const mixed = NativeOutputReloadConfig{ .dsp = &config, .headphones = params };
+            break :blk prepare_fn(self.handle, &mixed, snap_handle, &prepared_handle);
+        } else prepare_fn(self.handle, &config, snap_handle, &prepared_handle);
+        if (rc == -109) return error.InvalidBinauralConfig;
         if (rc != 0) return mapConvolutionError(rc);
+        if (prepared_handle == null) return error.OutputDspUpdate;
         return .{
             .handle = prepared_handle,
             .commit_fn = commit_fn,

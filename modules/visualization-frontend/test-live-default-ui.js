@@ -324,6 +324,71 @@ function makeCaps(routeId){
   }finally{session.cleanup();}
 }
 
+// The device layout alone cannot tell ASIO headphones from WASAPI or LSAC.
+for(const [backend,adapter,metrics] of [
+  ['asio','Binaural',{mode:1,direct:16,overflow:3,beds:16,fading:1,age_us:1250,ild_db:-2.25,ic:0.625}],
+  ['wasapi','Binaural',{mode:0,direct:0,overflow:0,beds:0,fading:0,age_us:0,ild_db:0,ic:0}],
+  ['wasapi','LSAC',{mode:2,direct:99}],
+  ['asio','Binaural',null],
+  ['asio','Binaural',{mode:'1',direct:-1,overflow:1.5,beds:null,fading:2,age_us:-1,ild_db:'3',ic:1.5}],
+  [null,'Binaural',{mode:2}],
+]){
+  const status={
+    rendererLayout:'7.1.4',deviceLayout:'2.0',outputBackend:backend,
+    adapter,binauralMetrics:metrics,rendererInstances:1,input:{spatialBlocks:[1,2]},
+    // Deliberately include a stale sidecar in non-WASAPI replies.
+    output:{stats:{writtenFrames:480},loudness:{hardwareAttenuationDb:-3}},
+  };
+  const session=await runAppSession({
+    locale:'en',
+    fetchHandler:async url=>{
+      if(url.endsWith('/v1/capabilities'))return {ok:true,json:async()=>makeCaps('native-route')};
+      if(url.endsWith('/layout'))return {ok:true,json:async()=>({...layout714Json,routeId:'native-route',layoutRevision:'ideal20-v1',layoutId:'nsp-layout20',channels:layout714Json.channels.slice(0,2)})};
+      if(url.endsWith('/signal-path'))return {ok:true,json:async()=>status};
+      return {ok:false,status:404};
+    },
+  });
+  try{
+    assert.equal(session.getEl('signalPath').hidden,false);
+    const readRows=id=>new Map(session.getEl(id).children.map(row=>row.children.map(cell=>cell.textContent)));
+    const rows=readRows('signalPathRows');
+    const chain=readRows('signalPathSummary').get('Output chain');
+    assert.equal(rows.get('Output chain'),chain);
+    assert.equal(rows.has('WASAPI'),backend==='wasapi');
+    assert.equal(rows.has('Device attenuation'),backend==='wasapi');
+    assert.equal(chain.includes('ASIO'),backend==='asio');
+    assert.equal(chain.includes('WASAPI'),backend==='wasapi');
+    if(backend==='wasapi')assert.equal(rows.get('WASAPI'),'480 frames written');
+    if(adapter==='LSAC'){
+      assert.ok(chain.includes('LSAC'));
+      assert.equal(rows.has('Interaural correlation'),false);
+    }else if(metrics?.mode===1){
+      assert.ok(chain.includes('Hybrid spatial'));
+      assert.equal(rows.get('Direct / overflow / bed channels'),'16 / 3 / 16');
+      assert.equal(rows.get('Mode crossfade'),'Active');
+      assert.equal(rows.get('Head pose age'),'1250 µs');
+      assert.equal(rows.get('Interaural level difference'),'-2.25 dB');
+      assert.equal(rows.get('Interaural correlation'),'0.625');
+    }else if(metrics?.mode===0){
+      assert.ok(chain.includes('Reference crossfeed'));
+      assert.equal(rows.get('Direct / overflow / bed channels'),'0 / 0 / 0');
+      assert.equal(rows.get('Mode crossfade'),'Idle');
+      assert.equal(rows.get('Head pose age'),'Unavailable');
+      assert.equal(rows.get('Interaural level difference'),'0.00 dB');
+      assert.equal(rows.get('Interaural correlation'),'0.000');
+    }else if(!metrics){
+      assert.equal(rows.get('Binaural headphones'),'Waiting for samples');
+      assert.ok(!chain.includes('Reference crossfeed'));
+    }else{
+      assert.ok(chain.includes(metrics.mode===2?'Measured room':'Binaural headphones'));
+      assert.equal(rows.get('Direct / overflow / bed channels'),'— / — / —');
+      for(const key of ['Head pose age','Mode crossfade','Interaural level difference','Interaural correlation']){
+        assert.equal(rows.get(key),'Unavailable',key);
+      }
+    }
+  }finally{session.cleanup();}
+}
+
 // Scenario B: Missing replay manifest keeps #loadReplay hidden; ?dev=1 reveals #loadReplay in live mode.
 {
   const session=await runAppSession({

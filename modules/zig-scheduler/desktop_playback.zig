@@ -4,7 +4,10 @@ const std = @import("std");
 const processing = @import("output_processing.zig");
 const layout = @import("output_layout.zig");
 const module_guard = @import("module_guard.zig");
-pub const Limiter = struct { enabled: bool = true, ceiling: f64 = 0.99, releaseMs: f64 = 50, lookaheadFrames: u32 = 48 };
+// Resolve the ceiling only after selecting the renderer. Omitted fields on a
+// partially edited limiter must behave like an entirely omitted limiter.
+pub const Limiter = struct { enabled: bool = true, ceiling: ?f64 = null, releaseMs: f64 = 50, lookaheadFrames: u32 = 48 };
+pub const binaural_limiter_ceiling: f64 = 0.8912509381337456; // -1 dBTP
 pub const LoudnessLevel = extern struct { splDb: f64, lowDb: f64, highDb: f64 };
 pub const Loudness = struct {
     referenceSplDb: f64,
@@ -302,7 +305,8 @@ pub const Config = struct {
         const gain = if (adapter) |profile| profile.gain orelse self.master else self.master;
         const limiter = if (adapter) |profile| profile.limiter orelse supplied.limiter else supplied.limiter;
         const count = self.channelCount();
-        var result = processing.Config{ .channels = @intCast(count), .bypass = supplied.bypass, .master = gain, .limiter = limiter.enabled, .ceiling = limiter.ceiling, .release_ms = limiter.releaseMs, .lookahead_frames = limiter.lookaheadFrames };
+        const ceiling = limiter.ceiling orelse if (self.binauralEnabled()) binaural_limiter_ceiling else @as(f64, 0.99);
+        var result = processing.Config{ .channels = @intCast(count), .bypass = supplied.bypass, .master = gain, .limiter = limiter.enabled, .ceiling = ceiling, .release_ms = limiter.releaseMs, .lookahead_frames = limiter.lookaheadFrames };
         if (lsac_enabled) {
             const trim = if (adapter) |profile| profile.trim else null;
             const delay_frames = if (adapter) |profile| profile.delayFrames else null;
@@ -384,13 +388,16 @@ pub const Config = struct {
     }
     pub fn sources(self: Config) ![]const u32 {
         const count = self.channelCount();
-        if (std.mem.eql(u8, self.outputBackend, "aoip") or std.mem.eql(u8, self.outputBackend, "wasapi")) return layout.identity[0..count];
+        const wasapi = std.mem.eql(u8, self.outputBackend, "wasapi");
+        if (std.mem.eql(u8, self.outputBackend, "aoip") or (wasapi and !self.binauralEnabled())) return layout.identity[0..count];
         if (std.mem.eql(u8, self.channelOrder, "custom")) {
             const route = self.routing orelse return error.CustomRoutingRequired;
             const indices = route.sourceChannelIndices orelse return error.CustomRoutingRequired;
             if (indices.len != count) return error.InvalidSourceChannelCount;
             for (indices) |index| if (index >= count) return error.InvalidSourceChannel;
-            return indices;
+            // A saved ASIO map must still fit the stereo profile. WASAPI has
+            // fixed L/R routing and does not consume that map.
+            return if (wasapi) layout.identity[0..count] else indices;
         }
         if (self.routing) |route| if (route.sourceChannelIndices != null) return error.CustomRoutingNeedsCustomOrder;
         if (std.mem.eql(u8, self.channelOrder, "olr")) return layout.identity[0..count];
@@ -402,14 +409,15 @@ pub const Config = struct {
     }
     pub fn physical(self: Config) ![]const u32 {
         const count = self.channelCount();
-        if (std.mem.eql(u8, self.outputBackend, "aoip") or std.mem.eql(u8, self.outputBackend, "wasapi")) return layout.identity[0..count];
+        const wasapi = std.mem.eql(u8, self.outputBackend, "wasapi");
+        if (std.mem.eql(u8, self.outputBackend, "aoip") or (wasapi and !self.binauralEnabled())) return layout.identity[0..count];
         const indices = if (self.routing) |route| route.physicalChannels orelse layout.identity[0..count] else layout.identity[0..count];
         if (indices.len != count) return error.InvalidPhysicalChannelCount;
         for (indices, 0..) |index, i| {
             if (index > 255) return error.InvalidPhysicalChannel;
             for (indices[0..i]) |previous| if (previous == index) return error.DuplicatePhysicalChannel;
         }
-        return indices;
+        return if (wasapi) layout.identity[0..count] else indices;
     }
     pub const LiveDspTarget = struct {
         channels: u32,
@@ -488,30 +496,71 @@ pub const Config = struct {
         }
     }
 
+    pub fn invalidStereoDspField(self: Config) ?[]const u8 {
+        const dsp = self.outputProcessing orelse return null;
+        inline for (comptime std.meta.fieldNames(EqChannelBands)) |name| {
+            if (comptime !std.mem.eql(u8, name, "L") and !std.mem.eql(u8, name, "R")) {
+                if (dsp.eq) |eq| if (eq.channelBands) |bands| if (@field(bands, name) != null)
+                    return "outputProcessing.eq.channelBands." ++ name;
+                if (dsp.convolution) |conv| if (conv.channelFiles) |files| if (@field(files, name) != null)
+                    return "outputProcessing.convolution.channelFiles." ++ name;
+            }
+        }
+        return null;
+    }
+
+    /// LSAC uses two device channels. Modern profiles may also keep a complete
+    /// inactive speaker calibration in outputProcessing for switching back to ASIO.
+    pub fn invalidCalibrationField(self: Config) ?[]const u8 {
+        const keys = .{ "trim", "delayFrames", "mute", "invert" };
+        if (self.lsac) |adapter| {
+            inline for (keys) |key| {
+                if (@field(adapter, key)) |arr| if (arr.len != 2) return "lsac." ++ key ++ ".0";
+            }
+        }
+        if (self.outputProcessing) |dsp| {
+            const count = self.channelCount();
+            const saved = if (self.lsac != null and self.lsacEnabled())
+                layout.presets.get(self.preservedOutputLayout orelse self.outputLayout)
+            else
+                null;
+            inline for (keys) |key| {
+                if (@field(dsp, key)) |arr| {
+                    if (arr.len != count and (saved == null or arr.len != saved.?.labels.len))
+                        return "outputProcessing." ++ key ++ ".0";
+                }
+            }
+        }
+        return null;
+    }
+
     pub fn validate(self: Config) !void {
         const network = std.mem.eql(u8, self.outputBackend, "aoip");
         const wasapi = std.mem.eql(u8, self.outputBackend, "wasapi");
         const unified = std.mem.eql(u8, self.sourcePolicy, "unified");
         if (!unified and (self.unifiedSlotProfile != .standard or self.unifiedPrimaryPolicy != .legacy))
             return error.UnifiedInputRequired;
+        if (self.binauralEnabled() and (self.lsacEnabled() or self.notebookFilterFile != null or self.notebookVirtualBass != null))
+            return error.BinauralConflictsWithLsac;
         const core = try self.preset();
         if (self.preservedOutputLayout) |saved_layout| {
             if (layout.presets.get(saved_layout) == null) return error.UnsupportedOutputLayout;
         }
         const renderer = try select(self.renderer, self.mode);
         if (self.binauralEnabled()) {
-            if (self.lsacEnabled() or self.notebookFilterFile != null or self.notebookVirtualBass != null) return error.BinauralConflictsWithLsac;
+            // The 7.1.4 preset identifies the compatible core, not an ingress
+            // channel cap. Native spatial packets can carry the full 8.1.4.4 bed.
             if (network or self.sampleRate != 48000 or core.code != 714 or std.mem.eql(u8, self.channelOrder, "dvs-speakers")) return error.BinauralRequiresStereo48000;
+            if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.InvalidSourcePolicy;
             const params = self.binaural orelse @import("binaural.zig").Settings{};
             try params.validate();
-            if (params.sofaFile) |file| try absolute(file);
-            if (params.brirFile) |file| try absolute(file);
+            if (self.invalidStereoDspField() != null) return error.BinauralRequiresStereoDsp;
             if (self.loudness()) |profile| {
-                if (!wasapi) return error.WasapiConfigRequired;
+                if (!wasapi) return error.LoudnessRequiresWasapi;
                 try profile.validate();
             }
         } else if (self.binaural) |params| {
-            if (params.enabled) return error.InvalidBinauralConfig;
+            if (params.validationIssue(false)) |issue| return issue.err;
         }
         if (!self.binauralEnabled() and self.lsac != null and (self.notebookFilterFile != null or self.notebookVirtualBass != null or
             (self.outputProcessing != null and self.outputProcessing.?.loudness != null))) return error.ConflictingLsacConfig;
@@ -593,26 +642,12 @@ pub const Config = struct {
                 if (capture.routeToOutput and !wasapi) return error.PcmOutputRequiresWasapi;
             }
         }
-        const count = self.channelCount();
         if (self.roarCustomLayout) |custom| {
             if (std.mem.eql(u8, self.renderer, "lira")) return error.RoarOptionsWithLiraBackend;
             if (custom.version != 1) return error.InvalidCustomLayoutSlot;
             if (custom.measurementFile) |path| try absolute(path);
         }
-        if (self.lsac) |adapter| {
-            if (adapter.trim) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
-            if (adapter.delayFrames) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
-            if (adapter.mute) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
-            if (adapter.invert) |v| if (v.len != 2) return error.InvalidCalibrationChannelCount;
-        }
-        if (!self.lsacEnabled()) {
-            if (self.outputProcessing) |dsp| {
-                if (dsp.trim) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
-                if (dsp.delayFrames) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
-                if (dsp.mute) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
-                if (dsp.invert) |v| if (v.len != count) return error.InvalidCalibrationChannelCount;
-            }
-        }
+        if (self.invalidCalibrationField() != null) return error.InvalidCalibrationChannelCount;
         if (self.sourceStream > 3 or self.bufferFrames > 65536 or !std.math.isFinite(self.sampleRate) or self.sampleRate < 8000 or self.sampleRate > 384000 or
             !std.math.isFinite(self.master) or self.master < 0 or self.master > 16 or
             self.prebufferFrames > 48000 or self.drainTimeoutMs == 0 or
@@ -759,8 +794,9 @@ fn jsonField(v: std.json.Value, key: []const u8) std.json.Value {
     return if (v == .object) v.object.get(key) orelse .null else .null;
 }
 
-fn jsonBool(v: std.json.Value) bool {
-    return v == .bool and v.bool;
+fn optionalBool(object: std.json.Value, key: []const u8) !bool {
+    const value = object.object.get(key) orelse return false;
+    return if (value == .bool) value.bool else error.InvalidOutputConfig;
 }
 
 fn jsonInt(v: std.json.Value) !u64 {
@@ -815,23 +851,23 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
     var cfg = processing.Config{
         .channels = std.math.cast(u32, try jsonInt(jsonField(proc_val, "channels"))) orelse return error.InvalidOutputConfig,
         .sample_rate = std.math.cast(u32, try jsonInt(jsonField(proc_val, "sampleRate"))) orelse return error.InvalidOutputConfig,
-        .bypass = jsonBool(jsonField(proc_val, "bypass")),
+        .bypass = try optionalBool(proc_val, "bypass"),
         .master = try jsonFloat(jsonField(proc_val, "master")),
-        .limiter = jsonBool(jsonField(proc_val, "limiter")),
+        .limiter = try optionalBool(proc_val, "limiter"),
         .ceiling = try jsonFloat(jsonField(proc_val, "ceiling")),
         .release_ms = try jsonFloat(jsonField(proc_val, "releaseMs")),
         .lookahead_frames = std.math.cast(u32, try jsonInt(jsonField(proc_val, "lookaheadFrames"))) orelse return error.InvalidOutputConfig,
     };
     if (cfg.channels == 0 or cfg.channels > 32) return error.InvalidOutputConfig;
     const trims = jsonField(proc_val, "trim");
-    if (trims != .array or trims.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+    if (trims != .array or trims.array.items.len != cfg.channels) return error.InvalidOutputConfig;
     for (0..cfg.channels) |ch| cfg.trim[ch] = try jsonFloat(trims.array.items[ch]);
     const delays = jsonField(proc_val, "delayFrames");
-    if (delays != .array or delays.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+    if (delays != .array or delays.array.items.len != cfg.channels) return error.InvalidOutputConfig;
     for (0..cfg.channels) |ch| cfg.delay_frames[ch] = std.math.cast(u32, try jsonInt(delays.array.items[ch])) orelse return error.InvalidOutputConfig;
     const mutes = jsonField(proc_val, "mute");
     if (mutes != .null) {
-        if (mutes != .array or mutes.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+        if (mutes != .array or mutes.array.items.len != cfg.channels) return error.InvalidOutputConfig;
         for (0..cfg.channels) |ch| {
             if (mutes.array.items[ch] != .bool) return error.InvalidOutputConfig;
             cfg.mute[ch] = mutes.array.items[ch].bool;
@@ -839,7 +875,7 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
     }
     const inverts = jsonField(proc_val, "invert");
     if (inverts != .null) {
-        if (inverts != .array or inverts.array.items.len < cfg.channels) return error.InvalidOutputConfig;
+        if (inverts != .array or inverts.array.items.len != cfg.channels) return error.InvalidOutputConfig;
         for (0..cfg.channels) |ch| {
             if (inverts.array.items[ch] != .bool) return error.InvalidOutputConfig;
             cfg.invert[ch] = inverts.array.items[ch].bool;
@@ -848,7 +884,7 @@ pub fn parseLiveDspConfig(v: std.json.Value) !processing.Config {
     const eq_val = jsonField(proc_val, "eq");
     if (eq_val != .null) {
         if (eq_val != .object) return error.InvalidOutputConfig;
-        cfg.eq_enabled = jsonBool(jsonField(eq_val, "enabled"));
+        cfg.eq_enabled = try optionalBool(eq_val, "enabled");
         const preamp_val = jsonField(eq_val, "preampDb");
         if (preamp_val != .null) cfg.eq_preamp_db = try jsonFloat(preamp_val);
         const gbands = jsonField(eq_val, "globalBands");
@@ -882,18 +918,34 @@ pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig 
     if (conv_val == .null) return null;
     if (conv_val != .object) return error.InvalidOutputConfig;
     var conv = ConvolutionConfig{
-        .enabled = jsonBool(jsonField(conv_val, "enabled")),
+        .enabled = try optionalBool(conv_val, "enabled"),
     };
     const gain_val = jsonField(conv_val, "gainDb");
     if (gain_val != .null) conv.gainDb = try jsonFloat(gain_val);
     const global_val = jsonField(conv_val, "globalFile");
+    if (global_val != .null and global_val != .string) return error.InvalidOutputConfig;
     if (global_val == .string and global_val.string.len > 0) conv.globalFile = global_val.string;
     const ch_val = jsonField(conv_val, "channelFiles");
+    if (ch_val != .null and ch_val != .object) return error.InvalidOutputConfig;
     if (ch_val == .object) {
+        const channels = jsonField(proc_val, "channels");
+        const stereo = channels == .integer and channels.integer == 2;
         var files = ConvolutionChannelFiles{};
-        inline for (std.meta.fields(ConvolutionChannelFiles)) |field| {
-            const field_val = jsonField(ch_val, field.name);
-            if (field_val == .string) @field(files, field.name) = field_val.string;
+        var iter = ch_val.object.iterator();
+        while (iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const value = entry.value_ptr.*;
+            inline for (comptime std.meta.fieldNames(ConvolutionChannelFiles)) |name| {
+                if (std.mem.eql(u8, key, name)) {
+                    // Native serializers include null placeholders for unused channels.
+                    if (value == .null) break;
+                    if (value != .string) return error.InvalidOutputConfig;
+                    if (stereo and !std.mem.eql(u8, key, "L") and !std.mem.eql(u8, key, "R"))
+                        return error.BinauralRequiresStereoDsp;
+                    @field(files, name) = value.string;
+                    break;
+                }
+            } else return error.InvalidOutputConfig;
         }
         conv.channelFiles = files;
     }
@@ -901,19 +953,35 @@ pub fn parseLiveConvolutionConfig(root_val: std.json.Value) !?ConvolutionConfig 
     return conv;
 }
 
-pub fn parseLivePreserveConvolution(root_val: std.json.Value) bool {
+pub fn parseLivePreserveConvolution(root_val: std.json.Value) !bool {
     const proc_val = jsonField(root_val, "processing");
     if (proc_val != .object) return false;
-    return jsonBool(jsonField(proc_val, "preserveConvolution"));
+    return optionalBool(proc_val, "preserveConvolution");
 }
 
-/// Prepares all pipelines from a single convolution snapshot before committing any
-/// change. If loading the snapshot or preparing any pipeline fails, all prepared
-/// updates are discarded and every pipeline remains unchanged. On convolution-capable
-/// backends (ASIO/AoIP), transient mask-only requests with `preserveConvolution: true`
-/// skip snapshot loading so the currently loaded IR is preserved without re-reading
-/// disk files, while persistent requests with an omitted or disabled `convolution`
-/// section still apply an explicit bypass for legacy presets.
+const live_binaural = @import("binaural.zig");
+
+fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) !?live_binaural.Native {
+    const value = jsonField(request, "binaural");
+    if (value == .null) return null; // Legacy DSP-only request.
+    if (value != .object) return error.InvalidBinauralConfig;
+    const active = startup orelse return error.RestartRequiredForStructuralChange;
+    const parsed = std.json.parseFromValue(live_binaural.Settings, std.heap.page_allocator, value, .{}) catch return error.InvalidBinauralConfig;
+    defer parsed.deinit();
+    const next = parsed.value;
+    try next.validate();
+    // Files are owned by the current session. Never silently strip a requested
+    // profile change when converting the remaining live fields to the ABI.
+    if (!sameProfile(active.sofaFile, next.sofaFile) or !sameProfile(active.brirFile, next.brirFile) or
+        !std.meta.eql(active.headTracking, next.headTracking)) return error.RestartRequiredForStructuralChange;
+    return next.native();
+}
+
 pub fn applyLiveDspReload(
     pipelines: anytype,
     request_val: std.json.Value,
@@ -921,19 +989,37 @@ pub fn applyLiveDspReload(
     expected_channels: u32,
     convolution_supported: bool,
 ) !void {
+    _ = try applyLiveOutputReload(pipelines, request_val, labels, expected_channels, convolution_supported, null);
+}
+
+/// Prepares all pipelines from a single convolution snapshot before committing any
+/// change. If loading the snapshot or preparing any pipeline fails, all prepared
+/// updates are discarded and every pipeline remains unchanged. On convolution-capable
+/// backends, transient mask-only requests with `preserveConvolution: true`
+/// skip snapshot loading so the currently loaded IR is preserved without re-reading
+/// disk files, while persistent requests with an omitted or disabled `convolution`
+/// section still apply an explicit bypass for legacy presets.
+pub fn applyLiveOutputReload(
+    pipelines: anytype,
+    request_val: std.json.Value,
+    labels: []const []const u8,
+    expected_channels: u32,
+    convolution_supported: bool,
+    startup: ?live_binaural.Settings,
+) !processing.Config {
+    const headphones = try parseLiveBinaural(request_val, startup);
     var first_pipeline: @TypeOf(pipelines[0]) = null;
     for (pipelines) |maybe_pipeline| {
-        if (maybe_pipeline != null) {
-            first_pipeline = maybe_pipeline;
-            break;
-        }
+        if (maybe_pipeline == null and startup != null) return error.NoDspPipelineAvailable;
+        if (first_pipeline == null) first_pipeline = maybe_pipeline;
     }
     const loader = first_pipeline orelse return error.NoDspPipelineAvailable;
 
-    const cfg = try parseLiveDspConfig(request_val);
+    var cfg = try parseLiveDspConfig(request_val);
     if (expected_channels > 0 and cfg.channels != expected_channels) {
         return error.OutputDspChannelMismatch;
     }
+    if (startup != null and cfg.channels != 2) return error.OutputDspChannelMismatch;
     if (cfg.channels > labels.len) {
         return error.InvalidOutputConfig;
     }
@@ -944,13 +1030,15 @@ pub fn applyLiveDspReload(
 
     var conv_snapshot: ?SnapshotType = null;
     defer if (conv_snapshot) |*snap| snap.deinit();
-    if (convolution_supported and !parseLivePreserveConvolution(request_val)) {
+    const preserve_convolution = try parseLivePreserveConvolution(request_val);
+    if (convolution_supported and !preserve_convolution) {
         const parsed_conv = try parseLiveConvolutionConfig(request_val);
         const conv = if (parsed_conv) |c|
             (if (c.enabled) c else ConvolutionConfig{ .enabled = false })
         else
             ConvolutionConfig{ .enabled = false };
         conv_snapshot = try loader.loadConvolutionSnapshot(conv, labels[0..cfg.channels]);
+        cfg.conv_enabled = conv.enabled and conv.hasAnyFile();
     }
 
     var prepared: [32]PreparedType = undefined;
@@ -965,7 +1053,7 @@ pub fn applyLiveDspReload(
     for (pipelines) |maybe_pipeline| {
         if (maybe_pipeline) |pipeline| {
             if (prepared_count >= prepared.len) return error.InvalidOutputConfig;
-            prepared[prepared_count] = try pipeline.prepareLiveReload(cfg, snap_ptr);
+            prepared[prepared_count] = try pipeline.prepareLiveReload(cfg, snap_ptr, headphones);
             prepared_count += 1;
         }
     }
@@ -973,4 +1061,5 @@ pub fn applyLiveDspReload(
     for (prepared[0..prepared_count]) |*entry| {
         try entry.commit();
     }
+    return cfg;
 }

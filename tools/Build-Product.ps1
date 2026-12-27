@@ -40,7 +40,11 @@ Assert-DllExports 'build/nsp-product/receiver/release/nsp_native_receiver.dll' @
 if($LASTEXITCODE){throw 'Croksor DLL ABI export table verification failed'}
 if($PcmCapture -or $BrowserIdentity -or $WasapiUpmix){
  Assert-DllExports 'build/pcm-capture-v1/NSP.PcmCapture.dll' @('nsp_pcm_capture_open_multi','nsp_pcm_capture_source_mask','nsp_pcm_capture_activate_source')
- Assert-DllExports 'build/pcm-capture-v1/NSP.PcmIngress.dll' @('nsp_pcm_ingress_open_leased')
+ Assert-DllExports 'build/pcm-capture-v1/NSP.PcmIngress.dll' @(
+  'nsp_pcm_ingress_open','nsp_pcm_ingress_open_leased',
+  'nsp_pcm_ingress_open_binaural','nsp_pcm_ingress_open_binaural_leased',
+  'nsp_pcm_ingress_stats','nsp_pcm_ingress_close'
+ )
 }
 $profiles=Join-Path $root 'build/nsp-product/profiles'
 New-Item -ItemType Directory -Force $profiles | Out-Null

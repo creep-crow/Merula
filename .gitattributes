@@ -6,3 +6,4 @@ PATENTS -whitespace
 
 # Zig's formatter enforces LF line endings on all platforms.
 *.zig text eol=lf
+*.sofa binary

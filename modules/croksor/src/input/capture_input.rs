@@ -35,6 +35,13 @@ impl<'a> CaptureInput<'a> {
             frames,
         })
     }
+    /// An unsupported record may use different metadata semantics. Its
+    /// discriminator is safe to inspect after the packet length was checked.
+    pub fn object_type(&self, slot: usize) -> u32 {
+        assert!(slot < self.count);
+        let at = slot * PROPERTY_BYTES + 8;
+        u32::from_le_bytes(self.data[at..at + 4].try_into().unwrap())
+    }
     pub fn property(&self, slot: usize) -> Result<Property, &'static str> {
         assert!(slot < self.count);
         let p = &self.data[slot * PROPERTY_BYTES..(slot + 1) * PROPERTY_BYTES];
@@ -43,7 +50,7 @@ impl<'a> CaptureInput<'a> {
         let prop = Property {
             ident: u(0),
             frames: u(4),
-            typ: u(8),
+            typ: self.object_type(slot),
             flags: u(12),
             xyz: [f(16) as f64, f(20) as f64, f(24) as f64],
             gain: f(28),
