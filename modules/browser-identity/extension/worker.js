@@ -1,6 +1,6 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 // Identity/lifecycle only. No tabCapture, getUserMedia or audio processing.
-let socket=null,instance='',seq=0,revision=0,timer=null;
+let socket=null,instance='',seq=0,revision=0;
 const blocked=new Set();
 async function snapshot(reason){
  const rev=++revision;
@@ -32,4 +32,4 @@ chrome.tabs.onRemoved.addListener(id=>{blocked.delete(id);socket?.readyState===W
 chrome.tabs.onUpdated.addListener(()=>snapshot('updated'));
 chrome.tabs.onAttached.addListener(()=>snapshot('attached'));chrome.tabs.onDetached.addListener(()=>snapshot('detached'));
 chrome.windows.onBoundsChanged.addListener(()=>snapshot('bounds'));
-timer=setInterval(()=>snapshot('heartbeat'),1000);connect();
+setInterval(()=>snapshot('heartbeat'),1000);connect();
