@@ -1,3 +1,4 @@
+# Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Isolated HTTP contract tests; never starts a capture/renderer/ASIO session."""
 
@@ -380,7 +381,15 @@ def main():
                         assert int(info["Content-Length"]) == len(original), asset
                         assert data == (original if method == "GET" else b""), asset
                 checks.append("offline-brand-fonts-and-notices")
+                for suffix in [
+                    "?navigation=off",
+                    "?navigation=legacy",
+                    "?replay=wwise-minute",
+                ]:
+                    assert request("GET", "/" + suffix)[:2] == (200, page), suffix
                 for path in [
+                    "/../fsa.ini?navigation=off",
+                    "//index.html",
                     "/../fsa.ini",
                     "/%2e%2e/fsa.ini",
                     "/api/backend/status",
@@ -449,6 +458,11 @@ def main():
                 assert paths["wasapiUpmix"]["cpuFallbackDll"] is None
                 assert not initial["exists"] and not (home / "playback.json").exists()
                 config = initial["config"]
+                assert (
+                    "aoip" not in config
+                    and "wasapi" not in config
+                    and "binaural" not in config
+                )
                 config["driver"] = "asio:{00000000-0000-0000-0000-000000000000}"
                 payload = json.dumps(
                     {"revision": initial["revision"], "config": config}
@@ -964,7 +978,130 @@ def main():
                 checks.append(
                     "seven-output-layouts-roundtrip-and-reserved-6dof-rejection"
                 )
+
+                # Compare the persisted editor document with native validation.
+                # Dormant backend drafts and disabled module drafts survive unrelated saves.
+                def roundtrip(candidate, expect=200):
+                    url = "/api/web/config/playback"
+                    prior = get(url)
+                    payload = json.dumps(
+                        {"revision": prior["revision"], "config": candidate}
+                    )
+                    code, data, _ = request("PUT", url, payload, headers)
+                    assert code == expect, (candidate, code, data)
+                    if expect != 200:
+                        assert get(url)["revision"] == prior["revision"]
+                        return None
+                    body_json = json.loads(data)
+                    assert body_json["config"] == candidate
+                    assert body_json["raw"] == saved_path.read_bytes().decode("utf-8")
+                    assert (
+                        json.loads(saved_path.read_text(encoding="utf-8")) == candidate
+                    )
+                    validated = subprocess.run(
+                        [
+                            str(Path(args.host).resolve()),
+                            "validate-playback",
+                            "--root",
+                            str(root),
+                            "--playback-config",
+                            str(saved_path),
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                    return json.loads(validated.stdout)["playback"]
+
+                asio_draft = {
+                    **config,
+                    "outputBackend": "asio",
+                    "aoip": {"mac": "unfinished", "future": True},
+                    "wasapi": {
+                        "endpointId": "draft",
+                        "dllPath": "C:/untrusted/wasapi.dll",
+                    },
+                    "lsac": {"enabled": False, "gain": "draft"},
+                    "binaural": {
+                        "enabled": False,
+                        "mode": "brir",
+                        "headRadiusMm": "draft",
+                    },
+                }
+                active = roundtrip(asio_draft)
+                assert active.get("aoip") is None and active.get("wasapi") is None
+                roundtrip({**asio_draft, "outputBackend": "aoip"}, 400)
+                roundtrip({**asio_draft, "outputBackend": "wasapi"}, 400)
+                checks.append(
+                    "inactive-output-drafts-preserved-and-active-output-validated"
+                )
+
+                # Expose exact raw text for lossless browser checks and reject duplicate keys
+                # (including Unicode escapes) even inside an inactive draft.
+                precise = json.dumps(
+                    {
+                        **config,
+                        "outputBackend": "asio",
+                        "aoip": {"future": 9007199254740993},
+                    },
+                    indent=2,
+                )
+                saved_path.write_bytes(precise.encode("utf-8"))
+                precise_read = get("/api/web/config/playback")
+                assert (
+                    precise_read["raw"] == precise
+                    and precise_read["validationError"] is None
+                ), precise_read
+                assert precise_read["config"]["aoip"]["future"] == 9007199254740993
+                duplicate = r'{"outputBackend":"asio","driver":"asio:old","aoip":{"port":0,"p\u006frt":5004}}'
+                envelope = (
+                    '{"revision":'
+                    + json.dumps(precise_read["revision"])
+                    + ',"config":'
+                    + duplicate
+                    + "}"
+                )
+                code, dup_body, _ = request(
+                    "PUT", "/api/web/config/playback", envelope, headers
+                )
+                assert (
+                    code == 400 and json.loads(dup_body)["error"] == "DuplicateField"
+                ), (code, dup_body)
+                assert saved_path.read_bytes().decode("utf-8") == precise
+                saved_path.write_text(duplicate, encoding="utf-8")
+                dup_read = get("/api/web/config/playback")
+                assert (
+                    dup_read["config"] is None
+                    and dup_read["raw"] == duplicate
+                    and dup_read["validationError"] == "DuplicateField"
+                ), dup_read
+                saved_path.write_text(json.dumps(config), encoding="utf-8")
+                checks.append(
+                    "lossless-raw-exposure-and-duplicate-key-rejection-in-opaque-drafts"
+                )
+
                 backend_config = get("/api/web/config/backend")
+                for invalid in (
+                    {},
+                    {"version": 1, "fullTiming": True},
+                    {
+                        "version": 1,
+                        "fullTiming": "true",
+                        "spatialFormat": "WindowsSonic",
+                    },
+                ):
+                    body = json.dumps(
+                        {"revision": backend_config["revision"], "config": invalid}
+                    )
+                    assert (
+                        request("PUT", "/api/web/config/backend", body, headers)[0]
+                        == 400
+                    ), invalid
+                    assert (
+                        get("/api/web/config/backend")["revision"]
+                        == backend_config["revision"]
+                    )
+                checks.append("backend-rejects-incomplete-or-wrongly-typed-config")
                 body = json.dumps(
                     {
                         "revision": backend_config["revision"],

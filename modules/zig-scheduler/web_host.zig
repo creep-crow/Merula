@@ -1,6 +1,9 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! HTTP configuration, status, and live DSP reload. Never starts/stops sessions.
 const std = @import("std");
+const Document = @import("config_document.zig");
+const config_file = @import("config_file.zig");
 const u = @import("common.zig");
 const backend = @import("backend.zig");
 const playback = @import("desktop_playback.zig");
@@ -159,21 +162,7 @@ fn migratePlayback(ctx: Context) !void {
     }
     // Preserve even malformed JSON for repair through the existing API. Never
     // delete the source or replace an existing user configuration.
-    try std.fs.cwd().makePath(ctx.home);
-    var nonce: [8]u8 = undefined;
-    std.crypto.random.bytes(&nonce);
-    const temp = try u.fmt("{s}.migrate-{s}", .{ target, std.fmt.fmtSliceHexLower(&nonce) });
-    defer a.free(temp);
-    defer u.remove(temp);
-    try u.write(temp, bytes);
-    const from = try u.wide(temp);
-    defer a.free(from);
-    const to = try u.wide(target);
-    defer a.free(to);
-    if (c.MoveFileExW(from.ptr, to.ptr, c.MOVEFILE_WRITE_THROUGH) == 0) {
-        const code = c.GetLastError();
-        if (code != c.ERROR_FILE_EXISTS and code != c.ERROR_ALREADY_EXISTS) return error.PlaybackMigrationFailed;
-    }
+    try config_file.publishIfMissing(target, bytes);
 }
 fn configPath(ctx: Context, id: []const u8) ![]u8 {
     if (std.mem.eql(u8, id, "playback")) return iniPlayback(ctx);
@@ -185,9 +174,7 @@ fn validate(ctx: Context, id: []const u8, bytes: []const u8) !void {
         var parsed = try playback.parseConfined(a, bytes, ctx.root);
         parsed.deinit();
     } else if (std.mem.eql(u8, id, "backend")) {
-        var parsed = try std.json.parseFromSlice(backend.Config, a, bytes, .{ .allocate = .alloc_always });
-        defer parsed.deinit();
-        if (parsed.value.version != 1 or !backend.validFormat(parsed.value.spatialFormat)) return error.InvalidConfig;
+        _ = try backend.parseConfig(bytes);
     } else return error.UnknownConfiguration;
 }
 fn defaultPlayback(ctx: Context) ![]u8 {
@@ -197,7 +184,9 @@ fn defaultPlayback(ctx: Context) ![]u8 {
     defer a.free(asio);
     const lira = try u.join(&.{ ctx.root, module_guard.defaultRelativePath(.renderer_dll) });
     defer a.free(lira);
-    return u.json(playback.Config{ .bridgeDll = bridge, .asioDll = asio, .rendererDll = lira, .driver = "" });
+    // Avoid adding absent optional backends to a newly created file.
+    const defaults = playback.Config{ .bridgeDll = bridge, .asioDll = asio, .rendererDll = lira, .driver = "" };
+    return std.json.stringifyAlloc(a, defaults, .{ .emit_null_optional_fields = false });
 }
 fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []const u8) !?[]const u8 {
     const path = try std.fs.path.join(allocator, &.{ root, relative });
@@ -254,10 +243,8 @@ fn validAbsPath(path: []const u8) bool {
 }
 fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
     const code = @errorName(err);
-    var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes) |raw| blk: {
-        const json = if (std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
-        break :blk std.json.parseFromSlice(playback.Config, allocator, json, .{ .allocate = .alloc_always }) catch null;
-    } else null;
+    if (err == error.DuplicateField) return .{ .code = code, .field = null, .expected = "Unique keys in every JSON object" };
+    var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes) |raw| playback.parseProjected(allocator, raw) catch null else null;
     defer if (parsed_cfg) |*p| p.deinit();
 
     if (err == error.InvalidBinauralConfig or err == error.BinauralBrirRequired or err == error.ExternalTrackerUnavailable or err == error.InvalidDesktopPlaybackPath) {
@@ -455,14 +442,16 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
             if (!std.mem.eql(u8, v.renderer, "roar") and !std.mem.eql(u8, v.renderer, "olr") and !std.mem.eql(u8, v.renderer, "lira") and !v.binauralEnabled()) {
                 return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
             }
-            if (std.mem.eql(u8, v.outputBackend, "asio") and (!std.mem.startsWith(u8, v.driver, "asio:") or v.driver.len > 4095 or std.mem.indexOfScalar(u8, v.driver, 0) != null)) {
-                return .{ .code = code, .field = "driver", .expected = "asio:{CLSID}" };
+            if (std.mem.eql(u8, v.outputBackend, "asio")) {
+                if (!std.mem.startsWith(u8, v.driver, "asio:") or v.driver.len > 4095 or std.mem.indexOfScalar(u8, v.driver, 0) != null) {
+                    return .{ .code = code, .field = "driver", .expected = "asio:{CLSID}" };
+                }
+                if (v.bufferFrames > 65536) return .{ .code = code, .field = "bufferFrames", .expected = "0..65536" };
+                if (v.prebufferFrames > 48000) return .{ .code = code, .field = "prebufferFrames", .expected = "0..48000" };
             }
             if (v.sourceStream > 3) return .{ .code = code, .field = "sourceStream", .expected = "0..3" };
-            if (v.bufferFrames > 65536) return .{ .code = code, .field = "bufferFrames", .expected = "0..65536" };
             if (!std.math.isFinite(v.sampleRate) or v.sampleRate < 8000 or v.sampleRate > 384000) return .{ .code = code, .field = "sampleRate", .expected = "8000..384000" };
             if (!std.math.isFinite(v.master) or v.master < 0 or v.master > 16) return .{ .code = code, .field = "master", .expected = "0..16" };
-            if (v.prebufferFrames > 48000) return .{ .code = code, .field = "prebufferFrames", .expected = "0..48000" };
             if (v.drainTimeoutMs == 0) return .{ .code = code, .field = "drainTimeoutMs", .expected = ">= 1" };
             if (!std.mem.eql(u8, v.channelOrder, "olr") and !std.mem.eql(u8, v.channelOrder, "dvs-speakers") and !std.mem.eql(u8, v.channelOrder, "custom")) {
                 return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers | custom" };
@@ -615,6 +604,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
 }
 fn describeValidationError(allocator: std.mem.Allocator, id: []const u8, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
     if (std.mem.eql(u8, id, "backend")) {
+        if (err == error.DuplicateField) return .{ .code = "DuplicateField", .field = null, .expected = "Unique keys in every JSON object" };
         if (err == error.InvalidConfig) {
             if (bytes) |raw| {
                 var parsed = std.json.parseFromSlice(backend.Config, allocator, raw, .{ .allocate = .alloc_always }) catch null;
@@ -647,9 +637,11 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
     defer arena.deinit();
     const suggestions = if (std.mem.eql(u8, id, "playback")) try formDefaults(ctx, arena.allocator()) else null;
     // Preserve malformed files for repair rather than replacing them with defaults.
-    var parsed = u.parse(bytes) catch {
-        const detail = ValidationErrorDetail{ .code = "InvalidJson", .field = null, .expected = "Valid JSON object" };
-        return send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = @as(?u.Value, null), .raw = bytes, .validationError = "InvalidJson", .validationErrorDetail = detail, .formDefaults = suggestions, .apply = "saved-only" });
+    var parsed = Document.parse(a, bytes) catch |err| {
+        const code: []const u8 = if (err == error.DuplicateField) "DuplicateField" else "InvalidJson";
+        const expected: []const u8 = if (err == error.DuplicateField) "Unique keys in every JSON object" else "Valid JSON object";
+        const detail = ValidationErrorDetail{ .code = code, .field = null, .expected = expected };
+        return send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = @as(?u.Value, null), .raw = bytes, .validationError = code, .validationErrorDetail = detail, .formDefaults = suggestions, .apply = "saved-only" });
     };
     defer parsed.deinit();
     var validation_error: ?[]const u8 = null;
@@ -658,27 +650,10 @@ fn getConfig(ctx: Context, id: []const u8, stream: std.net.Stream) !void {
         validation_error = @errorName(err);
         validation_detail = describeValidationError(arena.allocator(), id, err, bytes);
     };
-    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value, .validationError = validation_error, .validationErrorDetail = validation_detail, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
+    // The browser needs original number tokens before it can safely edit a
+    // file. JSON.parse alone may round an inactive draft on an unrelated save.
+    try send(stream, 200, .{ .id = id, .path = path, .exists = saved != null, .revision = &revision(saved), .config = parsed.value.root, .raw = saved, .validationError = validation_error, .validationErrorDetail = validation_detail, .formDefaults = suggestions, .apply = if (std.mem.eql(u8, id, "playback")) "fsa-restart-for-output" else "backend-restart" });
 }
-const FileLock = struct {
-    raw: c.HANDLE,
-    fn acquire(lock_path: []const u8) !FileLock {
-        try std.fs.cwd().makePath(std.fs.path.dirname(lock_path) orelse return error.InvalidConfigPath);
-        const lockw = try u.wide(lock_path);
-        defer a.free(lockw);
-        const raw = c.CreateFileW(lockw.ptr, c.GENERIC_WRITE, 0, null, c.OPEN_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-        if (raw == c.INVALID_HANDLE_VALUE) return error.ConfigurationBusy;
-        return .{ .raw = raw };
-    }
-    fn acquireForConfig(path: []const u8) !FileLock {
-        const lockpath = try u.fmt("{s}.web.lock", .{path});
-        defer a.free(lockpath);
-        return acquire(lockpath);
-    }
-    fn deinit(self: FileLock) void {
-        _ = c.CloseHandle(self.raw);
-    }
-};
 const PriorConfig = struct {
     bytes: ?[]u8,
     fn deinit(self: PriorConfig) void {
@@ -856,14 +831,16 @@ fn buildPresetActivationResponse(preset: []const u8, path: []const u8, rev: []co
     };
 }
 fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
-    const Request = struct { revision: []const u8, config: u.Value };
+    const Request = struct { revision: []const u8, config: Document };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var parsed = std.json.parseFromSlice(Request, a, bytes, .{ .allocate = .alloc_always }) catch |err| {
         return sendValidationError(stream, describeValidationError(arena.allocator(), id, err, null));
     };
     defer parsed.deinit();
-    const encoded = try u.json(parsed.value.config);
+    // Validate the runtime projection, but persist the user's document. Inactive
+    // drafts and inherited values must survive an unrelated Web save.
+    const encoded = try u.json(parsed.value.config.root);
     defer a.free(encoded);
     validate(ctx, id, encoded) catch |err| {
         return sendValidationError(stream, describeValidationError(arena.allocator(), id, err, encoded));
@@ -871,8 +848,8 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
     const path = try configPath(ctx, id);
     defer a.free(path);
     // Serialize Web saves and require external editors to respect revisions.
-    const lock = try FileLock.acquireForConfig(path);
-    defer lock.deinit();
+    const lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
     const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
     defer prior.deinit();
     try prior.writeBackup(path);
@@ -884,7 +861,7 @@ fn putConfig(ctx: Context, id: []const u8, bytes: []const u8, stream: std.net.St
 fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const Request = struct {
         revision: []const u8,
-        config: u.Value,
+        config: Document,
         solo: ?[]const bool = null,
         persist: bool = true,
     };
@@ -894,7 +871,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, null));
     };
     defer parsed.deinit();
-    const encoded = try u.json(parsed.value.config);
+    const encoded = try u.json(parsed.value.config.root);
     defer a.free(encoded);
     var next_playback = playback.parseConfined(a, encoded, ctx.root) catch |err| {
         return sendValidationError(stream, describeValidationError(arena.allocator(), "playback", err, encoded));
@@ -921,8 +898,8 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     }
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    const lock = try FileLock.acquireForConfig(path);
-    defer lock.deinit();
+    const lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
     const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
     defer prior.deinit();
     var backend_status = BackendStatus.query(ctx.home);
@@ -955,18 +932,18 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
             var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
-            return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config, suggestions, reload, any_solo));
+            return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, reload, any_solo));
         }
-        return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config, suggestions, .{}, any_solo));
+        return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, .{}, any_solo));
     }
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
         var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
-        return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, reload, any_solo));
+        return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
-    try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config, suggestions, .{}, any_solo));
+    try send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, .{}, any_solo));
 }
 fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const op = @import("output_processing.zig");
@@ -1195,8 +1172,10 @@ fn getPreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
     defer a.free(bytes);
     const rev = revision(bytes);
     const modified_ms = fileModifiedMs(path);
-    var parsed = u.parse(bytes) catch {
-        const detail = ValidationErrorDetail{ .code = "InvalidJson", .field = null, .expected = "Valid JSON object" };
+    var parsed = Document.parse(a, bytes) catch |err| {
+        const code: []const u8 = if (err == error.DuplicateField) "DuplicateField" else "InvalidJson";
+        const expected: []const u8 = if (err == error.DuplicateField) "Unique keys in every JSON object" else "Valid JSON object";
+        const detail = ValidationErrorDetail{ .code = code, .field = null, .expected = expected };
         return send(stream, 200, .{
             .name = name,
             .path = path,
@@ -1204,7 +1183,7 @@ fn getPreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
             .modifiedMs = modified_ms,
             .config = @as(?u.Value, null),
             .raw = bytes,
-            .validationError = "InvalidJson",
+            .validationError = code,
             .validationErrorDetail = detail,
         });
     };
@@ -1222,7 +1201,8 @@ fn getPreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
         .path = path,
         .revision = &rev,
         .modifiedMs = modified_ms,
-        .config = parsed.value,
+        .config = parsed.value.root,
+        .raw = bytes,
         .validationError = validation_error,
         .validationErrorDetail = validation_detail,
     });
@@ -1268,7 +1248,7 @@ fn writeCreateOnly(path: []const u8, bytes: []const u8) !bool {
     return true;
 }
 fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.net.Stream) !void {
-    const Request = struct { config: u.Value, overwrite: bool = false };
+    const Request = struct { config: Document, overwrite: bool = false };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const name = presets.decodeAndValidateName(a, raw_name) catch |err| {
@@ -1279,7 +1259,7 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, null));
     };
     defer parsed.deinit();
-    const encoded = try u.json(parsed.value.config);
+    const encoded = try u.json(parsed.value.config.root);
     defer a.free(encoded);
     var validated = playback.parseConfined(a, encoded, ctx.root) catch |err| {
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, encoded));
@@ -1289,8 +1269,8 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
     defer a.free(dir_path);
     const lockpath = try u.join(&.{ dir_path, ".presets.web.lock" });
     defer a.free(lockpath);
-    const lock = try FileLock.acquire(lockpath);
-    defer lock.deinit();
+    const lock = try config_file.WriteLock.acquirePath(lockpath);
+    defer lock.release();
     const path = try presetPath(ctx, name);
     defer a.free(path);
     if (!parsed.value.overwrite) {
@@ -1310,7 +1290,7 @@ fn putPreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream: std.
         .path = path,
         .revision = &rev,
         .modifiedMs = modified_ms,
-        .config = parsed.value.config,
+        .config = parsed.value.config.root,
     });
 }
 fn deletePreset(ctx: Context, raw_name: []const u8, stream: std.net.Stream) !void {
@@ -1351,15 +1331,15 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, preset_bytes));
     };
     defer next_playback.deinit();
-    var preset_json = u.parse(preset_bytes) catch |err| {
+    var preset_json = Document.parse(a, preset_bytes) catch |err| {
         return sendValidationError(stream, describePlaybackError(arena.allocator(), err, preset_bytes));
     };
     defer preset_json.deinit();
 
     const path = try configPath(ctx, "playback");
     defer a.free(path);
-    const lock = try FileLock.acquireForConfig(path);
-    defer lock.deinit();
+    const lock = try config_file.WriteLock.acquire(path);
+    defer lock.release();
 
     const prior = (try verifyRevision(path, parsed_req.value.revision, stream)) orelse return;
     defer prior.deinit();
@@ -1375,15 +1355,15 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
         if (live_compatible) {
             var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev, false) catch {
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
-                return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, failed_reload, false, true));
+                return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, failed_reload, false, true));
             };
             defer reload.deinit();
-            return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, reload, false, true));
+            return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, reload, false, true));
         }
         const restart_reload = LiveReloadResult{ .apply_state = "restart-required", .active_rev = backend_status.active_revision };
-        return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, restart_reload, true, false));
+        return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, restart_reload, true, false));
     }
-    try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value, suggestions, .{}, false, null));
+    try send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, .{}, false, null));
 }
 fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     if (ctx.isolated_preview) return null;

@@ -1,7 +1,8 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 import assert from 'node:assert/strict';
 import {
- prepare,numeric,finish,setPath,orders,updateSourceSelection,
+ prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
  outputLayouts,migrateLayout,switchRenderer,deviceChannels,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
@@ -37,6 +38,29 @@ prepared.channelOrder='olr';assert.equal(finish(prepared).routing.sourceChannelI
 assert.equal(numeric('0',true),0);assert.equal(numeric('0.5'),.5);
 for(const value of ['',' ','NaN','Infinity'])assert.throws(()=>numeric(value));
 assert.throws(()=>numeric('1.5',true));
+for(const raw of [
+ '{"a":1,"a":2}',
+ '{"driver":"asio:a","aoip":{"port":0,"p\\u006frt":5004}}',
+ '{"rows":[{"a":1,"a":2}]}',
+ '{"a" : 1, "a" : 2}',
+]){
+ assert.throws(()=>parseConfigJson(raw),err=>err.code==='DuplicateField',raw);
+}
+assert.deepEqual(parseConfigJson('\ufeff{"rows":[{"a":1},{"a":"{\\\"a\\\":2}"}],"a":3}'),
+ {rows:[{a:1},{a:'{"a":2}'}],a:3});
+assert.throws(()=>parseConfigJson('{"broken":}'),SyntaxError);
+for(const text of ['0.1','1.0','1e0','0.01230e+2','-0','5e-324','9007199254740992']){
+ assert.equal(parseConfigJson('{"master":'+text+'}').master,Number(text));
+ assert.equal(checkedNumber(text),Number(text));
+ assert.equal(numeric(text),Number(text)===0?0:Number(text));
+}
+assert.equal(decimalKey('0.01230e+2'),decimalKey('1.23'));
+for(const text of ['1.00000000000000001','9007199254740993','-1e-500','1e400']){
+ assert.throws(()=>parseConfigJson('{"aoip":{"future":'+text+'}}'),err=>err.code==='LossyNumber',text);
+ assert.throws(()=>checkedNumber(text),err=>err.code==='LossyNumber',text);
+ assert.throws(()=>numeric(text),err=>err.code==='LossyNumber',text);
+}
+assert.equal(parseConfigJson('{"name":"9007199254740993"}').name,'9007199254740993');
 assert.equal(JSON.stringify(prepare({version:1,fullTiming:false},'backend')),JSON.stringify({version:1,fullTiming:false}));
 console.log('PASS configuration form defaults, optional fields, renderer/routing conversion and numeric validation');
 

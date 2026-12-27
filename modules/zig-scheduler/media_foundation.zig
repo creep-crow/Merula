@@ -1,3 +1,4 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! FSA invokes this control path. No media-controller work runs on audio threads.
 const std = @import("std");
@@ -53,9 +54,21 @@ fn desired(args: []const []const u8) !bool {
     const path = u.option(args, "--playback-config") orelse return false;
     const bytes = try u.read(path);
     defer u.a.free(bytes);
-    var parsed = try profile.parse(u.a, bytes);
-    defer parsed.deinit();
-    return if (parsed.value.mediaFoundation) |mft| mft.enabled else false;
+    return profile.mediaEnabled(u.a, bytes);
+}
+
+test "media_foundation desired selector ignores dormant backend drafts" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(home);
+    const cfg = try std.fs.path.join(std.testing.allocator, &.{ home, "playback.json" });
+    defer std.testing.allocator.free(cfg);
+    try u.write(cfg, "{\"outputBackend\":\"asio\",\"driver\":0,\"aoip\":{\"mac\":\"bad\"},\"mediaFoundation\":{\"enabled\":true}}");
+    try std.testing.expect(try desired(&.{ "merula-scheduler", "--playback-config", cfg }));
+    try std.testing.expect(!try desired(&.{ "merula-scheduler", "--disable", "--playback-config", cfg }));
+    try u.write(cfg, "{\"outputBackend\":\"asio\",\"mediaFoundation\":{\"typo\":true}}");
+    try std.testing.expectError(error.UnknownField, desired(&.{ "merula-scheduler", "--playback-config", cfg }));
 }
 
 test "media_foundation rejects untrusted controller paths" {

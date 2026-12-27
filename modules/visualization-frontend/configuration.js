@@ -1,5 +1,6 @@
+// Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {t,uiReady} from './i18n.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus} from './a11y.js';
@@ -51,6 +52,7 @@ const errorGuidance={
  DspReloadFailed:{key:'config.err.DspReloadFailed'},
  ConfigurationBusy:{key:'config.err.ConfigurationBusy'},
  InvalidJson:{field:null,key:'config.err.InvalidJson'},
+ DuplicateField:{field:null,key:'config.err.DuplicateField'},
  SyntaxError:{field:null,key:'config.err.SyntaxError'},
  UnknownField:{field:null,key:'config.err.UnknownField'},
  AoipRequires48000:{field:'sampleRate',key:'config.err.AoipRequires48000'},
@@ -229,7 +231,14 @@ async function api(path,options={}){
   throw error;
  }
  try{
-  return await response.json();
+  const data=await response.json();
+  // The parsed response may already have rounded a number. Check the file
+  // text independently before handing the configuration to the form.
+  if((path.startsWith('config/')||path==='dsp/apply'||path.startsWith('presets/'))&&data&&typeof data==='object'&&data.config&&typeof data.raw==='string'){
+   try{parseConfigJson(data.raw);}
+   catch(error){return {...data,config:null,repairError:error.message,repairErrorCode:error.code??'LossyNumber'};}
+  }
+  return data;
  }catch(cause){
   const error=Error(t('config.error.invalidResponse'));
   error.status=response.status;
@@ -828,7 +837,7 @@ function applyValidationError(detail,options={}){
  const fullText=eqText??(guide?baseText+(detail?.expected&&!baseText.includes(detail.expected)?expectedText:''):baseText+expectedText);
  message(fullText,true,options);
  const jsonOnly=code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
- if(code==='InvalidJson'||code==='SyntaxError'||code==='UnknownField'||jsonOnly){
+ if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
   $('rawConfig')?.focus?.();
@@ -999,7 +1008,8 @@ if(chooseOutput)chooseOutput.onclick=()=>{
 function updateActionButtons(){
  syncHostConnectionUi();
  if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
- if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded;
+ const repairBlocked=Boolean(loaded?.repairError)||!working;
+ if($('save'))$('save').disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked;
  const saveApply=$('saveApply');
  if(saveApply){
   if(id!=='playback'){saveApply.hidden=true;saveApply.disabled=true;}
@@ -1010,7 +1020,7 @@ function updateActionButtons(){
     try{structural=hasStructuralChanges(activePlaybackBaseline??loaded.config,collect());}catch{structural=false;}
    }
    saveApply.dataset.structural=String(structural);
-   saveApply.disabled=loading||presetBusy||writeBusy||!loaded||(sessionRunning&&structural);
+   saveApply.disabled=loading||presetBusy||writeBusy||!loaded||repairBlocked||(sessionRunning&&structural);
    if(sessionRunning&&structural){
     saveApply.setAttribute('title',t('config.dirty.structuralTitle'));
     if(dirty){$('dirtyState').dataset.tone='warn';announceStatus($('dirtyState'),'config.dirty.structural');}
@@ -1240,6 +1250,16 @@ async function runLivePlaybackMutation({setBusy,request,messages,handleRestartRe
   }
   loaded=result;
   if(result.revision)lastPlaybackRevision=result.revision;
+  if(result.repairError){
+   if(!newerEdits){
+    working=null;rendererDrafts={};render();rawDirty=false;
+    $('rawConfig').value=result.raw??'';
+    if(result.path)$('fileInfo').textContent=t('config.file.existing',{path:result.path});
+    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+   }
+   applyValidationError({code:result.repairErrorCode??'LossyNumber',message:result.repairError,field:null},{scope:feedbackScope});
+   return;
+  }
   if(result.appliedLive){
    sessionRunning=true;
    activeSessionRevision=result.activeConfigurationRevision??result.revision;
@@ -1408,8 +1428,7 @@ async function importPresetFile(file){
  if(!file||!loaded||loading||presetBusy||writeBusy)return;
  try{
   const text=typeof file.text==='function'?await file.text():String(file.content??'');
-  const parsed=JSON.parse(text);
-  if(!parsed||Array.isArray(parsed)||typeof parsed!=='object')throw Error(t('config.error.jsonMustBeObject'));
+  const parsed=parseConfigJson(text);
   const baseName=String(file.name??'imported-preset').replace(/\.json$/i,'').trim()||'imported-preset';
   await savePreset(baseName,parsed,'config.preset.imported',{overwrite:false,allowConfirmOverwrite:true});
  }catch(error){
@@ -4589,20 +4608,24 @@ async function load(next=id){
   $('configFootnote').textContent=t(id==='playback'?'config.footnote':'config.applyInfo.backend');
   $('fileInfo').textContent=t(value.exists?'config.file.existing':'config.file.new',{path:value.path});
   $('dirtyState').dataset.tone='';announceStatus($('dirtyState'),'');
-  render();updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);rawDirty=false;$('rawConfig').value=value.raw??JSON.stringify(working??value.config,null,2);
-  const detail=value.validationErrorDetail;
-  const newDriver=detail?.code==='InvalidDesktopPlayback'&&detail.field==='driver'&&needsFirstOutput();
-  if((detail||value.validationError)&&!newDriver){
-   applyValidationError(detail??{code:value.validationError});
+  render();updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);rawDirty=false;$('rawConfig').value=value.config==null?(value.raw??''):JSON.stringify(working??value.config,null,2);
+  if(value.repairError){
+   applyValidationError({code:value.repairErrorCode??'LossyNumber',message:value.repairError,field:null});
   }else{
-   clearFieldErrors();
-   message(t('config.result.loaded'),false);
+   const detail=value.validationErrorDetail;
+   const newDriver=detail?.code==='InvalidDesktopPlayback'&&detail.field==='driver'&&needsFirstOutput();
+   if((detail||value.validationError)&&!newDriver){
+    applyValidationError(detail??{code:value.validationError});
+   }else{
+    clearFieldErrors();
+    message(t('config.result.loaded'),false);
+   }
   }
   if(id==='playback')await loadPresets();
- }catch(error){applyValidationError(error);}finally{loading=false;$('save').disabled=!loaded;updateActionButtons();}
+ }catch(error){applyValidationError(error);}finally{loading=false;updateActionButtons();}
 }
 async function applyLive(){
- if(id!=='playback'||!loaded||loading||presetBusy||writeBusy)return;
+ if(id!=='playback'||!loaded||!working||Boolean(loaded?.repairError)||loading||presetBusy||writeBusy)return;
  let soloSnapshot=null;
  await runLivePlaybackMutation({
   setBusy:busy=>{writeBusy=busy;},
@@ -4659,7 +4682,7 @@ if($('exportPreset'))$('exportPreset').onclick=exportSelectedPreset;
 if($('importPreset'))$('importPreset').onclick=()=>{if(!loaded)return;clearScopedFeedback('preset');const input=$('importPresetFile');if(input){input.value='';input.click?.();}};
 if($('importPresetFile'))$('importPresetFile').addEventListener('change',event=>{const file=event?.target?.files?.[0]??$('importPresetFile')?.files?.[0];if(file)return importPresetFile(file);});
 async function saveConfig(){
- if(loading||presetBusy||writeBusy||!loaded)return;
+ if(loading||presetBusy||writeBusy||!loaded||!working||Boolean(loaded?.repairError))return;
  const targetId=id;
  const startTabGen=tabGeneration;
  const startEditGen=editGeneration;
@@ -4675,6 +4698,16 @@ async function saveConfig(){
   const preserve=pendingNumber(document.activeElement);
   loaded=saved;
   if(targetId==='playback'&&saved?.revision)lastPlaybackRevision=saved.revision;
+  if(saved.repairError){
+   if(editGeneration===startEditGen&&!preserve){
+    working=null;rendererDrafts={};render();rawDirty=false;
+    $('rawConfig').value=saved.raw??'';
+    if(saved.path)$('fileInfo').textContent=t('config.file.existing',{path:saved.path});
+    updateSyncStatus();if(lastStatus)renderRuntimeSummary(lastStatus);
+   }
+   applyValidationError({code:saved.repairErrorCode??'LossyNumber',message:saved.repairError,field:null});
+   return;
+  }
   if(editGeneration!==startEditGen||preserve){
    preserve?.();
    if(saved.path)$('fileInfo').textContent=t('config.file.existing',{path:saved.path});
@@ -4738,7 +4771,7 @@ window.addEventListener('keydown',event=>{
 $('playbackTab').onclick=()=>{if(!loaded)return;return load('playback');};$('backendTab').onclick=()=>{if(!loaded)return;return load('backend');};$('reload').onclick=()=>!loaded?bootstrap():load();
 $('toJson').onclick=()=>{if(!loaded||!working)return;try{$('rawConfig').value=JSON.stringify(collect(),null,2);rawDirty=false;message(t('config.result.syncedToJson'));}catch(error){applyValidationError(error);}};
 $('rawConfig').addEventListener('input',()=>{if(!loaded)return;rawDirty=true;markDirty();});
-$('fromJson').onclick=()=>{if(!loaded)return;try{const value=JSON.parse($('rawConfig').value);if(!value||Array.isArray(value)||typeof value!=='object')throw Error(t('config.error.jsonMustBeObject'));working=prepare(value,id);rendererDrafts={};render();rawDirty=false;markDirty();message(t('config.result.appliedFromJson'));}catch(error){message(error.message,true);}};
+$('fromJson').onclick=()=>{if(!loaded)return;try{const value=parseConfigJson($('rawConfig').value);working=prepare(value,id);rendererDrafts={};if(loaded?.repairError){delete loaded.repairError;delete loaded.repairErrorCode;}render();rawDirty=false;markDirty();updateActionButtons();message(t('config.result.appliedFromJson'));}catch(error){applyValidationError(error);}};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 let pollStarted=false;
 function setHostOfflineStatus(){
