@@ -820,10 +820,10 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "81dbe6edb2ec7dc6fd065cbf1955309aee439585c4618fee3da9ff1307fb3c74",
+      "sha256": "dcddff3365c871a4fc2032327616c93cdc606c219a6218fb8e48105543bbac6d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "size": 123354
+      "size": 126894
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
