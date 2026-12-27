@@ -12,7 +12,12 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+from _test_harness import REPO_ROOT as ROOT, load_croksor_library  # noqa: E402
+
 AUDIO_BACKENDS_SRC = ROOT / "modules/audio-backends/src"
 SPATIAL_SOURCES = [
     "spatial_renderer_c.cpp",
@@ -67,26 +72,7 @@ def _load_spatial_library(path: Path) -> C.CDLL:
 
 
 def _load_croksor_library(path: Path) -> C.CDLL:
-    lib = C.CDLL(str(path))
-    lib.nsp_pipeline_create_spatial.argtypes = [
-        C.c_uint32,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_char_p,
-    ]
-    lib.nsp_pipeline_create_spatial.restype = C.c_void_p
-    lib.nsp_pipeline_submit.argtypes = [
-        C.c_void_p,
-        C.c_uint64,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_size_t,
-    ]
-    lib.nsp_pipeline_submit.restype = C.c_int
-    lib.nsp_pipeline_finish.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t]
-    lib.nsp_pipeline_finish.restype = C.c_size_t
-    lib.nsp_pipeline_destroy.argtypes = [C.c_void_p]
-    return lib
+    return load_croksor_library(path, bind_packet=False)
 
 
 class LiraDiscontinuityTests(unittest.TestCase):

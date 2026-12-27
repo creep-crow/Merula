@@ -1568,7 +1568,22 @@ pub fn staticFile(root: []const u8, path: []const u8) !struct { body: []u8, mime
     defer a.free(resolvedBase);
     if (!std.mem.startsWith(u8, resolved, resolvedBase) or resolved.len <= resolvedBase.len or (resolved[resolvedBase.len] != '\\' and resolved[resolvedBase.len] != '/')) return error.InvalidPath;
     const ext = std.fs.path.extension(file);
-    const mime = if (std.mem.eql(u8, ext, ".html")) "text/html; charset=utf-8" else if (std.mem.eql(u8, ext, ".js")) "text/javascript; charset=utf-8" else if (std.mem.eql(u8, ext, ".css")) "text/css; charset=utf-8" else if (std.mem.eql(u8, ext, ".json")) "application/json" else if (std.mem.eql(u8, ext, ".svg")) "image/svg+xml" else "application/octet-stream";
+    const mime = if (std.mem.eql(u8, ext, ".html"))
+        "text/html; charset=utf-8"
+    else if (std.mem.eql(u8, ext, ".js"))
+        "text/javascript; charset=utf-8"
+    else if (std.mem.eql(u8, ext, ".css"))
+        "text/css; charset=utf-8"
+    else if (std.mem.eql(u8, ext, ".json"))
+        "application/json"
+    else if (std.mem.eql(u8, ext, ".svg"))
+        "image/svg+xml"
+    else if (std.mem.eql(u8, ext, ".woff2"))
+        "font/woff2"
+    else if (std.mem.eql(u8, ext, ".txt"))
+        "text/plain; charset=utf-8"
+    else
+        "application/octet-stream";
     return .{ .body = try u.read(file), .mime = mime };
 }
 fn handle(controller: *Controller, stream: std.net.Stream, token: []const u8) !bool {

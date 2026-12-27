@@ -1,16 +1,22 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 """Compare actual original/patched gain blocks and full 140-slot ROAR outputs."""
 
-import ctypes as C
 import argparse
+import ctypes as C
 import hashlib
 import importlib.util
 import json
-import os
 from pathlib import Path
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[2]
+from _test_harness import (
+    REPO_ROOT as ROOT,
+    add_llvm_dll_directory,
+    load_croksor_library,
+    prepend_llvm_to_path,
+    resolve_llvm_bin,
+)
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--kernel-only",
@@ -32,11 +38,11 @@ parser.add_argument(
 args = parser.parse_args()
 OUT = args.output
 OUT.mkdir(parents=True, exist_ok=True)
-LLVM = ROOT / "work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64/bin"
+LLVM = resolve_llvm_bin(ROOT)
 RUST = (
     ROOT / "work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe"
 )
-env = dict(os.environ, PATH=str(LLVM) + os.pathsep + os.environ["PATH"])
+env = prepend_llvm_to_path(LLVM)
 original = subprocess.check_output(
     ["git", "-C", "work/roar", "show", "HEAD:src/renderer/olr/processing_block.rs"],
     cwd=ROOT,
@@ -147,24 +153,12 @@ spec = importlib.util.spec_from_file_location(
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
 packets, source = audit.packets()
-search = os.add_dll_directory(str(LLVM))
+search = add_llvm_dll_directory(LLVM)
 paths = [args.reference, args.candidate]
-libs = []
-for path in paths:
-    lib = C.CDLL(str(path))
-    lib.nsp_packet_create.argtypes = [C.c_uint32] * 5 + [C.c_double]
-    lib.nsp_packet_create.restype = C.c_void_p
-    lib.nsp_packet_render.argtypes = [
-        C.c_void_p,
-        C.c_uint64,
-        C.c_uint32,
-        C.c_char_p,
-        C.c_size_t,
-        C.c_void_p,
-        C.c_size_t,
-    ]
-    lib.nsp_packet_destroy.argtypes = [C.c_void_p]
-    libs.append(lib)
+libs = [
+    load_croksor_library(path, bind_pipeline=False, require_packet=True)
+    for path in paths
+]
 checks = []
 for scaled in [0, 1]:
     handles = [lib.nsp_packet_create(480, 48000, 0, 0, scaled, 1.0) for lib in libs]

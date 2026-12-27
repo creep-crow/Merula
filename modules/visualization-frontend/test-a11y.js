@@ -135,19 +135,31 @@ function extractMediaBlock(css,header){
   return null;
 }
 
-assert.ok(styleCss.includes('.sr-only{'),'style.css defines .sr-only');
-assert.doesNotMatch(configCss,/outline\s*:\s*(?:none|0(?:\b|px))/i,'configuration.css must not suppress focus outlines with outline:none or outline:0');
-assert.ok(configCss.includes('.configuration :focus-visible{outline:2px solid var(--accent);outline-offset:2px}'),'configuration.css keeps .configuration :focus-visible accent outline');
-const configForcedColors=extractMediaBlock(configCss,'@media(forced-colors:active)');
-assert.ok(configForcedColors,'configuration.css defines @media(forced-colors:active)');
-assert.ok(
-  configForcedColors.includes('.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{outline:2px solid Highlight;outline-offset:2px}'),
-  'configuration.css defines forced-colors :focus-visible Highlight outline for valid and invalid controls',
-);
-assert.ok(
-  configForcedColors.indexOf('.configuration :focus-visible,.configuration [aria-invalid=true]:focus-visible{')>configForcedColors.indexOf('.configuration [aria-invalid=true]{'),
-  'forced-colors :focus-visible rule appears after .configuration [aria-invalid=true]',
-);
+assert.match(styleCss,/\.sr-only\s*\{[^}]*clip-path:\s*inset\(50%\)/,'labels remain in the accessibility tree');
+assert.doesNotMatch(configCss,/outline\s*:\s*(?:none|0(?:\b|px))/i,'configuration commands must not suppress keyboard focus');
+assert.match(styleCss,/:focus-visible[^{}]*\{[^}]*outline:\s*2px solid var\(--focus-color,\s*var\(--accent\)\)[^}]*outline-offset:\s*-3px/,'shared commands have a contrasting inset outline');
+assert.match(styleCss,/:where\(canvas,\s*\.eq-graph-svg\):focus-visible\s*\{[^}]*outline:\s*1\.5px solid var\(--accent\)[^}]*outline-offset:\s*-4px/,'the analyzer and canvas have inset focus frames');
+assert.match(styleCss,/input\[type="range"\]:focus-visible::-(?:webkit-slider-thumb|moz-range-thumb)\s*\{[^}]*outline:\s*2px solid var\(--accent\)/,'the replay thumb has its own focus ring');
+const numericCss=readFileSync(new URL('./numeric.css',import.meta.url),'utf8');
+assert.match(numericCss,/input\[data-scrub\][^{]*:focus-visible[^{]*\{[^}]*--numeric-tint:\s*color-mix\([^)]*\)\s*12%/,'direct numeric controls retain the focused material');
+const configForcedColors=extractMediaBlock(configCss,'@media (forced-colors: active)');
+assert.ok(configForcedColors,'configuration.css defines a forced-colors contract');
+assert.match(configForcedColors,/\.configuration :focus-visible,\s*\.configuration \[aria-invalid="true"\]:focus-visible\s*\{[^}]*outline:\s*2px solid Highlight[^}]*outline-offset:\s*-2px/,'valid and invalid controls share the Highlight outline');
+assert.ok(configForcedColors.indexOf('.configuration :focus-visible,')>configForcedColors.indexOf('.configuration [aria-invalid="true"] {'),'focus wins over the older error outline');
+for(const html of [indexHtml,configHtml]){
+  assert.match(html,/id="themeToggle"[^>]+aria-pressed="false"/,'both pages expose the theme state');
+  assert.match(html,/id="shellMenu"[^>]+aria-expanded="false" aria-controls="shellActions"/,'collapsed tool menu has an accessible trigger');
+  assert.match(html,/class="merula-topbar"/);
+  assert.match(html,/href="style.css"/);
+  assert.doesNotMatch(html,/[↺Ⅱ⛶▸↗▶]/,'operations use vector icons');
+  const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
+  assert.equal(new Set(ids).size,ids.length,'all DOM ids are unique');
+  for(const [,targets] of html.matchAll(/(?:aria-controls|aria-labelledby|aria-describedby|for)="([^"]+)"/g)){
+    for(const id of targets.split(' '))assert.ok(ids.includes(id),'all label and control targets exist: '+id);
+  }
+}
+assert.match(indexHtml,/id="connection"[^>]+hidden inert/,'the closed source drawer is inert');
+assert.match(configHtml,/<dialog id="confirmAction"[^>]*aria-describedby="confirmText"/,'unsaved changes use an accessible confirmation dialog');
 assert.ok(!indexHtml.includes('aria-label="Merula 首页"'),'.brand link omits mismatched aria-label');
 assert.ok(indexHtml.includes('data-mode="navigation" aria-pressed="true"'),'navigation mode button has initial aria-pressed="true"');
 assert.ok(indexHtml.includes('data-mode="spectrum" aria-pressed="false"'),'spectrum mode button has initial aria-pressed="false"');
