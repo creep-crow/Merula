@@ -1111,6 +1111,7 @@ impl Source {
     /// stride `step`. Delegates to `prepare` when `step == 1.0` and `start_pos`
     /// is integer-aligned.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_s24_resampled(
         &self,
         index: usize,

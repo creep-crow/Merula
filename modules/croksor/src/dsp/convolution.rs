@@ -1623,10 +1623,11 @@ mod tests {
             assert_eq!(parsed.sample_rate, 48_000);
             assert_eq!(parsed.channels.len(), 2);
             assert_eq!(parsed.taps, 4);
-            for c in 0..2 {
-                for t in 0..4 {
+            for (parsed_ch, expected_ch) in parsed.channels.iter().zip(&ir) {
+                assert_eq!(parsed_ch.len(), expected_ch.len());
+                for (&actual, &expected) in parsed_ch.iter().zip(expected_ch) {
                     assert!(
-                        (parsed.channels[c][t] - ir[c][t]).abs() <= tol,
+                        (actual - expected).abs() <= tol,
                         "mismatch for tag={tag} bits={bits} ext={ext}"
                     );
                 }
