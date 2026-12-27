@@ -1909,7 +1909,7 @@
       "path": "modules/fsa-integration/native/popup_test.c",
       "sourcePath": "modules/fsa-integration/native/popup_test.c",
       "sourceSha256": "0f6b0b6cff06a40ebbd2534875ee256ee561219a193a7ec8cb37aa8820505bdd",
-      "sha256": "cdb06607ba65dc8c2f02e21c6174be1a8653fa4daa98e29a9db31bfba73a8622"
+      "sha256": "cef1c12d69a5ce3e9ca2bb5fb93105adef27500c9e3e647fcb065a164454d4f8"
     },
     {
       "path": "modules/fsa-integration/native/profile_store.h",
