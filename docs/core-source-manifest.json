@@ -1701,7 +1701,7 @@
       "path": "modules/fsa-integration/native/build.ps1",
       "sourcePath": "modules/fsa-integration/native/build.ps1",
       "sourceSha256": "066d12218378d267c427a9b6fcdaad1cd218e201c48d6c85b6393ca026504f15",
-      "sha256": "deb356f859187818018b58a512f22c891c5c0c3f4502075a200296a9f57c92bc"
+      "sha256": "1e301407e766c7eea3720eeefa99ff6179b391050a4bd68fb912b6140853a4e9"
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
@@ -1825,7 +1825,7 @@
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
-      "sha256": "c50d6064db4f19225b8ba563a221c9a67f195628a7731f0ed8ff15e0f834940a"
+      "sha256": "fdbfc3ed697e34b8b1f09ce3864b3e875ba80ff380a86f78fb2899a1e17ca545"
     },
     {
       "path": "modules/fsa-integration/native/nsp_exit_test.c",

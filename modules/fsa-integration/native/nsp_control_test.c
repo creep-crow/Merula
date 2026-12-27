@@ -1,12 +1,13 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-#include <assert.h>
-#include <stdio.h>
 #ifdef _WIN32
 #include "final_spatial_audio.c"
 #else
 #include "nsp_state.h"
 #include "nsp_control.h"
 #endif
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
 
 static int mock_http_calls=0;
 static int mock_http_result=NSP_UNKNOWN;
