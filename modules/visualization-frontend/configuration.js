@@ -48,7 +48,15 @@ let pendingSoloChannels=null;
 let soloSyncPromise=null,soloSyncInFlight=false,soloSyncQueued=false,soloTransitionContext=null,lastPlaybackRevision=null,transientSoloPending=false;
 let clearSoloBtnEl=null,calibrationRows=[];
 const openDisclosures=new Set(['calibration']);
-const formats=['WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra'];
+const formats=[
+ {value:'WindowsSonic',key:'config.option.formatWindowsSonic'},
+ {value:'DTSXForHomeTheater',key:'config.option.formatDtsXHomeTheater'},
+ {value:'DolbyAtmosForHomeTheater',key:'config.option.formatDolbyAtmosHomeTheater'},
+ {value:'DolbyAtmosForHeadphones',key:'config.option.formatDolbyAtmosHeadphones'},
+ {value:'DolbyAtmosForSpeakers',key:'config.option.formatDolbyAtmosSpeakers'},
+ {value:'DTSHeadphoneX',key:'config.option.formatDtsHeadphoneX'},
+ {value:'DTSXUltra',key:'config.option.formatDtsXUltra'}
+];
 const errorGuidance={
  RevisionConflict:{key:'config.err.RevisionConflict'},
  RestartRequiredForStructuralChange:{key:'config.err.RestartRequiredForStructuralChange'},
@@ -863,7 +871,7 @@ function applyValidationError(detail,options={}){
  const expectedText=detail?.expected?t('config.error.expectedSuffix',{expected:detail.expected}):'';
  const eqInfo=code==='BinauralRequiresStereoDsp'?null:parseEqFieldPath(targetPath);
  const eqText=eqInfo?formatEqValidationMessage({...detail,code,field:targetPath},baseText):null;
- const fullText=eqText??(guide?baseText+(detail?.expected&&!baseText.includes(detail.expected)?expectedText:''):baseText+expectedText);
+ const fullText=eqText??(guide?baseText:baseText+expectedText);
  message(fullText,true,options);
  const jsonOnly=code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
  if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
@@ -953,7 +961,7 @@ function renderRuntimeSummary(state){
  const rateLabel=Number.isFinite(Number(rateVal))&&Number(rateVal)>0?`${Number(rateVal).toLocaleString('en-US')} Hz`:'–';
  const format=$('sessionFormat');
  if(format){
-  const name={asio:'ASIO',wasapi:'WASAPI',aoip:'Inferno AoIP'}[activePlayback?.outputBackend];
+  const name=activePlayback?.outputBackend?formatBackendLabel(activePlayback.outputBackend):null;
   const rate=Number(rateVal);
   const parts=[formatSessionState(state?.backend?.sessionState),name,
    activePlayback?.renderer==='binaural'?'2.0':layoutId,
@@ -2330,56 +2338,56 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  syncOptions();
  return input;
 }
- function subdisclosure(parentFieldset,key,title){
-  const details=document.createElement('details');
-  details.className='config-subdisclosure';
-  details.dataset.section=key;
-  details.open=openDisclosures.has(key);
-  details.addEventListener('toggle',()=>{if(details.open)openDisclosures.add(key);else openDisclosures.delete(key);});
-  const summary=document.createElement('summary');
-  summary.textContent=title;
-  details.append(summary);
-  const wrap=document.createElement('div');
-  wrap.className='subdisclosure-body';
-  const body=document.createElement('div');
-  body.className='config-fields';
-  wrap.append(body);
-  details.append(wrap);
-  parentFieldset.append(details);
-  return body;
+function subdisclosure(parentFieldset,key,title){
+ const details=document.createElement('details');
+ details.className='config-subdisclosure';
+ details.dataset.section=key;
+ details.open=openDisclosures.has(key);
+ details.addEventListener('toggle',()=>{if(details.open)openDisclosures.add(key);else openDisclosures.delete(key);});
+ const summary=document.createElement('summary');
+ summary.textContent=title;
+ details.append(summary);
+ const wrap=document.createElement('div');
+ wrap.className='subdisclosure-body';
+ const body=document.createElement('div');
+ body.className='config-fields';
+ wrap.append(body);
+ details.append(wrap);
+ parentFieldset.append(details);
+ return body;
+}
+function syncSchemaVersionMeta(){
+ const meta=$('schemaVersionMeta');
+ if(!meta)return;
+ if(working&&working.version!=null){
+  meta.textContent=t('config.meta.schemaVersion',{version:working.version});
+  meta.hidden=false;
+ }else{
+  meta.textContent='';
+  meta.hidden=true;
  }
- function syncSchemaVersionMeta(){
-  const meta=$('schemaVersionMeta');
-  if(!meta)return;
-  if(working&&working.version!=null){
-   meta.textContent=t('config.meta.schemaVersion',{version:working.version});
-   meta.hidden=false;
-  }else{
-   meta.textContent='';
-   meta.hidden=true;
-  }
- }
- function render(){
-  routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
-  syncSchemaVersionMeta();
-  if(!working||id!=='playback')updateNavigator(null);
-  if(!working)return;
-  if(id==='backend'){
-   const body=group(t('config.group.backendDefaults'));
-   if(working.version!=null){
-    const legend=body.parentElement?.querySelector?.('legend');
-    if(legend){
-     const versionMeta=document.createElement('span');
-     versionMeta.className='schema-version-meta';
-     versionMeta.dataset.schemaVersion='true';
-     versionMeta.textContent=t('config.meta.schemaVersion',{version:working.version});
-     legend.append(versionMeta);
-    }
+}
+function render(){
+ routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
+ syncSchemaVersionMeta();
+ if(!working||id!=='playback')updateNavigator(null);
+ if(!working)return;
+ if(id==='backend'){
+  const body=group(t('config.group.backendDefaults'));
+  if(working.version!=null){
+   const legend=body.parentElement?.querySelector?.('legend');
+   if(legend){
+    const versionMeta=document.createElement('span');
+    versionMeta.className='schema-version-meta';
+    versionMeta.dataset.schemaVersion='true';
+    versionMeta.textContent=t('config.meta.schemaVersion',{version:working.version});
+    legend.append(versionMeta);
    }
-   field(body,'spatialFormat',t('config.field.spatialFormat'),'text',formats,t('config.note.spatialFormat'));
-   field(body,'fullTiming',t('config.field.fullTiming'),'checkbox',null,t('config.note.fullTiming'));
-   updateActionButtons();return;
   }
+  field(body,'spatialFormat',t('config.field.spatialFormat'),'text',formats.map(({value,key})=>({value,label:t(key)})),t('config.note.spatialFormat'));
+  field(body,'fullTiming',t('config.field.fullTiming'),'checkbox',null,t('config.note.fullTiming'));
+  updateActionButtons();return;
+ }
  const channelLabels=deviceChannels(working);
  const outputPlan=channelLabels.length===2?'2.0':layoutFor(working.outputLayout).id;
 
@@ -2633,7 +2641,11 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  const sampleRate=field(body,'sampleRate',t('config.field.sampleRate'),'number',null,headphones?t('config.binaural.rate'):'');
  // Keep invalid imported values editable so they can be repaired.
  sampleRate.disabled=headphones&&working.sampleRate===DSP_SAMPLE_RATE;
- field(body,'renderer',t('config.field.renderer'),'text',['roar','lira',{value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}],t('config.note.renderer'));
+ field(body,'renderer',t('config.field.renderer'),'text',[
+  {value:'roar',label:t('config.option.rendererRoar')},
+  {value:'lira',label:t('config.option.rendererLira')},
+  {value:'binaural',label:t('config.binaural.title'),disabled:working.outputBackend==='aoip'}
+ ],t('config.note.renderer'));
 
  if(working.renderer==='binaural'){
   const binauralMode=working.binaural?.mode??'hybrid';
@@ -2790,7 +2802,10 @@ function endpointField(container,path,label,note='',{checkCollision=false}={}){
  if(working.renderer==='roar'){
   working.positionMapping??={mode:'scaled',reference:1};
   body=group(t('config.group.positionMapping'),false,advancedPanel);
-  field(body,'positionMapping.mode',t('config.field.posMode'),'text',['scaled','direction']);
+  field(body,'positionMapping.mode',t('config.field.posMode'),'text',[
+   {value:'scaled',label:t('config.option.posModeScaled')},
+   {value:'direction',label:t('config.option.posModeDirection')}
+  ]);
   field(body,'positionMapping.reference',t('config.field.posReference'),'number',null,t('config.note.posReference'));
  }
 

@@ -109,7 +109,7 @@ extern "ole32" fn CoUninitialize() callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn CoCreateInstance(rclsid: *const ComGuid, pUnkOuter: ?*anyopaque, dwClsContext: u32, riid: *const ComGuid, ppv: *?*anyopaque) callconv(std.os.windows.WINAPI) i32;
 extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(std.os.windows.WINAPI) void;
 extern "ole32" fn PropVariantClear(pvar: *PropVariant) callconv(std.os.windows.WINAPI) i32;
-const Context = struct { root: []const u8, home: []const u8, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
+const Context = struct { root: []const u8, home: []const u8, backend_runtime_dir: []const u8, fallback_web_dir: ?[]const u8 = null, allow_runtime_fallback: bool = false, ini: []const u8, port: u16, token: []const u8, owner: u32, language: []const u8 = "en", isolated_preview: bool = false };
 
 fn send(stream: std.net.Stream, code: u16, value: anytype) !void {
     const bytes = try u.json(value);
@@ -223,7 +223,7 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
 const ValidationErrorDetail = struct {
     code: []const u8,
     field: ?[]const u8 = null,
-    expected: []const u8,
+    expected: ?[]const u8 = null,
 };
 fn validIpv4(text: []const u8, allow_loopback: bool) bool {
     var parts = std.mem.splitScalar(u8, text, '.');
@@ -259,67 +259,66 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     }
     if (err == error.BinauralConflictsWithLsac) {
         if (parsed_cfg) |p| {
-            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile", .expected = "null" };
-            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass", .expected = "null" };
+            if (p.value.notebookFilterFile != null) return .{ .code = code, .field = "notebookFilterFile" };
+            if (p.value.notebookVirtualBass != null) return .{ .code = code, .field = "notebookVirtualBass" };
         }
-        return .{ .code = code, .field = "lsac.enabled", .expected = "false" };
+        return .{ .code = code, .field = "lsac.enabled" };
     }
     if (err == error.BinauralRequiresStereo48000) {
         if (parsed_cfg) |p| {
-            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend", .expected = "asio | wasapi" };
+            if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend" };
             if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
-            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4" };
+            if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout" };
         }
-        return .{ .code = code, .field = "channelOrder", .expected = "olr | custom (stereo)" };
+        return .{ .code = code, .field = "channelOrder" };
     }
-    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness", .expected = "null unless outputBackend=wasapi" };
+    if (err == error.LoudnessRequiresWasapi) return .{ .code = code, .field = "outputProcessing.loudness" };
     if (err == error.BinauralRequiresStereoDsp) {
         const field = if (parsed_cfg) |p| p.value.invalidStereoDspField() else null;
-        return .{ .code = code, .field = field, .expected = "L | R" };
+        return .{ .code = code, .field = field };
     }
     if (err == error.InvalidLoudnessProfile) {
         const field = if (parsed_cfg != null and parsed_cfg.?.value.lsacEnabled() and parsed_cfg.?.value.lsac != null) "lsac.loudness" else "outputProcessing.loudness";
-        return .{ .code = code, .field = field, .expected = "2..16 increasing SPL levels ending at reference SPL with zero gain" };
+        return .{ .code = code, .field = field };
     }
-    if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy", .expected = "unified" };
-    if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout", .expected = "5.1.2 | 5.1.4 | 7.1.2 | 7.1.4 | 7.1.6 | 9.1.4 | 9.1.6" };
-    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
-    if (err == error.ConflictingLsacConfig or err == error.LsacFilterRequired or err == error.LsacAdapterRequired) return .{ .code = code, .field = "lsac.filterFile", .expected = "Absolute path to LSAC FIR filter file with WASAPI 7.1.4" };
-    if (err == error.LsacRequires714Wasapi) return .{ .code = code, .field = "outputLayout", .expected = "7.1.4 with outputBackend=wasapi" };
-    if (err == error.UpmixRequiresUnifiedPcm714) return .{ .code = code, .field = "wasapiUpmix.enabled", .expected = "sourcePolicy=unified, pcmCapture.enabled=true, outputLayout=7.1.4" };
+    if (err == error.UnifiedInputRequired) return .{ .code = code, .field = "sourcePolicy" };
+    if (err == error.ReservedCustomLayoutNotReady or err == error.UnsupportedOutputLayout) return .{ .code = code, .field = "outputLayout" };
+    if (err == error.InvalidRendererMode or err == error.RoarOptionsWithLiraBackend) return .{ .code = code, .field = "renderer" };
+    if (err == error.ConflictingLsacConfig or err == error.LsacFilterRequired or err == error.LsacAdapterRequired) return .{ .code = code, .field = "lsac.filterFile" };
+    if (err == error.LsacRequires714Wasapi) return .{ .code = code, .field = "outputLayout" };
+    if (err == error.UpmixRequiresUnifiedPcm714) return .{ .code = code, .field = "wasapiUpmix.enabled" };
     if (err == error.UpmixPathRequired) {
         if (parsed_cfg) |p| {
             if (p.value.wasapiUpmix) |upmix| {
-                if (upmix.dllPath == null) return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute path to Joint DLL" };
-                if (upmix.modelPath == null) return .{ .code = code, .field = "wasapiUpmix.modelPath", .expected = "Absolute path to model file" };
-                if (upmix.freeSurroundDll == null) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll", .expected = "Absolute path to FreeSurround DLL" };
+                if (upmix.dllPath == null) return .{ .code = code, .field = "wasapiUpmix.dllPath" };
+                if (upmix.modelPath == null) return .{ .code = code, .field = "wasapiUpmix.modelPath" };
+                if (upmix.freeSurroundDll == null) return .{ .code = code, .field = "wasapiUpmix.freeSurroundDll" };
             }
         }
-        return .{ .code = code, .field = "wasapiUpmix.dllPath", .expected = "Absolute paths for Joint DLL, model file, and FreeSurround DLL" };
+        return .{ .code = code, .field = "wasapiUpmix.dllPath" };
     }
     if (err == error.UnifiedInputRequiresRoarStreamZero) {
         if (parsed_cfg) |p| if (p.value.sourceStream != 0) return .{ .code = code, .field = "sourceStream", .expected = "0" };
-        return .{ .code = code, .field = "renderer", .expected = "roar | olr | binaural" };
+        return .{ .code = code, .field = "renderer" };
     }
     if (err == error.InvalidSourcePolicy or err == error.UnifiedInputConflictsWithDedicatedPcm or err == error.WasapiRequiresFixedSource) {
-        if (parsed_cfg) |p| if (p.value.binauralEnabled() or std.mem.eql(u8, p.value.outputBackend, "wasapi")) return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | unified" };
-        return .{ .code = code, .field = "sourcePolicy", .expected = "fixed | active | unified" };
+        return .{ .code = code, .field = "sourcePolicy" };
     }
-    if (err == error.InvalidOutputBackend or err == error.PcmOutputRequiresWasapi) return .{ .code = code, .field = "outputBackend", .expected = "asio | aoip | wasapi" };
-    if (err == error.AoipConfigRequired) return .{ .code = code, .field = "aoip.interfaceIp", .expected = "AoIP network settings required when outputBackend=aoip" };
+    if (err == error.InvalidOutputBackend or err == error.PcmOutputRequiresWasapi) return .{ .code = code, .field = "outputBackend" };
+    if (err == error.AoipConfigRequired) return .{ .code = code, .field = "aoip.interfaceIp" };
     if (err == error.AoipRequires48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
-    if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId", .expected = "{0.0.0.00000000}.{GUID}" };
-    if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode", .expected = "shared | exclusive" };
+    if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId" };
+    if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode" };
     if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "128..1920" };
     if (err == error.WasapiRequiresLsac48000) {
         if (parsed_cfg) |p| if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
-        return .{ .code = code, .field = "renderer", .expected = "binaural or LSAC enabled" };
+        return .{ .code = code, .field = "renderer" };
     }
-    if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId", .expected = "Valid WASAPI render endpoint ID distinct from output endpoint" };
-    if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled", .expected = "true" };
-    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0", .expected = "One source index per output channel" };
+    if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId" };
+    if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled" };
+    if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0" };
     if (err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
-        return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers (7.1.4 only) | custom" };
+        return .{ .code = code, .field = "channelOrder" };
     }
     if (err == error.InvalidSourceChannel) {
         if (parsed_cfg) |p| {
@@ -374,16 +373,16 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         const field = if (parsed_cfg) |p| p.value.invalidCalibrationField() else null;
         return .{ .code = code, .field = field, .expected = "Calibration channel count must match output layout" };
     }
-    if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode", .expected = "Only valid when renderer=roar" };
+    if (err == error.OlrOptionsWithLiraBackend) return .{ .code = code, .field = "positionMapping.mode" };
     if (err == error.InvalidPositionMapping) {
         if (parsed_cfg) |p| {
             if (p.value.positionMapping) |mapping| {
                 if (!std.mem.eql(u8, mapping.mode, "scaled") and !std.mem.eql(u8, mapping.mode, "direction")) {
-                    return .{ .code = code, .field = "positionMapping.mode", .expected = "scaled | direction" };
+                    return .{ .code = code, .field = "positionMapping.mode" };
                 }
             }
         }
-        return .{ .code = code, .field = "positionMapping.reference", .expected = "> 0 (must be 1 when mode=direction)" };
+        return .{ .code = code, .field = "positionMapping.reference" };
     }
     if (err == error.InvalidVirtualBass) {
         if (parsed_cfg) |p| {
@@ -440,7 +439,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         if (parsed_cfg) |p| {
             const v = p.value;
             if (!std.mem.eql(u8, v.renderer, "roar") and !std.mem.eql(u8, v.renderer, "olr") and !std.mem.eql(u8, v.renderer, "lira") and !v.binauralEnabled()) {
-                return .{ .code = code, .field = "renderer", .expected = "roar | lira | binaural" };
+                return .{ .code = code, .field = "renderer" };
             }
             if (std.mem.eql(u8, v.outputBackend, "asio")) {
                 if (!std.mem.startsWith(u8, v.driver, "asio:") or v.driver.len > 4095 or std.mem.indexOfScalar(u8, v.driver, 0) != null) {
@@ -454,7 +453,7 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
             if (!std.math.isFinite(v.master) or v.master < 0 or v.master > 16) return .{ .code = code, .field = "master", .expected = "0..16" };
             if (v.drainTimeoutMs == 0) return .{ .code = code, .field = "drainTimeoutMs", .expected = ">= 1" };
             if (!std.mem.eql(u8, v.channelOrder, "olr") and !std.mem.eql(u8, v.channelOrder, "dvs-speakers") and !std.mem.eql(u8, v.channelOrder, "custom")) {
-                return .{ .code = code, .field = "channelOrder", .expected = "olr | dvs-speakers | custom" };
+                return .{ .code = code, .field = "channelOrder" };
             }
         }
         return .{ .code = code, .field = "driver", .expected = "Valid playback settings" };
@@ -681,8 +680,8 @@ const BackendStatus = struct {
     running: bool = false,
     active_revision: ?[]const u8 = null,
     active_playback: ?std.json.Parsed(playback.Config) = null,
-    fn query(home: []const u8) BackendStatus {
-        const reply = backend.request(home, "status", .{}) catch return .{};
+    fn query(ctx: Context) BackendStatus {
+        const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch return .{};
         defer a.free(reply);
         var observed = u.parse(reply) catch return .{};
         if (!std.mem.eql(u8, u.string(u.field(observed.value, "sessionState")) catch "", "running")) {
@@ -707,8 +706,8 @@ const LiveReloadResult = struct {
     applied_live: bool = false,
     pending_live: bool = false,
     apply_state: []const u8 = "next-session",
-    fn request(home: []const u8, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
-        const reloaded = try backend.request(home, "reload-dsp", .{
+    fn request(ctx: Context, next_playback: playback.Config, new_rev: []const u8, preserve_convolution: bool) !LiveReloadResult {
+        const reloaded = try backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "reload-dsp", .{
             .playback = next_playback,
             .revision = new_rev,
             .preserveConvolution = preserve_convolution,
@@ -902,7 +901,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     defer lock.release();
     const prior = (try verifyRevision(path, parsed.value.revision, stream)) orelse return;
     defer prior.deinit();
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     var active_matches_live = false;
     if (backend_status.running) {
@@ -930,7 +929,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     if (!parsed.value.persist) {
         if (active_matches_live) {
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
-            var reload = LiveReloadResult.request(ctx.home, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+            var reload = LiveReloadResult.request(ctx, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
             return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, reload, any_solo));
         }
@@ -939,7 +938,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {
-        var reload = LiveReloadResult.request(ctx.home, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
+        var reload = LiveReloadResult.request(ctx, live_playback, &new_rev, false) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
         defer reload.deinit();
         return send(stream, 200, buildDspApplyResponse(path, &new_rev, parsed.value.config.root, suggestions, reload, any_solo));
     }
@@ -982,7 +981,7 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
             .expected = "-60..-6",
         });
     }
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     if (!backend_status.running) {
         return send(stream, 409, .{ .@"error" = "SessionNotRunning" });
@@ -1000,7 +999,7 @@ fn testSignalStart(ctx: Context, bytes: []const u8, stream: std.net.Stream) !voi
             .expected = "0..(channelCount-1)",
         });
     }
-    const reply = backend.request(ctx.home, "test-signal-start", .{
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-start", .{
         .waveform = wf.toName(),
         .channel = parsed.value.channel,
         .frequencyHz = parsed.value.frequencyHz,
@@ -1025,8 +1024,8 @@ fn sendInactiveTestSignal(stream: std.net.Stream) !void {
         .@"error" = @as(?[]const u8, null),
     });
 }
-fn sessionConfirmedAbsent(home: []const u8) bool {
-    const reply = backend.request(home, "status", .{}) catch |err| {
+fn sessionConfirmedAbsent(ctx: Context) bool {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch |err| {
         return err == error.FileNotFound;
     };
     defer a.free(reply);
@@ -1037,8 +1036,8 @@ fn sessionConfirmedAbsent(home: []const u8) bool {
     return !std.mem.eql(u8, state, "running") and !std.mem.eql(u8, state, "starting");
 }
 fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
-    const reply = backend.request(ctx.home, "test-signal-stop", .{}) catch |err| {
-        if (err == error.FileNotFound or sessionConfirmedAbsent(ctx.home)) {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-stop", .{}) catch |err| {
+        if (err == error.FileNotFound or sessionConfirmedAbsent(ctx)) {
             return sendInactiveTestSignal(stream);
         }
         return send(stream, 503, .{ .@"error" = "TestSignalStopFailed" });
@@ -1047,7 +1046,7 @@ fn testSignalStop(ctx: Context, stream: std.net.Stream) !void {
     try backend.sendResponse(stream, 200, "application/json; charset=utf-8", reply);
 }
 fn testSignalStatus(ctx: Context, stream: std.net.Stream) !void {
-    const reply = backend.request(ctx.home, "test-signal-status", .{}) catch |err| {
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "test-signal-status", .{}) catch |err| {
         if (err == error.FileNotFound) {
             return sendInactiveTestSignal(stream);
         }
@@ -1089,7 +1088,7 @@ fn listPresets(ctx: Context, stream: std.net.Stream) !void {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
 
     const playback_path = try configPath(ctx, "playback");
@@ -1348,12 +1347,12 @@ fn activatePreset(ctx: Context, raw_name: []const u8, bytes: []const u8, stream:
     const new_rev = revision(preset_bytes);
     const suggestions = try formDefaults(ctx, arena.allocator());
 
-    var backend_status = BackendStatus.query(ctx.home);
+    var backend_status = BackendStatus.query(ctx);
     defer backend_status.deinit();
     if (backend_status.running) {
         const live_compatible = if (backend_status.active_playback) |active_parsed| try backend.onlyLiveDspChanged(active_parsed.value, next_playback.value) else false;
         if (live_compatible) {
-            var reload = LiveReloadResult.request(ctx.home, next_playback.value, &new_rev, false) catch {
+            var reload = LiveReloadResult.request(ctx, next_playback.value, &new_rev, false) catch {
                 const failed_reload = LiveReloadResult{ .apply_state = "live-failed", .active_rev = backend_status.active_revision, .dsp_err = "DspReloadFailed" };
                 return send(stream, 200, buildPresetActivationResponse(name, path, &new_rev, preset_json.value.root, suggestions, failed_reload, false, true));
             };
@@ -1394,7 +1393,7 @@ fn status(ctx: Context, stream: std.net.Stream) !void {
     defer a.free(endpoint);
     const message = try std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&snapshot.status, 0));
     defer a.free(message);
-    const reply = backend.request(ctx.home, "status", .{}) catch null;
+    const reply = backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
     defer if (reply) |bytes| a.free(bytes);
     var observed: ?std.json.Parsed(u.Value) = if (reply) |bytes| u.parse(bytes) catch null else null;
     defer if (observed) |*value| value.deinit();
@@ -1679,7 +1678,26 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     const token = std.fmt.bytesToHex(nonce, .lower);
     const requested_language = u.option(args, "--ui-language") orelse "en";
     const language: []const u8 = if (std.mem.eql(u8, requested_language, "zh")) "zh" else "en";
-    const ctx = Context{ .root = root, .home = home, .ini = ini, .port = port, .token = &token, .owner = owner, .language = language, .isolated_preview = u.flag(args, "--isolated-preview") };
+    const explicit_home = u.option(args, "--home") != null;
+    const backend_runtime_dir = if (explicit_home)
+        try a.dupe(u8, home)
+    else
+        module_guard.defaultWebRuntimeDir(a) catch try a.dupe(u8, home);
+    defer a.free(backend_runtime_dir);
+    const fallback_web_dir: ?[]const u8 = if (explicit_home or std.ascii.eqlIgnoreCase(backend_runtime_dir, home)) null else home;
+    const ctx = Context{
+        .root = root,
+        .home = home,
+        .backend_runtime_dir = backend_runtime_dir,
+        .fallback_web_dir = fallback_web_dir,
+        .allow_runtime_fallback = explicit_home,
+        .ini = ini,
+        .port = port,
+        .token = &token,
+        .owner = owner,
+        .language = language,
+        .isolated_preview = u.flag(args, "--isolated-preview"),
+    };
     try migratePlayback(ctx);
     const process = if (owner != 0) c.OpenProcess(c.PROCESS_QUERY_LIMITED_INFORMATION, 0, owner) else null;
     if (owner != 0 and process == null) return error.OwnerUnavailable;
