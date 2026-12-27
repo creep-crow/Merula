@@ -224,7 +224,7 @@
     },
     {
       "path": "docs/README.md",
-      "sha256": "45650ce658fdfef0b69e24893ccb0b591da909d29e9ec54e5bafe3162a93aa2c",
+      "sha256": "191ef7402b917c431e8cb55238d0c95fbb86132b8418aeb05e8dbb24435a54b5",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -236,7 +236,7 @@
     },
     {
       "path": "docs/architecture.md",
-      "sha256": "f91e8685290865a80d12e998cebc579f61a9e3d349a20975fb4c3a6db542c475",
+      "sha256": "45fc99aa80e5b6ac0a838539f732a51f6487da761d34478d609260b478713b17",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -358,13 +358,13 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c6e25a5ed3ae88a3befcf190cc0401b34a4a7c8cc29543e6ba26a967a6faf0d3"
+      "sha256": "d835c6f10d2e99924a49b6357126399c4f4aa20ba33533f8b3206b2e16a58d0a"
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "332a9a0a4dd9214beb8af83293d335ee018400a33bebc26096ac554a59d4b6bf"
+      "sha256": "3e9f3e55d03d5c0142f8bd8f31cbd790b86f3be997c5f266de446f467e0b266c"
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -382,7 +382,13 @@
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d1579a0f29ed4bb181b71420c1d94265aa20d4e85386e8a2c8c576e0090b1733"
+      "sha256": "e141cda896a822122221e1150cb5805bc6012efd6af4978c00a892b254ba9cf8"
+    },
+    {
+      "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
+      "sha256": "7d7b87bf811740d88ea9c5ef113cfea5af3a9e5a6c2903584c5cd2dfe489f807",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "docs/binaural/VALIDATION.md",
