@@ -7,11 +7,11 @@ All sample analysis and lifecycle/event aggregation live in the service process.
 from collections import OrderedDict
 import math
 import struct
-from engine import Engine, HEADER, contract
+from engine import Engine, HEADER, UPMIX_METERS, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
-OBJECT_TYPES = frozenset([1, *contract.INPUT_BED_TYPES])
+OBJECT_TYPES = frozenset((1, *contract.INPUT_BED_TYPES))
 
 
 class SoundscapeEngine(Engine):
@@ -27,33 +27,177 @@ class SoundscapeEngine(Engine):
         self.object_meta = {}
         self.in_ingest = False
 
+    def prepare_ingest(self, raw):
+        if len(raw) < HEADER.size:
+            return None
+        magic, version, channels, frames, rate, epoch, seq = HEADER.unpack_from(raw)
+        size = {1: self.block_bytes, 2: self.block_bytes + UPMIX_METERS.size}.get(
+            version
+        )
+        if (
+            (magic, channels, frames, rate) != (b"NSPT", self.channel_count, 480, 48000)
+            or len(raw) != size
+            or epoch % 2 != 1
+            or seq >= contract.MAX_INT // 10000
+            or epoch > contract.MAX_INT
+        ):
+            return None
+        upmix = None
+        upmix_invalid = False
+        if version == 2:
+            values = UPMIX_METERS.unpack_from(raw, self.block_bytes)
+            rows = list(zip(values[::2], values[1::2]))
+            if not all(
+                math.isfinite(energy)
+                and 0 <= peak <= 3.403e38
+                and peak * peak <= energy <= (480 * (1 + 1e-12)) * peak * peak
+                for energy, peak in rows
+            ):
+                upmix_invalid = True
+            else:
+                upmix = rows
+        measured = self.metering.rows(raw, HEADER.size, 480 * 4, self.channel_count)
+        return epoch, seq, upmix, upmix_invalid, measured
+
+    def commit_ingest(self, prepared):
+        if prepared is None:
+            self.invalid += 1
+            return False
+        epoch, seq, upmix, upmix_invalid, measured = prepared
+        if upmix_invalid:
+            self.invalid += 1
+        if self.epoch is not None and (
+            epoch < self.epoch or epoch == self.epoch and seq < self.next_seq
+        ):
+            self.reordered += 1
+            return False
+        if epoch != self.epoch:
+            self.base = max(self.last_source, self.us())
+            self.epoch, self.origin, self.next_seq = epoch, seq, seq
+            self.batch = self.latest = None
+            self.buckets.clear()
+            self.telemetry_seq = 0
+        start = self.next_seq
+        self.source_gaps += seq - start
+        self.next_seq = seq + 1
+        self.last_end = seq + 1
+        self.last_received = self.clock()
+        self.received += 1
+        finite = measured is not None
+        if not finite:
+            self.invalid += 1
+        if self.batch is None:
+            self.batch = dict(
+                start=start,
+                end=seq + 1,
+                n=0,
+                energy=[0.0] * self.channel_count,
+                peak=[None] * self.channel_count,
+                deadline=self.clock() + 0.1,
+            )
+        batch = self.batch
+        batch["end"] = seq + 1
+        if upmix is not None:
+            if "upmix" not in batch:
+                batch["upmix"] = dict(
+                    n=0, energy=[0.0] * len(upmix), peak=[0.0] * len(upmix)
+                )
+            bed = batch["upmix"]
+            bed["n"] += 480
+            for c, (energy, peak) in enumerate(upmix):
+                bed["energy"][c] += energy
+                if peak > bed["peak"][c]:
+                    bed["peak"][c] = peak
+        if finite:
+            batch["n"] += 480
+            tag = (seq - self.origin) // 100
+            bucket = self.buckets.get(tag)
+            if bucket is None:
+                bucket = self.buckets[tag] = dict(
+                    first=seq,
+                    end=seq + 1,
+                    n=0,
+                    energy=[0.0] * self.channel_count,
+                    peak=[None] * self.channel_count,
+                )
+            bucket["end"] = seq + 1
+            bucket["n"] += 480
+            b_energy = batch["energy"]
+            b_peak = batch["peak"]
+            k_energy = bucket["energy"]
+            k_peak = bucket["peak"]
+            for c, (energy, peak) in enumerate(measured):
+                b_energy[c] += energy
+                cur = b_peak[c]
+                b_peak[c] = peak if cur is None or peak > cur else cur
+                k_energy[c] += energy
+                cur = k_peak[c]
+                k_peak[c] = peak if cur is None or peak > cur else cur
+        tag = (seq - self.origin) // 100
+        while self.buckets and next(iter(self.buckets)) < tag - 3599:
+            self.buckets.popitem(last=False)
+        self.last_source = self.base + (seq + 1 - self.origin) * 10000
+        return True
+
     def ingest(self, raw):
-        self.in_ingest = True
-        try:
-            return super().ingest(raw)
-        finally:
-            self.in_ingest = False
+        return self.commit_ingest(self.prepare_ingest(raw))
 
     def capabilities(self):
         caps = super().capabilities()
         caps["routes"][0].update(soundNavigation=True, decodedInput=True)
         return caps
 
-    def ingest_objects(self, raw):
+    def prepare_objects(self, raw):
         if len(raw) < 32:
-            self.object_invalid += 1
-            return False
+            return None
         magic, version, count, frames, rate, epoch, seq = HEADER.unpack_from(raw)
+        max_int = contract.MAX_INT
         if (
             (magic, version, frames, rate) != (b"NSPO", 1, 480, 48000)
             or not 1 <= count <= 160
             or len(raw) != 32 + count * STRIDE
             or epoch % 2 != 1
-            or epoch > contract.MAX_INT
-            or seq >= contract.MAX_INT // 10000
+            or epoch > max_int
+            or seq >= max_int // 10000
         ):
+            return None
+        measured = self.metering.rows(raw, 32 + ROW.size, STRIDE, count)
+        if measured is None:
+            return None
+        rows = []
+        next_meta = {}
+        mode = None
+        unpack_row = ROW.unpack_from
+        isfinite = math.isfinite
+        valid_types = OBJECT_TYPES
+        for i in range(count):
+            at = 32 + i * STRIDE
+            slot, ident, typ, flags, gen, x, y, z, valid, gain, applied = unpack_row(
+                raw, at
+            )
+            if (
+                slot in next_meta
+                or slot >= 160
+                or typ not in valid_types
+                or not 1 <= gen <= max_int
+                or valid not in (0, 1)
+                or applied not in (0, 1)
+                or not (isfinite(x) and isfinite(y) and isfinite(z) and isfinite(gain))
+                or mode is not None
+                and mode != applied
+            ):
+                return None
+            next_meta[slot] = (gen, ident, typ)
+            mode = applied
+            energy, peak = measured[i]
+            rows.append((slot, ident, typ, flags, gen, x, y, z, valid, energy, peak))
+        return epoch, seq, mode, rows, next_meta
+
+    def commit_objects(self, prepared):
+        if prepared is None:
             self.object_invalid += 1
             return False
+        epoch, seq, mode, rows, next_meta = prepared
         if self.object_epoch is not None and (
             epoch < self.object_epoch
             or epoch == self.object_epoch
@@ -61,66 +205,33 @@ class SoundscapeEngine(Engine):
         ):
             self.object_invalid += 1
             return False
-        rows = []
-        seen = set()
-        mode = None
-        measured = self.metering.rows(raw, 32 + ROW.size, STRIDE, count)
-        if measured is None:
-            self.object_invalid += 1
-            return False
-        for i in range(count):
-            at = 32 + i * STRIDE
-            slot, ident, typ, flags, gen, x, y, z, valid, gain, applied = (
-                ROW.unpack_from(raw, at)
-            )
-            if (
-                slot in seen
-                or slot >= 160
-                or typ not in OBJECT_TYPES
-                or not 1 <= gen <= contract.MAX_INT
-                or valid not in (0, 1)
-                or applied not in (0, 1)
-                or not all(map(math.isfinite, (x, y, z, gain)))
-                or mode is not None
-                and mode != applied
-            ):
-                self.object_invalid += 1
-                return False
-            seen.add(slot)
-            mode = applied
-            previous = (
-                self.object_meta.get(slot) if epoch == self.object_epoch else None
-            )
-            if previous and (
-                gen < previous[0] or gen == previous[0] and (ident, typ) != previous[1:]
-            ):
-                self.object_invalid += 1
-                return False
-            rows.append(
-                dict(
-                    slot=slot,
-                    ident=ident,
-                    typ=typ,
-                    flags=flags,
-                    gen=gen,
-                    position=[x, y, z] if valid else None,
-                    energy=measured[i][0],
-                    peak=measured[i][1],
-                )
-            )
-        if epoch != self.object_epoch:
+        if epoch == self.object_epoch:
+            prev_meta = self.object_meta
+            for slot, (gen, ident, typ) in next_meta.items():
+                previous = prev_meta.get(slot)
+                if previous is not None and (
+                    gen < previous[0]
+                    or gen == previous[0]
+                    and (ident, typ) != previous[1:]
+                ):
+                    self.object_invalid += 1
+                    return False
+        else:
             self.object_epoch = epoch
             self.object_frames.clear()
             self.object_track.clear()
             self.last_input = None
             self.object_meta.clear()
-        self.object_meta = {r["slot"]: (r["gen"], r["ident"], r["typ"]) for r in rows}
+        self.object_meta = next_meta
         self.object_last = seq
         self.object_received += 1
-        self.object_frames[seq] = dict(rows=rows, mode=mode)
+        self.object_frames[seq] = (rows, mode)
         while len(self.object_frames) > 32:
             self.object_frames.popitem(last=False)
         return True
+
+    def ingest_objects(self, raw):
+        return self.commit_objects(self.prepare_objects(raw))
 
     def claim_flush(self, force=False):
         if self.batch is None or self.in_ingest:
@@ -167,91 +278,97 @@ class SoundscapeEngine(Engine):
         events = []
         overflow = 0
         mode = "ignored"
-        last_rows = []
-        for seq, frame in frames:
+        for seq, (frame_rows, frame_mode) in frames:
             continuous = last_input is None or seq == last_input + 1
             if not continuous:
                 object_track.clear()
             current = {}
-            mode = "applied" if frame["mode"] else "ignored"
-            for row in frame["rows"]:
-                key = (row["slot"], row["gen"])
-                previous = object_track.get(row["slot"])
-                created = (
-                    previous["created"] if previous and previous["key"] == key else seq
-                )
+            mode = "applied" if frame_mode else "ignored"
+            for row in frame_rows:
+                slot, ident, typ, flags, gen, x, y, z, valid, energy, peak = row
+                key = (slot, gen)
+                previous = object_track.get(slot)
+                same = previous is not None and previous[0] == gen
+                created = previous[1] if same else seq
                 aggregate = totals.get(key)
                 if aggregate is None:
-                    aggregate = totals[key] = dict(n=0, energy=0.0, peak=0.0)
-                aggregate["n"] += 480
-                aggregate["energy"] += row["energy"]
-                aggregate["peak"] = max(aggregate["peak"], row["peak"])
-                onset = (
-                    bool(row["flags"] & 1)
-                    or continuous
-                    and (previous is None or previous["key"] != key)
-                ) and row["peak"] > 0.02
-                ended = bool(row["flags"] & 8)
+                    totals[key] = [480, energy, peak]
+                else:
+                    aggregate[0] += 480
+                    aggregate[1] += energy
+                    if peak > aggregate[2]:
+                        aggregate[2] = peak
+                onset = (bool(flags & 1) or continuous and not same) and peak > 0.02
+                ended = bool(flags & 8)
                 if onset or ended:
                     identity = dict(
                         sessionId=self.session,
                         streamEpoch=epoch,
-                        slot=row["slot"],
-                        generation=row["gen"],
+                        slot=slot,
+                        generation=gen,
                     )
-                    position = contract.build_spatial(row["position"])
-                    for kind in (["onset"] if onset else []) + (
-                        ["ended"] if ended else []
+                    position = contract.build_spatial([x, y, z] if valid else None)
+                    source = base + (seq + 1 - origin) * 10000
+                    for kind in (
+                        ("onset", "ended")
+                        if onset and ended
+                        else ("onset",)
+                        if onset
+                        else ("ended",)
                     ):
-                        source = base + (seq + 1 - origin) * 10000
-                        event = dict(
-                            eventId=f"{seq}:{row['slot']}:{row['gen']}:{kind}",
-                            objectKey=identity,
-                            kind=kind,
-                            sourceTimeUs=source,
-                            expiresTimeUs=source + 500000,
-                            spatial=position,
-                            strength=row["peak"],
-                            risePerSecond=None,
-                            endReason="source-flag" if kind == "ended" else None,
-                            exactEosSample=None,
-                        )
                         if len(events) < 256:
-                            events.append(event)
+                            events.append(
+                                dict(
+                                    eventId=f"{seq}:{slot}:{gen}:{kind}",
+                                    objectKey=identity,
+                                    kind=kind,
+                                    sourceTimeUs=source,
+                                    expiresTimeUs=source + 500000,
+                                    spatial=position,
+                                    strength=peak,
+                                    risePerSecond=None,
+                                    endReason="source-flag"
+                                    if kind == "ended"
+                                    else None,
+                                    exactEosSample=None,
+                                )
+                            )
                         else:
                             overflow += 1
                 if not ended:
-                    current[row["slot"]] = dict(key=key, created=created, row=row)
+                    current[slot] = (gen, created, row)
             object_track = current
             last_input = seq
-            last_rows = [(v["row"], v["created"]) for v in current.values()]
         pending["next_object_track"] = object_track
         pending["next_last_input"] = last_input
         n = len(frames) * 480
         expected = (end - start) * 480
         complete = n == expected
         objects = []
-        for row, created in last_rows:
-            t = totals[(row["slot"], row["gen"])]
-            identity = dict(
-                sessionId=self.session,
-                streamEpoch=epoch,
-                slot=row["slot"],
-                generation=row["gen"],
-            )
-            objects.append(
-                dict(
-                    objectKey=identity,
-                    sourceIdent=row["ident"],
-                    kind="dynamic" if row["typ"] == 1 else "static",
-                    staticType=None if row["typ"] == 1 else row["typ"],
-                    spatial=contract.build_spatial(row["position"]),
-                    meter=contract.build_meter(t["n"], t["energy"], t["peak"]),
-                    activeDurationUs=(frames[-1][0] - created + 1) * 10000,
-                    applicationName=None,
-                    sourceCategory=None,
+        if frames:
+            last_seq = frames[-1][0]
+            for gen, created, row in object_track.values():
+                slot, ident, typ, _flags, _gen, x, y, z, valid, _energy, _peak = row
+                t_n, t_energy, t_peak = totals[(slot, gen)]
+                identity = dict(
+                    sessionId=self.session,
+                    streamEpoch=epoch,
+                    slot=slot,
+                    generation=gen,
                 )
-            )
+                objects.append(
+                    dict(
+                        objectKey=identity,
+                        sourceIdent=ident,
+                        kind="dynamic" if typ == 1 else "static",
+                        staticType=None if typ == 1 else typ,
+                        spatial=contract.build_spatial([x, y, z] if valid else None),
+                        meter=contract.build_meter(t_n, t_energy, t_peak),
+                        activeDurationUs=(last_seq - created + 1) * 10000,
+                        applicationName=None,
+                        sourceCategory=None,
+                    )
+                )
         tap = dict(
             quality="live" if complete else "gap" if frames else "disconnected",
             coverage=contract.build_coverage(n, expected),
