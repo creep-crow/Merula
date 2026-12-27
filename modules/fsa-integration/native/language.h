@@ -26,6 +26,13 @@ typedef enum {
     TXT_LOCKED_SONIC, TXT_LOCKED_ATMOS_HEADPHONES, TXT_LOCKED_ATMOS_SPEAKERS, TXT_LOCKED_ATMOS_HT,
     TXT_LOCKED_DTS_HEADPHONES, TXT_LOCKED_DTS_ULTRA, TXT_LOCKED_DTS_HT,
     TXT_FILTER_CAPTURE_PROFILE, TXT_FILTER_PDB_SYMBOLS, TXT_FILTER_ALL_FILES,
+    TXT_CAPTURE_LAYOUT_BUSY, TXT_CAPTURE_LAYOUT_OPEN_LOG, TXT_CLOSE,
+    TXT_CAPTURE_LAYOUT_ELAPSED, TXT_CAPTURE_LAYOUT_DETAIL,
+    TXT_CP_ERR_SCRIPT_MISSING, TXT_CP_ERR_TABLE_MISSING, TXT_CP_ERR_PYTHON_SPAWN,
+    TXT_CP_ERR_SELECTOR_TIMEOUT, TXT_CP_ERR_SELECTOR_FAILED, TXT_CP_ERR_PROFILE_MISSING,
+    TXT_CP_ERR_PROFILE_INVALID, TXT_CP_ERR_INPUT_MISSING, TXT_CP_ERR_INTERNAL_ERROR,
+    TXT_RESET_PROFILES, TXT_PROFILE_INIT_RECOVERY,
+    TXT_PROFILE_RESET_OK, TXT_PROFILE_RESET_FAILED,
     TXT_COUNT
 } FSA_Text;
 
@@ -102,6 +109,24 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Capture profile (*.json)",L"\u6355\u83b7\u5e03\u5c40\u914d\u7f6e (*.json)"}
         ,{L"PDB symbols (*.pdb)",L"PDB \u7b26\u53f7\u6587\u4ef6 (*.pdb)"}
         ,{L"All files (*.*)",L"\u6240\u6709\u6587\u4ef6 (*.*)"}
+        ,{L"Updating capture layout...",L"正在更新捕获布局…"}
+        ,{L"Open log",L"打开日志"}
+        ,{L"Close",L"关闭"}
+        ,{L"Elapsed",L"耗时"}
+        ,{L"Details",L"详情"}
+        ,{L"The capture layout selector script (resolve.py) is missing from the installation.",L"安装目录中缺少捕获布局选择脚本（resolve.py）。"}
+        ,{L"The shipped capture layout table (capture-profiles.json) could not be found.",L"找不到随附的捕获布局表（capture-profiles.json）。"}
+        ,{L"Failed to launch Python to run the capture layout selector. Check Python settings in merula.ini.",L"无法启动 Python 运行捕获布局选择工具。请检查 merula.ini 中的 Python 配置。"}
+        ,{L"The capture layout selector timed out after 40 seconds while resolving symbols.",L"捕获布局选择工具解析符号超过 40 秒超时。"}
+        ,{L"The capture layout selector exited with an error. Check the refresh log or import a layout offline.",L"捕获布局选择工具执行失败。请查看刷新日志或离线导入布局。"}
+        ,{L"The selector completed without writing capture-profile.json.",L"选择工具已结束，但未生成 capture-profile.json。"}
+        ,{L"The generated capture-profile.json failed validation.",L"生成的 capture-profile.json 未通过校验。"}
+        ,{L"The selected layout or PDB file could not be found.",L"找不到所选的布局文件或 PDB 符号文件。"}
+        ,{L"An internal error occurred while preparing the capture layout refresh.",L"准备捕获布局刷新时发生内部错误。"}
+        ,{L"Reset Audio Profiles",L"重置音频配置"}
+        ,{L"Audio profile initialization failed. Any invalid profile file was backed up as .corrupt.bak. Select Reset Audio Profiles to rebuild default 24-bit 48-kHz profiles and resume mode switching.",L"音频配置初始化失败。无效配置文件已备份为 .corrupt.bak。点击“重置音频配置”可重建默认 24 位 48 kHz 配置并恢复模式切换。"}
+        ,{L"Audio profiles reset to 24-bit 48-kHz defaults",L"音频配置已重置为 24 位 48 kHz 默认值"}
+        ,{L"Failed to reset audio profiles. See the log for details.",L"重置音频配置失败。详情请查看日志。"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];

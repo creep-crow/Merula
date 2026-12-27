@@ -442,12 +442,23 @@ try {
                 }
             }
 
-            # 9. Reset-RoarProduct initial + repeat patching and Assert-WorkPath boundary
+            # 9. Reset-RoarProduct initial + clean repeat mtime preservation, dirty/untracked/patch-digest/revision recovery, and Assert-WorkPath boundary
             $roarProductDir = Join-Path $root 'work/roar-product-1.1'
             $roarProductFile = Join-Path $roarProductDir 'hello.txt'
             Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
             Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Initial Reset-RoarProduct patch content mismatch'
 
+            # 9a. Clean repeat run must preserve file LastWriteTimeUtc timestamps
+            $expectedMtime = [DateTime]::SpecifyKind([DateTime]::new(2026, 1, 2, 3, 4, 5), [DateTimeKind]::Utc)
+            (Get-Item -LiteralPath $roarProductFile).LastWriteTimeUtc = $expectedMtime
+            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Clean repeat Reset-RoarProduct patch content mismatch'
+            $actualMtime = (Get-Item -LiteralPath $roarProductFile).LastWriteTimeUtc
+            if ($actualMtime -ne $expectedMtime) {
+                throw "Clean repeat Reset-RoarProduct did not preserve LastWriteTimeUtc (expected $expectedMtime, got $actualMtime)"
+            }
+
+            # 9b. Corrupted tracked file + stale untracked file must trigger full reset
             Set-Content -LiteralPath $roarProductFile -Value 'corrupted-state' -NoNewline -Encoding Ascii
             $staleProductFile = Join-Path $roarProductDir 'stale.txt'
             New-SentinelFile $staleProductFile 'stale-roar'
@@ -456,6 +467,33 @@ try {
             if (Test-Path -LiteralPath $staleProductFile) {
                 throw 'Repeat Reset-RoarProduct did not remove existing work/roar-product-1.1 before re-cloning'
             }
+
+            # 9c. Untracked file alone (with intact patched content) must trigger full reset
+            New-SentinelFile $staleProductFile 'untracked-only'
+            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Untracked-only Reset-RoarProduct patch content mismatch'
+            if (Test-Path -LiteralPath $staleProductFile) {
+                throw 'Reset-RoarProduct did not rebuild when an untracked file was present'
+            }
+
+            # 9d. Changed patch digest must trigger clean rebuild with updated patch
+            $testPatchAlt = Join-Path $tempRoot 'roar-test-alt.patch'
+            $patchAltText = @(
+                'diff --git a/hello.txt b/hello.txt',
+                '--- a/hello.txt',
+                '+++ b/hello.txt',
+                '@@ -1 +1 @@',
+                '-roar-v1',
+                '+roar-v1-patched-v2',
+                ''
+            ) -join "`n"
+            Set-Content -LiteralPath $testPatchAlt -Value $patchAltText -NoNewline -Encoding Ascii
+            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatchAlt | Out-Null
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched-v2`n" 'Changed patch digest did not rebuild work/roar-product-1.1'
+
+            # 9e. Restore original patch and verify Assert-WorkPath boundary enforcement
+            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Restoring original patch failed in Reset-RoarProduct'
 
             $roarEscapeErr = $null
             try {

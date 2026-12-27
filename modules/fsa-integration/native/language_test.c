@@ -53,6 +53,11 @@ int main(void) {
     assert(wcslen(tip)<=127 && wcslen(tip)>=3 && !wcscmp(tip+wcslen(tip)-3,L"..."));
     fsa_format_tray_tooltip(tip,128,fsa_text(FSA_ZH,TXT_LOCKED_ATMOS_HT),fsa_text(FSA_ZH,TXT_MANUAL),fsa_text(FSA_ZH,TXT_EXIT_AWAITING_STOP),fsa_text(FSA_ZH,TXT_TRAY_WEB_HINT));
     assert(wcslen(tip)<=127 && wcsstr(tip,fsa_text(FSA_ZH,TXT_LOCKED_ATMOS_HT))!=NULL);
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_BUSY),L"Updating capture layout..."));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_OPEN_LOG),L"Open log"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_RESET_PROFILES),L"Reset Audio Profiles"));
+    assert(*fsa_text(FSA_ZH,TXT_RESET_PROFILES));
+    assert(*fsa_text(FSA_EN,TXT_CP_ERR_SELECTOR_TIMEOUT) && *fsa_text(FSA_ZH,TXT_CP_ERR_SELECTOR_TIMEOUT));
     for(int i=0;i<TXT_COUNT;i++) {
         assert(*fsa_text(FSA_ZH,(FSA_Text)i));
         const wchar_t *en=fsa_text(FSA_EN,(FSA_Text)i);
