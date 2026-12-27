@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <!-- Merula workspace commands, drawn on a 20-unit grid. -->
+  <symbol id="field" viewBox="0 0 20 20">
+    <ellipse cx="10" cy="11.7" rx="8.3" ry="4.7" opacity=".5"/>
+    <path d="m10 3 3.7 9-3.7-1.4L6.3 12zM10 14.5v3"/>
+  </symbol>
+  <symbol id="spectrum" viewBox="0 0 20 20">
+    <path d="M2.5 8v4M6.2 5.5v9M10 2.5v15M13.8 7v6M17.5 4v12"/>
+  </symbol>
+  <symbol id="settings" viewBox="0 0 20 20">
+    <path d="M2 5h4m4 0h8M2 15h8m4 0h4"/>
+    <circle cx="8" cy="5" r="2"/><circle cx="12" cy="15" r="2"/>
+  </symbol>
+  <symbol id="source" viewBox="0 0 20 20">
+    <path d="M7 3v3m6-3v3M5 6h10v2.5A5 5 0 0 1 10 14H9A4.7 4.7 0 0 1 5 9zM10 14v3.5M4 6h12"/>
+  </symbol>
+  <symbol id="rotate" viewBox="0 0 20 20">
+    <path d="m4 7 3 2-3 2M7 9H4.4C2.6 9 1 10 1 11.2 1 13.5 5 15 10 15s9-1.5 9-3.8c0-1.7-2.2-3.1-5.8-3.6"/>
+    <path d="M10 2v16" opacity=".6"/>
+  </symbol>
+  <symbol id="zoom" viewBox="0 0 20 20">
+    <circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 4.5 4.5M8.5 6v5M6 8.5h5"/>
+  </symbol>
+  <symbol id="bookmark" viewBox="0 0 20 20">
+    <path d="M5 3h10v14l-5-3.6L5 17zM8 7h4"/>
+  </symbol>
+  <symbol id="chain" viewBox="0 0 20 20">
+    <path d="M2 3h5v5H2zM13 12h5v5h-5z"/>
+    <path d="M10 6h5v3M5 11v3h5" opacity=".42"/>
+    <path d="M7 5.5h3v9h3" stroke="var(--bg-surface)" stroke-width="6.1"/>
+    <path d="M7 5.5h3v9h3" stroke="var(--accent)" stroke-width="3.1"/>
+  </symbol>
+  <symbol id="crosshair" viewBox="0 0 20 20">
+    <circle cx="10" cy="10" r="6.5" opacity=".55"/><path d="M2 10h3m10 0h3M10 2v3m0 10v3"/>
+    <circle cx="10" cy="10" r="1.6" fill="currentColor"/>
+  </symbol>
+  <symbol id="reset" viewBox="0 0 20 20">
+    <path d="M3.5 3v5h5M3.9 7.2A6.8 6.8 0 1 1 3.6 12"/>
+  </symbol>
+  <symbol id="dismiss" viewBox="0 0 20 20"><path d="M5 5l10 10M15 5 5 15"/></symbol>
+  <symbol id="play" viewBox="0 0 20 20"><path d="M5 3.8v12.4L16 10z"/></symbol>
+  <symbol id="pause" viewBox="0 0 20 20"><path d="M6.5 4v12M13.5 4v12"/></symbol>
+  <symbol id="arrow" viewBox="0 0 20 20"><path d="M3 10h14m-6-6 6 6-6 6"/></symbol>
+  <!-- Configuration section index -->
+  <symbol id="nav-eq" viewBox="0 0 20 20">
+    <path d="M1.5 13.5c4 0 3-9 7-9s3 10 7 10c2 0 2-3 3-4"/>
+    <circle cx="8.5" cy="4.5" r="2" fill="var(--bg-canvas)"/>
+  </symbol>
+  <symbol id="nav-calibration" viewBox="0 0 20 20">
+    <path d="M4 3v14M10 3v14M16 3v14M2 8h4m2 5h4m2-8h4"/>
+  </symbol>
+  <symbol id="nav-master" viewBox="0 0 20 20">
+    <path d="M4 16a8 8 0 1 1 12 0M10 11l4-6"/>
+    <circle cx="10" cy="11" r="1.6"/>
+  </symbol>
+  <symbol id="nav-convolution" viewBox="0 0 20 20">
+    <path d="M2 10h2l1-8 2.5 16L10 5l2 9 2-6 1 2h3"/>
+  </symbol>
+  <symbol id="nav-device" viewBox="0 0 20 20">
+    <rect x="1.5" y="4.5" width="17" height="11" rx="2"/>
+    <circle cx="13.5" cy="10" r="2"/><path d="M5 9v2m2-2v2"/>
+  </symbol>
+  <symbol id="nav-layout" viewBox="0 0 20 20">
+    <circle cx="10" cy="10" r="2"/><path d="M4 5a8 8 0 0 1 12 0M4 15a8 8 0 0 0 12 0M2 8v4m16-4v4"/>
+  </symbol>
+  <symbol id="nav-routing" viewBox="0 0 20 20">
+    <path d="M2 5h3.5c6 0 3 10 9 10H18m-3-3 3 3-3 3M2 15h3.5c2 0 2.5-1 3-2m3-6c.5-1 1-2 3-2H18m-3-3 3 3-3 3"/>
+  </symbol>
+  <symbol id="nav-binaural" viewBox="0 0 20 20">
+    <path d="M2.5 13V10a7.5 7.5 0 1 1 15 0v3M2.5 11h3v6h-1a2 2 0 0 1-2-2zm15 0h-3v6h1a2 2 0 0 0 2-2z"/>
+  </symbol>
+  <symbol id="nav-profiles" viewBox="0 0 20 20">
+    <path d="m10 2 8 4-8 4-8-4zM2 10l8 4 8-4M2 14l8 4 8-4"/>
+  </symbol>
+  <symbol id="nav-advanced-audio" viewBox="0 0 20 20">
+    <path d="M2 6h3m4 0h9M2 14h9m4 0h3"/><circle cx="7" cy="6" r="2"/><circle cx="13" cy="14" r="2"/>
+  </symbol>
+  <symbol id="nav-developer" viewBox="0 0 20 20">
+    <path d="M2 4h16v12H2zM5 8l2 2-2 2m5 0h4"/>
+  </symbol>
+  <symbol id="nav-json" viewBox="0 0 20 20">
+    <path d="M8 2H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h1M12 2h1a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-1"/>
+  </symbol>
+</svg>

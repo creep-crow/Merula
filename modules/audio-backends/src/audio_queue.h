@@ -13,7 +13,7 @@ struct EndpointRenderStats {
     std::wstring routeName,endpointName;
     bool isMaster{},lowLatencyApi{},mmcssEnabled{};
     std::uint64_t starvationFrames{};
-    std::uint64_t callbacks{}, callbackMaxGapNs{}, callbackMaxWorkNs{}, resets{}, resyncs{}, rateChanges{}, latencyChanges{}, clippedOutputSamples{};
+    std::uint64_t callbacks{}, callbackMaxGapNs{}, callbackMaxWorkNs{}, resets{}, resyncs{}, rateChanges{}, latencyChanges{};
     std::uint32_t asioRingFrames{};
     double sourceFrame{}, sampleRate{};
     double clockSeconds{},clockDeltaMilliseconds{},relativeRatePpm{},resampleAdjustmentPpm{},phaseErrorMilliseconds{},maximumPhaseErrorMilliseconds{},bufferMilliseconds{},streamLatencyMilliseconds{};

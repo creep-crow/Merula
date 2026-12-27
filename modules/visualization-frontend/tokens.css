@@ -1,0 +1,257 @@
+/* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
+@layer reset, tokens, base, layout, components, stage, motion, utilities, overrides;
+
+@layer tokens {
+  /* Palette, type, control geometry and timing are shared by both pages. */
+  :root {
+    --m-obsidian-950: #0b0a09;
+    --m-obsidian-900: #0e0d0c;
+    --m-obsidian-850: #161513;
+    --m-obsidian-800: #1f1e1b;
+    --m-neutral-900:  #0e0e0e; /* C = 0.000 zero-chroma stage */
+    --m-neutral-850:  #171717;
+    --m-bone-100:     #eae6df;
+    --m-ash-300:      #aca79e;
+    --m-ash-400:      #928d84;
+    --m-ash-500:      #736f68;
+    --m-ash-600:      #2b2926;
+    --m-amber-500:    #e39e38;
+    --m-amber-400:    #eeb050;
+    --m-amber-300:    #f2be68;
+    --m-amber-950:    #2b2112;
+    --m-amber-ink:    #13110d;
+
+    --font-han: "Merula Han UI", "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    --font-ui: "DM Sans", "DM Sans Fallback", var(--font-han);
+    --font-display: "Sora", "Sora Fallback", "Merula Han Motion", var(--font-ui);
+    --font-mono: "Geist Mono", "Geist Mono Fallback", "Cascadia Mono", Consolas, "Merula Han UI", "Microsoft YaHei UI", monospace;
+    --text-brand:   1.1875rem;
+    --text-heading: 1.125rem;
+    --text-body:    0.9375rem;
+    --text-sm:      0.8125rem;
+    --text-micro:   0.75rem;
+
+    --topbar-h:     44px;
+    --inspector-w:  304px;
+    --ctl-h:        28px;
+    --ctl-h-sm:     24px;
+    --radius-ctl:   4px;
+    --radius-panel: 6px;
+
+    --motion-feedback: 100ms;
+    --motion-reveal:   140ms;
+    --motion-material: 180ms;
+    --motion-settle:   240ms;
+    --motion-theme:    0ms;
+    --ease-out-sharp:  cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-material:   ease;
+    --ease-theme:      cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  :root:lang(zh) { --text-heading: 1.3125rem; }
+
+  /* Fullscreen inspection and recording playback keep their own dark exposure. */
+  :root,
+  .scene-panel:is(:fullscreen, [data-darkroom]),
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='%23aca79e' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
+    --bg-canvas:             var(--m-obsidian-900);
+    --bg-surface:            var(--m-obsidian-850);
+    --bg-raised:             var(--m-obsidian-800);
+    --bg-well:               var(--m-obsidian-950);
+    --stage-ground:          var(--m-neutral-900);
+    --stage-surface:         var(--m-neutral-850);
+    --surface-scrim:         rgba(14, 14, 14, 0.86);
+
+    --ink-primary:           var(--m-bone-100);
+    --ink-secondary:         var(--m-ash-300);
+    --text-muted:            var(--m-ash-400);
+    --border-hairline:       var(--m-ash-600);
+    --border-control:        var(--m-ash-500);
+    --border-control-active: #918b81;
+
+    --accent:                var(--m-amber-500);
+    --accent-hover:          var(--m-amber-400);
+    --accent-ink:            var(--m-amber-ink);
+    --accent-surface:        var(--m-amber-950);
+    --text-on-active:        var(--m-amber-300);
+
+    /* Audio states use hues distinct from commands and focus. */
+    --status-live:           #5cc49a;
+    --status-warn:           #e6b55a;
+    --clip-text:             #ff928b;
+    --clip-border:           #e5534b;
+    --clip-surface:          #231212;
+    --clip-badge-bg:         #311616;
+    --state-solo-bg:         #e8c366;
+    --state-solo-ink:        #18150d;
+    --state-mute-bg:         #d65a54;
+    --state-mute-ink:        #170c0b;
+    --state-polarity-bg:     #6fa3c7;
+    --state-polarity-ink:    #13110d;
+
+    --meter-low:             #5e5b55;
+    --meter-mid:             #8c877e;
+    --meter-high:            #d5cec0;
+    --meter-peak:            #f0ece4;
+    --meter-peak-lfe:        #c99f57;
+    --meter-peak-clip:       #e5534b;
+    --meter-zero-line:       #8e8980;
+
+    /* Protocol indicators. */
+    --proto-asio:            #6fa3c7;
+    --proto-aoip:            #7bc0a3;
+    --proto-wasapi:          #c9a25b;
+    --proto-lsac:            #c98b7c;
+
+    --ink-muted:             var(--text-muted);
+    --ink-accent:            var(--accent);
+    --ink-warning:           var(--status-warn);
+    --ink-live:              var(--status-live);
+    --meter-lfe:             var(--meter-peak-lfe);
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='%2354514b' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
+    --bg-canvas:             #f3f1ec;
+    --bg-surface:            #faf9f5;
+    --bg-raised:             #e8e5dd;
+    --bg-well:               #dfdcd3;
+    --stage-ground:          #eaeaea;
+    --stage-surface:         #f4f4f4;
+    --surface-scrim:         rgba(250, 249, 245, 0.90);
+
+    --ink-primary:           #1d1c19;
+    --ink-secondary:         #54514b;
+    --text-muted:            #615d56;
+    --border-hairline:       #d4d0c7;
+    --border-control:        #77736b;
+    --border-control-active: #524e47;
+
+    --accent:                #9e5a08;
+    --accent-hover:          #844a05;
+    --accent-ink:            #faf9f5;
+    --accent-surface:        #f3e5ce;
+    --text-on-active:        #6e3d03;
+
+    --status-live:           #1e6f50;
+    --status-warn:           #9e5a08;
+    --clip-text:             #a8241f;
+    --clip-border:           #c4342f;
+    --clip-surface:          #faeaea;
+    --clip-badge-bg:         #f5d7d5;
+    --state-solo-bg:         #e8bc52;
+    --state-solo-ink:        #1f1807;
+    --state-mute-bg:         #b83b35;
+    --state-mute-ink:        #faf9f5;
+    --state-polarity-bg:     #2c6287;
+    --state-polarity-ink:    #faf9f5;
+
+    --meter-low:             #827e77;
+    --meter-mid:             #66635c;
+    --meter-high:            #45413b;
+    --meter-peak:            #201f1d;
+    --meter-peak-lfe:        #875c16;
+    --meter-peak-clip:       var(--clip-border);
+    --meter-zero-line:       #706d66;
+
+    /* Stronger text ink keeps small type legible even on recessed wells. */
+    --ink-accent:            var(--accent-hover);
+    --ink-warning:           var(--accent-hover);
+    --ink-live:              #1b654a;
+
+    --proto-asio:            #2c5e80;
+    --proto-aoip:            #26664d;
+    --proto-wasapi:          #875c16;
+    --proto-lsac:            #8a4c3e;
+  }
+
+  /* Give operating text and data a little more room on desktop monitors. */
+  @media (min-width: 1280px) {
+    :root { --text-sm: 0.875rem; }
+  }
+
+  @media (min-width: 1600px) and (min-height: 920px) {
+    :root {
+      --text-heading: 1.25rem;
+      --text-body: 1rem;
+      --ctl-h: 32px;
+      --ctl-h-sm: 26px;
+    }
+    :root:lang(zh) { --text-heading: 1.375rem; }
+  }
+
+  @media (min-width: 768px) and (max-width: 1199px) {
+    :root { --inspector-w: 264px; }
+  }
+
+  @media (max-width: 767px), (pointer: coarse) {
+    :root {
+      --ctl-h: 44px;
+      --ctl-h-sm: 44px;
+    }
+  }
+
+  :root.theme-changing {
+    --motion-theme: 320ms;
+  }
+
+  @media (prefers-contrast: more) {
+    :root,
+    .scene-panel:is(:fullscreen, [data-darkroom]),
+    :root[data-theme="dark"] {
+      --ink-secondary:         var(--ink-primary);
+      --accent:                var(--m-amber-400);
+      --accent-hover:          var(--m-amber-300);
+      --state-mute-bg:         #f59189;
+      --state-polarity-bg:     #98bfda;
+      --proto-asio:            #87b8dd;
+      --proto-lsac:            #eca592;
+      --proto-wasapi:          #dfbf86;
+      --text-muted:            #e8e4dc;
+      --text-on-active:        #ffe0a3;
+      --border-control:        #b5b0a6;
+      --border-control-active: #f2be68;
+      --surface-scrim:         rgba(14, 14, 14, 0.94);
+      --clip-text:             #ffd4d1;
+      --clip-border:           #ffb0ab;
+      --meter-low:             #b5b0a6;
+      --meter-mid:             #d5cec0;
+      --meter-high:            #f0ece4;
+      --meter-peak:            #ffffff;
+      --meter-peak-lfe:        #fff0c2;
+      --meter-peak-clip:       #ffd4d1;
+      --meter-zero-line:       #eae6df;
+    }
+
+    :root[data-theme="light"] {
+      --ink-secondary:         var(--ink-primary);
+      --text-muted:            #332f29;
+      --accent:                #643502;
+      --accent-hover:          #572e02;
+      --text-on-active:        var(--accent-hover);
+      --border-control:        #413d37;
+      --border-control-active: var(--accent);
+      --surface-scrim:         rgba(250, 249, 245, 0.97);
+      --status-live:           #0e4934;
+      --ink-live:              var(--status-live);
+      --status-warn:           var(--accent);
+      --clip-text:             #74130f;
+      --clip-border:           #7a1913;
+      --state-mute-bg:         #8a2621;
+      --state-polarity-bg:     #204768;
+      --proto-asio:            #204768;
+      --proto-aoip:            #184533;
+      --proto-lsac:            #672c1f;
+      --proto-wasapi:          #5e3e0b;
+      --meter-low:             #413d37;
+      --meter-mid:             #332f29;
+      --meter-high:            #201f1d;
+      --meter-peak:            #0e0d0c;
+      --meter-peak-lfe:        var(--proto-wasapi);
+      --meter-zero-line:       var(--ink-primary);
+    }
+  }
+}

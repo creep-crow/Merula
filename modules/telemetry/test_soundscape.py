@@ -217,6 +217,109 @@ class Tests(unittest.TestCase):
                 self.assertNotIn("applicationName", obj)
                 self.assertNotIn("sourceCategory", obj)
 
+    def test_invalid_nspo_packet_rolls_back_all_object_state(self):
+        self.feed(seq=0, count=3, ident=10, gen=1)
+        meta_before = dict(self.e.object_meta)
+        frames_before = list(self.e.object_frames.items())
+        last_before = self.e.object_last
+        received_before = self.e.object_received
+
+        # 1. Non-finite position/gain in a later row must not mutate any state.
+        bad_row = HEADER.pack(b"NSPO", 1, 2, 480, 48000, 1, 1) + (
+            ROW.pack(0, 10, 1, 4, 1, 1.0, 2.0, 3.0, 1, 0.5, 1)
+            + struct.pack("<480f", *([0.25] * 480))
+            + ROW.pack(1, 11, 1, 4, 1, float("nan"), 2.0, 3.0, 1, 0.5, 1)
+            + struct.pack("<480f", *([0.25] * 480))
+        )
+        self.assertFalse(self.e.ingest_objects(bad_row))
+
+        # 2. Identity mismatch on slot 1 after valid slot 0 must not mutate any state.
+        bad_ident = HEADER.pack(b"NSPO", 1, 2, 480, 48000, 1, 1) + (
+            ROW.pack(0, 10, 1, 4, 1, 1.0, 2.0, 3.0, 1, 0.5, 1)
+            + struct.pack("<480f", *([0.25] * 480))
+            + ROW.pack(1, 999, 1, 4, 1, 1.0, 2.0, 3.0, 1, 0.5, 1)
+            + struct.pack("<480f", *([0.25] * 480))
+        )
+        self.assertFalse(self.e.ingest_objects(bad_ident))
+
+        # 3. Invalid object type must not mutate any state.
+        bad_type = HEADER.pack(b"NSPO", 1, 1, 480, 48000, 1, 1) + (
+            ROW.pack(0, 10, 999, 4, 1, 1.0, 2.0, 3.0, 1, 0.5, 1)
+            + struct.pack("<480f", *([0.25] * 480))
+        )
+        self.assertFalse(self.e.ingest_objects(bad_type))
+
+        self.assertEqual(self.e.object_meta, meta_before)
+        self.assertEqual(list(self.e.object_frames.items()), frames_before)
+        self.assertEqual(self.e.object_last, last_before)
+        self.assertEqual(self.e.object_received, received_before)
+        self.assertEqual(self.e.object_invalid, 3)
+
+    def test_multiframe_batch_snapshot_and_split_ingest_equivalence(self):
+        now_a = [0.0]
+        now_b = [0.0]
+        direct = SoundscapeEngine(clock=lambda: now_a[0], meter_backend="python")
+        split = SoundscapeEngine(clock=lambda: now_b[0], meter_backend="python")
+        split.session = direct.session
+
+        for seq in range(10):
+            now_a[0] = now_b[0] = seq * 0.01
+            out = block(seq, value=0.25 + 0.01 * seq)
+            obj = HEADER.pack(b"NSPO", 1, 3, 480, 48000, 1, seq) + b"".join(
+                [
+                    ROW.pack(0, 100, 1, 4, 1, 1.0 + seq, 2.0, -3.0, 1, 0.5, 1)
+                    + struct.pack("<480f", *([0.1 * (seq + 1)] * 480)),
+                    ROW.pack(
+                        1,
+                        101,
+                        contract.BED_TYPES[0],
+                        4,
+                        1,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0,
+                        0.5,
+                        1,
+                    )
+                    + struct.pack("<480f", *([0.2] * 480)),
+                    ROW.pack(
+                        2,
+                        102,
+                        1,
+                        12 if seq == 5 else 4,
+                        2 if seq > 5 else 1,
+                        -1.0,
+                        0.5,
+                        2.0,
+                        1,
+                        0.5,
+                        1,
+                    )
+                    + struct.pack("<480f", *([0.3] * 480)),
+                ]
+            )
+            self.assertTrue(direct.ingest(out))
+            self.assertTrue(direct.ingest_objects(obj))
+            self.assertTrue(split.commit_ingest(split.prepare_ingest(out)))
+            self.assertTrue(split.commit_objects(split.prepare_objects(obj)))
+
+        direct.flush(True)
+        split.flush(True)
+        self.assertEqual(direct.latest, split.latest)
+        snap = contract.validate(direct.latest)
+        objs = snap["taps"]["decoded-input"]["objects"]
+        self.assertEqual(len(objs), 3)
+        self.assertEqual(objs[0]["meter"]["sampleCount"], 4800)
+        self.assertNotIn("activeDurationUs", objs[0])
+        self.assertEqual(objs[0]["spatial"]["position"], [10.0, 2.0, -3.0])
+        self.assertEqual(objs[1]["kind"], "static")
+        self.assertEqual(objs[1]["staticType"], contract.BED_TYPES[0])
+        self.assertIsNone(objs[1]["spatial"]["position"])
+        self.assertEqual(objs[2]["objectKey"]["generation"], 2)
+        self.assertEqual(objs[2]["meter"]["sampleCount"], 1920)
+        self.assertNotIn("activeDurationUs", objs[2])
+
 
 if __name__ == "__main__":
     unittest.main()

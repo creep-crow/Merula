@@ -47,6 +47,7 @@ function assertValidatePlaybackError(config,expectedError){
   }
  );
 }
+let answerDialog=()=>true;
 class Element {
  constructor(tag='div'){this.tag=tag;this.tagName=tag.toUpperCase();this.children=[];this.dataset={};this.listeners={};this.value='';this.checked=false;this.hidden=false;this.open=false;this.attrs={};this.focused=false;}
  set value(value){this._value=String(value);}
@@ -56,6 +57,12 @@ class Element {
  setAttribute(key,value){this.attrs[key]=value;}
  removeAttribute(key){delete this.attrs[key];}
  focus(){this.focused=true;focusedElement=this;}
+ showModal(){
+  this.open=true;
+  this.returnValue=answerDialog(document.getElementById('confirmText').textContent)?'accept':'cancel';
+  this.open=false;
+  this.onclose();
+ }
  scrollIntoView(){}
  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(c=>c!==this);}
  addEventListener(key,fn){(this._listenerLists??={})[key]??=[];this._listenerLists[key].push(fn);this.listeners[key]=(...args)=>{let out;for(const handler of [...this._listenerLists[key]])out=handler(...args);return out;};}
@@ -66,7 +73,7 @@ class Element {
 let focusedElement=null;
 const elements=new Map();
 const element=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
-const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,confirm:globalThis.confirm,localStorage:globalThis.localStorage};
+const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,localStorage:globalThis.localStorage};
 const storageMap=new Map();
 globalThis.localStorage={getItem:k=>storageMap.has(k)?storageMap.get(k):null,setItem:(k,v)=>storageMap.set(k,String(v)),removeItem:k=>storageMap.delete(k),clear:()=>storageMap.clear()};
 globalThis.document={getElementById:element,createElement:tag=>new Element(tag),hidden:false};
@@ -76,10 +83,11 @@ element('savePresetInline').hidden=true;
 element('savePresetAs').setAttribute('aria-expanded','false');
 let nextPoll=null,timerSeq=0;
 const activeTimers=new Map();
-globalThis.window={addEventListener(){}};globalThis.confirm=()=>true;
+globalThis.window={addEventListener(){}};answerDialog=()=>true;
 globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn,delay});nextPoll=()=>{activeTimers.delete(id);return fn();};return id;};
 globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
+let nextPlaybackExists=true;
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
@@ -120,7 +128,8 @@ globalThis.fetch=async(url,options={})=>{
    saves++;playback=request.config;
   }
   const detail=nextGetValidationDetail;nextGetValidationDetail=null;
-  body={id:'playback',exists:true,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
+  body={id:'playback',exists:nextPlaybackExists,path:'D:/fixture.json',revision:currentRevision,config:structuredClone(playback),formDefaults,validationError:detail?.code??null,validationErrorDetail:detail??null};
+  nextPlaybackExists=true;
  }
  else if(url.endsWith('/config/backend'))body={id:'backend',exists:true,path:'D:/backend.json',revision:'fixture-revision',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false}};
  else if(url.endsWith('/presets')){
@@ -200,6 +209,7 @@ globalThis.fetch=async(url,options={})=>{
 };
 try{
  await import(new URL('./configuration.js',import.meta.url).href+'?fixture='+Date.now());
+ assert.equal(element('fields').children.find(item=>item.dataset.section==='calibration').open,true,'Calibration starts expanded');
  const input=path=>element('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
  const unitToggle=(kind,val)=>element('fields').querySelectorAll('button').find(b=>b.dataset.unitToggle===kind&&b.dataset.unitValue===val);
  const unitReadout=path=>element('fields').querySelectorAll('small').find(s=>s.dataset.unitReadoutFor===path);
@@ -215,16 +225,26 @@ try{
  assert.equal(input('outputProcessing.delayFrames.0').value,'0');
  assert.equal(unitReadout('outputProcessing.delayFrames.0').textContent,'0 frames');
  // Load precise linear trim & delay values via JSON; verify untouched channels keep exact linear values on save (no rounding drift).
- const preciseTrim=0.731234;
+ const preciseTrim=0.731234567891;
  element('rawConfig').value=JSON.stringify({...playback,master:0.5,outputProcessing:{bypass:false,trim:[preciseTrim,1,0,1,1,1,1,1,1,1,1,1],delayFrames:[7,48,0,0,0,0,0,0,0,0,0,0],limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}}});
  element('rawConfig').listeners.input();
  element('fromJson').onclick();
- assert.equal(input('master').value,'-6.02');
+ assert.equal(input('master').value,'−6.02');
  assert.equal(unitReadout('master').textContent,'≈ 0.5× linear');
- assert.equal(input('outputProcessing.trim.2').value,'-inf');
+ assert.equal(input('outputProcessing.trim.2').value,'−∞');
  assert.equal(unitReadout('outputProcessing.trim.2').textContent,'0× linear (mute)');
  assert.equal(input('outputProcessing.delayFrames.1').value,'1');
  assert.equal(unitReadout('outputProcessing.delayFrames.1').textContent,'48 frames');
+ const trim=input('outputProcessing.trim.0');
+ trim.listeners.focus();
+ trim.listeners.keydown({key:'Enter',preventDefault(){}});
+ assert.equal(trim._rawValue,preciseTrim,'Untouched Enter preserves the full calibration gain');
+ trim.listeners.focus();
+ trim.value='−7';trim.listeners.input();
+ trim.value='−7bad';trim.listeners.input();
+ trim.listeners.blur();
+ assert.equal(trim._rawValue,preciseTrim);
+ assert.equal(trim.value,'−2.72');
  // Edit only trim[1] in dB (-6 dB), delayFrames[2] in ms (1.5 ms -> 72 frames), and trim[3] to -inf (mute -> 0 linear).
  input('outputProcessing.trim.1').value='-6';input('outputProcessing.trim.1').listeners.input();
  assert.equal(unitReadout('outputProcessing.trim.1').textContent,'≈ 0.501× linear');
@@ -288,17 +308,33 @@ try{
  assert.equal(storageMap.get('merula.config.delayUnit'),'frames');
  assert.equal(unitToggle('gain','linear').attrs['aria-pressed'],'true');
  assert.equal(unitToggle('delay','frames').attrs['aria-pressed'],'true');
- assert.equal(input('master').type,'number');
- assert.equal(input('outputProcessing.trim.0').value,String(preciseTrim));
+ assert.equal(input('master').type,'text');
+ assert.equal(input('master').attrs.role,'spinbutton');
+ assert.equal(input('master').attrs['aria-valuemax'],'16');
+ assert.equal(input('outputProcessing.trim.0').value,'0.731235');
+ assert.equal(input('outputProcessing.trim.0')._rawValue,preciseTrim);
  assert.equal(input('outputProcessing.trim.2').value,'0');
- assert.equal(unitReadout('outputProcessing.trim.2').textContent,'-inf dB (mute)');
+ assert.equal(unitReadout('outputProcessing.trim.2').textContent,'−∞ dB (mute)');
  assert.equal(input('outputProcessing.delayFrames.1').value,'48');
  assert.equal(unitReadout('outputProcessing.delayFrames.1').textContent,'1 ms');
  assert.equal(input('outputProcessing.delayFrames.2').value,'72');
+ unitToggle('delay','m').onclick();
+ assert.equal(input('outputProcessing.delayFrames.1').value,'0.343');
+ assert.equal(input('outputProcessing.delayFrames.1').attrs['aria-valuemax'],'343');
+ unitToggle('delay','cm').onclick();
+ const cmDelay=input('outputProcessing.delayFrames.1');
+ assert.equal(cmDelay.value,'34.3');
+ assert.equal(cmDelay.parentElement.dataset.displayUnit,'cm');
+ cmDelay.listeners.focus();
+ cmDelay.value='68.6';cmDelay.listeners.input();
+ cmDelay.listeners.blur();
+ unitToggle('delay','frames').onclick();
+ assert.equal(cmDelay.value,'96','Distance uses the 48 kHz DSP timeline and speed of sound of 343 m/s');
+ assert.equal(input('outputProcessing.delayFrames.0')._rawValue,7);
  // Entering linear master 0.731234 then switching to dB (-2.72) before saving must preserve canonical 0.731234 until edited.
  input('master').value='0.731234';input('master').listeners.input();
  unitToggle('gain','db').onclick();
- assert.equal(input('master').value,'-2.72');
+ assert.equal(input('master').value,'−2.72');
  assert.equal(unitReadout('master').textContent,'≈ 0.731× linear');
  element('toJson').onclick();
  assert.equal(JSON.parse(element('rawConfig').value).master,0.731234,'Switching linear->dB must preserve canonical value before save');
@@ -312,6 +348,42 @@ try{
  element('toJson').onclick();
  assert.ok(Math.abs(JSON.parse(element('rawConfig').value).master-10**(-6/20))<1e-12);
  unitToggle('gain','linear').onclick();
+ // Moving a speaker to another index must not count as an unsaved edit.
+ playback={...playback,outputLayout:'7.1.4',outputProcessing:{
+  trim:Array.from({length:12},(_,i)=>i===0?.75:1),
+  delayFrames:Array.from({length:12},(_,i)=>i===0?100:0),
+  mute:Array.from({length:12},(_,i)=>i===0),
+  invert:Array.from({length:12},(_,i)=>i===0)
+ }};
+ await element('reload').onclick();
+ input('outputLayout').value='9.1.6';input('outputLayout').listeners.change();
+ for(const property of ['trim','delayFrames','mute','invert']){
+  assert.equal(input(`outputProcessing.${property}.0`).dataset.modified,undefined,'New wide speaker uses neutral calibration');
+  assert.equal(input(`outputProcessing.${property}.6`).dataset.modified,undefined,'Migrated left retains saved values');
+ }
+ input('outputProcessing.trim.6').value='0.5';input('outputProcessing.trim.6').listeners.input();
+ assert.equal(input('outputProcessing.trim.6').dataset.modified,'true');
+ // An untouched first-run template has no driver. Existing invalid settings
+ // still show the structured error and target the driver on load.
+ playback={renderer:'roar',driver:'',master:1};
+ const noDriver={code:'InvalidDesktopPlayback',field:'driver',expected:'asio:{CLSID}'};
+ nextPlaybackExists=false;
+ nextGetValidationDetail=noDriver;
+ await element('reload').onclick();
+ assert.equal(element('chooseOutput').hidden,false);
+ assert.equal(element('presetBar').dataset.empty,'true');
+ assert.notEqual(input('driver').attrs['aria-invalid'],'true');
+ assert.notEqual(focusedElement,input('driver'));
+ element('chooseOutput').onclick();
+ assert.equal(focusedElement,input('driver'));
+ input('driver').value='asio:{fixture}';
+ input('driver').listeners.change();
+ assert.equal(element('chooseOutput').hidden,true);
+ nextGetValidationDetail=noDriver;
+ await element('reload').onclick();
+ assert.equal(element('chooseOutput').hidden,true);
+ assert.equal(input('driver').attrs['aria-invalid'],'true');
+ assert.equal(focusedElement,input('driver'));
  // Reset fixture back to clean initial state in Linear/Frames mode for existing regression checks.
  playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
  saves=0;
@@ -671,9 +743,10 @@ try{
  assert.equal(element('dirtyState').dataset.tone,'warn');
  // Verify progressive disclosure structure, ASIO driver display names, runtime summary, and structured error handling.
  const topChildren=element('fields').children;
- const firstDetailsIdx=topChildren.findIndex(c=>c.tag==='details');
- assert.ok(firstDetailsIdx>=3,'Essential Output & Device, Speaker Layout, and Master Volume groups must precede all <details>');
- const topLevelFieldsets=topChildren.slice(0,firstDetailsIdx).filter(c=>c.tag==='fieldset');
+ assert.ok(topChildren[0].className.includes('eq-section'),'Parametric EQ opens the playback workspace');
+ assert.equal(topChildren[1].dataset.section,'calibration','Channel calibration follows the EQ graph in tab order');
+ const topLevelFieldsets=topChildren.filter(c=>c.tag==='fieldset');
+ assert.ok(topLevelFieldsets.length>=4,'EQ, master volume, output and speaker layout are always exposed');
  const topLevelPaths=topLevelFieldsets.flatMap(fs=>fs.querySelectorAll('[data-path]').map(el=>el.dataset.path));
  assert.ok(topLevelPaths.includes('outputBackend'));
  assert.ok(topLevelPaths.includes('driver'));
@@ -684,7 +757,8 @@ try{
  }
  const disclosures=topChildren.filter(c=>c.tag==='details');
  assert.ok(disclosures.length>=3);
- assert.ok(disclosures.every(d=>d.open===false),'All advanced disclosures start collapsed');
+ assert.ok(disclosures.filter(d=>d.dataset.section!=='calibration').every(d=>d.open===false),'All advanced disclosures start collapsed');
+ assert.equal(disclosures.find(d=>d.dataset.section==='calibration').open,false,'Manual calibration collapse survives a re-render');
  // Human-readable ASIO driver name in <select> while keeping asio:{CLSID} value.
  const driverSelect=input('driver');
  assert.equal(driverSelect.tag,'select');
@@ -811,6 +885,7 @@ try{
  assert.equal(focusedElement,element('savePresetAs'));
  assert.equal(presetStore.has('Daytime 7.1.4'),true);
  assert.equal(element('presetSelect').value,'Daytime 7.1.4');
+ assert.equal(element('presetBar').dataset.empty,'false');
  assert.equal(element('applyPreset').disabled,false);
  // Unchanged status polls must not rebuild #presetSelect option elements.
  const presetSelectEl=element('presetSelect');
@@ -853,20 +928,20 @@ try{
  // Duplicate & case-only Save As collision must reject without overwriting when confirm is cancelled.
  input('master').value='0.65';input('master').listeners.input();
  input('outputProcessing.limiter.ceiling').value='0.85';input('outputProcessing.limiter.ceiling').listeners.input();
- globalThis.confirm=()=>false;
+ answerDialog=()=>false;
  element('presetNameInput').value='daytime 7.1.4';
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
  assert.equal(element('savePresetInline').hidden,false);
  assert.equal(element('result').dataset.error,'true');
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  // Save As with a new unique name "Late-Night Limiter" succeeds.
  element('presetNameInput').value='Late-Night Limiter';
  await element('confirmSavePreset').onclick();
  assert.equal(presetStore.has('Late-Night Limiter'),true);
  // Cancellation when dirty or rawDirty: Apply and A/B must prompt and preserve unsaved edits when cancelled.
  const activationsBeforeCancel=presetActivations;
- globalThis.confirm=()=>false;
+ answerDialog=()=>false;
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  await element('applyPreset').onclick();
  assert.equal(presetActivations,activationsBeforeCancel);
@@ -876,7 +951,7 @@ try{
  await element('applyPreset').onclick();
  assert.equal(presetActivations,activationsBeforeCancel);
  assert.equal(element('rawConfig').value,'{"unsaved":true}');
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  // Activate "Daytime 7.1.4" then "Late-Night Limiter" -> live-applied, enables A/B Toggle.
  element('presetSelect').value='Daytime 7.1.4';element('presetSelect').listeners.change();
  assert.equal(element('applyPreset').dataset.restartRequired,'false');
@@ -891,12 +966,12 @@ try{
  // A/B Toggle cancellation when dirty preserves edits and does not activate.
  input('master').value='0.55';input('master').listeners.input();
  const activationsBeforeAbCancel=presetActivations;
- globalThis.confirm=()=>false;
+ answerDialog=()=>false;
  await element('abTogglePreset').onclick();
  assert.equal(presetActivations,activationsBeforeAbCancel);
  assert.equal(input('master').value,'0.55');
  assert.equal(element('dirtyState').dataset.tone,'dirty');
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  // A/B Toggle swaps back to "Daytime 7.1.4" and then back to "Late-Night Limiter" in one click each.
  await element('abTogglePreset').onclick();
  assert.equal(playback.master,1);
@@ -958,6 +1033,33 @@ try{
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.master,0.38);
  assert.equal(element('dirtyState').dataset.tone,'saved');
+ // While typing, a same-session ACK can advance the revision but cannot
+ // replace the focused draft or make its eventual commit stale.
+ let releaseFocusedGate;
+ holdNextLiveApply=new Promise(resolve=>{releaseFocusedGate=resolve;});
+ const delayedFocused=element('saveApply').onclick();
+ const activeMaster=input('master');
+ document.activeElement=activeMaster;
+ activeMaster.listeners.focus();
+ activeMaster.value='0.395';activeMaster.listeners.input();
+ releaseFocusedGate();
+ await delayedFocused;
+ assert.equal(activeMaster.value,'0.395');
+ activeMaster.listeners.blur();
+ delete document.activeElement;
+ await element('configForm').listeners.submit({preventDefault(){}});
+ assert.equal(playback.master,0.395);
+ // An ACK for another layout must not install its revision or reset the current form.
+ let releaseLayoutGate;
+ holdNextLiveApply=new Promise(resolve=>{releaseLayoutGate=resolve;});
+ const beforeLayoutChange=element('revisionInfo').textContent;
+ const delayedLayout=element('saveApply').onclick();
+ input('outputLayout').value='5.1';input('outputLayout').listeners.change();
+ releaseLayoutGate();
+ await delayedLayout;
+ assert.equal(input('outputLayout').value,'5.1');
+ assert.equal(element('revisionInfo').textContent,beforeLayoutChange);
+ await element('reload').onclick();
  // Delayed applyLive must not clobber the Backend tab or its revision baseline if the user switches tabs while in flight.
  let releaseLiveTabGate;
  holdNextLiveApply=new Promise(resolve=>{releaseLiveTabGate=resolve;});
@@ -1040,12 +1142,12 @@ try{
  assert.equal(presetStore.get('Late-Night Limiter').config.master,0.6);
  assert.equal(focusedElement,element('overwritePreset'));
  // Duplicate/case-only Import must require explicit overwrite confirmation.
- globalThis.confirm=()=>false;
+ answerDialog=()=>false;
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.33})}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,1);
  assert.equal(element('result').dataset.error,'true');
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  element('importPresetFile').files=[{name:'daytime 7.1.4.json',text:async()=>JSON.stringify({...playback,master:0.95})}];
  await element('importPresetFile').listeners.change({target:element('importPresetFile')});
  assert.equal(presetStore.get('Daytime 7.1.4').config.master,0.95);
@@ -1111,11 +1213,11 @@ try{
  assert.equal(element('abTogglePreset').textContent,'A/B 切换 (Daytime 7.1.4)');
  // Confirm prompt and live-reload failure preserve Chinese copy and dynamic {error} parameter.
  let lastConfirmPrompt='';
- globalThis.confirm=msg=>{lastConfirmPrompt=msg;return false;};
+ answerDialog=msg=>{lastConfirmPrompt=msg;return false;};
  input('master').value='0.52';input('master').listeners.input();
  await element('abTogglePreset').onclick();
  assert.equal(lastConfirmPrompt,'放弃未保存的修改并应用所选预设？');
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  presetActivateMode='failed';
  await element('abTogglePreset').onclick();
  assert.equal(element('result').dataset.error,'true');
@@ -1151,7 +1253,7 @@ try{
  const endpointRefresh=path=>element('fields').querySelectorAll('button').find(b=>b.dataset.endpointRefresh===path);
  const endpointWarning=path=>input(path)?.parentElement?.querySelector('.field-warning');
  assert.equal(endpointSelect('wasapi.endpointId').value,speakerId);
- assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — Default');
+ assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) · Default');
  assert.equal(input('wasapi.endpointId').hidden,true);
  // Live WASAPI calibration edits keep Save & Apply Live enabled and apply via POST /api/web/dsp/apply.
  input('lsac.trim.0').value='0.85';input('lsac.trim.0').listeners.input();
@@ -1218,7 +1320,7 @@ try{
  playback.pcmCapture.inputEndpointId=speakerId;
  await element('reload').onclick();
  await endpointRefresh('wasapi.endpointId').onclick();
- assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) — 默认');
+ assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) · 默认');
  assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
  assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
  // Parametric EQ live-apply UI: scope switching, band add/edit/delete, REW/APO import, live apply, and preset preservation.
@@ -1259,7 +1361,7 @@ try{
  assert.equal(eqFreqInputs.length,2,'Imported 2 bands into L scope');
  assert.equal(eqFreqInputs[0].value,'63');
  assert.equal(eqFreqInputs[1].value,'8000');
- assert.equal(eqPreamp().value,'-3.5');
+ assert.equal(eqPreamp().value,'−3.5');
  assert.equal(element('saveApply').dataset.structural,'false','EQ edits are live-reloadable without restart');
  assert.equal(element('saveApply').disabled,false);
  const liveAppliesBeforeEq=liveApplies;
@@ -1319,7 +1421,7 @@ try{
  eqImport().files=[{text:async()=>'Preamp: -4.0 dB\nPreamp: -2.5 dB\nFilter 1: ON NO Fc 60 Hz\n'}];
  await eqImport().listeners.change();
  assert.equal(element('result').dataset.error,'false','Stacked global Preamp + omitted-Q NO import succeeds');
- assert.equal(eqPreamp().value,'-6.5','Stacked global Preamp displays summed -6.5 dB');
+ assert.equal(eqPreamp().value,'−6.5','Stacked global Preamp displays summed -6.5 dB');
  const importedNotchQInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='q');
  assert.equal(importedNotchQInputs.length,1,'Imported 1 notch band into Global scope');
  assert.equal(importedNotchQInputs[0].value,'30','Omitted-Q NO filter defaults to Q=30 in UI');
@@ -1347,7 +1449,25 @@ try{
  eqScopeBtn('Global').listeners.click();
  const blankEqFreqInputs=element('fields').querySelectorAll('input').filter(i=>i.dataset.eqProp==='frequencyHz');
  assert.equal(blankEqFreqInputs[0].value,'63');
- assert.equal(eqPreamp().value,'-3.5');
+ assert.equal(eqPreamp().value,'−3.5');
+ const curve=()=>element('fields').querySelector('[data-eq-curve="effective"]').attrs.d;
+ const initialCurve=curve();
+ const originalTone=element('dirtyState').dataset.tone;
+ eqPreamp().listeners.focus();
+ eqPreamp().value='4.5';eqPreamp().listeners.input();
+ assert.notEqual(curve(),initialCurve,'A valid preamp draft previews the effective curve');
+ eqPreamp().value='40';eqPreamp().listeners.input();
+ eqPreamp().listeners.keydown({key:'Enter',preventDefault(){}});
+ assert.equal(eqPreamp().value,'−3.5');
+ assert.equal(curve(),initialCurve,'Bad input rolls back the preview without persisting the last good draft');
+ assert.equal(element('dirtyState').dataset.tone,originalTone);
+ blankEqFreqInputs[0].listeners.focus();
+ blankEqFreqInputs[0].value='500';blankEqFreqInputs[0].listeners.input();
+ assert.notEqual(curve(),initialCurve);
+ blankEqFreqInputs[0].listeners.keydown({key:'Escape',preventDefault(){}});
+ assert.equal(blankEqFreqInputs[0].value,'63');
+ assert.equal(curve(),initialCurve);
+ assert.equal(element('dirtyState').dataset.tone,originalTone);
  blankEqFreqInputs[0].value='';blankEqFreqInputs[0].listeners.input();
  eqPreamp().value='';eqPreamp().listeners.input();
  assert.equal(blankEqFreqInputs[0].attrs['aria-invalid'],'true','Cleared EQ frequency input shows aria-invalid');
@@ -1385,8 +1505,12 @@ try{
  assert.equal(convEnable().attrs['aria-checked'],'true','APO Convolution: import enables FIR convolution');
  assert.equal(convField('outputProcessing.convolution.globalFile').value,'C:\\RoomCorrection\\714_48k.wav');
  assert.equal(convField('outputProcessing.convolution.channelFiles.L').value,'D:/RoomCorrection/L_48k.wav');
- convField('outputProcessing.convolution.gainDb').value='-3.5';
- convField('outputProcessing.convolution.gainDb').listeners.input();
+ const firGain=convField('outputProcessing.convolution.gainDb');
+ firGain.listeners.focus();
+ firGain.value='-3.5';firGain.listeners.input();firGain.listeners.change();
+ firGain.listeners.focus();
+ firGain.value='';firGain.listeners.input();firGain.listeners.blur();
+ assert.equal(firGain.value,'−3.5','An empty FIR gain cannot become 0 dB');
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(playback.outputProcessing.convolution.enabled,true);
  assert.equal(playback.outputProcessing.convolution.gainDb,-3.5);
@@ -1553,9 +1677,9 @@ try{
  currentRevision='eq-96k-dsp-rate-base';activeConfigurationRevision=currentRevision;pendingConfigurationRevision=null;dspReloadError=null;
  await nextPoll();
  await element('reload').onclick();
- const eqSvg=element('fields').querySelector('svg');
+ const eqSvg=element('fields').querySelector('.eq-graph-svg');
  assert.ok(eqSvg,'EQ SVG graph renders for 96 kHz ASIO device');
- assert.equal(eqSvg.attrs['data-scale-db'],'24','Curve exceeding ±14 dB auto-expands graph scale to ±24 dB');
+ assert.equal(eqSvg.attrs['data-scale-db'],'24','Curve exceeding ±12 dB auto-expands graph scale to ±24 dB');
  const curvePath=eqSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
  assert.ok(curvePath,'EQ composite curve path renders');
  const curveSegments=curvePath.attrs.d.trim().split(/\s+/);
@@ -1563,28 +1687,28 @@ try{
  const [lastX,lastY]=lastCoord.split(',').map(Number);
  assert.equal(lastX,900,'Last curve point is at 20 kHz right edge (x=900)');
  assert.ok(Math.abs(lastY-179.4)<=0.2,`20 kHz magnitude for 15 kHz LP Q=0.7 on 96 kHz ASIO device plots at 48 kHz DSP rate (-16.01 dB on ±24 dB scale => y~179.4, got ${lastY})`);
- // Locking ±15 dB clamps the -16.01 dB point to the bottom border (y=212) and shows off-scale feedback until Auto or ±24 dB is selected.
+ // Locking ±12 dB clamps the -16.01 dB point to the bottom border (y=212) and shows off-scale feedback until Auto or ±24 dB is selected.
  const scaleAutoBtn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='auto');
- const scale15Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='15');
+ const scale12Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='12');
  const scale24Btn=element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale==='24');
- assert.ok(scaleAutoBtn,'Auto scale button renders alongside ±15 dB and ±24 dB');
+ assert.ok(scaleAutoBtn,'Auto scale button renders alongside ±12 dB and ±24 dB');
  assert.equal(scaleAutoBtn.attrs['aria-pressed'],'true');
- assert.equal(scale15Btn.attrs['aria-pressed'],'false');
+ assert.equal(scale12Btn.attrs['aria-pressed'],'false');
  assert.equal(scale24Btn.attrs['aria-pressed'],'false');
- scale15Btn.listeners.click();
- assert.equal(eqSvg.attrs['data-scale-db'],'15','Explicit ±15 dB lock overrides auto-expansion');
+ scale12Btn.listeners.click();
+ assert.equal(eqSvg.attrs['data-scale-db'],'12','Explicit ±12 dB lock overrides auto-expansion');
  assert.equal(scaleAutoBtn.attrs['aria-pressed'],'false');
- assert.equal(scale15Btn.attrs['aria-pressed'],'true');
- assert.equal(eqSvg.attrs['data-off-scale'],'bottom','Manual ±15 dB flags bottom off-scale clipping');
+ assert.equal(scale12Btn.attrs['aria-pressed'],'true');
+ assert.equal(eqSvg.attrs['data-off-scale'],'bottom','Manual ±12 dB flags bottom off-scale clipping');
  assert.ok(eqSvg.querySelector('[data-eq-off-scale="bottom"]'),'Bottom off-scale indicator renders in SVG');
  const scaleNoticeEl=element('fields').querySelector('[data-eq-scale-notice="true"]');
- assert.ok(scaleNoticeEl&&scaleNoticeEl.hidden===false,'Compact off-scale notice becomes visible when ±15 dB clips');
+ assert.ok(scaleNoticeEl&&scaleNoticeEl.hidden===false,'Compact off-scale notice becomes visible when ±12 dB clips');
  const lockedPath=eqSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
  const [,lockedLastY]=lockedPath.attrs.d.trim().split(/\s+/).at(-1).split(',').map(Number);
- assert.equal(lockedLastY,212,'Explicit ±15 dB lock clamps -16.01 dB to bottom border y=212');
+ assert.equal(lockedLastY,212,'Explicit ±12 dB lock clamps -16.01 dB to bottom border y=212');
  scaleAutoBtn.listeners.click();
  assert.equal(scaleAutoBtn.attrs['aria-pressed'],'true','Clicking Auto restores auto scale mode');
- assert.equal(eqSvg.attrs['data-scale-db'],'24','Auto restores ±24 dB when response exceeds ±14 dB');
+ assert.equal(eqSvg.attrs['data-scale-db'],'24','Auto restores ±24 dB when response exceeds ±12 dB');
  assert.equal(scaleNoticeEl.hidden,true,'Auto hides off-scale clipping notice');
  // Regression: manual and automatic EQ scope switches must preserve unsaved form drafts (e.g. master) and block leaving a scope with a blank EQ field instead of silently reverting it.
  playback={
@@ -1689,12 +1813,11 @@ try{
  assert.equal(playback.outputProcessing.delayFrames[0],96);
  assert.equal(playback.outputProcessing.eq.channelBands.L[0].frequencyHz,90);
 
- // Parametric EQ graph: anchored handles with stems, zero-jump delta drag, ±15/±24 dB scale toggle,
+ // Parametric EQ graph: anchored handles with stems, zero-jump delta drag, ±12/±24 dB scale toggle,
  // per-channel dual-curve evaluation, EN/ZH legend, touch-action: none, and pointercancel cleanup.
  {
-  const configCssText=readFileSync(new URL('./configuration.css',import.meta.url),'utf8');
-  assert.match(configCssText,/\.eq-graph-svg\{[^}]*touch-action\s*:\s*none/,'configuration.css sets touch-action: none on .eq-graph-svg');
-
+  const eqCssText=readFileSync(new URL('./eq.css',import.meta.url),'utf8');
+  assert.match(eqCssText,/\.eq-graph-svg\s*\{[^}]*touch-action\s*:\s*none/,'eq.css sets touch-action: none on .eq-graph-svg');
   const winListeners=new Map();
   const prevWin=globalThis.window;
   globalThis.window={
@@ -1746,27 +1869,57 @@ try{
    await element('reload').onclick();
    eqScopeBtn('Global').listeners.click();
 
-   // 1. Default Global scope starts at ±15 dB when all values stay within ±14 dB.
-   const graphSvg=()=>element('fields').querySelector('svg');
+   // 1. Default Global scope starts at ±12 dB when all values stay within ±12 dB.
+   const graphSvg=()=>element('fields').querySelector('.eq-graph-svg');
    const scaleBtn=val=>element('fields').querySelectorAll('button').find(b=>b.dataset.eqScale===String(val));
    const legendItems=()=>element('fields').querySelectorAll('.eq-legend-item');
-   assert.equal(graphSvg().attrs['data-scale-db'],'15','Graph defaults to ±15 dB within ±14 dB range');
+   assert.equal(graphSvg().attrs['data-scale-db'],'12','Graph defaults to ±12 dB within ±12 dB range');
    assert.equal(scaleBtn('auto').attrs['aria-pressed'],'true');
-   assert.equal(scaleBtn(15).attrs['aria-pressed'],'false');
+   assert.equal(scaleBtn(12).attrs['aria-pressed'],'false');
    assert.equal(scaleBtn(24).attrs['aria-pressed'],'false');
-   const yLabelTexts15=graphSvg().querySelectorAll('text').map(n=>n.textContent);
-   assert.ok(yLabelTexts15.includes('+15')&&yLabelTexts15.includes('-15')&&!yLabelTexts15.includes('+24'),'±15 dB gridlines render ±15, ±10, ±5, 0');
+   const yLabelTexts12=graphSvg().querySelectorAll('text').map(n=>n.textContent);
+   assert.ok(yLabelTexts12.includes('+12')&&yLabelTexts12.includes('−12')&&!yLabelTexts12.includes('+24'),'±12 dB gridlines render ±12, ±6, 0');
+   for(const tick of ['20','50','100','200','500','1k','2k','5k','10k','20k Hz']){
+    assert.ok(yLabelTexts12.includes(tick),`Frequency ruler includes ${tick}`);
+   }
+   assert.equal(graphSvg().attrs.role,'group','Interactive handles must not be hidden by a single image role');
+   assert.equal(graphSvg().attrs.tabindex,'0','The graph can receive keyboard focus');
+   const eqTableToggle=element('fields').querySelector('.eq-table-toggle');
+   const eqTableWrap=element('fields').querySelector('.eq-table-wrap');
+   assert.equal(eqTableToggle.attrs['aria-controls'],eqTableWrap.id);
+   const wasCollapsed=eqTableWrap.hidden;
+   eqTableToggle.listeners.click();
+   assert.equal(eqTableWrap.hidden,!wasCollapsed);
+   assert.equal(eqTableToggle.attrs['aria-expanded'],String(wasCollapsed));
+   eqTableToggle.listeners.click();
+   assert.equal(eqTableWrap.hidden,wasCollapsed);
 
-   // 2. Switch to channel L: verify solid effective (Preamp + Global + L), dashed isolated L, preamp line, and EN legend.
+   // Switching scope while a filter file is read must not replace the other channel's EQ.
+   let finishFilterRead;
+   const pendingFilterRead=new Promise(resolve=>{finishFilterRead=resolve;});
+   const importControl=element('fields').querySelector('[data-eq-import="true"]');
+   eqImport().files=[{text:()=>pendingFilterRead}];
+   const delayedImport=eqImport().listeners.change();
+   assert.equal(importControl.disabled,true);
+   assert.equal(importControl.attrs['aria-busy'],'true');
    eqScopeBtn('L').listeners.click();
+   finishFilterRead('Filter 1: ON PK Fc 400 Hz Gain 10 dB Q 2');
+   await delayedImport;
+   assert.equal(importControl.disabled,false);
+   assert.equal(importControl.attrs['aria-busy'],undefined);
+   assert.equal(element('fields').querySelector('[data-eq-row="0"][data-eq-prop="frequencyHz"]').value,'100');
+
+   // 2. Channel L: verify solid effective (Preamp + Global + L), dashed isolated L, preamp line, and EN legend.
    const lSvg=graphSvg();
    const effCurve=lSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='effective');
    const chCurve=lSvg.querySelectorAll('path').find(p=>p.attrs['data-eq-curve']==='channel');
    const preampLine=lSvg.querySelectorAll('line').find(l=>l.attrs['data-eq-curve']==='preamp');
    assert.ok(effCurve,'Per-channel scope renders solid effective curve');
+   assert.equal(effCurve.attrs['stroke-width'],'2','The effective curve uses a two-pixel line');
+   assert.equal(effCurve.attrs.fill,'none','Effective curve leaves the neutral analyzer ground intact');
    assert.ok(chCurve&&chCurve.attrs['stroke-dasharray'],'Per-channel scope renders dashed isolated channel curve');
    assert.ok(preampLine&&preampLine.attrs['stroke-dasharray'],'Graph renders dashed preamp baseline');
-   assert.ok(Math.abs(Number(preampLine.attrs.y1)-dbToYFor(-6,15))<=0.2,'Preamp baseline sits at -6 dB');
+   assert.ok(Math.abs(Number(preampLine.attrs.y1)-dbToYFor(-6,12))<=0.2,'Preamp baseline sits at -6 dB');
 
    // Verify 20 Hz first point of effective curve matches evaluateEqMagnitudeDb(global + L, 20, -6, 48000)
    // and isolated channel curve matches evaluateEqMagnitudeDb(L, 20, 0, 48000).
@@ -1777,11 +1930,11 @@ try{
    const expectedCh20=evaluateEqMagnitudeDb(playback.outputProcessing.eq.channelBands.L,20,0,48000);
    const effFirstY=Number(effCurve.attrs.d.trim().split(/\s+/)[1].split(',')[1]);
    const chFirstY=Number(chCurve.attrs.d.trim().split(/\s+/)[1].split(',')[1]);
-   assert.ok(Math.abs(effFirstY-dbToYFor(expectedEff20,15))<=0.2,`Effective curve at 20 Hz matches cascaded Preamp+Global+L (${expectedEff20.toFixed(2)} dB)`);
-   assert.ok(Math.abs(chFirstY-dbToYFor(expectedCh20,15))<=0.2,`Channel curve at 20 Hz matches isolated L bands (${expectedCh20.toFixed(2)} dB)`);
+   assert.ok(Math.abs(effFirstY-dbToYFor(expectedEff20,12))<=0.2,`Effective curve at 20 Hz matches cascaded Preamp+Global+L (${expectedEff20.toFixed(2)} dB)`);
+   assert.ok(Math.abs(chFirstY-dbToYFor(expectedCh20,12))<=0.2,`Channel curve at 20 Hz matches isolated L bands (${expectedCh20.toFixed(2)} dB)`);
 
    const enLegendText=legendItems().map(i=>i.querySelectorAll('span')[1].textContent);
-   assert.deepEqual(enLegendText,['Effective (Global + L + Preamp)','Channel L bands','Preamp (-6.0 dB)'],'EN per-channel legend renders expected labels');
+   assert.deepEqual(enLegendText,['Effective (Global + L + Preamp)','Channel L bands','Preamp (−6.0 dB)'],'EN per-channel legend renders expected labels');
 
    // 3. Handle anchoring: PK/LS/HS anchored to individual gainDb, LP anchored to 0 dB with dashed ring, and connector stems present.
    const handles=lSvg.querySelectorAll('.eq-band-handle');
@@ -1790,10 +1943,10 @@ try{
    const [,lsY]=parseTransform(handles[1]);
    const [,hsY]=parseTransform(handles[2]);
    const [,lpY]=parseTransform(handles[3]);
-   assert.ok(Math.abs(pkY-dbToYFor(3,15))<=0.2,'PK handle anchored to its own +3 dB gainDb');
-   assert.ok(Math.abs(lsY-dbToYFor(4,15))<=0.2,'LS handle anchored to its own +4 dB gainDb');
-   assert.ok(Math.abs(hsY-dbToYFor(-5,15))<=0.2,'HS handle anchored to its own -5 dB gainDb');
-   assert.ok(Math.abs(lpY-dbToYFor(0,15))<=0.2,'LP non-gain handle anchored to 0 dB');
+   assert.ok(Math.abs(pkY-dbToYFor(3,12))<=0.2,'PK handle anchored to its own +3 dB gainDb');
+   assert.ok(Math.abs(lsY-dbToYFor(4,12))<=0.2,'LS handle anchored to its own +4 dB gainDb');
+   assert.ok(Math.abs(hsY-dbToYFor(-5,12))<=0.2,'HS handle anchored to its own -5 dB gainDb');
+   assert.ok(Math.abs(lpY-dbToYFor(0,12))<=0.2,'LP non-gain handle anchored to 0 dB');
    assert.equal(handles[3].attrs['data-band-uses-gain'],'false');
    assert.ok(handles[3].querySelector('circle').attrs['stroke-dasharray'],'Non-gain handle uses distinct dashed ring style');
    const stems=lSvg.querySelectorAll('.eq-band-stem');
@@ -1808,14 +1961,21 @@ try{
 
    const pkHandle=handles[0];
    const [pkStartX,pkStartY]=parseTransform(pkHandle);
+   pkHandle.listeners.focus();
+   assert.ok(pkHandle.querySelector('.eq-handle-ring'),'Focusing a handle shows a ring without modifying the band');
+   assert.ok(lSvg.querySelector('.eq-drag-readout').querySelector('text').textContent.includes('Q 1.40'),'Focus reveals Q as well as frequency and gain');
+   pkHandle.listeners.blur();
+   assert.equal(lSvg.querySelector('.eq-drag-readout'),null);
    // Click slightly off-center (2 px below handle center) and verify zero initial jump on 0-delta move, then smooth +3 dB upward delta.
    pkHandle.listeners.pointerdown({clientX:pkStartX,clientY:pkStartY+2,pointerId:7,preventDefault(){}});
    assert.deepEqual(capturedIds,[7],'pointerdown captures pointer on persistent SVG element');
    dispatchWindow('pointermove',{clientX:pkStartX,clientY:pkStartY+2});
    const gainInput0=()=>element('fields').querySelector('[data-eq-row="0"][data-eq-prop="gainDb"]');
    assert.equal(gainInput0().value,'3','Zero-delta pointermove produces zero initial jump in gainDb');
-   // Move up by 3 dB in ±15 dB mode: dy = -(3 / 15) * 98 = -19.6 px.
-   dispatchWindow('pointermove',{clientX:pkStartX,clientY:pkStartY+2-19.6});
+   dispatchWindow('pointermove',{clientX:pkStartX,clientY:pkStartY,pointerId:7});
+   assert.equal(gainInput0().value,'3','Pointer motion inside the 3 px dead zone leaves the band untouched');
+   // Move up by 3 dB in ±12 dB mode: dy = -(3 / 12) * 98 = -24.5 px.
+   dispatchWindow('pointermove',{clientX:pkStartX,clientY:pkStartY+2-24.5});
    assert.equal(gainInput0().value,'6','Upward pointer delta of 3 dB increases gainDb smoothly from +3 to +6 dB');
    dispatchWindow('pointerup',{});
    assert.deepEqual(releasedIds,[7],'pointerup releases pointer capture');
@@ -1823,21 +1983,36 @@ try{
    assert.equal(winListeners.get('pointerup')?.size??0,0,'pointerup removes window pointerup listener');
    assert.equal(winListeners.get('pointercancel')?.size??0,0,'pointerup removes window pointercancel listener');
 
+   const fineHandle=lSvg.querySelectorAll('.eq-band-handle')[0];
+   const [fineX,fineY]=parseTransform(fineHandle);
+   fineHandle.listeners.pointerdown({clientX:fineX,clientY:fineY,pointerId:51,preventDefault(){}});
+   dispatchWindow('pointermove',{clientX:fineX,clientY:fineY-24.5,pointerId:52});
+   assert.equal(gainInput0().value,'6','A second pointer cannot move the captured band');
+   dispatchWindow('pointermove',{clientX:fineX,clientY:fineY-24.5,pointerId:51,shiftKey:true});
+   assert.equal(gainInput0().value,'6.6','Shift makes a 3 dB drag five times finer');
+   dispatchWindow('keydown',{key:'Escape'});
+   assert.equal(gainInput0().value,'6','Escape discards the preview');
+   assert.equal(lSvg.querySelector('.eq-drag-readout'),null);
+   assert.equal(winListeners.get('keydown')?.size??0,0,'Escape releases the gesture keyboard listener');
+   assert.equal(winListeners.get('blur')?.size??0,0,'Escape releases the gesture blur listener');
+   assert.equal(releasedIds.at(-1),51);
+
    // 5. Dragging in ±24 dB mode to top/bottom borders reaches +24 dB and -24 dB.
    scaleBtn(24).listeners.click();
    assert.equal(lSvg.attrs['data-scale-db'],'24','Clicking ±24 dB switches vertical range');
    const yLabelTexts24=lSvg.querySelectorAll('text').map(n=>n.textContent);
-   assert.ok(yLabelTexts24.includes('+24')&&yLabelTexts24.includes('+18')&&yLabelTexts24.includes('-24'),'±24 dB gridlines render ±24, ±18, ±12, ±6, 0');
+   assert.ok(yLabelTexts24.includes('+24')&&yLabelTexts24.includes('+18')&&yLabelTexts24.includes('−24'),'±24 dB gridlines render ±24, ±18, ±12, ±6, 0');
    const pkHandle24=lSvg.querySelectorAll('.eq-band-handle')[0];
    const [pk24X,pk24Y]=parseTransform(pkHandle24);
    pkHandle24.listeners.pointerdown({clientX:pk24X,clientY:pk24Y,pointerId:8,preventDefault(){}});
    dispatchWindow('pointermove',{clientX:pk24X,clientY:16});
    assert.equal(gainInput0().value,'24','Dragging to top border (y=16) in ±24 dB mode reaches +24 dB');
    dispatchWindow('pointermove',{clientX:pk24X,clientY:212});
-   assert.equal(gainInput0().value,'-24','Dragging to bottom border (y=212) in ±24 dB mode reaches -24 dB');
+   assert.equal(gainInput0().value,'−24','Dragging to bottom border (y=212) in ±24 dB mode reaches -24 dB');
    // 6. Dispatching pointercancel mid-drag removes all window listeners and invokes updateActionButtons() (enabling saveApply).
    element('saveApply').disabled=true;
    dispatchWindow('pointercancel',{});
+   assert.equal(gainInput0().value,'6','Cancelling a drag does not commit its final point');
    assert.equal(winListeners.get('pointermove')?.size??0,0,'pointercancel removes window pointermove listener');
    assert.equal(winListeners.get('pointerup')?.size??0,0,'pointercancel removes window pointerup listener');
    assert.equal(winListeners.get('pointercancel')?.size??0,0,'pointercancel removes window pointercancel listener');
@@ -1860,11 +2035,11 @@ try{
    // 8. Non-920×240 letterboxed SVG drag tests (xMidYMid meet fallback + inverse getScreenCTM) preserving grab offset.
    const freqInput0=()=>element('fields').querySelector('[data-eq-row="0"][data-eq-prop="frequencyHz"]');
    const freqToXFor=hz=>48+852*((Math.log10(Math.min(20000,Math.max(20,hz)))-Math.log10(20))/(Math.log10(20000)-Math.log10(20)));
-   // Reset band 0 to 100 Hz, +3 dB and ±15 dB scale.
+   // Reset band 0 to 100 Hz, +3 dB and ±12 dB scale.
    freqInput0().value='100';freqInput0().listeners.input();
    gainInput0().value='3';gainInput0().listeners.input();
-   scaleBtn(15).listeners.click();
-   assert.equal(lSvg.attrs['data-scale-db'],'15');
+   scaleBtn(12).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'12');
 
    // 8a. Wide rendered SVG (1200×210 at left=40, top=120): horizontal letterboxing padding = 197.5 px, scale = 0.875.
    // Purely vertical drag on 100 Hz handle (grabbed off-center by +4 SVG x, +2 SVG y) must keep frequency at 100 Hz
@@ -1884,13 +2059,13 @@ try{
    const [wideStartX,wideStartY]=parseTransform(wideHandle0);
    const wideGrab=wideToClient(wideStartX+4,wideStartY+2);
    wideHandle0.listeners.pointerdown({...wideGrab,pointerId:10,preventDefault(){}});
-   // Purely vertical move up by +3 dB in ±15 dB mode: -19.6 SVG units = -17.15 CSS px.
-   dispatchWindow('pointermove',{clientX:wideGrab.clientX,clientY:wideGrab.clientY-19.6*wideScale});
+   // Purely vertical move up by +3 dB in ±12 dB mode: -24.5 SVG units = -21.4375 CSS px.
+   dispatchWindow('pointermove',{clientX:wideGrab.clientX,clientY:wideGrab.clientY-24.5*wideScale});
    assert.equal(freqInput0().value,'100','Wide 1200×210 purely vertical drag keeps frequency at 100 Hz');
    assert.equal(gainInput0().value,'6','Wide 1200×210 vertical drag scales gain accurately to +6 dB');
    // Purely horizontal move from 100 Hz to 1000 Hz preserving the +4 SVG px grab offset.
    const wideDxCss=(freqToXFor(1000)-freqToXFor(100))*wideScale;
-   dispatchWindow('pointermove',{clientX:wideGrab.clientX+wideDxCss,clientY:wideGrab.clientY-19.6*wideScale});
+   dispatchWindow('pointermove',{clientX:wideGrab.clientX+wideDxCss,clientY:wideGrab.clientY-24.5*wideScale});
    assert.equal(freqInput0().value,'1000','Wide 1200×210 horizontal drag maps accurately to 1000 Hz preserving grab offset');
    assert.equal(gainInput0().value,'6','Wide 1200×210 horizontal drag keeps gain at +6 dB');
    dispatchWindow('pointerup',{});
@@ -1910,13 +2085,13 @@ try{
    const [narrowStartX,narrowStartY]=parseTransform(narrowHandle0);
    const narrowGrab=narrowToClient(narrowStartX-3,narrowStartY+2);
    narrowHandle0.listeners.pointerdown({...narrowGrab,pointerId:11,preventDefault(){}});
-   // Purely vertical move down by -3 dB in ±15 dB mode: +19.6 SVG units = +9.8 CSS px.
-   dispatchWindow('pointermove',{clientX:narrowGrab.clientX,clientY:narrowGrab.clientY+19.6*narrowScale});
+   // Purely vertical move down by -3 dB in ±12 dB mode: +24.5 SVG units = +12.25 CSS px.
+   dispatchWindow('pointermove',{clientX:narrowGrab.clientX,clientY:narrowGrab.clientY+24.5*narrowScale});
    assert.equal(freqInput0().value,'1000','Narrow 460×240 purely vertical drag keeps frequency at 1000 Hz');
    assert.equal(gainInput0().value,'3','Narrow 460×240 vertical drag accounts for vertical letterboxing (-3 dB -> +3 dB)');
    // Purely horizontal move from 1000 Hz back to 100 Hz preserving the -3 SVG px grab offset.
    const narrowDxCss=(freqToXFor(100)-freqToXFor(1000))*narrowScale;
-   dispatchWindow('pointermove',{clientX:narrowGrab.clientX+narrowDxCss,clientY:narrowGrab.clientY+19.6*narrowScale});
+   dispatchWindow('pointermove',{clientX:narrowGrab.clientX+narrowDxCss,clientY:narrowGrab.clientY+24.5*narrowScale});
    assert.equal(freqInput0().value,'100','Narrow 460×240 horizontal drag maps accurately back to 100 Hz');
    assert.equal(gainInput0().value,'3','Narrow 460×240 horizontal drag keeps gain at +3 dB');
    dispatchWindow('pointerup',{});
@@ -1944,11 +2119,11 @@ try{
    const [ctmStartX,ctmStartY]=parseTransform(ctmHandle0);
    const ctmGrab=wideToClient(ctmStartX+5,ctmStartY-2);
    ctmHandle0.listeners.pointerdown({...ctmGrab,pointerId:12,preventDefault(){}});
-   dispatchWindow('pointermove',{clientX:ctmGrab.clientX,clientY:ctmGrab.clientY-19.6*wideScale});
+   dispatchWindow('pointermove',{clientX:ctmGrab.clientX,clientY:ctmGrab.clientY-24.5*wideScale});
    assert.ok(ctmCalls>=2,'Both pointerdown and pointermove convert coordinates via getScreenCTM()');
    assert.equal(freqInput0().value,'100','Screen CTM purely vertical drag keeps frequency at 100 Hz');
    assert.equal(gainInput0().value,'6','Screen CTM vertical drag updates gain to +6 dB');
-   dispatchWindow('pointermove',{clientX:ctmGrab.clientX+(freqToXFor(500)-freqToXFor(100))*wideScale,clientY:ctmGrab.clientY-19.6*wideScale});
+   dispatchWindow('pointermove',{clientX:ctmGrab.clientX+(freqToXFor(500)-freqToXFor(100))*wideScale,clientY:ctmGrab.clientY-24.5*wideScale});
    assert.equal(freqInput0().value,'500','Screen CTM horizontal drag updates frequency to 500 Hz preserving grab offset');
    dispatchWindow('pointerup',{});
    delete lSvg.getScreenCTM;
@@ -1959,17 +2134,17 @@ try{
    eqScopeBtn('Global').listeners.click();
    eqScopeBtn('L').listeners.click();
    const zhLegendText=legendItems().map(i=>i.querySelectorAll('span')[1].textContent);
-   assert.deepEqual(zhLegendText,['生效曲线（全局 + L + 前置增益）','L 声道频段','前置增益 (-6.0 dB)'],'ZH per-channel legend renders localized labels');
+   assert.deepEqual(zhLegendText,['生效曲线（全局 + L + 前置增益）','L 声道频段','前置增益 (−6.0 dB)'],'ZH per-channel legend renders localized labels');
    assert.equal(scaleBtn('auto').textContent,'自动','ZH Auto scale button renders localized label');
    setLanguage('en');
 
-   // 10. Off-scale top+bottom indicators during manual ±15 dB scaling and one-click notice actions (±24 dB & Auto).
+   // 10. Off-scale top+bottom indicators during manual ±12 dB scaling and one-click notice actions (±24 dB & Auto).
    const gainIn0=element('fields').querySelector('[data-eq-row="0"][data-eq-prop="gainDb"]');
    const gainIn2=element('fields').querySelector('[data-eq-row="2"][data-eq-prop="gainDb"]');
    gainIn0.value='18';gainIn0.listeners.input();
    gainIn2.value='-18';gainIn2.listeners.input();
-   scaleBtn(15).listeners.click();
-   assert.equal(lSvg.attrs['data-scale-db'],'15');
+   scaleBtn(12).listeners.click();
+   assert.equal(lSvg.attrs['data-scale-db'],'12');
    assert.equal(lSvg.attrs['data-off-scale'],'both','Top and bottom clipping detected together');
    assert.ok(lSvg.querySelector('[data-eq-off-scale="top"]'),'Top off-scale SVG indicator renders');
    assert.ok(lSvg.querySelector('[data-eq-off-scale="bottom"]'),'Bottom off-scale SVG indicator renders');
@@ -1979,8 +2154,8 @@ try{
    assert.equal(lSvg.attrs['data-scale-db'],'24','Notice ±24 dB button switches scale to ±24 dB');
    assert.equal(scaleBtn(24).attrs['aria-pressed'],'true');
    assert.equal(notice.hidden,true,'Notice hides after switching to ±24 dB');
-   scaleBtn(15).listeners.click();
-   assert.equal(notice.hidden,false,'Re-selecting ±15 dB re-shows off-scale notice');
+   scaleBtn(12).listeners.click();
+   assert.equal(notice.hidden,false,'Re-selecting ±12 dB re-shows off-scale notice');
    notice.querySelector('[data-eq-scale-action="auto"]').listeners.click();
    assert.equal(scaleBtn('auto').attrs['aria-pressed'],'true','Notice Auto button restores auto mode');
    assert.equal(lSvg.attrs['data-scale-db'],'24','Auto selects ±24 dB for ±18 dB bands');
@@ -2003,7 +2178,6 @@ try{
    assert.ok(readoutDuringDrag.querySelector('text').textContent.includes('dB'),'Readout pill shows gain dB for PK band');
    dispatchWindow('pointerup',{});
    assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Live readout pill clears after pointerup');
-
    // 12. Dragging an invalid frequency or gain back into range clears aria-invalid, hides .eq-band-error-row, and hides .eq-scope-error-dot.
    freqInput0().value='30000';freqInput0().listeners.input();
    gainInput0().value='30';gainInput0().listeners.input();
@@ -2075,6 +2249,10 @@ try{
    assert.ok(focusedElement&&focusedElement.attrs['data-band-index']==='0','Focus stays on band 0 handle after ArrowUp');
    lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'ArrowDown',shiftKey:true,preventDefault(){}});
    assert.equal(gainInput0().value,'2.4','Shift+ArrowDown decreases gain by 0.1 dB');
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'PageUp',preventDefault(){}});
+   assert.equal(gainInput0().value,'5.4','PageUp raises a gain band by 3 dB');
+   lSvg.querySelectorAll('.eq-band-handle')[0].listeners.keydown({key:'PageDown',preventDefault(){}});
+   assert.equal(gainInput0().value,'2.4','PageDown lowers a gain band by 3 dB');
 
    // Blurring a gain-enabled handle after keyboard edit clears readout & highlight in place without replacing adjacent handle nodes.
    const handlesBeforeGainBlur=lSvg.querySelectorAll('.eq-band-handle');
@@ -2086,7 +2264,7 @@ try{
    handlesBeforeGainBlur.forEach((node,index)=>assert.equal(handlesAfterGainBlur[index],node,`Blurring band 0 handle preserves DOM identity of handle ${index}`));
    assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring gain handle hides keyboard readout pill in place');
    assert.equal(activeGainHandle.querySelectorAll('circle').length,1,'Blurring gain handle removes active halo circle in place');
-   assert.equal(activeGainHandle.querySelector('circle').attrs.fill,'#181c1f','Blurring gain handle restores inactive fill in place');
+   assert.equal(activeGainHandle.querySelector('circle').attrs.fill,'var(--eq-node-fill)','Blurring gain handle restores theme-aware fill in place');
    assert.equal(activeGainHandle.querySelector('circle').attrs['stroke-width'],'1.5','Blurring gain handle restores inactive stroke-width in place');
    assert.equal(activeGainHandle.querySelector('text').attrs['font-weight'],'600','Blurring gain handle restores inactive label weight in place');
 
@@ -2106,7 +2284,7 @@ try{
    handlesBeforeApBlur.forEach((node,index)=>assert.equal(handlesAfterApBlur[index],node,`Blurring non-gain handle preserves DOM identity of handle ${index}`));
    assert.equal(lSvg.querySelector('[data-eq-readout="true"]'),null,'Blurring handle hides keyboard readout pill');
    assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
-   assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'#bccac1','Blurring non-gain handle restores inactive stroke in place');
+   assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'var(--eq-node-rim)','Blurring non-gain handle restores theme-aware stroke in place');
    setLanguage('en');
   }finally{
    globalThis.window=prevWin;
@@ -2153,7 +2331,7 @@ try{
  assert.ok(preampErrEl,'Preamp error renders in dedicated #eqPreampErrorSlot');
  assert.equal(preampErrEl.attrs.role,'alert');
  assert.equal(eqPreamp().attrs['aria-describedby'],preampErrEl.id);
- assert.ok(preampErrEl.textContent.includes('-24..24')&&preampErrEl.textContent.includes('Parametric EQ'),`Unexpected preamp error copy: ${preampErrEl.textContent}`);
+ assert.ok(preampErrEl.textContent.includes('−24..24')&&preampErrEl.textContent.includes('Parametric EQ'),`Unexpected preamp error copy: ${preampErrEl.textContent}`);
  // Restore valid preamp and verify error slot clears.
  eqPreamp().value='-2';eqPreamp().listeners.input();
  assert.equal(eqPreamp().attrs['aria-invalid'],undefined);
@@ -2190,7 +2368,7 @@ try{
  const savesBeforeRange=saves;
  await element('configForm').listeners.submit({preventDefault(){}});
  assert.equal(saves,savesBeforeRange,'Out-of-range Gain blocks Save');
- assert.ok(element('result').textContent.includes('-24..24'));
+ assert.ok(element('result').textContent.includes('−24..24'));
  band2Gain.value='-2';band2Gain.listeners.input();
  // 3. Hidden-scope error on Load (outputProcessing.eq.channelBands.LFE.0.q) auto-switches eqScope to LFE, marks pill, focuses Q, and localizes in EN & ZH.
  playback.outputProcessing.eq.channelBands.LFE=[{enabled:true,type:'PK',frequencyHz:60,gainDb:0,q:45}];
@@ -2290,7 +2468,7 @@ try{
   assert.ok(gainInput0.attrs.title&&gainInput0.attrs.title.length>0,`${nonGainType} exposes tooltip title on disabled Gain`);
   assert.equal(gainLockNote0.hidden,false,`${nonGainType} shows inline gain lock note`);
   assert.equal(gainInput0.attrs['aria-describedby'],gainLockNote0.id,`${nonGainType} links Gain input to lock note via aria-describedby`);
-  const noGainHandle=element('fields').querySelector('svg').querySelectorAll('g').find(g=>g.attrs['data-band-index']==='0');
+  const noGainHandle=element('fields').querySelector('.eq-graph-svg').querySelectorAll('g').find(g=>g.attrs['data-band-index']==='0');
   assert.equal(noGainHandle.attrs['data-band-uses-gain'],'false');
   assert.ok(noGainHandle.attrs['aria-label'].includes('0 dB'),'Non-gain graph handle aria-label explains locked gain');
   assert.ok(noGainHandle.querySelector('title')?.textContent.includes('0 dB'),'Non-gain graph handle SVG title explains locked gain');
@@ -2346,7 +2524,7 @@ try{
  element('undoAction').onclick();
  assert.equal(scopeBadge('Global').textContent,'1','Undo after Reset all EQ restores Global badge');
  assert.equal(scopeBadge('L').textContent,'1','Undo after Reset all EQ restores L badge');
- assert.equal(eqPreamp().value,'-2.5','Undo after Reset all EQ restores preamp');
+ assert.equal(eqPreamp().value,'−2.5','Undo after Reset all EQ restores preamp');
 
  // 7. Preset activation synchronizes scope badges.
  element('savePresetAs').onclick();
@@ -2379,7 +2557,7 @@ try{
  // 8b. Stale undo invalidation on intervening edits:
  // (a) Unrelated preamp edit after Reset scope invalidates Undo and preserves newer preamp value.
  eqScopeBtn('L').listeners.click();
- assert.equal(eqPreamp().value,'-2.5','Fixture starts with preamp -2.5 dB');
+ assert.equal(eqPreamp().value,'−2.5','Fixture starts with preamp -2.5 dB');
  eqResetScopeBtn().listeners.click();
  assert.equal(scopeBadge('L').hidden,true,'Reset scope clears L');
  assert.equal(element('undoAction').hidden,false,'Undo visible immediately after Reset scope');
@@ -2475,7 +2653,7 @@ for(const expected of [
  let statusPolls=0;
  globalThis.document={getElementById:offlineEl,createElement:tag=>new Element(tag),hidden:false};
  globalThis.window={addEventListener(){}};
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  globalThis.setTimeout=fn=>{offlineNextPoll=fn;return 0;};
  globalThis.clearTimeout=()=>{};
  globalThis.fetch=async(url)=>{
@@ -2578,7 +2756,7 @@ console.log('PASS configuration page offline non-JSON 404 bootstrap and Retry co
  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
  globalThis.window={addEventListener(){}};
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  globalThis.setTimeout=fn=>{restartNextPoll=fn;return 1;};
  globalThis.clearTimeout=()=>{};
  globalThis.fetch=async(url,options={})=>{
@@ -2825,7 +3003,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
  let activeCalCfg=structuredClone(calCfg);
  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
  globalThis.window={addEventListener(){}};
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  globalThis.setTimeout=fn=>{calNextPoll=fn;return 1;};
  globalThis.clearTimeout=()=>{};
  globalThis.fetch=async(url,options={})=>{
@@ -2912,18 +3090,25 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.ok(muteC,'Mute button rendered for C channel');
   assert.ok(invLfe,'Polarity Invert button rendered for LFE channel');
   assert.ok(soloBtn(3),'Solo button rendered for LFE channel');
+  const centerRow=muteC.parentElement.parentElement;
+  assert.deepEqual(centerRow.querySelectorAll('.cal-toggle').map(b=>b.textContent),['S','M','Ø']);
+  assert.equal(trimC.attrs['aria-labelledby'],'calChannel2 calGainHeader');
+  assert.equal(byPath('outputProcessing.delayFrames.2').attrs['aria-labelledby'],'calChannel2 calDelayHeader');
+  assert.equal(centerRow.dataset.modified,undefined);
   assert.equal(clearSoloBtn().hidden,true,'Clear Solo pill hidden when no solo active');
 
   // 1. Non-destructive Mute on C preserves exact trim[2] (0.912) and persists mute[2] = true.
   const trimValueBeforeMute=trimC.value;
   muteC.onclick();
   assert.equal(muteC.attrs['aria-pressed'],'true');
+  assert.equal(centerRow.dataset.modified,'true','The channel, not just its edited value, carries the unsaved indicator');
   assert.equal(trimC.value,trimValueBeforeMute,'Muting C preserves displayed trim value');
   invLfe.onclick();
   assert.equal(invLfe.attrs['aria-pressed'],'true');
   await el('configForm').listeners.submit({preventDefault(){}});
   assert.equal(savedPuts.length,1);
   assert.equal(calCfg.outputProcessing.mute[2],true,'Saved mute[2] is true');
+  assert.equal(centerRow.dataset.modified,undefined,'Save Only clears the unsaved rail even before live apply');
   assert.equal(calCfg.outputProcessing.trim[2],0.912,'Saved trim[2] is preserved losslessly');
   assert.equal(calCfg.outputProcessing.invert[3],true,'Saved invert[3] is true');
   assert.equal(calCfg.outputProcessing.trim[3],1,'Saved trim[3] remains positive');
@@ -2937,6 +3122,7 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   assert.equal(clearSoloBtn().hidden,false,'Clear Solo pill visible when solo is active');
   assert.ok(clearSoloBtn().textContent.includes('1'),'Clear Solo pill shows active count');
   assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Soloed row marked data-solo=true');
+  assert.equal(soloBtn(3).parentElement.parentElement.dataset.modified,undefined,'Session-only solo does not mark a row as unsaved');
   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-soloed row dimmed');
   assert.equal(dspRequests.length,1);
   assert.equal(dspRequests[0].persist,false,'Solo uses ephemeral persist:false live reload');
@@ -3327,10 +3513,12 @@ console.log('PASS configuration page mid-session host restart token refresh, sin
   // 9. ZH localization renders localized headers and Clear Solo label.
   setLanguage('zh');
   await el('playbackTab').onclick();
-  const headers=el('fields').querySelectorAll('th').map(h=>h.textContent);
-  assert.ok(headers.includes('静音'),'ZH Mute header rendered');
-  assert.ok(headers.includes('独奏'),'ZH Solo header rendered');
-  assert.ok(headers.includes('极性'),'ZH Polarity header rendered');
+  const headers=el('fields').querySelectorAll('.cal-toggle-col');
+  assert.deepEqual(headers.map(h=>[h.textContent,h.title,h.attrs['aria-label']]),[
+   ['S','独奏','独奏'],['M','静音','静音'],['Ø','极性','极性']
+  ],'Compact headers keep Chinese tooltip and accessible names in S, M, polarity order');
+  assert.match(clearSoloBtn().textContent,/清除独奏/);
+  assert.match(el('fields').querySelector('.cal-solo-hint').textContent,/批量/);
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
@@ -3356,7 +3544,7 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   },
   removeEventListener(){}
  };
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  globalThis.setTimeout=()=>1;
  globalThis.clearTimeout=()=>{};
  let dockRev='dock-rev-1';
@@ -3548,6 +3736,14 @@ console.log('PASS configuration page per-channel Mute (M), Polarity Invert (Ø),
   assert.equal(eqFeedback().textContent,'','#eqFeedback cleared before applyLive');
   let prevented=false;
   const liveBeforeCtrlS=dockLiveApplies;
+  document.activeElement=find('master');
+  document.activeElement.listeners.focus();
+  document.activeElement.value='999';
+  document.activeElement.listeners.input();
+  await winListeners.keydown({ctrlKey:true,key:'s',preventDefault(){}});
+  assert.equal(dockLiveApplies,liveBeforeCtrlS,'Ctrl+S rejects the current numeric draft before sending an apply request');
+  assert.notEqual(document.activeElement.value,'999');
+  delete document.activeElement;
   await winListeners.keydown({ctrlKey:true,metaKey:false,altKey:false,shiftKey:false,key:'s',preventDefault(){prevented=true;}});
   assert.equal(prevented,true,'Ctrl+S calls preventDefault()');
   assert.equal(dockLiveApplies,liveBeforeCtrlS+1,'Ctrl+S invokes applyLive when Save & Apply Live is enabled');
@@ -3613,7 +3809,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
  let sessionRunning=false,backendNull=false,failStopMode=null,failStatusMode=null,pendingSoloMode=false,pendingRev=null,failDspReloadError=null;
  let serverToken='ts-tok-1';
  let bootstrapCalls=0;
- let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[];
+ let startCalls=[],stopCalls=0,statusCalls=0,liveApplyCalls=0,soloApplyCalls=[],holdNextTestStatus=null;
  let rev='ts-rev-1';
  let testState={active:false,waveform:'pink',channel:0,levelDb:-20,frequencyHz:1000,remainingSec:0};
  let cfg={
@@ -3628,7 +3824,7 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
  globalThis.window={addEventListener(){}};
- globalThis.confirm=()=>true;
+ answerDialog=()=>true;
  globalThis.setTimeout=fn=>{tsNextPoll=fn;return 1;};
  globalThis.clearTimeout=()=>{};
  globalThis.fetch=async(url,options={})=>{
@@ -3646,7 +3842,9 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
    if(reqToken!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
    if(failStatusMode==='503')return {ok:false,status:503,headers:jsonHeaders,json:async()=>({error:'TestSignalUnavailable'})};
    if(failStatusMode==='network')throw Error('socket reset');
-   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({...testState})};
+   const reading={...testState};
+   if(holdNextTestStatus){const hold=holdNextTestStatus;holdNextTestStatus=null;await hold();}
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>reading};
   }
   if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
    fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
@@ -3715,8 +3913,11 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(findWaveBtn('white').attrs['aria-pressed'],'false');
   assert.equal(findWaveBtn('sine').attrs['aria-pressed'],'false');
   assert.equal(findToolbar().querySelector('.test-signal-freq').hidden,true,'Sine frequency hidden for pink noise');
-  assert.equal(findToolbar().querySelector('.test-signal-level').querySelector('input').value,'-20.0');
+  assert.equal(findToolbar().querySelector('.test-signal-level').querySelector('input').value,'−20.0');
   assert.equal(findStopBtn().disabled,true,'Stop button disabled when idle');
+  assert.equal(findToolbar().querySelector('.test-signal-countdown').attrs['aria-live'],'off','Countdown changes do not repeat the live announcement');
+  assert.equal(findToolbar().querySelector('.test-signal-indicator').children[1].attrs.role,'status');
+  assert.equal(findToolbar().querySelector('.test-signal-level').querySelector('input').attrs['aria-describedby'],'testSignalCeiling');
   const rowBtnsIdle=findRowTestBtns();
   assert.equal(rowBtnsIdle.length,24,'12 calibration + 12 ASIO routing inline Test buttons');
   assert.ok(rowBtnsIdle.every(b=>b.disabled),'All row Test buttons disabled when session is not running');
@@ -3730,12 +3931,20 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
 
   // 3. Click Test on channel 2 (C) in Channel Calibration table -> starts pink noise at -20 dBFS, highlights row in BOTH tables, enables Stop.
   const calCh2Btn=findRowTestBtns().find(b=>b.dataset.testChannel==='2');
+  const speakerGlyph=calCh2Btn.querySelector('path').attrs.d;
+  assert.ok(speakerGlyph);
+  assert.equal(calCh2Btn.querySelector('svg').attrs['aria-hidden'],'true');
+  assert.equal(calCh2Btn.querySelector('span').textContent,'Test');
+  assert.match(calCh2Btn.attrs['aria-label'],/Test C/);
   await calCh2Btn.onclick();
   assert.equal(startCalls.length,1);
   assert.deepEqual(startCalls[0],{waveform:'pink',channel:2,levelDbfs:-20,frequencyHz:1000});
   const activeRows=root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true');
   assert.equal(activeRows.length,2,'Channel 2 highlighted in both Calibration and ASIO Routing tables');
   assert.equal(findStopBtn().disabled,false,'Stop button enabled while testing');
+  assert.notEqual(calCh2Btn.querySelector('path').attrs.d,speakerGlyph);
+  assert.equal(calCh2Btn.querySelector('span').textContent,'Stop');
+  assert.match(calCh2Btn.attrs['aria-label'],/Stop testing C/);
   assert.ok(findToolbar().querySelector('.test-signal-indicator').children[1].textContent.includes('C'));
 
   // 4. Click Test on channel 4 (SL) in ASIO Device Routing table (second match for channel 4) -> immediate channel switch without Stop.
@@ -3751,17 +3960,43 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(startCalls.length,3);
   assert.equal(startCalls[2].waveform,'sine');
 
-  // 6. Safety ceiling guard: entering -3 dBFS (> -6 dBFS) clamps cleanly to -6.0 dBFS before sending request.
+  // 6. Reject bad text without raising the tone to a different, louder level.
   const levelInput=findToolbar().querySelector('.test-signal-level').querySelector('input');
-  levelInput.value='-3';
+  for(const invalid of ['-3','-61','','-24abc','0x10']){
+   levelInput.value=invalid;
+   await levelInput.listeners.change();
+   assert.equal(startCalls.length,3,'Invalid text must not restart the test signal');
+   assert.equal(levelInput.value,'−20.0','The last accepted level is restored');
+  }
+  levelInput.value='−6';
   await levelInput.listeners.change();
   assert.equal(startCalls.length,4);
-  assert.equal(startCalls[3].levelDbfs,-6,'Level above -6 dBFS clamped to -6 dBFS safety ceiling');
-  assert.equal(levelInput.value,'-6.0');
+  assert.equal(startCalls[3].levelDbfs,-6,'The exact safety ceiling remains available');
+  assert.equal(levelInput.value,'−6.0');
   levelInput.value='-18';
   await levelInput.listeners.change();
   assert.equal(startCalls.length,5);
   assert.equal(startCalls[4].levelDbfs,-18);
+  document.activeElement=levelInput;
+  levelInput.listeners.focus();
+  levelInput.value='-9';levelInput.listeners.input();
+  await tsNextPoll();
+  assert.equal(levelInput.value,'-9','Status refresh leaves the active, uncommitted editor alone');
+  levelInput.listeners.keydown({key:'Escape',preventDefault(){}});
+  delete document.activeElement;
+  assert.equal(levelInput.value,'−18.0');
+  assert.equal(startCalls.length,5,'Neither a transient preview nor its cancellation should play a tone');
+  let releaseStatus;
+  const statusStarted=new Promise(resolve=>{
+   holdNextTestStatus=()=>new Promise(release=>{releaseStatus=release;resolve();});
+  });
+  const delayedStatus=tsNextPoll();
+  await statusStarted;
+  levelInput.value='−24';await levelInput.listeners.change();
+  releaseStatus();
+  await delayedStatus;
+  assert.equal(levelInput.value,'−24.0','A status sample older than the accepted command cannot overwrite its level');
+  assert.equal(startCalls.at(-1).levelDbfs,-24);
 
   // 7. Live calibration edit & Save & Apply Live works while test signal is running, and persisted playback config has zero test-signal fields.
   const trimInput=root.querySelectorAll('[data-path]').find(item=>item.dataset.path==='outputProcessing.trim.4');
@@ -3809,6 +4044,8 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   assert.equal(stopCalls,stopBeforeFail+2,'Retry Stop succeeded');
   assert.equal(findStopBtn().disabled,true,'Stop button disabled after verified stop');
   assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0,'Row highlights cleared after verified stop');
+  assert.equal(calCh2Btn.querySelector('path').attrs.d,speakerGlyph);
+  assert.equal(calCh2Btn.querySelector('span').textContent,'Test');
 
   // 10. Transport failure after stop actually took effect on server -> immediate status reconciliation confirms silence.
   await calCh2Btn.onclick();
@@ -3842,9 +4079,19 @@ console.log('PASS sticky dock, scoped preset/EQ inline feedback, stale feedback 
   await tsNextPoll();
   assert.equal(startCalls.length,startsDuringPending,'Pending stop must not send keepalive start');
   assert.equal(findStopBtn().disabled,false,'Stop stays enabled until host status confirms inactive');
+  testState={...testState,active:false,stopPending:true};
+  await tsNextPoll();
+  assert.equal(findToolbar().querySelector('.test-signal-indicator').children[1].textContent,'Checking test signal…','A pending stop is not a confirmed silent state');
+  assert.equal(findStopBtn().disabled,false,'An unconfirmed stop remains retryable');
+  assert.equal(findWaveBtn('white').disabled,true,'Changing waveform cannot start a new tone before confirmation');
+  assert.ok(findRowTestBtns().every(b=>b.disabled));
+  await findWaveBtn('white').onclick();
+  await calCh2Btn.onclick();
+  assert.equal(startCalls.length,startsDuringPending,'Pending stop cannot accidentally start a new test');
   testState={...testState,active:false,stopPending:false,remainingSeconds:0,error:null};
   await tsNextPoll();
   assert.equal(findStopBtn().disabled,true,'Stop button disabled once delayed host acknowledgement confirms inactive');
+  assert.equal(findWaveBtn('white').disabled,false,'Waveform changes re-enabled after acknowledgement');
   assert.equal(root.querySelectorAll('tr').filter(tr=>tr.dataset.testing==='true').length,0);
 
   // 13. Host apply failure after successful stop request write preserves active state, surfaces error, and allows Retry Stop.
