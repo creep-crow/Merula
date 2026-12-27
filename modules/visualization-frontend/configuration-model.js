@@ -3,7 +3,7 @@ import {outputLayouts} from './layout-presets.js';
 import {t} from './i18n.js';
 export {outputLayouts};
 export const layoutFor=id=>outputLayouts.find(p=>p.id===id)??outputLayouts.find(p=>p.id==='7.1.4');
-export const deviceChannels=value=>value.outputBackend==='wasapi'?['L','R']:layoutFor(value.outputLayout).channels;
+export const deviceChannels=value=>value.outputBackend==='wasapi'||value.renderer==='binaural'?['L','R']:layoutFor(value.outputLayout).channels;
 // Pure form model: preserve existing optional/legacy fields and avoid coercing
 // empty/invalid numeric entries into valid zero values.
 export const channelLabels=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr'];
@@ -16,6 +16,7 @@ export const EQ_BOUNDS=Object.freeze({
  q:Object.freeze({min:0.1,max:30})
 });
 export const DSP_SAMPLE_RATE=48000;
+const HEADPHONE_CEILING=10**(-1/20);
 export function parseEqFieldPath(path){
  if(typeof path!=='string'||!path.startsWith('outputProcessing.eq.'))return null;
  if(path==='outputProcessing.eq.preampDb')return {kind:'preamp',prop:'preampDb'};
@@ -217,6 +218,43 @@ export function isAbsoluteFilePath(filePath){
  if(!s)return false;
  return /^[A-Za-z]:[\\/]/.test(s)||s.startsWith('/');
 }
+
+// Lexical preview only. The host still checks the opened file and its size.
+export function isSafeBinauralProfilePath(path,extension){
+ if(typeof path!=='string'||!/^[A-Za-z]:[\\/]/.test(path))return false;
+ if(path.length>1024||new TextEncoder().encode(path).length>1024)return false;
+ const parts=path.slice(2).split(/[\\/]+/).slice(1);
+ const file=parts.at(-1);
+ if(!file||!file.toLowerCase().endsWith(extension)||!file.slice(0,-extension.length).replace(/[. ]/g,''))return false;
+ const device=/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i;
+ return parts.every(part=>!/[. ]$|[\x00-\x1f<>:"|?*]/.test(part)&&!device.test(part.split('.')[0].trimEnd()));
+}
+export function binauralErrors(value){
+ if(value.renderer!=='binaural')return [];
+ const errors=[];
+ function problem(field,code){
+  const error=Error(t(`config.err.${code}`));
+  Object.assign(error,{field,code});
+  errors.push(error);
+ }
+ if(value.sampleRate!==DSP_SAMPLE_RATE)problem('sampleRate','BinauralRequiresStereo48000');
+ if(value.lsac?.enabled)problem('lsac.enabled','BinauralConflictsWithLsac');
+ if(value.outputBackend!=='wasapi'&&value.outputProcessing?.loudness)problem('outputProcessing.loudness','LoudnessRequiresWasapi');
+ for(const path of stereoDspMaps){
+  for(const ch of Object.keys(getPath(value,path)??{})){
+   if(ch!=='L'&&ch!=='R')problem(path+'.'+ch,'BinauralRequiresStereoDsp');
+  }
+ }
+ const settings=value.binaural;
+ if(settings?.headTracking?.enabled)problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
+ for(const [key,suffix] of [['sofaFile','.sofa'],['brirFile','.wav']]){
+  const path=settings?.[key];
+  if(path==null||path===''){
+   if(key==='brirFile'&&settings?.mode==='brir')problem('binaural.brirFile','BinauralBrirRequired');
+  }else if(!isSafeBinauralProfilePath(path,suffix))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
+ }
+ return errors;
+}
 export function parseEqFilterText(text){
  const bands=[];
  const globalBands=[];
@@ -411,6 +449,54 @@ export function updateSourceSelection(value,backendChanged=false){
   value.wasapiUpmix.enabled=false;
  return value;
 }
+function headphoneSettings(settings={}){
+ return {enabled:true,mode:'hybrid',equalLoudnessMatch:true,headRadiusMm:87.5,maxDirectObjects:16,hoaOrder:3,
+  externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,lfeGainDb:0,
+  sofaFile:null,brirFile:null,...settings,
+  crossfeed:{angleDeg:30,feedDb:-4.5,lowpassHz:700,itdUs:220,...settings?.crossfeed}};
+}
+
+// An explicit renderer change migrates channel arrays. Editing raw JSON never does.
+const stereoDspMaps=['outputProcessing.eq.channelBands','outputProcessing.convolution.channelFiles'];
+export function switchRenderer(next,previous,drafts={}){
+ const entering=next.renderer==='binaural';
+ if(entering===(previous.renderer==='binaural'))return next;
+ const wasapi=next.outputBackend==='wasapi';
+ // Keep renderer-specific settings in this editor only. Never serialize an
+ // inactive speaker map into a two-channel profile, or vice versa.
+ const {outputProcessing,routing,channelOrder,sampleRate,binaural}=next;
+ drafts[entering?'speakers':'headphones']=structuredClone({outputProcessing,routing,channelOrder,sampleRate,binaural});
+ const restore=drafts[entering?'headphones':'speakers'];
+ if(entering){
+  const layout=next.preservedOutputLayout??next.outputLayout;
+  migrateLayout(next,layout,'2.0');
+  for(const path of stereoDspMaps){
+   const map=getPath(next,path);
+   for(const ch of Object.keys(map??{}))if(ch!=='L'&&ch!=='R')delete map[ch];
+  }
+  if(next.outputProcessing.limiter?.ceiling===0.99)next.outputProcessing.limiter.ceiling=HEADPHONE_CEILING;
+  if(layout!=='7.1.4')next.preservedOutputLayout=layout;
+  next.outputLayout='7.1.4';next.mode=null;next.sampleRate=48000;
+  if(next.lsac)next.lsac.enabled=false;
+  next.binaural=headphoneSettings(restore?.binaural??next.binaural);next.binaural.enabled=true;
+ }else{
+  delete next.binaural;
+  delete next.outputProcessing?.loudness;
+  const layout=next.preservedOutputLayout??next.outputLayout;
+  migrateLayout(next,'2.0',layout);
+  if(wasapi){next.outputLayout='7.1.4';next.lsac??={filterFile:''};next.lsac.enabled=true;}
+  else delete next.preservedOutputLayout;
+ }
+ if(restore){
+  next.outputProcessing=structuredClone(restore.outputProcessing);
+  next.routing=structuredClone(restore.routing);
+  next.channelOrder=restore.channelOrder;
+  if(!entering&&next.outputBackend==='asio')next.sampleRate=restore.sampleRate;
+ }
+ if(next.outputBackend!=='wasapi')delete next.outputProcessing?.loudness;
+ return next;
+}
+
 export function prepare(config,id){
  const value=structuredClone(config);
  if(id==='playback'){
@@ -428,8 +514,10 @@ export function prepare(config,id){
   }
   value.outputLayout??='7.1.4';
   const inactiveLayout=value.outputBackend==='wasapi'&&value.preservedOutputLayout?value.preservedOutputLayout:value.outputLayout;
-  const layoutCount=layoutFor(inactiveLayout).channels.length;
-  if(value.outputBackend==='wasapi'||value.lsac?.enabled){
+  const headphones=value.renderer==='binaural';
+  if(headphones)value.binaural=headphoneSettings(value.binaural);
+  const layoutCount=headphones?2:layoutFor(inactiveLayout).channels.length;
+  if(!headphones&&(value.outputBackend==='wasapi'||value.lsac?.enabled)){
    value.lsac??={enabled:value.outputBackend==='wasapi',filterFile:''};
    value.lsac.trim??=(value.outputProcessing?.trim?.length===2?value.outputProcessing.trim.slice():[1,1]);
    value.lsac.delayFrames??=(value.outputProcessing?.delayFrames?.length===2?value.outputProcessing.delayFrames.slice():[0,0]);
@@ -437,14 +525,14 @@ export function prepare(config,id){
    value.lsac.invert??=(value.outputProcessing?.invert?.length===2?value.outputProcessing.invert.map(Boolean):[false,false]);
   }
   if(value.renderer==='olr')value.renderer='roar';
-  value.mode=value.renderer==='lira'?null:(value.mode??'olr');value.channelOrder??='olr';value.rendererDll??='';
+  value.mode=headphones||value.renderer==='lira'?null:(value.mode??'olr');value.channelOrder??='olr';value.rendererDll??='';
   value.outputProcessing??={};value.outputProcessing.bypass??=false;
   value.outputProcessing.trim??=Array(layoutCount).fill(1);value.outputProcessing.delayFrames??=Array(layoutCount).fill(0);
   value.outputProcessing.mute??=Array(layoutCount).fill(false);value.outputProcessing.invert??=Array(layoutCount).fill(false);
   value.outputProcessing.limiter??={};
   for(const limiter of [value.outputProcessing.limiter,value.lsac?.limiter]){
    if(!limiter)continue;
-   limiter.enabled??=true;limiter.ceiling??=0.99;limiter.releaseMs??=50;limiter.lookaheadFrames??=48;
+   limiter.enabled??=true;limiter.ceiling??=headphones&&limiter===value.outputProcessing.limiter?HEADPHONE_CEILING:0.99;limiter.releaseMs??=50;limiter.lookaheadFrames??=48;
   }
   if(value.outputProcessing.eq&&typeof value.outputProcessing.eq==='object'){
    const eq=value.outputProcessing.eq;
@@ -567,9 +655,13 @@ export function finish(value,{preserveInactive=false}={}){
   if(value.pcmCapture.browserIdentity?.enabled)value.pcmCapture.browserIdentity.enabled=false;
  }
  if(value.wasapiUpmix?.cpuFallbackDll==='')value.wasapiUpmix.cpuFallbackDll=null;
- if(value.renderer==='lira'){value.mode=null;if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}}else value.mode='olr';
+ if(value.renderer==='binaural'){
+  value.mode=null;
+  if(value.binaural)for(const key of ['sofaFile','brirFile'])if(value.binaural[key]==='')value.binaural[key]=null;
+  if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}
+ }else if(value.renderer==='lira'){value.mode=null;if(!preserveInactive){delete value.positionMapping;delete value.roarCustomLayout;}}else value.mode='olr';
  if(!preserveInactive&&value.channelOrder!=='custom'&&value.routing)delete value.routing.sourceChannelIndices;
- if(!preserveInactive&&value.outputBackend!=='wasapi')delete value.preservedOutputLayout;
+ if(!preserveInactive&&value.outputBackend!=='wasapi'&&value.renderer!=='binaural')delete value.preservedOutputLayout;
  if(value.roarCustomLayout?.measurementFile==='')value.roarCustomLayout.measurementFile=null;
  if(value.outputProcessing?.eq&&typeof value.outputProcessing.eq==='object'){
   const eq=value.outputProcessing.eq;
@@ -645,6 +737,10 @@ function stripLiveDspFields(config){
   delete copy.outputProcessing.eq;
   delete copy.outputProcessing.convolution;
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
+ }
+ if(copy.binaural){
+  const {sofaFile,brirFile,headTracking,enabled}=copy.binaural;
+  copy.binaural={sofaFile,brirFile,headTracking,enabled};
  }
  if(copy.lsac){
   delete copy.lsac.gain;

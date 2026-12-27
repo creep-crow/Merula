@@ -37,6 +37,8 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
+      - name: Install the playback schema validator
+        run: python -m pip install jsonschema==4.26.0
       - name: Set up Node for isolated frontend tests
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -63,7 +65,7 @@ jobs:
             work/rust/cargo/registry/index
             work/rust/cargo/registry/cache
             work/rust/cargo/git/db
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             cargo-registry-${{ runner.os }}-
       - name: Cache incremental Rust lint and build outputs
@@ -73,7 +75,7 @@ jobs:
             build/ci-lint
             build/nsp-product/receiver
             build/nsp-product/runtime
-          key: rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             rust-target-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
       - name: Prepare pinned build tools and public dependencies
