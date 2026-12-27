@@ -61,14 +61,14 @@ def validate(table):
     problems = []
     for key, lid in table["members"].items():
         if lid not in table["layouts"]:
-            problems.append("member %s points at missing layout %s" % (key, lid))
+            problems.append(f"member {key} points at missing layout {lid}")
     for lid, slot in table["layouts"].items():
         capture = slot.get("capture") or {}
         if not capture.get("entryRva") or not capture.get("vtableRva"):
-            problems.append("layout %s has no entry/vtable" % lid)
+            problems.append(f"layout {lid} has no entry/vtable")
         prologue = capture.get("prologue") or ""
         if len(prologue) % 2 or len(prologue) > 64:
-            problems.append("layout %s prologue is malformed" % lid)
+            problems.append(f"layout {lid} prologue is malformed")
     return problems
 
 
@@ -150,8 +150,7 @@ def main(argv=None):
             )
             if stored and actual.lower() != stored:
                 raise RuntimeError(
-                    "image prologue at 0x%X differs from layout %s"
-                    % (capture["entryRva"], lid)
+                    f"image prologue at 0x{capture['entryRva']:X} differs from layout {lid}"
                 )
             if not stored:
                 capture["prologue"] = actual
@@ -162,8 +161,7 @@ def main(argv=None):
                 pcm_actual = resolve.prologue_of(pe, pcm["getInputRva"], 32)
                 if pcm_stored and pcm_actual.lower() != pcm_stored:
                     raise RuntimeError(
-                        "image PCM prologue at 0x%X differs from layout %s"
-                        % (pcm["getInputRva"], lid)
+                        f"image PCM prologue at 0x{pcm['getInputRva']:X} differs from layout {lid}"
                     )
                 if not pcm_stored:
                     pcm["prologue"] = pcm_actual
@@ -183,8 +181,7 @@ def main(argv=None):
             failures.append(
                 {
                     "symbolKey": key,
-                    "error": "member would move from %s to %s"
-                    % (lid, table["members"].get(key)),
+                    "error": f"member would move from {lid} to {table['members'].get(key)}",
                 }
             )
     for lid in sorted(before_layouts):
@@ -208,8 +205,7 @@ def main(argv=None):
     if not args.dry_run:
         resolve.save_table(args.table, table)
         print(
-            "wrote %s (%d layouts, %d members)"
-            % (args.table, len(table["layouts"]), len(table["members"]))
+            f"wrote {args.table} ({len(table['layouts'])} layouts, {len(table['members'])} members)"
         )
     return 0
 

@@ -45,17 +45,17 @@ def without_member(table, key):
 
 def main():
     if not os.path.exists(IMAGE):
-        print("SKIP fingerprint: %s missing" % IMAGE)
+        print(f"SKIP fingerprint: {IMAGE} missing")
         return 0
     guid, age, _name, _pe = pdb_symbols.read_rsds(IMAGE)
     key = guid + format(age, "X")
     table = resolve.load_table(TABLE)
     expected = table["members"].get(key)
     if expected is None:
-        print("SKIP fingerprint: local image %s is not in the shipped table" % key)
+        print(f"SKIP fingerprint: local image {key} is not in the shipped table")
         return 0
     failures = 0
-    work = os.path.join(os.getcwd(), "build", "verify", "fingerprint-%d" % os.getpid())
+    work = os.path.join(os.getcwd(), "build", "verify", f"fingerprint-{os.getpid()}")
     os.makedirs(work, exist_ok=True)
     try:
         table_path = os.path.join(work, "unknown.json")
@@ -64,7 +64,7 @@ def main():
         try:
             profile = resolve.select_for_image(table_path, IMAGE, cache, offline=True)
         except layout.LayoutError as exc:
-            print("FAIL unique prologue match was not used offline: %s" % exc)
+            print(f"FAIL unique prologue match was not used offline: {exc}")
             failures += 1
         else:
             if (
@@ -74,8 +74,7 @@ def main():
                 print("OK   unique prologue match resolves offline without a PDB")
             else:
                 print(
-                    "FAIL fingerprint profile layout=%s source=%s"
-                    % (profile.get("layout"), profile.get("identitySource"))
+                    f"FAIL fingerprint profile layout={profile.get('layout')} source={profile.get('identitySource')}"
                 )
                 failures += 1
 
@@ -92,7 +91,7 @@ def main():
             if "ambiguous" in str(exc):
                 print("OK   two matching layouts are reported as ambiguous")
             else:
-                print("FAIL unexpected ambiguity error: %s" % exc)
+                print(f"FAIL unexpected ambiguity error: {exc}")
                 failures += 1
         else:
             print("FAIL ambiguous fingerprint was accepted")
@@ -188,7 +187,7 @@ def main():
         ):
             print("OK   closer candidate sorts first; matching PDB overrides it")
         else:
-            print("FAIL ranking or automatic PDB disambiguation: %r" % selected)
+            print(f"FAIL ranking or automatic PDB disambiguation: {selected!r}")
             failures += 1
 
         ambiguous["layouts"][expected]["fileVersions"] = [
@@ -212,15 +211,14 @@ def main():
                 ambiguous_path, IMAGE, cache, offline=True, pick=alt
             )
         except layout.LayoutError as exc:
-            print("FAIL explicit pick was rejected: %s" % exc)
+            print(f"FAIL explicit pick was rejected: {exc}")
             failures += 1
         else:
             if picked["layout"] == alt and picked.get("identitySource") == "pick":
                 print("OK   --pick selects the requested candidate")
             else:
                 print(
-                    "FAIL pick produced layout=%s source=%s"
-                    % (picked.get("layout"), picked.get("identitySource"))
+                    f"FAIL pick produced layout={picked.get('layout')} source={picked.get('identitySource')}"
                 )
                 failures += 1
 
@@ -232,7 +230,7 @@ def main():
             if "does not match" in str(exc):
                 print("OK   --pick rejects a layout whose prologue does not match")
             else:
-                print("FAIL unexpected pick error: %s" % exc)
+                print(f"FAIL unexpected pick error: {exc}")
                 failures += 1
         else:
             print("FAIL non-matching pick was accepted")
@@ -249,7 +247,7 @@ def main():
             if "offline" in str(exc):
                 print("OK   offline without a fingerprint match requires an import")
             else:
-                print("FAIL unexpected offline error: %s" % exc)
+                print(f"FAIL unexpected offline error: {exc}")
                 failures += 1
         else:
             print("FAIL offline selection without a match succeeded")
@@ -257,7 +255,7 @@ def main():
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    print("failures=%d" % failures)
+    print(f"failures={failures}")
     return 1 if failures else 0
 
 

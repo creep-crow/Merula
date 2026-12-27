@@ -1,0 +1,368 @@
+"""Unit tests for tools/toolchain_paths.py and tools/asio-output/_asio_harness.py."""
+
+from __future__ import annotations
+
+from importlib.util import module_from_spec, spec_from_file_location
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = str(REPO_ROOT / "tools")
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+
+import toolchain_paths  # noqa: E402
+
+
+def _load_module(name: str, path: Path):
+    spec = spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_fake_dir(path: Path, files: tuple[str, ...] = ()) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    for name in files:
+        (path / name).write_bytes(b"fake")
+    return path
+
+
+class ToolchainPathsTests(unittest.TestCase):
+    def test_resolve_llvm_bin_prefers_env_override_then_default_candidates(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_primary = _make_fake_dir(
+                root / toolchain_paths.DEFAULT_LLVM_CANDIDATES[0],
+                ("clang.exe", "clang++.exe"),
+            )
+            default_secondary = _make_fake_dir(
+                root / toolchain_paths.DEFAULT_LLVM_CANDIDATES[1],
+                ("clang.exe", "clang++.exe"),
+            )
+            custom_env = _make_fake_dir(
+                root / "custom-llvm/bin",
+                ("clang.exe", "clang++.exe"),
+            )
+
+            # 1. NSP_LLVM_BIN overrides defaults.
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang++.exe",),
+                    env={"NSP_LLVM_BIN": str(custom_env)},
+                    strict=True,
+                ),
+                custom_env.resolve(),
+            )
+
+            # 2. Relative NSP_LLVM_BIN resolves against root.
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang++.exe",),
+                    env={"NSP_LLVM_BIN": "custom-llvm/bin"},
+                    strict=True,
+                ),
+                custom_env.resolve(),
+            )
+
+            # 3. Without NSP_LLVM_BIN, primary rust-bootstrap fallback wins over lsac-toolchain.
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang++.exe",),
+                    env={},
+                    strict=True,
+                ),
+                default_primary.resolve(),
+            )
+
+            # 4. If primary is missing required tools, falls back to lsac-toolchain.
+            (default_primary / "clang++.exe").unlink()
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang++.exe",),
+                    env={},
+                    strict=True,
+                ),
+                default_secondary.resolve(),
+            )
+
+    def test_resolve_llvm_bin_skips_incomplete_env_dir_when_tools_required(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary = _make_fake_dir(
+                root / toolchain_paths.DEFAULT_LLVM_CANDIDATES[0],
+                ("clang.exe", "clang++.exe"),
+            )
+            clang_only = _make_fake_dir(root / "env-clang-only", ("clang.exe",))
+
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang.exe",),
+                    env={"NSP_LLVM_BIN": str(clang_only)},
+                    strict=True,
+                ),
+                clang_only.resolve(),
+            )
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang++.exe",),
+                    env={"NSP_LLVM_BIN": str(clang_only)},
+                    strict=True,
+                ),
+                primary.resolve(),
+            )
+
+    def test_resolve_llvm_bin_non_strict_default_and_strict_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            expected_default = (
+                root.resolve() / toolchain_paths.DEFAULT_LLVM_CANDIDATES[0]
+            )
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(root=root, env={}, strict=False),
+                expected_default,
+            )
+            self.assertEqual(
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    env={"NSP_LLVM_BIN": "missing-custom/bin"},
+                    strict=False,
+                ),
+                root.resolve() / "missing-custom/bin",
+            )
+            with self.assertRaises(FileNotFoundError):
+                toolchain_paths.resolve_llvm_bin(
+                    root=root,
+                    tools=("clang++.exe",),
+                    env={},
+                    strict=True,
+                )
+
+    def test_resolve_clangxx_explicit_cli_overrides_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_dir = _make_fake_dir(root / "env-llvm/bin", ("clang++.exe",))
+            cli_dir = _make_fake_dir(root / "cli-llvm/bin", ("clang++.exe",))
+            cli_compiler = cli_dir / "clang++.exe"
+
+            resolved = toolchain_paths.resolve_clangxx(
+                root=root,
+                explicit=cli_compiler,
+                env={"NSP_LLVM_BIN": str(env_dir)},
+                strict=True,
+            )
+            self.assertEqual(resolved, cli_compiler.resolve())
+
+            from_env = toolchain_paths.resolve_clangxx(
+                root=root,
+                explicit=None,
+                env={"NSP_LLVM_BIN": str(env_dir)},
+                strict=True,
+            )
+            self.assertEqual(from_env, (env_dir / "clang++.exe").resolve())
+
+    def test_resolve_zig_env_override_and_default_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            default_zig = root / toolchain_paths.DEFAULT_ZIG_RELATIVE
+            default_zig.parent.mkdir(parents=True, exist_ok=True)
+            default_zig.write_bytes(b"zig")
+
+            custom_zig = root / "custom-zig/zig.exe"
+            custom_zig.parent.mkdir(parents=True, exist_ok=True)
+            custom_zig.write_bytes(b"zig")
+
+            self.assertEqual(
+                toolchain_paths.resolve_zig(
+                    root=root, env={"NSP_ZIG": str(custom_zig)}, strict=True
+                ),
+                custom_zig.resolve(),
+            )
+            self.assertEqual(
+                toolchain_paths.resolve_zig(
+                    root=root, env={"NSP_ZIG": "custom-zig/zig.exe"}, strict=True
+                ),
+                custom_zig.resolve(),
+            )
+            self.assertEqual(
+                toolchain_paths.resolve_zig(root=root, env={}, strict=True),
+                default_zig.resolve(),
+            )
+
+            default_zig.unlink()
+            self.assertEqual(
+                toolchain_paths.resolve_zig(root=root, env={}, strict=False),
+                root.resolve() / toolchain_paths.DEFAULT_ZIG_RELATIVE,
+            )
+            with self.assertRaises(FileNotFoundError):
+                toolchain_paths.resolve_zig(root=root, env={}, strict=True)
+
+    def test_env_and_croksor_build_helpers(self) -> None:
+        llvm_dir = Path("/fake/llvm/bin")
+        env = toolchain_paths.prepend_llvm_to_path(llvm_dir, env={"PATH": "/usr/bin"})
+        self.assertEqual(env["PATH"], f"{llvm_dir}{os.pathsep}/usr/bin")
+
+        zig_env = toolchain_paths.build_zig_env(
+            Path("/tmp/zglobal"),
+            Path("/tmp/zlocal"),
+            llvm_bin=llvm_dir,
+            base_env={"PATH": "/usr/bin", "KEEP": "1"},
+        )
+        self.assertEqual(zig_env["ZIG_GLOBAL_CACHE_DIR"], str(Path("/tmp/zglobal")))
+        self.assertEqual(zig_env["ZIG_LOCAL_CACHE_DIR"], str(Path("/tmp/zlocal")))
+        self.assertEqual(zig_env["KEEP"], "1")
+        self.assertTrue(zig_env["PATH"].startswith(str(llvm_dir) + os.pathsep))
+
+        recorded: list[list[str]] = []
+        toolchain_paths.build_croksor(
+            "build/test-target",
+            root=Path("/repo"),
+            runner=recorded.append,
+        )
+        self.assertEqual(
+            recorded,
+            [
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(Path("/repo/modules/croksor/Build.ps1")),
+                    "-TargetDirectory",
+                    "build/test-target",
+                ]
+            ],
+        )
+
+
+class AsioHarnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        asio_dir = str(REPO_ROOT / "tools/asio-output")
+        if asio_dir not in sys.path:
+            sys.path.insert(0, asio_dir)
+        cls.asio_harness = _load_module(
+            "asio_harness_under_test",
+            REPO_ROOT / "tools/asio-output/_asio_harness.py",
+        )
+        cls.device_module = _load_module(
+            "test_device_module_under_test",
+            REPO_ROOT / "tools/asio-output/Test-DeviceModule.py",
+        )
+
+    def test_device_module_cli_compiler_overrides_nsp_llvm_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_llvm = _make_fake_dir(root / "env-llvm/bin", ("clang++.exe",))
+            cli_llvm = _make_fake_dir(root / "cli-llvm/bin", ("clang++.exe",))
+            cli_compiler = cli_llvm / "clang++.exe"
+
+            parser = self.device_module.build_parser()
+            args_default = parser.parse_args([])
+            self.assertIsNone(args_default.compiler)
+            self.assertEqual(
+                self.device_module.resolve_compiler_arg(
+                    args_default.compiler,
+                    root=root,
+                    env={"NSP_LLVM_BIN": str(env_llvm)},
+                    strict=True,
+                ),
+                (env_llvm / "clang++.exe").resolve(),
+            )
+
+            args_cli = parser.parse_args(
+                [
+                    "--compiler",
+                    str(cli_compiler),
+                    "--output",
+                    str(root / "out"),
+                    "--host-abi",
+                ]
+            )
+            self.assertTrue(args_cli.host_abi)
+            self.assertEqual(
+                self.device_module.resolve_compiler_arg(
+                    args_cli.compiler,
+                    root=root,
+                    env={"NSP_LLVM_BIN": str(env_llvm)},
+                    strict=True,
+                ),
+                cli_compiler.resolve(),
+            )
+
+    def test_asio_clang_command_and_runtime_dll_copy(self) -> None:
+        cmd = self.asio_harness.build_asio_clang_command(
+            Path("/llvm/clang++.exe"),
+            version="unit-test",
+            output=Path("/out/test.dll"),
+            sources=[Path("/out/fixture.cpp")],
+            include_c_api=True,
+            testing=True,
+            shared=True,
+            include_tests=True,
+        )
+        self.assertEqual(cmd[0], str(Path("/llvm/clang++.exe")))
+        self.assertIn("-std=c++20", cmd)
+        self.assertIn("-DSPATIAL_AUDIO_ASIO_TESTING", cmd)
+        self.assertIn('-DSPATIALASIO_VERSION="unit-test"', cmd)
+        self.assertIn("-DNSP_ASIO_BUILD", cmd)
+        self.assertIn("-shared", cmd)
+        self.assertIn("-Imodules/audio-backends/tests", cmd)
+        self.assertIn("modules/audio-backends/src/asio_output_c.cpp", cmd)
+        self.assertIn("modules/audio-backends/src/asio_backend.cpp", cmd)
+        self.assertEqual(cmd[-2:], ["-o", str(Path("/out/test.dll"))])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = _make_fake_dir(
+                Path(tmp) / "llvm", ("libc++.dll", "libunwind.dll")
+            )
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            copied = self.asio_harness.copy_llvm_runtime_dlls(src_dir, out_dir)
+            self.assertEqual(len(copied), 2)
+            for name in ("libc++.dll", "libunwind.dll"):
+                self.assertEqual((out_dir / name).read_bytes(), b"fake")
+
+    def test_run_logged_captures_output_and_writes_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            log_file = out_dir / "test.log"
+            stdout_file = out_dir / "step.stdout.txt"
+            stderr_file = out_dir / "step.stderr.txt"
+            result = self.asio_harness.run_logged(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; print('out'); print('err', file=sys.stderr)",
+                ],
+                cwd=out_dir,
+                log_file=log_file,
+                stdout_file=stdout_file,
+                stderr_file=stderr_file,
+            )
+            self.assertEqual(result.stdout.strip(), "out")
+            self.assertEqual(result.stderr.strip(), "err")
+            self.assertEqual(stdout_file.read_text(encoding="utf-8").strip(), "out")
+            self.assertEqual(stderr_file.read_text(encoding="utf-8").strip(), "err")
+            combined_log = log_file.read_text(encoding="utf-8")
+            self.assertIn("out", combined_log)
+            self.assertIn("err", combined_log)
+
+
+if __name__ == "__main__":
+    unittest.main()
