@@ -5408,6 +5408,13 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "modules/visualization-frontend/test-app-harness.js",
+      "sha256": "d02e9ff96b4aff321e1129001df8b0428f0f45f560cbf33e8e6b787a903c81e9",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 8287
+    },
+    {
       "path": "modules/visualization-frontend/test-cloud-field.js",
       "sourcePath": "modules/visualization-frontend/test-cloud-field.js",
       "sourceSha256": "60edab8a5956930323c71c97e72f705ceb2280bd42fc5d776c2f51ae7a84ffd6",
@@ -5452,9 +5459,9 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "bb87d321032acc368c48ac125c5ee1bba907308dfc656068bc06e02cad184163",
+      "sha256": "63e4746ce71ab5b2640e57513fb569cbb04f4f50af1c981c1ac244e53fa338c4",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 60749
+      "bytes": 54732
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
@@ -5513,8 +5520,8 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "d6cf3781eb1cd30cdb3d1e6282e630f8cfb1e1a42a24568df05ea04e617d6456",
-      "bytes": 27250
+      "sha256": "32f16540551271131ef6ab3733267b600cdeef820ce93cd416a560fc546b4bcd",
+      "bytes": 21071
     },
     {
       "path": "modules/visualization-frontend/test-spatial-pattern.js",
