@@ -11,6 +11,7 @@ from engine import Engine, HEADER, meter, cov, contract
 
 ROW = struct.Struct("<IIIIQ3fIfI")
 STRIDE = ROW.size + 480 * 4
+OBJECT_TYPES = frozenset([1, *contract.INPUT_BED_TYPES])
 
 
 def spatial(raw):
@@ -91,7 +92,7 @@ class SoundscapeEngine(Engine):
             if (
                 slot in seen
                 or slot >= 160
-                or typ not in (1, *contract.BED_TYPES)
+                or typ not in OBJECT_TYPES
                 or not 1 <= gen <= contract.MAX_INT
                 or valid not in (0, 1)
                 or applied not in (0, 1)

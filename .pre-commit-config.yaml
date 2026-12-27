@@ -50,6 +50,7 @@ repos:
             'modules/croksor/Cargo.toml',
             'modules/lsac-adapter/Cargo.toml',
             'modules/binaural-renderer/Cargo.toml',
+            'modules/binaural-renderer/profile-windows/Cargo.toml',
             'modules/media-foundation/decoder/Cargo.toml',
           ];
           rc = 0;
