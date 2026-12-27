@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "969513296f925d26a325c3fe17e7b0232760eac0e59388a735e5374eac0b44b2",
+      "sha256": "461f45c99633e85c2856f80e47db683fad56008f78f91c4cdd81f58a661ff974",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4854,12 +4854,6 @@
       "sha256": "6808821ce477d80ca6e25edcd3b50bf99d79d8547f535f16e3ae5fff4fb12a26"
     },
     {
-      "path": "modules/telemetry/routing.py",
-      "sourcePath": "modules/telemetry/routing.py",
-      "sourceSha256": "a53bb88b06d15c2507e7b1c06cf650193f3579dcd5c3d7f910a8e7ecf0c0a22d",
-      "sha256": "611987dad7bb96e0eecc6f0abd7ac3e463af17107029fa75864d9ea7fcb09538"
-    },
-    {
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
@@ -4896,16 +4890,10 @@
       "sha256": "69622b39f87162e387ebeff835360b5b4d26e04534fde29b7b9671b0c2712ee0"
     },
     {
-      "path": "modules/telemetry/test_routing.py",
-      "sourcePath": "modules/telemetry/test_routing.py",
-      "sourceSha256": "09660746c503c7273d5755c0227bddf28cd9b0eeb40f9ff32df64ddef1273ddd",
-      "sha256": "e621a2aef84e4d4fb858791b54017fb0b416d2cc38b1049f09056dd54de38106"
-    },
-    {
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
+      "sha256": "e6f0f59841607b349d41206e26282bfc0b788f5b5fb9078d2a2951221e5128c7",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -6194,7 +6182,7 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "9b3598403e0ceca90de70a1ac91496566f615cee0b2c4041f93a340f34580334",
+      "sha256": "d53cd6b16a04be5e5b5004b8ea24bd7e910851653ad5ec6f290b2b4e75869772",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
