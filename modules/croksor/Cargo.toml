@@ -8,6 +8,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
+nsp-binaural = { path = "../binaural-renderer" }
 nsp-lsac-adapter = { path = "../lsac-adapter" }
 rustfft = "=6.4.1"
 aom-roar = { path = "../../work/roar-product-1.1", features = ["nsp-olr-batch-experiment"] }

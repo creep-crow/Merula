@@ -17,9 +17,10 @@ use std::{
     time::Instant,
 };
 
-use crate::compact_storage::{CompactStorage, LaneKind, ObjectKey, PreparedLane};
+use crate::compact_storage::{BED_CHANNELS, CompactStorage, LaneKind, ObjectKey, PreparedLane};
+use nsp_binaural::{BedChannel, MAX_BED_CHANNELS};
 const COMPACT_OBJECTS: usize = crate::compact_storage::OBJECTS;
-const COMPACT_SLOTS: usize = COMPACT_OBJECTS + 12 * crate::unified_input::LANES;
+const COMPACT_SLOTS: usize = COMPACT_OBJECTS + BED_CHANNELS * crate::unified_input::LANES;
 const _: () = assert!(crate::unified_input::LANES <= u16::BITS as usize);
 pub(crate) const SOURCE_LEASE_DISCONTINUITY: u64 = 1 << 63;
 
@@ -104,7 +105,7 @@ impl Drop for Expansion {
 }
 
 const SLOTS: usize = MAX_OBJECTS;
-const PCM_CHANNELS: usize = 12;
+const PCM_CHANNELS: usize = MAX_BED_CHANNELS;
 const SPATIAL_SLOTS: usize = SLOTS * crate::unified_input::PCM;
 const RENDER_SLOTS: usize = SPATIAL_SLOTS + PCM_CHANNELS * crate::unified_input::PCM_LANES;
 
@@ -188,6 +189,26 @@ unsafe extern "system" {
 struct RenderTask {
     handle: *mut c_void,
 }
+impl RenderTask {
+    fn register(&mut self) -> (bool, bool) {
+        // AvSetMmThreadCharacteristicsW expects a NUL-terminated UTF-16 task name.
+        const ASCII: &[u8] = b"Pro Audio\0";
+        const NAME: [u16; ASCII.len()] = {
+            let mut name = [0; ASCII.len()];
+            let mut i = 0;
+            while i < ASCII.len() {
+                name[i] = ASCII[i] as u16;
+                i += 1;
+            }
+            name
+        };
+        let mut index = 0;
+        self.handle = unsafe { AvSetMmThreadCharacteristicsW(NAME.as_ptr(), &mut index) };
+        let registered = !self.handle.is_null();
+        let priority = registered && unsafe { AvSetMmThreadPriority(self.handle, 0) } != 0;
+        (registered, priority)
+    }
+}
 impl Drop for RenderTask {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -260,7 +281,9 @@ fn qpc_ns() -> u64 {
     ((n as u128 * 1_000_000_000) / hz as u128) as u64
 }
 const BED_ID: u32 = 10000;
-// ROAR Layout714: FL, FR, C, LFE, SL, SR, BL, BR, TFL, TFR, TBL, TBR.
+// Legacy ROAR Layout714 and the joint upmixer deliberately retain their
+// twelve-plane ABI. SceneIngest accepts every native bed in BED_8144.
+#[cfg(test)]
 const BED_TYPES: [u32; 12] = [2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 #[derive(Default)]
 struct Mapping {
@@ -283,38 +306,27 @@ struct BlockDiscontinuity {
 }
 
 /// ROAR's OLR mode and its dedicated adapter; not a generic ROAR engine.
+#[path = "input/scene_ingest.rs"]
+mod scene_ingest;
+use scene_ingest::{DecodedBlock, SceneIngest};
 pub struct Engine {
+    ingest: SceneIngest,
+    olr: Olr,
+}
+struct Olr {
     layout: crate::layouts::Preset,
     rdr: RoarRenderer,
     group: GroupId,
     frames: Samples,
-    n: usize,
     grouped: bool,
-    apply_gain: bool,
     scaled: bool,
     reference: f64,
-    states: Vec<State>,
-    compact: Option<(CompactStorage, Receiver<PreparedLane>, Arc<AtomicU64>)>,
-    source_leases: [u64; crate::unified_input::LANES],
     active: Vec<u64>,
-    last: Option<u64>,
-    discontinuities: AtomicU64,
-    resync_count: AtomicU64,
-    last_block_discontinuity: BlockDiscontinuity,
     bed_active: bool,
     signature: Option<Vec<(usize, u64)>>,
-    pcm: Vec<f32>,
-    bed: Vec<f32>,
     output: Vec<f32>,
     positions: ObjectPosition,
     one_position: ObjectPosition,
-    mapping: Mapping,
-    decode_ns: u64,
-    metadata_ns: u64,
-    dsp_ns: u64,
-    unified_tap_ids: Option<Box<UnifiedTapIds>>,
-    object_tap_truncated_records: u64,
-    object_tap_truncated_blocks: u64,
 }
 fn err<T>(message: &str) -> Result<T, String> {
     Err(message.to_string())
@@ -354,11 +366,6 @@ impl Engine {
         code: u32,
         allocate_legacy_storage: bool,
     ) -> Result<Self, String> {
-        let slots = if allocate_legacy_storage {
-            SLOTS
-        } else {
-            COMPACT_SLOTS
-        };
         let layout = crate::layouts::get(code)?;
         if !(1..=4096).contains(&n) || rate != 48000 || !reference.is_finite() || reference <= 0. {
             return err("Invalid native packet configuration");
@@ -377,50 +384,37 @@ impl Engine {
         // once before capture; all object elements in that block share it.
         oar(rdr.prepare_olr_geometry())?;
         let group = oar(rdr.add_audio_group())?;
+
         Ok(Self {
-            layout,
-            rdr,
-            group,
-            frames,
-            n: n as usize,
-            grouped,
-            apply_gain,
-            scaled,
-            reference,
-            states: vec![State::default(); slots],
-            compact: None,
-            source_leases: [0; crate::unified_input::LANES],
-            active: vec![0; slots],
-            last: None,
-            discontinuities: AtomicU64::new(0),
-            resync_count: AtomicU64::new(0),
-            last_block_discontinuity: BlockDiscontinuity::default(),
-            bed_active: false,
-            signature: None,
-            pcm: if allocate_legacy_storage {
-                vec![0.; SLOTS * n as usize]
-            } else {
-                Vec::new()
+            ingest: SceneIngest::new(n, apply_gain, allocate_legacy_storage),
+            olr: Olr {
+                layout,
+                rdr,
+                group,
+                frames,
+                grouped,
+                scaled,
+                reference,
+                active: vec![
+                    0;
+                    if allocate_legacy_storage {
+                        SLOTS
+                    } else {
+                        COMPACT_SLOTS
+                    }
+                ],
+                bed_active: false,
+                signature: None,
+                output: vec![0.; layout.labels.len() * n as usize],
+                positions: ObjectPosition::Cartesian(Vec::with_capacity(
+                    if allocate_legacy_storage {
+                        SLOTS
+                    } else {
+                        COMPACT_OBJECTS
+                    },
+                )),
+                one_position: ObjectPosition::Cartesian(Vec::with_capacity(1)),
             },
-            bed: if allocate_legacy_storage {
-                vec![0.; 12 * n as usize]
-            } else {
-                Vec::new()
-            },
-            output: vec![0.; layout.labels.len() * n as usize],
-            positions: ObjectPosition::Cartesian(Vec::with_capacity(if allocate_legacy_storage {
-                SLOTS
-            } else {
-                COMPACT_OBJECTS
-            })),
-            one_position: ObjectPosition::Cartesian(Vec::with_capacity(1)),
-            mapping: Mapping::default(),
-            decode_ns: 0,
-            metadata_ns: 0,
-            dsp_ns: 0,
-            unified_tap_ids: None,
-            object_tap_truncated_records: 0,
-            object_tap_truncated_blocks: 0,
         })
     }
     fn process(&mut self, seq: u64, count: usize, data: &[u8]) -> Result<&[f32], String> {
@@ -438,14 +432,9 @@ impl Engine {
     }
 
     fn enable_unified(&mut self) {
-        self.states.resize(RENDER_SLOTS, State::default());
-        self.active.resize(RENDER_SLOTS, 0);
-        self.pcm.resize(RENDER_SLOTS * self.n, 0.);
-        self.unified_tap_ids = Some(Box::new(UnifiedTapIds {
-            slots: [TapSlot::default(); SLOTS],
-            lookup: vec![None; RENDER_SLOTS],
-        }));
-        if let ObjectPosition::Cartesian(positions) = &mut self.positions {
+        self.ingest.enable_unified();
+        self.olr.active.resize(RENDER_SLOTS, 0);
+        if let ObjectPosition::Cartesian(positions) = &mut self.olr.positions {
             positions.reserve(RENDER_SLOTS);
         }
     }
@@ -458,14 +447,14 @@ impl Engine {
         // Prepare each independent renderer before the render worker starts.
         // Future source generations reset these instances in place.
         for slot in 0..COMPACT_OBJECTS {
-            oar(self.rdr.add_element(
-                self.group,
+            oar(self.olr.rdr.add_element(
+                self.olr.group,
                 slot as u32 + 1,
                 &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new(1, None))?),
             ))?;
         }
-        oar(self.rdr.add_element(
-            self.group,
+        oar(self.olr.rdr.add_element(
+            self.olr.group,
             BED_ID,
             &AudioElementConfig::ChannelBased(ChannelBasedConfig {
                 layout: InputLayout::Layout714,
@@ -473,34 +462,10 @@ impl Engine {
                 rendering_config: None,
             }),
         ))?;
-        self.bed_active = true;
-        self.compact = Some((CompactStorage::new(self.n), prepared, object_budget_drops));
-        self.unified_tap_ids = Some(Box::new(UnifiedTapIds {
-            slots: [TapSlot::default(); SLOTS],
-            lookup: vec![None; COMPACT_SLOTS],
-        }));
+        self.olr.bed_active = true;
+        self.ingest.enable_compact(prepared, object_budget_drops);
         Ok(())
     }
-
-    fn block<'a>(
-        compact: Option<&'a CompactStorage>,
-        pcm: &'a [f32],
-        n: usize,
-        slot: usize,
-    ) -> &'a [f32] {
-        if let Some(storage) = compact {
-            if slot < COMPACT_OBJECTS {
-                return storage.dynamic_pcm(slot);
-            }
-            let (lane, channel) = ((slot - COMPACT_OBJECTS) / 12, (slot - COMPACT_OBJECTS) % 12);
-            let (kind, index) = compact_lane(lane);
-            return storage
-                .lane(kind, index)
-                .map_or(&[], |samples| &samples[channel * n..(channel + 1) * n]);
-        }
-        &pcm[slot * n..(slot + 1) * n]
-    }
-
     fn process_sources(
         &mut self,
         seq: u64,
@@ -509,345 +474,42 @@ impl Engine {
         unified: bool,
         upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
-        if self.compact.is_some() {
-            self.process_source_block::<COMPACT_SLOTS, { COMPACT_OBJECTS + 1 }>(
-                seq,
-                sources,
-                object_tap,
-                unified,
-                upmixed_bed,
-            )
-        } else {
-            self.process_source_block::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(
-                seq,
-                sources,
-                object_tap,
-                unified,
-                upmixed_bed,
-            )
-        }
+        let olr = &mut self.olr;
+        let render = move |input: &SceneIngest, block: DecodedBlock<'_>| {
+            let olr = olr;
+            if input.compact.is_some() {
+                olr.render::<COMPACT_SLOTS, { COMPACT_OBJECTS + 1 }>(input, block, unified)
+            } else {
+                olr.render::<RENDER_SLOTS, { RENDER_SLOTS + 1 }>(input, block, unified)
+            }
+        };
+        self.ingest
+            .decode_sources(seq, sources, object_tap, unified, upmixed_bed, render)
     }
-
-    fn process_source_block<const SLOT_CAPACITY: usize, const RENDER_INPUTS: usize>(
+}
+impl Olr {
+    fn render<const SLOT_CAPACITY: usize, const RENDER_INPUTS: usize>(
         &mut self,
-        seq: u64,
-        sources: &[(usize, usize, &[u8], u64)],
-        object_tap: Option<&mut telemetry::Producer>,
+        input: &SceneIngest,
+        block: DecodedBlock<'_>,
         unified: bool,
-        upmixed_bed: Option<&[f32]>,
     ) -> Result<&mut [f32], String> {
-        let begin = Instant::now();
-        let seq_discontinuity = self
-            .last
-            .is_some_and(|last| last.checked_add(1) != Some(seq));
-        let mut any_lane_discontinuity = false;
-        let mut pcm_lane_discontinuity = false;
-        let mut accepted_lanes = 0u16;
-        let mut discontinuous_lanes = 0u16;
-        let mut compact_source = [[0u8; SLOTS]; crate::unified_input::PCM];
-        if let Some((storage, prepared, budget_drops)) = &mut self.compact {
-            for buffer in prepared.try_iter() {
-                storage
-                    .install_lane(buffer)
-                    .map_err(|_| "Invalid prepared slot")?;
-            }
-            const EMPTY: ObjectKey = ObjectKey {
-                lane: 0,
-                source_slot: 0,
-                generation: 0,
-            };
-            let mut keys = [EMPTY; COMPACT_OBJECTS];
-            let mut newcomers = [EMPTY; COMPACT_OBJECTS];
-            let mut surviving = 0;
-            let mut new_count = 0;
-            let mut seen_lanes = 0u32;
-            let mut assignments = [0; COMPACT_OBJECTS];
-            for &(lane, objects, data, raw_lease) in sources {
-                let (source_lease, _) = unpack_source_lease(raw_lease);
-                if lane >= crate::unified_input::PCM || source_lease < self.source_leases[lane] {
-                    continue;
-                }
-                seen_lanes |= 1 << lane;
-                let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
-                for local_slot in 0..objects {
-                    let prop = input.property(local_slot).map_err(str::to_string)?;
-                    if prop.typ != 1 {
-                        continue;
-                    }
-                    let key = ObjectKey {
-                        lane,
-                        source_slot: local_slot,
-                        generation: source_lease,
-                    };
-                    if storage.slot(key).is_some() {
-                        keys[surviving] = key;
-                        surviving += 1;
-                    } else {
-                        if new_count < COMPACT_OBJECTS {
-                            newcomers[new_count] = key;
-                        }
-                        new_count += 1;
-                    }
-                }
-            }
-            let accepted = new_count.min(COMPACT_OBJECTS - surviving);
-            if accepted != new_count {
-                budget_drops.fetch_add((new_count - accepted) as u64, Ordering::Relaxed);
-            }
-            keys[surviving..surviving + accepted].copy_from_slice(&newcomers[..accepted]);
-            let supplied = surviving + accepted;
-            let mut count = supplied;
-            let previous: [_; COMPACT_OBJECTS] = std::array::from_fn(|slot| storage.object(slot));
-            // Preserve metadata for a lane missing this block when space permits.
-            for key in previous.iter().flatten() {
-                let slot = storage.slot(*key).unwrap();
-                if seen_lanes & (1 << key.lane) == 0
-                    && self.states[slot].present
-                    && count < COMPACT_OBJECTS
-                {
-                    keys[count] = *key;
-                    count += 1;
-                }
-            }
-            storage
-                .reconcile_objects(&keys[..count], &mut assignments)
-                .map_err(|e| format!("{e:?}"))?;
-            for (key, slot) in keys[..supplied].iter().zip(assignments) {
-                compact_source[key.lane][key.source_slot] = (slot + 1) as u8;
-            }
-            for (slot, old) in previous.into_iter().enumerate() {
-                if storage.object(slot) != old {
-                    let state = &mut self.states[slot];
-                    self.mapping.retires += u64::from(state.present);
-                    state.present = false;
-                    state.position = None;
-                }
-            }
-        }
-        let mut props = [Property::default(); SLOT_CAPACITY];
-        let mut occupied = [0usize; SLOT_CAPACITY];
-        let mut lane_counts = [None; crate::unified_input::LANES];
-        let mut count = 0;
-        let tap_active = object_tap.as_ref().is_some_and(|tap| tap.active());
-        for &(lane, objects, data, raw_lease) in sources {
-            let (source_lease, source_discontinuity) = unpack_source_lease(raw_lease);
-            if source_lease < self.source_leases[lane] {
-                continue;
-            }
-            let lane_bit = 1u16 << lane;
-            accepted_lanes |= lane_bit;
-            let mut lane_discontinuity = source_discontinuity;
-            if source_lease > self.source_leases[lane] {
-                if unified && self.source_leases[lane] != 0 {
-                    lane_discontinuity = true;
-                }
-                let (start, slots) = if self.compact.is_some() {
-                    (COMPACT_OBJECTS + 12 * lane, 12)
-                } else {
-                    (
-                        source_slot(lane, 0),
-                        if lane < crate::unified_input::PCM {
-                            SLOTS
-                        } else {
-                            PCM_CHANNELS
-                        },
-                    )
-                };
-                for state in &mut self.states[start..start + slots] {
-                    self.mapping.retires += u64::from(state.present);
-                    state.present = false;
-                    state.position = None;
-                }
-                self.source_leases[lane] = source_lease;
-            }
-            if lane_discontinuity {
-                any_lane_discontinuity = true;
-                discontinuous_lanes |= lane_bit;
-                if lane == crate::unified_input::PCM {
-                    pcm_lane_discontinuity = true;
-                }
-            }
-            if lane == crate::unified_input::PCM && upmixed_bed.is_some() && !tap_active {
-                continue;
-            }
-            let input = CaptureInput::new(data, objects, self.n).map_err(str::to_string)?;
-            if lane >= crate::unified_input::PCM && objects > PCM_CHANNELS {
-                return err("PCM input exceeds its 12-channel budget");
-            }
-            lane_counts[lane] = Some(objects);
-            for local_slot in 0..objects {
-                let prop = input.property(local_slot).map_err(str::to_string)?;
-                if prop.typ != 1 && !BED_TYPES.contains(&prop.typ) {
-                    return err("Unsupported static type");
-                }
-                let slot = if self.compact.is_some() {
-                    if prop.typ == 1 {
-                        if lane >= crate::unified_input::PCM {
-                            continue;
-                        }
-                        let Some(slot) = compact_source[lane]
-                            .get(local_slot)
-                            .copied()
-                            .and_then(|slot| slot.checked_sub(1))
-                        else {
-                            continue;
-                        };
-                        usize::from(slot)
-                    } else {
-                        let channel = BED_TYPES.iter().position(|&t| t == prop.typ).unwrap();
-                        COMPACT_OBJECTS + 12 * lane + channel
-                    }
-                } else {
-                    source_slot(lane, local_slot)
-                };
-                if props[slot].typ != 0 {
-                    return err("Duplicate input slot");
-                }
-                props[slot] = prop;
-                occupied[count] = slot;
-                count += 1;
-                let dest = if let Some((storage, _, _)) = &mut self.compact {
-                    if slot < COMPACT_OBJECTS {
-                        storage.dynamic_pcm_mut(slot)
-                    } else {
-                        let channel = (slot - COMPACT_OBJECTS) % 12;
-                        let (kind, index) = compact_lane(lane);
-                        let buffer = storage
-                            .lane_mut(kind, index)
-                            .ok_or("Compact lane is not prepared")?;
-                        &mut buffer[channel * self.n..(channel + 1) * self.n]
-                    }
-                } else {
-                    &mut self.pcm[slot * self.n..(slot + 1) * self.n]
-                };
-                for (dst, bytes) in dest
-                    .iter_mut()
-                    .zip(input.pcm_bytes(local_slot).chunks_exact(4))
-                {
-                    let sample = f32::from_le_bytes(bytes.try_into().unwrap());
-                    *dst = if self.apply_gain {
-                        sample * prop.gain
-                    } else {
-                        sample
-                    };
-                    if !dst.is_finite() {
-                        return err("Nonfinite PCM");
-                    }
-                }
-                if lane_discontinuity && !seq_discontinuity {
-                    let fade = self.n.min(64);
-                    for (i, sample) in dest[..fade].iter_mut().enumerate() {
-                        *sample *= i as f32 / fade as f32;
-                    }
-                }
-            }
-        }
-        self.decode_ns = begin.elapsed().as_nanos() as u64;
-        let meta_begin = Instant::now();
-        let mut dynamic = [0usize; SLOT_CAPACITY];
-        let mut desired = [false; SLOT_CAPACITY];
-        let mut num_dynamic = 0;
-        let mut seen_bed = [false; 12];
-        let mut lane_bed = [[false; 12]; crate::unified_input::LANES];
-        if let Some((storage, _, _)) = &mut self.compact {
-            storage.bed_mix_mut().fill(0.);
-        } else {
-            self.bed.fill(0.);
-        }
+        let DecodedBlock {
+            dynamic,
+            desired,
+            lane_counts,
+            seen_bed,
+            ..
+        } = block;
+        let num_dynamic = dynamic.len();
         if let ObjectPosition::Cartesian(p) = &mut self.positions {
             p.clear();
-        }
-        for &slot in &occupied[..count] {
-            let prop = props[slot];
-            let Property { typ, .. } = prop;
-            let state = &mut self.states[slot];
-            let (created, retired, updated) = state.observe(prop);
-            self.mapping.creates += u64::from(created);
-            self.mapping.retires += u64::from(retired);
-            self.mapping.updates += u64::from(updated);
-            if typ == 1 {
-                if let Some(position) = state.position {
-                    let [x, y, z] = coordinates(position, self.scaled, self.reference);
-                    if let ObjectPosition::Cartesian(p) = &mut self.positions {
-                        p.push(oar(CartesianCoordinate::new(x, y, z))?);
-                    }
-                    dynamic[num_dynamic] = slot;
-                    desired[slot] = true;
-                    num_dynamic += 1;
-                } else {
-                    self.mapping.unknown += 1;
-                    if !unified
-                        && self.pcm[slot * self.n..(slot + 1) * self.n]
-                            .iter()
-                            .any(|&v| v != 0.)
-                    {
-                        return err("Unknown position with nonzero PCM");
-                    }
-                }
-            } else {
-                let lane = if self.compact.is_some() {
-                    (slot - COMPACT_OBJECTS) / 12
-                } else {
-                    slot_source(slot).0
-                };
-                if lane == crate::unified_input::PCM && upmixed_bed.is_some() {
-                    continue;
-                }
-                let index = BED_TYPES.iter().position(|&t| t == typ).unwrap();
-                if lane_bed[lane][index] {
-                    return err("Duplicate static type");
-                }
-                lane_bed[lane][index] = true;
-                let range = index * self.n..(index + 1) * self.n;
-                let (src, dst) = if let Some((storage, _, _)) = &mut self.compact {
-                    let (kind, lane) = compact_lane(lane);
-                    let (source, mix) = storage
-                        .lane_and_mix_mut(kind, lane)
-                        .ok_or("Compact lane is not prepared")?;
-                    (&source[range.clone()], &mut mix[range])
-                } else {
-                    (
-                        &self.pcm[slot * self.n..(slot + 1) * self.n],
-                        &mut self.bed[range],
-                    )
-                };
-                if seen_bed[index] {
-                    for (a, b) in dst.iter_mut().zip(src) {
-                        *a += b;
-                    }
-                } else {
-                    dst.copy_from_slice(src);
-                    seen_bed[index] = true;
-                }
-            }
-        }
-        if let Some(bed) = upmixed_bed {
-            // The native joint output is already planar in BED_TYPES order.
-            // Validate all samples before mutating the ROAR bed buffer so
-            // non-finite values from an external upmix DLL never propagate.
-            for channel in bed.chunks_exact(self.n).take(BED_TYPES.len()) {
-                if channel.iter().any(|value| !value.is_finite()) {
-                    return err("Nonfinite upmixed PCM");
-                }
-            }
-            // Sum it directly into the ROAR bed buffer, without making a packet.
-            let fade = self.n.min(64);
-            for (index, channel) in bed.chunks_exact(self.n).enumerate().take(BED_TYPES.len()) {
-                let bed = if let Some((storage, _, _)) = &mut self.compact {
-                    storage.bed_mix_mut()
-                } else {
-                    &mut self.bed
-                };
-                let dest = &mut bed[index * self.n..(index + 1) * self.n];
-                for (i, (sample, value)) in dest.iter_mut().zip(channel).enumerate() {
-                    let gain = if pcm_lane_discontinuity && !seq_discontinuity && i < fade {
-                        i as f32 / fade as f32
-                    } else {
-                        1.0
-                    };
-                    *sample += value * gain;
-                }
-                seen_bed[index] = true;
+            for &slot in dynamic {
+                let position = input.states[slot]
+                    .position
+                    .ok_or("Missing object position")?;
+                let [x, y, z] = coordinates(position, self.scaled, self.reference);
+                p.push(oar(CartesianCoordinate::new(x, y, z))?);
             }
         }
         let bed_present = seen_bed.iter().any(|v| *v);
@@ -858,7 +520,7 @@ impl Engine {
                 if signature.len() != num_dynamic
                     || signature.iter().zip(dynamic[..num_dynamic].iter()).any(
                         |(&(slot, generation), &now)| {
-                            slot != now || generation != self.states[now].generation
+                            slot != now || generation != input.states[now].generation
                         },
                     )
                 {
@@ -879,7 +541,7 @@ impl Engine {
                 self.signature = Some(
                     dynamic[..num_dynamic]
                         .iter()
-                        .map(|&i| (i, self.states[i].generation))
+                        .map(|&i| (i, input.states[i].generation))
                         .collect(),
                 );
             }
@@ -890,8 +552,8 @@ impl Engine {
             }
         } else {
             for slot in 0..self.active.len() {
-                let state = self.states[slot];
-                let missing_source = if let Some((storage, _, _)) = &self.compact {
+                let state = input.states[slot];
+                let missing_source = if let Some((storage, _, _)) = &input.compact {
                     slot < COMPACT_OBJECTS
                         && storage
                             .object(slot)
@@ -901,7 +563,7 @@ impl Engine {
                 };
                 let retain = desired[slot] || (unified && missing_source && state.present);
                 if self.active[slot] != 0 && (!retain || self.active[slot] != state.generation) {
-                    if self.compact.is_some() {
+                    if input.compact.is_some() {
                         oar(self.rdr.reset_olr_element(slot as u32 + 1))?;
                     } else {
                         oar(self.rdr.remove_element(slot as u32 + 1))?;
@@ -911,14 +573,14 @@ impl Engine {
             }
             for &slot in &dynamic[..num_dynamic] {
                 if self.active[slot] == 0 {
-                    if self.compact.is_none() {
+                    if input.compact.is_none() {
                         oar(self.rdr.add_element(
                             self.group,
                             slot as u32 + 1,
                             &AudioElementConfig::ObjectBased(oar(ObjectBasedConfig::new(1, None))?),
                         ))?;
                     }
-                    self.active[slot] = self.states[slot].generation;
+                    self.active[slot] = input.states[slot].generation;
                 }
             }
             let coordinates = match &self.positions {
@@ -949,28 +611,23 @@ impl Engine {
             ))?;
             self.bed_active = true;
         }
-        if !bed_present && self.bed_active && self.compact.is_none() {
+        if !bed_present && self.bed_active && input.compact.is_none() {
             oar(self.rdr.remove_element(BED_ID))?;
             self.bed_active = false;
         }
-        self.metadata_ns = meta_begin.elapsed().as_nanos() as u64;
-        let dsp_begin = Instant::now();
         self.output.fill(0.);
         if num_dynamic > 0 || bed_present {
-            let compact = self.compact.as_ref().map(|(storage, _, _)| storage);
+            let compact = input.compact.as_ref().map(|(storage, _, _)| storage);
             let mono: [&[f32]; SLOT_CAPACITY] = std::array::from_fn(|i| {
-                if i < self.states.len() {
-                    Self::block(compact, &self.pcm, self.n, i)
+                if i < input.states.len() {
+                    SceneIngest::block(compact, &input.pcm, input.n, i)
                 } else {
                     &[]
                 }
             });
-            let bed_samples = self
-                .compact
-                .as_ref()
-                .map_or(self.bed.as_slice(), |(storage, _, _)| storage.bed_mix());
+            let bed_samples = input.bed_samples();
             let bed: [&[f32]; 12] =
-                std::array::from_fn(|i| &bed_samples[i * self.n..(i + 1) * self.n]);
+                std::array::from_fn(|i| &bed_samples[i * input.n..(i + 1) * input.n]);
             let mut grouped_channels = [&[][..]; RENDER_INPUTS];
             if self.grouped {
                 for (i, &slot) in dynamic[..num_dynamic].iter().enumerate() {
@@ -1004,7 +661,7 @@ impl Engine {
                 inputs[len] = (BED_ID, oar(PlanarBufferRef::new(&bed, 12, self.frames))?);
                 len += 1;
             }
-            let mut chunks = self.output.chunks_exact_mut(self.n);
+            let mut chunks = self.output.chunks_exact_mut(input.n);
             let channels = self.layout.labels.len();
             let mut out: [&mut [f32]; 16] = std::array::from_fn(|_| &mut [][..]);
             for slot in out.iter_mut().take(channels) {
@@ -1021,105 +678,6 @@ impl Engine {
                 oar(self.rdr.render(&inputs[..len], &mut output))?;
             }
         }
-        self.dsp_ns = dsp_begin.elapsed().as_nanos() as u64;
-        if !self.output.iter().all(|v| v.is_finite()) {
-            return err("Nonfinite rendered output");
-        }
-        if seq_discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-            let fade = self.n.min(64);
-            let channels = self.layout.labels.len();
-            for ch in 0..channels {
-                let plane = &mut self.output[ch * self.n..(ch + 1) * self.n];
-                for (i, sample) in plane[..fade].iter_mut().enumerate() {
-                    *sample *= i as f32 / fade as f32;
-                }
-            }
-            self.resync_count.fetch_add(1, Ordering::Relaxed);
-        } else if any_lane_discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-            self.resync_count.fetch_add(1, Ordering::Relaxed);
-        }
-        if upmixed_bed.is_some() {
-            accepted_lanes |= 1u16 << crate::unified_input::PCM;
-        }
-        self.last_block_discontinuity = BlockDiscontinuity {
-            seq_gap: seq_discontinuity,
-            accepted_lanes,
-            discontinuous_lanes,
-        };
-        if let Some(tap) = object_tap.filter(|tap| tap.active() && count != 0) {
-            if count > SLOTS {
-                self.object_tap_truncated_blocks += 1;
-                self.object_tap_truncated_records += (count - SLOTS) as u64;
-            }
-            let count = count.min(SLOTS);
-            if let Some(ids) = &mut self.unified_tap_ids {
-                ids.assign(&occupied[..count], &self.states);
-            }
-            tap.publish_custom(|epoch, wire| {
-                telemetry::header(wire, b"NSPO", count as u16, epoch, seq);
-                for (wire_slot, &slot) in occupied[..count].iter().enumerate() {
-                    let s = self.states[slot];
-                    let at = 32 + wire_slot * (48 + 480 * 4);
-                    let meta = &mut wire[at..at + 48];
-                    let (id, generation) =
-                        self.unified_tap_ids
-                            .as_ref()
-                            .map_or((slot, s.generation), |ids| {
-                                let id = ids.lookup[slot].unwrap();
-                                (id, ids.slots[id].generation)
-                            });
-                    for (index, value) in [id as u32, s.ident, s.typ, props[slot].flags]
-                        .iter()
-                        .enumerate()
-                    {
-                        meta[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
-                    }
-                    meta[16..24].copy_from_slice(&generation.to_le_bytes());
-                    for (i, value) in s.position.unwrap_or([0.; 3]).iter().enumerate() {
-                        meta[24 + i * 4..28 + i * 4]
-                            .copy_from_slice(&(*value as f32).to_le_bytes());
-                    }
-                    meta[36..40].copy_from_slice(&(s.position.is_some() as u32).to_le_bytes());
-                    meta[40..44].copy_from_slice(&props[slot].gain.to_le_bytes());
-                    meta[44..48].copy_from_slice(&(self.apply_gain as u32).to_le_bytes());
-                    let pcm = Self::block(
-                        self.compact.as_ref().map(|(storage, _, _)| storage),
-                        &self.pcm,
-                        self.n,
-                        slot,
-                    );
-                    let bytes =
-                        unsafe { slice::from_raw_parts(pcm.as_ptr() as *const u8, 480 * 4) };
-                    wire[at + 48..at + 48 + 480 * 4].copy_from_slice(bytes);
-                }
-                32 + count * (48 + 480 * 4)
-            });
-        }
-        for (slot, s) in self.states.iter_mut().enumerate() {
-            let missing = if self.compact.is_some() {
-                slot >= COMPACT_OBJECTS
-                    && lane_counts[(slot - COMPACT_OBJECTS) / 12].is_some()
-                    && props[slot].typ == 0
-            } else {
-                let (lane, local_slot) = slot_source(slot);
-                lane_counts[lane].is_some_and(|n| local_slot >= n)
-            };
-            if s.present && (missing || props[slot].flags & 8 != 0) {
-                s.present = false;
-                s.position = None;
-                self.mapping.retires += 1;
-            }
-        }
-        self.last = Some(seq);
-        self.mapping.packets += 1;
-        self.mapping.frames += self.n as u64;
-        self.mapping.max_dynamic = self.mapping.max_dynamic.max(num_dynamic);
-        self.mapping.max_static = self
-            .mapping
-            .max_static
-            .max(seen_bed.iter().filter(|v| **v).count());
         Ok(&mut self.output)
     }
 }
@@ -1169,7 +727,7 @@ pub unsafe extern "C" fn nsp_packet_render(
             return err("Null pointer");
         }
         let e = unsafe { &mut *(p as *mut Engine) };
-        if out_len != e.n * e.layout.labels.len() {
+        if out_len != e.ingest.n * e.olr.layout.labels.len() {
             return err("Output length");
         }
         let result = e.process(seq, count as usize, unsafe {
@@ -1260,7 +818,6 @@ struct Stats {
     ingress_discarded: u64,
     spatial_boundary_timing: Option<[Timing; 4]>,
     processed: u64,
-    written: u64,
     tail_packets: u64,
     tail_frames: u64,
     error: Option<String>,
@@ -1274,12 +831,19 @@ struct Stats {
     render_execution: Timing,
     telemetry_publish: Timing,
     capture_publish: Timing,
-    writer: WriterStats,
+    writer: Option<WriterStats>,
     mmcss_requested: bool,
     mmcss_registered: bool,
     mmcss_priority: bool,
     mmcss_reverted: bool,
     thread_id: u32,
+}
+const MAX_HANDOFF_TAILS: usize = 256;
+struct HandoffTail {
+    sequence: u64,
+    capture_ns: u64,
+    render_ns: u64,
+    write_ns: u64,
 }
 struct WriterStats {
     written: u64,
@@ -1288,7 +852,7 @@ struct WriterStats {
     write: Timing,
     capture_write: Timing,
     flush_ns: u64,
-    tails: Vec<String>,
+    tails: Vec<HandoffTail>,
     overflow: u64,
     thread_id: u32,
     mmcss_requested: bool,
@@ -1305,7 +869,7 @@ impl WriterStats {
             write: Timing::new(),
             capture_write: Timing::new(),
             flush_ns: 0,
-            tails: Vec::with_capacity(256),
+            tails: Vec::with_capacity(MAX_HANDOFF_TAILS),
             overflow: 0,
             thread_id: 0,
             mmcss_requested: false,
@@ -1313,6 +877,58 @@ impl WriterStats {
             mmcss_priority: false,
             mmcss_reverted: false,
         }
+    }
+
+    fn record_handoff(&mut self, sample: HandoffTail) {
+        let elapsed = sample.write_ns.saturating_sub(sample.capture_ns);
+        self.capture_write.add(elapsed);
+        if elapsed >= 5_000_000 {
+            if self.tails.len() < MAX_HANDOFF_TAILS {
+                self.tails.push(sample);
+            } else {
+                self.overflow += 1;
+            }
+        }
+    }
+
+    // Serialize only on the control caller after joining both workers.
+    fn append_timing(&self, report: &mut String, capture_render: &Timing) {
+        use std::fmt::Write;
+        write!(
+            report,
+            concat!(
+                ",\"fullTiming\":{{\"captureToRenderMs\":{},\"writerQueueMs\":{},",
+                "\"bufferedWriteMs\":{},\"captureToBufferedWriteMs\":{},",
+                "\"finalFlushSyncMs\":{},\"tails\":["
+            ),
+            capture_render.json(),
+            self.queue.json(),
+            self.write.json(),
+            self.capture_write.json(),
+            self.flush_ns as f64 / 1e6,
+        )
+        .unwrap();
+        for (i, t) in self.tails.iter().enumerate() {
+            if i != 0 {
+                report.push(',');
+            }
+            write!(
+                report,
+                "{{\"sequence\":{},\"captureQpcNs\":{},\"renderQpcNs\":{},\"writeQpcNs\":{}}}",
+                t.sequence, t.capture_ns, t.render_ns, t.write_ns
+            )
+            .unwrap();
+        }
+        write!(
+            report,
+            concat!(
+                "],\"tailOverflow\":{},\"scope\":\"QPC capture through render-ready and ",
+                "pre-DSP side-tap enqueue; legacy bufferedWriteMs names measure handoff ",
+                "work, not disk or device completion\"}}"
+            ),
+            self.overflow
+        )
+        .unwrap();
     }
 }
 impl Stats {
@@ -1322,7 +938,6 @@ impl Stats {
             ingress_discarded: 0,
             spatial_boundary_timing: None,
             processed: 0,
-            written: 0,
             tail_packets: 0,
             tail_frames: 0,
             error: None,
@@ -1336,7 +951,7 @@ impl Stats {
             render_execution: Timing::new(),
             telemetry_publish: Timing::new(),
             capture_publish: Timing::new(),
-            writer: WriterStats::new(),
+            writer: None,
             mmcss_requested: false,
             mmcss_registered: false,
             mmcss_priority: false,
@@ -1348,6 +963,8 @@ impl Stats {
 // ROAR is the backend; this integration currently exposes only its OLR mode.
 #[path = "render/backend.rs"]
 mod backend;
+#[path = "render/binaural.rs"]
+mod binaural;
 use backend::{Backend, OutputLayout, RoarMode, StageLaneState};
 
 struct Pipeline {
@@ -1356,9 +973,13 @@ struct Pipeline {
     recording: Arc<Mutex<String>>,
     lira: bool,
     notebook_post: bool,
+    live_binaural: Option<Arc<binaural::BinauralLiveControl>>,
+    // Serialize control writers across DSP, convolution and renderer settings.
+    // Neither audio worker nor the pose/metrics paths acquire this mutex.
+    output_updates: Arc<Mutex<()>>,
     scaled: bool,
     reference: f64,
-    sink: Arc<Mutex<Option<OutputSink>>>,
+    sink: Arc<Mutex<OutputBinding>>,
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
     live_dsp: Arc<Mutex<Option<Arc<crate::output_processing::LiveControl>>>>,
     live_conv: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
@@ -1370,7 +991,7 @@ struct Pipeline {
     tx: Option<SyncSender<Packet>>,
     free: Mutex<Receiver<Vec<u8>>>,
     free_tx: SyncSender<Vec<u8>>,
-    worker: Option<JoinHandle<Stats>>,
+    worker: Option<JoinHandle<Box<Stats>>>,
     enqueued: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     backpressure_drops: Arc<AtomicU64>,
@@ -1421,7 +1042,32 @@ struct OutputSink {
     callback: SinkCallback,
     context: usize,
 }
+enum OutputBinding {
+    Open,
+    Legacy(OutputSink),
+    Claimed,
+}
+impl OutputBinding {
+    fn claim(&mut self) -> Option<OutputSink> {
+        match std::mem::replace(self, Self::Claimed) {
+            Self::Legacy(sink) => Some(sink),
+            Self::Open => None,
+            Self::Claimed => unreachable!("only the writer claims the output once"),
+        }
+    }
+}
 impl Pipeline {
+    #[cfg(any(feature = "aoip-output", test))]
+    fn validate_aoip_layout(&self, channels: u32) -> Result<(), String> {
+        if self.notebook_post
+            || self.live_binaural.is_some()
+            || channels as usize != self.layout.channels
+        {
+            return err("AoIP requires a core output layout");
+        }
+        Ok(())
+    }
+
     fn new(n: u32, capacity: usize, grouped: bool, gain: bool, path: &str) -> Result<Self, String> {
         Self::with_position_mapping(n, capacity, grouped, gain, false, 1., path)
     }
@@ -1469,7 +1115,7 @@ impl Pipeline {
         scaled: bool,
         reference: f64,
         path: &str,
-        mut engine: Backend,
+        engine: Backend,
         record: bool,
         reliable: bool,
         unified: bool,
@@ -1479,6 +1125,11 @@ impl Pipeline {
             return err("Queue capacity");
         }
         let lira = engine.is_lira();
+        let live_binaural = if let Backend::Binaural(b) = &engine {
+            Some(b.live.clone())
+        } else {
+            None
+        };
         let notebook_post = matches!(&engine, Backend::Lsac(..));
         let layout = engine.layout();
         let channels = engine.channels();
@@ -1522,7 +1173,7 @@ impl Pipeline {
         let failed = Arc::new(AtomicU64::new(0));
         let worker_failed = Arc::clone(&failed);
         let worker_free = free_tx.clone();
-        let sink = Arc::new(Mutex::new(None::<OutputSink>));
+        let sink = Arc::new(Mutex::new(OutputBinding::Open));
         let writer_sink = Arc::clone(&sink);
         let pool_sink = Arc::new(Mutex::new(None::<crate::output_pool::Sink>));
         let writer_pool_sink = Arc::clone(&pool_sink);
@@ -1556,14 +1207,29 @@ impl Pipeline {
         let trace = Arc::new(OnceLock::<PcmTrace>::new());
         let writer_trace = trace.clone();
         let render_trace = trace.clone();
+        // Rust's thread entry keeps the captured closure and its result live
+        // above every render call. Allocate the large state before spawning
+        // so neither a full Backend nor an Ingress sits on that hot stack.
+        let mut engine = Box::new(engine);
+        let mut ingress = unified.then(|| Box::new(crate::unified_input::Ingress::new(joint)));
+        let mut packets = Box::new(std::array::from_fn(|_| None));
+        let mut stats = Box::new(Stats::new());
+        stats.spatial_boundary_timing = unified.then(|| std::array::from_fn(|_| Timing::new()));
+        let writer_stats = WriterStats::new();
         let writer = thread::spawn(move || -> Result<WriterStats, String> {
-            let mut stats = WriterStats::new();
+            let mut stats = writer_stats;
             stats.thread_id = unsafe { GetCurrentThreadId() };
             let mut task = RenderTask {
                 handle: std::ptr::null_mut(),
             };
-            let mut pool_sink = None::<crate::output_pool::Sink>;
-            while let Ok(packet) = out_rx.recv() {
+            // Configuration remains open until the first packet or EOF. Claim
+            // it once, even for recording-only sessions with no output sink.
+            // Marking it claimed before taking the pool prevents a concurrent
+            // setter from mistaking the emptied pool slot for an unbound one.
+            let first = out_rx.recv();
+            let legacy_sink = writer_sink.lock().unwrap().claim();
+            let mut pool_sink = writer_pool_sink.lock().unwrap().take();
+            for packet in first.into_iter().chain(out_rx) {
                 let begin = Instant::now();
                 if let Some(trace) = writer_trace.get() {
                     trace.mark(TraceEvent::WriterBegin, packet.sequence, 0, 0);
@@ -1575,23 +1241,13 @@ impl Pipeline {
                 let buf = &block.data;
                 // Reliable output boundary, not a diagnostic tap. Legacy sinks
                 // borrow synchronously; pool sinks transfer a releasable lease.
-                let legacy_sink = *writer_sink.lock().unwrap();
-                if pool_sink.is_none() {
-                    pool_sink = writer_pool_sink.lock().unwrap().take();
-                }
                 if legacy_sink.is_some() || pool_sink.is_some() {
                     // This writer is also the reliable realtime PCM handoff.
                     // Register on its own thread only for live output, not for
                     // file-only rendering. The same writer owns pool-side DSP.
                     if !stats.mmcss_requested {
                         stats.mmcss_requested = true;
-                        let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
-                        let mut index = 0;
-                        task.handle =
-                            unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
-                        stats.mmcss_registered = !task.handle.is_null();
-                        stats.mmcss_priority = stats.mmcss_registered
-                            && unsafe { AvSetMmThreadPriority(task.handle, 0) } != 0;
+                        (stats.mmcss_registered, stats.mmcss_priority) = task.register();
                         if let Some(trace) = writer_trace.get() {
                             trace.mark(
                                 TraceEvent::Scheduling,
@@ -1627,16 +1283,12 @@ impl Pipeline {
                 if packet.capture_ns != 0 {
                     let end = qpc_ns();
                     stats.write.add(begin.elapsed().as_nanos() as u64);
-                    stats
-                        .capture_write
-                        .add(end.saturating_sub(packet.capture_ns));
-                    if end.saturating_sub(packet.capture_ns) >= 5_000_000 {
-                        if stats.tails.len() < 256 {
-                            stats.tails.push(format!("{{\"sequence\":{},\"captureQpcNs\":{},\"renderQpcNs\":{},\"writeQpcNs\":{}}}", packet.sequence, packet.capture_ns, packet.render_ns, end));
-                        } else {
-                            stats.overflow += 1;
-                        }
-                    }
+                    stats.record_handoff(HandoffTail {
+                        sequence: packet.sequence,
+                        capture_ns: packet.capture_ns,
+                        render_ns: packet.render_ns,
+                        write_ns: end,
+                    });
                 }
                 // Keep raw renderer recording/telemetry semantics unchanged.
                 // DSP then mutates the exclusive pool block before publication.
@@ -1650,19 +1302,15 @@ impl Pipeline {
                     let _ = out_free_tx.send(block);
                 }
             }
-            if pool_sink.is_none() {
-                pool_sink = writer_pool_sink.lock().unwrap().take();
-            }
             if let Some(sink) = pool_sink.as_mut() {
                 let mut first = stats.frames;
                 loop {
                     // EOF only: bounded pool, no new tail allocation. A failed
                     // output consumer returns outstanding leases before joining.
-                    let mut block = writer_free_rx
-                        .lock()
-                        .unwrap()
-                        .recv()
-                        .map_err(|_| "Output pool closed during DSP tail".to_string())?;
+                    let mut block = crate::output_pool::receive_tail_block(
+                        &writer_free_rx.lock().unwrap(),
+                        crate::output_pool::TAIL_STALL_TIMEOUT,
+                    )?;
                     block.data.resize(n as usize * channels, 0.);
                     let frames = sink.process(&mut block, true)?;
                     if frames == 0 {
@@ -1691,29 +1339,21 @@ impl Pipeline {
             Ok(stats)
         });
         let worker = thread::spawn(move || {
-            let mut stats = Stats::new();
             stats.thread_id = unsafe { GetCurrentThreadId() };
             stats.mmcss_requested = renderer_mmcss;
             let mut task = RenderTask {
                 handle: std::ptr::null_mut(),
             };
             if renderer_mmcss {
-                let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
-                let mut index = 0;
-                task.handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
-                stats.mmcss_registered = !task.handle.is_null();
-                stats.mmcss_priority =
-                    stats.mmcss_registered && unsafe { AvSetMmThreadPriority(task.handle, 0) } != 0;
+                (stats.mmcss_registered, stats.mmcss_priority) = task.register();
                 if !stats.mmcss_priority {
                     stats.error = Some("Renderer MMCSS registration/priority failed".into());
                     worker_failed.store(1, Ordering::Release);
                 }
             }
-            let mut ingress = unified.then(|| crate::unified_input::Ingress::new(joint));
-            stats.spatial_boundary_timing = unified.then(|| std::array::from_fn(|_| Timing::new()));
             let mut reported_scheduling = false;
             while stats.error.is_none() {
-                let packets = if let Some(ingress) = &mut ingress {
+                if let Some(ingress) = &mut ingress {
                     match ingress.next_with_primary_control(
                         &rx,
                         &worker_free,
@@ -1721,7 +1361,7 @@ impl Pipeline {
                         &render_trace,
                         &worker_primary_request,
                     ) {
-                        Ok(Some(batch)) => batch,
+                        Ok(Some(batch)) => *packets = batch,
                         Ok(None) => break,
                         Err(code) => {
                             stats.error =
@@ -1732,10 +1372,8 @@ impl Pipeline {
                     }
                 } else {
                     let Ok(packet) = rx.recv() else { break };
-                    let mut batch = std::array::from_fn(|_| None);
-                    batch[0] = Some(packet);
-                    batch
-                };
+                    packets[0] = Some(packet);
+                }
                 let first = ingress
                     .as_ref()
                     .and_then(|i| i.primary_lane)
@@ -1956,7 +1594,7 @@ impl Pipeline {
                         .spatial_over_with_late_input
                         .store(ingress.spatial_over_with_late_input, Ordering::Relaxed);
                 }
-                for packet in packets.into_iter().flatten() {
+                for packet in packets.iter_mut().filter_map(Option::take) {
                     packet.recycle(&worker_free);
                 }
                 if let Err(error) = result {
@@ -1974,14 +1612,15 @@ impl Pipeline {
             if stats.error.is_none() {
                 let result = (|| -> Result<(), String> {
                     let tail = engine.finish()?;
+                    let pool = out_free_rx.lock().unwrap();
+                    if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
+                        crate::output_pool::limit_binaural_tail(&pool, capacity)?;
+                    }
                     for chunk in tail.chunks(n as usize * channels) {
-                        // EOS is non-realtime. Bound memory as before and let the
-                        // writer drain; never truncate the renderer's 512-frame tail.
-                        let mut out = out_free_rx
-                            .lock()
-                            .unwrap()
-                            .recv()
-                            .map_err(|_| "Writer failed during tail".to_string())?;
+                        let mut out = crate::output_pool::receive_tail_block(
+                            &pool,
+                            crate::output_pool::TAIL_STALL_TIMEOUT,
+                        )?;
                         out.data.resize(chunk.len(), 0.);
                         out.data.copy_from_slice(chunk);
                         let frames = (chunk.len() / channels) as u64;
@@ -2015,10 +1654,7 @@ impl Pipeline {
             }
             drop(out_tx);
             match writer.join() {
-                Ok(Ok(w)) => {
-                    stats.written = w.written;
-                    stats.writer = w;
-                }
+                Ok(Ok(w)) => stats.writer = Some(w),
                 Ok(Err(e)) => stats.error = Some(e),
                 Err(_) => stats.error = Some("Writer panic".to_string()),
             }
@@ -2036,7 +1672,7 @@ impl Pipeline {
                     .store(ingress.discarded, Ordering::Relaxed);
             }
             stats.ingress_discarded = ingress.map_or(0, |i| i.discarded);
-            stats.mapping = engine.mapping();
+            stats.mapping = Self::finish_mapping(engine);
             stats
         });
         Ok(Self {
@@ -2045,6 +1681,8 @@ impl Pipeline {
             layout,
             lira,
             notebook_post,
+            live_binaural,
+            output_updates: Arc::new(Mutex::new(())),
             scaled,
             reference,
             sink,
@@ -2077,25 +1715,34 @@ impl Pipeline {
             primary_request,
         })
     }
+    // Consuming Backend by value needs space for the largest variant. Keep
+    // that temporary in the shutdown frame, outside the block loop.
+    #[cold]
+    #[inline(never)]
+    fn finish_mapping(engine: Box<Backend>) -> Mapping {
+        engine.mapping()
+    }
+
     fn finish(&mut self) {
         self.tx.take();
         if let Some(wake) = &self.render_wake {
             wake.notify();
         }
         let stats = match self.worker.take().unwrap().join() {
-            Ok(s) => s,
+            Ok(s) => *s,
             Err(_) => {
                 let mut s = Stats::new();
                 s.error = Some("Renderer panic".into());
                 s
             }
         };
+        let writer = stats.writer.unwrap_or_else(WriterStats::new);
         let enqueued = self.enqueued.load(Ordering::Acquire);
         let dropped = self.dropped.load(Ordering::Acquire);
         let backpressure_drops = self.backpressure_drops.load(Ordering::Acquire);
         let passed = enqueued > 0
             && enqueued == stats.input_packets + stats.ingress_discarded
-            && stats.processed + stats.tail_packets == stats.written
+            && stats.processed + stats.tail_packets == writer.written
             && dropped == 0
             && stats.error.is_none();
         let error = stats
@@ -2127,7 +1774,7 @@ impl Pipeline {
         self.report = format!(
             "{{\"passed\":{passed},\"enqueued\":{enqueued},\"consumed\":{},\"written\":{},\"queueDropped\":{dropped},\"backpressureDrops\":{backpressure_drops},\"discontinuities\":{},\"resyncCount\":{},\"queueCapacity\":{},\"error\":{error},\"threadStopped\":true,\"processedFrames\":{},\"mapping\":{},\"workMs\":{},\"decodeMs\":{},\"metadataMs\":{},\"dspMs\":{},\"queueWaitMs\":{},\"scope\":\"Native packet worker; output serialization/enqueue included, live output handoff independent of optional best-effort recorder; histogram 1us, percentile ceiling 50ms; optional reliable output sink, device status reported by host\"}}",
             stats.processed,
-            stats.written,
+            writer.written,
             stats.mapping.discontinuities,
             stats.mapping.resync_count,
             self.capacity,
@@ -2189,7 +1836,21 @@ impl Pipeline {
             ",\"outputLayout\":\"{}\",\"outputChannels\":{}",
             self.layout.id, self.layout.channels
         ));
-        self.report.push_str(&format!(",\"renderer\":\"{}\",\"rendererMode\":{},\"rendererDelayFrames\":{},\"rendererTailFrames\":{},\"outputFrames\":{}",if self.lira {"lira"} else {"roar"},if self.lira {"null"} else {"\"olr\""},if self.lira {512} else {0},stats.tail_frames,stats.writer.frames));
+        let (renderer, mode, delay) = if self.live_binaural.is_some() {
+            (
+                "binaural",
+                "null",
+                nsp_binaural::direct_path::REFERENCE_DELAY,
+            )
+        } else if self.lira {
+            ("lira", "null", 512)
+        } else {
+            ("roar", r#""olr""#, 0)
+        };
+        self.report.push_str(&format!(
+            r#","renderer":"{renderer}","rendererMode":{mode},"rendererDelayFrames":{delay},"rendererTailFrames":{},"outputFrames":{}"#,
+            stats.tail_frames, writer.frames
+        ));
         self.report.push_str(&format!(
             ",\"rendererOutputLayout\":\"{}\",\"notebookPostProcessing\":{}",
             if self.notebook_post {
@@ -2203,15 +1864,17 @@ impl Pipeline {
                 "null"
             }
         ));
-        if self.lira {
+        if self.live_binaural.is_some() {
+            self.report
+                .push_str(",\"positionMapping\":{\"mode\":\"raw-windows-xyz\"}");
+        } else if self.lira {
             self.report.push_str(",\"positionMapping\":{\"mode\":\"backend-room-projection\",\"negativeHeight\":\"floor\",\"outsideRoom\":\"uniform-extent-projection\"}");
         } else {
             self.report.push_str(&format!(",\"positionMapping\":{{\"mode\":\"{}\",\"reference\":{},\"units\":\"source-coordinate-units-per-OLR-unit\",\"physicalCalibration\":false}}", if self.scaled { "scaled" } else { "direction" }, self.reference));
         }
         self.report.push_str(&format!(",\"rendererScheduling\":{{\"threadId\":{},\"requested\":{},\"registered\":{},\"prioritySet\":{},\"reverted\":{}}}", stats.thread_id, stats.mmcss_requested, stats.mmcss_registered, stats.mmcss_priority, stats.mmcss_reverted));
-        self.report.push_str(&format!(",\"outputHandoffScheduling\":{{\"threadId\":{},\"requested\":{},\"registered\":{},\"prioritySet\":{},\"reverted\":{}}}", stats.writer.thread_id, stats.writer.mmcss_requested, stats.writer.mmcss_registered, stats.writer.mmcss_priority, stats.writer.mmcss_reverted));
-        self.report.push_str(&format!(",\"fullTiming\":{{\"captureToRenderMs\":{},\"writerQueueMs\":{},\"bufferedWriteMs\":{},\"captureToBufferedWriteMs\":{},\"finalFlushSyncMs\":{},\"tails\":[{}],\"tailOverflow\":{},\"scope\":\"QPC capture through render-ready and pre-DSP side-tap enqueue; legacy bufferedWriteMs names measure handoff work, not disk or device completion\"}}}}", stats.capture_render.json(), stats.writer.queue.json(), stats.writer.write.json(), stats.writer.capture_write.json(), stats.writer.flush_ns as f64 / 1e6, stats.writer.tails.join(","), stats.writer.overflow));
-        self.report.pop();
+        self.report.push_str(&format!(",\"outputHandoffScheduling\":{{\"threadId\":{},\"requested\":{},\"registered\":{},\"prioritySet\":{},\"reverted\":{}}}", writer.thread_id, writer.mmcss_requested, writer.mmcss_registered, writer.mmcss_priority, writer.mmcss_reverted));
+        writer.append_timing(&mut self.report, &stats.capture_render);
         self.report.push_str(&format!(",\"telemetry\":{},\"objectTelemetry\":{},\"telemetryPublishMs\":{},\"captureThroughTelemetryMs\":{}}}", self.telemetry.json(), self.object_telemetry.json(), stats.telemetry_publish.json(), stats.capture_publish.json()));
     }
 }
@@ -2233,10 +1896,13 @@ pub unsafe extern "C" fn nsp_pipeline_set_output_sink(
             return err("Set sink before submitting PCM");
         }
         let mut sink = p.sink.lock().unwrap();
-        if sink.is_some() || callback.is_none() || p.pool_sink.lock().unwrap().is_some() {
+        if !matches!(*sink, OutputBinding::Open)
+            || callback.is_none()
+            || p.pool_sink.lock().unwrap().is_some()
+        {
             return err("Output sink already set or null");
         }
-        *sink = Some(OutputSink {
+        *sink = OutputBinding::Legacy(OutputSink {
             callback: callback.unwrap(),
             context: context as usize,
         });
@@ -2265,7 +1931,11 @@ pub unsafe extern "C" fn nsp_pipeline_set_pool_output(
         }
         let legacy = p.sink.lock().unwrap();
         let mut pool = p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some() || process.is_none() || publish.is_none() {
+        if !matches!(*legacy, OutputBinding::Open)
+            || pool.is_some()
+            || process.is_none()
+            || publish.is_none()
+        {
             return err("Pool output already set or null");
         }
         *pool = Some(crate::output_pool::Sink {
@@ -2315,17 +1985,18 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         }
         let legacy = p.sink.lock().unwrap();
         let mut pool = p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some() {
+        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
             return err("Output already configured");
         }
         let config = unsafe { crate::output_processing::read_config_checked(config) }?;
         if config.channels as usize != p.layout.channels {
             return err("Native DSP/output channel mismatch");
         }
-        let mut processor = crate::output_processing::Processor::new(config)?;
+        let mut processor =
+            crate::output_processing::Processor::new_for_output(config, p.live_binaural.is_some())?;
         let mut lsac_eq = None;
         if level_count != 0 {
-            if levels.is_null() || !(2..=16).contains(&level_count) || !p.notebook_post {
+            if levels.is_null() || !(2..=16).contains(&level_count) || p.layout.channels != 2 {
                 return err("LSAC equal-loudness requires stereo");
             }
             let levels = unsafe { slice::from_raw_parts(levels, level_count) };
@@ -2392,6 +2063,7 @@ pub unsafe extern "C" fn nsp_pipeline_update_output_dsp(
             .as_ref()
             .cloned()
             .ok_or_else(|| "Output DSP not configured".to_string())?;
+        let _update = p.output_updates.lock().unwrap_or_else(|e| e.into_inner());
         live.publish(cfg)
     })
 }
@@ -2509,6 +2181,7 @@ pub unsafe extern "C" fn nsp_pipeline_set_output_convolution(
         Err(e) => return e.code,
     };
     let max_taps = bank.as_ref().map_or(0, |b| b.max_taps() as u32);
+    let _update = p.output_updates.lock().unwrap_or_else(|e| e.into_inner());
     // Prefer direct attachment before writer thread takes `pool_sink`; otherwise hand off wait-free.
     {
         let mut pool = p.pool_sink.lock().unwrap_or_else(|e| e.into_inner());
@@ -2600,14 +2273,28 @@ struct ConvolutionSnapshot {
 
 struct PreparedConvReload {
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
-    live_conv: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
+    live_conv: Arc<crate::convolution::ConvolutionLiveControl>,
     bank: Option<Box<crate::convolution::ConvolverBank>>,
 }
 
+/// Optional v4 envelope used only by prepare_output_reload. A plain v3 DSP
+/// config remains valid at the same ABI address. No caller pointers are retained.
+#[repr(C)]
+struct NativeOutputReloadConfig {
+    size: u32,
+    version: u32,
+    dsp: *const crate::output_processing::Config,
+    binaural: *const binaural::NativeBinauralConfig,
+}
+const OUTPUT_RELOAD_VERSION: u32 = 4;
+const ERR_INVALID_BINAURAL_CONFIG: i32 = -109;
+
 struct PreparedOutputReload {
+    output_updates: Arc<Mutex<()>>,
     live_dsp: Arc<crate::output_processing::LiveControl>,
     dsp_config: crate::output_processing::Config,
     conv: Option<PreparedConvReload>,
+    binaural: Option<(Arc<binaural::BinauralLiveControl>, [u64; 16])>,
 }
 
 /// Control caller only: reads and validates WAV impulse responses once into an immutable
@@ -2652,8 +2339,8 @@ pub unsafe extern "C" fn nsp_convolution_snapshot_destroy(snapshot: *mut c_void)
     }
 }
 
-/// Control caller only: validates and prepares a live output DSP + optional convolution
-/// reload for one pipeline without publishing any change yet.
+/// Control caller only. Validate the v3 DSP config or v4 mixed envelope and
+/// prepare all resources without publishing to either audio worker.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_prepare_output_reload(
     p: *mut c_void,
@@ -2661,17 +2348,54 @@ pub unsafe extern "C" fn nsp_pipeline_prepare_output_reload(
     conv_snapshot: *const c_void,
     out_prepared: *mut *mut c_void,
 ) -> i32 {
-    if p.is_null() || dsp_config.is_null() || out_prepared.is_null() {
+    if out_prepared.is_null() || !out_prepared.is_aligned() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
+    unsafe { *out_prepared = std::ptr::null_mut() };
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        prepare_output_reload(p, dsp_config, conv_snapshot, out_prepared)
+    }))
+    .unwrap_or(crate::convolution::ERR_INVALID_ARG)
+}
+
+unsafe fn prepare_output_reload(
+    p: *mut c_void,
+    dsp_config: *const crate::output_processing::Config,
+    conv_snapshot: *const c_void,
+    out_prepared: *mut *mut c_void,
+) -> i32 {
+    if p.is_null() || !p.cast::<Pipeline>().is_aligned() || dsp_config.is_null() {
         return crate::convolution::ERR_INVALID_ARG;
     }
     let p = unsafe { &*(p as *const Pipeline) };
+    // Read only the common 8-byte prefix before selecting a layout.
+    let [size, version] = unsafe { dsp_config.cast::<[u32; 2]>().read_unaligned() };
+    let (dsp_config, binaural) = if version == OUTPUT_RELOAD_VERSION {
+        if size as usize != std::mem::size_of::<NativeOutputReloadConfig>() {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
+        let request = unsafe {
+            dsp_config
+                .cast::<NativeOutputReloadConfig>()
+                .read_unaligned()
+        };
+        let Some(live) = p.live_binaural.as_ref() else {
+            return ERR_INVALID_BINAURAL_CONFIG;
+        };
+        let Some(settings) =
+            (unsafe { binaural::NativeBinauralConfig::checked_ref(request.binaural) })
+                .and_then(|native| live.prepare_settings(native))
+        else {
+            return ERR_INVALID_BINAURAL_CONFIG;
+        };
+        (request.dsp, Some((Arc::clone(live), settings)))
+    } else {
+        (dsp_config, None)
+    };
     let cfg = match unsafe { crate::output_processing::read_config_checked(dsp_config) } {
         Ok(cfg) => cfg,
         Err(_) => return crate::convolution::ERR_INVALID_ARG,
     };
-    if cfg.validate().is_err() {
-        return crate::convolution::ERR_INVALID_ARG;
-    }
     if cfg.channels as usize != p.layout.channels {
         return crate::convolution::ERR_CHANNEL_MISMATCH;
     }
@@ -2684,33 +2408,36 @@ pub unsafe extern "C" fn nsp_pipeline_prepare_output_reload(
     else {
         return -1;
     };
+    if live_dsp.validate_update(&cfg).is_err() {
+        return crate::convolution::ERR_INVALID_ARG;
+    }
 
     let conv = if !conv_snapshot.is_null() {
-        if p.notebook_post {
+        if p.notebook_post || !conv_snapshot.cast::<ConvolutionSnapshot>().is_aligned() {
             return crate::convolution::ERR_INVALID_ARG;
         }
         let snapshot = unsafe { &*(conv_snapshot.cast::<ConvolutionSnapshot>()) };
         if snapshot.channels != p.layout.channels {
             return crate::convolution::ERR_CHANNEL_MISMATCH;
         }
-        let has_pool_native = p
-            .pool_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|sink| sink.native.is_some());
-        let has_live_conv = p
+        // Pin the fallback even if the pool is still available here. The
+        // writer may take it at any point before commit.
+        let Some(live_conv) = p
             .live_conv
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if !has_pool_native && !has_live_conv {
+            .as_ref()
+            .cloned()
+        else {
             return crate::convolution::ERR_INVALID_ARG;
+        };
+        if let Err(e) = live_conv.validate_update(snapshot.bank.as_deref()) {
+            return e.code;
         }
         let bank = snapshot.bank.as_ref().map(|b| Box::new(b.clone_fresh()));
         Some(PreparedConvReload {
             pool_sink: Arc::clone(&p.pool_sink),
-            live_conv: Arc::clone(&p.live_conv),
+            live_conv,
             bank,
         })
     } else {
@@ -2718,9 +2445,11 @@ pub unsafe extern "C" fn nsp_pipeline_prepare_output_reload(
     };
 
     let prepared = Box::new(PreparedOutputReload {
+        output_updates: Arc::clone(&p.output_updates),
         live_dsp,
         dsp_config: cfg,
         conv,
+        binaural,
     });
     unsafe { *out_prepared = Box::into_raw(prepared).cast() };
     0
@@ -2730,43 +2459,35 @@ pub unsafe extern "C" fn nsp_pipeline_prepare_output_reload(
 /// `nsp_pipeline_prepare_output_reload`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_commit_output_reload(prepared: *mut c_void) -> i32 {
-    if prepared.is_null() {
+    if prepared.is_null() || !prepared.cast::<PreparedOutputReload>().is_aligned() {
         return crate::convolution::ERR_INVALID_ARG;
     }
-    let prepared = unsafe { Box::from_raw(prepared.cast::<PreparedOutputReload>()) };
-    if let Some(conv) = prepared.conv {
-        let mut applied_direct = false;
-        let mut bank = conv.bank;
-        {
+    catch_unwind(AssertUnwindSafe(|| {
+        let prepared = unsafe { Box::from_raw(prepared.cast::<PreparedOutputReload>()) };
+        let _update = prepared
+            .output_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A valid prepared handle has no fallible operations left. Before
+        // commit the caller can discard every prepared handle on any error.
+        if let Some(conv) = prepared.conv {
             let mut pool = conv.pool_sink.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sink) = pool.as_mut()
                 && let Some(processor) = sink.native.as_mut()
             {
-                if let Err(e) = processor.set_convolution(bank.take()) {
-                    return e.code;
-                }
-                applied_direct = true;
+                processor.set_prepared_convolution(conv.bank);
+            } else {
+                drop(pool);
+                conv.live_conv.publish_prepared(conv.bank);
             }
         }
-        if !applied_direct {
-            let live_conv = conv
-                .live_conv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .cloned();
-            let Some(live_conv) = live_conv else {
-                return crate::convolution::ERR_INVALID_ARG;
-            };
-            if let Err(e) = live_conv.publish(bank) {
-                return e.code;
-            }
+        prepared.live_dsp.publish_prepared(prepared.dsp_config);
+        if let Some((live, settings)) = prepared.binaural {
+            live.publish_settings(settings);
         }
-    }
-    if prepared.live_dsp.publish(prepared.dsp_config).is_err() {
-        return -1;
-    }
-    0
+        0
+    }))
+    .unwrap_or(crate::convolution::ERR_INVALID_ARG)
 }
 
 /// Control caller only: discards a prepared reload without publishing any change.
@@ -2821,12 +2542,10 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
             return err("Configure AoIP before PCM");
         }
         let dsp = unsafe { crate::output_processing::read_config_checked(config) }?;
-        if p.notebook_post || dsp.channels as usize != p.layout.channels {
-            return err("AoIP requires a core output layout");
-        }
+        p.validate_aoip_layout(dsp.channels)?;
         let legacy = p.sink.lock().unwrap();
         let mut pool = p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some() {
+        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
             return err("Output already configured");
         }
         let network = crate::output_pool::aoip::Config::from_native(unsafe { *network })?;
@@ -2869,12 +2588,10 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         if p.tx.is_none() || p.enqueued.load(Ordering::Acquire) != 0 {
             return err("Bind route before PCM");
         }
-        if p.notebook_post || dsp.channels as usize != p.layout.channels {
-            return err("AoIP route requires a core output layout");
-        }
+        p.validate_aoip_layout(dsp.channels)?;
         let legacy = p.sink.lock().unwrap();
         let mut pool = p.pool_sink.lock().unwrap();
-        if legacy.is_some() || pool.is_some() {
+        if !matches!(*legacy, OutputBinding::Open) || pool.is_some() {
             return err("Output already configured");
         }
         let mut processor = crate::output_processing::Processor::new(dsp)?;
@@ -3690,6 +3407,32 @@ pub unsafe extern "C" fn nsp_pipeline_create_unified_v3(
     }
 }
 
+unsafe fn open_joint(upmix: Option<&UnifiedUpmix>) -> Result<Option<crate::joint::Joint>, String> {
+    let text = |ptr| {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .map_err(|e| e.to_string())
+    };
+    let joint = if let Some(cfg) = upmix {
+        if cfg.dll.is_null() || cfg.model.is_null() || cfg.freesurround.is_null() {
+            return err("Incomplete Joint configuration");
+        }
+        let fallback = if cfg.cpu_fallback.is_null() {
+            None
+        } else {
+            Some(text(cfg.cpu_fallback)?)
+        };
+        Some(crate::joint::Joint::open_unified(
+            text(cfg.dll)?,
+            fallback,
+            text(cfg.model)?,
+            text(cfg.freesurround)?,
+        )?)
+    } else {
+        None
+    };
+    Ok(joint)
+}
 unsafe fn create_unified(
     capacity: u32,
     scaled: u32,
@@ -3739,24 +3482,7 @@ unsafe fn create_unified(
         if !filters.is_null() {
             backend = lsac_backend(backend, text(filters)?, 480, bass != 0, amount, highpass)?;
         }
-        let joint = if let Some(cfg) = upmix {
-            if cfg.dll.is_null() || cfg.model.is_null() || cfg.freesurround.is_null() {
-                return err("Incomplete Joint configuration");
-            }
-            let fallback = if cfg.cpu_fallback.is_null() {
-                None
-            } else {
-                Some(text(cfg.cpu_fallback)?)
-            };
-            Some(crate::joint::Joint::open_unified(
-                text(cfg.dll)?,
-                fallback,
-                text(cfg.model)?,
-                text(cfg.freesurround)?,
-            )?)
-        } else {
-            None
-        };
+        let joint = unsafe { open_joint(upmix) }?;
         let mut pipeline = Box::new(Pipeline::with_ingress(
             480,
             capacity as usize,
@@ -3809,7 +3535,7 @@ mod source_lease_tests {
         engine
             .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
             .unwrap();
-        let storage = &mut engine.compact.as_mut().unwrap().0;
+        let storage = &mut engine.ingest.compact.as_mut().unwrap().0;
         for lane in 4..8 {
             for kind in [LaneKind::Bed, LaneKind::Pcm] {
                 assert!(
@@ -3850,8 +3576,8 @@ mod source_lease_tests {
         engine
             .process_sources(0, &sources, Some(&mut producer), true, None)
             .unwrap();
-        assert_eq!(engine.object_tap_truncated_records, 96);
-        assert_eq!(engine.object_tap_truncated_blocks, 1);
+        assert_eq!(engine.ingest.object_tap_truncated_records, 96);
+        assert_eq!(engine.ingest.object_tap_truncated_blocks, 1);
         let mut wire = vec![0; telemetry::OBJECT_SIZE];
         assert_eq!(control.read(&mut wire), telemetry::OBJECT_SIZE);
         assert_eq!(u16::from_le_bytes(wire[6..8].try_into().unwrap()), 160);
@@ -3891,7 +3617,7 @@ mod source_lease_tests {
             )
             .unwrap();
         assert_eq!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .filter(|&&generation| generation != 0)
                 .count(),
@@ -3917,7 +3643,7 @@ mod source_lease_tests {
             )
             .unwrap();
         assert!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .all(|&generation| generation == 1)
         );
@@ -3926,7 +3652,7 @@ mod source_lease_tests {
         // Leave one capture cycle empty, then continue with no new position flag.
         engine.process_sources(3, &[], None, true, None).unwrap();
         assert!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .all(|&generation| generation == 1)
         );
@@ -3937,7 +3663,7 @@ mod source_lease_tests {
             .process_sources(4, &[(1, COMPACT_OBJECTS, &full, 1)], None, true, None)
             .unwrap();
         assert!(
-            engine.active[..COMPACT_OBJECTS]
+            engine.olr.active[..COMPACT_OBJECTS]
                 .iter()
                 .all(|&generation| generation == 1)
         );
@@ -3958,8 +3684,8 @@ mod source_lease_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(engine.active[0], 1);
-        assert_eq!(engine.active[SLOTS], 1);
+        assert_eq!(engine.olr.active[0], 1);
+        assert_eq!(engine.olr.active[SLOTS], 1);
 
         engine
             .process_sources(
@@ -3970,11 +3696,11 @@ mod source_lease_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(engine.states[0].generation, 2);
-        assert!(engine.states[0].position.is_none());
-        assert_eq!(engine.active[0], 0);
-        assert_eq!(engine.active[SLOTS], 1);
-        assert_eq!(engine.states[SLOTS].position, Some([0., 0., -1.]));
+        assert_eq!(engine.ingest.states[0].generation, 2);
+        assert!(engine.ingest.states[0].position.is_none());
+        assert_eq!(engine.olr.active[0], 0);
+        assert_eq!(engine.olr.active[SLOTS], 1);
+        assert_eq!(engine.ingest.states[SLOTS].position, Some([0., 0., -1.]));
 
         engine
             .process_sources(
@@ -3989,8 +3715,8 @@ mod source_lease_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(engine.active[0], 2);
-        assert_eq!(engine.active[SLOTS], 1);
+        assert_eq!(engine.olr.active[0], 2);
+        assert_eq!(engine.olr.active[SLOTS], 1);
     }
 
     #[test]
@@ -4030,8 +3756,8 @@ mod source_lease_tests {
         assert!(output[..480].iter().all(|&s| (s - 0.25).abs() < 1e-6));
         assert!(output[480..960].iter().all(|&s| (s - 0.5).abs() < 1e-6));
         assert!(output[960..].iter().all(|&s| s == 0.0));
-        assert_eq!(engine.source_leases[lane_8], 1);
-        assert_eq!(engine.source_leases[lane_15], 1);
+        assert_eq!(engine.ingest.source_leases[lane_8], 1);
+        assert_eq!(engine.ingest.source_leases[lane_15], 1);
     }
 
     fn make_bed_packet(sample: f32) -> Vec<u8> {
@@ -4068,8 +3794,190 @@ mod source_lease_tests {
                 assert!((output[479] - 0.5).abs() < 1e-6);
             }
         }
-        assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-        assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn writer_timing_preserves_threshold_order_and_bounded_storage() {
+        let mut stats = WriterStats::new();
+        let backing = stats.tails.as_ptr();
+        let sample = |sequence, write_ns| HandoffTail {
+            sequence,
+            capture_ns: 100,
+            render_ns: 200,
+            write_ns,
+        };
+        stats.record_handoff(sample(0, 99));
+        stats.record_handoff(sample(1, 5_000_099));
+        assert!(stats.tails.is_empty());
+        for i in 0..259 {
+            stats.record_handoff(sample(i + 2, 5_000_100 + i));
+        }
+        assert_eq!(stats.capture_write.count, 261);
+        assert_eq!(stats.capture_write.over5, 259);
+        assert_eq!(stats.tails.len(), 256);
+        assert_eq!(stats.tails.as_ptr(), backing);
+        assert_eq!(stats.overflow, 3);
+        let mut report = String::new();
+        stats.append_timing(&mut report, &Timing::new());
+        assert_eq!(report.matches("\"writeQpcNs\":").count(), 256);
+        assert!(report.contains(
+            r#""tails":[{"sequence":2,"captureQpcNs":100,"renderQpcNs":200,"writeQpcNs":5000100},{"sequence":3,"#
+        ));
+        assert!(report.contains(
+            r#"{"sequence":257,"captureQpcNs":100,"renderQpcNs":200,"writeQpcNs":5000355}],"tailOverflow":3,"scope":"#
+        ));
+    }
+
+    #[test]
+    fn writer_claims_output_on_first_packet_or_eof_and_reuses_it() {
+        use std::time::Duration;
+        type Ack = SyncSender<(u64, u32, u32)>;
+
+        unsafe extern "C" fn capture(
+            ctx: *mut c_void,
+            first: u64,
+            _: *const f32,
+            frames: u32,
+            channels: u32,
+        ) -> i32 {
+            let ack = unsafe { &*ctx.cast::<Ack>() };
+            if ack.try_send((first, frames, channels)).is_ok() {
+                0
+            } else {
+                -1
+            }
+        }
+        unsafe extern "C" fn process(
+            ctx: *mut c_void,
+            op: u32,
+            _: *mut f32,
+            _: u32,
+            channels: u32,
+            frames: *mut u32,
+        ) -> i32 {
+            if op != 0 {
+                unsafe { *frames = 0 };
+                return unsafe { capture(ctx, u64::MAX, std::ptr::null(), 0, channels) };
+            }
+            0
+        }
+        unsafe extern "C" fn publish(
+            ctx: *mut c_void,
+            first: u64,
+            pcm: *const f32,
+            frames: u32,
+            channels: u32,
+            _: u32,
+            token: *mut c_void,
+            release: crate::output_pool::Release,
+        ) -> i32 {
+            let rc = unsafe { capture(ctx, first, pcm, frames, channels) };
+            if rc == 0 {
+                unsafe { release(token) };
+            }
+            rc
+        }
+
+        let data = make_bed_packet(0.25);
+        for (pool, empty) in [(false, false), (true, false), (true, true)] {
+            let (tx, rx) = mpsc::sync_channel::<(u64, u32, u32)>(2);
+            let ctx = std::ptr::from_ref(&tx).cast_mut().cast();
+            let p = unsafe {
+                nsp_pipeline_create_live(480, 4, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
+            };
+            assert!(!p.is_null());
+            let mut pipeline = unsafe { Box::from_raw(p.cast::<Pipeline>()) };
+            let p = std::ptr::from_mut(pipeline.as_mut()).cast();
+            let bind = || unsafe { nsp_pipeline_set_output_sink(p, Some(capture), ctx) };
+            let configured = if pool {
+                unsafe { nsp_pipeline_set_pool_output(p, Some(process), Some(publish), ctx) }
+            } else {
+                bind()
+            };
+            let duplicate = bind();
+            if empty {
+                // A configured pool must still receive its drain request when
+                // the renderer closes without sending a single packet.
+                pipeline.finish();
+                assert_eq!(configured, 0);
+                assert_ne!(duplicate, 0);
+                assert_eq!(rx.try_recv(), Ok((u64::MAX, 0, 12)));
+                assert!(pipeline.report.contains(r#""error":null"#));
+                continue;
+            }
+            let capture_ns = qpc_ns() - 10_000_000;
+            let submitted = unsafe {
+                nsp_pipeline_submit_timed(p, 41, 1, data.as_ptr(), data.len(), capture_ns)
+            };
+            let first = rx.recv_timeout(Duration::from_secs(5));
+            // Hold both setup locks across the next packet. A per-packet
+            // lock would prevent the second acknowledgement until timeout.
+            let (claimed, next, second) = {
+                let binding = pipeline.sink.lock().unwrap();
+                let _pool = pipeline.pool_sink.lock().unwrap();
+                let next = unsafe { nsp_pipeline_submit(p, 42, 1, data.as_ptr(), data.len()) };
+                (
+                    matches!(*binding, OutputBinding::Claimed),
+                    next,
+                    rx.recv_timeout(Duration::from_secs(5)),
+                )
+            };
+            let late = bind();
+            pipeline.finish();
+            assert_eq!((configured, submitted, next), (0, 0, 0));
+            assert!(claimed && duplicate != 0 && late != 0);
+            assert_eq!(first, Ok((0, 480, 12)));
+            assert_eq!(second, Ok((480, 480, 12)));
+            if pool {
+                assert_eq!(rx.try_recv(), Ok((u64::MAX, 0, 12)));
+            }
+            assert!(
+                pipeline.report.contains(r#""passed":true"#),
+                "{}",
+                pipeline.report
+            );
+            assert!(pipeline.report.contains(&format!(
+                r#""tails":[{{"sequence":41,"captureQpcNs":{capture_ns},"renderQpcNs":"#
+            )));
+            assert!(pipeline.report.contains(r#"}],"tailOverflow":0,"scope":"#));
+            assert_eq!(pipeline.report.matches("\"writeQpcNs\":").count(), 1);
+        }
+    }
+
+    #[test]
+    fn writer_without_sink_keeps_untimed_packets_out_of_the_timing_report() {
+        let p = unsafe {
+            nsp_pipeline_create_live(480, 4, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
+        };
+        assert!(!p.is_null());
+        let mut pipeline = unsafe { Box::from_raw(p.cast::<Pipeline>()) };
+        let p = std::ptr::from_mut(pipeline.as_mut()).cast();
+        let packet = make_bed_packet(0.25);
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(p, 0, 1, packet.as_ptr(), packet.len()) },
+            0
+        );
+        pipeline.finish();
+        assert!(matches!(
+            *pipeline.sink.lock().unwrap(),
+            OutputBinding::Claimed
+        ));
+        assert!(
+            pipeline.report.contains(r#""passed":true"#),
+            "{}",
+            pipeline.report
+        );
+        assert!(pipeline.report.contains(r#""tails":[],"tailOverflow":0"#));
+        assert!(pipeline.report.contains(
+            r#""requested":false,"registered":false,"prioritySet":false,"reverted":false},"fullTiming":"#
+        ));
+        assert!(
+            pipeline
+                .report
+                .contains(r#"device completion"},"telemetry":"#)
+        );
     }
 
     #[test]
@@ -4252,14 +4160,14 @@ mod source_lease_tests {
                     .iter()
                     .all(|&s| (s - 0.10).abs() < 1e-6)
             );
-            assert_eq!(engine.source_leases[lane_8], 2);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.source_leases[lane_8], 2);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 
     #[test]
-    fn oversized_pcm_and_unsupported_static_types_are_explicitly_rejected() {
+    fn oversized_pcm_is_rejected_while_extended_and_unknown_types_keep_olr_live() {
         let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
         engine.enable_unified();
         let lane_8 = crate::unified_input::PCM;
@@ -4278,25 +4186,51 @@ mod source_lease_tests {
             bytes
         };
 
-        let mut fourteen = BED_TYPES.to_vec();
-        fourteen.extend([262144, 524288]);
-        let oversized = make_packet(&fourteen);
+        let oversized = make_packet(&[2; PCM_CHANNELS + 1]);
         let err_budget = engine
             .process_sources(
                 0,
-                &[(lane_8, fourteen.len(), &oversized, 1)],
+                &[(lane_8, PCM_CHANNELS + 1, &oversized, 1)],
                 None,
                 true,
                 None,
             )
             .unwrap_err();
-        assert_eq!(err_budget, "PCM input exceeds its 12-channel budget");
+        assert_eq!(err_budget, "PCM input exceeds its channel budget");
 
-        let unsupported_bed = make_packet(&[262144, 524288]);
-        let err_type = engine
-            .process_sources(0, &[(lane_8, 2, &unsupported_bed, 1)], None, true, None)
-            .unwrap_err();
-        assert_eq!(err_type, "Unsupported static type");
+        let types = [8192, 16384, 32768, 65536, 131072, 262144, 524288, 1 << 20];
+        let mut packet = make_packet(&types);
+        for (i, plane) in packet[32 * types.len()..]
+            .chunks_exact_mut(480 * 4)
+            .enumerate()
+        {
+            for bytes in plane.chunks_exact_mut(4) {
+                bytes.copy_from_slice(&((i + 1) as f32 / 32.).to_le_bytes());
+            }
+        }
+        let output = engine
+            .process_sources(0, &[(lane_8, types.len(), &packet, 1)], None, true, None)
+            .unwrap();
+        let rear_center = 5. / 32. * std::f32::consts::FRAC_1_SQRT_2;
+        for (i, plane) in output.chunks_exact(480).enumerate() {
+            let expected = match i {
+                0 => 7. / 32.,
+                1 => 9. / 32.,
+                6 => 3. / 32. + rear_center,
+                7 => 4. / 32. + rear_center,
+                _ => 0.,
+            };
+            assert!(
+                plane.iter().all(|x| (x - expected).abs() < 1e-6),
+                "plane {i}"
+            );
+        }
+        let next = make_bed_packet(0.25);
+        let output = engine
+            .process_sources(1, &[(lane_8, 1, &next, 1)], None, true, None)
+            .unwrap();
+        assert!(output[..480].iter().all(|x| (x - 0.25).abs() < 1e-6));
+        assert_eq!(engine.ingest.mapping.unknown, 1);
     }
 
     #[test]
@@ -4325,7 +4259,7 @@ mod source_lease_tests {
         for ch in 0..BED_TYPES.len() {
             let expected = (ch as f32 + 1.0) * 0.05;
             assert!(
-                engine.bed[ch * 480..(ch + 1) * 480]
+                engine.ingest.bed[ch * 480..(ch + 1) * 480]
                     .iter()
                     .all(|&s| (s - expected).abs() < 1e-6),
                 "bed channel {ch} was not populated"
@@ -4355,16 +4289,16 @@ mod source_lease_tests {
                 .process_sources(0, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out0[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 0);
 
             // Contiguous block on same lease remains untouched.
             let out1 = engine
                 .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out1[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 0);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 0);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 0);
 
             // Per-lane source_lease bump (1 -> 2) with contiguous unified sequence triggers
             // bounded 64-sample fade-in concealment and increments discontinuity/resync counters.
@@ -4374,16 +4308,16 @@ mod source_lease_tests {
             assert_eq!(out2[0], 0.0);
             assert!((out2[32] - 0.25).abs() < 1e-6);
             assert!((out2[64] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
 
             // Next contiguous block on lease 2 returns to steady-state amplitude.
             let out3 = engine
                 .process_sources(3, &[(0, 1, &pkt, 2)], None, true, None)
                 .unwrap();
             assert!((out3[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -4412,7 +4346,7 @@ mod source_lease_tests {
                 .process_sources(1, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out1[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.mapping.retires, 0);
+            assert_eq!(engine.ingest.mapping.retires, 0);
 
             // Same-source discontinuity flag on lease 1 applies 64-sample fade-in concealment
             // and increments discontinuity/resync counters without retiring the lane's state.
@@ -4428,18 +4362,18 @@ mod source_lease_tests {
             assert_eq!(out2[0], 0.0);
             assert!((out2[32] - 0.25).abs() < 1e-6);
             assert!((out2[64] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.source_leases[0], 1);
-            assert_eq!(engine.mapping.retires, 0);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.source_leases[0], 1);
+            assert_eq!(engine.ingest.mapping.retires, 0);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
 
             let out3 = engine
                 .process_sources(3, &[(0, 1, &pkt, 1)], None, true, None)
                 .unwrap();
             assert!((out3[0] - 0.5).abs() < 1e-6);
-            assert_eq!(engine.source_leases[0], 1);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.source_leases[0], 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
         }
         assert_eq!(unpack_source_lease(0), (0, false));
         assert_eq!(unpack_source_lease(SOURCE_LEASE_DISCONTINUITY), (0, true));
@@ -4500,8 +4434,8 @@ mod source_lease_tests {
                 out1[0],
                 out1[32]
             );
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
 
             // A lease bump on auxiliary lane 1 fades only lane 1's 0.2 contribution while lane 0 stays 0.5.
             let out2 = engine
@@ -4516,8 +4450,8 @@ mod source_lease_tests {
             assert!((out2[0] - 0.5).abs() < 1e-6);
             assert!((out2[32] - 0.6).abs() < 1e-6);
             assert!((out2[64] - 0.7).abs() < 1e-6);
-            assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
-            assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+            assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 2);
+            assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 2);
 
             // Next steady block renders the full 0.7 sum from sample 0.
             let out3 = engine
@@ -4546,7 +4480,7 @@ mod source_lease_tests {
                 "expected non-finite sample {bad_sample:?} to be rejected"
             );
             assert!(
-                engine.bed.iter().all(|&s| s == 0.0),
+                engine.ingest.bed.iter().all(|&s| s == 0.0),
                 "bed buffer must not be mutated when upmixed_bed contains {bad_sample:?}"
             );
         }
@@ -4665,9 +4599,9 @@ mod source_lease_tests {
                     assert!((output[479 * 12 + ch] - 0.7).abs() < 1e-6);
                 }
                 if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
-                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
-                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
                 } else {
                     unreachable!();
                 }
@@ -4692,9 +4626,9 @@ mod source_lease_tests {
                     }
                 }
                 if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
-                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
-                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 1);
-                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 1);
+                    assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 1);
                 } else {
                     unreachable!();
                 }
@@ -4709,9 +4643,9 @@ mod source_lease_tests {
                     assert!((output[479 * 12 + ch] - 0.7).abs() < 1e-6);
                 }
                 if let Backend::Roar(RoarMode::Olr(ref engine)) = backend {
-                    assert_eq!(engine.source_leases[crate::unified_input::PCM], 2);
-                    assert_eq!(engine.discontinuities.load(Ordering::Relaxed), 2);
-                    assert_eq!(engine.resync_count.load(Ordering::Relaxed), 2);
+                    assert_eq!(engine.ingest.source_leases[crate::unified_input::PCM], 2);
+                    assert_eq!(engine.ingest.discontinuities.load(Ordering::Relaxed), 2);
+                    assert_eq!(engine.ingest.resync_count.load(Ordering::Relaxed), 2);
                 } else {
                     unreachable!();
                 }
@@ -4730,6 +4664,138 @@ mod source_lease_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn binaural_tail_obeys_device_capacity_and_keeps_dsp_frames_separate() {
+        use crate::{output_pool::Release, output_processing::Config};
+        use binaural::{NativeBinauralConfig, nsp_pipeline_create_binaural_live};
+        use std::{ptr::null, time::Duration};
+
+        // The ASIO owner may be busy for a service interval. Keep all leases
+        // (including the last live one) until its 32 descriptors are occupied.
+        const SLOTS: usize = 32;
+        struct Device {
+            leases: SyncSender<(usize, Release)>,
+            full: SyncSender<()>,
+            received: u64,
+            dsp_tail: u64,
+            blocks: usize,
+            late_audio: bool,
+        }
+        unsafe extern "C" fn publish(
+            context: *mut c_void,
+            first: u64,
+            pcm: *const f32,
+            frames: u32,
+            channels: u32,
+            tail: u32,
+            token: *mut c_void,
+            release: Release,
+        ) -> i32 {
+            // Single writer; the test inspects the device only after finish.
+            let device = unsafe { &mut *context.cast::<Device>() };
+            if first != device.received + device.dsp_tail
+                || channels != 2
+                || !(1..=480).contains(&frames)
+                || tail > 1
+                || (tail == 0 && device.dsp_tail != 0)
+            {
+                return -22;
+            }
+            let samples = unsafe { slice::from_raw_parts(pcm, frames as usize * 2) };
+            device.late_audio |= first > 32 * 480 && samples.iter().any(|s| s.abs() > 1e-7);
+            if device.leases.try_send((token as usize, release)).is_err() {
+                return -22; // rejected token remains owned by the writer
+            }
+            if tail == 0 {
+                device.received += u64::from(frames);
+            } else {
+                device.dsp_tail += u64::from(frames);
+            }
+            device.blocks += 1;
+            if device.blocks == SLOTS {
+                let _ = device.full.try_send(());
+            }
+            0
+        }
+
+        let (leases, pending) = mpsc::sync_channel(SLOTS);
+        let (full, ready) = mpsc::sync_channel(1);
+        let mut device = Device {
+            leases,
+            full,
+            received: 0,
+            dsp_tail: 0,
+            blocks: 0,
+            late_audio: false,
+        };
+        let cfg = NativeBinauralConfig {
+            size: size_of::<NativeBinauralConfig>() as u32,
+            version: 1,
+            mode: 1,
+            match_loudness: 0,
+            max_direct: 1,
+            order: 3,
+            radius_mm: 87.5,
+            externalization: 1.,
+            rt60: 0.8,
+            dimensions: [4.2, 5., 2.8],
+            front_db: 0.,
+            lfe_db: 0.,
+            angle: 30.,
+            feed: -4.5,
+            cutoff: 700.,
+            delay_us: 220.,
+            sofa: null(),
+            brir: null(),
+        };
+        let dsp = Config {
+            channels: 2,
+            ..Config::default()
+        };
+        let data = make_bed_packet(0.125);
+        let raw =
+            unsafe { nsp_pipeline_create_binaural_live(64, c"".as_ptr(), 0, &cfg, 0, 0, null()) };
+        assert!(!raw.is_null());
+        let consumer = thread::spawn(move || {
+            let saturated = ready.recv_timeout(Duration::from_secs(5)).is_ok();
+            thread::sleep(Duration::from_millis(25));
+            let mut returned = 0;
+            while let Ok((token, release)) = pending.recv_timeout(Duration::from_secs(5)) {
+                unsafe { release(token as *mut c_void) };
+                returned += 1;
+            }
+            (saturated, returned)
+        });
+        let bound = unsafe {
+            nsp_pipeline_set_native_pool_output(
+                raw,
+                &dsp,
+                Some(publish),
+                std::ptr::from_mut(&mut device).cast(),
+            )
+        };
+        let submitted = unsafe { nsp_pipeline_submit(raw, 0, 1, data.as_ptr(), data.len()) };
+        let mut pipeline = unsafe { Box::from_raw(raw.cast::<Pipeline>()) };
+        pipeline.finish();
+        drop(device.leases);
+        drop(device.full);
+        let (saturated, returned) = consumer.join().unwrap();
+        assert_eq!((bound, submitted), (0, 0));
+        assert!(
+            pipeline.report.contains(r#""passed":true"#),
+            "{}",
+            pipeline.report
+        );
+        assert!(saturated && device.blocks > 2 * SLOTS && device.late_audio);
+        assert_eq!(returned, device.blocks);
+        assert_eq!(device.dsp_tail, u64::from(dsp.lookahead_frames));
+        assert!(pipeline.report.contains(&format!(
+            r#""rendererTailFrames":{},"outputFrames":{}"#,
+            device.received - 480,
+            device.received
+        )));
     }
 
     #[test]
