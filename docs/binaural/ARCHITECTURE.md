@@ -2,7 +2,7 @@
 
 本规格适用于 `creep-crow/Merula` 的 Windows x64 双耳路径。它把[审计与升级方案](./PHASE0-AUDIT-AND-SOTA-UPGRADE.md) §4.1–4.5 的目标和 §6 的限制落实到原有模块。审计中的 `BLOCKED` 对应 `2576ba1` 和当时的工作区。**当前版本能做什么、测过什么，见[验证记录](./VALIDATION.md)**。本文的阈值、预算、方案和实验设计均为验收要求。
 
-- [研究报告](./RESEARCH-REPORT.md)保存文献、许可线索和最初设计依据。参数冲突按本文分阶段的规格执行。
+- [研究报告](./RESEARCH-REPORT.md)保存文献、许可线索和最初设计依据。[上游三分支全栈审计](./UPSTREAM-3BRANCH-AUDIT.md)记录对 `BestGreed/Native_Spatial_pipe`（`alpha-dev`/`OBR`/`codex/experimental-hoa-object-ingress`）的逐层优劣研判、分期借鉴与避坑红线。参数冲突按本文分阶段的规格执行。
 - [工程交接](./FOUNDATION-HANDOFF.md)给出接口边界、逐文件分工、T1–T9 和复现命令。[Stitch 指南](./STITCH-LOOP-GUIDE.md)给出每个 Loop 的审核范围。
 - §1–2 定义 P0 共用链路，§3.1–3.3 定义 P1 定位，§3.4、§4.3 和 §5.2 定义后续 P2，§4.1–4.2 定义后续 P3。§7–8 定义验收与依赖关系。
 
@@ -61,6 +61,7 @@ pcm-capture → 可选上混 ────────────┘            
 - Zig、WebHost、Rust C ABI 和资产加载器分别校验配置。只接受本地允许的 `.sofa` 或 `.wav`，拒绝 UNC、越界路径与重解析点绕行。读取前通过打开的句柄核对最终路径、类型和大小，按 128 MiB 文件上限及解压后维度预算处理。配置页预检不能替代读取端保护。
 - 实时应用先验证管线和全部 DSP、卷积、双耳参数，再作为同一版本提交。任何一步失败均保留旧版本，状态文件、读回值和实际输出应一致。结构性改动明确提示重启，直至 P2 对相应资源实现异步切换。
 - 有限数也可能溢出。更新历史前拒绝 NaN、Inf、坐标绝对值超过 $10^6$ m、非法增益、非有限或负的 `decay_trim_s`。计量与交叉馈送的递归状态在绝对值小于 $10^{-24}$ 时归零。错误之后的合法块须与未受错误影响的对照一致。
+- **P0 平台维护边界（源自[上游三分支审计](./UPSTREAM-3BRANCH-AUDIT.md)）**：① `pcm-capture` 须补齐 Windows 11 `audiodg.exe` (`F531DD3F...`) 与 `Audiosrv.dll` (`B850EA82...`) 的 AppX 配对身份表，同时保持默认 0 dB 输入增益（因 Merula 默认启用真峰值前瞻限幅器，禁止默认硬编码 `-10 dB` AppX 衰减）；② 配置解析与保存须落实未激活后端/禁用模块隔离投影、全层级重复键拒绝、`.number_string` / `raw` 无损数值往返与共享 `.web.lock` 文件锁防覆盖，且必须保留 Merula 既有 `parseConfined()`、`module_guard` 与 v4 原子实时热重载；③ Inferno AoIP 常驻进程须补齐 `startup.lock`/`resident.lock`/`reuseOrRetire` 精确 PID+创建时间交接以及 `preS24Peak`/`clippedSamples`/`first_error`/慢流取证遥测。
 
 ## 3. 空间声学和房间
 
@@ -77,8 +78,8 @@ pcm-capture → 可选上混 ────────────┘            
 控制线程以纯 Rust `netcdf-reader 0.13.1` 为目标方案，限制特征、内存和转置开销，替换只能处理部分 3D 文件的旧 `sofar` 读取路径。以锁文件和目标工具链离线构建验证依赖。实际选型、替代实现及差距在验证记录列明。
 
 1. AES69-2022 / SOFA 2.1 范围包括 `SimpleFreeFieldHRIR` 的 `(M,R,N)` 和 `SingleRoomMIMOSRIR` 的 4D 数据。后者 v1.0 约定表为 `(M,R,N,E)`，通用 FIR-E 规格表为 `(M,R,E,N)`。依据约定版本和命名轴区分测量 M、接收器 R、采样 N、发射器 E，禁止按数组长度猜测。验证上限、数据类型、单位、全局属性及压缩块。4D 保留发射器、方向和房间脉冲，不得直接当 3D HRIR 去混响或套 DFEQ。
-2. 读取 `ListenerView:Type`、`ListenerUp`、`ListenerPosition`、`SourcePosition:Units` 和 `ReceiverPosition`。处理球面/笛卡尔、度/弧度、非零位置、耳序变化。不能确定耳序或基向量退化时报告具体字段。`Data.Delay` 以采样数表示，3D 标准形状为 `I×R`、`M×R`，另兼容 `I×1`、`M×1`。4D 按约定识别 `IRI/MRI/MRE` 或 `IRE/MRE`。`Data.SamplingRate` 按 I 或 M 读取。广播及重采样按各轴处理，额外延迟与 IR 中到达时间只合并一次。见[研究报告 §7.4](./RESEARCH-REPORT.md)。
-3. 复用 FFT 计划。用 `rubato` 在加载期进行 44.1/48/96 kHz 转换，同步缩放时延，补偿重采样器引入的共同延迟。用 750 Hz 二阶 Butterworth 低通互相关及 10× 插值的相对 −20 dB 起点估计 TOA/ITD，保留亚采样精度。检查左右镜像、共同延迟和反相直流，禁止向整数截断。
+2. 读取 `ListenerView:Type`、`ListenerUp`、`ListenerPosition`、`SourcePosition:Units` 和 `ReceiverPosition`。处理球面/笛卡尔、度/弧度（兼容单复数及缩写混合）、非零位置、耳序变化及 `ARI SOFA API <= 1.1.0` 历史耳序反转兼容。**严禁复现上游 `tears-adapter` 将 `ListenerUp` 硬编码为笛卡尔坐标的解析缺陷**，须按 AES69 规则尊重 `ListenerUp:Type` 或继承 `ListenerView:Type`。不能确定耳序或基向量退化时报告具体字段。`Data.Delay` 以采样数表示，3D 标准形状为 `I×R`、`M×R`，另兼容 `I×1`、`M×1`；支持负延迟统一因果共移与分数采样延迟（可借鉴 25-tap Blackman-sinc）；4D 按约定识别 `IRI/MRI/MRE` 或 `IRE/MRE`。`Data.SamplingRate` 按 I 或 M 读取。广播及重采样按各轴处理，额外延迟与 IR 中到达时间只合并一次。见[研究报告 §7.4](./RESEARCH-REPORT.md)。
+3. 复用 FFT 计划。Path A 用 `rubato` 在加载期进行 44.1/48/96 kHz（并可扩展至 8–192 kHz）转换，同步缩放时延，补偿重采样器引入的共同延迟；Path B 亦可在 WLS/MagLS 投影后仅对有限条 SH-HRIR 通道执行 49-tap Blackman-sinc 重采样（带 `cutoff/ratio` 脉冲增益修正）以压缩控制线程烘焙耗时。用 750 Hz 二阶 Butterworth 低通互相关及 10× 插值的相对 −20 dB 起点估计 TOA/ITD，保留亚采样精度。检查左右镜像、共同延迟和反相直流，禁止向整数截断。
 4. 用球面 Voronoi 面积 $w_i$ 积分，$\sum_i w_i=4\pi$。公共幅度平方为 $|C(f)|^2=\sum_i w_i(|H_{Li}|^2+|H_{Ri}|^2)/(8\pi)$。设置谱底后求最小相位 CTF，再用 $D=H/C_\mathrm{min}$ 得到 DTF。去除纯延迟后以至少 8 倍窗长的 FFT 和同态倒谱提取最小相位核，保留独立 ITD。方向均衡与耳机校准分开。
 5. 稀疏或缺底部圆锥的方向网格在离线阶段以刚球传递函数做 SUpDEq 预均衡、插值和还原。MCA（MC-TA）比较原始和插值的 ERB 带谱，软限幅后将最小相位对侧耳校正从 $f_A=N_\mathrm{max}c/(2\pi a)$ 上方约 1/3 倍频程内渐入。病态采样用正则化，并报告覆盖空洞、外推范围和对侧耳留出误差。
 6. 离线建立球面 Delaunay 三角网格和常数时间查表索引。运行时用包含目标方向的三角形做重心插值，检查凸权重、边界连续、极点与 ±180° 接缝。重合点、球冠缺口和退化三角形需要可复现的处理，不能任取最近三个点跨越空洞。
@@ -96,16 +97,17 @@ pcm-capture → 可选上混 ────────────┘            
 
 除 LFE 外的床、上混床和溢出对象按实际方向累加到连续的 3OA（16 路）或 4OA（25 路）总线。编码成本随声源数增加，解码成本由阶数与核长决定。4 阶必须真正贡献音频。除双边编码必需的几何延迟外，溢出对象不再逐个运行直达声部。
 
-1. 以 0 阶相位延迟居中，令 $f_c=\max(1000,\min(f_s/2,Nc/(2\pi a)))$。低频用复数加权 LS。正则项按阶取 $\lambda\,\mathrm{diag}(1+n(n+1))$，记录求解矩阵条件数并控制在 100 以下。高频用 MagLS-PC，从过渡前 5 个频点估计相位增量 $\Delta\phi$，以 $\arg(YD_{k-1})+\Delta\phi$ 延续，目标幅度来自实测 HRTF 或同一 DTF。过渡带宽 $b>0$ 以倍频程计，$\alpha(f)=\mathrm{clamp}(0.5+\ln(f/f_c)/(b\ln 2),0,1)$。DC 使用带符号实部，Nyquist 同样保持实数。
+1. 以 0 阶相位延迟居中，令 $f_c=\max(1000,\min(f_s/2,Nc/(2\pi a)))$。低频用复数加权 LS。正则项按阶取 $\lambda\,\mathrm{diag}(1+n(n+1))$，记录求解矩阵条件数并控制在 100 以下（**禁止复用上游 `tears-adapter` 未正则化、容忍条件数达 $10^7$ 的 Cholesky 求解，避免底部截断 SOFA 增益爆炸**）。高频用 MagLS-PC，从过渡前 5 个频点估计相位增量 $\Delta\phi$，以 $\arg(YD_{k-1})+\Delta\phi$ 延续（**禁止用每耳单一标量全局群延迟 `step` 替代逐方向相位延续，避免在大 ITD 或早反射场景崩溃**），目标幅度来自实测 HRTF 或同一 DTF；IFFT 后的因果截断可借鉴 1 ms 外沿 $\sin^2$ Hann 窗平滑。过渡带宽 $b>0$ 以倍频程计，$\alpha(f)=\mathrm{clamp}(0.5+\ln(f/f_c)/(b\ln 2),0,1)$。DC 使用带符号实部，Nyquist 同样保持实数。
 2. 已知床与溢出方向的 **BiMagLS** 用双球谐总线。离线去除左右耳几何相位 $e^{-jka\cos\gamma_{L,R}}$，截止改为 $\max(3000,Nc/(2\pi a))$ 并限制在 Nyquist 内，实时分耳编码时恢复相应几何分数延迟。验证相位符号与恢复次数。普通 MagLS-PC 和 BiMagLS 分档测量。
 3. 用同一球面积分计算目标与重建的 $2\times2$ 复 Hermitian 漫射场协方差。CovConst 采用 SVD 或等价 Hermitian 谱分解求平方根和正则逆，特征值下限为 $10^{-6}\lambda_\mathrm{max}+10^{-12}$。覆盖直流、低能量、近奇异矩阵与 Nyquist。恢复共同延迟，输出因果实数 FIR，另测协方差残差与截窗误差。
 
 #### 实时解码、姿态与 A↔B
 
-- Ivanic–Ruedenberg 实球谐旋转按阶分块，预计算 `uvw_tables`，每 32 个采样分段 SLERP。可跳过绝对值小于 $10^{-5}$ 的矩阵项，须用稠密参考确认误差符合 G1。姿态输入刷新率见 §4.3。
-- `realfft` 分块解码按输入通道共享频谱历史，环形缓冲分两段连续遍历，核预乘 `1/fft_size`。每个输出分区累加完再做两次 IFFT。中矢面对称性经核验证后才允许按 $m\ge0$ 与 $m<0$ 拆分 M/S，目标是将该分支核存储和频域乘加减半。非对称个体 SOFA 与 BiMagLS 使用融合的立体声双核。优化前后必须在同一输入上对照。
+- Ivanic–Ruedenberg 实球谐旋转按阶分块，预计算 `uvw_tables`，每 32 个采样分段 SLERP。可跳过绝对值小于 $10^{-5}$ 的矩阵项，须用稠密参考确认误差符合 G1，**禁止引入 ROAR 内置旋转器的 1.0° 死区量化（慢速转头会产生阶梯顿挫）**。姿态输入刷新率见 §4.3。
+- `realfft` 分块解码可借鉴不可变 `Arc<Profile>` + 零分配 UPOLA `Stage` 结构，按输入通道共享频谱历史，环形缓冲分两段连续遍历，核预乘 `1/fft_size`。每个输出分区累加完再做两次 IFFT。中矢面对称性经核验证后才允许按 $m\ge0$ 与 $m<0$ 拆分 M/S，目标是将该分支核存储和频域乘加减半。非对称个体 SOFA 与 BiMagLS 使用融合的立体声双核。优化前后必须在同一输入上对照。
 - 两路共用目标耳形、头径与时间原点。取 $\tau_\mathrm{ref}=\max(\bar\tau_A,\tau_\mathrm{decorr},\bar\tau_B)$，未启用的去相关器不引入延迟。只补偿共同延迟，保留真实耳间差，汇合误差 **< 0.05 sample**。换路用 **32–64 ms** 等功率 cos/sin 淡化与 **≥ 50 ms** 滞回。测相干叠加、静音再起、反向切换、跨块尾音和实际 `rendererDelayFrames`。
-- 离散 `LowFrequency` 或 `SceneFrame.lfe` 只允许出现一次。L/R 等幅叠加，完全绕过 HRIR、HOA、SDN、FDN、BRIR、头姿和 Crossfeed。模式 1 单位旁路，模式 2/3 各自采用平滑增益，默认 0 dB。双耳校准后的左右差异须与旁路测点区分。
+- 离散 `LowFrequency` 或 `SceneFrame.lfe` 只允许出现一次。L/R 等幅叠加，完全绕过 HRIR、HOA、SDN、FDN、BRIR、头姿和 Crossfeed（**严禁复现上游 OBR 将 `SP_LFE` 当作 `(0°, -30°)` 虚拟扬声器编入旋转 3OA 场的缺陷**）。模式 1 单位旁路，模式 2/3 各自采用平滑增益，默认 0 dB。双耳校准后的左右差异须与旁路测点区分。
+- **P1 平台协同与原生 HOA+对象联合接入扩展**：① `SceneFrame` 预留可选 `hoa_scenes: &[HoaSceneSlice]`（0–4OA ACN/SN3D），以便接入去扬声器渲染器的 `libiamf` v2 元素边界（LPCM/Opus/FLAC，重构去掉上游 `iamf.rs`/`lfe_band.rs` 的实时线程 `Vec`/`Cow` 堆分配）后，同步服务扬声器 OLR 与混合双耳（动态对象进 Path A、原生 HOA 进 Path B）；② 扬声器 OLR 升级 `ROAR 1.2.1` + 前 7 份 Opt5 补丁（跳过 `obr.patch`），统一输入合入 `dda6464` PCM 切空间节拍重置，立体声 ASIO 补齐 `buffersReady` 停播清零、`>48 kHz` 8 ms 队列下限与事件驱动 `nsp_asio_service_wait`。
 
 ### 3.4 P2 · 动态外化、参考监听和实测房间
 
@@ -146,7 +148,7 @@ P2 以下列方案为后续目标。P0 的声道对称、旧四通道矩阵或�
 |---|---|---|
 | CCTrack USB-CDC | COBS + CRC-16/CCITT-FALSE，`type=0x01` 的 QUAT 载荷 24 B，四元数 wxyz、`ts_us` 为 u32 | 校验长度和校验和，按约 2.5 ms 时间步识别刚打开串口时约 6 帧的陈旧数据，处理时间戳回绕。 |
 | Supperware | USB-MIDI SysEx 或 Bridgehead OSC | 检查消息路径、类型和字节序。端口 8000、`/SceneRotator/quaternions` 仅为示例，需核对实际 `Profiles.txt`。 |
-| OpenTrack | UDP 4242，严格 48 B，小端 `f64[6]`，TX/TY/TZ（cm）、Yaw/Pitch/Roll（度） | 排空队列取最新完整帧，拒绝 NaN/Inf。无设备时间戳时记录接收时刻。 |
+| OpenTrack | UDP 4242（强制 `127.0.0.1` loopback），严格 48 B，小端 `f64[6]`，TX/TY/TZ（cm）、Yaw/Pitch/Roll（度） | 可借鉴上游 `obr/tracking.rs` 的严格环回监听、有限/`|deg|<=360` 校验、3-bit 轴反转与 `fresh`/`fault`/`received`/`rejected` 遥测计数，喂给 Merula 6DoF `AtomicHeadPoseSlot`。排空队列取最新完整帧，无设备时间戳时记录接收时刻。**断流超时必须执行平滑回归（禁止上游 `tracking.rs` 超过 `timeout_ms` 后单 10 ms 块内暴力甩回单位四元数）**。 |
 
 独立 I/O 线程在换轴、单位换算和四元数归一化后调用 `nsp_pipeline_set_head_pose`。Rust ABI 和 `binaural.zig` 使用同一 QPC 纳秒时钟。`flags` 的 bit 0 为跟踪有效，bit 1 为位置有效，bit 2 触发回中，$q_\mathrm{rel}=q_\mathrm{zero}^{*}\otimes q_\mathrm{cur}$。原子快照必须有界重读、失败保持最近完整值、报告过期。若把 `Snapshot<9>` 从 SeqCst 优化为 Acquire/Release，须先证明发布和读取顺序能排除撕裂，并用并发测试复核。
 
@@ -172,11 +174,11 @@ WASAPI 初始化、目标设备变更或 `ConfigurationChanged` 时，按端点 
 
 400 Hz 的采样周期约 2.5 ms，48 kHz 下 128 帧约 2.67 ms，48 帧前瞻为 1 ms。另计传输、排队、共同延迟、滤波器、重采样、驱动及 DAC。零额外分块等待不能消除真实传播和群延迟。姿态预测不能从实测时延中直接扣除。
 
-## 6. 参考实现与许可
+## 6. 参考实现、平台扩展与许可
 
-保留 Croksor 的 ROAR/OLR 扬声器后端。`aom-roar` OBR 仅作离线 3OA 对照，固定输入、预设、采样率、电平和版本。其内置 Rice 核的生成脚本和求解算法未核实，不推断其使用 MagLS 或 BiMagLS。若要直接复用资产，须先处理 BSD-3-Clause-Clear、AOM Patent License 1.0 §1.2.1 / §1.3 及来源问题。
+保留 Croksor 的 ROAR/OLR 扬声器后端，并计划在 P1 将扬声器 OLR 升级至 `AOMediaCodec/roar v1.2.1`（`9db9db3`）+ 前 7 份模块化 Opt5 补丁（`host`/`recovery`/`realtime`/`silence`/`reuse`/`lookup`/`opt5`），**明确排除 `roar-1.2.1-obr.patch`**。`aom-roar` OBR 仅作离线 3OA 对照，固定输入、预设、采样率、电平和版本。其内置 Rice 核的生成脚本和求解算法未核实，不推断其使用 MagLS 或 BiMagLS。若要直接复用资产，须先处理 BSD-3-Clause-Clear、AOM Patent License 1.0 §1.2.1 / §1.3 及来源问题。
 
-双耳核心采用 Apache-2.0 纯 Rust，第三方依赖和数据按各自许可保留声明。参考算法、移植源码、分发预烘焙核、用户自有导入要分别记录。许可清单和仍待查证的文献、设备、数据限制见[研究报告 §5、§7](./RESEARCH-REPORT.md)与[交接 §2.3](./FOUNDATION-HANDOFF.md)。
+双耳核心采用 Apache-2.0 纯 Rust，第三方依赖和数据按各自许可保留声明。上游 `modules/tears-adapter/` 与 `modules/aes67/`、配置安全栈、AppX 身份表、PCM 节拍重置与离线测试工具均为 Apache-2.0，净室适配时按 Apache-2.0 §4 保留 `BestGreed/NativeSpatialPipe` 与 `ModerRAS` 署名及改动说明。P2 若扩展开放网络输出 `modules/aes67/`（零外部依赖），**禁止原样上线其 2 点线性插值 `clock_servo.rs`**，必须替换为 Merula 现成的 AVX2 96-tap Kaiser-sinc 多相 ASRC 并覆盖 4 ms ptime，暴露 `aes67.ptp.pinnedGm` 与 `module_guard` 白名单，改用混合定时+短自旋降低核耗。`modules/media-foundation/iamf/` 与 `modules/inferno-windows/` 严格保持 GPL 隔离，严禁链入 Apache-2.0 核心，且禁止引入非自由 `fdk-aac` 与非合规 `experimental-opus-flac.patch`。参考算法、移植源码、分发预烘焙核、用户自有导入要分别记录。许可清单和仍待查证的文献、设备、数据限制见[研究报告 §5、§7](./RESEARCH-REPORT.md)、[上游三分支审计 §2.7/§6](./UPSTREAM-3BRANCH-AUDIT.md)与[交接 §2.3](./FOUNDATION-HANDOFF.md)。
 
 ## 7. 验收协议
 
@@ -187,13 +189,13 @@ WASAPI 初始化、目标设备变更或 `ConfigurationChanged` 时，按端点 
 | 门控 | 归属 | 测法与阈值 |
 |---|---|---|
 | G1 | P1 · T1 | 基轴、斜向、组合旋转、平移、床与 0–4 阶 ACN/SN3D↔N3D。坐标、正交性与归一化往返误差 <1e−6，无符号反转。 |
-| G2 | P1 · T2/T4 | 对每个槽、床与 HOA 通道错位注入正负脉冲，覆盖跨块尾部。与独立时域参考对齐的残差 <−110 dB，无异常直流或非有限值。LFE 到方向及房间的串扰严格为零（−∞ dB）。 |
+| G2 | P1 · T2/T4 | 对每个槽、床与 HOA 通道错位注入正负脉冲，覆盖跨块尾部。与独立时域参考对齐的残差 <−110 dB，无异常直流或非有限值。LFE 到方向及房间的串扰严格为零（−∞ dB），且在 360° 头转下保持左右等幅零旋转。 |
 | G3 | P1 · T3 | 31.5、40、50、63、100、125、250、500、1000、1500 Hz 正弦及倍频程粉噪。对 A、真实 B 及交接分别测量。校正相位绕回，ITD 绝对误差 <20 µs，低于 200 Hz 不合并为单声道。 |
 | G4 | P1 · T5 | 水平 360°、中矢面 −45° 到 +90°、快速转头与换路。2–16 kHz 相对静态邻域最大额外陷波 <1.5 dB。评估块内外导数、残差和 THD，无拉链噪声。共同延迟交接误差 <0.05 sample。 |
-| G5 | P1 · T6 空间部分 | 对真实方向网格做面积加权功率平均。A/B 的 2–4 kHz DFEQ 相对平坦目标偏差 ≤±1.5 dB，并报告带外及稀疏插值误差。 |
+| G5 | P1 · T6 空间部分 | 对真实方向网格做面积加权功率平均。A/B 的 2–4 kHz DFEQ 相对平坦目标偏差 ≤±1.5 dB，并补充 CI 内置 3OA/4OA 合成球头 SOFA 10-in-11 留出法校验（参考上游 `Test-TearsFit.py`），报告带外、稀疏插值及底部截断条件数误差。 |
 | G5 | P3 · T7 | 对实际 L1 逆 FIR 注入单位脉冲，记录因果起点和主峰位置。**主峰前能量 <−120 dBFS**，设计提升 ≤+6 dB，实测容差 ≤+6.05 dB，1 kHz 通带绝对偏移 <0.2 dB。最小相位本身不保证主峰在首点。 |
 | G6 | P2 · T6 晚尾部分 | 在 500 Hz–8 kHz 比较有符号双耳相干与 $\mathrm{sinc}(2\pi f d_\mathrm{ear}/c)$，RMS 偏差 <0.15。跨 $t_m$ 的 Schroeder EDC 单调，台阶 <0.5 dB。另测 RT60、非同相早反射和回声密度。 |
-| G7 | P2 · T8，P3 校准后回归 | 对同一粉噪与节目测三模式 BS.1770-5 集成响度，任意两者绝对差 ≤0.5 LU。输出处理后含切换的 4× 真峰值 ≤−1.0 dBTP。 |
+| G7 | P2 · T8，P3 校准后回归 | 对同一粉噪与节目测三模式 BS.1770-5 集成响度（可用双精度 7.1.4 校准脚本与 FFmpeg 交叉核验，参考上游 `measure_scene_loudness.py`），任意两者绝对差 ≤0.5 LU。输出处理后含切换的 4× 真峰值 ≤−1.0 dBTP。 |
 | G8 | P2 · T9 扩展 | 预热后至少 1,000 块，含最大负载、姿态、增删对象、热切和断流。渲染与写入回调 alloc、dealloc、锁等待均为零。分配计数、锁检查及丢块记录分开提供。 |
 | G9 | P3 · 诊断与盲听 | 与固定的 `aom-roar` 3OA 基线配对比较。预先确定定位直方图峰宽、回归区间和统计方法，要求前景峰宽显著收窄并报告 SE、ITD/ILD 分布、效应量与置信区间。静音不得形成定位峰。 |
 

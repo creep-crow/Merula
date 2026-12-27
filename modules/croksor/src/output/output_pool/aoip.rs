@@ -1175,9 +1175,9 @@ mod loopback_recovery_tests {
             // in a single transmit() call while flow 0 is paused with an earlier next_ts.
             let amplitudes = [0.25f32, 0.5f32, 0.75f32];
             let expected_hi = [0x20u8, 0x40u8, 0x60u8];
-            for idx in 0..2 {
+            for (idx, &amp) in amplitudes.iter().enumerate().take(2) {
                 let mut blk = free_rx.try_recv().unwrap();
-                blk.data.fill(amplitudes[idx]);
+                blk.data.fill(amp);
                 publisher
                     .publish(idx as u64 * FPP as u64, FPP, false, blk)
                     .unwrap();
@@ -1347,8 +1347,8 @@ mod loopback_recovery_tests {
                 let mut next_in = 0u64;
                 let fill_block = |blk: &mut Block| {
                     for f in 0..BLOCK_FRAMES {
-                        for c in 0..TEST_CHANNELS {
-                            blk.data[f * TEST_CHANNELS + c] = CH_AMPS[c];
+                        for (c, &amp) in CH_AMPS.iter().enumerate().take(TEST_CHANNELS) {
+                            blk.data[f * TEST_CHANNELS + c] = amp;
                         }
                     }
                 };

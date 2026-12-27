@@ -26,11 +26,12 @@ The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
 and patched ROAR 1.1 sources. Cargo fetch and build use lockfiles and the same
 registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
-`cargo fmt --check`, `cargo clippy --no-deps --locked --offline -- -D warnings`
-on the first-party Cargo manifests, `zig fmt --check` on
-`modules/zig-scheduler`, and PowerShell syntax checks on first-party `.ps1`
-scripts. Builds then use their prepared offline cache. Local equivalents for
-every CI check are documented in [AGENTS.md](../AGENTS.md).
+`cargo fmt --check`, `cargo clippy --tests --no-deps --locked --offline -- -D warnings`
+on the first-party Cargo manifests (with `--features aoip-output` on
+`modules/croksor/Cargo.toml`), `zig fmt --check` on `modules/zig-scheduler` and
+`tools/asio-output/Test-HostAbi.zig`, and PowerShell syntax checks on
+first-party `.ps1` scripts. Builds then use their prepared offline cache. Local
+equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
 The Windows build and release jobs use `jsonschema==4.26.0` for the same
 playback fixtures tested by the scheduler. The Binaural suite runs offline
@@ -65,8 +66,7 @@ synthetic profile extraction, all offline frontend JavaScript tests via
 `test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
 and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
-Default-feature Croksor code is checked in `windows-build.yml` by both
-`tools/ci/Lint-Windows.ps1` (`cargo clippy` with default features) and
+Default-feature Croksor code is checked in `windows-build.yml` by
 `tools/ci/Test-Candidate.ps1` (`cargo test --lib --no-run` with default
 features). Release-profile (`--release --features aoip-output`) Croksor
 behavior is exercised in `windows-build.yml` via the compiled release

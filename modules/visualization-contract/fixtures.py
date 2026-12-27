@@ -9,6 +9,8 @@ from contract import (
     CHANNELS,
     ROOT,
     SCHEMA,
+    build_compact_meter,
+    build_compact_spatial,
     build_coverage,
     build_layout_channels,
     build_meter,
@@ -17,6 +19,76 @@ from contract import (
 )
 
 DEST = ROOT / "contracts" / "visualization" / "v0"
+
+
+def compact_meter(samples):
+    n = len(samples)
+    energy = math.fsum(x * x for x in samples)
+    peak = max((abs(x) for x in samples), default=None)
+    return build_compact_meter(n, energy, peak)
+
+
+def compact_spatial(raw):
+    return build_compact_spatial(raw)
+
+
+def compact_object_item(slot=0, generation=1, raw=None):
+    return dict(
+        objectKey=dict(slot=slot, generation=generation),
+        sourceIdent=42,
+        kind="dynamic",
+        spatial=compact_spatial(raw),
+        meter=compact_meter([0.0] * 2400),
+    )
+
+
+def compact_snapshot(quality="live", missing_blocks=0):
+    count = (5 - missing_blocks) * 480
+    c = coverage(count, 2400)
+    sine = [math.sin(2 * math.pi * 1000 * i / 48000) for i in range(count)]
+    taps = {}
+    for name in ("decoded-input", "render-ready"):
+        taps[name] = dict(
+            quality=quality,
+            coverage=copy.deepcopy(c),
+            droppedBlocks=missing_blocks,
+            snapshotComplete=quality == "live",
+            gainMode="ignored" if name == "decoded-input" else "not-applicable",
+            objects=[],
+            channels=[],
+        )
+    taps["render-ready"]["channels"] = [
+        dict(
+            channelId=name,
+            band="all",
+            meter=compact_meter(sine if name == "FL" else [0.0] * count),
+            validDurationUs=count * 1000000 // 48000,
+        )
+        for name in CHANNELS
+    ]
+    return dict(
+        schemaVersion="0.3.0",
+        messageType="snapshot",
+        dataOrigin="simulated",
+        routeId="fixture-route",
+        sessionId="fixture-session",
+        streamEpoch=0,
+        telemetrySeq=0,
+        sourceSequenceRange=dict(start=0, endExclusive=5),
+        audioSampleRange=dict(start=0, endExclusive=2400),
+        sampleIndexProvenance="derived",
+        framesPerBlock=480,
+        sampleRate=48000,
+        layoutRevision="ideal714-v1",
+        meterRevision="linear-v1-gain-ignored",
+        sourceTimeUs=50000,
+        publishedTimeUs=51000,
+        coverage={name: copy.deepcopy(c) for name in taps},
+        droppedBlocks={name: missing_blocks for name in taps},
+        eventOverflow=0,
+        taps=taps,
+        events=[],
+    )
 
 
 def meter(samples):
@@ -257,9 +329,8 @@ def examples():
 def export():
     DEST.mkdir(parents=True, exist_ok=True)
     (DEST / "fixtures").mkdir(exist_ok=True)
-    (DEST / "schema.json").write_text(
-        json.dumps(SCHEMA, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
+    schema_text = json.dumps(SCHEMA, indent=2, allow_nan=False) + "\n"
+    (DEST / "schema.json").write_text(schema_text, encoding="utf-8")
     for name, value in examples().items():
         validate(value)
         (DEST / "fixtures" / (name + ".json")).write_text(

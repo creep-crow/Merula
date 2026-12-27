@@ -12,7 +12,9 @@ OLR. LIRA is a candidate renderer. Output paths include Inferno AoIP,
 the integrated ASIO backend and stereo WASAPI for LSAC.
 
 The Python telemetry service and Zig web host run separately from audio
-processing. See the [runtime validation notes](runtime-details.md) and
+processing. See the [runtime validation notes](runtime-details.md),
+[binaural architecture and P0–P3 gates](binaural/ARCHITECTURE.md),
+[upstream 3-branch full-stack audit](binaural/UPSTREAM-3BRANCH-AUDIT.md), and
 [performance measurements](../README.md#performance-reference).
 
 
