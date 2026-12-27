@@ -15,7 +15,5 @@ struct AsioDeviceConfig {
     long asioBufferFrames{};
     double asioSampleRate{48000};
     bool reopenOnReset{true}; // Legacy policy; NSP's C entry explicitly disables it.
-    bool legacyOutputClamp{true}; // NSP common output owns limiting; old entry keeps its sound.
-    bool advanceOnStarvation{true}; // Legacy skip policy; NSP preserves source during rebuffer.
 };
 }

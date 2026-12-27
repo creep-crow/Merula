@@ -277,12 +277,15 @@ def check(symbols, records):
                 continue
             # The only production MeasuredRoom is Croksor's four-way Matrix.
             slot = re.fullmatch(r"\*(0x18|0x20|0x28)\(%\w+\)", operand)
+            # RealFft512 dispatches dyn rustfft::Fft<f32>::process_with_scratch
+            # (vtable offset 0x38) directly or via a loaded register.
+            fft_call = re.fullmatch(r"\*(?:0x38\(%\w+\)|%\w+)", operand)
             if fn.name.startswith(ENGINE) and slot:
                 method = {"0x18": "reset", "0x20": "tail_frames", "0x28": "process"}[
                     slot[1]
                 ]
                 children.add(named(MATRIX + method))
-            elif fn.name == CONVOLVE and operand.startswith("*%"):
+            elif fn.name == CONVOLVE and fft_call:
                 fft += 1
             else:
                 raise ValueError(f"unresolved indirect branch {operand} in {fn.name}")

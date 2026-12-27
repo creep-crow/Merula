@@ -30,7 +30,376 @@ pub const MAX_CONVOLUTION_L1_NORM: f64 = 32.0;
 /// Partition size `B` (FFT size `N = 2 * B = 512`, half-spectrum bins `N/2 + 1 = 257`).
 pub const PART_SIZE: usize = 256;
 pub const FFT_SIZE: usize = PART_SIZE * 2;
+#[allow(dead_code)]
 pub const HALF_BINS: usize = PART_SIZE + 1;
+const HALF_PART: usize = PART_SIZE / 2;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    use std::sync::atomic::AtomicU8;
+    // 0 = unknown, 1 = unavailable, 2 = available
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma");
+            CACHED.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+#[inline]
+fn runtime_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        has_avx2_fma()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut i = 0usize;
+    while i + 4 <= len {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_product_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+
+    unsafe {
+        while i + 32 <= len {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), acc0);
+            acc1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(pa.add(i + 8)),
+                _mm256_loadu_ps(pb.add(i + 8)),
+                acc1,
+            );
+            acc2 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(pa.add(i + 16)),
+                _mm256_loadu_ps(pb.add(i + 16)),
+                acc2,
+            );
+            acc3 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(pa.add(i + 24)),
+                _mm256_loadu_ps(pb.add(i + 24)),
+                acc3,
+            );
+            i += 32;
+        }
+        while i + 8 <= len {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), acc0);
+            i += 8;
+        }
+    }
+
+    let sum_v = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+    let hi = _mm256_extractf128_ps::<1>(sum_v);
+    let lo = _mm256_castps256_ps128(sum_v);
+    let mut v = _mm_add_ps(lo, hi);
+    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+    v = _mm_add_ss(v, _mm_shuffle_ps::<0x55>(v, v));
+    let mut sum = _mm_cvtss_f32(v);
+
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn dot_product(a: &[f32], b: &[f32], use_avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+        return unsafe { dot_product_avx2_fma(a, b) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    dot_product_scalar(a, b)
+}
+
+/// 32-byte-aligned split-planar spectrum for bins `0..PART_SIZE` (DC at bin 0 with `im[0] = 0`).
+/// Nyquist bin `PART_SIZE` is purely real and stored separately per partition.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct SplitSpectrum {
+    re: [f32; PART_SIZE],
+    im: [f32; PART_SIZE],
+}
+
+impl Default for SplitSpectrum {
+    fn default() -> Self {
+        Self {
+            re: [0.0; PART_SIZE],
+            im: [0.0; PART_SIZE],
+        }
+    }
+}
+
+#[inline]
+fn fdl_mac_one_scalar(acc: &mut SplitSpectrum, x: &SplitSpectrum, h: &SplitSpectrum) {
+    for k in 0..PART_SIZE {
+        let xr = x.re[k];
+        let xi = x.im[k];
+        let hr = h.re[k];
+        let hi = h.im[k];
+        acc.re[k] += xr * hr - xi * hi;
+        acc.im[k] += xr * hi + xi * hr;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fdl_mac_one_avx2_fma(acc: &mut SplitSpectrum, x: &SplitSpectrum, h: &SplitSpectrum) {
+    use std::arch::x86_64::*;
+    let mut k = 0usize;
+    unsafe {
+        let acc_re = acc.re.as_mut_ptr();
+        let acc_im = acc.im.as_mut_ptr();
+        let x_re = x.re.as_ptr();
+        let x_im = x.im.as_ptr();
+        let h_re = h.re.as_ptr();
+        let h_im = h.im.as_ptr();
+        while k < PART_SIZE {
+            let xr = _mm256_load_ps(x_re.add(k));
+            let xi = _mm256_load_ps(x_im.add(k));
+            let hr = _mm256_load_ps(h_re.add(k));
+            let hi = _mm256_load_ps(h_im.add(k));
+            let mut ar = _mm256_load_ps(acc_re.add(k));
+            let mut ai = _mm256_load_ps(acc_im.add(k));
+            ar = _mm256_fmadd_ps(xr, hr, ar);
+            ar = _mm256_fnmadd_ps(xi, hi, ar);
+            ai = _mm256_fmadd_ps(xr, hi, ai);
+            ai = _mm256_fmadd_ps(xi, hr, ai);
+            _mm256_store_ps(acc_re.add(k), ar);
+            _mm256_store_ps(acc_im.add(k), ai);
+            k += 8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fdl_mac_two_avx2_fma(
+    acc: &mut SplitSpectrum,
+    x0: &SplitSpectrum,
+    h0: &SplitSpectrum,
+    x1: &SplitSpectrum,
+    h1: &SplitSpectrum,
+) {
+    use std::arch::x86_64::*;
+    let mut k = 0usize;
+    unsafe {
+        let acc_re = acc.re.as_mut_ptr();
+        let acc_im = acc.im.as_mut_ptr();
+        let x0_re = x0.re.as_ptr();
+        let x0_im = x0.im.as_ptr();
+        let h0_re = h0.re.as_ptr();
+        let h0_im = h0.im.as_ptr();
+        let x1_re = x1.re.as_ptr();
+        let x1_im = x1.im.as_ptr();
+        let h1_re = h1.re.as_ptr();
+        let h1_im = h1.im.as_ptr();
+        while k < PART_SIZE {
+            let mut ar = _mm256_load_ps(acc_re.add(k));
+            let mut ai = _mm256_load_ps(acc_im.add(k));
+
+            let xr0 = _mm256_load_ps(x0_re.add(k));
+            let xi0 = _mm256_load_ps(x0_im.add(k));
+            let hr0 = _mm256_load_ps(h0_re.add(k));
+            let hi0 = _mm256_load_ps(h0_im.add(k));
+            ar = _mm256_fmadd_ps(xr0, hr0, ar);
+            ar = _mm256_fnmadd_ps(xi0, hi0, ar);
+            ai = _mm256_fmadd_ps(xr0, hi0, ai);
+            ai = _mm256_fmadd_ps(xi0, hr0, ai);
+
+            let xr1 = _mm256_load_ps(x1_re.add(k));
+            let xi1 = _mm256_load_ps(x1_im.add(k));
+            let hr1 = _mm256_load_ps(h1_re.add(k));
+            let hi1 = _mm256_load_ps(h1_im.add(k));
+            ar = _mm256_fmadd_ps(xr1, hr1, ar);
+            ar = _mm256_fnmadd_ps(xi1, hi1, ar);
+            ai = _mm256_fmadd_ps(xr1, hi1, ai);
+            ai = _mm256_fmadd_ps(xi1, hr1, ai);
+
+            _mm256_store_ps(acc_re.add(k), ar);
+            _mm256_store_ps(acc_im.add(k), ai);
+            k += 8;
+        }
+    }
+}
+
+/// 512-point real FFT/IFFT implemented via 256-point complex `rustfft` plans with
+/// even-odd real-to-complex pack/unpack.
+struct RealFft512 {
+    fft_half: std::sync::Arc<dyn Fft<f32>>,
+    ifft_half: std::sync::Arc<dyn Fft<f32>>,
+    twiddle_re: Box<[f32; HALF_PART]>,
+    twiddle_im: Box<[f32; HALF_PART]>,
+}
+
+impl RealFft512 {
+    fn new() -> (Self, usize) {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft_half = planner.plan_fft_forward(PART_SIZE);
+        let ifft_half = planner.plan_fft_inverse(PART_SIZE);
+        let scratch_len = fft_half
+            .get_inplace_scratch_len()
+            .max(ifft_half.get_inplace_scratch_len());
+        let mut twiddle_re = Box::new([0.0_f32; HALF_PART]);
+        let mut twiddle_im = Box::new([0.0_f32; HALF_PART]);
+        for k in 0..HALF_PART {
+            let angle = (std::f64::consts::TAU * (k as f64)) / (FFT_SIZE as f64);
+            twiddle_re[k] = angle.cos() as f32;
+            twiddle_im[k] = angle.sin() as f32;
+        }
+        (
+            Self {
+                fft_half,
+                ifft_half,
+                twiddle_re,
+                twiddle_im,
+            },
+            scratch_len,
+        )
+    }
+
+    fn clone_plans(&self) -> Self {
+        Self {
+            fft_half: std::sync::Arc::clone(&self.fft_half),
+            ifft_half: std::sync::Arc::clone(&self.ifft_half),
+            twiddle_re: self.twiddle_re.clone(),
+            twiddle_im: self.twiddle_im.clone(),
+        }
+    }
+
+    /// Computes the 512-point real-to-complex forward FFT of `[prev | curr]` into
+    /// `out_spec` (bins `0..PART_SIZE`) and returns the real Nyquist bin (`PART_SIZE`).
+    #[inline]
+    fn forward(
+        &self,
+        prev: &[f32; PART_SIZE],
+        curr: &[f32; PART_SIZE],
+        buf: &mut [Complex32; PART_SIZE],
+        scratch: &mut [Complex32],
+        out_spec: &mut SplitSpectrum,
+    ) -> f32 {
+        for m in 0..HALF_PART {
+            buf[m] = Complex32::new(prev[2 * m], prev[2 * m + 1]);
+            buf[HALF_PART + m] = Complex32::new(curr[2 * m], curr[2 * m + 1]);
+        }
+        self.fft_half.process_with_scratch(buf, scratch);
+
+        let z0 = buf[0];
+        out_spec.re[0] = z0.re + z0.im;
+        out_spec.im[0] = 0.0;
+        let nyquist = z0.re - z0.im;
+
+        for k in 1..HALF_PART {
+            let mk = PART_SIZE - k;
+            let a = buf[k];
+            let b = buf[mk];
+            let e_re = 0.5 * (a.re + b.re);
+            let e_im = 0.5 * (a.im - b.im);
+            let o_re = 0.5 * (a.im + b.im);
+            let o_im = 0.5 * (b.re - a.re);
+            let c = self.twiddle_re[k];
+            let s = self.twiddle_im[k];
+            let t_re = c * o_re + s * o_im;
+            let t_im = c * o_im - s * o_re;
+            out_spec.re[k] = e_re + t_re;
+            out_spec.im[k] = e_im + t_im;
+            out_spec.re[mk] = e_re - t_re;
+            out_spec.im[mk] = t_im - e_im;
+        }
+
+        let z_mid = buf[HALF_PART];
+        out_spec.re[HALF_PART] = z_mid.re;
+        out_spec.im[HALF_PART] = -z_mid.im;
+
+        nyquist
+    }
+
+    /// Computes the 512-point complex-to-real inverse FFT of `(spec, nyquist)` and writes
+    /// the scaled second half `[PART_SIZE..FFT_SIZE]` into `out_tail`.
+    #[inline]
+    fn inverse_second_half(
+        &self,
+        spec: &SplitSpectrum,
+        nyquist: f32,
+        buf: &mut [Complex32; PART_SIZE],
+        scratch: &mut [Complex32],
+        out_tail: &mut [f32; PART_SIZE],
+    ) {
+        let dc = spec.re[0];
+        buf[0] = Complex32::new(dc + nyquist, dc - nyquist);
+
+        for k in 1..HALF_PART {
+            let mk = PART_SIZE - k;
+            let y1_re = spec.re[k];
+            let y1_im = spec.im[k];
+            let y2_re = spec.re[mk];
+            let y2_im = spec.im[mk];
+            let e_re = y1_re + y2_re;
+            let e_im = y1_im - y2_im;
+            let d_re = y1_re - y2_re;
+            let d_im = y1_im + y2_im;
+            let c = self.twiddle_re[k];
+            let s = self.twiddle_im[k];
+            let o_re = c * d_re - s * d_im;
+            let o_im = c * d_im + s * d_re;
+            buf[k] = Complex32::new(e_re - o_im, e_im + o_re);
+            buf[mk] = Complex32::new(e_re + o_im, o_re - e_im);
+        }
+
+        buf[HALF_PART] = Complex32::new(2.0 * spec.re[HALF_PART], -2.0 * spec.im[HALF_PART]);
+        self.ifft_half.process_with_scratch(buf, scratch);
+
+        const INV_N: f32 = 1.0 / (FFT_SIZE as f32);
+        for m in 0..HALF_PART {
+            let z = buf[HALF_PART + m];
+            out_tail[2 * m] = z.re * INV_N;
+            out_tail[2 * m + 1] = z.im * INV_N;
+        }
+    }
+}
 
 /// Actionable FFI error codes for convolution loading & validation.
 pub const ERR_INVALID_ARG: i32 = -22;
@@ -302,22 +671,27 @@ pub fn load_wav_file(path: &Path) -> Result<WavImpulse, ConvolutionError> {
 struct ChannelConvolver {
     active: bool,
     taps: usize,
-    /// Direct time-domain head taps `h[0..head_len]` where `head_len <= PART_SIZE`.
-    head_taps: [f32; PART_SIZE],
+    /// Reversed direct time-domain head taps `h[head_len - 1 - i]` for `i in 0..head_len`.
+    head_taps_rev: [f32; PART_SIZE],
     head_len: usize,
-    /// Circular time-domain input history for direct head convolution.
-    head_ring: [f32; PART_SIZE],
+    /// Mirrored circular time-domain input history (`PART_SIZE * 2`) so the `head_len`
+    /// newest samples always form one contiguous ascending slice.
+    head_ring: [f32; PART_SIZE * 2],
     head_pos: usize,
-    /// Frequency-domain filter partitions `H[1..=num_fft_parts]`, stored as half-spectra
-    /// of length `HALF_BINS` (`num_fft_parts * HALF_BINS` elements).
+    /// Frequency-domain filter partitions `H[1..=num_fft_parts]`, stored in split-planar
+    /// form for bins `0..PART_SIZE` plus a separate real Nyquist value per partition.
     num_fft_parts: usize,
-    part_spectra: Vec<Complex32>,
-    /// Frequency-domain delay line (FDL): `num_fft_parts` slots of `HALF_BINS`.
-    fdl: Vec<Complex32>,
+    part_spectra: Vec<SplitSpectrum>,
+    part_nyq: Vec<f32>,
+    /// Frequency-domain delay line (FDL): `num_fft_parts` split-planar slots + Nyquist bins.
+    fdl: Vec<SplitSpectrum>,
+    fdl_nyq: Vec<f32>,
     fdl_pos: usize,
     /// Previous and current `PART_SIZE` input blocks for overlap-save FFT.
     prev_block: [f32; PART_SIZE],
     curr_block: [f32; PART_SIZE],
+    /// Staggered initial FFT block phase `(ch * PART_SIZE) / num_channels` restored on `reset`.
+    initial_block_pos: usize,
     block_pos: usize,
     /// Pre-computed tail contribution from partitions `1..=num_fft_parts` for the current block.
     fft_tail_out: [f32; PART_SIZE],
@@ -328,16 +702,19 @@ impl ChannelConvolver {
         Self {
             active: false,
             taps: 0,
-            head_taps: [0.0; PART_SIZE],
+            head_taps_rev: [0.0; PART_SIZE],
             head_len: 0,
-            head_ring: [0.0; PART_SIZE],
+            head_ring: [0.0; PART_SIZE * 2],
             head_pos: 0,
             num_fft_parts: 0,
             part_spectra: Vec::new(),
+            part_nyq: Vec::new(),
             fdl: Vec::new(),
+            fdl_nyq: Vec::new(),
             fdl_pos: 0,
             prev_block: [0.0; PART_SIZE],
             curr_block: [0.0; PART_SIZE],
+            initial_block_pos: 0,
             block_pos: 0,
             fft_tail_out: [0.0; PART_SIZE],
         }
@@ -346,7 +723,9 @@ impl ChannelConvolver {
     fn from_impulse(
         ir: &[f32],
         gain_linear: f64,
-        fft: &dyn Fft<f32>,
+        initial_block_pos: usize,
+        real_fft: &RealFft512,
+        fft_buf: &mut [Complex32; PART_SIZE],
         scratch: &mut [Complex32],
     ) -> Result<Self, ConvolutionError> {
         if ir.is_empty() || ir.len() > MAX_CONVOLUTION_TAPS {
@@ -379,41 +758,47 @@ impl ChannelConvolver {
 
         let taps = ir.len();
         let head_len = taps.min(PART_SIZE);
-        let mut head_taps = [0.0_f32; PART_SIZE];
-        for (dst, &src) in head_taps[..head_len].iter_mut().zip(&ir[..head_len]) {
-            *dst = (src as f64 * gain_linear) as f32;
+        let mut head_taps_rev = [0.0_f32; PART_SIZE];
+        for (k, &src) in ir[..head_len].iter().enumerate() {
+            head_taps_rev[head_len - 1 - k] = (src as f64 * gain_linear) as f32;
         }
 
         let tail_taps = taps.saturating_sub(PART_SIZE);
         let num_fft_parts = tail_taps.div_ceil(PART_SIZE);
-        let mut part_spectra = vec![Complex32::default(); num_fft_parts * HALF_BINS];
-        let mut fft_buf = [Complex32::default(); FFT_SIZE];
+        let mut part_spectra = vec![SplitSpectrum::default(); num_fft_parts];
+        let mut part_nyq = vec![0.0_f32; num_fft_parts];
+        let zeros = [0.0_f32; PART_SIZE];
+        let mut part_time = [0.0_f32; PART_SIZE];
 
         for p in 0..num_fft_parts {
-            fft_buf.fill(Complex32::default());
+            part_time.fill(0.0);
             let start = (p + 1) * PART_SIZE;
             let end = (start + PART_SIZE).min(taps);
             for (i, &src) in ir[start..end].iter().enumerate() {
-                fft_buf[i].re = (src as f64 * gain_linear) as f32;
+                part_time[i] = (src as f64 * gain_linear) as f32;
             }
-            fft.process_with_scratch(&mut fft_buf, scratch);
-            part_spectra[p * HALF_BINS..(p + 1) * HALF_BINS].copy_from_slice(&fft_buf[..HALF_BINS]);
+            part_nyq[p] =
+                real_fft.forward(&part_time, &zeros, fft_buf, scratch, &mut part_spectra[p]);
         }
 
+        let staggered_pos = initial_block_pos % PART_SIZE;
         Ok(Self {
             active: true,
             taps,
-            head_taps,
+            head_taps_rev,
             head_len,
-            head_ring: [0.0; PART_SIZE],
+            head_ring: [0.0; PART_SIZE * 2],
             head_pos: 0,
             num_fft_parts,
             part_spectra,
-            fdl: vec![Complex32::default(); num_fft_parts * HALF_BINS],
+            part_nyq,
+            fdl: vec![SplitSpectrum::default(); num_fft_parts],
+            fdl_nyq: vec![0.0; num_fft_parts],
             fdl_pos: 0,
             prev_block: [0.0; PART_SIZE],
             curr_block: [0.0; PART_SIZE],
-            block_pos: 0,
+            initial_block_pos: staggered_pos,
+            block_pos: staggered_pos,
             fft_tail_out: [0.0; PART_SIZE],
         })
     }
@@ -424,17 +809,20 @@ impl ChannelConvolver {
         Self {
             active: self.active,
             taps: self.taps,
-            head_taps: self.head_taps,
+            head_taps_rev: self.head_taps_rev,
             head_len: self.head_len,
-            head_ring: [0.0; PART_SIZE],
+            head_ring: [0.0; PART_SIZE * 2],
             head_pos: 0,
             num_fft_parts: self.num_fft_parts,
             part_spectra: self.part_spectra.clone(),
-            fdl: vec![Complex32::default(); self.num_fft_parts * HALF_BINS],
+            part_nyq: self.part_nyq.clone(),
+            fdl: vec![SplitSpectrum::default(); self.num_fft_parts],
+            fdl_nyq: vec![0.0; self.num_fft_parts],
             fdl_pos: 0,
             prev_block: [0.0; PART_SIZE],
             curr_block: [0.0; PART_SIZE],
-            block_pos: 0,
+            initial_block_pos: self.initial_block_pos,
+            block_pos: self.initial_block_pos,
             fft_tail_out: [0.0; PART_SIZE],
         }
     }
@@ -443,11 +831,12 @@ impl ChannelConvolver {
     fn reset(&mut self) {
         self.head_ring.fill(0.0);
         self.head_pos = 0;
-        self.fdl.fill(Complex32::default());
+        self.fdl.fill(SplitSpectrum::default());
+        self.fdl_nyq.fill(0.0);
         self.fdl_pos = 0;
         self.prev_block.fill(0.0);
         self.curr_block.fill(0.0);
-        self.block_pos = 0;
+        self.block_pos = self.initial_block_pos;
         self.fft_tail_out.fill(0.0);
     }
 
@@ -455,34 +844,26 @@ impl ChannelConvolver {
     fn process_sample(
         &mut self,
         input: f32,
-        fft: &dyn Fft<f32>,
-        ifft: &dyn Fft<f32>,
-        fft_buf: &mut [Complex32; FFT_SIZE],
-        accum: &mut [Complex32; HALF_BINS],
+        real_fft: &RealFft512,
+        fft_buf: &mut [Complex32; PART_SIZE],
+        accum: &mut SplitSpectrum,
         scratch: &mut [Complex32],
+        use_avx2: bool,
     ) -> f32 {
         if !self.active {
             return input;
         }
 
-        // 1. Direct time-domain convolution for partition 0 (h[0..head_len]).
-        self.head_ring[self.head_pos] = input;
-        let mut sum = 0.0_f32;
+        // 1. Direct time-domain convolution for partition 0 (h[0..head_len]) using mirrored ring.
         let pos = self.head_pos;
-        let first_len = (pos + 1).min(self.head_len);
-        // Contiguous descending slice: head_ring[pos], head_ring[pos-1], ...
-        let taps_a = &self.head_taps[..first_len];
-        for (k, &h) in taps_a.iter().enumerate() {
-            sum += h * self.head_ring[pos - k];
-        }
-        if self.head_len > first_len {
-            let rem = self.head_len - first_len;
-            let taps_b = &self.head_taps[first_len..self.head_len];
-            for (k, &h) in taps_b.iter().enumerate() {
-                sum += h * self.head_ring[PART_SIZE - 1 - k];
-            }
-            let _ = rem;
-        }
+        self.head_ring[pos] = input;
+        self.head_ring[pos + PART_SIZE] = input;
+        let start = pos + PART_SIZE + 1 - self.head_len;
+        let sum = dot_product(
+            &self.head_ring[start..start + self.head_len],
+            &self.head_taps_rev[..self.head_len],
+            use_avx2,
+        );
         self.head_pos = (pos + 1) & (PART_SIZE - 1);
 
         if self.num_fft_parts == 0 {
@@ -498,69 +879,152 @@ impl ChannelConvolver {
 
         if self.block_pos == PART_SIZE {
             self.block_pos = 0;
-            self.advance_fft_block(fft, ifft, fft_buf, accum, scratch);
+            self.advance_fft_block(real_fft, fft_buf, accum, scratch, use_avx2);
         }
 
         out
     }
 
     #[inline]
+    fn process_block(
+        &mut self,
+        samples: &mut [f32],
+        real_fft: &RealFft512,
+        fft_buf: &mut [Complex32; PART_SIZE],
+        accum: &mut SplitSpectrum,
+        scratch: &mut [Complex32],
+        use_avx2: bool,
+    ) {
+        if !self.active {
+            return;
+        }
+        let head_len = self.head_len;
+        let has_tail = self.num_fft_parts > 0;
+        let mut pos = self.head_pos;
+        if !has_tail {
+            for sample in samples.iter_mut() {
+                let input = *sample;
+                self.head_ring[pos] = input;
+                self.head_ring[pos + PART_SIZE] = input;
+                let start = pos + PART_SIZE + 1 - head_len;
+                *sample = dot_product(
+                    &self.head_ring[start..start + head_len],
+                    &self.head_taps_rev[..head_len],
+                    use_avx2,
+                );
+                pos = (pos + 1) & (PART_SIZE - 1);
+            }
+            self.head_pos = pos;
+            return;
+        }
+
+        for sample in samples.iter_mut() {
+            let input = *sample;
+            self.head_ring[pos] = input;
+            self.head_ring[pos + PART_SIZE] = input;
+            let start = pos + PART_SIZE + 1 - head_len;
+            let sum = dot_product(
+                &self.head_ring[start..start + head_len],
+                &self.head_taps_rev[..head_len],
+                use_avx2,
+            );
+            pos = (pos + 1) & (PART_SIZE - 1);
+
+            let bp = self.block_pos;
+            *sample = sum + self.fft_tail_out[bp];
+            self.curr_block[bp] = input;
+            self.block_pos = bp + 1;
+
+            if self.block_pos == PART_SIZE {
+                self.block_pos = 0;
+                self.advance_fft_block(real_fft, fft_buf, accum, scratch, use_avx2);
+            }
+        }
+        self.head_pos = pos;
+    }
+
+    #[inline]
     fn advance_fft_block(
         &mut self,
-        fft: &dyn Fft<f32>,
-        ifft: &dyn Fft<f32>,
-        fft_buf: &mut [Complex32; FFT_SIZE],
-        accum: &mut [Complex32; HALF_BINS],
+        real_fft: &RealFft512,
+        fft_buf: &mut [Complex32; PART_SIZE],
+        accum: &mut SplitSpectrum,
         scratch: &mut [Complex32],
+        use_avx2: bool,
     ) {
-        // Construct overlap-save input: [prev_block | curr_block]
-        for i in 0..PART_SIZE {
-            fft_buf[i] = Complex32::new(self.prev_block[i], 0.0);
-            fft_buf[PART_SIZE + i] = Complex32::new(self.curr_block[i], 0.0);
-        }
+        // Forward 512-point real FFT of [prev_block | curr_block] into current FDL slot.
+        let cur_slot = self.fdl_pos;
+        self.fdl_nyq[cur_slot] = real_fft.forward(
+            &self.prev_block,
+            &self.curr_block,
+            fft_buf,
+            scratch,
+            &mut self.fdl[cur_slot],
+        );
         self.prev_block.copy_from_slice(&self.curr_block);
 
-        // Forward FFT and store half-spectrum in FDL at current slot.
-        fft.process_with_scratch(fft_buf, scratch);
-        let fdl_slot = self.fdl_pos * HALF_BINS;
-        self.fdl[fdl_slot..fdl_slot + HALF_BINS].copy_from_slice(&fft_buf[..HALF_BINS]);
-
-        // Multiply-accumulate across all FFT partitions in the half-spectrum.
-        accum.fill(Complex32::default());
+        // Multiply-accumulate across all FFT partitions in split-planar form.
+        accum.re.fill(0.0);
+        accum.im.fill(0.0);
+        let mut accum_nyq = 0.0_f32;
         let num_parts = self.num_fft_parts;
-        let mut slot = self.fdl_pos;
-        for p in 0..num_parts {
-            let x_slice = &self.fdl[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let h_slice = &self.part_spectra[p * HALF_BINS..(p + 1) * HALF_BINS];
-            for k in 0..HALF_BINS {
-                let x = x_slice[k];
-                let h = h_slice[k];
-                accum[k].re += x.re * h.re - x.im * h.im;
-                accum[k].im += x.re * h.im + x.im * h.re;
+        let mut slot = cur_slot;
+        let mut p = 0usize;
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while p + 1 < num_parts {
+                let slot0 = slot;
+                let slot1 = if slot0 == 0 { num_parts - 1 } else { slot0 - 1 };
+                accum_nyq += self.fdl_nyq[slot0] * self.part_nyq[p]
+                    + self.fdl_nyq[slot1] * self.part_nyq[p + 1];
+                // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+                unsafe {
+                    fdl_mac_two_avx2_fma(
+                        accum,
+                        &self.fdl[slot0],
+                        &self.part_spectra[p],
+                        &self.fdl[slot1],
+                        &self.part_spectra[p + 1],
+                    );
+                }
+                slot = if slot1 == 0 { num_parts - 1 } else { slot1 - 1 };
+                p += 2;
             }
-            if slot == 0 {
-                slot = num_parts - 1;
-            } else {
-                slot -= 1;
+            if p < num_parts {
+                accum_nyq += self.fdl_nyq[slot] * self.part_nyq[p];
+                // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
+                unsafe {
+                    fdl_mac_one_avx2_fma(accum, &self.fdl[slot], &self.part_spectra[p]);
+                }
+            }
+        } else {
+            while p < num_parts {
+                accum_nyq += self.fdl_nyq[slot] * self.part_nyq[p];
+                fdl_mac_one_scalar(accum, &self.fdl[slot], &self.part_spectra[p]);
+                slot = if slot == 0 { num_parts - 1 } else { slot - 1 };
+                p += 1;
             }
         }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = use_avx2;
+            while p < num_parts {
+                accum_nyq += self.fdl_nyq[slot] * self.part_nyq[p];
+                fdl_mac_one_scalar(accum, &self.fdl[slot], &self.part_spectra[p]);
+                slot = if slot == 0 { num_parts - 1 } else { slot - 1 };
+                p += 1;
+            }
+        }
+
         self.fdl_pos += 1;
         if self.fdl_pos == num_parts {
             self.fdl_pos = 0;
         }
 
-        // Reconstruct full conjugate-symmetric spectrum for complex IFFT.
-        fft_buf[..HALF_BINS].copy_from_slice(accum);
-        for k in 1..PART_SIZE {
-            fft_buf[FFT_SIZE - k] = accum[k].conj();
-        }
-        ifft.process_with_scratch(fft_buf, scratch);
-
-        // Save second half [PART_SIZE..FFT_SIZE], scaled by 1 / FFT_SIZE.
-        const INV_N: f32 = 1.0 / (FFT_SIZE as f32);
-        for i in 0..PART_SIZE {
-            self.fft_tail_out[i] = fft_buf[PART_SIZE + i].re * INV_N;
-        }
+        // Inverse 512-point complex-to-real FFT and extract scaled second half [PART_SIZE..FFT_SIZE].
+        real_fft.inverse_second_half(accum, accum_nyq, fft_buf, scratch, &mut self.fft_tail_out);
     }
 }
 
@@ -606,11 +1070,11 @@ impl ImpulseHasher {
 /// Complete multichannel partitioned FFT convolver bank, constructed on the control thread.
 pub struct ConvolverBank {
     channels: Vec<ChannelConvolver>,
-    fft: std::sync::Arc<dyn Fft<f32>>,
-    ifft: std::sync::Arc<dyn Fft<f32>>,
-    fft_buf: Box<[Complex32; FFT_SIZE]>,
-    accum: Box<[Complex32; HALF_BINS]>,
+    real_fft: RealFft512,
+    fft_buf: Box<[Complex32; PART_SIZE]>,
+    accum: Box<SplitSpectrum>,
     scratch: Vec<Complex32>,
+    use_avx2: bool,
     enabled: bool,
     max_taps: usize,
     fingerprint: [u64; 2],
@@ -641,26 +1105,26 @@ impl ConvolverBank {
             ));
         }
         let gain_linear = 10.0_f64.powf(gain_db / 20.0);
-        let mut planner = FftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(FFT_SIZE);
-        let ifft = planner.plan_fft_inverse(FFT_SIZE);
-        let scratch_len = fft
-            .get_inplace_scratch_len()
-            .max(ifft.get_inplace_scratch_len());
+        let (real_fft, scratch_len) = RealFft512::new();
+        let mut fft_buf = Box::new([Complex32::default(); PART_SIZE]);
         let mut scratch = vec![Complex32::default(); scratch_len];
 
         let mut hasher = ImpulseHasher::new();
-        hasher.write_u64(impulses.len() as u64);
+        let num_channels = impulses.len();
+        hasher.write_u64(num_channels as u64);
 
-        let mut channels = Vec::with_capacity(impulses.len());
+        let mut channels = Vec::with_capacity(num_channels);
         let mut max_taps = 0usize;
-        for maybe_ir in impulses {
+        for (ch_idx, maybe_ir) in impulses.iter().enumerate() {
+            let initial_block_pos = (ch_idx * PART_SIZE) / num_channels;
             match maybe_ir {
                 Some(ir) => {
                     let ch = ChannelConvolver::from_impulse(
                         ir,
                         gain_linear,
-                        fft.as_ref(),
+                        initial_block_pos,
+                        &real_fft,
+                        &mut fft_buf,
                         &mut scratch,
                     )?;
                     hasher.write_u32(1);
@@ -686,11 +1150,11 @@ impl ConvolverBank {
 
         Ok(Self {
             channels,
-            fft,
-            ifft,
-            fft_buf: Box::new([Complex32::default(); FFT_SIZE]),
-            accum: Box::new([Complex32::default(); HALF_BINS]),
+            real_fft,
+            fft_buf,
+            accum: Box::new(SplitSpectrum::default()),
             scratch,
+            use_avx2: runtime_avx2_fma(),
             enabled: effective_enabled,
             max_taps,
             fingerprint,
@@ -802,11 +1266,11 @@ impl ConvolverBank {
                 .iter()
                 .map(ChannelConvolver::clone_fresh)
                 .collect(),
-            fft: std::sync::Arc::clone(&self.fft),
-            ifft: std::sync::Arc::clone(&self.ifft),
-            fft_buf: Box::new([Complex32::default(); FFT_SIZE]),
-            accum: Box::new([Complex32::default(); HALF_BINS]),
+            real_fft: self.real_fft.clone_plans(),
+            fft_buf: Box::new([Complex32::default(); PART_SIZE]),
+            accum: Box::new(SplitSpectrum::default()),
             scratch: vec![Complex32::default(); self.scratch.len()],
+            use_avx2: self.use_avx2,
             enabled: self.enabled,
             max_taps: self.max_taps,
             fingerprint: self.fingerprint,
@@ -854,12 +1318,31 @@ impl ConvolverBank {
     pub fn process_sample(&mut self, ch: usize, input: f32) -> f32 {
         self.channels[ch].process_sample(
             input,
-            self.fft.as_ref(),
-            self.ifft.as_ref(),
+            &self.real_fft,
             &mut self.fft_buf,
             &mut self.accum,
             &mut self.scratch,
+            self.use_avx2,
         )
+    }
+
+    /// Processes a contiguous block of samples for a single channel `ch` in place,
+    /// keeping that channel's convolver state hot in L1 cache across the full tile.
+    #[inline]
+    pub fn process_channel_block(&mut self, ch: usize, samples: &mut [f32]) {
+        self.channels[ch].process_block(
+            samples,
+            &self.real_fft,
+            &mut self.fft_buf,
+            &mut self.accum,
+            &mut self.scratch,
+            self.use_avx2,
+        );
+    }
+
+    #[cfg(test)]
+    fn set_use_avx2(&mut self, enabled: bool) {
+        self.use_avx2 = enabled;
     }
 }
 
@@ -1304,6 +1787,108 @@ mod tests {
             max_err < 1e-5,
             "multichannel convolution max error {max_err} exceeded 1e-5"
         );
+
+        // Verify scalar fallback matches AVX2+FMA and time-domain reference after `reset()`,
+        // and verify `process_channel_block` matches `process_sample` across staggered channels.
+        bank.reset();
+        bank.set_use_avx2(false);
+        let mut scalar_outputs = vec![vec![0.0_f32; total_frames]; num_channels];
+        let mut frame = 0usize;
+        let mut blk_idx = 0usize;
+        while frame < total_frames {
+            let chunk = block_sizes[blk_idx % block_sizes.len()].min(total_frames - frame);
+            blk_idx += 1;
+            for ch in 0..num_channels {
+                for f in frame..frame + chunk {
+                    scalar_outputs[ch][f] = if f < signal_frames {
+                        inputs[ch][f]
+                    } else {
+                        0.0
+                    };
+                }
+                bank.process_channel_block(ch, &mut scalar_outputs[ch][frame..frame + chunk]);
+            }
+            frame += chunk;
+        }
+        let mut max_simd_scalar_diff = 0.0_f32;
+        for ch in 0..num_channels {
+            let expected = reference_convolve(&inputs[ch], &irs[ch]);
+            for t in 0..total_frames {
+                let ref_err = (scalar_outputs[ch][t] - expected[t]).abs();
+                assert!(
+                    ref_err < 1e-5,
+                    "scalar fallback error {ref_err} exceeded 1e-5 at ch={ch} t={t}"
+                );
+                max_simd_scalar_diff =
+                    max_simd_scalar_diff.max((outputs[ch][t] - scalar_outputs[ch][t]).abs());
+            }
+        }
+        assert!(
+            max_simd_scalar_diff < 1e-5,
+            "AVX2+FMA vs scalar fallback max diff {max_simd_scalar_diff} exceeded 1e-5"
+        );
+
+        // Verify short impulse responses (head-only, non-multiples of 8, and exact PART_SIZE)
+        // match both reference and scalar fallback before and after `reset()`.
+        for &short_taps in &[1usize, 17, 255, 256] {
+            let mut short_irs = Vec::with_capacity(4);
+            for ch in 0..4 {
+                let mut h = vec![0.0_f32; short_taps];
+                for (t, dst) in h.iter_mut().enumerate() {
+                    let sign = if (t + ch) % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+                    *dst = sign * 0.5 / (1.0 + t as f32);
+                }
+                short_irs.push(h);
+            }
+            let refs: Vec<Option<&[f32]>> = short_irs.iter().map(|h| Some(h.as_slice())).collect();
+            let mut short_bank = ConvolverBank::from_impulses(&refs, true, 0.0).unwrap();
+            let sig_len = 600usize;
+            let drain_len = sig_len + short_taps - 1;
+            let mut sigs = vec![vec![0.0_f32; sig_len]; 4];
+            for (ch, ch_sig) in sigs.iter_mut().enumerate() {
+                for (t, dst) in ch_sig.iter_mut().enumerate() {
+                    *dst = ((t as f32) * (0.07 + ch as f32 * 0.03)).sin() * 0.4;
+                }
+            }
+
+            let run_pass = |bank: &mut ConvolverBank, use_avx2: bool, use_block: bool| {
+                bank.set_use_avx2(use_avx2);
+                let mut out = vec![vec![0.0_f32; drain_len]; 4];
+                if use_block {
+                    for ch in 0..4 {
+                        for t in 0..sig_len {
+                            out[ch][t] = sigs[ch][t];
+                        }
+                        for chunk in out[ch].chunks_mut(64) {
+                            bank.process_channel_block(ch, chunk);
+                        }
+                    }
+                } else {
+                    for t in 0..drain_len {
+                        for ch in 0..4 {
+                            let x = if t < sig_len { sigs[ch][t] } else { 0.0 };
+                            out[ch][t] = bank.process_sample(ch, x);
+                        }
+                    }
+                }
+                out
+            };
+
+            let out_avx = run_pass(&mut short_bank, runtime_avx2_fma(), false);
+            short_bank.reset();
+            let out_scalar_blk = run_pass(&mut short_bank, false, true);
+            for ch in 0..4 {
+                let expected = reference_convolve(&sigs[ch], &short_irs[ch]);
+                for t in 0..drain_len {
+                    let err_avx = (out_avx[ch][t] - expected[t]).abs();
+                    let err_sc = (out_scalar_blk[ch][t] - expected[t]).abs();
+                    assert!(
+                        err_avx < 1e-5 && err_sc < 1e-5,
+                        "short_taps={short_taps} ch={ch} t={t} err_avx={err_avx} err_sc={err_sc}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1346,6 +1931,109 @@ mod tests {
             elapsed.as_millis() < 100,
             "16ch x 65536-tap convolution took {} ms for 100 ms audio",
             elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn thirty_two_channel_65536_tap_realtime_headroom() {
+        // 32 channels × 65,536 taps at 48 kHz: verify staggered impulse accuracy,
+        // mean 480-frame (10 ms) block latency, and bounded single-frame FFT spike time.
+        let num_channels = 32;
+        let mut ir = vec![0.0_f32; MAX_CONVOLUTION_TAPS];
+        ir[0] = 0.5;
+        ir[255] = 0.1;
+        ir[256] = -0.1;
+        ir[32_768] = 0.05;
+        ir[65_535] = -0.025;
+        let refs: Vec<Option<&[f32]>> = (0..num_channels).map(|_| Some(ir.as_slice())).collect();
+        let mut bank = ConvolverBank::from_impulses(&refs, true, 0.0).unwrap();
+
+        // Verify exact staggered zero-latency impulse response across channels 0, 15, 31.
+        let mut imp_0 = [0.0_f32; 32];
+        let mut imp_255 = [0.0_f32; 32];
+        let mut imp_256 = [0.0_f32; 32];
+        for f in 0..300 {
+            let x = if f == 0 { 1.0_f32 } else { 0.0 };
+            for ch in 0..num_channels {
+                let y = bank.process_sample(ch, x);
+                if f == 0 {
+                    imp_0[ch] = y;
+                } else if f == 255 {
+                    imp_255[ch] = y;
+                } else if f == 256 {
+                    imp_256[ch] = y;
+                }
+            }
+        }
+        for ch in 0..num_channels {
+            assert!(
+                (imp_0[ch] - 0.5).abs() < 1e-6,
+                "ch={ch} imp_0={}",
+                imp_0[ch]
+            );
+            assert!(
+                (imp_255[ch] - 0.1).abs() < 1e-5,
+                "ch={ch} imp_255={}",
+                imp_255[ch]
+            );
+            assert!(
+                (imp_256[ch] - (-0.1)).abs() < 1e-5,
+                "ch={ch} imp_256={}",
+                imp_256[ch]
+            );
+        }
+
+        // Measure 10 × 480-frame (100 ms) blocks using 64-frame tiled block dispatch
+        // (matching `Processor::process_unchecked` steady-state dispatch) and per-frame
+        // spike bound with staggered phases.
+        bank.reset();
+        let block_frames = 480usize;
+        let tile_frames = 64usize;
+        let num_blocks = 10usize;
+        let mut tile_buf = vec![0.0_f32; tile_frames];
+        let mut total_block_us = 0.0_f64;
+        let mut sink = 0.0_f32;
+        for blk in 0..num_blocks {
+            let b_start = std::time::Instant::now();
+            let mut done = 0usize;
+            while done < block_frames {
+                let n = tile_frames.min(block_frames - done);
+                for ch in 0..num_channels {
+                    for (i, dst) in tile_buf[..n].iter_mut().enumerate() {
+                        *dst = ((blk * block_frames + done + i) as f32 * 0.013).sin() * 0.25;
+                    }
+                    bank.process_channel_block(ch, &mut tile_buf[..n]);
+                    sink += tile_buf[n - 1];
+                }
+                done += n;
+            }
+            total_block_us += b_start.elapsed().as_secs_f64() * 1e6;
+        }
+        std::hint::black_box(sink);
+        let mean_block_us = total_block_us / num_blocks as f64;
+        assert!(
+            mean_block_us < 10_000.0,
+            "32ch x 65536-tap mean 480-frame block took {mean_block_us:.1} us (exceeds 10,000 us real-time budget)"
+        );
+
+        // Also check staggered single-frame peak spike across 512 frames (2 full FFT cycles).
+        let mut max_frame_us = 0.0_f64;
+        let mut frame_sink = 0.0_f32;
+        for f in 0..512 {
+            let x = (f as f32 * 0.017).sin() * 0.25;
+            let f_start = std::time::Instant::now();
+            for ch in 0..num_channels {
+                frame_sink += bank.process_sample(ch, x);
+            }
+            let fus = f_start.elapsed().as_secs_f64() * 1e6;
+            if fus > max_frame_us {
+                max_frame_us = fus;
+            }
+        }
+        std::hint::black_box(frame_sink);
+        assert!(
+            max_frame_us < 3_000.0,
+            "32ch x 65536-tap staggered peak frame spike {max_frame_us:.1} us exceeded 3,000 us bound"
         );
     }
 
