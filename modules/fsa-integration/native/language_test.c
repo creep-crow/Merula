@@ -34,6 +34,11 @@ int main(void) {
     assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FAULT_HOOK),L"Merula fault: Audio hook activation"));
     assert(!wcscmp(fsa_text(FSA_ZH,TXT_NSP_FAULT_HOOK),L"Merula \u6545\u969c\uff1a\u97f3\u9891\u6302\u94a9\u542f\u52a8\u5931\u8d25"));
     assert(!wcscmp(fsa_text(FSA_EN,TXT_NSP_FAULT_NOTIFY_TITLE),L"Merula session faulted"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_BUSY),L"Updating capture layout..."));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_CAPTURE_LAYOUT_OPEN_LOG),L"Open log"));
+    assert(!wcscmp(fsa_text(FSA_EN,TXT_RESET_PROFILES),L"Reset Audio Profiles"));
+    assert(*fsa_text(FSA_ZH,TXT_RESET_PROFILES));
+    assert(*fsa_text(FSA_EN,TXT_CP_ERR_SELECTOR_TIMEOUT) && *fsa_text(FSA_ZH,TXT_CP_ERR_SELECTOR_TIMEOUT));
     for(int i=0;i<TXT_COUNT;i++) {
         assert(*fsa_text(FSA_ZH,(FSA_Text)i));
         const wchar_t *en=fsa_text(FSA_EN,(FSA_Text)i);

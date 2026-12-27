@@ -14,8 +14,8 @@ static const FSA_Text extreme_text_ids[]={TXT_HT_SUPPORT};
 static const UINT extreme_commands[]={414};
 enum { MAIN_NSP_ROW=10, MAIN_WEB_ROW=12, MAIN_ADVANCED_ROW=14, ADVANCED_EXTREME_ROW=7 };
 static const FSA_Text advanced_labels[]={TXT_CAPTURE,TXT_EDIT,TXT_RELOAD,TXT_LOG,TXT_STARTUP,TXT_NSP_EMERGENCY};
-static const UINT advanced_commands[]={206,202,203,204,207,209,311,310,FSA_CMD_CAPTURE_LAYOUT,FSA_CMD_CAPTURE_IMPORT};
-static const wchar_t *advanced_label(FSA_Language language,int i){return i==ADVANCED_EXTREME_ROW?fsa_text(language,TXT_NS_EXTREME):i==6?fsa_text(language,TXT_NSP_LOCK):i==8?fsa_text(language,TXT_CAPTURE_LAYOUT):i==9?fsa_text(language,TXT_CAPTURE_LAYOUT_IMPORT):fsa_text(language,advanced_labels[i]);}
+static const UINT advanced_commands[]={206,202,203,204,207,209,311,310,FSA_CMD_CAPTURE_LAYOUT,FSA_CMD_CAPTURE_IMPORT,FSA_CMD_RESET_PROFILES};
+static const wchar_t *advanced_label(FSA_Language language,int i){return i==ADVANCED_EXTREME_ROW?fsa_text(language,TXT_NS_EXTREME):i==6?fsa_text(language,TXT_NSP_LOCK):i==8?fsa_text(language,TXT_CAPTURE_LAYOUT):i==9?fsa_text(language,TXT_CAPTURE_LAYOUT_IMPORT):i==10?fsa_text(language,TXT_RESET_PROFILES):fsa_text(language,advanced_labels[i]);}
 static const wchar_t *main_label(const FSA_MenuState *state,int i){
     FSA_Language language=state->language;
     UINT c=main_commands[i];for(int j=0;j<7;j++)if(c==spatial_commands[j])return fsa_text(language,spatial_text_ids[j]);
@@ -78,6 +78,8 @@ static int enabled(Popup *p,int i) {
        session, or when the disk image identity could not be read. */
     if(c==FSA_CMD_CAPTURE_LAYOUT || c==FSA_CMD_CAPTURE_IMPORT)
         return (p->state.capture&FSA_CP_READABLE) && !(p->state.capture&FSA_CP_BUSY) && !p->state.nsp_locked;
+    if(c==FSA_CMD_RESET_PROFILES)
+        return !p->state.nsp_locked && !(p->state.edid&FSA_EDID_BUSY);
     if((p->state.edid&FSA_EDID_BUSY) && ((c>=100 && c<=110) || c==200 || c==206 || c==311 || (c>=410 && c<=413)))return 0;
     if(c==106 && fsa_nsp_toggle_request(&p->state)==2)return 1;
     if(c==311 && (p->state.extreme&FSA_MENU_LOCK_PENDING))return 0;
