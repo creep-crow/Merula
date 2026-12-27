@@ -5779,7 +5779,7 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "3b7b47e7e412808267f51073e60341247bd7311f9a8a8f0bc8d6d2d83c8a77f2",
+      "sha256": "9007c100808204f952fe6b482543ffd42338946fa9428e4fe54569be9cd78247",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

@@ -189,7 +189,7 @@ pub fn verifyModulePathWithRoot(allocator: std.mem.Allocator, root: []const u8, 
     defer allocator.free(lexical);
 
     if (diagnostic and !elevated) {
-        const diag_handle = try openNonReparseObject(allocator, lexical, false);
+        const diag_handle = try openNonReparseObject(allocator, lexical, false, false);
         defer _ = win.CloseHandle(diag_handle);
         return finalPathForHandle(allocator, diag_handle);
     }
@@ -199,12 +199,12 @@ pub fn verifyModulePathWithRoot(allocator: std.mem.Allocator, root: []const u8, 
     if (!isWithinRootLexical(lexical_root, lexical) or lexical.len == lexical_root.len)
         return error.UntrustedModulePath;
 
-    const target_handle = try openNonReparseObject(allocator, lexical, false);
+    const target_handle = try openNonReparseObject(allocator, lexical, false, false);
     defer _ = win.CloseHandle(target_handle);
     const canonical_target = try finalPathForHandle(allocator, target_handle);
     errdefer allocator.free(canonical_target);
 
-    const root_handle = try openNonReparseObject(allocator, lexical_root, true);
+    const root_handle = try openNonReparseObject(allocator, lexical_root, true, false);
     defer _ = win.CloseHandle(root_handle);
     const canonical_root = try finalPathForHandle(allocator, root_handle);
     defer allocator.free(canonical_root);
@@ -233,7 +233,7 @@ pub fn verifyPythonExecutable(allocator: std.mem.Allocator, path: []const u8) ![
     }
     defer allocator.free(lexical);
 
-    const target_handle = try openNonReparseObject(allocator, lexical, false);
+    const target_handle = try openNonReparseObject(allocator, lexical, false, false);
     defer _ = win.CloseHandle(target_handle);
     const canonical = try finalPathForHandle(allocator, target_handle);
     errdefer allocator.free(canonical);
@@ -282,7 +282,11 @@ pub fn systemPowerShellPath(allocator: std.mem.Allocator) ![]u8 {
     }
     defer allocator.free(lexical);
 
-    const target_handle = try openNonReparseObject(allocator, lexical, false);
+    // Windows CBS/WinSxS services System32 binaries (including powershell.exe)
+    // as NTFS hard links into %SystemRoot%\WinSxS (nNumberOfLinks >= 2).
+    // Reparse points are still rejected, and handle-anchored owner/DACL checks
+    // plus ancestor directory ACL verification still enforce the full boundary.
+    const target_handle = try openNonReparseObject(allocator, lexical, false, true);
     defer _ = win.CloseHandle(target_handle);
     const canonical = try finalPathForHandle(allocator, target_handle);
     errdefer allocator.free(canonical);
@@ -301,7 +305,7 @@ fn isDiagnosticUnconfinedEnabled(allocator: std.mem.Allocator) bool {
     return std.mem.eql(u8, value, "1");
 }
 
-fn openNonReparseObject(allocator: std.mem.Allocator, path: []const u8, is_dir: bool) !win.HANDLE {
+fn openNonReparseObject(allocator: std.mem.Allocator, path: []const u8, is_dir: bool, allow_hard_links: bool) !win.HANDLE {
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
     defer allocator.free(wide);
     const flags: u32 = if (is_dir)
@@ -327,7 +331,7 @@ fn openNonReparseObject(allocator: std.mem.Allocator, path: []const u8, is_dir: 
         if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.UntrustedModulePath;
     } else {
         if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) != 0) return error.UntrustedModulePath;
-        if (info.nNumberOfLinks > 1) return error.UntrustedModulePath;
+        if (!allow_hard_links and info.nNumberOfLinks > 1) return error.UntrustedModulePath;
     }
     return handle;
 }
@@ -374,7 +378,7 @@ fn parentDirWindows(path: []const u8) ?[]const u8 {
 }
 
 fn verifyDirectoryObjectAcl(allocator: std.mem.Allocator, path: []const u8) !void {
-    const handle = openNonReparseObject(allocator, path, true) catch |err| switch (err) {
+    const handle = openNonReparseObject(allocator, path, true, false) catch |err| switch (err) {
         error.ModulePathOpenFailed => return error.ModuleAclCheckFailed,
         else => return err,
     };
@@ -832,4 +836,12 @@ test "verifyPythonExecutable enforces Windows ACLs on elevated tokens" {
     // User-writable directory under temp must be rejected when elevated.
     try runIcaclsForTest(alloc, &.{ "icacls.exe", py_dir, "/grant", "*S-1-5-32-545:(OI)(CI)M", "/Q" });
     try std.testing.expectError(error.UntrustedModuleAcl, verifyPythonExecutable(alloc, py_exe));
+}
+
+test "systemPowerShellPath resolves trusted Windows PowerShell binary" {
+    if (builtin.os.tag != .windows) return;
+    const alloc = std.testing.allocator;
+    const ps = try systemPowerShellPath(alloc);
+    defer alloc.free(ps);
+    try std.testing.expect(std.ascii.endsWithIgnoreCase(ps, "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
 }
