@@ -32,7 +32,7 @@ function Assert-WorkPath([string]$Path,[string]$Action) {
     $normalized=Get-NormalizedPath $Path
     if(-not $normalized.StartsWith($allowed,[StringComparison]::OrdinalIgnoreCase)){throw "Toolchain $Action escapes workspace work directory: $Path"}
 }
-function Assert-ManagedCleanupTargets([object[]]$TargetPairs) {
+function Assert-ManagedCleanupTarget([object[]]$TargetPairs) {
     $validated=@()
     foreach($pair in $TargetPairs) {
         $actual=Get-NormalizedPath $pair.Actual
@@ -44,10 +44,12 @@ function Assert-ManagedCleanupTargets([object[]]$TargetPairs) {
     }
     return $validated
 }
-function Remove-ManagedDirectories([object[]]$TargetPairs) {
-    $validated=@(Assert-ManagedCleanupTargets $TargetPairs)
+function Remove-ManagedDirectory {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([object[]]$TargetPairs)
+    $validated=@(Assert-ManagedCleanupTarget $TargetPairs)
     foreach($dir in $validated) {
-        if(Test-Path -LiteralPath $dir) {
+        if((Test-Path -LiteralPath $dir) -and $PSCmdlet.ShouldProcess($dir, 'Remove managed directory')) {
             Remove-Item -LiteralPath $dir -Recurse -Force
         }
     }
@@ -76,7 +78,7 @@ function Test-ToolCommand([string]$Executable,[string[]]$Arguments) {
         $ErrorActionPreference=$previousErrorAction
     }
 }
-function Download-Verified([string]$Url,[string]$File,[string]$Sha256) {
+function Save-VerifiedFile([string]$Url,[string]$File,[string]$Sha256) {
     Write-Output "Downloading: $Url"
     & curl.exe --fail --location --silent --show-error --retry 2 --connect-timeout 30 --max-time 300 --output $File $Url
     if ($LASTEXITCODE) { throw "Download failed: $Url" }
@@ -95,11 +97,11 @@ if(Test-ToolCommand $clang @('--version')) {
     if(Test-Path -LiteralPath $layout) {
         Write-Output "Cached LLVM-MinGW failed verification; removing partial directory: $layout"
     }
-    Remove-ManagedDirectories @(
+    Remove-ManagedDirectory @(
         @{ Name='LLVM layout'; Actual=$layout; Expected=$managedLlvmLayout },
         @{ Name='LLVM staging'; Actual=$managedLlvmStaging; Expected=$managedLlvmStaging }
     )
-    Download-Verified 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261006/llvm-mingw-20261006-ucrt-x86_64.zip' "$tools/llvm.zip" '317492c456aa27ee607a5919f1d2d38dcdc1112516a24d0bf4b00d078f52d17a'
+    Save-VerifiedFile 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261006/llvm-mingw-20261006-ucrt-x86_64.zip' "$tools/llvm.zip" '317492c456aa27ee607a5919f1d2d38dcdc1112516a24d0bf4b00d078f52d17a'
     Write-Output 'Extracting LLVM-MinGW with Windows tar'
     & tar.exe -xf "$tools/llvm.zip" -C $tools
     if ($LASTEXITCODE) { throw 'LLVM extraction failed' }
@@ -127,11 +129,11 @@ if(Test-ToolCommand $zig @('version')) {
     if(Test-Path -LiteralPath $layout) {
         Write-Output "Cached Zig failed verification; removing partial directory: $layout"
     }
-    Remove-ManagedDirectories @(
+    Remove-ManagedDirectory @(
         @{ Name='Zig layout'; Actual=$layout; Expected=$managedZigLayout },
         @{ Name='Zig staging'; Actual=$managedZigStaging; Expected=$managedZigStaging }
     )
-    Download-Verified 'https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip' "$tools/zig.zip" 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158'
+    Save-VerifiedFile 'https://ziglang.org/download/0.13.0/zig-windows-x86_64-0.13.0.zip' "$tools/zig.zip" 'd859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158'
     Write-Output 'Extracting Zig with Windows tar'
     & tar.exe -xf "$tools/zig.zip" -C $tools
     if ($LASTEXITCODE) { throw 'Zig extraction failed' }
@@ -165,12 +167,12 @@ if($rustCached) {
         @{ Name='RUSTUP_HOME'; Actual=$rustupHome; Expected=$managedRustupHome },
         @{ Name='CARGO_HOME/bin'; Actual=$cargoBin; Expected=$managedCargoBin }
     )
-    $null=Assert-ManagedCleanupTargets $rustCleanupTargets
+    $null=Assert-ManagedCleanupTarget $rustCleanupTargets
     if((Test-Path -LiteralPath $rustupHome) -or (Test-Path -LiteralPath $cargoBin)) {
         Write-Output "Cached Rust toolchain failed verification; removing partial directories: $rustupHome, $cargoBin"
-        Remove-ManagedDirectories $rustCleanupTargets
+        Remove-ManagedDirectory $rustCleanupTargets
     }
-    Download-Verified 'https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-gnu/rustup-init.exe' "$tools/rustup-init.exe" 'ccbfd951d8024856043b3a0c3903a59f39937bce8d3074768b0d3da55f21e817'
+    Save-VerifiedFile 'https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-gnu/rustup-init.exe' "$tools/rustup-init.exe" 'ccbfd951d8024856043b3a0c3903a59f39937bce8d3074768b0d3da55f21e817'
     $env:RUSTUP_INIT_SKIP_PATH_CHECK='yes'
     & "$tools/rustup-init.exe" -y --no-modify-path --profile minimal --default-host x86_64-pc-windows-gnullvm --default-toolchain 1.97.1
     if ($LASTEXITCODE) { throw 'Pinned Rust installation failed' }
@@ -207,7 +209,7 @@ function Invoke-GitProbe([string[]]$Arguments) {
         $ErrorActionPreference=$previousErrorAction
     }
 }
-function Find-GitLockFiles([string]$GitDir) {
+function Find-GitLockFile([string]$GitDir) {
     if(-not (Test-Path -LiteralPath $GitDir -PathType Container)) { return @() }
     return @(Get-ChildItem -LiteralPath $GitDir -Filter '*.lock' -File -Recurse -ErrorAction SilentlyContinue)
 }
@@ -293,9 +295,9 @@ function Get-GitLockState([IO.FileInfo]$LockFile,[string]$CheckoutPath,[int]$Sta
         Reason="lock file is $([int][Math]::Floor($ageSeconds))s old with no active handle or Git process"
     }
 }
-function Assert-NoActiveGitLocks([string]$NormalizedPath,[string]$PathLabel,[int]$StaleLockSeconds=900) {
+function Assert-NoActiveGitLock([string]$NormalizedPath,[string]$PathLabel,[int]$StaleLockSeconds=900) {
     $gitMarker=Join-Path $NormalizedPath '.git'
-    $lockFiles=@(Find-GitLockFiles $gitMarker)
+    $lockFiles=@(Find-GitLockFile $gitMarker)
     if($lockFiles.Count -eq 0) { return $false }
     foreach($lock in $lockFiles) {
         $lockState=Get-GitLockState $lock $NormalizedPath $StaleLockSeconds
@@ -338,7 +340,7 @@ function Restore-FreshManagedCheckout([string]$Url,[string]$NormalizedPath,[stri
         if ($LASTEXITCODE) { throw 'Dependency init failed' }
         Sync-PinnedRepository $Url $stagingPath $Revision
         if(Test-Path -LiteralPath $NormalizedPath) {
-            $null=Assert-NoActiveGitLocks $NormalizedPath $PathLabel $StaleLockSeconds
+            $null=Assert-NoActiveGitLock $NormalizedPath $PathLabel $StaleLockSeconds
             Remove-Item -LiteralPath $NormalizedPath -Recurse -Force
         }
         Move-Toolchain $stagingPath $NormalizedPath
@@ -348,14 +350,14 @@ function Restore-FreshManagedCheckout([string]$Url,[string]$NormalizedPath,[stri
         }
     }
 }
-function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision,[int]$StaleLockSeconds=900) {
+function Sync-PinnedCheckout([string]$Url,[string]$Path,[string]$Revision,[int]$StaleLockSeconds=900) {
     Assert-WorkPath $Path 'source checkout'
     $normalizedPath=Get-NormalizedPath $Path
     $needsFresh=$true
     if(Test-Path -LiteralPath $normalizedPath) {
         $gitMarker=Join-Path $normalizedPath '.git'
         if((Test-Path -LiteralPath $normalizedPath -PathType Container) -and (Test-Path -LiteralPath $gitMarker -PathType Container)) {
-            $hasAbandonedLock=Assert-NoActiveGitLocks $normalizedPath $Path $StaleLockSeconds
+            $hasAbandonedLock=Assert-NoActiveGitLock $normalizedPath $Path $StaleLockSeconds
             if($hasAbandonedLock) {
                 Write-Output "Source checkout has demonstrably abandoned Git lock(s); rebuilding managed checkout: $Path"
             } else {
@@ -392,14 +394,19 @@ function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision,[int]$Stal
     try {
         Sync-PinnedRepository $Url $normalizedPath $Revision
     } catch {
-        $null=Assert-NoActiveGitLocks $normalizedPath $Path $StaleLockSeconds
+        $null=Assert-NoActiveGitLock $normalizedPath $Path $StaleLockSeconds
         Write-Output "Source checkout update failed ($($_.Exception.Message)); attempting bounded recovery with a fresh checkout: $Path"
         Restore-FreshManagedCheckout $Url $normalizedPath $Path $Revision $StaleLockSeconds
     }
 }
-function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Revision,[string]$PatchPath) {
+function Reset-RoarProduct {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$SourceRepo,[string]$ProductPath,[string]$Revision,[string]$PatchPath)
     Assert-WorkPath $ProductPath 'ROAR product reset'
     $normalizedProduct=Get-NormalizedPath $ProductPath
+    if(-not $PSCmdlet.ShouldProcess($normalizedProduct, 'Reset ROAR product checkout')) {
+        return
+    }
     if(Test-Path -LiteralPath $normalizedProduct) {
         Remove-Item -LiteralPath $normalizedProduct -Recurse -Force
     }
@@ -411,8 +418,8 @@ function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Rev
     if ($LASTEXITCODE) { throw 'ROAR product patch failed' }
 }
 if($Stage -in @('All','Sources')) {
-Checkout-Pinned 'https://github.com/TsudaKageyu/minhook.git' 'work/minhook' 'c3fcafdc10146beb5919319d0683e44e3c30d537'
-Checkout-Pinned 'https://github.com/AOMediaCodec/roar.git' 'work/roar' 'b3051102efaab6a7c44399c9bc9f986a0f822a22'
+Sync-PinnedCheckout 'https://github.com/TsudaKageyu/minhook.git' 'work/minhook' 'c3fcafdc10146beb5919319d0683e44e3c30d537'
+Sync-PinnedCheckout 'https://github.com/AOMediaCodec/roar.git' 'work/roar' 'b3051102efaab6a7c44399c9bc9f986a0f822a22'
 Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' 'b3051102efaab6a7c44399c9bc9f986a0f822a22' "$root/modules/croksor/patches/roar-1.1-validated.patch"
 $cargo=Get-NormalizedPath (Join-Path $cargoHome 'bin/cargo.exe')
 foreach ($manifest in @('modules/native-receiver/Cargo.toml','modules/croksor/Cargo.toml','modules/lsac-adapter/Cargo.toml','modules/binaural-renderer/Cargo.toml','modules/media-foundation/decoder/Cargo.toml')) {

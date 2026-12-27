@@ -11,7 +11,7 @@ function Assert-PathEqual([string]$Actual, [string]$Expected, [string]$Message) 
     }
 }
 
-function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
+function Assert-Failure([scriptblock]$Action, [string[]]$ExpectedSubstrings, [string]$Message) {
     $caught = $null
     try {
         & $Action | Out-Null
@@ -28,10 +28,14 @@ function Assert-Throws([scriptblock]$Action, [string[]]$ExpectedSubstrings, [str
     }
 }
 
-function New-FakeBin([string]$Directory, [string[]]$Files) {
-    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
-    foreach ($name in $Files) {
-        Set-Content -LiteralPath (Join-Path $Directory $name) -Value '' -NoNewline
+function New-FakeBin {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$Directory, [string[]]$Files)
+    if ($PSCmdlet.ShouldProcess($Directory, 'Create fake bin directory')) {
+        New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+        foreach ($name in $Files) {
+            Set-Content -LiteralPath (Join-Path $Directory $name) -Value '' -NoNewline
+        }
     }
 }
 
@@ -48,7 +52,7 @@ try {
 
     # 1. Missing toolchain throws with required tool(s) and checked paths
     $env:NSP_LLVM_BIN = $null
-    Assert-Throws { & $resolver -Root $tempRoot -Tool 'clang.exe','clang++.exe' } @('clang.exe', 'clang++.exe', 'Checked:') 'Missing toolchain should throw'
+    Assert-Failure { & $resolver -Root $tempRoot -Tool 'clang.exe','clang++.exe' } @('clang.exe', 'clang++.exe', 'Checked:') 'Missing toolchain should throw'
 
     # 2. Legacy fallback works when canonical is absent
     New-FakeBin $legacy @('clang.exe', 'clang++.exe', 'llvm-windres.exe', 'libunwind.dll')
@@ -109,7 +113,7 @@ try {
         throw "Incomplete explicit -LlvmBin error should not report present 'clang.exe' as missing, got: $caughtPartial"
     }
 
-    Assert-Throws { & $resolver -Root $tempRoot -LlvmBin 'missing-dir' -Tool 'clang.exe','clang++.exe' } @('clang.exe', 'clang++.exe') 'Missing explicit -LlvmBin directory should list all missing tools'
+    Assert-Failure { & $resolver -Root $tempRoot -LlvmBin 'missing-dir' -Tool 'clang.exe','clang++.exe' } @('clang.exe', 'clang++.exe') 'Missing explicit -LlvmBin directory should list all missing tools'
 
     # 7. Explicit rooted and relative -LlvmBin take precedence when complete; empty -LlvmBin falls through
     New-FakeBin $explicitComplete @('clang.exe', 'clang++.exe', 'libunwind.dll')

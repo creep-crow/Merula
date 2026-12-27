@@ -23,7 +23,7 @@ function Resolve-CandidatePath([string]$Candidate) {
     return Join-Path $resolvedRoot $Candidate
 }
 
-function Get-MissingTools([string]$Directory, [string[]]$Tools) {
+function Get-MissingTool([string]$Directory, [string[]]$Tools) {
     foreach ($name in $Tools) {
         $toolPath = Join-Path $Directory $name
         if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
@@ -34,7 +34,7 @@ function Get-MissingTools([string]$Directory, [string[]]$Tools) {
 
 if (-not [string]::IsNullOrWhiteSpace($LlvmBin)) {
     $explicitDir = Resolve-CandidatePath $LlvmBin
-    $missing = @(Get-MissingTools $explicitDir $requiredTools)
+    $missing = @(Get-MissingTool $explicitDir $requiredTools)
     if ($missing.Count -eq 0) {
         return (Resolve-Path -LiteralPath $explicitDir).Path
     }
@@ -50,7 +50,7 @@ $candidates += Join-Path $resolvedRoot 'work/rust-bootstrap/llvm-fast/llvm-mingw
 $candidates += Join-Path $resolvedRoot 'work/lsac-toolchain/llvm-mingw-20261006-ucrt-x86_64/bin'
 
 foreach ($candidate in $candidates) {
-    $missing = @(Get-MissingTools $candidate $requiredTools)
+    $missing = @(Get-MissingTool $candidate $requiredTools)
     if ($missing.Count -eq 0) {
         return (Resolve-Path -LiteralPath $candidate).Path
     }

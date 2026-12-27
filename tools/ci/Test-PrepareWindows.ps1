@@ -23,7 +23,7 @@ function Assert-NormalizedFileContent([string]$Path, [string]$Expected, [string]
     }
 }
 
-function Assert-PrepareRustThrows(
+function Assert-PrepareRustFailure(
     [string]$WorkspaceRoot,
     [string]$RustupHome,
     [string]$CargoHome,
@@ -51,12 +51,16 @@ function Assert-PrepareRustThrows(
     }
 }
 
-function New-SentinelFile([string]$Path, [string]$Content) {
-    $parent = Split-Path -Parent $Path
-    if (-not [string]::IsNullOrWhiteSpace($parent)) {
-        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+function New-SentinelFile {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$Path, [string]$Content)
+    if ($PSCmdlet.ShouldProcess($Path, 'Write sentinel file')) {
+        $parent = Split-Path -Parent $Path
+        if (-not [string]::IsNullOrWhiteSpace($parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        Set-Content -LiteralPath $Path -Value $Content -NoNewline
     }
-    Set-Content -LiteralPath $Path -Value $Content -NoNewline
 }
 
 $savedRustupHome = $env:RUSTUP_HOME
@@ -110,43 +114,43 @@ try {
     }
 
     # 1. Workspace root itself (with and without trailing separator)
-    Assert-PrepareRustThrows $tempRoot $tempRoot $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Workspace root RUSTUP_HOME must be rejected'
+    Assert-PrepareRustFailure $tempRoot $tempRoot $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Workspace root RUSTUP_HOME must be rejected'
     Assert-AllSentinelsIntact 'After workspace root RUSTUP_HOME rejection'
 
-    Assert-PrepareRustThrows $tempRoot ($tempRoot + '\') $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Workspace root with trailing separator must be rejected'
+    Assert-PrepareRustFailure $tempRoot ($tempRoot + '\') $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Workspace root with trailing separator must be rejected'
     Assert-AllSentinelsIntact 'After workspace root trailing-separator rejection'
 
     # 2. Workspace work\ directory itself (with and without trailing separator)
-    Assert-PrepareRustThrows $tempRoot $workRoot $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'work root RUSTUP_HOME must be rejected'
+    Assert-PrepareRustFailure $tempRoot $workRoot $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'work root RUSTUP_HOME must be rejected'
     Assert-AllSentinelsIntact 'After work root RUSTUP_HOME rejection'
 
-    Assert-PrepareRustThrows $tempRoot ($workRoot + '\') $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'work\ with trailing separator must be rejected'
+    Assert-PrepareRustFailure $tempRoot ($workRoot + '\') $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'work\ with trailing separator must be rejected'
     Assert-AllSentinelsIntact 'After work\ trailing-separator rejection'
 
     # 3. Sibling source directory under work/ (absolute and relative)
-    Assert-PrepareRustThrows $tempRoot $roarDir $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Sibling source directory work\roar must be rejected'
+    Assert-PrepareRustFailure $tempRoot $roarDir $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Sibling source directory work\roar must be rejected'
     Assert-AllSentinelsIntact 'After absolute work\roar rejection'
 
-    Assert-PrepareRustThrows $tempRoot 'work/roar' $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Relative sibling source directory work/roar must be rejected'
+    Assert-PrepareRustFailure $tempRoot 'work/roar' $managedCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Relative sibling source directory work/roar must be rejected'
     Assert-AllSentinelsIntact 'After relative work/roar rejection'
 
     # 4. Atomic pre-validation: managed RUSTUP_HOME paired with unmanaged CARGO_HOME must not delete managed RUSTUP_HOME
-    Assert-PrepareRustThrows $tempRoot $managedRustupDir $roarDir @('Refusing to clean unmanaged CARGO_HOME/bin', 'work\rust\cargo\bin') 'Unmanaged CARGO_HOME must abort before deleting managed RUSTUP_HOME'
+    Assert-PrepareRustFailure $tempRoot $managedRustupDir $roarDir @('Refusing to clean unmanaged CARGO_HOME/bin', 'work\rust\cargo\bin') 'Unmanaged CARGO_HOME must abort before deleting managed RUSTUP_HOME'
     Assert-AllSentinelsIntact 'After managed RUSTUP_HOME + unmanaged CARGO_HOME rejection'
 
     # 5. Swapped managed directories must be rejected without deleting either directory
-    Assert-PrepareRustThrows $tempRoot $managedCargoBinDir $managedRustupDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Swapped managed directories must be rejected'
+    Assert-PrepareRustFailure $tempRoot $managedCargoBinDir $managedRustupDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Swapped managed directories must be rejected'
     Assert-AllSentinelsIntact 'After swapped managed directories rejection'
 
     # 6. Custom external paths with failing cargo.exe stub must remain untouched
-    Assert-PrepareRustThrows $tempRoot $customRustupDir $customCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Custom external RUSTUP_HOME/CARGO_HOME must be rejected'
+    Assert-PrepareRustFailure $tempRoot $customRustupDir $customCargoDir @('Refusing to clean unmanaged RUSTUP_HOME', 'work\rust\rustup') 'Custom external RUSTUP_HOME/CARGO_HOME must be rejected'
     Assert-AllSentinelsIntact 'After custom external paths rejection'
 
     # 7. Managed RUSTUP_HOME paired with custom external CARGO_HOME (with failing cargo.exe stub) must preserve both
-    Assert-PrepareRustThrows $tempRoot $managedRustupDir $customCargoDir @('Refusing to clean unmanaged CARGO_HOME/bin', 'work\rust\cargo\bin') 'Custom external CARGO_HOME must abort before deleting managed RUSTUP_HOME'
+    Assert-PrepareRustFailure $tempRoot $managedRustupDir $customCargoDir @('Refusing to clean unmanaged CARGO_HOME/bin', 'work\rust\cargo\bin') 'Custom external CARGO_HOME must abort before deleting managed RUSTUP_HOME'
     Assert-AllSentinelsIntact 'After managed RUSTUP_HOME + custom external CARGO_HOME rejection'
 
-    # 8. Offline Sources helpers: Checkout-Pinned idempotency, remote set-url, dirty reset, partial recovery, and Reset-RoarProduct
+    # 8. Offline Sources helpers: Sync-PinnedCheckout idempotency, remote set-url, dirty reset, partial recovery, and Reset-RoarProduct
     $tokens = $null
     $parseErrors = $null
     $prepareAst = [System.Management.Automation.Language.Parser]::ParseFile($prepareScript, [ref]$tokens, [ref]$parseErrors)
@@ -158,14 +162,14 @@ try {
         'Assert-WorkPath',
         'Move-Toolchain',
         'Invoke-GitProbe',
-        'Find-GitLockFiles',
+        'Find-GitLockFile',
         'Test-FileLocked',
         'Test-ActiveGitProcess',
         'Get-GitLockState',
-        'Assert-NoActiveGitLocks',
+        'Assert-NoActiveGitLock',
         'Sync-PinnedRepository',
         'Restore-FreshManagedCheckout',
-        'Checkout-Pinned',
+        'Sync-PinnedCheckout',
         'Reset-RoarProduct'
     )
     $helperDefs = @{}
@@ -235,43 +239,43 @@ try {
     & {
         $root = (Resolve-Path -LiteralPath $sourcesRoot).Path
         foreach ($name in $helperNames) {
-            Invoke-Expression $helperDefs[$name]
+            . ([scriptblock]::Create($helperDefs[$name]))
         }
         Push-Location -LiteralPath $root
         try {
             $minhookDir = Join-Path $root 'work/minhook'
             $minhookFile = Join-Path $minhookDir 'hello.txt'
 
-            # 8a. Fresh Checkout-Pinned
-            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            # 8a. Fresh Sync-PinnedCheckout
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read minhook HEAD').Trim() -ne $rev1) {
-                throw 'Fresh Checkout-Pinned did not check out rev1'
+                throw 'Fresh Sync-PinnedCheckout did not check out rev1'
             }
-            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Fresh Checkout-Pinned content mismatch'
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Fresh Sync-PinnedCheckout content mismatch'
 
-            # 8b. Repeat Checkout-Pinned on clean matching checkout
-            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            # 8b. Repeat Sync-PinnedCheckout on clean matching checkout
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read minhook HEAD on repeat').Trim() -ne $rev1) {
-                throw 'Repeat Checkout-Pinned changed HEAD unexpectedly'
+                throw 'Repeat Sync-PinnedCheckout changed HEAD unexpectedly'
             }
-            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Repeat Checkout-Pinned content mismatch'
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Repeat Sync-PinnedCheckout content mismatch'
 
             # 8c. Dirty working tree recovery
             Set-Content -LiteralPath $minhookFile -Value 'dirty-edit' -NoNewline -Encoding Ascii
             $untrackedFile = Join-Path $minhookDir 'untracked.txt'
             New-SentinelFile $untrackedFile 'stale'
-            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
-            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Dirty Checkout-Pinned did not restore tracked file'
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'Dirty Sync-PinnedCheckout did not restore tracked file'
             if (Test-Path -LiteralPath $untrackedFile) {
-                throw 'Dirty Checkout-Pinned did not clean untracked file'
+                throw 'Dirty Sync-PinnedCheckout did not clean untracked file'
             }
 
             # 8d. Existing origin remote URL update via git remote set-url and revision update
-            Checkout-Pinned $upstreamMirrorUri 'work/minhook' $rev2 | Out-Null
+            Sync-PinnedCheckout $upstreamMirrorUri 'work/minhook' $rev2 | Out-Null
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', 'HEAD') 'Failed to read updated HEAD').Trim() -ne $rev2) {
-                throw 'Checkout-Pinned did not update to rev2'
+                throw 'Sync-PinnedCheckout did not update to rev2'
             }
-            Assert-NormalizedFileContent $minhookFile "roar-v2`n" 'Updated Checkout-Pinned content mismatch'
+            Assert-NormalizedFileContent $minhookFile "roar-v2`n" 'Updated Sync-PinnedCheckout content mismatch'
             $actualOrigin = (Invoke-GitChecked @('-C', $minhookDir, 'remote', 'get-url', 'origin') 'Failed to read origin URL').Trim()
             if ($actualOrigin -ne $upstreamMirrorUri) {
                 throw "Expected origin remote '$upstreamMirrorUri', got '$actualOrigin'"
@@ -281,12 +285,12 @@ try {
             $roarCheckoutDir = Join-Path $root 'work/roar'
             $partialMarker = Join-Path $roarCheckoutDir 'partial.txt'
             New-SentinelFile $partialMarker 'partial-leftover'
-            Checkout-Pinned $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
             if (Test-Path -LiteralPath $partialMarker) {
-                throw 'Checkout-Pinned did not remove partial non-git directory'
+                throw 'Sync-PinnedCheckout did not remove partial non-git directory'
             }
             if ((Invoke-GitChecked @('-C', $roarCheckoutDir, 'rev-parse', 'HEAD') 'Failed to read recovered roar HEAD').Trim() -ne $rev1) {
-                throw 'Recovered Checkout-Pinned did not check out rev1'
+                throw 'Recovered Sync-PinnedCheckout did not check out rev1'
             }
 
             # 8f. Recovery from partial git directory (initialized with stale origin remote, no HEAD)
@@ -294,9 +298,9 @@ try {
             New-Item -ItemType Directory -Path $roarCheckoutDir -Force | Out-Null
             $null = Invoke-GitChecked @('-C', $roarCheckoutDir, 'init', '-q') 'Failed to init partial git dir'
             $null = Invoke-GitChecked @('-C', $roarCheckoutDir, 'remote', 'add', 'origin', 'https://invalid.invalid/stale.git') 'Failed to add stale remote'
-            Checkout-Pinned $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
             if ((Invoke-GitChecked @('-C', $roarCheckoutDir, 'rev-parse', 'HEAD') 'Failed to read partial-git recovered HEAD').Trim() -ne $rev1) {
-                throw 'Partial-git Checkout-Pinned did not check out rev1'
+                throw 'Partial-git Sync-PinnedCheckout did not check out rev1'
             }
             $recoveredOrigin = (Invoke-GitChecked @('-C', $roarCheckoutDir, 'remote', 'get-url', 'origin') 'Failed to read recovered origin URL').Trim()
             if ($recoveredOrigin -ne $upstreamPrimaryUri) {
@@ -309,7 +313,7 @@ try {
                 throw "Expected .git/index to exist before truncation test: $minhookIndex"
             }
             [IO.File]::WriteAllBytes($minhookIndex, [byte[]]@(0x44, 0x49, 0x52, 0x43))
-            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after truncated index recovery').Trim() -ne $rev1) {
                 throw 'Truncated index recovery did not check out rev1'
             }
@@ -327,7 +331,7 @@ try {
             $headObjItem = Get-Item -LiteralPath $headObjPath
             $headObjItem.Attributes = $headObjItem.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
             [IO.File]::WriteAllText($headObjPath, 'corrupt-loose-head-object')
-            Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev2 | Out-Null
+            Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev2 | Out-Null
             if ((Invoke-GitChecked @('-C', $minhookDir, 'rev-parse', '--verify', 'HEAD^{commit}') 'Failed to read HEAD after corrupt loose object recovery').Trim() -ne $rev2) {
                 throw 'Corrupt loose HEAD object recovery did not check out rev2'
             }
@@ -343,7 +347,7 @@ try {
             foreach ($targetRev in @($rev1, $rev2)) {
                 $activeLockErr = $null
                 try {
-                    Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $targetRev | Out-Null
+                    Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $targetRev | Out-Null
                 } catch {
                     $activeLockErr = $_.Exception.Message
                 }
@@ -363,7 +367,7 @@ try {
             try {
                 $heldLockErr = $null
                 try {
-                    Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+                    Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
                 } catch {
                     $heldLockErr = $_.Exception.Message
                 }
@@ -387,7 +391,7 @@ try {
                 }
                 $activeProcErr = $null
                 try {
-                    Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+                    Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
                 } catch {
                     $activeProcErr = $_.Exception.Message
                 }
@@ -412,7 +416,7 @@ try {
                     $checkedPaths.Add((Get-NormalizedPath $CheckoutPath))
                     return $false
                 }
-                Checkout-Pinned $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
+                Sync-PinnedCheckout $upstreamPrimaryUri 'work/minhook' $rev1 | Out-Null
                 if (($checkedPaths.Count -lt 1) -or ($checkedPaths -notcontains $expectedCheckoutPath)) {
                     throw "Expected abandoned-lock recovery to consult Test-ActiveGitProcess for '$expectedCheckoutPath', got: $($checkedPaths -join ', ')"
                 }
@@ -429,16 +433,16 @@ try {
                 throw "Unexpected leftover staging directories under work/: $($leftoverStaging.FullName -join ', ')"
             }
 
-            # 8m. Assert-WorkPath boundary enforcement in Checkout-Pinned
+            # 8m. Assert-WorkPath boundary enforcement in Sync-PinnedCheckout
             foreach ($badPath in @('../escape-checkout', 'work')) {
                 $escapedErr = $null
                 try {
-                    Checkout-Pinned $upstreamPrimaryUri $badPath $rev1 | Out-Null
+                    Sync-PinnedCheckout $upstreamPrimaryUri $badPath $rev1 | Out-Null
                 } catch {
                     $escapedErr = $_.Exception.Message
                 }
                 if (($null -eq $escapedErr) -or ($escapedErr -notlike '*escapes workspace work directory*')) {
-                    throw "Checkout-Pinned must reject path '$badPath', got: $escapedErr"
+                    throw "Sync-PinnedCheckout must reject path '$badPath', got: $escapedErr"
                 }
             }
 

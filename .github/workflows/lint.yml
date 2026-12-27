@@ -60,6 +60,25 @@ jobs:
           version: '1.7.12'
           files: '.github/workflows/*.yml'
           fail-on-error: true
+      - name: Cache pinned PSScriptAnalyzer module
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.local/share/powershell/Modules/PSScriptAnalyzer
+          key: psscriptanalyzer-${{ runner.os }}-1.25.0-${{ hashFiles('.github/workflows/lint.yml', 'tools/ci/PSScriptAnalyzerSettings.psd1') }}
+          restore-keys: |
+            psscriptanalyzer-${{ runner.os }}-1.25.0-
+      - name: Install pinned PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $moduleRoot = Join-Path $HOME '.local/share/powershell/Modules'
+          $version = [Version]'1.25.0'
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer | Where-Object { $_.Version -eq $version })) {
+            New-Item -ItemType Directory -Force -Path $moduleRoot | Out-Null
+            Save-Module -Name PSScriptAnalyzer -RequiredVersion $version.ToString() -Repository PSGallery -Path $moduleRoot -Force
+          }
+      - name: Lint first-party PowerShell scripts
+        run: pwsh -NoProfile -File tools/ci/Lint-PowerShell.ps1
       - name: Run pre-commit hygiene and manifest checks
         run: pre-commit run --all-files
 

@@ -22,7 +22,9 @@ if($env:GITHUB_ACTIONS -ne 'true'){throw 'Run web contracts from a non-elevated 
 # non-elevated boundary instead of weakening WebHostRequiresUserToken.
 $name='nspweb'+[Guid]::NewGuid().ToString('N').Substring(0,8)
 $password=[Guid]::NewGuid().ToString('N')+'aA1!'
-$secret=ConvertTo-SecureString $password -AsPlainText -Force
+$secret=[System.Security.SecureString]::new()
+foreach($ch in $password.ToCharArray()){$secret.AppendChar($ch)}
+$secret.MakeReadOnly()
 $credential=[Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$name",$secret)
 $account=$null
 try {

@@ -18,11 +18,15 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   (`python -m unittest discover -s tools/ci -p 'test_*.py' -v`), Croksor ABI
   export tests
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
-  validates `.github/workflows/*.yml` with `actionlint`, and runs
+  validates `.github/workflows/*.yml` with `actionlint`, installs cached pinned
+  `PSScriptAnalyzer` `1.25.0` and runs
+  `pwsh -NoProfile -File tools/ci/Lint-PowerShell.ps1` (enforcing
+  `Parser::ParseFile` and `tools/ci/PSScriptAnalyzerSettings.psd1` at Error and
+  Warning severities on all first-party `.ps1` scripts), and runs
   `pre-commit run --all-files` (enforcing file hygiene, `ruff check`,
   `ruff format --check`, `tools/Check-MarkdownEncoding.py`, `js-syntax-check`
-  via `node --check` on first-party `.js`/`.mjs` files, and
-  `tools/ci/Verify-Candidate.py`).
+  via `node --check` on first-party `.js`/`.mjs` files, `powershell-lint` via
+  `tools/ci/Lint-PowerShell.ps1`, and `tools/ci/Verify-Candidate.py`).
 - `cross-platform-tests`: runs the five zero-dependency cross-platform suites
   (`python -m unittest discover` for `modules/croksor`, `tools/edid-probe`, and
   `modules/visualization-contract`; `NPM_CONFIG_UPDATE_NOTIFIER=false npm run
@@ -43,8 +47,9 @@ registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
 `cargo fmt --check`, `cargo clippy --tests --no-deps --locked --offline -- -D warnings`
 on the first-party Cargo manifests (with `--features aoip-output` on
 `modules/croksor/Cargo.toml`), `zig fmt --check` on `modules/zig-scheduler` and
-`tools/asio-output/Test-HostAbi.zig`, and PowerShell syntax checks on
-first-party `.ps1` scripts. Builds then use their prepared offline cache. Local
+`tools/asio-output/Test-HostAbi.zig`, and Windows PowerShell 5.1 syntax checks
+on first-party `.ps1` scripts via `tools/ci/Lint-PowerShell.ps1 -SyntaxOnly`.
+Builds then use their prepared offline cache. Local
 equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
 
 The Windows build and release jobs use `jsonschema==4.26.0` for the same

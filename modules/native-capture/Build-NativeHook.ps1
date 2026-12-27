@@ -1,12 +1,13 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-param([switch]$TestFixtures,[switch]$Managed=$true,[ValidateSet('Auto','Legacy','Lnl20261102')][string]$AudiodgProfile='Auto')
+param([switch]$TestFixtures,[switch]$Managed,[ValidateSet('Auto','Legacy','Lnl20261102')][string]$AudiodgProfile='Auto')
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $clang=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe') 'clang.exe'
 $mh=Join-Path $root 'work/minhook'
 $out=Join-Path $root 'build/native-hook'
 $hookName='nsp_native_hook.dll'
-if($Managed){$out=Join-Path $root 'build/native-hook-managed-v2';$hookName='nsp_managed_hook_v2.dll'}
+$useManaged=if($PSBoundParameters.ContainsKey('Managed')){[bool]$Managed}else{$true}
+if($useManaged){$out=Join-Path $root 'build/native-hook-managed-v2';$hookName='nsp_managed_hook_v2.dll'}
 if((git -C $mh rev-parse HEAD) -ne 'c3fcafdc10146beb5919319d0683e44e3c30d537'){throw 'MinHook revision mismatch'}
 if($AudiodgProfile -eq 'Auto'){
  $hash=(Get-FileHash -LiteralPath "$env:windir/System32/audiodg.exe" -Algorithm SHA256).Hash

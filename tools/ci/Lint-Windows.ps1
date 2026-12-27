@@ -71,41 +71,7 @@ Write-Output 'Checking Zig formatting: modules/zig-scheduler, tools/asio-output/
 if ($LASTEXITCODE) { throw 'Zig format check failed: modules/zig-scheduler, tools/asio-output/Test-HostAbi.zig' }
 
 Write-Output 'Checking PowerShell syntax on first-party scripts'
-$excludedPrefixes = @(
-    'modules/inferno-windows/',
-    'modules/media-foundation/decoder/vendor/',
-    'modules/audio-backends/third_party/',
-    'modules/freesurround/vendor/'
-)
-$psFiles = & git ls-files '*.ps1'
-if ($LASTEXITCODE) { throw 'Failed to list tracked PowerShell scripts' }
-
-$syntaxFailures = @()
-foreach ($relPath in $psFiles) {
-    if (-not $relPath) { continue }
-    $normalized = $relPath.Replace('\', '/')
-    $skip = $false
-    foreach ($prefix in $excludedPrefixes) {
-        if ($normalized.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-            $skip = $true
-            break
-        }
-    }
-    if ($skip) { continue }
-    $fullPath = Join-Path $root $relPath
-    $tokens = $null
-    $parseErrors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile($fullPath, [ref]$tokens, [ref]$parseErrors)
-    if ($parseErrors -and $parseErrors.Count -gt 0) {
-        foreach ($err in $parseErrors) {
-            $syntaxFailures += "${relPath}:$($err.Extent.StartLineNumber): $($err.Message)"
-        }
-    }
-}
-
-if ($syntaxFailures.Count -gt 0) {
-    $syntaxFailures | ForEach-Object { Write-Error $_ }
-    throw "PowerShell syntax check failed ($($syntaxFailures.Count) error(s))"
-}
+& (Join-Path $PSScriptRoot 'Lint-PowerShell.ps1') -SyntaxOnly
+if ($LASTEXITCODE) { throw 'PowerShell syntax check failed' }
 
 Write-Output 'Native Rust, Zig, and PowerShell lint checks passed.'

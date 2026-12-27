@@ -1,4 +1,4 @@
-﻿# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 param(
  [Parameter(Mandatory=$true)][string]$Configuration,
  [ValidateSet('Zig')][string]$Scheduler='Zig',
@@ -44,7 +44,7 @@ foreach($key in $values.Keys){
  if($value -match '[\r\n"]'){throw 'Invalid scheduler configuration value'}
  $pattern='(?mi)^'+[regex]::Escape($key)+'=[^\r\n]*(?:\r?\n|$)'
  $line=$key+'='+$value+"`r`n"
- if([regex]::IsMatch($body,$pattern)){$body=[regex]::Replace($body,$pattern,[Text.RegularExpressions.MatchEvaluator]{param($m)$line})}
+ if([regex]::IsMatch($body,$pattern)){$body=[regex]::Replace($body,$pattern,[Text.RegularExpressions.MatchEvaluator]{param($m)$null=$m;$line})}
  else{$body=$body.TrimEnd("`r","`n")+"`r`n"+$line}
 }
 $replacement="[NSP]`r`n"+$body

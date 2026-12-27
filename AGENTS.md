@@ -27,10 +27,18 @@ pre-commit install
 ```
 
 Run all default hooks (hygiene, Ruff lint/format, Markdown encoding, JavaScript
-syntax via `js-syntax-check`, and source manifest verification):
+syntax via `js-syntax-check`, PowerShell syntax + `PSScriptAnalyzer` via
+`powershell-lint`, and source manifest verification):
 
 ```bash
 pre-commit run --all-files
+```
+
+The `powershell-lint` hook requires PowerShell (`pwsh`) with pinned
+`PSScriptAnalyzer` `1.25.0`:
+
+```bash
+pwsh -NoProfile -Command "Save-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Repository PSGallery -Path (Join-Path \$HOME '.local/share/powershell/Modules') -Force"
 ```
 
 When Rust and Zig 0.13.0 are on `PATH`, you can also run the manual native
@@ -46,12 +54,14 @@ Every push and pull request to `main` or `alphadev`—as well as every `v*` tag
 push and manual dispatch of `.github/workflows/windows-release.yml` via
 `workflow_call`—runs these strict check-only commands on `ubuntu-latest`
 (`pre-commit run --all-files` executes Ruff lint/format, Markdown encoding,
-`js-syntax-check` via `node --check`, and `Verify-Candidate.py` last):
+`js-syntax-check` via `node --check`, `powershell-lint` via
+`tools/ci/Lint-PowerShell.ps1`, and `Verify-Candidate.py` last):
 
 ```bash
 python -m unittest discover -s tools/ci -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v
 actionlint .github/workflows/*.yml
+pwsh -NoProfile -File tools/ci/Lint-PowerShell.ps1
 pre-commit run --all-files
 ```
 
@@ -114,9 +124,13 @@ This script executes:
    & $env:NSP_ZIG fmt --check modules/zig-scheduler tools/asio-output/Test-HostAbi.zig
    ```
 4. **PowerShell syntax check**:
-   Parses every first-party tracked `.ps1` file with
-   `[System.Management.Automation.Language.Parser]::ParseFile` and fails on any
-   syntax error.
+   Delegates to `tools/ci/Lint-PowerShell.ps1 -SyntaxOnly` under Windows
+   PowerShell 5.1, parsing every first-party tracked `.ps1` file with
+   `[System.Management.Automation.Language.Parser]::ParseFile` and failing on
+   any syntax error. (Full pinned `PSScriptAnalyzer` `1.25.0` Error/Warning
+   analysis runs in `.github/workflows/lint.yml` and local `pre-commit` via
+   `pwsh -NoProfile -File tools/ci/Lint-PowerShell.ps1` with
+   `tools/ci/PSScriptAnalyzerSettings.psd1`.)
 
 ## Build and Isolated Contract Tests
 

@@ -44,6 +44,12 @@ repos:
           sys.exit(rc)"
         language: system
         files: \.(js|mjs)$
+      - id: powershell-lint
+        name: Lint first-party PowerShell scripts
+        entry: pwsh -NoProfile -File tools/ci/Lint-PowerShell.ps1
+        language: system
+        files: \.ps1$
+        pass_filenames: false
       - id: verify-candidate
         name: Verify core source manifest and public boundary
         entry: python tools/ci/Verify-Candidate.py

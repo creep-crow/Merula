@@ -147,7 +147,7 @@ try {
     foreach ($forbiddenParent in @($fakeRepo, $fakeBuild)) {
         $caughtForbidden = $null
         try {
-            & $stageHelper -RepoRoot $fakeRepo -StageParent $forbiddenParent -Action { param($stageRoot) } | Out-Null
+            & $stageHelper -RepoRoot $fakeRepo -StageParent $forbiddenParent -Action { param($stageRoot) throw "Unexpected stage execution: $stageRoot" } | Out-Null
         } catch {
             $caughtForbidden = $_.Exception.Message
         }

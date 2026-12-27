@@ -12,8 +12,10 @@ New-Item -ItemType Directory -Force build/ci-logs | Out-Null
 New-Item -ItemType Directory -Force build/zig-scheduler | Out-Null
 New-Item -ItemType Directory -Force build/ci-test | Out-Null
 
+$selectedSuites = $Suite
+
 function Test-ShouldRun([string]$Name) {
- return ($Suite -contains 'All') -or ($Suite -contains $Name)
+ return ($selectedSuites -contains 'All') -or ($selectedSuites -contains $Name)
 }
 
 Start-Transcript build/ci-logs/contracts.txt

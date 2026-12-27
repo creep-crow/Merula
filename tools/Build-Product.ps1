@@ -29,7 +29,7 @@ $frontend=Join-Path $root 'build/nsp-product/web'
 New-Item -ItemType Directory -Force $frontend | Out-Null
 Copy-Item -Path "$root/modules/visualization-frontend/*" -Destination $frontend -Recurse -Force
 $readobj=Join-Path (& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'llvm-readobj.exe') 'llvm-readobj.exe'
-function Assert-DllExports([string]$RelativePath,[string[]]$Names) {
+function Assert-DllExport([string]$RelativePath,[string[]]$Names) {
  $dll=Join-Path $root $RelativePath
  $exports=& $readobj --coff-exports $dll
  if($LASTEXITCODE){throw "Cannot verify DLL exports: $dll"}
@@ -37,12 +37,12 @@ function Assert-DllExports([string]$RelativePath,[string[]]$Names) {
   if(-not ($exports -match ('^\s*Name:\s*'+[regex]::Escape($name)+'\s*$'))){throw "Missing DLL export ${name}: $dll"}
  }
 }
-Assert-DllExports 'build/nsp-product/receiver/release/nsp_native_receiver.dll' @('nsp_receiver_start_priority_leased','nsp_receiver_route_snapshot','nsp_receiver_route_status')
+Assert-DllExport 'build/nsp-product/receiver/release/nsp_native_receiver.dll' @('nsp_receiver_start_priority_leased','nsp_receiver_route_snapshot','nsp_receiver_route_status')
 & $Python (Join-Path $root 'modules/croksor/Check-AbiExports.py') --dll (Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll') --readobj $readobj --features aoip-output
 if($LASTEXITCODE){throw 'Croksor DLL ABI export table verification failed'}
 if($PcmCapture -or $BrowserIdentity -or $WasapiUpmix){
- Assert-DllExports 'build/pcm-capture-v1/NSP.PcmCapture.dll' @('nsp_pcm_capture_open_multi','nsp_pcm_capture_source_mask','nsp_pcm_capture_activate_source')
- Assert-DllExports 'build/pcm-capture-v1/NSP.PcmIngress.dll' @(
+ Assert-DllExport 'build/pcm-capture-v1/NSP.PcmCapture.dll' @('nsp_pcm_capture_open_multi','nsp_pcm_capture_source_mask','nsp_pcm_capture_activate_source')
+ Assert-DllExport 'build/pcm-capture-v1/NSP.PcmIngress.dll' @(
   'nsp_pcm_ingress_open','nsp_pcm_ingress_open_leased',
   'nsp_pcm_ingress_open_binaural','nsp_pcm_ingress_open_binaural_leased',
   'nsp_pcm_ingress_stats','nsp_pcm_ingress_close'

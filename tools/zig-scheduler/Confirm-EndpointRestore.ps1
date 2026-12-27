@@ -17,9 +17,9 @@ function Assert-Exited([int]$TargetPid) {
 }
 Assert-Exited $session.orchestratorPid
 Assert-Exited $report.hostPid
-function Get-VerifiedTarget {
+function Get-VerifiedTarget([string]$SchedulerPath) {
  $sessionHome=Split-Path (Resolve-Path -LiteralPath $SessionFile).Path -Parent
- $proof=& $Scheduler verify-hook-baseline --root $Root --home $sessionHome
+ $proof=& $SchedulerPath verify-hook-baseline --root $Root --home $sessionHome
  if($LASTEXITCODE){throw 'Current audio host baseline was not verified'}
  $target=$proof | ConvertFrom-Json
  if($target.baselineVerified -ne $true -or $target.pid -le 0 -or $target.created -le 0){throw 'Missing native baseline evidence'}
@@ -33,7 +33,7 @@ function Get-VerifiedTarget {
  return $target
 }
 if(-not $report.hookCompleted -or $report.hookExitCode -ne 0){throw 'Native capture did not finish cleanly'}
-$before=Get-VerifiedTarget
+$before=Get-VerifiedTarget $Scheduler
 $formatScript=Join-Path $Root 'modules/pipeline-init/Spatial-Format.ps1'
 $query=& "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $formatScript -Action query -Endpoint $session.endpoint -Format $report.spatialFormat
 if($LASTEXITCODE){throw 'Current endpoint query failed'}
@@ -41,7 +41,7 @@ $actual=$query | ConvertFrom-Json
 if($actual.selected -ine $report.beforeSelected -or $actual.active -ine $report.beforeActive){throw 'Current endpoint still differs from original snapshot'}
 Assert-Exited $session.orchestratorPid
 Assert-Exited $report.hostPid
-$after=Get-VerifiedTarget
+$after=Get-VerifiedTarget $Scheduler
 if($before.pid -ne $after.pid -or [long]$before.created -ne [long]$after.created){throw 'Audio host changed during endpoint query'}
 $evidence=[ordered]@{checkedUtc=[DateTime]::UtcNow.ToString('o');previousRestoreStatus=$report.restoreStatus;currentSelected=$actual.selected;currentActive=$actual.active;captureProcessesExited=$true;currentHostBaselineVerified=$true;currentTargetPid=$after.pid;currentTargetCreated=$after.created;formatChanged=$false}
 $nonce=[guid]::NewGuid().ToString('N')
