@@ -4,7 +4,13 @@ import random
 import sys
 import unittest
 from contract import SCHEMA, _compile_shape, _validate_shape_interpreted, validate_shape
-from fixtures import examples, object_item, snapshot
+from fixtures import (
+    compact_object_item,
+    compact_snapshot,
+    examples,
+    object_item,
+    snapshot,
+)
 
 
 def paths(value, prefix=()):
@@ -104,7 +110,12 @@ class CompiledShapeTests(unittest.TestCase):
             )
             for i, obj in enumerate(burst["taps"]["decoded-input"]["objects"])
         ]
-        cases = [*examples().values(), steady, burst]
+        compact_steady = compact_snapshot()
+        compact_steady["taps"]["decoded-input"]["objects"] = [
+            compact_object_item(slot=i, generation=1, raw=[float(i + 1), 0.5, -1.0])
+            for i in range(128)
+        ]
+        cases = [*examples().values(), steady, burst, compact_steady]
         for value in cases:
             caught = 0
 

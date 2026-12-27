@@ -3,7 +3,7 @@ const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
 
 export function updateWeakField(previous,object,intervalMs,continuous,scale,transient=false){
   const p=object.spatial.position,db=object.meter.rmsDbfs;
-  const radius=object.spatial.positionValid&&p?Math.hypot(...p):0;
+  const radius=object.spatial.positionValid&&p?Math.hypot(p[0],p[1],p[2]):0;
   const outer=scale>0?clamp((radius/scale-.62)/.68):0;
   // A transient halo temporarily owns this source's visual presentation.
   if(transient)return {dwell:0,active:false,mix:0,outer};
@@ -24,7 +24,13 @@ export function selectWeakAnchors(candidates,maxAnchors=20){
   const anchors=[];
   for(const c of [...candidates].sort((a,b)=>b.mix-a.mix)){
     if(anchors.length>=maxAnchors)break;
-    if(anchors.some(a=>Math.hypot(...a.p.map((x,i)=>x-c.p[i]))<.18))continue;
+    const cx=c.p[0],cy=c.p[1],cz=c.p[2];
+    let tooClose=false;
+    for(let i=0;i<anchors.length;i++){
+      const ap=anchors[i].p;
+      if(Math.hypot(ap[0]-cx,ap[1]-cy,ap[2]-cz)<.18){tooClose=true;break;}
+    }
+    if(tooClose)continue;
     anchors.push(c);
   }
   return anchors;
@@ -35,7 +41,7 @@ export function selectWeakAnchors(candidates,maxAnchors=20){
 export function buildWeakNetwork(anchors,maxEdges=20){
   const proposals=[],degree=new Array(anchors.length).fill(0),edges=[];
   for(let i=0;i<anchors.length;i++)for(let j=i+1;j<anchors.length;j++){
-    const a=anchors[i],b=anchors[j],distance=length(a.p.map((x,k)=>x-b.p[k]));
+    const a=anchors[i],b=anchors[j],distance=Math.hypot(a.p[0]-b.p[0],a.p[1]-b.p[1],a.p[2]-b.p[2]);
     if(distance<.16||distance>.86||Math.min(a.mix,b.mix)<.18)continue;
     const activity=clamp(1-Math.abs((a.dwell||0)-(b.dwell||0))/1800);
     if(activity<.45)continue;
@@ -110,40 +116,65 @@ export class WeakInertia {
   }
 }
 
-const length=v=>Math.hypot(...v);
-const unit=v=>v.map(x=>x/(length(v)||1));
-const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const isFinite3=v=>Boolean(v&&v.length===3&&Number.isFinite(v[0])&&Number.isFinite(v[1])&&Number.isFinite(v[2]));
 const hash=x=>{const v=Math.sin(x*127.1+78.233)*43758.5453;return v-Math.floor(v);};
 
 // Three long filaments bend inward; mature peripheral seeds add one or two
 // shorter outward feelers. Endpoints are visual gestures, not source positions.
 export function growWeakFilaments(origin,seed,reach,phase=0){
-  if(!origin?.every(Number.isFinite)||length(origin)<1e-6||reach<=0)return [];
+  if(!isFinite3(origin)||reach<=0)return [];
+  const ox=origin[0],oy=origin[1],oz=origin[2],originLen=Math.hypot(ox,oy,oz);
+  if(originLen<1e-6)return [];
   reach=clamp(reach,0,1.18);
-  const radial=unit(origin),reference=Math.abs(radial[1])<.88?[0,1,0]:[1,0,0];
-  const u=unit(cross(radial,reference)),v=cross(radial,u),paths=[];
-  const room=clamp((length(origin)-.18)/.55,.08,1),trunks=3;
+  const rx=ox/originLen,ry=oy/originLen,rz=oz/originLen;
+  let ux,uy,uz;
+  if(Math.abs(ry)<.88){
+    const uLen=Math.hypot(-rz,0,rx)||1;
+    ux=-rz/uLen;uy=0;uz=rx/uLen;
+  }else{
+    const uLen=Math.hypot(0,rz,-ry)||1;
+    ux=0;uy=rz/uLen;uz=-ry/uLen;
+  }
+  const vx=ry*uz-rz*uy,vy=rz*ux-rx*uz,vz=rx*uy-ry*ux;
+  const paths=[],room=clamp((originLen-.18)/.55,.08,1),trunks=3;
   for(let trunk=0;trunk<trunks;trunk++){
-    const angle=seed*2.39996+trunk*(1.68+.67*hash(seed*13+trunk*7));
-    const tangent=u.map((x,i)=>x*Math.cos(angle)+v[i]*Math.sin(angle));
-    const heading=unit(tangent.map((x,i)=>x-radial[i]*(.38+.12*hash(seed*19+trunk))));
-    const side=unit(cross(radial,heading)),lengthScale=(.36+.24*hash(seed*11+trunk*17))*room;
-    const point=t=>origin.map((x,i)=>x+heading[i]*lengthScale*t+
-      side[i]*(.055*Math.sin(Math.PI*t)+.025*Math.sin(t*9+seed*.7+phase*.35)*t)-
-      radial[i]*room*(.11*t*t+.014*Math.sin(t*7+trunk+phase*.25)*t));
-    const count=Math.max(1,Math.ceil(16*reach)),points=[];
-    for(let step=0;step<=count;step++)points.push(point(reach*step/count));
+    const angle=seed*2.39996+trunk*(1.68+.67*hash(seed*13+trunk*7)),ca=Math.cos(angle),sa=Math.sin(angle);
+    const tx=ux*ca+vx*sa,ty=uy*ca+vy*sa,tz=uz*ca+vz*sa;
+    const pull=.38+.12*hash(seed*19+trunk);
+    let hx=tx-rx*pull,hy=ty-ry*pull,hz=tz-rz*pull;
+    const hLen=Math.hypot(hx,hy,hz)||1;hx/=hLen;hy/=hLen;hz/=hLen;
+    let sx=ry*hz-rz*hy,sy=rz*hx-rx*hz,sz=rx*hy-ry*hx;
+    const sLen=Math.hypot(sx,sy,sz)||1;sx/=sLen;sy/=sLen;sz/=sLen;
+    const lengthScale=(.36+.24*hash(seed*11+trunk*17))*room;
+    const count=Math.max(1,Math.ceil(16*reach)),points=new Array(count+1);
+    const phaseS=seed*.7+phase*.35,phaseR=trunk+phase*.25;
+    for(let step=0;step<=count;step++){
+      const t=reach*step/count,hDist=lengthScale*t;
+      const sOff=.055*Math.sin(Math.PI*t)+.025*Math.sin(t*9+phaseS)*t;
+      const rOff=room*(.11*t*t+.014*Math.sin(t*7+phaseR)*t);
+      points[step]=[ox+hx*hDist+sx*sOff-rx*rOff,oy+hy*hDist+sy*sOff-ry*rOff,oz+hz*hDist+sz*sOff-rz*rOff];
+    }
     paths.push({points,branch:false,trunk});
-    for(let branch=0;branch<(hash(seed*31+trunk*13)>.35?1:0);branch++){
+    const branchLimit=hash(seed*31+trunk*13)>.35?1:0;
+    for(let branch=0;branch<branchLimit;branch++){
       const sprout=.43+branch*.18;
       if(reach<=sprout)continue;
-      const branchReach=clamp((reach-sprout)/(.57-branch*.1)),start=point(sprout);
-      const branchDirection=unit(heading.map((x,i)=>x*.3+side[i]*(branch?-.75:.75)-radial[i]*.2));
-      const branchCount=Math.max(1,Math.ceil(8*branchReach)),twigs=[];
+      const branchReach=clamp((reach-sprout)/(.57-branch*.1));
+      const spDist=lengthScale*sprout;
+      const spS=.055*Math.sin(Math.PI*sprout)+.025*Math.sin(sprout*9+phaseS)*sprout;
+      const spR=room*(.11*sprout*sprout+.014*Math.sin(sprout*7+phaseR)*sprout);
+      const startX=ox+hx*spDist+sx*spS-rx*spR;
+      const startY=oy+hy*spDist+sy*spS-ry*spR;
+      const startZ=oz+hz*spDist+sz*spS-rz*spR;
+      const sideSign=branch?-.75:.75;
+      let bdx=hx*.3+sx*sideSign-rx*.2,bdy=hy*.3+sy*sideSign-ry*.2,bdz=hz*.3+sz*sideSign-rz*.2;
+      const bdLen=Math.hypot(bdx,bdy,bdz)||1;bdx/=bdLen;bdy/=bdLen;bdz/=bdLen;
+      const branchCount=Math.max(1,Math.ceil(8*branchReach)),twigs=new Array(branchCount+1);
+      const bScale=lengthScale*.4,bPhase=phase*.3+trunk;
       for(let step=0;step<=branchCount;step++){
-        const t=branchReach*step/branchCount;
-        twigs.push(start.map((x,i)=>x+branchDirection[i]*lengthScale*.4*t-
-          radial[i]*room*.025*t*t+side[i]*.018*Math.sin(t*6+phase*.3+trunk)*t));
+        const t=branchReach*step/branchCount,bDist=bScale*t;
+        const rOff=room*.025*t*t,sOff=.018*Math.sin(t*6+bPhase)*t;
+        twigs[step]=[startX+bdx*bDist-rx*rOff+sx*sOff,startY+bdy*bDist-ry*rOff+sy*sOff,startZ+bdz*bDist-rz*rOff+sz*sOff];
       }
       paths.push({points:twigs,branch:true,trunk});
     }
@@ -153,15 +184,18 @@ export function growWeakFilaments(origin,seed,reach,phase=0){
     for(let feeler=0;feeler<feelers;feeler++){
       const outReach=clamp((reach-.3-feeler*.14)/(.7-feeler*.14));
       if(outReach<=0)continue;
-      const angle=seed*1.817+hash(seed*23)*1.4+feeler*2.35;
-      const tangent=u.map((x,i)=>x*Math.cos(angle)+v[i]*Math.sin(angle));
-      const heading=unit(radial.map((x,i)=>x*.77+tangent[i]*.63));
-      const side=unit(cross(radial,heading)),span=(.19+.08*hash(seed*29+feeler*11+3))*room;
-      const count=Math.max(1,Math.ceil(11*outReach)),points=[];
+      const angle=seed*1.817+hash(seed*23)*1.4+feeler*2.35,ca=Math.cos(angle),sa=Math.sin(angle);
+      const tx=ux*ca+vx*sa,ty=uy*ca+vy*sa,tz=uz*ca+vz*sa;
+      let hx=rx*.77+tx*.63,hy=ry*.77+ty*.63,hz=rz*.77+tz*.63;
+      const hLen=Math.hypot(hx,hy,hz)||1;hx/=hLen;hy/=hLen;hz/=hLen;
+      let sx=ry*hz-rz*hy,sy=rz*hx-rx*hz,sz=rx*hy-ry*hx;
+      const sLen=Math.hypot(sx,sy,sz)||1;sx/=sLen;sy/=sLen;sz/=sLen;
+      const span=(.19+.08*hash(seed*29+feeler*11+3))*room;
+      const count=Math.max(1,Math.ceil(11*outReach)),points=new Array(count+1),fPhase=seed+phase*.27;
       for(let step=0;step<=count;step++){
-        const t=outReach*step/count;
-        points.push(origin.map((x,i)=>x+heading[i]*span*t+
-          side[i]*(.032*Math.sin(Math.PI*t)+.014*Math.sin(t*7+seed+phase*.27)*t)-radial[i]*.018*t*t));
+        const t=outReach*step/count,hDist=span*t;
+        const sOff=.032*Math.sin(Math.PI*t)+.014*Math.sin(t*7+fPhase)*t,rOff=.018*t*t;
+        points[step]=[ox+hx*hDist+sx*sOff-rx*rOff,oy+hy*hDist+sy*sOff-ry*rOff,oz+hz*hDist+sz*sOff-rz*rOff];
       }
       paths.push({points,branch:false,outward:true,trunk:trunks+feeler});
     }
@@ -172,17 +206,23 @@ export function growWeakFilaments(origin,seed,reach,phase=0){
 // A connection advances from both seeds along one stable, gently curved local
 // route and only becomes a continuous bridge when the two fronts meet.
 export function exploreWeakConnection(a,b,seed,reach,phase=0){
-  if(!a?.every(Number.isFinite)||!b?.every(Number.isFinite)||reach<=0)return {left:[],right:[],connected:false,points:[]};
-  const delta=b.map((x,i)=>x-a[i]),distance=length(delta);
+  if(!isFinite3(a)||!isFinite3(b)||reach<=0)return {left:[],right:[],connected:false,points:[]};
+  const ax=a[0],ay=a[1],az=a[2],dx=b[0]-ax,dy=b[1]-ay,dz=b[2]-az,distance=Math.hypot(dx,dy,dz);
   if(distance<1e-6)return {left:[],right:[],connected:false,points:[]};
-  const forward=unit(delta),radial=unit(a.map((x,i)=>x+b[i]));
-  const reference=length(cross(forward,radial))>.12?radial:Math.abs(forward[1])<.85?[0,1,0]:[1,0,0];
-  const side=unit(cross(forward,reference)),up=unit(cross(forward,side));
-  const bow=Math.min(.19,distance*(.24+.08*hash(seed))),steps=18,points=[];
+  const fx=dx/distance,fy=dy/distance,fz=dz/distance;
+  const abx=ax+b[0],aby=ay+b[1],abz=az+b[2],abLen=Math.hypot(abx,aby,abz)||1;
+  const rx=abx/abLen,ry=aby/abLen,rz=abz/abLen;
+  let sx=fy*rz-fz*ry,sy=fz*rx-fx*rz,sz=fx*ry-fy*rx,sLen=Math.hypot(sx,sy,sz);
+  if(sLen>.12){sx/=sLen;sy/=sLen;sz/=sLen;}
+  else if(Math.abs(fy)<.85){sLen=Math.hypot(-fz,0,fx)||1;sx=-fz/sLen;sy=0;sz=fx/sLen;}
+  else{sLen=Math.hypot(0,fz,-fy)||1;sx=0;sy=fz/sLen;sz=-fy/sLen;}
+  let ux=fy*sz-fz*sy,uy=fz*sx-fx*sz,uz=fx*sy-fy*sx;
+  const uLen=Math.hypot(ux,uy,uz)||1;ux/=uLen;uy/=uLen;uz/=uLen;
+  const bow=Math.min(.19,distance*(.24+.08*hash(seed))),steps=18,points=new Array(steps+1);
+  const sideBow=bow*.65+.012*Math.sin(phase*.28+seed),radBow=bow*.55,upBow=bow*.32;
   for(let i=0;i<=steps;i++){
-    const t=i/steps,curve=Math.sin(Math.PI*t);
-    points.push(a.map((x,k)=>x+delta[k]*t+side[k]*bow*.65*curve-
-      radial[k]*bow*.55*curve+up[k]*bow*.32*Math.sin(2*Math.PI*t)+side[k]*.012*Math.sin(phase*.28+seed)*curve));
+    const t=i/steps,curve=Math.sin(Math.PI*t),sCoef=sideBow*curve,rCoef=radBow*curve,uCoef=upBow*Math.sin(2*Math.PI*t);
+    points[i]=[ax+dx*t+sx*sCoef-rx*rCoef+ux*uCoef,ay+dy*t+sy*sCoef-ry*rCoef+uy*uCoef,az+dz*t+sz*sCoef-rz*rCoef+uz*uCoef];
   }
   const grown=Math.min(steps/2,Math.max(1,Math.ceil(steps*.5*clamp(reach))));
   return {left:points.slice(0,grown+1),right:points.slice(steps-grown),connected:grown*2>=steps,points};
@@ -192,99 +232,183 @@ export function exploreWeakConnection(a,b,seed,reach,phase=0){
 // field is shared in world space so neighboring strands swim together; its
 // influence falls to zero at every source endpoint.
 export function swimWeakPoint(point,roots,time,outer,maturity=1,inertia=null){
-  if(!point?.every(Number.isFinite)||!roots?.length||!Number.isFinite(time))return point;
+  if(!isFinite3(point)||!roots?.length||!Number.isFinite(time))return point;
   const peripheral=clamp((outer-.45)/.4),ready=clamp(maturity);
   if(peripheral<=0||ready<=0)return point;
-  let nearest=Infinity,origin=null;
-  for(const root of roots){
-    const distance=Math.hypot(point[0]-root[0],point[1]-root[1],point[2]-root[2]);
-    if(distance<nearest){nearest=distance;origin=root;}
+  const x=point[0],y=point[1],z=point[2];
+  let nearestSq=Infinity,origin=null;
+  for(let i=0;i<roots.length;i++){
+    const root=roots[i],dx=x-root[0],dy=y-root[1],dz=z-root[2],dSq=dx*dx+dy*dy+dz*dz;
+    if(dSq<nearestSq){nearestSq=dSq;origin=root;}
   }
-  const amplitude=.052*peripheral*ready*clamp(nearest/.22);
+  const nearest=Math.sqrt(nearestSq),falloff=clamp(nearest/.22);
+  const amplitude=.052*peripheral*ready*falloff;
   if(amplitude<=1e-8)return point;
-  const [x,y,z]=point,phase=time*.52;
-  const flow=[Math.sin(phase+y*1.8+z*1.1),
-    Math.sin(phase*.76+z*1.6-x*1.2+1.4),
-    Math.sin(phase*.87+x*1.5+y*1.3+2.1)];
-  if(!inertia)return [x+flow[0]*amplitude,y+flow[1]*amplitude,z+flow[2]*amplitude];
-  const weight=peripheral*ready*clamp(nearest/.22),[rx,ry,rz]=inertia.rotation;
+  const phase=time*.52;
+  const fx=Math.sin(phase+y*1.8+z*1.1);
+  const fy=Math.sin(phase*.76+z*1.6-x*1.2+1.4);
+  const fz=Math.sin(phase*.87+x*1.5+y*1.3+2.1);
+  if(!inertia)return [x+fx*amplitude,y+fy*amplitude,z+fz*amplitude];
+  const weight=peripheral*ready*falloff,rot=inertia.rotation,trn=inertia.translation;
   const dx=x-origin[0],dy=y-origin[1],dz=z-origin[2];
-  return [x+flow[0]*amplitude+weight*(inertia.translation[0]+ry*dz-rz*dy),
-    y+flow[1]*amplitude+weight*(inertia.translation[1]+rz*dx-rx*dz),
-    z+flow[2]*amplitude+weight*(inertia.translation[2]+rx*dy-ry*dx)];
+  return [x+fx*amplitude+weight*(trn[0]+rot[1]*dz-rot[2]*dy),
+    y+fy*amplitude+weight*(trn[1]+rot[2]*dx-rot[0]*dz),
+    z+fz*amplitude+weight*(trn[2]+rot[0]*dy-rot[1]*dx)];
+}
+
+export function swimWeakPointsInPlace(points,roots,time,outer,maturity=1,inertia=null){
+  if(!points?.length||!roots?.length||!Number.isFinite(time))return points;
+  const peripheral=clamp((outer-.45)/.4),ready=clamp(maturity);
+  if(peripheral<=0||ready<=0)return points;
+  const pr=peripheral*ready,baseAmp=.052*pr,phase=time*.52,phaseY=phase*.76+1.4,phaseZ=phase*.87+2.1;
+  const rootCount=roots.length;
+  const tx=inertia?inertia.translation[0]:0,ty=inertia?inertia.translation[1]:0,tz=inertia?inertia.translation[2]:0;
+  const rx=inertia?inertia.rotation[0]:0,ry=inertia?inertia.rotation[1]:0,rz=inertia?inertia.rotation[2]:0;
+  for(let i=0;i<points.length;i++){
+    const point=points[i];
+    if(!isFinite3(point))continue;
+    const x=point[0],y=point[1],z=point[2];
+    let nearestSq=Infinity,origin=null;
+    for(let j=0;j<rootCount;j++){
+      const root=roots[j],dx=x-root[0],dy=y-root[1],dz=z-root[2],dSq=dx*dx+dy*dy+dz*dz;
+      if(dSq<nearestSq){nearestSq=dSq;origin=root;}
+    }
+    const falloff=clamp(Math.sqrt(nearestSq)/.22),amplitude=baseAmp*falloff;
+    if(amplitude<=1e-8)continue;
+    const fx=Math.sin(phase+y*1.8+z*1.1);
+    const fy=Math.sin(phaseY+z*1.6-x*1.2);
+    const fz=Math.sin(phaseZ+x*1.5+y*1.3);
+    if(!inertia){
+      point[0]=x+fx*amplitude;
+      point[1]=y+fy*amplitude;
+      point[2]=z+fz*amplitude;
+    }else{
+      const weight=pr*falloff,dx=x-origin[0],dy=y-origin[1],dz=z-origin[2];
+      point[0]=x+fx*amplitude+weight*(tx+ry*dz-rz*dy);
+      point[1]=y+fy*amplitude+weight*(ty+rz*dx-rx*dz);
+      point[2]=z+fz*amplitude+weight*(tz+rx*dy-ry*dx);
+    }
+  }
+  return points;
 }
 
 export function createWeakEcho({p,from,intervalMs,weakField,slot,startUs}){
-  if(!weakField?.active||weakField.outer<.5||!p?.every(Number.isFinite)||length(p)<1e-6)return null;
-  const motion=from?.every(Number.isFinite)&&intervalMs>0?p.map((x,i)=>(x-from[i])*.5/(intervalMs/1000)):[0,0,0];
-  const cap=Math.min(1,.32/(length(motion)||1));
-  return {p:[...p],motion:motion.map(x=>x*cap),mix:weakField.mix,outer:weakField.outer,slot,startUs};
+  if(!weakField?.active||weakField.outer<.5||!isFinite3(p))return null;
+  const px=p[0],py=p[1],pz=p[2];
+  if(Math.hypot(px,py,pz)<1e-6)return null;
+  let mx=0,my=0,mz=0;
+  if(isFinite3(from)&&intervalMs>0){
+    const inv=.5/(intervalMs/1000);
+    mx=(px-from[0])*inv;my=(py-from[1])*inv;mz=(pz-from[2])*inv;
+  }
+  const cap=Math.min(1,.32/(Math.hypot(mx,my,mz)||1));
+  return {p:[px,py,pz],motion:[mx*cap,my*cap,mz*cap],mix:weakField.mix,outer:weakField.outer,slot,startUs};
 }
 
 export function sampleWeakEcho(echo,nowUs){
   const age=(nowUs-echo.startUs)/1e6;
   if(age<0||age>=1)return null;
   const lead=clamp(age/.5),collapse=clamp((age-.5)/.5);
-  return {p:echo.p.map((x,i)=>x+echo.motion[i]*lead),mix:echo.mix*(1-collapse)*(1-collapse),
+  return {p:[echo.p[0]+echo.motion[0]*lead,echo.p[1]+echo.motion[1]*lead,echo.p[2]+echo.motion[2]*lead],mix:echo.mix*(1-collapse)*(1-collapse),
     outer:echo.outer,dwell:2000,slot:echo.slot,reach:1+.16*lead-(1.16-.12)*collapse,echo:true};
+}
+
+function emitFaceIfValid(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2,onTriangle){
+  const ux=x1-x0,uy=y1-y0,uz=z1-z0,vx=x2-x0,vy=y2-y0,vz=z2-z0;
+  const cx=uy*vz-uz*vy,cy=uz*vx-ux*vz,cz=ux*vy-uy*vx;
+  if(cx*cx+cy*cy+cz*cz>1e-12)onTriangle(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2);
+}
+
+function walkWeakMembraneBetween(pathA,pathB,outer,{
+  extent=.55,steps=6,minCos=.4,maxCos=.96,maxWidth=.32,maxDepth=.16,sag=.018,opacityScale=1
+}={},onTriangle){
+  if(outer<.5||!pathA||!pathB||pathA.length<8||pathB.length<8)return false;
+  const anchor=pathA[0],bStart=pathB[0],ax=anchor[0],ay=anchor[1],az=anchor[2];
+  if(Math.hypot(ax-bStart[0],ay-bStart[1],az-bStart[2])>.015)return false;
+  const strength=clamp((outer-.5)/.45),scaleA=(pathA.length-1)*extent/steps,scaleB=(pathB.length-1)*extent/steps;
+  const sample=Math.round(steps*.75);
+  const sa=pathA[Math.round(sample*scaleA)],sb=pathB[Math.round(sample*scaleB)];
+  const vax=sa[0]-ax,vay=sa[1]-ay,vaz=sa[2]-az,vbx=sb[0]-ax,vby=sb[1]-ay,vbz=sb[2]-az;
+  const cosine=(vax*vbx+vay*vby+vaz*vbz)/Math.max(1e-9,Math.hypot(vax,vay,vaz)*Math.hypot(vbx,vby,vbz));
+  const endA=pathA[Math.round(steps*scaleA)],endB=pathB[Math.round(steps*scaleB)];
+  if(cosine<minCos||cosine>maxCos||Math.abs(Math.hypot(endA[0],endA[1],endA[2])-Math.hypot(endB[0],endB[1],endB[2]))>maxDepth)return false;
+  let hasNormal=false,pnx=0,pny=0,pnz=0;
+  for(let i=1;i<=steps;i++){
+    const pa=pathA[Math.round(i*scaleA)],pb=pathB[Math.round(i*scaleB)];
+    const pax=pa[0]-ax,pay=pa[1]-ay,paz=pa[2]-az,pbx=pb[0]-ax,pby=pb[1]-ay,pbz=pb[2]-az;
+    if(Math.hypot(pax-pbx,pay-pby,paz-pbz)>maxWidth)return false;
+    let nx=pay*pbz-paz*pby,ny=paz*pbx-pax*pbz,nz=pax*pby-pay*pbx;
+    const nLen=Math.hypot(nx,ny,nz);
+    if(nLen===0)return false;
+    nx/=nLen;ny/=nLen;nz/=nLen;
+    if(Math.hypot(nx,ny,nz)<.5||(hasNormal&&pnx*nx+pny*ny+pnz*nz<.35))return false;
+    pnx=nx;pny=ny;pnz=nz;hasNormal=true;
+  }
+  const rLen=Math.hypot(ax,ay,az)||1,rx=ax/rLen,ry=ay/rLen,rz=az/rLen;
+  const sagStrength=sag*strength,baseOpacity=opacityScale*(.025+.055*strength),widthDenom=maxWidth*.375;
+  let emitted=false;
+  const emit=(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{emitted=true;onTriangle(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2);};
+  for(let i=0;i<steps;i++){
+    const t0=i/steps,t1=(i+1)/steps;
+    const a0=pathA[Math.round(i*scaleA)],a1=pathA[Math.round((i+1)*scaleA)];
+    const b0=pathB[Math.round(i*scaleB)],b1=pathB[Math.round((i+1)*scaleB)];
+    const a0x=a0[0],a0y=a0[1],a0z=a0[2],a1x=a1[0],a1y=a1[1],a1z=a1[2];
+    const b0x=b0[0],b0y=b0[1],b0z=b0[2],b1x=b1[0],b1y=b1[1],b1z=b1[2];
+    const width0=Math.hypot(a0x-b0x,a0y-b0y,a0z-b0z),width1=Math.hypot(a1x-b1x,a1y-b1y,a1z-b1z);
+    const s0=Math.sin(Math.PI*t0),s1=Math.sin(Math.PI*t1);
+    const sag0=sagStrength*s0,sag1=sagStrength*s1;
+    const m0x=(a0x+b0x)*.5-rx*sag0,m0y=(a0y+b0y)*.5-ry*sag0,m0z=(a0z+b0z)*.5-rz*sag0;
+    const m1x=(a1x+b1x)*.5-rx*sag1,m1y=(a1y+b1y)*.5-ry*sag1,m1z=(a1z+b1z)*.5-rz*sag1;
+    const fade0=baseOpacity*s0*clamp((maxWidth-width0)/widthDenom);
+    const fade1=baseOpacity*s1*clamp((maxWidth-width1)/widthDenom);
+    const edge0=fade0*.45,edge1=fade1*.45;
+    emitFaceIfValid(a0x,a0y,a0z,edge0,m0x,m0y,m0z,fade0,a1x,a1y,a1z,edge1,emit);
+    emitFaceIfValid(a1x,a1y,a1z,edge1,m0x,m0y,m0z,fade0,m1x,m1y,m1z,fade1,emit);
+    emitFaceIfValid(m0x,m0y,m0z,fade0,b0x,b0y,b0z,edge0,m1x,m1y,m1z,fade1,emit);
+    emitFaceIfValid(m1x,m1y,m1z,fade1,b0x,b0y,b0z,edge0,b1x,b1y,b1z,edge1,emit);
+  }
+  return emitted;
 }
 
 // A short, tapered patch follows two connected routes from the same measured
 // node. Reject wide or folded wedges instead of filling arbitrary edge pairs.
-export function weakMembraneBetween(pathA,pathB,outer,{
-  extent=.55,steps=6,minCos=.4,maxCos=.96,maxWidth=.32,maxDepth=.16,sag=.018,opacityScale=1
-}={}){
-  if(outer<.5||pathA?.length<8||pathB?.length<8)return [];
-  const anchor=pathA[0];
-  if(length(anchor.map((x,k)=>x-pathB[0][k]))>.015)return [];
-  const strength=clamp((outer-.5)/.45),triangles=[];
-  const edge=(path,i)=>path[Math.round(i*(path.length-1)*extent/steps)];
-  const sample=Math.round(steps*.75),va=edge(pathA,sample).map((x,k)=>x-anchor[k]),vb=edge(pathB,sample).map((x,k)=>x-anchor[k]);
-  const cosine=va.reduce((s,x,k)=>s+x*vb[k],0)/Math.max(1e-9,length(va)*length(vb));
-  if(cosine<minCos||cosine>maxCos||Math.abs(length(edge(pathA,steps))-length(edge(pathB,steps)))>maxDepth)return [];
-  let normal=null;
-  for(let i=1;i<=steps;i++){
-    const a=edge(pathA,i).map((x,k)=>x-anchor[k]),b=edge(pathB,i).map((x,k)=>x-anchor[k]);
-    if(length(a.map((x,k)=>x-b[k]))>maxWidth)return [];
-    const next=unit(cross(a,b));
-    if(length(next)<.5||normal&&normal.reduce((s,x,k)=>s+x*next[k],0)<.35)return [];
-    normal=next;
-  }
-  const radial=unit(anchor);
-  const middle=(a,b,t)=>a.map((x,k)=>(x+b[k])*.5-radial[k]*sag*strength*Math.sin(Math.PI*t));
-  for(let i=0;i<steps;i++){
-    const t0=i/steps,t1=(i+1)/steps,a0=edge(pathA,i),a1=edge(pathA,i+1),b0=edge(pathB,i),b1=edge(pathB,i+1);
-    const width0=length(a0.map((x,k)=>x-b0[k])),width1=length(a1.map((x,k)=>x-b1[k]));
-    const m0=middle(a0,b0,t0),m1=middle(a1,b1,t1);
-    const opacity=(t,width)=>opacityScale*(.025+.055*strength)*Math.sin(Math.PI*t)*clamp((maxWidth-width)/(maxWidth*.375));
-    const fade0=opacity(t0,width0),fade1=opacity(t1,width1);
-    const faces=[[[a0,fade0*.45],[m0,fade0],[a1,fade1*.45]],
-      [[a1,fade1*.45],[m0,fade0],[m1,fade1]],
-      [[m0,fade0],[b0,fade0*.45],[m1,fade1]],
-      [[m1,fade1],[b0,fade0*.45],[b1,fade1*.45]]];
-    for(const face of faces){
-      const u=face[1][0].map((x,k)=>x-face[0][0][k]),v=face[2][0].map((x,k)=>x-face[0][0][k]);
-      if(length(cross(u,v))>1e-6)triangles.push(face.map(([p,alpha])=>({p,alpha})));
-    }
-  }
+export function weakMembraneBetween(pathA,pathB,outer,options={}){
+  const triangles=[];
+  walkWeakMembraneBetween(pathA,pathB,outer,options,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
+    triangles.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
+  });
   return triangles;
+}
+
+export function emitWeakMembraneBetween(pathA,pathB,outer,onTriangle,options={}){
+  return walkWeakMembraneBetween(pathA,pathB,outer,options,onTriangle);
 }
 
 // A mature source may grow a compact fan from its measured core between two
 // of its own main filaments, regardless of surrounding network size.
 export function weakMembraneFromFilaments(paths,outer,growth=1){
-  if(outer<.5||!paths?.length||growth<=0)return [];
-  growth=clamp(growth);
-  const trunks=paths.filter(path=>!path.branch&&!path.outward),triangles=[];
-  for(let i=0;i<trunks.length;i++)for(let j=i+1;j<trunks.length;j++){
-    const extent=.12+.20*growth;
-    const steps=Math.min(5,Math.max(2,Math.floor((Math.min(trunks[i].points.length,trunks[j].points.length)-1)*extent)));
-    const sheet=weakMembraneBetween(trunks[i].points,trunks[j].points,outer,{
-      extent,steps,minCos:-.55,maxCos:.7,maxWidth:.24,maxDepth:.1,sag:.008,opacityScale:.7*growth
-    });
-    if(!sheet.length)continue;
-    triangles.push(...sheet);
-    return triangles;
-  }
+  const triangles=[];
+  emitWeakMembraneFromFilaments(paths,outer,growth,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
+    triangles.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
+  });
   return triangles;
+}
+
+export function emitWeakMembraneFromFilaments(paths,outer,growth,onTriangle){
+  if(outer<.5||!paths?.length||growth<=0)return false;
+  growth=clamp(growth);
+  const extent=.12+.20*growth,opacityScale=.7*growth;
+  for(let i=0;i<paths.length;i++){
+    const pi=paths[i];
+    if(pi.branch||pi.outward)continue;
+    for(let j=i+1;j<paths.length;j++){
+      const pj=paths[j];
+      if(pj.branch||pj.outward)continue;
+      const steps=Math.min(5,Math.max(2,Math.floor((Math.min(pi.points.length,pj.points.length)-1)*extent)));
+      if(walkWeakMembraneBetween(pi.points,pj.points,outer,{
+        extent,steps,minCos:-.55,maxCos:.7,maxWidth:.24,maxDepth:.1,sag:.008,opacityScale
+      },onTriangle))return true;
+    }
+  }
+  return false;
 }

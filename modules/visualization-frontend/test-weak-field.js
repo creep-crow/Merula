@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPoint,createWeakEcho,sampleWeakEcho,weakMembraneBetween,weakMembraneFromFilaments} from './weak-field.js';
+import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPoint,swimWeakPointsInPlace,createWeakEcho,sampleWeakEcho,weakMembraneBetween,emitWeakMembraneBetween,weakMembraneFromFilaments,emitWeakMembraneFromFilaments} from './weak-field.js';
 
 const object=(db,r=15,valid=true,crest=10)=>({spatial:{position:[r,0,0],positionValid:valid},meter:{rmsDbfs:db,peakDbfs:db===null?null:db+crest}});
 let prior=null;
@@ -120,4 +120,48 @@ assert(sampleWeakEcho(echo,1750000).mix<sampleWeakEcho(echo,1500000).mix,'the ec
 assert(sampleWeakEcho(echo,1750000).reach<sampleWeakEcho(echo,1500000).reach,'the echo contracts');
 assert.equal(sampleWeakEcho(echo,2000000),null,'the echo expires after its exit');
 assert.equal(createWeakEcho({p:[.5,0,0],from:[.4,0,0],intervalMs:100,weakField:{active:true,outer:.4,mix:.8},slot:8,startUs:0}),null,'near objects have no peripheral echo');
+
+// Numerical equivalence of in-place swimming and streaming membrane emission.
+{
+  const lag=new WeakInertia();
+  for(let i=0;i<10;i++)lag.step([.8,-.4,.3],[.25,.4,-.15],.05);
+  const roots2=[[1,0,0],[1,.6,0]];
+  const bridgePts=exploreWeakConnection([1,0,0],[1,.6,0],9,1,2.5).points;
+  const expectedNoLag=bridgePts.map(p=>swimWeakPoint(p,roots2,4.2,.9,1));
+  const inPlaceNoLag=bridgePts.map(p=>[...p]);
+  const returnedNoLag=swimWeakPointsInPlace(inPlaceNoLag,roots2,4.2,.9,1);
+  assert.equal(returnedNoLag,inPlaceNoLag,'swimWeakPointsInPlace returns the same array reference');
+  for(let i=0;i<expectedNoLag.length;i++){
+    for(let k=0;k<3;k++)assert(Math.abs(inPlaceNoLag[i][k]-expectedNoLag[i][k])<1e-12,`in-place swim matches scalar swimWeakPoint (no inertia) at [${i}][${k}]`);
+  }
+  const expectedLag=bridgePts.map(p=>swimWeakPoint(p,roots2,4.2,.9,1,lag));
+  const inPlaceLag=bridgePts.map(p=>[...p]);
+  swimWeakPointsInPlace(inPlaceLag,roots2,4.2,.9,1,lag);
+  for(let i=0;i<expectedLag.length;i++){
+    for(let k=0;k<3;k++)assert(Math.abs(inPlaceLag[i][k]-expectedLag[i][k])<1e-12,`in-place swim matches scalar swimWeakPoint (with inertia) at [${i}][${k}]`);
+  }
+  const unchanged=bridgePts.map(p=>[...p]);
+  swimWeakPointsInPlace(unchanged,roots2,4.2,.4,1,lag);
+  assert.deepEqual(unchanged,bridgePts,'swimWeakPointsInPlace leaves inner paths untouched');
+  swimWeakPointsInPlace(unchanged,roots2,4.2,.9,0,lag);
+  assert.deepEqual(unchanged,bridgePts,'swimWeakPointsInPlace leaves reduced-motion paths untouched');
+
+  const emittedBetween=[];
+  const okBetween=emitWeakMembraneBetween(joined.points,sibling.points,.9,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
+    emittedBetween.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
+  });
+  assert.equal(okBetween,true,'emitWeakMembraneBetween returns true when triangles are emitted');
+  assert.deepEqual(emittedBetween,sheet,'emitWeakMembraneBetween matches weakMembraneBetween identically');
+
+  const emittedFilaments=[];
+  const okFilaments=emitWeakMembraneFromFilaments(mainOnly,.9,1,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
+    emittedFilaments.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
+  });
+  assert.equal(okFilaments,true,'emitWeakMembraneFromFilaments returns true when triangles are emitted');
+  assert.deepEqual(emittedFilaments,coreSheet,'emitWeakMembraneFromFilaments matches weakMembraneFromFilaments identically');
+
+  assert.deepEqual(growWeakFilaments(null,7,1),[],'null origin makes no filament');
+  assert.deepEqual(growWeakFilaments([NaN,0,0],7,1),[],'non-finite origin makes no filament');
+  assert.equal(exploreWeakConnection([1,0,0],[1,0,0],7,1).points.length,0,'coincident endpoints produce empty connection');
+}
 console.log('weak-field tests passed');

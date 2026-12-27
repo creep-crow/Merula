@@ -271,7 +271,6 @@ class SoundscapeEngine(Engine):
         frames = pending["frames"]
         object_track = pending["object_track"]
         last_input = pending["last_input"]
-        epoch = pending["epoch"]
         base = pending["base"]
         origin = pending["origin"]
         totals = {}
@@ -302,12 +301,12 @@ class SoundscapeEngine(Engine):
                 ended = bool(flags & 8)
                 if onset or ended:
                     identity = dict(
-                        sessionId=self.session,
-                        streamEpoch=epoch,
                         slot=slot,
                         generation=gen,
                     )
-                    position = contract.build_spatial([x, y, z] if valid else None)
+                    position = contract.build_compact_spatial(
+                        [x, y, z] if valid else None
+                    )
                     source = base + (seq + 1 - origin) * 10000
                     for kind in (
                         ("onset", "ended")
@@ -346,29 +345,25 @@ class SoundscapeEngine(Engine):
         complete = n == expected
         objects = []
         if frames:
-            last_seq = frames[-1][0]
-            for gen, created, row in object_track.values():
+            for gen, _created, row in object_track.values():
                 slot, ident, typ, _flags, _gen, x, y, z, valid, _energy, _peak = row
                 t_n, t_energy, t_peak = totals[(slot, gen)]
                 identity = dict(
-                    sessionId=self.session,
-                    streamEpoch=epoch,
                     slot=slot,
                     generation=gen,
                 )
-                objects.append(
-                    dict(
-                        objectKey=identity,
-                        sourceIdent=ident,
-                        kind="dynamic" if typ == 1 else "static",
-                        staticType=None if typ == 1 else typ,
-                        spatial=contract.build_spatial([x, y, z] if valid else None),
-                        meter=contract.build_meter(t_n, t_energy, t_peak),
-                        activeDurationUs=(last_seq - created + 1) * 10000,
-                        applicationName=None,
-                        sourceCategory=None,
-                    )
+                item = dict(
+                    objectKey=identity,
+                    sourceIdent=ident,
+                    kind="dynamic" if typ == 1 else "static",
+                    spatial=contract.build_compact_spatial(
+                        [x, y, z] if valid else None
+                    ),
+                    meter=contract.build_compact_meter(t_n, t_energy, t_peak),
                 )
+                if typ != 1:
+                    item["staticType"] = typ
+                objects.append(item)
         tap = dict(
             quality="live" if complete else "gap" if frames else "disconnected",
             coverage=contract.build_coverage(n, expected),
