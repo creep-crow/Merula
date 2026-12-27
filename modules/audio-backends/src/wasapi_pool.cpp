@@ -43,6 +43,7 @@ constexpr size_t kSrcHistoryFrames = 16384;
 constexpr size_t kSrcHistoryMask = kSrcHistoryFrames - 1;
 constexpr size_t kRenderRingFrames = 16384;
 constexpr size_t kRenderRingMask = kRenderRingFrames - 1;
+constexpr size_t kResamplerBatchFrames = 512;
 constexpr unsigned kMaxRecoveryAttempts = 8;
 
 enum class PoolState : UINT32 {
@@ -168,12 +169,122 @@ struct RenderPcmRing {
     return true;
   }
 
+  size_t pushBatch(const float* stereoPcm, const double* srcPositions, size_t count) noexcept {
+    if (count == 0) return 0;
+    const uint64_t w = writePos.load(std::memory_order_relaxed);
+    const uint64_t r = readPos.load(std::memory_order_acquire);
+    const uint64_t used = w - r;
+    if (used >= kRenderRingFrames) return 0;
+    const size_t freeFrames = static_cast<size_t>(kRenderRingFrames - used);
+    const size_t toWrite = (std::min)(count, freeFrames);
+    const size_t firstIdx = static_cast<size_t>(w & kRenderRingMask);
+    const size_t firstPart = (std::min)(toWrite, kRenderRingFrames - firstIdx);
+    std::memcpy(&pcm[firstIdx * 2], stereoPcm, firstPart * 2 * sizeof(float));
+    std::memcpy(&srcPos[firstIdx], srcPositions, firstPart * sizeof(double));
+    const size_t secondPart = toWrite - firstPart;
+    if (secondPart > 0) {
+      std::memcpy(&pcm[0], stereoPcm + firstPart * 2, secondPart * 2 * sizeof(float));
+      std::memcpy(&srcPos[0], srcPositions + firstPart, secondPart * sizeof(double));
+    }
+    writePos.store(w + toWrite, std::memory_order_release);
+    return toWrite;
+  }
+
+  size_t popBatch(float* stereoPcm, size_t maxFrames, double& lastSrcPos) noexcept {
+    if (maxFrames == 0) return 0;
+    const uint64_t r = readPos.load(std::memory_order_relaxed);
+    const uint64_t w = writePos.load(std::memory_order_acquire);
+    const uint64_t avail = w >= r ? (w - r) : 0;
+    if (avail == 0) return 0;
+    const size_t toRead = (std::min)(maxFrames, static_cast<size_t>(avail));
+    const size_t firstIdx = static_cast<size_t>(r & kRenderRingMask);
+    const size_t firstPart = (std::min)(toRead, kRenderRingFrames - firstIdx);
+    std::memcpy(stereoPcm, &pcm[firstIdx * 2], firstPart * 2 * sizeof(float));
+    const size_t secondPart = toRead - firstPart;
+    if (secondPart > 0) {
+      std::memcpy(stereoPcm + firstPart * 2, &pcm[0], secondPart * 2 * sizeof(float));
+    }
+    const size_t lastIdx = static_cast<size_t>((r + toRead - 1) & kRenderRingMask);
+    lastSrcPos = srcPos[lastIdx];
+    readPos.store(r + toRead, std::memory_order_release);
+    return toRead;
+  }
+
   // Called only by consumer thread when resetting outside the active render loop.
   void clearConsumer() noexcept {
     const uint64_t w = writePos.load(std::memory_order_acquire);
     readPos.store(w, std::memory_order_release);
   }
 };
+
+void convertStereoPcm(BYTE* bytes,
+                      const float* scratch,
+                      UINT32 frames,
+                      UINT32 at,
+                      bool isFloat,
+                      UINT32 bits,
+                      UINT32 validBits,
+                      std::array<std::uint64_t, 2>& ditherState) noexcept {
+  if (frames == 0) return;
+  if (isFloat) {
+    std::memcpy(bytes, scratch, static_cast<size_t>(frames) * 2 * sizeof(float));
+  } else if (bits == 16) {
+    const size_t activeFrames = (std::min)(static_cast<size_t>(at), static_cast<size_t>(frames));
+    const size_t totalFrames = static_cast<size_t>(frames);
+    std::uint64_t state0 = ditherState[0];
+    std::uint64_t state1 = ditherState[1];
+    for (size_t i = 0; i < activeFrames; ++i) {
+      const float raw0 = scratch[i * 2];
+      const float raw1 = scratch[i * 2 + 1];
+      const float s0 = std::isfinite(raw0) ? std::clamp(raw0, -1.f, 1.f) : 0.f;
+      const float s1 = std::isfinite(raw1) ? std::clamp(raw1, -1.f, 1.f) : 0.f;
+      const int16_t v0 = spatial::QuantizeInt16Tpdf(s0, state0);
+      const int16_t v1 = spatial::QuantizeInt16Tpdf(s1, state1);
+      std::memcpy(bytes + (i * 2) * 2, &v0, 2);
+      std::memcpy(bytes + (i * 2 + 1) * 2, &v1, 2);
+    }
+    for (size_t i = activeFrames; i < totalFrames; ++i) {
+      const float raw0 = scratch[i * 2];
+      const float raw1 = scratch[i * 2 + 1];
+      const float s0 = std::isfinite(raw0) ? std::clamp(raw0, -1.f, 1.f) : 0.f;
+      const float s1 = std::isfinite(raw1) ? std::clamp(raw1, -1.f, 1.f) : 0.f;
+      const int16_t v0 = (s0 != 0.f) ? spatial::QuantizeInt16Tpdf(s0, state0) : 0;
+      const int16_t v1 = (s1 != 0.f) ? spatial::QuantizeInt16Tpdf(s1, state1) : 0;
+      std::memcpy(bytes + (i * 2) * 2, &v0, 2);
+      std::memcpy(bytes + (i * 2 + 1) * 2, &v1, 2);
+    }
+    ditherState[0] = state0;
+    ditherState[1] = state1;
+  } else if (validBits == 24 && bits == 32) {
+    const size_t totalSamples = static_cast<size_t>(frames) * 2;
+    for (size_t idx = 0; idx < totalSamples; ++idx) {
+      const float raw = scratch[idx];
+      const float sample = std::isfinite(raw) ? std::clamp(raw, -1.f, 1.f) : 0.f;
+      int32_t value = static_cast<int32_t>(std::llround(static_cast<double>(sample) * 8388607.));
+      value = static_cast<int32_t>(static_cast<int64_t>(value) * 256);
+      std::memcpy(bytes + idx * 4, &value, 4);
+    }
+  } else if (validBits == 24) {
+    const size_t totalSamples = static_cast<size_t>(frames) * 2;
+    for (size_t idx = 0; idx < totalSamples; ++idx) {
+      const float raw = scratch[idx];
+      const float sample = std::isfinite(raw) ? std::clamp(raw, -1.f, 1.f) : 0.f;
+      const int32_t value = static_cast<int32_t>(std::llround(static_cast<double>(sample) * 8388607.));
+      const uint32_t bits24 = static_cast<uint32_t>(value);
+      bytes[idx * 3] = static_cast<BYTE>(bits24);
+      bytes[idx * 3 + 1] = static_cast<BYTE>(bits24 >> 8);
+      bytes[idx * 3 + 2] = static_cast<BYTE>(bits24 >> 16);
+    }
+  } else {
+    const size_t totalSamples = static_cast<size_t>(frames) * 2;
+    for (size_t idx = 0; idx < totalSamples; ++idx) {
+      const float raw = scratch[idx];
+      const float sample = std::isfinite(raw) ? std::clamp(raw, -1.f, 1.f) : 0.f;
+      const int32_t value = static_cast<int32_t>(std::llround(static_cast<double>(sample) * 2147483647.));
+      std::memcpy(bytes + idx * 4, &value, 4);
+    }
+  }
+}
 
 // Pre-allocated circular source history owned exclusively by the resampler worker thread.
 struct SourceHistory {
@@ -261,9 +372,10 @@ struct WasapiPool {
   std::atomic<REFERENCE_TIME> devicePeriod{0};
   std::atomic<REFERENCE_TIME> streamLatency{0};
 
-  // Per-channel TPDF dither state owned exclusively by the RT render thread (zero RT allocations).
+  // Per-channel TPDF dither state and stereo scratch owned exclusively by the RT render thread (zero RT allocations).
   std::array<std::uint64_t, 2> ditherState{spatial::TpdfChannelSeed(0), spatial::TpdfChannelSeed(1)};
   spatial::AudioGapRamp gapRamp{};
+  std::array<float, kMaxBlockFrames * 2> renderScratch{};
 
   // Lock-free SPSC rings (zero mutexes).
   InputBlockRing inputRing{};
@@ -271,6 +383,8 @@ struct WasapiPool {
 
   // Owned exclusively by resampler worker thread.
   SourceHistory srcHistory{};
+  std::array<float, kResamplerBatchFrames * 2> resamplerStagePcm{};
+  std::array<double, kResamplerBatchFrames> resamplerStageSrcPos{};
   spatial::ClockRateServo clockServo{};
   double srcCursor = 0.0;
   uint64_t expectedFirst = 0;
@@ -670,52 +784,76 @@ struct WasapiPool {
           1024ULL,
           8192ULL);
 
-      bool produced = false;
-      std::array<float, 2> outFrame{};
-      while (renderRing.available() < targetFill || isDraining) {
-        if (renderRing.freeSpace() == 0) break;
-        if (srcCursor >= static_cast<double>(srcHistory.end)) break;
-        const bool unityBypass =
-            (outRate == kSourceSampleRate) && (step == 1.0) && (std::floor(srcCursor) == srcCursor);
-        // Reserve sinc lookahead for the full ClockRateServo positive range (ratio <= 1.002)
-        // so switching from 48 kHz unity bypass to HighQualitySinc on the first non-zero clock
-        // correction never starves the active period during non-draining playback.
-        const unsigned requiredLookahead =
-            unityBypass ? spatial::HighQualitySinc::Radius(1.002) : radius;
-        if (!isDraining &&
-            srcCursor + static_cast<double>(requiredLookahead) >= static_cast<double>(srcHistory.end)) {
-          break;
-        }
+      const bool unityBypass =
+          (outRate == kSourceSampleRate) && (step == 1.0) && (std::floor(srcCursor) == srcCursor);
+      // Reserve sinc lookahead for the full ClockRateServo positive range (ratio <= 1.002)
+      // so switching from 48 kHz unity bypass to HighQualitySinc on the first non-zero clock
+      // correction never starves the active period during non-draining playback.
+      const unsigned requiredLookahead =
+          unityBypass ? spatial::HighQualitySinc::Radius(1.002) : radius;
+      const double srcEnd = static_cast<double>(srcHistory.end);
 
+      bool produced = false;
+      while (true) {
+        const uint64_t avail = renderRing.available();
+        if (!isDraining && avail >= targetFill) break;
+        const uint64_t freeFrames = avail < kRenderRingFrames ? (kRenderRingFrames - avail) : 0;
+        if (freeFrames == 0) break;
+        if (srcCursor >= srcEnd) break;
+        if (!isDraining && srcCursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
+
+        uint64_t maxToProduce = freeFrames;
+        if (!isDraining && targetFill > avail) {
+          maxToProduce = (std::min)(maxToProduce, targetFill - avail);
+        }
+        const size_t batchLimit = static_cast<size_t>((std::min<uint64_t>)(maxToProduce, kResamplerBatchFrames));
+
+        size_t count = 0;
+        double cursor = srcCursor;
         if (unityBypass) {
-          if (const float* srcFrame = srcHistory.frame(static_cast<std::int64_t>(srcCursor))) {
-            outFrame[0] = srcFrame[0];
-            outFrame[1] = srcFrame[1];
-          } else {
-            outFrame[0] = 0.f;
-            outFrame[1] = 0.f;
+          for (; count < batchLimit; ++count) {
+            if (cursor >= srcEnd) break;
+            if (!isDraining && cursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
+            if (const float* srcFrame = srcHistory.frame(static_cast<std::int64_t>(cursor))) {
+              resamplerStagePcm[count * 2] = srcFrame[0];
+              resamplerStagePcm[count * 2 + 1] = srcFrame[1];
+            } else {
+              resamplerStagePcm[count * 2] = 0.f;
+              resamplerStagePcm[count * 2 + 1] = 0.f;
+            }
+            cursor += step;
+            resamplerStageSrcPos[count] = cursor;
           }
         } else {
-          spatial::HighQualitySinc::SampleRing(
-              srcCursor,
-              step,
-              2,
-              srcHistory.data.data(),
-              kSrcHistoryFrames,
-              static_cast<std::int64_t>(srcHistory.base),
-              static_cast<std::int64_t>(srcHistory.end),
-              std::span<float>(outFrame.data(), 2));
+          for (; count < batchLimit; ++count) {
+            if (cursor >= srcEnd) break;
+            if (!isDraining && cursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
+            spatial::HighQualitySinc::SampleRing(
+                cursor,
+                step,
+                2,
+                srcHistory.data.data(),
+                kSrcHistoryFrames,
+                static_cast<std::int64_t>(srcHistory.base),
+                static_cast<std::int64_t>(srcHistory.end),
+                std::span<float>(&resamplerStagePcm[count * 2], 2));
+            cursor += step;
+            resamplerStageSrcPos[count] = cursor;
+          }
         }
 
-        const double nextCursor = srcCursor + step;
-        if (!renderRing.push(outFrame[0], outFrame[1], nextCursor)) break;
+        if (count == 0) break;
+        const size_t pushed = renderRing.pushBatch(
+            resamplerStagePcm.data(), resamplerStageSrcPos.data(), count);
+        if (pushed == 0) break;
         if (unityBypass) {
-          unityBypassFrames.fetch_add(1, std::memory_order_relaxed);
+          unityBypassFrames.fetch_add(pushed, std::memory_order_relaxed);
         } else {
-          sincResampledFrames.fetch_add(1, std::memory_order_relaxed);
+          sincResampledFrames.fetch_add(pushed, std::memory_order_relaxed);
         }
-        srcCursor = nextCursor;
+        srcCursor = resamplerStageSrcPos[pushed - 1];
         produced = true;
+        if (pushed < count) break;
       }
 
       if (produced) {
@@ -868,49 +1006,20 @@ struct WasapiPool {
         hr = ep.render->GetBuffer(frames, &bytes);
         if (FAILED(hr)) break;
 
-        auto* floatOutput = ep.isFloat ? reinterpret_cast<float*>(bytes) : nullptr;
-        UINT32 at = 0;
         phase.store(5, std::memory_order_relaxed);
         const bool isDrainingNow = draining.load(std::memory_order_acquire);
 
-        for (UINT32 i = 0; i < frames; ++i) {
-          float frame[2]{0.f, 0.f};
-          double poppedSrc = lastConsumedSrc;
-          const bool have = renderRing.pop(frame[0], frame[1], poppedSrc);
-          if (have) {
-            ++at;
-            lastConsumedSrc = poppedSrc;
-          }
-          gapRamp.Process(std::span<float>(frame, 2), have);
-          if (ep.isFloat) {
-            floatOutput[i * 2] = frame[0];
-            floatOutput[i * 2 + 1] = frame[1];
-          } else {
-            for (UINT32 c = 0; c < 2; ++c) {
-              const UINT32 idx = i * 2 + c;
-              const float sample = std::isfinite(frame[c]) ? std::clamp(frame[c], -1.f, 1.f) : 0.f;
-              if (ep.bits == 16) {
-                const bool activeSample = have || (sample != 0.f);
-                const int16_t value = activeSample ? spatial::QuantizeInt16Tpdf(sample, ditherState[c]) : 0;
-                std::memcpy(bytes + idx * 2, &value, 2);
-              } else if (ep.validBits == 24) {
-                int32_t value = (int32_t)llround((double)sample * 8388607.);
-                if (ep.bits == 32) {
-                  value = (int32_t)((int64_t)value * 256);
-                  std::memcpy(bytes + idx * 4, &value, 4);
-                } else {
-                  uint32_t bits = (uint32_t)value;
-                  bytes[idx * 3] = (BYTE)bits;
-                  bytes[idx * 3 + 1] = (BYTE)(bits >> 8);
-                  bytes[idx * 3 + 2] = (BYTE)(bits >> 16);
-                }
-              } else {
-                int32_t value = (int32_t)llround((double)sample * 2147483647.);
-                std::memcpy(bytes + idx * 4, &value, 4);
-              }
-            }
-          }
+        float* const scratch = renderScratch.data();
+        const UINT32 at = static_cast<UINT32>(renderRing.popBatch(scratch, frames, lastConsumedSrc));
+        if (at < frames) {
+          std::memset(scratch + static_cast<size_t>(at) * 2,
+                      0,
+                      static_cast<size_t>(frames - at) * 2 * sizeof(float));
         }
+        for (UINT32 i = 0; i < frames; ++i) {
+          gapRamp.Process(std::span<float>(scratch + static_cast<size_t>(i) * 2, 2), i < at);
+        }
+        convertStereoPcm(bytes, scratch, frames, at, ep.isFloat, ep.bits, ep.validBits, ditherState);
 
         if (at < frames) {
           if (!isDrainingNow) {
@@ -1272,3 +1381,55 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
   }
   return failed ? -3 : 0;
 }
+
+#ifdef NSP_WASAPI_MOCK_TEST
+namespace wasapi_pool_test {
+
+size_t renderRingCapacity() noexcept {
+  return kRenderRingFrames;
+}
+
+void* createRenderRing() {
+  return new RenderPcmRing();
+}
+
+void destroyRenderRing(void* ring) {
+  delete static_cast<RenderPcmRing*>(ring);
+}
+
+size_t renderRingPushBatch(void* ring, const float* stereoPcm, const double* srcPositions, size_t count) noexcept {
+  return static_cast<RenderPcmRing*>(ring)->pushBatch(stereoPcm, srcPositions, count);
+}
+
+size_t renderRingPopBatch(void* ring, float* stereoPcm, size_t maxFrames, double& lastSrcPos) noexcept {
+  return static_cast<RenderPcmRing*>(ring)->popBatch(stereoPcm, maxFrames, lastSrcPos);
+}
+
+uint64_t renderRingAvailable(const void* ring) noexcept {
+  return static_cast<const RenderPcmRing*>(ring)->available();
+}
+
+uint64_t renderRingFreeSpace(const void* ring) noexcept {
+  return static_cast<const RenderPcmRing*>(ring)->freeSpace();
+}
+
+void renderRingClearConsumer(void* ring) noexcept {
+  static_cast<RenderPcmRing*>(ring)->clearConsumer();
+}
+
+void convertStereoPcmForTest(BYTE* bytes,
+                             const float* scratch,
+                             UINT32 frames,
+                             UINT32 at,
+                             bool isFloat,
+                             UINT32 bits,
+                             UINT32 validBits,
+                             std::uint64_t ditherState[2]) noexcept {
+  std::array<std::uint64_t, 2> state{ditherState[0], ditherState[1]};
+  convertStereoPcm(bytes, scratch, frames, at, isFloat, bits, validBits, state);
+  ditherState[0] = state[0];
+  ditherState[1] = state[1];
+}
+
+}  // namespace wasapi_pool_test
+#endif
