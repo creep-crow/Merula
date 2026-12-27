@@ -4525,3 +4525,155 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
  }
 }
 console.log('PASS configuration page fault taxonomy localization, red status dot, and one-click recovery banner');
+
+// Parallel startup GET concurrency (verified deterministically via deferred() gates) and per-route failure semantics.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const deferred=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej;});return {promise,resolve,reject};};
+ const flushTurns=async(turns=20)=>{for(let i=0;i<turns;i++)await new Promise(resolve=>setImmediate(resolve));};
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ const startupRoutes=[
+  '/api/web/bootstrap',
+  '/api/web/drivers',
+  '/api/web/endpoints',
+  '/api/web/config/playback',
+  '/api/web/presets',
+  '/api/web/status',
+ ];
+ const makeStartupReply=(url)=>{
+  if(url==='/api/web/bootstrap')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'parallel-tok',language:'en',control:false,pid:1,ownerPid:0,elevated:false,configs:['playback','backend']})};
+  if(url==='/api/web/drivers')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Parallel ASIO',driver:'asio:{parallel}'}]})};
+  if(url==='/api/web/endpoints')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
+  if(url==='/api/web/config/playback')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:'parallel-rev',config:structuredClone(playback),formDefaults,validationError:null,validationErrorDetail:null})};
+  if(url==='/api/web/presets')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[{name:'Studio',revision:'parallel-rev',modifiedMs:1700000000001,active:true,liveCompatible:null,valid:true}],sessionRunning:false,activeRevision:'parallel-rev'})};
+  if(url==='/api/web/status')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
+  throw Error(`Unexpected parallel-startup API ${url}`);
+ };
+ try{
+  // 1. Deterministic deferred()-gate concurrency check for all six startup GET routes.
+  const gates=Object.fromEntries(startupRoutes.map(route=>[route,deferred()]));
+  const parElements=new Map();
+  const parEl=id=>{if(!parElements.has(id))parElements.set(id,new Element());return parElements.get(id);};
+  parEl('configForm').append(parEl('fields'));
+  parEl('savePresetInline').hidden=true;
+  parEl('savePresetAs').setAttribute('aria-expanded','false');
+  let parInFlight=0,parMaxInFlight=0,bootstrapCalls=0;
+  const seenRoutes=new Set();
+  globalThis.document={getElementById:parEl,createElement:tag=>new Element(tag),hidden:false};
+  globalThis.window={addEventListener(){}};
+  globalThis.setTimeout=()=>0;
+  globalThis.clearTimeout=()=>{};
+  globalThis.fetch=async(url)=>{
+   if(url==='/api/web/bootstrap')bootstrapCalls++;
+   seenRoutes.add(url);
+   parInFlight++;
+   parMaxInFlight=Math.max(parMaxInFlight,parInFlight);
+   try{
+    if(url in gates)await gates[url].promise;
+    return makeStartupReply(url);
+   }finally{
+    parInFlight--;
+   }
+  };
+  const importPromise=import(new URL('./configuration.js',import.meta.url).href+`?parallel-startup=${Date.now()}`);
+  try{
+   await flushTurns();
+   assert.equal(seenRoutes.size,6,'bootstrap() requests all six startup GET routes before any resolves');
+   for(const route of startupRoutes)assert.ok(seenRoutes.has(route),`bootstrap() requested ${route}`);
+   assert.equal(parInFlight,6,'bootstrap() holds all six startup GET requests in flight simultaneously');
+   assert.equal(parMaxInFlight,6,'bootstrap() dispatches all six startup GET requests concurrently before awaiting completion');
+   for(const route of startupRoutes)gates[route].resolve();
+   await importPromise;
+  }finally{
+   for(const route of startupRoutes)gates[route].resolve();
+  }
+  assert.equal(parInFlight,0,'bootstrap() settles all six startup GET requests');
+  assert.equal(bootstrapCalls,1,'Initial poll() does not trigger a redundant refreshWriteToken() /bootstrap call');
+  assert.equal(parEl('asioDrivers').children.length,1,'ASIO drivers populated before form render');
+  assert.ok(parEl('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'Playback form rendered');
+  assert.equal(parEl('presetSelect').value,'Studio','Preset bar populated from prefetched presets');
+  assert.notEqual(parEl('statusDot').dataset.state,'offline','Initial status applied cleanly');
+
+  // 2. Per-route startup failure semantics.
+  const runFailureCase=async(tag,failRoute,failResponse)=>{
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   el('savePresetInline').hidden=true;
+   el('savePresetAs').setAttribute('aria-expanded','false');
+   let scheduledPoll=false;
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>{scheduledPoll=true;return 0;};
+   globalThis.clearTimeout=()=>{};
+   globalThis.fetch=async(url)=>{
+    if(url===failRoute)return failResponse();
+    return makeStartupReply(url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?parallel-fail-${tag}-${Date.now()}`);
+   return {el,scheduledPoll};
+  };
+
+  // endpoints failure -> empty fallback without aborting startup.
+  {
+   const {el,scheduledPoll}=await runFailureCase('endpoints','/api/web/endpoints',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'EndpointsUnavailable'})}));
+   assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'endpoints failure does not abort startup');
+   assert.equal(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),false,'endpoints failure does not trigger offline recovery');
+   assert.equal(scheduledPoll,true,'endpoints failure still starts polling');
+  }
+  // presets failure -> updates #presetHint without aborting startup.
+  {
+   const hintUpdates=[];
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   el('savePresetInline').hidden=true;
+   el('savePresetAs').setAttribute('aria-expanded','false');
+   const hintEl=el('presetHint');
+   let hintText='';
+   Object.defineProperty(hintEl,'textContent',{
+    get(){return hintText;},
+    set(v){hintText=String(v);hintUpdates.push({text:hintText,tone:hintEl.dataset.tone});},
+    configurable:true,
+   });
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>0;
+   globalThis.clearTimeout=()=>{};
+   globalThis.fetch=async(url)=>{
+    if(url==='/api/web/presets')return {ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'PresetsReadFailed'})};
+    return makeStartupReply(url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?parallel-fail-presets-${Date.now()}`);
+   assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'presets failure does not abort startup');
+   assert.ok(hintUpdates.some(u=>u.tone==='error'&&/PresetsReadFailed/.test(u.text)),'presets failure reports error in #presetHint');
+  }
+  // status failure (non-offline) -> reports status fetch error without aborting startup.
+  {
+   const {el,scheduledPoll}=await runFailureCase('status','/api/web/status',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'StatusBackendBusy'})}));
+   assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'status failure does not abort startup');
+   assert.match(el('runtime').textContent,/StatusBackendBusy/,'status failure reports error in #runtime');
+   assert.equal(scheduledPoll,true,'status failure still schedules next poll');
+  }
+  // drivers failure -> triggers offline recovery without starting poll.
+  {
+   const {el,scheduledPoll}=await runFailureCase('drivers','/api/web/drivers',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'DriversFailed'})}));
+   assert.equal(el('statusDot').dataset.state,'offline','drivers failure triggers offline status');
+   assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'drivers failure renders offline recovery');
+   assert.equal(scheduledPoll,false,'drivers failure does not schedule polling');
+  }
+  // config/playback failure -> triggers offline recovery without starting poll.
+  {
+   const {el,scheduledPoll}=await runFailureCase('config','/api/web/config/playback',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'ConfigReadFailed'})}));
+   assert.equal(el('statusDot').dataset.state,'offline','config/playback failure triggers offline status');
+   assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'config/playback failure renders offline recovery');
+   assert.equal(scheduledPoll,false,'config/playback failure does not schedule polling');
+  }
+
+  console.log('PASS configuration page parallel startup (6 concurrent GETs verified via deferred gates) and per-route failure semantics');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
