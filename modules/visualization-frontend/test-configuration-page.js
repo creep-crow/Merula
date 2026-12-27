@@ -2856,11 +2856,13 @@ for(const expected of [
   await import(new URL('./configuration.js',import.meta.url).href+`?offline-fixture=${expected.locale}-${Date.now()}`);
   assert.equal(offlineEl('statusDot').dataset.state,'offline',`[${expected.locale}] #statusDot switches to offline on non-JSON 404 bootstrap`);
   assert.equal(offlineEl('runtime').textContent,expected.hostOffline,`[${expected.locale}] #runtime leaves Reading and shows localized host offline text`);
-  assert.ok(!offlineEl('result').textContent.includes('SyntaxError'),`[${expected.locale}] #result does not surface raw SyntaxError`);
+  assert.equal(offlineEl('result').textContent,'',`[${expected.locale}] #result has no duplicate offline error text`);
+  assert.equal(offlineEl('runtimeRawDetails').hidden,true,`[${expected.locale}] #runtimeRawDetails hidden while offline`);
   const retryBtn=offlineEl('fields').querySelectorAll('button').find(b=>b.id==='retryBootstrap');
   assert.ok(retryBtn,`[${expected.locale}] #fields renders inline Retry connection button`);
   assert.equal(retryBtn.textContent,expected.retryLabel,`[${expected.locale}] retry button uses localized label`);
-  assert.equal(offlineNextPoll,null,`[${expected.locale}] poll() does not run while bootstrap is offline`);
+  assert.equal(statusPolls,0,`[${expected.locale}] poll() does not run while bootstrap is offline`);
+  assert.notEqual(offlineNextPoll,null,`[${expected.locale}] cold-start failure schedules exponential-backoff bootstrap retry`);
   // Offline startup must hide unloaded editor chrome and disable interactive controls.
   assert.equal(offlineEl('configTabs').hidden,true,`[${expected.locale}] #configTabs hidden while offline`);
   assert.equal(offlineEl('presetBar').hidden,true,`[${expected.locale}] #presetBar hidden while offline`);
@@ -4572,6 +4574,221 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
 
+// Cold-start exponential backoff (1s -> 2s -> 4s -> 8s -> 15s cap), hidden-tab pause & visibilitychange reset,
+// deduplicated offline UI, hidden #runtimeRawDetails, automatic recovery into poll(), and mid-session disconnect guard.
+{
+ const previousLanguage=getLanguage();
+ setLanguage('en');
+ const els=new Map();
+ const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+ el('configForm').append(el('reconnectBanner'),el('fields'));
+ el('runtimeRawDetails').hidden=true;
+ el('reconnectBanner').hidden=true;
+ const docListeners={};
+ const timers=[];
+ let timerIdSeq=0;
+ let hostUp=false;
+ let statusCalls=0;
+ let bootstrapCalls=0;
+ let configGetCalls=0;
+ let writeCalls=0;
+ const dspApplyCalls=[];
+ let serverToken='tok-auto-1';
+ let rev='auto-rev-1';
+ let cfg={
+  renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
+  bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+  channelOrder:'olr',sampleRate:48000,master:1,bufferFrames:128,clockSync:true,prebufferFrames:384,drainTimeoutMs:200,
+  mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+  recording:{rawStreamStats:false,pcm:false,telemetrySnapshots:false},
+  outputProcessing:{bypass:false,trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}},
+  routing:{physicalChannels:Array.from({length:12},(_,i)=>i)}
+ };
+ const presetEntries=[{name:'Studio',revision:'preset-studio',modifiedMs:1,active:false,liveCompatible:true,valid:true}];
+ const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+ globalThis.document={
+  getElementById:el,
+  createElement:tag=>new Element(tag),
+  hidden:false,
+  addEventListener(type,fn){(docListeners[type]??=[]).push(fn);},
+  dispatch(type){for(const fn of docListeners[type]??[])fn();}
+ };
+ globalThis.window={addEventListener(){}};
+ answerDialog=()=>true;
+ globalThis.setTimeout=(fn,delay=0)=>{const id=++timerIdSeq;timers.push({id,fn,delay,cleared:false});return id;};
+ globalThis.clearTimeout=id=>{const t=timers.find(item=>item.id===id);if(t)t.cleared=true;};
+ const latestActiveTimer=()=>[...timers].reverse().find(t=>!t.cleared)??null;
+ globalThis.fetch=async(url,options={})=>{
+  if(!hostUp)throw new TypeError('Failed to fetch');
+  const method=options.method??'GET';
+  if(url.endsWith('/bootstrap')){bootstrapCalls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:serverToken})};}
+  if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]})};
+  if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+  if(url.endsWith('/config/playback')&&method==='GET'){configGetCalls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};}
+  if(url.endsWith('/config/backend')&&method==='GET'){configGetCalls++;return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'backend',exists:true,path:'D:/backend.json',revision:'backend-rev-1',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},formDefaults})};}
+  if(url.endsWith('/presets')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:structuredClone(presetEntries),sessionRunning:true,activeRevision:rev})};
+  if(url.endsWith('/status')){
+   statusCalls++;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({
+    fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},
+    backend:{sessionState:'running',config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'ep',playback:structuredClone(cfg)}},
+    activeConfigurationRevision:rev,pendingConfigurationRevision:null,dspReloadError:null
+   })};
+  }
+  writeCalls++;
+  if((options.headers?.['X-NSP-Token']??'')!==serverToken)return {ok:false,status:403,headers:jsonHeaders,json:async()=>({error:'WriteAuthorizationRequired'})};
+  if(url.endsWith('/dsp/apply')&&method==='POST'){
+   const body=JSON.parse(options.body);
+   dspApplyCalls.push({token:options.headers?.['X-NSP-Token']??'',body});
+   if(body.persist!==false&&body.config){cfg=body.config;rev='auto-rev-live-'+writeCalls;}
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),appliedLive:true,activeConfigurationRevision:rev,formDefaults})};
+  }
+  if(url.endsWith('/config/playback')&&method==='PUT'){
+   const body=JSON.parse(options.body);
+   cfg=body.config;
+   rev='auto-rev-put-'+writeCalls;
+   return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/fixture.json',revision:rev,config:structuredClone(cfg),formDefaults})};
+  }
+  throw Error(`Unexpected API ${method} ${url}`);
+ };
+ try{
+  await import(new URL('./configuration.js',import.meta.url).href+`?reconnect-guard=${Date.now()}`);
+  // 1. Deduplicated offline UI and hidden #runtimeRawDetails on cold-start failure.
+  assert.equal(el('result').textContent,'','Cold-start offline leaves #result empty (no duplicate error text)');
+  assert.equal(el('runtimeRawDetails').hidden,true,'#runtimeRawDetails is hidden while cold-start offline');
+  assert.equal(el('reconnectBanner').hidden,true,'#reconnectBanner stays hidden during cold-start offline card');
+  assert.equal(statusCalls,0,'poll() has not started during cold-start offline');
+  const statusText=()=>el('fields').querySelectorAll('p').find(p=>p.id==='offlineBackoffStatus')?.textContent??'';
+  assert.match(statusText(),/retrying in 1s \(attempt 1\)/,'Recovery card shows live backoff countdown');
+
+  // 2. Exponential backoff sequence: 1000 -> 2000 -> 4000 -> 8000 -> 15000 -> 15000 cap.
+  const expectedDelays=[1000,2000,4000,8000,15000,15000];
+  for(let i=0;i<expectedDelays.length;i++){
+   const t=latestActiveTimer();
+   assert.ok(t,`Backoff timer scheduled for attempt ${i+1}`);
+   assert.equal(t.delay,expectedDelays[i],`Backoff delay #${i+1} is ${expectedDelays[i]}ms`);
+   if(i<expectedDelays.length-1){
+    t.cleared=true;
+    await t.fn();
+   }
+  }
+
+  // 3. Manual Retry connection resets backoff back to 1000ms.
+  const retryBtn=el('fields').querySelectorAll('button').find(b=>b.id==='retryBootstrap');
+  assert.ok(retryBtn,'Retry connection button exists');
+  await retryBtn.onclick();
+  assert.equal(latestActiveTimer().delay,1000,'Manual Retry connection resets backoff to 1000ms');
+
+  // 4. Hidden tab pauses backoff; returning to tab resets and retries immediately.
+  globalThis.document.hidden=true;
+  globalThis.document.dispatch('visibilitychange');
+  assert.equal(latestActiveTimer(),null,'Hiding tab cancels pending cold-start retry timer');
+  assert.match(statusText(),/paused while tab is hidden/i,'Offline card reports paused status when tab is hidden');
+
+  // Bring host online and unhide tab -> automatic recovery into poll().
+  hostUp=true;
+  globalThis.document.hidden=false;
+  globalThis.document.dispatch('visibilitychange');
+  await new Promise(r=>setImmediate(r));
+  await new Promise(r=>setImmediate(r));
+  assert.ok(el('fields').querySelectorAll('[data-path]').some(item=>item.dataset.path==='outputBackend'),'Returning to tab auto-recovers configuration form');
+  assert.ok(statusCalls>=1,'Auto-recovery transitions into poll()');
+  assert.equal(el('runtimeRawDetails').hidden,false,'#runtimeRawDetails is shown once host is connected and runtime payload exists');
+  assert.equal(el('reconnectBanner').hidden,true,'#reconnectBanner stays hidden while connected');
+
+  // 5. Mid-session disconnect: show reconnect banner, hide #runtimeRawDetails, lock all write controls, preserve unsaved edits.
+  const find=path=>el('fields').querySelectorAll('[data-path]').find(item=>item.dataset.path===path);
+  el('fields').querySelectorAll('button').find(item=>item.dataset.unitToggle==='gain'&&item.dataset.unitValue==='linear').onclick();
+  find('master').value='0.55';
+  find('master').listeners.input();
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Local edit marks form dirty');
+  el('runtimeRawDetails').open=true;
+
+  hostUp=false;
+  const pollTimer1=latestActiveTimer();
+  assert.ok(pollTimer1,'Poll timer scheduled');
+  pollTimer1.cleared=true;
+  await pollTimer1.fn();
+
+  assert.equal(el('reconnectBanner').hidden,false,'#reconnectBanner appears on mid-session disconnect');
+  assert.match(el('reconnectBannerStatus').textContent,/preserved locally/i,'Reconnect banner explains unsaved edits are preserved');
+  assert.equal(el('runtimeRawDetails').hidden,true,'#runtimeRawDetails hides on mid-session disconnect');
+  assert.equal(el('runtimeRawDetails').open,false,'#runtimeRawDetails collapses on mid-session disconnect');
+  assert.equal(find('master').value,'0.55','Unsaved form value preserved across mid-session disconnect');
+  assert.equal(el('dirtyState').dataset.tone,'dirty','Dirty state preserved across mid-session disconnect');
+  assert.equal(el('save').disabled,true,'#save disabled while disconnected');
+  assert.equal(el('reload').disabled,true,'#reload disabled while disconnected');
+  assert.equal(el('playbackTab').disabled,true,'#playbackTab disabled while disconnected');
+  assert.equal(el('backendTab').disabled,true,'#backendTab disabled while disconnected');
+  assert.equal(el('applyPreset').disabled,true,'#applyPreset disabled while disconnected');
+  assert.equal(el('abTogglePreset').disabled,true,'#abTogglePreset disabled while disconnected');
+  assert.equal(el('savePresetAs').disabled,true,'#savePresetAs disabled while disconnected');
+  assert.equal(el('confirmSavePreset').disabled,true,'#confirmSavePreset disabled while disconnected');
+  assert.equal(el('overwritePreset').disabled,true,'#overwritePreset disabled while disconnected');
+  assert.equal(el('importPreset').disabled,true,'#importPreset disabled while disconnected');
+  assert.equal(el('deletePreset').disabled,true,'#deletePreset disabled while disconnected');
+  const rowTestBtn=el('fields').querySelectorAll('button').find(b=>b.className==='row-test-btn');
+  assert.ok(rowTestBtn,'Test signal row button rendered');
+  assert.equal(rowTestBtn.disabled,true,'Test signal row button disabled while disconnected');
+  const waveBtn=el('fields').querySelectorAll('button').find(b=>b.className==='test-signal-wave-btn');
+  assert.ok(waveBtn,'Test signal waveform button rendered');
+  assert.equal(waveBtn.disabled,true,'Test signal waveform button disabled while disconnected');
+
+  // Programmatic tab clicks while disconnected must not issue config GETs or pollute #result.
+  const configGetsBeforeBlocked=configGetCalls;
+  const resultBeforeTabClick=el('result').textContent;
+  const resultErrorBeforeTabClick=el('result').dataset.error;
+  await el('playbackTab').onclick();
+  await el('backendTab').onclick();
+  assert.equal(configGetCalls,configGetsBeforeBlocked,'Disconnected tab clicks do not issue GET /api/web/config/...');
+  assert.equal(el('result').textContent,resultBeforeTabClick,'Disconnected tab clicks do not pollute #result');
+  assert.equal(el('result').dataset.error,resultErrorBeforeTabClick,'Disconnected tab clicks do not change #result error state');
+
+  // Queuing solo sync while disconnected must not issue dsp/apply before token refresh.
+  const soloBtn=el('fields').querySelectorAll('button').find(b=>b.dataset?.calToggle==='solo');
+  assert.ok(soloBtn,'Solo toggle button rendered');
+  const dspAppliesBeforeSolo=dspApplyCalls.length;
+  soloBtn.onclick();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(dspApplyCalls.length,dspAppliesBeforeSolo,'Disconnected solo toggle queues sync without issuing POST /api/web/dsp/apply');
+
+  // Programmatic write attempts while disconnected must be blocked without issuing HTTP writes.
+  const writesBeforeBlocked=writeCalls;
+  await el('configForm').listeners.submit({preventDefault(){}});
+  await el('save').onclick();
+  assert.equal(writeCalls,writesBeforeBlocked,'Disconnected write attempts do not call fetch');
+
+  // 6. Restart host with rotated token and click Retry now -> refreshes token, hides banner, restores controls, flushes queued solo sync, and saves unsaved edit.
+  serverToken='tok-auto-2';
+  hostUp=true;
+  const bootstrapBeforeRecover=bootstrapCalls;
+  await el('retryNow').onclick();
+  await new Promise(r=>setImmediate(r));
+  assert.equal(bootstrapCalls,bootstrapBeforeRecover+1,'Retry now refreshes write token via /api/web/bootstrap');
+  assert.equal(dspApplyCalls.length,dspAppliesBeforeSolo+1,'Queued solo sync flushes automatically after token refresh');
+  assert.equal(dspApplyCalls[0].token,'tok-auto-2','Flushed solo sync uses refreshed write token');
+  assert.equal(dspApplyCalls[0].body.persist,false,'Flushed solo sync remains transient (persist:false)');
+  assert.equal(dspApplyCalls[0].body.solo?.[0],true,'Flushed solo sync carries queued channel mask');
+  assert.equal(el('reconnectBanner').hidden,true,'#reconnectBanner hides after reconnect');
+  assert.equal(el('runtimeRawDetails').hidden,false,'#runtimeRawDetails restored after reconnect');
+  assert.equal(el('save').disabled,false,'#save re-enabled after reconnect');
+  assert.equal(el('reload').disabled,false,'#reload re-enabled after reconnect');
+  assert.equal(el('playbackTab').disabled,false,'#playbackTab re-enabled after reconnect');
+  assert.equal(el('backendTab').disabled,false,'#backendTab re-enabled after reconnect');
+  assert.equal(el('applyPreset').disabled,false,'#applyPreset re-enabled after reconnect');
+  assert.equal(el('savePresetAs').disabled,false,'#savePresetAs re-enabled after reconnect');
+  assert.equal(rowTestBtn.disabled,false,'Test signal row button re-enabled after reconnect');
+  assert.equal(find('master').value,'0.55','Unsaved edit still intact after reconnect');
+
+  await el('configForm').listeners.submit({preventDefault(){}});
+  assert.equal(cfg.master,0.55,'Saving preserved edit succeeds immediately with refreshed token');
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS cold-start exponential backoff, deduplicated offline UI, hidden #runtimeRawDetails, and mid-session disconnect guard');
+
 // Dedicated contract test for single context-aware save bar, concurrent save warning, Chinese manual-save restart guidance, and preset overwrite confirmation.
 {
  const previousLanguage=getLanguage();
@@ -4829,16 +5046,17 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
    el('savePresetInline').hidden=true;
    el('savePresetAs').setAttribute('aria-expanded','false');
    let scheduledPoll=false;
+   const scheduledDelays=[];
    globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
    globalThis.window={addEventListener(){}};
-   globalThis.setTimeout=()=>{scheduledPoll=true;return 0;};
+   globalThis.setTimeout=(_fn,delay=0)=>{scheduledDelays.push(delay);if(delay===2000)scheduledPoll=true;return scheduledDelays.length;};
    globalThis.clearTimeout=()=>{};
    globalThis.fetch=async(url)=>{
     if(url===failRoute)return failResponse();
     return makeStartupReply(url);
    };
    await import(new URL('./configuration.js',import.meta.url).href+`?parallel-fail-${tag}-${Date.now()}`);
-   return {el,scheduledPoll};
+   return {el,scheduledPoll,scheduledDelays};
   };
 
   // endpoints failure -> empty fallback without aborting startup.
@@ -4884,17 +5102,19 @@ console.log('PASS context-aware save bar, inline structural guidance, Chinese re
   }
   // drivers failure -> triggers offline recovery without starting poll.
   {
-   const {el,scheduledPoll}=await runFailureCase('drivers','/api/web/drivers',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'DriversFailed'})}));
+   const {el,scheduledPoll,scheduledDelays}=await runFailureCase('drivers','/api/web/drivers',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'DriversFailed'})}));
    assert.equal(el('statusDot').dataset.state,'offline','drivers failure triggers offline status');
    assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'drivers failure renders offline recovery');
    assert.equal(scheduledPoll,false,'drivers failure does not schedule polling');
+   assert.ok(scheduledDelays.includes(1000),'drivers failure schedules cold-start backoff retry');
   }
   // config/playback failure -> triggers offline recovery without starting poll.
   {
-   const {el,scheduledPoll}=await runFailureCase('config','/api/web/config/playback',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'ConfigReadFailed'})}));
+   const {el,scheduledPoll,scheduledDelays}=await runFailureCase('config','/api/web/config/playback',()=>({ok:false,status:500,headers:jsonHeaders,json:async()=>({error:'ConfigReadFailed'})}));
    assert.equal(el('statusDot').dataset.state,'offline','config/playback failure triggers offline status');
    assert.ok(el('fields').querySelectorAll('button').some(b=>b.id==='retryBootstrap'),'config/playback failure renders offline recovery');
    assert.equal(scheduledPoll,false,'config/playback failure does not schedule polling');
+   assert.ok(scheduledDelays.includes(1000),'config/playback failure schedules cold-start backoff retry');
   }
 
   console.log('PASS configuration page parallel startup (6 concurrent GETs verified via deferred gates) and per-route failure semantics');
