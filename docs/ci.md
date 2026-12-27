@@ -60,11 +60,13 @@ status check for branch protection:
   FreeSurround 480/240, re-verifies the source manifest, uploads the built
   runtime outputs (`build/nsp-product/` and companion test binaries) as a
   short-lived run-scoped artifact (`retention-days: 1`) for the `core` shard,
-  and preserves build logs as `public-windows-logs-build-and-lint`.
+  and preserves build logs as
+  `public-windows-logs-build-and-lint-<run_id>-<run_attempt>`.
 - `test-shards` (`windows-2022`, `needs: build-and-lint`, `fail-fast: false`):
   runs `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` in parallel across three
-  balanced matrix shards with shard-scoped incremental caches and distinct log
-  artifacts (`public-windows-logs-<shard>`):
+  balanced matrix shards with shard-scoped incremental caches and distinct
+  run/attempt-scoped log artifacts
+  (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
   - `core` (`-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`): downloads
     the built product outputs, installs `jsonschema==4.26.0` using a cached
     Windows pip wheel directory (`~/AppData/Local/pip/Cache`), runs the full

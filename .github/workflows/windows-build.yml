@@ -125,7 +125,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: public-windows-logs-build-and-lint
+          name: public-windows-logs-build-and-lint-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-logs/
           if-no-files-found: warn
           retention-days: 14
@@ -267,7 +267,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: public-windows-logs-${{ matrix.shard }}
+          name: public-windows-logs-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-logs/
           if-no-files-found: warn
           retention-days: 14

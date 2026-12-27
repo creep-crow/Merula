@@ -18,7 +18,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "566905fc0e755feaceb91eb2af68c07febdce6b50f014de5750bfaecb196a104",
+      "sha256": "38f95ffeed32e511478bc22094c1a0c43a0581faae8921a0895d122102a0334f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -46,7 +46,7 @@
       "sourcePath": "AGENTS.md",
       "origin": "public-maintained",
       "bytes": 16453,
-      "sha256": "363039eb285490dddf80252d847f0f36a68fba915173dfc7dc099e919b6a4941"
+      "sha256": "de66537162b5fc4531bec0fd89dd8542e195c2ba2283d43236bf5ac01decc254"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -74,7 +74,7 @@
     },
     {
       "path": "MODIFICATIONS.md",
-      "sha256": "969513296f925d26a325c3fe17e7b0232760eac0e59388a735e5374eac0b44b2",
+      "sha256": "461f45c99633e85c2856f80e47db683fad56008f78f91c4cdd81f58a661ff974",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -410,7 +410,7 @@
     },
     {
       "path": "docs/ci.md",
-      "sha256": "a674b1bf93e48f9f3b1416f174a42849b1ab87982026d7c8c972f8d787dc35c5",
+      "sha256": "22d025a9f3c7c3bf9b069678ab217af2c9045502e2f181f3862ab8e781241b31",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -3692,7 +3692,7 @@
     },
     {
       "path": "modules/media-foundation/README.md",
-      "sha256": "e5571412519bc133c451052bc36e8d497f3c81225d8ac9f17e4df2244a98e0d1",
+      "sha256": "a65db5b2423f1b0f735fa250d22cc5d961fb8c6aaccbeada2aa75c066ba2b9de",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -4223,7 +4223,7 @@
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "sourcePath": "modules/media-foundation/src/films_tv_persistent.h",
       "sourceSha256": "5e24712f8ccbbc8740bfb1feef796e28286055b820fae7df3c29535a16cab787",
-      "sha256": "05df5406b4e6253ffb873614d68cd0dbfebb1a7ebaf64491a40c7e156ba24ab3"
+      "sha256": "014e86465f019a380de3ddef7daa85595a5577a0b00ddd8f3c57636def485aba"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
@@ -4235,7 +4235,7 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "87b4f33c0f1302d92ab39f414a2bc618cd928f3cbef591a2108c0cbdc3dd09c2"
+      "sha256": "31c7d97c47696032e7a75701d64e05c0daa22a58ea3e142a8a8e6137a0b2643a"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -4321,7 +4321,7 @@
       "path": "modules/media-foundation/src/staging_security_test.cpp",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "61c281c231fa66267233dad16cfd20d0b5a32e41cb0e8b23b611594be82dbb40"
+      "sha256": "81ec110546678476556a80c24b50b8ef35e3995b7dc3fde6b97157bf6c4dfa12"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
@@ -4833,7 +4833,7 @@
       "path": "modules/telemetry/engine.py",
       "sourcePath": "modules/telemetry/engine.py",
       "sourceSha256": "656854e8822bfc44c157a4a1f5cd2454e4ab892b2dd6bb66c908dd33108b6be7",
-      "sha256": "0bbbdfefb2cb1d0cd9b3381c81f456a6ae96afe05b04538b1994c8afa47b1b68"
+      "sha256": "8e1816e2ae52ef8ab5e846f97844e9566cbfedfec2e0b5583ac480f78b72035f"
     },
     {
       "path": "modules/telemetry/layout_presets.py",
@@ -4854,12 +4854,6 @@
       "sha256": "6808821ce477d80ca6e25edcd3b50bf99d79d8547f535f16e3ae5fff4fb12a26"
     },
     {
-      "path": "modules/telemetry/routing.py",
-      "sourcePath": "modules/telemetry/routing.py",
-      "sourceSha256": "a53bb88b06d15c2507e7b1c06cf650193f3579dcd5c3d7f910a8e7ecf0c0a22d",
-      "sha256": "611987dad7bb96e0eecc6f0abd7ac3e463af17107029fa75864d9ea7fcb09538"
-    },
-    {
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
@@ -4869,7 +4863,7 @@
       "path": "modules/telemetry/soundscape.py",
       "sourcePath": "modules/telemetry/soundscape.py",
       "sourceSha256": "c66ce3a7b492667344774c07c8c92311ca361b0387b24a889734bad6bf8e1aae",
-      "sha256": "73494aeb27654e2ac9da0f807f74517821be44e826bcbfb9210ad373b87e00ea"
+      "sha256": "659cbffb661cdad852a6f89ff1ab5ea02d6d33421ab7d6779e35d74dbd4ff15b"
     },
     {
       "path": "modules/telemetry/standalone.py",
@@ -4881,7 +4875,7 @@
       "path": "modules/telemetry/test_engine.py",
       "sourcePath": "modules/telemetry/test_engine.py",
       "sourceSha256": "7a14a71e274a6bde2642f75a66d136dbc5feeb1047bd03fa7c4cf9f0f15b9521",
-      "sha256": "05523bfcd8826305e01075d23b0f1f7cd30c537d7b08f9e18ecc96fb66166ff1"
+      "sha256": "61d816cb86e9ef1deb00a6880be4afb873601d856614aa9aee2efa971f915763"
     },
     {
       "path": "modules/telemetry/test_metering.py",
@@ -4896,16 +4890,10 @@
       "sha256": "69622b39f87162e387ebeff835360b5b4d26e04534fde29b7b9671b0c2712ee0"
     },
     {
-      "path": "modules/telemetry/test_routing.py",
-      "sourcePath": "modules/telemetry/test_routing.py",
-      "sourceSha256": "09660746c503c7273d5755c0227bddf28cd9b0eeb40f9ff32df64ddef1273ddd",
-      "sha256": "e621a2aef84e4d4fb858791b54017fb0b416d2cc38b1049f09056dd54de38106"
-    },
-    {
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "f6a86840fea25e610f818949ee89b5a1673c9b7d411f8ddf33d47f6d290b3a0d",
+      "sha256": "e6f0f59841607b349d41206e26282bfc0b788f5b5fb9078d2a2951221e5128c7",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ]
@@ -6194,7 +6182,7 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "9b3598403e0ceca90de70a1ac91496566f615cee0b2c4041f93a340f34580334",
+      "sha256": "d53cd6b16a04be5e5b5004b8ea24bd7e910851653ad5ec6f290b2b4e75869772",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

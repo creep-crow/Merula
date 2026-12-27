@@ -132,8 +132,8 @@ protection:
    the `core` test shard.
 2. **`test-shards` (`windows-2022`, `fail-fast: false`)**: fans out
    `./tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` across three parallel
-   shards with shard-scoped incremental caches and log artifacts
-   (`public-windows-logs-<shard>`):
+   shards with shard-scoped incremental caches and run/attempt-scoped log
+   artifacts (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
    - `core`: `-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform` (downloads
      built runtime outputs and installs cached `jsonschema==4.26.0`)
    - `rust-offline`: `-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
