@@ -392,7 +392,8 @@ static void test_windows_staging_acl_reparse_and_hash() {
         run_cmd_quiet(
             L"icacls.exe \"" + staged_dir +
             L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
-            L"*S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q"),
+            L"/grant:r *S-1-5-32-544:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-545:(OI)(CI)RX /Q"),
         __LINE__);
     check_bool("reject_missing_app_pkg_reuse_dir",
                !mft_guard::create_protected_staging_directory(staged_dir, true),
@@ -408,8 +409,9 @@ static void test_windows_staging_acl_reparse_and_hash() {
         run_cmd_quiet(
             L"icacls.exe \"" + staged_dir +
             L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
-            L"*S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX "
-            L"*S-1-15-2-1:(OI)(CI)RX /Q"),
+            L"/grant:r *S-1-5-32-544:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
+            L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
         __LINE__);
     check_bool("grant_users_modify_dir",
                run_cmd_quiet(L"icacls.exe \"" + staged_dir +
@@ -431,8 +433,9 @@ static void test_windows_staging_acl_reparse_and_hash() {
         run_cmd_quiet(
             L"icacls.exe \"" + staged_dir +
             L"\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F "
-            L"*S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX "
-            L"*S-1-15-2-1:(OI)(CI)RX /Q"),
+            L"/grant:r *S-1-5-32-544:(OI)(CI)F "
+            L"/grant:r *S-1-5-32-545:(OI)(CI)RX "
+            L"/grant:r *S-1-15-2-1:(OI)(CI)RX /Q"),
         __LINE__);
     check_bool("grant_everyone_write_file",
                run_cmd_quiet(L"icacls.exe \"" + staged_dir +
