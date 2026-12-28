@@ -12,7 +12,7 @@ static void films_tv_launch(int disabling) {
     wchar_t *slash=wcsrchr(controller,L'\\');
     if(!slash||wcslen(L"MerulaMftRouteControl.exe")+1>MAX_PATH-(size_t)(slash+1-controller))return;
     wcscpy(slash+1,L"MerulaMftRouteControl.exe");
-    if(!nsp_program(program))return;
+    if(!nsp_verified_program(program))return;
     int count=swprintf(command,4096,L"\"%ls\" media-foundation --mft-controller \"%ls\"%ls",
                        program,controller,disabling?L" --disable":L"");
     if(count<0||(!disabling&&!nsp_append_playback(command,4096,ini)))return;

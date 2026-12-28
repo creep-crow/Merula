@@ -231,31 +231,6 @@ export function exploreWeakConnection(a,b,seed,reach,phase=0){
 // Deform only the visual network, never the measured object coordinates. The
 // field is shared in world space so neighboring strands swim together; its
 // influence falls to zero at every source endpoint.
-export function swimWeakPoint(point,roots,time,outer,maturity=1,inertia=null){
-  if(!isFinite3(point)||!roots?.length||!Number.isFinite(time))return point;
-  const peripheral=clamp((outer-.45)/.4),ready=clamp(maturity);
-  if(peripheral<=0||ready<=0)return point;
-  const x=point[0],y=point[1],z=point[2];
-  let nearestSq=Infinity,origin=null;
-  for(let i=0;i<roots.length;i++){
-    const root=roots[i],dx=x-root[0],dy=y-root[1],dz=z-root[2],dSq=dx*dx+dy*dy+dz*dz;
-    if(dSq<nearestSq){nearestSq=dSq;origin=root;}
-  }
-  const nearest=Math.sqrt(nearestSq),falloff=clamp(nearest/.22);
-  const amplitude=.052*peripheral*ready*falloff;
-  if(amplitude<=1e-8)return point;
-  const phase=time*.52;
-  const fx=Math.sin(phase+y*1.8+z*1.1);
-  const fy=Math.sin(phase*.76+z*1.6-x*1.2+1.4);
-  const fz=Math.sin(phase*.87+x*1.5+y*1.3+2.1);
-  if(!inertia)return [x+fx*amplitude,y+fy*amplitude,z+fz*amplitude];
-  const weight=peripheral*ready*falloff,rot=inertia.rotation,trn=inertia.translation;
-  const dx=x-origin[0],dy=y-origin[1],dz=z-origin[2];
-  return [x+fx*amplitude+weight*(trn[0]+rot[1]*dz-rot[2]*dy),
-    y+fy*amplitude+weight*(trn[1]+rot[2]*dx-rot[0]*dz),
-    z+fz*amplitude+weight*(trn[2]+rot[0]*dy-rot[1]*dx)];
-}
-
 export function swimWeakPointsInPlace(points,roots,time,outer,maturity=1,inertia=null){
   if(!points?.length||!roots?.length||!Number.isFinite(time))return points;
   const peripheral=clamp((outer-.45)/.4),ready=clamp(maturity);
@@ -372,28 +347,12 @@ function walkWeakMembraneBetween(pathA,pathB,outer,{
 
 // A short, tapered patch follows two connected routes from the same measured
 // node. Reject wide or folded wedges instead of filling arbitrary edge pairs.
-export function weakMembraneBetween(pathA,pathB,outer,options={}){
-  const triangles=[];
-  walkWeakMembraneBetween(pathA,pathB,outer,options,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
-    triangles.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
-  });
-  return triangles;
-}
-
 export function emitWeakMembraneBetween(pathA,pathB,outer,onTriangle,options={}){
   return walkWeakMembraneBetween(pathA,pathB,outer,options,onTriangle);
 }
 
 // A mature source may grow a compact fan from its measured core between two
 // of its own main filaments, regardless of surrounding network size.
-export function weakMembraneFromFilaments(paths,outer,growth=1){
-  const triangles=[];
-  emitWeakMembraneFromFilaments(paths,outer,growth,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
-    triangles.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
-  });
-  return triangles;
-}
-
 export function emitWeakMembraneFromFilaments(paths,outer,growth,onTriangle){
   if(outer<.5||!paths?.length||growth<=0)return false;
   growth=clamp(growth);

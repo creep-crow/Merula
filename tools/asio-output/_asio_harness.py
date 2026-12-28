@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 import shutil
 import subprocess
@@ -58,6 +58,21 @@ ASIO_PROBE_LIBRARIES: tuple[str, ...] = (
     "-luuid",
 )
 ASIO_RUNTIME_DLLS: tuple[str, ...] = ("libc++.dll", "libunwind.dll")
+ZIG_SCHEDULER_COMMON_FLAGS: tuple[str, ...] = (
+    "-target",
+    "x86_64-windows-gnu",
+    "-O",
+    "ReleaseSafe",
+)
+ZIG_SCHEDULER_LINK_FLAGS: tuple[str, ...] = (
+    "-lc",
+    "-lws2_32",
+    "-ladvapi32",
+)
+ZIG_SCHEDULER_INCLUDE_DIRS: tuple[str, ...] = (
+    "modules/audio-backends/src",
+    "modules/native-capture",
+)
 
 
 def asio_compile_flags(
@@ -192,6 +207,79 @@ def run_logged(
     return result
 
 
+def zig_scheduler_build_commands(
+    zig: str | Path,
+    output_dir: str | Path,
+    *,
+    root: Path = REPO_ROOT,
+) -> list[list[str]]:
+    """Return canonical Zig build commands for scheduler test and playback binaries."""
+    root_path = Path(root)
+    out_dir = Path(output_dir)
+    include_flags: list[str] = []
+    for include_dir in ZIG_SCHEDULER_INCLUDE_DIRS:
+        include_flags.extend(["-I", str(root_path / include_dir)])
+    exe_flags = [
+        *ZIG_SCHEDULER_COMMON_FLAGS,
+        *ZIG_SCHEDULER_LINK_FLAGS,
+        *include_flags,
+    ]
+    return [
+        [
+            str(zig),
+            "test",
+            str(root_path / "modules/zig-scheduler/output_stream_tests.zig"),
+            *ZIG_SCHEDULER_COMMON_FLAGS,
+            f"-femit-bin={out_dir / 'stream-tests.exe'}",
+        ],
+        [
+            str(zig),
+            "build-exe",
+            str(root_path / "modules/zig-scheduler/playback_probe.zig"),
+            *exe_flags,
+            f"-femit-bin={out_dir / 'playback-probe.exe'}",
+        ],
+        [
+            str(zig),
+            "build-exe",
+            str(root_path / "modules/zig-scheduler/main.zig"),
+            *exe_flags,
+            f"-femit-bin={out_dir / 'merula-scheduler.exe'}",
+        ],
+    ]
+
+
+def build_zig_scheduler_targets(
+    zig: str | Path,
+    output_dir: str | Path,
+    *,
+    root: Path = REPO_ROOT,
+    env: Mapping[str, str] | None = None,
+    timeout: int = 180,
+    log_file: Path | None = None,
+    runner: Callable[[list[str]], object] | None = None,
+) -> dict[str, Path]:
+    """Build ``stream-tests.exe``, ``playback-probe.exe``, and ``merula-scheduler.exe``."""
+    root_path = Path(root)
+    out_dir = Path(output_dir)
+    for command in zig_scheduler_build_commands(zig, out_dir, root=root_path):
+        if runner is not None:
+            runner(command)
+        else:
+            run_logged(
+                command,
+                cwd=root_path,
+                env=env,
+                timeout=timeout,
+                log_file=log_file,
+            )
+    return {
+        "stream_tests": out_dir / "stream-tests.exe",
+        "playback_probe": out_dir / "playback-probe.exe",
+        "scheduler": out_dir / "merula-scheduler.exe",
+    }
+
+
 __all__ = [
     "ASIO_COMMON_FLAGS",
     "ASIO_C_API_SOURCE",
@@ -201,16 +289,21 @@ __all__ = [
     "ASIO_RUNTIME_DLLS",
     "NATIVE_WARNING_FLAGS",
     "REPO_ROOT",
+    "ZIG_SCHEDULER_COMMON_FLAGS",
+    "ZIG_SCHEDULER_INCLUDE_DIRS",
+    "ZIG_SCHEDULER_LINK_FLAGS",
     "add_llvm_dll_directory",
     "asio_backend_sources",
     "asio_compile_flags",
     "build_asio_clang_command",
     "build_croksor",
     "build_zig_env",
+    "build_zig_scheduler_targets",
     "copy_llvm_runtime_dlls",
     "prepend_llvm_to_path",
     "resolve_clangxx",
     "resolve_llvm_bin",
     "resolve_zig",
     "run_logged",
+    "zig_scheduler_build_commands",
 ]
