@@ -14,8 +14,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 4450,
-      "sha256": "1b3b99e2e4a18bf7087f0e01254209ca0da5bd1fd2f72201cf08a6ef2748a58c"
+      "bytes": 4494,
+      "sha256": "581cb27a64d9a5e023bc2bf318819b41a62bca1f5035fe661e395acf77118d41"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -1708,8 +1708,8 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "a12465a90338b007dad3213f7b878533151c330aa5e9a5ad6f223b22fd53f0fe",
-      "bytes": 18900
+      "sha256": "5eb4987bc8961efd7b40a7b9589b0c3997b137dd739d1930639bcc39538a912a",
+      "bytes": 17754
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1762,6 +1762,20 @@
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
       "sha256": "29f2aeb1c0c0728d3c6fb77ccd2b34dbc28a93f7dcdfaab29a5461e9123fba5e",
       "bytes": 4307
+    },
+    {
+      "path": "modules/browser-identity/media-internals-cache.mjs",
+      "sha256": "ff14c07365945d345ff2dd6439d9244e357a79b1f107d8b10a38c4a6e3e92ebc",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 4021
+    },
+    {
+      "path": "modules/browser-identity/media-internals-cache.test.mjs",
+      "sha256": "ea0b68d2410d6b32cd1d606f1e5d1429322cb84eb0e8af89657252c7a3107316",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 10753
     },
     {
       "path": "modules/browser-identity/registry.h",
@@ -7785,10 +7799,10 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "c9b755c5946525a37cea37e114d3dc2d4c156d171b24db3e8fcb04a263c94e47",
+      "sha256": "42d0119c793d61f8803c6cd7ea0731b7ca2d542bff4ce74c2a7e6724f9f45530",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 24467
+      "bytes": 24525
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
@@ -7799,8 +7813,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 20797,
-      "sha256": "4cca73c800716e98b520ee74d0df28eade8d00fc7afb1e3b87046427c70d7171"
+      "bytes": 20846,
+      "sha256": "98a99f0819790bd267cd0aab3a0ace2fc18a21a1547cb429c575ad47df56fe90"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
