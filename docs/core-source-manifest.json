@@ -1812,8 +1812,8 @@
       "path": "modules/croksor/Test-SpatialRenderer.py",
       "sourcePath": "modules/croksor/Test-SpatialRenderer.py",
       "sourceSha256": "75955f758d034b819c7b87ddf1813a9995289eb2ab00e6f357df154d338f01ad",
-      "sha256": "235a69e53c77e3bd0b382a876291cf0e7c365dcde93e4e173234a8eb6d59130e",
-      "bytes": 15445
+      "sha256": "d722c56d5f76c0ace3c00c2aeb114d3055e25e0692bd2b21a6262a786bdde956",
+      "bytes": 14117
     },
     {
       "path": "modules/croksor/Test-ZeroGain.py",
@@ -7546,8 +7546,8 @@
       "path": "tools/asio-output/Test-Playback.py",
       "sourcePath": "tools/asio-output/Test-Playback.py",
       "sourceSha256": "8e5aa3f9c659a30f7e9b6dfe7ccb92b87aff639f365b7ac782e7bf8acdc2d62b",
-      "sha256": "cd1e584798e09a2849130a4415d5432471ca1e1337edd069fa821e668df15dec",
-      "bytes": 3360
+      "sha256": "e02e0c76ff5b9d038b8b797125f4d2a06def0aa07914e3c6f8527a031b2aa487",
+      "bytes": 2626
     },
     {
       "path": "tools/asio-output/Test-RealDevice.py",
@@ -7558,8 +7558,8 @@
     },
     {
       "path": "tools/asio-output/_asio_harness.py",
-      "bytes": 6018,
-      "sha256": "27ce3b9d47a463a549443f9441f083f0f52565cd87f096ea3ceebccc5bb15f24"
+      "bytes": 8760,
+      "sha256": "22cf98c41d9705735743dc4835fb636dc0e28fe0f19c80dfb237f6142086a392"
     },
     {
       "path": "tools/capture-profile/ci_fast_table.py",
@@ -7800,8 +7800,8 @@
     },
     {
       "path": "tools/ci/test_toolchain_paths.py",
-      "bytes": 14278,
-      "sha256": "e0b0b7acd35e8f8656da7496c802922a4baf88d32fa07039d5986783e00ac378"
+      "bytes": 17715,
+      "sha256": "77f66430833f02651d3484c6f9a676d57c82bdf60324947fd5f163b61fb5a12f"
     },
     {
       "path": "tools/ci/test_workflow_action_pins.py",
