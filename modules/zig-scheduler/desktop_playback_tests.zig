@@ -839,6 +839,8 @@ const FakeLivePipeline = struct {
             if (self.headphones) |params| {
                 self.pipeline.binaural_updates += 1;
                 self.pipeline.last_mode = params.mode;
+                self.pipeline.last_decoder = params.decoder;
+                self.pipeline.last_near_field_dvf = params.near_field_dvf;
             }
             const native_cfg = @import("output_processing.zig").NativeConfig.from(self.cfg);
             self.pipeline.last_mute_mask = native_cfg.mute_mask;
@@ -863,6 +865,8 @@ const FakeLivePipeline = struct {
     last_eq: bool = false,
     binaural_updates: usize = 0,
     last_mode: u32 = 1,
+    last_decoder: u32 = 1,
+    last_near_field_dvf: u32 = 1,
     last_mute_mask: u32 = 0,
     last_invert_mask: u32 = 0,
     conv_enabled: bool = true,
@@ -960,6 +964,49 @@ test "mixed headphone reload preflights settings, pipeline holes, profile and na
         try std.testing.expect(p.last_bypass and p.last_eq and p.last_master == 0.5 and p.last_mode == 0);
         try std.testing.expectEqualStrings("C:/room/new.wav", p.last_global_file.?);
     }
+}
+
+test "binaural config v2 retains the x64 prefix, explicit decoder and independent DVF toggle" {
+    const hp = @import("binaural.zig");
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(hp.Native));
+    try std.testing.expectEqual(@as(usize, 72), @offsetOf(hp.Native, "sofa"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(hp.Native, "brir"));
+    try std.testing.expectEqual(@as(usize, 88), @offsetOf(hp.Native, "decoder"));
+    try std.testing.expectEqual(@as(usize, 92), @offsetOf(hp.Native, "near_field_dvf"));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(hp.Metrics));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(hp.HeadPose));
+    const defaults = (hp.Settings{}).native();
+    try std.testing.expect(defaults.size == 96 and defaults.version == 2);
+    try std.testing.expect(defaults.decoder == 1 and defaults.near_field_dvf == 1);
+    var studio = hp.Settings{ .decoder = .@"magls-pc", .nearFieldDvf = false };
+    try std.testing.expect(studio.native().decoder == 0 and studio.native().near_field_dvf == 0);
+    studio.nearFieldDvf = true;
+    try std.testing.expect(studio.native().decoder == 0 and studio.native().near_field_dvf == 1);
+}
+
+test "decoder changes fail before DSP or convolution preparation, DVF and order remain live" {
+    const labels = [_][]const u8{ "L", "R" };
+    const request =
+        \\{"binaural":{"decoder":"magls-pc","nearFieldDvf":false,"hoaOrder":4,"headRadiusMm":93},"processing":{
+        \\  "channels":2,"sampleRate":48000,"bypass":true,"master":0.5,"limiter":false,
+        \\  "ceiling":0.99,"releaseMs":50,"lookaheadFrames":0,"trim":[1,1],"delayFrames":[0,0]}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request, .{});
+    defer parsed.deinit();
+    var pipe = FakeLivePipeline{};
+    const pipelines = [_]?*FakeLivePipeline{&pipe};
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    const decoder = parsed.value.object.getPtr("binaural").?.object.getPtr("decoder").?;
+    const old = decoder.*;
+    for ([_]std.json.Value{ .{ .integer = 0 }, .{ .string = "1" }, .{ .string = "invalid" } }) |invalid| {
+        decoder.* = invalid;
+        try std.testing.expectError(error.InvalidBinauralConfig, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{}));
+    }
+    decoder.* = old;
+    try std.testing.expect(pipe.prepares == 0 and pipe.conv_validations == 0);
+    _ = try live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .decoder = .@"magls-pc" });
+    try std.testing.expect(pipe.binaural_updates == 1 and pipe.dsp_updates == 1);
+    try std.testing.expect(pipe.last_decoder == 0 and pipe.last_near_field_dvf == 0);
 }
 
 test "live DSP reload rejects missing WAV before publishing master gain" {
@@ -1695,6 +1742,59 @@ test "binaural fixed and unified render to L/R on ASIO and WASAPI with FIR" {
         cfg.outputProcessing.?.trim = &.{ 1, 1, 1 };
         try std.testing.expectError(error.InvalidCalibrationChannelCount, cfg.validate());
     }
+}
+
+test "device rate selection is independent of the 48 kHz stereo DSP and shared mix negotiation" {
+    const Device = struct {
+        source_channels: u32 = 0,
+        output_channels: u32 = 0,
+        sources: [2]u32 = .{ 0, 0 },
+        physical: [2]i32 = .{ 0, 0 },
+        sample_rate: f64 = 0,
+        buffer_frames: i32 = 0,
+        processing: @import("output_processing.zig").Config = .{},
+        clock_sync: bool = true,
+        prebuffer_frames: u32 = 0,
+        startup_timeout_ms: u32 = 0,
+        rebuffer_timeout_ms: u32 = 0,
+        max_rebuffers: u32 = 0,
+        drain_timeout_ms: u32 = 0,
+    };
+    for ([_]Config{ valid(), wasapi() }) |initial| {
+        var cfg = initial;
+        cfg.lsac = null;
+        cfg.renderer = "binaural";
+        for ([_]f64{ 44100, 48000, 96000 }) |hz| {
+            cfg.sampleRate = hz;
+            try cfg.validate();
+            var device = Device{};
+            try cfg.applyOutput(&device);
+            try std.testing.expectEqual(hz, device.sample_rate);
+            try std.testing.expectEqual(@as(u32, 48000), device.processing.sample_rate);
+            try std.testing.expectEqual(@as(u32, 2), device.processing.channels);
+            const follows = cfg.wasapi != null and hz == 48000;
+            try std.testing.expectEqual(follows, cfg.followsSystemMix());
+            try std.testing.expectEqualStrings(if (follows) "system-mix" else "exact", cfg.deviceRatePolicy());
+            try std.testing.expectEqual(if (follows) @as(?f64, null) else hz, cfg.requestedDeviceSampleRate());
+            if (cfg.wasapi) |*sink| {
+                sink.mode = "exclusive";
+                try cfg.validate();
+                try std.testing.expectEqual(hz, cfg.requestedDeviceSampleRate().?);
+                try std.testing.expectEqualStrings("exact", cfg.deviceRatePolicy());
+                sink.mode = "shared";
+            }
+        }
+        for ([_]f64{ 0, 44100.5, 47999, 88200, 192000, std.math.inf(f64), std.math.nan(f64) }) |bad| {
+            cfg.sampleRate = bad;
+            try std.testing.expectError(error.InvalidBinauralSampleRate, cfg.validate());
+        }
+    }
+    var speaker = valid();
+    speaker.sampleRate = 192000;
+    try speaker.validate();
+    var notebook = wasapi();
+    notebook.sampleRate = 96000;
+    try std.testing.expectError(error.WasapiRequiresLsac48000, notebook.validate());
 }
 
 test "headphone profile names are local, role-specific, and safe for the native Windows loader" {

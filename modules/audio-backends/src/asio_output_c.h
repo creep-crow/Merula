@@ -18,9 +18,14 @@ extern "C" {
 #define NSP_ASIO_ABI_VERSION 1u
 #define NSP_ASIO_CLOCK_SYNC 1u
 #define NSP_ASIO_REOPEN_ON_RESET 2u
+/* Stereo only. Initial device rate must match exactly. After a driver reset,
+ * adopt only 44100, 48000 or 96000 Hz and report the new rate in stats.
+ * Only available in ABI v1 DLLs exporting nsp_asio_get_device_frames.
+ */
+#define NSP_ASIO_BINAURAL_RATE 4u
 enum {
     NSP_ASIO_OK=0, NSP_ASIO_INVALID=-22, NSP_ASIO_STATE=-16,
-    NSP_ASIO_DEVICE_ERROR=-5, NSP_ASIO_NO_MEMORY=-12
+    NSP_ASIO_DEVICE_ERROR=-5, NSP_ASIO_NO_MEMORY=-12, NSP_ASIO_RATE_UNSUPPORTED=-95
 };
 typedef struct nsp_asio_context* nsp_asio_handle;
 typedef struct nsp_asio_config {
@@ -31,7 +36,7 @@ typedef struct nsp_asio_config {
     const int32_t* physical_channels; /* NULL selects 0..output_channels-1. */
     int32_t device_buffer_frames; /* 0 follows the driver's preference. */
     double device_sample_rate; /* 0 follows the existing device rate policy. */
-    uint32_t flags; /* Bitmask of NSP_ASIO_CLOCK_SYNC and/or NSP_ASIO_REOPEN_ON_RESET, or 0. */
+    uint32_t flags; /* NSP_ASIO_CLOCK_SYNC, NSP_ASIO_REOPEN_ON_RESET, NSP_ASIO_BINAURAL_RATE. */
 } nsp_asio_config;
 typedef struct nsp_asio_stats {
     uint32_t struct_size, abi_version;
@@ -39,6 +44,8 @@ typedef struct nsp_asio_stats {
     uint64_t submitted_frames, buffered_source_frames, required_write_frame;
     uint64_t callbacks, starvation_frames;
     uint32_t device_buffer_frames, minimum_prime_frames;
+    /* 48 kHz producer cursor. Device rate and buffer size are unavailable
+     * (zero) while a format reset is pending or the handle is faulted. */
     double source_frame, device_sample_rate;
 } nsp_asio_stats;
 
@@ -65,12 +72,26 @@ NSP_ASIO_API int32_t nsp_asio_prime(nsp_asio_handle handle);
  * It does not implement a scheduling thread.
  */
 NSP_ASIO_API int32_t nsp_asio_service(nsp_asio_handle handle);
+/* Optional v1 export. Same owner-thread operations as service, with an
+ * event wait of 0..1000 ms for a callback, driver notification or message.
+ * A timeout returns OK. The limit bounds the wait, not driver calls.
+ * Older v1 DLLs expose only nsp_asio_service (equivalent to timeout 0).
+ */
+NSP_ASIO_API int32_t nsp_asio_service_wait(nsp_asio_handle handle, uint32_t timeout_ms);
 NSP_ASIO_API int32_t nsp_asio_finish_input(nsp_asio_handle handle);
 /* Additive ABI v1 entry: silent callbacks retain source/ring during bounded
  * host rebuffering. No driver reopen or second Prime. Resume before EOF drain.
  */
 NSP_ASIO_API int32_t nsp_asio_hold(nsp_asio_handle handle, uint32_t enabled);
 NSP_ASIO_API int32_t nsp_asio_get_stats(nsp_asio_handle handle, nsp_asio_stats* stats);
+/* Additive v1 query. All outputs required. Cumulative PCM frames consumed
+ * by callbacks and their nominal seconds, summed across device rate changes.
+ * Includes silent source PCM. Excludes idle, hold, underrun and EOF padding.
+ * This is not a measurement of the DAC playback position. The current sinc
+ * lookahead is in 48 kHz source frames, zero on bypass or unavailable format.
+ */
+NSP_ASIO_API int32_t nsp_asio_get_device_frames(nsp_asio_handle handle, uint64_t* frames, double* seconds,
+                                               uint32_t* lookahead_source_frames);
 NSP_ASIO_API int32_t nsp_asio_stop(nsp_asio_handle handle);
 /* Stop first if started. Failure retains the handle; success clears *handle. */
 NSP_ASIO_API int32_t nsp_asio_close(nsp_asio_handle* handle);

@@ -3,6 +3,7 @@
 licenses/* -whitespace
 PATENTS -whitespace
 *.patch -whitespace
+modules/croksor/patches/roar-1.2.1-*.patch -text
 
 # Zig's formatter enforces LF line endings on all platforms.
 *.zig text eol=lf

@@ -50,7 +50,8 @@ inline void RethrowIfWorkerExited(const std::atomic<bool>& exited, const std::ex
 }
 long preferred=128, failCreate=0, failStop=0, driverSampleType=ASIOSTFloat32LSB;
 double driverRate=48000;
-bool allow48k=true;
+bool allow48k=true, failSetRate=false;
+double setRateError=0;
 std::uint64_t testClockNs=0;
 bool slowStart=false, earlyResetOnCreate=false;
 double earlyResetRate=96000;
@@ -61,6 +62,8 @@ public:
     std::vector<ASIOBufferInfo> buffers;
     std::vector<std::vector<float>> memory;
     bool running=false;
+    bool switchDuringStop=false;
+    bool* touchedDuringDisposal=nullptr;
     ULONG refs=1;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**) override { return E_NOINTERFACE; }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
@@ -74,13 +77,24 @@ public:
         if(slowStart) { Sleep(500);callbacks.bufferSwitch(0,ASIOTrue); }
         return ASE_OK;
     }
-    ASIOError stop() override { running=false; ++stops; return failStop ? ASE_HWMalfunction : ASE_OK; }
+    ASIOError stop() override {
+        running=false;
+        ++stops;
+        if (switchDuringStop) callbacks.bufferSwitch(0, ASIOTrue);
+        return failStop ? ASE_HWMalfunction : ASE_OK;
+    }
     ASIOError getChannels(long* i,long* o) override { *i=0;*o=32;return ASE_OK; }
     ASIOError getLatencies(long* i,long* o) override { *i=*o=0;return ASE_OK; }
     ASIOError getBufferSize(long* a,long* b,long* p,long* g) override { *a=64;*b=256;*p=preferred;*g=64;return ASE_OK; }
-    ASIOError canSampleRate(double r) override { return (r==44100||(r==48000&&allow48k)||r==96000||r==192000)?ASE_OK:ASE_NoClock; }
+    ASIOError canSampleRate(double r) override {
+        return (r==8000||r==44100||(r==48000&&allow48k)||r==88200||r==96000||r==192000||r==384000)?ASE_OK:ASE_NoClock;
+    }
     ASIOError getSampleRate(double* r) override { *r=driverRate;return ASE_OK; }
-    ASIOError setSampleRate(double r) override {if(canSampleRate(r)!=ASE_OK)return ASE_NoClock;driverRate=r;return ASE_OK;}
+    ASIOError setSampleRate(double r) override {
+        if (failSetRate || canSampleRate(r) != ASE_OK) return ASE_NoClock;
+        driverRate = r + setRateError;
+        return ASE_OK;
+    }
     ASIOError getClockSources(ASIOClockSource*,long* n) override { *n=0;return ASE_OK; }
     ASIOError setClockSource(long) override { return ASE_NotPresent; }
     ASIOError getSamplePosition(ASIOSamples*,ASIOTimeStamp*) override { return ASE_NotPresent; }
@@ -98,7 +112,16 @@ public:
         }
         return ASE_OK;
     }
-    ASIOError disposeBuffers() override { Expect(!running,"dispose while started"); ++disposes; return ASE_OK; }
+    ASIOError disposeBuffers() override {
+        Expect(!running,"dispose while started");
+        if (touchedDuringDisposal) {
+            memory[0][0] = 123;
+            callbacks.bufferSwitch(0, ASIOTrue);
+            *touchedDuringDisposal = memory[0][0] != 123;
+        }
+        ++disposes;
+        return ASE_OK;
+    }
     ASIOError controlPanel() override { return ASE_OK; }
     ASIOError future(long,void*) override { return ASE_NotPresent; }
     ASIOError outputReady() override { return ASE_OK; }

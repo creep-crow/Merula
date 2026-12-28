@@ -111,7 +111,7 @@ jobs:
             work/rust/cargo/registry/index
             work/rust/cargo/registry/cache
             work/rust/cargo/git/db
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             cargo-registry-${{ runner.os }}-
       - name: Prepare pinned build tools and public dependencies
@@ -243,7 +243,7 @@ jobs:
             "" \
             "Merula is based on BestGreed/NativeSpatialPipe. The combined build is distributed under GNU GPL v3, without warranty. See COPYING, LICENSE, NOTICE and LICENSING.md." \
             "- \`Merula-${RELEASE_TAG}-windows-x64.zip\` — compiled Windows binaries, web assets, profiles, \`RELEASE-MANIFEST.json\`, and runtime notices." \
-            "- \`Merula-${RELEASE_TAG}-corresponding-source.zip\` — matching source for this binary at no extra charge, pinned MinHook and patched ROAR 1.1 sources, resolved Cargo registry sources, and third-party notices." \
+            "- \`Merula-${RELEASE_TAG}-corresponding-source.zip\` — matching source for this binary at no extra charge, pinned MinHook and patched ROAR 1.2.1 sources, resolved Cargo registry sources, and third-party notices." \
             "- \`SHA256SUMS\` — SHA-256 digests for both ZIP archives." \
             "" \
             "Verify downloads with \`sha256sum -c SHA256SUMS\` and \`gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}\`." \

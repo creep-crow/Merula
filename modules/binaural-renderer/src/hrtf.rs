@@ -1,35 +1,47 @@
-pub const TAPS: usize = 32;
-#[derive(Clone, Copy, Default)]
+/// Length of each prepared minimum-phase DTF at 48 kHz.
+pub const TAPS: usize = 128;
+#[derive(Clone, Copy)]
 pub(crate) struct Kernel {
     pub ears: [[f32; TAPS]; 2],
+    /// Propagation delay in samples, right minus left.
     pub itd: f32,
 }
 
+impl Default for Kernel {
+    fn default() -> Self {
+        Self {
+            ears: [[0.; TAPS]; 2],
+            itd: 0.,
+        }
+    }
+}
+
 impl Kernel {
-    pub fn synthetic(az: f32, el: f32, radius: f32, order: Option<u8>) -> Self {
+    /// Symmetric reference shared by direct rendering and offline HOA fitting.
+    /// HOA order affects the decoder, never the target transfer function.
+    pub fn synthetic(az: f32, el: f32, radius: f32, _order: Option<u8>) -> Self {
+        let mut h = Self::default();
+        h.set_synthetic(az, el, radius);
+        h
+    }
+
+    pub(super) fn set_synthetic(&mut self, az: f32, el: f32, radius: f32) {
         use std::f32::consts::FRAC_1_SQRT_2 as GAIN;
         // Round the residual sin(π) and cos(π/2) of exact median directions to zero.
         let side = az.sin() * el.cos();
         let side = if side.abs() <= f32::EPSILON { 0. } else { side };
-        let shade = if side == 0. {
-            0.
-        } else {
-            order.map_or(0.25 * side, |n| crate::hoa_bus::project(az, el, n))
-        };
+        let shade = 0.25 * side;
         let common = 0.04 * el.sin() + 0.025 * az.cos() * el.cos();
-        let mut h = Self {
-            // The two shelves already contribute 2*shade/GAIN samples of
-            // differential group delay at DC. Count that part only once.
-            itd: crate::SAMPLE_RATE_HZ as f32 * 3. * radius * side / 343. - 2. * shade / GAIN,
-            ..Self::default()
-        };
+        // The two shelves already contribute 2*shade/GAIN samples of
+        // differential group delay at DC. Count that part only once.
+        self.itd = crate::SAMPLE_RATE_HZ as f32 * 3. * radius * side / 343. - 2. * shade / GAIN;
         // H(z) = GAIN + s(1 - z^-1). Only the lateral term is antisymmetric.
         // Both ears retain identical DC gain, even at ±90° azimuth.
-        for (ear, s) in h.ears.iter_mut().zip([common + shade, common - shade]) {
+        for (ear, s) in self.ears.iter_mut().zip([common + shade, common - shade]) {
             ear[0] = GAIN + s;
             ear[1] = -s;
+            ear[2..].fill(0.);
         }
-        h
     }
 }
 
@@ -69,6 +81,26 @@ mod tests {
                 }
                 let nyquist = |ear: &[f32]| (ear[0] - ear[1]).abs();
                 assert!(nyquist(&left.ears[0]) > nyquist(&left.ears[1]));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_and_hoa_fit_share_the_same_reference_and_count_shelf_delay_once() {
+        for az in [-FRAC_PI_2, -0.7, 0.3, 1.8] {
+            for radius in [0.07, 0.0875, 0.11] {
+                let h = Kernel::synthetic(az, -0.37, radius, None);
+                for order in [3, 4] {
+                    let fit = Kernel::synthetic(az, -0.37, radius, Some(order));
+                    assert_eq!(h.itd, fit.itd);
+                    assert_eq!(h.ears, fit.ears);
+                }
+                let [left, right] = h.ears.map(|ir| {
+                    assert!(ir[2..].iter().all(|&x| x == 0.));
+                    ir[1] / (ir[0] + ir[1])
+                });
+                let expected = 48000. * 3. * radius * az.sin() * (-0.37_f32).cos() / 343.;
+                assert!((h.itd + right - left - expected).abs() < 1e-5);
             }
         }
     }

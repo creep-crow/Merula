@@ -1,26 +1,47 @@
-# ROAR patch for NSP
+# ROAR loudspeaker patches for Merula
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
-Added the seventh item `olr-direct-single.patch`: Single object safe direct writing to the caller planar output, removing the internal PCM workspace/clear/copy; dual-object and larger configurations retain a workspace allocated when added, reused object by object, and maintain the original overlay sequence. Implementation, regression and first packet allocation results (reference outside this source tree).
+[RoarSource.ps1](../RoarSource.ps1) pins the public [AOMediaCodec/roar
+v1.2.1 source](https://github.com/AOMediaCodec/roar/tree/9db9db327af0e578e0098fa4176cdb98f34b90bb)
+at `9db9db327af0e578e0098fa4176cdb98f34b90bb`. Merula ported its
+[1.1 integration](roar-1.1-validated.patch) to this revision and implemented
+the following layers against the public source. Each layer applies to the
+result of the preceding layer.
 
-The standard is built in a temporary isolation warehouse to verify the entire patch chain in reverse order to avoid misjudgments caused by subsequent patches modifying early context and not resetting the real source code. Fixed HEAD New application complete chain and duplicate builds verified.
+| Order | Patch | Change and scope |
+| --- | --- | --- |
+| 1 | [host](roar-1.2.1-host.patch) | Prepare shared speaker geometry, support sparse inputs and per-element resets, and map the 7.1.4 bed to the 7.1.6 and 9.1.4 output layouts. Expose the host's stable batch constructor behind `nsp-olr-batch-experiment`. |
+| 2 | [recovery](roar-1.2.1-recovery.patch) | Resume metadata at the next available sample after a gap. Check durations and propagate position errors. |
+| 3 | [realtime](roar-1.2.1-realtime.patch) | Store one pending position for a fixed mono block. Keep queued metadata when additional updates or subframes require it. |
+| 4 | [silence](roar-1.2.1-silence.patch) | Validate the buffers and skip mixing only when every overlapping input sample is +0 or −0. Preserve ramp timing. |
+| 5 | [reuse](roar-1.2.1-reuse.patch) | Cache four exact position keys per interpreter for eligible gain calculators with fixed geometry. Clear the cache on reset. |
+| 6 | [lookup](roar-1.2.1-lookup.patch) | Index individual renderers and binary-search sorted element IDs. Retain the lookup and duplicate checks for unordered input. |
+| 7 | [opt5](roar-1.2.1-opt5.patch) | Keep a single active processing block, queue future metadata separately and accumulate eligible whole-frame mono sources directly into the group's mix. |
 
-Fixed upstream commit: `60c96e566c1dd2838468006b63ada716549f82b2`. `../Build.ps1` Verify/apply in order, applied patches will not be re-applied; conflicts will report an error immediately.
+The speaker path excludes `roar-1.2.1-obr.patch`. Merula's [headphone
+renderer](../../binaural-renderer/README.md) operates on the input scene.
+The ROAR sources and patches retain the upstream [license](../../../licenses/ROAR-LICENSE)
+and [patent terms](../../../licenses/ROAR-PATENTS).
 
-1. `olr-block-mix.patch`: Existing single-object output copy optimization retains multi-object accumulation order.
-2. `olr-zero-gain.patch`: Added on 2026-10-22; Fixed/Interp Exact zero gain skip, does not change non-zero calculation expressions, interpolation or accumulation order, does not use near-zero thresholds.
-3. `olr-silent-block.patch`: Skip multiply-add only if the actual overlapping input range is all exact zero; still advance object metadata, time and queue, retain size error checking.
-4. `olr-preserve-interp.patch`: Combine double-endpoint interpolation traversal, maintain the addition order of all start inputs first, and then all end inputs sample by sample, and do not merge floating point expressions.
-5. `olr-gain-reuse.patch`: Explicit opt-in of immutable gain calculator; 4-item exact-coordinate gain pool per interpreter, 64-query decay scoring, up to one elimination per cycle on hits below 12.5%. No coordinate quantization, dynamic expansion, cross-thread locks or background GC.
-6. `olr-context-geometry.patch`: Object elements of the same ROAR context share an immutable geometry; NSP is explicitly prepared before the capture starts, and is isolated according to the existing block→pipeline binding. The four contexts are prepared four times, and package processing and object replacement are not rebuilt. Object gain pools, position, interpolation history and workspace remain independent.
+## Reproduce and verify
 
-Zero gain patches are used for OLR paths of NSP verified limited PCM. NSP rejects NaN/Inf before core calls; this patch makes no commitment to preserve propagation behavior for arbitrary non-finite inputs. Any preset negative zero accumulator may retain the zero sign, and the test allows this numerical equivalence; the complete output of the NSP normal initialization requires byte-by-byte consistency, and 800 packets in both direction/full radius modes are passed.
+Use the [Windows build guide](../../../docs/build.md) to prepare
+`work/roar-1.2.1`. Cargo uses a separate checkout at
+`work/roar-product-1.2.1`. The bootstrap and [standalone build](../Build.ps1)
+apply all seven patches in a temporary Git index, then reverse them from
+`opt5` to `host` and compare the restored tree to the pinned tree.
+The expected patched tree includes all tracked files. Extra files, even
+ignored ones, invalidate the product checkout. Keep the patch bytes intact,
+including context whitespace and line endings.
 
-Verification tool: `../Test-ZeroGain.py`. Covers real processing block code, various frame numbers, channel numbers, overlapping boundaries, missing interpolation endpoints, positive and negative zeros, non-zero minimum gain, and output size errors.
+The [Core suite](../../../tools/ci/Test-Candidate.ps1) runs
+[checkout recovery tests](../../../tools/ci/Test-PrepareWindows.ps1),
+[prepared element tests](../tests/olr_prepared_elements.rs) and the
+[OLR matrix](../tests/olr_matrix.rs). The matrix compares prepared and
+generic mixing for full and sparse inputs on seven layouts. It checks
+stable batches on full input, counts allocations and frees for prepared
+individual callbacks, and verifies bed routing and binaural exclusions.
 
-`../Test-GainReuse.py` additionally validates exact keys, contiguous transpositions, 4-item capacity, single eviction, errors not cached, calculator opt-in, instance isolation, and metadata continuity during quiescing. The pool is 552 bytes/object (current x64 build), ~69 KiB for 128 entries; this is a fixed space gain cache, not an object identity or slot GC.
-
-This round of candidate verification (reference outside this source tree) includes original material, all-zero, silent switching and zero-hit displacement conditions. Diagnostic counts only exist in isolated builds, production patches do not introduce corresponding statistics modules or ABIs.
-
-Building, lifecycle and audio validation of shared geometry by block (reference outside this source tree). This does not mean that dynamic layout/6DOF has been implemented; the current fixed layout is inherited while the context is alive and is not re-constructed per package.
-
-Single-round Sonic 140 tank field pressure test (reference outside this source tree). The patch source file retains the upstream BSD 3-Clause Clear/Patent License Statement and does not change its source license.
+The earlier `olr-*.patch` files and `roar-1.1-validated.patch` remain for
+[historical reference](https://github.com/creep-crow/Merula/blob/a407be9aa59eb3f19af5211e4f3de439c4289dd3/modules/croksor/patches/README.md).
+They are outside the 1.2.1 build sequence.

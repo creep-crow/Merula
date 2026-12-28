@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
+// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #pragma once
 #include <cstddef>
 #include <string>
 #include <vector>
 
 namespace spatial {
+inline constexpr bool IsBinauralAsioRate(double rate) noexcept {
+    return rate == 44100 || rate == 48000 || rate == 96000;
+}
+
 // Device configuration only. Input is interleaved 48 kHz PCM; source indices
 // refer to PCM channels, never to a speaker geometry or object identity.
 struct AsioDeviceConfig {
@@ -14,6 +19,7 @@ struct AsioDeviceConfig {
     std::vector<long> physicalChannels;
     long asioBufferFrames{};
     double asioSampleRate{48000};
-    bool reopenOnReset{true}; // Legacy policy; NSP's C entry explicitly disables it.
+    bool reopenOnReset{true}; // C callers opt in explicitly.
+    bool binauralRate{false}; // Require exact stereo rates on open and supported rates on reset.
 };
 }
