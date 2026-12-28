@@ -6,7 +6,9 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -148,6 +150,28 @@ def create_synthetic_workspace(
 
 
 class PackageReleaseTests(unittest.TestCase):
+    def test_bundled_downmix_preserves_channel_order_and_headroom(self) -> None:
+        source = SCRIPT_PATH.parents[2] / "modules/lsac-adapter/build_stereo_filter.py"
+        preset = runpy.run_path(str(source))
+        rel = "build/nsp-product/profiles/" + preset["FILENAME"]
+        self.assertIn(rel, PKG.EXPECTED_BINARIES)
+        data = preset["stereo_filter"]()
+        self.assertEqual(
+            struct.unpack_from("<8s4I", data), (b"NSPNBF01", 48000, 12, 32, 0)
+        )
+        rows = list(struct.iter_unpack("<32f", data[24:]))
+        self.assertEqual(len(rows), 24)
+        self.assertTrue(all(not any(kernel[1:]) for kernel in rows))
+        left, right = ([row[0] for row in group] for group in (rows[:12], rows[12:]))
+        self.assertEqual([i for i, x in enumerate(left) if x], [0, 2, 3, 4, 6, 8, 10])
+        self.assertEqual([i for i, x in enumerate(right) if x], [1, 2, 3, 5, 7, 9, 11])
+        self.assertEqual(
+            [left[i] for i in (1, 0, 2, 3, 5, 4, 7, 6, 9, 8, 11, 10)], right
+        )
+        self.assertAlmostEqual(left[2] / left[0], 2**-0.5)
+        self.assertEqual(left[3] / left[0], 0.25)
+        self.assertLess(sum(map(abs, left)), 0.58)
+
     def assert_manifest_matches(self, archive: zipfile.ZipFile) -> None:
         manifest = json.loads(archive.read("RELEASE-MANIFEST.json"))
         self.assertEqual(
