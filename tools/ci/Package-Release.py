@@ -126,7 +126,15 @@ REQUIRED_NOTICES = (
 RUNTIME_FILES = (
     "contracts/output-layouts.json",
     "contracts/visualization/v0/schema.json",
+    # The viewer fetches layout and silence on every startup, and these two
+    # history windows in demo mode. Other contract fixtures are test-only.
+    "contracts/visualization/v0/fixtures/layout.json",
+    "contracts/visualization/v0/fixtures/silence.json",
+    "contracts/visualization/v0/fixtures/history-partial-600.json",
+    "contracts/visualization/v0/fixtures/history-silent-3600.json",
     "modules/visualization-contract/contract.py",
+    "modules/zig-scheduler/Run-GameTelemetry.ps1",
+    "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
     "modules/telemetry/standalone.py",
     "modules/telemetry/service.py",
     "modules/telemetry/engine.py",
@@ -137,6 +145,7 @@ RUNTIME_FILES = (
     "modules/browser-identity/agent.mjs",
     "modules/browser-identity/atomic-file.mjs",
     "modules/browser-identity/media-internals-cache.mjs",
+    "modules/browser-identity/Inspect-Browser.ps1",
     "modules/browser-identity/extension-id.txt",
     "modules/browser-identity/extension/manifest.json",
     "modules/browser-identity/extension/worker.js",
