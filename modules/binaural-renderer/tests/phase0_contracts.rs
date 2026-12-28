@@ -1314,13 +1314,21 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
         let active = &late[..crossing(-25.)];
         assert!(
             continuous_tail(active),
-            "missing 10 ms of active tail at RT60={rt60}"
+            "missing or duplicated 10 ms block in active tail at RT60={rt60}"
         );
-        // A backwards power sum stays monotone even through missing
-        // audio. Check that a dropped block between callbacks is caught.
+        // Verify both dropped and duplicated blocks in the active tail are caught (G6).
         let mut missing = active.to_vec();
         missing[N / 2..N / 2 + N].fill([0.; 2]);
-        assert!(!continuous_tail(&missing));
+        assert!(!continuous_tail(&missing), "dropped block was not caught");
+        if active.len() >= 2 * N {
+            let mut duplicated = active.to_vec();
+            let src_block = duplicated[..N].to_vec();
+            duplicated[N..2 * N].copy_from_slice(&src_block);
+            assert!(
+                !continuous_tail(&duplicated),
+                "duplicated block was not caught"
+            );
+        }
         // Sample-level concentration remains a transient diagnostic.
         for window in edc[..crossing(-25.)].windows(2) {
             assert!(
@@ -1332,11 +1340,17 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
             (decay / f64::from(rt60) - 1.).abs() < 0.15,
             "T20 extrapolation {decay} vs {rt60}"
         );
+        // G6: Signed IC(f) from 500 Hz to 8 kHz on a headless isotropic fixture
+        // must stay within 0.15 RMS of sinc(2*pi*f*d/c).
         let n = late.len().next_power_of_two();
         let [l, r] = [0, 1].map(|ear| spectrum(late.iter().map(|v| v[ear]), n));
-        for center in [500., 1000., 2000., 4000., 8000.] {
-            let lo = (center / 2_f64.sqrt() * n as f64 / FS).round() as usize;
-            let hi = (center * 2_f64.sqrt() * n as f64 / FS).round() as usize;
+        let centers = [
+            500., 630., 800., 1000., 1250., 1600., 2000., 2500., 3150., 4000., 5000., 6300., 8000.,
+        ];
+        let mut sq_err = 0_f64;
+        for center in centers {
+            let lo = (center / 2_f64.powf(1. / 6.) * n as f64 / FS).round() as usize;
+            let hi = (center * 2_f64.powf(1. / 6.) * n as f64 / FS).round() as usize;
             let (mut ll, mut rr, mut lr, mut expected) = (0., 0., 0., 0.);
             for i in lo..hi {
                 ll += l[i].norm_sqr();
@@ -1347,14 +1361,164 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
             }
             let ic = lr / (ll * rr).sqrt();
             expected /= (hi - lo) as f64;
-            // A finite room realization is noisy. This catches duplicated
-            // mono tails and swapped polarity without claiming a perfect FDN.
-            assert!(
-                (ic - expected).abs() < 0.35,
-                "RT60={rt60} {center} Hz late coherence {ic} vs diffuse {expected}"
-            );
+            sq_err += (ic - expected).powi(2);
+        }
+        let ic_rms = (sq_err / centers.len() as f64).sqrt();
+        assert!(
+            ic_rms < 0.15,
+            "RT60={rt60} late IC(f) RMS error {ic_rms:.4} >= 0.15"
+        );
+    }
+
+    // G6: Short-time band-energy deviation across mixing time t_m (50 ms = 2400 samples)
+    // stays below 0.5 dB on a smooth-decay broadband fixture.
+    let mut cfg = dry(N, 1);
+    cfg.hybrid.externalization = 1.;
+    cfg.hybrid.rt60_mid_s = 0.28;
+    let mut e_wet = engine(cfg.clone());
+    let mut dry_cfg = cfg.clone();
+    dry_cfg.hybrid.externalization = 0.;
+    let mut e_dry = engine(dry_cfg);
+    // Feed 150 ms of broadband noise to reach live steady state, then decay the
+    // input smoothly at -1.5 dB per 10 ms block across t_m = 50 ms (averaged over
+    // 4 independent trials to suppress stochastic noise variance).
+    let mut rng = 0x9E37_79B9u32;
+    let mut block_energy = [0_f64; 12];
+    for _trial in 0..4 {
+        e_wet.reset();
+        e_dry.reset();
+        for b in 0..27 {
+            let pcm: [f32; N] = std::array::from_fn(|s| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2. - 1.;
+                let env = if b < 15 {
+                    1.0
+                } else {
+                    let t_blocks = (b - 15) as f32 + s as f32 / N as f32;
+                    10_f32.powf(-0.075 * t_blocks)
+                };
+                white * env
+            });
+            let objs = [obj(&pcm, 90., 0.)];
+            let f = frame(N, &objs, &[]);
+            let y_wet = render(&mut e_wet, &f);
+            let y_dry = render(&mut e_dry, &f);
+            if b >= 15 {
+                let slot = b - 15;
+                for (w, d) in y_wet.iter().zip(&y_dry) {
+                    let wl = f64::from(w[0]) - f64::from(d[0]);
+                    let wr = f64::from(w[1]) - f64::from(d[1]);
+                    block_energy[slot] += wl * wl + wr * wr;
+                }
+            }
         }
     }
+    // Check 10 ms short-time energy across t_m (30..80 ms, i.e. blocks 3..8 after decay onset)
+    // against a log-linear exponential decay fitted across blocks 2..12.
+    let block_db: Vec<f64> = block_energy[2..12]
+        .iter()
+        .map(|&e| 10. * e.max(1e-30).log10())
+        .collect();
+    let n_pts = block_db.len() as f64;
+    let mean_x = (n_pts - 1.) * 0.5;
+    let mean_y = block_db.iter().sum::<f64>() / n_pts;
+    let (mut num, mut den) = (0., 0.);
+    for (i, &y) in block_db.iter().enumerate() {
+        let dx = i as f64 - mean_x;
+        num += dx * (y - mean_y);
+        den += dx * dx;
+    }
+    let slope = num / den;
+    for (i, &y) in block_db.iter().enumerate().skip(1).take(5) {
+        let expected = mean_y + slope * (i as f64 - mean_x);
+        let dev = (y - expected).abs();
+        assert!(
+            dev < 0.5,
+            "mixing-time band-energy deviation {dev:.3} dB >= 0.5 dB at block {}",
+            i + 2
+        );
+    }
+}
+
+#[test]
+fn t8_room_early_reflections_track_head_pose_without_pumping_global_level() {
+    let mut cfg = dry(N, 1);
+    cfg.hybrid.externalization = 1.;
+    cfg.hybrid.drr_front_protect_db = 9.;
+    cfg.hybrid.rt60_mid_s = 0.28;
+
+    let mut dry_cfg = cfg.clone();
+    dry_cfg.hybrid.externalization = 0.;
+
+    let mut x = [0.; N];
+    x[0] = 1.;
+
+    let render_wet = |pose: HeadPose, az: f64| -> Vec<[f32; 2]> {
+        let slot = Arc::new(AtomicHeadPoseSlot::new());
+        slot.publish(pose);
+        let mut e_wet = BinauralEngine::new(cfg.clone(), slot.clone()).unwrap();
+        let mut e_dry = BinauralEngine::new(dry_cfg.clone(), slot).unwrap();
+        let mut wet = Vec::new();
+        for b in 0..8 {
+            let pcm = if b == 0 { &x[..] } else { &[0.; N][..] };
+            let objs = [obj(pcm, az, 0.)];
+            let f = frame(N, &objs, &[]);
+            let w = render(&mut e_wet, &f);
+            let d = render(&mut e_dry, &f);
+            wet.extend(w.iter().zip(&d).map(|(a, b)| [a[0] - b[0], a[1] - b[1]]));
+        }
+        wet
+    };
+
+    // 3DoF yaw: rotating head by +90° and -90° for a frontal source shifts early
+    // interaural cues while keeping global wet energy invariant under world-space
+    // drr_front_protect_db (no reverb pumping).
+    let front_0 = render_wet(HeadPose::default(), 0.);
+    let front_left = render_wet(yaw(FRAC_PI_2), 0.);
+    let front_right = render_wet(yaw(-FRAC_PI_2), 0.);
+
+    let total_energy =
+        |v: &[[f32; 2]]| -> f64 { v.iter().flatten().map(|s| f64::from(*s).powi(2)).sum() };
+    let e0 = total_energy(&front_0);
+    let el = total_energy(&front_left);
+    let er = total_energy(&front_right);
+    assert!(
+        (10. * (el / e0).log10()).abs() < 0.25 && (10. * (er / e0).log10()).abs() < 0.25,
+        "head rotation pumped global wet energy: e0={e0:e}, el={el:e}, er={er:e}"
+    );
+
+    // Turning head left vs right must swap/shift early reflection interaural cues.
+    let early_diff: f64 = front_left[..2400]
+        .iter()
+        .zip(&front_right[..2400])
+        .map(|(a, b)| (f64::from(a[0] - b[0])).powi(2) + (f64::from(a[1] - b[1])).powi(2))
+        .sum();
+    assert!(
+        early_diff > 1e-4,
+        "3DoF head rotation did not shift early reflections (diff={early_diff:e})"
+    );
+
+    // 6DoF translation: moving listener closer to the left wall (-X) makes the
+    // earliest wall reflection arrive sooner than at the room center.
+    let shifted_pose = HeadPose {
+        quat_xyzw: [0., 0., 0., 1.],
+        pos_xyz_m: [-1.2, 0., 0.],
+        timestamp_ns: 0,
+        flags: 3, // TRACKING | POSITION_VALID
+    };
+    let center_ir = render_wet(HeadPose::default(), 90.);
+    let shifted_ir = render_wet(shifted_pose, 90.);
+    let first_arrival = |v: &[[f32; 2]]| -> usize {
+        v.iter()
+            .position(|p| p[0].abs().max(p[1].abs()) > 1e-4)
+            .expect("missing early reflection")
+    };
+    let t_center = first_arrival(&center_ir);
+    let t_shifted = first_arrival(&shifted_ir);
+    assert!(
+        t_shifted + 40 < t_center,
+        "6DoF translation toward left wall did not advance early reflection: center={t_center}, shifted={t_shifted}"
+    );
 }
 
 fn continuous_tail(active: &[[f32; 2]]) -> bool {
@@ -1367,6 +1531,12 @@ fn continuous_tail(active: &[[f32; 2]]) -> bool {
             }
         } else {
             silent = 0;
+        }
+    }
+    // Also detect duplicated adjacent blocks (identical stereo N-sample slices).
+    for pair in active.chunks_exact(N).collect::<Vec<_>>().windows(2) {
+        if pair[0] == pair[1] && pair[0].iter().any(|&p| p != [0.; 2]) {
+            return false;
         }
     }
     true

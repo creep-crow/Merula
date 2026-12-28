@@ -295,12 +295,12 @@ pub struct BinauralEngine {
     stereo: Vec<[f32; 2]>,
     spatial: Vec<[f32; 2]>,
     clean: Vec<f32>,
-    send: Vec<f32>,
+    room_l: Vec<f32>,
+    room_r: Vec<f32>,
     brir: Vec<[f32; 2]>,
     mixer: mixer::Mixer,
     cross_alignment: mixer::Alignment,
     brir_alignment: mixer::Alignment,
-    protect: mixer::Ramp,
     meter_input: Vec<[f32; 2]>,
     metrics: BinauralMetrics,
 }
@@ -352,7 +352,6 @@ impl BinauralEngine {
             mixer,
             cross_alignment: mixer::Alignment::new(0),
             brir_alignment: mixer::Alignment::new(measured_onset),
-            protect: mixer::Ramp::new(config.hybrid.drr_front_protect_db),
             meter_input: vec![[0.; 2]; n],
             slot,
             pose: HeadPose::default(),
@@ -364,7 +363,8 @@ impl BinauralEngine {
             stereo: vec![[0.; 2]; n],
             spatial: vec![[0.; 2]; n],
             clean: vec![0.; n],
-            send: vec![0.; n],
+            room_l: vec![0.; n],
+            room_r: vec![0.; n],
             brir: vec![[0.; 2]; n],
             metrics: Default::default(),
         })
@@ -384,7 +384,6 @@ impl BinauralEngine {
         self.mixer.reset(&self.config);
         self.cross_alignment.reset();
         self.brir_alignment.reset();
-        self.protect = mixer::Ramp::new(self.config.hybrid.drr_front_protect_db);
         self.metrics = Default::default();
     }
 
@@ -408,7 +407,6 @@ impl BinauralEngine {
         // Cancelling a long room warmup can disable the convolver before
         // its first nonzero weight. Clear it even without a completed fade.
         self.retire_inactive(previously_active);
-        self.protect.set(c.hybrid.drr_front_protect_db);
         self.config.mode = c.mode;
         self.config.equal_loudness_match = c.equal_loudness_match;
         self.config.crossfeed = c.crossfeed.clone();
@@ -416,17 +414,19 @@ impl BinauralEngine {
         let h = &mut self.config.hybrid;
         h.max_direct_objects = c.hybrid.max_direct_objects;
         h.hoa_order = c.hybrid.hoa_order;
-        h.head_radius_m = c.hybrid.head_radius_m;
         h.near_field_dvf = c.hybrid.near_field_dvf;
         h.lfe_gain_db = c.hybrid.lfe_gain_db;
-        h.drr_front_protect_db = c.hybrid.drr_front_protect_db;
         if h.room_dims_m != c.hybrid.room_dims_m
             || h.rt60_mid_s != c.hybrid.rt60_mid_s
             || h.externalization != c.hybrid.externalization
+            || h.drr_front_protect_db != c.hybrid.drr_front_protect_db
+            || h.head_radius_m != c.hybrid.head_radius_m
         {
             h.externalization = c.hybrid.externalization;
             h.room_dims_m = c.hybrid.room_dims_m;
             h.rt60_mid_s = c.hybrid.rt60_mid_s;
+            h.drr_front_protect_db = c.hybrid.drr_front_protect_db;
+            h.head_radius_m = c.hybrid.head_radius_m;
             self.room.configure(h);
         }
         true
@@ -444,7 +444,7 @@ impl BinauralEngine {
             tail = tail
                 .max(self.routes.tail_frames())
                 .max(self.bus.tail_frames())
-                .max(self.room.tail());
+                .max(RoomReverbEngine::tail_frames(&self.room));
             if let Some(native) = &self.native_bus {
                 tail = tail.max(native.tail_frames());
             }
@@ -523,30 +523,6 @@ impl BinauralEngine {
             self.pose.translated(position)
         };
         let h = &self.config.hybrid;
-        // Frontal dialogue protection belongs to the scene. Looking away
-        // must not turn up the global room return.
-        let coeff = -0.05 * ((world_az.cos() * world_el.cos()) as f32).max(0.).powi(4);
-        let start = coeff * self.protect.value(0);
-        let end = coeff * self.protect.value(pcm.len());
-        let first = gain * 10f32.powf(start);
-        let last = if end == start {
-            first
-        } else {
-            gain * 10f32.powf(end)
-        };
-        let step = (last - first) / pcm.len() as f32;
-        // Typically the protection ramp is stationary. Accumulate the
-        // same room history even when the preview is currently muted.
-        if step == 0. {
-            let send_gain = first + step;
-            for (x, send) in pcm.iter().zip(&mut self.send) {
-                *send += send_gain * x;
-            }
-        } else {
-            for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
-                *send += (first + step * (i + 1) as u32 as f32) * x;
-            }
-        }
         self.routes.render(
             routing::SpatialInput {
                 id,
@@ -651,7 +627,6 @@ impl BinauralEngine {
         }
         let direct = if active[1] {
             self.spatial.fill([0.; 2]);
-            self.send.fill(0.);
             self.bus.begin(
                 self.config.hybrid.hoa_order,
                 self.config.hybrid.head_radius_m,
@@ -702,12 +677,24 @@ impl BinauralEngine {
             for x in self.spatial.iter_mut().flatten() {
                 *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
             }
-            for x in &mut self.send {
-                *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+            self.room_l.fill(0.);
+            self.room_r.fill(0.);
+            RoomReverbEngine::process_add(
+                &mut self.room,
+                scene,
+                &self.pose,
+                &mut self.room_l,
+                &mut self.room_r,
+            );
+            for (dst, (&rl, &rr)) in self
+                .spatial
+                .iter_mut()
+                .zip(self.room_l.iter().zip(&self.room_r))
+            {
+                dst[0] += rl;
+                dst[1] += rr;
             }
-            self.room.add(&self.send, &mut self.spatial);
         }
-        self.protect.advance(scene.frames);
         if active[2]
             && let Some(brir) = &mut self.measured
         {

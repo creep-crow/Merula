@@ -35,7 +35,7 @@ impl<const N: usize> Default for DelayPair<N> {
 // Denominator [1,a1,a2,a3] of the third-order Thiran all-pass with D=3+t.
 // The numerator is its reversal. Factoring the products leaves one division
 // and avoids the removable singularity at the pure three-sample delay.
-pub(super) fn thiran(t: f32) -> [f32; 3] {
+pub(crate) fn thiran(t: f32) -> [f32; 3] {
     let f = t / ((t + 4.) * (t + 5.) * (t + 6.));
     [
         -3. * (t + 5.) * (t + 6.) * f,
