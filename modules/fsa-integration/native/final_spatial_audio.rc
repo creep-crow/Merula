@@ -4,6 +4,10 @@
 1 24 "final_spatial_audio.manifest"
 #endif
 
+IDI_MERULA_APP ICON "assets/merula.ico"
+IDI_MERULA_RUNNING ICON "assets/merula-running.ico"
+IDI_MERULA_FAULT ICON "assets/merula-fault.ico"
+
 1 VERSIONINFO
  FILEVERSION 0,1,0,0
  PRODUCTVERSION 0,1,0,0
