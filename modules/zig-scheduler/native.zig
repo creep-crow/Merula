@@ -1143,6 +1143,8 @@ pub const Pipeline = struct {
             const filter_ptr = if (filter) |value| value.ptr else null;
             const upmix_ptr = if (upmix_abi) |*value| value else null;
             if (headphones) |params| {
+                try requireBinauralV2(lib.lookup(Capabilities, "nsp_pipeline_binaural_capabilities"));
+                try params.validate();
                 var cfg = params.native();
                 const sofa = if (params.sofaFile) |file| try a.dupeZ(u8, file) else null;
                 defer if (sofa) |file| a.free(file);
@@ -1151,7 +1153,10 @@ pub const Pipeline = struct {
                 cfg.sofa = if (sofa) |file| file.ptr else null;
                 cfg.brir = if (brir) |file| file.ptr else null;
                 const create = try u.symbol(*const fn (u32, [*:0]const u8, u32, *const binaural.Native, u32, u32, ?*const UpmixAbi) callconv(.C) ?*anyopaque, &lib, "nsp_pipeline_create_binaural_live");
-                p.handle = create(capacity, z.ptr, @intFromBool(record orelse false), &cfg, @intFromBool(unified), @intFromEnum(slot_profile), upmix_ptr);
+                // A null handle alone cannot distinguish profile, upmix and
+                // other creation failures. The native log has the cause.
+                p.handle = create(capacity, z.ptr, @intFromBool(record orelse false), &cfg, @intFromBool(unified), @intFromEnum(slot_profile), upmix_ptr) orelse
+                    return error.BinauralInitializationFailed;
             } else if (slot_profile == .standard) {
                 const create = try u.symbol(Create, &lib, "nsp_pipeline_create_unified_v2");
                 p.handle = create(capacity, @intFromBool(scaled), reference, filter_ptr, z.ptr, @intFromBool(record orelse false), @intFromBool(settings.enabled), settings.amount, settings.highpassHz, code, upmix_ptr);
@@ -1335,25 +1340,16 @@ pub const Pipeline = struct {
         headphones: *const binaural.Native,
     };
     const Capabilities = *const fn () callconv(.C) u32;
+    const mixed_reload: u32 = 1 << 1;
+    const binaural_v2: u32 = 1 << 2;
+    fn requireBinauralV2(capabilities: ?Capabilities) !void {
+        const get = capabilities orelse return error.BinauralRendererUnavailable;
+        if (get() & binaural_v2 == 0) return error.BinauralRendererUnavailable;
+    }
     fn requireMixedReload(capabilities: ?Capabilities) !void {
         const get = capabilities orelse return error.BinauralReloadUnavailable;
-        if (get() & 2 == 0) return error.BinauralReloadUnavailable;
-    }
-    test "mixed reload ABI requires explicit support from the loaded bridge" {
-        const Fake = struct {
-            fn legacy() callconv(.C) u32 {
-                return 1;
-            }
-            fn mixed() callconv(.C) u32 {
-                return 0x82;
-            }
-        };
-        try std.testing.expectEqual(@as(usize, 24), @sizeOf(NativeOutputReloadConfig));
-        try std.testing.expectEqual(@as(usize, 8), @offsetOf(NativeOutputReloadConfig, "dsp"));
-        try std.testing.expectEqual(@as(usize, 16), @offsetOf(NativeOutputReloadConfig, "headphones"));
-        try std.testing.expectError(error.BinauralReloadUnavailable, requireMixedReload(null));
-        try std.testing.expectError(error.BinauralReloadUnavailable, requireMixedReload(&Fake.legacy));
-        try requireMixedReload(&Fake.mixed);
+        const required = mixed_reload | binaural_v2;
+        if (get() & required != required) return error.BinauralReloadUnavailable;
     }
     pub fn loadConvolutionSnapshot(
         self: *Pipeline,
@@ -1448,6 +1444,32 @@ pub const Pipeline = struct {
         a.free(self.dll_path);
     }
 };
+
+test "mixed reload ABI requires explicit support from the loaded bridge" {
+    const Fake = struct {
+        fn legacy() callconv(.C) u32 {
+            return 3;
+        }
+        fn v2Only() callconv(.C) u32 {
+            return 4;
+        }
+        fn mixed() callconv(.C) u32 {
+            return 0x86;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Pipeline.NativeOutputReloadConfig));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Pipeline.NativeOutputReloadConfig, "dsp"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Pipeline.NativeOutputReloadConfig, "headphones"));
+    try std.testing.expectError(error.BinauralRendererUnavailable, Pipeline.requireBinauralV2(null));
+    try std.testing.expectError(error.BinauralRendererUnavailable, Pipeline.requireBinauralV2(&Fake.legacy));
+    try Pipeline.requireBinauralV2(&Fake.v2Only);
+    try Pipeline.requireBinauralV2(&Fake.mixed);
+    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.requireMixedReload(null));
+    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.requireMixedReload(&Fake.legacy));
+    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.requireMixedReload(&Fake.v2Only));
+    try Pipeline.requireMixedReload(&Fake.mixed);
+}
+
 pub const Receiver = struct {
     send: std.DynLib,
     lib: std.DynLib,

@@ -1,0 +1,276 @@
+diff --git a/src/renderer/audio_renderer_api.rs b/src/renderer/audio_renderer_api.rs
+--- a/src/renderer/audio_renderer_api.rs
++++ b/src/renderer/audio_renderer_api.rs
+@@ -17,7 +17,7 @@
+ 
+ use crate::common::definitions::{
+     AudioElementConfig, DownmixMode, Gain, OarError, ObjectPosition, PlanarBufferMut,
+-    PlanarBufferRef, Quaternion, Samples,
++    PlanarBufferRef, PolarCoordinate, Quaternion, Samples,
+ };
+ 
+ /// A trait representing a polymorphic audio renderer backend.
+@@ -58,6 +58,16 @@
+ 
+     /// Discard the previous generation of a preallocated OLR element.
+     fn reset_olr_element(&mut self, _id: u32) -> Result<(), OarError> {
++        Err(OarError::NotSupported)
++    }
++
++    /// Submit one fixed-frame position without allocating a positions vector.
++    fn update_single_olr_position(
++        &mut self,
++        _id: u32,
++        _position: PolarCoordinate,
++        _duration: Samples,
++    ) -> Result<(), OarError> {
+         Err(OarError::NotSupported)
+     }
+ 
+diff --git a/src/renderer/audio_elements_renderer.rs b/src/renderer/audio_elements_renderer.rs
+--- a/src/renderer/audio_elements_renderer.rs
++++ b/src/renderer/audio_elements_renderer.rs
+@@ -20,7 +20,8 @@
+ use crate::common::definitions::ChannelCount;
+ use crate::common::definitions::{
+     AudioElementConfig, DownmixMode, Gain, Interpolate, OarError, ObjectPosition, PlanarBufferMut,
+-    PlanarBufferRef, Quaternion, Samples, MAX_OUTPUT_CHANNEL_COUNT, METADATA_QUEUE_CAPACITY,
++    PlanarBufferRef, PolarCoordinate, Quaternion, Samples, MAX_OUTPUT_CHANNEL_COUNT,
++    METADATA_QUEUE_CAPACITY,
+ };
+ use crate::renderer::audio_renderer_api::AudioRenderer;
+ use crate::utility::oar_utils::cartesian_to_polar_sector_float32;
+@@ -56,6 +57,9 @@
+     active_elements: HashMap<u32, AudioElementConfig>,
+     positions_queues: BTreeMap<u32, ElementPositionsContext>,
+     sub_frame_samples: Option<Samples>,
++    /// An OLR instance attached to one independently prepared host object.
++    fixed_mono: Option<(u32, Samples)>,
++    mono_position: Option<PolarCoordinate>,
+     sub_out_buffer: Vec<f32>,
+     num_out_channels: ChannelCount,
+     /// Underlying spatial rendering backend (e.g. `ObjectRenderer`, `EarRenderer`).
+@@ -83,6 +87,8 @@
+             active_elements: self.active_elements.clone(),
+             positions_queues: self.positions_queues.clone(),
+             sub_frame_samples: self.sub_frame_samples,
++            fixed_mono: self.fixed_mono,
++            mono_position: self.mono_position,
+             sub_out_buffer: Vec::new(),
+             num_out_channels: self.num_out_channels,
+             sub_renderer: None,
+@@ -115,6 +121,8 @@
+             active_elements: HashMap::new(),
+             positions_queues: BTreeMap::new(),
+             sub_frame_samples,
++            fixed_mono: None,
++            mono_position: None,
+             sub_out_buffer: vec![0.0; req_size],
+             num_out_channels,
+             sub_renderer: None,
+@@ -150,14 +158,48 @@
+             active_elements: HashMap::new(),
+             positions_queues: BTreeMap::new(),
+             sub_frame_samples,
++            fixed_mono: None,
++            mono_position: None,
+             sub_out_buffer: vec![0.0; req_size],
+             num_out_channels,
+             sub_renderer: Some(sub),
+         }
+     }
+ 
++    /// Only called by an independently registered mono OLR element.
++    pub(crate) fn with_fixed_mono_backend(
++        sub: Box<dyn AudioRenderer>,
++        channels: ChannelCount,
++        id: u32,
++        frames: Samples,
++        metadata: Samples,
++    ) -> Self {
++        let mut router = Self::with_backend(sub, channels, None);
++        router.fixed_mono = Some((id, frames));
++        router.set_sub_frame_samples(Some(metadata));
++        router
++    }
++
++    /// Called only if a control update changes the block contract or queues
++    /// further metadata before the pending whole-frame update was rendered.
++    fn enqueue_pending_position(&mut self) {
++        if let (Some((id, duration)), Some(position)) = (self.fixed_mono, self.mono_position.take())
++            && let Some(ctx) = self.positions_queues.get_mut(&id)
++        {
++            debug_assert!(ctx.positions.is_empty());
++            ctx.start = 0;
++            ctx.duration = duration.into();
++            ctx.positions.push_back(PositionsMetadataItem {
++                positions: ObjectPosition::Polar(vec![position]),
++                duration,
++            });
++        }
++    }
++
+     /// Sets or updates the sub-frame block size in samples.
+     pub fn set_sub_frame_samples(&mut self, samples: Option<Samples>) {
++        self.enqueue_pending_position();
++        let samples = samples.filter(|&n| !matches!(self.fixed_mono, Some((_, m)) if m == n));
+         self.sub_frame_samples = samples;
+         let samples_val = samples.map(|s| s.value() as usize).unwrap_or(0);
+         let req_size = self.num_out_channels.get() * samples_val;
+@@ -205,6 +247,9 @@
+         }
+         self.active_elements.remove(&id);
+         self.positions_queues.remove(&id);
++        if self.fixed_mono.is_some_and(|(slot, _)| slot == id) {
++            self.mono_position = None;
++        }
+         Ok(())
+     }
+ 
+@@ -224,6 +269,24 @@
+             return Err(OarError::InvalidParameter);
+         }
+ 
++        if self.fixed_mono == Some((id, duration))
++            && self.sub_frame_samples.is_none()
++            && self.mono_position.is_none()
++            && self.positions_queues.get(&id).is_some_and(|ctx| ctx.positions.is_empty())
++        {
++            let position = match positions {
++                ObjectPosition::Cartesian(v) if v.len() == 1 => {
++                    Some(cartesian_to_polar_sector_float32(v[0])?)
++                }
++                ObjectPosition::Polar(v) if v.len() == 1 => Some(v[0]),
++                _ => None,
++            };
++            if position.is_some() {
++                self.mono_position = position;
++                return Ok(());
++            }
++        }
++
+         // Convert cartesian to polar before sending to sub-renderers.
+         let safe_positions = match positions {
+             ObjectPosition::Cartesian(cart_coords) => {
+@@ -236,6 +299,7 @@
+             _ => positions.clone(),
+         };
+ 
++        self.enqueue_pending_position();
+         let context = self.positions_queues.entry(id).or_default();
+         if context.positions.is_empty() {
+             context.start = 0;
+@@ -518,6 +582,7 @@
+         let context = self.positions_queues.get_mut(&id).ok_or(OarError::InvalidParameter)?;
+         self.sub_renderer.as_mut().ok_or(OarError::NotSupported)?.reset_olr_element(id)?;
+         context.positions.clear();
++        self.mono_position = None;
+         context.start = 0;
+         context.duration = 0;
+         Ok(())
+@@ -564,6 +629,12 @@
+         inputs: PlanarBufferRef<'_, '_>,
+         output: &mut PlanarBufferMut<'_, '_>,
+     ) -> Result<(), OarError> {
++        if let (Some((id, frames)), Some(position)) = (self.fixed_mono, self.mono_position) {
++            let sub = self.sub_renderer.as_mut().ok_or(OarError::NotSupported)?;
++            sub.update_single_olr_position(id, position, frames)?;
++            self.mono_position = None;
++            return sub.render(inputs, output);
++        }
+         self.render_sub_frames(inputs, output)
+     }
+ 
+diff --git a/src/renderer/olr/object_renderer.rs b/src/renderer/olr/object_renderer.rs
+--- a/src/renderer/olr/object_renderer.rs
++++ b/src/renderer/olr/object_renderer.rs
+@@ -18,7 +18,7 @@
+ 
+ use crate::common::definitions::{
+     AudioElementConfig, OarError, ObjectPosition, OutputLayout, PlanarBufferMut, PlanarBufferRef,
+-    SampleRate, Samples,
++    PolarCoordinate, SampleRate, Samples,
+ };
+ use crate::renderer::audio_renderer_api::AudioRenderer;
+ use crate::renderer::olr::block_processing_channel::BlockProcessingChannel;
+@@ -132,6 +132,24 @@
+         Ok(())
+     }
+ 
++    fn update_single_olr_position(
++        &mut self,
++        id: u32,
++        position: PolarCoordinate,
++        duration: Samples,
++    ) -> Result<(), OarError> {
++        let [element] = self.elements.as_mut_slice() else {
++            return Err(OarError::NotSupported);
++        };
++        let [channel] = element.channels.as_mut_slice() else {
++            return Err(OarError::NotSupported);
++        };
++        if element.id != id {
++            return Err(OarError::InvalidParameter);
++        }
++        channel.queue_next(self.sample_rate, position, duration)
++    }
++
+     fn update_element_positions(
+         &mut self,
+         id: u32,
+diff --git a/src/renderer/roar_renderer.rs b/src/renderer/roar_renderer.rs
+--- a/src/renderer/roar_renderer.rs
++++ b/src/renderer/roar_renderer.rs
+@@ -454,11 +454,18 @@
+             }
+         };
+ 
+-        let router = AudioElementsRenderer::with_backend(
+-            sub,
+-            target_layout.channels(),
+-            Some(self.object_position_metadata_samples),
+-        );
++        let router = if self.olr_geometry.is_some()
++            && matches!(config, AudioElementConfig::ObjectBased(o) if o.num_objects().get() == 1)
++        {
++            AudioElementsRenderer::with_fixed_mono_backend(
++                sub, target_layout.channels(), id, self.config.samples_per_channel(),
++                self.object_position_metadata_samples,
++            )
++        } else {
++            AudioElementsRenderer::with_backend(
++                sub, target_layout.channels(), Some(self.object_position_metadata_samples),
++            )
++        };
+ 
+         let mut active_sub: Box<dyn AudioRenderer> = Box::new(router);
+         active_sub.add_element(id, config)?;
+@@ -1098,4 +1105,28 @@
+         r.render_olr_sparse(&[(9, x)], &mut y).unwrap();
+         assert!(y.channel_mut(1).iter().all(|&v| (v - 1.).abs() < 1e-5));
+     }
++
++    #[test]
++    fn merula_queued_positions_outlive_the_whole_mono_fast_path() {
++        let n = Samples::new(8).unwrap();
++        let mut r = RoarRenderer::create(
++            &Config::new(OutputLayout::Stereo, n, SampleRate::new(48000).unwrap()).unwrap(),
++        ).unwrap();
++        r.prepare_olr_geometry().unwrap();
++        let g = r.add_audio_group().unwrap();
++        let element = crate::common::definitions::ObjectBasedConfig::new(1, None).unwrap();
++        r.add_element(g, 13, &AudioElementConfig::ObjectBased(element)).unwrap();
++        for az in [30., -30.] {
++            let p = crate::common::definitions::PolarCoordinate::new_from_floats(az, 0., 1.).unwrap();
++            r.update_element_positions(13, &ObjectPosition::Polar(vec![p]), n).unwrap();
++        }
++        let pcm = [&[1.; 8][..]];
++        let x = PlanarBufferRef::new(&pcm, 1, n).unwrap();
++        let mut channels = [&mut [0.; 8][..], &mut [0.; 8][..]];
++        let mut y = PlanarBufferMut::new(&mut channels, 2, n).unwrap();
++        r.render(&[(13, x)], &mut y).unwrap();
++        assert!(y.channel_mut(0).iter().all(|&v| (v - 1.).abs() < 1e-5));
++        r.render(&[(13, x)], &mut y).unwrap();
++        assert!((y.channel_mut(1)[7] - 0.875).abs() < 1e-5);
++    }
+ }
