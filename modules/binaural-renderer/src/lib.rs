@@ -212,9 +212,10 @@ impl BinauralConfig {
 
     /// Low-latency 120-frame (2.50 ms at 48 kHz) head-tracked stereo profile.
     pub fn low_latency() -> Self {
-        let mut cfg = Self::default();
-        cfg.block_frames = LOW_LATENCY_BLOCK_FRAMES;
-        cfg
+        Self {
+            block_frames: LOW_LATENCY_BLOCK_FRAMES,
+            ..Self::default()
+        }
     }
 
     pub fn valid(&self) -> bool {

@@ -1236,8 +1236,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "42de11e8f63feb9b516e6467bbca7223016996ab5d42b290a50f235a2235c67d",
-      "bytes": 29318
+      "sha256": "013d9d394ad3c4b8463070e12fa6b5c60205da5e6a3747a71a6a9d325342eefe",
+      "bytes": 29321
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
