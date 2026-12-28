@@ -1267,6 +1267,9 @@ try {
             configure.write_bytes(
                 (ROOT / "modules/fsa-integration/Configure-Scheduler.ps1").read_bytes()
             )
+            path_guard = fixture / "tools/Merula-PathGuard.ps1"
+            path_guard.parent.mkdir(parents=True)
+            path_guard.write_bytes((ROOT / "tools/Merula-PathGuard.ps1").read_bytes())
             default_executable = fixture / "build/nsp-product/merula-scheduler.exe"
             default_executable.parent.mkdir(parents=True)
             default_executable.touch()  # Configure-Scheduler only checks existence.

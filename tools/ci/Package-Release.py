@@ -150,6 +150,7 @@ RUNTIME_FILES = (
     "tools/capture-profile/pdb_symbols.py",
     "modules/fsa-integration/native/merula.example.ini",
     "modules/fsa-integration/Configure-Scheduler.ps1",
+    "tools/Merula-PathGuard.ps1",
 )
 
 

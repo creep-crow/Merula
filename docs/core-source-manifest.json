@@ -1632,7 +1632,7 @@
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourcePath": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourceSha256": "ecd39cd385f68e073b6d5929964b929aa5606e312ba68d18f92a135b557a65d1",
-      "sha256": "3feb1a5558c6e798822bd6e22aa0b00c51c2ccc623125fe5fd2b1aaffb85413f"
+      "sha256": "2b857500802fffda91909753d82285c3ab01f4eabb5e761d2386d3b046330acd"
     },
     {
       "path": "modules/fsa-integration/LICENSE",
@@ -5601,7 +5601,7 @@
       "path": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourcePath": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourceSha256": "d788a01b8afff077751c1c7c9f5d4141b1c906a6671c4e1bd8f1dc90f652e1da",
-      "sha256": "f161677d9a317953d24eacba77263f8c38d10cbc9bfc4d3d289cf417b4b8754a"
+      "sha256": "701a961a8b99a723ef2d5f73bcea16669257fb1c82bc4790b7350b7b5c15dd6a"
     },
     {
       "path": "modules/zig-scheduler/Test-NativeLibrary.py",
@@ -5619,7 +5619,7 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "05b973bd560a94dbd84ab89b30a0b612a91b18db7f8f0e9937c43408b2386cf6"
+      "sha256": "5548b0e6730fde4f10dd7f5a7629897403758f7a2ef7232730aea2c167871756"
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -6024,6 +6024,12 @@
       "sha256": "6c6bc2b1314b456d7bd0b069d61eb5b818e387fd16614870e6a22a4f126e288a"
     },
     {
+      "path": "tools/Merula-PathGuard.ps1",
+      "sha256": "de6e4656cc86f09b3b3ae944babe9fc59b95ab9f91e601dc3117116065aa6b28",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/Resolve-LlvmBin.ps1",
       "sha256": "0240b6b64f88d970b254cc741362d062c66b5cd7dacaf66a920ef83be975ec0d",
       "origin": "public-maintained",
@@ -6180,7 +6186,7 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "d53cd6b16a04be5e5b5004b8ea24bd7e910851653ad5ec6f290b2b4e75869772",
+      "sha256": "031ebb6d1d07d157ed1d160f9a632d71def6d1e6a23a9123933fe52792c961a0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
