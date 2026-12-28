@@ -1,3 +1,4 @@
+# Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 param(
  [Parameter(Mandatory=$true)][string]$SessionFile,
  [Parameter(Mandatory=$true)][string]$Scheduler,
@@ -6,12 +7,12 @@ param(
 $ErrorActionPreference='Stop'
 # Reconcile a transient restore failure only against the original snapshot.
 # This never selects a format or fabricates a successful native restore call.
-$sessionJson=Get-Content -LiteralPath $SessionFile -Raw
+$sessionJson=Get-Content -LiteralPath $SessionFile -Raw -Encoding UTF8
 $session=$sessionJson | ConvertFrom-Json
 $reportPath=Join-Path $session.outputDirectory 'endpoint.json'
-$original=Get-Content -LiteralPath $reportPath -Raw
+$original=Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8
 $report=$original | ConvertFrom-Json
-$marker=Get-Content -LiteralPath (Join-Path $session.outputDirectory 'observed/hook-session.json') -Raw | ConvertFrom-Json
+$marker=Get-Content -LiteralPath (Join-Path $session.outputDirectory 'observed/hook-session.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 function Assert-Exited([int]$TargetPid) {
  if($TargetPid -le 0 -or (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)){throw "Process $TargetPid has not been verified exited"}
 }
@@ -51,8 +52,8 @@ $report | Add-Member -NotePropertyMembers @{finalSelected=$actual.selected;final
 $temporary=$reportPath+'.reconfirm-'+$nonce+'.tmp'
 try {
  [IO.File]::WriteAllText($temporary,($report | ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
- if((Get-Content -LiteralPath $SessionFile -Raw) -cne $sessionJson -or
-    (Get-Content -LiteralPath $reportPath -Raw) -cne $original){throw 'Recovery inputs changed during verification'}
+ if((Get-Content -LiteralPath $SessionFile -Raw -Encoding UTF8) -cne $sessionJson -or
+    (Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8) -cne $original){throw 'Recovery inputs changed during verification'}
  [IO.File]::Replace($temporary,$reportPath,$backup)
 } finally {
  if(Test-Path -LiteralPath $temporary){Remove-Item -LiteralPath $temporary}

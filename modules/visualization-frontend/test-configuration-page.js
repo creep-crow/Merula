@@ -5041,6 +5041,7 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
  let mockSessionState='faulted';
  let mockFault={code:'HookActivationFailed',category:'hook_activation',summary:'Audio hook activation failed',detail:'hook-status.ini reported exit code 20',recoverable:true,logPath:'C:/Users/Test/Merula/session-1/observed/start-error.json',occurredAt:'2026-12-27T10:00:00Z'};
  let mockRecovery={available:true,canRecover:true,canOpenLog:true};
+ let sessionFields={};
  let recoverMode='blocked';
  const recoverCalls=[];
  const openLogCalls=[];
@@ -5054,7 +5055,7 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({
    control:false,
    fsa:{known:true,stale:false,message:'',endpoint:'Speakers'},
-   backend:{sessionState:mockSessionState,error:mockFault?'WasapiUnsupportedFormat':null,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base)}},
+   backend:{sessionState:mockSessionState,error:mockFault?'WasapiUnsupportedFormat':null,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base),...sessionFields}},
    fault:mockFault,
    recovery:mockRecovery,
    activeConfigurationRevision:null,
@@ -5159,6 +5160,70 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   mockFault={code:'AoipOutputFault',category:'aoip_output',summary:'AoIP output stream fault',detail:'transport failed',recoverable:true,logPath:'C:/Users/Test/Merula/backend.log',occurredAt:'2026-12-27T10:11:00Z'};
   await scheduledPoll();
   assert.match(el('faultRecoveryFeedback').textContent,/托盘/,'Displays ZH desktop tray guidance');
+
+  // 7. Fault descriptions must never direct people to a disabled recovery button.
+  const bannerCopy=()=>['faultRecoveryTitle','faultRecoveryDetail','faultRecoveryFeedback'].map(id=>el(id).textContent).join(' ');
+  for(const language of ['en','zh']){
+   setLanguage(language);
+   sessionFields={};
+   const zh=language==='zh';
+   const action=zh?/停止并恢复/:/stop (?:&|and) recover/i;
+   const logMenu=zh?/高级.*查看日志/:/Advanced.*View log/i;
+   const tray=zh?/托盘/:/tray icon/i;
+   for(const category of ['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','process_lock','unknown']){
+    mockFault={category,code:'FixtureFault',recoverable:category!=='process_lock'};
+    for(const [canRecover,requiresDesktopControl] of [[false,false],[false,true],[true,true]]){
+     mockRecovery={available:true,canRecover,requiresDesktopControl,canOpenLog:false};
+     await scheduledPoll();
+     assert.equal(el('faultRecoverBtn').disabled,true,category);
+     assert.equal(el('faultOpenLogBtn').disabled,true,category);
+     assert.doesNotMatch(bannerCopy(),action,category);
+     assert.doesNotMatch(bannerCopy(),/PID|config\.fault\./,category);
+     assert.match(bannerCopy(),requiresDesktopControl&&mockFault.recoverable?tray:logMenu,category);
+    }
+   }
+
+   // Only the session host's explicit numeric zero merits the unregistered-PID message.
+   mockFault={category:'launch_failed',code:'LaunchFailed',recoverable:true};
+   mockRecovery={available:true,canRecover:false,requiresDesktopControl:true,canOpenLog:false};
+   for(const orchestratorPid of [undefined,null,false,'0',1234]){
+    sessionFields=orchestratorPid===undefined?{}:{orchestratorPid};
+    await scheduledPoll();
+    assert.doesNotMatch(bannerCopy(),/PID|安装包|installation package/i);
+    assert.match(bannerCopy(),tray);
+   }
+   sessionFields={orchestratorPid:0};
+   await scheduledPoll();
+   assert.match(bannerCopy(),zh?/宿主.*PID.*未登记/:/host.*PID.*not registered/i);
+   assert.match(bannerCopy(),zh?/无法.*确认.*停止/:/does not confirm.*stopped/i);
+   assert.match(bannerCopy(),zh?/安装包.*桌面日志/:/installation package.*desktop log/i);
+   assert.match(bannerCopy(),logMenu);
+   assert.match(bannerCopy(),zh?/不要反复.*停止.*删除.*锁/:/do not.*repeatedly.*stop.*delete.*lock/i);
+   assert.doesNotMatch(bannerCopy(),action);
+   assert.equal(el('faultRecoverBtn').disabled,true);
+   assert.equal(el('faultOpenLogBtn').disabled,true);
+
+   // A missing installation needs repair, even if the host PID also reads zero.
+   mockFault={category:'installation_incomplete',code:'MissingRuntimeDependency',recoverable:false};
+   await scheduledPoll();
+   assert.match(el('faultRecoveryTitle').textContent,zh?/安装不完整/:/installation.*incomplete/i);
+   assert.match(el('faultRecoveryDetail').textContent,zh?/修复安装.*重试/:/repair.*installation.*try again/i);
+   assert.match(el('faultRecoveryDetail').textContent,zh?/文件.*权限/:/file permissions/i);
+   assert.doesNotMatch(bannerCopy(),/recover|stop merula|PID|恢复|停止|installation_incomplete/i);
+   assert.equal(el('faultRecoverBtn').disabled,true);
+   assert.match(el('runtime').textContent,zh?/安装不完整/:/installation.*incomplete/i);
+
+   // Keep the generic web recovery path for eligible faults. A different
+   // category with the same PID must never inherit the launch guidance.
+   mockFault={category:'device_unavailable',code:'NoAudioHost',recoverable:true};
+   mockRecovery={available:true,canRecover:true,canOpenLog:true};
+   await scheduledPoll();
+   assert.equal(el('faultRecoverBtn').disabled,false);
+   assert.match(bannerCopy(),action);
+   assert.doesNotMatch(bannerCopy(),/PID|安装包|installation package/i);
+  }
+  assert.equal(recoverCalls.length,3,'Rendering or polling a fault must never request recovery');
+  assert.equal(openLogCalls.length,1,'Rendering or polling a fault must never open a log');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;
