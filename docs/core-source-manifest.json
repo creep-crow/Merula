@@ -418,15 +418,15 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eb596e929bffb3ce677e8c2a6ed7cf91e143f76af41972f063bb8557907909b3",
-      "bytes": 56353
+      "sha256": "85c378ae19454ad6c1f7fea6c79382dead5f5def544d86a9c2f8adcc690b1cbb",
+      "bytes": 57579
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "0a6a113402554ddfe2027c51a82ece945b7bb28fa6d794f3cb8d8826ddc7476d",
-      "bytes": 44357
+      "sha256": "86b180439acca0ef67fd612c31f02fec610ea530cfa46debe7f2b56d819dad35",
+      "bytes": 45090
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -446,8 +446,8 @@
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "38887b02e906edfe57614156f1017fc44891316de2c9fe0f75eb828ad42ed82e",
-      "bytes": 56100
+      "sha256": "4e68b749b04b8c5849b2ceb1a5da9648c616f9e558d92635ca70c4fa5f1aa1a4",
+      "bytes": 56665
     },
     {
       "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 19669,
-      "sha256": "5d167c3e07981caaafc18afd7ada877dba3b46bbbb87dab964f1c9dc0bf07d76"
+      "bytes": 19879,
+      "sha256": "3cfedbb50d7c3a24bf40cbcc014564ec841604b1c03266736030e80f22ab317b"
     },
     {
       "path": "docs/development.md",
@@ -533,17 +533,17 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "4ce377830cfdea31e59ac345ee01916779fd34b3ba062c9e08310881725a992b",
+      "sha256": "785db3737a4804eeb103c4476a71c680049ac198ac632b9a3e6365171786cdc0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8827
+      "bytes": 9216
     },
     {
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "96b765dca17c943bc4446797137abbc229780aa47c32dee7c256659351d0b722",
-      "bytes": 8721
+      "sha256": "06404548465beaa2570d36e372cc38e7c6e7b3c5d35180ed9f9ad9bef39275d9",
+      "bytes": 9057
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -1051,7 +1051,7 @@
     },
     {
       "path": "modules/binaural-renderer/examples/measure_motion.rs",
-      "sha256": "d86592ce3249fbb6aeb1f956a18b8962ea17dd0f9260c4b0168d2fa2474769f4",
+      "sha256": "cac2a1e0247d8e9f707667cf8d59f7065cae22f9cc339a5aa4fac805682d376c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1061,6 +1061,12 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 10498
+    },
+    {
+      "path": "modules/binaural-renderer/examples/support/endpoints.rs",
+      "sha256": "1833525a8760d875515456b33ad5a6706f70d10b09219303918d39556f9fe607",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/examples/support/handoff_erb.rs",
@@ -1333,7 +1339,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
-      "sha256": "9db8e328c52af162aebb10db84af21a40ccc6f0faf080230efdacfa13929bf1f",
+      "sha256": "453cb19462671d2d9409252c151b5c2003e1af1e2027f7525162e69150a1f31c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

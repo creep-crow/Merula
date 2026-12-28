@@ -21,9 +21,11 @@
 //! replays one tone and its full band in both directions. Diagnostic only.
 //! `--suite lf-grid [--sofa ABSOLUTE_PATH] [--radius-mm 87.5] [--dense]`
 //! probes impulse phase at 31.5 Hz and every 5 Hz from 30 to 1500. Uses
-//! H7 by default. Only this suite accepts a local free-field SOFA file.
+//! H7 by default. This and the `endpoints` suite accept a free-field SOFA.
 //! The bounded direction sets cover measured rows, a Fibonacci sphere and
 //! positions near the nadir. Dense mode also probes the -75 degree ring.
+//! `--suite endpoints [--raw]` compares stationary A and B before a fade.
+//! It reports direction-weighted whole-band level and ILD differences.
 //! The `alignment` and `handoff-risk` suites identify each directional
 //! correction from public impulse responses. `--nodes 16|48|64` can check
 //! a candidate with a different number of interpolation intervals.
@@ -81,6 +83,8 @@ const PATHS: [&str; 4] = ["A", "A->B", "B", "B->A"];
 type Stereo = [f64; 2];
 type Phasor = [C; 2];
 
+#[path = "support/endpoints.rs"]
+mod endpoints;
 #[path = "support/handoff_erb.rs"]
 mod handoff_erb;
 #[path = "support/motion_erb.rs"]
@@ -2761,6 +2765,7 @@ fn main() {
             | "handoff-risk"
             | "handoff-probe"
             | "handoff-grid"
+            | "endpoints"
             | "lf-grid"
     ));
     assert_eq!(
@@ -2769,8 +2774,11 @@ fn main() {
         "use --suite handoff-probe with --point AZ_DEG EL_DEG HZ"
     );
     assert!(
-        !raw || matches!(suite.as_str(), "handoff-risk" | "handoff-grid"),
-        "--raw requires --suite handoff-risk or handoff-grid"
+        !raw || matches!(
+            suite.as_str(),
+            "handoff-risk" | "handoff-grid" | "endpoints"
+        ),
+        "--raw requires --suite handoff-risk, handoff-grid or endpoints"
     );
     assert!(
         !interpolated || suite == "handoff-grid",
@@ -2781,9 +2789,9 @@ fn main() {
         "--five-hz requires --suite handoff-grid"
     );
     let mut cfg = dry(analytic);
-    if suite == "lf-grid" {
+    if matches!(suite.as_str(), "lf-grid" | "endpoints") {
         if analytic || radius.is_some_and(|mm| !(70.0..=110.).contains(&mm)) {
-            eprintln!("lf-grid requires a measured profile and a 70–110 mm head radius");
+            eprintln!("{suite} requires a measured profile and a 70–110 mm head radius");
             std::process::exit(2);
         }
         cfg.hybrid.sofa_path = sofa;
@@ -2791,7 +2799,7 @@ fn main() {
             cfg.hybrid.head_radius_m = mm / 1000.;
         }
     } else if sofa.is_some() || radius.is_some() {
-        eprintln!("--sofa and --radius-mm require --suite lf-grid");
+        eprintln!("--sofa and --radius-mm require --suite lf-grid or endpoints");
         std::process::exit(2);
     }
     cfg.hybrid.decoder = decoder;
@@ -2811,6 +2819,10 @@ fn main() {
         std::process::exit(2);
     }
     let mut pass = true;
+    if suite == "endpoints" {
+        assert!(!dense, "endpoints already covers the entire measured grid");
+        endpoints::run(&cfg, raw);
+    }
     if let Some((d, hz)) = point {
         assert!(!dense && !analytic, "handoff-probe uses H7 at one position");
         assert!(d.az.abs() <= 180. && d.el.abs() <= 90. && (2000.0..=16000.).contains(&hz));

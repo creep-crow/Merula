@@ -436,6 +436,62 @@ fn regularize_field(
     }
 }
 
+// Low-order projection averages strongly shadowed directions with their
+// neighbours. Estimate one correction per ear and direction over the upper
+// octave as a whole. A single bounded update avoids chasing pinna notches.
+// The projection and covariance restoration run only at filter design time.
+fn match_upper_octave(
+    projection: &Projection,
+    field: &Field,
+    bands: &mut [Vec<Pair>],
+    response: &mut [Pair],
+    residual: &mut [Pair],
+) {
+    let mut fitted = vec![[0.; 2]; projection.nodes.len()];
+    let mut measured = fitted.clone();
+    for (k, band) in bands.iter().enumerate() {
+        let hz = k as f64 * FS / FFT as f64;
+        if !(8000.0..=16000.).contains(&hz) {
+            continue;
+        }
+        projection.reconstruct(band, response);
+        // The equal-log-frequency power weight df/f is 1/k on this grid.
+        for (i, h) in response.iter().enumerate() {
+            for (ear, v) in h.iter().enumerate() {
+                fitted[i][ear] += v.norm_sqr() / k as f64;
+                measured[i][ear] += field.bins[k][i][ear].norm_sqr() / k as f64;
+            }
+        }
+    }
+    for (actual, goal) in fitted.iter_mut().flatten().zip(measured.iter().flatten()) {
+        // The field has already been diffuse-field equalized. Regularize
+        // the power ratio before converting to a pressure correction.
+        let ratio = ((goal + 0.001) / (*actual + 0.001)).sqrt();
+        *actual = ratio.clamp(0.08, 1.5) - 1.;
+    }
+    let mut delta = vec![ZERO; projection.inverse.len()];
+    for (k, band) in bands.iter_mut().enumerate() {
+        let hz = k as f64 * FS / FFT as f64;
+        let u = ((hz - 4000.) / 4000.)
+            .min((21000. - hz) / 5000.)
+            .clamp(0., 1.);
+        if u == 0. {
+            continue;
+        }
+        let strength = 0.7 * u * u * (3. - 2. * u);
+        projection.reconstruct(band, response);
+        for ((out, h), gain) in residual.iter_mut().zip(&*response).zip(&fitted) {
+            *out = [h[0] * gain[0], h[1] * gain[1]];
+        }
+        projection.fit(residual, &mut delta);
+        for (pair, change) in band.iter_mut().zip(&delta) {
+            pair[0] += change[0] * strength;
+            pair[1] += change[1] * strength;
+        }
+        projection.constrain(&field.bins[k], band, response);
+    }
+}
+
 fn guide(predicted: C, measured: C) -> C {
     let length = predicted.norm();
     let reference = measured.norm();
@@ -570,6 +626,9 @@ fn solve(
                 );
             }
         }
+    }
+    if guided {
+        match_upper_octave(projection, &field, &mut bands, &mut response, &mut target);
     }
     let inverse = planner.plan_fft_inverse(FFT);
     let mut spectrum = inverse.make_input_vec();
@@ -829,6 +888,57 @@ mod tests {
                         .sum::<f64>();
                     assert!((pressure_kernel(order, x) - explicit).abs() / n < 1e-6);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn octave_match_preserves_band_edges_and_covariance_without_erasing_ild() {
+        let p = Projection::new(3).unwrap();
+        let mut base = vec![ZERO; p.inverse.len()];
+        base[0] = [C::from(0.7); 2];
+        base[1] = [C::from(0.3), C::from(-0.3)];
+        let mut reference = base.clone();
+        // A pronounced directional shadow in one ear and a different
+        // vertical response in the other. Include a nonzero cross phase.
+        reference[2] = [C::new(-0.23, 0.03), C::new(0.17, -0.04)];
+        let mut target = vec![ZERO; p.nodes.len()];
+        p.reconstruct(&reference, &mut target);
+        let mut field = Field {
+            bins: vec![target.clone(); BINS],
+            moments: vec![ZERO; p.nodes.len()],
+        };
+        // Leave one bin without a shadow. Shared octave gains should
+        // vary smoothly through it while restoring its own covariance.
+        p.reconstruct(&base, &mut field.bins[120]);
+        let mut bands = vec![base.clone(); BINS];
+        let mut actual = vec![ZERO; p.nodes.len()];
+        let mut scratch = actual.clone();
+        let error = |response: &[Pair]| {
+            response
+                .iter()
+                .flatten()
+                .zip(target.iter().flatten())
+                .map(|(x, y)| (x.norm() - y.norm()).powi(2))
+                .sum::<f64>()
+        };
+        p.reconstruct(&base, &mut actual);
+        let before = error(&actual);
+        match_upper_octave(&p, &field, &mut bands, &mut actual, &mut scratch);
+        for (k, band) in bands.iter().enumerate() {
+            let hz = k as f64 * FS / FFT as f64;
+            if !(4000.0..21000.).contains(&hz) {
+                assert_eq!(*band, base);
+                continue;
+            }
+            p.reconstruct(band, &mut actual);
+            let a = p.covariance(&actual);
+            let b = p.covariance(&field.bins[k]);
+            assert!((a.left - b.left).abs() < 1e-10 && (a.right - b.right).abs() < 1e-10);
+            assert!((a.cross - b.cross).norm() < 1e-10);
+            if (8000.0..=16000.).contains(&hz) {
+                assert!(error(&actual) < before);
+                assert!(band[1][0].re > 0. && band[1][1].re < 0.);
             }
         }
     }

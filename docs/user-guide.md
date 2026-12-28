@@ -29,6 +29,8 @@ Use absolute paths to local files of at most 128 MiB each. The renderer reads th
 
 During playback, you can switch between prepared modes and adjust head radius (70–110 mm), the direct object limit (0–64), Ambisonic order (3 or 4) and near-field compensation (DVF). In hybrid mode, DVF affects direct objects closer than 1 m.
 
+If a source below you changes tone during a handoff and you have CPU headroom, compare third and fourth order on the same passage. Fourth order often preserves more directional detail, though the balance between ears can get worse in some directions. Return to third order if playback breaks up. Headphone EQ affects every direction and cannot correct an isolated directional difference.
+
 ### Device sample rate
 
 Rendering, EQ, delay and recording stay at 48 kHz. For ASIO or WASAPI exclusive, choose a rate the device supports from 44.1, 48 or 96 kHz. For WASAPI shared, **Follow Windows mix rate** saves `48000` and follows the endpoint's stereo mix at any of those three rates. If you specify 44.1 or 96 kHz, the mix must match.

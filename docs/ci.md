@@ -111,6 +111,9 @@ above the louder endpoint remain visible as diagnostics. For a single
 witness, run `measure_motion --suite handoff-probe --point AZ_DEG EL_DEG HZ`
 with the matching decoder and order. Compare the tone and its 1 ERB
 neighborhood over 1, 10 and 20 ms before changing the renderer.
+Use `measure_motion --suite endpoints --raw` to compare the two stationary
+paths over the measured sphere. Report the distribution of level and
+interaural differences separately from handoff and diffuse power.
 Run the [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
 separately. It records 16 cases and fails on any block at or above 2 ms. Its Windows
 `--paced --mmcss` mode runs the benchmark thread in the same scheduling
