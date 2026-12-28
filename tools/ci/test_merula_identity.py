@@ -47,7 +47,7 @@ class MerulaIdentity(unittest.TestCase):
             (ZIG / "web_host.zig", [8867]),
             (ZIG / "backend.zig", [8865, 8866]),
             (WEB / "index.html", [8866]),
-            (WEB / "serve.py", [8865]),
+            (WEB / "serve.py", [8870]),
             (ROOT / "modules/telemetry/standalone.py", [8865, 8866, 8867]),
         ):
             text = path.read_text(encoding="utf-8")

@@ -161,6 +161,7 @@ static void run_probe_socket_case(const char *reply, unsigned hold_ms, unsigned 
 int main(void) {
     assert(!wcscmp(fsa_web_route_url(FSA_WEB_ROUTE_HOME), L"http://127.0.0.1:8867/"));
     assert(!wcscmp(fsa_web_route_url(FSA_WEB_ROUTE_CONFIG), L"http://127.0.0.1:8867/configuration.html"));
+    assert(!wcscmp(fsa_web_route_url(FSA_WEB_ROUTE_CONFIG_SETUP), L"http://127.0.0.1:8867/configuration.html?setup=output"));
 
     FakeWait immediate = {.now = 1000, .ready_at = 1};
     assert(fsa_web_wait_ready(fake_probe, &immediate, fake_cancel, &immediate, fake_exit, &immediate, fake_sleep, &immediate, fake_now, &immediate, FSA_WEB_READY_TIMEOUT_MS, FSA_WEB_READY_INTERVAL_MS) == FSA_WEB_WAIT_READY);
