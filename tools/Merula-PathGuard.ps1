@@ -1,4 +1,4 @@
-# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 function Test-IsProcessElevated {
  $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
  $principal=[Security.Principal.WindowsPrincipal]::new($identity)
@@ -62,9 +62,17 @@ namespace Merula {
    public uint AclBytesInUse;
    public uint AclBytesFree;
   }
+  [StructLayout(LayoutKind.Sequential)]
+  private struct SECURITY_ATTRIBUTES {
+   public uint nLength;
+   public IntPtr lpSecurityDescriptor;
+   public int bInheritHandle;
+  }
 
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern uint GetFileAttributesW(string lpFileName);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CreateDirectoryW(string path, ref SECURITY_ATTRIBUTES security);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
   [DllImport("kernel32.dll", SetLastError = true)]
@@ -276,6 +284,31 @@ namespace Merula {
     }
    } finally {
     LocalFree(sdPtr);
+   }
+  }
+
+  public static void CreateProtectedDirectory(string path) {
+   // Match the scheduler's non-inheriting DACL and inheritable ACEs.
+   // CreateDirectoryW refuses an existing leaf and never exposes a
+   // partially configured output directory to another process.
+   string owner = "BA";
+   using (WindowsIdentity token = WindowsIdentity.GetCurrent()) {
+    if (token.IsSystem) owner = "SY";
+   }
+   RawSecurityDescriptor sd = new RawSecurityDescriptor("O:" + owner + "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+   byte[] data = new byte[sd.BinaryLength];
+   sd.GetBinaryForm(data, 0);
+   GCHandle pinned = GCHandle.Alloc(data, GCHandleType.Pinned);
+   try {
+    SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+    sa.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+    sa.lpSecurityDescriptor = pinned.AddrOfPinnedObject();
+    if (!CreateDirectoryW(path, ref sa)) {
+     int error = Marshal.GetLastWin32Error();
+     throw new IOException("CreateDirectoryW failed (" + error + ") for session output: " + path);
+    }
+   } finally {
+    pinned.Free();
    }
   }
 

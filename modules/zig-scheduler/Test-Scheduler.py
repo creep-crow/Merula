@@ -159,6 +159,102 @@ def stage_trusted_install_subtree(path):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_lsac_filter_preflight_checks_only_active_data_before_launch(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="lsac-") as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            profile = base / "playback.json"
+            selected = base / "private-measurement.dat"
+            sink = {
+                "outputBackend": "wasapi",
+                "wasapi": {
+                    "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"
+                },
+            }
+            active = {**sink, "lsac": {"enabled": True, "filterFile": str(selected)}}
+            legacy = {
+                **sink,
+                "outputLayout": "2.0",
+                "notebookFilterFile": str(selected),
+            }
+            dormant = {
+                "outputBackend": "asio",
+                "driver": "asio:test",
+                "lsac": {"enabled": False, "filterFile": str(selected)},
+            }
+
+            def check(config, error=None):
+                profile.write_text(json.dumps(config), encoding="utf-8")
+                result = cli(
+                    home,
+                    "validate-playback",
+                    "--check-lsac-filter",
+                    "--playback-config",
+                    str(profile),
+                )
+                self.assertNotIn(selected.name, result.stdout + result.stderr)
+                self.assertNotIn("PRIVATE-WAVE-DATA", result.stdout + result.stderr)
+                if error:
+                    self.assertEqual(result.returncode, 20)
+                    self.assertIn(error, result.stderr)
+                    return
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertIs(report["lsacFilterChecked"], config is not dormant)
+                self.assertIs(report["audioDevicesOpened"], False)
+
+            check(dormant)
+            for config in (active, legacy):
+                check(config, "LsacFilterUnavailable")
+            selected.write_bytes(b"RIFF\x00\x00\x00\x00WAVE" + b"PRIVATE-WAVE-DATA")
+            check(dormant)
+            for config in (active, legacy):
+                check(config, "LsacFilterInvalid")
+            # Ordinary shape validation does not touch even an invalid payload.
+            ordinary = cli(home, "validate-playback", "--playback-config", str(profile))
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            if not is_windows_elevated():
+                # No launch scripts or device dependencies in this isolated root.
+                for action in ("preflight", "start"):
+                    result = subprocess.run(
+                        [
+                            str(EXE),
+                            action,
+                            "--root",
+                            str(base),
+                            "--home",
+                            str(home),
+                            "--port",
+                            "0",
+                            "--owner-pid",
+                            str(os.getpid()),
+                            "--endpoint",
+                            "fixture",
+                            "--playback-config",
+                            str(profile),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        **FLAGS,
+                    )
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    fault = json.loads(result.stdout)["fault"]
+                    self.assertEqual(fault["code"], "LsacFilterInvalid")
+                    self.assertEqual(fault["category"], "config_invalid")
+                    self.assertIn("NSPNBF01", fault["detail"])
+                    self.assertNotIn(selected.name, result.stdout + result.stderr)
+                    for name in ("session.json", "runtime.json", "sessions"):
+                        self.assertFalse((home / name).exists())
+            for taps in (32, 4096):
+                header = struct.pack("<8s4I", b"NSPNBF01", 48000, 12, taps, 0)
+                selected.write_bytes(header + bytes(24 * taps * 4))
+                for config in (active, legacy):
+                    check(config)
+            with selected.open("ab") as stream:
+                stream.write(b"x")
+            check(active, "LsacFilterInvalid")
+
     def test_binaural_playback_schema_and_cli(self):
         """Run the same profiles through Draft 2020-12 and the real Zig CLI."""
         from jsonschema import Draft202012Validator
@@ -426,8 +522,48 @@ class SchedulerTests(unittest.TestCase):
             )
             self.assertEqual(restored["sourceChannelIndices"], list(range(16)))
 
+    def test_orchestrator_provisions_private_output_before_endpoint_access(self):
+        """Run the real script up to its mandatory endpoint check, with no device."""
+        with tempfile.TemporaryDirectory(
+            dir=INSTALL_ROOT / "build", prefix="zig launch "
+        ) as temp:
+            home = Path(temp)
+            output = home / "sessions" / "session with spaces"
+            output.parent.mkdir()
+            prepare_elevated_runtime_home(home)
+            command = [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(INSTALL_ROOT / "modules/zig-scheduler/Run-GameTelemetry.ps1"),
+                "-OutputDirectory",
+                str(output),
+                "-Managed",
+                "-OwnerPid",
+                str(os.getpid()),
+                "-SchedulerExecutable",
+                str(EXE),
+                "-TelemetryPython",
+                sys.executable,
+                # No -Endpoint. This stops before WinRT, format changes or host launch.
+            ]
+            for message in (
+                b"Pass an explicitly verified -Endpoint",
+                b"Use a new output directory",
+            ):
+                result = subprocess.run(
+                    command, capture_output=True, timeout=45, **FLAGS
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertTrue((output / "orchestrator.log").is_file())
+                self.assertFalse((output / "endpoint-before.json").exists())
+                self.assertFalse((output / "observed").exists())
+
     def test_endpoint_reconfirmation_requires_same_native_baseline(self):
-        helper = ROOT / "tools/zig-scheduler/Confirm-EndpointRestore.ps1"
+        helper = INSTALL_ROOT / "tools/zig-scheduler/Confirm-EndpointRestore.ps1"
         for case in ("missing", "replaced", "mismatch", "verified"):
             with (
                 self.subTest(case=case),
@@ -1359,6 +1495,40 @@ try {
                 self.assertEqual(config["Rule:Keep"]["Enabled"], "1")
                 self.assertEqual(config["Manager"]["Language"], "zh")
                 self.assertEqual(config["Snapshot:Keep"]["Data"], "untouched")
+            # The fixture scheduler is empty. Configuration must not execute it.
+            playback = fixture / "headphone [3OA].json"
+            profile = {
+                "renderer": "binaural",
+                "outputBackend": "wasapi",
+                "wasapi": {
+                    "mode": "shared",
+                    "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+                },
+                "binaural": {"mode": "hybrid", "decoder": "bimagls", "hoaOrder": 3},
+            }
+            playback.write_text(json.dumps(profile), encoding="utf-8-sig")
+            saved = subprocess.run(
+                command + ["-PlaybackConfig", str(playback)],
+                capture_output=True,
+                timeout=15,
+                **FLAGS,
+            )
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            config.read(ini, encoding="utf-16")
+            self.assertEqual(Path(config["NSP"]["PlaybackConfig"]), playback)
+            self.assertEqual(config["Snapshot:Keep"]["Data"], "untouched")
+            preserved = ini.read_bytes()
+            invalid = fixture / "invalid.json"
+            invalid.write_text(json.dumps(dict(profile, mode="olr")), encoding="utf-8")
+            rejected = subprocess.run(
+                command + ["-PlaybackConfig", str(invalid)],
+                capture_output=True,
+                timeout=15,
+                **FLAGS,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"Invalid playback renderer mode", rejected.stderr)
+            self.assertEqual(ini.read_bytes(), preserved)
             unchanged = ini.read_bytes()
             retired = subprocess.run(
                 command + ["-Scheduler", "Python"],
@@ -1697,6 +1867,36 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     maxRebuffers=2,
                     drainTimeoutMs=6000,
                 )
+
+                def missing_script_leaves_session_unchanged(expected_state, start):
+                    record = home / "session.json"
+                    prior = record.read_bytes() if record.exists() else None
+                    staged = sorted((home / "sessions").glob("*"))
+                    held = script.with_suffix(".unavailable")
+                    script.rename(held)
+                    try:
+                        for _ in range(2):
+                            conflict("start-session", start, "SessionScriptUnavailable")
+                            current = expect_state(expected_state)
+                            self.assertIsNotNone(current)
+                            self.assertIsNone(current["fault"])
+                            self.assertEqual(
+                                record.read_bytes() if record.exists() else None, prior
+                            )
+                            self.assertEqual(
+                                sorted((home / "sessions").glob("*")), staged
+                            )
+                    finally:
+                        held.rename(script)
+
+                # Simulate an incomplete release, then repair it without restarting
+                # the controller. No launch intent or pending profile may survive.
+                missing_script_leaves_session_unchanged(
+                    "idle",
+                    dict(
+                        ownerPid=owner, endpoint="fixture-endpoint", playback=original
+                    ),
+                )
                 for frontend, renderer in (
                     ("DolbyAtmosForHomeTheater", "roar"),
                     ("DTSXForHomeTheater", "lira"),
@@ -1896,6 +2096,9 @@ if(Test-Path -LiteralPath $fault){exit 2}
                     wait_for(lambda: expect_state("stopped"), backend),
                     owner,
                     legacy["id"],
+                )
+                missing_script_leaves_session_unchanged(
+                    "stopped", dict(ownerPid=owner, endpoint="fixture-endpoint")
                 )
                 for body in (
                     dict(spatialFormat="unsupported"),

@@ -6,7 +6,9 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -20,7 +22,9 @@ PKG = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PKG)
 
 
-def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
+def create_synthetic_workspace(
+    base: Path, *, real_inputs: tuple[str, ...] = ()
+) -> tuple[Path, Path, Path]:
     repo = base / "repo"
     repo.mkdir()
     subprocess.check_call(["git", "init", "-q"], cwd=repo)
@@ -48,6 +52,10 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+    for rel in real_inputs:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SCRIPT_PATH.parents[2] / rel, target)
 
     subprocess.check_call(["git", "add", "."], cwd=repo)
     subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo)
@@ -142,6 +150,28 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
 
 
 class PackageReleaseTests(unittest.TestCase):
+    def test_bundled_downmix_preserves_channel_order_and_headroom(self) -> None:
+        source = SCRIPT_PATH.parents[2] / "modules/lsac-adapter/build_stereo_filter.py"
+        preset = runpy.run_path(str(source))
+        rel = "build/nsp-product/profiles/" + preset["FILENAME"]
+        self.assertIn(rel, PKG.EXPECTED_BINARIES)
+        data = preset["stereo_filter"]()
+        self.assertEqual(
+            struct.unpack_from("<8s4I", data), (b"NSPNBF01", 48000, 12, 32, 0)
+        )
+        rows = list(struct.iter_unpack("<32f", data[24:]))
+        self.assertEqual(len(rows), 24)
+        self.assertTrue(all(not any(kernel[1:]) for kernel in rows))
+        left, right = ([row[0] for row in group] for group in (rows[:12], rows[12:]))
+        self.assertEqual([i for i, x in enumerate(left) if x], [0, 2, 3, 4, 6, 8, 10])
+        self.assertEqual([i for i, x in enumerate(right) if x], [1, 2, 3, 5, 7, 9, 11])
+        self.assertEqual(
+            [left[i] for i in (1, 0, 2, 3, 5, 4, 7, 6, 9, 8, 11, 10)], right
+        )
+        self.assertAlmostEqual(left[2] / left[0], 2**-0.5)
+        self.assertEqual(left[3] / left[0], 0.25)
+        self.assertLess(sum(map(abs, left)), 0.58)
+
     def assert_manifest_matches(self, archive: zipfile.ZipFile) -> None:
         manifest = json.loads(archive.read("RELEASE-MANIFEST.json"))
         self.assertEqual(
@@ -262,6 +292,42 @@ class PackageReleaseTests(unittest.TestCase):
 
             if shutil.which("sha256sum"):
                 subprocess.check_call(["sha256sum", "-c", "SHA256SUMS"], cwd=out1)
+
+    def test_windows_zip_contains_runtime_entry_points_and_viewer_data(self) -> None:
+        # Keep these consumer paths independent of RUNTIME_FILES. A tracked
+        # helper in the source ZIP alone cannot be used after installation.
+        required = (
+            "modules/zig-scheduler/Run-GameTelemetry.ps1",
+            "tools/Merula-PathGuard.ps1",
+            "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
+            "modules/pipeline-init/pipeline.py",
+            "modules/pipeline-init/Spatial-Format.ps1",
+            "modules/telemetry/standalone.py",
+            "tools/capture-profile/resolve.py",
+            "modules/browser-identity/agent.mjs",
+            "modules/browser-identity/Inspect-Browser.ps1",
+            "contracts/visualization/v0/schema.json",
+            "contracts/visualization/v0/fixtures/layout.json",
+            "contracts/visualization/v0/fixtures/silence.json",
+            "contracts/visualization/v0/fixtures/history-partial-600.json",
+            "contracts/visualization/v0/fixtures/history-silent-3600.json",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(
+                base, real_inputs=required
+            )
+            out = base / "out"
+            PKG.package_release(repo, out, "v1", "HEAD", "1", cargo_home, llvm_bin)
+            with zipfile.ZipFile(out / "Merula-v1-windows-x64.zip") as archive:
+                self.assert_manifest_matches(archive)
+                for rel in required:
+                    with self.subTest(path=rel):
+                        self.assertIn(rel, archive.namelist())
+                        self.assertEqual(
+                            archive.read(rel),
+                            (SCRIPT_PATH.parents[2] / rel).read_bytes(),
+                        )
 
     def test_changed_input_after_hashing_prevents_publication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -65,12 +65,22 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     out[n]=0;
     return 1;
 }
+/* Keep config_invalid on the wire. Specialize only the tray's local message. */
+static void nsp_filter_fault_message(char *category,size_t cap,const char *code) {
+    if(strcmp(category,"config_invalid"))return;
+    if(strcmp(code,"LsacFilterInvalid") && strcmp(code,"LsacFilterUnavailable"))return;
+    size_t len=strlen(code);
+    if(len<cap)memcpy(category,code,len+1);
+}
 static int nsp_extract_fault_category(const char *json,char *out,size_t out_cap) {
     if(!out || out_cap<2)return 0;
     out[0]=0;
     const char *fault_obj=nsp_json_find_value(json,"fault");
     if(!fault_obj || *fault_obj!='{')return 0;
-    return nsp_json_find_string(fault_obj,"category",out,out_cap);
+    if(!nsp_json_find_string(fault_obj,"category",out,out_cap))return 0;
+    char code[64];
+    if(nsp_json_find_string(fault_obj,"code",code,sizeof(code)))nsp_filter_fault_message(out,out_cap,code);
+    return 1;
 }
 static int nsp_json_find_u64(const char *json,const char *key,uint64_t *out) {
     if(!out)return 0;
@@ -388,7 +398,7 @@ static int nsp_parse_hook_status_ini(const char *text,int *code_out,uint64_t *ch
     }
     return have_code && have_checked && have_req;
 }
-static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
+static int nsp_read_fault_field(const char *text,const char *key,char *out,size_t cap) {
     if(!out || cap<2)return 0;
     out[0]=0;
     if(!text)return 0;
@@ -413,7 +423,7 @@ static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,s
                 while(v<e && (*v==' ' || *v=='\t'))v++;
                 size_t klen=(size_t)(k_end-s);
                 size_t vlen=(size_t)(e-v);
-                if(nsp_ascii_ieql(s,klen,"FaultCategory")){
+                if(nsp_ascii_ieql(s,klen,key)){
                     if(vlen==0 || vlen>=cap)return 0;
                     memcpy(out,v,vlen);
                     out[vlen]=0;
@@ -425,6 +435,12 @@ static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,s
         while(*p=='\r' || *p=='\n')p++;
     }
     return 0;
+}
+static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
+    if(!nsp_read_fault_field(text,"FaultCategory",out,cap))return 0;
+    char code[64];
+    if(nsp_read_fault_field(text,"FaultCode",code,sizeof(code)))nsp_filter_fault_message(out,cap,code);
+    return 1;
 }
 static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
     if(has_pending)return NSP_UNKNOWN;
@@ -797,8 +813,9 @@ static int nsp_control_process(const wchar_t *action) {
         wchar_t format[80];GetPrivateProfileStringW(L"NSP",L"FrontendFormat",L"WindowsSonic",format,80,ini);
         if(wcschr(format,L'"') || wcschr(format,L' '))return NSP_UNKNOWN;
         size_t used=wcslen(command);swprintf(command+used,4096-used,L" --spatial-format %ls",format);
-        if(!nsp_append_playback(command,4096,ini))return NSP_UNKNOWN;
     }
+    if((!wcscmp(action,L"start") || !wcscmp(action,L"preflight")) &&
+       !nsp_append_playback(command,4096,ini))return NSP_UNKNOWN;
     wchar_t telemetry_python[MAX_PATH],verified_python[MAX_PATH];
     GetPrivateProfileStringW(L"NSP",L"Python",L"",telemetry_python,MAX_PATH,ini);
     if(telemetry_python[0]){

@@ -25,7 +25,7 @@ typedef enum {
     TXT_NSP_FAULT_HOOK, TXT_NSP_FAULT_AOIP, TXT_NSP_FAULT_DEVICE,
     TXT_NSP_FAULT_CONFIG, TXT_NSP_FAULT_STOP_TIMEOUT, TXT_NSP_FAULT_UNCLEAN_EXIT,
     TXT_NSP_FAULT_RECOVERY_REQ, TXT_NSP_FAULT_LAUNCH, TXT_NSP_FAULT_PROCESS_LOCK,
-    TXT_NSP_FAULT_NOTIFY_TITLE, TXT_NSP_FAULT_NOTIFY_HINT,
+    TXT_NSP_FAULT_NOTIFY_TITLE, TXT_NSP_FAULT_NOTIFY_HINT, TXT_NSP_FAULT_INSTALL,
     TXT_EDID_VERIFIED_NOTICE, TXT_EDID_FAILED_NOTICE,
     TXT_LOCKED_SONIC, TXT_LOCKED_ATMOS_HEADPHONES, TXT_LOCKED_ATMOS_SPEAKERS, TXT_LOCKED_ATMOS_HT,
     TXT_LOCKED_DTS_HEADPHONES, TXT_LOCKED_DTS_ULTRA, TXT_LOCKED_DTS_HT,
@@ -37,6 +37,7 @@ typedef enum {
     TXT_CP_ERR_PROFILE_INVALID, TXT_CP_ERR_INPUT_MISSING, TXT_CP_ERR_INTERNAL_ERROR,
     TXT_RESET_PROFILES, TXT_PROFILE_INIT_RECOVERY,
     TXT_PROFILE_RESET_OK, TXT_PROFILE_RESET_FAILED,
+    TXT_NSP_LSAC_INVALID, TXT_NSP_LSAC_UNAVAILABLE,
     TXT_COUNT
 } FSA_Text;
 
@@ -111,7 +112,8 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Merula fault: Session launch failed",L"Merula \u6545\u969c\uff1a\u4f1a\u8bdd\u542f\u52a8\u5931\u8d25"}
         ,{L"Merula fault: Session lock held",L"Merula \u6545\u969c\uff1a\u4f1a\u8bdd\u9501\u88ab\u5360\u7528"}
         ,{L"Merula session faulted",L"Merula \u4f1a\u8bdd\u6545\u969c"}
-        ,{L"Open Configuration to run Stop & Recover or inspect the log.",L"\u8bf7\u6253\u5f00\u914d\u7f6e\u9875\u6267\u884c\u201c\u505c\u6b62\u5e76\u6062\u590d\u201d\u6216\u67e5\u770b\u65e5\u5fd7\u3002"}
+        ,{L"Open Configuration for recovery instructions and logs.",L"请打开配置页查看恢复说明和日志。"}
+        ,{L"Required Merula files unavailable. Repair the installation and check permissions.",L"无法读取 Merula 必需文件。请修复安装并检查文件权限。"}
         ,{L"HT capability verified. The menu has been refreshed.",L"HT \u80fd\u529b\u56de\u9a8c\u901a\u8fc7\uff0c\u83dc\u5355\u5df2\u5237\u65b0\u3002"}
         ,{L"EDID initialization did not verify. See result.json at the path in the Merula log; any applied transaction is retained.",L"EDID \u521d\u59cb\u5316\u672a\u901a\u8fc7\u3002\u8bf7\u67e5\u770b Merula \u65e5\u5fd7\u6307\u5411\u7684 result.json\uff1b\u82e5\u5df2\u5199\u5165\uff0c\u4e8b\u52a1\u4e0e\u6062\u590d\u8bb0\u5f55\u4f1a\u4fdd\u7559\u3002"}
         ,{L"Windows Sonic (Merula)",L"Windows Sonic\uff08Merula\uff09"}
@@ -142,6 +144,8 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Audio profile initialization failed. Any invalid profile file was backed up as .corrupt.bak. Select Reset Audio Profiles to rebuild default 24-bit 48-kHz profiles and resume mode switching.",L"音频配置初始化失败。无效配置文件已备份为 .corrupt.bak。点击“重置音频配置”可重建默认 24 位 48 kHz 配置并恢复模式切换。"}
         ,{L"Audio profiles reset to 24-bit 48-kHz defaults",L"音频配置已重置为 24 位 48 kHz 默认值"}
         ,{L"Failed to reset audio profiles. See the log for details.",L"重置音频配置失败。详情请查看日志。"}
+        ,{L"LSAC requires a 48 kHz 12-to-2 .nbf matrix. Choose a valid file or use binaural rendering.",L"LSAC 需要 48 kHz 的 12→2 .nbf 矩阵。请选择有效文件或切换到双耳渲染。"}
+        ,{L"Cannot read the LSAC filter. Check the local .nbf path and read permissions.",L"无法读取 LSAC 滤波器。请检查本地 .nbf 文件的路径和读取权限。"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];

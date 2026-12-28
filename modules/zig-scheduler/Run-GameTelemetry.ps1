@@ -1,7 +1,7 @@
-# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 Set-Location -LiteralPath $root
 . (Join-Path $root 'tools/Merula-PathGuard.ps1')
 function Resolve-TrustedTelemetryPython([string]$Candidate, [bool]$Elevated) {
@@ -35,7 +35,11 @@ $verifiedParent=[Merula.PathGuard]::VerifyDirectoryNoReparse($parentDir,$verifie
 if([Merula.PathGuard]::ExistsOrReparse($out)){throw 'Use a new output directory'}
 [Merula.PathGuard]::AssertNotReparseIfExists($stopFile)
 if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($verifiedParent))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
-New-Item -ItemType Directory -Path $out|Out-Null
+if($isElevated){
+ [Merula.PathGuard]::CreateProtectedDirectory($out)
+}else{
+ New-Item -ItemType Directory -Path $out|Out-Null
+}
 $out=[Merula.PathGuard]::VerifyDirectoryNoReparse($out,$verifiedParent,$isElevated)
 $stopFile="$out.stop"
 [Merula.PathGuard]::AssertNotReparseIfExists($stopFile)
@@ -64,7 +68,12 @@ try {
  if(Test-Path -LiteralPath $stopFile){throw 'Session cancelled before activation'}
  if($ReadyEvent){
   if($ReadyEvent -cnotmatch '^Local\\Merula\.Ready\.[0-9a-f]{32}$'){throw 'Invalid session ready event'}
-  $readyHandle=[Threading.EventWaitHandle]::OpenExisting($ReadyEvent,[Security.AccessControl.EventWaitHandleRights]::Synchronize)
+  $rights=[Security.AccessControl.EventWaitHandleRights]::Synchronize
+  if('System.Threading.EventWaitHandleAcl' -as [type]){
+   $readyHandle=[Threading.EventWaitHandleAcl]::OpenExisting($ReadyEvent,$rights)
+  }else{
+   $readyHandle=[Threading.EventWaitHandle]::OpenExisting($ReadyEvent,$rights)
+  }
  }else{
   $ReadyEvent='Local\Merula.Ready.'+[guid]::NewGuid().ToString('N')
   $readyHandle=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$ReadyEvent)
@@ -98,7 +107,9 @@ try {
   if($PlaybackConfig){
    if(-not [IO.Path]::IsPathRooted($PlaybackConfig) -or $PlaybackConfig.Contains('"')){throw 'Invalid playback config path'}
    $arguments+=' --playback-config "'+$PlaybackConfig+'"'
-   $outputProfile=Get-Content -LiteralPath $PlaybackConfig -Raw | ConvertFrom-Json
+   # The scheduler writes UTF-8 without a BOM. Windows PowerShell otherwise
+   # decodes with the machine code page, potentially losing JSON delimiters.
+   $outputProfile=Get-Content -LiteralPath $PlaybackConfig -Encoding UTF8 -Raw | ConvertFrom-Json
    if($outputProfile.outputBackend -eq 'aoip'){$arguments='resident-session '+$arguments.Substring(5)}
   }
   $hostExecutable=$SchedulerExecutable
