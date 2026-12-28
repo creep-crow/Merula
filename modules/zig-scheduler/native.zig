@@ -541,6 +541,10 @@ const StatusTargetBinding = struct {
             self.dll_stamp.eql(dll_stamp);
     }
 
+    fn matchesModuleBase(self: *const StatusTargetBinding, current_base: usize) bool {
+        return self.valid and current_base != 0 and self.remote_base == current_base;
+    }
+
     fn invalidate(self: *StatusTargetBinding) void {
         if (self.process) |proc| {
             _ = c.CloseHandle(proc);
@@ -634,6 +638,9 @@ pub const Hook = struct {
         if (std.mem.eql(u8, action, "status")) {
             return self.queryStatusInProcess();
         }
+        if (std.mem.eql(u8, action, "stop")) {
+            self.status_binding.invalidate();
+        }
         try u.write(self.path, std.mem.asBytes(&self.config));
         const exe = try u.join(&.{ self.root, "build/native-hook-managed-v2/nsp_hook_control.exe" });
         defer a.free(exe);
@@ -669,6 +676,16 @@ pub const Hook = struct {
                 self.status_binding.invalidate();
                 return self.bindStatusTarget(dll_path, local_dll);
             };
+            const dllname = std.fs.path.basename(dll_path);
+            const current_base = moduleBase(self.pid, dllname);
+            if (current_base == 0) {
+                self.status_binding.invalidate();
+                return error.HookNotLoaded;
+            }
+            if (!self.status_binding.matchesModuleBase(current_base)) {
+                self.status_binding.invalidate();
+                return self.bindStatusTarget(dll_path, local_dll);
+            }
             return;
         }
         self.status_binding.invalidate();
@@ -792,7 +809,12 @@ pub const Hook = struct {
             self.status_binding.invalidate();
             return error.HookStatusError;
         }
-        return u.parse(std.mem.sliceTo(&cfg.output, 0));
+        const parsed = try u.parse(std.mem.sliceTo(&cfg.output, 0));
+        const hook_state = u.number(u.field(parsed.value, "state")) catch 0;
+        if (hook_state == 2) {
+            self.status_binding.invalidate();
+        }
+        return parsed;
     }
 };
 pub fn hookConfigValid(cfg: *const c.HookConfig) bool {
@@ -1019,6 +1041,9 @@ test "StatusTargetBinding matches target identity and invalidates cleanly on cha
     try std.testing.expect(!binding.matches(4242, 888888, 0, stamp1));
     try std.testing.expect(!binding.matches(4242, 999999, 1, stamp1));
     try std.testing.expect(!binding.matches(4242, 999999, 0, stamp2));
+    try std.testing.expect(binding.matchesModuleBase(0x7ff000000000));
+    try std.testing.expect(!binding.matchesModuleBase(0));
+    try std.testing.expect(!binding.matchesModuleBase(0x7ff000010000));
 
     // Detaching transfers ownership without calling CloseHandle on the synthetic handle.
     const handed = binding.detachProcessAndInvalidate();
