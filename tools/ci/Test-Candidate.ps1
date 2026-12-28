@@ -98,8 +98,14 @@ try {
    $savedTestRoot=$env:NSP_SCHEDULER_TEST_ROOT
    $savedTestExe=$env:NSP_SCHEDULER_TEST_EXE
    $savedBridgeDll=$env:NSP_RENDER_BRIDGE_TEST_DLL
+   $stageParent="$($env:SystemDrive)\MerulaCiStage"
    try {
-    & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -Action {
+    New-Item -ItemType Directory -Path $stageParent -Force | Out-Null
+    & icacls.exe $stageParent /setowner '*S-1-5-32-544' /Q
+    if($LASTEXITCODE){throw 'Failed to set owner on elevated CI stage parent'}
+    & icacls.exe $stageParent /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q
+    if($LASTEXITCODE){throw 'Failed to lock ACL on elevated CI stage parent'}
+    & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -StageParent $stageParent -Action {
      param($stageRoot)
      $stagedSchedulerExe = Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
      $stagedProbeExe = Join-Path $stageRoot 'build/nsp-product/native_library_probe.exe'
@@ -131,6 +137,9 @@ try {
     $env:NSP_SCHEDULER_TEST_ROOT=$savedTestRoot
     $env:NSP_SCHEDULER_TEST_EXE=$savedTestExe
     $env:NSP_RENDER_BRIDGE_TEST_DLL=$savedBridgeDll
+    if((Test-Path -LiteralPath $stageParent) -and @(Get-ChildItem -LiteralPath $stageParent -Force).Count -eq 0){
+     Remove-Item -LiteralPath $stageParent -Force -ErrorAction SilentlyContinue
+    }
    }
    $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'

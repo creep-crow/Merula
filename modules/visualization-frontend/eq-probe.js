@@ -72,6 +72,9 @@ export function attachResponseProbe(svg, makeSvg, toPlot) {
   return geometry => {
     scale = geometry;
     clear();
-    svg.append(guide);
+    if (svg.lastElementChild !== guide) {
+      if (guide.parentElement === svg) guide.remove?.();
+      svg.append(guide);
+    }
   };
 }

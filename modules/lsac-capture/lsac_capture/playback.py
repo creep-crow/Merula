@@ -17,7 +17,20 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from .windows import COM, GUID, DWORD, PTR, invoke, method, release, qpc, qpf
+from .windows import (
+    COM,
+    DWORD,
+    IAUDIO_RENDER_CLIENT_IID,
+    PTR,
+    activate_audio_client,
+    get_mix_format_bytes,
+    initialize_audio_stream,
+    invoke,
+    is_format_supported,
+    qpc,
+    qpf,
+    release,
+)
 
 PCM_GUID = "00000001-0000-0010-8000-00aa00389b71"
 FLOAT_GUID = "00000003-0000-0010-8000-00aa00389b71"
@@ -79,19 +92,8 @@ def _activate(com, endpoint_id):
     if endpoint_id not in rows:
         raise ValueError("Explicit active render endpoint required")
     dev = com.device(endpoint_id)
-    client = PTR()
     try:
-        invoke(
-            dev,
-            3,
-            (C.POINTER(GUID), DWORD, PTR, C.POINTER(PTR)),
-            (
-                C.byref(GUID("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")),
-                23,
-                None,
-                C.byref(client),
-            ),
-        )
+        client = activate_audio_client(dev)
     except BaseException:
         release(dev)
         raise
@@ -103,33 +105,15 @@ def probe_render(endpoint_id):
     with COM() as com:
         dev, client, row = _activate(com, endpoint_id)
         try:
-            mix = PTR()
-            invoke(client, 8, (C.POINTER(PTR),), (C.byref(mix),))
-            try:
-                header = C.string_at(mix, 18)
-                extra = struct.unpack_from("<H", header, 16)[0]
-                if extra > 256:
-                    raise ValueError("Unreasonable endpoint format extension")
-                raw = C.string_at(mix, 18 + extra)
-                parsed = parse_format(raw)
-            finally:
-                com.ole.CoTaskMemFree(mix)
+            raw = get_mix_format_bytes(com, client)
+            parsed = parse_format(raw)
             formats = []
             fmt = C.create_string_buffer(raw)
             for mode, name in ((0, "shared"), (1, "exclusive")):
-                close = PTR()
-                try:
-                    hr = method(client, 7, (C.c_int, PTR, C.POINTER(PTR)))(
-                        client, mode, fmt, C.byref(close)
-                    )
-                    formats.append(
-                        dict(
-                            mode=name, exact=hr == 0, hresult=f"0x{hr & 0xFFFFFFFF:08x}"
-                        )
-                    )
-                finally:
-                    if close:
-                        com.ole.CoTaskMemFree(close)
+                hr = is_format_supported(com, client, mode, fmt)
+                formats.append(
+                    dict(mode=name, exact=hr == 0, hresult=f"0x{hr & 0xFFFFFFFF:08x}")
+                )
             period = C.c_int64()
             minimum = C.c_int64()
             invoke(
@@ -529,57 +513,18 @@ def _render(plan, fmt, raw, metadata, out, mode, stop, emit, result):
         try:
             wave = C.create_string_buffer(bytes.fromhex(plan["format_hex"]))
             share = 0 if mode == "shared" else 1
-            closest = PTR()
-            try:
-                hr = method(client, 7, (C.c_int, PTR, C.POINTER(PTR)))(
-                    client, share, wave, C.byref(closest)
+            if is_format_supported(com, client, share, wave) != 0:
+                raise ValueError(
+                    "Native endpoint no longer supports exact planned format"
                 )
-                if hr != 0:
-                    raise ValueError(
-                        "Native endpoint no longer supports exact planned format"
-                    )
-            finally:
-                if closest:
-                    com.ole.CoTaskMemFree(closest)
-            period = C.c_int64()
-            minimum = C.c_int64()
-            invoke(
-                client,
-                9,
-                (C.POINTER(C.c_int64), C.POINTER(C.c_int64)),
-                (C.byref(period), C.byref(minimum)),
-            )
-            if period.value <= 0:
-                raise ValueError("Invalid endpoint period")
-            duration = (
-                math.ceil(max(1000000, period.value * 4) / period.value) * period.value
-            )
-            invoke(
-                client,
-                3,
-                (C.c_int, DWORD, C.c_int64, C.c_int64, PTR, PTR),
-                (share, 0, duration, period.value if share else 0, wave, None),
-            )
-            capacity = DWORD()
-            latency = C.c_int64()
-            invoke(client, 4, (C.POINTER(DWORD),), (C.byref(capacity),))
-            invoke(client, 5, (C.POINTER(C.c_int64),), (C.byref(latency),))
-            if not capacity.value:
-                raise ValueError("Empty render buffer")
-            invoke(
-                client,
-                14,
-                (C.POINTER(GUID), C.POINTER(PTR)),
-                (
-                    C.byref(GUID("f294acfc-3146-4483-a7bf-addca7c260e2")),
-                    C.byref(writer),
-                ),
+            writer, period, duration, capacity, latency = initialize_audio_stream(
+                client, share, wave, IAUDIO_RENDER_CLIENT_IID
             )
             result.update(
-                buffer_capacity_frames=capacity.value,
-                reported_stream_latency_100ns=latency.value,
+                buffer_capacity_frames=capacity,
+                reported_stream_latency_100ns=latency,
                 requested_buffer_duration_100ns=duration,
-                device_period_100ns=period.value,
+                device_period_100ns=period,
             )
             emit(dict(kind="playback_stream_configuration", **result))
             cursor = 0
@@ -616,7 +561,7 @@ def _render(plan, fmt, raw, metadata, out, mode, stop, emit, result):
             if stop.is_set() or (out / "STOP").exists():
                 result["status"] = "cancelled"
                 return
-            fill(min(capacity.value, total), 0)
+            fill(min(capacity, total), 0)
             if stop.is_set():
                 result["status"] = "cancelled"
                 return
@@ -645,7 +590,7 @@ def _render(plan, fmt, raw, metadata, out, mode, stop, emit, result):
                     raise TimeoutError("Render drain exceeded bounded duration")
                 padding = DWORD()
                 invoke(client, 6, (C.POINTER(DWORD),), (C.byref(padding),))
-                if padding.value > capacity.value:
+                if padding.value > capacity:
                     raise RuntimeError("Invalid render padding")
                 if cursor == total and padding.value == 0:
                     result["status"] = "completed_not_acoustically_verified"
@@ -659,7 +604,7 @@ def _render(plan, fmt, raw, metadata, out, mode, stop, emit, result):
                                 sample_cursor_i64=cursor,
                             )
                         )
-                    frames = min(capacity.value - padding.value, total - cursor)
+                    frames = min(capacity - padding.value, total - cursor)
                     if frames:
                         fill(frames, padding.value)
                 time.sleep(0.002)

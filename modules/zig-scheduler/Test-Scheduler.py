@@ -1489,7 +1489,7 @@ try {
         import configparser
 
         with tempfile.TemporaryDirectory(
-            dir=ROOT / "build", prefix="zig-default-"
+            dir=INSTALL_ROOT / "build", prefix="zig-default-"
         ) as temp:
             fixture = Path(temp)
             ini = fixture / "fsa.ini"
@@ -1500,7 +1500,8 @@ try {
             )
             default_executable = fixture / "build/nsp-product/merula-scheduler.exe"
             default_executable.parent.mkdir(parents=True)
-            default_executable.touch()  # Configure-Scheduler only checks existence.
+            default_executable.touch()
+            stage_trusted_install_subtree(fixture)
             original = (
                 "[Manager]\nLanguage=zh\n[Rule:Keep]\nEnabled=1\nProfile=7.1\n[NSP]\nPython="
                 + sys.executable
@@ -1571,6 +1572,19 @@ try {
             self.assertIn(b"Invalid playback renderer mode", rejected.stderr)
             self.assertEqual(ini.read_bytes(), preserved)
             unchanged = ini.read_bytes()
+            for bad_exe in (
+                r"\\attacker\share\merula-scheduler.exe",
+                r"C:\Program Files\Merula\..\evil\merula-scheduler.exe",
+                r"merula-scheduler.exe",
+            ):
+                rejected_exe = subprocess.run(
+                    command + ["-ControlExecutable", bad_exe],
+                    capture_output=True,
+                    timeout=15,
+                    **FLAGS,
+                )
+                self.assertNotEqual(rejected_exe.returncode, 0)
+                self.assertEqual(ini.read_bytes(), unchanged)
             retired = subprocess.run(
                 command + ["-Scheduler", "Python"],
                 capture_output=True,
