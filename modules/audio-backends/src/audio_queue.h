@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,28 +24,57 @@ struct EndpointRenderStats {
 };
 // Decode-worker queue only. Hardware callbacks use AsioPcmRing instead.
 class InterleavedPcmQueue {
-    std::size_t channels_; std::uint64_t base_{}; std::vector<float> data_;
+    static constexpr std::size_t kMaxBufferedFrames = 192000;
+    static constexpr std::size_t kRingCapacity = 262144;
+    static constexpr std::size_t kRingMask = kRingCapacity - 1;
+    std::size_t channels_;
+    std::uint64_t base_{0};
+    std::uint64_t end_{0};
+    std::vector<float> data_;
 public:
-    explicit InterleavedPcmQueue(std::size_t channels):channels_(channels) { if(!channels || channels>32) throw std::invalid_argument("Channel count"); }
-    std::size_t Channels() const { return channels_; }
+    explicit InterleavedPcmQueue(std::size_t channels):channels_(channels) {
+        if(!channels || channels>32) throw std::invalid_argument("Channel count");
+        data_.resize(kRingCapacity * channels_);
+    }
+    std::size_t Channels() const noexcept { return channels_; }
     std::uint64_t BaseFrame() const noexcept { return base_; }
-    std::size_t FrameCount() const noexcept { return data_.size() / channels_; }
-    const float* Data() const noexcept { return data_.data(); }
-    std::uint64_t EndFrame() const { return base_+data_.size()/channels_; }
-    std::uint64_t FramesAvailable(double from) const { return from>=static_cast<double>(EndFrame()) ? 0 : static_cast<std::uint64_t>(static_cast<double>(EndFrame())-std::max(0.,std::floor(from))); }
-    double Sample(std::uint64_t f,std::size_t c) const { return f<base_ || f>=EndFrame() || c>=channels_ ? 0 : data_[(f-base_)*channels_+c]; }
-    const float* Frame(std::int64_t f) const {return f>=0&&std::uint64_t(f)>=base_&&std::uint64_t(f)<EndFrame()?data_.data()+(std::uint64_t(f)-base_)*channels_:nullptr;}
+    std::size_t FrameCount() const noexcept { return static_cast<std::size_t>(end_ - base_); }
+    const float* RingData() const noexcept { return data_.data(); }
+    std::size_t RingCapacity() const noexcept { return kRingCapacity; }
+    std::uint64_t EndFrame() const noexcept { return end_; }
+    std::uint64_t FramesAvailable(double from) const { return from>=static_cast<double>(end_) ? 0 : static_cast<std::uint64_t>(static_cast<double>(end_)-std::max(0.,std::floor(from))); }
+    double Sample(std::uint64_t f,std::size_t c) const { return f<base_ || f>=end_ || c>=channels_ ? 0 : data_[static_cast<std::size_t>(f & kRingMask)*channels_+c]; }
+    const float* Frame(std::int64_t f) const { return f>=0&&std::uint64_t(f)>=base_&&std::uint64_t(f)<end_?data_.data()+static_cast<std::size_t>(std::uint64_t(f)&kRingMask)*channels_:nullptr; }
+    void AppendFloat(const float* samples, std::size_t frames, bool validated = false) {
+        if (frames == 0) return;
+        const std::size_t buffered = static_cast<std::size_t>(end_ - base_);
+        if (!samples || frames > kMaxBufferedFrames || buffered > kMaxBufferedFrames - frames)
+            throw std::runtime_error("Invalid or stalled PCM queue");
+        if (!validated) {
+            const std::size_t count = frames * channels_;
+            for (std::size_t i = 0; i < count; ++i) {
+                if (!std::isfinite(samples[i])) throw std::runtime_error("Nonfinite output sample");
+            }
+        }
+        const std::size_t startIdx = static_cast<std::size_t>(end_ & kRingMask);
+        const std::size_t first = std::min(frames, kRingCapacity - startIdx);
+        std::memcpy(data_.data() + startIdx * channels_, samples, first * channels_ * sizeof(float));
+        if (first < frames) {
+            const std::size_t second = frames - first;
+            std::memcpy(data_.data(), samples + first * channels_, second * channels_ * sizeof(float));
+        }
+        end_ += frames;
+    }
     void AppendFloat(std::vector<float>&& block) {
-        if(block.size()%channels_ || data_.size()+block.size()>channels_*192000) throw std::runtime_error("Invalid or stalled PCM queue");
-        for(auto v:block) if(!std::isfinite(v)) throw std::runtime_error("Nonfinite output sample");
-        data_.insert(data_.end(),block.begin(),block.end());
+        if (block.size() % channels_) throw std::runtime_error("Invalid or stalled PCM queue");
+        AppendFloat(block.data(), block.size() / channels_, false);
     }
     void Append(std::vector<std::int16_t>&& block) { std::vector<float> v;v.reserve(block.size());for(auto x:block)v.push_back(x/32768.f);AppendFloat(std::move(v)); }
     void DiscardBefore(double frame) {
-        const auto until=std::clamp(frame,static_cast<double>(base_),static_cast<double>(EndFrame()));
-        const auto count=static_cast<std::uint64_t>(until)-base_;
-        // Amortize erases; retain enough history for the interpolating producer.
-        if(count>=4096) { data_.erase(data_.begin(),data_.begin()+count*channels_); base_+=count; }
+        if (!(frame > static_cast<double>(base_))) return;
+        const auto clamped = std::min(frame, static_cast<double>(end_));
+        const auto target = static_cast<std::uint64_t>(clamped);
+        if (target > base_) base_ = std::min(target, end_);
     }
 };
 }

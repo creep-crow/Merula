@@ -1,8 +1,6 @@
 // Edge-version-specific read-only object and kernel-event identity core.
 #pragma once
 #include <winternl.h>
-#include <psapi.h>
-#include <cmath>
 #include <sstream>
 #include "../pcm-capture/queue_probe.h"
 #include "../pcm-capture/pcm_ring.h"
@@ -11,8 +9,6 @@
 using QueryObject=NTSTATUS(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);
 using CompareHandles=BOOL(WINAPI*)(HANDLE,HANDLE);
 static inline double nowms(){return pcm_qpc_ns()/1000000.0;}
-static inline double cpums(){FILETIME c,e,k,u;GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u);ULARGE_INTEGER a,b;a.LowPart=k.dwLowDateTime;a.HighPart=k.dwHighDateTime;b.LowPart=u.dwLowDateTime;b.HighPart=u.dwHighDateTime;return (a.QuadPart+b.QuadPart)/10000.0;}
-static inline PROCESS_MEMORY_COUNTERS_EX mem(){PROCESS_MEMORY_COUNTERS_EX m{};m.cb=sizeof(m);GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&m,sizeof(m));return m;}
 static HANDLE open_target(DWORD pid,DWORD access){
  HANDLE token=nullptr;TOKEN_PRIVILEGES old{},req{};DWORD size=sizeof(old);bool changed=false;
  if(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES,&token)){
@@ -32,9 +28,9 @@ constexpr EdgeVtables edge156Vtables{0x117ccc30,0x117cca30,0x117ccab0,0x117ccb50
 struct BrowserBindingCore{
  QueueProbe p;HANDLE client=nullptr,hostDup=nullptr;uintptr_t edgeBase=0;std::vector<Link>links;
  EdgeVtables vtables=edge156Vtables;
- uint64_t calls=0,bytes=0,hostScan=0,clientScan=0;CompareHandles compare=nullptr;
+ CompareHandles compare=nullptr;
 
- bool read(HANDLE process,uintptr_t at,void*out,size_t n){SIZE_T got=0;calls++;bool ok=ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;bytes+=got;return ok;}
+ bool read(HANDLE process,uintptr_t at,void*out,size_t n){SIZE_T got=0;return ReadProcessMemory(process,(void*)at,out,n,&got)&&got==n;}
  template<class T>bool value(HANDLE process,uintptr_t at,T&out){return read(process,at,&out,sizeof(out));}
  void clear(){for(auto&l:links){if(l.clientCopy)CloseHandle(l.clientCopy);if(l.hostCopy)CloseHandle(l.hostCopy);}links.clear();}
  bool init(DWORD host,DWORD source,uintptr_t base,const wchar_t*endpoint){
@@ -66,7 +62,7 @@ struct BrowserBindingCore{
    MEMORY_BASIC_INFORMATION r{};if(!VirtualQueryEx(p.process,(void*)at,&r,sizeof(r)))break;uintptr_t next=(uintptr_t)r.BaseAddress+r.RegionSize;if(next<=at)break;at=next;
    if(r.State!=MEM_COMMIT||r.Type!=MEM_PRIVATE||(r.Protect&(PAGE_GUARD|PAGE_NOACCESS))||!(r.Protect&(PAGE_READWRITE|PAGE_WRITECOPY))||r.RegionSize>32*1024*1024)continue;
    for(size_t off=0;off<r.RegionSize;off+=buffer.size()){
-    size_t n=(std::min)(buffer.size(),r.RegionSize-off);uintptr_t address=(uintptr_t)r.BaseAddress+off;scanned+=n;hostScan+=n;if(!read(p.process,address,buffer.data(),n))continue;
+    size_t n=(std::min)(buffer.size(),r.RegionSize-off);uintptr_t address=(uintptr_t)r.BaseAddress+off;scanned+=n;if(!read(p.process,address,buffer.data(),n))continue;
     for(size_t i=0;i+8<=n;i+=8){uintptr_t v=0;memcpy(&v,buffer.data()+i,8);if(v==p.inputVtable&&address+i>=0x1e0){QueueInfo q;if(p.inspect(address+i-0x1e0,q,allowed)&&std::none_of(out.begin(),out.end(),[&](auto&o){return o.base==q.base;}))out.push_back(q);}}
    }
   }return out;
@@ -76,7 +72,7 @@ struct BrowserBindingCore{
   for(uintptr_t at=0x10000;at<0x00007fffffff0000ULL&&scanned<512*1024*1024ULL;){
    MEMORY_BASIC_INFORMATION r{};if(!VirtualQueryEx(client,(void*)at,&r,sizeof(r)))break;uintptr_t next=(uintptr_t)r.BaseAddress+r.RegionSize;if(next<=at)break;at=next;
    if(r.State!=MEM_COMMIT||r.Type!=MEM_PRIVATE||(r.Protect&(PAGE_GUARD|PAGE_NOACCESS))||!(r.Protect&(PAGE_READWRITE|PAGE_WRITECOPY))||r.RegionSize>64*1024*1024)continue;
-   for(size_t off=0;off<r.RegionSize;off+=buffer.size()-16){size_t n=(std::min)(buffer.size(),r.RegionSize-off);uintptr_t addr=(uintptr_t)r.BaseAddress+off;scanned+=n;clientScan+=n;if(!read(client,addr,buffer.data(),n))continue;
+   for(size_t off=0;off<r.RegionSize;off+=buffer.size()-16){size_t n=(std::min)(buffer.size(),r.RegionSize-off);uintptr_t addr=(uintptr_t)r.BaseAddress+off;scanned+=n;if(!read(client,addr,buffer.data(),n))continue;
     for(size_t i=0;i+16<=n;i+=8){uint64_t a,b;memcpy(&a,buffer.data()+i,8);memcpy(&b,buffer.data()+i+8,8);
      for(size_t t=0;t<tokens.size();t++)if(a==tokens[t].a&&b==tokens[t].b){tokens[t].address=addr+i;hits[t]++;}}
    }
@@ -97,8 +93,8 @@ struct BrowserBindingCore{
    HANDLE c=nullptr,h=nullptr;bool same=event(client,l.clientEvent,c)&&event(hostDup,l.hostEvent,h)&&compare(c,l.clientCopy)&&compare(h,l.hostCopy)&&compare(c,h);if(c)CloseHandle(c);if(h)CloseHandle(h);if(!same){ok=false;break;}
   }if(!ok)clear();return ok;
  }
- bool bind(std::vector<Token>tokens,size_t physicalCount,std::string&reason,double&structural,double&live){
-  clear();double start=nowms();auto qs=queues();std::vector<uint64_t>before(qs.size());for(size_t i=0;i<qs.size();i++)value(p.process,qs[i].control+0x10,before[i]);
+ bool bind(std::vector<Token>tokens,size_t physicalCount,std::string&reason){
+  clear();auto qs=queues();std::vector<uint64_t>before(qs.size());for(size_t i=0;i<qs.size();i++)value(p.process,qs[i].control+0x10,before[i]);
   if(qs.empty()){reason="no eligible queues";return false;}if(!locate(tokens)){reason="token absent or nonunique";return false;}
   std::set<uintptr_t>used;
   for(size_t i=0;i<physicalCount;i++){Link l;l.physical=tokens[i];if(!graph(l,true))continue;
@@ -108,9 +104,9 @@ struct BrowserBindingCore{
    if(count!=1||!used.insert(l.queue.base).second){if(l.clientCopy)CloseHandle(l.clientCopy);if(l.hostCopy)CloseHandle(l.hostCopy);reason="event/queue ambiguous";clear();return false;}links.push_back(l);
   }
   std::set<uintptr_t> controllers;for(auto&l:links)controllers.insert(l.logical.address);if(links.empty()||controllers.size()!=links.size()||!validate()){reason="snapshot invalidated";clear();return false;}
-  structural=nowms()-start;double wait=nowms();bool advancing=false;
+  double wait=nowms();bool advancing=false;
   do{advancing=true;for(auto&l:links){auto at=std::find_if(qs.begin(),qs.end(),[&](auto&q){return q.base==l.queue.base;});uint64_t pos=0;if(!value(p.process,l.queue.control+0x10,pos)||pos<=before[at-qs.begin()])advancing=false;}if(!advancing)Sleep(1);}while(!advancing&&nowms()-wait<50);
-  live=nowms()-wait;if(!advancing){reason="queue did not advance";clear();return false;}return true;
+  if(!advancing){reason="queue did not advance";clear();return false;}return true;
  }
  ~BrowserBindingCore(){clear();if(client)CloseHandle(client);if(hostDup)CloseHandle(hostDup);}
 };
