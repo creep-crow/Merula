@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 #include "asio_test_driver.h"
+#include "asio_test_harnesses.h"
 #include "asio_output_c.h"
 #include "asio_format.h"
 #include "sinc_resampler.h"
@@ -833,26 +834,9 @@ int main(){
         }
         LogStage("asio-c-api", "stage 5/8: prime/hold signal tests, concurrent start-then-prime handoff, and 16-bit hold silence");
         {
-            constexpr double kTwoPi = 6.283185307179586476925286766559;
-            auto sineAt48k = [](std::uint64_t f) -> float {
-                return static_cast<float>(std::sin(kTwoPi * 1000.0 * static_cast<double>(f) / 48000.0));
-            };
-            auto expectedSine = [&](std::uint64_t outFrame, double rate) -> float {
-                if (std::abs(rate - 48000.0) <= 0.1) return sineAt48k(outFrame);
-                const double step = 48000.0 / rate;
-                const double pos = static_cast<double>(outFrame) * step;
-                float out[1]{};
-                float frame[1]{};
-                spatial::HighQualitySinc::Sample(pos, step, 1, [&](std::int64_t f) -> const float* {
-                    if (f < 0) return nullptr;
-                    frame[0] = sineAt48k(static_cast<std::uint64_t>(f));
-                    return frame;
-                }, out);
-                return out[0];
-            };
             std::vector<float> sinePcm(16384 * 2);
             for (std::uint64_t f = 0; f < 16384; ++f) {
-                const float s = sineAt48k(f);
+                const float s = asio_test::SineAt48k(f);
                 sinePcm[f * 2] = s;
                 sinePcm[f * 2 + 1] = -s;
             }
@@ -890,7 +874,7 @@ int main(){
                             const auto& ch1 = current->memory[2 + (tick & 1)];
                             for (long f = 0; f < bufFrames; ++f) {
                                 const auto outIdx = static_cast<std::uint64_t>(tick) * bufFrames + f;
-                                const float exp = expectedSine(outIdx, rate);
+                                const float exp = asio_test::ExpectedSine(outIdx, rate);
                                 Expect(std::abs(ch0[f] - exp) < 1e-5f && std::abs(ch1[f] + exp) < 1e-5f,
                                        "C API prime-then-start sine mismatch");
                             }
@@ -907,78 +891,18 @@ int main(){
                         Expect(nsp_asio_open(&cfg, &sh) == 0 && sh, "C API start-then-prime open failed");
                         Expect(nsp_asio_start(sh) == 0, "C API start-then-prime start failed");
                         Expect(nsp_asio_submit(sh, 0, sinePcm.data(), 8192) == 0, "C API start-then-prime submit failed");
-                        std::atomic<bool> cbStarted{false};
-                        std::atomic<bool> handedOff{false};
-                        std::atomic<bool> stopCb{false};
-                        std::atomic<bool> cbExited{false};
-                        std::atomic<std::uint64_t> cbTicks{0};
-                        std::exception_ptr cbException;
-                        std::thread cbThread([&] {
-                            try {
-                                while (!handedOff.load(std::memory_order_acquire) &&
-                                       !stopCb.load(std::memory_order_acquire)) {
-                                    current->Tick(0);
-                                    cbTicks.fetch_add(1, std::memory_order_relaxed);
-                                    cbStarted.store(true, std::memory_order_release);
-                                    bool anyNonZero = false;
-                                    for (long f = 0; f < bufFrames; ++f) {
-                                        if (current->memory[0][f] != 0.f) { anyNonZero = true; break; }
-                                    }
-                                    if (anyNonZero) {
-                                        handedOff.store(true, std::memory_order_release);
-                                        break;
-                                    }
-                                    std::this_thread::yield();
-                                }
-                            } catch (...) {
-                                cbException = std::current_exception();
+                        struct CApiPrimeAdapter {
+                            nsp_asio_handle sh;
+                            void prime() const {
+                                Expect(nsp_asio_prime(sh) == 0, "C API start-then-prime prime failed");
                             }
-                            cbExited.store(true, std::memory_order_release);
-                        });
-                        {
-                            ThreadStopGuard guard{stopCb, cbThread};
-                            constexpr auto kWaitBudget = std::chrono::milliseconds(5000);
-                            if (!WaitUntil([&] {
-                                    return cbStarted.load(std::memory_order_acquire) ||
-                                           cbExited.load(std::memory_order_acquire);
-                                }, kWaitBudget)) {
-                                stopCb.store(true, std::memory_order_release);
-                                throw std::runtime_error(
-                                    "Timed out waiting for C API cbStarted during concurrent prime handoff (rate=" +
-                                    std::to_string(static_cast<int>(rate)) + " bufFrames=" +
-                                    std::to_string(bufFrames) + " cbTicks=" +
-                                    std::to_string(cbTicks.load(std::memory_order_relaxed)) + ")");
+                            asio_test::ConcurrentPrimeStats stats() const {
+                                nsp_asio_stats s{}; s.struct_size = sizeof(s);
+                                const bool ok = (nsp_asio_get_stats(sh, &s) == 0);
+                                return {ok, s.callbacks, s.starvation_frames};
                             }
-                            RethrowIfWorkerExited(cbExited, cbException);
-                            Expect(nsp_asio_prime(sh) == 0, "C API start-then-prime prime failed");
-                            if (!WaitUntil([&] {
-                                    return handedOff.load(std::memory_order_acquire) ||
-                                           cbExited.load(std::memory_order_acquire);
-                                }, kWaitBudget)) {
-                                stopCb.store(true, std::memory_order_release);
-                                nsp_asio_stats timeoutStats{}; timeoutStats.struct_size = sizeof(timeoutStats);
-                                const bool gotStats = (nsp_asio_get_stats(sh, &timeoutStats) == 0);
-                                throw std::runtime_error(
-                                    "Timed out waiting for C API handedOff after prime (rate=" +
-                                    std::to_string(static_cast<int>(rate)) + " bufFrames=" +
-                                    std::to_string(bufFrames) + " cbTicks=" +
-                                    std::to_string(cbTicks.load(std::memory_order_relaxed)) +
-                                    " callbacks=" + (gotStats ? std::to_string(timeoutStats.callbacks) : "unknown") +
-                                    " starvationFrames=" + (gotStats ? std::to_string(timeoutStats.starvation_frames) : "unknown") + ")");
-                            }
-                        }
-                        if (cbException) std::rethrow_exception(cbException);
-                        Expect(handedOff.load(std::memory_order_acquire),
-                               "C API concurrent BufferSwitch worker exited without observing audio handoff");
-                        nsp_asio_stats st{}; st.struct_size = sizeof(st);
-                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0,
-                               "C API concurrent BufferSwitch during prime caused starvation");
-                        for (long f = 0; f < bufFrames; ++f) {
-                            const float exp = expectedSine(static_cast<std::uint64_t>(f), rate);
-                            Expect(std::abs(current->memory[0][f] - exp) < 1e-5f &&
-                                   std::abs(current->memory[2][f] + exp) < 1e-5f,
-                                   "C API start-then-prime handoff produced partial or shifted buffer");
-                        }
+                        };
+                        asio_test::RunConcurrentPrimeHandoff(rate, bufFrames, "C API", CApiPrimeAdapter{sh});
                         DrainStereoReserve(sh, false);
                         Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API start-then-prime cleanup failed");
                     }
@@ -988,66 +912,25 @@ int main(){
                         Expect(nsp_asio_open(&cfg, &sh) == 0 && sh, "C API hold test open failed");
                         Expect(nsp_asio_submit(sh, 0, sinePcm.data(), 16384) == 0, "C API hold test submit failed");
                         Expect(nsp_asio_prime(sh) == 0 && nsp_asio_start(sh) == 0, "C API hold test prime/start failed");
-                        const std::uint64_t preHoldFrames = static_cast<std::uint64_t>(bufFrames) * 2;
-                        float prev = 0.f;
-                        for (unsigned tick = 0; tick < 2; ++tick) {
-                            Expect(nsp_asio_service(sh) == 0, "C API pre-hold service failed");
-                            current->Tick(tick & 1);
-                            const auto& ch0 = current->memory[tick & 1];
-                            for (long f = 0; f < bufFrames; ++f) {
-                                const auto outIdx = static_cast<std::uint64_t>(tick) * bufFrames + f;
-                                Expect(std::abs(ch0[f] - expectedSine(outIdx, rate)) < 1e-5f, "C API pre-hold sine mismatch");
-                                prev = ch0[f];
+                        struct CApiHoldAdapter {
+                            nsp_asio_handle sh;
+                            nsp_asio_stats getStats() const {
+                                nsp_asio_stats s{}; s.struct_size = sizeof(s);
+                                Expect(nsp_asio_get_stats(sh, &s) == 0, "C API hold stats failed");
+                                return s;
                             }
-                        }
-                        Expect(std::abs(prev) > 0.5f, "C API hold entry did not land mid-sine");
-                        nsp_asio_stats st{}; st.struct_size = sizeof(st);
-                        Expect(nsp_asio_get_stats(sh, &st) == 0, "C API pre-hold stats failed");
-                        const auto heldBuffered = st.buffered_source_frames;
-                        Expect(nsp_asio_hold(sh, 1) == 0, "C API hold(1) failed");
-                        const unsigned holdTicks = (rampFrames + static_cast<unsigned>(bufFrames) - 1) / static_cast<unsigned>(bufFrames) + 2;
-                        for (unsigned tick = 0; tick < holdTicks; ++tick) {
-                            Expect(nsp_asio_service(sh) == 0, "C API hold service failed");
-                            current->Tick(tick & 1);
-                            const auto& ch0 = current->memory[tick & 1];
-                            const auto& ch1 = current->memory[2 + (tick & 1)];
-                            for (long f = 0; f < bufFrames; ++f) {
-                                const unsigned holdIdx = tick * static_cast<unsigned>(bufFrames) + static_cast<unsigned>(f);
-                                const float v = ch0[f];
-                                Expect(std::abs(v - prev) <= 0.15f, "C API hold entry/mute step exceeded 15% FS");
-                                Expect(std::abs(ch1[f] + v) < 1e-6f, "C API hold ramp split channel phase");
-                                if (holdIdx >= rampFrames) {
-                                    Expect(v == 0.f && ch1[f] == 0.f, "C API held callback did not reach exact zero after 2 ms");
-                                }
-                                prev = v;
+                            void service(const char* msg) const {
+                                Expect(nsp_asio_service(sh) == 0, msg);
                             }
-                        }
-                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0 && st.buffered_source_frames == heldBuffered,
-                               "C API hold advanced source or counted starvation");
-                        Expect(nsp_asio_hold(sh, 0) == 0, "C API hold(0) failed");
-                        const unsigned resumeTicks = (rampFrames + static_cast<unsigned>(bufFrames) - 1) / static_cast<unsigned>(bufFrames) + 2;
-                        for (unsigned tick = 0; tick < resumeTicks; ++tick) {
-                            Expect(nsp_asio_service(sh) == 0, "C API resume service failed");
-                            current->Tick(tick & 1);
-                            const auto& ch0 = current->memory[tick & 1];
-                            const auto& ch1 = current->memory[2 + (tick & 1)];
-                            for (long f = 0; f < bufFrames; ++f) {
-                                const unsigned resIdx = tick * static_cast<unsigned>(bufFrames) + static_cast<unsigned>(f);
-                                const float v = ch0[f];
-                                Expect(std::abs(v - prev) <= 0.15f, "C API hold resume step exceeded 15% FS");
-                                Expect(std::abs(ch1[f] + v) < 1e-6f, "C API hold resume split channel phase");
-                                if (resIdx >= rampFrames) {
-                                    const float exp = expectedSine(preHoldFrames + resIdx, rate);
-                                    Expect(std::abs(v - exp) < 1e-5f, "C API post-resume steady sine drifted from source");
-                                }
-                                prev = v;
+                            void hold(bool enabled) const {
+                                Expect(nsp_asio_hold(sh, enabled ? 1u : 0u) == 0,
+                                       enabled ? "C API hold(1) failed" : "C API hold(0) failed");
                             }
-                        }
-                        const auto totalOut = preHoldFrames + static_cast<std::uint64_t>(resumeTicks) * bufFrames;
-                        const auto expectedConsumed = static_cast<std::uint64_t>(std::floor(static_cast<double>(totalOut) * (48000.0 / rate)));
-                        Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0 &&
-                               st.buffered_source_frames == st.submitted_frames - expectedConsumed,
-                               "C API post-resume source drift or starvation detected");
+                            std::uint64_t starvationFrames() const { return getStats().starvation_frames; }
+                            std::uint64_t bufferedFrames() const { return getStats().buffered_source_frames; }
+                            std::uint64_t submittedFrames() const { return getStats().submitted_frames; }
+                        };
+                        asio_test::RunMidSineHoldRamp(rate, bufFrames, rampFrames, CApiHoldAdapter{sh});
                         DrainStereoReserve(sh, false);
                         Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API hold test cleanup failed");
                     }
@@ -1102,7 +985,7 @@ int main(){
                     const auto* ch1 = reinterpret_cast<const std::int16_t*>(current->memory[2 + (tick & 1)].data());
                     for (long f = 0; f < 128; ++f) {
                         const auto outIdx = static_cast<std::uint64_t>(tick) * 128 + f;
-                        const double expL = expectedSine(outIdx, 48000.) * 32768.0;
+                        const double expL = asio_test::ExpectedSine(outIdx, 48000.) * 32768.0;
                         const double expR = -expL;
                         Expect(std::abs(static_cast<double>(ch0[f]) - std::clamp(expL, -32768.0, 32767.0)) <= 2.0 &&
                                std::abs(static_cast<double>(ch1[f]) - std::clamp(expR, -32768.0, 32767.0)) <= 2.0,
@@ -1144,7 +1027,7 @@ int main(){
                         Expect(std::abs(v - prev) <= 0.15, "16-bit hold fade-in step exceeded 15% FS");
                         if (resIdx < rampFrames && ch0[f] != 0) sawFadeInNonZero = true;
                         if (resIdx >= rampFrames) {
-                            const double expL = expectedSine(preHoldFrames + resIdx, 48000.) * 32768.0;
+                            const double expL = asio_test::ExpectedSine(preHoldFrames + resIdx, 48000.) * 32768.0;
                             const double expR = -expL;
                             Expect(std::abs(static_cast<double>(ch0[f]) - std::clamp(expL, -32768.0, 32767.0)) <= 2.0 &&
                                    std::abs(static_cast<double>(ch1[f]) - std::clamp(expR, -32768.0, 32767.0)) <= 2.0,
@@ -1233,325 +1116,230 @@ int main(){
         // 1 kHz sine and linear ramp, 48/96 kHz,
         // 64/128/256 buffer frames, full (50.67 ms) and partial underruns.
         {
-            constexpr double kTwoPi=6.28318530717958647692;
-            const auto runCApiCell=[&](int signalKind,double rate,long bufFrames,bool partialFault){
-                preferred=bufFrames;driverRate=rate;testClockNs=0;
-                uint32_t srcIdx[]{0,1};
-                int32_t physIdx[]{0,1};
-                nsp_asio_config cfg{};
-                cfg.struct_size=sizeof(cfg);cfg.abi_version=NSP_ASIO_ABI_VERSION;
-                cfg.driver_id_utf8="asio:test";
-                cfg.source_channels=2;cfg.output_channels=2;
-                cfg.source_channel_indices=srcIdx;cfg.physical_channels=physIdx;
-                cfg.device_buffer_frames=static_cast<int32_t>(bufFrames);
-                cfg.device_sample_rate=rate;
-                cfg.flags=NSP_ASIO_CLOCK_SYNC;
-                nsp_asio_handle ch=nullptr;
-                Expect(nsp_asio_open(&cfg,&ch)==NSP_ASIO_OK&&ch,"Matrix C API open failed");
-                Expect(nsp_asio_start(ch)==NSP_ASIO_OK,"Matrix C API start failed");
-                const auto sampleValue=[&](double framePos)->double{
-                    return signalKind==0?0.5*std::sin(kTwoPi*1000.0*framePos/48000.0):framePos/400000.0;
-                };
-                std::uint64_t submitted=0;
-                const auto submitTo=[&](std::uint64_t targetEnd){
-                    if(targetEnd<=submitted)return;
-                    while(submitted<targetEnd){
-                        const std::uint32_t chunk=static_cast<std::uint32_t>(std::min<std::uint64_t>(targetEnd-submitted,4096));
-                        std::vector<float> block(static_cast<std::size_t>(chunk)*2);
-                        for(std::uint32_t i=0;i<chunk;++i){
-                            const float v=static_cast<float>(sampleValue(double(submitted+i)));
-                            block[static_cast<std::size_t>(i)*2]=v;
-                            block[static_cast<std::size_t>(i)*2+1]=-v;
-                        }
-                        Expect(nsp_asio_submit(ch,submitted,block.data(),chunk)==NSP_ASIO_OK,"Matrix C API submit failed");
-                        submitted+=chunk;
-                    }
-                };
-                const auto getStats=[&](){
-                    nsp_asio_stats s{};s.struct_size=sizeof(s);
-                    Expect(nsp_asio_get_stats(ch,&s)==NSP_ASIO_OK,"Matrix C API get_stats failed");
-                    return s;
-                };
-                const double nominalStep=48000.0/rate;
-                const std::uint64_t sincRadius=144;
-                std::uint64_t cbIndex=0;
-                const auto tick=[&](){
-                    ++cbIndex;
-                    testClockNs=1'000'000'000ULL+static_cast<std::uint64_t>(double(cbIndex)*double(bufFrames)*1e9/rate);
-                    current->Tick();
-                };
-                const auto periods=rate>48000. ? std::max(3L,static_cast<long>(std::ceil(rate*.008/bufFrames))) : 3L;
-                submitTo(static_cast<std::uint64_t>(std::ceil(double(bufFrames)*periods*nominalStep))+sincRadius);
-                Expect(nsp_asio_prime(ch)==NSP_ASIO_OK,"Matrix C API prime failed");
-                const unsigned warmupTicks=static_cast<unsigned>(std::lround(0.25*rate/double(bufFrames)));
-                for(unsigned i=0;i<warmupTicks;++i){
-                    tick();
-                    const auto s=getStats();
-                    submitTo(static_cast<std::uint64_t>(std::ceil(s.source_frame+double(bufFrames)*nominalStep))+sincRadius);
-                    Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Matrix C API warmup service failed");
-                }
-                Expect(getStats().starvation_frames==0,"Matrix C API warmup starved");
-                // Drain every prepared period before injecting the fault.
-                for(long i=0;i<periods;++i){
-                    Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Matrix C API drain service failed");
-                    tick();
-                }
-                const auto preFault=getStats();
-                Expect(preFault.starvation_frames==0,"Matrix C API clean drain starved");
-                const double sourceBeforeFault=preFault.source_frame;
-                if(partialFault){
-                    const long half=bufFrames/2;
-                    submitTo(static_cast<std::uint64_t>(std::ceil(sourceBeforeFault+double(half)*nominalStep+143.0)));
-                    Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Matrix C API partial service failed");
-                    tick();
-                    const auto st=getStats();
-                    Expect(st.starvation_frames>0&&st.starvation_frames<static_cast<std::uint64_t>(bufFrames),"Matrix C API partial underrun count mismatch");
-                    Expect(st.source_frame>sourceBeforeFault&&st.source_frame<sourceBeforeFault+double(bufFrames)*nominalStep,"Matrix C API partial source advance mismatch");
-                } else {
-                    const unsigned faultTicks=static_cast<unsigned>(std::max<long>(1,std::lround(0.0506666667*rate/double(bufFrames))));
-                    double frozenSource=0;
-                    for(unsigned i=0;i<faultTicks;++i){
-                        Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Matrix C API fault service failed");
-                        tick();
-                        if(i==0)frozenSource=getStats().source_frame;
-                    }
-                    const auto st=getStats();
-                    const auto expectedFull=static_cast<std::uint64_t>(faultTicks)*static_cast<std::uint64_t>(bufFrames);
-                    Expect(st.starvation_frames+static_cast<std::uint64_t>(bufFrames)>=expectedFull&&st.starvation_frames<=expectedFull,"Matrix C API full underrun count mismatch");
-                    Expect(std::abs(st.source_frame-frozenSource)<1e-6,"Matrix C API full underrun skipped source frames");
-                }
-                const auto faultStats=getStats();
-                const double sourceAtRecovery=faultStats.source_frame;
-                const std::uint64_t starvedAfterFault=faultStats.starvation_frames;
-                Expect(starvedAfterFault>0,"Matrix C API fault did not record starvation_frames > 0");
-                const unsigned healthyTicks=static_cast<unsigned>(std::lround(5.0*rate/double(bufFrames)));
-                const std::uint64_t rampFrames=static_cast<std::uint64_t>(std::lround(rate*0.003));
-                std::uint64_t recoveredOutFrames=0;
-                bool verifiedWave=false;
-                double prevSource=sourceAtRecovery;
-                double maxWindowPpm=0.0,endWindowPpm=0.0;
-                const unsigned windowTicks=std::max(1u,static_cast<unsigned>(std::lround(0.25*rate/double(bufFrames))));
-                double windowStartSource=0.0;
-                bool windowArmed=false;
-                unsigned windowCount=0;
-                for(unsigned i=0;i<healthyTicks;++i){
-                    const auto cur=getStats();
-                    submitTo(cur.required_write_frame+1024);
-                    Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Matrix C API recovery service failed");
-                    tick();
-                    const auto st=getStats();
-                    Expect(st.starvation_frames==starvedAfterFault,"Matrix C API starvation continued during recovery");
-                    if(i==0){
-                        // First recovery service replenishes the complete stereo reserve.
-                        const double expectedFirst=periods*double(bufFrames)*nominalStep;
-                        const double firstDelta=st.source_frame-sourceAtRecovery;
-                        const double firstPpm=std::abs((firstDelta/expectedFirst-1.0)*1e6);
-                        Expect(firstPpm<=50.0,"Matrix C API first recovery refill rate exceeded 50 ppm");
-                    } else if(i==1){
-                        const double expectedNext=double(bufFrames)*nominalStep;
-                        const double nextDelta=st.source_frame-prevSource;
-                        const double nextPpm=std::abs((nextDelta/expectedNext-1.0)*1e6);
-                        Expect(nextPpm<=50.0,"Matrix C API second recovery callback rate exceeded 50 ppm");
-                    }
-                    if(!verifiedWave&&recoveredOutFrames>=rampFrames){
-                        for(long f=0;f<bufFrames;++f){
-                            const double expectedPos=sourceAtRecovery+double(recoveredOutFrames+static_cast<std::uint64_t>(f))*nominalStep;
-                            const double expectedVal=sampleValue(expectedPos);
-                            const double actualL=current->memory[0][static_cast<std::size_t>(f)];
-                            const double actualR=current->memory[2][static_cast<std::size_t>(f)];
-                            const double tol=signalKind==0?0.02:1e-3;
-                            Expect(std::abs(actualL-expectedVal)<tol&&std::abs(actualR+expectedVal)<tol,"Matrix C API recovered waveform skipped source frames");
-                        }
-                        verifiedWave=true;
-                    }
-                    // After the ring refills on tick 0, measure effective playback rate in 0.25 s windows.
-                    if(i>=2){
-                        if(!windowArmed){windowStartSource=st.source_frame;windowArmed=true;windowCount=0;}
-                        else if(++windowCount==windowTicks){
-                            const double expectedDelta=double(windowTicks)*double(bufFrames)*nominalStep;
-                            const double actualDelta=st.source_frame-windowStartSource;
-                            const double ppm=std::abs((actualDelta/expectedDelta-1.0)*1e6);
-                            maxWindowPpm=std::max(maxWindowPpm,ppm);
-                            endWindowPpm=ppm;
-                            windowStartSource=st.source_frame;
-                            windowCount=0;
-                        }
-                    }
-                    Expect(st.source_frame>=prevSource,"Matrix C API source_frame regressed");
-                    prevSource=st.source_frame;
-                    recoveredOutFrames+=static_cast<std::uint64_t>(bufFrames);
-                }
-                Expect(verifiedWave,"Matrix C API did not verify post-recovery waveform");
-                Expect(maxWindowPpm<=50.0,"Matrix C API post-recovery rate exceeded 50 ppm");
-                Expect(endWindowPpm<=10.0,"Matrix C API end playback rate exceeded 10 ppm");
-                DrainStereoReserve(ch, true);
-                Expect(nsp_asio_stop(ch)==NSP_ASIO_OK&&nsp_asio_close(&ch)==NSP_ASIO_OK&&!ch,"Matrix C API cleanup failed");
-                testClockNs=0;
+            struct CApiStatsView {
+                double sourceFrame = 0.0;
+                std::uint64_t starvationFrames = 0;
+                double sampleRate = 0.0;
+                std::uint32_t bufferFrames = 0;
             };
-            int matrixCell=0;
-            for(int signalKind:{0,1})
-                for(double rate:{48000.,96000.})
-                    for(long bufFrames:{64L,128L,256L})
-                        for(bool partialFault:{false,true}){
-                            runCApiCell(signalKind,rate,bufFrames,partialFault);
-                            ++matrixCell;
-                            if(matrixCell%6==0||matrixCell==24){
-                                LogStage("asio-c-api", "stage 7/8 progress: completed "+std::to_string(matrixCell)+"/24 cells (last signal="+std::string(signalKind==0?"sine":"ramp")+" rate="+std::to_string(static_cast<int>(rate))+" buf="+std::to_string(bufFrames)+" partial="+std::to_string(partialFault?1:0)+")");
-                            }
+            struct CApiCellAdapter {
+                int signalKind = 0;
+                double rate = 48000.0;
+                long bufFrames = 128;
+                nsp_asio_handle ch = nullptr;
+                std::uint64_t submitted = 0;
+                double prevSource = 0.0;
+                asio_test::WindowPpmTracker ppm{};
+
+                CApiCellAdapter(int kind, double sampleRate, long frames, uint32_t flags)
+                    : signalKind(kind), rate(sampleRate), bufFrames(frames) {
+                    uint32_t srcIdx[]{0, 1};
+                    int32_t physIdx[]{0, 1};
+                    nsp_asio_config cfg{};
+                    cfg.struct_size = sizeof(cfg);
+                    cfg.abi_version = NSP_ASIO_ABI_VERSION;
+                    cfg.driver_id_utf8 = "asio:test";
+                    cfg.source_channels = 2;
+                    cfg.output_channels = 2;
+                    cfg.source_channel_indices = srcIdx;
+                    cfg.physical_channels = physIdx;
+                    cfg.device_buffer_frames = static_cast<int32_t>(frames);
+                    cfg.device_sample_rate = sampleRate;
+                    cfg.flags = flags;
+                    Expect(nsp_asio_open(&cfg, &ch) == NSP_ASIO_OK && ch, "Matrix C API open failed");
+                    Expect(nsp_asio_start(ch) == NSP_ASIO_OK, "Matrix C API start failed");
+                }
+                std::uint64_t sincRadius() const { return 144; }
+                void submitTo(std::uint64_t targetEnd) {
+                    if (targetEnd <= submitted) return;
+                    while (submitted < targetEnd) {
+                        const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(targetEnd - submitted, 4096));
+                        std::vector<float> block(static_cast<std::size_t>(chunk) * 2);
+                        for (std::uint32_t i = 0; i < chunk; ++i) {
+                            const float v = static_cast<float>(asio_test::StarvationSignalValue(signalKind, static_cast<double>(submitted + i)));
+                            block[static_cast<std::size_t>(i) * 2] = v;
+                            block[static_cast<std::size_t>(i) * 2 + 1] = -v;
                         }
-            preferred=128;driverRate=48000;testClockNs=0;
-            Expect(opens==releases,"Matrix C API leaked driver");
+                        Expect(nsp_asio_submit(ch, submitted, block.data(), chunk) == NSP_ASIO_OK, "Matrix C API submit failed");
+                        submitted += chunk;
+                    }
+                }
+                void primeAndStart(std::uint64_t initialFrames) {
+                    submitTo(initialFrames);
+                    Expect(nsp_asio_prime(ch) == NSP_ASIO_OK, "Matrix C API prime failed");
+                }
+                void service(const char* msg) { Expect(nsp_asio_service(ch) == NSP_ASIO_OK, msg); }
+                void discardConsumed() {}
+                nsp_asio_stats rawStats() const {
+                    nsp_asio_stats s{}; s.struct_size = sizeof(s);
+                    Expect(nsp_asio_get_stats(ch, &s) == NSP_ASIO_OK, "Matrix C API get_stats failed");
+                    return s;
+                }
+                CApiStatsView stats() const {
+                    const auto s = rawStats();
+                    return {s.source_frame, s.starvation_frames, s.device_sample_rate, s.device_buffer_frames};
+                }
+                std::uint64_t requiredWriteFrame() const { return rawStats().required_write_frame; }
+                void drainBeforeFault(const asio_test::ClockTicker& tick) {
+                    const long periods = asio_test::StereoReservePeriods(rate, bufFrames);
+                    for (long i = 0; i < periods; ++i) {
+                        service("Matrix C API drain service failed");
+                        tick();
+                    }
+                }
+                void injectPartialFault(double sourceBeforeFault, double nominalStep, const asio_test::ClockTicker& tick) {
+                    const long half = bufFrames / 2;
+                    submitTo(static_cast<std::uint64_t>(std::ceil(sourceBeforeFault + static_cast<double>(half) * nominalStep + 143.0)));
+                    service("Matrix C API partial service failed");
+                    tick();
+                    const auto st = stats();
+                    Expect(st.starvationFrames > 0 && st.starvationFrames < static_cast<std::uint64_t>(bufFrames),
+                           "Matrix C API partial underrun count mismatch");
+                    Expect(st.sourceFrame > sourceBeforeFault && st.sourceFrame < sourceBeforeFault + static_cast<double>(bufFrames) * nominalStep,
+                           "Matrix C API partial source advance mismatch");
+                }
+                void onRecoveryStart(const CApiStatsView& faultStats, double nominalStep) {
+                    prevSource = faultStats.sourceFrame;
+                    ppm.Reset(rate, bufFrames, nominalStep);
+                }
+                void onRecoveryTick(unsigned i, const CApiStatsView& st, double sourceAtRecovery, double nominalStep) {
+                    if (i == 0) {
+                        const double expectedFirst = static_cast<double>(asio_test::StereoReservePeriods(rate, bufFrames)) * static_cast<double>(bufFrames) * nominalStep;
+                        const double firstDelta = st.sourceFrame - sourceAtRecovery;
+                        const double firstPpm = std::abs((firstDelta / expectedFirst - 1.0) * 1e6);
+                        Expect(firstPpm <= 50.0, "Matrix C API first recovery refill rate exceeded 50 ppm");
+                    } else if (i == 1) {
+                        const double expectedNext = static_cast<double>(bufFrames) * nominalStep;
+                        const double nextDelta = st.sourceFrame - prevSource;
+                        const double nextPpm = std::abs((nextDelta / expectedNext - 1.0) * 1e6);
+                        Expect(nextPpm <= 50.0, "Matrix C API second recovery callback rate exceeded 50 ppm");
+                    }
+                    if (i >= 2) ppm.Observe(st.sourceFrame);
+                    Expect(st.sourceFrame >= prevSource, "Matrix C API source_frame regressed");
+                    prevSource = st.sourceFrame;
+                }
+                void onRecoveryComplete(const CApiStatsView&) const {
+                    Expect(ppm.maxWindowPpm <= 50.0, "Matrix C API post-recovery rate exceeded 50 ppm");
+                    Expect(ppm.endWindowPpm <= 10.0, "Matrix C API end playback rate exceeded 10 ppm");
+                }
+                void close() {
+                    DrainStereoReserve(ch, true);
+                    Expect(nsp_asio_stop(ch) == NSP_ASIO_OK && nsp_asio_close(&ch) == NSP_ASIO_OK && !ch,
+                           "Matrix C API cleanup failed");
+                }
+            };
+            asio_test::RunStarvationMatrix("asio-c-api", "stage 7/8 progress",
+                [](int signalKind, double rate, long bufFrames) {
+                    return CApiCellAdapter(signalKind, rate, bufFrames, NSP_ASIO_CLOCK_SYNC);
+                });
             std::cout<<"ASIO C API starvation matrix (24 cells: sine/ramp x 48/96 kHz x 64/128/256 x full/partial) passed\n"<<std::flush;
         }
         LogStage("asio-c-api", "stage 8/8: C API stall-during-reset recovery (48k/128 -> 96k/256)");
         // C API recovery when a format-changing device reset arrives during a
         // starvation stall with NSP_ASIO_CLOCK_SYNC | NSP_ASIO_REOPEN_ON_RESET.
         {
-            constexpr double kTwoPi=6.28318530717958647692;
-            double curRate=48000.0;
-            long curBuf=128;
-            preferred=curBuf;driverRate=curRate;
-            std::uint64_t simClockNs=1'000'000'000ULL;
-            testClockNs=0;
-            uint32_t srcIdx[]{0,1};
-            int32_t physIdx[]{0,1};
-            nsp_asio_config cfg{};
-            cfg.struct_size=sizeof(cfg);cfg.abi_version=NSP_ASIO_ABI_VERSION;
-            cfg.driver_id_utf8="asio:test";
-            cfg.source_channels=2;cfg.output_channels=2;
-            cfg.source_channel_indices=srcIdx;cfg.physical_channels=physIdx;
-            cfg.device_buffer_frames=static_cast<int32_t>(curBuf);
-            cfg.device_sample_rate=curRate;
-            cfg.flags=NSP_ASIO_CLOCK_SYNC|NSP_ASIO_REOPEN_ON_RESET;
-            nsp_asio_handle ch=nullptr;
-            Expect(nsp_asio_open(&cfg,&ch)==NSP_ASIO_OK&&ch,"Stall-reset C API open failed");
-            Expect(nsp_asio_start(ch)==NSP_ASIO_OK,"Stall-reset C API start failed");
-            const auto sampleValue=[&](double framePos)->double{
-                return 0.5*std::sin(kTwoPi*1000.0*framePos/48000.0);
+            struct CApiResetStatsView {
+                double sourceFrame = 0.0;
+                std::uint64_t starvationFrames = 0;
+                double sampleRate = 0.0;
+                std::uint32_t bufferFrames = 0;
             };
-            std::uint64_t submitted=0;
-            const auto submitTo=[&](std::uint64_t targetEnd){
-                if(targetEnd<=submitted)return;
-                while(submitted<targetEnd){
-                    const std::uint32_t chunk=static_cast<std::uint32_t>(std::min<std::uint64_t>(targetEnd-submitted,4096));
-                    std::vector<float> block(static_cast<std::size_t>(chunk)*2);
-                    for(std::uint32_t i=0;i<chunk;++i){
-                        const float v=static_cast<float>(sampleValue(double(submitted+i)));
-                        block[static_cast<std::size_t>(i)*2]=v;
-                        block[static_cast<std::size_t>(i)*2+1]=-v;
-                    }
-                    Expect(nsp_asio_submit(ch,submitted,block.data(),chunk)==NSP_ASIO_OK,"Stall-reset C API submit failed");
-                    submitted+=chunk;
+            struct CApiResetAdapter {
+                nsp_asio_handle ch = nullptr;
+                std::uint64_t submitted = 0;
+                double prevSource = 0.0;
+                asio_test::WindowPpmTracker ppm{};
+
+                CApiResetAdapter(double rate, long frames) {
+                    uint32_t srcIdx[]{0, 1};
+                    int32_t physIdx[]{0, 1};
+                    nsp_asio_config cfg{};
+                    cfg.struct_size = sizeof(cfg);
+                    cfg.abi_version = NSP_ASIO_ABI_VERSION;
+                    cfg.driver_id_utf8 = "asio:test";
+                    cfg.source_channels = 2;
+                    cfg.output_channels = 2;
+                    cfg.source_channel_indices = srcIdx;
+                    cfg.physical_channels = physIdx;
+                    cfg.device_buffer_frames = static_cast<int32_t>(frames);
+                    cfg.device_sample_rate = rate;
+                    cfg.flags = NSP_ASIO_CLOCK_SYNC | NSP_ASIO_REOPEN_ON_RESET;
+                    Expect(nsp_asio_open(&cfg, &ch) == NSP_ASIO_OK && ch, "Stall-reset C API open failed");
+                    Expect(nsp_asio_start(ch) == NSP_ASIO_OK, "Stall-reset C API start failed");
                 }
-            };
-            const auto getStats=[&](){
-                nsp_asio_stats s{};s.struct_size=sizeof(s);
-                Expect(nsp_asio_get_stats(ch,&s)==NSP_ASIO_OK,"Stall-reset C API get_stats failed");
-                return s;
-            };
-            const auto tick=[&](){
-                simClockNs+=static_cast<std::uint64_t>(std::llround(double(curBuf)*1e9/curRate));
-                testClockNs=simClockNs;
-                current->Tick();
-            };
-            submitTo(static_cast<std::uint64_t>(curBuf*3)+144);
-            Expect(nsp_asio_prime(ch)==NSP_ASIO_OK,"Stall-reset C API prime failed");
-            const unsigned warmupTicks=static_cast<unsigned>(std::lround(0.25*curRate/double(curBuf)));
-            for(unsigned i=0;i<warmupTicks;++i){
-                tick();
-                const auto s=getStats();
-                submitTo(static_cast<std::uint64_t>(std::ceil(s.source_frame+double(curBuf)))+144);
-                Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Stall-reset C API warmup service failed");
-            }
-            for(unsigned i=0;i<3;++i){
-                Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Stall-reset C API drain service failed");
-                tick();
-            }
-            Expect(getStats().starvation_frames==0,"Stall-reset C API clean drain starved");
-            // Induce starvation stall (50.67 ms / 19 callbacks at 48 kHz / 128 frames).
-            for(unsigned i=0;i<19;++i){
-                Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Stall-reset C API stall service failed");
-                tick();
-            }
-            const auto stalled=getStats();
-            Expect(stalled.starvation_frames>0,"Stall-reset C API did not record starvation");
-            const double sourceAtReset=stalled.source_frame;
-            const std::uint64_t starvedBeforePendingReset=stalled.starvation_frames;
-            const int opensBeforeReset=opens;
-            // Raise format-changing reset during stall.
-            preferred=256;driverRate=96000.0;
-            Expect(current->callbacks.asioMessage(kAsioBufferSizeChange,256,nullptr,nullptr)==1,"Stall-reset C API buffer size change rejected");
-            current->callbacks.sampleRateDidChange(96000.0);
-            Expect(current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr)==1,"Stall-reset C API reset request rejected");
-            // Callback while pending reset is set must emit silence and not count starvation.
-            tick();
-            for(unsigned c=0;c<2;++c)
-                for(float v:current->memory[c*2])
-                    Expect(v==0.0f,"Stall-reset C API pending-reset callback not silent");
-            Expect(getStats().starvation_frames==starvedBeforePendingReset,"Stall-reset C API pending-reset callback counted starvation");
-            // Refill PCM and recover via nsp_asio_service.
-            submitTo(static_cast<std::uint64_t>(std::ceil(sourceAtReset))+4096);
-            Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Stall-reset C API reopen service failed");
-            Expect(opens==opensBeforeReset+1,"Stall-reset C API did not reopen driver");
-            const auto reopened=getStats();
-            Expect(reopened.device_sample_rate==96000.0&&reopened.device_buffer_frames==256,"Stall-reset C API did not adopt new format");
-            Expect(reopened.source_frame>=sourceAtReset,"Stall-reset C API source_frame regressed");
-            curRate=96000.0;curBuf=256;
-            const double newStep=48000.0/curRate;
-            const unsigned healthyTicks=static_cast<unsigned>(std::lround(5.0*curRate/double(curBuf)));
-            const std::uint64_t rampFrames=static_cast<std::uint64_t>(std::lround(curRate*0.003));
-            std::uint64_t recoveredOutFrames=0;
-            bool verifiedWave=false;
-            double prevSource=reopened.source_frame;
-            double maxWindowPpm=0.0,endWindowPpm=0.0;
-            const unsigned windowTicks=std::max(1u,static_cast<unsigned>(std::lround(0.25*curRate/double(curBuf))));
-            double windowStartSource=0.0;
-            bool windowArmed=false;
-            unsigned windowCount=0;
-            for(unsigned i=0;i<healthyTicks;++i){
-                const auto cur=getStats();
-                submitTo(cur.required_write_frame+1024);
-                Expect(nsp_asio_service(ch)==NSP_ASIO_OK,"Stall-reset C API recovery service failed");
-                tick();
-                const auto st=getStats();
-                Expect(st.starvation_frames==starvedBeforePendingReset,"Stall-reset C API starvation continued after recovery");
-                if(i==1){
-                    const double expectedNext=double(curBuf)*newStep;
-                    const double nextDelta=st.source_frame-prevSource;
-                    const double nextPpm=std::abs((nextDelta/expectedNext-1.0)*1e6);
-                    Expect(nextPpm<=50.0,"Stall-reset C API post-reset callback rate exceeded 50 ppm");
-                }
-                if(!verifiedWave&&recoveredOutFrames>=rampFrames){
-                    for(long f=0;f<curBuf;++f){
-                        const double expectedPos=sourceAtReset+double(recoveredOutFrames+static_cast<std::uint64_t>(f))*newStep;
-                        const double expectedVal=sampleValue(expectedPos);
-                        const double actualL=current->memory[0][static_cast<std::size_t>(f)];
-                        const double actualR=current->memory[2][static_cast<std::size_t>(f)];
-                        Expect(std::abs(actualL-expectedVal)<0.02&&std::abs(actualR+expectedVal)<0.02,"Stall-reset C API recovered waveform skipped source frames");
-                    }
-                    verifiedWave=true;
-                }
-                if(i>=2){
-                    if(!windowArmed){windowStartSource=st.source_frame;windowArmed=true;windowCount=0;}
-                    else if(++windowCount==windowTicks){
-                        const double expectedDelta=double(windowTicks)*double(curBuf)*newStep;
-                        const double actualDelta=st.source_frame-windowStartSource;
-                        const double ppm=std::abs((actualDelta/expectedDelta-1.0)*1e6);
-                        maxWindowPpm=std::max(maxWindowPpm,ppm);
-                        endWindowPpm=ppm;
-                        windowStartSource=st.source_frame;
-                        windowCount=0;
+                void submitTo(std::uint64_t targetEnd) {
+                    if (targetEnd <= submitted) return;
+                    while (submitted < targetEnd) {
+                        const auto chunk = static_cast<std::uint32_t>(std::min<std::uint64_t>(targetEnd - submitted, 4096));
+                        std::vector<float> block(static_cast<std::size_t>(chunk) * 2);
+                        for (std::uint32_t i = 0; i < chunk; ++i) {
+                            const float v = static_cast<float>(asio_test::StarvationSignalValue(0, static_cast<double>(submitted + i)));
+                            block[static_cast<std::size_t>(i) * 2] = v;
+                            block[static_cast<std::size_t>(i) * 2 + 1] = -v;
+                        }
+                        Expect(nsp_asio_submit(ch, submitted, block.data(), chunk) == NSP_ASIO_OK, "Stall-reset C API submit failed");
+                        submitted += chunk;
                     }
                 }
-                Expect(st.source_frame>=prevSource,"Stall-reset C API source_frame regressed during recovery");
-                prevSource=st.source_frame;
-                recoveredOutFrames+=static_cast<std::uint64_t>(curBuf);
-            }
-            Expect(verifiedWave,"Stall-reset C API did not verify post-recovery waveform");
-            Expect(maxWindowPpm<=50.0,"Stall-reset C API post-recovery rate exceeded 50 ppm");
-            Expect(endWindowPpm<=10.0,"Stall-reset C API end playback rate exceeded 10 ppm");
-            DrainStereoReserve(ch, true);
-            Expect(nsp_asio_stop(ch)==NSP_ASIO_OK&&nsp_asio_close(&ch)==NSP_ASIO_OK&&!ch,"Stall-reset C API cleanup failed");
+                void primeAndStart(std::uint64_t initialFrames) {
+                    submitTo(initialFrames);
+                    Expect(nsp_asio_prime(ch) == NSP_ASIO_OK, "Stall-reset C API prime failed");
+                }
+                void service(const char* msg) { Expect(nsp_asio_service(ch) == NSP_ASIO_OK, msg); }
+                void discardConsumed() {}
+                nsp_asio_stats rawStats() const {
+                    nsp_asio_stats s{}; s.struct_size = sizeof(s);
+                    Expect(nsp_asio_get_stats(ch, &s) == NSP_ASIO_OK, "Stall-reset C API get_stats failed");
+                    return s;
+                }
+                CApiResetStatsView stats() const {
+                    const auto s = rawStats();
+                    return {s.source_frame, s.starvation_frames, s.device_sample_rate, s.device_buffer_frames};
+                }
+                std::uint64_t requiredWriteFrame() const { return rawStats().required_write_frame; }
+                void drainBeforeStall(const asio_test::ClockTicker& tick) {
+                    for (unsigned i = 0; i < 3; ++i) {
+                        service("Stall-reset C API drain service failed");
+                        tick();
+                    }
+                    Expect(stats().starvationFrames == 0, "Stall-reset C API clean drain starved");
+                }
+                void induceStall(const asio_test::ClockTicker& tick) {
+                    // Induce starvation stall (50.67 ms / 19 callbacks at 48 kHz / 128 frames).
+                    for (unsigned i = 0; i < 19; ++i) {
+                        service("Stall-reset C API stall service failed");
+                        tick();
+                    }
+                }
+                void onReopened(const CApiResetStatsView& reopened, double sourceAtReset, double newRate, long newBuf, double newStep) {
+                    Expect(reopened.sourceFrame >= sourceAtReset, "Stall-reset C API source_frame regressed");
+                    prevSource = reopened.sourceFrame;
+                    ppm.Reset(newRate, newBuf, newStep);
+                }
+                void onRecoveryTick(unsigned i, const CApiResetStatsView& st, long curBuf, double newStep) {
+                    if (i == 1) {
+                        const double expectedNext = static_cast<double>(curBuf) * newStep;
+                        const double nextDelta = st.sourceFrame - prevSource;
+                        const double nextPpm = std::abs((nextDelta / expectedNext - 1.0) * 1e6);
+                        Expect(nextPpm <= 50.0, "Stall-reset C API post-reset callback rate exceeded 50 ppm");
+                    }
+                    if (i >= 2) ppm.Observe(st.sourceFrame);
+                    Expect(st.sourceFrame >= prevSource, "Stall-reset C API source_frame regressed during recovery");
+                    prevSource = st.sourceFrame;
+                }
+                void onRecoveryComplete(const CApiResetStatsView&) const {
+                    Expect(ppm.maxWindowPpm <= 50.0, "Stall-reset C API post-recovery rate exceeded 50 ppm");
+                    Expect(ppm.endWindowPpm <= 10.0, "Stall-reset C API end playback rate exceeded 10 ppm");
+                }
+                void close() {
+                    DrainStereoReserve(ch, true);
+                    Expect(nsp_asio_stop(ch) == NSP_ASIO_OK && nsp_asio_close(&ch) == NSP_ASIO_OK && !ch,
+                           "Stall-reset C API cleanup failed");
+                }
+            };
+            asio_test::RunStallDuringReset([](double rate, long bufFrames) {
+                return CApiResetAdapter(rate, bufFrames);
+            });
             preferred=128;driverRate=48000;testClockNs=0;
             Expect(opens==releases,"Stall-reset C API leaked driver");
             std::cout<<"ASIO C API stall-during-reset recovery (48k/128 -> 96k/256) passed\n"<<std::flush;

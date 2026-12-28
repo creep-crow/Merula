@@ -27,7 +27,9 @@ pub fn resolve(args: []const []const u8, root: []const u8) !u8 {
     defer a.free(python);
     const profile = try refresh.profilePath();
     defer a.free(profile);
-    return report(refresh.resolveAt(root, python, profile, extra.items));
+    const sidecar_owned: ?[]u8 = if (module_guard.isProcessElevated()) try refresh.elevatedSidecarDir() else null;
+    defer if (sidecar_owned) |dir| a.free(dir);
+    return report(refresh.resolveAtWithSidecar(root, python, profile, sidecar_owned, extra.items));
 }
 
 pub fn importProfile(args: []const []const u8, root: []const u8) !u8 {
@@ -38,7 +40,9 @@ pub fn importProfile(args: []const []const u8, root: []const u8) !u8 {
     defer a.free(python);
     const profile = try refresh.profilePath();
     defer a.free(profile);
-    return report(refresh.importAt(root, python, profile, file, kind));
+    const sidecar_owned: ?[]u8 = if (module_guard.isProcessElevated()) try refresh.elevatedSidecarDir() else null;
+    defer if (sidecar_owned) |dir| a.free(dir);
+    return report(refresh.importAtWithSidecar(root, python, profile, sidecar_owned, file, kind));
 }
 
 fn kindOf(path: []const u8) ?refresh.ImportKind {

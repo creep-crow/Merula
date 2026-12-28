@@ -169,6 +169,7 @@ struct AsioRenderer::Impl {
     std::vector<double> producerPositions, callbackPositions;
     std::vector<std::uint8_t> activeMask;
     std::array<float,32> sincFrame{};
+    HighQualitySincSession resampler{};
     ClockRateServo clockServo;
     AudioGapRamp gapRamp;
     bool clockSync=false;
@@ -513,6 +514,7 @@ struct AsioRenderer::Impl {
             const auto gapEpoch=clockGapEpoch.load(std::memory_order_acquire);
             if(gapEpoch!=seenClockGapEpoch){
                 clockServo.MarkDiscontinuity();
+                resampler.Reset();
                 seenClockGapEpoch=gapEpoch;
                 seenClockSequence=clockSequence.load(std::memory_order_acquire);
             } else {
@@ -524,6 +526,7 @@ struct AsioRenderer::Impl {
                     const auto latestGapEpoch=clockGapEpoch.load(std::memory_order_acquire);
                     if(latestGapEpoch!=gapEpoch){
                         clockServo.MarkDiscontinuity();
+                        resampler.Reset();
                         seenClockGapEpoch=latestGapEpoch;
                         seenClockSequence=clockSequence.load(std::memory_order_acquire);
                         break;
@@ -548,7 +551,7 @@ struct AsioRenderer::Impl {
         if (maxBatch == 0) return;
         const bool finishing = inputComplete.load(std::memory_order_relaxed);
         const bool alwaysSinc = clockSync || std::abs(rate - 48000.0) > 0.1;
-        const double sincRadius = static_cast<double>(HighQualitySinc::Radius(step));
+        const double sincRadius = static_cast<double>(HighQualitySincSession::Lookahead(step));
         const double queueEnd = static_cast<double>(queue.EndFrame());
         const double queueEndPhase = queueEnd * kSourceStep;
         const auto validBegin = static_cast<std::int64_t>(queue.BaseFrame());
@@ -564,7 +567,7 @@ struct AsioRenderer::Impl {
                 const double cursor = phase / kSourceStep;
                 if (cursor >= queueEnd) break;
                 if (!finishing && cursor + sincRadius >= queueEnd) break;
-                HighQualitySinc::SampleRing(
+                resampler.SampleRing(
                     cursor,
                     step,
                     queue.Channels(),
@@ -620,7 +623,7 @@ struct AsioRenderer::Impl {
                 if (useSinc && !finishing && cursor + sincRadius >= queueEnd) break;
                 float* dst = producerBatch.data() + produced * outChannels;
                 if (useSinc) {
-                    HighQualitySinc::SampleRing(
+                    resampler.SampleRing(
                         cursor,
                         step,
                         queue.Channels(),
@@ -685,6 +688,7 @@ void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     // driver handshake before capture. Arm PCM on the worker, without another
     // driver start/stop. Idle callbacks write zero and do not consume source.
     if (impl_->feeding) throw std::runtime_error("ASIO: playback is already primed.");
+    impl_->resampler.Reset();
     impl_->Fill(queue);
     impl_->primeRendered=impl_->rendered.load();impl_->clockServo.Reset();
     impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
@@ -737,6 +741,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.pending.store(0, std::memory_order_release);
         p.sourcePhase = p.consumedPhase.load(std::memory_order_acquire);
         p.phaseError = 0;
+        p.resampler.Reset();
         const auto frames = p.deviceFrames.load(std::memory_order_relaxed);
         const auto rendered = p.rendered.load(std::memory_order_relaxed);
         p.priorDeviceSeconds += (frames - p.priorDeviceFrames) / p.rate;
@@ -831,6 +836,7 @@ void AsioRenderer::Pause() {
 void AsioRenderer::Hold(bool enabled) {
     if(!impl_->started||!impl_->feeding)throw std::runtime_error("Hold requires active primed playback");
     if(!enabled){
+        impl_->resampler.Reset();
         impl_->clockServo.Reset();impl_->primeRendered=impl_->rendered.load();
         impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
         impl_->seenClockSequence=impl_->clockSequence.load(std::memory_order_acquire);
