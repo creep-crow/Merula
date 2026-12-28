@@ -52,7 +52,7 @@ let bootstrapInFlight=false,bootstrapRetryTimer=null,bootstrapCountdownTimer=nul
 let offlineUi={statusEl:null,progressEl:null,progressBarEl:null,retryBtn:null};
 let pollRetryAtMs=0,pollCountdownTimer=null;
 let eqScope='Global',eqGraphScaleMode='auto',eqFeedbackEl=null,eqController=null,pendingUndo=null;
-let refreshConvolutionUi=null;
+let refreshConvolutionUi=null,refreshStereoDownmix=null;
 const TEST_SIGNAL_MIN_LEVEL=-60,TEST_SIGNAL_MAX_LEVEL=-6,TEST_SIGNAL_DEFAULT_LEVEL=-20;
 const TEST_SIGNAL_MIN_FREQ=20,TEST_SIGNAL_MAX_FREQ=20000,TEST_SIGNAL_DEFAULT_FREQ=1000;
 const TEST_SIGNAL_LEASE_SECONDS=60,TEST_SIGNAL_KEEPALIVE_MS=30000;
@@ -113,6 +113,8 @@ const errorGuidance={
  ReservedCustomLayoutNotReady:{field:'outputLayout',key:'config.err.ReservedCustomLayoutNotReady'},
  LsacRequires714Wasapi:{field:'outputLayout',key:'config.err.LsacRequires714Wasapi'},
  LsacFilterRequired:{field:'lsac.filterFile',key:'config.err.LsacFilterRequired'},
+ LsacFilterInvalid:{field:'lsac.filterFile',key:'config.err.LsacFilterInvalid'},
+ LsacFilterUnavailable:{field:'lsac.filterFile',key:'config.err.LsacFilterUnavailable'},
  LsacAdapterRequired:{field:'lsac.filterFile',key:'config.err.LsacAdapterRequired'},
  ConflictingLsacConfig:{field:'lsac.filterFile',key:'config.err.ConflictingLsacConfig'},
  InvalidVirtualBass:{field:'lsac.virtualBass.amount',key:'config.err.InvalidVirtualBass'},
@@ -171,6 +173,7 @@ function reloadErrorText(code){
 }
 function clearPendingUndo(){
  if(!pendingUndo)return;
+ if(pendingUndo.dismissOnEdit){message('');return;}
  pendingUndo=null;
  syncUndoButton();
 }
@@ -892,7 +895,8 @@ function applyValidationError(detail,options={}){
  clearFieldErrors();
  const code=detail?.code??detail?.message??'InvalidConfig';
  const guide=errorGuidance[code];
- const targetPath=detail?.field??guide?.field??null;
+ const migratedFilter=detail?.field==='notebookFilterFile'&&guide?.field==='lsac.filterFile'&&findInput('lsac.filterFile');
+ const targetPath=migratedFilter?'lsac.filterFile':detail?.field??guide?.field??null;
  const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?'.wav':null;
  let baseText=code==='InvalidDesktopPlaybackPath'&&suffix?t('config.err.binauralPath',{suffix}):guide?t(guide.key):(detail?.message||code);
  if(code==='InvalidBinauralConfig'){
@@ -980,7 +984,7 @@ function formatSessionState(code){
  if(code==='recovery-required')return t('config.sessionState.recoveryRequired');
  return String(code);
 }
-const FAULT_CATEGORIES=new Set(['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','process_lock','unknown']);
+const FAULT_CATEGORIES=new Set(['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','installation_incomplete','process_lock','unknown']);
 const FAULT_REASONS=new Set(['StopEvidenceRequired','OwnershipUnknown','OwnerConflict','SessionNotFaulted','BackendUnavailable','DesktopControlRequired']);
 function normalizeFaultCategory(sessionState,fault){
  if(fault&&typeof fault.category==='string'&&FAULT_CATEGORIES.has(fault.category))return fault.category;
@@ -991,12 +995,20 @@ function localizeFault(sessionState,fault){
  const category=normalizeFaultCategory(sessionState,fault);
  const cause=t(`config.fault.category.${category}.title`);
  const titleKey=sessionState==='recovery-required'?'config.fault.titleRecoveryRequired':'config.fault.titleFaulted';
+ const filterError=['LsacFilterRequired','LsacFilterInvalid','LsacFilterUnavailable'].includes(fault?.code);
  return {
   category,
   cause,
-  title:t(titleKey,{cause}),
-  detail:t(`config.fault.category.${category}.detail`)
+  title:category==='installation_incomplete'?cause:t(titleKey,{cause}),
+  detail:filterError?t(errorGuidance[fault.code].key):t(`config.fault.category.${category}.detail`)
  };
+}
+function faultActionHint(category,fault,recovery){
+ if(category==='installation_incomplete')return '';
+ if(category==='process_lock'||fault?.recoverable===false)return t('config.fault.desktopLogHint');
+ if(recovery?.requiresDesktopControl)return t('config.fault.desktopControlHint');
+ if(recovery?.canRecover!==true)return t('config.fault.desktopLogHint');
+ return t('config.fault.webControlHint',{action:t('config.fault.stopRecover')});
 }
 function localizeFaultReason(code){
  return t(FAULT_REASONS.has(code)?`config.fault.reason.${code}`:'config.fault.reason.unknown');
@@ -1024,28 +1036,31 @@ function renderFaultRecoveryBanner(state){
  const sessionState=state?.backend?.sessionState??'faulted';
  const fault=state?.fault??state?.backend?.fault??null;
  const recovery=state?.recovery??null;
- const nextFaultKey=[sessionState,fault?.category??'',fault?.code??'',fault?.occurredAt??''].join('|');
+ const copy=localizeFault(sessionState,fault);
+ // A zero PID describes missing registration only. It is never stop evidence.
+ const unregisteredHost=copy.category==='launch_failed'&&state?.backend?.session?.orchestratorPid===0;
+ const hint=unregisteredHost?'':faultActionHint(copy.category,fault,recovery);
+ const nextFaultKey=[sessionState,fault?.category??'',fault?.code??'',fault?.occurredAt??'',unregisteredHost,hint].join('|');
  if(nextFaultKey!==lastFaultKey){
   lastFaultKey=nextFaultKey;
   faultFeedbackText='';
   faultFeedbackTone='';
  }
- const copy=localizeFault(sessionState,fault);
  const titleEl=$('faultRecoveryTitle');
  if(titleEl)titleEl.textContent=copy.title;
  const detailEl=$('faultRecoveryDetail');
- if(detailEl)detailEl.textContent=copy.detail;
- const desktopControlRequired=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
+ if(detailEl)detailEl.textContent=unregisteredHost?t('config.fault.unregisteredHost'):copy.detail;
+ const webRecoveryBlocked=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
  const feedbackEl=$('faultRecoveryFeedback');
  if(feedbackEl){
-  feedbackEl.textContent=faultFeedbackText||(desktopControlRequired?t('config.fault.desktopControlHint'):'');
+  feedbackEl.textContent=faultFeedbackText||(faultActionBusy?'':hint);
   if(faultFeedbackTone)feedbackEl.dataset.tone=faultFeedbackTone;
   else delete feedbackEl.dataset.tone;
  }
  const recoverBtn=$('faultRecoverBtn');
  if(recoverBtn){
   recoverBtn.textContent=t(faultActionBusy&&faultActionKind==='recover'?'config.fault.recovering':'config.fault.stopRecover');
-  recoverBtn.disabled=faultActionBusy||desktopControlRequired;
+  recoverBtn.disabled=faultActionBusy||webRecoveryBlocked;
  }
  const openLogBtn=$('faultOpenLogBtn');
  if(openLogBtn){
@@ -1108,6 +1123,75 @@ async function triggerOpenLog(){
   renderFaultRecoveryBanner(lastStatus);
  }
 }
+// Read only the running session's status. A ready watcher or a bound PCM
+// source does not prove that frames reached the output or contain audio.
+function inputHealthSummary(backend,playback){
+ const rows=[];
+ let hint='';
+ const health=backend?.inputHealth;
+ if(!health||!playback)return {rows,hint};
+ const {mediaFoundation:mf,pcmCapture:pcm,output}=health;
+ const add=(label,value,advice='')=>{
+  if(!value)return;
+  rows.push({label,value,tone:advice?'stale':null});
+  if(!hint)hint=advice;
+ };
+ const pending=state=>state==='pending'?t('common.waitingData'):state==='stale'?t('config.input.expired'):'';
+ const count=value=>Number.isSafeInteger(value)&&value>=0;
+ if(backend.dataState==='waiting-or-stale')add(t('app.source.liveTelemetry'),t('config.input.telemetryWaiting'));
+ if(output?.state==='faulted')hint=t('config.input.outputFault');
+ if(mf?.enabled===true){
+  let status=pending(mf.state),advice='';
+  if(mf.state==='watch-ready')status=t('config.input.watcherReady');
+  if(mf.state==='error'){
+   const code=mf.exitCode;
+   status=Number.isInteger(code)&&code>0&&code<=0xffffffff?t('config.input.failedCode',{code}):t('config.input.failed');
+   advice=code===24?t('config.input.mfDirectory'):t('config.input.mfError');
+  }else if(['invalid-config','untrusted-controller','unavailable'].includes(mf.state)){
+   status=t('config.input.failed');
+   advice=t(mf.state==='invalid-config'?'config.input.mfConfig':'config.input.mfController');
+  }
+  add('Media Foundation',status,advice);
+ }
+ const enabled=pcm?.enabled===true;
+ const active=enabled&&pcm.state==='capturing'&&Number.isInteger(pcm.sourceCount)&&pcm.sourceCount>0&&pcm.sourceCount<=8;
+ const waiting=enabled&&pcm.state==='waiting'&&pcm.sourceCount===0;
+ if(enabled){
+  let status=pending(pcm.state),advice='';
+  if(['waiting','capturing','ambiguous'].includes(pcm.state)&&Number.isInteger(pcm.ingressErrors)&&pcm.ingressErrors>0&&pcm.ingressErrors<=8){
+   status=t('config.input.ingressErrors',{count:pcm.ingressErrors});
+   advice=t('config.input.checkIngress');
+  }else if(pcm.state==='unavailable'||pcm.state==='stopped'){
+   status=pcm.state==='stopped'?t('config.sessionState.stopped'):t('common.unavailable');
+   advice=t('config.input.checkCapture');
+  }else if(pcm.state==='ambiguous'){
+   status=t('config.input.ambiguous');
+   advice=t('config.input.checkPid');
+  }else if(active)status=t('config.input.bound',{count:pcm.sourceCount});
+  else if(waiting)status=t('config.input.noActiveSource');
+  add(t('app.signal.pcmCapture'),status,advice);
+  if(['waiting','capturing','ambiguous','stopped'].includes(pcm.state)&&count(pcm.capturedFrames)){
+   add(t('config.input.capturedFrames'),pcm.capturedFrames.toLocaleString('en-US'));
+  }
+ }
+ // Counters are cumulative. Never coerce unknown data to zero or infer a
+ // wrong slot from an idle output. Dedicated WASAPI PCM bypasses that slot.
+ if(['running','waiting','playing','rebuffering'].includes(output?.state)){
+  const {receivedFrames:received,writtenFrames:written}=output;
+  if(count(received)&&count(written)){
+   add(t('config.input.outputFrames'),received.toLocaleString('en-US')+' / '+written.toLocaleString('en-US'));
+  }
+  const slot=playback.sourceStream;
+  const fixed=playback.sourcePolicy==='fixed'&&Number.isInteger(slot)&&slot>=0&&slot<=3
+   &&['asio','wasapi'].includes(playback.outputBackend)&&playback.pcmCapture?.routeToOutput!==true;
+  if(fixed)add(t('config.field.sourcePolicy'),t('config.option.sourceFixed')+' '+slot);
+  if(!hint&&received===0){
+   if(fixed)hint=t(active?'config.input.fixedPcm':'config.input.checkFixed',{slot});
+   else if(waiting)hint=t('config.input.checkSource');
+  }
+ }
+ return {rows,hint};
+}
 function renderRuntimeSummary(state){
  const container=$('runtimeConfig');
  const rawPre=$('runtimeRawJson');
@@ -1122,6 +1206,10 @@ function renderRuntimeSummary(state){
  const layoutLabel=activePlayback?.renderer==='binaural'?t('config.binaural.title')+' · 2.0':layoutId?t('config.runtime.layoutValue',{layout:layoutId,count:layoutFor(layoutId).channels.length}):'–';
  const rateRows=deviceRateRows(session,activePlayback?.sampleRate);
  const faulted=isSessionFaultedState(state);
+ const health=inputHealthSummary(state?.backend,session?.playback);
+ const feedback=$('inputHealthHint');
+ const hint=hostConnected&&!faulted&&!state?.backend?.error&&!state?.dspReloadError?health.hint:'';
+ if(feedback&&feedback.textContent!==hint)feedback.textContent=hint;
  const needsSetup=!faulted&&isSetupNeeded();
  const format=$('sessionFormat');
  if(format){
@@ -1144,6 +1232,7 @@ function renderRuntimeSummary(state){
  const endpointLabel=fsa?.endpoint||state?.backend?.session?.endpoint||'–';
  const items=[
   {label:t('config.runtime.fsaStatus'),value:fsaLabel,tone:fsaTone},
+  ...health.rows,
   {label:t('config.runtime.outputBackend'),value:modeLabel},
   {label:t('config.runtime.layout'),value:layoutLabel},
   ...rateRows.map(([label,value,tone])=>({label,value,tone})),
@@ -1431,6 +1520,7 @@ if(chooseOutput)chooseOutput.onclick=()=>{
 function updateActionButtons(){
  syncHostConnectionUi();
  renderFirstRunSetup();
+ refreshStereoDownmix?.();
  if(chooseOutput)chooseOutput.hidden=!needsFirstOutput();
  const repairBlocked=Boolean(loaded?.repairError)||!working;
  const writeBlocked=!hostConnected||loading||presetBusy||writeBusy||!loaded;
@@ -2746,6 +2836,79 @@ function syncSchemaVersionMeta(){
   meta.hidden=true;
  }
 }
+function renderLsacFilter(body){
+ const installed=loaded?.formDefaults?.stereoDownmixFilter;
+ const available=working.lsac?.enabled===true&&typeof installed==='string'&&/^[A-Za-z]:[\\/].+\.nbf$/i.test(installed);
+ // Keep the optional action outside the input's label.
+ const group=available?document.createElement('div'):body;
+ if(available){group.className='config-field';body.append(group);}
+ const input=field(group,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
+ if(!working.lsac?.enabled)return;
+ // The browser only has a path. Warn about likely mistakes without using
+ // the suffix to validate the contents or blocking a renderer change.
+ const note=document.createElement('small');
+ note.id='lsacFilterGuide';
+ note.setAttribute('aria-live','polite');
+ input.parentElement.append(note);
+ addDescribedBy(input,note.id);
+ const refresh=()=>{
+  const wav=/\.wave?$/i.test(input.value.trim());
+  const copy=t(wav?'config.note.lsacFilterWav':'config.note.lsacFilterFile');
+  if(note.textContent===copy)return;
+  note.className=wav?'field-warning':'';
+  note.textContent=copy;
+ };
+ input.addEventListener('input',refresh);
+ input.addEventListener('change',refresh);
+ refresh();
+ if(!available)return;
+ input.id='lsacFilterFile';
+ const button=document.createElement('button');
+ button.type='button';
+ button.dataset.stereoDownmix='true';
+ button.setAttribute('aria-controls',input.id);
+ const description=document.createElement('small');
+ description.id='stereoDownmixHelp';
+ description.textContent=t('config.lsac.downmixHelp');
+ addDescribedBy(button,description.id);
+ group.append(button,description);
+ const key=path=>path.replaceAll('/','\\').toLowerCase();
+ const selected=()=>key(input.value)===key(installed);
+ const blocked=()=>!hostConnected||loading||presetBusy||writeBusy||rawDirty||loaded?.repairError||
+  loaded?.formDefaults?.stereoDownmixFilter!==installed||refreshStereoDownmix!==sync;
+ const sync=()=>{
+  const current=selected();
+  button.disabled=Boolean(current||blocked());
+  const label=t(current?'config.lsac.downmixSelected':'config.lsac.useDownmix');
+  if(button.textContent!==label)button.textContent=label;
+ };
+ refreshStereoDownmix=sync;
+ sync();
+ const fill=path=>{
+  input.value=path;
+  triggerControlEvent(input,'input');
+  input.focus?.({preventScroll:true});
+ };
+ button.onclick=async()=>{
+  if(blocked()||selected())return;
+  const previous=input.value;
+  if(previous.trim()&&!await askBeforeChange('config.lsac.replaceDraft','config.lsac.useDownmix'))return;
+  if(blocked()||input.value!==previous)return;
+  const wasDirty=dirty;
+  fill(installed);
+  message(t('config.lsac.downmixFilled'),false,{undo:{dismissOnEdit:true,restore(){
+   if(refreshStereoDownmix!==sync||!selected())return;
+   fill(previous);
+   if(!wasDirty){
+    dirty=false;
+    $('dirtyState').dataset.tone='';
+    announceStatus($('dirtyState'),'');
+    updateActionButtons();
+   }
+   message(t('config.lsac.downmixUndone'));
+  }}});
+ };
+}
 function renderHeadProfile(container){
  // The stored ABI selects the measured default with a null path. Keep the
  // selector and the last custom path strictly local to this editor.
@@ -2780,6 +2943,7 @@ function renderHeadProfile(container){
  showProfile();
 }
 function render(){
+ refreshStereoDownmix=null;
  routePreview=null;eqController=null;endpointPickers=[];gainUnitButtons=[];delayUnitButtons=[];unitFieldBindings=[];masterLabelEl=null;trimHeaderEl=null;delayHeaderEl=null;eqFeedbackEl=null;refreshConvolutionUi=null;$('fields').replaceChildren();
  syncSchemaVersionMeta();
  if(!working||id!=='playback')updateNavigator(null);
@@ -3047,7 +3211,7 @@ function render(){
   if(wasapiPeriod.value==='')wasapiPeriod.value='480';
   const updateWasapiPeriod=()=>{wasapiPeriod.disabled=wasapiMode.value!=='exclusive';};
   wasapiMode.addEventListener('change',updateWasapiPeriod);updateWasapiPeriod();
-  if(working.renderer!=='binaural')field(body,'lsac.filterFile',t('config.field.lsacFilterFile'),'text');
+  if(working.renderer!=='binaural')renderLsacFilter(body);
  }
  const headphones=working.renderer==='binaural';
  if(headphones){
