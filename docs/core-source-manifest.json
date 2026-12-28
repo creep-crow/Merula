@@ -2357,7 +2357,7 @@
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ],
-      "bytes": 8842
+      "bytes": 9456
     },
     {
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
@@ -2470,7 +2470,7 @@
       "sourcePath": "modules/fsa-integration/native/build.ps1",
       "sourceSha256": "066d12218378d267c427a9b6fcdaad1cd218e201c48d6c85b6393ca026504f15",
       "sha256": "cc65cf994b80b2b9d33eb66bf089a0af494b0c76a533dc1208851e37edf5f682",
-      "bytes": 4252
+      "bytes": 601
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
@@ -6594,7 +6594,7 @@
       "adaptations": [
         "Omit private-recording test commands"
       ],
-      "bytes": 1921
+      "bytes": 1953
     },
     {
       "path": "modules/visualization-frontend/probe-voice.py",
