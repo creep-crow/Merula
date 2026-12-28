@@ -598,6 +598,15 @@ pub fn defaultWebRuntimeDir(allocator: std.mem.Allocator) ![]u8 {
     return canonicalizeLexical(allocator, joined);
 }
 
+/// Resolves `%ProgramData%\Merula\Profile` in canonical lexical form.
+pub fn defaultProfileSidecarDir(allocator: std.mem.Allocator) ![]u8 {
+    const merula_dir = try defaultProgramDataMerulaDir(allocator);
+    defer allocator.free(merula_dir);
+    const joined = try std.fmt.allocPrint(allocator, "{s}\\Profile", .{merula_dir});
+    defer allocator.free(joined);
+    return canonicalizeLexical(allocator, joined);
+}
+
 fn isNotReparsePointPath(allocator: std.mem.Allocator, path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
@@ -1173,6 +1182,16 @@ pub fn writeAllHandle(handle: win.HANDLE, bytes: []const u8, durable: bool) !voi
     if (durable) {
         if (win.FlushFileBuffers(handle) == 0) return error.SyncFailed;
     }
+}
+
+/// Rejects a verified Win32 file handle if it has more than one NTFS hard link
+/// (`nNumberOfLinks > 1`), preventing truncation or overwrite of an aliased
+/// target file through a hard link placed in a writable directory.
+pub fn rejectHardLinkedHandle(handle: win.HANDLE) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
+    if (info.nNumberOfLinks > 1) return error.HardLinkRejected;
 }
 
 /// Truncates an already-verified Win32 file handle to zero bytes.
