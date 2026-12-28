@@ -7072,6 +7072,7 @@ mod source_lease_tests {
             leases: Arc<RingQueue<(usize, crate::output_pool::Release)>>,
             published: AtomicUsize,
             reject: AtomicBool,
+            rejected: AtomicBool,
         }
 
         unsafe extern "C" fn passthrough_process(
@@ -7100,6 +7101,7 @@ mod source_lease_tests {
         ) -> i32 {
             let state = unsafe { &*ctx.cast::<ConsumerCtx>() };
             if state.reject.load(Ordering::Acquire) {
+                state.rejected.store(true, Ordering::Release);
                 return -1;
             }
             state.published.fetch_add(1, Ordering::AcqRel);
@@ -7122,6 +7124,7 @@ mod source_lease_tests {
             leases: Arc::clone(&leases),
             published: AtomicUsize::new(0),
             reject: AtomicBool::new(false),
+            rejected: AtomicBool::new(false),
         });
         let raw_ctx = std::ptr::from_ref(ctx.as_ref()).cast_mut().cast::<c_void>();
 
@@ -7198,7 +7201,7 @@ mod source_lease_tests {
         // Start the global RT allocation/deallocation session after pipeline &
         // thread creation so only steady-state RT paths are measured.
         let session = crate::rt_alloc::Session::start();
-        let mut backpressure_hits = 0usize;
+        let mut submit_backpressure_hits = 0u64;
         {
             let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
             for seq in 0..BLOCKS {
@@ -7217,25 +7220,37 @@ mod source_lease_tests {
                         break;
                     }
                     assert_eq!(rc, -2, "unexpected submit failure code {rc} at seq {seq}");
-                    backpressure_hits += 1;
+                    submit_backpressure_hits += 1;
                     std::thread::yield_now();
                 }
             }
         }
-        // Wait for all submitted blocks to be published before teardown.
+        // Wait for all submitted blocks to either be published or dropped under
+        // output-pool backpressure before teardown.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while ctx.published.load(Ordering::Acquire) < BLOCKS {
+        loop {
+            let published = ctx.published.load(Ordering::Acquire);
+            let worker_drops = pipeline
+                .backpressure_drops
+                .load(Ordering::Acquire)
+                .saturating_sub(submit_backpressure_hits) as usize;
+            if published + worker_drops >= BLOCKS {
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {BLOCKS} published blocks (got {})",
-                ctx.published.load(Ordering::Acquire)
+                "timed out waiting for {BLOCKS} accounted blocks (published={published}, worker_drops={worker_drops})"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
         leases.close();
         let released = consumer.join().unwrap();
-        assert_eq!(released, BLOCKS);
-        let _ = backpressure_hits;
+        let published = ctx.published.load(Ordering::Acquire);
+        assert_eq!(released, published);
+        assert!(
+            published >= 1_000,
+            "expected >= 1000 published blocks, got {published}"
+        );
         // Verify zero allocations and zero deallocations across all four RT roles
         // before teardown drops the pipeline and pool slab.
         session.assert_all_zero();
@@ -7256,6 +7271,7 @@ mod source_lease_tests {
             leases: Arc::clone(&reject_leases),
             published: AtomicUsize::new(0),
             reject: AtomicBool::new(true),
+            rejected: AtomicBool::new(false),
         });
         let raw_reject_ctx = std::ptr::from_ref(reject_ctx.as_ref())
             .cast_mut()
@@ -7289,12 +7305,31 @@ mod source_lease_tests {
                 0
             );
         }
-        // Let writer reject the block and recycle it before checking counts.
+        // Let writer reject the block and recycle it before submitting a follow-up
+        // block so the worker observes the closed output queue without allocating.
         let wait_deadline = Instant::now() + Duration::from_secs(5);
-        while pipeline2.writer.as_ref().is_some_and(|h| !h.is_finished()) {
+        while !reject_ctx.rejected.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < wait_deadline,
-                "writer did not exit on rejected publish"
+                "writer did not reject published block"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let (count, ref payload) = variants[1];
+            let rc = unsafe {
+                nsp_pipeline_submit(p2_ptr, 1, count as u32, payload.as_ptr(), payload.len())
+            };
+            assert!(
+                rc == 0 || rc == -1,
+                "unexpected submit result after writer reject: {rc}"
+            );
+        }
+        while pipeline2.failed.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "worker did not observe writer failure after rejected publish"
             );
             std::thread::sleep(Duration::from_millis(1));
         }

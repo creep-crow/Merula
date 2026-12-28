@@ -2391,7 +2391,10 @@ mod tests {
             assert_eq!(lane.as_ref().unwrap().seq, 2);
         }
         assert_eq!(ingress.discarded, PCM_LANES as u64);
-        assert_eq!(pool.try_iter().count(), PCM_LANES);
+        assert_eq!(
+            std::iter::from_fn(|| pool.try_pop().ok()).count(),
+            PCM_LANES
+        );
         assert_eq!(ingress.source_leases[PCM..], [5; PCM_LANES]);
         assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), epoch);
         assert_eq!(ingress.upmix.as_ref().unwrap().last, Some((2, 42)));
@@ -2616,7 +2619,10 @@ mod tests {
             ingress.enqueue(leased_packet(lane, 3, 2, first, 0), &recycle, None);
         }
         assert_eq!(ingress.discarded, PCM_LANES as u64);
-        assert_eq!(pool.try_iter().count(), PCM_LANES);
+        assert_eq!(
+            std::iter::from_fn(|| pool.try_pop().ok()).count(),
+            PCM_LANES
+        );
         let out = batch(&mut ingress, first + PERIOD, &recycle);
         assert!(out[PCM..].iter().all(|p| p.as_ref().unwrap().seq == 2));
     }

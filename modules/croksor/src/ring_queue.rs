@@ -84,6 +84,7 @@ impl<T> RingQueue<T> {
         self.closed.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
