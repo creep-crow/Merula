@@ -1482,6 +1482,7 @@ impl ConvolverBank {
 /// accumulates `Y_L = X_L * H_LL + X_R * H_RL` and `Y_R = X_L * H_LR + X_R * H_RR`
 /// in the frequency domain, and executes 2 forward + 2 inverse 512-point real FFTs
 /// per 256-frame partition boundary.
+#[allow(dead_code)]
 pub struct StereoMatrixConvolver {
     max_taps: usize,
     /// Reversed direct time-domain head taps for `[LL, LR, RL, RR]`.
@@ -1522,6 +1523,7 @@ pub struct StereoMatrixConvolver {
     fft_exec_count: u64,
 }
 
+#[allow(dead_code)]
 impl StereoMatrixConvolver {
     /// Builds a 2x2 MIMO zero-latency UPOLS convolver from four impulse slices
     /// ordered `[LL, LR, RL, RR]` on the control thread.

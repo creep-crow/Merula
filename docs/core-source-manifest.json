@@ -1538,7 +1538,7 @@
       "path": "modules/binaural-renderer/tests/phase2_brir_nupols.rs",
       "origin": "public-maintained",
       "bytes": 31522,
-      "sha256": "4ac559cecbd46f14cbddc21f6cd599fee0883c9b964479a19d8a72442a7184ee"
+      "sha256": "0cb2732bb4f4653d91b26051127a5d6176c119c62e23e62fb51a0c8b551f7608"
     },
     {
       "path": "modules/binaural-renderer/tests/realtime_floor.rs",
@@ -1977,7 +1977,7 @@
       "path": "modules/croksor/src/dsp/convolution.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1fd2226c183fa76bccb3ba64bff9d6f44c9d8ea37acb56d6b77ac31a6aebe640",
+      "sha256": "d68db40e2f56d900eca719bdd49df0f379656d27ed679a52325c584d42d6ac09",
       "bytes": 105769
     },
     {
@@ -2123,7 +2123,7 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "aaa415019f9f94bd33e1a82cd487670c2cf38d60ce4d0ed2ba1814b966bf16c2",
+      "sha256": "4c7d73746e5c6510798f037ba97eb8bc4b08eedad26f274215fef8906f3065b8",
       "bytes": 65033
     },
     {

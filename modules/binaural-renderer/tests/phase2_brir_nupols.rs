@@ -302,7 +302,7 @@ fn noise_floor_aware_onset_detection_preserves_weak_direct_and_noisy_fronts() {
     ir[600] = 1.0; // 0 dB strong reflection
     let onset = detect_channel_onset(&ir).expect("onset");
     assert!(
-        onset <= 400 && onset >= 395,
+        (395..=400).contains(&onset),
         "weak direct arrival at 400 must be preserved (got onset={onset})"
     );
 

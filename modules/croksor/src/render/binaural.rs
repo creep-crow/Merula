@@ -248,9 +248,7 @@ impl<T, const N: usize> RetiredQueue<T, N> {
     /// Control thread only: reclaim and deallocate all retired buffers off the audio thread.
     fn drain(&self) {
         for slot in &self.slots {
-            if let Some(item) = slot.try_take() {
-                drop(item);
-            }
+            drop(slot.try_take());
         }
     }
 }
