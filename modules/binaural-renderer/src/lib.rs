@@ -802,6 +802,123 @@ impl BinauralEngine {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_cache_reuses_unchanged_lookups_and_invalidates_on_changes() {
+        let sofa_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/phase0.sofa");
+        let mut cfg = BinauralConfig {
+            block_frames: 64,
+            ..Default::default()
+        };
+        cfg.hybrid.externalization = 0.;
+        cfg.hybrid.sofa_path = Some(sofa_path.into());
+        let slot = Arc::new(AtomicHeadPoseSlot::default());
+        let mut engine = BinauralEngine::new(cfg.clone(), Arc::clone(&slot)).unwrap();
+        let pcm = [0.25_f32; 64];
+        let mut l = [0.0_f32; 64];
+        let mut r = [0.0_f32; 64];
+
+        let run_one = |engine: &mut BinauralEngine, pos: [f64; 3], l: &mut [f32], r: &mut [f32]| {
+            let objects = [ObjectSlice {
+                slot_id: 1,
+                generation: 1,
+                raw_xyz_m: pos,
+                gain: 1.,
+                pcm: &pcm,
+            }];
+            let scene = SceneFrame {
+                seq: 0,
+                frames: 64,
+                objects: &objects,
+                beds: &[],
+                lfe: None,
+                discontinuity: false,
+            };
+            engine.process_block(&scene, l, r).unwrap();
+        };
+
+        // Block 1: cold miss.
+        run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(0));
+        assert!(engine.is_direct_object(1, 1));
+
+        // Block 2: identical (az, el, head_radius_m, profile_id) -> cache hit.
+        run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(1));
+
+        // Allow FIR + delay history to reach steady state, then verify bit-identical output.
+        for _ in 0..8 {
+            run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        }
+        let hits_before = engine.routes.voice_cache_hits(1).unwrap();
+        let steady_l = l;
+        let steady_r = r;
+        run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before + 1));
+        assert_eq!(l, steady_l);
+        assert_eq!(r, steady_r);
+
+        // Direction change with ITD shift: miss on moving block (retimed), miss on
+        // settle block (ramps from retimed to unmodified), then hit on next static block.
+        let hits_after_steady = engine.routes.voice_cache_hits(1).unwrap();
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_after_steady));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_after_steady));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_after_steady + 1)
+        );
+
+        // head_radius_m change -> cache miss, then settle -> cache hit.
+        let hits_before_radius = engine.routes.voice_cache_hits(1).unwrap();
+        cfg.hybrid.head_radius_m = 0.095;
+        assert!(engine.update(&cfg));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_radius));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_radius));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_before_radius + 1)
+        );
+
+        // Replacing the SOFA Profile instance at the same direction and head radius
+        // must invalidate the cache (keep original_profile alive to avoid address reuse).
+        let original_profile = engine.head.profile.clone();
+        let replacement_profile = Arc::new(sofa::Profile::load(sofa_path).unwrap());
+        let hits_before_swap = engine.routes.voice_cache_hits(1).unwrap();
+        engine.head.profile = Some(replacement_profile);
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_swap));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_before_swap + 1)
+        );
+
+        // Switching from SOFA to synthetic (None) must also invalidate the cache.
+        let hits_before_synthetic = engine.routes.voice_cache_hits(1).unwrap();
+        engine.head.profile = None;
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_before_synthetic)
+        );
+        drop(original_profile);
+
+        // reset() clears voice pool and invalidates cache.
+        engine.reset();
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(0));
+    }
+}
+
+#[cfg(test)]
 mod low_latency_tests {
     use super::*;
 

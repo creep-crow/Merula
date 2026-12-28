@@ -437,6 +437,7 @@ struct WasapiPool {
 
   // Owned exclusively by resampler worker thread.
   SourceHistory srcHistory{};
+  spatial::HighQualitySincSession resampler{};
   std::array<float, kResamplerBatchFrames * 2> resamplerStagePcm{};
   std::array<double, kResamplerBatchFrames> resamplerStageSrcPos{};
   spatial::ClockRateServo clockServo{};
@@ -720,7 +721,7 @@ struct WasapiPool {
       const double initialStep = ep.sampleRate == kSourceSampleRate ? 1.002 : double(kSourceSampleRate) / ep.sampleRate;
       const unsigned initialLookahead = (lowLatency && ep.sampleRate == kSourceSampleRate)
           ? 0u
-          : spatial::HighQualitySinc::Radius(initialStep);
+          : spatial::HighQualitySincSession::Lookahead(initialStep);
       sourceLookahead.store(initialLookahead, std::memory_order_relaxed);
       UINT32 negotiatedPeriodFrames = ep.sharedPeriodFrames;
       if (negotiatedPeriodFrames == 0 && ep.devicePeriod > 0 && ep.sampleRate > 0) {
@@ -750,6 +751,7 @@ struct WasapiPool {
 
   void clearSourceHistory() noexcept {
     srcHistory.reset();
+    resampler.Reset();
     sourcePhase = {};
     expectedFirst = 0;
     hasFirstAnchor = false;
@@ -784,6 +786,7 @@ struct WasapiPool {
               break;
             }
             srcHistory.base = srcHistory.end;
+            resampler.Reset();
             sourcePhase = {srcHistory.end, 0};
             hasFirstAnchor = false;
             gap = 0;
@@ -817,6 +820,7 @@ struct WasapiPool {
       const uint64_t gapEpoch = clockGapEpoch.load(std::memory_order_acquire);
       if (gapEpoch != seenClockGapEpoch) {
         clockServo.MarkDiscontinuity();
+        resampler.Reset();
         seenClockGapEpoch = gapEpoch;
         seenClockSeq = clockSeq.load(std::memory_order_acquire);
         reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
@@ -832,6 +836,7 @@ struct WasapiPool {
           const uint64_t latestGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
           if (latestGapEpoch != gapEpoch) {
             clockServo.MarkDiscontinuity();
+            resampler.Reset();
             seenClockGapEpoch = latestGapEpoch;
             seenClockSeq = clockSeq.load(std::memory_order_acquire);
             reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
@@ -884,7 +889,7 @@ struct WasapiPool {
       // ClockRateServo leaves unity ratio.
       const unsigned requiredLookahead = (lowLatency && unityBypass)
           ? 0u
-          : spatial::HighQualitySinc::Radius(unityBypass ? 1.002 : step);
+          : spatial::HighQualitySincSession::Lookahead(unityBypass ? 1.002 : step);
       sourceLookahead.store(requiredLookahead, std::memory_order_relaxed);
       const UINT32 cap = deviceFrames.load(std::memory_order_acquire);
       const UINT32 effPeriod = activePeriodFrames.load(std::memory_order_acquire);
@@ -927,7 +932,7 @@ struct WasapiPool {
           }
         } else {
           for (; count < batchLimit && next.whole < limit; ++count) {
-            spatial::HighQualitySinc::SampleRing(
+            resampler.SampleRing(
                 next.position(outRate),
                 step,
                 2,
