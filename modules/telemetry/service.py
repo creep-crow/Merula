@@ -328,6 +328,7 @@ def _device_status(report, backend):
         renderer = counter("rendererDelayFrames", 2**32)
         if actual is not None:
             lookahead = counter("resamplerLookaheadSourceFrames", 2**32)
+    spatial_conflict = _spatial_conflict(report, stats, backend)
     return dict(
         sourceSampleRate=source,
         configuredDeviceSampleRate=configured,
@@ -345,6 +346,7 @@ def _device_status(report, backend):
         resamplerLookaheadMs=1000 * lookahead / source
         if lookahead is not None
         else None,
+        spatialConflict=spatial_conflict,
         output=dict(
             state=state,
             receivedFrames=counter("receivedFrames"),
@@ -353,6 +355,7 @@ def _device_status(report, backend):
             writtenFrames=counter("writtenFrames"),
             # Totals may span multiple rates following a driver reset.
             writtenSeconds=duration("writtenSeconds"),
+            spatialConflict=spatial_conflict,
             stats=_measurements(
                 stats,
                 "mode state sourceSampleRate requestedDeviceSampleRate deviceSampleRate "
@@ -374,6 +377,61 @@ def _device_status(report, backend):
             else None,
         ),
     )
+
+
+_SPATIAL_CONFLICT_STATES = (
+    "unknown",
+    "off",
+    "windows_sonic",
+    "dolby_atmos_headphones",
+    "dts_headphone_x",
+    "other_active",
+    "bypassed_exclusive",
+)
+_ACTIVE_SPATIAL_CONFLICT_STATES = frozenset(
+    (
+        "windows_sonic",
+        "dolby_atmos_headphones",
+        "dts_headphone_x",
+        "other_active",
+    )
+)
+
+
+def _spatial_conflict(report, stats, backend):
+    """Sanitize WASAPI Windows Spatial Sound conflict diagnostics."""
+    if backend != "wasapi":
+        return None
+    raw = report.get("spatialConflict")
+    if not isinstance(raw, dict) and isinstance(stats, dict):
+        raw = stats.get("spatialConflict")
+    if not isinstance(raw, dict):
+        return None
+    state = raw.get("state")
+    if state not in _SPATIAL_CONFLICT_STATES:
+        return None
+    conflict = raw.get("conflict")
+    if type(conflict) is not bool:
+        conflict = state in _ACTIVE_SPATIAL_CONFLICT_STATES
+    result = dict(state=state, conflict=conflict)
+    for key in (
+        "autoPassthroughEnabled",
+        "autoPassthroughActive",
+        "winrtOk",
+        "win32Ok",
+    ):
+        value = raw.get(key)
+        if type(value) is bool:
+            result[key] = value
+    for key in ("maxDynamicObjects", "generation"):
+        value = raw.get(key)
+        if type(value) is int and 0 <= value < 2**53:
+            result[key] = value
+    for key in ("winrtHr", "win32Hr"):
+        value = raw.get(key)
+        if type(value) is int and -(2**31) <= value < 2**31:
+            result[key] = value
+    return result
 
 
 def _measurements(record, fields, *, arrays="", labels=None):

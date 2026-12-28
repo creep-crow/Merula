@@ -2337,5 +2337,88 @@ class EpochTests(unittest.TestCase):
                     self.assertTrue(p.finish()["passed"])
 
 
+class SpatialConflictSignalPathTests(unittest.TestCase):
+    def test_signal_path_forwards_and_sanitizes_wasapi_spatial_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            observed = Path(tmp)
+            for state, expected_conflict in (
+                ("off", False),
+                ("windows_sonic", True),
+                ("dolby_atmos_headphones", True),
+                ("dts_headphone_x", True),
+                ("other_active", True),
+                ("bypassed_exclusive", False),
+                ("unknown", False),
+            ):
+                (observed / "wasapi-output.json").write_text(
+                    json.dumps(
+                        {
+                            "outputBackend": "wasapi",
+                            "endpointId": "{0.0.0.00000000}.{private-endpoint-id}",
+                            "mode": "exclusive" if state == "bypassed_exclusive" else "shared",
+                            "state": "running",
+                            "sourceSampleRate": 48000,
+                            "deviceSampleRate": 48000,
+                            "spatialConflict": {
+                                "state": state,
+                                "conflict": expected_conflict,
+                                "autoPassthroughEnabled": True,
+                                "autoPassthroughActive": expected_conflict,
+                                "winrtOk": state != "unknown",
+                                "win32Ok": True,
+                                "maxDynamicObjects": 112 if expected_conflict else 0,
+                                "generation": 5,
+                                "winrtHr": 0,
+                                "win32Hr": 0,
+                                "endpointId": "should-be-stripped",
+                                "rawGuid": "{1459AC38-3875-49BF-BB59-0FE80F4D395D}",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                status = telemetry_service.signal_path(observed)
+                self.assertIsNotNone(status)
+                self.assertEqual(status["outputBackend"], "wasapi")
+                sc = status["spatialConflict"]
+                self.assertEqual(sc, status["output"]["spatialConflict"])
+                self.assertEqual(sc["state"], state)
+                self.assertEqual(sc["conflict"], expected_conflict)
+                self.assertTrue(sc["autoPassthroughEnabled"])
+                self.assertEqual(sc["autoPassthroughActive"], expected_conflict)
+                self.assertEqual(sc["generation"], 5)
+                self.assertNotIn("endpointId", sc)
+                self.assertNotIn("rawGuid", sc)
+
+            # Invalid state labels are rejected instead of forwarded.
+            (observed / "wasapi-output.json").write_text(
+                json.dumps(
+                    {
+                        "outputBackend": "wasapi",
+                        "state": "running",
+                        "sourceSampleRate": 48000,
+                        "spatialConflict": {
+                            "state": "forged_engine",
+                            "conflict": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            status = telemetry_service.signal_path(observed)
+            self.assertIsNotNone(status)
+            self.assertIsNone(status["spatialConflict"])
+            self.assertIsNone(status["output"]["spatialConflict"])
+
+            # Non-WASAPI backends never emit spatialConflict.
+            self.assertIsNone(
+                telemetry_service._spatial_conflict(
+                    {"spatialConflict": {"state": "dolby_atmos_headphones", "conflict": True}},
+                    None,
+                    "asio",
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

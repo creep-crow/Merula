@@ -128,6 +128,8 @@ export async function runAppHarness({
   getEl('navigationControls').hidden=true;
   getEl('loadReplay').hidden=true;
   getEl('replayBar').hidden=true;
+  getEl('spatialConflictBanner').hidden=true;
+  getEl('spatialConflictFeedback').hidden=true;
   getEl('signalPath').hidden=true;
   getEl('signalPathDiagnostics').open=false;
   getEl('connect').textContent='连接';

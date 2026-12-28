@@ -46,6 +46,7 @@ pub const Settings = struct {
     hoaOrder: u32 = 3,
     decoder: Decoder = .bimagls,
     nearFieldDvf: bool = true,
+    autoPassthroughOnSpatialConflict: bool = false,
     externalization: f32 = 0.65,
     rt60MidS: f32 = 0.28,
     roomDimsM: [3]f32 = .{ 4.2, 5, 2.8 },
@@ -67,6 +68,9 @@ pub const Settings = struct {
         }
         if (value.object.get("nearFieldDvf")) |v| {
             if (v != .bool) return .{ .field = "binaural.nearFieldDvf", .expected = "true | false" };
+        }
+        if (value.object.get("autoPassthroughOnSpatialConflict")) |v| {
+            if (v != .bool) return .{ .field = "binaural.autoPassthroughOnSpatialConflict", .expected = "true | false" };
         }
         if (value.object.get("mode")) |v| {
             if (v != .string or std.meta.stringToEnum(Mode, v.string) == null)

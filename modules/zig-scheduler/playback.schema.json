@@ -207,6 +207,11 @@
           "default": true,
           "description": "Apply distance-dependent filtering to nearby objects. Can be changed during playback."
         },
+        "autoPassthroughOnSpatialConflict": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically engage binaural passthrough protection when Windows Spatial Sound is active on a shared WASAPI output."
+        },
         "externalization": {
           "type": "number",
           "minimum": 0,

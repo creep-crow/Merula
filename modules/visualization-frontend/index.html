@@ -108,6 +108,17 @@
     <input id="replaySeek" type="range" min="0" max="60" step="0.1" value="0" aria-label="回放进度（秒）" data-i18n-attr="aria-label:app.replay.seekAria">
     <output id="replayTime">00:00 / 01:00</output><span id="replayStatus" role="status" data-i18n="app.replay.waitingLoad">等待加载</span>
   </section>
+  <section id="spatialConflictBanner" class="spatial-conflict-banner" role="alert" aria-live="polite" hidden>
+    <div class="spatial-conflict-copy">
+      <strong id="spatialConflictTitle" data-i18n="app.spatialConflict.title">检测到 Windows 空间音效冲突</strong>
+      <p id="spatialConflictDetail"></p>
+      <small id="spatialConflictFeedback" role="status" hidden></small>
+    </div>
+    <div class="spatial-conflict-actions">
+      <button id="spatialConflictExclusive" type="button" class="primary" data-i18n="app.spatialConflict.switchExclusive">切换至 WASAPI 独占模式</button>
+      <button id="spatialConflictAutoPassthrough" type="button" data-i18n="app.spatialConflict.enableAutoPassthrough">启用冲突自动直通保护</button>
+    </div>
+  </section>
   <section class="workspace">
     <div class="scene-panel observatory-stage">
       <div class="scene-top">

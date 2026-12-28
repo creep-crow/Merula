@@ -33,6 +33,17 @@ void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 extern "C" {
+struct NspWasapiSpatialConflict {
+  UINT32 size;
+  UINT32 state;
+  UINT32 conflict;
+  UINT32 winrt_ok;
+  UINT32 win32_ok;
+  UINT32 max_dynamic_objects;
+  UINT64 generation;
+  HRESULT winrt_hr;
+  HRESULT win32_hr;
+};
 void* nsp_wasapi_open(const wchar_t* id);
 void* nsp_wasapi_open_v2(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames);
 void* nsp_wasapi_open_v3(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 requestedRate);
@@ -40,6 +51,7 @@ int nsp_wasapi_publish(void* context, UINT64 first, const float* pcm, UINT32 fra
                        void* token, void (*release)(void*));
 int nsp_wasapi_drain(void* context, UINT32 timeout);
 void nsp_wasapi_stats(void* context, char* out, UINT32 capacity);
+int nsp_wasapi_spatial_conflict(void* context, NspWasapiSpatialConflict* out);
 HRESULT nsp_wasapi_error(void* context);
 UINT32 nsp_wasapi_state(void* context);
 void nsp_wasapi_close(void* context);
@@ -3155,10 +3167,172 @@ void testFormatConversionBitExactParity() {
   std::cout << "[Format Conversion Bit-Exact Parity (5 formats)] PASS\n";
 }
 
+void testSpatialConflictDetectionMatrixAndEvents() {
+  using wasapi_mock::config;
+
+  struct Case {
+    const char* name;
+    bool exclusive;
+    std::wstring winrtFormat;
+    UINT32 maxObjects;
+    HRESULT winrtHr;
+    HRESULT win32ActivateHr;
+    HRESULT win32MaxObjectsHr;
+    bool combaseAvailable;
+    UINT32 expectedState;
+    UINT32 expectedConflict;
+    const char* expectedJsonState;
+  };
+
+  const Case cases[] = {
+      {"Off (empty string)", false, L"", 0, S_OK, S_OK, S_OK, true, 1, 0, "off"},
+      {"Off (zero GUID)", false, L"{00000000-0000-0000-0000-000000000000}", 0, S_OK, S_OK, S_OK, true, 1, 0, "off"},
+      {"Off (Win32 unsupported)", false, L"", 0, S_OK, E_NOINTERFACE, S_OK, true, 1, 0, "off"},
+      {"Windows Sonic", false, L"{B53D940C-B846-4831-9F76-D102B9B725A0}", 128, S_OK, S_OK, S_OK, true, 2, 1,
+       "windows_sonic"},
+      {"Dolby Atmos for Headphones (lowercase no braces)", false, L"1459ac38-3875-49bf-bb59-0fe80f4d395d", 128, S_OK,
+       S_OK, S_OK, true, 3, 1, "dolby_atmos_headphones"},
+      {"DTS Headphone:X", false, L"{4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86}", 128, S_OK, S_OK, S_OK, true, 4, 1,
+       "dts_headphone_x"},
+      {"Generic active (unknown GUID + maxObjects>0)", false, L"{ADAFD3C6-AC4C-404A-836A-9615E9060564}", 64, S_OK,
+       S_OK, S_OK, true, 5, 1, "other_active"},
+      {"Generic active (WinRT unavailable + maxObjects>0)", false, L"", 128, E_FAIL, S_OK, S_OK, false, 5, 1,
+       "other_active"},
+      {"Generic active (WinRT empty + maxObjects>0)", false, L"", 128, S_OK, S_OK, S_OK, true, 5, 1, "other_active"},
+      {"Unknown (both probes fail)", false, L"", 0, E_FAIL, E_FAIL, E_FAIL, true, 0, 0, "unknown"},
+      {"Unknown (WinRT combase missing + Win32 zero)", false, L"", 0, S_OK, S_OK, S_OK, false, 0, 0, "unknown"},
+      {"Unknown (WinRT active + Win32 zero disagreement)", false, L"{B53D940C-B846-4831-9F76-D102B9B725A0}", 0, S_OK,
+       S_OK, S_OK, true, 0, 0, "unknown"},
+      {"Exclusive exemption (even if OS spatial active)", true, L"{1459AC38-3875-49BF-BB59-0FE80F4D395D}", 128, S_OK,
+       S_OK, S_OK, true, 6, 0, "bypassed_exclusive"},
+  };
+
+  const std::wstring endpointId = L"{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+  const std::wstring expectedInterfaceId =
+      L"\\\\?\\SWD#MMDEVAPI#" + endpointId + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+  for (const auto& tc : cases) {
+    config().reset();
+    config().setSpatialState(tc.winrtFormat, tc.maxObjects, tc.winrtHr, tc.win32ActivateHr, tc.win32MaxObjectsHr,
+                             tc.combaseAvailable);
+
+    void* ctx = nsp_wasapi_open_v3(endpointId.c_str(), tc.exclusive ? 1u : 0u, 480, tc.exclusive ? 48000u : 0u);
+    expect(ctx != nullptr, std::string("Spatial test failed to open pool for case: ") + tc.name);
+
+    // Invalid ABI size must fail cleanly.
+    NspWasapiSpatialConflict bad{};
+    bad.size = 4;
+    expect(nsp_wasapi_spatial_conflict(ctx, &bad) == -1, "Small struct size must be rejected");
+    expect(nsp_wasapi_spatial_conflict(nullptr, &bad) == -1, "Null context must be rejected");
+
+    NspWasapiSpatialConflict snap{};
+    snap.size = sizeof(snap);
+    expect(nsp_wasapi_spatial_conflict(ctx, &snap) == 0, std::string("Query failed for case: ") + tc.name);
+    expect(snap.state == tc.expectedState,
+           std::string("State mismatch for ") + tc.name + ": got " + std::to_string(snap.state));
+    expect(snap.conflict == tc.expectedConflict,
+           std::string("Conflict mismatch for ") + tc.name + ": got " + std::to_string(snap.conflict));
+    expect(snap.generation >= 1, std::string("Expected generation >= 1 for ") + tc.name);
+
+    const std::string statsJson = getStatsJson(ctx);
+    const std::string expectedNeedle = std::string("\"spatialConflict\":{\"state\":\"") + tc.expectedJsonState + "\"";
+    expect(statsJson.find(expectedNeedle) != std::string::npos,
+           std::string("Stats JSON missing ") + expectedNeedle + " for " + tc.name + "; got: " + statsJson);
+
+    if (!tc.exclusive) {
+      std::lock_guard<std::mutex> lock(config().spatialMu);
+      expect(config().lastSpatialWinrtDeviceId == expectedInterfaceId,
+             std::string("WinRT device interface ID mismatch for ") + tc.name);
+    } else {
+      expect(config().spatialWinrtProbeCalls.load() == 0 && config().spatialWin32ProbeCalls.load() == 0,
+             "Exclusive mode must not run WinRT/Win32 spatial probes");
+    }
+    expect(config().spatialProbeOnRtThreadCalls.load() == 0, "Spatial probe must never run on RT render thread");
+    expect(wasapi_mock::g_rtAllocCount.load() == 0, "Spatial probe must cause zero RT render allocations");
+
+    nsp_wasapi_close(ctx);
+    if (!tc.exclusive && tc.combaseAvailable && SUCCEEDED(tc.winrtHr)) {
+      expect(config().spatialUnsubscribeCount.load() == config().spatialSubscribeCount.load(),
+             "ConfigurationChanged handler must be unsubscribed on close");
+    }
+  }
+
+  // Live ConfigurationChanged transitions + active render playback + recovery re-probe.
+  config().reset();
+  config().fastSimMode = true;
+  config().setSpatialState(L"", 0);
+  void* ctx = nsp_wasapi_open_v3(endpointId.c_str(), 0, 480, 0);
+  expect(ctx != nullptr, "Failed to open shared pool for live ConfigurationChanged test");
+
+  NspWasapiSpatialConflict snap{};
+  snap.size = sizeof(snap);
+  expect(nsp_wasapi_spatial_conflict(ctx, &snap) == 0, "Initial spatial query failed");
+  expect(snap.state == 1 && snap.conflict == 0, "Initial state should be off");
+  const UINT64 gen0 = snap.generation;
+
+  // Pump active audio through the render thread while firing live ConfigurationChanged transitions.
+  std::vector<float> sine;
+  fillSineBlock(sine, 0, 480);
+  TokenCounter tokens;
+  for (int i = 0; i < 4; ++i) {
+    expect(nsp_wasapi_publish(ctx, static_cast<UINT64>(i) * 480, sine.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "Publish failed during spatial transition test");
+  }
+  config().grantSimPeriods(4);
+
+  // Off -> Windows Sonic via ConfigurationChanged.
+  config().setSpatialState(L"{B53D940C-B846-4831-9F76-D102B9B725A0}", 128);
+  config().triggerSpatialConfigurationChanged();
+  expect(nsp_wasapi_spatial_conflict(ctx, &snap) == 0, "Spatial query after Sonic event failed");
+  expect(snap.state == 2 && snap.conflict == 1 && snap.generation > gen0,
+         "ConfigurationChanged must update atomic state to windows_sonic");
+  const UINT64 gen1 = snap.generation;
+
+  // Windows Sonic -> Dolby Atmos for Headphones via ConfigurationChanged.
+  config().setSpatialState(L"{1459AC38-3875-49BF-BB59-0FE80F4D395D}", 128);
+  config().triggerSpatialConfigurationChanged();
+  expect(nsp_wasapi_spatial_conflict(ctx, &snap) == 0, "Spatial query after Atmos event failed");
+  expect(snap.state == 3 && snap.conflict == 1 && snap.generation > gen1,
+         "ConfigurationChanged must update atomic state to dolby_atmos_headphones");
+  const UINT64 gen2 = snap.generation;
+
+  // Dolby Atmos -> Off via ConfigurationChanged.
+  config().setSpatialState(L"", 0);
+  config().triggerSpatialConfigurationChanged();
+  expect(nsp_wasapi_spatial_conflict(ctx, &snap) == 0, "Spatial query after Off event failed");
+  expect(snap.state == 1 && snap.conflict == 0 && snap.generation > gen2,
+         "ConfigurationChanged must clear conflict back to off");
+  const UINT64 gen3 = snap.generation;
+
+  // Device invalidation recovery must trigger a control-thread re-probe on next status read.
+  config().setSpatialState(L"{4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86}", 128);
+  config().injectPaddingError.store(AUDCLNT_E_DEVICE_INVALIDATED);
+  config().grantSimPeriods(10);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const std::string statsJson = getStatsJson(ctx);
+    if (parseJsonUint64(statsJson, "recoveries") >= 1) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  expect(nsp_wasapi_spatial_conflict(ctx, &snap) == 0, "Spatial query after recovery failed");
+  expect(snap.state == 4 && snap.conflict == 1 && snap.generation > gen3,
+         "Recovery must re-probe endpoint on control thread and detect dts_headphone_x");
+  expect(config().spatialProbeOnRtThreadCalls.load() == 0,
+         "Recovery and ConfigurationChanged must never probe on RT render thread");
+  expect(wasapi_mock::g_rtAllocCount.load() == 0,
+         "Live spatial conflict transitions must cause zero RT render allocations");
+
+  nsp_wasapi_close(ctx);
+  expect(config().spatialUnsubscribeCount.load() == config().spatialSubscribeCount.load(),
+         "Close must unsubscribe ConfigurationChanged handler");
+  std::cout << "[Spatial Conflict Detection Matrix, ConfigurationChanged & Recovery Re-Probe] PASS\n";
+}
+
 }  // namespace
 
 int main() {
   expect(nsp_wasapi_abi_version() == 1, "ABI version must remain 1");
+  testSpatialConflictDetectionMatrixAndEvents();
   testRenderPcmRingBatchWrapAround();
   testFormatConversionBitExactParity();
   testPeriodBoundsAndUnsupportedFormat();

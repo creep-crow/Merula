@@ -856,7 +856,7 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "60d58369195f5c8d3587609661654893ed5bcb357218e732a93cf69fb8086000",
+      "sha256": "3e0364e1d132314194bf15d96c4229ee0c41ea6c0c521198895a26ea4b439516",
       "size": 50978,
       "bytes": 66221
     },
@@ -939,11 +939,11 @@
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
       "bytes": 26971,
-      "sha256": "1a3dc1e79a43c7180ff12444201036aa809b5c82f4603945c7f496ce54e88666"
+      "sha256": "37f6a43c9c162be34896e57849ba3333fb993bff4fbf9c941b50dbd53647d7b4"
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "9b528eb6b61674498e49aabb7259bec803e03c020f36f531231105e7bc5c4438",
+      "sha256": "fa2c0f1256b311a6f8d29915e6893bfdd1bed4f1dd5916d454cad7a6222aab12",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
@@ -6090,7 +6090,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "132838843267f41e4c113056d81433aa9ac17eba1cb3f189cb1df20f5875adaf",
+      "sha256": "f609007f5bb081ed0c2f79c3d773bc7b9e26c56eb51cf68e1453dbf16c20b177",
       "bytes": 44320
     },
     {
@@ -6132,7 +6132,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "50c609dc21f57cc932aab90252893da533e5616eedd5066a992fdeeacf1111b5",
+      "sha256": "a1e494d57e975fc06a1400c2822baa63d074554b504d5251eb04d3951b38b00f",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ],
@@ -6212,7 +6212,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "b300a65fcc497dc762e78c740ed7eecd633e2442631b10a051447990fcc06dd5",
+      "sha256": "1eee34e53e921bf6d3b852a1eb5f227e3a333532c52464280ecb5e2fd19fb930",
       "bytes": 120336
     },
     {
@@ -6464,7 +6464,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5002d495b38d8e16a3e675ad32ae7efc4fc95e87fd0ebb655683b90c2748caa6",
+      "sha256": "c28aafb98e0c781dedf2335f5007a910d056faf4f53938a5b929f9baab0fba2b",
       "bytes": 170590
     },
     {
@@ -6478,7 +6478,7 @@
       "path": "modules/visualization-frontend/index.html",
       "sourcePath": "modules/visualization-frontend/index.html",
       "sourceSha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2",
-      "sha256": "6e9cd44c97a8277d82ff5c086cb9569e560194c620c73a5c6b217d216b142639",
+      "sha256": "a11a23b4bfcbb835ae72069ac89b15b59873e971f8f0983ff0d85f783c17d5ad",
       "bytes": 21136
     },
     {
@@ -6581,7 +6581,7 @@
     },
     {
       "path": "modules/visualization-frontend/observatory.css",
-      "sha256": "1277e809e4b3d06e3733f92ae1cd7b178a37946ddafeed8c2efa88697a4e2c44",
+      "sha256": "e26898b31facf72aa472d062369f5f0a85ca427b0434124c73d887d325a6cdb4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 25927
@@ -6682,7 +6682,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-app-harness.js",
-      "sha256": "d02e9ff96b4aff321e1129001df8b0428f0f45f560cbf33e8e6b787a903c81e9",
+      "sha256": "f2e535f41513a84170fd56ead10960f30eb2f458ebef3f4f00e462ce3cf6e359",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 8287
@@ -6751,7 +6751,7 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "ddd60446b92c67ca59324d373a741b37c1edda19b0beb8a468d8c117e0a4bcbf",
+      "sha256": "ba97222125d96bdb2378b189ff3eedc510aca3ac4028f107ba1b140a528b1939",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 74702
     },
@@ -7045,7 +7045,7 @@
       "path": "modules/zig-scheduler/binaural.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "04b791259891e1e2a009ea0c96622bf0b3b9205307e451ad30c25dd0492299f3",
+      "sha256": "56cdc705551fa164f6183e90113620441c3c26963b1cb14584a40b47bddb267b",
       "bytes": 9237
     },
     {
@@ -7122,7 +7122,7 @@
       "path": "modules/zig-scheduler/host.zig",
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
-      "sha256": "0c253586c1e2b3bac915d2bc54d2573f8857757123c050b60f2cccf21403f7b7",
+      "sha256": "9e7f967c0160c862857a65053e1ebc574b20e36810bb1ee10740a4caf21ebf3d",
       "bytes": 110257
     },
     {
@@ -7313,7 +7313,7 @@
       "path": "modules/zig-scheduler/playback.schema.json",
       "sourcePath": "modules/zig-scheduler/playback.schema.json",
       "sourceSha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd",
-      "sha256": "8211aa682839ab70bbde8bf91632444c4821052abb06ccec159d255cb01bebab",
+      "sha256": "ed0c598177d8e91b17b9f101a1dbfcdc8c9ed8949a65f70effff90c3f76897e9",
       "bytes": 45855
     },
     {
@@ -7422,7 +7422,7 @@
       "path": "modules/zig-scheduler/wasapi_control.zig",
       "sourcePath": "modules/zig-scheduler/wasapi_control.zig",
       "sourceSha256": "dd657524fda4498a0916c14eacf8a9b79e86398ddb21df31ef93854282ecb659",
-      "sha256": "b1f668cdcb4b7208cdda6d50e31594f6ea456e3b9dc09601b6cd7376f4e38345",
+      "sha256": "b795eed2a1b972eb109b780215b03c81db82e696ac2705c933fa3f03ef0e1c8b",
       "bytes": 20431
     },
     {

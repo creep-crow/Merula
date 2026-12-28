@@ -186,6 +186,7 @@ const Bridge = struct {
     lsac_enabled: bool,
     startup_binaural: ?binaural.Settings = null,
     committed_dvf: ?bool = null,
+    auto_passthrough_on_conflict: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     output_backend: ?[]const u8 = null,
     asio_dsp: ?*output_processing.Config = null,
     pcm_session: ?*PcmSession = null,
@@ -499,6 +500,10 @@ const Bridge = struct {
         if (profile == .null) return; // A DSP-only edit preserves the previous value.
         const dvf = u.field(profile, "nearFieldDvf");
         self.committed_dvf = if (dvf == .bool) dvf.bool else (binaural.Settings{}).nearFieldDvf;
+        const auto_pt = u.field(profile, "autoPassthroughOnSpatialConflict");
+        if (auto_pt == .bool) {
+            self.auto_passthrough_on_conflict.store(auto_pt.bool, .release);
+        }
     }
     fn currentBinauralSettings(self: *const Bridge) ?BinauralSettingsReport {
         const settings = self.startup_binaural orelse return null;
@@ -1209,7 +1214,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
     try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
-    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
+    var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .auto_passthrough_on_conflict = std.atomic.Value(bool).init(if (headphones) (desktop.?.value.binaural orelse binaural.Settings{}).autoPassthroughOnSpatialConflict else false), .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (desktop) |settings| {
         const dsp_target = try settings.value.liveDspTarget();
         bridge.dspLabels = dsp_target.labels;
@@ -1300,7 +1305,20 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         }
         if (wasapi) |*session| {
             session.pollVolume();
-            const key = WasapiReportKey{ .state = session.stateName(), .attenuation = session.hardwareAttenuation() };
+            const auto_pt_enabled = bridge.auto_passthrough_on_conflict.load(.acquire);
+            session.setAutoPassthroughEnabled(auto_pt_enabled);
+            const conflict = session.readSpatialConflict();
+            const conflict_active = conflict.conflict != 0 or wasapi_control.isActiveConflictState(conflict.state);
+            const auto_pt_active = auto_pt_enabled and conflict_active;
+            session.setAutoPassthroughActive(auto_pt_active);
+            const key = WasapiReportKey{
+                .state = session.stateName(),
+                .attenuation = session.hardwareAttenuation(),
+                .spatial_conflict_state = conflict.state,
+                .spatial_conflict_generation = conflict.generation,
+                .auto_passthrough_enabled = auto_pt_enabled,
+                .auto_passthrough_active = auto_pt_active,
+            };
             if (wasapi_throttle.shouldReport(loop_now, key)) {
                 if (session.report(wasapi_report, wasapi_profile.?.endpointId, @intCast(wasapi_source))) |_| {
                     wasapi_throttle.record(loop_now, key);
@@ -1497,9 +1515,18 @@ const status_report_interval_ms: u64 = 1000;
 const WasapiReportKey = struct {
     state: []const u8,
     attenuation: ?f64,
+    spatial_conflict_state: u32 = 0,
+    spatial_conflict_generation: u64 = 0,
+    auto_passthrough_enabled: bool = false,
+    auto_passthrough_active: bool = false,
 
     fn eql(lhs: WasapiReportKey, rhs: WasapiReportKey) bool {
-        return std.mem.eql(u8, lhs.state, rhs.state) and lhs.attenuation == rhs.attenuation;
+        return std.mem.eql(u8, lhs.state, rhs.state) and
+            lhs.attenuation == rhs.attenuation and
+            lhs.spatial_conflict_state == rhs.spatial_conflict_state and
+            lhs.spatial_conflict_generation == rhs.spatial_conflict_generation and
+            lhs.auto_passthrough_enabled == rhs.auto_passthrough_enabled and
+            lhs.auto_passthrough_active == rhs.auto_passthrough_active;
     }
 };
 
@@ -1558,6 +1585,26 @@ test "ReportThrottle reports on first tick, every 1000 ms steady-state, and imme
     const recovering = WasapiReportKey{ .state = "recovering", .attenuation = -3.0 };
     try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 100, recovering));
     wasapi_throttle.record(tick_ms + 100, recovering);
+
+    // Spatial conflict state or generation transition flushes immediately.
+    const spatial_active = WasapiReportKey{
+        .state = "recovering",
+        .attenuation = -3.0,
+        .spatial_conflict_state = 3,
+        .spatial_conflict_generation = 1,
+    };
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 200, spatial_active));
+    wasapi_throttle.record(tick_ms + 200, spatial_active);
+    try std.testing.expect(!wasapi_throttle.shouldReport(tick_ms + 300, spatial_active));
+
+    const spatial_reprobed = WasapiReportKey{
+        .state = "recovering",
+        .attenuation = -3.0,
+        .spatial_conflict_state = 3,
+        .spatial_conflict_generation = 2,
+    };
+    try std.testing.expect(wasapi_throttle.shouldReport(tick_ms + 300, spatial_reprobed));
+    wasapi_throttle.record(tick_ms + 300, spatial_reprobed);
 
     // Attached PCM source mask change flushes immediately.
     try std.testing.expect(pcm_throttle.shouldReport(tick_ms, 0x07));

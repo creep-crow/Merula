@@ -1556,6 +1556,126 @@ function binauralDiagnostics(metrics,settings){
     [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?displayNumber(ic,3):missing],
   ];
 }
+const SPATIAL_CONFLICT_STATE_KEYS = {
+  off: 'app.spatialConflict.state.off',
+  windows_sonic: 'app.spatialConflict.state.windows_sonic',
+  dolby_atmos_headphones: 'app.spatialConflict.state.dolby_atmos_headphones',
+  dts_headphone_x: 'app.spatialConflict.state.dts_headphone_x',
+  other_active: 'app.spatialConflict.state.other_active',
+  bypassed_exclusive: 'app.spatialConflict.state.bypassed_exclusive',
+  unknown: 'app.spatialConflict.state.unknown',
+};
+let lastSpatialConflictStatus = null;
+function spatialConflictLabel(state) {
+  return t(SPATIAL_CONFLICT_STATE_KEYS[state] || 'app.spatialConflict.state.unknown');
+}
+function updateSpatialConflictBanner(status) {
+  lastSpatialConflictStatus = status;
+  const banner = $('spatialConflictBanner');
+  if (!banner) return;
+  const sc = status?.outputBackend === 'wasapi' ? status?.spatialConflict : null;
+  if (!sc || typeof sc.state !== 'string') {
+    banner.hidden = true;
+    delete banner.dataset.state;
+    delete banner.dataset.severity;
+    return;
+  }
+  const active = sc.conflict === true;
+  const advisory = !active && sc.state === 'unknown' && status?.adapter === 'Binaural';
+  if (!active && !advisory) {
+    banner.hidden = true;
+    delete banner.dataset.state;
+    delete banner.dataset.severity;
+    return;
+  }
+  banner.hidden = false;
+  banner.dataset.state = sc.state;
+  const protectedActive = active && sc.autoPassthroughActive === true;
+  banner.dataset.severity = active ? (protectedActive ? 'protected' : 'conflict') : 'advisory';
+  const titleEl = $('spatialConflictTitle');
+  const detailEl = $('spatialConflictDetail');
+  const autoBtn = $('spatialConflictAutoPassthrough');
+  if (titleEl) {
+    titleEl.textContent = t(
+      active
+        ? (protectedActive ? 'app.spatialConflict.titleProtected' : 'app.spatialConflict.title')
+        : 'app.spatialConflict.titleUnknown'
+    );
+  }
+  if (detailEl) {
+    detailEl.textContent = active
+      ? t(
+          protectedActive ? 'app.spatialConflict.detailProtected' : 'app.spatialConflict.detailActive',
+          {engine: spatialConflictLabel(sc.state)}
+        )
+      : t('app.spatialConflict.detailUnknown');
+  }
+  if (autoBtn) {
+    const enabled = sc.autoPassthroughEnabled === true;
+    autoBtn.disabled = enabled;
+    autoBtn.textContent = t(enabled ? 'app.spatialConflict.autoPassthroughEnabled' : 'app.spatialConflict.enableAutoPassthrough');
+  }
+}
+async function applySpatialConflictMitigation(kind) {
+  const feedback = $('spatialConflictFeedback');
+  const exclusiveBtn = $('spatialConflictExclusive');
+  const autoBtn = $('spatialConflictAutoPassthrough');
+  if (feedback) {
+    feedback.hidden = false;
+    feedback.textContent = t('app.spatialConflict.applying');
+  }
+  if (exclusiveBtn) exclusiveBtn.disabled = true;
+  if (autoBtn) autoBtn.disabled = true;
+  try {
+    const bootRes = await fetch('/api/web/bootstrap', {cache: 'no-store'});
+    if (!bootRes.ok) throw new Error(`HTTP ${bootRes.status}`);
+    const boot = await bootRes.json();
+    const cfgRes = await fetch('/api/web/config/playback', {cache: 'no-store'});
+    if (!cfgRes.ok) throw new Error(`HTTP ${cfgRes.status}`);
+    const current = await cfgRes.json();
+    const nextConfig = structuredClone(current.config || {});
+    if (kind === 'exclusive') {
+      nextConfig.wasapi = {...(nextConfig.wasapi || {}), mode: 'exclusive'};
+    } else if (kind === 'autoPassthrough') {
+      nextConfig.binaural = {...(nextConfig.binaural || {}), autoPassthroughOnSpatialConflict: true};
+    }
+    const saveRes = await fetch('/api/web/config/playback', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(boot?.token ? {'X-NSP-Token': boot.token} : {}),
+      },
+      body: JSON.stringify({revision: current.revision, config: nextConfig}),
+    });
+    if (!saveRes.ok) throw new Error(`HTTP ${saveRes.status}`);
+    if (feedback) {
+      feedback.hidden = false;
+      feedback.textContent = t(
+        kind === 'exclusive'
+          ? 'app.spatialConflict.appliedExclusive'
+          : 'app.spatialConflict.appliedAutoPassthrough'
+      );
+    }
+    if (kind === 'autoPassthrough' && lastSpatialConflictStatus?.spatialConflict) {
+      const updated = structuredClone(lastSpatialConflictStatus);
+      updated.spatialConflict.autoPassthroughEnabled = true;
+      if (updated.spatialConflict.conflict) updated.spatialConflict.autoPassthroughActive = true;
+      updateSpatialConflictBanner(updated);
+    }
+  } catch (err) {
+    if (feedback) {
+      feedback.hidden = false;
+      feedback.textContent = t('app.spatialConflict.applyFailed', {reason: err?.message || String(err)});
+    }
+  } finally {
+    if (exclusiveBtn) exclusiveBtn.disabled = false;
+    if (autoBtn && !lastSpatialConflictStatus?.spatialConflict?.autoPassthroughEnabled) {
+      autoBtn.disabled = false;
+    }
+  }
+}
+$('spatialConflictExclusive')?.addEventListener('click', () => applySpatialConflictMitigation('exclusive'));
+$('spatialConflictAutoPassthrough')?.addEventListener('click', () => applySpatialConflictMitigation('autoPassthrough'));
 function watchSignalPath(http, generation) {
   upmixAvailable=false;upmixActivity='';updateUpmixPanel();
   const url = new URL('/v1/routes/native-route/signal-path', http);
@@ -1569,6 +1689,7 @@ function watchSignalPath(http, generation) {
       if (generation !== socketGeneration) return;
       const input = status?.input;
       $('signalPath').hidden = !status;
+      updateSpatialConflictBanner(status);
       const wasapi = status?.outputBackend === 'wasapi';
       const output = wasapi ? status.output?.stats : null;
       const spatial = Array.isArray(input?.spatialBlocks) ? input.spatialBlocks.reduce((total, value) => total + value, 0) : undefined;
@@ -1612,6 +1733,7 @@ function watchSignalPath(http, generation) {
         ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
         ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
         ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings) : []),
+        ...(wasapi && status?.spatialConflict ? [[t('app.signal.spatialSound'), spatialConflictLabel(status.spatialConflict.state), status.spatialConflict.conflict ? 'warn' : '']] : []),
         ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
         ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
         ...(pcmCapture?.activeSources == null ? [] : [

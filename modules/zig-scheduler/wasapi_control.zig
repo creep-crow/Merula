@@ -44,6 +44,32 @@ const OpenApi = struct {
 
 pub const Release = *const fn (?*anyopaque) callconv(.C) void;
 pub const Publish = *const fn (?*anyopaque, u64, [*]const f32, u32, u32, u32, ?*anyopaque, Release) callconv(.C) c_int;
+pub const SpatialConflict = extern struct {
+    size: u32 = @sizeOf(SpatialConflict),
+    state: u32 = 0,
+    conflict: u32 = 0,
+    winrt_ok: u32 = 0,
+    win32_ok: u32 = 0,
+    max_dynamic_objects: u32 = 0,
+    generation: u64 = 0,
+    winrt_hr: i32 = 0,
+    win32_hr: i32 = 0,
+};
+pub fn spatialConflictStateName(state: u32) []const u8 {
+    return switch (state) {
+        1 => "off",
+        2 => "windows_sonic",
+        3 => "dolby_atmos_headphones",
+        4 => "dts_headphone_x",
+        5 => "other_active",
+        6 => "bypassed_exclusive",
+        else => "unknown",
+    };
+}
+pub fn isActiveConflictState(state: u32) bool {
+    return state == 2 or state == 3 or state == 4 or state == 5;
+}
+const SpatialConflictFn = *const fn (?*anyopaque, *SpatialConflict) callconv(.C) c_int;
 const VolumeRead = *const fn (?*anyopaque) callconv(.C) f64;
 const VolumeSet = *const fn (?*anyopaque, f64) callconv(.C) void;
 const VolumeControl = struct {
@@ -62,6 +88,7 @@ pub const Session = struct {
     errorFn: *const fn (?*anyopaque) callconv(.C) i32,
     stateFn: ?*const fn (?*anyopaque) callconv(.C) u32 = null,
     statsFn: *const fn (?*anyopaque, [*]u8, u32) callconv(.C) void,
+    spatialConflictFn: ?SpatialConflictFn = null,
     drain_timeout: u32,
     drain_result: ?c_int = null,
     mode: []const u8,
@@ -70,6 +97,8 @@ pub const Session = struct {
     rate_policy: []const u8,
     renderer_delay: ?u32 = null,
     volume: ?VolumeControl = null,
+    auto_passthrough_enabled: bool = false,
+    auto_passthrough_active: bool = false,
     pub fn init(config: *const playback.Config) !Session {
         const sink = config.wasapi orelse return error.WasapiConfigRequired;
         var lib = try u.library(sink.dllPath);
@@ -88,6 +117,7 @@ pub const Session = struct {
         const err = try u.symbol(*const fn (?*anyopaque) callconv(.C) i32, &lib, "nsp_wasapi_error");
         const state_fn = lib.lookup(*const fn (?*anyopaque) callconv(.C) u32, "nsp_wasapi_state");
         const stats = try u.symbol(*const fn (?*anyopaque, [*]u8, u32) callconv(.C) void, &lib, "nsp_wasapi_stats");
+        const spatial_conflict_fn = lib.lookup(SpatialConflictFn, "nsp_wasapi_spatial_conflict");
         const wide = try u.wide(sink.endpointId);
         defer u.a.free(wide);
         return .{
@@ -99,12 +129,14 @@ pub const Session = struct {
             .errorFn = err,
             .stateFn = state_fn,
             .statsFn = stats,
+            .spatialConflictFn = spatial_conflict_fn,
             .drain_timeout = config.drainTimeoutMs,
             .mode = sink.mode,
             .configured_rate = config.sampleRate,
             .requested_rate = config.requestedDeviceSampleRate(),
             .rate_policy = config.deviceRatePolicy(),
             .renderer_delay = if (config.binauralEnabled()) stream.binaural_delay_frames else null,
+            .auto_passthrough_enabled = if (config.binaural) |b| b.autoPassthroughOnSpatialConflict else false,
         };
     }
     pub fn bind(self: *Session, lib: *std.DynLib, pipeline: ?*anyopaque, config: processing.Config, loudness: ?playback.Loudness) !void {
@@ -154,6 +186,28 @@ pub const Session = struct {
     pub fn stateName(self: *Session) []const u8 {
         return self.observation().name;
     }
+    pub fn readSpatialConflict(self: *const Session) SpatialConflict {
+        if (self.spatialConflictFn) |read| {
+            var snapshot = SpatialConflict{};
+            if (read(self.handle, &snapshot) == 0) return snapshot;
+        }
+        return .{
+            .state = if (std.mem.eql(u8, self.mode, "exclusive")) 6 else 0,
+            .conflict = 0,
+        };
+    }
+    pub fn spatialConflictState(self: *const Session) u32 {
+        return self.readSpatialConflict().state;
+    }
+    pub fn spatialConflictGeneration(self: *const Session) u64 {
+        return self.readSpatialConflict().generation;
+    }
+    pub fn setAutoPassthroughEnabled(self: *Session, enabled: bool) void {
+        self.auto_passthrough_enabled = enabled;
+    }
+    pub fn setAutoPassthroughActive(self: *Session, active: bool) void {
+        self.auto_passthrough_active = active;
+    }
     fn deviceClock(self: *const Session, stats: u.Value, state: []const u8) stream.DeviceClock {
         if (stats != .object or !std.mem.eql(u8, state, "running")) return .{};
         const reported_state = u.field(stats, "state");
@@ -180,6 +234,33 @@ pub const Session = struct {
         const clock = self.deviceClock(stats.value, status.name);
         const received = u.number(u.field(stats.value, "receivedFrames")) catch null;
         const lookahead = if (clock.rate != null) u.number(u.field(stats.value, "resamplerLookaheadSourceFrames")) catch null else null;
+        const SpatialConflictReport = struct {
+            state: []const u8,
+            conflict: bool,
+            autoPassthroughEnabled: bool,
+            autoPassthroughActive: bool,
+            winrtOk: bool,
+            win32Ok: bool,
+            maxDynamicObjects: u32,
+            generation: u64,
+            winrtHr: i32,
+            win32Hr: i32,
+        };
+        const conflict_raw = self.readSpatialConflict();
+        const conflict_active = conflict_raw.conflict != 0 or isActiveConflictState(conflict_raw.state);
+        const auto_passthrough_active = self.auto_passthrough_active or (self.auto_passthrough_enabled and conflict_active);
+        const spatial_conflict = SpatialConflictReport{
+            .state = spatialConflictStateName(conflict_raw.state),
+            .conflict = conflict_active,
+            .autoPassthroughEnabled = self.auto_passthrough_enabled,
+            .autoPassthroughActive = auto_passthrough_active,
+            .winrtOk = conflict_raw.winrt_ok != 0,
+            .win32Ok = conflict_raw.win32_ok != 0,
+            .maxDynamicObjects = conflict_raw.max_dynamic_objects,
+            .generation = conflict_raw.generation,
+            .winrtHr = conflict_raw.winrt_hr,
+            .win32Hr = conflict_raw.win32_hr,
+        };
         try u.writeJsonNoSync(path, .{
             .outputBackend = "wasapi",
             .endpointId = endpoint,
@@ -205,6 +286,7 @@ pub const Session = struct {
             .writtenSeconds = u.field(stats.value, "writtenSeconds"),
             .drained = if (self.drain_result) |result| result == 0 else null,
             .failure = if (status.failure) |err| @errorName(err) else null,
+            .spatialConflict = spatial_conflict,
             .stats = stats.value,
             .loudness = loudness,
         });
@@ -407,4 +489,88 @@ test "WASAPI output preserves null clock observations and drains only once on ev
     try std.testing.expectError(error.WasapiUnsupportedFormat, session.drain());
     try std.testing.expectError(error.WasapiUnsupportedFormat, session.drain());
     try std.testing.expectEqual(@as(u32, 1), fake.drains);
+}
+
+test "WASAPI spatial conflict export is optional and serialized into wasapi-output.json" {
+    const Fake = struct {
+        snapshot: SpatialConflict = .{
+            .state = 3,
+            .conflict = 1,
+            .winrt_ok = 1,
+            .win32_ok = 1,
+            .max_dynamic_objects = 112,
+            .generation = 4,
+            .winrt_hr = 0,
+            .win32_hr = 0,
+        },
+        fn from(handle: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(handle.?));
+        }
+        fn readState(_: ?*anyopaque) callconv(.C) u32 {
+            return 1;
+        }
+        fn readError(_: ?*anyopaque) callconv(.C) i32 {
+            return 0;
+        }
+        fn readStats(_: ?*anyopaque, out: [*]u8, _: u32) callconv(.C) void {
+            const bytes =
+                \\{"state":"running","deviceSampleRate":48000,"deviceBufferFrames":480,"receivedFrames":480,"writtenFrames":480,"writtenSeconds":0.01}
+            ;
+            @memcpy(out[0..bytes.len], bytes);
+            out[bytes.len] = 0;
+        }
+        fn readSpatial(handle: ?*anyopaque, out: *SpatialConflict) callconv(.C) c_int {
+            out.* = from(handle).snapshot;
+            return 0;
+        }
+    };
+    var fake = Fake{};
+    var session = Session{
+        .lib = undefined,
+        .handle = &fake,
+        .publish = undefined,
+        .closeFn = undefined,
+        .drainFn = undefined,
+        .errorFn = Fake.readError,
+        .stateFn = Fake.readState,
+        .statsFn = Fake.readStats,
+        .spatialConflictFn = Fake.readSpatial,
+        .drain_timeout = 500,
+        .mode = "shared",
+        .configured_rate = 48000,
+        .requested_rate = null,
+        .rate_policy = "system-mix",
+        .auto_passthrough_enabled = true,
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(dir);
+    const path = try u.join(&.{ dir, "wasapi-output.json" });
+    defer u.a.free(path);
+
+    try session.report(path, "fixture", 0);
+    const active = try u.load(path);
+    defer active.deinit();
+    const sc = u.field(active.value, "spatialConflict");
+    try std.testing.expectEqualStrings("dolby_atmos_headphones", try u.string(u.field(sc, "state")));
+    try std.testing.expect(u.yes(u.field(sc, "conflict")));
+    try std.testing.expect(u.yes(u.field(sc, "autoPassthroughEnabled")));
+    try std.testing.expect(u.yes(u.field(sc, "autoPassthroughActive")));
+    try std.testing.expectEqual(@as(u64, 112), try u.number(u.field(sc, "maxDynamicObjects")));
+    try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(sc, "generation")));
+
+    // Backward-compatible fallback when older v1 DLL lacks nsp_wasapi_spatial_conflict.
+    session.spatialConflictFn = null;
+    session.auto_passthrough_enabled = false;
+    session.mode = "shared";
+    try std.testing.expectEqual(@as(u32, 0), session.spatialConflictState());
+    session.mode = "exclusive";
+    try std.testing.expectEqual(@as(u32, 6), session.spatialConflictState());
+    try session.report(path, "fixture", 0);
+    const exclusive_rep = try u.load(path);
+    defer exclusive_rep.deinit();
+    const sc_ex = u.field(exclusive_rep.value, "spatialConflict");
+    try std.testing.expectEqualStrings("bypassed_exclusive", try u.string(u.field(sc_ex, "state")));
+    try std.testing.expect(!u.yes(u.field(sc_ex, "conflict")));
 }

@@ -9,6 +9,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <endpointvolume.h>
+#include <spatialaudioclient.h>
 #include <avrt.h>
 #define NSP_WASAPI_EXPORT __declspec(dllexport)
 #endif
@@ -20,8 +21,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -109,6 +112,268 @@ const char* stateName(UINT32 state) noexcept {
     default: return "faulted";
   }
 }
+
+enum class SpatialConflictState : UINT32 {
+  unknown = 0,
+  off = 1,
+  windows_sonic = 2,
+  dolby_atmos_headphones = 3,
+  dts_headphone_x = 4,
+  other_active = 5,
+  bypassed_exclusive = 6,
+};
+
+struct NspWasapiSpatialConflict {
+  UINT32 size;
+  UINT32 state;
+  UINT32 conflict;
+  UINT32 winrt_ok;
+  UINT32 win32_ok;
+  UINT32 max_dynamic_objects;
+  UINT64 generation;
+  HRESULT winrt_hr;
+  HRESULT win32_hr;
+};
+
+const char* spatialConflictStateName(UINT32 state) noexcept {
+  switch (static_cast<SpatialConflictState>(state)) {
+    case SpatialConflictState::off: return "off";
+    case SpatialConflictState::windows_sonic: return "windows_sonic";
+    case SpatialConflictState::dolby_atmos_headphones: return "dolby_atmos_headphones";
+    case SpatialConflictState::dts_headphone_x: return "dts_headphone_x";
+    case SpatialConflictState::other_active: return "other_active";
+    case SpatialConflictState::bypassed_exclusive: return "bypassed_exclusive";
+    case SpatialConflictState::unknown:
+    default: return "unknown";
+  }
+}
+
+constexpr bool isSpatialConflictActive(SpatialConflictState state) noexcept {
+  return state == SpatialConflictState::windows_sonic ||
+         state == SpatialConflictState::dolby_atmos_headphones ||
+         state == SpatialConflictState::dts_headphone_x ||
+         state == SpatialConflictState::other_active;
+}
+
+std::wstring buildWinrtDeviceInterfaceId(const std::wstring& endpointId) {
+  if (endpointId.rfind(L"\\\\?\\", 0) == 0) return endpointId;
+  std::wstring out;
+  out.reserve(endpointId.size() + 64);
+  out.append(L"\\\\?\\SWD#MMDEVAPI#");
+  out.append(endpointId);
+  out.append(L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
+  return out;
+}
+
+std::wstring normalizeGuidUpper(const std::wstring& raw) {
+  size_t start = 0;
+  size_t end = raw.size();
+  while (start < end && std::iswspace(raw[start])) ++start;
+  while (end > start && std::iswspace(raw[end - 1])) --end;
+  if (start < end && raw[start] == L'{') ++start;
+  if (end > start && raw[end - 1] == L'}') --end;
+  std::wstring norm;
+  norm.reserve(end - start);
+  for (size_t i = start; i < end; ++i) {
+    norm.push_back(static_cast<wchar_t>(std::towupper(raw[i])));
+  }
+  return norm;
+}
+
+// Known Windows 11 spatial audio format GUIDs from modules/pipeline-init/Spatial-Format.ps1.
+SpatialConflictState parseWinrtActiveSpatialFormat(const std::wstring& activeFormat) {
+  const std::wstring norm = normalizeGuidUpper(activeFormat);
+  if (norm.empty() || norm == L"00000000-0000-0000-0000-000000000000") {
+    return SpatialConflictState::off;
+  }
+  if (norm == L"B53D940C-B846-4831-9F76-D102B9B725A0") {
+    return SpatialConflictState::windows_sonic;
+  }
+  if (norm == L"1459AC38-3875-49BF-BB59-0FE80F4D395D") {
+    return SpatialConflictState::dolby_atmos_headphones;
+  }
+  if (norm == L"4444ACB0-8DC0-4C2C-A0D8-2C76DB470F86") {
+    return SpatialConflictState::dts_headphone_x;
+  }
+  return SpatialConflictState::other_active;
+}
+
+SpatialConflictState classifySpatialConflict(bool exclusive,
+                                             bool winrtOk,
+                                             const std::wstring& winrtActiveFormat,
+                                             bool win32Ok,
+                                             UINT32 maxDynamicObjects) {
+  if (exclusive) return SpatialConflictState::bypassed_exclusive;
+  if (winrtOk) {
+    const SpatialConflictState winrtState = parseWinrtActiveSpatialFormat(winrtActiveFormat);
+    if (winrtState == SpatialConflictState::off) {
+      if (win32Ok && maxDynamicObjects > 0) {
+        return SpatialConflictState::other_active;
+      }
+      return SpatialConflictState::off;
+    }
+    if (win32Ok && maxDynamicObjects == 0) {
+      // WinRT reports an active spatializer while Win32 ISpatialAudioClient reports 0 dynamic objects.
+      return SpatialConflictState::unknown;
+    }
+    return winrtState;
+  }
+  if (win32Ok && maxDynamicObjects > 0) {
+    return SpatialConflictState::other_active;
+  }
+  return SpatialConflictState::unknown;
+}
+
+#ifndef NSP_WASAPI_MOCK_TEST
+namespace winrt_abi {
+struct NspHStringOpaque;
+using NspHString = NspHStringOpaque*;
+
+struct EventRegistrationToken {
+  int64_t value;
+};
+
+struct IInspectableAbi : ::IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG* iidCount, IID** iids) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(NspHString* className) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(int* trustLevel) = 0;
+};
+
+struct ISpatialAudioDeviceConfigurationAbi;
+
+struct ITypedEventHandlerAbi : ::IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE Invoke(ISpatialAudioDeviceConfigurationAbi* sender,
+                                           IInspectableAbi* args) = 0;
+};
+
+struct ISpatialAudioDeviceConfigurationAbi : IInspectableAbi {
+  virtual HRESULT STDMETHODCALLTYPE get_DeviceId(NspHString* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_IsSpatialAudioSupported(unsigned char* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE IsSpatialAudioFormatSupported(NspHString subtype, unsigned char* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_ActiveSpatialAudioFormat(NspHString* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE get_DefaultSpatialAudioFormat(NspHString* value) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDefaultSpatialAudioFormatAsync(NspHString subtype,
+                                                                      IInspectableAbi** operation) = 0;
+  virtual HRESULT STDMETHODCALLTYPE add_ConfigurationChanged(ITypedEventHandlerAbi* handler,
+                                                             EventRegistrationToken* token) = 0;
+  virtual HRESULT STDMETHODCALLTYPE remove_ConfigurationChanged(EventRegistrationToken token) = 0;
+};
+
+struct ISpatialAudioDeviceConfigurationStaticsAbi : IInspectableAbi {
+  virtual HRESULT STDMETHODCALLTYPE GetForDeviceId(NspHString deviceId,
+                                                   ISpatialAudioDeviceConfigurationAbi** configuration) = 0;
+};
+
+// {695238D9-5694-49A1-A95B-B36A19E9E4CC}
+constexpr GUID kIidSpatialAudioDeviceConfigurationStatics = {
+    0x695238D9u, 0x5694u, 0x49A1u, {0xA9u, 0x5Bu, 0xB3u, 0x6Au, 0x19u, 0xE9u, 0xE4u, 0xCCu}};
+// Parameterized IID for ITypedEventHandler<Windows.Media.Audio.SpatialAudioDeviceConfiguration*, IInspectable*>
+// {28AE67FF-4502-5005-A912-27C39D28B18C}
+constexpr GUID kIidTypedEventHandlerSpatialConfig = {
+    0x28AE67FFu, 0x4502u, 0x5005u, {0xA9u, 0x12u, 0x27u, 0xC3u, 0x9Du, 0x28u, 0xB1u, 0x8Cu}};
+// {94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}
+constexpr GUID kIidAgileObject = {
+    0x94EA2B94u, 0xE9CCu, 0x49E0u, {0xC0u, 0xFFu, 0xEEu, 0x64u, 0xCAu, 0x8Fu, 0x5Bu, 0x90u}};
+
+using RoGetActivationFactoryFn = HRESULT(WINAPI*)(NspHString, REFIID, void**);
+using WindowsCreateStringFn = HRESULT(WINAPI*)(const wchar_t*, UINT32, NspHString*);
+using WindowsDeleteStringFn = HRESULT(WINAPI*)(NspHString);
+using WindowsGetStringRawBufferFn = const wchar_t*(WINAPI*)(NspHString, UINT32*);
+
+template <typename Fn>
+bool loadProc(HMODULE mod, const char* name, Fn& out) noexcept {
+  const FARPROC proc = GetProcAddress(mod, name);
+  if (!proc) return false;
+  std::memcpy(&out, &proc, sizeof(out));
+  return true;
+}
+
+struct CombaseApi {
+  HMODULE module = nullptr;
+  RoGetActivationFactoryFn roGetActivationFactory = nullptr;
+  WindowsCreateStringFn windowsCreateString = nullptr;
+  WindowsDeleteStringFn windowsDeleteString = nullptr;
+  WindowsGetStringRawBufferFn windowsGetStringRawBuffer = nullptr;
+
+  bool load() noexcept {
+    if (module) return true;
+    module = LoadLibraryW(L"combase.dll");
+    if (!module) return false;
+    if (!loadProc(module, "RoGetActivationFactory", roGetActivationFactory) ||
+        !loadProc(module, "WindowsCreateString", windowsCreateString) ||
+        !loadProc(module, "WindowsDeleteString", windowsDeleteString) ||
+        !loadProc(module, "WindowsGetStringRawBuffer", windowsGetStringRawBuffer)) {
+      FreeLibrary(module);
+      module = nullptr;
+      roGetActivationFactory = nullptr;
+      windowsCreateString = nullptr;
+      windowsDeleteString = nullptr;
+      windowsGetStringRawBuffer = nullptr;
+      return false;
+    }
+    return true;
+  }
+
+  void unload() noexcept {
+    if (module) {
+      FreeLibrary(module);
+      module = nullptr;
+    }
+    roGetActivationFactory = nullptr;
+    windowsCreateString = nullptr;
+    windowsDeleteString = nullptr;
+    windowsGetStringRawBuffer = nullptr;
+  }
+};
+
+class ConfigurationChangedHandler final : public ITypedEventHandlerAbi {
+ public:
+  using Callback = void (*)(void*);
+
+  ConfigurationChangedHandler(Callback cb, void* ctx) noexcept : cb_(cb), ctx_(ctx) {}
+
+  void detach() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    cb_ = nullptr;
+    ctx_ = nullptr;
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+    if (!ppvObject) return E_POINTER;
+    if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, kIidTypedEventHandlerSpatialConfig) ||
+        IsEqualGUID(riid, kIidAgileObject)) {
+      *ppvObject = static_cast<ITypedEventHandlerAbi*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG count = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (count == 0) delete this;
+    return count;
+  }
+
+  HRESULT STDMETHODCALLTYPE Invoke(ISpatialAudioDeviceConfigurationAbi*, IInspectableAbi*) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (cb_) cb_(ctx_);
+    return S_OK;
+  }
+
+ private:
+  std::atomic<ULONG> refCount_{1};
+  std::mutex mu_;
+  Callback cb_ = nullptr;
+  void* ctx_ = nullptr;
+};
+}  // namespace winrt_abi
+#endif
 
 bool isRecoverableError(HRESULT hr) noexcept {
   return hr == AUDCLNT_E_DEVICE_INVALIDATED ||
@@ -491,14 +756,43 @@ struct WasapiPool {
   bool volumeInitialized = false, volumeCom = false;
   float volumeMaxDb = 0;
 
+  // Dual-path WinRT/Win32 spatial conflict state. Probing and ConfigurationChanged run ONLY
+  // on the control thread or WinRT MTA callback thread, NEVER on the RT render or resampler threads.
+  std::atomic<UINT32> spatialState{static_cast<UINT32>(SpatialConflictState::unknown)};
+  std::atomic<UINT32> spatialConflictFlag{0};
+  std::atomic<UINT32> spatialWinrtOk{0};
+  std::atomic<UINT32> spatialWin32Ok{0};
+  std::atomic<UINT32> spatialMaxDynamicObjects{0};
+  std::atomic<UINT64> spatialGeneration{0};
+  std::atomic<HRESULT> spatialWinrtHr{E_FAIL};
+  std::atomic<HRESULT> spatialWin32Hr{E_FAIL};
+  std::atomic<UINT64> spatialSeenRecoveries{0};
+
+  std::mutex spatialMu;
+#ifdef NSP_WASAPI_MOCK_TEST
+  int64_t spatialChangedToken = 0;
+#else
+  winrt_abi::CombaseApi combase{};
+  winrt_abi::ISpatialAudioDeviceConfigurationAbi* spatialConfig = nullptr;
+  winrt_abi::ConfigurationChangedHandler* spatialChangedHandler = nullptr;
+  winrt_abi::EventRegistrationToken spatialChangedToken{0};
+#endif
+
   WasapiPool(const wchar_t* id, bool x, UINT32 period, UINT32 rate, bool v3)
       : endpoint(id), exclusive(x), requestedPeriodFrames(period), requestedRate(rate), rateAware(v3) {
+    if (exclusive) {
+      spatialState.store(static_cast<UINT32>(SpatialConflictState::bypassed_exclusive), std::memory_order_release);
+      spatialConflictFlag.store(0, std::memory_order_release);
+      spatialWinrtHr.store(S_OK, std::memory_order_release);
+      spatialWin32Hr.store(S_OK, std::memory_order_release);
+    }
 #ifdef NSP_WASAPI_TRACE
     trace.open();
 #endif
   }
 
   ~WasapiPool() {
+    teardownSpatialMonitor();
     if (stop) SetEvent(stop);
     if (inputReadyEvent) SetEvent(inputReadyEvent);
     if (inputSpaceEvent) SetEvent(inputSpaceEvent);
@@ -559,6 +853,221 @@ struct WasapiPool {
     float level = 0;
     if (!volume || FAILED(volume->GetMasterVolumeLevel(&level)) || !std::isfinite(level)) return unavailable;
     return (std::min)(0., double(level) - volumeMaxDb);
+  }
+
+  static void onSpatialConfigurationChanged(void* context) noexcept {
+    if (!context) return;
+    static_cast<WasapiPool*>(context)->probeSpatialConflictControlThread(false);
+  }
+
+  void queryWin32SpatialClient(bool& outOk, UINT32& outMaxObjects, HRESULT& outHr) noexcept {
+    outOk = false;
+    outMaxObjects = 0;
+    outHr = E_FAIL;
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool coOwned = SUCCEEDED(co);
+    if (!coOwned && co != RPC_E_CHANGED_MODE) {
+      outHr = co;
+      return;
+    }
+    IMMDeviceEnumerator* enumerator = nullptr;
+    IMMDevice* device = nullptr;
+    ISpatialAudioClient* spatialClient = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator));
+    if (SUCCEEDED(hr)) hr = enumerator->GetDevice(endpoint.c_str(), &device);
+    if (SUCCEEDED(hr)) {
+      hr = device->Activate(__uuidof(ISpatialAudioClient), CLSCTX_ALL, nullptr,
+                            reinterpret_cast<void**>(&spatialClient));
+    }
+    if (SUCCEEDED(hr) && spatialClient) {
+      UINT32 maxObjects = 0;
+      hr = spatialClient->GetMaxDynamicObjectCount(&maxObjects);
+      if (SUCCEEDED(hr)) {
+        outOk = true;
+        outMaxObjects = maxObjects;
+      }
+    }
+    outHr = hr;
+    if (spatialClient) spatialClient->Release();
+    if (device) device->Release();
+    if (enumerator) enumerator->Release();
+    if (coOwned) CoUninitialize();
+  }
+
+  void probeSpatialConflictControlThread(bool subscribeIfNeeded) {
+    if (exclusive) {
+      spatialState.store(static_cast<UINT32>(SpatialConflictState::bypassed_exclusive), std::memory_order_release);
+      spatialConflictFlag.store(0, std::memory_order_release);
+      spatialWinrtOk.store(0, std::memory_order_release);
+      spatialWin32Ok.store(0, std::memory_order_release);
+      spatialMaxDynamicObjects.store(0, std::memory_order_release);
+      spatialWinrtHr.store(S_OK, std::memory_order_release);
+      spatialWin32Hr.store(S_OK, std::memory_order_release);
+      spatialGeneration.fetch_add(1, std::memory_order_release);
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(spatialMu);
+    bool winrtOk = false;
+    HRESULT winrtHr = E_FAIL;
+    std::wstring winrtActiveFormat;
+    const std::wstring deviceInterfaceId = buildWinrtDeviceInterfaceId(endpoint);
+
+#ifdef NSP_WASAPI_MOCK_TEST
+    winrtHr = wasapi_mock::mockQueryWinrtSpatialFormat(deviceInterfaceId, winrtActiveFormat);
+    winrtOk = SUCCEEDED(winrtHr);
+    if (subscribeIfNeeded && spatialChangedToken == 0) {
+      int64_t tok = 0;
+      if (SUCCEEDED(wasapi_mock::mockSubscribeSpatialChanged(
+              deviceInterfaceId, &WasapiPool::onSpatialConfigurationChanged, this, &tok))) {
+        spatialChangedToken = tok;
+      }
+    }
+#else
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool coOwned = SUCCEEDED(co);
+    if (!coOwned && co != RPC_E_CHANGED_MODE) {
+      winrtHr = co;
+    } else if (!combase.load()) {
+      winrtHr = E_NOINTERFACE;
+    } else {
+      winrt_abi::ISpatialAudioDeviceConfigurationAbi* cfg = spatialConfig;
+      if (cfg) {
+        cfg->AddRef();
+        winrtHr = S_OK;
+      } else {
+        winrt_abi::NspHString className = nullptr;
+        winrt_abi::NspHString devIdStr = nullptr;
+        winrt_abi::ISpatialAudioDeviceConfigurationStaticsAbi* statics = nullptr;
+        static constexpr wchar_t kRuntimeClass[] = L"Windows.Media.Audio.SpatialAudioDeviceConfiguration";
+        winrtHr = combase.windowsCreateString(kRuntimeClass, static_cast<UINT32>(std::wcslen(kRuntimeClass)),
+                                              &className);
+        if (SUCCEEDED(winrtHr)) {
+          winrtHr = combase.roGetActivationFactory(className, winrt_abi::kIidSpatialAudioDeviceConfigurationStatics,
+                                                   reinterpret_cast<void**>(&statics));
+        }
+        if (SUCCEEDED(winrtHr) && statics) {
+          winrtHr = combase.windowsCreateString(deviceInterfaceId.c_str(),
+                                                static_cast<UINT32>(deviceInterfaceId.size()), &devIdStr);
+          if (SUCCEEDED(winrtHr)) {
+            winrtHr = statics->GetForDeviceId(devIdStr, &cfg);
+          }
+        }
+        if (devIdStr) combase.windowsDeleteString(devIdStr);
+        if (className) combase.windowsDeleteString(className);
+        if (statics) statics->Release();
+
+        if (SUCCEEDED(winrtHr) && cfg && subscribeIfNeeded && !spatialConfig) {
+          auto* handler = new (std::nothrow)
+              winrt_abi::ConfigurationChangedHandler(&WasapiPool::onSpatialConfigurationChanged, this);
+          if (handler) {
+            winrt_abi::EventRegistrationToken tok{0};
+            if (SUCCEEDED(cfg->add_ConfigurationChanged(handler, &tok))) {
+              spatialConfig = cfg;
+              spatialConfig->AddRef();
+              spatialChangedHandler = handler;
+              spatialChangedToken = tok;
+            } else {
+              handler->Release();
+            }
+          }
+        }
+      }
+
+      if (SUCCEEDED(winrtHr) && cfg) {
+        winrt_abi::NspHString activeStr = nullptr;
+        winrtHr = cfg->get_ActiveSpatialAudioFormat(&activeStr);
+        if (SUCCEEDED(winrtHr)) {
+          winrtOk = true;
+          if (activeStr) {
+            UINT32 len = 0;
+            const wchar_t* buf = combase.windowsGetStringRawBuffer(activeStr, &len);
+            if (buf && len > 0) winrtActiveFormat.assign(buf, len);
+            combase.windowsDeleteString(activeStr);
+          }
+        }
+      }
+      if (cfg) cfg->Release();
+    }
+    if (coOwned) CoUninitialize();
+#endif
+
+    bool win32Ok = false;
+    UINT32 maxDynamicObjects = 0;
+    HRESULT win32Hr = E_FAIL;
+    queryWin32SpatialClient(win32Ok, maxDynamicObjects, win32Hr);
+
+    const SpatialConflictState classified =
+        classifySpatialConflict(exclusive, winrtOk, winrtActiveFormat, win32Ok, maxDynamicObjects);
+    spatialState.store(static_cast<UINT32>(classified), std::memory_order_release);
+    spatialConflictFlag.store(isSpatialConflictActive(classified) ? 1U : 0U, std::memory_order_release);
+    spatialWinrtOk.store(winrtOk ? 1U : 0U, std::memory_order_release);
+    spatialWin32Ok.store(win32Ok ? 1U : 0U, std::memory_order_release);
+    spatialMaxDynamicObjects.store(maxDynamicObjects, std::memory_order_release);
+    spatialWinrtHr.store(winrtHr, std::memory_order_release);
+    spatialWin32Hr.store(win32Hr, std::memory_order_release);
+    spatialGeneration.fetch_add(1, std::memory_order_release);
+  }
+
+  void initSpatialMonitor() {
+    spatialSeenRecoveries.store(recoveries.load(std::memory_order_acquire), std::memory_order_release);
+    probeSpatialConflictControlThread(true);
+  }
+
+  void teardownSpatialMonitor() noexcept {
+#ifdef NSP_WASAPI_MOCK_TEST
+    int64_t tok = 0;
+    {
+      std::lock_guard<std::mutex> lock(spatialMu);
+      tok = spatialChangedToken;
+      spatialChangedToken = 0;
+    }
+    wasapi_mock::mockUnsubscribeSpatialChanged(tok);
+#else
+    winrt_abi::ISpatialAudioDeviceConfigurationAbi* cfg = nullptr;
+    winrt_abi::ConfigurationChangedHandler* handler = nullptr;
+    winrt_abi::EventRegistrationToken tok{0};
+    {
+      std::lock_guard<std::mutex> lock(spatialMu);
+      cfg = spatialConfig;
+      spatialConfig = nullptr;
+      handler = spatialChangedHandler;
+      spatialChangedHandler = nullptr;
+      tok = spatialChangedToken;
+      spatialChangedToken = {0};
+    }
+    if (handler) handler->detach();
+    if (cfg) {
+      if (tok.value != 0) cfg->remove_ConfigurationChanged(tok);
+      cfg->Release();
+    }
+    if (handler) handler->Release();
+    combase.unload();
+#endif
+  }
+
+  void ensureSpatialFresh() {
+    const UINT64 curRecoveries = recoveries.load(std::memory_order_acquire);
+    UINT64 seen = spatialSeenRecoveries.load(std::memory_order_acquire);
+    if (curRecoveries != seen) {
+      if (spatialSeenRecoveries.compare_exchange_strong(
+              seen, curRecoveries, std::memory_order_acq_rel)) {
+        probeSpatialConflictControlThread(true);
+      }
+    }
+  }
+
+  void readSpatialConflictSnapshot(NspWasapiSpatialConflict& out) {
+    ensureSpatialFresh();
+    out.size = sizeof(NspWasapiSpatialConflict);
+    out.state = spatialState.load(std::memory_order_acquire);
+    out.conflict = spatialConflictFlag.load(std::memory_order_acquire);
+    out.winrt_ok = spatialWinrtOk.load(std::memory_order_acquire);
+    out.win32_ok = spatialWin32Ok.load(std::memory_order_acquire);
+    out.max_dynamic_objects = spatialMaxDynamicObjects.load(std::memory_order_acquire);
+    out.generation = spatialGeneration.load(std::memory_order_acquire);
+    out.winrt_hr = spatialWinrtHr.load(std::memory_order_acquire);
+    out.win32_hr = spatialWin32Hr.load(std::memory_order_acquire);
   }
 
   HRESULT openEndpoint(EndpointHandles& ep, HANDLE event) {
@@ -1227,7 +1736,7 @@ struct WasapiPool {
 
         if (recovered) {
           recoveredAtLeastOnce = true;
-          recoveries.fetch_add(1, std::memory_order_relaxed);
+          recoveries.fetch_add(1, std::memory_order_release);
           hr = S_OK;
           continue;
         }
@@ -1287,6 +1796,7 @@ static void* openPool(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, 
                                             : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
       return nullptr;
     }
+    p->initSpatialMonitor();
     p->resamplerThread = std::thread([p] { p->resamplerRun(); });
     lastOpenError = S_OK;
     return pool.release();
@@ -1387,10 +1897,18 @@ extern "C" NSP_WASAPI_EXPORT UINT32 nsp_wasapi_state(void* context) {
                  : static_cast<UINT32>(PoolState::faulted);
 }
 
+extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_spatial_conflict(void* context, NspWasapiSpatialConflict* out) {
+  if (!context || !out || out->size < sizeof(NspWasapiSpatialConflict)) return -1;
+  static_cast<WasapiPool*>(context)->readSpatialConflictSnapshot(*out);
+  return 0;
+}
+
 extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UINT32 capacity) {
   if (!context || !out || !capacity) return;
   auto* p = static_cast<WasapiPool*>(context);
   const auto state = p->state.load(std::memory_order_acquire);
+  NspWasapiSpatialConflict spatial{};
+  p->readSpatialConflictSnapshot(spatial);
   char rate[16] = "null", buffer[16] = "null", lookahead[16] = "null";
   if (state == static_cast<UINT32>(PoolState::running)) {
     snprintf(rate, sizeof(rate), "%u", p->endpointSampleRate.load(std::memory_order_acquire));
@@ -1406,7 +1924,8 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       "\"receivedFrames\":%llu,\"writtenFrames\":%llu,\"writtenSeconds\":%.12f,\"releasedBlocks\":%llu,\"blocks\":%llu,"
       "\"continuityGaps\":%llu,\"resamplerLookaheadSourceFrames\":%s,"
       "\"silenceFrames\":%llu,\"overflow\":%llu,\"queueHighWater\":%llu,\"nativeCopiesBeforeWasapi\":1,"
-      "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"clockResets\":%llu,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
+      "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"clockResets\":%llu,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld,"
+      "\"spatialConflict\":{\"state\":\"%s\",\"conflict\":%s,\"winrtOk\":%s,\"win32Ok\":%s,\"maxDynamicObjects\":%u,\"generation\":%llu,\"winrtHr\":%ld,\"win32Hr\":%ld}}",
       p->exclusive ? "exclusive" : "shared",
       stateName(state),
       kSourceSampleRate,
@@ -1436,7 +1955,15 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UIN
       (unsigned long long)p->sincResampledFrames.load(std::memory_order_relaxed),
       p->phase.load(std::memory_order_relaxed),
       p->stallPhase.load(std::memory_order_relaxed),
-      (long)p->error.load(std::memory_order_acquire));
+      (long)p->error.load(std::memory_order_acquire),
+      spatialConflictStateName(spatial.state),
+      spatial.conflict ? "true" : "false",
+      spatial.winrt_ok ? "true" : "false",
+      spatial.win32_ok ? "true" : "false",
+      spatial.max_dynamic_objects,
+      (unsigned long long)spatial.generation,
+      (long)spatial.winrt_hr,
+      (long)spatial.win32_hr);
 }
 
 extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_close(void* context) {

@@ -45,6 +45,7 @@ constexpr HRESULT E_FAIL = static_cast<HRESULT>(0x80004005u);
 constexpr HRESULT E_OUTOFMEMORY = static_cast<HRESULT>(0x8007000Eu);
 constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057u);
 constexpr HRESULT E_POINTER = static_cast<HRESULT>(0x80004003u);
+constexpr HRESULT E_NOINTERFACE = static_cast<HRESULT>(0x80004002u);
 constexpr HRESULT RPC_E_CHANGED_MODE = static_cast<HRESULT>(0x80010106u);
 constexpr HRESULT AUDCLNT_E_UNSUPPORTED_FORMAT = static_cast<HRESULT>(0x88890008u);
 constexpr HRESULT AUDCLNT_E_BUFFER_SIZE_ERROR = static_cast<HRESULT>(0x88890016u);
@@ -110,6 +111,10 @@ struct IAudioEndpointVolume : IUnknown {
   virtual HRESULT GetMasterVolumeLevel(float* levelDb) = 0;
 };
 
+struct ISpatialAudioClient : IUnknown {
+  virtual HRESULT GetMaxDynamicObjectCount(UINT32* value) = 0;
+};
+
 struct IAudioClock : IUnknown {
   virtual HRESULT GetFrequency(UINT64* freq) = 0;
   virtual HRESULT GetPosition(UINT64* pos, UINT64* qpcPos) = 0;
@@ -151,6 +156,7 @@ enum MockIid : int {
   kIidRenderClient = 3,
   kIidAudioClock = 4,
   kIidEndpointVolume = 5,
+  kIidSpatialAudioClient = 6,
 };
 
 template <typename T>
@@ -161,6 +167,7 @@ template <> struct MockIidOf<IAudioClient> { static constexpr int value = kIidAu
 template <> struct MockIidOf<IAudioRenderClient> { static constexpr int value = kIidRenderClient; };
 template <> struct MockIidOf<IAudioClock> { static constexpr int value = kIidAudioClock; };
 template <> struct MockIidOf<IAudioEndpointVolume> { static constexpr int value = kIidEndpointVolume; };
+template <> struct MockIidOf<ISpatialAudioClient> { static constexpr int value = kIidSpatialAudioClient; };
 
 #ifdef __uuidof
 #undef __uuidof
@@ -246,6 +253,27 @@ struct MockConfig {
   std::vector<size_t> captureInt16SegmentStarts;
   std::vector<std::pair<size_t, size_t>> captureInt16Blocks;
 
+  // Spatial audio conflict mock state (WinRT + Win32 ISpatialAudioClient).
+  using SpatialChangedCallback = void (*)(void*);
+  std::mutex spatialMu;
+  std::wstring spatialActiveFormat;
+  HRESULT spatialWinrtHr = S_OK;
+  HRESULT spatialWinrtSubscribeHr = S_OK;
+  bool spatialWinrtCombaseAvailable = true;
+  HRESULT spatialClientActivateHr = S_OK;
+  HRESULT spatialMaxObjectsHr = S_OK;
+  UINT32 spatialMaxDynamicObjects = 0;
+  std::atomic<uint64_t> spatialWinrtProbeCalls{0};
+  std::atomic<uint64_t> spatialWin32ProbeCalls{0};
+  std::atomic<uint64_t> spatialProbeOnRtThreadCalls{0};
+  std::atomic<uint64_t> spatialSubscribeCount{0};
+  std::atomic<uint64_t> spatialUnsubscribeCount{0};
+  std::wstring lastSpatialWinrtDeviceId;
+  int64_t nextSpatialToken = 1;
+  int64_t activeSpatialToken = 0;
+  SpatialChangedCallback spatialChangedCallback = nullptr;
+  void* spatialChangedContext = nullptr;
+
   void reset() {
     sampleRate = 48000;
     reopenRate = 0;
@@ -296,6 +324,49 @@ struct MockConfig {
     capturedInt16.clear();
     captureInt16SegmentStarts.clear();
     captureInt16Blocks.clear();
+    std::lock_guard<std::mutex> spatialLock(spatialMu);
+    spatialActiveFormat.clear();
+    spatialWinrtHr = S_OK;
+    spatialWinrtSubscribeHr = S_OK;
+    spatialWinrtCombaseAvailable = true;
+    spatialClientActivateHr = S_OK;
+    spatialMaxObjectsHr = S_OK;
+    spatialMaxDynamicObjects = 0;
+    spatialWinrtProbeCalls.store(0);
+    spatialWin32ProbeCalls.store(0);
+    spatialProbeOnRtThreadCalls.store(0);
+    spatialSubscribeCount.store(0);
+    spatialUnsubscribeCount.store(0);
+    lastSpatialWinrtDeviceId.clear();
+    activeSpatialToken = 0;
+    spatialChangedCallback = nullptr;
+    spatialChangedContext = nullptr;
+  }
+
+  void setSpatialState(const std::wstring& activeFormat,
+                       UINT32 maxDynamicObjects,
+                       HRESULT winrtHr = S_OK,
+                       HRESULT win32ActivateHr = S_OK,
+                       HRESULT win32MaxObjectsHr = S_OK,
+                       bool combaseAvailable = true) {
+    std::lock_guard<std::mutex> lock(spatialMu);
+    spatialActiveFormat = activeFormat;
+    spatialMaxDynamicObjects = maxDynamicObjects;
+    spatialWinrtHr = winrtHr;
+    spatialClientActivateHr = win32ActivateHr;
+    spatialMaxObjectsHr = win32MaxObjectsHr;
+    spatialWinrtCombaseAvailable = combaseAvailable;
+  }
+
+  void triggerSpatialConfigurationChanged() {
+    SpatialChangedCallback cb = nullptr;
+    void* ctx = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(spatialMu);
+      cb = spatialChangedCallback;
+      ctx = spatialChangedContext;
+    }
+    if (cb) cb(ctx);
   }
 
   void grantSimPeriods(uint64_t count) {
@@ -566,6 +637,20 @@ struct MockAudioClient : IAudioClient {
   }
 };
 
+struct MockSpatialAudioClient : ISpatialAudioClient {
+  HRESULT GetMaxDynamicObjectCount(UINT32* value) override {
+    if (!value) return E_POINTER;
+    auto& cfg = config();
+    if (g_inActiveRenderPeriod) {
+      cfg.spatialProbeOnRtThreadCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    std::lock_guard<std::mutex> lock(cfg.spatialMu);
+    if (FAILED(cfg.spatialMaxObjectsHr)) return cfg.spatialMaxObjectsHr;
+    *value = cfg.spatialMaxDynamicObjects;
+    return S_OK;
+  }
+};
+
 struct MockDevice : IMMDevice {
   HRESULT Activate(int iid, DWORD, void*, void** ppv) override {
     if (!ppv) return E_POINTER;
@@ -581,9 +666,68 @@ struct MockDevice : IMMDevice {
       *ppv = new MockAudioClient();
       return S_OK;
     }
+    if (iid == kIidSpatialAudioClient) {
+      auto& cfg = config();
+      if (g_inActiveRenderPeriod) {
+        cfg.spatialProbeOnRtThreadCalls.fetch_add(1, std::memory_order_relaxed);
+      }
+      cfg.spatialWin32ProbeCalls.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lock(cfg.spatialMu);
+      if (FAILED(cfg.spatialClientActivateHr)) return cfg.spatialClientActivateHr;
+      *ppv = new MockSpatialAudioClient();
+      return S_OK;
+    }
     return E_FAIL;
   }
 };
+
+inline HRESULT mockQueryWinrtSpatialFormat(const std::wstring& deviceInterfaceId, std::wstring& outFormat) {
+  auto& cfg = config();
+  if (g_inActiveRenderPeriod) {
+    cfg.spatialProbeOnRtThreadCalls.fetch_add(1, std::memory_order_relaxed);
+  }
+  cfg.spatialWinrtProbeCalls.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(cfg.spatialMu);
+  cfg.lastSpatialWinrtDeviceId = deviceInterfaceId;
+  if (!cfg.spatialWinrtCombaseAvailable) return E_NOINTERFACE;
+  if (FAILED(cfg.spatialWinrtHr)) return cfg.spatialWinrtHr;
+  outFormat = cfg.spatialActiveFormat;
+  return S_OK;
+}
+
+inline HRESULT mockSubscribeSpatialChanged(const std::wstring& deviceInterfaceId,
+                                           MockConfig::SpatialChangedCallback cb,
+                                           void* ctx,
+                                           int64_t* outToken) {
+  auto& cfg = config();
+  if (g_inActiveRenderPeriod) {
+    cfg.spatialProbeOnRtThreadCalls.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::lock_guard<std::mutex> lock(cfg.spatialMu);
+  cfg.lastSpatialWinrtDeviceId = deviceInterfaceId;
+  if (!cfg.spatialWinrtCombaseAvailable) return E_NOINTERFACE;
+  if (FAILED(cfg.spatialWinrtHr)) return cfg.spatialWinrtHr;
+  if (FAILED(cfg.spatialWinrtSubscribeHr)) return cfg.spatialWinrtSubscribeHr;
+  const int64_t tok = cfg.nextSpatialToken++;
+  cfg.activeSpatialToken = tok;
+  cfg.spatialChangedCallback = cb;
+  cfg.spatialChangedContext = ctx;
+  cfg.spatialSubscribeCount.fetch_add(1, std::memory_order_relaxed);
+  if (outToken) *outToken = tok;
+  return S_OK;
+}
+
+inline void mockUnsubscribeSpatialChanged(int64_t token) {
+  if (token == 0) return;
+  auto& cfg = config();
+  std::lock_guard<std::mutex> lock(cfg.spatialMu);
+  if (cfg.activeSpatialToken == token) {
+    cfg.activeSpatialToken = 0;
+    cfg.spatialChangedCallback = nullptr;
+    cfg.spatialChangedContext = nullptr;
+    cfg.spatialUnsubscribeCount.fetch_add(1, std::memory_order_relaxed);
+  }
+}
 
 struct MockEnumerator : IMMDeviceEnumerator {
   HRESULT GetDevice(const wchar_t* id, IMMDevice** ppDevice) override {

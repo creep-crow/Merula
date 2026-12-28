@@ -1350,4 +1350,125 @@ for(const expected of [
   }
 }
 
-console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, and parallel init/loadReplay fetches');
+// 13. Windows Spatial Sound conflict banner visibility, state transitions, and mitigation actions.
+{
+  let signalPathPayload = {
+    outputBackend: 'wasapi',
+    adapter: 'Binaural',
+    rendererLayout: '7.1.4',
+    deviceLayout: '2.0',
+    binauralMetrics: {mode: 1, direct: 8, overflow: 0, beds: 2, fading: 0, age_us: 0, ild_db: 0.5, ic: 0.9},
+    binauralSettings: {decoder: 'bimagls', nearFieldDvf: true, profile: 'sadie-h7'},
+    spatialConflict: {
+      state: 'dolby_atmos_headphones',
+      conflict: true,
+      autoPassthroughEnabled: false,
+      autoPassthroughActive: false,
+      winrtOk: true,
+      win32Ok: true,
+      maxDynamicObjects: 112,
+      generation: 1,
+    },
+  };
+  const savedPayloads = [];
+  let currentConfig = {
+    renderer: 'binaural',
+    outputBackend: 'wasapi',
+    wasapi: {endpointId: 'fixture', mode: 'shared', periodFrames: 480},
+    binaural: {enabled: true, mode: 'hybrid', autoPassthroughOnSpatialConflict: false},
+  };
+  const session = await runAppSession({
+    search: '',
+    locale: 'en',
+    fetchHandler: async (url, method, init) => {
+      if (url.endsWith('/v1/capabilities')) {
+        return {ok: true, status: 200, json: async () => makeCaps('native-route')};
+      }
+      if (url.endsWith('/layout')) {
+        return {ok: true, status: 200, json: async () => ({...layout714Json, routeId: 'native-route', layoutRevision: 'ideal20-v1', layoutId: 'nsp-layout20', channels: layout714Json.channels.slice(0, 2)})};
+      }
+      if (url.endsWith('/v1/routes/native-route/signal-path')) {
+        return {ok: true, status: 200, json: async () => structuredClone(signalPathPayload)};
+      }
+      if (url === '/api/web/bootstrap') {
+        return {ok: true, status: 200, json: async () => ({token: 'test-csrf-token'})};
+      }
+      if (url === '/api/web/config/playback' && method === 'GET') {
+        return {ok: true, status: 200, json: async () => ({revision: 'rev-1', config: structuredClone(currentConfig)})};
+      }
+      if (url === '/api/web/config/playback' && method === 'PUT') {
+        const body = JSON.parse(init.body);
+        savedPayloads.push({headers: init.headers, body});
+        currentConfig = body.config;
+        return {ok: true, status: 200, json: async () => ({revision: 'rev-2', config: currentConfig})};
+      }
+      return {ok: false, status: 404, json: async () => ({})};
+    },
+  });
+  try {
+    await flushMicrotasks(20);
+    const banner = session.getEl('spatialConflictBanner');
+    assert.equal(banner.hidden, false, 'Active Dolby Atmos conflict shows #spatialConflictBanner');
+    assert.equal(banner.dataset.state, 'dolby_atmos_headphones');
+    assert.equal(banner.dataset.severity, 'conflict');
+    assert.match(session.getEl('spatialConflictDetail').textContent, /Dolby Atmos for Headphones/);
+
+    // Click "Enable auto-passthrough protection" and verify PUT payload + protected state.
+    session.getEl('spatialConflictAutoPassthrough').click();
+    await flushMicrotasks(20);
+    assert.equal(savedPayloads.length, 1);
+    assert.equal(savedPayloads[0].headers['X-NSP-Token'], 'test-csrf-token');
+    assert.equal(savedPayloads[0].body.config.binaural.autoPassthroughOnSpatialConflict, true);
+    assert.equal(banner.dataset.severity, 'protected');
+    assert.equal(session.getEl('spatialConflictAutoPassthrough').disabled, true);
+
+    // Click "Switch to WASAPI Exclusive" and verify PUT payload sets wasapi.mode='exclusive'.
+    session.getEl('spatialConflictExclusive').click();
+    await flushMicrotasks(20);
+    assert.equal(savedPayloads.length, 2);
+    assert.equal(savedPayloads[1].body.config.wasapi.mode, 'exclusive');
+    assert.match(session.getEl('spatialConflictFeedback').textContent, /WASAPI Exclusive/i);
+  } finally {
+    session.cleanup();
+  }
+
+  // Verify off / bypassed_exclusive stay hidden and unknown shows advisory.
+  for (const [state, conflict, expectedHidden, expectedSeverity] of [
+    ['off', false, true, undefined],
+    ['bypassed_exclusive', false, true, undefined],
+    ['unknown', false, false, 'advisory'],
+  ]) {
+    signalPathPayload = {
+      outputBackend: 'wasapi',
+      adapter: 'Binaural',
+      rendererLayout: '7.1.4',
+      deviceLayout: '2.0',
+      spatialConflict: {state, conflict, autoPassthroughEnabled: false, autoPassthroughActive: false},
+    };
+    const s = await runAppSession({
+      search: '',
+      locale: 'en',
+      fetchHandler: async (url) => {
+        if (url.endsWith('/v1/capabilities')) {
+          return {ok: true, status: 200, json: async () => makeCaps('native-route')};
+        }
+        if (url.endsWith('/layout')) {
+          return {ok: true, status: 200, json: async () => ({...layout714Json, routeId: 'native-route', layoutRevision: 'ideal20-v1', layoutId: 'nsp-layout20', channels: layout714Json.channels.slice(0, 2)})};
+        }
+        if (url.endsWith('/v1/routes/native-route/signal-path')) {
+          return {ok: true, status: 200, json: async () => structuredClone(signalPathPayload)};
+        }
+        return {ok: false, status: 404, json: async () => ({})};
+      },
+    });
+    try {
+      await flushMicrotasks(20);
+      assert.equal(s.getEl('spatialConflictBanner').hidden, expectedHidden, `Banner visibility for state=${state}`);
+      assert.equal(s.getEl('spatialConflictBanner').dataset.severity, expectedSeverity, `Banner severity for state=${state}`);
+    } finally {
+      s.cleanup();
+    }
+  }
+}
+
+console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, parallel init/loadReplay fetches, and Windows Spatial Sound conflict banner');

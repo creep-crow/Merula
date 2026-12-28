@@ -10,7 +10,12 @@
     min-width: 0;
     height: calc(100dvh - var(--topbar-h));
   }
-  .observatory main:has(.replay-bar:not([hidden])) { grid-template-rows: auto minmax(360px, 1fr) auto; }
+  .observatory main:has(.replay-bar:not([hidden]), .spatial-conflict-banner:not([hidden])) {
+    grid-template-rows: auto minmax(360px, 1fr) auto;
+  }
+  .observatory main:has(.replay-bar:not([hidden])):has(.spatial-conflict-banner:not([hidden])) {
+    grid-template-rows: auto auto minmax(360px, 1fr) auto;
+  }
   .workspace {
     display: grid;
     grid-template-columns: minmax(0, 1fr) var(--inspector-w);
@@ -616,6 +621,63 @@
   }
   @supports (top: anchor(--scene-tools bottom)) {
     #pausedBadge, #viewFeedback, #fallback { top: calc(anchor(--scene-tools bottom) + 6px); }
+  }
+  .spatial-conflict-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    margin: 8px 12px;
+    padding: 10px 14px;
+    border: 1px solid color-mix(in srgb, var(--ink-warning) 55%, var(--border-control));
+    border-left: 4px solid var(--ink-warning);
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--ink-warning) 12%, var(--surface-panel));
+    color: var(--ink-primary);
+  }
+  .spatial-conflict-banner[hidden] { display: none; }
+  .spatial-conflict-banner[data-severity="conflict"] {
+    border-color: color-mix(in srgb, var(--clip-text) 55%, var(--border-control));
+    border-left-color: var(--clip-text);
+    background: color-mix(in srgb, var(--clip-text) 12%, var(--surface-panel));
+  }
+  .spatial-conflict-banner[data-severity="protected"] {
+    border-color: color-mix(in srgb, var(--ink-live) 50%, var(--border-control));
+    border-left-color: var(--ink-live);
+    background: color-mix(in srgb, var(--ink-live) 10%, var(--surface-panel));
+  }
+  .spatial-conflict-copy {
+    display: grid;
+    gap: 4px;
+    min-width: 240px;
+    flex: 1 1 360px;
+  }
+  .spatial-conflict-copy strong {
+    font-size: var(--text-body);
+    font-weight: 600;
+    color: var(--ink-primary);
+  }
+  .spatial-conflict-copy p {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    color: var(--ink-secondary);
+  }
+  .spatial-conflict-copy small {
+    font-size: var(--text-xs, var(--text-sm));
+    color: var(--ink-accent);
+  }
+  .spatial-conflict-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .spatial-conflict-actions button {
+    min-height: max(32px, var(--ctl-h));
+    padding: 0 12px;
+    white-space: nowrap;
   }
 }
 @layer motion {
