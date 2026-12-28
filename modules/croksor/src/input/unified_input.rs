@@ -1,11 +1,10 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 //! Source-period spatial grouping and an independent PCM FIFO share one render clock.
 use std::{
     collections::VecDeque,
     sync::{
         OnceLock,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{Receiver, SyncSender, TryRecvError},
     },
     time::{Duration, Instant},
 };
@@ -15,6 +14,7 @@ use crate::{
     joint::Joint,
     packet::{Packet, PcmTrace, TraceEvent},
     render_wake::RenderWake,
+    ring_queue::{RingQueue, TryPopError},
 };
 
 pub(crate) const PCM: usize = 8;
@@ -212,7 +212,7 @@ impl PrimaryIngress {
     fn discard(
         &mut self,
         packet: Packet,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
         discarded: &mut u64,
     ) {
@@ -233,7 +233,7 @@ impl PrimaryIngress {
         &mut self,
         owner: usize,
         packet: Packet,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
         discarded: &mut u64,
     ) -> bool {
@@ -290,7 +290,7 @@ impl PrimaryIngress {
         owner: usize,
         now: Instant,
         finishing: bool,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
         discarded: &mut u64,
     ) -> Poll {
@@ -478,7 +478,7 @@ impl Ingress {
         }
     }
 
-    fn discard(&mut self, packet: Packet, recycle: &SyncSender<Vec<u8>>, trace: Option<PcmTrace>) {
+    fn discard(&mut self, packet: Packet, recycle: &RingQueue<Vec<u8>>, trace: Option<PcmTrace>) {
         if let Some(trace) = trace {
             trace.mark(
                 TraceEvent::IngressDrop,
@@ -502,7 +502,7 @@ impl Ingress {
         Ok(())
     }
 
-    fn apply_primary_request(&mut self, recycle: &SyncSender<Vec<u8>>, trace: Option<PcmTrace>) {
+    fn apply_primary_request(&mut self, recycle: &RingQueue<Vec<u8>>, trace: Option<PcmTrace>) {
         let Some(requested) = self.pending_primary_lane else {
             return;
         };
@@ -641,7 +641,7 @@ impl Ingress {
     fn replace_lane_source(
         &mut self,
         lane: usize,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
     ) {
         if let Some(owner) = self.primary_lane {
@@ -691,7 +691,7 @@ impl Ingress {
     fn enqueue(
         &mut self,
         mut packet: Packet,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
     ) {
         let lane = packet.lane;
@@ -839,7 +839,7 @@ impl Ingress {
         frame.packets[lane] = Some(packet);
     }
 
-    fn seal_front(&mut self, now: Instant, recycle: &SyncSender<Vec<u8>>, trace: Option<PcmTrace>) {
+    fn seal_front(&mut self, now: Instant, recycle: &RingQueue<Vec<u8>>, trace: Option<PcmTrace>) {
         let Some(frame) = self.spatial.front_mut() else {
             return;
         };
@@ -896,7 +896,7 @@ impl Ingress {
     fn reset_pcm_cadence(
         &mut self,
         first: Instant,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
     ) {
         // Advance by whole missed slots, then bring the gate forward by
@@ -939,7 +939,7 @@ impl Ingress {
     fn poll_at(
         &mut self,
         now: Instant,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
         trace: Option<PcmTrace>,
     ) -> Poll {
         self.apply_primary_request(recycle, trace);
@@ -1135,8 +1135,8 @@ impl Ingress {
     #[cfg(test)]
     pub(crate) fn next(
         &mut self,
-        input: &Receiver<Packet>,
-        recycle: &SyncSender<Vec<u8>>,
+        input: &RingQueue<Packet>,
+        recycle: &RingQueue<Vec<u8>>,
         wake: &RenderWake,
         trace: &OnceLock<PcmTrace>,
     ) -> Result<Option<[Option<Packet>; LANES]>, u32> {
@@ -1148,8 +1148,8 @@ impl Ingress {
     /// iteration after an otherwise indefinite input wait is interrupted.
     pub(crate) fn next_with_primary_control(
         &mut self,
-        input: &Receiver<Packet>,
-        recycle: &SyncSender<Vec<u8>>,
+        input: &RingQueue<Packet>,
+        recycle: &RingQueue<Vec<u8>>,
         wake: &RenderWake,
         trace: &OnceLock<PcmTrace>,
         primary_request: &AtomicUsize,
@@ -1159,8 +1159,8 @@ impl Ingress {
 
     fn next_inner(
         &mut self,
-        input: &Receiver<Packet>,
-        recycle: &SyncSender<Vec<u8>>,
+        input: &RingQueue<Packet>,
+        recycle: &RingQueue<Vec<u8>>,
         wake: &RenderWake,
         trace: &OnceLock<PcmTrace>,
         primary_request: Option<&AtomicUsize>,
@@ -1184,10 +1184,10 @@ impl Ingress {
                 && !(self.primary_lane.is_some()
                     && (self.primary.main.len() == QUEUE_LIMIT || self.primary.failure.is_some()))
             {
-                match input.try_recv() {
+                match input.try_pop() {
                     Ok(packet) => self.enqueue(packet, recycle, trace.get().copied()),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
+                    Err(TryPopError::Empty) => break,
+                    Err(TryPopError::Closed) => {
                         self.disconnected = true;
                         break;
                     }
@@ -1268,8 +1268,7 @@ impl PcmUpmix {
 }
 
 #[cfg(test)]
-#[path = "../../../binaural-renderer/tests/support/allocations.rs"]
-mod allocations;
+use crate::rt_alloc as allocations;
 
 #[cfg(test)]
 mod tests {
@@ -1295,7 +1294,7 @@ mod tests {
     fn batch(
         ingress: &mut Ingress,
         at: Instant,
-        recycle: &SyncSender<Vec<u8>>,
+        recycle: &RingQueue<Vec<u8>>,
     ) -> [Option<Packet>; LANES] {
         match ingress.poll_at(at, recycle, None) {
             Poll::Batch(batch) => batch,
@@ -1312,7 +1311,7 @@ mod tests {
     #[test]
     fn t9_full_elections_preserve_packets_without_heap_activity() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(PCM * QUEUE_LIMIT + PCM_LANES * PCM_QUEUE_LIMIT);
+        let recycle = RingQueue::new(PCM * QUEUE_LIMIT + PCM_LANES * PCM_QUEUE_LIMIT);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         // Fill every spatial window and every PCM FIFO. Real packet buffers
         // must transfer ownership without cloning or premature destruction.
@@ -1372,7 +1371,7 @@ mod tests {
     #[test]
     fn t9_repeated_primary_changes_reuse_all_lane_storage() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(LANES);
+        let recycle = RingQueue::new(LANES);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         let mut lanes: [Option<Packet>; LANES] = std::array::from_fn(|lane| {
             let mut p = packet(lane, 0, start, 0);
@@ -1431,7 +1430,7 @@ mod tests {
     #[test]
     fn source_lease_purges_sealed_and_pending_audio_preserving_other_lanes() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
         ingress.enqueue(leased_packet(1, 1, 20, start, 100_000_000), &recycle, None);
@@ -1460,28 +1459,33 @@ mod tests {
     #[test]
     fn primary_lane_buffered_discontinuity_burst_preserves_accepted_audio_through_next() {
         let start = Instant::now();
-        let (tx, rx) = sync_channel(16);
-        let (recycle, _pool) = sync_channel(64);
+        let rx = RingQueue::new(16);
+        let recycle = RingQueue::new(64);
         let wake = RenderWake::new().unwrap();
         let trace = OnceLock::new();
         let mut ingress = primary_ingress(0);
 
         // Queue (seq, lease) = (0,1), (1,1), one -2 backpressure drop, then (2,1,disc), (3,1)
         // on primary lane 0 before polling Ingress::next.
-        tx.send(leased_packet(0, 1, 0, start, 100_000_000)).unwrap();
-        tx.send(leased_packet(0, 1, 1, start + PERIOD, 110_000_000))
+        rx.try_push(leased_packet(0, 1, 0, start, 100_000_000))
+            .ok()
             .unwrap();
-        tx.send(discontinuous_leased_packet(
+        rx.try_push(leased_packet(0, 1, 1, start + PERIOD, 110_000_000))
+            .ok()
+            .unwrap();
+        rx.try_push(discontinuous_leased_packet(
             0,
             1,
             2,
             start + PERIOD * 3,
             130_000_000,
         ))
+        .ok()
         .unwrap();
-        tx.send(leased_packet(0, 1, 3, start + PERIOD * 4, 140_000_000))
+        rx.try_push(leased_packet(0, 1, 3, start + PERIOD * 4, 140_000_000))
+            .ok()
             .unwrap();
-        drop(tx);
+        rx.close();
 
         let mut delivered = Vec::new();
         while let Some(batch) = ingress.next(&rx, &recycle, &wake, &trace).unwrap() {
@@ -1501,7 +1505,7 @@ mod tests {
     #[test]
     fn primary_discontinuity_reanchors_two_lane_playback_after_backpressure() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(128);
+        let recycle = RingQueue::new(128);
         let mut ingress = primary_ingress(0);
 
         let mut primary_seq = 0u64;
@@ -1561,7 +1565,7 @@ mod tests {
     #[test]
     fn primary_discontinuity_reanchors_on_dequeue_for_buffered_burst_and_upstream_gaps() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(128);
+        let recycle = RingQueue::new(128);
         let mut ingress = primary_ingress(0);
 
         // Buffer a burst across an upstream gap (t=2..=7 missing on primary) before polling:
@@ -1631,7 +1635,7 @@ mod tests {
     #[test]
     fn spatial_buffered_discontinuity_burst_preserves_earlier_frames() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
 
         ingress.enqueue(leased_packet(0, 1, 0, start, 100_000_000), &recycle, None);
@@ -1670,7 +1674,7 @@ mod tests {
     #[test]
     fn replacing_primary_rebases_sequence_and_keeps_matching_auxiliary_packets() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
         let next = start + PERIOD;
@@ -1686,7 +1690,7 @@ mod tests {
     #[test]
     fn primary_mode_never_emits_auxiliary_only_blocks_even_during_a_pause() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(3);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         ingress.enqueue(packet(PCM, 0, start, 100_000_000), &recycle, None);
@@ -1723,7 +1727,7 @@ mod tests {
     #[test]
     fn primary_sequence_emits_immediately_even_when_capture_timestamps_share_a_bucket() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         for seq in 0..3 {
             let at = start + Duration::from_micros(seq * 50);
@@ -1738,7 +1742,7 @@ mod tests {
     #[test]
     fn primary_late_wake_does_not_extend_the_200us_same_period_budget() {
         let start = Instant::now() + PERIOD;
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         for lane in [1, PCM] {
             ingress.enqueue(
@@ -1782,7 +1786,7 @@ mod tests {
     #[test]
     fn primary_auxiliary_lanes_choose_independently_and_consume_each_block_once() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -1812,7 +1816,7 @@ mod tests {
     #[test]
     fn primary_chooses_an_unplayed_previous_block_before_the_current_block() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -1844,7 +1848,7 @@ mod tests {
     #[test]
     fn primary_drops_auxiliary_blocks_older_than_one_period() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         for seq in 0..2 {
             ingress.enqueue(
@@ -1876,7 +1880,7 @@ mod tests {
     #[test]
     fn primary_pcm_without_capture_time_uses_arrival_fallback_and_can_be_previous() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -1899,7 +1903,7 @@ mod tests {
     #[test]
     fn primary_sequence_gap_is_explicit_failure_not_silent_audio_loss() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -1916,7 +1920,8 @@ mod tests {
     fn primary_discontinuity_rejects_duplicate_and_backward_sequences() {
         let start = Instant::now();
         for bad_seq in [10u64, 9u64] {
-            let (recycle, pool) = sync_channel(64);
+            let recycle = RingQueue::new(64);
+            let pool = &recycle;
             let mut ingress = primary_ingress(0);
             ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
             let mut bad = discontinuous_leased_packet(0, 1, bad_seq, start + PERIOD, 110_000_000);
@@ -1928,14 +1933,14 @@ mod tests {
             ));
             assert_eq!(ingress.primary_dropped[0], 1);
             assert_eq!(ingress.discarded, 1);
-            assert!(pool.try_recv().is_ok());
+            assert!(pool.try_pop().is_ok());
         }
     }
 
     #[test]
     fn primary_handoff_from_legacy_contiguous_delivers_without_drops() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 10, start, 100_000_000), &recycle, None);
         ingress.enqueue(packet(0, 11, start + PERIOD, 110_000_000), &recycle, None);
@@ -1958,7 +1963,7 @@ mod tests {
     #[test]
     fn primary_handoff_from_legacy_reanchors_unflagged_queued_gap() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 10, start, 100_000_000), &recycle, None);
         ingress.enqueue(packet(1, 10, start, 100_000_000), &recycle, None);
@@ -2002,7 +2007,8 @@ mod tests {
     #[test]
     fn primary_handoff_from_legacy_after_qpc_slot_collision_reanchors_flagged_gap() {
         let start = Instant::now();
-        let (recycle, pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
+        let pool = &recycle;
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(leased_packet(0, 1, 10, start, 100_000_000), &recycle, None);
         // 4 ms QPC delta rounds into slot 0 and is discarded as a legacy duplicate.
@@ -2010,7 +2016,7 @@ mod tests {
         colliding.data = vec![9, 9];
         ingress.enqueue(colliding, &recycle, None);
         assert_eq!(ingress.spatial_duplicates, 1);
-        assert!(pool.try_recv().is_ok());
+        assert!(pool.try_pop().is_ok());
 
         ingress.enqueue(
             discontinuous_leased_packet(0, 1, 12, start + PERIOD * 2, 120_000_000),
@@ -2036,7 +2042,7 @@ mod tests {
     #[test]
     fn primary_handoff_between_primary_lanes_reanchors_auxiliary_gap() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
 
         // Establish active playback on primary lane 0 at slot 0.
@@ -2110,14 +2116,17 @@ mod tests {
     #[test]
     fn primary_burst_draining_preserves_all_primary_blocks_with_a_bounded_queue() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
-        let (sender, input) = sync_channel(16);
+        let recycle = RingQueue::new(64);
+        let input = RingQueue::new(16);
         let wake = RenderWake::new().unwrap();
         let mut ingress = primary_ingress(0);
         for seq in 0..10 {
-            sender.send(packet(0, seq, start, 100_000_000)).unwrap();
+            input
+                .try_push(packet(0, seq, start, 100_000_000))
+                .ok()
+                .unwrap();
         }
-        drop(sender);
+        input.close();
         for seq in 0..10 {
             let packets = ingress
                 .next(&input, &recycle, &wake, &OnceLock::new())
@@ -2139,7 +2148,7 @@ mod tests {
     #[test]
     fn primary_control_waits_for_a_fresh_successor_and_preserves_unconsumed_inputs() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -2194,7 +2203,7 @@ mod tests {
     #[test]
     fn primary_control_reselecting_current_lane_does_not_reset_its_sequence() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 40, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -2215,7 +2224,7 @@ mod tests {
     #[test]
     fn primary_control_can_enable_from_legacy_without_waiting_or_replaying() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(PCM, 0, start, 100_000_000), &recycle, None);
         ingress.enqueue(packet(3, 20, start, 100_000_000), &recycle, None);
@@ -2233,7 +2242,7 @@ mod tests {
     #[test]
     fn primary_disable_preserves_queued_pcm_ticket_and_does_not_replay_primary() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start, &recycle);
@@ -2252,7 +2261,7 @@ mod tests {
     #[test]
     fn primary_control_rejects_invalid_lanes_and_latest_request_replaces_pending() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         assert_eq!(ingress.set_primary_lane(Some(PCM)), Err(87));
         assert!(ingress.pending_primary_lane.is_none());
@@ -2268,8 +2277,9 @@ mod tests {
     #[test]
     fn primary_control_mailbox_is_observed_after_a_control_wake_without_new_input() {
         use std::{sync::Arc, thread};
-        let (recycle, _pool) = sync_channel(64);
-        let (sender, input) = sync_channel(4);
+        let recycle = RingQueue::new(64);
+        let input = Arc::new(RingQueue::new(4));
+        let worker_input = Arc::clone(&input);
         let (started, ready) = sync_channel(1);
         let (finished, result) = sync_channel(1);
         let wake = Arc::new(RenderWake::new().unwrap());
@@ -2285,7 +2295,7 @@ mod tests {
         let worker = thread::spawn(move || {
             started.send(()).unwrap();
             let batch = ingress.next_with_primary_control(
-                &input,
+                &worker_input,
                 &recycle,
                 &worker_wake,
                 &OnceLock::new(),
@@ -2299,7 +2309,7 @@ mod tests {
         let answer = result.recv_timeout(Duration::from_secs(2));
         // Also release the worker on failure, so a failed wake regression cannot
         // strand the test process waiting on an open input channel.
-        drop(sender);
+        input.close();
         wake.notify();
         worker.join().unwrap();
         let (packets, lane) =
@@ -2333,7 +2343,7 @@ mod tests {
     #[test]
     fn pcm_does_not_establish_the_spatial_epoch() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
         assert!(ingress.spatial_clock.is_none());
@@ -2349,7 +2359,8 @@ mod tests {
     #[test]
     fn spatial_takeover_rephases_once_and_recycles_only_the_old_pcm_cohort() {
         let start = Instant::now();
-        let (recycle, pool) = sync_channel(256);
+        let recycle = RingQueue::new(256);
+        let pool = &recycle;
         let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
         let frame = |seq, at| {
             let mut packet = stereo_pcm_packet(seq, at, 0, 42);
@@ -2403,7 +2414,7 @@ mod tests {
     #[test]
     fn spatial_cadence_allows_one_pcm_fill_then_waits_and_skips_missed_ticks() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start + Duration::from_micros(200), &recycle);
@@ -2449,7 +2460,7 @@ mod tests {
     #[test]
     fn spatial_cadence_survives_one_gap_and_resets_only_on_genuine_pcm_ownership() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(leased_packet(0, 7, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start + Duration::from_micros(200), &recycle);
@@ -2518,7 +2529,7 @@ mod tests {
     #[test]
     fn takeover_after_idle_with_a_queued_pcm_backlog_skips_without_rebasing_the_session() {
         let start = Instant::now() + PERIOD;
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         for seq in 0..4 {
             ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
@@ -2544,7 +2555,7 @@ mod tests {
     #[test]
     fn takeover_cannot_consume_an_already_rendered_period_twice() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
         batch(&mut ingress, start + START_JOIN, &recycle);
@@ -2562,7 +2573,7 @@ mod tests {
     #[test]
     fn unsealed_frame_and_primary_handoff_never_purge_pending_pcm() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
         ingress.enqueue(packet(PCM, 1, start, 0), &recycle, None);
@@ -2592,7 +2603,8 @@ mod tests {
     #[test]
     fn preempted_pcm_submit_cannot_reinsert_old_audio_after_a_takeover() {
         let start = Instant::now();
-        let (recycle, pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
+        let pool = &recycle;
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(leased_packet(PCM, 3, 0, start, 0), &recycle, None);
         batch(&mut ingress, start + START_JOIN, &recycle);
@@ -2612,7 +2624,7 @@ mod tests {
     #[test]
     fn disconnect_drains_fresh_pcm_without_waiting_for_the_spatial_timeout() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         for seq in 0..2 {
             ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
@@ -2639,7 +2651,7 @@ mod tests {
     #[test]
     fn early_spatial_does_not_rephase_or_discard_queued_pcm() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, true);
         ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
         ingress.enqueue(packet(PCM, 1, start, 0), &recycle, None);
@@ -2656,7 +2668,7 @@ mod tests {
     #[test]
     fn a_missing_lane_extends_at_200_and_seals_as_soon_as_it_arrives() {
         let start = Instant::now() + PERIOD;
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.last_spatial_arrival[0] = Some(start - PERIOD);
         ingress.last_spatial_arrival[1] = Some(start - PERIOD);
@@ -2682,7 +2694,7 @@ mod tests {
     #[test]
     fn a_late_wake_uses_arrival_times_at_each_checkpoint() {
         let start = Instant::now() + PERIOD;
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.last_spatial_arrival[1] = Some(start - PERIOD);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
@@ -2701,7 +2713,7 @@ mod tests {
     #[test]
     fn input_after_500_microseconds_cannot_join_or_become_the_next_frame() {
         let start = Instant::now() + PERIOD;
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.last_spatial_arrival[1] = Some(start - PERIOD);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
@@ -2724,7 +2736,7 @@ mod tests {
     #[test]
     fn an_unknown_lane_after_the_first_complete_checkpoint_is_late() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         ingress.enqueue(
@@ -2741,7 +2753,7 @@ mod tests {
     #[test]
     fn spatial_sealing_cannot_bypass_the_shared_render_gate() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start + Duration::from_micros(200), &recycle);
@@ -2760,7 +2772,7 @@ mod tests {
     #[test]
     fn pcm_survives_a_spatial_close_and_keeps_its_own_due_time() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start + Duration::from_micros(200), &recycle);
@@ -2784,7 +2796,7 @@ mod tests {
     #[test]
     fn an_unfinished_pcm_upmix_cannot_extend_the_spatial_window() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         let mut pcm = packet(PCM, 42, start, 0);
         pcm.upmix_eligible = true;
@@ -2810,7 +2822,7 @@ mod tests {
     #[test]
     fn capacity_and_duplicate_drops_never_retag_old_spatial_packets() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         let capacity = ingress.spatial.capacity();
         for slot in 0..10 {
@@ -2847,7 +2859,7 @@ mod tests {
     #[test]
     fn disconnect_preserves_spatial_periods_instead_of_zipping_lane_heads() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         ingress.enqueue(packet(1, 1, start + PERIOD, 110_000_000), &recycle, None);
@@ -2865,7 +2877,7 @@ mod tests {
     #[test]
     fn untimed_spatial_fallback_is_counted_and_pcm_does_not_count() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
         ingress.enqueue(packet(0, 0, start, 0), &recycle, None);
@@ -2877,7 +2889,7 @@ mod tests {
     #[test]
     fn early_spatial_experiment_bypasses_only_the_gate_not_source_periods() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, true);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start + Duration::from_micros(200), &recycle);
@@ -2903,7 +2915,7 @@ mod tests {
     #[test]
     fn early_spatial_experiment_still_waits_for_an_unsealed_frame() {
         let start = Instant::now() + PERIOD;
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, true);
         ingress.last_spatial_arrival[0] = Some(start - PERIOD);
         ingress.last_spatial_arrival[1] = Some(start - PERIOD);
@@ -2926,7 +2938,7 @@ mod tests {
     #[test]
     fn early_spatial_experiment_preserves_pcm_only_pacing() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, true);
         ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
         ingress.enqueue(
@@ -2961,7 +2973,7 @@ mod tests {
     #[test]
     fn early_spatial_blocks_are_accounted_before_pcm_only_output_resumes() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, true);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         batch(&mut ingress, start + Duration::from_micros(200), &recycle);
@@ -2988,7 +3000,7 @@ mod tests {
     fn burst_pcm_keeps_order_and_renders_at_one_block_per_period() {
         let start = Instant::now();
         let mut ingress = Ingress::with_early_spatial_render(None, false);
-        let (recycle, _rx) = sync_channel(PCM_QUEUE_LIMIT);
+        let recycle = RingQueue::new(PCM_QUEUE_LIMIT);
         let burst = 11_u32;
         for group in 0..3 {
             let arrival = start + PERIOD * (group * burst);
@@ -3045,7 +3057,7 @@ mod tests {
     #[test]
     fn primary_handoff_preserves_12_packet_untimed_pcm_burst() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         for seq in 0..12 {
             ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
@@ -3079,7 +3091,7 @@ mod tests {
     #[test]
     fn primary_steady_state_preserves_12_packet_untimed_pcm_burst() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
         for seq in 0..12 {
@@ -3110,7 +3122,7 @@ mod tests {
     #[test]
     fn primary_preserves_pre_primary_untimed_pcm_burst_when_clock_starts_later() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = primary_ingress(0);
         for seq in 0..12 {
             ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
@@ -3139,7 +3151,7 @@ mod tests {
     #[test]
     fn primary_pcm_overflow_resets_upmix_before_submitting_incoming_packet() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
         ingress.primary_lane = Some(0);
 
@@ -3329,7 +3341,7 @@ mod tests {
     #[test]
     fn source_lease_replacement_with_discontinuity_resets_pcm_upmix_only_once() {
         let start = Instant::now();
-        let (recycle, _pool) = sync_channel(64);
+        let recycle = RingQueue::new(64);
         let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
         let stereo = [(2, 0.25), (4, -0.25)];
 

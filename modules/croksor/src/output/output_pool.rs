@@ -1,12 +1,20 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 //! Preallocated PCM blocks: native ownership transfer or device ABI leases.
+use crate::ring_queue::{RingQueue, TryPopError, TryPushError};
 use std::{
+    cell::UnsafeCell,
     ffi::c_void,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender},
-    time::Duration,
+    fmt,
+    ops::{Deref, DerefMut},
+    ptr::null_mut,
+    sync::{
+        Arc,
+        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
-pub static RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static RECYCLE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RELEASED: AtomicU64 = AtomicU64::new(0);
+pub static RECYCLE_FAILED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "aoip-output")]
 #[path = "output_pool/aoip.rs"]
@@ -33,23 +41,296 @@ pub mod output_route;
 pub struct Block {
     pub channels: usize,
     pub data: Vec<f32>,
-    pub recycle: SyncSender<Box<Block>>,
+}
+
+struct SlabSlot {
+    block: UnsafeCell<Block>,
+    slab_ptr: AtomicPtr<Slab>,
+    index: usize,
+}
+
+// SAFETY: A slot's `block` is only accessed through its exclusive `BlockLease`
+// or (read-only PCM pointer) while leased to a device consumer before `release`.
+// `slab_ptr` and `index` are initialized once at slab creation and never mutated.
+unsafe impl Sync for SlabSlot {}
+
+struct Slab {
+    slots: Box<[SlabSlot]>,
+    free: RingQueue<usize>,
+    tail_waiters: AtomicUsize,
+    wake: Option<crate::render_wake::RenderWake>,
+    #[cfg(test)]
+    recycled: AtomicU64,
+    #[cfg(test)]
+    next_unissued: AtomicUsize,
+}
+
+impl Slab {
+    fn from_blocks(blocks: Vec<Block>, prefill_free: bool) -> Arc<Self> {
+        let count = blocks.len();
+        let slots = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(index, block)| SlabSlot {
+                block: UnsafeCell::new(block),
+                slab_ptr: AtomicPtr::new(null_mut()),
+                index,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let free = RingQueue::new(count.max(1));
+        if prefill_free {
+            for index in 0..count {
+                let _ = free.try_push(index);
+            }
+        }
+        let slab = Arc::new(Self {
+            slots,
+            free,
+            tail_waiters: AtomicUsize::new(0),
+            wake: crate::render_wake::RenderWake::new().ok(),
+            #[cfg(test)]
+            recycled: AtomicU64::new(0),
+            #[cfg(test)]
+            next_unissued: AtomicUsize::new(if prefill_free { count } else { 0 }),
+        });
+        let raw = Arc::as_ptr(&slab) as *mut Self;
+        for slot in slab.slots.iter() {
+            slot.slab_ptr.store(raw, Ordering::Release);
+        }
+        slab
+    }
+
+    #[inline]
+    fn recycle_index(&self, index: usize) {
+        match self.free.try_push(index) {
+            Ok(()) => {
+                #[cfg(test)]
+                self.recycled.fetch_add(1, Ordering::Relaxed);
+                if self.tail_waiters.load(Ordering::SeqCst) != 0
+                    && let Some(wake) = &self.wake
+                {
+                    wake.notify();
+                }
+            }
+            Err(TryPushError::Full(_)) => {
+                RECYCLE_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TryPushError::Closed(_)) => {
+                // Pool closed during teardown; slot remains in slab until final Arc drop.
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BlockPool {
+    slab: Arc<Slab>,
+}
+
+impl BlockPool {
+    pub fn new(slot_count: usize, channels: usize, samples_per_block: usize) -> Self {
+        let blocks = (0..slot_count)
+            .map(|_| Block {
+                channels,
+                data: vec![0f32; samples_per_block],
+            })
+            .collect();
+        Self {
+            slab: Slab::from_blocks(blocks, true),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_unissued(slot_count: usize) -> Self {
+        let blocks = (0..slot_count)
+            .map(|_| Block {
+                channels: 0,
+                data: Vec::new(),
+            })
+            .collect();
+        Self {
+            slab: Slab::from_blocks(blocks, false),
+        }
+    }
+
+    #[inline]
+    pub fn try_acquire(&self) -> Option<BlockLease> {
+        let index = self.slab.free.try_pop().ok()?;
+        Some(BlockLease {
+            slab: Arc::clone(&self.slab),
+            index,
+            active: true,
+        })
+    }
+
+    pub fn close(&self) {
+        self.slab.free.close();
+        if let Some(wake) = &self.slab.wake {
+            wake.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn available(&self) -> usize {
+        self.slab.free.len()
+    }
+
+    #[cfg(test)]
+    pub fn recycled(&self) -> u64 {
+        self.slab.recycled.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn lease_new(&self, channels: usize, data: Vec<f32>) -> BlockLease {
+        let index = self.slab.next_unissued.fetch_add(1, Ordering::Relaxed);
+        if index < self.slab.slots.len() {
+            // SAFETY: `index` was uniquely claimed from the unissued range.
+            unsafe {
+                *self.slab.slots[index].block.get() = Block { channels, data };
+            }
+            return BlockLease {
+                slab: Arc::clone(&self.slab),
+                index,
+                active: true,
+            };
+        }
+        let mut lease = self.try_acquire().expect("test BlockPool exhausted");
+        lease.channels = channels;
+        lease.data = data;
+        lease
+    }
+
+    #[cfg(test)]
+    pub fn take_recycled(&self) -> Option<BlockLease> {
+        let index = self.slab.free.try_pop().ok()?;
+        Some(BlockLease {
+            slab: Arc::clone(&self.slab),
+            index,
+            active: false,
+        })
+    }
+}
+
+pub struct BlockLease {
+    slab: Arc<Slab>,
+    index: usize,
+    active: bool,
+}
+
+impl BlockLease {
+    #[inline]
+    pub fn recycle(mut self) {
+        if self.active {
+            self.active = false;
+            self.slab.recycle_index(self.index);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn retire(mut self) {
+        self.active = false;
+    }
+
+    #[inline]
+    fn into_raw_token(mut self) -> (*const Slab, usize, *mut c_void) {
+        self.active = false;
+        let index = self.index;
+        let token = (&raw const self.slab.slots[index]) as *mut c_void;
+        let slab_ptr = Arc::into_raw(Arc::clone(&self.slab));
+        (slab_ptr, index, token)
+    }
+
+    #[inline]
+    unsafe fn from_raw_parts(slab_ptr: *const Slab, index: usize) -> Self {
+        Self {
+            slab: unsafe { Arc::from_raw(slab_ptr) },
+            index,
+            active: true,
+        }
+    }
+}
+
+impl Deref for BlockLease {
+    type Target = Block;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: While `BlockLease` is live, it has exclusive access to `slots[index].block`.
+        unsafe { &*self.slab.slots[self.index].block.get() }
+    }
+}
+
+impl DerefMut for BlockLease {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: While `BlockLease` is live, it has exclusive access to `slots[index].block`.
+        unsafe { &mut *self.slab.slots[self.index].block.get() }
+    }
+}
+
+impl Drop for BlockLease {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.slab.recycle_index(self.index);
+        }
+    }
+}
+
+struct TailWaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> TailWaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for TailWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 // Both renderer and output DSP drains need a spare block. A stalled device
-// can still own every lease (and hence every sender) even after input stops.
+// can still own every lease even after input stops.
 pub(crate) const TAIL_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) fn receive_tail_block(
-    pool: &Receiver<Box<Block>>,
+    pool: &BlockPool,
     timeout: Duration,
-) -> Result<Box<Block>, String> {
-    pool.recv_timeout(timeout).map_err(|e| match e {
-        RecvTimeoutError::Timeout => format!(
-            "Output pool stalled for {}ms during tail drain",
-            timeout.as_millis()
-        ),
-        RecvTimeoutError::Disconnected => "Output pool closed during tail drain".to_string(),
-    })
+) -> Result<BlockLease, String> {
+    let deadline = Instant::now() + timeout;
+    let _waiter = TailWaiterGuard::enter(&pool.slab.tail_waiters);
+    loop {
+        match pool.slab.free.try_pop() {
+            Ok(index) => {
+                return Ok(BlockLease {
+                    slab: Arc::clone(&pool.slab),
+                    index,
+                    active: true,
+                });
+            }
+            Err(TryPopError::Closed) => {
+                return Err("Output pool closed during tail drain".to_string());
+            }
+            Err(TryPopError::Empty) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "Output pool stalled for {}ms during tail drain",
+                        timeout.as_millis()
+                    ));
+                }
+                if let Some(wake) = &pool.slab.wake {
+                    let _ = wake.wait_until(Some(deadline));
+                } else {
+                    std::thread::sleep(Duration::from_millis(1).min(deadline - now));
+                }
+            }
+        }
+    }
 }
 
 /// Only after the last live render. A long room tail can be produced much
@@ -57,18 +338,42 @@ pub(crate) fn receive_tail_block(
 /// blocks here bounds the sum of queued, borrowed and in-flight blocks,
 /// including live leases still held by the device. Renderer frames keep their
 /// ordinary publish flag so only the post-processor drain counts as DSP tail.
-pub(crate) fn limit_binaural_tail(
-    pool: &Receiver<Box<Block>>,
-    queue_capacity: usize,
-) -> Result<(), String> {
+pub(crate) fn limit_binaural_tail(pool: &BlockPool, queue_capacity: usize) -> Result<(), String> {
     // Stream.slots in modules/zig-scheduler/output_stream.zig.
     const DEVICE_SLOTS: usize = 32;
     // Pipeline preallocates queue_capacity + 1 blocks, including the writer's.
     // Smaller pools retain their spare block for double-buffered consumers.
     for _ in DEVICE_SLOTS..=queue_capacity {
-        drop(receive_tail_block(pool, TAIL_STALL_TIMEOUT)?);
+        receive_tail_block(pool, TAIL_STALL_TIMEOUT)?.retire();
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolError {
+    ChannelMismatch,
+    MissingProcessor,
+    NativeProcessFailed,
+    NativeDrainFailed,
+    DspRejected(i32),
+    PublishRejected(i32),
+    #[cfg(feature = "aoip-output")]
+    AoipPublishFailed,
+}
+
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ChannelMismatch => f.write_str("Pool DSP channel mismatch"),
+            Self::MissingProcessor => f.write_str("Missing pool processor"),
+            Self::NativeProcessFailed => f.write_str("Pool native DSP processing failed"),
+            Self::NativeDrainFailed => f.write_str("Pool native DSP drain failed"),
+            Self::DspRejected(code) => write!(f, "Pool DSP rejected PCM: {code}"),
+            Self::PublishRejected(code) => write!(f, "Pool publication rejected PCM: {code}"),
+            #[cfg(feature = "aoip-output")]
+            Self::AoipPublishFailed => f.write_str("AoIP pool publication failed"),
+        }
+    }
 }
 
 pub type Process = unsafe extern "C" fn(*mut c_void, u32, *mut f32, u32, u32, *mut u32) -> i32;
@@ -94,69 +399,93 @@ pub struct Sink {
 }
 
 unsafe extern "C" fn release(token: *mut c_void) {
-    RELEASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let _rt_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Release);
+    RELEASED.fetch_add(1, Ordering::Relaxed);
     // Called exactly once after successful publication, never for rejected blocks.
-    let block = unsafe { Box::from_raw(token.cast::<Block>()) };
-    let recycle = block.recycle.clone();
-    // After renderer/writer teardown the receiver is gone; dropping the returned
-    // block is then correct. No Pipeline pointer is retained by a lease.
-    if let Err(std::sync::mpsc::TrySendError::Full(_)) = recycle.try_send(block) {
-        RECYCLE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("Output pool lease recycle unexpectedly full");
-    }
+    // The slab stays alive via Arc refcount until every outstanding lease returns;
+    // during steady state this decrements refcount without freeing any memory.
+    let slot = unsafe { &*token.cast::<SlabSlot>() };
+    let slab_ptr = slot.slab_ptr.load(Ordering::Acquire);
+    let index = slot.index;
+    let slab = unsafe { Arc::from_raw(slab_ptr) };
+    slab.recycle_index(index);
 }
+
 impl Sink {
-    pub fn process(&mut self, block: &mut Block, finish: bool) -> Result<usize, String> {
-        let capacity = (block.data.len() / block.channels) as u32;
+    pub fn process(
+        &mut self,
+        block: &mut Block,
+        frames: usize,
+        finish: bool,
+    ) -> Result<usize, PoolError> {
+        let active_samples = frames * block.channels;
+        assert!(active_samples <= block.data.len());
+        let pcm = &mut block.data[..active_samples];
+        let capacity = frames as u32;
         if let Some(processor) = self.native.as_mut() {
             if block.channels != processor.channels() {
-                return Err("Pool DSP channel mismatch".into());
+                return Err(PoolError::ChannelMismatch);
             }
             return if finish {
                 processor.finish();
-                processor.drain(&mut block.data)
+                processor
+                    .drain(pcm)
+                    .map_err(|_| PoolError::NativeDrainFailed)
             } else {
                 if let Some(eq) = &mut self.lsac_eq {
-                    eq.process(&mut block.data);
+                    eq.process(pcm);
                     processor.report_adapter_gain(eq.gains_db());
                 }
-                processor.process(&mut block.data)?;
+                processor
+                    .process(pcm)
+                    .map_err(|_| PoolError::NativeProcessFailed)?;
                 Ok(capacity as usize)
             };
         }
-        let mut frames = capacity;
+        let process = self.process.ok_or(PoolError::MissingProcessor)?;
+        let mut out_frames = capacity;
         let code = unsafe {
-            (self.process.ok_or("Missing pool processor")?)(
+            process(
                 self.context as *mut c_void,
                 u32::from(finish),
-                block.data.as_mut_ptr(),
+                pcm.as_mut_ptr(),
                 capacity,
                 block.channels as u32,
-                &mut frames,
+                &mut out_frames,
             )
         };
-        if code != 0 || frames > capacity || (!finish && frames != capacity) {
-            return Err(format!("Pool DSP rejected PCM: {code}"));
+        if code != 0 || out_frames > capacity || (!finish && out_frames != capacity) {
+            return Err(PoolError::DspRejected(code));
         }
-        Ok(frames as usize)
+        Ok(out_frames as usize)
     }
+
     pub fn publish(
         &self,
-        block: Box<Block>,
+        block: BlockLease,
         first: u64,
         frames: usize,
         tail: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), PoolError> {
         let (publish, context) = match &self.destination {
             Destination::Device { publish, context } => (*publish, *context),
             #[cfg(feature = "aoip-output")]
-            Destination::Aoip(output) => return output.publish(block, first, frames, tail),
+            Destination::Aoip(output) => {
+                return output
+                    .publish(block, first, frames, tail)
+                    .map_err(|_| PoolError::AoipPublishFailed);
+            }
             #[cfg(feature = "aoip-output")]
-            Destination::RoutedAoip(output) => return output.publish(block, first, frames, tail),
+            Destination::RoutedAoip(output) => {
+                return output
+                    .publish(block, first, frames, tail)
+                    .map_err(|_| PoolError::AoipPublishFailed);
+            }
         };
         let pcm = block.data.as_ptr();
         let channels = block.channels;
-        let token = Box::into_raw(block);
+        let (slab_ptr, index, token) = block.into_raw_token();
         // After this call succeeds we MUST NOT dereference token: the consumer
         // may already have released/reused it on another thread.
         let code = unsafe {
@@ -167,18 +496,18 @@ impl Sink {
                 frames as u32,
                 channels as u32,
                 u32::from(tail),
-                token.cast(),
+                token,
                 release,
             )
         };
         if code != 0 {
-            unsafe {
-                drop(Box::from_raw(token));
-            }
-            return Err(format!("Pool publication rejected PCM: {code}"));
+            let lease = unsafe { BlockLease::from_raw_parts(slab_ptr, index) };
+            lease.recycle();
+            return Err(PoolError::PublishRejected(code));
         }
         Ok(())
     }
+
     pub fn finish(&self) -> Result<(), String> {
         match &self.destination {
             #[cfg(feature = "aoip-output")]
@@ -193,46 +522,46 @@ impl Sink {
 #[cfg(test)]
 mod tail_tests {
     use super::*;
-    use std::sync::mpsc::sync_channel;
 
     #[test]
     fn binaural_tail_only_retires_blocks_above_device_capacity() {
         for capacity in [1, 8, 31, 32, 64, 256] {
-            let (tx, pool) = sync_channel(capacity + 1);
-            for _ in 0..=capacity {
-                tx.send(Box::new(Block {
-                    channels: 2,
-                    data: Vec::new(),
-                    recycle: tx.clone(),
-                }))
-                .unwrap();
-            }
+            let pool = BlockPool::new(capacity + 1, 2, 0);
             limit_binaural_tail(&pool, capacity).unwrap();
-            assert_eq!(pool.try_iter().count(), (capacity + 1).min(32));
+            assert_eq!(pool.available(), (capacity + 1).min(32));
         }
     }
 
     #[test]
     fn tail_pool_times_out_with_unreturned_lease_and_accepts_late_release() {
-        let (recycle, pool) = sync_channel(1);
-        let block = Box::new(Block {
-            channels: 2,
-            data: vec![0.; 960],
-            recycle,
-        });
-        let token = Box::into_raw(block);
+        let pool = BlockPool::new(1, 2, 960);
+        let block = pool.try_acquire().unwrap();
+        let block_ptr = block.data.as_ptr();
+        let (_slab_ptr, _index, token) = block.into_raw_token();
         let timeout = Duration::from_millis(10);
         assert!(matches!(
             receive_tail_block(&pool, timeout),
             Err(message) if message.contains("stalled")
         ));
-        unsafe { release(token.cast()) };
+        unsafe { release(token) };
         let returned = receive_tail_block(&pool, timeout).unwrap();
-        assert_eq!(std::ptr::from_ref(returned.as_ref()), token.cast_const());
-        drop(returned);
+        assert_eq!(returned.data.as_ptr(), block_ptr);
+        returned.retire();
+        pool.close();
         assert!(matches!(
             receive_tail_block(&pool, timeout),
             Err(message) if message.contains("closed")
         ));
+    }
+
+    #[test]
+    fn late_release_after_pool_drop_is_safe() {
+        let pool = BlockPool::new(1, 2, 64);
+        let block = pool.try_acquire().unwrap();
+        let (_slab_ptr, _index, token) = block.into_raw_token();
+        pool.close();
+        drop(pool);
+        // Slab remains alive via the token's Arc refcount until release returns it.
+        unsafe { release(token) };
     }
 }

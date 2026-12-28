@@ -1,9 +1,9 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 // Adapted from BestGreed/NativeSpatialPipe (commit 3ff0250).
 //! Opt-in in-process Inferno backend. Control configuration crosses the ABI;
 //! PCM ownership stays inside Rust from DSP through packet encoding.
 use super::{
-    Block,
+    BlockLease,
     aoip_source::{Adapter, Message, Metrics, PrepareError, Publisher},
 };
 use inferno_aoip::device_server::{DeviceServer, PacketSource, PacketSourceError, Settings};
@@ -331,7 +331,7 @@ impl Runtime {
     }
     pub fn publish(
         &self,
-        block: Box<Block>,
+        block: BlockLease,
         first: u64,
         frames: usize,
         tail: bool,
@@ -417,7 +417,7 @@ impl Output {
     }
     pub fn publish(
         &self,
-        block: Box<Block>,
+        block: BlockLease,
         first: u64,
         frames: usize,
         tail: bool,
@@ -473,7 +473,7 @@ impl RoutedOutput {
     }
     pub fn publish(
         &self,
-        block: Box<Block>,
+        block: BlockLease,
         first: u64,
         frames: usize,
         tail: bool,
@@ -700,18 +700,17 @@ mod loopback_recovery_tests {
     const PACKET_LEN: usize = 9 + FPP * CHANNELS * 3;
     const POOL_SIZE: usize = 16;
 
-    fn make_pool() -> (mpsc::SyncSender<Box<Block>>, mpsc::Receiver<Box<Block>>) {
-        let (free_tx, free_rx) = mpsc::sync_channel(POOL_SIZE);
-        for _ in 0..POOL_SIZE {
-            free_tx
-                .send(Box::new(Block {
-                    channels: CHANNELS,
-                    data: vec![0.25; FPP * CHANNELS],
-                    recycle: free_tx.clone(),
-                }))
-                .unwrap();
+    fn make_pool() -> super::super::BlockPool {
+        let pool = super::super::BlockPool::new(POOL_SIZE, CHANNELS, FPP * CHANNELS);
+        let mut init = Vec::with_capacity(POOL_SIZE);
+        while let Some(mut blk) = pool.try_acquire() {
+            blk.data.fill(0.25);
+            init.push(blk);
         }
-        (free_tx, free_rx)
+        for blk in init {
+            blk.recycle();
+        }
+        pool
     }
 
     fn bind_loopback_peer() -> UdpSocket {
@@ -731,12 +730,8 @@ mod loopback_recovery_tests {
         buf[9..].to_vec()
     }
 
-    fn count_returned_blocks(free_rx: &mpsc::Receiver<Box<Block>>) -> usize {
-        let mut returned = 0usize;
-        while free_rx.try_recv().is_ok() {
-            returned += 1;
-        }
-        returned
+    fn count_returned_blocks(pool: &super::super::BlockPool) -> usize {
+        pool.available()
     }
 
     #[test]
@@ -754,7 +749,7 @@ mod loopback_recovery_tests {
             };
             let router = Router::new(publisher);
             let adapter = Adapter::new(CHANNELS, 16, FPP, rx, metrics.clone()).unwrap();
-            let (_free_tx, free_rx) = make_pool();
+            let free_rx = make_pool();
 
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
@@ -793,7 +788,7 @@ mod loopback_recovery_tests {
             router.select(Some(0)).unwrap();
             let mut src0_frame = 0u64;
             for _ in 0..10 {
-                let mut blk = free_rx.try_recv().unwrap();
+                let mut blk = free_rx.try_acquire().unwrap();
                 blk.data.fill(0.25);
                 router.publish(0, src0_frame, FPP, false, blk).unwrap();
                 src0_frame += FPP as u64;
@@ -807,7 +802,7 @@ mod loopback_recovery_tests {
             assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
 
             // Fault window: inject a NonFinite block -> Fault 2, flows stay attached and emit silence.
-            let mut bad = free_rx.try_recv().unwrap();
+            let mut bad = free_rx.try_acquire().unwrap();
             bad.data.fill(0.25);
             bad.data[0] = f32::NAN;
             router.publish(0, src0_frame, FPP, false, bad).unwrap();
@@ -836,7 +831,7 @@ mod loopback_recovery_tests {
             let mut unicast_recovered = 0usize;
             let mut multicast_recovered = 0usize;
             for _ in 0..10 {
-                let mut blk = free_rx.try_recv().unwrap();
+                let mut blk = free_rx.try_acquire().unwrap();
                 blk.data.fill(0.5);
                 router.publish(1, src1_frame, FPP, false, blk).unwrap();
                 src1_frame += FPP as u64;
@@ -882,7 +877,7 @@ mod loopback_recovery_tests {
                 metrics: metrics.clone(),
             };
             let adapter = Adapter::new(CHANNELS, 16, FPP, rx, metrics.clone()).unwrap();
-            let (_free_tx, free_rx) = make_pool();
+            let free_rx = make_pool();
 
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
@@ -920,7 +915,7 @@ mod loopback_recovery_tests {
             // Pre-fault: publish 10 contiguous blocks and verify 10 / 10 packets on both flows.
             let mut next_frame = 0u64;
             for _ in 0..10 {
-                let mut blk = free_rx.try_recv().unwrap();
+                let mut blk = free_rx.try_acquire().unwrap();
                 blk.data.fill(0.25);
                 publisher.publish(next_frame, FPP, false, blk).unwrap();
                 next_frame += FPP as u64;
@@ -934,7 +929,7 @@ mod loopback_recovery_tests {
             assert_eq!(metrics.fault.load(Ordering::Acquire), 0);
 
             // Fault window: inject a discontinuous block -> Fault 2, flows stay attached and emit silence.
-            let mut gap_blk = free_rx.try_recv().unwrap();
+            let mut gap_blk = free_rx.try_acquire().unwrap();
             gap_blk.data.fill(0.25);
             publisher
                 .publish(next_frame + 5 * FPP as u64, FPP, false, gap_blk)
@@ -964,7 +959,7 @@ mod loopback_recovery_tests {
             let mut unicast_recovered = 0usize;
             let mut multicast_recovered = 0usize;
             for _ in 0..10 {
-                let mut blk = free_rx.try_recv().unwrap();
+                let mut blk = free_rx.try_acquire().unwrap();
                 blk.data.fill(0.5);
                 publisher.publish(reset_frame, FPP, false, blk).unwrap();
                 reset_frame += FPP as u64;
@@ -1002,7 +997,7 @@ mod loopback_recovery_tests {
                 metrics: metrics.clone(),
             };
             let adapter = Adapter::new(CHANNELS, 16, FPP, rx, metrics.clone()).unwrap();
-            let (_free_tx, free_rx) = make_pool();
+            let free_rx = make_pool();
 
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
@@ -1053,7 +1048,7 @@ mod loopback_recovery_tests {
             for rep in 0..3u64 {
                 publisher.send_reset().unwrap();
                 for blk_idx in 0..2u64 {
-                    let mut blk = free_rx.try_recv().unwrap();
+                    let mut blk = free_rx.try_acquire().unwrap();
                     blk.data.fill(0.5);
                     publisher
                         .publish(blk_idx * FPP as u64, FPP, false, blk)
@@ -1089,7 +1084,7 @@ mod loopback_recovery_tests {
             assert!(recv_pcm_packet(&peer1).iter().all(|&b| b == 0));
             now += FPP as u64;
             publisher.send_reset().unwrap();
-            let mut blk = free_rx.try_recv().unwrap();
+            let mut blk = free_rx.try_acquire().unwrap();
             blk.data.fill(0.25);
             publisher.publish(0, FPP, false, blk).unwrap();
             harness.transmit(now);
@@ -1116,7 +1111,7 @@ mod loopback_recovery_tests {
                 metrics: metrics.clone(),
             };
             let adapter = Adapter::new(CHANNELS, 16, FPP, rx, metrics.clone()).unwrap();
-            let (_free_tx, free_rx) = make_pool();
+            let free_rx = make_pool();
 
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
@@ -1176,7 +1171,7 @@ mod loopback_recovery_tests {
             for _ in 0..3 {
                 publisher.send_reset().unwrap();
                 for blk_idx in 0..2u64 {
-                    let mut blk = free_rx.try_recv().unwrap();
+                    let mut blk = free_rx.try_acquire().unwrap();
                     blk.data.fill(0.5);
                     publisher
                         .publish(blk_idx * FPP as u64, FPP, false, blk)
@@ -1220,7 +1215,7 @@ mod loopback_recovery_tests {
             // Use a tight queue depth (2 blocks) so publishing 3 blocks exercises #99's deferred
             // queue handling (pending_msg) across in-flight multi-flow RTP catch-up rounds.
             let adapter = Adapter::new(CHANNELS, 2, FPP, rx, metrics.clone()).unwrap();
-            let (_free_tx, free_rx) = make_pool();
+            let free_rx = make_pool();
 
             let mut harness = LoopbackTransmitterHarness::new(
                 SAMPLE_RATE,
@@ -1280,7 +1275,7 @@ mod loopback_recovery_tests {
             let amplitudes = [0.25f32, 0.5f32, 0.75f32];
             let expected_hi = [0x20u8, 0x40u8, 0x60u8];
             for (idx, &amp) in amplitudes.iter().enumerate().take(2) {
-                let mut blk = free_rx.try_recv().unwrap();
+                let mut blk = free_rx.try_acquire().unwrap();
                 blk.data.fill(amp);
                 publisher
                     .publish(idx as u64 * FPP as u64, FPP, false, blk)
@@ -1305,7 +1300,7 @@ mod loopback_recovery_tests {
             }
 
             // Publish and transmit the 3rd block cleanly to both healthy flows while flow 0 stays paused.
-            let mut blk = free_rx.try_recv().unwrap();
+            let mut blk = free_rx.try_acquire().unwrap();
             blk.data.fill(amplitudes[2]);
             publisher.publish(2 * FPP as u64, FPP, false, blk).unwrap();
             now += FPP as u64;
@@ -1334,7 +1329,7 @@ mod loopback_recovery_tests {
             assert!(recv_pcm_packet(&healthy_peer2).iter().all(|&b| b == 0));
 
             publisher.send_reset().unwrap();
-            let mut blk = free_rx.try_recv().unwrap();
+            let mut blk = free_rx.try_acquire().unwrap();
             blk.data.fill(0.5);
             publisher.publish(0, FPP, false, blk).unwrap();
             now += FPP as u64;
@@ -1412,16 +1407,8 @@ mod loopback_recovery_tests {
                 .unwrap();
                 let prebuffer_blocks = prebuffer_frames / BLOCK_FRAMES;
                 let pool_blocks = prebuffer_blocks + 2;
-                let (free_tx, free_rx) = mpsc::sync_channel(pool_blocks);
-                for _ in 0..pool_blocks {
-                    free_tx
-                        .send(Box::new(Block {
-                            channels: TEST_CHANNELS,
-                            data: vec![0.0; BLOCK_FRAMES * TEST_CHANNELS],
-                            recycle: free_tx.clone(),
-                        }))
-                        .unwrap();
-                }
+                let free_rx =
+                    super::super::BlockPool::new(pool_blocks, TEST_CHANNELS, BLOCK_FRAMES * TEST_CHANNELS);
 
                 let mut harness = LoopbackTransmitterHarness::new(
                     SAMPLE_RATE,
@@ -1449,7 +1436,7 @@ mod loopback_recovery_tests {
 
                 // Publish enough 480-frame blocks to fill the prebuffer plus 2 cadence blocks.
                 let mut next_in = 0u64;
-                let fill_block = |blk: &mut Block| {
+                let fill_block = |blk: &mut super::super::Block| {
                     for f in 0..BLOCK_FRAMES {
                         for (c, &amp) in CH_AMPS.iter().enumerate().take(TEST_CHANNELS) {
                             blk.data[f * TEST_CHANNELS + c] = amp;
@@ -1457,7 +1444,7 @@ mod loopback_recovery_tests {
                     }
                 };
                 for _ in 0..pool_blocks {
-                    let mut blk = free_rx.try_recv().unwrap();
+                    let mut blk = free_rx.try_acquire().unwrap();
                     fill_block(&mut blk);
                     publisher
                         .publish(next_in, BLOCK_FRAMES, false, blk)
@@ -1472,7 +1459,7 @@ mod loopback_recovery_tests {
                     let pcm = recv_var_pcm(&peer, 2);
                     assert_channels(&pcm, &[0, 1], "pre-edit");
                     now += TEST_FPP as u64;
-                    while let Ok(mut blk) = free_rx.try_recv() {
+                    while let Some(mut blk) = free_rx.try_acquire() {
                         fill_block(&mut blk);
                         publisher
                             .publish(next_in, BLOCK_FRAMES, false, blk)
@@ -1484,7 +1471,7 @@ mod loopback_recovery_tests {
                 // Snapshot silence count and confirm no blocks are sitting in free_rx before edit.
                 let silence_before_edit = metrics.silence_packets.load(Ordering::Relaxed);
                 assert!(
-                    free_rx.try_recv().is_err(),
+                    free_rx.available() == 0,
                     "prebuffer={prebuffer_frames}: expected 0 idle blocks mid-block before edit"
                 );
 
@@ -1495,10 +1482,7 @@ mod loopback_recovery_tests {
                     .unwrap();
 
                 // 0 queued blocks must be evicted by SetChannels.
-                let mut evicted = 0usize;
-                while free_rx.try_recv().is_ok() {
-                    evicted += 1;
-                }
+                let evicted = free_rx.available();
                 assert_eq!(
                     evicted, 0,
                     "prebuffer={prebuffer_frames}: live non-empty SetChannels must evict 0 queued blocks"
@@ -1519,7 +1503,7 @@ mod loopback_recovery_tests {
                 // Continue streaming for 30 more ticks (30 ms / 3 producer blocks) to confirm
                 // 0 silence packets, 0 underflows, and continuous updated channel audio.
                 for _ in 0..30 {
-                    while let Ok(mut blk) = free_rx.try_recv() {
+                    while let Some(mut blk) = free_rx.try_acquire() {
                         fill_block(&mut blk);
                         publisher
                             .publish(next_in, BLOCK_FRAMES, false, blk)

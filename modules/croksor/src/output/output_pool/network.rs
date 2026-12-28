@@ -1,9 +1,9 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 // Adapted from BestGreed/NativeSpatialPipe (commit 3ff0250).
 //! Native DSP-output blocks -> packet payload, without an ABI lease or PCM ring.
 //! One owner serializes topology, publication, packet preparation and commit.
 //! PTP scheduling / resampling belong above this source-frame layer.
-use super::Block;
+use super::BlockLease;
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -808,13 +808,13 @@ pub enum Error {
 /// Publication failure returns the exact block; the caller still owns it.
 pub struct Rejected {
     pub error: Error,
-    pub block: Box<Block>,
+    pub block: BlockLease,
 }
 struct Stored {
     first: u64,
     end: u64,
     non_finite_mask: u16,
-    block: Box<Block>,
+    block: BlockLease,
 }
 #[derive(Clone, Copy)]
 struct Flow {
@@ -926,8 +926,7 @@ impl Source {
     /// Clears and recycles all queued blocks without allocating a new VecDeque.
     pub fn reset_in_place(&mut self) {
         while let Some(stored) = self.blocks.pop_front() {
-            let recycle = stored.block.recycle.clone();
-            let _ = recycle.try_send(stored.block);
+            stored.block.recycle();
         }
         self.id = NEXT_SOURCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.flows.fill(None);
@@ -956,8 +955,7 @@ impl Source {
     pub(super) fn evict_oldest_tracking(&mut self) -> Option<(u64, [u64; MAX_FLOWS])> {
         let stored = self.blocks.pop_front()?;
         self.save_reclaimed_tail(&stored);
-        let recycle = stored.block.recycle.clone();
-        let _ = recycle.try_send(stored.block);
+        stored.block.recycle();
         self.recycled += 1;
         let oldest = self.blocks.front().map_or(self.next_frame, |b| b.first);
         let mut skipped = [0u64; MAX_FLOWS];
@@ -1082,7 +1080,7 @@ impl Source {
         first: u64,
         frames: usize,
         tail: bool,
-        block: Box<Block>,
+        block: BlockLease,
     ) -> Result<(), Rejected> {
         let end = first.checked_add(frames as u64);
         let error = if self.closed || self.finished {
@@ -1943,10 +1941,7 @@ impl Source {
         while self.blocks.front().is_some_and(|b| b.end <= until) {
             let stored = self.blocks.pop_front().unwrap();
             self.save_reclaimed_tail(&stored);
-            let block = stored.block;
-            let recycle = block.recycle.clone();
-            // A stopped pipeline has no free-pool receiver; dropping is correct.
-            let _ = recycle.try_send(block);
+            stored.block.recycle();
             self.recycled += 1;
         }
     }
@@ -1960,19 +1955,25 @@ impl Drop for Source {
 
 #[cfg(test)]
 mod tests {
+    use super::super::BlockPool;
     use super::*;
-    use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-    fn block(channels: usize, data: Vec<f32>, tx: &SyncSender<Box<Block>>) -> Box<Block> {
-        Box::new(Block {
-            channels,
-            data,
-            recycle: tx.clone(),
-        })
+    struct TestPool(BlockPool);
+    impl TestPool {
+        fn try_recv(&self) -> Result<BlockLease, ()> {
+            self.0.take_recycled().ok_or(())
+        }
     }
-    fn pool() -> (SyncSender<Box<Block>>, Receiver<Box<Block>>) {
-        sync_channel(16)
+    fn block(channels: usize, data: Vec<f32>, pool: &BlockPool) -> BlockLease {
+        pool.lease_new(channels, data)
     }
-    fn push(s: &mut Source, first: u64, frames: usize, b: Box<Block>) {
+    fn pool_with(capacity: usize) -> (BlockPool, TestPool) {
+        let p = BlockPool::new_unissued(capacity);
+        (p.clone(), TestPool(p))
+    }
+    fn pool() -> (BlockPool, TestPool) {
+        pool_with(16)
+    }
+    fn push(s: &mut Source, first: u64, frames: usize, b: BlockLease) {
         assert!(s.push(first, frames, false, b).is_ok());
     }
 
@@ -2081,20 +2082,20 @@ mod tests {
     #[test]
     fn short_tail_stays_ordered_and_is_returned_on_drop() {
         let (tx, rx) = pool();
-        {
+        let rejected = {
             let mut s = Source::new(1, 3).unwrap();
             s.add_flow(0).unwrap();
             push(&mut s, 0, 2, block(1, vec![0.; 2], &tx));
             assert!(s.push(2, 1, true, block(1, vec![0.; 4], &tx)).is_ok());
-            assert_eq!(
-                s.push(3, 1, false, block(1, vec![0.; 1], &tx))
-                    .err()
-                    .unwrap()
-                    .error,
-                Error::Discontinuity
-            );
-        }
+            s.push(3, 1, false, block(1, vec![0.; 1], &tx))
+                .err()
+                .unwrap()
+        };
+        assert_eq!(rejected.error, Error::Discontinuity);
         assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        drop(rejected);
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err());
     }
@@ -2391,7 +2392,7 @@ mod tests {
             ((TOTAL_OUT as f64) * STEP) as usize + SINC_HALF_WIDTH + BLOCK_FRAMES * 2;
 
         let run_stream = |gen_sample: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
-            let (tx, rx) = sync_channel(64);
+            let (tx, rx) = pool_with(64);
             let mut s = Source::new(1, 32).unwrap();
             let f = s.add_flow(0).unwrap();
             let mut pushed = 0usize;
@@ -2557,7 +2558,7 @@ mod tests {
 
     #[test]
     fn resampled_spans_match_per_span_calls_across_slope_and_unity_transitions() {
-        let (tx, _rx) = sync_channel(8);
+        let (tx, _rx) = pool_with(8);
         let mut s = Source::new(2, 4).unwrap();
         let f_multi = s.add_flow(0).unwrap();
         let f_single = s.add_flow(0).unwrap();
@@ -2568,18 +2569,7 @@ mod tests {
             data[i * 2] = v;
             data[i * 2 + 1] = -v;
         }
-        s.push(
-            0,
-            256,
-            false,
-            Box::new(Block {
-                channels: 2,
-                data,
-                recycle: tx,
-            }),
-        )
-        .ok()
-        .unwrap();
+        s.push(0, 256, false, block(2, data, &tx)).ok().unwrap();
 
         let step1 = 1.0 + 75e-6;
         let step2 = 1.0 - 50e-6;
@@ -2674,7 +2664,7 @@ mod tests {
 
     #[test]
     fn non_finite_parity_mapped_unmapped_partial_block_and_history() {
-        let (tx, rx) = sync_channel(16);
+        let (tx, rx) = pool_with(16);
         let mut s = Source::new(4, 8).unwrap();
         let f = s.add_flow(0).unwrap();
 
@@ -2846,7 +2836,7 @@ mod tests {
         ];
 
         for &(channels, mapping) in cases {
-            let (tx, rx) = sync_channel(64);
+            let (tx, rx) = pool_with(64);
             let mut s = Source::new(channels, 32).unwrap();
             let f = s.add_flow(0).unwrap();
 
@@ -2933,7 +2923,7 @@ mod tests {
         // Exact reviewer regression case: 8-channel identity map, uncommitted packet retried
         // after another flow advances and reclaims blocks into the 48-frame history ring.
         {
-            let (tx, rx) = sync_channel(16);
+            let (tx, rx) = pool_with(16);
             let mut s = Source::new(8, 8).unwrap();
             let flow_a = s.add_flow(0).unwrap();
             let flow_b = s.add_flow(0).unwrap();
@@ -3044,7 +3034,7 @@ mod tests {
             (16, &[Some(15), None, Some(8), Some(1), Some(12), Some(3)]),
         ];
         for &(channels, mapping) in cases {
-            let (tx, rx) = sync_channel(16);
+            let (tx, rx) = pool_with(16);
             let mut s = Source::new(channels, 8).unwrap();
             let flow_a = s.add_flow(0).unwrap();
             let flow_b = s.add_flow(0).unwrap();
@@ -3147,7 +3137,7 @@ mod tests {
         ];
 
         for &flow_count in &[2usize, 4usize] {
-            let (tx, _rx) = sync_channel(64);
+            let (tx, _rx) = pool_with(64);
             let mut s = Source::new(CHANNELS, 32).unwrap();
             let mut flows = Vec::new();
             for _ in 0..flow_count {
@@ -3229,7 +3219,7 @@ mod tests {
         }
 
         for &depth in &[8usize, 16usize, 32usize] {
-            let (tx, _rx) = sync_channel(64);
+            let (tx, _rx) = pool_with(64);
             let mut s = Source::new(CHANNELS, 64).unwrap();
             let _lagging = s.add_flow(0).unwrap();
             let f0 = s.add_flow(0).unwrap();

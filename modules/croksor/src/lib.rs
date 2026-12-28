@@ -32,6 +32,9 @@ mod raw_tap;
 mod recording;
 #[path = "input/render_wake.rs"]
 mod render_wake;
+mod ring_queue;
+#[cfg(test)]
+mod rt_alloc;
 mod simd;
 #[path = "render/spatial_input.rs"]
 mod spatial_input;
