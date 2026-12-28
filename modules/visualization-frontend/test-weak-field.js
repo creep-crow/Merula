@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPoint,swimWeakPointsInPlace,createWeakEcho,sampleWeakEcho,weakMembraneBetween,emitWeakMembraneBetween,weakMembraneFromFilaments,emitWeakMembraneFromFilaments} from './weak-field.js';
+import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,weakBlockFlash,weakConnectionBrightness,weakFilamentBrightness,WeakInertia,growWeakFilaments,exploreWeakConnection,swimWeakPointsInPlace,createWeakEcho,sampleWeakEcho,emitWeakMembraneBetween,emitWeakMembraneFromFilaments} from './weak-field.js';
 
 const object=(db,r=15,valid=true,crest=10)=>({spatial:{position:[r,0,0],positionValid:valid},meter:{rmsDbfs:db,peakDbfs:db===null?null:db+crest}});
 let prior=null;
@@ -74,42 +74,57 @@ assert(Math.hypot(...joined.points[0].map((x,i)=>x-[1,0,0][i]))<1e-9);
 assert(Math.hypot(...joined.points.at(-1).map((x,i)=>x-[1.6,0,0][i]))<1e-9);
 const other=exploreWeakConnection([1,0,0],[1,0.6,0],9,1);
 assert(other.points[Math.floor(other.points.length/2)][0]<1,'local connection bows inward');
-assert.equal(weakMembraneBetween(joined.points,other.points,.4).length,0,'near paths have no enclosing sheet');
-assert.equal(weakMembraneBetween(joined.points,other.points,.9).length,0,'a wide right-angle wedge cannot form a pocket');
+const collectMembraneBetween=(pathA,pathB,outer,options={})=>{
+  const triangles=[];
+  emitWeakMembraneBetween(pathA,pathB,outer,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
+    triangles.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
+  },options);
+  return triangles;
+};
+const collectMembraneFromFilaments=(paths,outer,growth=1)=>{
+  const triangles=[];
+  emitWeakMembraneFromFilaments(paths,outer,growth,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
+    triangles.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
+  });
+  return triangles;
+};
+const swimPoint=(point,roots,time,outer,maturity=1,inertia=null)=>swimWeakPointsInPlace([[...point]],roots,time,outer,maturity,inertia)[0];
+assert.equal(collectMembraneBetween(joined.points,other.points,.4).length,0,'near paths have no enclosing sheet');
+assert.equal(collectMembraneBetween(joined.points,other.points,.9).length,0,'a wide right-angle wedge cannot form a pocket');
 const sibling=exploreWeakConnection([1,0,0],[1.5,.1,.1],12,1);
-const sheet=weakMembraneBetween(joined.points,sibling.points,.9);
+const sheet=collectMembraneBetween(joined.points,sibling.points,.9);
 assert(sheet.length>0&&sheet.every(triangle=>triangle.length===3),'nearby connected routes support a bounded membrane');
 assert(sheet.every(triangle=>triangle.every(({p,alpha})=>p.every(Number.isFinite)&&alpha>=0&&alpha<=.08)),'membrane stays shallow and translucent');
-assert.equal(weakMembraneBetween(joined.points,sibling.points.map(p=>p.map((x,i)=>x+(i===0?.1:0))),.9).length,0,'membrane requires a shared measured anchor');
-assert.equal(weakMembraneBetween(joined.points,sibling.points.map((p,i)=>i>5?[p[0],-p[1],-p[2]]:p),.9).length,0,'a folding strip is rejected');
+assert.equal(collectMembraneBetween(joined.points,sibling.points.map(p=>p.map((x,i)=>x+(i===0?.1:0))),.9).length,0,'membrane requires a shared measured anchor');
+assert.equal(collectMembraneBetween(joined.points,sibling.points.map((p,i)=>i>5?[p[0],-p[1],-p[2]]:p),.9).length,0,'a folding strip is rejected');
 const solo=growWeakFilaments([1,0,0],1,1);
-assert(weakMembraneFromFilaments(solo,.9).length>0,'a mature single node can form a sheet from its own fork');
-const mainOnly=solo.filter(path=>!path.branch&&!path.outward),coreSheet=weakMembraneFromFilaments(mainOnly,.9);
+assert(collectMembraneFromFilaments(solo,.9).length>0,'a mature single node can form a sheet from its own fork');
+const mainOnly=solo.filter(path=>!path.branch&&!path.outward),coreSheet=collectMembraneFromFilaments(mainOnly,.9);
 assert(coreSheet.length>0&&coreSheet.some(face=>face.some(({p})=>Math.hypot(...p.map((x,i)=>x-[1,0,0][i]))<1e-9)),'the self membrane starts at the measured core, without a lateral branch');
-assert.equal(weakMembraneFromFilaments(solo.filter(path=>path.branch),.9).length,0,'a branch alone cannot start a membrane');
-assert.equal(weakMembraneFromFilaments(solo,.4).length,0,'nearby forks do not form sheets');
-assert.equal(weakMembraneFromFilaments(mainOnly,.9,0).length,0,'the membrane remains hidden before the source matures');
-const halfSheet=weakMembraneFromFilaments(mainOnly,.9,.5);
+assert.equal(collectMembraneFromFilaments(solo.filter(path=>path.branch),.9).length,0,'a branch alone cannot start a membrane');
+assert.equal(collectMembraneFromFilaments(solo,.4).length,0,'nearby forks do not form sheets');
+assert.equal(collectMembraneFromFilaments(mainOnly,.9,0).length,0,'the membrane remains hidden before the source matures');
+const halfSheet=collectMembraneFromFilaments(mainOnly,.9,.5);
 assert(halfSheet.length>0,'the core sheet can appear partway through growth');
 const farthest=sheet=>Math.max(...sheet.flatMap(face=>face.map(({p})=>Math.hypot(...p.map((x,i)=>x-[1,0,0][i])))));
 assert(farthest(halfSheet)<farthest(coreSheet),'the membrane expands outward from the source');
 const swimRoot=[1,0,0],swimTip=mature[0].points.at(-1);
-assert.deepEqual(swimWeakPoint(swimRoot,[swimRoot],12,.9,1),swimRoot,'swimming leaves the measured source point fixed');
-assert.deepEqual(swimWeakPoint(swimTip,[swimRoot],12,.4,1),swimTip,'nearby filaments remain still');
-assert.deepEqual(swimWeakPoint(swimTip,[swimRoot],12,.9,0),swimTip,'reduced motion disables swimming');
-const swumA=swimWeakPoint(swimTip,[swimRoot],0,.9,1),swumB=swimWeakPoint(swimTip,[swimRoot],8,.9,1);
+assert.deepEqual(swimPoint(swimRoot,[swimRoot],12,.9,1),swimRoot,'swimming leaves the measured source point fixed');
+assert.deepEqual(swimPoint(swimTip,[swimRoot],12,.4,1),swimTip,'nearby filaments remain still');
+assert.deepEqual(swimPoint(swimTip,[swimRoot],12,.9,0),swimTip,'reduced motion disables swimming');
+const swumA=swimPoint(swimTip,[swimRoot],0,.9,1),swumB=swimPoint(swimTip,[swimRoot],8,.9,1);
 assert(Math.hypot(...swumA.map((x,i)=>x-swumB[i]))>.005,'a mature peripheral tip changes location over time');
 assert(Math.hypot(...swumB.map((x,i)=>x-swimTip[i]))<.095,'swimming stays within a small visual radius');
 const swimBridge=exploreWeakConnection([1,0,0],[1,.6,0],9,1).points;
-assert.deepEqual(swimWeakPoint(swimBridge[0],[[1,0,0],[1,.6,0]],8,.9,1),swimBridge[0],'bridge starts at its source');
-assert.deepEqual(swimWeakPoint(swimBridge.at(-1),[[1,0,0],[1,.6,0]],8,.9,1),swimBridge.at(-1),'bridge ends at its source');
+assert.deepEqual(swimPoint(swimBridge[0],[[1,0,0],[1,.6,0]],8,.9,1),swimBridge[0],'bridge starts at its source');
+assert.deepEqual(swimPoint(swimBridge.at(-1),[[1,0,0],[1,.6,0]],8,.9,1),swimBridge.at(-1),'bridge ends at its source');
 const inertia=new WeakInertia();
 for(let i=0;i<10;i++)inertia.step([1,-.5,.4],[.3,.5,.2],.05);
 assert(inertia.translation.some(x=>Math.abs(x)>.001)&&inertia.rotation.some(x=>Math.abs(x)>.001),'motion drives a bounded six-channel visual lag');
-assert.deepEqual(swimWeakPoint(swimRoot,[swimRoot],12,.9,1,inertia),swimRoot,'inertia cannot displace a measured source');
-assert.deepEqual(swimWeakPoint(swimTip,[swimRoot],12,.4,1,inertia),swimTip,'inner paths do not inherit peripheral lag');
-assert.deepEqual(swimWeakPoint(swimTip,[swimRoot],12,.9,0,inertia),swimTip,'reduced motion disables the visual lag');
-const lagged=swimWeakPoint(swimTip,[swimRoot],12,.9,1,inertia),unlagged=swimWeakPoint(swimTip,[swimRoot],12,.9,1);
+assert.deepEqual(swimPoint(swimRoot,[swimRoot],12,.9,1,inertia),swimRoot,'inertia cannot displace a measured source');
+assert.deepEqual(swimPoint(swimTip,[swimRoot],12,.4,1,inertia),swimTip,'inner paths do not inherit peripheral lag');
+assert.deepEqual(swimPoint(swimTip,[swimRoot],12,.9,0,inertia),swimTip,'reduced motion disables the visual lag');
+const lagged=swimPoint(swimTip,[swimRoot],12,.9,1,inertia),unlagged=swimPoint(swimTip,[swimRoot],12,.9,1);
 assert(Math.hypot(...lagged.map((x,i)=>x-unlagged[i]))>.001,'a mature outer path follows motion');
 assert(Math.hypot(...lagged.map((x,i)=>x-unlagged[i]))<.08,'the follow remains subtle');
 for(let i=0;i<16;i++)inertia.step([100,100,100],[100,100,100],.05,{enabled:false});
@@ -121,44 +136,41 @@ assert(sampleWeakEcho(echo,1750000).reach<sampleWeakEcho(echo,1500000).reach,'th
 assert.equal(sampleWeakEcho(echo,2000000),null,'the echo expires after its exit');
 assert.equal(createWeakEcho({p:[.5,0,0],from:[.4,0,0],intervalMs:100,weakField:{active:true,outer:.4,mix:.8},slot:8,startUs:0}),null,'near objects have no peripheral echo');
 
-// Numerical equivalence of in-place swimming and streaming membrane emission.
+// In-place swimming and streaming membrane emission contracts.
 {
   const lag=new WeakInertia();
   for(let i=0;i<10;i++)lag.step([.8,-.4,.3],[.25,.4,-.15],.05);
   const roots2=[[1,0,0],[1,.6,0]];
   const bridgePts=exploreWeakConnection([1,0,0],[1,.6,0],9,1,2.5).points;
-  const expectedNoLag=bridgePts.map(p=>swimWeakPoint(p,roots2,4.2,.9,1));
   const inPlaceNoLag=bridgePts.map(p=>[...p]);
   const returnedNoLag=swimWeakPointsInPlace(inPlaceNoLag,roots2,4.2,.9,1);
   assert.equal(returnedNoLag,inPlaceNoLag,'swimWeakPointsInPlace returns the same array reference');
-  for(let i=0;i<expectedNoLag.length;i++){
-    for(let k=0;k<3;k++)assert(Math.abs(inPlaceNoLag[i][k]-expectedNoLag[i][k])<1e-12,`in-place swim matches scalar swimWeakPoint (no inertia) at [${i}][${k}]`);
-  }
-  const expectedLag=bridgePts.map(p=>swimWeakPoint(p,roots2,4.2,.9,1,lag));
+  assert.deepEqual(inPlaceNoLag[0],bridgePts[0],'swimWeakPointsInPlace preserves bridge start anchor');
+  assert.deepEqual(inPlaceNoLag.at(-1),bridgePts.at(-1),'swimWeakPointsInPlace preserves bridge end anchor');
+  assert(inPlaceNoLag.slice(1,-1).some((p,i)=>Math.hypot(p[0]-bridgePts[i+1][0],p[1]-bridgePts[i+1][1],p[2]-bridgePts[i+1][2])>.001),'swimWeakPointsInPlace deforms interior bridge points');
   const inPlaceLag=bridgePts.map(p=>[...p]);
-  swimWeakPointsInPlace(inPlaceLag,roots2,4.2,.9,1,lag);
-  for(let i=0;i<expectedLag.length;i++){
-    for(let k=0;k<3;k++)assert(Math.abs(inPlaceLag[i][k]-expectedLag[i][k])<1e-12,`in-place swim matches scalar swimWeakPoint (with inertia) at [${i}][${k}]`);
-  }
+  const returnedLag=swimWeakPointsInPlace(inPlaceLag,roots2,4.2,.9,1,lag);
+  assert.equal(returnedLag,inPlaceLag,'swimWeakPointsInPlace with inertia returns the same array reference');
+  assert.deepEqual(inPlaceLag[0],bridgePts[0],'swimWeakPointsInPlace with inertia preserves bridge start anchor');
+  assert.deepEqual(inPlaceLag.at(-1),bridgePts.at(-1),'swimWeakPointsInPlace with inertia preserves bridge end anchor');
+  assert(inPlaceLag.slice(1,-1).some((p,i)=>Math.hypot(p[0]-inPlaceNoLag[i+1][0],p[1]-inPlaceNoLag[i+1][1],p[2]-inPlaceNoLag[i+1][2])>.001),'swimWeakPointsInPlace with inertia shifts interior points relative to unlagged swim');
   const unchanged=bridgePts.map(p=>[...p]);
   swimWeakPointsInPlace(unchanged,roots2,4.2,.4,1,lag);
   assert.deepEqual(unchanged,bridgePts,'swimWeakPointsInPlace leaves inner paths untouched');
   swimWeakPointsInPlace(unchanged,roots2,4.2,.9,0,lag);
   assert.deepEqual(unchanged,bridgePts,'swimWeakPointsInPlace leaves reduced-motion paths untouched');
 
-  const emittedBetween=[];
-  const okBetween=emitWeakMembraneBetween(joined.points,sibling.points,.9,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
-    emittedBetween.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
-  });
+  let betweenCount=0;
+  const okBetween=emitWeakMembraneBetween(joined.points,sibling.points,.9,()=>{betweenCount++;});
   assert.equal(okBetween,true,'emitWeakMembraneBetween returns true when triangles are emitted');
-  assert.deepEqual(emittedBetween,sheet,'emitWeakMembraneBetween matches weakMembraneBetween identically');
+  assert.equal(betweenCount,sheet.length,'emitWeakMembraneBetween emits expected triangle count');
+  assert.equal(emitWeakMembraneBetween(joined.points,other.points,.4,()=>{throw Error('unexpected triangle');}),false,'emitWeakMembraneBetween returns false when nothing is emitted');
 
-  const emittedFilaments=[];
-  const okFilaments=emitWeakMembraneFromFilaments(mainOnly,.9,1,(x0,y0,z0,a0,x1,y1,z1,a1,x2,y2,z2,a2)=>{
-    emittedFilaments.push([{p:[x0,y0,z0],alpha:a0},{p:[x1,y1,z1],alpha:a1},{p:[x2,y2,z2],alpha:a2}]);
-  });
+  let filamentCount=0;
+  const okFilaments=emitWeakMembraneFromFilaments(mainOnly,.9,1,()=>{filamentCount++;});
   assert.equal(okFilaments,true,'emitWeakMembraneFromFilaments returns true when triangles are emitted');
-  assert.deepEqual(emittedFilaments,coreSheet,'emitWeakMembraneFromFilaments matches weakMembraneFromFilaments identically');
+  assert.equal(filamentCount,coreSheet.length,'emitWeakMembraneFromFilaments emits expected triangle count');
+  assert.equal(emitWeakMembraneFromFilaments(mainOnly,.9,0,()=>{throw Error('unexpected triangle');}),false,'emitWeakMembraneFromFilaments returns false when nothing is emitted');
 
   assert.deepEqual(growWeakFilaments(null,7,1),[],'null origin makes no filament');
   assert.deepEqual(growWeakFilaments([NaN,0,0],7,1),[],'non-finite origin makes no filament');
