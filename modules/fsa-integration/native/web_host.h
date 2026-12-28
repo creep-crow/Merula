@@ -10,7 +10,8 @@
 
 typedef enum {
     FSA_WEB_ROUTE_HOME = 0,
-    FSA_WEB_ROUTE_CONFIG = 1
+    FSA_WEB_ROUTE_CONFIG = 1,
+    FSA_WEB_ROUTE_CONFIG_SETUP = 2
 } FSA_WebRoute;
 
 typedef enum {
@@ -21,6 +22,7 @@ typedef enum {
 } FSA_WebWaitResult;
 
 static inline const wchar_t *fsa_web_route_url(FSA_WebRoute route) {
+    if(route == FSA_WEB_ROUTE_CONFIG_SETUP) return L"http://127.0.0.1:8867/configuration.html?setup=output";
     return route == FSA_WEB_ROUTE_CONFIG
         ? L"http://127.0.0.1:8867/configuration.html"
         : L"http://127.0.0.1:8867/";
