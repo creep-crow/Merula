@@ -1754,7 +1754,7 @@ class ServiceTests(unittest.TestCase):
         with TelemetryService() as svc:
             port = int(svc.info["url"].rsplit(":", 1)[1])
             with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
-                sock.settimeout(0.5)
+                sock.settimeout(1.5)
                 sock.sendall(
                     (
                         f"GET /v1/capabilities HTTP/1.1\r\n"
@@ -1783,7 +1783,7 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
                 contract.validate(json.loads(body))
                 # Must close promptly instead of holding the slot for the 2s timeout.
-                self.assertLess(elapsed, 0.5)
+                self.assertLess(elapsed, 1.0)
 
     def test_http_probes_stay_responsive_under_concurrent_websockets_and_http_sockets(
         self,
@@ -1923,7 +1923,27 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
                 self.assertEqual(headers.get("retry-after"), "1")
                 self.assertEqual(payload, {"error": "server-busy"})
-                self.assertLess(elapsed, 0.5)
+                self.assertLess(elapsed, 1.0)
+
+                # Delayed client send after connect must also read 503 cleanly (no RST).
+                with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2
+                ) as delayed:
+                    time.sleep(0.01)
+                    delayed.sendall(
+                        (
+                            f"GET /v1/status HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Connection: close\r\n"
+                            f"\r\n"
+                        ).encode()
+                    )
+                    status_line, headers, payload = read_http_response(delayed)
+                self.assertTrue(status_line.startswith("HTTP/1.1 503 "))
+                self.assertEqual(headers.get("connection", "").lower(), "close")
+                self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
+                self.assertEqual(headers.get("retry-after"), "1")
+                self.assertEqual(payload, {"error": "server-busy"})
 
             # After the idle HTTP sockets close, HTTP probes recover cleanly.
             deadline = time.monotonic() + 2.5

@@ -46,17 +46,23 @@ _BUSY_RESPONSE = (
 
 def _send_busy(request):
     try:
+        deadline = time.monotonic() + 0.05
         request.settimeout(0.05)
         request.sendall(_BUSY_RESPONSE)
         try:
             request.shutdown(socket.SHUT_WR)
         except OSError:
             pass
-        try:
-            request.settimeout(0.0)
-            request.recv(4096)
-        except OSError:
-            pass
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            request.settimeout(remaining)
+            try:
+                if not request.recv(4096):
+                    break
+            except OSError:
+                break
     except OSError:
         pass
     finally:
