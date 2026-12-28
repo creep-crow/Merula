@@ -1,0 +1,192 @@
+diff --git a/src/renderer/olr/object_renderer.rs b/src/renderer/olr/object_renderer.rs
+--- a/src/renderer/olr/object_renderer.rs
++++ b/src/renderer/olr/object_renderer.rs
+@@ -101,16 +101,9 @@
+                 }
+                 // Maintain elements sorted by ascending ID so `render()` maps planar input
+                 // channels in a deterministic order without a separate HashMap or ID-index vector.
+-                match self.elements.iter().position(|e| e.id >= id) {
+-                    Some(pos) if self.elements[pos].id == id => {
+-                        self.elements[pos].channels = channels;
+-                    }
+-                    Some(pos) => {
+-                        self.elements.insert(pos, ObjectElement { id, channels });
+-                    }
+-                    None => {
+-                        self.elements.push(ObjectElement { id, channels });
+-                    }
++                match self.elements.binary_search_by_key(&id, |e| e.id) {
++                    Ok(pos) => self.elements[pos].channels = channels,
++                    Err(pos) => self.elements.insert(pos, ObjectElement { id, channels }),
+                 }
+                 Ok(())
+             }
+@@ -156,7 +149,8 @@
+         positions: &ObjectPosition,
+         duration: Samples,
+     ) -> Result<(), OarError> {
+-        if let Some(element) = self.elements.iter_mut().find(|e| e.id == id) {
++        if let Ok(index) = self.elements.binary_search_by_key(&id, |e| e.id) {
++            let element = &mut self.elements[index];
+             match positions {
+                 ObjectPosition::Polar(polar_coords) => {
+                     if polar_coords.len() != element.channels.len() {
+diff --git a/src/renderer/roar_renderer.rs b/src/renderer/roar_renderer.rs
+--- a/src/renderer/roar_renderer.rs
++++ b/src/renderer/roar_renderer.rs
+@@ -109,6 +109,8 @@
+     active_groups: Vec<GroupId>,
+     /// Renderers associated with each group.
+     group_renderers: HashMap<GroupId, Vec<ActiveRenderer>>,
++    /// Individual renderers stay in insertion order. Indexes are maintained on the cold path.
++    individual_index: HashMap<u32, usize>,
+     /// Scratch buffer for element-level rendering.
+     renderer_scratch: Vec<f32>,
+     /// Scratch buffer for group-level mixing.
+@@ -317,6 +319,7 @@
+             element_to_group: HashMap::new(),
+             active_groups: Vec::new(),
+             group_renderers: HashMap::new(),
++            individual_index: HashMap::new(),
+             renderer_scratch: vec![0.0f32; total_samples],
+             group_scratch: vec![0.0f32; total_samples],
+             limiter_enabled: false,
+@@ -526,6 +529,7 @@
+             Some(target_layout) => {
+                 let sub = self.instantiate_sub_renderer(id, config, target_layout)?;
+                 let renderers = self.group_renderers.entry(group_id).or_default();
++                self.individual_index.insert(id, renderers.len());
+                 renderers.push(ActiveRenderer { element_id: Some(id), renderer: sub });
+             }
+         }
+@@ -551,7 +555,13 @@
+                     active_rdr.renderer.remove_element(id)?;
+                 }
+             } else {
+-                renderers.retain(|r| r.element_id != Some(id));
++                let index = self.individual_index.remove(&id).ok_or(OarError::InvalidParameter)?;
++                renderers.remove(index);
++                for (pos, active) in renderers.iter().enumerate().skip(index) {
++                    if let Some(element) = active.element_id {
++                        self.individual_index.insert(element, pos);
++                    }
++                }
+             }
+         }
+ 
+@@ -611,11 +621,23 @@
+         }
+         let group = self.element_to_group.get(&id).ok_or(OarError::InvalidParameter)?;
+         let renderer = self.group_renderers.get_mut(group)
+-            .and_then(|renderers| renderers.iter_mut().find(|r| r.element_id == Some(id)))
++            .and_then(|renderers| renderers.get_mut(*self.individual_index.get(&id)?))
+             .ok_or(OarError::InvalidParameter)?;
+         renderer.renderer.reset_olr_element(id)?;
+         self.element_gains.remove(&id);
+         Ok(())
++    }
++
++    fn input_for<'a, 'b>(
++        inputs: &[(u32, PlanarBufferRef<'a, 'b>)],
++        id: u32,
++        ordered: bool,
++    ) -> Option<PlanarBufferRef<'a, 'b>> {
++        if ordered {
++            inputs.binary_search_by_key(&id, |entry| entry.0).ok().map(|i| inputs[i].1)
++        } else {
++            inputs.iter().find(|entry| entry.0 == id).map(|entry| entry.1)
++        }
+     }
+ 
+     fn render_impl(
+@@ -639,11 +661,12 @@
+         if !sparse && self.active_element_ids.len() != inputs.len() {
+             return Err(OarError::InvalidParameter);
+         }
++        let ordered = inputs.windows(2).all(|pair| pair[0].0 < pair[1].0);
+         for (index, &(id, data)) in inputs.iter().enumerate() {
+             let config = self.active_elements.get(&id).ok_or(OarError::InvalidParameter)?;
+             if data.num_channels() != config.channels().get()
+                 || data.num_samples() != samples
+-                || inputs[..index].iter().any(|entry| entry.0 == id)
++                || (!ordered && inputs[..index].iter().any(|entry| entry.0 == id))
+             {
+                 return Err(OarError::InvalidParameter);
+             }
+@@ -663,13 +686,13 @@
+ 
+             for active_rdr in renderers {
+                 let individual = if let Some(id) = active_rdr.element_id {
+-                    let Some((_, data)) = inputs.iter().find(|entry| entry.0 == id) else {
++                    let Some(data) = Self::input_for(inputs, id, ordered) else {
+                         if sparse {
+                             continue;
+                         }
+                         return Err(OarError::InvalidParameter);
+                     };
+-                    Some(*data)
++                    Some(data)
+                 } else {
+                     None
+                 };
+@@ -875,7 +898,7 @@
+             let active_rdr = if is_obr_element {
+                 renderers.iter_mut().find(|r| r.element_id.is_none())
+             } else {
+-                renderers.iter_mut().find(|r| r.element_id == Some(id))
++                self.individual_index.get(&id).and_then(|&index| renderers.get_mut(index))
+             };
+             if let Some(rdr) = active_rdr {
+                 rdr.renderer.update_element_positions(id, positions, duration)?;
+@@ -913,7 +936,7 @@
+             let active_rdr = if is_obr_element {
+                 renderers.iter_mut().find(|r| r.element_id.is_none())
+             } else {
+-                renderers.iter_mut().find(|r| r.element_id == Some(id))
++                self.individual_index.get(&id).and_then(|&index| renderers.get_mut(index))
+             };
+             if let Some(rdr) = active_rdr {
+                 match rdr.renderer.update_element_downmix_mode(id, mode, duration) {
+@@ -1129,4 +1152,42 @@
+         r.render(&[(13, x)], &mut y).unwrap();
+         assert!((y.channel_mut(1)[7] - 0.875).abs() < 1e-5);
+     }
++
++    #[test]
++    fn merula_index_survives_removal_reinsertion_and_unordered_input() {
++        let n = Samples::new(8).unwrap();
++        let mut r = RoarRenderer::create(
++            &Config::new(OutputLayout::Stereo, n, SampleRate::new(48000).unwrap()).unwrap(),
++        ).unwrap();
++        r.prepare_olr_geometry().unwrap();
++        let g = r.add_audio_group().unwrap();
++        let g2 = r.add_audio_group().unwrap();
++        let element = AudioElementConfig::ObjectBased(
++            crate::common::definitions::ObjectBasedConfig::new(1, None).unwrap(),
++        );
++        for id in [7, 31, 2, 5] {
++            r.add_element(g, id, &element).unwrap();
++        }
++        r.remove_element(31).unwrap();
++        r.add_element(g2, 31, &element).unwrap();
++        r.remove_element(7).unwrap();
++        r.add_element(g, 7, &element).unwrap();
++        let mono = [&[1.0; 8][..]];
++        let x = PlanarBufferRef::new(&mono, 1, n).unwrap();
++        let mut out = [&mut [0.; 8][..], &mut [0.; 8][..]];
++        let mut y = PlanarBufferMut::new(&mut out, 2, n).unwrap();
++        for ids in [[2, 5, 7, 31], [31, 2, 7, 5]] {
++            for id in ids {
++                r.reset_olr_element(id).unwrap();
++                let p = crate::common::definitions::PolarCoordinate::new_from_floats(
++                    if id == 2 { 30. } else { -30. }, 0., 1.,
++                ).unwrap();
++                r.update_element_positions(id, &ObjectPosition::Polar(vec![p]), n).unwrap();
++            }
++            assert!(r.render_olr_sparse(&[(7, x), (31, x), (7, x)], &mut y).is_err());
++            r.render(&ids.map(|id| (id, x)), &mut y).unwrap();
++            assert!(y.channel_mut(0).iter().all(|&x| (x - 1.).abs() < 1e-5));
++            assert!(y.channel_mut(1).iter().all(|&x| (x - 3.).abs() < 1e-5));
++        }
++    }
+ }

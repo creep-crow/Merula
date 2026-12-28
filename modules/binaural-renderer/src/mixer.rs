@@ -3,6 +3,9 @@ use crate::direct_path::REFERENCE_DELAY;
 use crate::{BinauralConfig, BinauralMode, SAMPLE_RATE_HZ};
 
 pub(crate) const FADE: usize = SAMPLE_RATE_HZ as usize / 50;
+// The host can disable gain matching. Reserve room for the +6 dB ceiling
+// and the other inputs during a mode transition even in that case.
+pub(crate) const ROOM_OUTPUT_LIMIT: f32 = f32::MAX / 8.;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ramp {
@@ -48,6 +51,7 @@ pub(crate) fn calibrate(
     let duration = room.tail_frames().min(65_535) + 1;
     let mut scratch = vec![[0.; 2]; block];
     let mut energy = 0f64;
+    let mut absolute = [0_f64; 2];
     let mut envelope = vec![0f32; duration];
     for ear in 0..2 {
         room.reset();
@@ -58,7 +62,8 @@ pub(crate) fn calibrate(
             }
             room.process(&mut scratch);
             for (level, pair) in envelope[offset..].iter_mut().zip(&scratch) {
-                for x in pair {
+                for (x, sum) in pair.iter().zip(&mut absolute) {
+                    *sum += f64::from(*x).abs();
                     energy += f64::from(*x).powi(2);
                     *level = level.max(x.abs());
                 }
@@ -66,7 +71,17 @@ pub(crate) fn calibrate(
         }
     }
     room.reset();
-    if !energy.is_finite() || energy <= 1e-20 {
+    // Worst-case coherent sum at each output, over *both* input columns.
+    // A small post-convolution trim cannot repair an overflow inside the FIR.
+    let input_bound = f64::from(crate::MAX_PCM)
+        * (crate::MAX_SCENE_OBJECTS as f64 * f64::from(crate::MAX_GAIN)
+            + crate::MAX_BED_CHANNELS as f64);
+    if !energy.is_finite()
+        || energy <= 1e-20
+        || absolute
+            .iter()
+            .any(|x| x * input_bound > f64::from(ROOM_OUTPUT_LIMIT))
+    {
         return None;
     }
     let gain = (2. / energy).sqrt().min(10_f64.powf(6. / 20.)) as f32;
@@ -122,20 +137,17 @@ impl Alignment {
     }
 }
 
-fn gains(c: &BinauralConfig, measured_gain: f32) -> [f32; 3] {
+fn gains(c: &BinauralConfig, measured_gain: f32, spatial: [f32; 2]) -> [f32; 3] {
     if !c.equal_loudness_match {
         return [1.; 3];
     }
-    // Unity is the reference for the dry constant-power pan law. Subtract
-    // estimated *energy*, not amplitude, of the independent room taps.
-    // The direct path and the supplied stereo BRIR use unit-energy targets.
-    // An uncalibrated third-party room cannot guarantee programme parity.
+    // Dry gains are measured against a fixed pink-power reference using
+    // the actual prepared filters. Account separately for the room return.
     let room_power = crate::room::reference_power();
     [
         1.,
-        (1. + room_power * c.hybrid.externalization.powi(2))
-            .sqrt()
-            .recip(),
+        spatial[usize::from(c.hybrid.hoa_order - 3)]
+            / (1. + room_power * c.hybrid.externalization.powi(2)).sqrt(),
         measured_gain,
     ]
 }
@@ -154,6 +166,7 @@ fn unit(mode: BinauralMode) -> [f32; 3] {
 
 pub(crate) struct Mixer {
     measured_gain: f32,
+    spatial: [f32; 2],
     measured_onset: usize,
     warming: usize,
     mode: BinauralMode,
@@ -165,9 +178,15 @@ pub(crate) struct Mixer {
     lfe: [Ramp; 3],
 }
 impl Mixer {
-    pub fn new(c: &BinauralConfig, measured_gain: f32, measured_onset: usize) -> Self {
+    pub fn new(
+        c: &BinauralConfig,
+        measured_gain: f32,
+        measured_onset: usize,
+        spatial: [f32; 2],
+    ) -> Self {
         Self {
             measured_gain,
+            spatial,
             measured_onset,
             warming: 0,
             mode: c.mode,
@@ -175,12 +194,12 @@ impl Mixer {
             origin: unit(c.mode),
             angle: 0.,
             fade: 0,
-            trim: gains(c, measured_gain).map(Ramp::new),
+            trim: gains(c, measured_gain, spatial).map(Ramp::new),
             lfe: bass(c).map(Ramp::new),
         }
     }
     pub fn reset(&mut self, c: &BinauralConfig) {
-        *self = Self::new(c, self.measured_gain, self.measured_onset);
+        *self = Self::new(c, self.measured_gain, self.measured_onset, self.spatial);
     }
     pub fn update(&mut self, c: &BinauralConfig) {
         if self.mode != c.mode {
@@ -206,7 +225,11 @@ impl Mixer {
                 self.fade = FADE;
             }
         }
-        for (r, g) in self.trim.iter_mut().zip(gains(c, self.measured_gain)) {
+        for (r, g) in self
+            .trim
+            .iter_mut()
+            .zip(gains(c, self.measured_gain, self.spatial))
+        {
             r.set(g);
         }
         for (r, g) in self.lfe.iter_mut().zip(bass(c)) {
@@ -260,9 +283,9 @@ impl Mixer {
                     bass += w * w * (self.lfe[j].value(i + 1) - 1.);
                 }
             }
-            let low = lfe.map_or(0., |x| x[i]) * bass;
-            left[i] = output[0] + low;
-            right[i] = output[1] + low;
+            let low = lfe.map_or(0., |x| crate::flush_pcm(x[i], crate::PCM_FLOOR.to_bits())) * bass;
+            left[i] = crate::flush_pcm(output[0] + low, crate::PCM_FLOOR.to_bits());
+            right[i] = crate::flush_pcm(output[1] + low, crate::PCM_FLOOR.to_bits());
         }
         for r in self.trim.iter_mut().chain(&mut self.lfe) {
             r.advance(dst.len());

@@ -196,7 +196,9 @@ try {
     $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'init', '-q') 'Failed to initialize upstream primary repo'
     $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'config', 'uploadpack.allowAnySHA1InWant', 'true') 'Failed to enable allowAnySHA1InWant on primary'
     Set-Content -LiteralPath (Join-Path $upstreamPrimary 'hello.txt') -Value "roar-v1`n" -NoNewline -Encoding Ascii
-    $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'add', 'hello.txt') 'Failed to stage rev1'
+    Set-Content -LiteralPath (Join-Path $upstreamPrimary 'other.txt') -Value "other`n" -NoNewline -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $upstreamPrimary '.gitignore') -Value "ignored.rs`n" -NoNewline -Encoding Ascii
+    $null = Invoke-GitChecked @('-C', $upstreamPrimary, 'add', 'hello.txt', 'other.txt', '.gitignore') 'Failed to stage rev1'
     $null = Invoke-GitChecked @('-C', $upstreamPrimary, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'rev1') 'Failed to commit rev1'
     $rev1 = (Invoke-GitChecked @('-C', $upstreamPrimary, 'rev-parse', 'HEAD') 'Failed to resolve rev1').Trim()
 
@@ -220,17 +222,39 @@ try {
     $upstreamPrimaryUri = ConvertTo-FileUri $upstreamPrimary
     $upstreamMirrorUri = ConvertTo-FileUri $upstreamMirror
 
-    $testPatch = Join-Path $tempRoot 'roar-test.patch'
-    $patchText = @(
-        'diff --git a/hello.txt b/hello.txt',
-        '--- a/hello.txt',
-        '+++ b/hello.txt',
-        '@@ -1 +1 @@',
-        '-roar-v1',
-        '+roar-v1-patched',
-        ''
-    ) -join "`n"
-    Set-Content -LiteralPath $testPatch -Value $patchText -NoNewline -Encoding Ascii
+    $roarScript = Join-Path $repoRoot 'modules/croksor/RoarSource.ps1'
+    . $roarScript
+    $spec = Get-RoarSourceSpec $sourcesRoot
+    $layers = 'host','recovery','realtime','silence','reuse','lookup','opt5'
+    if ($spec.Patches.Count -ne $layers.Count) { throw 'ROAR stack length mismatch' }
+    $spec.Revision = $rev1
+    New-Item -ItemType Directory -Path (Split-Path -Parent $spec.Patches[0]) -Force | Out-Null
+    $before = 'roar-v1'
+    for ($i = 0; $i -lt $layers.Count; $i++) {
+        $after = 'roar-v1-' + $layers[$i]
+        if ((Split-Path -Leaf $spec.Patches[$i]) -cne "roar-1.2.1-$($layers[$i]).patch") {
+            throw "Unexpected ROAR layer at position $i"
+        }
+        $patchText = @(
+            'diff --git a/hello.txt b/hello.txt',
+            '--- a/hello.txt',
+            '+++ b/hello.txt',
+            '@@ -1 +1 @@',
+            "-$before",
+            "+$after",
+            ''
+        ) -join "`n"
+        Set-Content -LiteralPath $spec.Patches[$i] -Value $patchText -NoNewline -Encoding Ascii
+        $before = $after
+    }
+
+    function Assert-RoarFailure([scriptblock]$Action, [string]$Expected) {
+        try { & $Action } catch {
+            if ($_.Exception.Message -notlike "*$Expected*") { throw }
+            return
+        }
+        throw "Expected ROAR failure containing '$Expected'"
+    }
 
     & {
         $root = (Resolve-Path -LiteralPath $sourcesRoot).Path
@@ -278,10 +302,10 @@ try {
             }
 
             # 8e. Recovery from partial non-git directory
-            $roarCheckoutDir = Join-Path $root 'work/roar'
+            $roarCheckoutDir = $spec.Source
             $partialMarker = Join-Path $roarCheckoutDir 'partial.txt'
             New-SentinelFile $partialMarker 'partial-leftover'
-            Checkout-Pinned $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
+            Checkout-Pinned $upstreamPrimaryUri $roarCheckoutDir $rev1 | Out-Null
             if (Test-Path -LiteralPath $partialMarker) {
                 throw 'Checkout-Pinned did not remove partial non-git directory'
             }
@@ -294,7 +318,7 @@ try {
             New-Item -ItemType Directory -Path $roarCheckoutDir -Force | Out-Null
             $null = Invoke-GitChecked @('-C', $roarCheckoutDir, 'init', '-q') 'Failed to init partial git dir'
             $null = Invoke-GitChecked @('-C', $roarCheckoutDir, 'remote', 'add', 'origin', 'https://invalid.invalid/stale.git') 'Failed to add stale remote'
-            Checkout-Pinned $upstreamPrimaryUri 'work/roar' $rev1 | Out-Null
+            Checkout-Pinned $upstreamPrimaryUri $roarCheckoutDir $rev1 | Out-Null
             if ((Invoke-GitChecked @('-C', $roarCheckoutDir, 'rev-parse', 'HEAD') 'Failed to read partial-git recovered HEAD').Trim() -ne $rev1) {
                 throw 'Partial-git Checkout-Pinned did not check out rev1'
             }
@@ -442,68 +466,110 @@ try {
                 }
             }
 
-            # 9. Reset-RoarProduct initial + clean repeat mtime preservation, dirty/untracked/patch-digest/revision recovery, and Assert-WorkPath boundary
-            $roarProductDir = Join-Path $root 'work/roar-product-1.1'
-            $roarProductFile = Join-Path $roarProductDir 'hello.txt'
-            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Initial Reset-RoarProduct patch content mismatch'
+            # 9. Real seven-layer Git operations with no network or host cargo.
+            $roarProductFile = Join-Path $spec.Product 'hello.txt'
+            $patched = "roar-v1-opt5`n"
+            $savedIndex = $env:GIT_INDEX_FILE
+            try {
+                $env:GIT_INDEX_FILE = Join-Path $tempRoot 'sentinel-index'
+                Reset-RoarProduct $spec
+                Assert-NormalizedFileContent $roarProductFile $patched 'Initial ROAR patch content mismatch'
+                Sync-RoarProductTree $spec $spec.Product
+                if (($env:GIT_INDEX_FILE -ne (Join-Path $tempRoot 'sentinel-index')) -or (Test-Path -LiteralPath $env:GIT_INDEX_FILE)) {
+                    throw 'ROAR verification changed the calling Git index'
+                }
+            } finally {
+                $env:GIT_INDEX_FILE = $savedIndex
+            }
+            $null = Invoke-GitChecked @('-C',$spec.Product,'diff','--cached','--exit-code') 'ROAR verifier modified the checkout index'
 
-            # 9a. Clean repeat run must preserve file LastWriteTimeUtc timestamps
+            # Keep Cargo's cached dependency fresh without rewriting its inputs.
             $expectedMtime = [DateTime]::SpecifyKind([DateTime]::new(2026, 1, 2, 3, 4, 5), [DateTimeKind]::Utc)
             (Get-Item -LiteralPath $roarProductFile).LastWriteTimeUtc = $expectedMtime
-            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Clean repeat Reset-RoarProduct patch content mismatch'
-            $actualMtime = (Get-Item -LiteralPath $roarProductFile).LastWriteTimeUtc
-            if ($actualMtime -ne $expectedMtime) {
-                throw "Clean repeat Reset-RoarProduct did not preserve LastWriteTimeUtc (expected $expectedMtime, got $actualMtime)"
+            Reset-RoarProduct $spec
+            Assert-NormalizedFileContent $roarProductFile $patched 'Clean repeat ROAR patch content mismatch'
+            if ((Get-Item -LiteralPath $roarProductFile).LastWriteTimeUtc -ne $expectedMtime) {
+                throw 'Clean repeat ROAR checkout did not preserve LastWriteTimeUtc'
             }
+            # Staged changes alone must invalidate the checkout even if the
+            # working files still match the expected seven-layer tree.
+            $null = Invoke-GitChecked @('-C',$spec.Product,'add','hello.txt') 'Failed to stage a product change'
+            Assert-RoarFailure { Sync-RoarProductTree $spec $spec.Product } 'unexpected staged changes'
+            Reset-RoarProduct $spec
+            $null = Invoke-GitChecked @('-C',$spec.Product,'diff','--cached','--exit-code') 'Staged change survived a ROAR refresh'
+            Assert-NormalizedFileContent $roarProductFile $patched 'Staged change recovery content mismatch'
+            $extra = Join-Path $spec.Product 'extra.txt'
+            New-SentinelFile $extra 'untracked-only'
+            Reset-RoarProduct $spec
+            if (Test-Path -LiteralPath $extra) { throw 'Untracked file alone did not invalidate the ROAR checkout' }
 
-            # 9b. Corrupted tracked file + stale untracked file must trigger full reset
-            Set-Content -LiteralPath $roarProductFile -Value 'corrupted-state' -NoNewline -Encoding Ascii
-            $staleProductFile = Join-Path $roarProductDir 'stale.txt'
-            New-SentinelFile $staleProductFile 'stale-roar'
-            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Repeat Reset-RoarProduct patch content mismatch'
-            if (Test-Path -LiteralPath $staleProductFile) {
-                throw 'Repeat Reset-RoarProduct did not remove existing work/roar-product-1.1 before re-cloning'
+            # A change to even the last patch must not reuse the old product.
+            $alt = $spec.PSObject.Copy()
+            $alt.Patches = $spec.Patches.Clone()
+            $alt.Patches[6] = Join-Path $tempRoot 'roar-test-alt.patch'
+            $altText = [IO.File]::ReadAllText($spec.Patches[6]).Replace('+roar-v1-opt5','+roar-v1-alt')
+            [IO.File]::WriteAllText($alt.Patches[6], $altText)
+            Reset-RoarProduct $alt
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-alt`n" 'Changed ROAR patch did not rebuild the product'
+            Reset-RoarProduct $spec
+            Assert-NormalizedFileContent $roarProductFile $patched 'Restoring original ROAR patch failed'
+
+            # Reverse application alone would accept unrelated edits and ignored files.
+            $unrelated = Join-Path $spec.Product 'other.txt'
+            Set-Content -LiteralPath $unrelated -Value 'edited' -NoNewline -Encoding Ascii
+            Assert-RoarFailure { Sync-RoarProductTree $spec $spec.Product } 'unexpected changes'
+            Assert-FileContent $unrelated 'edited' 'Standalone build modified unrelated content'
+            $null = Invoke-GitChecked @('-C',$spec.Product,'restore','other.txt') 'Failed to restore unrelated content'
+            $stale = Join-Path $spec.Product 'ignored.rs'
+            New-SentinelFile $stale 'unexpected'
+            Assert-RoarFailure { Sync-RoarProductTree $spec $spec.Product } 'unexpected changes'
+            Assert-FileContent $stale 'unexpected' 'Standalone build removed an extra source'
+            Set-Content -LiteralPath $roarProductFile -Value "roar-v1-silence`n" -NoNewline -Encoding Ascii
+            Reset-RoarProduct $spec
+            Assert-NormalizedFileContent $roarProductFile $patched 'Repeat ROAR patch content mismatch'
+            if (Test-Path -LiteralPath $stale) { throw 'Stale ROAR product source survived CI refresh' }
+            Set-Content -LiteralPath $roarProductFile -Value "roar-v1-silence`n" -NoNewline -Encoding Ascii
+            Assert-RoarFailure { Sync-RoarProductTree $spec $spec.Product } 'incomplete patch stack'
+            Assert-NormalizedFileContent $roarProductFile "roar-v1-silence`n" 'Partial ROAR stack was modified'
+            $null = Invoke-GitChecked @('-C',$spec.Product,'restore','hello.txt') 'Failed to restore pristine pin'
+            Sync-RoarProductTree $spec $spec.Product
+            Assert-NormalizedFileContent $roarProductFile $patched 'Standalone build did not patch a pristine pin'
+
+            $bad = $spec.PSObject.Copy()
+            $bad.Revision = $rev2
+            Assert-RoarFailure { Sync-RoarProductTree $bad $spec.Product } 'validated pin'
+            $bad = $spec.PSObject.Copy()
+            $bad.Patches = $spec.Patches.Clone()
+            $bad.Patches[6] = Join-Path $tempRoot 'missing.patch'
+            Assert-RoarFailure { Reset-RoarProduct $bad } 'missing.patch'
+            $bad.Patches[6] = $spec.Patches[0]
+            Assert-RoarFailure { Reset-RoarProduct $bad } 'apply'
+            Assert-NormalizedFileContent $roarProductFile $patched 'Invalid stack removed the previous ROAR checkout'
+            if (Get-ChildItem -LiteralPath (Join-Path $root 'work') -Filter '.*.staging-*' -Force) {
+                throw 'ROAR staging checkout left behind after failed patch'
             }
-
-            # 9c. Untracked file alone (with intact patched content) must trigger full reset
-            New-SentinelFile $staleProductFile 'untracked-only'
-            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Untracked-only Reset-RoarProduct patch content mismatch'
-            if (Test-Path -LiteralPath $staleProductFile) {
-                throw 'Reset-RoarProduct did not rebuild when an untracked file was present'
+            $bad = $spec.PSObject.Copy()
+            $bad.Product = '../escape-roar'
+            Assert-RoarFailure { Reset-RoarProduct $bad } 'escapes workspace work directory'
+            $bad.Product = $minhookDir
+            Assert-RoarFailure { Reset-RoarProduct $bad } 'unmanaged ROAR checkout'
+            if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                # Keep both ends in this disposable workspace. Do not let a
+                # recursive Windows PowerShell cleanup traverse the junction.
+                $link = Join-Path $spec.Product 'nested-link'
+                New-Item -ItemType Junction -Path $link -Target $minhookDir | Out-Null
+                try {
+                    Assert-RoarFailure { Reset-RoarProduct $spec } 'linked ROAR checkout'
+                    Assert-RoarFailure { Sync-RoarProductTree $spec $spec.Product } 'linked ROAR checkout'
+                    Assert-NormalizedFileContent $minhookFile "roar-v1`n" 'ROAR verifier touched the junction target'
+                } finally {
+                    [IO.Directory]::Delete($link, $false)
+                }
             }
-
-            # 9d. Changed patch digest must trigger clean rebuild with updated patch
-            $testPatchAlt = Join-Path $tempRoot 'roar-test-alt.patch'
-            $patchAltText = @(
-                'diff --git a/hello.txt b/hello.txt',
-                '--- a/hello.txt',
-                '+++ b/hello.txt',
-                '@@ -1 +1 @@',
-                '-roar-v1',
-                '+roar-v1-patched-v2',
-                ''
-            ) -join "`n"
-            Set-Content -LiteralPath $testPatchAlt -Value $patchAltText -NoNewline -Encoding Ascii
-            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatchAlt | Out-Null
-            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched-v2`n" 'Changed patch digest did not rebuild work/roar-product-1.1'
-
-            # 9e. Restore original patch and verify Assert-WorkPath boundary enforcement
-            Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' $rev1 $testPatch | Out-Null
-            Assert-NormalizedFileContent $roarProductFile "roar-v1-patched`n" 'Restoring original patch failed in Reset-RoarProduct'
-
-            $roarEscapeErr = $null
-            try {
-                Reset-RoarProduct 'work/roar' '../escape-roar' $rev1 $testPatch | Out-Null
-            } catch {
-                $roarEscapeErr = $_.Exception.Message
-            }
-            if (($null -eq $roarEscapeErr) -or ($roarEscapeErr -notlike '*escapes workspace work directory*')) {
-                throw "Reset-RoarProduct must reject path '../escape-roar', got: $roarEscapeErr"
-            }
+            $productLock = Join-Path $spec.Product '.git/index.lock'
+            New-SentinelFile $productLock 'active-product-lock'
+            Assert-RoarFailure { Reset-RoarProduct $spec } 'Active Git lock detected'
+            Assert-FileContent $productLock 'active-product-lock' 'ROAR refresh deleted a live Git lock'
         } finally {
             Pop-Location
         }
@@ -511,53 +577,24 @@ try {
 
     # 10. Standalone -Stage Sources with CARGO_HOME/RUSTUP_HOME unset and with custom overrides
     $standaloneRoot = Join-Path $tempRoot 'standalone-sources'
-    New-Item -ItemType Directory -Path (Join-Path $standaloneRoot 'work/minhook/.git') -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $standaloneRoot 'work/roar/.git') -Force | Out-Null
-    $shimBinDir = Join-Path $tempRoot 'git-shim'
-    New-Item -ItemType Directory -Path $shimBinDir -Force | Out-Null
-    if ([IO.Path]::DirectorySeparatorChar -eq '\') {
-        $shimScript = @(
-            '@echo off',
-            'echo %* | findstr /C:"--is-inside-work-tree" >nul',
-            'if not errorlevel 1 (',
-            '    echo true',
-            '    exit /b 0',
-            ')',
-            'echo %* | findstr /C:"rev-parse" >nul',
-            'if not errorlevel 1 (',
-            '    echo %* | findstr /I /C:"minhook" >nul',
-            '    if not errorlevel 1 (',
-            '        echo c3fcafdc10146beb5919319d0683e44e3c30d537',
-            '        exit /b 0',
-            '    )',
-            '    echo b3051102efaab6a7c44399c9bc9f986a0f822a22',
-            '    exit /b 0',
-            ')',
-            'exit /b 0',
-            ''
-        ) -join "`r`n"
-        Set-Content -LiteralPath (Join-Path $shimBinDir 'git.cmd') -Value $shimScript -NoNewline -Encoding Ascii
-    } else {
-        $shimScript = @(
-            '#!/bin/sh',
-            'case "$*" in',
-            '  *--is-inside-work-tree*) echo true; exit 0 ;;',
-            '  *rev-parse*)',
-            '    case "$*" in',
-            '      *minhook*) echo c3fcafdc10146beb5919319d0683e44e3c30d537; exit 0 ;;',
-            '      *) echo b3051102efaab6a7c44399c9bc9f986a0f822a22; exit 0 ;;',
-            '    esac',
-            '    ;;',
-            'esac',
-            'exit 0',
-            ''
-        ) -join "`n"
-        $unixShimPath = Join-Path $shimBinDir 'git'
-        Set-Content -LiteralPath $unixShimPath -Value $shimScript -NoNewline -Encoding Ascii
-        & chmod +x $unixShimPath
-    }
-
-    $env:PATH = "$shimBinDir$([IO.Path]::PathSeparator)$savedPath"
+    # Exercise the actual bootstrap in a disposable copy with both remotes
+    # redirected to the offline fixture. This also checks helper discovery.
+    $standalonePrepare = Join-Path $standaloneRoot 'tools/ci/Prepare-Windows.ps1'
+    $standaloneRoar = Join-Path $standaloneRoot 'modules/croksor/RoarSource.ps1'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $standalonePrepare) -Force | Out-Null
+    New-Item -ItemType Directory -Path (Split-Path -Parent $standaloneRoar) -Force | Out-Null
+    Copy-Item -LiteralPath (Split-Path -Parent $spec.Patches[0]) -Destination (Split-Path -Parent $standaloneRoar) -Recurse
+    $bootstrap = [IO.File]::ReadAllText($prepareScript)
+    $bootstrap = $bootstrap.Replace('https://github.com/TsudaKageyu/minhook.git', $upstreamPrimaryUri)
+    $bootstrap = $bootstrap.Replace('https://github.com/AOMediaCodec/roar.git', $upstreamPrimaryUri)
+    $bootstrap = $bootstrap.Replace('c3fcafdc10146beb5919319d0683e44e3c30d537', $rev1)
+    if ($bootstrap -match "Checkout-Pinned 'https?://") { throw 'Unexpected remote in standalone fixture' }
+    [IO.File]::WriteAllText($standalonePrepare, $bootstrap)
+    $helper = [IO.File]::ReadAllText($roarScript).Replace((Get-RoarSourceSpec $standaloneRoot).Revision, $rev1)
+    [IO.File]::WriteAllText($standaloneRoar, $helper)
+    $prepareScript = $standalonePrepare
+    $savedProtocols = $env:GIT_ALLOW_PROTOCOL
+    $env:GIT_ALLOW_PROTOCOL = 'file'
     try {
         # 10a. CARGO_HOME and RUSTUP_HOME unset
         $env:CARGO_HOME = $null
@@ -615,7 +652,7 @@ try {
         Assert-FileContent $customSourcesCargoSentinel 'cargo-override-ok' 'Custom CARGO_HOME override must remain intact'
         Assert-FileContent $customSourcesRustupSentinel 'rustup-override-ok' 'Custom RUSTUP_HOME override must remain intact'
     } finally {
-        $env:PATH = $savedPath
+        $env:GIT_ALLOW_PROTOCOL = $savedProtocols
     }
 
     Write-Output 'Prepare-Windows.ps1 cleanup boundary and Sources idempotency regression tests passed.'
