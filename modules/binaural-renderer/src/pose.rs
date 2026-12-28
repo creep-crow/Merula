@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const MAX_COORD_M: f64 = 1e6;
-const TRACKING: u32 = 1;
-const POSITION_VALID: u32 = 2;
-const RECENTER: u32 = 4;
+pub const TRACKING: u32 = 1;
+pub const POSITION_VALID: u32 = 2;
+pub const RECENTER: u32 = 4;
 
 /// Both tracker fields use the same right-handed world axes (right, front, up).
 /// Scene points and directions use Windows axes (right, up, back).

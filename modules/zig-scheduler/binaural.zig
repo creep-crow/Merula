@@ -34,7 +34,49 @@ pub fn validProfilePath(path: []const u8, extension: []const u8) bool {
 
 pub const Mode = enum(u32) { crossfeed, hybrid, brir };
 pub const Decoder = enum(u32) { @"magls-pc" = 0, bimagls = 1 };
-const Tracker = enum { none, osc, opentrack, @"usb-imu" };
+pub const Tracker = enum { none, osc, opentrack, @"usb-imu" };
+
+fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+pub const HeadTracking = struct {
+    enabled: bool = false,
+    source: Tracker = .none,
+    port: ?u16 = null,
+    axisInvert: u8 = 0,
+    device: ?[]const u8 = null,
+    oscPath: ?[]const u8 = null,
+
+    pub fn effectivePort(self: HeadTracking) u16 {
+        return self.port orelse switch (self.source) {
+            .opentrack => 4242,
+            else => 9000,
+        };
+    }
+
+    pub fn eql(a: HeadTracking, b: HeadTracking) bool {
+        return a.enabled == b.enabled and
+            a.source == b.source and
+            a.effectivePort() == b.effectivePort() and
+            a.axisInvert == b.axisInvert and
+            optStrEql(a.device, b.device) and
+            optStrEql(a.oscPath, b.oscPath);
+    }
+};
+
+pub const TrackingStatus = struct {
+    enabled: bool = false,
+    source: []const u8 = "none",
+    active: bool = false,
+    fresh: bool = false,
+    fault: bool = false,
+    received: u64 = 0,
+    rejected: u64 = 0,
+    published: u64 = 0,
+};
+
 pub const Settings = struct {
     enabled: bool = true,
     mode: Mode = .hybrid,
@@ -52,7 +94,7 @@ pub const Settings = struct {
     drrFrontProtectDb: f32 = 3,
     lfeGainDb: f32 = 0,
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
-    headTracking: struct { enabled: bool = false, source: Tracker = .none, port: u16 = 9000 } = .{},
+    headTracking: HeadTracking = .{},
 
     fn range(x: f32, min: f32, max: f32) bool {
         return x >= min and x <= max;
@@ -77,6 +119,21 @@ pub const Settings = struct {
             if (tracking.object.get("source")) |v| {
                 if (v != .string or std.meta.stringToEnum(Tracker, v.string) == null)
                     return .{ .field = "binaural.headTracking.source", .expected = "none | osc | opentrack | usb-imu" };
+            }
+            if (tracking.object.get("enabled")) |v| {
+                if (v != .bool) return .{ .field = "binaural.headTracking.enabled", .expected = "true | false" };
+            }
+            if (tracking.object.get("port")) |v| {
+                if (v != .integer or v.integer < 1 or v.integer > 65535)
+                    return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
+            }
+            if (tracking.object.get("axisInvert")) |v| {
+                if (v != .integer or v.integer < 0 or v.integer > 7)
+                    return .{ .field = "binaural.headTracking.axisInvert", .expected = "0..7" };
+            }
+            inline for (.{ "device", "oscPath" }) |key| {
+                if (tracking.object.get(key)) |v| if (v != .null and v != .string)
+                    return .{ .field = "binaural.headTracking." ++ key, .expected = "string or null" };
             }
         }
         inline for (.{ "sofaFile", "brirFile" }) |key| {
@@ -107,8 +164,13 @@ pub const Settings = struct {
             if (!range(dim, 1, 30)) return .{ .field = std.fmt.comptimePrint("binaural.roomDimsM.{d}", .{index}), .expected = "1..30" };
         }
         if (self.mode == .brir and self.brirFile == null) return .{ .err = error.BinauralBrirRequired, .field = "binaural.brirFile", .expected = "Local absolute path to a four-channel .wav file" };
-        if (self.headTracking.enabled) return .{ .err = error.ExternalTrackerUnavailable, .field = "binaural.headTracking.enabled", .expected = "false" };
-        if (self.headTracking.port == 0) return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
+        if (self.headTracking.enabled and self.headTracking.source == .none) {
+            return .{ .err = error.ExternalTrackerUnavailable, .field = "binaural.headTracking.enabled", .expected = "false when source is none" };
+        }
+        if (self.headTracking.port) |p| {
+            if (p == 0) return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
+        }
+        if (self.headTracking.axisInvert > 7) return .{ .field = "binaural.headTracking.axisInvert", .expected = "0..7" };
         if (self.sofaFile) |file| if (!validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.sofaFile", .expected = "Local absolute path to a .sofa file" };
         if (self.brirFile) |file| if (!validProfilePath(file, ".wav")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.brirFile", .expected = "Local absolute path to a .wav file" };
         return null;
@@ -165,3 +227,32 @@ pub const Native = extern struct {
 /// in the same monotonic clock domain as Croksor's qpc_ns().
 pub const HeadPose = extern struct { quat_xyzw: [4]f32, pos_xyz_m: [3]f32, timestamp_ns: u64, flags: u32 };
 pub const Metrics = extern struct { direct: u32, overflow: u32, beds: u32, fading: u32, age_us: u64, ild_db: f32, ic: f32, mode: u32 };
+
+test "headTracking validation unlocks opentrack, osc, and usb-imu while rejecting none and port 0" {
+    const valid_sources = [_]Tracker{ .opentrack, .osc, .@"usb-imu" };
+    for (valid_sources) |src| {
+        const s = Settings{ .headTracking = .{ .enabled = true, .source = src, .axisInvert = 0b101 } };
+        try s.validate();
+    }
+
+    const opentrack_default = HeadTracking{ .enabled = true, .source = .opentrack };
+    try std.testing.expectEqual(@as(u16, 4242), opentrack_default.effectivePort());
+
+    const osc_default = HeadTracking{ .enabled = true, .source = .osc };
+    try std.testing.expectEqual(@as(u16, 9000), osc_default.effectivePort());
+
+    const none_enabled = Settings{ .headTracking = .{ .enabled = true, .source = .none } };
+    const none_issue = none_enabled.validationIssue(true).?;
+    try std.testing.expectEqual(error.ExternalTrackerUnavailable, none_issue.err);
+    try std.testing.expectEqualStrings("binaural.headTracking.enabled", none_issue.field);
+
+    const zero_port = Settings{ .headTracking = .{ .enabled = true, .source = .opentrack, .port = 0 } };
+    const port_issue = zero_port.validationIssue(true).?;
+    try std.testing.expectEqual(error.InvalidBinauralConfig, port_issue.err);
+    try std.testing.expectEqualStrings("binaural.headTracking.port", port_issue.field);
+
+    const bad_invert = Settings{ .headTracking = .{ .enabled = true, .source = .opentrack, .axisInvert = 8 } };
+    const inv_issue = bad_invert.validationIssue(true).?;
+    try std.testing.expectEqual(error.InvalidBinauralConfig, inv_issue.err);
+    try std.testing.expectEqualStrings("binaural.headTracking.axisInvert", inv_issue.field);
+}

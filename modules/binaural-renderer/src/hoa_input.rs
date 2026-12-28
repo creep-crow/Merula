@@ -16,11 +16,8 @@ impl BinauralEngine {
     /// sessions never need to call this method.
     pub fn prepare_hoa_input(&mut self) -> Result<(), BinauralError> {
         if self.config.hybrid.decoder == DecoderMode::BiMagLs && self.native_bus.is_none() {
-            let bus = assets::native_bus(
-                &self.head,
-                self.config.block_frames,
-                self.config.hybrid.hoa_order,
-            )?;
+            let bus =
+                assets::native_bus(&self.head, self.sub_frames, self.config.hybrid.hoa_order)?;
             self.native_bus = Some(Box::new(bus));
         }
         Ok(())

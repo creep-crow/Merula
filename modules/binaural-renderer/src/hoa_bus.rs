@@ -914,7 +914,7 @@ impl HoaBus {
     /// Already validated in process_block_with_hoa. An arbitrary sound field
     /// has neither a per-source arrival time nor a mesh steering direction.
     /// Mix its ACNs once, before the same rotation as world-space objects.
-    pub(crate) fn add_native(&mut self, scenes: &[HoaSceneSlice<'_>]) {
+    pub(crate) fn add_native(&mut self, scenes: &[HoaSceneSlice<'_>], offset: usize) {
         if scenes.is_empty() {
             return;
         }
@@ -933,7 +933,7 @@ impl HoaBus {
                 .chunks_exact_mut(self.frames)
                 .zip(scene.channels)
             {
-                for (dst, &x) in out.iter_mut().zip(plane) {
+                for (dst, &x) in out.iter_mut().zip(&plane[offset..offset + self.frames]) {
                     *dst += gain * crate::flush_pcm(x, floor);
                 }
             }
@@ -1287,11 +1287,14 @@ mod tests {
         }
         assert_eq!(bus.queued, 1);
         let native = [1. / crate::SPATIAL_SCALE, 0., 0.];
-        bus.add_native(&[HoaSceneSlice {
-            order: 0,
-            gain: 1.,
-            channels: &[&native],
-        }]);
+        bus.add_native(
+            &[HoaSceneSlice {
+                order: 0,
+                gain: 1.,
+                channels: &[&native],
+            }],
+            0,
+        );
         bus.flush();
         assert_eq!(&bus.planes[..3], &[1., 0., 1e-30]);
     }

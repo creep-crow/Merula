@@ -4,6 +4,7 @@ const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
 const binaural = @import("binaural.zig");
+const head_tracking = @import("head_tracking.zig");
 const output_processing = @import("output_processing.zig");
 const routing = @import("routing.zig");
 const signal_levels = @import("signal_levels.zig");
@@ -185,6 +186,7 @@ const Bridge = struct {
     device_layout: []const u8,
     lsac_enabled: bool,
     startup_binaural: ?binaural.Settings = null,
+    head_tracker: ?*head_tracking.Worker = null,
     committed_dvf: ?bool = null,
     output_backend: ?[]const u8 = null,
     asio_dsp: ?*output_processing.Config = null,
@@ -509,6 +511,14 @@ const Bridge = struct {
             .profile = if (settings.sofaFile == null) "sadie-h7" else "user-sofa",
         };
     }
+    fn currentHeadTrackingStatus(self: *const Bridge) ?binaural.TrackingStatus {
+        if (self.head_tracker) |tracker| return tracker.status();
+        const settings = self.startup_binaural orelse return null;
+        return .{
+            .enabled = settings.headTracking.enabled,
+            .source = @tagName(settings.headTracking.source),
+        };
+    }
     fn currentBinauralMetrics(self: *Bridge) ?binaural.Metrics {
         if (self.startup_binaural == null) return null;
         for (self.dspPipelines[0..self.dspPipelineCount]) |maybe_pipeline| {
@@ -546,7 +556,7 @@ const Bridge = struct {
             .unifiedInput = if (ingress) |parsed| signal_levels.Input.project(parsed.value) else null,
         };
         if (route.encode(self.packet[32..])) |payload| self.sendSummary(payload.len);
-        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = route.binauralSettings, .binauralMetrics = route.binauralMetrics, .adapter = route.adapter });
+        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = route.binauralSettings, .binauralMetrics = route.binauralMetrics, .headTracking = self.currentHeadTrackingStatus(), .adapter = route.adapter });
     }
     fn jsonFloat(v: u.Value) !f64 {
         return switch (v) {
@@ -853,6 +863,9 @@ fn bindAsioSession(pipeline: anytype, session: anytype, processing: ?@import("de
 /// A fixed WASAPI PCM route lends its own pipeline to the bridge for DSP,
 /// test signals and metrics. Retire that borrower before native finish.
 fn stopBridgeAndPcm(bridge: anytype, thread: *?std.Thread, pcm: anytype) void {
+    if (@hasField(@TypeOf(bridge.*), "head_tracker")) {
+        if (bridge.head_tracker) |ht| ht.stopAndJoin();
+    }
     const worker = thread.* orelse return;
     bridge.stop.store(true, .release);
     worker.join();
@@ -1241,6 +1254,18 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         bridge.dspPipelineCount = 1;
         bridge.dspConvolutionSupported = true;
     }
+    var head_tracker: ?head_tracking.Worker = if (bridge.startup_binaural) |b_cfg|
+        if (b_cfg.headTracking.enabled and b_cfg.headTracking.source != .none)
+            head_tracking.Worker.init(b_cfg.headTracking, bridge.dspPipelines, bridge.dspPipelineCount)
+        else
+            null
+    else
+        null;
+    if (head_tracker) |*ht| {
+        try ht.start();
+        bridge.head_tracker = ht;
+    }
+    defer if (head_tracker) |*ht| ht.stopAndJoin();
     var thread: ?std.Thread = try std.Thread.spawn(.{}, Bridge.run, .{&bridge});
     defer stopBridgeAndPcm(&bridge, &thread, &pcm);
     var recorder = Recorder{ .telemetry = &telemetry, .out = out };

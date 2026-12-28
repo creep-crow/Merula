@@ -293,7 +293,9 @@ impl Stage {
             decoder: last[DECODER],
             has_room: room.is_some(),
         });
-        let engine = b::BinauralEngine::with_room(cfg, pose, room).map_err(|e| format!("{e:?}"))?;
+        let mut engine =
+            b::BinauralEngine::with_room(cfg, pose, room).map_err(|e| format!("{e:?}"))?;
+        engine.set_prediction_lead_s(b::tracking::DEFAULT_LEAD_S);
         let mut ingest = SceneIngest::new(480, false, !compact);
         ingest.extended_bed = true;
         Ok(Self {

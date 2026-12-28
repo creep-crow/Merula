@@ -476,6 +476,17 @@ impl Routes {
         self.winners.extend_from_slice(&self.incumbents[kept..end]);
     }
 
+    pub(crate) fn drain_pending(&mut self, output: &mut [[f32; 2]]) {
+        let n = output.len().min(self.pending_len);
+        if n == 0 {
+            return;
+        }
+        output[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.copy_within(n..self.pending_len, 0);
+        self.pending[self.pending_len - n..self.pending_len].fill([0.; 2]);
+        self.pending_len -= n;
+    }
+
     #[inline(never)] // Keep the audited x64 worker stack boundary visible.
     pub(crate) fn commit(
         &mut self,
@@ -483,14 +494,8 @@ impl Routes {
         k: usize,
         pose: &HeadPose,
         bus: &mut HoaBus,
-        output: &mut [[f32; 2]],
     ) -> usize {
         self.retire(bus);
-        let n = output.len().min(self.pending_len);
-        output[..n].copy_from_slice(&self.pending[..n]);
-        self.pending.copy_within(n..self.pending_len, 0);
-        self.pending[self.pending_len - n..self.pending_len].fill([0.; 2]);
-        self.pending_len -= n;
 
         self.winners.clear();
         self.incumbents.clear();

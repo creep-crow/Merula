@@ -28,6 +28,7 @@ pub mod scene;
 mod shared_correction;
 pub mod sofa;
 mod solver;
+pub mod tracking;
 pub mod upsample;
 pub use pose::*;
 pub use scene::*;
@@ -100,6 +101,9 @@ pub struct BinauralMetrics {
     pub active_bed_channels: u32,
     /// Age at a caller-supplied QPC time, zero for untimed or inactive poses.
     pub head_pose_age_us: u64,
+    /// True when timed head-tracking packets exceeded the stale timeout and
+    /// the renderer is smoothly returning to center.
+    pub head_pose_stale: bool,
     pub mode_xfade_active: bool,
     /// Prepared frontal profile delay, right minus left. This is not an
     /// estimator of the ITD of the current (possibly multi-source) programme.
@@ -279,9 +283,21 @@ fn valid_pcm(pcm: &[f32]) -> bool {
     })
 }
 
+const SUB_BLOCK_FRAMES: usize = 120;
+
+fn sub_block_frames(block_frames: usize) -> usize {
+    if block_frames >= 2 * SUB_BLOCK_FRAMES && block_frames.is_multiple_of(SUB_BLOCK_FRAMES) {
+        SUB_BLOCK_FRAMES
+    } else {
+        block_frames
+    }
+}
+
 pub struct BinauralEngine {
     config: BinauralConfig,
+    sub_frames: usize,
     slot: Arc<AtomicHeadPoseSlot>,
+    tracker: tracking::PoseTracker,
     pose: HeadPose,
     head: assets::SpatialHead,
     bus: hoa_bus::HoaBus,
@@ -329,7 +345,8 @@ impl BinauralEngine {
             ));
         }
         let n = config.block_frames;
-        let (head, bus) = assets::prepare(&config.hybrid, n)?;
+        let sub = sub_block_frames(n);
+        let (head, bus) = assets::prepare(&config.hybrid, sub)?;
         let front_itd_us_per_m = head.profile.as_ref().map_or(0., |p| {
             p.weighted_delay(p.weights(0., 0.), 0.0875) * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
         });
@@ -354,7 +371,9 @@ impl BinauralEngine {
             brir_alignment: mixer::Alignment::new(measured_onset),
             protect: mixer::Ramp::new(config.hybrid.drr_front_protect_db),
             meter_input: vec![[0.; 2]; n],
+            sub_frames: sub,
             slot,
+            tracker: tracking::PoseTracker::default(),
             pose: HeadPose::default(),
             routes,
             room: room::Room::new(&config.hybrid),
@@ -380,6 +399,7 @@ impl BinauralEngine {
         if let Some(r) = &mut self.measured {
             r.reset();
         }
+        self.tracker.reset();
         self.pose = Default::default();
         self.mixer.reset(&self.config);
         self.cross_alignment.reset();
@@ -472,17 +492,33 @@ impl BinauralEngine {
     /// QPC timestamp actually consumed for the last valid render. Reading
     /// the shared slot again here would risk reporting a newer pose.
     pub fn pose_timestamp_ns(&self) -> u64 {
-        if self.pose.flags & 1 == 0 {
-            0
-        } else {
-            self.pose.timestamp_ns
-        }
+        self.tracker.pose_timestamp_ns()
+    }
+
+    pub fn head_pose_stale(&self) -> bool {
+        self.tracker.is_stale()
+    }
+
+    pub fn effective_pose(&self) -> HeadPose {
+        self.pose
+    }
+
+    /// Set damped angular-velocity feedforward prediction lead time (seconds)
+    /// from the active output device buffer estimate, hard-capped at 15 ms.
+    pub fn set_prediction_lead_s(&mut self, lead_s: f64) {
+        self.tracker.set_lead_s(lead_s);
+    }
+
+    /// Set stale-packet timeout in 48 kHz audio frames.
+    pub fn set_stale_timeout_frames(&mut self, frames: usize) {
+        self.tracker.set_stale_timeout_frames(frames);
     }
 
     pub fn is_direct_object(&self, slot_id: u32, generation: u64) -> bool {
         self.routes.direct(slot_id, generation)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route(
         &mut self,
         id: u32,
@@ -491,13 +527,15 @@ impl BinauralEngine {
         gain: f32,
         bed: Option<BedChannel>,
         active: [bool; 3],
+        range: std::ops::Range<usize>,
     ) {
+        let len = range.len();
         let gain = audible_gain(gain);
         let floor = pcm_threshold(gain);
-        for (dst, &x) in self.clean.iter_mut().zip(pcm) {
+        for (dst, &x) in self.clean[..len].iter_mut().zip(&pcm[range.clone()]) {
             *dst = SPATIAL_SCALE * flush_pcm(x, floor);
         }
-        let pcm = &self.clean;
+        let pcm = &self.clean[..len];
         let angles = spherical(position);
         let [world_az, world_el, _] = angles;
         if active[0] || active[2] {
@@ -508,7 +546,7 @@ impl BinauralEngine {
             };
             let gl = gain * ((1. + pan) * 0.5).sqrt();
             let gr = gain * ((1. - pan) * 0.5).sqrt();
-            for (x, s) in pcm.iter().zip(&mut self.stereo) {
+            for (x, s) in pcm.iter().zip(&mut self.stereo[range.clone()]) {
                 let x = x * (1. / SPATIAL_SCALE);
                 s[0] += gl * x;
                 s[1] += gr * x;
@@ -539,11 +577,11 @@ impl BinauralEngine {
         // same room history even when the preview is currently muted.
         if step == 0. {
             let send_gain = first + step;
-            for (x, send) in pcm.iter().zip(&mut self.send) {
+            for (x, send) in pcm.iter().zip(&mut self.send[range.clone()]) {
                 *send += send_gain * x;
             }
         } else {
-            for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
+            for (i, (x, send)) in pcm.iter().zip(&mut self.send[range.clone()]).enumerate() {
                 *send += (first + step * (i + 1) as u32 as f32) * x;
             }
         }
@@ -559,7 +597,7 @@ impl BinauralEngine {
             },
             (world.map(f64::to_bits) == position.map(f64::to_bits)).then_some(angles),
             &mut self.bus,
-            &mut self.spatial,
+            &mut self.spatial[range],
         );
     }
 
@@ -644,70 +682,104 @@ impl BinauralEngine {
         if scene.discontinuity {
             self.reset();
         }
-        self.pose = self.slot.try_load().unwrap_or(self.pose);
         let active = self.mixer.active();
         if active[0] || active[2] {
             self.stereo.fill([0.; 2]);
         }
+        let sub = self.sub_frames;
+        let sub_count = scene.frames.div_ceil(sub);
+        let first_len = sub.min(scene.frames);
+        self.pose = self
+            .tracker
+            .step_subblock(self.slot.try_load(), first_len, 0, sub_count);
         let direct = if active[1] {
             self.spatial.fill([0.; 2]);
             self.send.fill(0.);
-            self.bus.begin(
-                self.config.hybrid.hoa_order,
-                self.config.hybrid.head_radius_m,
-                &self.pose,
-            );
             self.routes.commit(
                 scene,
                 self.config.hybrid.max_direct_objects,
                 &self.pose,
                 &mut self.bus,
-                &mut self.spatial,
             )
         } else {
             0
         };
-        for o in scene.objects {
-            self.route(o.slot_id, o.raw_xyz_m, o.pcm, o.gain, None, active);
-        }
         let mut beds = 0;
         for b in scene.beds {
             if b.channel != BedChannel::LowFrequency {
                 beds += 1;
-                self.route(
-                    routing::bed_id(b.channel),
-                    b.channel.direction(),
-                    b.pcm,
-                    1.,
-                    Some(b.channel),
-                    active,
-                );
             }
         }
-        if active[1] {
-            if let Some(native) = &mut self.native_bus {
-                // Keep pose, order/radius fades and tails on the same clock,
-                // including blocks sent through the original API.
-                native.begin(
+        for (sub_index, start) in (0..scene.frames).step_by(sub).enumerate() {
+            let end = (start + sub).min(scene.frames);
+            if sub_index != 0 {
+                self.pose = self.tracker.step_subblock(
+                    self.slot.try_load(),
+                    end - start,
+                    sub_index,
+                    sub_count,
+                );
+            }
+            if active[1] {
+                self.bus.begin(
                     self.config.hybrid.hoa_order,
                     self.config.hybrid.head_radius_m,
                     &self.pose,
                 );
-                native.add_native(hoa_scenes);
-                native.finish_add(&mut self.spatial);
-            } else {
-                self.bus.add_native(hoa_scenes);
+                self.routes.drain_pending(&mut self.spatial[start..end]);
             }
-            self.bus.finish_add(&mut self.spatial);
-            for x in self.spatial.iter_mut().flatten() {
-                *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+            for o in scene.objects {
+                self.route(
+                    o.slot_id,
+                    o.raw_xyz_m,
+                    o.pcm,
+                    o.gain,
+                    None,
+                    active,
+                    start..end,
+                );
             }
-            for x in &mut self.send {
-                *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+            for b in scene.beds {
+                if b.channel != BedChannel::LowFrequency {
+                    self.route(
+                        routing::bed_id(b.channel),
+                        b.channel.direction(),
+                        b.pcm,
+                        1.,
+                        Some(b.channel),
+                        active,
+                        start..end,
+                    );
+                }
             }
-            self.room.add(&self.send, &mut self.spatial);
+            if active[1] {
+                if let Some(native) = &mut self.native_bus {
+                    // Keep pose, order/radius fades and tails on the same clock,
+                    // including blocks sent through the original API.
+                    native.begin(
+                        self.config.hybrid.hoa_order,
+                        self.config.hybrid.head_radius_m,
+                        &self.pose,
+                    );
+                    native.add_native(hoa_scenes, start);
+                    native.finish_add(&mut self.spatial[start..end]);
+                } else {
+                    self.bus.add_native(hoa_scenes, start);
+                }
+                self.bus.finish_add(&mut self.spatial[start..end]);
+                for x in self.spatial[start..end].iter_mut().flatten() {
+                    *x =
+                        flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+                }
+                for x in &mut self.send[start..end] {
+                    *x =
+                        flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+                }
+                self.room
+                    .add(&self.send[start..end], &mut self.spatial[start..end]);
+            }
+            self.protect.advance(end - start);
         }
-        self.protect.advance(scene.frames);
         if active[2]
             && let Some(brir) = &mut self.measured
         {
@@ -756,6 +828,7 @@ impl BinauralEngine {
             },
             measured_ild_db: ild,
             measured_ic: ic,
+            head_pose_stale: self.tracker.is_stale(),
             mode_xfade_active: self.mixer.fading(),
             ..Default::default()
         };

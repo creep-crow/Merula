@@ -259,7 +259,14 @@ export function binauralErrors(value){
   if(!Number.isInteger(settings.maxDirectObjects)||settings.maxDirectObjects<0||settings.maxDirectObjects>64)problem('binaural.maxDirectObjects','InvalidBinauralConfig','0–64');
   if(![3,4].includes(settings.hoaOrder))problem('binaural.hoaOrder','InvalidBinauralConfig','3 | 4');
  }
- if(settings?.headTracking?.enabled)problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
+ const ht=settings?.headTracking;
+ if(ht?.enabled){
+  const src=ht.source??'none';
+  if(src==='none')problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
+  else if(!['opentrack','osc','usb-imu'].includes(src))problem('binaural.headTracking.source','InvalidBinauralConfig','none | osc | opentrack | usb-imu');
+ }
+ if(ht?.port!=null&&(!Number.isInteger(ht.port)||ht.port<1||ht.port>65535))problem('binaural.headTracking.port','InvalidBinauralConfig','1–65535');
+ if(ht?.axisInvert!=null&&(!Number.isInteger(ht.axisInvert)||ht.axisInvert<0||ht.axisInvert>7))problem('binaural.headTracking.axisInvert','InvalidBinauralConfig','0–7');
  for(const [key,suffix] of [['sofaFile','.sofa'],['brirFile','.wav']]){
   const path=settings?.[key];
   if(path==null||path===''){

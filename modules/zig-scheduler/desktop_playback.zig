@@ -1220,7 +1220,7 @@ fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) 
     // Files are owned by the current session. Never silently strip a requested
     // profile change when converting the remaining live fields to the ABI.
     if (active.decoder != next.decoder or !sameProfile(active.sofaFile, next.sofaFile) or !sameProfile(active.brirFile, next.brirFile) or
-        !std.meta.eql(active.headTracking, next.headTracking)) return error.RestartRequiredForStructuralChange;
+        !active.headTracking.eql(next.headTracking)) return error.RestartRequiredForStructuralChange;
     return next.native();
 }
 
