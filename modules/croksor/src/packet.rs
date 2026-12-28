@@ -3045,6 +3045,12 @@ unsafe fn submit_packet(
         {
             return -1;
         }
+        let data = unsafe { slice::from_raw_parts(data, len) };
+        if p.live_binaural.is_some()
+            && !scene_ingest::valid_binaural_packet(data, count as usize, p.n, p.unified)
+        {
+            return -1;
+        }
         if p.expansion.as_ref().is_some_and(|e| !e.admits(lane)) {
             return 0;
         }
@@ -3057,7 +3063,7 @@ unsafe fn submit_packet(
             }
             Err(mpsc::TryRecvError::Disconnected) => return -1,
         };
-        owned.extend_from_slice(unsafe { slice::from_raw_parts(data, len) });
+        owned.extend_from_slice(data);
         let packet = Packet {
             lane,
             seq,

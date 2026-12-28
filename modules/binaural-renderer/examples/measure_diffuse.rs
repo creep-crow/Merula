@@ -1,7 +1,8 @@
 //! Silent G5 survey. Run with --release --example measure_diffuse, optionally
 //! followed by -- --hutubs <absolute path to pp2_HRIRs_measured.sofa>.
 //! The dB reference is fixed at unit summed power (half per ear). There is
-//! no per-curve normalization, smoothing or fitting to the measured result.
+//! no per-curve normalization or fitting. Gate the full 1 ERB mean power
+//! and report unsmoothed binaural spectra and finite-IR bounds separately.
 use netcdf_reader::NcFile;
 use nsp_binaural::{
     BinauralConfig, BinauralEngine, DecoderMode, ObjectSlice, SceneFrame, sofa::Profile,
@@ -15,10 +16,26 @@ use std::{
 const RATE: usize = 48_000;
 const BLOCK: usize = 480;
 const LIMIT_DB: f64 = 1.5;
+const BANDS: usize = 13;
 const H7: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/sadie-h7.sofa");
 // Sample the ends and the middle of each side of the nominal head radius.
 // Well-conditioned endpoint decoders can cancel when interpolated.
 const RADII_MM: [f32; 5] = [87.5, 70., 78.75, 98.75, 110.];
+
+fn erb_width(hz: f64) -> f64 {
+    24.7 * (1. + 0.00437 * hz)
+}
+
+fn centres() -> [f64; BANDS] {
+    // Equal spacing in ERB-rate, including both endpoints.
+    let lo = erb_width(2000.);
+    let hi = erb_width(4000.);
+    std::array::from_fn(|i| match i {
+        0 => 2000.,
+        i if i == BANDS - 1 => 4000.,
+        _ => (lo * (hi / lo).powf(i as f64 / (BANDS - 1) as f64) / 24.7 - 1.) / 0.00437,
+    })
+}
 
 #[derive(Clone, Copy)]
 pub enum Subject<'a> {
@@ -162,6 +179,7 @@ impl Spectrum {
     fn new(rate: usize, step_hz: usize) -> Self {
         let n = rate / step_hz;
         assert_eq!(n * step_hz, rate);
+        assert!(n.is_multiple_of(2));
         let fft = FftPlanner::new().plan_fft_forward(n);
         Self {
             bins: vec![Power::default(); n / 2 + 1],
@@ -176,6 +194,13 @@ impl Spectrum {
     fn add<T: Copy + Into<f64>>(&mut self, weight: f64, left: &[T], right: &[T]) {
         let n = self.samples.len();
         assert!(left.len() <= n / 2 && left.len() == right.len());
+        assert!(weight.is_finite() && weight > 0.);
+        for ear in [left, right] {
+            assert!(
+                ear.iter().any(|&x| x.into() != 0.) && ear.iter().all(|&x| x.into().is_finite()),
+                "invalid or missing ear in a G5 direction"
+            );
+        }
         for ((out, &l), &r) in self.samples.iter_mut().zip(left).zip(right) {
             *out = Complex::new(l.into(), r.into());
         }
@@ -199,25 +224,26 @@ impl Spectrum {
         }
     }
 
-    // Bound extrema *between* FFT samples for the finite captured IRs.
-    // With at least twice the IR length, inverse-transforming the mean
-    // power recovers the aperiodic autocorrelation r without wraparound.
-    // P(w) = r[0] + 2 sum r[k] cos(k w). Linear interpolation's error is
-    // at most max|P''| times the squared angular grid spacing divided by 8.
-    fn between_bin_power_error(&self) -> f64 {
+    // Invert the two real, even directional mean powers in one FFT.
+    // The zero padding in add() makes the positive-lag half aperiodic,
+    // including the case where the IR occupies exactly half the FFT.
+    fn autocorrelation(&self) -> Correlation {
         let n = self.samples.len();
-        let mut autocorrelation: Vec<_> = (0..n)
-            .map(|i| Complex::new(self.bins[i.min(n - i)].total(), 0.))
+        let mut lags: Vec<_> = (0..n)
+            .map(|i| {
+                let p = self.bins[i.min(n - i)];
+                Complex::new(p.left, p.right)
+            })
             .collect();
-        FftPlanner::new()
-            .plan_fft_inverse(n)
-            .process(&mut autocorrelation);
-        let moment = autocorrelation[..n / 2]
-            .iter()
-            .enumerate()
-            .map(|(k, x)| (k as f64).powi(2) * x.norm() / n as f64)
-            .sum::<f64>();
-        (PI / n as f64).powi(2) * moment
+        FftPlanner::new().plan_fft_inverse(n).process(&mut lags);
+        lags.truncate(n / 2);
+        for x in &mut lags {
+            *x /= n as f64;
+        }
+        Correlation {
+            lags,
+            rate: (n * self.step_hz) as f64,
+        }
     }
 
     // A flat output can satisfy the diffuse gate with no spatial cues.
@@ -246,6 +272,44 @@ impl Spectrum {
             (measured / count as f64).sqrt(),
             (flat / count as f64).sqrt(),
         )
+    }
+}
+
+struct Correlation {
+    // Real and imaginary parts carry the left and right autocorrelations.
+    lags: Vec<Complex>,
+    rate: f64,
+}
+
+impl Correlation {
+    // P(f) = r[0] + 2 sum r[k] cos(2 pi k f / fs). Integrating this finite
+    // series over [centre - width/2, centre + width/2] and dividing by
+    // width gives a sinc multiplier per lag. Do not clip the end bands
+    // at 2 or 4 kHz, average dB, or average complex pressures over ears.
+    fn erb_power(&self, centre: f64) -> [f64; 2] {
+        let width = erb_width(centre);
+        assert!(centre > width * 0.5 && centre + width * 0.5 < self.rate * 0.5);
+        let mut mean = self.lags[0];
+        for (k, x) in self.lags.iter().enumerate().skip(1) {
+            let angle = PI * k as f64 / self.rate;
+            let half = angle * width;
+            mean += x * (2. * (angle * 2. * centre).cos() * half.sin() / half);
+        }
+        assert!(mean.re > 0. && mean.im > 0. && (mean.re + mean.im).is_finite());
+        [mean.re, mean.im]
+    }
+
+    // Diagnostic bound on linear interpolation error for *unsmoothed*
+    // summed power, using max|P''| times angular grid spacing squared / 8.
+    fn between_bin_power_error(&self) -> f64 {
+        let n = 2 * self.lags.len();
+        let moment = self
+            .lags
+            .iter()
+            .enumerate()
+            .map(|(k, x)| (k as f64).powi(2) * (x.re + x.im).abs())
+            .sum::<f64>();
+        (PI / n as f64).powi(2) * moment
     }
 }
 
@@ -382,11 +446,10 @@ fn db(power: f64) -> f64 {
     10. * power.log10()
 }
 
-fn report(label: &str, data: &Spectrum) -> f64 {
+fn ranges(data: &Spectrum) -> impl Iterator<Item = (usize, usize)> {
     let step = data.step_hz;
     let end = (data.bins.len() - 1) * step;
-    let mut bound = 0.;
-    for (lo, hi) in [
+    [
         (0, 2000 - step),
         (2000, 4000),
         (4000 + step, 8000),
@@ -396,22 +459,25 @@ fn report(label: &str, data: &Spectrum) -> f64 {
         // above that frequency separate from the measured bandwidth.
         (20000 + step, 22050),
         (22050 + step, end),
-    ] {
-        if lo > hi {
-            continue;
-        }
+    ]
+    .into_iter()
+    .filter(|(lo, hi)| lo <= hi)
+}
+
+fn report(label: &str, data: &Spectrum, erb_tag: &str) -> f64 {
+    let step = data.step_hz;
+    let correlation = data.autocorrelation();
+    for (lo, hi) in ranges(data) {
         let mut bounds = [(f64::INFINITY, f64::NEG_INFINITY); 3];
         let mut worst_hz = lo;
         let mut worst_db = 0_f64;
         for hz in (lo..=hi).step_by(step) {
             let p = data.bins[hz / step];
             let summed = db(p.total());
-            if lo == 2000 {
-                assert!(
-                    summed.is_finite() && p.left > 0. && p.right > 0.,
-                    "{label}: invalid ear level at {hz} Hz"
-                );
-            }
+            assert!(
+                summed.is_finite() && p.left > 0. && p.right > 0. && p.cross.norm_sqr().is_finite(),
+                "{label}: invalid ear level at {hz} Hz"
+            );
             if summed.abs() > worst_db.abs() {
                 worst_db = summed;
                 worst_hz = hz;
@@ -427,46 +493,77 @@ fn report(label: &str, data: &Spectrum) -> f64 {
         }
         let [(min, max), (lmin, lmax), (rmin, rmax)] = bounds;
         println!(
-            "{label} hz={lo}..{hi} sum_db={min:.5}..{max:.5} left_db={lmin:.5}..{lmax:.5} right_db={rmin:.5}..{rmax:.5} worst_sum_hz={worst_hz}"
+            "DIAG {label} hz={lo}..{hi} sum_db={min:.9}..{max:.9} left_db={lmin:.9}..{lmax:.9} right_db={rmin:.9}..{rmax:.9} worst_sum_hz={worst_hz}"
         );
         if lo == 2000 {
-            let error = data.between_bin_power_error();
+            let error = correlation.between_bin_power_error();
+            assert!(error.is_finite());
             let lower = 10_f64.powf(min / 10.) - error;
             let upper = 10_f64.powf(max / 10.) + error;
-            bound = if lower > 0. {
-                db(lower).abs().max(db(upper).abs())
+            let bound = if lower > 0. {
+                format!("{:.9}", db(lower).abs().max(db(upper).abs()))
             } else {
-                f64::INFINITY
+                // A loose interpolation bound is not an observed null.
+                "unbounded".to_owned()
             };
             println!(
-                "{label} hz=2000..4000 sampled_abs_db={:.6} between_bin_power_error_bound={error:.8} finite_capture_abs_db_bound={bound:.6}",
+                "DIAG {label} hz=2000..4000 sampled_abs_db={:.9} between_bin_power_error_bound={error:.16e} finite_capture_abs_db_bound={bound}",
                 worst_db.abs()
             );
         }
     }
-    bound
+    let mut worst = 0_f64;
+    for (i, centre) in centres().into_iter().enumerate() {
+        let [left, right] = correlation.erb_power(centre);
+        let sum_db = db(left + right);
+        worst = worst.max(sum_db.abs());
+        println!(
+            "{erb_tag} {label} erb={} centre_hz={centre:.6} width_hz={:.6} left_power={left:.16e} right_power={right:.16e} sum_db={sum_db:.9} left_db={:.9} right_db={:.9}",
+            i + 1,
+            erb_width(centre),
+            db(2. * left),
+            db(2. * right)
+        );
+    }
+    worst
 }
 
 fn compare(label: &str, reference: &Spectrum, measured: &Spectrum) {
     let step = measured.step_hz;
-    let mut energy_db = 0_f64;
-    let (mut error, mut scale) = (0., 0.);
-    for k in 2000 / step..=4000 / step {
-        let (a, b) = (reference.bins[k], measured.bins[k]);
-        energy_db = energy_db.max(db(b.total() / a.total()).abs());
-        let diff = Power {
-            left: a.left - b.left,
-            right: a.right - b.right,
-            cross: a.cross - b.cross,
-        };
-        error += diff.norm_squared();
-        scale += a.norm_squared();
+    assert_eq!(reference.step_hz, step);
+    assert_eq!(reference.bins.len(), measured.bins.len());
+    for (lo, hi) in ranges(measured) {
+        let mut energy_db = 0_f64;
+        let (mut error, mut scale) = (0., 0.);
+        let (mut a_sum, mut b_sum) = (Power::default(), Power::default());
+        for k in lo / step..=hi / step {
+            let (a, b) = (reference.bins[k], measured.bins[k]);
+            energy_db = energy_db.max(db(b.total() / a.total()).abs());
+            a_sum.left += a.left;
+            a_sum.right += a.right;
+            b_sum.left += b.left;
+            b_sum.right += b.right;
+            let diff = Power {
+                left: a.left - b.left,
+                right: a.right - b.right,
+                cross: a.cross - b.cross,
+            };
+            error += diff.norm_squared();
+            scale += a.norm_squared();
+        }
+        let covariance = (error / scale).sqrt();
+        let sum = db(b_sum.total() / a_sum.total());
+        let left = db(b_sum.left / a_sum.left);
+        let right = db(b_sum.right / a_sum.right);
+        assert!(
+            [energy_db, covariance, sum, left, right]
+                .into_iter()
+                .all(f64::is_finite)
+        );
+        println!(
+            "DIAG {label} hz={lo}..{hi} peak_sum_delta_db={energy_db:.6} covariance_relative_frobenius={covariance:.6} mean_sum_delta_db={sum:.6} mean_left_delta_db={left:.6} mean_right_delta_db={right:.6}"
+        );
     }
-    let covariance = (error / scale).sqrt();
-    assert!(covariance.is_finite());
-    println!(
-        "{label} hz=2000..4000 peak_sum_delta_db={energy_db:.5} covariance_relative_frobenius={covariance:.6}"
-    );
 }
 
 /// Full measured grid for both modes. The example increases frequency
@@ -485,7 +582,11 @@ fn measure(subject: Subject<'_>, exhaustive: bool) -> f64 {
         off_grid.len()
     );
     if let Some((_, source)) = &raw {
-        report(&format!("head={name} grid=measured raw_hrir"), source);
+        report(
+            &format!("head={name} grid=measured raw_hrir"),
+            source,
+            "DIAG",
+        );
     }
     let mut worst = 0_f64;
     for decoder in [DecoderMode::BiMagLs, DecoderMode::MagLsPc] {
@@ -524,26 +625,29 @@ fn measure(subject: Subject<'_>, exhaustive: bool) -> f64 {
                     );
                     let measured = if let Some((grid, reference)) = &raw {
                         let output = capture(&mut engine, grid, path_a, step);
-                        worst_radius =
-                            worst_radius.max(report(&format!("{label} grid=measured"), &output));
+                        worst_radius = worst_radius.max(report(
+                            &format!("{label} grid=measured"),
+                            &output,
+                            "G5",
+                        ));
                         let (rms, flat) = output.directional_rms(reference, grid);
                         println!(
                             "{label} hz=2000..4000 directional_magnitude_rms={rms:.6} flat_rms={flat:.6}"
                         );
-                        assert!(rms.is_finite() && flat.is_finite());
-                        if path_a {
-                            assert!(
-                                rms < flat,
-                                "{label}: measured direct response lost directional cues"
-                            );
-                        }
+                        assert!(
+                            rms.is_finite() && flat.is_finite() && rms < flat,
+                            "{label}: measured response lost directional cues"
+                        );
                         Some(output)
                     } else {
                         None
                     };
                     let field = capture(&mut engine, &off_grid, path_a, step);
-                    worst_radius =
-                        worst_radius.max(report(&format!("{label} grid=independent"), &field));
+                    worst_radius = worst_radius.max(report(
+                        &format!("{label} grid=independent"),
+                        &field,
+                        "G5",
+                    ));
                     if let Some(anchors) = &measured {
                         compare(
                             &format!("{label} grid=measured_vs_independent"),
@@ -562,23 +666,24 @@ fn measure(subject: Subject<'_>, exhaustive: bool) -> f64 {
                 }
             }
             println!(
-                "head={name} decoder={decoder:?} radius_mm={radius_mm} worst_bound_db={worst_radius:.6}"
+                "head={name} decoder={decoder:?} radius_mm={radius_mm} worst_erb_abs_db={worst_radius:.9}"
             );
             worst = worst.max(worst_radius);
         }
     }
-    println!("head={name} g5_finite_capture_abs_db_bound={worst:.6} limit_db={LIMIT_DB}");
+    println!("head={name} g5_erb_abs_db={worst:.9} bands={BANDS} limit_db={LIMIT_DB}");
     worst
 }
 
 pub fn check(subjects: &[Subject<'_>], exhaustive: bool) {
+    assert!(!subjects.is_empty());
     let worst = subjects
         .iter()
         .map(|&s| measure(s, exhaustive))
         .fold(0., f64::max);
     assert!(
         worst <= LIMIT_DB,
-        "G5 2–4 kHz finite-capture deviation bound {worst:.6} dB exceeds limit"
+        "G5 2–4 kHz full 1 ERB mean power deviation {worst:.9} dB exceeds limit"
     );
 }
 
@@ -651,19 +756,88 @@ mod tests {
     }
 
     #[test]
+    fn full_erb_means_agree_with_direct_quadrature_at_both_rates() {
+        // Independent dense numerical integral, including energy below
+        // 2 kHz and above 4 kHz. Put a tap at the last legal lag to catch
+        // wraparound. The two directions have unequal solid angles.
+        for rate in [44_100, RATE] {
+            for step in [5, 25] {
+                let mut spectrum = Spectrum::new(rate, step);
+                let len = (rate / step / 2).min(960);
+                let mut left = vec![0.; len];
+                let mut right = vec![0.; len];
+                left[0] = 1.;
+                left[len - 1] = 0.5;
+                right[0] = 1.;
+                right[9] = -0.25;
+                spectrum.add(0.25, &left, &right);
+                spectrum.add(0.75, &[-0.5], &[0.75]);
+                let correlation = spectrum.autocorrelation();
+                let points = 32768;
+                for (i, centre) in centres().into_iter().enumerate() {
+                    let rate_erb = |f: f64| 21.4 * (1. + 0.00437 * f).log10();
+                    let low = rate_erb(2000.);
+                    let high = rate_erb(4000.);
+                    assert!((rate_erb(centre) - low - (high - low) * i as f64 / 12.).abs() < 1e-12);
+                    let mut expected = [0.; 2];
+                    for j in 0..points {
+                        let hz = centre
+                            + (f64::from(j) + 0.5 - f64::from(points) / 2.)
+                                * (24.7 + 0.107939 * centre)
+                                / f64::from(points);
+                        let w = TAU * hz / rate as f64;
+                        expected[0] += 0.25 * (1.25 + (w * (len - 1) as f64).cos()) + 0.75 * 0.25;
+                        expected[1] += 0.25 * (1.0625 - 0.5 * (9. * w).cos()) + 0.75 * 0.5625;
+                    }
+                    for (actual, sum) in correlation.erb_power(centre).into_iter().zip(expected) {
+                        assert!((actual - sum / f64::from(points)).abs() < 1e-8);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_isolated_peak_and_a_loose_bound_do_not_gate_a_full_erb() {
+        let mut ripple = Spectrum::new(RATE, 25);
+        let mut ir = [0.; 601];
+        ir[0] = 0.4_f64.sqrt();
+        ir[600] = ir[0] * 0.5;
+        ripple.add(1., &ir, &ir);
+        assert!(db(ripple.bins[2000 / 25].total()) > LIMIT_DB);
+        assert!(ripple.autocorrelation().between_bin_power_error() > 0.2);
+        assert!(report("ripple", &ripple, "G5") < LIMIT_DB);
+        for level in [0.5, 1.] {
+            let mut biased = Spectrum::new(RATE, 5);
+            biased.add(1., &[level], &[level]);
+            assert!(report("biased", &biased, "G5") > LIMIT_DB);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid or missing ear")]
+    fn a_missing_ear_in_one_direction_cannot_hide_in_the_mean() {
+        let mut spectrum = Spectrum::new(RATE, 25);
+        spectrum.add(0.5, &[1.], &[1.]);
+        spectrum.add(0.5, &[1.], &[0.]);
+    }
+
+    #[test]
     fn finite_capture_bound_covers_a_peak_between_bins() {
         let mut spectrum = Spectrum::new(RATE, 25);
         let mut ir = [0.; 398];
         ir[0] = 1.;
         ir[397] = 0.27;
-        spectrum.add(1., &ir, &[0.; 398]);
+        let mut right = [0.; 398];
+        right[0] = 0.25;
+        spectrum.add(1., &ir, &right);
         // The twentieth constructive peak is at 20*48000/397 Hz.
         let bin = 20 * (RATE / 25) / 397;
         let sampled = spectrum.bins[bin]
             .total()
             .max(spectrum.bins[bin + 1].total());
-        let exact = 1.27_f64.powi(2);
-        let error = spectrum.between_bin_power_error();
+        let exact = 1.27_f64.powi(2) + 0.25_f64.powi(2);
+        let error = spectrum.autocorrelation().between_bin_power_error();
         assert!(sampled < exact && sampled + error >= exact);
         assert!((error - 0.27 * (PI * 397. / 1920.).powi(2)).abs() < 1e-10);
     }

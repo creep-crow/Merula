@@ -36,16 +36,19 @@ def fixture(
     inline=False,
     inline_rotation=False,
     stage_size=40,
+    frame_sizes=None,
     inline_decode=False,
     transforms=None,
     copy_size=None,
     convolve_calls=None,
     outlined_brir=False,
     brir_helpers=None,
+    brir_decoy=False,
     handoff_forward=None,
     handoff_inverse=None,
     outlined_reject=False,
     outlined_winding=False,
+    outlined_endpoints=False,
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
     # No Windows binaries or build tools are needed by Linux CI.
@@ -66,7 +69,7 @@ def fixture(
             else stack.DECODE + f"<{stack.STAGE}::{{closure#0}}>",
             [7],
         ),
-        (stack.ENGINE + "update", []),
+        (stack.ENGINE + "update", [10] if brir_decoy else []),
         (stack.ENGINE + "process_block", [8, "*0x28(%r9)", 11, 12, 17, 22, 48]),
         (stack.ENGINE + "route", [23]),
         (stack.MATRIX + "process", [10]),
@@ -106,8 +109,8 @@ def fixture(
         ("<nsp_binaural::sofa::Profile>::residual", []),
         ("<nsp_binaural::mesh::Mesh>::weights (.llvm.56789)", []),
         ("<nsp_binaural::glide::Glide>::rebuild", [27, 32, 33, 36, 46, 24]),
-        ("<nsp_binaural::glide::Ear>::knot", [74, 62, 75]),
-        ("<nsp_binaural::glide::Ear>::start", [37, 37, 51, 61]),
+        ("<nsp_binaural::glide::Ear>::knot", [74, 62, 75, 85, 62, 86, 88, 87]),
+        ("<nsp_binaural::glide::Ear>::start", [37, 37, 37, 51, 61, 79, 81, 83, 83]),
         (
             "<nsp_binaural::glide::design::Design>::forward",
             [(768, 385)] if handoff_forward is None else handoff_forward,
@@ -129,7 +132,7 @@ def fixture(
         ("nsp_binaural::hoa_fir::add_shared", []),
         ("<nsp_binaural::glide::Ear>::prototype", [38, 39]),
         ("<nsp_binaural::glide::guard::Guard>::start", [53]),
-        ("<nsp_binaural::glide::guard::Guard>::lift", [53, 54, 63, 77, 78]),
+        ("<nsp_binaural::glide::guard::Guard>::lift", [53, 54, 63, 77, 78, 54]),
         ("<nsp_binaural::glide::guard::Wave>::pressure", []),
         ("<nsp_binaural::glide::design::Design>::reject", [57, 58, 59]),
         ("<nsp_binaural::glide::design::Basis>::apply_diagonal", [57, 58, 59]),
@@ -139,7 +142,7 @@ def fixture(
         ("<nsp_binaural::glide::design::Basis>::polish", []),
         ("<nsp_binaural::glide::design::Boundary>::dot", []),
         ("nsp_binaural::glide::winding::resolve (.llvm.7522904777962960629)", []),
-        ("nsp_binaural::glide::terminal::match_slope", [54]),
+        ("nsp_binaural::glide::terminal::match_slope", [54, 84]),
         ("<nsp_binaural::glide::design::Design>::limit_guard", [64, 59]),
         ("<nsp_binaural::glide::design::GuardBand>::apply", [57, 58]),
         (stack.SHARED + "mix_phase::<1>", []),
@@ -162,20 +165,39 @@ def fixture(
     methods.extend(
         [
             (stack.EAR + "shape", [50, 52]),
-            (stack.SETTLE + "settle", [74, 76, 54]),
+            (stack.SETTLE + "settle", [74, 76, 54, 82, 84]),
             (stack.SETTLE + "fit", []),
             (stack.GUARD + "refine", [53]),
             (stack.GUARD + "settle_endpoint", [53]),
+            (stack.DIRECT + "detect", [82]),
+            (stack.DIRECT + "outer", []),  # Obsolete single-point detector.
+            (stack.TERMINAL_PATH + "identify", [82]),
+            (stack.SETTLE + "refine_direction (.llvm.123456)", []),
+            (stack.TERMINAL_PATH + "remember_bus_minimum", []),
+            (stack.TERMINAL_PATH + "strongest", []),
+            (stack.SETTLE + "depart", [82, 76, 54]),
+            (stack.SETTLE + "bus", [74, 76, 54]),
+            (stack.BALANCE, []),
+            (stack.CROSSOVER + "settle", [74, 74, 54, 89, 54]),
+            (stack.CROSSOVER + "solve", []),
         ]
     )
+
+    def outline(wrapper, child, *parents):
+        for parent in parents:
+            calls = methods[parent][1]
+            calls[calls.index(child)] = len(methods)
+        methods.append((wrapper, [child]))
+
     if outlined_winding:
-        methods[36] = (stack.EAR + "start", [37, 37, 51, len(methods)])
-        methods.append((stack.WINDING + "extra_turns", [61]))
+        outline(stack.WINDING + "extra_turns", 61, 36)
     if outlined_reject:
-        methods[52] = (stack.GUARD + "lift", [53, len(methods), 63, 77, 78])
-        methods[62] = (stack.TERMINAL, [len(methods)])
-        methods[75] = (stack.SETTLE + "settle", [74, 76, len(methods)])
-        methods.append((stack.DESIGN + "reject_low", [54]))
+        outline(stack.DESIGN + "reject_low", 54, 52, 52, 62, 75, 85, 86, 88, 88)
+    if outlined_endpoints:
+        outline(stack.SETTLE + "refine", 82, 75, 85)
+        outline(stack.SETTLE + "outside", 82, 79)
+        outline(stack.TERMINAL_PATH + "last_arrivals", 84, 75)
+        outline(stack.TERMINAL_PATH + "bilateral_minimum", 83, 36)
     if outlined_brir:
         methods[9] = (stack.MATRIX + "process", [len(methods)])
         methods.append((stack.CONVOLVER + "process_stereo", [10]))
@@ -190,12 +212,14 @@ def fixture(
         methods.append((stack.INVERSE, ["*0x40(%rcx)"]))
     assembly = []
     unwind = ["Format: COFF-x86-64"]
-    section = 0x180006000
+    section = 0x180009000
     data = bytearray(16 + (200 if inline_rotation else 0))
     for i, (name, callees) in enumerate(methods):
         start = pc = 0x180001000 + 256 * i
         assembly.append(f"{start:016x} <{name}>:")
         size = stage_size if name == stack.STAGE else 40
+        if frame_sizes:
+            size = frame_sizes.get(name, size)
         if copy_size is not None and i == len(methods) - 1:
             size = copy_size
         immediate = size.to_bytes(4, "little").hex(" ")
@@ -293,6 +317,25 @@ class BinauralStackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frame is"):
             self.run_gate(*fixture(stage_size=16384))
 
+    def test_a_deep_notch_can_set_the_combined_stack_limit_on_either_route(self):
+        # Force each formerly shorter path to be the longest one. Calls to
+        # siblings (or to the same child twice) must not stack up together.
+        for name, depth in (
+            (stack.DIRECT + "detect", 13),
+            (stack.TERMINAL_PATH + "identify", 13),
+            (stack.SETTLE + "depart", 13),
+            (stack.SETTLE + "bus", 16),
+            (stack.CROSSOVER + "settle", 16),
+            (stack.CROSSOVER + "solve", 12),
+        ):
+            with self.subTest(name=name):
+                size = 16384 - (depth - 1) * 48 - 8
+                self.assertEqual(
+                    self.run_gate(*fixture(frame_sizes={name: size - 16})), 16368
+                )
+                with self.assertRaisesRegex(ValueError, "combined"):
+                    self.run_gate(*fixture(frame_sizes={name: size}))
+
     def test_inline_decode_requires_compact_telemetry_and_sample_evidence(self):
         symbols, records, rdata = fixture(inline_decode=True)
         self.assertEqual(self.run_gate(symbols, records, rdata), 15 * 48)
@@ -365,7 +408,9 @@ class BinauralStackTests(unittest.TestCase):
     def test_mimo_requires_the_shared_fft_block_on_the_measured_room_path(self):
         for outlined in (False, True):
             with self.subTest(outlined=outlined):
-                symbols, records, rdata = fixture(outlined_brir=outlined)
+                symbols, records, rdata = fixture(
+                    outlined_brir=outlined, brir_decoy=True
+                )
                 self.assertEqual(self.run_gate(symbols, records, rdata), 16 * 48)
                 # A decoy call from another reachable function must not mask
                 # a missing edge from the measured room into the shared block.
@@ -380,8 +425,6 @@ class BinauralStackTests(unittest.TestCase):
                     )
                 )
                 caller.lines[1] = caller.lines[1].replace("0x180001a00", "0x180001600")
-                router = symbols[0x180001000 + 256 * 36]
-                router.lines[1] = router.lines[1].replace("0x180003500", "0x180001a00")
                 with self.assertRaisesRegex(
                     ValueError, "missing call .*advance_fft_block"
                 ):
@@ -599,10 +642,17 @@ class BinauralStackTests(unittest.TestCase):
     def test_outlined_handoff_helpers_must_reach_the_compiled_projection_and_phase_lift(
         self,
     ):
-        for wrapper in (stack.DESIGN + "reject_low", stack.WINDING + "extra_turns"):
+        for wrapper in (
+            stack.DESIGN + "reject_low",
+            stack.WINDING + "extra_turns",
+            stack.SETTLE + "refine",
+            stack.SETTLE + "outside",
+            stack.TERMINAL_PATH + "last_arrivals",
+            stack.TERMINAL_PATH + "bilateral_minimum",
+        ):
             with self.subTest(wrapper=wrapper):
                 symbols, records, rdata = fixture(
-                    outlined_reject=True, outlined_winding=True
+                    outlined_reject=True, outlined_winding=True, outlined_endpoints=True
                 )
                 self.assertEqual(self.run_gate(symbols, records, rdata), 16 * 48)
                 caller = next(fn for fn in symbols.values() if fn.name == wrapper)
@@ -611,6 +661,75 @@ class BinauralStackTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "missing call"):
                     self.run_gate(symbols, records, rdata)
+
+    def test_each_endpoint_requires_its_own_detector_fit_and_projection(self):
+        # Keep the other callers of shape, fit, refine_direction, strongest
+        # and reject intact. They cannot cover a bypass in another direction.
+        for source, target in [
+            (36, 79),
+            (36, 81),
+            (36, 83),
+            (79, 82),
+            (81, 82),
+            (35, 85),
+            (35, 86),
+            (35, 87),
+            (35, 88),
+            (88, 89),
+            (62, 84),
+            (75, 84),
+            (75, 82),
+            (85, 82),
+            (86, 74),
+            *((s, t) for s in (85, 86) for t in (76, 54)),
+        ]:
+            with self.subTest(source=source, target=target):
+                symbols, records, rdata = fixture()
+                caller = symbols[0x180001000 + source * 256]
+                edge = hex(0x180001000 + target * 256)
+                self.assertTrue(any(edge in line for line in caller.lines))
+                caller.lines = [
+                    line.replace(edge, "0x180001d00") for line in caller.lines
+                ]
+                with self.assertRaisesRegex(ValueError, "missing call"):
+                    self.run_gate(symbols, records, rdata)
+
+    def test_direct_detector_rejects_stale_or_wrong_directional_search(self):
+        symbols, records, rdata = fixture(outlined_endpoints=True)
+        by_name = {fn.name: i for i, fn in symbols.items()}
+        caller = symbols[by_name[stack.DIRECT + "detect"]]
+        # refine() calls the same solver but drops its directional result.
+        for decoy in (stack.DIRECT + "outer", stack.SETTLE + "refine"):
+            with self.subTest(decoy=decoy):
+                caller.lines[1] = (
+                    caller.lines[1].split("callq")[0] + f"callq\t{by_name[decoy]:#x}"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "missing call .*detect.*refine_direction"
+                ):
+                    self.run_gate(symbols, records, rdata)
+
+    def test_each_endpoint_retains_distinct_call_sites_even_for_shared_helpers(self):
+        for source, target in (
+            (36, 37),
+            (36, 83),
+            (35, 62),
+            (52, 54),
+            (88, 74),
+            (88, 54),
+        ):
+            with self.subTest(source=source, target=target):
+                symbols, records, rdata = fixture()
+                caller = symbols[0x180001000 + source * 256]
+                edge = hex(0x180001000 + target * 256)
+                calls = [i for i, line in enumerate(caller.lines) if edge in line]
+                self.assertGreaterEqual(len(calls), 2)
+                for i in calls:
+                    line = caller.lines[i]
+                    caller.lines[i] = line.replace(edge, "0x180001d00")
+                    with self.assertRaisesRegex(ValueError, "missing call"):
+                        self.run_gate(symbols, records, rdata)
+                    caller.lines[i] = line
 
     def test_bilateral_batch_switch_requires_four_distinct_local_targets(self):
         symbols, records, (base, table) = fixture()

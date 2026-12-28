@@ -1,6 +1,7 @@
 """Offline trace checks. No renderer, device or scheduler access."""
 
 from importlib.util import module_from_spec, spec_from_file_location
+import io
 from pathlib import Path
 import unittest
 
@@ -23,6 +24,30 @@ def row(i, time, changes=0, late=0):
 
 
 class TimingTests(unittest.TestCase):
+    def test_trace_requires_the_exact_clock_columns(self):
+        header = "block,elapsed_ns,thread_cycles,route_changes"
+        data = "0,1200000,3210040,0"
+
+        def read(h, row, paced=False):
+            return timing.read_trace(
+                io.StringIO(f"{h}\n{row}\n"), blocks=1, moving=False, paced=paced
+            )
+
+        self.assertEqual(read(header, data)["max_ns"], 1_200_000)
+        paced_header = header + ",late_start_ns"
+        self.assertEqual(
+            read(paced_header, data + ",25", True)["max_late_start_ns"], 25
+        )
+        for h, values, paced in [
+            (header, data, True),
+            (paced_header, data + ",0", False),
+            (paced_header, data, True),
+            (header, data + ",0", False),
+            (header + ",elapsed_ns", data + ",5", False),
+        ]:
+            with self.subTest(header=h, row=values), self.assertRaises(ValueError):
+                read(h, values, paced)
+
     def test_gate_includes_exact_limit_and_keeps_outlier(self):
         rows = [row(0, 10_000_000, 2), row(1, 1_999_999), row(2, 2_000_000)]
         report = timing.summarize(rows, blocks=3, moving=True, paced=False)

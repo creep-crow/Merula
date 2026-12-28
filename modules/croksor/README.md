@@ -81,7 +81,7 @@ The pipeline serializes coordinated commits and standalone configuration writes 
 | --- | --- |
 | `nsp_create`, `nsp_destroy` | Use `nsp_packet_create` / `nsp_packet_destroy` (offline blocks) or `nsp_pipeline_create_live` / `nsp_pipeline_create_unified_v3` + `nsp_pipeline_destroy` (live pipeline). |
 | `nsp_add`, `nsp_remove`, `nsp_position`, `nsp_render` | Pass per-block elements and coordinates to `nsp_packet_render` (offline) or `nsp_pipeline_submit_input_leased` with a configured output sink/pool (live). |
-| `nsp_pipeline_submit_input`, `nsp_pipeline_submit_input_timed` | Call `nsp_pipeline_submit_input_leased` (pass `capture_ns = 0` and/or `source_lease = 0` when untimed/unleased). |
+| `nsp_pipeline_submit_input`, `nsp_pipeline_submit_input_timed` | Call `nsp_pipeline_submit_input_leased` with a nonzero lease ID in the low 63 bits. The high bit marks a discontinuity. Use `capture_ns = 0` for untimed data. |
 | `nsp_pipeline_create_unified` | Call `nsp_pipeline_create_unified_v2` (explicit layout `code` and optional `UnifiedUpmix*`) or `nsp_pipeline_create_unified_v3` (adds `spatial_profile`). |
 | `nsp_pipeline_create_notebook_live`, `nsp_pipeline_create_notebook_live_v2`, `nsp_pipeline_create_notebook_lira_live` | Call `nsp_pipeline_create_lsac_live` (with optional LIRA `renderer` DLL) or `nsp_pipeline_create_unified_v3` with explicit `filters`. |
 

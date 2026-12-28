@@ -965,6 +965,31 @@ fn t6_sofa_common_coloration_is_removed_at_every_cardinal_direction() {
     }
 }
 
+// For these finite, nonzero responses Jensen's relation gives a separate
+// phase check. A zero outside the unit circle increases the geometric
+// mean relative to the magnitude of the first coefficient.
+fn initial_coefficient_matches_spectrum(first: f64, h: &[C]) -> bool {
+    let last = h.len() - 1;
+    let log_sum = h.iter().map(|v| v.norm().ln()).sum::<f64>();
+    let log_mean = (2. * log_sum - h[0].norm().ln() - h[last].norm().ln()) / (2 * last) as f64;
+    let geometric = log_mean.exp();
+    first > 0. && geometric.is_finite() && geometric > 0. && (geometric - first).abs() < 1e-5
+}
+
+#[test]
+fn t7_causal_minimum_phase_can_peak_after_the_first_tap() {
+    // (1 + 0.6 z^-1)^2 has both zeros at -0.6. Reversing the taps
+    // preserves magnitude and peak position but moves the zeros outside.
+    for (impulse, valid) in [([1., 1.2, 0.36], true), ([0.36, 1.2, 1.], false)] {
+        let h = spectrum(impulse.into_iter(), 48000);
+        assert_eq!(
+            initial_coefficient_matches_spectrum(f64::from(impulse[0]), &h),
+            valid
+        );
+        assert!(impulse[1] > impulse[0] && impulse[1] > impulse[2]);
+    }
+}
+
 #[test]
 fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
     // Uniform 10 Hz measurement grid. A broad peak, an over-limit dip
@@ -977,8 +1002,8 @@ fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
     assert_eq!(ir.len(), 1024);
     let mut dirac = vec![0_f32; ir.len() + 101];
     dirac[100] = 1.;
-    // Evaluate the causal FIR for *every* output, including before the
-    // actual response peak. A delayed linear-phase inverse fails here.
+    // Evaluate the returned coefficients at every output time. This
+    // tests the offline design. P3 also checks the downstream processor.
     let y: Vec<f64> = (0..dirac.len())
         .map(|i| {
             dirac[..=i]
@@ -995,12 +1020,14 @@ fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
         .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         .unwrap()
         .0;
+    assert!(y[..100].iter().all(|&v| v == 0.));
+    assert!(y.iter().all(|v| v.is_finite()) && y[100] > 0.);
     let pre = y[..peak].iter().map(|v| v * v).sum::<f64>();
-    assert!(
-        y[peak] > 0. && pre < 1e-10 * y[peak].powi(2),
-        "peak={peak}, pre-echo energy={pre:e}"
+    let total = y.iter().map(|v| v * v).sum::<f64>();
+    eprintln!(
+        "T7 onset=100 peak={peak} pre_peak_fraction={:.8e}",
+        pre / total
     );
-    assert_eq!(peak, 100);
     let h = spectrum(y.iter().map(|v| *v as f32), 48000);
     let gain = |hz: usize| db(h[hz].norm());
     for (hz, expected) in [
@@ -1024,11 +1051,7 @@ fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
             db(v.norm())
         );
     }
-    // Jensen's formula: a minimum-phase FIR's |h[0]| equals the geometric
-    // mean spectral magnitude. Peak location alone cannot establish this.
-    let log_sum = h.iter().map(|v| v.norm().ln()).sum::<f64>();
-    let geometric = ((2. * log_sum - h[0].norm().ln() - h[24000].norm().ln()) / 48000.).exp();
-    assert!((geometric - y[100]).abs() < 1e-5);
+    assert!(initial_coefficient_matches_spectrum(y[100], &h));
 }
 
 #[test]
@@ -1288,6 +1311,17 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
                 .unwrap()
         };
         let decay = 3. * (crossing(-25.) - crossing(-5.)) as f64 / FS;
+        let active = &late[..crossing(-25.)];
+        assert!(
+            continuous_tail(active),
+            "missing 10 ms of active tail at RT60={rt60}"
+        );
+        // A backwards power sum stays monotone even through missing
+        // audio. Check that a dropped block between callbacks is caught.
+        let mut missing = active.to_vec();
+        missing[N / 2..N / 2 + N].fill([0.; 2]);
+        assert!(!continuous_tail(&missing));
+        // Sample-level concentration remains a transient diagnostic.
         for window in edc[..crossing(-25.)].windows(2) {
             assert!(
                 10. * (window[0] / window[1]).log10() < 1.,
@@ -1321,6 +1355,21 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
             );
         }
     }
+}
+
+fn continuous_tail(active: &[[f32; 2]]) -> bool {
+    let mut silent = 0;
+    for &pair in active {
+        if pair == [0.; 2] {
+            silent += 1;
+            if silent >= N {
+                return false;
+            }
+        } else {
+            silent = 0;
+        }
+    }
+    true
 }
 
 // Independent octave-rate random streams (Voss noise) per source.

@@ -182,6 +182,17 @@ fn main() {
             }
             ns.push(elapsed);
             let m = engine.metrics();
+            // Verify the pose the engine actually consumed, after
+            // stopping the timer. Publishing alone does not prove
+            // that a turning-head run exercised the pose reader.
+            assert_eq!(
+                engine.pose_timestamp_ns(),
+                if rotate {
+                    1 + tick as u64 * 10_000_000
+                } else {
+                    0
+                }
+            );
             assert_eq!(
                 m.active_direct_objects,
                 cfg.hybrid.max_direct_objects as u32
@@ -237,7 +248,8 @@ fn main() {
     let over = ns.iter().filter(|&&v| v >= 2_000_000).count();
     let misses = ns.iter().filter(|&&v| v >= 10_000_000).count();
     println!(
-        "rate_hz=48000 frames={N} objects={OBJECTS} beds=17 order={} direct={} moving={moving} rotate={rotate} room={room} warmup={WARM} blocks={blocks} migrations={migrations} seed=0x5eedcafe profile={} decoder={:?} radius_mm={:.2} dvf={} dtf_taps={}",
+        "rate_hz=48000 frames={N} objects={OBJECTS} beds={} order={} direct={} moving={moving} rotate={rotate} room={room} warmup={WARM} blocks={blocks} migrations={migrations} seed=0x5eedcafe profile={} decoder={:?} radius_mm={:.2} dvf={} dtf_taps={}",
+        beds.len(),
         cfg.hybrid.hoa_order,
         cfg.hybrid.max_direct_objects,
         if cfg.hybrid.sofa_path.is_some() {

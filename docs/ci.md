@@ -112,8 +112,13 @@ holdout compares ear assignments and reports directional errors separately
 from diffuse power. Tests needing
 additional local SOFA files and the dense measurement runs are separate
 from hosted CI. See the [phase evidence](binaural/VALIDATION.md) for their
-inputs and results. The optional [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
-records 16 cases and fails on any block at or above 2 ms. Its Windows
+inputs and results. The [acoustic measurement runner](../tools/ci/Measure-BinauralAcoustics.py)
+retains all 33 logs and verifies the input hashes and coverage of the
+measured and interpolated grids. G4 tests integrated power in 38 overlapping
+one-ERB bands at every 48-frame window. The maximum excess loss in each ear
+and route must stay below 1.5 dB. The 5 Hz tone grid, narrow dips and gain
+above the louder endpoint remain visible as diagnostics. Run the [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
+separately. It records 16 cases and fails on any block at or above 2 ms. Its Windows
 `--paced --mmcss` mode runs the benchmark thread in the same scheduling
 class as the unified renderer. It records wake latency separately. Both
 modes are silent and run outside hosted CI.

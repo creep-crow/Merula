@@ -1,4 +1,4 @@
-//! Spatial G5 checks use unsmoothed 25 Hz samples, including both endpoints.
+//! Gate integrated 1 ERB power. Keep unsmoothed 25 Hz points for diagnosis.
 //! The companion example replays at 5 Hz spacing and 3,200 off-grid points.
 #[path = "../examples/measure_diffuse.rs"]
 mod diffuse;

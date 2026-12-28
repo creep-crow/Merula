@@ -385,11 +385,32 @@ impl<const C: usize> Motion<C> {
     #[inline(always)]
     fn accumulate<const N: usize>(&self, planes: &mut [f32], input: &[f32], ramp: &[f32]) {
         let n = ramp.len();
+        const TILE: usize = 32;
+        let packed = N == BATCH && self.dispatch.wide() && n.is_multiple_of(TILE);
         let x: [&[f32]; N] = std::array::from_fn(|i| &input[i * n..(i + 1) * n]);
         for (k, channel) in planes.chunks_exact_mut(n).enumerate() {
             let a: [f32; N] = std::array::from_fn(|i| self.from[i][k]);
             let d: [f32; N] = std::array::from_fn(|i| self.to[i][k] - a[i]);
             if d.iter().any(|&v| v != 0.) {
+                // Keep four vectors of output live while visiting each
+                // source in order. A whole tile needs no scalar cleanup
+                // loop, leaving room for the gain ramps in AVX2 registers.
+                if packed {
+                    let blocks = channel.as_chunks_mut::<TILE>().0;
+                    let times = ramp.as_chunks::<TILE>().0;
+                    for (index, (dst, time)) in blocks.iter_mut().zip(times).enumerate() {
+                        let offset = index * TILE;
+                        let mut sum = *dst;
+                        for i in 0..N {
+                            let row = &x[i][offset..][..TILE];
+                            for k in 0..TILE {
+                                sum[k] += row[k] * (a[i] + d[i] * time[k]);
+                            }
+                        }
+                        *dst = sum;
+                    }
+                    continue;
+                }
                 // A bounded range lets LLVM vectorize the four-source
                 // ramp even with checked integer overflow in test builds.
                 for j in 0..n {
@@ -967,15 +988,16 @@ impl HoaBus {
         if fresh {
             state.weights = weights;
         }
-        // Bake gain into the input before any memory, so the next block's
-        // gain cannot retrospectively scale the current block's arrivals.
-        let input = if gain == 1. {
-            input
-        } else {
-            for (dst, &x) in self.mono.iter_mut().zip(input) {
-                *dst = gain * x;
+        // Apply gain before the arrival history. The single-bus decoder
+        // can scale straight into its batch slot without a scratch copy.
+        let scale_into = |dst: &mut [f32]| {
+            if gain == 1. {
+                dst.copy_from_slice(input);
+            } else {
+                for (y, &x) in dst.iter_mut().zip(input) {
+                    *y = gain * x;
+                }
             }
-            &self.mono[..n]
         };
         let offset = self.queued * n;
         self.motion.from[self.queued] = state.weights;
@@ -1019,6 +1041,12 @@ impl HoaBus {
             };
             let itd = base_itd + self.radius_delta * total_itd;
             let first = if fresh { itd } else { state.itd };
+            let input = if gain == 1. {
+                input
+            } else {
+                scale_into(&mut self.mono[..n]);
+                &self.mono[..n]
+            };
             state.delay.process(
                 input,
                 BILATERAL_BASE,
@@ -1030,7 +1058,7 @@ impl HoaBus {
             state.itd = itd;
             state.remaining = ALIGNMENT_TAIL;
         } else {
-            self.left[offset..offset + n].copy_from_slice(input);
+            scale_into(&mut self.left[offset..offset + n]);
         }
         state.weights = weights;
         // Advance both motion endpoints and the entire delay line before
@@ -1290,6 +1318,40 @@ mod tests {
                 assert!(
                     (out[0][ear] - expected).abs() < 4e-6,
                     "sample {i} ear {ear}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moving_and_stationary_rows_match_portable_source_order_at_tile_edges() {
+        let mut motion = Motion::<MAG_RANK>::new();
+        for i in 0..BATCH {
+            motion.from[i] = std::array::from_fn(|k| ((i * 13 + k) as f32).cos());
+            motion.to[i] = std::array::from_fn(|k| {
+                if k % 5 == 0 {
+                    motion.from[i][k]
+                } else {
+                    ((k * 7 + i) as f32).sin()
+                }
+            });
+        }
+        for n in [1, 31, 32, 33, 63, 64, 127, 128, 480, 512] {
+            let times: Vec<_> = (1..=n).map(|i| i as f32 / n as f32).collect();
+            let input: Vec<_> = (0..n * BATCH).map(|i| (0.371 * i as f32).cos()).collect();
+            for count in 1..=BATCH {
+                let mut reference = vec![0.03125; MAG_RANK * n];
+                let mut actual = reference.clone();
+                motion.dispatch = nsp_vector::Dispatch::portable();
+                motion.mix(count, &mut reference, &input, &times);
+                motion.dispatch = nsp_vector::Dispatch::default();
+                motion.mix(count, &mut actual, &input, &times);
+                assert!(
+                    actual
+                        .iter()
+                        .zip(reference)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "frames {n}, sources {count}"
                 );
             }
         }

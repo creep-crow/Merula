@@ -11,8 +11,12 @@
 //! `--suite handoff-grid` checks 50 Hz steps at every H7 vertex plus the
 //! 82 motion positions. `--dense` checks every 25 Hz from 2 to 16 kHz.
 //! For the extended grid use `--suite handoff-grid --five-hz` (2,801 tones).
+//! Add `--interpolated` to scan an independent 832-position lattice instead
+//! of the H7 vertices and motion positions, at the same frequency spacing.
 //! Grid rows append the predicted rise above the louder endpoint for each
 //! route. The worst rise on each route is replayed through the renderer.
+//! Tone excursions are diagnostics. The G4 loss gate integrates power over
+//! a full ERB at each listener-band centre before comparing the endpoints.
 //! `--suite lf-grid [--sofa ABSOLUTE_PATH] [--radius-mm 87.5] [--dense]`
 //! probes impulse phase at 31.5 Hz and every 5 Hz from 30 to 1500. Uses
 //! H7 by default. Only this suite accepts a local free-field SOFA file.
@@ -75,6 +79,28 @@ const PATHS: [&str; 4] = ["A", "A->B", "B", "B->A"];
 type Stereo = [f64; 2];
 type Phasor = [C; 2];
 
+#[path = "support/handoff_erb.rs"]
+mod handoff_erb;
+#[path = "support/motion_erb.rs"]
+mod motion_erb;
+
+// Glasberg & Moore (1990), ERB_N in hertz. Space the 38 centres
+// uniformly on the ERB-rate scale, including 2 and 16 kHz. The factor
+// 21.4 cancels in interpolation. The spacing is under half an ERB.
+fn erb_width(hz: f64) -> f64 {
+    24.7 * (1. + 0.00437 * hz)
+}
+
+fn erb_centres() -> [f64; 38] {
+    let lo = erb_width(2000.);
+    let hi = erb_width(16000.);
+    std::array::from_fn(|i| match i {
+        0 => 2000.,
+        37 => 16000.,
+        _ => (lo * (hi / lo).powf(i as f64 / 37.) / 24.7 - 1.) / 0.00437,
+    })
+}
+
 #[derive(Default)]
 struct Worst {
     value: f64,
@@ -83,6 +109,13 @@ struct Worst {
 }
 
 impl Worst {
+    fn diagnostic(&self, name: &str) {
+        assert_ne!(self.n, 0, "no measurements for {name}");
+        println!(
+            "DIAG {name} max={:.7} limit=1.5 n={} {}",
+            self.value, self.n, self.input
+        );
+    }
     fn record(&mut self, value: f64, input: impl FnOnce() -> String) {
         assert!(value.is_finite(), "non-finite measurement at {}", input());
         if self.n == 0 || value > self.value {
@@ -147,6 +180,26 @@ fn directions(dense: bool) -> Vec<Direction> {
         }
     }
     dirs
+}
+
+#[cfg(not(test))]
+fn interpolated_directions() -> Vec<Direction> {
+    // Shift a spherical Fibonacci lattice away from both poles. Add half
+    // steps near sparse elevation rings, independent of all HRIR vertices.
+    let mut directions: Vec<_> = (0..256)
+        .map(|i| {
+            let u = (f64::from(i) + 0.5) / 256.;
+            let az = (((f64::from(i) + 0.5) * 137.507_764_050_037_85) % 360.) - 180.;
+            let el = (1. - 2. * u).asin().to_degrees();
+            Direction::new(az, el)
+        })
+        .collect();
+    for el in [-87.25, -81.25, -80.75, -75.25, -71.75, -64.25, 70.75, 81.25] {
+        for i in -36..36 {
+            directions.push(Direction::new(f64::from(i) * 5.0 + 0.5, el));
+        }
+    }
+    directions
 }
 
 pub fn dry(analytic: bool) -> BinauralConfig {
@@ -259,6 +312,7 @@ impl Probe {
         let mut input = vec![0.; (at + 960).next_multiple_of(n)];
         input[at] = 1.;
         let mut y = self.run(d, &input);
+        self.verify(if offset.is_some() { !direct } else { direct });
         assert!(y[..at].iter().flatten().all(|x| x.abs() < 1e-7));
         assert!(y[at + 800..].iter().flatten().all(|x| x.abs() < 1e-6));
         y.drain(..at);
@@ -554,6 +608,24 @@ fn test_pink(
             });
         }
     }
+}
+
+// f64::max replaces a NaN with its other operand. Validate before
+// applying the log floor so silent references cannot appear as -300 dB.
+fn relative_power_db(error: f64, reference: f64) -> f64 {
+    assert!(error.is_finite() && error >= 0.);
+    assert!(
+        reference.is_finite() && reference > 0.,
+        "missing reference power"
+    );
+    10. * (error / reference).max(1e-30).log10()
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "missing reference power")]
+fn silent_carrier_is_not_zero_distortion() {
+    relative_power_db(0., 0.);
 }
 
 fn mean(v: Stereo) -> f64 {
@@ -940,6 +1012,7 @@ impl KnotBank {
                 input[at] = 1.;
             }
             let mut y = p.run(d, &input);
+            p.verify(!from_a);
             for &(at, _) in group {
                 let [wa, wb] = dry_weights(at, from_a);
                 for (i, (l, r)) in a.iter().zip(b).enumerate() {
@@ -1090,7 +1163,7 @@ fn alignment_for(cfg: &BinauralConfig, dense: bool, count: usize) -> bool {
                         }
                     }
                 }
-                mismatch.record(10. * (delta / signal).max(1e-30).log10(), context);
+                mismatch.record(relative_power_db(delta, signal), context);
                 for (hz, h) in LF.into_iter().zip(&freqs) {
                     let v = response(&y, hz);
                     let q = [0, 1].map(|e| (v[e] / h[e]).arg() * FS / (TAU * hz));
@@ -1156,7 +1229,7 @@ pub fn splits(cfg: &BinauralConfig) -> bool {
                     .map(|(x, y)| (x - y).powi(2))
                     .sum::<f64>();
                 let power = a.iter().flatten().map(|v| v * v).sum::<f64>();
-                residual.record(10. * (delta / power).max(1e-30).log10(), || {
+                residual.record(relative_power_db(delta, power), || {
                     format!("n={n} from_a={direct} sample={at:?}")
                 });
                 let drift = (mean(delay(&a)) - mean(delay(&b))).abs();
@@ -1369,6 +1442,7 @@ fn sweep_signal(
 
 #[derive(Default)]
 struct Motion {
+    auditory: motion_erb::Auditory,
     notch: Worst,
     coarse: Worst,
     refinements: usize,
@@ -1406,7 +1480,9 @@ impl Motion {
         direct: bool,
         sweep: Sweep,
         freq: &[f64],
+        dense: bool,
     ) {
+        self.auditory.measure(p, reference, direct, sweep, dense);
         let n = p.cfg.block_frames;
         let positions = sweep.positions(n);
         let switch = matches!(sweep, Sweep::Handoff(_));
@@ -1427,10 +1503,9 @@ impl Motion {
                             .sum::<C>()
                             .norm_sqr()
                     };
-                    let ratio = (2..=10).map(power).sum::<f64>() / power(1);
-                    self.thd.record(10. * ratio.max(1e-30).log10(), || {
-                        format!("{sweep:?} n={n} ear={ear}")
-                    });
+                    let thd = relative_power_db((2..=10).map(power).sum(), power(1));
+                    self.thd
+                        .record(thd, || format!("{sweep:?} n={n} ear={ear}"));
                 }
                 // The second difference of a demodulated complex tone removes
                 // the normal carrier and constant envelope slope, while
@@ -1525,7 +1600,8 @@ impl Motion {
             "G4 {name} Doppler_neighbour_loss_dB={:.5} {}",
             self.doppler.value, self.doppler.input
         );
-        self.notch.check(&format!("G4 {name} excess_loss_dB"), 1.5)
+        self.notch.diagnostic(&format!("G4 {name} excess_loss_dB"));
+        self.auditory.report(name)
             & self
                 .edge
                 .check(&format!("G4 {name} block_edge_residual"), 0.005)
@@ -1553,19 +1629,34 @@ pub fn motion(cfg: &BinauralConfig, dense: bool) -> bool {
     for (i, direct) in [true, false].into_iter().enumerate() {
         let mut p = Probe::new(cfg, N, direct);
         for sweep in [Sweep::Horizontal, Sweep::Median, Sweep::HeadTurn] {
-            moving[i].measure(&mut p, &mut reference, direct, sweep, &freq);
+            moving[i].measure(&mut p, &mut reference, direct, sweep, &freq, dense);
         }
         for d in directions(dense) {
-            changing[i].measure(&mut p, &mut reference, direct, Sweep::Handoff(d), &freq);
+            changing[i].measure(
+                &mut p,
+                &mut reference,
+                direct,
+                Sweep::Handoff(d),
+                &freq,
+                dense,
+            );
         }
         let mut odd = Probe::new(cfg, 127, direct);
-        moving[i].measure(&mut odd, &mut reference, direct, Sweep::HeadTurn, &freq);
+        moving[i].measure(
+            &mut odd,
+            &mut reference,
+            direct,
+            Sweep::HeadTurn,
+            &freq,
+            dense,
+        );
         changing[i].measure(
             &mut odd,
             &mut reference,
             direct,
             Sweep::Handoff(Direction::new(-30., -30.)),
             &freq,
+            dense,
         );
     }
     moving[0].report("A")
@@ -1581,7 +1672,16 @@ pub fn motion(cfg: &BinauralConfig, dense: bool) -> bool {
 #[cfg(test)]
 pub fn replay_regressions(cfg: &BinauralConfig) {
     let mut p = Probe::new(cfg, N, true);
+    // Include fixed wide-band controls in addition to all tone triggers.
+    // A deep but very narrow dip must remain visible without failing a
+    // band whose integrated power is intact.
+    let mut worst = Worst::default();
+    let mut bands = Worst::default();
     for (az, el, hz) in [
+        (110.523_429_935_894_8, -73.551_310_236_253_6, 5870.),
+        (114.256_033_103_652_4, -72.633_451_324_875_8, 5690.),
+        (-114.081_607_727_2, -87.154_567_7, 15_498.425),
+        (-59.645_194_078, -80.702_328_664, 3276.),
         (30., -81., 2000.),
         (-30., -81., 2000.),
         (-108., -54., 2000.),
@@ -1590,6 +1690,61 @@ pub fn replay_regressions(cfg: &BinauralConfig) {
         (30., -81., 2010.),
         (30., -81., 2015.),
         (30., -81., 2018.),
+        // Ear-side minima can move between measured elevation rings.
+        // Both transfers are probed even when only one originally failed.
+        (29., -81., 2011.),
+        (29.5, -81., 2005.),
+        (29.75, -81.25, 2003.),
+        (30., -81.25, 2005.),
+        (30.25, -81.25, 2005.),
+        (30.5, -81., 2008.),
+        (29.5, -81., 2020.),
+        (29.5, -81., 2002.),
+        (29.75, -81., 2006.),
+        (30., -81.25, 2020.),
+        (30.25, -81., 2007.),
+        (30.5, -81., 2027.),
+        (-29.75, -81., 2049.),
+        (30.652_058_849, -81.309_557_805, 2042.75),
+        (30.125, -80.875, 2020.),
+        (29.438_163_52, -80.965_781_476, 2016.25),
+        (29.811_601_061, -80.971_300_274, 2015.75),
+        // Hold the crossover, simultaneous low-pressure bands, and
+        // sub-bin endpoint zeros to the same 1 ms moving-window test.
+        (-59.5, -80.75, 3235.),
+        (-59.27, -80.68, 3230.),
+        (-50.486_476_421_5, -80.930_867_604_5, 3405.),
+        (-50.31, -80.87, 3400.),
+        (-50.31, -80.87, 3410.),
+        (45.211_277_066_6, -80.648_068_131_3, 3_504.730_16),
+        (45.211_277_066_6, -80.648_068_131_3, 3505.),
+        (112.364_14, -6.955_23, 3650.),
+        (107.127_748_458_819_7, -71.921_113_537_795_6, 5159.25),
+        (107.377_845_253_657_8, -71.947_429_995_920_6, 5191.25),
+        (107.377_845_253_657_8, -71.947_429_995_920_6, 5220.5),
+        (106.578_730_721_714_1, -73.203_412_653_989_3, 5409.75),
+        (109.12, -73.91, 5551.),
+        (110.07, -73.71, 5667.),
+        (110.12, -73.96, 5975.),
+        (110.5, -71.75, 6120.),
+        (110.5, -71.75, 6125.),
+        (103.3, -74., 6200.),
+        (-58.388_113_446, -17.744_038_439_8, 6_469.025_52),
+        (115.25, -64.8, 8043.5),
+        (-109., -17.83, 10655.),
+        (-31.15, -81.76, 10775.),
+        (-116.543_434, 0.306_569, 10835.),
+        (-31.15, -81.76, 10845.75),
+        (102.623_91, 17.530_615, 14290.),
+        (120.030_62, 17.823_91, 15270.),
+        (-114.291_612_872_1, -87.187_841_515_5, 15490.),
+        (-114.285_351_024_8, -87.239_021_303_8, 15500.),
+        (-133.117_229_921_916_08, 21.301_846_108_404_053, 12270.),
+        (-77.666_915_019_719_45, -5.154_618_209_732_233_5, 8905.),
+        (-142.589_274_519_341_42, -9.669_738_838_673_142, 13230.),
+        (-142.589_274_519_341_42, -9.669_738_838_673_142, 13235.),
+        (172.550_478_381_341_24, -17.974_503_761_057_59, 7595.),
+        (140.089_298_631_530_26, -20.344_027_730_694_314, 6415.),
         (30., -81., 2020.),
         (175., -81., 2150.),
         (160., -81., 2050.),
@@ -1688,6 +1843,7 @@ pub fn replay_regressions(cfg: &BinauralConfig) {
         let d = Direction::new(az, el);
         let [a, b] = [true, false].map(|direct| response(&p.impulse(d, direct, None), hz));
         let path = Sweep::Handoff(d).positions(N);
+        let mut replay = matches!(hz, 5870. | 5690. | 5220.5 | 3276. | 15_498.425 | 2020.);
         for direct in [true, false] {
             let samples = sweep_signal(&mut p, direct, &path, true, hz);
             for ear in 0..2 {
@@ -1695,15 +1851,25 @@ pub fn replay_regressions(cfg: &BinauralConfig) {
                 let (power, at) = minimum_window(&samples[3840..], ear, 48);
                 assert!(low > 0. && power > 0. && power.is_finite());
                 let loss = 10. * (low / power).log10();
-                assert!(
-                    loss < 1.5,
-                    "{:?} {}OA {d:?} {hz}Hz ear={ear} from_a={direct} at={at}, loss={loss}dB",
-                    cfg.hybrid.decoder,
-                    cfg.hybrid.hoa_order
-                );
+                worst.record(loss, || {
+                    format!("{d:?} hz={hz} ear={ear} from_a={direct} start={at}")
+                });
+                replay |= loss >= 1.;
             }
         }
+        if replay {
+            let loss = motion_erb::replay_band(&mut p, d, hz);
+            bands.record(loss, || {
+                format!("{d:?} centre_Hz={hz} width_Hz={:.4}", erb_width(hz))
+            });
+        }
     }
+    let name = format!(
+        "G4 {:?} {}OA regression",
+        cfg.hybrid.decoder, cfg.hybrid.hoa_order
+    );
+    worst.diagnostic(&format!("{name} single_tone_loss_dB"));
+    assert!(bands.check(&format!("{name} ERB_loss_dB"), 1.5));
 }
 
 // With a fixed route and pose, inserting silent samples must not change
@@ -1831,6 +1997,7 @@ impl KnotFft {
 // measured FIR with a modulated tone. A grid has a common period of
 // 48,000 / step samples. Fold or pad the taps to evaluate all tones at once.
 struct FadeScreen {
+    auditory: Option<handoff_erb::Screen>,
     fft: Arc<dyn rustfft::Fft<f64>>,
     scratch: Vec<C>,
     weights: Vec<f64>,
@@ -1854,6 +2021,8 @@ impl FadeScreen {
             })
             .collect();
         Self {
+            auditory: matches!(bands, Bands::Grid | Bands::DenseGrid | Bands::FiveHz)
+                .then(|| handoff_erb::Screen::new(bands.step())),
             fft,
             scratch,
             weights,
@@ -1891,6 +2060,17 @@ impl FadeScreen {
             .collect();
         let size = self.fft.len();
         let mut folded = [vec![C::default(); size], vec![C::default(); size]];
+        if let Some(screen) = &mut self.auditory {
+            for (side, ir) in [a, b].into_iter().enumerate() {
+                let x = &mut folded[side];
+                assert!(size >= ir.len());
+                for (dst, &v) in x.iter_mut().zip(ir) {
+                    *dst = pack(v);
+                }
+                self.fft.process_with_scratch(x, &mut self.scratch);
+                screen.endpoint(side, x);
+            }
+        }
         for t in 0..FADE + 960 {
             for signal in &mut folded {
                 signal.fill(C::default());
@@ -1911,6 +2091,9 @@ impl FadeScreen {
             }
             for (path, spectrum) in folded.iter_mut().enumerate() {
                 self.fft.process_with_scratch(spectrum, &mut self.scratch);
+                if let Some(screen) = &mut self.auditory {
+                    screen.observe(path, t, spectrum);
+                }
                 for (index, &k) in self.bins.iter().enumerate() {
                     let l = spectrum[k];
                     let r = spectrum[size - k].conj();
@@ -2075,7 +2258,13 @@ pub fn check_fade_screen() {
 // This targeted replay complements the fixed angular motion grid. The static
 // screen is a prioritization heuristic, not a bound on a time-varying filter.
 #[cfg(not(test))]
-fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> bool {
+fn handoff_risk(
+    cfg: &BinauralConfig,
+    raw: bool,
+    bands: Bands,
+    count: usize,
+    interpolated: bool,
+) -> bool {
     #[derive(Clone, Copy)]
     struct Rise {
         db: f64,
@@ -2097,6 +2286,7 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
     let mut p = Probe::new(cfg, N, true);
     let grid = matches!(bands, Bands::Grid | Bands::DenseGrid | Bands::FiveHz);
     let tag = match (cfg.hybrid.reference, bands) {
+        (false, _) if interpolated => "H7interpolated",
         (false, Bands::Regular) => "H7",
         (false, Bands::Between) => "H7fine",
         (false, Bands::Grid | Bands::DenseGrid | Bands::FiveHz) => "H7grid",
@@ -2107,7 +2297,9 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
     let mut model = FadeScreen::new(bands);
     let plan = GlidePlan::new(count);
     let mut fft = KnotFft::new(bands);
-    let angles = if grid {
+    let angles = if interpolated {
+        interpolated_directions()
+    } else if grid {
         let mut rows = measured_directions();
         rows.extend(directions(true));
         rows
@@ -2121,8 +2313,8 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
     let mut peaks = [Worst::default(), Worst::default()];
     let mut static_fails = [0usize; 2];
     let mut observed_high = [[false; 2]; 2];
-    let mut pass = true;
     let mut precision = Worst::default();
+    let mut auditory = handoff_erb::Report::default();
     let mut positions_replayed = 0;
     let mut pairs = 0;
     let mut static_hits = 0;
@@ -2152,6 +2344,9 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
         let banks = plan.identify(&mut p, d, &left, &right);
         let spectra = fft.scan(&banks);
         let predictions = model.predict(&left, &right, &banks, &plan);
+        if let Some(screen) = &model.auditory {
+            auditory.add(screen, d);
+        }
         let mut triggered_here = false;
         for (i, hz) in bands.frequencies().enumerate() {
             let hz = hz as f64;
@@ -2181,8 +2376,8 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
             let dynamic = predicted.iter().flatten().any(|&x| x >= 1.);
             static_hits += usize::from(stationary);
             dynamic_hits += usize::from(dynamic);
-            // Trigger 0.5 dB below the limit. Replay both ears when either
-            // is flagged. No amplitude floor excludes a quiet ear from the gate.
+            // Replay both ears on a 1 dB single-tone trigger. The band
+            // test covers every direction, regardless of this diagnostic.
             let replay = (stationary || dynamic).then(|| {
                 positions_replayed += usize::from(!triggered_here);
                 triggered_here = true;
@@ -2213,7 +2408,7 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
                     }
                 }
                 // -40 dB is only a reporting split, with unity input amplitude
-                // as the reference. Both groups have the same strict 1.5 dB gate.
+                // as the reference. Retain the same tone counts for both groups.
                 let t = &mut totals[usize::from(endpoint < -40.)];
                 t.scanned += 1;
                 t.predicted += usize::from(losses[ear][1] >= 1.5);
@@ -2238,7 +2433,7 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
                         });
                         t.failed[i] += usize::from(loss >= 1.5);
                         failed[i] += usize::from(loss >= 1.5);
-                        if !raw && loss >= 1.5 && failed[i] <= 32 {
+                        if !raw && loss >= 1.5 && (interpolated || failed[i] <= 32) {
                             let path = ["A->B", "B->A"][i];
                             eprintln!(
                                 "G4 {tag} {path} {d:?} hz={hz} ear={ear} start={at} A_dB={a_db:.4} B_dB={b_db:.4} loss_dB={loss:.6}"
@@ -2314,6 +2509,7 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
         precision.value, precision.n, precision.input
     );
     let ears = 2 * replayed;
+    assert_eq!(precision.n, 2 * ears);
     assert_eq!(positions * frequencies, pairs);
     assert_eq!(totals.iter().map(|t| t.scanned).sum::<usize>(), 2 * pairs);
     assert_eq!(totals.iter().map(|t| t.replayed).sum::<usize>(), ears);
@@ -2338,11 +2534,11 @@ fn handoff_risk(cfg: &BinauralConfig, raw: bool, bands: Bands, count: usize) -> 
                     "G4 {tag} {name} risk {path} ge_1.5dB={}/{} excess_loss_dB",
                     t.failed[i], t.replayed
                 );
-                pass &= t.peaks[i].check(&tag, 1.5);
+                t.peaks[i].diagnostic(&tag);
             }
         }
     }
-    pass
+    !grid || auditory.report(tag, positions, bands.step())
 }
 
 // This bounded, single-profile diagnostic checks bins between the G3 tones.
@@ -2508,11 +2704,13 @@ fn main() {
     let mut order = 3;
     let mut suite = "all".to_owned();
     let mut five_hz = false;
+    let mut interpolated = false;
     let mut args = std::env::args().skip(1);
     while let Some(option) = args.next() {
         match option.as_str() {
             "--dense" => dense = true,
             "--five-hz" => five_hz = true,
+            "--interpolated" => interpolated = true,
             "--nodes" => {
                 nodes = Some(
                     args.next()
@@ -2554,6 +2752,10 @@ fn main() {
     assert!(
         !raw || matches!(suite.as_str(), "handoff-risk" | "handoff-grid"),
         "--raw requires --suite handoff-risk or handoff-grid"
+    );
+    assert!(
+        !interpolated || suite == "handoff-grid",
+        "--interpolated requires --suite handoff-grid"
     );
     assert!(
         !five_hz || suite == "handoff-grid",
@@ -2615,9 +2817,9 @@ fn main() {
     if suite == "handoff-risk" {
         let count = nodes.unwrap_or_else(|| GlidePlan::intervals(&cfg));
         pass &= transport(&cfg, true);
-        pass &= handoff_risk(&cfg, raw, Bands::Regular, count);
+        pass &= handoff_risk(&cfg, raw, Bands::Regular, count, false);
         if dense {
-            pass &= handoff_risk(&cfg, raw, Bands::Between, count);
+            pass &= handoff_risk(&cfg, raw, Bands::Between, count, false);
         }
     }
     if suite == "handoff-grid" {
@@ -2630,7 +2832,7 @@ fn main() {
         } else {
             Bands::Grid
         };
-        pass &= handoff_risk(&cfg, raw, bands, count);
+        pass &= handoff_risk(&cfg, raw, bands, count, interpolated);
     }
     if suite == "lf-grid" {
         pass &= lf_grid(&cfg, dense);

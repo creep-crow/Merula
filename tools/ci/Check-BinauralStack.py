@@ -56,8 +56,15 @@ EAR = "<nsp_binaural::glide::Ear>::"
 DESIGN = "<nsp_binaural::glide::design::Design>::"
 GUARD = "<nsp_binaural::glide::guard::Guard>::"
 PRESSURE = "<nsp_binaural::glide::guard::Wave>::pressure"
-TERMINAL = "nsp_binaural::glide::terminal::match_slope"
+TERMINAL_PATH = "nsp_binaural::glide::terminal::"
+TERMINAL = TERMINAL_PATH + "match_slope"
+STRONGEST = TERMINAL_PATH + "strongest"
+BUS_MINIMUM = TERMINAL_PATH + "remember_bus_minimum"
+BILATERAL_MINIMUM = TERMINAL_PATH + "bilateral_minimum"
+DIRECT = "<nsp_binaural::glide::terminal::Direct>::"
+BALANCE = "nsp_binaural::glide::balance_moments"
 SETTLE = "nsp_binaural::glide::settle::"
+CROSSOVER = "nsp_binaural::glide::crossover::"
 GUARD_APPLY = "<nsp_binaural::glide::design::GuardBand>::apply"
 BASIS = "<nsp_binaural::glide::design::Basis>::"
 BASIS_OPS = {BASIS + op for op in ("analyze", "accumulate", "polish")}
@@ -514,6 +521,49 @@ def logical_name(name):
     return re.sub(r" \(\.llvm\.\d+\)$", "", name)
 
 
+def check_endpoint_sites(caller, branches, symbols):
+    """Count separate static sites before the call graph merges equal edges."""
+    if caller not in (
+        EAR + "start",
+        EAR + "knot",
+        GUARD + "lift",
+        CROSSOVER + "settle",
+    ):
+        return
+    sites = Counter(
+        logical_name(symbols[b.target].name)
+        for b in branches
+        if b.op == "callq" and b.target is not None
+    )
+    if caller == EAR + "start":
+        # Direct, bus and radially weighted direct spectra.
+        require(sites[DESIGN + "forward"] >= 3, f"missing call to forward in {caller}")
+        # The shared path records its own minimum. The bilateral path
+        # either outlines its test or records the second minimum directly.
+        direct = sites[BUS_MINIMUM]
+        require(
+            direct and direct + sites[BILATERAL_MINIMUM] >= 2,
+            f"missing call to record both bus minima in {caller}",
+        )
+    elif caller == EAR + "knot":
+        require(
+            sites[TERMINAL] >= 2,
+            f"missing call to match_slope at both ends in {caller}",
+        )
+    else:
+        # Guard has separate band and endpoint projections. Crossover
+        # projects the basis responses as well as the final fitted residual.
+        require(
+            sites[DESIGN + "reject"] + sites[DESIGN + "reject_low"] >= 2,
+            f"missing call to project both corrections in {caller}",
+        )
+        if caller == CROSSOVER + "settle":
+            require(
+                sites[EAR + "shape"] >= 2,
+                f"missing call to shape both adjacent knots in {caller}",
+            )
+
+
 def check(symbols, records, rdata=None):
     def unique(label, predicate):
         hits = [addr for addr, fn in symbols.items() if predicate(fn.name)]
@@ -588,6 +638,7 @@ def check(symbols, records, rdata=None):
                 )
             if first_party(name) or name in (FORWARD, INVERSE):
                 children.add(target)
+        check_endpoint_sites(caller, branches, symbols)
         for branch in branches:
             if branch.target is not None:
                 continue
@@ -655,14 +706,27 @@ def check(symbols, records, rdata=None):
     names = {i: logical_name(symbols[i].name) for i in frames}
     # LLVM may fold one wrapper into its parent. An outlined wrapper must
     # carry the same required edge in each reachable copy of its own frame.
+    # Key by both endpoints. The return path can outline several helpers,
+    # and a call from one endpoint cannot stand in for a different one.
     wrappers = {
-        EAR + "start": (WINDING + "extra_turns", WINDING + "resolve"),
-        GUARD + "lift": (DESIGN + "reject_low", DESIGN + "reject"),
-        TERMINAL: (DESIGN + "reject_low", DESIGN + "reject"),
-        SETTLE + "settle": (DESIGN + "reject_low", DESIGN + "reject"),
-        MATRIX + "process": (CONVOLVER + "process_stereo", CONVOLVE),
+        (EAR + "start", WINDING + "resolve"): WINDING + "extra_turns",
+        (MATRIX + "process", CONVOLVE): CONVOLVER + "process_stereo",
+        (SETTLE + "settle", STRONGEST): TERMINAL_PATH + "last_arrivals",
+        (EAR + "start", BUS_MINIMUM): BILATERAL_MINIMUM,
+        (DIRECT + "detect", SETTLE + "refine_direction"): SETTLE + "outside",
+        (SETTLE + "settle", SETTLE + "refine_direction"): SETTLE + "refine",
+        (SETTLE + "depart", SETTLE + "refine_direction"): SETTLE + "refine",
     }
-    for wrapper, child in wrappers.values():
+    for parent in (
+        GUARD + "lift",
+        TERMINAL,
+        SETTLE + "settle",
+        SETTLE + "depart",
+        SETTLE + "bus",
+        CROSSOVER + "settle",
+    ):
+        wrappers[parent, DESIGN + "reject"] = DESIGN + "reject_low"
+    for (_, child), wrapper in wrappers.items():
         for i, name in names.items():
             if name == wrapper:
                 require(
@@ -693,13 +757,43 @@ def check(symbols, records, rdata=None):
             DVF,
             EAR + "start",
         },
-        EAR + "start": {DESIGN + "forward", GUARD + "start", WINDING + "resolve"},
+        EAR + "start": {
+            DESIGN + "forward",
+            GUARD + "start",
+            WINDING + "resolve",
+            DIRECT + "detect",
+            TERMINAL_PATH + "identify",
+            BUS_MINIMUM,
+        },
+        DIRECT + "detect": {SETTLE + "refine_direction"},
+        TERMINAL_PATH + "identify": {SETTLE + "refine_direction"},
         GUARD + "start": {PRESSURE},
-        EAR + "knot": {EAR + "shape", TERMINAL, SETTLE + "settle"},
+        EAR + "knot": {
+            EAR + "shape",
+            TERMINAL,
+            SETTLE + "settle",
+            SETTLE + "depart",
+            SETTLE + "bus",
+            CROSSOVER + "settle",
+            BALANCE,
+        },
         EAR + "shape": {EAR + "prototype", GUARD + "lift"},
-        SETTLE + "settle": {EAR + "shape", SETTLE + "fit", DESIGN + "reject"},
+        SETTLE + "settle": {
+            STRONGEST,
+            EAR + "shape",
+            SETTLE + "refine_direction",
+            SETTLE + "fit",
+            DESIGN + "reject",
+        },
+        SETTLE + "depart": {
+            SETTLE + "refine_direction",
+            SETTLE + "fit",
+            DESIGN + "reject",
+        },
+        SETTLE + "bus": {EAR + "shape", SETTLE + "fit", DESIGN + "reject"},
+        CROSSOVER + "settle": {EAR + "shape", CROSSOVER + "solve", DESIGN + "reject"},
         EAR + "prototype": {DESIGN + "inverse", DESIGN + "project"},
-        TERMINAL: {DESIGN + "reject"},
+        TERMINAL: {STRONGEST, DESIGN + "reject"},
         GUARD + "lift": {
             PRESSURE,
             DESIGN + "reject",
@@ -731,11 +825,11 @@ def check(symbols, records, rdata=None):
         require(callers, f"missing hot path to {parent}")
         for caller in callers:
             edges = {names[i] for i in graph[caller]}
-            missing = expected - edges
-            if parent in wrappers:
-                wrapper, child = wrappers[parent]
-                if wrapper in edges:
-                    missing.discard(child)
+            missing = {
+                child
+                for child in expected - edges
+                if wrappers.get((parent, child)) not in edges
+            }
             if parent == HOA + "finish_add" and ROTATION not in edges:
                 # Inlining must retain the actual SH preparation and multiply
                 # calls and the checked local layout switch in this frame.
@@ -810,12 +904,21 @@ def check(symbols, records, rdata=None):
         GLIDE + "render",
         GLIDE + "rebuild",
         GLIDE + "fft_run",
+        EAR + "start",
+        DIRECT + "detect",
+        TERMINAL_PATH + "identify",
         EAR + "knot",
         EAR + "shape",
         EAR + "prototype",
+        BALANCE,
         TERMINAL,
         SETTLE + "settle",
+        SETTLE + "depart",
+        SETTLE + "bus",
+        SETTLE + "refine_direction",
         SETTLE + "fit",
+        CROSSOVER + "settle",
+        CROSSOVER + "solve",
         GUARD + "start",
         GUARD + "lift",
         GUARD + "refine",

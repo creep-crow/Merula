@@ -6,6 +6,61 @@ use std::f64::consts::TAU;
 const MODES: [DecoderMode; 2] = [DecoderMode::BiMagLs, DecoderMode::MagLsPc];
 
 #[test]
+fn shadow_margin_needs_a_sustained_dip_in_both_paths() {
+    let mut ear = Ear::new();
+    let mut power = vec![f32::NAN; FFT];
+    let mut weights = vec![f32::NAN; FFT];
+    let sample = |a, b| Bin {
+        direct: C::new(a, 0.),
+        bus: C::new(0., b),
+        amplitude: [a, b],
+        phase: 1.,
+        detail: -0.125,
+        ..Bin::default()
+    };
+    // Even a single strong bin in each 1 kHz window suppresses the
+    // margin. Check each ear-side path independently and reuse scratch.
+    for loud in [sample(0.1, 0.01), sample(0.01, 0.1)] {
+        ear.source.fill(sample(0.01, 0.01));
+        for bin in ear.source.iter_mut().step_by(WIDTH) {
+            *bin = loud;
+        }
+        ear.protect_shadow(&mut power, &mut weights);
+        assert!(
+            ear.source
+                .iter()
+                .all(|q| q.lift == 0. && q.detail == -0.125)
+        );
+    }
+    let loud = sample(0.25, 0.25);
+    ear.source.fill(loud);
+    let quiet = sample(0.01, 0.005);
+    for begin in [64, 128, 224] {
+        ear.source[begin..begin + WIDTH].fill(quiet);
+        ear.source[begin].phase = 0.;
+    }
+    ear.protect_shadow(&mut power, &mut weights);
+    for begin in [64, 128, 224] {
+        let slow = ear.source[begin];
+        let fast = ear.source[begin + 1];
+        assert!(slow.lift > 0. && fast.lift > slow.lift);
+        assert_eq!(slow.detail, quiet.detail);
+        assert_eq!(fast.detail, 1.275 * quiet.detail);
+        assert_eq!([fast.direct, fast.bus], [quiet.direct, quiet.bus]);
+        assert_eq!(fast.amplitude, quiet.amplitude);
+        assert_eq!(ear.source[begin - 1].lift, 0.);
+        assert_eq!(ear.source[begin + WIDTH].lift, 0.);
+    }
+    ear.source.fill(loud);
+    ear.protect_shadow(&mut power, &mut weights);
+    assert!(
+        ear.source
+            .iter()
+            .all(|q| q.lift == 0. && q.detail == loud.detail)
+    );
+}
+
+#[test]
 fn opposing_zeros_keep_their_full_relative_turn_between_fft_bins() {
     // Reciprocal roots have equal magnitude up to scale. The ratio of
     // their responses may turn through nearly 2π while the relative

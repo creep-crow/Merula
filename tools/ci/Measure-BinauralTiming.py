@@ -104,6 +104,19 @@ def summarize(rows, *, blocks, moving, paced):
     return result
 
 
+def read_trace(stream, *, blocks, moving, paced):
+    reader = csv.DictReader(stream, strict=True)
+    fields = ["block", "elapsed_ns", "thread_cycles", "route_changes"]
+    if paced:
+        fields.append("late_start_ns")
+    if reader.fieldnames != fields:
+        raise ValueError("unexpected trace header or pacing mode")
+    rows = list(reader)
+    if any(None in row or None in row.values() for row in rows):
+        raise ValueError("incomplete or extra trace columns")
+    return summarize(rows, blocks=blocks, moving=moving, paced=paced)
+
+
 def run_case(exe, args, scene, decoder, order):
     name = f"{decoder}-{order}-{scene}"
     trace = args.output / (name + ".csv")
@@ -128,11 +141,16 @@ def run_case(exe, args, scene, decoder, order):
     process = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (args.output / (name + ".log")).write_bytes(process.stdout)
     process.check_returncode()
-    info = dict(re.findall(r"(\w+)=([^\s]+)", process.stdout.decode("utf-8")))
+    fields = re.findall(r"(\w+)=([^\s]+)", process.stdout.decode("utf-8"))
+    info = dict(fields)
+    if len(info) != len(fields):
+        raise ValueError(f"{name} duplicate benchmark result")
+    if not args.paced and any(k in info for k in ("paced", "mmcss", "missed_periods")):
+        raise ValueError(f"{name} unexpected pacing information")
     moving = "--static" not in SCENES[scene]
     with trace.open(encoding="utf-8", newline="") as stream:
-        result = summarize(
-            list(csv.DictReader(stream)),
+        result = read_trace(
+            stream,
             blocks=args.blocks,
             moving=moving,
             paced=args.paced,
@@ -178,7 +196,13 @@ def run_case(exe, args, scene, decoder, order):
     if not 0 < rms < float("inf"):
         raise ValueError("invalid output level")
     print(name, result["ge_2ms"], "blocks at or above 2 ms", flush=True)
-    return {"case": name, "rms": rms, **result}
+    return {
+        "case": name,
+        "rms": rms,
+        **result,
+        "trace_sha256": hashlib.sha256(trace.read_bytes()).hexdigest(),
+        "log_sha256": hashlib.sha256(process.stdout).hexdigest(),
+    }
 
 
 def main():
@@ -222,6 +246,15 @@ def main():
                 if hashlib.sha256(exe.read_bytes()).hexdigest() != digest:
                     raise ValueError("executable changed during the matrix")
                 results.append(run_case(exe, args, scene, decoder, order))
+    if hashlib.sha256(exe.read_bytes()).hexdigest() != digest:
+        raise ValueError("executable changed during the last case")
+    for result in results:
+        for suffix, key in ((".csv", "trace_sha256"), (".log", "log_sha256")):
+            path = args.output / (result["case"] + suffix)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != result[key]:
+                raise ValueError(
+                    f"benchmark evidence changed during the matrix: {path}"
+                )
     with (args.output / "summary.csv").open(
         "x", encoding="utf-8", newline=""
     ) as output:

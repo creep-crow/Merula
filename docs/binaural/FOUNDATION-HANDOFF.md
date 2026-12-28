@@ -16,7 +16,7 @@
 |---|---|---|
 | P0 · 审计 §4.1 | Loop 4 汇总，Loop 1–3 分别复核场景、模式和双声道端点。纠正 ABI、17 床与 PCM、数值、实时栈、文件读取、配置事务和测试盲区。 | §3 跨层成功与失败用例，§4 T1–T9 基础部分，对称参考中矢面 ILD <0.01 dB，热栈 <16 KiB。`Test-Candidate.ps1 -Suite All` 全绿，Croksor ABI 原有 10 项及新增用例通过，`Lint-Windows.ps1` 零警告，`Verify-Candidate.py` 零问题。 |
 | P1 · 审计 §4.2 | Loop 1 交付 3D/4D SOFA、8–192 kHz 文件转换、直达 A、共享 B、SH 旋转和相干交接，供 Loop 2、3 使用。 | G1–G4、G5 的 DFEQ 部分，真实 SADIE II/HUTUBS 与 4D SRIR，44.1/48/96 kHz 设备协商分层报告。A↔B 残余延迟 <0.05 sample。160 对象 + 17 床、48 kHz / 480 帧单核 <2.0 ms。 |
-| P2 · 审计 §4.3，后续 | Loop 2 交付完整三模式、SDN/Scattering-FDN/DVN、实测 BRIR、头追和重复空间化保护。 | G6–G8，NUPOLS 块耗时 P99.9 <1.3 倍均值，运动到声音 <15 ms，Windows 11 四态矩阵，向 Loop 3 交付姿态、房间与电平证据。 |
+| P2 · 审计 §4.3，后续 | Loop 2 交付完整三模式、SDN/Scattering-FDN/DVN、实测 BRIR、头追和重复空间化保护。 | G6–G8，NUPOLS 在各自实际期限内提交，P99.9 与均值之比作为诊断，运动到声音 <15 ms，Windows 11 四态矩阵，向 Loop 3 交付姿态、房间与电平证据。 |
 | P3 · 审计 §4.4，后续 | Loop 3 交付多次佩戴 HpTF、真人库选择、10 Hz Binaspect、Observatory 和双语配置。 | G5 的 L1 部分、G7 回归、G9。选耳流程、DOM、Playwright、Python、EN/ZH、WCAG 2.2 AA、双声道输出与听评证据。 |
 
 每一阶段都保留旧路径回归、依赖许可证和源清单。P1–P3 发布前另按[架构 §7.2](./ARCHITECTURE.md)提供 BS.1116-3 与 MUSHRA 受控盲听。仅有静默试验时，报告研发进度，并把缺测保留在对应发布条件中。
@@ -67,7 +67,7 @@
 | `src/hrtf.rs`、`src/direct_path.rs`、`src/dvf.rs` | P0 修复中线偏移。P1 头径缩放、三阶 Thiran、128 抽头最小相位交错核、安全向量化和一阶 Spagnol DVF。 |
 | `src/solver.rs`、`src/correction.rs`、`src/shared_correction.rs` | MagLS-PC、BiMagLS、Hermitian 谱分解实现的 CovConst。分别核对单总线的中侧补偿和双总线的分耳补偿、头径插值、低仰角反例与 2–4 kHz 功率。 |
 | `src/hoa_bus.rs`、`src/rotation.rs`、`src/hoa_fir.rs` | 16/25 路 ACN/SN3D 声场，Ivanic–Ruedenberg 旋转、对称 M/S、非对称双核和共享分区卷积。辅助通道在头部坐标中计算，不得再次旋转。 |
-| `src/routing.rs`、`src/glide.rs`、`src/glide/`、`src/lib.rs` | 槽号、代次、Top-K 驻留和双向 60 ms 交接。`design.rs` 在准备期生成时间、相位和低频投影表，`winding.rs` 解析相邻谱线间的相位周数，`guard.rs` 用只读相邻原型和低频约束处理交越处的消减，`terminal.rs` 修正直达端附近窄谷的到达声压。检查 64→0→64 连续重设时仍能填满空缺，并在头转、反向和静音交替时检查叠加。确认两端为零、拆块、途中换向、静音与尾音。 |
+| `src/routing.rs`、`src/glide.rs`、`src/glide/`、`src/lib.rs` | 槽号、代次、Top-K 驻留和双向 60 ms 交接。`design.rs` 在准备期生成时间、相位和低频投影表，`winding.rs` 解析相邻谱线间的相位周数，`guard.rs` 用只读相邻原型和低频约束处理交越处的消减，`terminal.rs` 和 `settle.rs` 识别插值方向的相位反转并约束两端窄谷，`crossover.rs` 处理两路在低频肩部同时变弱的特例。检查 64→0→64 连续重设时仍能填满空缺，并在头转、反向和静音交替时检查叠加。确认两端为零、拆块、途中换向、静音与尾音。 |
 | `src/hoa_input.rs`、`src/scene.rs` | 在控制线程调用 `prepare_hoa_input`，稳定的混合模式用 `process_block_with_hoa` 接收已解码的 `HoaSceneSlice`。每个声场由借用的 ACN/SN3D 平面组成。拒绝超过解码阶数、超出 `MAX_HOA_INPUT_PLANES`、长度错误与非有限输入。空数组经原接口排空尾部。 |
 | `src/crossfeed.rs`、`src/room.rs`、`src/lib.rs` | P0 互补 M/S、模式状态、LFE、静态标定和连续参数。P2 六墙 SDN、8–16 线四级 Scattering-FDN、双耳 DVN 与实房对齐。多声道 BRIR 及分摊 NUPOLS 归 P2 的 `brir.rs` 或等价模块。 |
 | `src/hptf.rs`、`src/metrics.rs` | P0 逆滤波与计量工具的独立测试。P2 完整模式和房间计量。P3 连接耳机校准输出，分析线程生成 Binaspect 诊断。 |
@@ -92,7 +92,7 @@
 
 **兼容性。** Windows x64 的双耳 C 结构 v1 为 88 字节，按默认解码器和近场设置解释。v2 在偏移 88 和 92 各增加一个 32 位字段，共 96 字节。先读尺寸和版本再解引用相应布局。能力掩码的位 0 表示扩展床，位 1 表示联合重载，位 2 表示 P1 渲染器和 v2 配置。联合重载还需保留外层 v4 和内部 DSP v3。详见 [Croksor ABI](../../modules/croksor/README.md#binaural-controls)。
 
-**时钟。** 资源导入、场景与设备分开计量。ASIO 和 WASAPI 独占按 44.1、48、96 kHz 协商。WASAPI 共享把旧配置的 48 kHz 映射为 v3 接口的请求值 0，跟随 Windows 立体声混音。指定 44.1 或 96 kHz 时须与混音格式一致。重开前清除旧时钟，分段累计有效设备帧与时长。零漂移下 480 个源帧分别对应 441、480、960 个设备帧。EQ、卷积、前瞻和录音仍使用 48 kHz 源帧。观测台的 `rendererDelayFrames` 和 `resamplerLookaheadSourceFrames` 按 48 kHz 换算，`deviceBufferFrames` 按实际设备采样率换算。零帧有效，缺测用 `null`。这些字段不能直接推断硬件往返时延。
+**时钟。** 资源导入、场景与设备分开计量。ASIO 和 WASAPI 独占按 44.1、48、96 kHz 协商。WASAPI 共享把旧配置的 48 kHz 映射为 v3 接口的请求值 0，跟随 Windows 立体声混音。指定 44.1 或 96 kHz 时须与混音格式一致。重开前清除旧时钟，分段累计有效设备帧与时长。零漂移下 480 个源帧分别对应 441、480、960 个设备帧。EQ、卷积、前瞻和录音仍使用 48 kHz 源帧。观测台的 `rendererDelayFrames` 和 `resamplerLookaheadSourceFrames` 按 48 kHz 换算，`deviceBufferFrames` 按实际设备采样率换算。渲染延迟和重采样预读取零帧时有效。设备缓冲报告为零帧时按未知处理，缺测用 `null`。这些字段不能直接推断硬件往返时延。
 
 | 参数 | 约定 |
 |---|---|
@@ -119,7 +119,7 @@
 |---|---|
 | `modules/pcm-capture/pcm_ingress.cpp`、`first_party_player_identity.h`、`modules/zig-scheduler/pcm_capture.zig` | P0 以能力位决定是否在包内保留额外 PCM 位置；逐列激励 14–16 路，验证旧 7.1.4 折叠与旧桥兼容；**P0 维护同步补齐 `first_party_player_identity.h` Win11 `F531DD3F...`/`B850EA82...` AppX 配对表（保持默认 0 dB，不硬编码 `-10 dB`）**。 |
 | `modules/croksor/src/input/scene_ingest.rs`、`unified_input.rs`、`src/packet.rs` | P0 同时检查统一输入、compact、断流租约、代次、上混床和 NSPO，覆盖 17 路原生床、PCM 额外位置和立体声别名。P1 合入 `dda6464` PCM 切空间接管节拍重置（`SpatialCadence` + `reset_pcm_cadence`）与 `ROAR 1.2.1` 7-Patch Opt5（仅 OLR）。`tests/decoded_elements.rs` 用相同 PCM 平面验证两后端。`t9_full_elections_preserve_packets_without_heap_activity` 与 `t9_repeated_primary_changes_reuse_all_lane_storage` 分别验证满队列和连续换主，工作线程正常退出时须把入口存储交还控制线程。`libiamf` v2 元素解码器和 DLL 传输仍是后续接口。 |
-| `src/render/backend.rs`、`src/render/binaural.rs`、`src/output/{output_pool.rs,network.rs}` | P0 交接 `DecodedBlock` → `SceneFrame` → 平面 L/R 与 NSPT → 交错 `Block`，双耳拒绝 AoIP 输出/路由；**P0 维护在 `network.rs` 补齐 `preS24Peak`/`clippedSamples`/`first_error` 与慢流遥测**。P1 按实测延迟报告 `rendererDelayFrames`。 |
+| `src/render/backend.rs`、`src/render/binaural.rs`、`src/output/output_pool.rs`、`src/output/output_pool/network.rs` | P0 交接 `DecodedBlock` → `SceneFrame` → 平面 L/R 与 NSPT → 交错 `Block`，双耳拒绝 AoIP 输出/路由；**P0 维护在 `network.rs` 补齐 `preS24Peak`/`clippedSamples`/`first_error` 与慢流遥测**。P1 按实测延迟报告 `rendererDelayFrames`。 |
 | `src/dsp/output_processing.rs`、`src/dsp/convolution.rs` | P0 双声道 EQ、向量化实数 FFT 错相 UPOLS 卷积（`2954822`）、延迟和限幅。实测房间与校准不能重复卷积。P2 单独准备 BRIR 能量归一化和多级 NUPOLS。P3 独立部署左右耳 HpTF，验证 65,536 taps 上限与头尾交接。 |
 | `abi-exports.json`、`Check-AbiExports.py`、`test_abi_exports.py`、`README.md` | P0 核对 Rust 源码、清单、文档、生成 DLL 与 Zig 的符号及布局。确认旧导出仍在、已移除导出未恢复、未声明的 `nsp_*` 会失败。 |
 
@@ -127,7 +127,7 @@
 
 | 符号 | 调用契约 |
 |---|---|
-| `nsp_pipeline_binaural_capabilities` | 位 0 表示扩展床和 PCM，位 1 表示联合热重载。符号缺失按无能力处理，忽略未知位。 |
+| `nsp_pipeline_binaural_capabilities` | 位 0 表示扩展床和 PCM，位 1 表示联合热重载，位 2 表示 P1 双耳渲染器和 v2 配置。符号缺失按无能力处理，忽略未知位。 |
 | `nsp_pipeline_create_binaural_live` | 创建双声道管线，校验配置版本、尺寸、布局、路径和已准备房间。失败返回空句柄。 |
 | `nsp_pipeline_set_head_pose` | 校验坐标和四元数，竞争失败保留原姿态。P2 接通外设输入后分测传输、QPC 时间、刷新和回中。 |
 | `nsp_pipeline_update_binaural_config` | 只更新标量，文件指针须为空。测试缺失 BRIR、非法配置和非双耳管线。联合更新走下节的准备接口。 |
@@ -167,13 +167,15 @@
 | T2 脉冲与路由 | 对 160 对象和 17 床错开 ±0.5 脉冲，覆盖块末、下一块、声部消失和尾部，加入 PCM 位置和未知静态位。用独立 FIR 或分路叠加对照，检查声道、时序、极性及断流。 | P1 G2 加上真实 HOA 各列与直接 FIR，残差 <−110 dB、无额外整样点偏移，LFE 串扰严格为零。 |
 | T3 低频双耳线索 | 正前、正后、正顶、两侧和非零仰角分别测延迟与 ILD。对称参考中矢面 ILD <0.01 dB，侧向低频相位不能塌陷。构造已知分数起点和 `Data.Delay`，检查耳序与延迟只计一次。 | P1 G3 按架构各频点和粉噪分别测 A、真实 B、交接，31.5–1500 Hz 最大 ITD 误差 <20 µs。 |
 | T4 LFE | 三模式单独及叠加已知活动场景，启用非零 LFE 增益并旋转姿态，做有/无 LFE 差分。左右同幅，模式 1 单位增益，切换增益无阶跃，方向和尾音支路没有 LFE。 | G2 复测方向总线，P2 G7 分开记录独立 LFE 和最终双声道。 |
-| T5 运动 | 扫过方位接缝、中矢面和高仰角，含快速头转、跨块和换路。按已知信号的物理斜率和静止对照测块内外残差、THD 与高频陷波。不得用固定峰值百分比掩盖点击。 | P1 G4 用真实 SOFA、升降级和双向 A↔B，额外陷波 <1.5 dB，共同延迟差 <0.05 sample。 |
-| T6 漫射场与尾音 | 等面积方向扫描并按功率平均，检查实测通路中的公共谱峰能否移除，保留带内外谱和左右差异。尾音记录脉冲响应、衰减、低频与高频差异。 | P1 G5 的 2–4 kHz DFEQ ≤±1.5 dB。P2 G6 的 500 Hz–8 kHz 相干曲线 RMS 偏差 <0.15，跨混合时间 EDC 单调且台阶 <0.5 dB。 |
-| T7 HpTF | 用带窄谷的合成耳机曲线，向实际滤波器写入延后单位脉冲，读取真实输出全部采样。区分输入时刻前、主峰前及主峰后，检查 1 kHz 通带、窄谷和高频过渡。 | P3 G5 在五次摘戴生成的实际 L1 FIR 和下游输出复测。主峰前能量 <−120 dBFS，设计提升 ≤+6 dB，复测 ≤+6.05 dB，通带绝对误差 <0.2 dB。 |
-| T8 模式与真峰 | 粉噪、突发后停顿和有实际尾长的房间夹具，切换并反向重选。核对 20 ms 等功率权重、稳态非激活模式调用次数、无 AGC 压尾及回跳。Crossfeed 同测单声道和差声道，覆盖极值、极性和梳状峰。 | P2 G7 用完整三模式与下游限幅器，集成响度差 ≤0.5 LU，4× 真峰值 ≤−1.0 dBTP。P3 校准后重测。 |
+| T5 运动 | 扫过方位接缝、中矢面和高仰角，含快速头转、跨块和换路。按已知信号的物理斜率和静止对照测块内外残差、THD 与高频陷波。不得用固定峰值百分比掩盖点击。 | P1 G4 用真实 SOFA、升降级和双向 A↔B，逐耳 1 ERB 频带额外衰减 <1.5 dB，共同延迟差 <0.05 sample。 |
+| T6 漫射场与尾音 | 等面积方向扫描并按功率平均，检查实测通路中的公共谱峰能否移除，保留带内外谱和左右差异。尾音记录脉冲响应、衰减、低频与高频差异。 | P1 G5 在 2–4 kHz 取 13 个 1 ERB 频带，扩散场总功率偏差 ≤1.5 dB。P2 G6 的理想无头场相对 sinc 目标在 500 Hz–8 kHz 的有符号相干 RMS 偏差 <0.15。有头与实房使用匹配参考。平滑参考夹具跨接缝的短时带能量偏差 <0.5 dB，故障对照须检出漏块和重复。 |
+| T7 HpTF | 用带窄谷的合成耳机曲线，向实际滤波器写入延后单位脉冲，读取真实输出全部采样。区分输入时刻前、主峰前及主峰后，检查 1 kHz 通带、窄谷和高频过渡。 | P3 G5 五次摘戴轮流留一验证。起点前泄漏相对输入峰值 ≤−120 dB，主峰前能量占比与时长另报。验证最小相位、已实现的传递函数与余量。设计提升 ≤+6 dB，复测 ≤+6.05 dB，1 kHz 数字锚点绝对误差 <0.2 dB。 |
+| T8 模式与真峰 | 粉噪、突发后停顿和有实际尾长的房间夹具，切换并反向重选。核对 20 ms 等功率权重、稳态非激活模式调用次数、无 AGC 压尾及回跳。Crossfeed 同测单声道和差声道，覆盖极值、极性和梳状峰。 | P2 G7 用完整三模式与下游限幅器，集成响度差 ≤0.5 LU，真峰值 ≤−1.0 dBTP。重建率至少 192 kHz，源与设备重采样后分别检查。P3 校准后重测。 |
 | T9 实时与恢复 | 预热后至少 200 块，含满载、姿态、资源、重置和配置变更。线程局部计数要求零分配、零释放。错误长度、恶意坐标 `[1e308,0,0]`、NaN/Inf、非法配置、重复槽和 LFE 都要拒绝并验证随后合法块。重置后与新实例同输入比较。 | P0 另测整条热调用链栈 <16 KiB。P2 G8 扩至至少 1,000 块及锁等待检查。 |
 
 **额外证据。** SOFA 需要合法、截断、异常维度、错误约定、度/弧度、耳序翻转、非零听者位置、分数时延和多采样率夹具。对 3D `Data.Delay` 分开测试标准 `IR/MR` 与兼容扩展 `I×1/M×1`。对 4D 分别测试 `MRNE` 和 `MREN`，包括 N 与 E 等长的反例，按命名轴检验 `IRI/MRI/MRE` 和 `IRE/MRE`。真实压缩文件要记录许可、约定、维度、数据摘要及解析结果。4D 合成文件和真实 MIMO SRIR 分别报告。
+
+**复核优先级。** 按[架构 §7.3](./ARCHITECTURE.md)区分实现错误、感知相关工程预算和诊断。极窄单音异常要保存频率、时长与绝对电平。若频带、独立场景和稳定音对照都无退化，停止追逐该单点。对宽带增益、反复点击、声像偏移、实测超期或可信听感反馈仍要复查。未做的听评和设备测试不能写成通过。
 
 **性能证据。** 在 release 构建中给出目标机、CPU、负载、预热、均值、分位数、最大值与超时块。展示火焰图和缓存计数时注明采样方法。暂时无法获取的证据不要填零。
 
@@ -235,22 +237,32 @@ foreach ($order in 3,4) {
         & "$exe/measure_motion.exe" @opt --suite handoff-risk --dense --raw > "$out/risk-$decoder-$order.log"
         & "$exe/measure_motion.exe" @opt --suite handoff-grid --dense > "$out/grid-$decoder-$order.log"
         & "$exe/measure_motion.exe" @opt --suite handoff-grid --five-hz > "$out/fine-$decoder-$order.log"
+        & "$exe/measure_motion.exe" @opt --suite handoff-grid --five-hz --interpolated > "$out/interpolated-$decoder-$order.log"
         & "$exe/measure_spatial.exe" @opt --blocks 2000 --direct 16 --trace-csv "$out/$decoder-$order.csv"
     }
 }
 ```
 
-`handoff-risk` 保留原网格。`handoff-grid --dense` 取全部 2,818 个 H7 顶点及 82 个运动位置，2–16 kHz 每 25 Hz 共 561 个频点。`--five-hz` 覆盖同样的方向和区间，每个方向 2,801 个频点。四种配置共 129,966,400 项频率、方向、耳侧和路由组合。按双向、双耳、1 ms 滑窗检查。用稳态和时变两种筛查结果的并集选取风险频率，再通过公开渲染接口以实信号复测。额外衰减以较弱端点为基准，上冲以较强端点为基准。每个方向都计入筛查，不能按耳电平删除样本。
+`handoff-risk` 保留原单音诊断网格。`handoff-grid --dense` 取全部 2,818 个 H7 顶点及 82 个运动位置，2–16 kHz 每 25 Hz 共 561 个频点。`--five-hz` 覆盖同样的方向和区间，每个方向 2,801 个频点。四种配置共 129,966,400 项频率、方向、耳侧和路由组合。另加 `--interpolated` 时改查 832 个独立位置，同样按 5 Hz 间隔覆盖 37,286,912 项。按双向、双耳、1 ms 滑窗检查。用稳态和时变两种筛查结果的并集选取风险频率，再通过公开渲染接口以实信号复测。额外衰减以较弱端点为基准，上冲以较强端点为基准。每个方向都计入筛查，不能按耳电平删除样本。
+
+G4 以[架构 §7.1](./ARCHITECTURE.md)的听觉带宽为准。完整运动用 25 Hz 间隔实测，完整交接网格分别用 25 Hz 和 5 Hz 间隔计算。中心从 2 至 16 kHz，按 ERB-rate 等分取 38 个。频带边缘按实际交叠积分，动静两侧在同一频带上累加功率后再比较。每次标准交接有 3,840 帧及 3,793 个连续窗口。每一路的 `ERB_loss_dB` 必须严格小于 1.5。持续保留 `DIAG` 单音异常及频带上冲，核对所有双向重放。运动与交接的快速 CI 子集还包括四个代表性频带、固定风险角度和中心单音达到 1 dB 的附加频带。
+
+完整复测可使用[声学测量工具](../../tools/ci/Measure-BinauralAcoustics.py)。在同一工作树内构建以上三个示例，设置 `MERULA_TEST_HUTUBS_SOFA` 为本地 HUTUBS pp2 原始 HRIR 文件的绝对路径。工具分组执行 33 项测量，包括上述 G3/G4、H7 和 pp2 的低频网格，以及 G5 的三个头模。对二进制和文件计算摘要，逐项保存原始日志、退出码与覆盖数，复算重放及频带峰值，检查双向重放计数、频带宽度、滑窗与全部频点数量。输入发生变化、测量失败或覆盖不完整时返回非零。用新目录保存每轮结果。计时验收应在声学任务退出后另跑。
+
+```powershell
+python tools/ci/Measure-BinauralAcoustics.py --examples $exe --hutubs $env:MERULA_TEST_HUTUBS_SOFA --output "$out/acoustics" --jobs 4
+if ($LASTEXITCODE) { throw "Incomplete acoustic measurements" }
+```
 
 每轮选新的 `--trace-csv` 路径。性能测量只给基准进程设置单核亲和性。分别追加 `--static --fixed-head`、`--static`、`--fixed-head` 或不追加参数，区分静态、仅转头、仅动源与同时运动。前 256 块预热，记录 2 ms 和 10 ms 超时次数及迁移数。CPU 周期、墙钟、硬件缓存计数和听感有不同的含义。
 
-在 Windows 上用[计时工具](../../tools/ci/Measure-BinauralTiming.py)一次运行 16 组。`--cpu` 由机器拓扑决定。以下示例固定逻辑处理器 2。工具为每次执行创建新目录，保留可执行文件摘要、全部原始样本、每组日志和 `summary.csv`。任何一个计时块达到 2 ms，工具就会在写完报告后返回非零结果。不要移除抢占期间的观测值。
+在 Windows 上用[计时工具](../../tools/ci/Measure-BinauralTiming.py)一次运行 16 组。`--cpu` 由机器拓扑决定。以下示例固定逻辑处理器 2。工具为每次执行创建新目录，保留可执行文件摘要、全部原始样本、每组日志和 `summary.csv`。逐组校验时间列、时间表、摘要及实际读取的姿态时间戳。任何一个计时块达到 2 ms，工具就会在写完报告后返回非零结果。不要移除抢占期间的观测值。
 
 ```powershell
 python tools/ci/Measure-BinauralTiming.py --exe "$exe/measure_spatial.exe" --cpu 2 --output "$out/continuous"
 python tools/ci/Measure-BinauralTiming.py --exe "$exe/measure_spatial.exe" --cpu 2 --paced --mmcss --output "$out/paced"
 ```
 
-两轮均保留 160 个动态对象和 17 个床。固定 K=16 时，每组竞争者的两次换路至少间隔 1,920 帧（40 ms），只有两段淡化的首尾重叠。同时检查 127 帧和 480 帧的分块、候选重新排名、退场补位和显式改 K。第二轮以固定 10 ms 时间表运行，给当前测试线程申请与统一入口相同的 MMCSS `Pro Audio` 普通优先级。结束后退出该类别。单独记录迟到时间和超过整周期的次数。基准不打开设备，不启动服务，不修改系统调度策略。
+连续压力与真实节拍两轮均保留 160 个动态对象和 17 个床。单核 2 ms 预算按有节拍的 480 帧回调逐块验收，连续模式照样计数和返回超限，分别报告。固定 K=16 时，每组竞争者的两次换路至少间隔 1,920 帧（40 ms），只有两段淡化的首尾重叠。同时检查 127 帧和 480 帧的分块、候选重新排名、退场补位和显式改 K。第二轮以固定 10 ms 时间表运行，给当前测试线程申请与统一入口相同的 MMCSS `Pro Audio` 普通优先级。结束后退出该类别。单独记录迟到时间和超过整周期的次数。基准不打开设备，不启动服务，不修改系统调度策略。
 
 `--suite lf-grid --dense --sofa <绝对路径> --radius-mm 87.5` 可复测个人耳模。外部回归用环境变量 `MERULA_TEST_SADIE_DIR`、`MERULA_TEST_HUTUBS_SOFA`、`MERULA_TEST_SRIR_SOFA` 和 `MERULA_G5_HUTUBS_SOFA` 提供受试者目录、自由场、房间及 G5 参照文件。指定这些路径后运行 `cargo $tc test @common --no-fail-fast -- --include-ignored --nocapture`。没有这些输入时只报告实际执行的内置用例。

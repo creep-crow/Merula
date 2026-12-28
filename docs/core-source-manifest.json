@@ -362,17 +362,17 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "473bbc7c462fd71d509f9aa47198be8e580e313d552cf9a8054a23425b70f39b"
+      "sha256": "c6096c45584b77c84c0043039900231cea2c15a0d65ea2956d87ed9c6f84a9a4"
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "01f856b32aced81ccd082dd2ede02484a5dffc93ec3646646b9f6557e81c2930"
+      "sha256": "97b401571018dc54994218486db375a980d639756f5d9794b5f0b5d28cacc965"
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
-      "sha256": "bc21a7463a306d43d121da7878b4ae91e8166dd13df664671f46f0fb53f96e56",
+      "sha256": "015b382d9003987c4a806075d12b638bd93181ef54225797a70797d910efba6c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -380,13 +380,13 @@
       "path": "docs/binaural/RESEARCH-REPORT.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "811838921d4af0485489d6328bcb9da386ddfca37f43a86692340437f507ac69"
+      "sha256": "b36ce27223a06cca5b3a95f2b39f68316fb687beb8643012f0d5f37e5ed9a6eb"
     },
     {
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "23c5d76179e5159c4b5f0ee815101bfbd42576ac8dba38e732fb382bf13087e4"
+      "sha256": "6d70a3cf14d7fea3435d56504c981c3e5576cc3af641f74711b9fa17e35bc14b"
     },
     {
       "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
@@ -414,8 +414,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 16198,
-      "sha256": "9ac9489da353c257363f81035f8c0a2c0e4df1dc093659693f1dd87334903852"
+      "bytes": 16639,
+      "sha256": "69541a30158d2fc1277a72500225945f1b2a4f147c880fa5b5df145bfe451a99"
     },
     {
       "path": "docs/development.md",
@@ -908,25 +908,37 @@
     },
     {
       "path": "modules/binaural-renderer/examples/measure_diffuse.rs",
-      "sha256": "741071b35a6c2a42038ffc531140e0387b12982a8cdc5b731c43b4db7467e838",
+      "sha256": "e3c09bbd538dce1a3f14e6b8e982e20676028740626308a852ba7312760288ca",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/examples/measure_motion.rs",
-      "sha256": "da2b51bc71b0fe6524e34c828d324207600248671d0a80101a164834dc978567",
+      "sha256": "89c00476dc516079e4a16e5200e08e10606a7398d15aef9c8c7868e34fb03801",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/examples/measure_spatial.rs",
-      "sha256": "bb49e735456167413efd2d71b4267916cbbebaee4ea9d187390508171f7652f0",
+      "sha256": "b2d01394732b85688e87a804031c1c90cd4fdd3be5f42e7924f39e7634ba1595",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/binaural-renderer/examples/support/handoff_erb.rs",
+      "sha256": "4c24ad59123460736b71766aed98bd3b8aba072c556db8e6f083adb43ad4003d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/examples/support/mmcss.rs",
       "sha256": "3b8d3fc8a688eb4d11216ef76a1b6e0737dd0d23b565722c27f5b1e7f0b15592",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/binaural-renderer/examples/support/motion_erb.rs",
+      "sha256": "e0595acdb6584559e67e403322083798f5968422387584120250d80d38c45c5f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -992,7 +1004,13 @@
     },
     {
       "path": "modules/binaural-renderer/src/glide.rs",
-      "sha256": "b17d53dda7a6e2d5bfe4b50e699afb5cc0876eb5a3744fda0d275f612e6eb6b6",
+      "sha256": "543b95bd6f932a7870ea94d17e8830d35e9cf5dee5f37e01bea1ce07d979de40",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/binaural-renderer/src/glide/crossover.rs",
+      "sha256": "62e292d14ca2df3bcbaf54904d94f21d93eefa9d2763b91d2434ef8f0146a46a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1004,25 +1022,25 @@
     },
     {
       "path": "modules/binaural-renderer/src/glide/guard.rs",
-      "sha256": "a398ba41d48b97d4ea3ec0fdaa6e0c8182ac6ad2284feb2577eeb6d685401931",
+      "sha256": "77cd4554fa91d2ca1c186eada83b66b243e9dfc38e3199e7f78457a85202980c",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/src/glide/settle.rs",
-      "sha256": "63470f47c6922d52cddc1779f1b4715d569b18b4e5953eb81405fdc48f7d18f8",
+      "sha256": "14702d2777c1841ebd0dd6fea089caa8bb672b8a3fd2674aedd2167a57ed1e60",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/src/glide/terminal.rs",
-      "sha256": "c40519ae1884c522b4569dcf786725935106a305b9e678e1728d8d02e0d8475e",
+      "sha256": "4f47544cabdc12cb99da51b31d759e14642d88c1c449e8e2c1444bf78ea6287a",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/src/glide/tests.rs",
-      "sha256": "c1fa370d1cee74e5b2293a16aad2f99d87b9957df1377b8fe2fa77c018d1c2a2",
+      "sha256": "00ceee93c5ce513f43c380095b75e6a075d240f358849fd60c980dd4d27e94b1",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1036,7 +1054,7 @@
       "path": "modules/binaural-renderer/src/hoa_bus.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "bc464590552cd560decdb6a24f13ebb4767efbc432a205a28fa9911eade22bb6"
+      "sha256": "6972b616b81c45f6a5600925d9d0855cc291d585b5a34d4288cca5c0324c3daf"
     },
     {
       "path": "modules/binaural-renderer/src/hoa_fir.rs",
@@ -1312,11 +1330,11 @@
       "path": "modules/binaural-renderer/tests/phase0_contracts.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "dcfe3addf88afcbfad965f1cb0e65e0c5a82f8e767c901af68e7ce8cc7a8ad0e"
+      "sha256": "7d2ede3d3fa0fd1e98184b2b384f6791f6989136a220657c9108fd875fdd1ed3"
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_diffuse.rs",
-      "sha256": "2b6d43f94d0bb833e9a0ded84182b1d690c9c0f536eec9c6b8b6f704b90323d6",
+      "sha256": "7cba7003fb948c898e4190301dd2374ddd19f7e8b076433bef799f15b9d9e574",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1514,7 +1532,7 @@
     },
     {
       "path": "modules/croksor/README.md",
-      "sha256": "16f6845ce9548a3a31c2563779ac2a6c18ed02cf6cf6339b958939e75fde7408",
+      "sha256": "a9f741ca5d415022c43b367e80f651d5348ae2b00a0a8b54050c699401672fd3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1781,7 +1799,7 @@
       "path": "modules/croksor/src/input/scene_ingest.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a2c7a27fab8569382edf19ef02f55bb6278b31047d22e8524ae5f3cd55ef0a5b"
+      "sha256": "efc26a1e0857eff0c4c53c48486cf7f209fb7600e998de60ea8f969cf311facb"
     },
     {
       "path": "modules/croksor/src/input/unified_input.rs",
@@ -1843,8 +1861,8 @@
       "path": "modules/croksor/src/packet.rs",
       "sourcePath": "modules/croksor/src/packet.rs",
       "sourceSha256": "4468f76c19224b6039b60787adb28e98a81d5e6ffd6b65879f8bb71c4d9ec59a",
-      "sha256": "bca555ec5fb87310fdee7fab02d8d2378039dc1e00ea7d2e28d59e7fafb18b8a",
-      "bytes": 262260
+      "sha256": "9fb26afa8ea4e7732bf7f924f473a9d07ef08744bd761a1a96052e3570af5135",
+      "bytes": 262455
     },
     {
       "path": "modules/croksor/src/render/backend.rs",
@@ -1890,7 +1908,7 @@
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
-      "sha256": "4fad7ea2b1103b81cc01cf721817813c8e24fdc59d7e54e176d6cf8712a41767",
+      "sha256": "b70991ca86021f5825ba71066b32030ec9b0ae975e1cb72e959699c888236ba2",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6611,7 +6629,7 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "ab0c8ebae86d94e322f01faa149cc9269c2bf2153981ab83ae72dc802cd28c25",
+      "sha256": "0b252d953458b72441e1ad486d5febe8315f0f46706d8f2cdebd41d1d3844a87",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6629,8 +6647,14 @@
       "sha256": "96d3a0a5a64e3730ca3caff19fef92f4760b3b6a4381bcbd07132f5ba511089e"
     },
     {
+      "path": "tools/ci/Measure-BinauralAcoustics.py",
+      "sha256": "4885e6b2a3e34431de2683db5fe0f6d48cb29d97d69b006aa468c45925684166",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/ci/Measure-BinauralTiming.py",
-      "sha256": "8bb79fbe0e2161723b30b792d95a3a6e782b0ddb8d72866e5a1293eeda36c5b3",
+      "sha256": "54465f5191614ebb065989c23fd01b5dd0aeaea0f8dd8c8bc56f88514f173902",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6706,6 +6730,12 @@
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
+      "path": "tools/ci/test_binaural_acoustics.py",
+      "sha256": "81ecd7f226ce434495a2989abcfbc2037bee85dfd7c5570c1068a969cf285309",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
       "path": "tools/ci/test_binaural_assets.py",
       "sha256": "216e3d8c070fd382c73d16bd6886bd9f104675ad37476363fb110555efe86a97",
       "origin": "public-maintained",
@@ -6713,13 +6743,13 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "3c164530a197f5b1d7820962736321d2ee08a0ceac03ab802da2998b8f59f22e",
+      "sha256": "0b3caadd6f523cf580f01c0f9036059a6088e1e1d3152aac25e12c8d67be5745",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "tools/ci/test_binaural_timing.py",
-      "sha256": "9a3cff5b625608f8706655d06468669451b38466e4a14d813018f51e23f77414",
+      "sha256": "157ab041526566b822490c77d134787fe6b88ebe0788f0815ab38aa16b473b95",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

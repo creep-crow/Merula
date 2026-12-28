@@ -1,12 +1,109 @@
 //! Match the pressure slope near the endpoints of a handoff. A stationary
 //! minimum can survive interpolation yet disappear when different taps
 //! carry different emission times. No source samples or history are used.
-use super::{Bin, C, FADE, FFT, SAMPLE_RATE_HZ, TAPS, Work, ZERO, design::Design, magnitude, mix};
+use super::{C, Ear, FADE, FFT, SAMPLE_RATE_HZ, TAPS, Work, ZERO, design::Design, magnitude, mix};
 use crate::direct_path::REFERENCE_DELAY;
 
 // Below this fraction of the first target pressure a fitted direct
 // minimum receives the full projection budget.
 const DEEP: f32 = 1. / 16.;
+
+// Interpolating two minimum-phase responses can introduce a zero
+// outside the unit circle. A single radial continuation then moves
+// toward that zero. The sign must agree with the terminal normal too.
+#[derive(Default)]
+pub(super) struct Direct {
+    outside: [u64; super::BINS.div_ceil(64)],
+    pub(super) entry: [u16; 2],
+}
+
+impl Direct {
+    pub(super) fn reversed(&self, k: usize) -> bool {
+        self.outside[k / 64] & (1 << (k % 64)) != 0
+    }
+
+    #[inline(never)]
+    pub(super) fn detect(plan: &Design, carrier: C, samples: &[f32], w: &mut Work) -> Self {
+        let mut out = Self::default();
+        let mut changed = false;
+        let shared = plan.intervals == super::SINGLE_INTERVALS;
+        let inverse = 1. / plan.intervals as f32;
+        // Start where the direct radial extension has reached full strength.
+        for k in 3000 * FFT / SAMPLE_RATE_HZ as usize + 1..=16800 * FFT / SAMPLE_RATE_HZ as usize {
+            let z = w.aux[k];
+            let level = z.norm_sqr();
+            let bus = w.freq[k].norm_sqr();
+            if level >= 0.55 * 0.55 * bus {
+                continue;
+            }
+            let left = w.aux[k - 1].norm_sqr();
+            let right = w.aux[k + 1].norm_sqr();
+            if level >= left.min(right) || level >= 0.8 * 0.8 * left.max(right) {
+                continue;
+            }
+            let l = w.aux[k - 1] * carrier.conj();
+            let r = w.aux[k + 1] * carrier;
+            let d = (r - l) * 0.5;
+            let curve = l + r - 2. * z;
+            let project = |x: C, v: C| (x.conj() * v).re / v.norm_sqr().max(1e-20);
+            let at = |u: f32| z + u * (d + (0.5 * u) * curve);
+            let mut u = (-project(z, d)).clamp(-0.65, 0.65);
+            for _ in 0..2 {
+                u = (u - project(at(u), d + u * curve)).clamp(-0.65, 0.65);
+            }
+            let value = at(u);
+            let slope = d + u * curve;
+            let width = (value.conj() * slope).im / slope.norm_sqr().max(1e-20);
+            let high = k > 3500 * FFT / SAMPLE_RATE_HZ as usize;
+            let change = if width <= 0.04 && super::settle::outside(samples, k as f32 + u) {
+                out.outside[k / 64] |= 1 << (k % 64);
+                if out.entry[0] == 0 {
+                    out.entry[0] = k as u16;
+                }
+                -2.
+            } else if high && shared && width > 0.04 && level < bus * (inverse / 12.).powi(2) {
+                // A broad, very weak minimum can be overtaken by the bus
+                // within its first interval. Give it extra radial margin.
+                1.
+            } else {
+                if high && shared && width < 0.25 && level > bus / 4096. && level < bus / 625. {
+                    let x = (z + w.weighted[0][k]).norm_sqr();
+                    if x < bus / 256. {
+                        let target = x.sqrt() + inverse * bus.sqrt();
+                        let ratio = magnitude(value) / target.max(1e-12);
+                        if ((1. / 6.)..0.25).contains(&ratio) && out.entry[1] == 0 {
+                            out.entry[1] = k as u16;
+                        }
+                    }
+                }
+                continue;
+            };
+            // Apply the same side to the two neighbouring bins before
+            // tapering the outermost pair back toward the normal step.
+            if !changed {
+                w.left[..super::BINS].fill(0.);
+                changed = true;
+            }
+            for j in k - 3..=k + 3 {
+                let weight = if k.abs_diff(j) == 3 { 2. / 3. } else { 1. };
+                // Overlapping lobes must not flip a bin twice.
+                let value = change * weight;
+                let amount = &mut w.left[j];
+                if value < 0. {
+                    *amount = amount.min(value);
+                } else if *amount >= 0. {
+                    *amount = amount.max(value);
+                }
+            }
+        }
+        if changed {
+            for (z, &amount) in w.weighted[0].iter_mut().zip(&w.left) {
+                *z += *z * amount;
+            }
+        }
+        out
+    }
+}
 
 struct Arrival {
     weights: Vec<f32>,
@@ -162,10 +259,11 @@ pub(super) fn bilateral_minimum(
     remember_bus_minimum(best, plan, k, a, b, tangent, [sign; 2]);
 }
 
-pub(super) fn last_arrivals(plan: &Design, source: &[Bin]) -> [(f32, f32); 4] {
-    strongest(plan, source, true, true).map(|m| (m.cycles, 2. * m.limit))
+pub(super) fn last_arrivals(plan: &Design, ear: &Ear) -> [(f32, f32); 4] {
+    strongest(plan, ear, true, true).map(|m| (m.cycles, 2. * m.limit))
 }
-fn strongest(plan: &Design, source: &[Bin], reverse: bool, late: bool) -> [Minimum; 4] {
+fn strongest(plan: &Design, ear: &Ear, reverse: bool, late: bool) -> [Minimum; 4] {
+    let source = &ear.source;
     let shared_return = reverse && plan.intervals == super::SINGLE_INTERVALS;
     let count = if shared_return || late { 4 } else { 2 };
     let bilateral_probe = late && !shared_return;
@@ -181,7 +279,7 @@ fn strongest(plan: &Design, source: &[Bin], reverse: bool, late: bool) -> [Minim
         ..Minimum::default()
     }; 4];
     let inverse = 1.0 / plan.intervals as f32;
-    let start = 3500 * FFT / SAMPLE_RATE_HZ as usize + 1;
+    let start = 3000 * FFT / SAMPLE_RATE_HZ as usize + 1;
     let end = 16800 * FFT / SAMPLE_RATE_HZ as usize;
     let pressure =
         |k: usize| source[k].direct * plan.cis((k * REFERENCE_DELAY) as f32 / FFT as f32);
@@ -193,7 +291,7 @@ fn strongest(plan: &Design, source: &[Bin], reverse: bool, late: bool) -> [Minim
         if bilateral_probe {
             // Bound the raw and extended direct pressure in units of
             // the first interval's contribution from the bus.
-            if level >= bus * inverse * inverse || x >= 3. * inverse * y {
+            if level >= bus / 16. || x >= 4. * inverse * y {
                 continue;
             }
         } else if late {
@@ -226,10 +324,29 @@ fn strongest(plan: &Design, source: &[Bin], reverse: bool, late: bool) -> [Minim
         for _ in 0..2 {
             u = (u - step(at(u), tangent + u * curve)).clamp(-0.65, 0.65);
         }
+        // Near the transition, only settle arrivals whose direct
+        // contribution can be overtaken within the first interval.
+        if k <= 3500 * FFT / SAMPLE_RATE_HZ as usize && (!late || level >= bus * inverse * inverse)
+        {
+            continue;
+        }
         let normal = -quadrature(tangent + u * curve);
+        let normal = if ear.direct_notches.reversed(k) {
+            -normal
+        } else {
+            normal
+        };
         let target = x + inverse * y;
         let minimum = magnitude(at(u));
         let ratio = minimum / target.max(1e-12);
+        // A zero between bins may have much louder shoulders. Only
+        // admit those wider candidates for a genuinely deep fitted null.
+        if bilateral_probe
+            && (level >= bus * inverse * inverse || x >= 3. * inverse * y)
+            && ratio >= 1. / 64.
+        {
+            continue;
+        }
         if late && shared_return {
             if ratio >= 0.375 || (ratio >= 0.02 && (level >= 0.10 * 0.10 * bus || x >= 0.20 * y)) {
                 continue;
@@ -270,8 +387,7 @@ fn strongest(plan: &Design, source: &[Bin], reverse: bool, late: bool) -> [Minim
 #[inline(never)]
 pub(super) fn match_slope(
     plan: &Design,
-    source: &[Bin],
-    delta: &[f32],
+    ear: &Ear,
     reverse: bool,
     bus: Option<Minimum>,
     work: &mut Work,
@@ -293,7 +409,7 @@ pub(super) fn match_slope(
         )
     } else {
         (
-            strongest(plan, source, reverse, false),
+            strongest(plan, ear, reverse, false),
             &plan.terminal.direct[usize::from(reverse)],
             1.,
         )
@@ -313,7 +429,8 @@ pub(super) fn match_slope(
         let mut wave = origin;
         let mut pressure = ZERO;
         let inverse = direction / plan.intervals as f32;
-        for ((&weight, &dry), &bridge) in arrival.weights.iter().zip(delta).zip(&work.time) {
+        for ((&weight, &dry), &bridge) in arrival.weights.iter().zip(&ear.dry_delta).zip(&work.time)
+        {
             pressure += wave * (weight * (bridge + inverse * dry));
             wave *= step;
         }
@@ -376,4 +493,67 @@ pub(super) fn match_slope(
             *value += correction;
         }
     }
+}
+
+// A zero of the mixed-phase bus may cross the evaluation circle
+// between FFT bins. Preserve its local winding when continuing the
+// spectrum, then check only the one adjacent bridge knot at this end.
+#[derive(Clone, Copy)]
+pub(super) struct Point {
+    pub(super) index: usize,
+    pub(super) sign: f32,
+    pub(super) hz: f64,
+    pub(super) width: f64,
+    pub(super) goal: f64,
+}
+
+// Rank candidate minima by their predicted pressure relative to the
+// bus plus one interval of direct pressure. A smooth shoulder or a
+// broad, shallow trough does not warrant a time-domain search.
+#[inline(never)]
+pub(super) fn identify(plan: &Design, a: &[C], b: &[C], raw: &[f32]) -> Option<Point> {
+    let carrier = plan.cis(REFERENCE_DELAY as f32 / FFT as f32);
+    let first = 3500 * FFT / SAMPLE_RATE_HZ as usize + 1;
+    let end = 16800 * FFT / SAMPLE_RATE_HZ as usize;
+    let mut best = None;
+    let mut peak = f32::INFINITY;
+    for k in first..=end {
+        let x = a[k].norm_sqr();
+        let z = b[k];
+        let y = z.norm_sqr();
+        // A second weak endpoint can mask the zero at the nearest
+        // bin when both spectra are below 1/64 of unit pressure.
+        if y >= x / 16. && y.max(x) > 1. / 4096. {
+            continue;
+        }
+        let r = b[k + 1] * carrier;
+        let l = b[k - 1] * carrier.conj();
+        let l2 = l.norm_sqr();
+        let r2 = r.norm_sqr();
+        if y >= l2.min(r2) || y >= 0.65_f32.powi(2) * l2.max(r2) {
+            continue;
+        }
+        let d = 0.5 * (r - l);
+        let u = (-(z.conj() * d).re / d.norm_sqr().max(1e-20)).clamp(-0.5, 0.5);
+        let sampled = z + u * (d + 0.5 * u * (l + r - 2. * z));
+        let goal = y.sqrt() + x.sqrt() / plan.intervals as f32;
+        let score = sampled.norm_sqr() / goal.powi(2).max(1e-24);
+        if score < peak && score < 0.375 * 0.375 {
+            peak = score;
+            best = Some((k, u, f64::from(goal)));
+        }
+    }
+    let (index, offset, goal) = best?;
+    let hz = (index as f64 + f64::from(offset)) * f64::from(SAMPLE_RATE_HZ) / FFT as f64;
+    let (hz, depth, width, sign) = super::settle::refine_direction(hz, raw, 24.);
+    if depth >= goal * 0.4 || width > 36. || depth <= 1e-14 {
+        return None;
+    }
+    Some(Point {
+        index,
+        sign,
+        hz,
+        width,
+        goal,
+    })
 }

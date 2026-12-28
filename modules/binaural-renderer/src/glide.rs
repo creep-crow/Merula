@@ -2,6 +2,7 @@
 //! complementary input amplitudes. Only samples between the endpoints excite
 //! this correction. Each input contributes its own interpolated impulse to a
 //! ring so that changing a pose or retiring a slot cannot rewrite past tails.
+mod crossover;
 mod design;
 mod guard;
 mod settle;
@@ -178,6 +179,8 @@ fn unwrap_phase(x: &mut [f32]) {
     }
 }
 struct Ear {
+    direct_notches: terminal::Direct,
+    bus_point: Option<terminal::Point>,
     bus_minimum: Option<terminal::Minimum>,
     guard: guard::Guard,
     ease: f32,
@@ -189,6 +192,8 @@ struct Ear {
 impl Ear {
     fn new() -> Self {
         Self {
+            direct_notches: terminal::Direct::default(),
+            bus_point: None,
             bus_minimum: None,
             ease: 0.65,
             guard: guard::Guard::new(),
@@ -216,23 +221,51 @@ impl Ear {
             self.clear();
             return;
         }
-        for (k, v) in self.dry_delta.iter_mut().enumerate() {
-            *v = b.get(k).copied().unwrap_or(0.) - a.get(k).copied().unwrap_or(0.);
+        if a.len() >= TAPS && b.len() >= TAPS {
+            for ((v, &x), &y) in self.dry_delta.iter_mut().zip(a).zip(b) {
+                *v = y - x;
+            }
+        } else {
+            for (k, v) in self.dry_delta.iter_mut().enumerate() {
+                *v = b.get(k).copied().unwrap_or(0.) - a.get(k).copied().unwrap_or(0.);
+            }
         }
         // Move ill-conditioned zeros away from the evaluation circle
         // only in the interpolated prototype. The two stationary impulse
         // responses and all overlap already in flight stay unchanged.
-        let anchor_tap = a
-            .iter()
-            .take(TAPS)
-            .enumerate()
-            .max_by(|(_, x), (_, y)| x.abs().total_cmp(&y.abs()))
-            .map_or(0, |(i, _)| i);
-        w.time.fill(0.);
-        for (i, (out, &sample)) in w.time.iter_mut().take(TAPS).zip(a).enumerate() {
-            let lag = (i as isize - anchor_tap as isize).clamp(-42, 250);
-            *out = sample * plan.radius[(42 + lag) as usize];
+        // Absolute f32 bit patterns have the same order as total_cmp.
+        // As in max_by, take the last occurrence of a repeated peak.
+        let n = a.len().min(TAPS);
+        let mut anchor_tap = 0usize;
+        let mut peak = 0;
+        for (i, x) in a[..n].iter().enumerate() {
+            let bits = x.abs().to_bits();
+            if bits >= peak {
+                peak = bits;
+                anchor_tap = i;
+            }
         }
+        // The precomputed radial weights extend from -42 to +250
+        // samples about the anchor. Keep the two clamped runs outside
+        // the contiguous portion of the coefficient table.
+        const ZERO_LAG: usize = 42;
+        let lo = anchor_tap.saturating_sub(ZERO_LAG);
+        let hi = (anchor_tap + plan.radius.len() - ZERO_LAG).min(n);
+        for (out, &sample) in w.time[..lo].iter_mut().zip(a) {
+            *out = sample * plan.radius[0];
+        }
+        let offset = ZERO_LAG + lo - anchor_tap;
+        for ((out, &sample), &coeff) in w.time[lo..hi]
+            .iter_mut()
+            .zip(&a[lo..])
+            .zip(&plan.radius[offset..])
+        {
+            *out = sample * coeff;
+        }
+        for (out, &sample) in w.time[hi..n].iter_mut().zip(&a[hi..]) {
+            *out = sample * plan.radius[plan.radius.len() - 1];
+        }
+        w.time[n..].fill(0.);
         if !plan.forward(&mut w.time, &mut w.weighted[0], &mut w.scratch) {
             self.clear();
             return;
@@ -242,6 +275,7 @@ impl Ear {
         // local radial direction. Only the interpolation target is changed.
         let shared = plan.intervals == SINGLE_INTERVALS;
         let carrier = plan.cis(REFERENCE_DELAY as f32 / FFT as f32);
+        self.direct_notches = terminal::Direct::detect(plan, carrier, a, w);
         if shared {
             let scale = FFT as f32 / std::f32::consts::TAU;
             for (m, z) in w.left.iter_mut().zip(&w.freq) {
@@ -267,53 +301,61 @@ impl Ear {
         // The original spectra determine winding even when the radial
         // continuation lifts a deep notch. Anchor immediately above 2 kHz.
         self.bus_minimum = None;
+        // In particular, two finite differences can agree in sign at
+        // the sampled bin and still disagree with the physical zero.
+        self.bus_point = terminal::identify(plan, &w.aux, &w.freq, b);
+        // Unwrap only the synthesis bins. The centered carrier below
+        // still includes every boxcar margin on the shared path.
         let anchor = ANCHOR;
-        for reversed in [false, true] {
-            let mut prev = 0.;
-            let mut turns = 0.;
-            let mut index = anchor;
-            loop {
-                let a = w.aux[index];
-                let b = w.freq[index];
-                let raw = (a.conj() * b).arg();
-                if raw - prev > std::f32::consts::PI {
-                    turns -= 1.;
-                }
-                if prev - raw > std::f32::consts::PI {
-                    turns += 1.;
-                }
-                if index != anchor {
-                    turns += if reversed {
-                        -winding::extra_turns(&w.aux, &w.freq, index) as f32
-                    } else {
-                        winding::extra_turns(&w.aux, &w.freq, index - 1) as f32
-                    };
-                }
-                prev = raw;
-                self.source[index].phase = raw;
-                self.source[index].detail = turns;
-                if reversed {
-                    if index == band.start {
-                        break;
-                    }
-                    index -= 1;
-                } else {
-                    index += 1;
-                    if index == band.end {
-                        break;
-                    }
-                }
-            }
+        for (q, (a, b)) in self.source[plan.support.clone()].iter_mut().zip(
+            w.aux[plan.support.clone()]
+                .iter()
+                .zip(&w.freq[plan.support.clone()]),
+        ) {
+            q.phase = (a.conj() * b).arg();
+        }
+        self.source[anchor].detail = 0.;
+        // Each adjacent pair has one signed winding increment.
+        // Subtract it when walking down from the same phase anchor.
+        let turn = |l: f32, r: f32, k: usize| {
+            let diff = l - r;
+            i32::from(diff > std::f32::consts::PI) - i32::from(-diff > std::f32::consts::PI)
+                + winding::extra_turns(&w.aux, &w.freq, k)
+        };
+        let mut turns = 0;
+        for i in anchor + 1..plan.support.end {
+            turns += turn(self.source[i - 1].phase, self.source[i].phase, i - 1);
+            self.source[i].detail = turns as f32;
+        }
+        turns = 0;
+        for i in (plan.support.start..anchor).rev() {
+            turns -= turn(self.source[i].phase, self.source[i + 1].phase, i);
+            self.source[i].detail = turns as f32;
         }
         // The four spectra are only live during Glide::add, which
-        // always resets ready. Use three as phase scratch at startup.
-        let [relative, correction, centered, _] = &mut w.spectra;
+        // always resets ready. The centering phasor repeats after 16
+        // bins. Each phase is an exact binary fraction on the same LUT.
+        let [relative, correction, centered, roots] = &mut w.spectra;
+        const {
+            assert!(16 * REFERENCE_DELAY == FFT);
+            assert!(SAMPLE_RATE_HZ == 48000 && FFT == 768);
+        }
+        let roots = roots.first_chunk_mut::<16>().unwrap();
+        if shared {
+            for (i, h) in roots.iter_mut().enumerate() {
+                *h = plan.cis(i as f32 * REFERENCE_DELAY as f32 / FFT as f32);
+            }
+        }
         for index in band.clone() {
             let a = w.aux[index];
             let b = w.freq[index];
-            let hz = index as f32 * SAMPLE_RATE_HZ as f32 / FFT as f32;
+            let hz = index as f32 * (SAMPLE_RATE_HZ as f32 / FFT as f32);
             let start = if shared { 0.375 } else { 0.1875 };
-            let intensity = start + (1. - start) * ((hz - 2000.) / 1000.).clamp(0., 1.);
+            let intensity = if hz >= 3000. {
+                1.
+            } else {
+                start + (1. - start) * ((hz - 2000.) / 1000.).clamp(0., 1.)
+            };
             let direct = a + w.weighted[0][index] * intensity;
             let mut bus = b;
             let mut rotation = C::new(1., 0.);
@@ -359,35 +401,41 @@ impl Ear {
                     }
                     sign = refined;
                 }
+                // Continue all three to five bins using this minimum.
+                if let Some(spot) = self.bus_point
+                    && spot.index == nearest
+                {
+                    sign = spot.sign;
+                }
                 let step = 0.003 * sign * (0.04 / magnitude(b).max(0.04));
                 let scale = FFT as f32 / std::f32::consts::TAU;
                 let diff =
                     b * 2. - w.freq[index + 1] * carrier - w.freq[index - 1] * carrier.conj();
                 let radial = w.weighted[1][index] + diff * (0.5 * step * scale * scale);
-                bus += radial * (step * ((hz - 2500.) / 1000.).clamp(0., 1.));
+                bus += radial
+                    * if hz >= 3500. {
+                        step
+                    } else {
+                        step * ((hz - 2500.) / 1000.)
+                    };
                 rotation = bus * b.conj();
             }
             relative[index] = rotation;
             correction[index] = direct * a.conj();
             if shared {
-                centered[index] =
-                    bus * plan.cis(index as f32 * REFERENCE_DELAY as f32 / FFT as f32);
+                centered[index] = bus * roots[index % 16];
             }
             let ma0 = magnitude(direct);
             let mb0 = magnitude(bus);
-            self.source[index] = Bin {
-                direct: a,
-                bus: b,
-                amplitude: [ma0, mb0],
-                axis: direct / ma0.max(1e-12),
-                phase: self.source[index].phase,
-                detail: self.source[index].detail,
-                lift: if shared {
-                    0.055 * ma0.min(mb0) * (0.05 / (ma0 + mb0).max(0.05))
-                } else {
-                    0.
-                },
-                droop: 0.,
+            let q = &mut self.source[index];
+            q.direct = a;
+            q.bus = b;
+            q.amplitude = [ma0, mb0];
+            q.axis = direct / ma0.max(1e-12);
+            q.lift = if shared {
+                0.055 * ma0.min(mb0) * (0.05 / (ma0 + mb0).max(0.05))
+            } else {
+                0.
             };
         }
         // Keep independent atan2 streams contiguous. Only the centered
@@ -396,11 +444,13 @@ impl Ear {
             for (phase, z) in w.time[band.clone()].iter_mut().zip(&centered[band.clone()]) {
                 *phase = z.arg() / std::f32::consts::TAU;
             }
-            for (relative, rotor) in w.left[plan.support.clone()]
-                .iter_mut()
-                .zip(&relative[plan.support.clone()])
-            {
-                *relative = rotor.arg();
+            // The relative phasor is exactly 1 + 0i below the ramp.
+            let start = (2500 * FFT / SAMPLE_RATE_HZ as usize + 1)
+                .clamp(plan.support.start, plan.support.end);
+            let r = start..plan.support.end;
+            w.left[plan.support.start..r.start].fill(0.);
+            for (phase, rotor) in w.left[r.clone()].iter_mut().zip(&relative[r]) {
+                *phase = rotor.arg();
             }
         }
         for i in plan.support.clone() {
@@ -420,6 +470,7 @@ impl Ear {
         self.ease = 0.65;
         if shared {
             self.smooth_bus(w, band.end);
+            self.protect_shadow(&mut w.time, &mut w.left);
         }
         self.last.fill(usize::MAX);
     }
@@ -429,6 +480,13 @@ impl Ear {
     fn continue_bus(&mut self, plan: &Design, bus: &[C], carrier: C) {
         const FIRST: usize = 3500 * FFT / SAMPLE_RATE_HZ as usize + 1;
         let end = plan.support.end;
+        // A sharp interior zero can put the late bilateral lobe opposite
+        // the bus before the last interval. Increase the radial step by
+        // one quarter for this minimum and its immediate shoulders only.
+        let steep = self.bus_point.filter(|spot| {
+            let q = &self.source[spot.index];
+            spot.sign > 0. && spot.width < 5. && q.bus.norm_sqr() < q.direct.norm_sqr() / 16.
+        });
         let mut previous = 0.0_f32;
         let mut current = 0.0_f32;
         // Delay the write by one bin so every test sees the original phase
@@ -472,6 +530,16 @@ impl Ear {
                     }
                 }
             }
+            // At a deep zero of both paths, the closest sampled B bin can
+            // exceed A even though the off-grid minimum is weaker. When
+            // the winding test abstains use the true bus tangent instead.
+            if next == 0.
+                && let Some(spot) = self.bus_point
+                && spot.index == k
+                && bus[k].norm_sqr() >= self.source[k].direct.norm_sqr() / 16.
+            {
+                next = spot.sign;
+            }
             // Apply the same 3/16-bin radial step on both shoulders and
             // the minimum. The centered derivative contributes half a step,
             // and the second derivative contributes half a squared step.
@@ -482,7 +550,12 @@ impl Ear {
                 let slope = right - left;
                 let q = &mut self.source[j];
                 let curvature = q.bus * 2.0 - left - right;
-                let half = direction.signum() * (3.0 / 32.0);
+                let half = direction.signum()
+                    * if steep.is_some_and(|p| p.index.abs_diff(j) <= 1) {
+                        15.0 / 128.0
+                    } else {
+                        3.0 / 32.0
+                    };
                 let lifted =
                     q.bus + C::new(slope.im, -slope.re) * half + curvature * (2.0 * half * half);
                 q.amplitude[1] = magnitude(lifted);
@@ -537,11 +610,84 @@ impl Ear {
                 let balance = a.min(b) / a.max(b).max(1e-12);
                 let detail = (8. * bin.detail.abs()).min(1.);
                 bin.lift *= 1. + 8. * balance * (turns * detail).powi(2);
+                // Phase smoothing on a long arc also lowers its shoulders.
+                // Scale with the removed detail and fade to zero when both
+                // paths are faint. Do not fill the stationary notch itself.
+                if self
+                    .bus_point
+                    .is_some_and(|p| p.index.abs_diff(k) <= WIDTH / 4)
+                {
+                    let level = ((a.max(b) - 0.04) / 0.04).clamp(0., 1.);
+                    bin.lift += 0.1 * (turns * turns * detail * level) * a.min(b);
+                }
             }
+        }
+    }
+    // A long phase arc can pass through a pressure null in the middle
+    // of a broad head shadow, far from either terminal probe. Measure
+    // the stronger *original* endpoint in each bin. A single narrow
+    // notch in an otherwise strong band must not trigger this margin.
+    fn protect_shadow(&mut self, power: &mut [f32], weight: &mut [f32]) {
+        const FIRST: usize = 3500 * FFT / SAMPLE_RATE_HZ as usize;
+        const END: usize = 16800 * FFT / SAMPLE_RATE_HZ as usize;
+        const SHOULDER: usize = WIDTH / 2;
+        const LOW: f64 = 0.0125 * 0.0125;
+        const HIGH: f64 = 0.016 * 0.016;
+        const {
+            assert!(WIDTH * SAMPLE_RATE_HZ as usize == 1000 * FFT);
+            assert!(FIRST >= SHOULDER && END <= BINS);
+        }
+        // Reuse both boxcar buffers after the phase fit. Accumulate
+        // in f64 so a loud band cannot mask the next quiet window.
+        weight[FIRST..END].fill(0.);
+        let mut sum = 0.;
+        let mut active = false;
+        for k in FIRST..END {
+            let q = &self.source[k];
+            power[k] = q.direct.norm_sqr().max(q.bus.norm_sqr());
+            sum += f64::from(power[k]);
+            if k + 1 < FIRST + WIDTH {
+                continue;
+            }
+            if k >= FIRST + WIDTH {
+                sum -= f64::from(power[k - WIDTH]);
+            }
+            let gain = ((HIGH - sum / WIDTH as f64) / (HIGH - LOW)).clamp(0., 1.) as f32;
+            if gain > 0. {
+                active = true;
+                let lo = k + 1 - WIDTH - SHOULDER;
+                let hi = (k + 1 + SHOULDER).min(END);
+                let first = lo.max(FIRST);
+                for (offset, value) in weight[first..hi].iter_mut().enumerate() {
+                    let j = first - lo + offset;
+                    let edge = 1 + j.min(WIDTH + 2 * SHOULDER - 1 - j);
+                    *value = value.max(gain * (edge as f32 / SHOULDER as f32).min(1.));
+                }
+            }
+        }
+        if !active {
+            return;
+        }
+        for (q, &w) in self.source[FIRST..END].iter_mut().zip(&weight[FIRST..END]) {
+            let [a, b] = q.amplitude;
+            if w == 0. || a.max(b) >= 0.024 {
+                continue;
+            }
+            // Limit the added energy across the whole auditory band. A full
+            // lift can overcompensate a single deep line for half the fade.
+            let depth = w * ((0.024 - a.max(b)) / 0.012).min(1.) * 0.55;
+            let turns = ((q.phase.abs() - 0.5) * 2.).clamp(0., 1.);
+            // Keep a small balanced margin on short arcs. On long
+            // arcs the direct pressure carries the rotating axis.
+            // Both terms are windowed to zero at the stationary ends.
+            q.lift += depth * (0.1 * a.min(b) + turns * 0.7 * a);
+            q.detail *= 1. + 0.5 * turns * depth;
         }
     }
     fn clear(&mut self) {
         self.bus_minimum = None;
+        self.bus_point = None;
+        self.direct_notches = terminal::Direct::default();
         self.guard.clear();
         self.source.fill(Bin::default());
         self.dry_delta.fill(0.);
@@ -604,19 +750,28 @@ impl Ear {
         }
         self.shape(plan, w, k, reverse);
         if k == 1 {
-            terminal::match_slope(plan, &self.source, &self.dry_delta, reverse, None, w);
+            terminal::match_slope(plan, self, reverse, None, w);
             if reverse {
                 settle::settle(self, plan, w);
+            } else {
+                for k in self.direct_notches.entry {
+                    if k != 0 {
+                        settle::depart(self, plan, w, usize::from(k));
+                    }
+                }
             }
         } else if !reverse && k + 1 == plan.intervals && self.bus_minimum.is_some() {
-            terminal::match_slope(
-                plan,
-                &self.source,
-                &self.dry_delta,
-                false,
-                self.bus_minimum,
-                w,
-            );
+            terminal::match_slope(plan, self, false, self.bus_minimum, w);
+        }
+        if k + 1 == plan.intervals
+            && let Some(spot) = self.bus_point
+        {
+            settle::bus(self, plan, w, spot, reverse);
+        }
+        if k + 1 == plan.intervals
+            && let Some((seed, limit)) = self.guard.bus_probe()
+        {
+            crossover::settle(self, plan, w, reverse, seed, limit);
         }
         balance_moments(&mut w.time);
         for (out, &x) in y.iter_mut().zip(&w.time) {

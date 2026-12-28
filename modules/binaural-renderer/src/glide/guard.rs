@@ -184,6 +184,7 @@ impl Endpoint {
 pub(super) struct Plan {
     waves: &'static [Wave],
     points: Vec<Vec<Observation>>,
+    pub(super) tail_bus: Option<super::crossover::Plan>,
     tail: Endpoint,
     onset: Endpoint,
 }
@@ -262,6 +263,7 @@ impl Plan {
         Self {
             waves,
             points,
+            tail_bus: (intervals == super::BILATERAL_INTERVALS).then(super::crossover::Plan::new),
             tail: Endpoint::new(intervals, false),
             onset: Endpoint::new(intervals, true),
         }
@@ -280,7 +282,7 @@ struct Reading {
 
 pub(super) struct Scratch {
     impulse: Box<Impulse>,
-    residual: Box<Impulse>,
+    pub(super) residual: Box<Impulse>,
     finer: Vec<Band>,
     directions: Vec<C>,
     state: Vec<Reading>,
@@ -316,6 +318,11 @@ pub(super) struct Guard {
 
     narrow: [u64; 2],
     maximum: f32,
+    // Flags are determined solely by the two stationary responses.
+    joint: bool,
+    bus_seed: f32,
+    retreat: f32,
+    crossover: [u64; 2],
     slots: Vec<Impulse>,
     valid: [usize; ROWS],
     reverse: bool,
@@ -328,6 +335,10 @@ impl Guard {
             count: 0,
             narrow: [0; 2],
             maximum: 0.,
+            joint: false,
+            bus_seed: 0.,
+            retreat: 0.,
+            crossover: [0; 2],
             slots: vec![[0.; TAPS]; ROWS],
             valid: [usize::MAX; ROWS],
             reverse: false,
@@ -336,6 +347,10 @@ impl Guard {
     pub(super) fn clear(&mut self) {
         self.count = 0;
         self.narrow = [0; 2];
+        self.crossover = [0; 2];
+        self.joint = false;
+        self.retreat = 0.;
+        self.bus_seed = 0.;
         self.valid.fill(usize::MAX);
     }
     #[inline(never)]
@@ -367,6 +382,9 @@ impl Guard {
             return;
         }
         self.maximum = rms / 12.;
+        let mut best = f32::INFINITY;
+        let mut joint = f32::INFINITY;
+        let shared = plan.intervals == SINGLE_INTERVALS;
         for (index, v) in plan.guard.waves.iter().enumerate().step_by(SUB) {
             // Reuse the already-transformed endpoints. Compute the exact
             // off-bin pressure only beside a potential notch or inversion.
@@ -389,6 +407,13 @@ impl Guard {
             let y = magnitude(b);
             let lo = x.min(y);
             let hi = x.max(y);
+            if !shared && v.hz <= FIRST_HZ + 2 * STEP_HZ {
+                joint = joint.min(hi);
+                if y < best {
+                    best = y;
+                    self.bus_seed = v.hz as f32;
+                }
+            }
             if lo < 1e-10 * rms {
                 continue;
             }
@@ -406,6 +431,14 @@ impl Guard {
                 };
                 self.count += 1;
             }
+        }
+        // When both endpoints are weak, the minimum can approach
+        // either end of the handoff. Probe both branches. Ease the
+        // mid-fade bridge only for simultaneous deep nulls, keeping
+        // both steady endpoints and the protected low band intact.
+        self.joint = joint < 0.125 * rms;
+        if self.joint {
+            self.retreat = (2. - 32. * joint / rms).clamp(0., 1.).powi(2);
         }
         // Remove the common delay. A chord close to the origin relative
         // to both its length and the broadband level signals a deep zero.
@@ -426,6 +459,9 @@ impl Guard {
                 .enumerate()
             {
                 let low = a.norm_sqr().min(b.norm_sqr());
+                if self.joint && p.wave < 3 * SUB && low < (0.15 * rms).powi(2) {
+                    self.crossover[end] |= 1 << (p.wave / SUB);
+                }
                 if low >= (0.065 * rms).powi(2) {
                     continue;
                 }
@@ -583,6 +619,10 @@ impl Guard {
         changed
     }
 
+    pub(super) fn bus_probe(&self) -> Option<(f32, f32)> {
+        self.joint.then_some((self.bus_seed, self.maximum))
+    }
+
     pub(super) fn active(&self) -> bool {
         self.count != 0
     }
@@ -643,8 +683,18 @@ impl Guard {
         const EDGE: usize = SAMPLE_RATE_HZ as usize / TAPS / STEP_HZ;
         let near = self.reverse && cells & ((1 << EDGE) - 1) != 0;
         let distance = if self.reverse { k } else { n - k };
-        let edge = near && distance <= 6;
-        let extra = if cells != 0 && (edge || (!near && distance <= n / 4)) {
+        let mut edge = near && distance <= 6;
+        let mut cells = if edge || (!near && distance <= n / 4) {
+            cells
+        } else {
+            0
+        };
+        let active = self.crossover[usize::from(k > n / 2)];
+        if active != 0 {
+            cells |= active;
+            edge = if self.reverse { k <= 4 } else { k + 1 == n };
+        }
+        let extra = if cells != 0 {
             self.refine(
                 &plan.guard,
                 delta.first_chunk().unwrap(),
@@ -671,7 +721,10 @@ impl Guard {
         } else if edge {
             0.60
         } else {
-            0.75
+            // Near equal weights, several guard updates can fill the
+            // same ERB at once. Taper the correction there, leaving
+            // the endpoint and narrow-edge solves at full authority.
+            0.75 * (1. - 0.5 * env * env)
         };
         let unit = |q: C| q / magnitude(q).max(1e-16);
         for (point, sample) in points.iter().enumerate() {
@@ -696,7 +749,7 @@ impl Guard {
                     } else {
                         band.start
                     };
-                    if tail > 0.085 * head && band.start >= threshold {
+                    if tail > 0.085 * head && tail >= threshold {
                         continue;
                     }
                 }
@@ -719,8 +772,10 @@ impl Guard {
                 // At the crossover, a weak direct response can turn by
                 // half a cycle inside one cell, even when both ends are
                 // quiet. Fade its true phase into the ordinary arc.
-                let direction = if band.start < threshold {
-                    let w = 1. - (k - 1) as f32 / 6.;
+                let follow = active == 0 || (self.reverse && band.wave <= 3 * SUB);
+                let direction = if follow && band.start < threshold {
+                    let depth = if active == 0 { 6. } else { 4. };
+                    let w = 1. - (k - 1) as f32 / depth;
                     unit(direction * (1. - w) + unit(band.a) * w)
                 } else {
                     direction
@@ -740,7 +795,13 @@ impl Guard {
         }
         let mut changed = false;
         let readings = &mut work.state[..len];
-        let rounds = if edge { 16 } else { 6 };
+        // The joint crossover already probes the narrow cells at every
+        // interior knot. Reserve the longer solve for an isolated return.
+        let rounds = if edge && self.reverse && !self.joint {
+            16
+        } else {
+            6
+        };
         for iteration in 0..rounds {
             let mut worst = 1e-5;
             let mut choice = 0;
@@ -806,6 +867,12 @@ impl Guard {
                     previous = r.point;
                 }
                 r.pressure += plan.guard.waves[r.wave].pressure(&work.impulse);
+            }
+        }
+        if self.retreat > 0. {
+            let scale = 1. - self.retreat * u * (1. - u);
+            for x in &mut *output {
+                *x *= scale;
             }
         }
         if changed && shared && (k > 1 || edge) {
