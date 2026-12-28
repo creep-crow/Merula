@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 
@@ -58,5 +59,49 @@ private:
         const float* (*getFrame)(void*, std::int64_t),
         void* ctx,
         std::span<float> out);
+};
+
+// Stateful multistage + cached-polyphase resampler session for worker threads.
+// Allocates its internal history and custom polyphase cache once on construction;
+// steady-state SampleContiguous/SampleRing/Reset perform zero heap allocations
+// and acquire no locks. Call only on worker threads, never from ASIO callbacks.
+class HighQualitySincSession {
+public:
+    HighQualitySincSession();
+    ~HighQualitySincSession();
+    HighQualitySincSession(const HighQualitySincSession&) = delete;
+    HighQualitySincSession& operator=(const HighQualitySincSession&) = delete;
+    HighQualitySincSession(HighQualitySincSession&&) noexcept;
+    HighQualitySincSession& operator=(HighQualitySincSession&&) noexcept;
+
+    // Drops cached decimation history on stream changes or discontinuities.
+    void Reset() noexcept;
+
+    // Maximum input lookahead frames required by this session for a given step.
+    // Always <= HighQualitySinc::Radius(step).
+    static unsigned Lookahead(double step) noexcept;
+
+    void SampleContiguous(
+        double position,
+        double step,
+        std::size_t channels,
+        const float* frames,
+        std::int64_t baseFrame,
+        std::size_t frameCount,
+        std::span<float> out);
+
+    void SampleRing(
+        double position,
+        double step,
+        std::size_t channels,
+        const float* ringData,
+        std::size_t ringCapacity,
+        std::int64_t validBegin,
+        std::int64_t validEnd,
+        std::span<float> out);
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
 };
 }
