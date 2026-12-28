@@ -22,6 +22,157 @@
 #include <fstream>
 #include <thread>
 
+namespace {
+void TestCallbackLifetime(const spatial::AsioDeviceConfig& config) {
+    bool touchedDuringDisposal = true;
+    {
+        spatial::AsioRenderer driver(config);
+        spatial::InterleavedPcmQueue pcm(2);
+        pcm.AppendFloat(std::vector<float>(2 * 256, .25f));
+        driver.SetInputComplete();
+        driver.Prime(pcm);
+        driver.Start();
+        current->Tick(0);
+        current->Tick(1);
+        Expect(driver.IsDrained(pcm) && current->memory[0][0] == .25f && current->memory[1][0] == .25f,
+               "Late callback fixture did not populate both halves");
+        const auto before = driver.Stats()[0];
+        current->switchDuringStop = true;
+        current->touchedDuringDisposal = &touchedDuringDisposal;
+        driver.Stop();
+        for (int c : {0, 2}) {
+            for (float x : current->memory[c]) Expect(x == 0, "Callback during ASIO stop replayed PCM");
+            for (float x : current->memory[c + 1]) Expect(x == .25f, "Stop cleared the wrong ASIO half");
+        }
+        ASIOTime time{};
+        current->callbacks.bufferSwitchTimeInfo(&time, 1, ASIOTrue);
+        for (int c : {1, 3})
+            for (float x : current->memory[c]) Expect(x == 0, "Stopped ASIO time callback replayed PCM");
+        double seconds{};
+        Expect(driver.Stats()[0].callbacks == before.callbacks && driver.DeviceFrames(seconds) == 256 &&
+               driver.Stats()[0].clockSeconds == before.clockSeconds, "Stopped ASIO callback advanced clocks");
+    }
+    Expect(!touchedDuringDisposal, "ASIO callback accessed buffers during disposal");
+}
+
+void TestSincHistoryOnReopen() {
+    using namespace spatial;
+    constexpr unsigned eraseBatch = 4096;
+    constexpr unsigned period = 128;
+    std::vector<float> original(2 * 3 * eraseBatch);
+    for (unsigned f = 0; f < original.size() / 2; ++f) {
+        original[2 * f] = .5f * std::cos(.852f * f);
+        original[2 * f + 1] = .25f * std::sin(.123f * f);
+    }
+    const auto reopen = [&](double initial, double rate, bool sync, bool compact) {
+        AsioDeviceConfig cfg;
+        cfg.endpointFilter = L"asio:test";
+        cfg.sourceChannels = 2;
+        cfg.sourceChannelIndices = {0, 1};
+        cfg.asioSampleRate = initial;
+        cfg.binauralRate = rate != 8000.;
+        cfg.reopenOnReset = true;
+        preferred = period;
+        AsioRenderer driver(cfg);
+        driver.EnableClockSync(sync);
+        InterleavedPcmQueue pcm(2);
+        pcm.AppendFloat(std::vector<float>(original));
+        driver.Prime(pcm);
+        driver.Start();
+        // First reproduce the original 4096-frame bypass boundary. Then
+        // ensure that a real erase, including at a fractional cursor, keeps
+        // useful history without retaining the entire session.
+        unsigned erased = 0;
+        unsigned played = 0;
+        while (compact ? erased < 2 : played < eraseBatch) {
+            testClockNs = 1'000'000'000ULL + std::llround(played * 1e9 / initial);
+            current->Tick();
+            played += period;
+            driver.Service(pcm, true, 0);
+            const auto base = pcm.BaseFrame();
+            driver.DiscardConsumed(pcm);
+            if (pcm.BaseFrame() != base) ++erased;
+            Expect(played * 48000. / initial < 10000., "ASIO retained unbounded input history");
+        }
+        const double boundary = played * 48000. / initial;
+        if (compact) {
+            const double minRate = cfg.binauralRate ? 44100. : 8000.;
+            const double past = boundary - pcm.BaseFrame();
+            const double required = HighQualitySinc::Radius(48000. / minRate);
+            Expect(past >= required && past < required + 6,
+                   "Queue erase retained the wrong sinc history");
+        }
+        const unsigned lookahead = !sync && initial == 48000. ? 0 : HighQualitySinc::Radius(48000. / initial);
+        Expect(driver.ResamplerLookaheadSourceFrames() == lookahead, "Retained history changed playback delay");
+        Expect(driver.BufferedFrames(pcm) == original.size() / 2 - static_cast<unsigned>(boundary),
+               "Consumed history counted as buffered PCM");
+        current->callbacks.sampleRateDidChange(rate);
+        driver.Service(pcm, true, 0);
+        current->Tick();
+        const double step = 48000. / rate;
+        for (unsigned i = 0; i < period; ++i) {
+            std::array<float, 2> expected{};
+            HighQualitySinc::SampleContiguous(boundary + i * step, step, 2,
+                                             original.data(), 0, original.size() / 2, expected);
+            const double t = std::min(1., double(i + 1) / std::lround(rate * .002));
+            for (unsigned ear = 0; ear < 2; ++ear)
+                Expect(std::abs(current->memory[ear * 2][i] - expected[ear] * (t * t * (3 - 2 * t))) < 1e-6,
+                       "Rate reset used a truncated sinc history");
+        }
+        driver.Pause();
+    };
+    for (double rate : {44100., 96000., 8000.}) {
+        reopen(48000., rate, false, false);
+        for (bool sync : {false, true}) {
+            reopen(48000., rate, sync, true);
+            reopen(rate == 96000. ? 44100. : 96000., rate, sync, true);
+        }
+    }
+    driverRate = 48000;
+    testClockNs = 0;
+}
+
+void TestStereoReserve() {
+    for (double rate : {44100., 48000., 88200., 96000., 192000., 384000.}) {
+        for (long size : {64L, 128L, 256L}) {
+            for (bool sync : {false, true}) {
+                spatial::AsioDeviceConfig cfg;
+                cfg.endpointFilter = L"asio:test";
+                cfg.sourceChannels = 2;
+                cfg.sourceChannelIndices = {0, 1};
+                cfg.asioSampleRate = rate;
+                cfg.asioBufferFrames = size;
+                spatial::AsioRenderer driver(cfg);
+                driver.EnableClockSync(sync);
+                spatial::InterleavedPcmQueue pcm(2);
+                pcm.AppendFloat(std::vector<float>(2 * 4096, .25f));
+                driver.Prime(pcm);
+                driver.Start();
+                driver.Service(pcm, true, 0);
+                const auto expectedPeriods = rate > 48000.
+                    ? std::max(sync ? 3L : 2L, static_cast<long>(std::ceil(rate * .008 / size)))
+                    : sync ? 3L : 2L;
+                const auto expectedFrames = static_cast<std::uint32_t>(expectedPeriods * size);
+                const auto initial = driver.Stats()[0];
+                Expect(initial.asioRingFrames == expectedFrames &&
+                       std::abs(initial.streamLatencyMilliseconds - expectedFrames * 1000. / rate) < 1e-9,
+                       "ASIO stereo reserve depth or latency mismatch");
+                // The full advertised reserve must actually be available to
+                // the driver, even when it exceeds the old four-period ring.
+                for (long i = 0; i < expectedPeriods; ++i) current->Tick(i & 1);
+                const auto drained = driver.Stats()[0];
+                double seconds{};
+                Expect(!drained.starvationFrames && !drained.asioRingFrames &&
+                       driver.DeviceFrames(seconds) == expectedFrames, "ASIO clustered callbacks exhausted reserve");
+                driver.Pause();
+            }
+        }
+    }
+    preferred = 128;
+    driverRate = 48000;
+}
+}
+
 int main() {
     using namespace spatial;
     try {
@@ -257,6 +408,9 @@ int main() {
         clockConfig.sourceChannels=2;
         clockConfig.sourceChannelIndices={0,1};
         clockConfig.physicalChannels={0,1};
+        TestCallbackLifetime(clockConfig);
+        TestStereoReserve();
+        TestSincHistoryOnReopen();
         // DVS can block start() for 500 ms. Start before capture with silence,
         // keep source frame zero across a long idle, then arm the same running
         // driver. Waiting/partial prebuffer must not leak or consume audio.
@@ -338,7 +492,9 @@ int main() {
                 }
                 driver.DiscardConsumed(pcm);
             }
-            Expect(std::abs(double(nonzero)-std::ceil(4096*rate/48000))<=1,"HQ EOF/reset skipped or replayed source frames");
+            Expect(nonzero==std::ceil(4096*rate/48000),"HQ EOF/reset skipped or replayed source frames");
+            Expect(driver.Stats()[0].sourceFrame==4096,"HQ EOF/reset source cursor passed the final sample");
+            Expect(!driver.Stats()[0].clockDiscontinuities,"EOF padding triggered a clock discontinuity");
             Expect(!driver.Stats()[0].starvationFrames&&driver.MinimumFramesAvailable(pcm)==0,"HQ EOF/reset failed to drain");
             driver.Pause();testClockNs=0;
             std::cout<<"HQ ASIO "<<rate<<" Hz: EOF frames="<<nonzero<<", buffer reset passed\n"<<std::flush;
@@ -563,7 +719,8 @@ int main() {
                     testClockNs=1'000'000'000ULL+static_cast<std::uint64_t>(double(cbIndex)*double(bufFrames)*1e9/rate);
                     current->Tick();
                 };
-                appendTo(static_cast<std::uint64_t>(std::ceil(double(bufFrames)*3.0*nominalStep))+sincRadius);
+                const auto periods=rate>48000.?std::max(3.,std::ceil(rate*.008/bufFrames)):3.;
+                appendTo(static_cast<std::uint64_t>(std::ceil(double(bufFrames)*periods*nominalStep))+sincRadius);
                 driver.Prime(pcm);driver.Start();
                 const unsigned warmupTicks=static_cast<unsigned>(std::lround(0.25*rate/double(bufFrames)));
                 for(unsigned i=0;i<warmupTicks;++i){
@@ -1344,9 +1501,10 @@ int main() {
                 config96.asioSampleRate = 96000;
                 AsioRenderer driver(config96);
                 const double step = 48000.0 / 96000.0;
-                const auto expectedMax = static_cast<std::uint32_t>(std::ceil(128.0 * 2.0 * step))
+                // 96 kHz / 128 frames requires six whole callbacks for 8 ms.
+                const auto expectedMax = static_cast<std::uint32_t>(std::ceil(128.0 * 6.0 * step))
                     + HighQualitySinc::Radius(step) + 2;
-                Expect(driver.MaximumBufferFrames() == expectedMax, "96 kHz MaximumBufferFrames missing sinc lookahead");
+                Expect(driver.MaximumBufferFrames() == expectedMax, "96 kHz MaximumBufferFrames missing stereo reserve or sinc lookahead");
                 Expect(std::abs(driver.Stats()[0].resamplerLookaheadMilliseconds - HighQualitySinc::Radius(step) / 48.0) < 1e-9,
                     "96 kHz resamplerLookaheadMilliseconds mismatch");
 

@@ -1,42 +1,155 @@
-//! Preallocated object bookkeeping. Render work scales with active inputs,
-//! independent of the largest slot ID that has ever appeared.
+//! A voice is keyed by both slot and generation. A scene is first validated
+//! in a separate index so a rejected block cannot advance any DSP state.
 use crate::{
-    BinauralError, HISTORY, MAX_BED_CHANNELS, MAX_SCENE_OBJECTS, ObjectSlice, SceneFrame,
-    direct_path::Voice, spherical,
+    BinauralError, HeadPose, HybridSpatialConfig, MAX_BED_CHANNELS, MAX_SCENE_OBJECTS, ObjectSlice,
+    SceneFrame,
+    direct_path::{HISTORY, Voice},
+    dvf::{Dvf, TAIL_FRAMES},
+    glide,
+    hoa_bus::{HoaBus, SourceState},
+    hrtf::{Kernel, TAPS},
+    spherical,
 };
 use std::collections::HashMap;
 
 const SLOTS: usize = MAX_SCENE_OBJECTS + MAX_BED_CHANNELS;
 const BED: u32 = 1 << 31;
+const NATIVE: usize = 4096;
+const NONE: usize = usize::MAX;
+const DIRECT: usize = 64;
+const CHANGE: usize = glide::FADE;
+const RESIDENCE: usize = CHANGE;
+// Only overlap the outer thirds of successive competitive handoffs.
+// A half-fade spacing still pairs the second and fifth 480-frame
+// blocks, each of which can require many weak-ear pressure checks.
+const COMPETITION_PERIOD: usize = (2 * CHANGE).div_ceil(3);
+const DRAIN: usize = HISTORY + TAIL_FRAMES;
+const _: () = assert!(DRAIN >= glide::TAPS);
+const _: () = assert!(CHANGE <= RESIDENCE && SLOTS < u16::MAX as usize);
+
 pub(crate) fn bed_id(b: crate::BedChannel) -> u32 {
     BED | b as u32
 }
 
+// A source at the listener has no geometric direction. Use world front
+// before rotating so direct, HOA and correction cues agree. The unit ray
+// describes direction only, not the distance used for ranking and DVF.
+fn world_ray(position: [f64; 3]) -> ([f64; 3], bool) {
+    if position == [0.; 3] {
+        ([0., 0., -1.], true)
+    } else {
+        (position, false)
+    }
+}
+
+// Accumulate independent objects together, never split a single object's
+// reduction across lanes. Even a one-ulp energy change can break a tie.
+// PCM length and range were checked before commit. Use the same floor
+// as the renderer, then square in f64 so quiet signals cannot underflow.
+fn energies<const N: usize>(objects: &[ObjectSlice<'_>; N]) -> [f64; N] {
+    let gains = objects.each_ref().map(|o| crate::audible_gain(o.gain));
+    let floors = gains.map(crate::pcm_threshold);
+    let frames = objects[0].pcm.len();
+    let mut sum = [0_f64; N];
+    for i in 0..frames {
+        for j in 0..N {
+            let x = crate::flush_pcm(objects[j].pcm[i], floors[j]);
+            sum[j] += f64::from(x).powi(2);
+        }
+    }
+    std::array::from_fn(|j| sum[j] / frames as f64 * f64::from(gains[j]).powi(2))
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
+    id: u32,
     generation: u64,
-    voice: usize,
-    energy: f32,
+    state: usize,
+    energy: f64,
     residence: usize,
     direct: bool,
 }
+
 impl Entry {
-    fn new(generation: u64) -> Self {
+    fn new(id: u32, generation: u64) -> Self {
         Self {
+            id,
             generation,
-            voice: usize::MAX,
+            state: NONE,
             energy: 0.,
             residence: 0,
             direct: false,
         }
     }
 }
+
+/// Ingress slots and all supported beds use a direct subscript. Preserve the
+/// public u31 ID space for offline callers without sizing storage by max(ID).
+struct Index {
+    native: Vec<u16>,
+    sparse: HashMap<u32, u16>,
+    entries: Vec<Entry>,
+}
+
+impl Index {
+    fn new() -> Self {
+        Self {
+            native: vec![u16::MAX; NATIVE + 32],
+            sparse: HashMap::with_capacity(SLOTS),
+            entries: Vec::with_capacity(SLOTS),
+        }
+    }
+    fn address(id: u32) -> Option<usize> {
+        if id < NATIVE as u32 {
+            Some(id as usize)
+        } else if id & BED != 0 {
+            Some(NATIVE + id.trailing_zeros() as usize)
+        } else {
+            None
+        }
+    }
+    fn find(&self, id: u32) -> Option<usize> {
+        let i = if let Some(n) = Self::address(id) {
+            self.native[n]
+        } else {
+            *self.sparse.get(&id)?
+        };
+        (i != u16::MAX).then_some(i as usize)
+    }
+
+    fn clear(&mut self) {
+        for e in &self.entries {
+            if let Some(n) = Self::address(e.id) {
+                self.native[n] = u16::MAX;
+            }
+        }
+        self.sparse.clear();
+        self.entries.clear();
+    }
+
+    fn insert(&mut self, id: u32, generation: u64) -> Result<(), BinauralError> {
+        if self.entries.len() == SLOTS || self.find(id).is_some() {
+            return Err(BinauralError::InvalidScene);
+        }
+        let i = self.entries.len() as u16;
+        if let Some(n) = Self::address(id) {
+            self.native[n] = i;
+        } else {
+            self.sparse.insert(id, i);
+        }
+        self.entries.push(Entry::new(id, generation));
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Score {
+    index: usize,
     slot: u32,
-    score: f32,
+    score: f64,
     held: bool,
 }
+
 impl Score {
     fn higher(self, other: Self) -> bool {
         self.held
@@ -47,80 +160,266 @@ impl Score {
     }
 }
 
-pub(crate) struct Routes {
-    active: HashMap<u32, Entry>,
-    next: HashMap<u32, Entry>,
-    // Drain tails in input order. Randomised map iteration would change the
-    // result of the f32 sum between two otherwise identical playback runs.
-    active_ids: Vec<u32>,
-    next_ids: Vec<u32>,
-    pool: Vec<Voice>,
-    free: Vec<usize>,
-    winners: Vec<Score>,
-    pending: Vec<[f32; 2]>,
+struct Source {
+    hoa: SourceState,
+    voice: usize,
+    phase: usize,
+    on_bus: bool,
 }
-impl Routes {
-    pub fn new() -> Self {
+
+impl Source {
+    fn new() -> Self {
         Self {
-            active: HashMap::with_capacity(SLOTS),
-            next: HashMap::with_capacity(SLOTS),
-            active_ids: Vec::with_capacity(SLOTS),
-            next_ids: Vec::with_capacity(SLOTS),
-            pool: vec![Voice::default(); SLOTS],
+            hoa: SourceState::default(),
+            voice: NONE,
+            phase: 0,
+            on_bus: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Foreground {
+    voice: Voice,
+    field: Dvf,
+    glide: Option<Box<glide::Glide>>,
+}
+
+impl Foreground {
+    fn reset(&mut self) {
+        self.voice.reset();
+        self.field = Dvf::default();
+        if let Some(g) = &mut self.glide {
+            g.reset();
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        (self.voice.remaining + self.field.tail_frames())
+            .max(self.glide.as_ref().map_or(0, |g| g.remaining))
+    }
+
+    fn retire(&mut self, scratch: &mut [[f32; 2]], pending: &mut [[f32; 2]]) -> usize {
+        let n = self.remaining().min(pending.len());
+        let dst = &mut scratch[..n];
+        dst.fill([0.; 2]);
+        self.voice.drain(dst);
+        self.field.drain(dst);
+        if let Some(g) = &mut self.glide {
+            g.drain(dst);
+        }
+        add_stereo(dst, pending);
+        self.reset();
+        n
+    }
+}
+
+fn add_stereo(input: &[[f32; 2]], output: &mut [[f32; 2]]) {
+    for (y, x) in output.iter_mut().zip(input) {
+        y[0] += x[0];
+        y[1] += x[1];
+    }
+}
+
+pub(crate) struct SpatialInput<'a> {
+    pub(crate) id: u32,
+    pub(crate) pcm: &'a [f32],
+    pub(crate) gain: f32,
+    pub(crate) world: [f64; 3],
+    pub(crate) pose: &'a HeadPose,
+    pub(crate) head: &'a crate::assets::SpatialHead,
+    pub(crate) config: &'a HybridSpatialConfig,
+}
+
+/// Only foreground objects own a direct FIR. Retired filters are summed
+/// once in input order, independent of map iteration or slot reuse.
+pub(crate) struct Routes {
+    active: Index,
+    next: Index,
+    sources: Vec<Source>,
+    free: Vec<usize>,
+    foreground: Vec<Foreground>,
+    available: Vec<usize>,
+    winners: Vec<Score>,
+    incumbents: Vec<Score>,
+    previous_k: usize,
+    competition_hold: usize,
+    // Only one foreground voice is evaluated at a time. Reuse its target
+    // on the heap rather than copying stereo FIRs onto the worker stack.
+    kernel: Box<Kernel>,
+    scratch: Vec<[f32; 2]>,
+    pending: Vec<[f32; 2]>,
+    pending_len: usize,
+    weights: Vec<[f32; 2]>,
+    direct_in: Vec<f32>,
+    bus_in: Vec<f32>,
+    bus_weight: Vec<f32>,
+    work: Option<Box<glide::Work>>,
+}
+
+impl Routes {
+    pub(crate) fn new(frames: usize, glider: Option<&glide::Model>) -> Self {
+        // Explicit K edits can displace several overlapping cohorts without
+        // waiting for residence. After ceil(CHANGE / frames) blocks outside
+        // the winners a voice is retired, including its pending arrivals.
+        // Bound the union of those previous winners and the current block.
+        let capacity = MAX_SCENE_OBJECTS.min(DIRECT * (1 + CHANGE.div_ceil(frames)));
+        // Multiply the two paths at their inputs. Use complementary
+        // amplitudes because these are two renders of the same source.
+        let weights = (0..=CHANGE)
+            .map(|i| {
+                let a = glide::mix(i as f64 / CHANGE as f64);
+                [a as f32, (1. - a) as f32]
+            })
+            .collect();
+        Self {
+            active: Index::new(),
+            next: Index::new(),
+            sources: (0..SLOTS).map(|_| Source::new()).collect(),
             free: (0..SLOTS).rev().collect(),
-            winners: Vec::with_capacity(64),
-            pending: vec![[0.; 2]; HISTORY],
+            foreground: (0..capacity)
+                .map(|i| Foreground {
+                    glide: glider.map(|_| {
+                        Box::new(if i < DIRECT {
+                            glide::Glide::new()
+                        } else {
+                            glide::Glide::shared()
+                        })
+                    }),
+                    ..Foreground::default()
+                })
+                .collect(),
+            work: glider.map(|g| Box::new(glide::Work::new(g))),
+            available: (0..capacity).rev().collect(),
+            winners: Vec::with_capacity(DIRECT),
+            incumbents: Vec::with_capacity(DIRECT),
+            previous_k: 0,
+            competition_hold: 0,
+            kernel: Box::default(),
+            scratch: vec![[0.; 2]; frames.max(DRAIN)],
+            pending: vec![[0.; 2]; DRAIN],
+            pending_len: 0,
+            weights,
+            direct_in: vec![0.; frames],
+            bus_in: vec![0.; frames],
+            bus_weight: vec![0.; frames],
         }
     }
-    pub fn reset(&mut self) {
+
+    pub(crate) fn reset(&mut self) {
+        // Leave the already-validated next scene intact on a discontinuity.
+        for e in &self.active.entries {
+            let source = &mut self.sources[e.state];
+            if source.voice != NONE {
+                self.foreground[source.voice].reset();
+                self.available.push(source.voice);
+                source.voice = NONE;
+            }
+            source.hoa.reset();
+            source.on_bus = false;
+            source.phase = 0;
+            self.free.push(e.state);
+        }
         self.active.clear();
-        self.active_ids.clear();
-        self.pending.fill([0.; 2]);
-        self.free.clear();
-        self.free.extend((0..SLOTS).rev());
-    }
-    pub fn direct(&self, id: u32, generation: u64) -> bool {
-        self.active
-            .get(&id)
-            .is_some_and(|x| x.generation == generation && x.direct)
+        self.previous_k = 0;
+        self.competition_hold = 0;
+        self.pending[..self.pending_len].fill([0.; 2]);
+        self.pending_len = 0;
     }
 
-    // Stage IDs separately from the committed state. A rejected scene must
-    // not advance the playhead, retire voices or publish a partial ranking.
-    pub fn begin(&mut self) {
+    pub(crate) fn tail_frames(&self) -> usize {
+        self.active.entries.iter().fold(self.pending_len, |n, e| {
+            let i = self.sources[e.state].voice;
+            if i == NONE {
+                n
+            } else {
+                n.max(self.foreground[i].remaining())
+            }
+        })
+    }
+
+    pub(crate) fn direct(&self, id: u32, generation: u64) -> bool {
+        self.active.find(id).is_some_and(|i| {
+            let entry = &self.active.entries[i];
+            entry.generation == generation && entry.direct
+        })
+    }
+
+    pub(crate) fn begin(&mut self) {
         self.next.clear();
-        self.next_ids.clear();
-    }
-    pub fn register(&mut self, id: u32, generation: u64) -> Result<(), BinauralError> {
-        if self.next.insert(id, Entry::new(generation)).is_some() {
-            return Err(BinauralError::InvalidScene);
-        }
-        self.next_ids.push(id);
-        Ok(())
     }
 
-    fn rank(&mut self, o: &ObjectSlice<'_>, keep: f32, k: usize) {
-        let id = o.slot_id;
-        let Some(entry) = self.next.get_mut(&id) else {
+    pub(crate) fn register(&mut self, id: u32, generation: u64) -> Result<(), BinauralError> {
+        self.next.insert(id, generation)
+    }
+
+    fn retire(&mut self, bus: &mut HoaBus) {
+        for old in &self.active.entries {
+            if let Some(i) = self.next.find(old.id)
+                && self.next.entries[i].generation == old.generation
+            {
+                self.next.entries[i] = *old;
+                continue;
+            }
+            let state = &mut self.sources[old.state];
+            if state.voice != NONE {
+                let len = self.foreground[state.voice].retire(&mut self.scratch, &mut self.pending);
+                self.pending_len = self.pending_len.max(len);
+                self.available.push(state.voice);
+                state.voice = NONE;
+            }
+            if state.on_bus {
+                bus.drain(&mut state.hoa);
+                state.on_bus = false;
+            }
+            state.phase = 0;
+            self.free.push(old.state);
+        }
+    }
+
+    fn rank(
+        &mut self,
+        object: &ObjectSlice<'_>,
+        energy: f64,
+        keep: f32,
+        k: usize,
+        pose: &HeadPose,
+    ) {
+        let Some(i) = self.next.find(object.slot_id) else {
             return;
         };
-        let energy = o.pcm.iter().map(|x| x * x).sum::<f32>() / o.pcm.len() as f32 * o.gain.powi(2);
-        let previous = self
-            .active
-            .get(&id)
-            .filter(|p| p.generation == o.generation);
-        let held = previous.is_some_and(|p| p.direct);
-        let last = previous.map_or(energy, |p| p.energy);
-        entry.energy = keep * last + (1. - keep) * energy;
-        let distance = spherical(o.raw_xyz_m)[2] as f32;
-        let score = Score {
-            slot: id,
-            score: (entry.energy + (energy - last).max(0.) * 0.25) * if held { 2. } else { 1. }
-                / distance.clamp(0.2, 10.),
-            held: held && entry.residence < crate::SAMPLE_RATE_HZ as usize / 20,
+        let entry = &mut self.next.entries[i];
+        let keep = f64::from(keep);
+        let previous = if entry.state == NONE {
+            energy
+        } else {
+            entry.energy
         };
-        // Sorted best K only. Bounded, non-recursive and never pushes K+1.
-        let pos = self.winners.partition_point(|old| old.higher(score));
+        entry.energy = keep * previous + (1. - keep) * energy;
+        if entry.energy < f64::from(crate::PCM_FLOOR).powi(2) {
+            entry.energy = 0.;
+        }
+        let (position, coincident) = world_ray(pose.translated(object.raw_xyz_m));
+        let [x, y, z] = pose.relative_direction(position);
+        let length = (x * x + y * y + z * z).sqrt() as f32;
+        let distance = if coincident { 0. } else { length };
+        // Frontal transients receive a small preference. +3 dB of power
+        // hysteresis and a 60 ms residence keep a decaying object stable.
+        let front = (-z as f32 / length.max(1e-6)).clamp(0., 1.);
+        let focus = 1. + 0.125 * front * front;
+        let power = entry.energy + (energy - previous).max(0.) * 0.25;
+        let score = Score {
+            index: i,
+            slot: object.slot_id,
+            score: power * f64::from(focus) * if entry.direct { 2. } else { 1. }
+                / f64::from(distance.clamp(0.2, 10.)),
+            held: entry.direct && entry.residence < RESIDENCE,
+        };
+        if entry.direct {
+            let pos = self.incumbents.partition_point(|x| x.higher(score));
+            self.incumbents.insert(pos, score);
+        }
+        let pos = self.winners.partition_point(|x| x.higher(score));
         if pos < k {
             if self.winners.len() == k {
                 self.winners.pop();
@@ -128,60 +427,252 @@ impl Routes {
             self.winners.insert(pos, score);
         }
     }
-    pub fn commit(&mut self, scene: &SceneFrame<'_>, k: usize, out: &mut [[f32; 2]]) -> usize {
-        self.winners.clear();
-        // Retire deleted or replaced sources before allocating replacements.
-        // Sum their remaining linear responses once. Even 1-frame blocks with
-        // unrelated IDs each time cannot exhaust the pool or truncate a tail.
-        for id in &self.active_ids {
-            let Some(old) = self.active.get(id) else {
-                continue;
-            };
-            if let Some(new) = self.next.get_mut(id)
-                && new.generation == old.generation
-            {
-                *new = *old;
-                continue;
-            }
-            self.pool[old.voice].drain(&mut self.pending);
-            self.free.push(old.voice);
-        }
-        let n = HISTORY.min(out.len());
-        out[..n].copy_from_slice(&self.pending[..n]);
-        self.pending.copy_within(n.., 0);
-        self.pending[HISTORY - n..].fill([0.; 2]);
 
-        let keep = (-(scene.frames as f32) / (0.05 * crate::SAMPLE_RATE_HZ as f32)).exp();
-        for o in scene.objects {
-            self.rank(o, keep, k);
+    // Spread bursts of source competition across the sample clock. Both
+    // sides of a replacement need a full direct filter and a correction
+    // until the handoff finishes. Fill vacancies and obey an explicit K
+    // edit immediately. All deferred candidates keep sounding on the bus
+    // and are ranked afresh each period, without a queue of stale IDs.
+    fn stagger_competitors(&mut self, k: usize, frames: usize) {
+        if k != self.previous_k || self.incumbents.is_empty() || k < 2 {
+            self.previous_k = k;
+            self.competition_hold = 0;
+            return;
         }
-        for entry in self.next.values_mut() {
-            if entry.voice == usize::MAX
-                && let Some(i) = self.free.pop()
-            {
-                self.pool[i] = Voice::default();
-                entry.voice = i;
+        let vacancies = k.saturating_sub(self.incumbents.len());
+        // At most one pair per group of 16 seats per 40 ms. A callback
+        // shorter than the period cannot spend the next allowance early.
+        let swaps = if self.competition_hold == 0 {
+            // At most two pairs per group may overlap. Count the outgoing
+            // voices that actually have a tail, so early departure returns
+            // capacity immediately. Arrivals share the same two budgets.
+            let group_count = k.div_ceil(16);
+            let occupied = self.foreground.len() - self.available.len();
+            let outgoing = occupied.saturating_sub(self.incumbents.len());
+            group_count.min((2 * group_count).saturating_sub(outgoing))
+        } else {
+            0
+        };
+        let mut kept = 0;
+        let mut admitted = 0;
+        self.winners.retain(|winner| {
+            if self.next.entries[winner.index].direct {
+                kept += 1;
+                true
+            } else if admitted < vacancies + swaps {
+                admitted += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if admitted > vacancies {
+            self.competition_hold = COMPETITION_PERIOD;
+        }
+        self.competition_hold = self.competition_hold.saturating_sub(frames);
+        // Both lists use the same total order. The direct winners already
+        // present are exactly the highest-ranked prefix of incumbents.
+        let end = (k - admitted).min(self.incumbents.len());
+        self.winners.extend_from_slice(&self.incumbents[kept..end]);
+    }
+
+    #[inline(never)] // Keep the audited x64 worker stack boundary visible.
+    pub(crate) fn commit(
+        &mut self,
+        scene: &SceneFrame<'_>,
+        k: usize,
+        pose: &HeadPose,
+        bus: &mut HoaBus,
+        output: &mut [[f32; 2]],
+    ) -> usize {
+        self.retire(bus);
+        let n = output.len().min(self.pending_len);
+        output[..n].copy_from_slice(&self.pending[..n]);
+        self.pending.copy_within(n..self.pending_len, 0);
+        self.pending[self.pending_len - n..self.pending_len].fill([0.; 2]);
+        self.pending_len -= n;
+
+        self.winners.clear();
+        self.incumbents.clear();
+        let keep = (-(scene.frames as f32) / RESIDENCE as f32).exp();
+        let (groups, rest) = scene.objects.as_chunks::<2>();
+        for group in groups {
+            for (object, energy) in group.iter().zip(energies(group)) {
+                self.rank(object, energy, keep, k, pose);
+            }
+        }
+        for object in rest {
+            let [energy] = energies(std::array::from_ref(object));
+            self.rank(object, energy, keep, k, pose);
+        }
+        self.stagger_competitors(k, scene.frames);
+        for entry in &mut self.next.entries {
+            if entry.state == NONE {
+                // Capacity was checked during register(). All previous IDs
+                // either retained their own state or returned it above.
+                if let Some(i) = self.free.pop() {
+                    entry.state = i;
+                }
             }
             entry.direct = false;
         }
+        let mut count = 0;
         for score in &self.winners {
-            if let Some(v) = self.next.get_mut(&score.slot) {
-                v.direct = true;
-                v.residence = v.residence.saturating_add(scene.frames);
+            let entry = &mut self.next.entries[score.index];
+            let source = &mut self.sources[entry.state];
+            if source.voice == NONE {
+                let Some(i) = self.available.pop() else {
+                    // Defensive fallback if the capacity invariant is broken.
+                    // Never drop an audible object from the bus.
+                    debug_assert!(false, "foreground voice accounting");
+                    continue;
+                };
+                source.voice = i;
+                if !source.on_bus {
+                    // A newly born source has no other audible path to fade.
+                    source.phase = CHANGE;
+                }
             }
+            entry.direct = true;
+            entry.residence = entry.residence.saturating_add(scene.frames);
+            count += 1;
         }
-        for entry in self.next.values_mut() {
+        for entry in &mut self.next.entries {
             if !entry.direct {
                 entry.residence = 0;
             }
         }
         std::mem::swap(&mut self.active, &mut self.next);
-        std::mem::swap(&mut self.active_ids, &mut self.next_ids);
-        self.winners.len()
+        count
     }
 
-    pub fn voice(&mut self, id: u32) -> Option<(&mut Voice, bool)> {
-        let entry = self.active.get(&id)?;
-        Some((self.pool.get_mut(entry.voice)?, entry.direct))
+    #[inline(never)] // Do not combine the foreground FIR frame with scene validation.
+    pub(crate) fn render(
+        &mut self,
+        input: SpatialInput<'_>,
+        source: Option<[f64; 3]>,
+        bus: &mut HoaBus,
+        out: &mut [[f32; 2]],
+    ) {
+        let Some(i) = self.active.find(input.id) else {
+            return;
+        };
+        let e = &self.active.entries[i];
+        let s = &mut self.sources[e.state];
+        let endpoint = if e.direct { CHANGE } else { 0 };
+        let migrating = s.phase != endpoint;
+        let n = input.pcm.len();
+        // Fade inputs to both linear paths, so delayed arrivals and FIR tails
+        // remain attributable to the samples that created them.
+        if migrating {
+            for (((x, a), b), position) in input
+                .pcm
+                .iter()
+                .zip(&mut self.direct_in)
+                .zip(&mut self.bus_in)
+                .zip(&mut self.bus_weight)
+            {
+                s.phase = if e.direct {
+                    (s.phase + 1).min(CHANGE)
+                } else {
+                    s.phase.saturating_sub(1)
+                };
+                let [wa, wb] = self.weights[s.phase];
+                *a = *x * wa;
+                *b = *x * wb;
+                *position = wb;
+            }
+        }
+        let (world, coincident) = world_ray(input.world);
+        // The raw scene angles remain valid without translation or a
+        // replacement direction for an object at the listener. Compare
+        // bits to preserve the azimuth convention at signed zero.
+        let world_angles = source.filter(|_| !coincident);
+        let local = input.pose.relative_direction(world);
+        let angles = world_angles
+            .filter(|_| local.map(f64::to_bits) == world.map(f64::to_bits))
+            .unwrap_or_else(|| spherical(local));
+        let [az, el, length] = angles.map(|v| v as f32);
+        let distance = if coincident { 0. } else { length };
+        let side = az.sin() * el.cos();
+        let cfg = input.config;
+        if !e.direct || migrating {
+            let [world_az, world_el, _] = world_angles.unwrap_or_else(|| spherical(world));
+            // The single-bus decoder also needs head-relative interpolation
+            // weights for its shared mid/side residual modes.
+            let cues = input.head.cues(az, el, side);
+            let x = if migrating {
+                &self.bus_in[..n]
+            } else {
+                input.pcm
+            };
+            bus.add(
+                &mut s.hoa,
+                x,
+                input.gain,
+                [world_az as f32, world_el as f32],
+                side,
+                cues,
+            );
+            s.on_bus = true;
+        } else if s.on_bus {
+            bus.drain(&mut s.hoa);
+            s.on_bus = false;
+        }
+        if s.voice != NONE {
+            let fg = &mut self.foreground[s.voice];
+            if e.direct || migrating {
+                let kernel = self.kernel.as_mut();
+                let taps = if let Some(profile) = input.head.profile.as_deref() {
+                    profile.kernel_into(az, el, cfg.head_radius_m, kernel);
+                    TAPS
+                } else {
+                    kernel.set_synthetic(az, el, cfg.head_radius_m);
+                    2
+                };
+                let x = if migrating {
+                    &self.direct_in[..n]
+                } else {
+                    input.pcm
+                };
+                let y = &mut self.scratch[..n];
+                y.fill([0.; 2]);
+                fg.voice.render(x, input.gain, kernel, taps, y);
+                fg.field
+                    .process(y, side, distance, cfg.head_radius_m, cfg.near_field_dvf);
+                // The correction follows the input weight, independent of the
+                // PCM value. Past contributions still drain after either end.
+                if let (Some(g), Some(work), Some(model)) =
+                    (&mut fg.glide, &mut self.work, &input.head.glider)
+                {
+                    if migrating {
+                        g.render(
+                            model,
+                            work,
+                            &input,
+                            glide::Target {
+                                kernel,
+                                direction: [az, el],
+                                distance,
+                                reverse: e.direct,
+                                weights: &self.bus_weight[..n],
+                            },
+                            y,
+                        );
+                    } else {
+                        g.drain(y);
+                    }
+                }
+                add_stereo(y, out);
+            }
+            if !e.direct && s.phase == 0 {
+                // The next sample is in the following block. Retire now so
+                // this exact state cannot be reused by a new generation.
+                let len = fg.retire(&mut self.scratch, &mut self.pending);
+                self.pending_len = self.pending_len.max(len);
+                self.available.push(s.voice);
+                s.voice = NONE;
+            }
+        }
     }
 }

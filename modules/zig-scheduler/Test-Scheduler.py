@@ -226,10 +226,45 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (config, result.stderr))
                 return json.loads(result.stdout)
 
+            exclusive = {**wasapi, "wasapi": {**sink["wasapi"], "mode": "exclusive"}}
+            for base in (asio, wasapi, exclusive):
+                for rate in (44100, 48000, 96000):
+                    for decoder in ("magls-pc", "bimagls"):
+                        profile = {"decoder": decoder, "nearFieldDvf": rate != 44100}
+                        result = check(
+                            {**base, "sampleRate": rate, "binaural": profile}
+                        )
+                        settings = result["playback"]["binaural"]
+                        self.assertEqual(settings["decoder"], decoder)
+                        self.assertIs(settings["nearFieldDvf"], profile["nearFieldDvf"])
+                        follows = base is wasapi and rate == 48000
+                        self.assertEqual(result["sourceSampleRate"], 48000)
+                        self.assertEqual(result["configuredDeviceSampleRate"], rate)
+                        self.assertEqual(
+                            result["requestedDeviceSampleRate"],
+                            None if follows else rate,
+                        )
+                        self.assertEqual(
+                            result["deviceRatePolicy"],
+                            "system-mix" if follows else "exact",
+                        )
+                        for unknown in (
+                            "deviceSampleRate",
+                            "deviceRateMismatch",
+                            "deviceBufferFrames",
+                            "deviceBufferMs",
+                        ):
+                            self.assertIsNone(result[unknown])
+                for bad in (0, 32000, 44100.5, 88200, 192000, "48000", None):
+                    check({**base, "sampleRate": bad}, "InvalidBinauralSampleRate")
             for base in (asio, wasapi):
                 check({**base, "binaural": {"sofaFile": None, "brirFile": None}})
                 for dsp in (None, calibration, {"limiter": {"enabled": True}}):
                     result = check({**base, "outputProcessing": dsp})
+                    self.assertEqual(
+                        result["playback"]["binaural"]["decoder"], "bimagls"
+                    )
+                    self.assertIs(result["playback"]["binaural"]["nearFieldDvf"], True)
                     self.assertEqual(result["sourceChannels"], 2)
                     self.assertEqual(result["outputLayout"], "7.1.4")
                     self.assertEqual(result["deviceOutputLayout"], "2.0")
@@ -271,15 +306,30 @@ class SchedulerTests(unittest.TestCase):
                         "InvalidCalibrationChannelCount",
                     )
                 for changes, error in (
-                    ({"sampleRate": 96000}, "BinauralRequiresStereo48000"),
-                    ({"outputLayout": "5.1.2"}, "BinauralRequiresStereo48000"),
-                    ({"channelOrder": "dvs-speakers"}, "BinauralRequiresStereo48000"),
+                    ({"outputLayout": "5.1.2"}, "BinauralRequiresStereo"),
+                    ({"channelOrder": "dvs-speakers"}, "BinauralRequiresStereo"),
                     ({"sourcePolicy": "active"}, "InvalidSourcePolicy"),
-                    ({"outputBackend": "aoip"}, "BinauralRequiresStereo48000"),
+                    ({"outputBackend": "aoip"}, "BinauralRequiresStereo"),
                     ({"lsac": lsac["lsac"]}, "BinauralConflictsWithLsac"),
                     ({"binaural": {"mode": "brir"}}, "BinauralBrirRequired"),
                     ({"binaural": {"enabled": False}}, "InvalidBinauralConfig"),
                     ({"binaural": {"hoaOrder": 5}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"hoaOrder": "4"}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"mode": 1}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"decoder": "magls"}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"decoder": 1}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"decoder": "0"}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"nearFieldDvf": 1}}, "InvalidBinauralConfig"),
+                    ({"binaural": {"nearFieldDvf": "false"}}, "InvalidBinauralConfig"),
+                    (
+                        {"binaural": {"headTracking": {"source": 0}}},
+                        "InvalidBinauralConfig",
+                    ),
+                    (
+                        {"binaural": {"sofaFile": list(b"C:/abc.sofa")}},
+                        "InvalidBinauralConfig",
+                    ),
+                    ({"binaural": {"reference": True}}, "UnknownField"),
                     (
                         {"binaural": {"headTracking": {"enabled": True}}},
                         "ExternalTrackerUnavailable",
@@ -337,6 +387,7 @@ class SchedulerTests(unittest.TestCase):
             check({**lsac, "lsac": {**lsac["lsac"], "loudness": loudness}})
             check(sink, "WasapiRequiresLsac48000")
             for base in (lsac, legacy):
+                check({**base, "sampleRate": 96000}, "WasapiRequiresLsac48000")
                 result = check({**base, "outputProcessing": calibration})
                 for key, value in calibration.items():
                     self.assertEqual(result["effectiveOutputProcessing"][key], value)
@@ -1646,6 +1697,7 @@ if(Test-Path -LiteralPath $fault){exit 2}
                 for frontend, renderer in (
                     ("DolbyAtmosForHomeTheater", "roar"),
                     ("DTSXForHomeTheater", "lira"),
+                    ("WindowsSonic", "binaural"),
                 ):
                     with self.subTest(frontend=frontend):
                         profile = dict(original, renderer=renderer)
@@ -1653,6 +1705,14 @@ if(Test-Path -LiteralPath $fault){exit 2}
                             profile.update(
                                 mode="olr",
                                 positionMapping=dict(mode="scaled", reference=2),
+                            )
+                        elif renderer == "binaural":
+                            profile.update(
+                                sampleRate=96000,
+                                channelOrder="olr",
+                                routing={"physicalChannels": [3, 4]},
+                                outputProcessing={"trim": [0.5, 1.0]},
+                                binaural={"decoder": "magls-pc", "nearFieldDvf": False},
                             )
                         start = dict(
                             ownerPid=owner,
@@ -1670,12 +1730,64 @@ if(Test-Path -LiteralPath $fault){exit 2}
                         forwarded = json.loads(original_forwarded.decode("utf-8-sig"))
                         for config in (running["session"]["playback"], forwarded):
                             for field, expected in profile.items():
-                                if field in ("outputProcessing", "routing"):
+                                if field in ("outputProcessing", "routing", "binaural"):
                                     for key, value in expected.items():
                                         self.assertEqual(config[field][key], value, key)
                                 else:
                                     self.assertEqual(config[field], expected, field)
                             self.assertEqual(config.get("mode"), profile.get("mode"))
+                        if renderer == "binaural":
+                            self.assertEqual(
+                                running["session"]["sourceSampleRate"], 48000
+                            )
+                            self.assertEqual(
+                                running["session"]["requestedDeviceSampleRate"], 96000
+                            )
+                            self.assertIsNone(running["session"]["deviceSampleRate"])
+                            # The fixture never opens a device. Simulate the report
+                            # after the driver reopens at a different supported rate.
+                            report = output / "observed" / "asio-output.json"
+                            report.write_text(
+                                json.dumps(
+                                    dict(
+                                        outputBackend="asio",
+                                        state="playing",
+                                        configuredDeviceSampleRate=96000.0,
+                                        sourceSampleRate=48000,
+                                        deviceSampleRate=44100.0,
+                                        deviceBufferFrames=441,
+                                        rendererDelayFrames=48,
+                                        resamplerLookaheadSourceFrames=144,
+                                        # Never trust durations calculated against
+                                        # a previous device clock.
+                                        rendererDelayMs=0.5,
+                                        resamplerLookaheadMs=1.5,
+                                    )
+                                ),
+                                encoding="utf-8",
+                            )
+                            refreshed = request("status")["session"]
+                            self.assertEqual(refreshed["deviceSampleRate"], 44100)
+                            self.assertIs(refreshed["deviceRateMismatch"], True)
+                            self.assertEqual(refreshed["deviceBufferMs"], 10)
+                            self.assertEqual(refreshed["rendererDelayFrames"], 48)
+                            self.assertEqual(refreshed["rendererDelayMs"], 1)
+                            self.assertEqual(
+                                refreshed["resamplerLookaheadSourceFrames"], 144
+                            )
+                            self.assertEqual(refreshed["resamplerLookaheadMs"], 3)
+                            self.assertEqual(refreshed["playback"]["sampleRate"], 96000)
+                            old = time.time() - 10
+                            os.utime(report, (old, old))
+                            stale = request("status")["session"]
+                            for key in (
+                                "deviceSampleRate",
+                                "rendererDelayFrames",
+                                "rendererDelayMs",
+                                "resamplerLookaheadSourceFrames",
+                                "resamplerLookaheadMs",
+                            ):
+                                self.assertIsNone(stale[key], key)
                         self.assertEqual(
                             (output / "frontend.txt").read_text().strip(), frontend
                         )

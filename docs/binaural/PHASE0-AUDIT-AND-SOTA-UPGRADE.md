@@ -361,19 +361,21 @@ Merula 的演进目标不仅是修复 Phase 0 缺陷，而是通过**吸收各�
    - 全面重写 `tests/phase0_contracts.rs` 中的 `T1–T9`（消除白盒镜像、将 `T5` 爆音门限收紧至物理斜率/THD、将 `T7` 改为真脉冲零前振铃与 EQ 精度校验、补齐 `sofa.rs` / `crossfeed.rs` / `NaN` 毒化用例）。
 4. **P0 退出门控**：`Test-Candidate.ps1 -Suite All` 全绿（含 `modules/croksor/test_abi_exports.py` 10/10）、`Lint-Windows.ps1` 0 警告、`Verify-Candidate.py` 0 问题、热栈 `< 16 KB`、零假绿断言。
 
+> **验收口径修订。** 本节及后续阶段按[架构 §7](./ARCHITECTURE.md)执行。频带级感知预算、正确性约束与诊断分开。保留早期单音、未平滑峰值和时序结果，避免为单一读数牺牲整体听感或实时性。
+
 ### 4.2 P1 — 核心空间与定位主权（Owning Stitch Loop 1：`zpm0_WtiI6Y`）
 
 1. **纯 Rust AES69-2022 SOFA 2.1 加载层（`modules/binaural-renderer/src/sofa.rs`）**：
    - 以 **`netcdf-reader 0.13.1`**（`MIT OR Apache-2.0`，关闭多余特征，零 C 依赖）替换受限的 `sofar` 内部 HDF5 解析器，一次打通 **`SimpleFreeFieldHRIR`（3D）** 与 **`SingleRoomMIMOSRIR`（4D `(M, R, E, N)`）**；
    - 完整尊重 `ListenerView:Type`（球坐标/笛卡尔）、`ListenerUp`、`ListenerPosition`、全形状 `Data.Delay`（`I×1`、`I×R`、`M×1`、`M×R`）、`ReceiverPosition` 左右耳序与 `SourcePosition:Units`（度/弧度）；
    - 控制线程集成纯 Rust 重采样（`rubato` 支持 44.1 / 48 / 96 kHz，同步解除 `desktop_playback.zig:549` 与 Schema 的 48000 Hz 锁死）并复用单个 `FftPlanner`；
-   - 离线自动计算球面 Voronoi 积分权重（$\sum w_i = 4\pi$）+ 750 Hz 2 阶 Butterworth LPF 互相关 / 10× `-20 dB rel` onset 提取精确亚样本 TOA/ITD + 正交 `DTF = HRTF / CTF` 分解 + **SUpDEq/MCA（`Apache-2.0`）最小相位对侧幅值修正**（$f > f_A$ 渐入、软限幅，根除稀疏测量插值的侧向声像偏软）。
+   - 离线自动计算球面 Voronoi 积分权重（$\sum w_i = 4\pi$）+ 750 Hz 2 阶 Butterworth LPF 互相关 / 10× `-20 dB rel` onset 提取精确亚样本 TOA/ITD + 正交 `DTF = HRTF / CTF` 分解 + **SUpDEq/MCA（`Apache-2.0`）最小相位对侧幅值修正**（$f > f_A$ 渐入、软限幅，在留出方向上复测对侧耳幅度和时差，报告补点前后的误差）。
 2. **Path A 直达前景对象超低延迟 SIMD 核（`hrtf.rs`, `direct_path.rs`）**：
-   - **架构级降耗（削减 >90% 算力）**：将分数延迟从 32-tap 内循环彻底剥离至**单声道输入端每样点 1 次**，采用 **3 阶 Thiran 全通分数延迟（全频 0 dB 幅频响应，消除 Lagrange 高频滚降）**，对称基延迟 `base ± 0.5 * itd`（根除 `itd = 0` $C^0$ 多普勒折点），彻底超越四大开源引擎的整数 ITD 截断！
+   - **分数延迟移出内循环。** 从 32 抽头内循环改为每个输入样点对所需的每个耳延迟计算一次。以三阶 Thiran 全通和对称基延迟 `base ± 0.5 * itd` 保持穿越中线时的连续性。>90% 是重复延迟运算的削减目标。全通的单位幅度适用于静态系数。另测运动误差、群延迟和整块渲染时间。
    - 球面插值升级为离线预构 **Spherical Delaunay 三角剖分 + $O(1)$ 查表重心插值**（零邻居跳变、保凸）；
    - 最小相位 DTF 核（64–128 tap，保留完整耳廓/躯干分辨率）按 `[L, R]` 交错对齐，采用纯净室 SIMD 直卷积（AVX2/SSE 自动向量化或 `wide`/`pulp`）；
    - 移植 `SAF`（`ISC`）**一阶 Spagnol (2017) 近场 DVF 高架 IIR**，按用户 `head_radius_m` 参数化 `a_head` 并做每块系数平滑，完整覆盖 $d < 1.0\text{ m}$ 近场声学；
-   - 将 2,786 槽位线性扫描改为 **$O(1)$ `slot_id` 索引表**，Top-K 选择增加 `>= 50 ms` 能量积分时间滞回（杜绝瞬态间隙抖动）。
+   - 将 2,786 槽位线性扫描改为 **$O(1)$ `slot_id` 索引表**，Top-K 选择增加 `>= 50 ms` 能量积分时间滞回。用反复越过排名边界的短促信号检查抖动，另测退场和显式改 K 的响应。
 3. **Path B 真实 3OA/4OA AmbiX MagLS-PC / BiMagLS + SVD CovConst 总线（`hoa_bus.rs`）**：
    - 真正建立 $(N+1)^2$（3OA = 16ch / 4OA = 25ch）连续 HOA 声场总线，消除假 Path B 的 155 个独立声部；
    - **纯 Rust 加载期求解器**：
@@ -383,41 +385,41 @@ Merula 的演进目标不仅是修复 Phase 0 缺陷，而是通过**吸收各�
    - **纯 Rust 实时解码与旋转**：采用 `realfft`（零取模两段环形缓冲 + 预烘焙 `1/fft_size` + 仅 2 次 IFFT）；**运行时对称分派**——对称 HRTF 自动走 IEM 净室 Mid/Side 折叠（MAC 与核内存减半），非对称个体 SOFA / BiMagLS 自动切至 `roar` 净室融合立体声双核；Ivanic-Ruedenberg SH 旋转预计算 `uvw_tables` + 每 32 samples 分段 SLERP + `|R_ij| < 1e-5` 稀疏跳过。
 4. **Path A ↔ Path B 相位相干无痕交接**：
    - 统一全局参考延迟 $\tau_{\text{ref}} = \max(\bar{\tau}_A, \tau_{\text{decorr}}, \bar{\tau}_B)$，两通路汇合前补齐残余延迟至误差 `< 0.05` sample；共享同一目标 HRTF 与头径 $r$；跨通道路由切换使用 32–64 ms 等功率 $\cos/\sin$ 交叉淡化 + `>= 50 ms` 滞回。
-5. **P1 定量验收门控与算力预算**：`G1`（`< 1e-6`）、`G2`（`< -110 dB`，LFE 串扰 `-∞ dB`）、`G3`（**`31.5–1500 Hz` ITD 误差 `< 20 µs`**，零 `< 200 Hz` 单声道塌陷）、`G4`（运动扫掠额外陷波 `< 1.5 dB`、无拉链噪声）、`G5`（2–4 kHz DFEQ `≤ ±1.5 dB`）；160 动态对象 + 17 床 @ 48 kHz / 480f 单核耗时 **`< 2.0 ms`（CPU 占比 `< 20%`）**。
+5. **P1 定量验收门控与算力预算**：`G1`（`< 1e-6`）、`G2`（`< -110 dB`，LFE 串扰 `-∞ dB`）、`G3`（**`31.5–1500 Hz` ITD 误差 `< 20 µs`**，零 `< 200 Hz` 单声道塌陷）、`G4`（按[架构 §7.1](./ARCHITECTURE.md)更新验收口径，运动及交接逐耳 1 ERB 频带额外衰减 `< 1.5 dB`，单频窄谷独立记录，无拉链噪声）、`G5`（2–4 kHz 以 13 个 1 ERB 频带验证 DFEQ 绝对偏差 `≤ 1.5 dB`）；160 动态对象 + 17 床 @ 48 kHz / 480f 单核耗时 **`< 2.0 ms`（CPU 占比 `< 20%`）**。
 
-### 4.3 P2 — 动态外化、零尖峰 BRIR、400 Hz 头追与 Win11 熔断（Owning Stitch Loop 2：`HqZTNO6vfrA`）
+### 4.3 P2 — 动态外化、限时 BRIR 卷积、400 Hz 头追与 Win11 熔断（Owning Stitch Loop 2：`HqZTNO6vfrA`）
 
-1. **模式 1 — 零染色互补 M/S Crossfeed（`crossfeed.rs`）**：
-   - 严格 $M_{\text{out}} = M_{\text{in}}$（单声道 **0.000 dB 纹波、0° 相位差**，全面超越 BS2B `-1.2..-2.15 dB` 高频塌陷），仅对 $S$ 施加可调 500–700 Hz 一阶/二阶 ILD 滤镜 + 最小相位/全通微延迟（`150–300 µs`）及可选 Baxandall 低频平衡；彻底隔离 LFE。
+1. **模式 1 — 互补 M/S Crossfeed（`crossfeed.rs`）**：
+   - 设计上保持 $M_{\text{out}} = M_{\text{in}}$。用相同左右声道输入对照对齐的单位传输，报告幅相残差并用错误增益、反相和延迟反例验证检出能力。显示为 0.000 dB 可能只是舍入，频谱零点也没有稳定相位。仅对 $S$ 施加可调 500–700 Hz 一阶或二阶 ILD 滤波、最小相位或全通微延迟（`150–300 µs`）及可选 Baxandall 低频平衡。LFE 独立旁路。
 2. **Path C 三轨动态物理外化引擎（`room.rs`）**：
    - **轨 1（直达声保护）**：保留 $\ge 1\text{ ERB}$ 精细耳廓谱，并将 `drr_front_protect_db` 改在**世界/源坐标系**计算（消除转头时的全局混响音量泵动）。
    - **轨 2（`0–50 ms` RT 安全 6 墙 1 阶 SDN）**：精确合成 6 面墙 1 阶镜像反射（$1/(d_{sw}+d_{wl})$）+ 可控 2 阶各向同性散射；壁面采用 1–2 阶最小相位吸收 IIR，系数全部在**控制线程**按房间材质/尺寸预计算并经原子快照推送至音频线程，音频线程仅执行逐样点系数斜坡 + Thiran 分数延迟（**零音频线程 `invfreqz`、零 30 限幅器黑客手段**），并完整受 3DoF/6DoF `HeadPose` 旋转驱动。
-   - **轨 3（`> 50 ms` 无染色 Scattering-FDN + 双耳 DVN `IC(f)`）**：采用离线 `flamo`/`diff-fdn-colorless`（`MIT`）风格优化好的 **8–16 线 4 级级联参量幺正散射矩阵**（常量表固化，杜绝 `rand()` 与 `nextPowerOfPrime` 跳跃，延迟与扩散全通严格按 `fs` 毫秒缩放）；输出 4ch FOA / 双耳解相关尾音并融合低开销 **1500 pulses/s Binaural Dark Velvet Noise**（施加 $\Delta t_m \sim U[-d/c, +d/c]$ 抖动，修复上游 `velvetJitter.m` 死分支与 `estimateJitter.m` Nyquist 重复 Bug），在 `500 Hz–8 kHz` 精确贴合 $\mathrm{IC}(f) \approx \operatorname{sinc}(2\pi f d_{\text{ear}}/c)$；跨越混合时间 $t_m$ 采用实时态等功率交叉淡化，淘汰 Steam Audio 脆弱的 `mReverbIR` 预扣减与单声道 W 晚尾。
-3. **模式 3 — 零尖峰多级 NUPOLS 实测控制室 BRIR（`brir.rs` / `convolution.rs`）**：
-   - 基于 `realfft` 实现多级非均匀分块卷积（`64 / 512 / 4096`），将长尾段 FFT / 复数 MAC / IFFT **严格均匀分摊到每一个 `head` 回调块（或无锁后台槽）**，根除 `neodsp/fft-convolver` 每 `B` 样点的周期性 CPU 尖峰；
+   - **轨 3（`> 50 ms` 无染色 Scattering-FDN + 双耳 DVN `IC(f)`）**：采用离线 `flamo`/`diff-fdn-colorless`（`MIT`）风格优化好的 **8–16 线 4 级级联参量幺正散射矩阵**（常量表固化，杜绝 `rand()` 与 `nextPowerOfPrime` 跳跃，延迟与扩散全通严格按 `fs` 毫秒缩放）；输出 4ch FOA / 双耳解相关尾音并融合低开销 **1500 pulses/s Binaural Dark Velvet Noise**（施加 $\Delta t_m \sim U[-d/c, +d/c]$ 抖动，修复上游 `velvetJitter.m` 死分支与 `estimateJitter.m` Nyquist 重复 Bug），在无头各向同性夹具的 `500 Hz–8 kHz` 检查 $\mathrm{IC}(f) \approx \operatorname{sinc}(2\pi f d_{\text{ear}}/c)$；跨越混合时间 $t_m$ 采用实时态等功率交叉淡化，淘汰 Steam Audio 脆弱的 `mReverbIR` 预扣减与单声道 W 晚尾。
+3. **模式 3 — 多级 NUPOLS 实测控制室 BRIR（`brir.rs` / `convolution.rs`）**：
+   - 基于 `realfft` 实现多级非均匀分块卷积（`64 / 512 / 4096`）。将长尾 FFT、复数乘加和 IFFT 分摊到多个头部回调或无锁后台槽。检查每个分区是否在输出需要之前完成，覆盖 480 帧回调的 128 个相位和分区同时触发的情况。报告最慢块和队列余量，避免为追求耗时曲线平坦而额外消耗算力。
    - `MeasuredRoom` 直接接收完整 **17ch 床 + 虚拟扬声器重投影对象**（而非预混 2ch 立体声），原生加载 **Impulcifer 32-bit 多通道 WAV** 与 **SOFA `SingleRoomMIMOSRIR`**，内建 Lundeby 仅向下 `decay_trim_s` 与头尾半 Hann 窗，支持基于能量/RMS 的自动归一化替代硬编码 `MAX_CONVOLUTION_L1_NORM = 32.0` 拒收；支持控制线程异步烘焙 + 无锁原子指针热切换 + 20 ms 等功率淡化（免重启切换 SOFA/BRIR）。
 4. **400 Hz 无锁四元数头追总线（`pose.rs` + `modules/zig-scheduler/`）**：
-   - 打通 `nsp_pipeline_set_head_pose` 实时调用链，在 FFI 头文件与 `binaural.zig` 显式文档化 QPC 纳秒时钟域；将 `Snapshot<9>` 的 `SeqCst` 降级为正确的 `Acquire`/`Release` 语义降低总线锁开销；
+   - 打通 `nsp_pipeline_set_head_pose` 实时调用链，在 FFI 头文件与 `binaural.zig` 显式文档化 QPC 纳秒时钟域；保留 `Snapshot<9>` 的一致性约束。若考虑从 `SeqCst` 改为 `Acquire`/`Release`，先证明快照不撕裂并测量并发负载下的实际收益。
    - 原生支持 **CCTrack USB-CDC（COBS + CRC-16/CCITT-FALSE，24 B `QUAT` 帧 + 按 `ts_us` 丢弃前 6 帧陈旧帧）**、**Supperware USB-MIDI SysEx / Bridgehead OSC** 与 **OpenTrack UDP 4242（48 B `f64[6]`）**，统一归一化为单位四元数；
    - 实现 `flags` bit 2 相对归零 $q_{\text{rel}} = q_{\text{zero}}^* \otimes q_{\text{cur}}$、角速度阻尼前馈预测（硬限 `<= 15 ms` 防眩晕）与 480f 块内 `4 × 120f`（`2.5 ms`）子块 SLERP 刷新，锁定端到端运动到声音延迟 **`< 10–15 ms`**（WASAPI Exclusive `128f`）。
 5. **Windows 11 双重空间化主动熔断检测器（`modules/audio-backends/` + `wasapi_control.zig` + `web_host.zig`）**：
    - 在 WASAPI 初始化与设备变更回调中双路探测：主调用 WinRT `SpatialAudioDeviceConfiguration::GetForDeviceId(endpointId)` 读取 `ActiveSpatialAudioFormat` 并订阅 `ConfigurationChanged`，辅调用 Win32 `ISpatialAudioClient::GetMaxDynamicObjectCount(&maxObjs)`（`> 0` 即激活）；
    - 一旦检测到 Windows Sonic / Dolby Atmos for Headphones / DTS Headphone:X 激活，立即推送高优先级状态至 Web Portal 与托盘告警，提供一键切换 WASAPI 独占或自动切至透传保护模式。
-6. **P2 定量验收门控**：`G6`（`500 Hz–8 kHz` `IC(f)` 贴合 `sinc` RMS `< 0.15`，跨 $t_m$ Schroeder EDC 单调且台阶 `< 0.5 dB`）、`G7`（三模式 BS.1770-5 集成响度差 `≤ ±0.5 LU`，4× 真峰值 `≤ -1.0 dBTP`）、`G8`（1,000 块压力零 alloc/dealloc/lock）、NUPOLS P99.9 块耗时抖动 `< 1.3×` 均值、运动到声音延迟 `< 15 ms`。
+6. **P2 定量验收门控**：`G6`（`500 Hz–8 kHz` 理想无头合成场有符号 `IC(f)` 对 `sinc` 的 RMS 偏差 `< 0.15`，有头或实房使用对应参考，平滑夹具跨 $t_m$ 的短时频带能量偏差 `< 0.5 dB`，验证丢失与重复）、`G7`（三模式 BS.1770 集成响度差 `≤ 0.5 LU`，真峰值重建率至少 192 kHz，输出 `≤ -1.0 dBTP`）、`G8`（1,000 块压力零 alloc/dealloc/lock）、NUPOLS 不超实际期限，P99.9/均值 1.3 为诊断参考、运动到声音延迟 `< 15 ms`。
 
 ### 4.4 P3 — 个性化、多佩戴鲁棒 HpTF 与 Observatory 体验（Owning Stitch Loop 3：`RKawVBD_8hk`）
 
 1. **多佩戴鲁棒 L0/L1 HpTF 校准引擎（`hptf.rs` + `output_processing`）**：
    - 将 `hptf.rs` 正式接入控制线程固件烘焙并输出至既有 2ch 65k-tap UPOLS `output_processing::Processor`；
    - 集成 AutoEq MIT 规则与夹具补偿表（**B&K 5128 ↔ GRAS 711**、`JM-1`、`LMG 5128 0.6`），以 `6–8 kHz` 对数 sigmoid 过渡替代 10 kHz 突切（`1/12 oct → 2.0 oct` Savitzky-Golay）、`8–11.5 kHz` 耳甲腔干涉保护、`18 dB/oct` 双向斜率限幅；
-   - L1 实测支持 5 次摘戴计算上包络 $\mu + k\sigma$ + Gómez Bolaños (2016) 未平滑 vs 1/2-oct 差值频变正则化 + Norcross `RegularizedSpectrumInversion` + `pyfar` 范式 **8× 零填充 Hilbert 最小相位转换**（严格零前振铃 `< -120 dBFS`、窄谷提升硬顶 `<= +6 dB`、并保持 `1 kHz` 通带单位增益不偏移）。
+   - L1 实测支持 5 次摘戴计算上包络 $\mu + k\sigma$ + Gómez Bolaños (2016) 未平滑 vs 1/2-oct 差值频变正则化 + Norcross `RegularizedSpectrumInversion` + `pyfar` 范式 **8× 零填充 Hilbert 最小相位转换**（无旧尾音时声明起点前的非预期峰值相对输入 `≤ -120 dB`，另报主峰前能量占比、窄谷提升硬顶 `<= +6 dB`、并保持 `1 kHz` 通带单位增益不偏移）。
 2. **2 分钟贝叶斯驱动 A/B 锦标赛 HRTF 选择向导**：
    - 离线采用 Barumerli 58 维听觉特征（ITD + ILD + 28 ERB 双耳谱）与 44 阶 `SHMAX` + 2,112 点 t-design 对 SADIE II（Apache-2.0）与可选 HUTUBS 聚类建树；在线通过 6–8 轮（~2 分钟）宽带 + 仰角/前后成对 A/B 淘汰收敛个体 HRTF。
 3. **纯 Rust 实时 `Binaspect` 遥测与 Observatory 3D 头姿 UI**：
    - 在 `modules/binaural-renderer` / `modules/telemetry` 移植 `Apache-2.0` 的 `Binaspect` 盲诊断引擎（以 `-35 dBFS` 动态能量门限修复上游死掩码 Bug），通过 **10 Hz WebSocket** 推送 `ITD_hist`、`ILR_hist`、`ITD_spect_diff` 及完整 `binauralMetrics`（`direct`/`overflow`/`beds`/`fading`/`age_us`/`ild_db`/`ic`）；
    - 将实时 `HeadPose` 四元数接入 `listener-follow.js`（`directPose` 覆盖模式），在 WebGL2 Observatory 实时渲染 3D 听者头姿与 Binaspect 声像方位分布；
    - 补齐配置 UI（`roomDimsM`、`drrFrontProtectDb`、`headTracking`、`outputProcessing.loudness`、客户端路径校验、HpTF/AutoEq 预设与双耳采样率联动）与完整 EN/ZH i18n、WCAG 2.2 AA 对比度及端到端 DOM/Playwright/Python 集成测试。
-4. **P3 定量验收门控**：`G5`（L1 逆 FIR 主峰前能量 `< -120 dBFS`、窄谷提升 `<= +6.05 dB`、通带偏移 `< ±0.2 dB`）、`G9`（Binaspect 定位峰宽显著优于 `aom-roar` 3OA 基线）、`test-i18n.js` / `test-contrast.js` / `test-configuration-page.js` 全绿，完成 BS.1116-3 / MUSHRA 受控盲听验收。
+4. **P3 定量验收门控**：`G5`（L1 逆 FIR 验证因果起点、最小相位、独立卷积参考和五次佩戴留一，提升 `≤ +6.05 dB`，1 kHz 数字锚点绝对偏差 `< 0.2 dB`）、`G9`（对有真值的轨迹和 `aom-roar` 3OA 基线比较误差、前后混淆及覆盖率，峰宽仅作诊断）、`test-i18n.js` / `test-contrast.js` / `test-configuration-page.js` 全绿，完成 BS.1116-3 / MUSHRA 受控盲听验收。
 
 ### 4.5 升级任务 → Stitch Loop 归属、目标文件与验收门控映射总表
 
@@ -427,13 +429,13 @@ Merula 的演进目标不仅是修复 Phase 0 缺陷，而是通过**吸收各�
 | **P0** | 支持 17ch `8.1.4.4` 床位防崩溃、封死 `NaN` 毒化、消除 `200 KB` 热栈与假绿 `T1–T9` | Loop 4 `IVUmqCctgM0` + Loop 1 `zpm0_WtiI6Y` | `modules/croksor/src/input/scene_ingest.rs`, `modules/binaural-renderer/src/{lib,pose,hrtf,hoa_bus,crossfeed}.rs`, `tests/phase0_contracts.rs` | `8.1.4.4` 0 崩溃；`[1e308,0,0]` 返回错误不毒化；热栈 `< 16 KB`；中矢面 ILD `< 0.01 dB` |
 | **P0** | `host.zig` 原子热重载、`web_host.zig` 错误归因、Schema 回归、路径安全、ASIO 伪 WASAPI 行修复 | Loop 4 `IVUmqCctgM0` | `modules/zig-scheduler/{host,web_host,desktop_playback}.zig`, `playback.schema.json`, `modules/visualization-frontend/{app,i18n-messages}.js` | 失败重载 0 状态撕裂；符号链接/超限文件拦截；0 误归因 |
 | **P1** | 纯 Rust `netcdf-reader` SOFA 2.1（3D+4D）+ `rubato` 多采样率 + Voronoi DTF + SUpDEq/MCA | Loop 1 `zpm0_WtiI6Y` | `modules/binaural-renderer/{Cargo.toml,src/sofa.rs}`, `modules/zig-scheduler/desktop_playback.zig` | 兼容 SADIE II/HUTUBS/MIMO SRIR；44.1/48/96 kHz 全通 |
-| **P1** | Path A 单次 Thiran 分数延迟 + Delaunay 重心 + SIMD 交错直卷积 + SAF 1 阶 Spagnol DVF + $O(1)$ 声部表 | Loop 1 `zpm0_WtiI6Y` | `modules/binaural-renderer/src/{hrtf,direct_path,lib}.rs` | `G3` ITD `< 20 µs` (`31.5–1500 Hz`)；`G4` 运动陷波 `< 1.5 dB`；160 对象 `< 2.0 ms/10 ms` |
-| **P1** | Path B 3OA/4OA MagLS-PC / BiMagLS + SVD CovConst + M/S 对称加速 + Ivanic-Ruedenberg 旋转 + A↔B 延迟对齐交接 | Loop 1 `zpm0_WtiI6Y` | `modules/binaural-renderer/src/{hoa_bus,lib}.rs` | `G1 < 1e-6`；`G2 < -110 dB`；`G5` DFEQ `≤ ±1.5 dB`；A↔B 对齐 `< 0.05` sample |
-| **P2** | 零染色互补 M/S Crossfeed + RT 安全 6 墙 SDN + 8–16 线 Scattering-FDN + Binaural DVN (`IC(f)=sinc`) | Loop 2 `HqZTNO6vfrA` | `modules/binaural-renderer/src/{crossfeed,room,lib}.rs` | 单声道 `0.000 dB` 纹波；`G6` `IC(f)` RMS `< 0.15`；EDC 台阶 `< 0.5 dB` |
-| **P2** | 零尖峰分摊 NUPOLS BRIR（Impulcifer WAV + 4D SOFA + Lundeby + 无锁热重载） | Loop 2 `HqZTNO6vfrA` | `modules/binaural-renderer/src/{brir,lib}.rs`, `modules/croksor/src/render/binaural.rs`, `modules/croksor/src/dsp/convolution.rs` | P99.9 块耗时抖动 `< 1.3×` 均值；`G7 ≤ ±0.5 LU` / `≤ -1.0 dBTP`；`G8` 0 alloc/lock |
-| **P2** | 400 Hz CCTrack/Supperware/OpenTrack 原子四元数总线 + 120f SLERP + Win11 双重空间化主动熔断 | Loop 2 `HqZTNO6vfrA` | `modules/binaural-renderer/src/pose.rs`, `modules/audio-backends/src/wasapi_pool.cpp`, `modules/zig-scheduler/{binaural,wasapi_control,web_host}.zig` | 运动到声音 `< 10–15 ms`；Win11 Sonic/Atmos/DTS 100% 检出并告警 |
-| **P3** | L0/L1 多佩戴 `mu+k*sigma` + Gómez Bolaños + 8× Hilbert HpTF + 5128↔711 + 2 分钟贝叶斯 A/B 选耳 | Loop 3 `RKawVBD_8hk` | `modules/binaural-renderer/src/hptf.rs`, `modules/visualization-frontend/configuration*.js` | `G5` 前振铃 `< -120 dBFS`、提升 `≤ +6.05 dB`、0 dB 通带误差 `< ±0.2 dB` |
-| **P3** | 纯 Rust `Binaspect` 10 Hz 遥测 + Observatory 3D 头姿 + 完整配置 UX 与自动化集成测试 | Loop 3 `RKawVBD_8hk` | `modules/binaural-renderer/src/metrics.rs`, `modules/telemetry/service.py`, `modules/visualization-frontend/{app,listener-follow,configuration}.js` | `G9` 定位峰宽优于 3OA 基线；EN/ZH 100% 对齐；WCAG 2.2 AA；端到端 DOM 绿灯 |
+| **P1** | Path A 单次 Thiran 分数延迟 + Delaunay 重心 + SIMD 交错直卷积 + SAF 1 阶 Spagnol DVF + $O(1)$ 声部表 | Loop 1 `zpm0_WtiI6Y` | `modules/binaural-renderer/src/{hrtf,direct_path,lib}.rs` | `G3` ITD `< 20 µs` (`31.5–1500 Hz`)；`G4` 运动与交接的 1 ERB 频带额外衰减 `< 1.5 dB`；160 对象与 17 床单核 `< 2.0 ms/10 ms` |
+| **P1** | Path B 3OA/4OA MagLS-PC / BiMagLS + SVD CovConst + M/S 对称加速 + Ivanic-Ruedenberg 旋转 + A↔B 延迟对齐交接 | Loop 1 `zpm0_WtiI6Y` | `modules/binaural-renderer/src/{hoa_bus,lib}.rs` | `G1 < 1e-6`；`G2 < -110 dB`；`G5` DFEQ 2–4 kHz 的 13 个 1 ERB 频带绝对偏差 `≤ 1.5 dB`；A↔B 对齐 `< 0.05` sample |
+| **P2** | 互补 M/S Crossfeed + RT 安全 6 墙 SDN + 8–16 线 Scattering-FDN + Binaural DVN（分头模核对有符号相干） | Loop 2 `HqZTNO6vfrA` | `modules/binaural-renderer/src/{crossfeed,room,lib}.rs` | 单声道互补性对拍，理想无头场 `G6` 相干 RMS 偏差 `< 0.15`，平滑参考的接缝带能量偏差 `< 0.5 dB` |
+| **P2** | 按实际期限分摊 NUPOLS BRIR（Impulcifer WAV + 4D SOFA + Lundeby + 无锁热重载） | Loop 2 `HqZTNO6vfrA` | `modules/binaural-renderer/src/{brir,lib}.rs`, `modules/croksor/src/render/binaural.rs`, `modules/croksor/src/dsp/convolution.rs` | 核对实际期限、无掉块和全分区重合，P99.9/均值另报；`G7` 两两响度差 `≤ 0.5 LU` / `≤ -1.0 dBTP`；`G8` 0 alloc/lock |
+| **P2** | 400 Hz CCTrack/Supperware/OpenTrack 原子四元数总线 + 120f SLERP + Win11 双重空间化主动熔断 | Loop 2 `HqZTNO6vfrA` | `modules/binaural-renderer/src/pose.rs`, `modules/audio-backends/src/wasapi_pool.cpp`, `modules/zig-scheduler/{binaural,wasapi_control,web_host}.zig` | 指定配置实测运动到声音 `< 15 ms`，优选 `< 10 ms`；Win11 受测 Sonic/Atmos/DTS 开启态全部告警，关闭态无误报，未知态单列 |
+| **P3** | L0/L1 多佩戴 `mu+k*sigma` + Gómez Bolaños + 8× Hilbert HpTF + 5128↔711 + 2 分钟贝叶斯 A/B 选耳 | Loop 3 `RKawVBD_8hk` | `modules/binaural-renderer/src/hptf.rs`, `modules/visualization-frontend/configuration*.js` | `G5` 声明到达前泄漏相对输入 `≤ -120 dB`、提升 `≤ +6.05 dB`、1 kHz 数字锚点绝对偏差 `< 0.2 dB` |
+| **P3** | 纯 Rust `Binaspect` 10 Hz 遥测 + Observatory 3D 头姿 + 完整配置 UX 与自动化集成测试 | Loop 3 `RKawVBD_8hk` | `modules/binaural-renderer/src/metrics.rs`, `modules/telemetry/service.py`, `modules/visualization-frontend/{app,listener-follow,configuration}.js` | `G9` 对拍定位真值与 3OA 基线，报告方向偏差、混淆和覆盖率；EN/ZH 100% 对齐；WCAG 2.2 AA；端到端 DOM 绿灯 |
 
 ---
 
