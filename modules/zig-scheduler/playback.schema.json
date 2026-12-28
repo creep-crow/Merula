@@ -179,7 +179,7 @@
         "brirFile": {
           "$ref": "#/$defs/localProfilePath",
           "type": ["string", "null"],
-          "pattern": "[^\\\\/. ][^\\\\/]*\\.[wW][aA][vV]$"
+          "pattern": "[^\\\\/. ][^\\\\/]*\\.([wW][aA][vV]|[sS][oO][fF][aA])$"
         },
         "headRadiusMm": {
           "type": "number",

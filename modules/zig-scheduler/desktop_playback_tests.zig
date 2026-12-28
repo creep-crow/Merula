@@ -961,7 +961,7 @@ test "mixed headphone reload preflights settings, pipeline holes, profile and na
     try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&sparse, parsed.value, &labels, 2, true, .{}));
     try std.testing.expectError(error.NoDspPipelineAvailable, live_dp.applyLiveOutputReload(&absent, parsed.value, &labels, 2, true, .{}));
     try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, null));
-    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .sofaFile = "C:/room/current.sofa" }));
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, live_dp.applyLiveOutputReload(&pipelines, parsed.value, &labels, 2, true, .{ .decoder = .@"magls-pc" }));
     const settings = parsed.value.object.getPtr("binaural").?;
     const saved_settings = settings.*;
     settings.* = .{ .bool = true };
@@ -1843,7 +1843,9 @@ test "headphone profile names are local, role-specific, and safe for the native 
         try std.testing.expectEqualStrings("binaural.sofaFile", cfg.binaural.?.validationIssue(true).?.field);
     }
     cfg.binaural = profile;
-    for ([_][]const u8{ "C:/room.sofa", "D:/room.wav.exe", "C:/a/room.wav:ads.wav", "D:/.wav", "C:/space /room.wav" }) |bad| {
+    cfg.binaural.?.brirFile = "C:/room.sofa";
+    try cfg.validate();
+    for ([_][]const u8{ "C:/room.txt", "D:/room.wav.exe", "C:/a/room.wav:ads.wav", "D:/.wav", "C:/space /room.wav" }) |bad| {
         cfg.binaural.?.brirFile = bad;
         try std.testing.expectError(error.InvalidDesktopPlaybackPath, cfg.validate());
         try std.testing.expectEqualStrings("binaural.brirFile", cfg.binaural.?.validationIssue(true).?.field);

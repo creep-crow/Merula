@@ -3,7 +3,7 @@
 //! Runtime lookup reads only the prepared mesh and kernels.
 mod container;
 mod geometry;
-mod resample;
+pub(crate) mod resample;
 #[cfg(test)]
 mod tests;
 

@@ -221,7 +221,7 @@ impl Reader {
             // also use MREN. Named axes disambiguate even when N == E.
             (Kind::Room, "SingleRoomMIMOSRIR", "1.0" | "1.1", "FIR-E")
                 if matches!(version.as_str(), "2.1" | "2.2")
-                    && matches!(room_type.as_str(), "shoebox" | "dae") =>
+                    && matches!(room_type.as_str(), "shoebox" | "dae" | "reverberant") =>
             {
                 (&["MRNE", "MREN"], &["IRI", "MRI", "IRE", "MRE"])
             }

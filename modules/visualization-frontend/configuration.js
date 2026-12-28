@@ -902,7 +902,7 @@ function applyValidationError(detail,options={}){
  const guide=errorGuidance[code];
  const migratedFilter=detail?.field==='notebookFilterFile'&&guide?.field==='lsac.filterFile'&&findInput('lsac.filterFile');
  const targetPath=migratedFilter?'lsac.filterFile':detail?.field??guide?.field??null;
- const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?'.wav':null;
+ const suffix=targetPath==='binaural.sofaFile'?'.sofa':targetPath==='binaural.brirFile'?'.wav / .sofa':null;
  let baseText=code==='InvalidDesktopPlaybackPath'&&suffix?t('config.err.binauralPath',{suffix}):guide?t(guide.key):(detail?.message||code);
  if(code==='InvalidBinauralConfig'){
   if(targetPath==='binaural.decoder')baseText=t('config.err.binauralDecoder');

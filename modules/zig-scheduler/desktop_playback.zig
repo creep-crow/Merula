@@ -1208,7 +1208,18 @@ fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a.?, b.?);
 }
 
-fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) !?live_binaural.Native {
+const LiveBinauralUpdate = struct {
+    native: live_binaural.Native,
+    sofa_z: ?[:0]u8 = null,
+    brir_z: ?[:0]u8 = null,
+
+    fn deinit(self: *LiveBinauralUpdate) void {
+        if (self.sofa_z) |s| std.heap.page_allocator.free(s);
+        if (self.brir_z) |b| std.heap.page_allocator.free(b);
+    }
+};
+
+fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) !?LiveBinauralUpdate {
     const value = jsonField(request, "binaural");
     if (value == .null) return null; // Legacy DSP-only request.
     if (live_binaural.Settings.jsonIssue(value)) |issue| return issue.err;
@@ -1217,11 +1228,28 @@ fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) 
     defer parsed.deinit();
     const next = parsed.value;
     try next.validate();
-    // Files are owned by the current session. Never silently strip a requested
-    // profile change when converting the remaining live fields to the ABI.
-    if (active.decoder != next.decoder or !sameProfile(active.sofaFile, next.sofaFile) or !sameProfile(active.brirFile, next.brirFile) or
-        !std.meta.eql(active.headTracking, next.headTracking)) return error.RestartRequiredForStructuralChange;
-    return next.native();
+    // Decoder selection and head-tracking transport remain structural.
+    // Profile files (sofaFile, brirFile) hot-reload asynchronously on the control thread.
+    if (active.decoder != next.decoder or !std.meta.eql(active.headTracking, next.headTracking)) {
+        return error.RestartRequiredForStructuralChange;
+    }
+    var update = LiveBinauralUpdate{ .native = next.native() };
+    errdefer update.deinit();
+    if (!sameProfile(active.sofaFile, next.sofaFile)) {
+        if (next.sofaFile) |file| {
+            const z = try std.heap.page_allocator.dupeZ(u8, file);
+            update.sofa_z = z;
+            update.native.sofa = z.ptr;
+        }
+    }
+    if (!sameProfile(active.brirFile, next.brirFile)) {
+        if (next.brirFile) |file| {
+            const z = try std.heap.page_allocator.dupeZ(u8, file);
+            update.brir_z = z;
+            update.native.brir = z.ptr;
+        }
+    }
+    return update;
 }
 
 pub fn applyLiveDspReload(
@@ -1266,7 +1294,9 @@ pub fn applyLiveOutputReloadWithPcm(
     startup: ?live_binaural.Settings,
     gain: ?PcmGainChange,
 ) !processing.Config {
-    const headphones = try parseLiveBinaural(request_val, startup);
+    var headphones_update = try parseLiveBinaural(request_val, startup);
+    defer if (headphones_update) |*u| u.deinit();
+    const headphones: ?live_binaural.Native = if (headphones_update) |u| u.native else null;
     var first_pipeline: @TypeOf(pipelines[0]) = null;
     for (pipelines) |maybe_pipeline| {
         if (maybe_pipeline == null and startup != null) return error.NoDspPipelineAvailable;

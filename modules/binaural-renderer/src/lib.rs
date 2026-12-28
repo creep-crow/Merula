@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 use std::sync::Arc;
 mod assets;
+pub mod brir;
 mod calibration;
 mod correction;
 pub mod crossfeed;
@@ -279,6 +280,41 @@ fn valid_pcm(pcm: &[f32]) -> bool {
     })
 }
 
+/// Control-thread prepared Mode 3 room ready for zero-allocation audio-thread swap.
+pub struct PreparedRoom {
+    room: Box<dyn room::MeasuredRoom>,
+    gain: f32,
+    onset: usize,
+    alignment: mixer::Alignment,
+    path: Option<String>,
+    decay_trim_s: Option<f32>,
+}
+
+/// Retired Mode 3 room buffers returned by the audio thread for control-thread deallocation.
+pub struct RetiredRoom {
+    _room: Option<Box<dyn room::MeasuredRoom>>,
+    _alignment: mixer::Alignment,
+    _path: Option<String>,
+}
+
+/// Control-thread prepared HRTF/HOA head assets ready for zero-allocation audio-thread swap.
+pub struct PreparedHead {
+    head: assets::SpatialHead,
+    bus: hoa_bus::HoaBus,
+    routes: routing::Routes,
+    front_itd_us_per_m: f32,
+    sofa_path: Option<String>,
+}
+
+/// Retired HRTF/HOA head assets returned by the audio thread for control-thread deallocation.
+pub struct RetiredHead {
+    _head: Option<assets::SpatialHead>,
+    _bus: Option<hoa_bus::HoaBus>,
+    _routes: Option<routing::Routes>,
+    _native_bus: Option<Box<hoa_bus::HoaBus>>,
+    _sofa_path: Option<String>,
+}
+
 pub struct BinauralEngine {
     config: BinauralConfig,
     slot: Arc<AtomicHeadPoseSlot>,
@@ -292,6 +328,16 @@ pub struct BinauralEngine {
     cross: crossfeed::Crossfeed,
     room: room::Room,
     measured: Option<Box<dyn room::MeasuredRoom>>,
+    outgoing_measured: Option<Box<dyn room::MeasuredRoom>>,
+    outgoing_brir_alignment: mixer::Alignment,
+    outgoing_brir_buf: Vec<[f32; 2]>,
+    brir_swap_fade: usize,
+    retired_room: Option<RetiredRoom>,
+    outgoing_head: Option<RetiredHead>,
+    head_swap_fade: usize,
+    retired_head: Option<RetiredHead>,
+    room_bus: Vec<f32>,
+    room_bed_dirs: [[f64; 3]; brir::ROOM_CHANNELS],
     stereo: Vec<[f32; 2]>,
     spatial: Vec<[f32; 2]>,
     clean: Vec<f32>,
@@ -311,6 +357,228 @@ impl BinauralEngine {
     ) -> Result<Self, BinauralError> {
         Self::with_room(config, slot, None)
     }
+
+    /// Control thread only: load, condition, normalize, plan, and calibrate a Mode 3 room
+    /// from `BrirConfig` (Impulcifer multichannel WAV or 4D SOFA).
+    pub fn prepare_room(
+        cfg: &BrirConfig,
+        block_frames: usize,
+    ) -> Result<PreparedRoom, BinauralError> {
+        let Some(path) = cfg.brir_path.as_deref() else {
+            return Err(BinauralError::BrirLoadFailed(
+                "A prepared BRIR path is required".into(),
+            ));
+        };
+        if cfg.decay_trim_s.is_some_and(|t| !t.is_finite() || t < 0.) {
+            return Err(BinauralError::InvalidConfig(
+                "Invalid BRIR decay_trim_s".into(),
+            ));
+        }
+        let room = Box::new(brir::NupolsRoom::load(path, cfg.decay_trim_s)?)
+            as Box<dyn room::MeasuredRoom>;
+        Self::prepare_room_from_measured(
+            room,
+            block_frames,
+            cfg.brir_path.clone(),
+            cfg.decay_trim_s,
+        )
+    }
+
+    /// Control thread only: calibrate any `MeasuredRoom` into a `PreparedRoom` for live swap.
+    pub fn prepare_room_from_measured(
+        mut room: Box<dyn room::MeasuredRoom>,
+        block_frames: usize,
+        path: Option<String>,
+        decay_trim_s: Option<f32>,
+    ) -> Result<PreparedRoom, BinauralError> {
+        let (gain, onset) = mixer::calibrate(room.as_mut(), block_frames).ok_or_else(|| {
+            BinauralError::BrirLoadFailed(
+                "Silent, non-finite or excessive measured room response".into(),
+            )
+        })?;
+        Ok(PreparedRoom {
+            room,
+            gain,
+            onset,
+            alignment: mixer::Alignment::new(onset),
+            path,
+            decay_trim_s,
+        })
+    }
+
+    /// Control thread only: prepare a new SOFA HRTF/HOA head asset for live hot-reload.
+    pub fn prepare_head(
+        cfg: &HybridSpatialConfig,
+        block_frames: usize,
+    ) -> Result<PreparedHead, BinauralError> {
+        let (head, bus) = assets::prepare(cfg, block_frames)?;
+        let front_itd_us_per_m = head.profile.as_ref().map_or(0., |p| {
+            p.weighted_delay(p.weights(0., 0.), 0.0875) * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
+        });
+        let routes = routing::Routes::new(block_frames, head.glider.as_deref());
+        Ok(PreparedHead {
+            head,
+            bus,
+            routes,
+            front_itd_us_per_m,
+            sofa_path: cfg.sofa_path.clone(),
+        })
+    }
+
+    /// Audio thread safe: swap in a control-thread `PreparedRoom` with zero allocations and
+    /// zero deallocations. Initiates a 20 ms equal-power crossfade when Mode 3 is active.
+    /// Any previously retired room is returned for control-thread deallocation.
+    pub fn swap_room(&mut self, mut next: PreparedRoom) -> Option<RetiredRoom> {
+        let mut evicted = self.retired_room.take();
+        let active = self.mixer.active();
+        if active[2] && self.measured.is_some() {
+            // Move current active room into outgoing slot for 20 ms equal-power crossfade.
+            let old_out = self
+                .outgoing_measured
+                .replace(self.measured.take().unwrap());
+            let mut old_align = mixer::Alignment::empty();
+            std::mem::swap(&mut old_align, &mut self.outgoing_brir_alignment);
+            std::mem::swap(&mut self.outgoing_brir_alignment, &mut self.brir_alignment);
+            self.brir_alignment = next.alignment;
+            self.measured = Some(next.room);
+            self.brir_swap_fade = mixer::FADE;
+            let old_path = std::mem::replace(&mut self.config.brir.brir_path, next.path);
+            self.config.brir.decay_trim_s = next.decay_trim_s;
+            self.mixer
+                .set_measured_calibration(next.gain, next.onset, &self.config);
+            if old_out.is_some() || old_path.is_some() {
+                if evicted.is_none() {
+                    evicted = Some(RetiredRoom {
+                        _room: old_out,
+                        _alignment: old_align,
+                        _path: old_path,
+                    });
+                } else {
+                    self.retired_room = Some(RetiredRoom {
+                        _room: old_out,
+                        _alignment: old_align,
+                        _path: old_path,
+                    });
+                }
+            }
+        } else {
+            next.room.reset();
+            let old_room = self.measured.replace(next.room);
+            let old_align = std::mem::replace(&mut self.brir_alignment, next.alignment);
+            let old_path = std::mem::replace(&mut self.config.brir.brir_path, next.path);
+            self.config.brir.decay_trim_s = next.decay_trim_s;
+            self.brir_swap_fade = 0;
+            self.mixer
+                .set_measured_calibration(next.gain, next.onset, &self.config);
+            if old_room.is_some() || old_path.is_some() {
+                if evicted.is_none() {
+                    evicted = Some(RetiredRoom {
+                        _room: old_room,
+                        _alignment: old_align,
+                        _path: old_path,
+                    });
+                } else {
+                    self.retired_room = Some(RetiredRoom {
+                        _room: old_room,
+                        _alignment: old_align,
+                        _path: old_path,
+                    });
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Take any finished outgoing room for off-audio-thread deallocation.
+    pub fn take_retired_room(&mut self) -> Option<RetiredRoom> {
+        if let Some(retired) = self.retired_room.take() {
+            return Some(retired);
+        }
+        if self.brir_swap_fade == 0 && self.outgoing_measured.is_some() {
+            let finished = self.outgoing_measured.take();
+            let mut old_align = mixer::Alignment::empty();
+            std::mem::swap(&mut old_align, &mut self.outgoing_brir_alignment);
+            return Some(RetiredRoom {
+                _room: finished,
+                _alignment: old_align,
+                _path: None,
+            });
+        }
+        None
+    }
+
+    /// True if a measured Mode 3 room is currently loaded.
+    pub fn has_measured_room(&self) -> bool {
+        self.measured.is_some()
+    }
+
+    /// Audio thread safe: swap in a control-thread `PreparedHead` (SOFA profile) with zero
+    /// allocations and zero deallocations, crossfading over 20 ms equal-power when Mode 2 is active.
+    pub fn swap_head(&mut self, next: PreparedHead) -> Option<RetiredHead> {
+        let evicted = self.retired_head.take();
+        let old_head = std::mem::replace(&mut self.head, next.head);
+        let old_bus = std::mem::replace(&mut self.bus, next.bus);
+        let old_routes = std::mem::replace(&mut self.routes, next.routes);
+        let old_native = self.native_bus.take();
+        let old_path = std::mem::replace(&mut self.config.hybrid.sofa_path, next.sofa_path);
+        self.front_itd_us_per_m = next.front_itd_us_per_m;
+        self.mixer
+            .set_spatial_gain(self.head.reference_gain, &self.config);
+        let retired = RetiredHead {
+            _head: Some(old_head),
+            _bus: Some(old_bus),
+            _routes: Some(old_routes),
+            _native_bus: old_native,
+            _sofa_path: old_path,
+        };
+        if self.mixer.active()[1] {
+            let prev_out = self.outgoing_head.replace(retired);
+            self.head_swap_fade = mixer::FADE;
+            evicted.or(prev_out)
+        } else {
+            self.head_swap_fade = 0;
+            if evicted.is_none() {
+                Some(retired)
+            } else {
+                self.retired_head = Some(retired);
+                evicted
+            }
+        }
+    }
+
+    /// Take any finished outgoing head assets for off-audio-thread deallocation.
+    pub fn take_retired_head(&mut self) -> Option<RetiredHead> {
+        if let Some(retired) = self.retired_head.take() {
+            return Some(retired);
+        }
+        if self.head_swap_fade == 0 {
+            return self.outgoing_head.take();
+        }
+        None
+    }
+
+    fn measured_multichannel(&self) -> bool {
+        self.measured
+            .as_deref()
+            .is_some_and(room::MeasuredRoom::supports_multichannel)
+            || (self.brir_swap_fade > 0
+                && self
+                    .outgoing_measured
+                    .as_deref()
+                    .is_some_and(room::MeasuredRoom::supports_multichannel))
+    }
+
+    fn measured_needs_stereo(&self) -> bool {
+        self.measured
+            .as_deref()
+            .is_some_and(|r| !r.supports_multichannel())
+            || (self.brir_swap_fade > 0
+                && self
+                    .outgoing_measured
+                    .as_deref()
+                    .is_some_and(|r| !r.supports_multichannel()))
+    }
+
     pub fn with_room(
         config: BinauralConfig,
         slot: Arc<AtomicHeadPoseSlot>,
@@ -320,6 +588,14 @@ impl BinauralEngine {
             return Err(BinauralError::InvalidConfig(
                 "Invalid binaural settings".into(),
             ));
+        }
+        if measured.is_none()
+            && let Some(path) = config.brir.brir_path.as_deref()
+        {
+            measured = Some(
+                Box::new(brir::NupolsRoom::load(path, config.brir.decay_trim_s)?)
+                    as Box<dyn room::MeasuredRoom>,
+            );
         }
         if (config.mode == BinauralMode::MeasuredControlRoomBrir || config.brir.brir_path.is_some())
             && measured.is_none()
@@ -352,6 +628,16 @@ impl BinauralEngine {
             mixer,
             cross_alignment: mixer::Alignment::new(0),
             brir_alignment: mixer::Alignment::new(measured_onset),
+            outgoing_brir_alignment: mixer::Alignment::empty(),
+            outgoing_measured: None,
+            outgoing_brir_buf: vec![[0.; 2]; n],
+            brir_swap_fade: 0,
+            retired_room: None,
+            outgoing_head: None,
+            head_swap_fade: 0,
+            retired_head: None,
+            room_bus: vec![0.; brir::ROOM_CHANNELS * n],
+            room_bed_dirs: brir::room_bed_directions(),
             protect: mixer::Ramp::new(config.hybrid.drr_front_protect_db),
             meter_input: vec![[0.; 2]; n],
             slot,
@@ -380,10 +666,16 @@ impl BinauralEngine {
         if let Some(r) = &mut self.measured {
             r.reset();
         }
+        if let Some(r) = &mut self.outgoing_measured {
+            r.reset();
+        }
+        self.brir_swap_fade = 0;
+        self.head_swap_fade = 0;
         self.pose = Default::default();
         self.mixer.reset(&self.config);
         self.cross_alignment.reset();
         self.brir_alignment.reset();
+        self.outgoing_brir_alignment.reset();
         self.protect = mixer::Ramp::new(self.config.hybrid.drr_front_protect_db);
         self.metrics = Default::default();
     }
@@ -500,7 +792,8 @@ impl BinauralEngine {
         let pcm = &self.clean;
         let angles = spherical(position);
         let [world_az, world_el, _] = angles;
-        if active[0] || active[2] {
+        let need_stereo_brir = active[2] && self.measured_needs_stereo();
+        if active[0] || need_stereo_brir {
             let pan = match bed {
                 Some(BedChannel::FrontLeft) => 1.,
                 Some(BedChannel::FrontRight) => -1.,
@@ -512,6 +805,26 @@ impl BinauralEngine {
                 let x = x * (1. / SPATIAL_SCALE);
                 s[0] += gl * x;
                 s[1] += gr * x;
+            }
+        }
+        if active[2] && self.measured_multichannel() {
+            let n = pcm.len();
+            if let Some(idx) = bed.and_then(brir::bed_to_room_index) {
+                let dst = &mut self.room_bus[idx * n..(idx + 1) * n];
+                for (x, d) in pcm.iter().zip(dst) {
+                    *d += gain * (*x * (1. / SPATIAL_SCALE));
+                }
+            } else {
+                let mut weights = [(0usize, 0.0_f32); 3];
+                let count =
+                    brir::project_direction_weights(position, &self.room_bed_dirs, &mut weights);
+                for &(idx, w) in &weights[..count] {
+                    let g = gain * w;
+                    let dst = &mut self.room_bus[idx * n..(idx + 1) * n];
+                    for (x, d) in pcm.iter().zip(dst) {
+                        *d += g * (*x * (1. / SPATIAL_SCALE));
+                    }
+                }
             }
         }
         if !active[1] {
@@ -646,8 +959,13 @@ impl BinauralEngine {
         }
         self.pose = self.slot.try_load().unwrap_or(self.pose);
         let active = self.mixer.active();
-        if active[0] || active[2] {
+        let multichannel_brir = active[2] && self.measured_multichannel();
+        let stereo_brir = active[2] && self.measured_needs_stereo();
+        if active[0] || stereo_brir {
             self.stereo.fill([0.; 2]);
+        }
+        if multichannel_brir {
+            self.room_bus.fill(0.);
         }
         let direct = if active[1] {
             self.spatial.fill([0.; 2]);
@@ -706,13 +1024,42 @@ impl BinauralEngine {
                 *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
             }
             self.room.add(&self.send, &mut self.spatial);
+            if self.head_swap_fade > 0 {
+                // Smoothly fade in the newly swapped SOFA head over 20 ms equal-power,
+                // then retire the outgoing head off the audio thread.
+                for sample in &mut self.spatial {
+                    if self.head_swap_fade > 0 {
+                        let u = (mixer::FADE - self.head_swap_fade) as f32 / mixer::FADE as f32;
+                        let w_new = (std::f32::consts::FRAC_PI_2 * u).sin();
+                        sample[0] *= w_new;
+                        sample[1] *= w_new;
+                        self.head_swap_fade -= 1;
+                    }
+                }
+                if self.head_swap_fade == 0
+                    && self.retired_head.is_none()
+                    && let Some(old) = self.outgoing_head.take()
+                {
+                    self.retired_head = Some(old);
+                }
+            }
         }
         self.protect.advance(scene.frames);
         if active[2]
             && let Some(brir) = &mut self.measured
         {
-            self.brir.copy_from_slice(&self.stereo);
-            brir.process(&mut self.brir);
+            let n = scene.frames;
+            if brir.supports_multichannel() {
+                let mut inputs: [&[f32]; brir::ROOM_CHANNELS] = [&[]; brir::ROOM_CHANNELS];
+                for (c, slot) in inputs.iter_mut().enumerate() {
+                    *slot = &self.room_bus[c * n..(c + 1) * n];
+                }
+                self.brir.fill([0.; 2]);
+                brir.process_multichannel(&inputs, &self.pose, &mut self.brir);
+            } else {
+                self.brir.copy_from_slice(&self.stereo);
+                brir.process(&mut self.brir);
+            }
             // A custom room can violate the linear impulse response measured
             // at preparation. Keep failures out of the alignment history and
             // mark the discontinuity before accepting another scene.
@@ -728,6 +1075,46 @@ impl BinauralEngine {
                 return Err(BinauralError::InvalidRoomResponse);
             }
             self.brir_alignment.process(&mut self.brir);
+
+            // Equal-power 20 ms crossfade when hot-reloading a Mode 3 BRIR room.
+            if self.brir_swap_fade > 0
+                && let Some(outgoing) = &mut self.outgoing_measured
+            {
+                if outgoing.supports_multichannel() {
+                    let mut inputs: [&[f32]; brir::ROOM_CHANNELS] = [&[]; brir::ROOM_CHANNELS];
+                    for (c, slot) in inputs.iter_mut().enumerate() {
+                        *slot = &self.room_bus[c * n..(c + 1) * n];
+                    }
+                    self.outgoing_brir_buf.fill([0.; 2]);
+                    outgoing.process_multichannel(&inputs, &self.pose, &mut self.outgoing_brir_buf);
+                } else {
+                    self.outgoing_brir_buf.copy_from_slice(&self.stereo);
+                    outgoing.process(&mut self.outgoing_brir_buf);
+                }
+                self.outgoing_brir_alignment
+                    .process(&mut self.outgoing_brir_buf);
+                for (dst, &old) in self.brir.iter_mut().zip(&self.outgoing_brir_buf) {
+                    if self.brir_swap_fade > 0 {
+                        let u = (mixer::FADE - self.brir_swap_fade) as f32 / mixer::FADE as f32;
+                        let angle = std::f32::consts::FRAC_PI_2 * u;
+                        let w_old = angle.cos();
+                        let w_new = angle.sin();
+                        dst[0] = w_old * old[0] + w_new * dst[0];
+                        dst[1] = w_old * old[1] + w_new * dst[1];
+                        self.brir_swap_fade -= 1;
+                    }
+                }
+                if self.brir_swap_fade == 0 && self.retired_room.is_none() {
+                    let finished = self.outgoing_measured.take();
+                    let mut old_align = mixer::Alignment::empty();
+                    std::mem::swap(&mut old_align, &mut self.outgoing_brir_alignment);
+                    self.retired_room = Some(RetiredRoom {
+                        _room: finished,
+                        _alignment: old_align,
+                        _path: None,
+                    });
+                }
+            }
         }
         if active[0] {
             self.cross.process(&mut self.stereo, &self.config.crossfeed);

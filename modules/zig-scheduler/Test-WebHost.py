@@ -412,8 +412,6 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
     for change in (
         {"sampleRate": 44100},
         {"binaural": {**settings, "decoder": "bimagls"}},
-        {"binaural": {**settings, "sofaFile": "D:/studio/new.sofa"}},
-        {"binaural": {**settings, "brirFile": "C:/studio/new.wav"}},
     ):
         status, detail = apply(result["revision"], {**config, **change})
         assert (

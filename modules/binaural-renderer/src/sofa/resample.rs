@@ -25,7 +25,7 @@ pub(super) const MAX_RATE: u32 = 192_000;
 /// at every measurement. The two common FFT converters retain their
 /// original plans. All other rates share a single band-limited kernel.
 #[derive(Default)]
-pub(super) struct Converter {
+pub(crate) struct Converter {
     from_44: Option<Fft<f32>>,
     from_96: Option<Fft<f32>>,
     arbitrary: Option<Sinc>,
@@ -97,7 +97,7 @@ impl Sinc {
 }
 
 impl Converter {
-    pub(super) fn convert(&mut self, ir: &[f32], rate: u32, out: &mut [f32]) -> Result<()> {
+    pub(crate) fn convert(&mut self, ir: &[f32], rate: u32, out: &mut [f32]) -> Result<()> {
         if !(MIN_RATE..=MAX_RATE).contains(&rate) || output_frames(ir.len(), rate) != out.len() {
             return Err(invalid("Unsupported Data.SamplingRate or output length"));
         }

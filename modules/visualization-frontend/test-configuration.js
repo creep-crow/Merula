@@ -568,6 +568,8 @@ for(const outputBackend of ['asio','wasapi']){
  next.binaural.mode='crossfeed';next.binaural.lfeGainDb=-3;
  assert.equal(hasStructuralChanges(saved,next),false);
  next.binaural.sofaFile='C:/input.sofa';
+ assert.equal(hasStructuralChanges(saved,next),false);
+ next.binaural.decoder='magls-pc';
  assert.equal(hasStructuralChanges(saved,next),true);
  const speakers=switchRenderer({...next,renderer:'roar'},saved);
  assert.equal(speakers.outputProcessing.trim.length,12);
@@ -615,7 +617,8 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
  assert.equal(defaults.sampleRate,48000);
  for(const [name,value,restart] of [
   ['decoder','magls-pc',true],['nearFieldDvf',false,false],['hoaOrder',4,false],
-  ['headRadiusMm',98.5,false],['maxDirectObjects',64,false],['sofaFile','D:/Head.sofa',true],
+  ['headRadiusMm',98.5,false],['maxDirectObjects',64,false],['sofaFile','D:/Head.sofa',false],
+  ['brirFile','D:/Room.sofa',false],
  ]){
   const config=structuredClone(defaults);
   config.binaural[name]=value;

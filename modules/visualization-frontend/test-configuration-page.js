@@ -1925,7 +1925,7 @@ try{
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
   assert.match(element('result').textContent,/four-channel BRIR/);
-  change('binaural.brirFile','D:/room.sofa');
+  change('binaural.brirFile','D:/room.txt');
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));

@@ -1,9 +1,13 @@
-//! Additive headphone ABI. File access and FFT planning are confined to creation.
+//! Additive headphone ABI. File access and FFT planning are confined to control-thread creation and reload preparation.
 use super::*;
 #[cfg(test)]
 use crate::convolution::ConvolverBank;
-use crate::convolution::{StereoMatrixConvolver, parse_wav_bytes};
-use nsp_binaural::{self as b, Snapshot, profile_file::ProfileKind, room::MeasuredRoom};
+use nsp_binaural::{
+    self as b, PreparedHead, PreparedRoom, RetiredHead, RetiredRoom, Snapshot,
+    profile_file::ProfileKind, room::MeasuredRoom,
+};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const DECODER: usize = 16;
 const NEAR_FIELD_DVF: usize = 17;
@@ -143,34 +147,194 @@ fn config(w: BinauralSettings) -> b::BinauralConfig {
     cfg.brir.lfe_gain_db = f(11);
     cfg
 }
+const SLOT_EMPTY: u8 = 0;
+const SLOT_WRITING: u8 = 1;
+const SLOT_READY: u8 = 2;
+const SLOT_READING: u8 = 3;
+const RETIRED_SLOTS: usize = 8;
+
+/// Wait-free single-slot atomic mailbox for transferring prepared or retired snapshots
+/// between control and audio threads with zero audio-thread heap allocation or deallocation.
+struct Mailbox<T> {
+    state: AtomicU8,
+    value: UnsafeCell<Option<T>>,
+}
+// SAFETY: Access to `value` is strictly serialized by the `state` atomic state machine,
+// and `T: Send` permits moving ownership across threads.
+unsafe impl<T: Send> Sync for Mailbox<T> {}
+impl<T> Mailbox<T> {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SLOT_EMPTY),
+            value: UnsafeCell::new(None),
+        }
+    }
+    /// Control thread only: publish a prepared snapshot, dropping any unconsumed previous one.
+    fn publish(&self, item: T) {
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            if (state == SLOT_EMPTY || state == SLOT_READY)
+                && self
+                    .state
+                    .compare_exchange(state, SLOT_WRITING, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let prev = unsafe { (*self.value.get()).replace(item) };
+                self.state.store(SLOT_READY, Ordering::Release);
+                drop(prev);
+                return;
+            }
+            thread::yield_now();
+        }
+    }
+    /// Audio thread (or control drain): wait-free take with zero allocation/deallocation.
+    fn try_take(&self) -> Option<T> {
+        if self
+            .state
+            .compare_exchange(
+                SLOT_READY,
+                SLOT_READING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            let item = unsafe { (*self.value.get()).take() };
+            self.state.store(SLOT_EMPTY, Ordering::Release);
+            item
+        } else {
+            None
+        }
+    }
+}
+impl<T> Drop for Mailbox<T> {
+    fn drop(&mut self) {
+        let _ = self.value.get_mut().take();
+    }
+}
+
+struct RetiredQueue<T, const N: usize> {
+    slots: [Mailbox<T>; N],
+}
+impl<T, const N: usize> RetiredQueue<T, N> {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| Mailbox::new()),
+        }
+    }
+    /// Audio thread only (wait-free, zero-alloc, zero-dealloc): hand retired buffers to control thread.
+    fn try_push(&self, item: T) -> Result<(), T> {
+        for slot in &self.slots {
+            if slot
+                .state
+                .compare_exchange(
+                    SLOT_EMPTY,
+                    SLOT_WRITING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                // SAFETY: Slot was EMPTY (`None`), so writing `Some(item)` drops nothing.
+                unsafe {
+                    *slot.value.get() = Some(item);
+                }
+                slot.state.store(SLOT_READY, Ordering::Release);
+                return Ok(());
+            }
+        }
+        Err(item)
+    }
+    /// Control thread only: reclaim and deallocate all retired buffers off the audio thread.
+    fn drain(&self) {
+        for slot in &self.slots {
+            if let Some(item) = slot.try_take() {
+                drop(item);
+            }
+        }
+    }
+}
+
+pub(super) struct PreparedBinauralUpdate {
+    pub(super) words: BinauralSettings,
+    room: Option<PreparedRoom>,
+    head: Option<PreparedHead>,
+}
+
+unsafe fn validate_optional_path(
+    p: *const c_char,
+    kind: ProfileKind,
+) -> Result<Option<String>, String> {
+    if p.is_null() {
+        return Ok(None);
+    }
+    let s = unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|e| e.to_string())?;
+    kind.validate(s).map_err(|e| e.to_string())?;
+    Ok(Some(s.into()))
+}
+
 pub(super) struct BinauralLiveControl {
     pose: Arc<b::AtomicHeadPoseSlot>,
     settings: Snapshot<SETTINGS_WORDS>,
     metrics: Snapshot<8>,
     decoder: u64,
-    has_room: bool,
+    has_room: AtomicBool,
+    pending_room: Mailbox<PreparedRoom>,
+    pending_head: Mailbox<PreparedHead>,
+    retired_rooms: RetiredQueue<RetiredRoom, RETIRED_SLOTS>,
+    retired_heads: RetiredQueue<RetiredHead, RETIRED_SLOTS>,
 }
 impl BinauralLiveControl {
+    /// Control thread only: validate scalar settings and asynchronously prepare any new
+    /// SOFA head or BRIR room snapshot without touching the active audio-thread engine.
     pub(super) unsafe fn prepare_settings(
         &self,
         native: *const NativeBinauralConfig,
-    ) -> Option<BinauralSettings> {
+    ) -> Option<PreparedBinauralUpdate> {
         let n = unsafe { NativeBinauralConfig::read_checked(native) }?;
-        // The decoder banks and file-backed profiles are prepared at creation.
-        // Reject changes before either standalone or coordinated publication.
-        if !n.sofa.is_null()
-            || !n.brir.is_null()
-            || (n.words[0] == 2 && !self.has_room)
-            || n.words[DECODER] != self.decoder
-        {
+        if n.words[DECODER] != self.decoder {
             return None;
         }
-        Some(n.words)
+        let sofa_path = unsafe { validate_optional_path(n.sofa, ProfileKind::Sofa) }.ok()?;
+        let brir_path = unsafe { validate_optional_path(n.brir, ProfileKind::Brir) }.ok()?;
+
+        let mut cfg = config(n.words);
+        let head = if let Some(path) = sofa_path {
+            cfg.hybrid.sofa_path = Some(path);
+            Some(b::BinauralEngine::prepare_head(&cfg.hybrid, 480).ok()?)
+        } else {
+            None
+        };
+        let room = if let Some(path) = brir_path {
+            cfg.brir.brir_path = Some(path);
+            Some(b::BinauralEngine::prepare_room(&cfg.brir, 480).ok()?)
+        } else {
+            None
+        };
+        if n.words[0] == 2 && room.is_none() && !self.has_room.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(PreparedBinauralUpdate {
+            words: n.words,
+            room,
+            head,
+        })
     }
 
     // Only control-thread writers can contend. The renderer reads once per block.
-    pub(super) fn publish_settings(&self, words: BinauralSettings) {
-        while !self.settings.publish(words) {
+    pub(super) fn publish_settings(&self, update: PreparedBinauralUpdate) {
+        self.retired_rooms.drain();
+        self.retired_heads.drain();
+        if let Some(room) = update.room {
+            self.has_room.store(true, Ordering::Release);
+            self.pending_room.publish(room);
+        }
+        if let Some(head) = update.head {
+            self.pending_head.publish(head);
+        }
+        while !self.settings.publish(update.words) {
             thread::yield_now();
         }
     }
@@ -178,19 +342,6 @@ impl BinauralLiveControl {
 
 // A zeroed snapshot would look like a rendered crossfeed block.
 const NO_METRICS: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, u64::MAX];
-
-struct Matrix(StereoMatrixConvolver);
-impl MeasuredRoom for Matrix {
-    fn tail_frames(&self) -> usize {
-        self.0.tail_frames() as usize
-    }
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-    fn process(&mut self, stereo: &mut [[f32; 2]]) {
-        self.0.process_stereo(stereo);
-    }
-}
 // Reserve space for the borrowed object views once. A view is valid only
 // while both the decoder's PCM and this scratch are borrowed for one render.
 struct ObjectScratch(Box<[std::mem::MaybeUninit<b::ObjectSlice<'static>>]>);
@@ -255,33 +406,13 @@ impl Stage {
             .ok_or("Invalid binaural configuration")?;
         let last = native.words;
         let mut cfg = config(last);
-        let path = |p: *const c_char, kind: ProfileKind| -> Result<Option<String>, String> {
-            if p.is_null() {
-                return Ok(None);
-            }
-            let s = unsafe { CStr::from_ptr(p) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
-            kind.validate(s).map_err(|e| e.to_string())?;
-            Ok(Some(s.into()))
-        };
-        cfg.hybrid.sofa_path = path(native.sofa, ProfileKind::Sofa)?;
-        cfg.brir.brir_path = path(native.brir, ProfileKind::Brir)?;
+        cfg.hybrid.sofa_path = unsafe { validate_optional_path(native.sofa, ProfileKind::Sofa) }?;
+        cfg.brir.brir_path = unsafe { validate_optional_path(native.brir, ProfileKind::Brir) }?;
         let room = if let Some(file) = &cfg.brir.brir_path {
-            let bytes = ProfileKind::Brir.read(file).map_err(|e| e.to_string())?;
-            let wav = parse_wav_bytes(&bytes).map_err(|e| e.to_string())?;
-            if wav.channels.len() != 4 {
-                return err("BRIR WAV must have four channels (LL, LR, RL, RR)");
-            }
-            let ir = [
-                wav.channels[0].as_slice(),
-                wav.channels[1].as_slice(),
-                wav.channels[2].as_slice(),
-                wav.channels[3].as_slice(),
-            ];
-            Some(Box::new(Matrix(
-                StereoMatrixConvolver::from_impulses(ir, 0.).map_err(|e| e.to_string())?,
-            )) as Box<dyn MeasuredRoom>)
+            Some(Box::new(
+                b::brir::NupolsRoom::load(file, cfg.brir.decay_trim_s)
+                    .map_err(|e| format!("{e:?}"))?,
+            ) as Box<dyn MeasuredRoom>)
         } else {
             None
         };
@@ -291,7 +422,11 @@ impl Stage {
             settings: Snapshot::new(last),
             metrics: Snapshot::new(NO_METRICS),
             decoder: last[DECODER],
-            has_room: room.is_some(),
+            has_room: AtomicBool::new(room.is_some()),
+            pending_room: Mailbox::new(),
+            pending_head: Mailbox::new(),
+            retired_rooms: RetiredQueue::new(),
+            retired_heads: RetiredQueue::new(),
         });
         let engine = b::BinauralEngine::with_room(cfg, pose, room).map_err(|e| format!("{e:?}"))?;
         let mut ingest = SceneIngest::new(480, false, !compact);
@@ -321,6 +456,23 @@ impl Stage {
     ) -> Result<Option<&'a [f32]>, String> {
         if out.len() != 960 {
             return err("Expected 480 stereo frames");
+        }
+        // Wait-free, zero-allocation hot-reload of prepared BRIR rooms and SOFA heads.
+        if let Some(prepared) = self.live.pending_room.try_take()
+            && let Some(evicted) = self.engine.swap_room(prepared)
+        {
+            let _ = self.live.retired_rooms.try_push(evicted);
+        }
+        if let Some(retired) = self.engine.take_retired_room() {
+            let _ = self.live.retired_rooms.try_push(retired);
+        }
+        if let Some(prepared) = self.live.pending_head.try_take()
+            && let Some(evicted) = self.engine.swap_head(prepared)
+        {
+            let _ = self.live.retired_heads.try_push(evicted);
+        }
+        if let Some(retired) = self.engine.take_retired_head() {
+            let _ = self.live.retired_heads.try_push(retired);
         }
         if let Some(w) = self.live.settings.read()
             && w != self.last
@@ -923,8 +1075,9 @@ mod tests {
         let mut update = native_v2(1, 0);
         update.base.radius_mm = 105.;
         update.base.order = 4;
-        let words = unsafe { stage.live.prepare_settings(update.ptr()) }.unwrap();
-        stage.live.publish_settings(words);
+        let prepared = unsafe { stage.live.prepare_settings(update.ptr()) }.unwrap();
+        let words = prepared.words;
+        stage.live.publish_settings(prepared);
         let mut packet = impulses(&[(1, -1.)]);
         packet[20..28].fill(0);
         let mut out = vec![0.; 960];

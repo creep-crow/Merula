@@ -260,11 +260,11 @@ export function binauralErrors(value){
   if(![3,4].includes(settings.hoaOrder))problem('binaural.hoaOrder','InvalidBinauralConfig','3 | 4');
  }
  if(settings?.headTracking?.enabled)problem('binaural.headTracking.enabled','ExternalTrackerUnavailable');
- for(const [key,suffix] of [['sofaFile','.sofa'],['brirFile','.wav']]){
+ for(const [key,suffixes] of [['sofaFile',['.sofa']],['brirFile',['.wav','.sofa']]]){
   const path=settings?.[key];
   if(path==null||path===''){
    if(key==='brirFile'&&settings?.mode==='brir')problem('binaural.brirFile','BinauralBrirRequired');
-  }else if(!isSafeBinauralProfilePath(path,suffix))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
+  }else if(!suffixes.some(s=>isSafeBinauralProfilePath(path,s)))problem('binaural.'+key,'InvalidDesktopPlaybackPath');
  }
  return errors;
 }
@@ -873,8 +873,8 @@ function stripLiveDspFields(config){
   if(Object.keys(copy.outputProcessing).length===0)delete copy.outputProcessing;
  }
  if(copy.binaural){
-  const {sofaFile,brirFile,headTracking,enabled,decoder}=copy.binaural;
-  copy.binaural={sofaFile,brirFile,headTracking,enabled,decoder};
+  const {headTracking,enabled,decoder}=copy.binaural;
+  copy.binaural={headTracking,enabled,decoder};
  }
  if(copy.lsac){
   delete copy.lsac.gain;

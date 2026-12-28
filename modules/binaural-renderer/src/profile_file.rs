@@ -51,16 +51,23 @@ impl ProfileKind {
         let relative = path;
         let mut components = relative.split(['/', '\\']);
         let name = components.next_back().ok_or_else(unsafe_path)?;
-        let extension = match self {
-            Self::Sofa => "sofa",
-            Self::Brir => "wav",
+        let valid_ext = match self {
+            Self::Sofa => |ext: &str| ext.eq_ignore_ascii_case("sofa"),
+            Self::Brir => {
+                |ext: &str| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("sofa")
+            }
         };
-        if !name.rsplit_once('.').is_some_and(|(stem, ext)| {
-            !stem.trim_matches([' ', '.']).is_empty() && ext.eq_ignore_ascii_case(extension)
-        }) {
+        if !name
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.trim_matches([' ', '.']).is_empty() && valid_ext(ext))
+        {
+            let expected = match self {
+                Self::Sofa => ".sofa",
+                Self::Brir => ".wav or .sofa",
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Expected a .{extension} file"),
+                format!("Expected a {expected} file"),
             ));
         }
         for part in components.chain([name]).filter(|part| !part.is_empty()) {
@@ -322,10 +329,12 @@ mod tests {
         }
         let sofa = format!("{root}/测试 12.SOFA");
         let brir = format!("{root}/测试 12.WaV");
+        let other = format!("{root}/测试 12.txt");
         assert!(ProfileKind::Sofa.validate(&sofa).is_ok());
         assert!(ProfileKind::Brir.validate(&brir).is_ok());
+        assert!(ProfileKind::Brir.validate(&sofa).is_ok());
         assert!(ProfileKind::Sofa.validate(&brir).is_err());
-        assert!(ProfileKind::Brir.validate(&sofa).is_err());
+        assert!(ProfileKind::Brir.validate(&other).is_err());
         assert!(
             ProfileKind::Sofa
                 .validate(&format!("{root}/{}.sofa", "x".repeat(1024)))

@@ -2310,7 +2310,7 @@ struct PreparedOutputReload {
     conv: Option<PreparedConvReload>,
     binaural: Option<(
         Arc<binaural::BinauralLiveControl>,
-        binaural::BinauralSettings,
+        binaural::PreparedBinauralUpdate,
     )>,
 }
 

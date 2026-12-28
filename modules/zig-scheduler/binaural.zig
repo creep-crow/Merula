@@ -106,11 +106,11 @@ pub const Settings = struct {
         inline for (self.roomDimsM, 0..) |dim, index| {
             if (!range(dim, 1, 30)) return .{ .field = std.fmt.comptimePrint("binaural.roomDimsM.{d}", .{index}), .expected = "1..30" };
         }
-        if (self.mode == .brir and self.brirFile == null) return .{ .err = error.BinauralBrirRequired, .field = "binaural.brirFile", .expected = "Local absolute path to a four-channel .wav file" };
+        if (self.mode == .brir and self.brirFile == null) return .{ .err = error.BinauralBrirRequired, .field = "binaural.brirFile", .expected = "Local absolute path to a .wav or .sofa BRIR file" };
         if (self.headTracking.enabled) return .{ .err = error.ExternalTrackerUnavailable, .field = "binaural.headTracking.enabled", .expected = "false" };
         if (self.headTracking.port == 0) return .{ .field = "binaural.headTracking.port", .expected = "1..65535" };
         if (self.sofaFile) |file| if (!validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.sofaFile", .expected = "Local absolute path to a .sofa file" };
-        if (self.brirFile) |file| if (!validProfilePath(file, ".wav")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.brirFile", .expected = "Local absolute path to a .wav file" };
+        if (self.brirFile) |file| if (!validProfilePath(file, ".wav") and !validProfilePath(file, ".sofa")) return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.brirFile", .expected = "Local absolute path to a .wav or .sofa file" };
         return null;
     }
     pub fn validate(self: Settings) !void {

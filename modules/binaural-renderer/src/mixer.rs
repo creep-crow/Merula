@@ -41,54 +41,116 @@ impl Ramp {
     }
 }
 
-/// Control thread only. Probe both inputs separately so cross terms cannot
-/// cancel. Bound the probe by the host FIR limit. Include the direct sample
-/// even for a zero-tail matrix. A quiet profile never receives >6 dB boost.
+/// Control thread only. Probe all room inputs separately so cross terms cannot
+/// cancel. Include the direct sample even for a zero-tail matrix. A quiet profile
+/// never receives >6 dB boost.
 pub(crate) fn calibrate(
     room: &mut dyn crate::room::MeasuredRoom,
     block: usize,
 ) -> Option<(f32, usize)> {
-    let duration = room.tail_frames().min(65_535) + 1;
+    let duration = room.tail_frames().min(192_000) + 1;
     let mut scratch = vec![[0.; 2]; block];
     let mut energy = 0f64;
     let mut absolute = [0_f64; 2];
-    let mut envelope = vec![0f32; duration];
-    for ear in 0..2 {
-        room.reset();
-        for offset in (0..duration).step_by(block) {
-            scratch.fill([0.; 2]);
-            if offset == 0 {
-                scratch[0][ear] = 1.;
+    let mut earliest_onset: Option<usize> = None;
+
+    if room.supports_multichannel() {
+        let channels = room.channels().clamp(1, crate::brir::ROOM_CHANNELS);
+        let zeros = vec![0.0_f32; block];
+        let mut impulse = vec![0.0_f32; block];
+        let pose = crate::HeadPose::default();
+        let mut ch_l = vec![0.0_f32; duration];
+        let mut ch_r = vec![0.0_f32; duration];
+        for ch in 0..channels {
+            room.reset();
+            ch_l.fill(0.0);
+            ch_r.fill(0.0);
+            for offset in (0..duration).step_by(block) {
+                impulse.fill(0.0);
+                if offset == 0 {
+                    impulse[0] = 1.0;
+                }
+                let mut inputs: [&[f32]; crate::brir::ROOM_CHANNELS] =
+                    [&[]; crate::brir::ROOM_CHANNELS];
+                for (i, slot) in inputs.iter_mut().take(channels).enumerate() {
+                    *slot = if i == ch { &impulse } else { &zeros };
+                }
+                scratch.fill([0.0; 2]);
+                room.process_multichannel(&inputs[..channels], &pose, &mut scratch);
+                let end = (offset + block).min(duration);
+                for (k, pair) in scratch[..end - offset].iter().enumerate() {
+                    ch_l[offset + k] = pair[0];
+                    ch_r[offset + k] = pair[1];
+                    for (x, sum) in pair.iter().zip(&mut absolute) {
+                        *sum += f64::from(*x).abs();
+                        energy += f64::from(*x).powi(2);
+                    }
+                }
             }
-            room.process(&mut scratch);
-            for (level, pair) in envelope[offset..].iter_mut().zip(&scratch) {
-                for (x, sum) in pair.iter().zip(&mut absolute) {
-                    *sum += f64::from(*x).abs();
-                    energy += f64::from(*x).powi(2);
-                    *level = level.max(x.abs());
+            for ear_ir in [&ch_l, &ch_r] {
+                if let Some(o) = crate::brir::detect_channel_onset(ear_ir) {
+                    earliest_onset = Some(earliest_onset.map_or(o, |cur| cur.min(o)));
                 }
             }
         }
+        room.reset();
+        let input_bound = f64::from(crate::MAX_PCM)
+            * (crate::MAX_SCENE_OBJECTS as f64 * f64::from(crate::MAX_GAIN)
+                + crate::MAX_BED_CHANNELS as f64);
+        if !energy.is_finite()
+            || energy <= 1e-20
+            || absolute
+                .iter()
+                .any(|x| x * input_bound > f64::from(ROOM_OUTPUT_LIMIT))
+        {
+            return None;
+        }
+        let gain = (channels as f64 / energy).sqrt().min(10_f64.powf(6. / 20.)) as f32;
+        Some((gain, earliest_onset?))
+    } else {
+        let mut ch_l = vec![0.0_f32; duration];
+        let mut ch_r = vec![0.0_f32; duration];
+        for ear in 0..2 {
+            room.reset();
+            ch_l.fill(0.0);
+            ch_r.fill(0.0);
+            for offset in (0..duration).step_by(block) {
+                scratch.fill([0.; 2]);
+                if offset == 0 {
+                    scratch[0][ear] = 1.;
+                }
+                room.process(&mut scratch);
+                let end = (offset + block).min(duration);
+                for (k, pair) in scratch[..end - offset].iter().enumerate() {
+                    ch_l[offset + k] = pair[0];
+                    ch_r[offset + k] = pair[1];
+                    for (x, sum) in pair.iter().zip(&mut absolute) {
+                        *sum += f64::from(*x).abs();
+                        energy += f64::from(*x).powi(2);
+                    }
+                }
+            }
+            for ear_ir in [&ch_l, &ch_r] {
+                if let Some(o) = crate::brir::detect_channel_onset(ear_ir) {
+                    earliest_onset = Some(earliest_onset.map_or(o, |cur| cur.min(o)));
+                }
+            }
+        }
+        room.reset();
+        let input_bound = f64::from(crate::MAX_PCM)
+            * (crate::MAX_SCENE_OBJECTS as f64 * f64::from(crate::MAX_GAIN)
+                + crate::MAX_BED_CHANNELS as f64);
+        if !energy.is_finite()
+            || energy <= 1e-20
+            || absolute
+                .iter()
+                .any(|x| x * input_bound > f64::from(ROOM_OUTPUT_LIMIT))
+        {
+            return None;
+        }
+        let gain = (2. / energy).sqrt().min(10_f64.powf(6. / 20.)) as f32;
+        Some((gain, earliest_onset?))
     }
-    room.reset();
-    // Worst-case coherent sum at each output, over *both* input columns.
-    // A small post-convolution trim cannot repair an overflow inside the FIR.
-    let input_bound = f64::from(crate::MAX_PCM)
-        * (crate::MAX_SCENE_OBJECTS as f64 * f64::from(crate::MAX_GAIN)
-            + crate::MAX_BED_CHANNELS as f64);
-    if !energy.is_finite()
-        || energy <= 1e-20
-        || absolute
-            .iter()
-            .any(|x| x * input_bound > f64::from(ROOM_OUTPUT_LIMIT))
-    {
-        return None;
-    }
-    let gain = (2. / energy).sqrt().min(10_f64.powf(6. / 20.)) as f32;
-    // Earliest arrival over the entire stereo matrix at −50 dB relative
-    // to peak. Preserve the L/R difference and intentional room predelay.
-    let threshold = envelope.iter().copied().fold(0f32, f32::max) * 10f32.powf(-2.5);
-    Some((gain, envelope.iter().position(|x| *x > threshold)?))
 }
 
 /// Align the two stereo paths to the direct/HOA centre before mixing.
@@ -99,6 +161,13 @@ pub(crate) struct Alignment {
     pending: usize,
 }
 impl Alignment {
+    pub fn empty() -> Self {
+        Self {
+            line: Vec::new(),
+            cursor: 0,
+            pending: 0,
+        }
+    }
     pub fn new(onset: usize) -> Self {
         Self {
             line: vec![[0.; 2]; REFERENCE_DELAY.saturating_sub(onset)],
@@ -235,6 +304,20 @@ impl Mixer {
         for (r, g) in self.lfe.iter_mut().zip(bass(c)) {
             r.set(g);
         }
+    }
+    pub fn set_measured_calibration(
+        &mut self,
+        measured_gain: f32,
+        measured_onset: usize,
+        c: &BinauralConfig,
+    ) {
+        self.measured_gain = measured_gain;
+        self.measured_onset = measured_onset;
+        self.trim[2].set(gains(c, measured_gain, self.spatial)[2]);
+    }
+    pub fn set_spatial_gain(&mut self, spatial: [f32; 2], c: &BinauralConfig) {
+        self.spatial = spatial;
+        self.trim[1].set(gains(c, self.measured_gain, spatial)[1]);
     }
     pub fn active(&self) -> [bool; 3] {
         std::array::from_fn(|i| self.current[i] > 0. || self.mode as usize == i)

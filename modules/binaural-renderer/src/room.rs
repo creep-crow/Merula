@@ -6,6 +6,32 @@ pub trait MeasuredRoom: Send {
     fn reset(&mut self);
     fn tail_frames(&self) -> usize;
     fn process(&mut self, stereo: &mut [[f32; 2]]);
+
+    /// Number of directional input channels supported by this room (default: 2 for stereo).
+    fn channels(&self) -> usize {
+        2
+    }
+
+    /// True when the room accepts multichannel directional inputs and `HeadPose` directly.
+    fn supports_multichannel(&self) -> bool {
+        false
+    }
+
+    /// Multichannel processing with head pose. Default implementation downmixes the first two
+    /// channels to stereo and delegates to `process`.
+    fn process_multichannel(
+        &mut self,
+        inputs: &[&[f32]],
+        _pose: &crate::HeadPose,
+        out: &mut [[f32; 2]],
+    ) {
+        let frames = out.len();
+        for (i, dst) in out.iter_mut().enumerate().take(frames) {
+            dst[0] = inputs.first().and_then(|c| c.get(i)).copied().unwrap_or(0.);
+            dst[1] = inputs.get(1).and_then(|c| c.get(i)).copied().unwrap_or(0.);
+        }
+        self.process(out);
+    }
 }
 
 const HISTORY: usize = 65536;

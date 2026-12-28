@@ -1055,7 +1055,7 @@ fn stripLiveDsp(cfg: Playback) Playback {
     }
     if (copy.binauralEnabled()) {
         const settings = copy.binaural orelse @import("binaural.zig").Settings{};
-        copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking, .decoder = settings.decoder };
+        copy.binaural = .{ .headTracking = settings.headTracking, .decoder = settings.decoder };
     }
     if (copy.outputProcessing) |op| {
         copy.outputProcessing = if (op.loudness != null) .{ .loudness = op.loudness } else null;
