@@ -2,7 +2,8 @@
 
 Count simultaneous frames from the Rust thread trampoline through both
 binaural Backend dispatches and their first-party callees. Include the BRIR
-trait callbacks. The scope ends at external runtime, OS and FFT calls.
+trait callbacks and the realfft wrappers for HOA and A/B handoff. The scope
+ends at external runtime, OS and RustFFT calls.
 This is a static bound on the selected compiled frames. It excludes ingress
 polling, thread startup above the trampoline and the separate writer thread.
 """
@@ -11,8 +12,10 @@ import argparse
 import hashlib
 import os
 import re
+import struct
 import subprocess
 import sys
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,15 +34,69 @@ DECODE_HELPERS = {
 }
 ENGINE = "<nsp_binaural::BinauralEngine>::"
 MATRIX = "<nsp_croksor::packet::binaural::Matrix as nsp_binaural::room::MeasuredRoom>::"
-CONVOLVE = "<nsp_croksor::convolution::StereoMatrixConvolver>::advance_fft_block"
-CONVOLVE_FFT_OWNERS = {
-    CONVOLVE,
+CONVOLVER = "<nsp_croksor::convolution::StereoMatrixConvolver>::"
+CONVOLVE = CONVOLVER + "advance_fft_block"
+CONVOLVE_FFT_HELPERS = {
     "<nsp_croksor::convolution::RealFft512>::forward",
     "<nsp_croksor::convolution::RealFft512>::inverse_second_half",
 }
+CONVOLVE_FFT_OWNERS = {CONVOLVE, *CONVOLVE_FFT_HELPERS}
 MIX = "<nsp_binaural::mixer::Mixer>::mix"
 COMMIT = "<nsp_binaural::routing::Routes>::commit"
 VOICE = "<nsp_binaural::direct_path::Voice>::render"
+HOA = "<nsp_binaural::hoa_bus::HoaBus>::"
+HOA_ADD = HOA + "add::<nsp_binaural::hoa_bus::Cues>"
+BILATERAL_MIX = "<nsp_binaural::hoa_bus::Motion<25>>::mix_bilateral"
+SHARED = "<nsp_binaural::shared_correction::MagCorrection>::"
+CORRECTION = "<nsp_binaural::correction::Correction>::interpolate"
+ROUTER = "<nsp_binaural::routing::Routes>::render"
+RETIRE = "<nsp_binaural::routing::Foreground>::retire"
+GLIDE = "<nsp_binaural::glide::Glide>::"
+EAR = "<nsp_binaural::glide::Ear>::"
+DESIGN = "<nsp_binaural::glide::design::Design>::"
+GUARD = "<nsp_binaural::glide::guard::Guard>::"
+PRESSURE = "<nsp_binaural::glide::guard::Wave>::pressure"
+TERMINAL = "nsp_binaural::glide::terminal::match_slope"
+SETTLE = "nsp_binaural::glide::settle::"
+GUARD_APPLY = "<nsp_binaural::glide::design::GuardBand>::apply"
+BASIS = "<nsp_binaural::glide::design::Basis>::"
+BASIS_OPS = {BASIS + op for op in ("analyze", "accumulate", "polish")}
+BOUNDARY = "<nsp_binaural::glide::design::Boundary>::"
+WINDING = "nsp_binaural::glide::winding::"
+WEIGHTS = "<nsp_binaural::mesh::Mesh>::weights"
+RESIDUAL = "<nsp_binaural::sofa::Profile>::residual"
+DVF = "<nsp_binaural::dvf::Dvf>::process"
+ROTATION = "<nsp_binaural::rotation::Rotation>::process"
+ROTATION_OPS = {"nsp_binaural::rotation::prepare", "nsp_binaural::rotation::multiply"}
+# The 1..50 ACN layout dispatch may be inlined into its sole caller.
+# The four-way HOA source batch always has a different bound.
+SWITCH_LIMITS = {
+    ROTATION: 50,
+    HOA + "finish_add": 50,
+    HOA + "flush": 4,
+    BILATERAL_MIX: 4,
+}
+KERNEL = "<nsp_binaural::sofa::Profile>::kernel_into"
+FIR = "<nsp_binaural::hoa_fir::StereoFir>::process_add"
+BILATERAL_FIR = "nsp_binaural::hoa_fir::add_bilateral"
+SHARED_FIR = "nsp_binaural::hoa_fir::add_shared"
+FORWARD = "<realfft::RealToComplexEven<f32> as realfft::RealToComplex<f32>>::process_with_scratch"
+INVERSE = "<realfft::ComplexToRealEven<f32> as realfft::ComplexToReal<f32>>::process_with_scratch"
+# Static call sites, not loop trip counts. The two handoff helpers are
+# shared by both ears. Keep the HOA and handoff slice contracts separate.
+REALFFT_LAYOUTS = {
+    FIR: ((64, 33), (33, 64), (33, 64)),
+    DESIGN + "forward": ((768, 385),),
+    DESIGN + "inverse": ((385, 768),),
+}
+REGISTER = r"%r(?:[89]|1[0-5]|ax|bx|cx|dx|si|di|bp)"
+ROOM_SLOTS = {
+    ENGINE + "reset": ("0x18",),
+    ENGINE + "retire_inactive": ("0x18",),
+    ENGINE + "update": ("0x18",),
+    ENGINE + "tail_frames": ("0x20",),
+    ENGINE + "process_block": ("0x18", "0x28"),
+}
 
 
 def require(ok, message):
@@ -106,8 +163,61 @@ class Function:
     lines: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Branch:
+    op: str
+    operand: str
+    preceding: tuple[tuple[str, str, int], ...] = ()
+
+    @property
+    def target(self):
+        if self.operand.startswith("0x"):
+            return int(self.operand.split()[0], 16)
+        return None
+
+
+VECTOR = "<nsp_vector::Dispatch>::avx2::<"
+DIRECT_KERNEL = "nsp_binaural::direct_path::convolve_moving"
+
+
+def check_vector_paths(graph, names):
+    # The tiny target-feature adapter is first-party Rust. Each call is
+    # specialized statically. A symbol outside the reachable graph does
+    # not prove that its stack frame was counted on the audio thread.
+    paths = {
+        DIRECT_KERNEL: {DIRECT_KERNEL},
+        GLIDE + "add": {GLIDE + "add", GLIDE + "render"},
+        BILATERAL_MIX: {BILATERAL_MIX},
+    }
+    for width in (15, 25, 32):
+        owner = f"<nsp_binaural::hoa_bus::Motion<{width}>>::mix"
+        callers = {owner, HOA + "flush"}
+        if width == 32:
+            callers.add("<nsp_binaural::hoa_bus::SharedOrder>::flush")
+        paths[owner] = callers
+    found = set()
+    for caller, edges in graph.items():
+        for target in edges:
+            name = names[target]
+            if not name.lstrip("<").startswith("nsp_vector::"):
+                continue
+            require(name.startswith(VECTOR), f"unexpected vector call {name}")
+            match = re.fullmatch(r"(.+)::\{closure#\d+\}>", name[len(VECTOR) :])
+            require(match is not None, f"unknown vector kernel {name}")
+            owner = match[1]
+            require(
+                names[caller] in paths.get(owner, ()),
+                f"unexpected vector caller {names[caller]} for {owner}",
+            )
+            found.add(owner)
+    missing = paths.keys() - found
+    require(not missing, f"missing call to vector kernels {sorted(missing)}")
+
+
 def first_party(name):
-    return name.lstrip("<").startswith(("nsp_binaural::", "nsp_croksor::")) or (
+    return name.lstrip("<").startswith(
+        ("nsp_binaural::", "nsp_croksor::", "nsp_vector::")
+    ) or (
         "nsp_binaural::" in name
         and ("::try_map::" in name or name.startswith("<hashbrown::"))
     )
@@ -124,7 +234,9 @@ def disassembly(lines):
             require(address not in symbols, f"ambiguous symbol at {address:#x}")
             symbols[address] = Function(name)
             current = (
-                symbols[address] if first_party(name) or PIPELINE in name else None
+                symbols[address]
+                if first_party(name) or PIPELINE in name or name in (FORWARD, INVERSE)
+                else None
             )
         elif current is not None and line.strip() and not line.lstrip().startswith("#"):
             current.lines.append(line.rstrip())
@@ -138,7 +250,7 @@ def inspect_frame(address, function, record):
     cursor = address
     allocated = 0
     branches = []
-    prior = []
+    prior = deque(maxlen=16)
     returned = False
     for line in function.lines:
         if cursor == end:
@@ -172,9 +284,11 @@ def inspect_frame(address, function, record):
             require(
                 record or not op.startswith("call"), f"call without unwind data at {pc}"
             )
-            branches.append((op, arg))
+            branches.append(
+                Branch(op, arg, tuple(prior) if arg.startswith("*") else ())
+            )
         returned |= op.startswith("ret")
-        prior = [*prior[-1:], (op, arg)]
+        prior.append((op, arg, cursor))
     require(
         cursor > address and (cursor == end if record else returned),
         "incomplete function disassembly",
@@ -185,12 +299,12 @@ def inspect_frame(address, function, record):
     # Win64 shadow space is already in the caller's allocation. Include the
     # return address once per live frame, even on a verified frameless leaf.
     return size + 8, [
-        arg
-        for op, arg in branches
+        branch
+        for branch in branches
         if not (
-            op.startswith("j")
-            and arg.startswith("0x")
-            and address <= int(arg.split()[0], 16) < cursor
+            branch.op.startswith("j")
+            and branch.target is not None
+            and address <= branch.target < cursor
         )
     ]
 
@@ -211,7 +325,196 @@ def longest_path(graph, frames, root):
     return visit(root)
 
 
-def check(symbols, records):
+def read_rdata(image):
+    """Return the linked address and bytes of the read-only PE section."""
+    try:
+        nt = struct.unpack_from("<I", image, 0x3C)[0]
+        magic, machine, sections = struct.unpack_from("<4sHH", image, nt)
+        optional = nt + 24
+        require(
+            image[:2] == b"MZ"
+            and magic == b"PE\0\0"
+            and machine == 0x8664
+            and struct.unpack_from("<H", image, optional)[0] == 0x20B,
+            "expected PE32+ x64 image",
+        )
+        base = struct.unpack_from("<Q", image, optional + 24)[0]
+        first = optional + struct.unpack_from("<H", image, nt + 20)[0]
+        for i in range(sections):
+            name, rva, size, start, flags = struct.unpack_from(
+                "<8s4xIII12xI", image, first + 40 * i
+            )
+            if name.rstrip(b"\0") == b".rdata":
+                require(
+                    flags & 0xC0000000 == 0x40000000 and start + size <= len(image),
+                    "invalid read-only section",
+                )
+                return base + rva, memoryview(image)[start : start + size]
+    except struct.error as exc:
+        raise ValueError("truncated PE image") from exc
+    raise ValueError("missing .rdata section")
+
+
+def verify_switch(branch, function, record, rdata):
+    """Prove that LLVM's bounded jump table stays within this measured frame."""
+    error = f"unverified switch in {function.name}"
+    require(rdata and record and len(branch.preceding) >= 5, error)
+    require(branch.op == "jmpq" and branch.operand.startswith("*"), error)
+    target = branch.operand[1:]
+    require(re.fullmatch(REGISTER, target), error)
+    end, prologue, size = unwind_frame(record)
+    prefix = list(branch.preceding)
+    # A scheduled spill may follow the table-address addition. Only allow
+    # a plain register store *inside* the already measured stack frame. It
+    # cannot write the target register or the read-only table.
+    op, arg, _ = prefix[-1]
+    spill = re.fullmatch(rf"{REGISTER}, (0x[\da-f]+)\(%rsp\)", arg)
+    if op == "movq" and spill:
+        require(int(spill[1], 16) + 8 <= size, error)
+        prefix.pop()
+    *prefix, lea, load, add = prefix
+    location = re.fullmatch(rf"(-?0x[\da-f]+)\(%rip\), ({REGISTER})", lea[1])
+    require(lea[0] == "leaq" and location, error)
+    base = location[2]
+    lookup = re.fullmatch(rf"\({base},({REGISTER}),4\), {target}", load[1])
+    require(load[0] == "movslq" and lookup and base != target, error)
+    require(add[:2] == ("addq", f"{base}, {target}"), error)
+    idx = lookup[1]
+    require(base != idx, error)
+    name = logical_name(function.name)
+    count = SWITCH_LIMITS.get(name)
+    require(count, error)
+    while prefix and prefix[-1][0] in ("movq", "imulq", "leaq"):
+        require(idx not in prefix.pop()[1], error)
+    require(
+        len(prefix) >= 2
+        and prefix[-1][0] == "ja"
+        and prefix[-2][:2] == ("cmpq", f"${count - 1:#x}, {idx}"),
+        error,
+    )
+    table = lea[2] + int(location[1], 16)
+    section, data = rdata
+    offset = table - section
+    require(0 <= offset and offset + count * 4 <= len(data), error)
+    targets = struct.unpack_from(f"<{count}i", data, offset)
+    if name == BILATERAL_MIX:
+        # The one-through-four source batch is indexed by count - 1.
+        # Each specialization has a separate body within this frame.
+        require(
+            len(prefix) >= 3
+            and prefix[-3][:2] == ("decq", idx)
+            and len(set(targets)) == 4,
+            error,
+        )
+    instructions = {int(line.partition(":")[0], 16) for line in function.lines}
+    first_body_pc = min(instructions) + prologue
+    # An out-of-range index must bypass the dispatch entirely. A local
+    # target alone could still land on the table load or on the jump.
+    guard = re.fullmatch(r"(0x[\da-f]+)(?: .*)?", prefix[-1][1])
+    require(guard, error)
+    for pc in (int(guard[1], 16), *(table + relative for relative in targets)):
+        require(
+            first_body_pc <= pc < end and pc in instructions,
+            f"{error}, nonlocal target {pc:#x}",
+        )
+        require(not prefix[-2][2] <= pc <= branch.preceding[-1][2], error)
+
+
+def realfft_target(branch, caller):
+    """Identify the pinned realfft 3.5.1 x64 process_with_scratch ABI."""
+    # Both traits use the second method slot. The hidden Result pointer on
+    # Win64 makes r9 and [rsp+40] the two slice lengths. Verify the actual
+    # stores in this basic block, including the full width of the stack slot.
+    require(
+        branch.op == "callq" and re.fullmatch(rf"\*0x20\({REGISTER}\)", branch.operand),
+        f"unresolved indirect branch {branch.operand} in {caller}",
+    )
+    sizes = {}
+    for op, args, _ in reversed(branch.preceding):
+        if len(sizes) == 2 or op.startswith(("call", "j", "ret")):
+            break
+        src, _, dest = args.rpartition(", ")
+        if dest in ("%r9", "%r9d", "%r9w", "%r9b") and "input" not in sizes:
+            key = "input"
+            valid = op == "movl" and dest == "%r9d"
+        elif "output" not in sizes and (
+            slot := re.fullmatch(r"(0x[\da-f]+)\(%rsp\)", dest)
+        ):
+            # A later vector or unaligned store can clobber the length
+            # without starting at its address. Account for the whole write.
+            offset = int(slot[1], 16)
+            width = next(
+                (
+                    n
+                    for reg, n in (("%xmm", 16), ("%ymm", 32), ("%zmm", 64))
+                    if reg in src
+                ),
+                8,
+            )
+            if offset >= 0x30 or offset + width <= 0x28:
+                continue
+            key = "output"
+            valid = op == "movq" and dest == "0x28(%rsp)"
+        else:
+            continue
+        require(
+            valid and re.fullmatch(r"\$0x[\da-f]+", src),
+            f"nonconstant or clobbered realfft length in {caller}",
+        )
+        sizes[key] = int(src[1:], 16)
+    pair = sizes.get("input"), sizes.get("output")
+    require(
+        pair in REALFFT_LAYOUTS.get(caller, ()),
+        f"unverified realfft slice lengths {pair} in {caller}",
+    )
+    return FORWARD if pair[0] > pair[1] else INVERSE
+
+
+def verify_brir_fft(branch, caller=CONVOLVE):
+    """Match a 256-point complex FFT in the 512-point real convolver."""
+    error = f"unresolved indirect branch {branch.operand} in {caller}"
+    # RustFFT process_with_scratch is slot 0x38. LLVM may load the method
+    # pointer first. A bare register call alone is not evidence of that slot.
+    direct = re.fullmatch(rf"\*0x38\({REGISTER}\)", branch.operand)
+    loaded = re.fullmatch(rf"\*({REGISTER})", branch.operand)
+    require(branch.op == "callq" and (direct or loaded), error)
+    target = loaded[1] if loaded else None
+    if target:
+        # A write to a subregister also invalidates a prior method pointer.
+        if target[2:].isdigit():
+            aliases = {target, target + "d", target + "w", target + "b"}
+        else:
+            word = target[2:]
+            aliases = {target, "%e" + word, "%" + word}
+            if word.endswith("x"):
+                aliases.update(("%" + word[0] + "l", "%" + word[0] + "h"))
+            else:
+                aliases.add("%" + word + "l")
+    length = False
+    for op, args, _ in reversed(branch.preceding):
+        if (not target and length) or op.startswith(("call", "j", "ret")):
+            break
+        src, _, dest = args.rpartition(", ")
+        if not length and dest in ("%r8", "%r8d", "%r8w", "%r8b"):
+            require(op == "movl" and args == "$0x100, %r8d", error)
+            length = True
+        if target and dest in aliases:
+            require(
+                op == "movq"
+                and dest == target
+                and re.fullmatch(rf"0x38\({REGISTER}\)", src),
+                error,
+            )
+            target = None
+    require(length and not target, error)
+
+
+def logical_name(name):
+    """Strip only the numeric codegen-unit suffix, never merge addresses."""
+    return re.sub(r" \(\.llvm\.\d+\)$", "", name)
+
+
+def check(symbols, records, rdata=None):
     def unique(label, predicate):
         hits = [addr for addr, fn in symbols.items() if predicate(fn.name)]
         require(len(hits) == 1, f"expected one {label} symbol, found {len(hits)}")
@@ -250,13 +553,16 @@ def check(symbols, records):
     graph[prefix[-1]] = set(dispatch.values())
     graph.update({d: {stage} for d in dispatch.values() if d != stage})
     frames = {}
-    fft = 0
+    fft = Counter()
+    realfft = Counter()
+    switches = Counter()
     pending = [*graph, stage]
     while pending:
         addr = pending.pop()
         if addr in frames:
             continue
         fn = symbols[addr]
+        caller = logical_name(fn.name)
         try:
             frames[addr], branches = inspect_frame(addr, fn, records.get(addr))
         except ValueError as exc:
@@ -265,7 +571,7 @@ def check(symbols, records):
             frames[addr] < LIMIT,
             f"{fn.name} frame is {frames[addr]} bytes (limit < {LIMIT})",
         )
-        direct = {int(b.split()[0], 16) for b in branches if b.startswith("0x")}
+        direct = {b.target for b in branches if b.target is not None}
         if addr in graph:
             # Restrict multi-backend dispatch to the actual binaural branch.
             require(graph[addr] <= direct, f"missing required call from {fn.name}")
@@ -275,23 +581,47 @@ def check(symbols, records):
             require(target in symbols, f"unresolved branch {target:#x} in {fn.name}")
             name = symbols[target].name
             require("sort_unstable" not in name, f"unbounded sort in {fn.name}")
-            if first_party(name):
+            if caller == GUARD + "start":
+                require(
+                    "grow_one" not in name and "grow_amortized" not in name,
+                    f"unexpected dynamic band storage in {fn.name}",
+                )
+            if first_party(name) or name in (FORWARD, INVERSE):
                 children.add(target)
-        for operand in branches:
-            if operand.startswith("0x"):
+        for branch in branches:
+            if branch.target is not None:
                 continue
-            # The only production MeasuredRoom is Croksor's four-way Matrix.
-            slot = re.fullmatch(r"\*(0x18|0x20|0x28)\(%\w+\)", operand)
-            # RealFft512 dispatches dyn rustfft::Fft<f32>::process_with_scratch
-            # (vtable offset 0x38) directly or via a loaded register.
-            fft_call = re.fullmatch(r"\*(?:0x38\(%\w+\)|%\w+)", operand)
-            if fn.name.startswith(ENGINE) and slot:
+            operand = branch.operand
+            slot = re.fullmatch(rf"\*(0x18|0x20|0x28)\({REGISTER}\)", operand)
+            if caller in SWITCH_LIMITS and branch.op == "jmpq":
+                verify_switch(branch, fn, records.get(addr), rdata)
+                switches[addr] += 1
+            elif (
+                slot and branch.op == "callq" and slot[1] in ROOM_SLOTS.get(fn.name, ())
+            ):
+                # The only production MeasuredRoom is Croksor's four-way Matrix.
                 method = {"0x18": "reset", "0x20": "tail_frames", "0x28": "process"}[
                     slot[1]
                 ]
                 children.add(named(MATRIX + method))
-            elif fn.name in CONVOLVE_FFT_OWNERS and fft_call:
-                fft += 1
+            elif caller in REALFFT_LAYOUTS:
+                wrapper = realfft_target(branch, caller)
+                realfft[addr, wrapper] += 1
+                # Different codegen units may retain distinct copies. Check
+                # every matching implementation, including the larger one.
+                matches = {i for i, f in symbols.items() if f.name == wrapper}
+                require(matches, f"missing realfft wrapper {wrapper}")
+                children.update(matches)
+            elif caller in CONVOLVE_FFT_OWNERS:
+                verify_brir_fft(branch, caller)
+                fft[addr] += 1
+            elif (
+                branch.op == "callq"
+                and fn.name in (FORWARD, INVERSE)
+                and re.fullmatch(rf"\*0x40\({REGISTER}\)", operand)
+            ):
+                # One RustFFT process_outofplace_with_scratch per realfft wrapper.
+                fft[addr] += 1
             else:
                 raise ValueError(f"unresolved indirect branch {operand} in {fn.name}")
         graph[addr] = children
@@ -318,30 +648,197 @@ def check(symbols, records):
             and (render in graph[i] or any(render in graph[n] for n in graph[i])),
             "missing SceneIngest -> process_block edge",
         )
-    for key in (
-        ENGINE + "update",
-        ENGINE + "route",
-        MIX,
-        COMMIT,
-        VOICE,
-        MATRIX + "process",
-        CONVOLVE,
-    ):
-        require(
-            any(symbols[i].name == key for i in frames), f"missing hot path to {key}"
-        )
+    # A symbol used only in setup, cleanup or by a sibling renderer proves
+    # nothing about the active signal path. Require compiled call edges.
+    # LLVM gives cross-unit helpers a numeric suffix. Compare their logical
+    # names here only, keeping each address and its own frame in the graph.
+    names = {i: logical_name(symbols[i].name) for i in frames}
+    # LLVM may fold one wrapper into its parent. An outlined wrapper must
+    # carry the same required edge in each reachable copy of its own frame.
+    wrappers = {
+        EAR + "start": (WINDING + "extra_turns", WINDING + "resolve"),
+        GUARD + "lift": (DESIGN + "reject_low", DESIGN + "reject"),
+        TERMINAL: (DESIGN + "reject_low", DESIGN + "reject"),
+        SETTLE + "settle": (DESIGN + "reject_low", DESIGN + "reject"),
+        MATRIX + "process": (CONVOLVER + "process_stereo", CONVOLVE),
+    }
+    for wrapper, child in wrappers.values():
+        for i, name in names.items():
+            if name == wrapper:
+                require(
+                    child in {names[j] for j in graph[i]},
+                    f"missing call from {name} to {child}",
+                )
+    for parent, expected in {
+        ENGINE + "process_block": {
+            ENGINE + "route",
+            MIX,
+            COMMIT,
+            MATRIX + "process",
+            HOA + "begin",
+            HOA + "add_native",
+            HOA + "finish_add",
+        },
+        ENGINE + "route": {ROUTER},
+        COMMIT: {RETIRE},
+        ROUTER: {VOICE, DVF, KERNEL, HOA_ADD, RETIRE, GLIDE + "render"},
+        KERNEL: {WEIGHTS, RESIDUAL},
+        GLIDE + "render": {GLIDE + "rebuild", EAR + "knot", GLIDE + "fft_run"},
+        GLIDE + "fft_run": {DESIGN + "forward", DESIGN + "inverse"},
+        GLIDE + "rebuild": {
+            WEIGHTS,
+            RESIDUAL,
+            CORRECTION,
+            SHARED + "interpolate",
+            DVF,
+            EAR + "start",
+        },
+        EAR + "start": {DESIGN + "forward", GUARD + "start", WINDING + "resolve"},
+        GUARD + "start": {PRESSURE},
+        EAR + "knot": {EAR + "shape", TERMINAL, SETTLE + "settle"},
+        EAR + "shape": {EAR + "prototype", GUARD + "lift"},
+        SETTLE + "settle": {EAR + "shape", SETTLE + "fit", DESIGN + "reject"},
+        EAR + "prototype": {DESIGN + "inverse", DESIGN + "project"},
+        TERMINAL: {DESIGN + "reject"},
+        GUARD + "lift": {
+            PRESSURE,
+            DESIGN + "reject",
+            DESIGN + "limit_guard",
+            GUARD + "refine",
+            GUARD + "settle_endpoint",
+        },
+        GUARD + "refine": {PRESSURE},
+        GUARD + "settle_endpoint": {PRESSURE},
+        DESIGN + "limit_guard": {GUARD_APPLY, BASIS + "polish"},
+        GUARD_APPLY: {BASIS + "analyze", BASIS + "accumulate"},
+        DESIGN + "reject": BASIS_OPS,
+        DESIGN + "project": {*BASIS_OPS, BASIS + "apply_diagonal", BOUNDARY + "solve"},
+        BASIS + "apply_diagonal": BASIS_OPS,
+        BOUNDARY + "solve": {BOUNDARY + "dot"},
+        RETIRE: {GLIDE + "drain"},
+        HOA_ADD: {CORRECTION, SHARED + "interpolate_pair", HOA + "flush"},
+        SHARED + "interpolate_pair": {
+            SHARED + "correct_shadow",
+            SHARED + "mix_phase::<2>",
+        },
+        SHARED + "interpolate": {SHARED + "correct_shadow", SHARED + "mix_phase::<1>"},
+        HOA + "flush": {BILATERAL_MIX},
+        HOA + "finish_add": {HOA + "flush", FIR},
+        FIR: {BILATERAL_FIR, SHARED_FIR},
+        MATRIX + "process": {CONVOLVE},
+    }.items():
+        callers = [i for i in frames if names[i] == parent]
+        require(callers, f"missing hot path to {parent}")
+        for caller in callers:
+            edges = {names[i] for i in graph[caller]}
+            missing = expected - edges
+            if parent in wrappers:
+                wrapper, child = wrappers[parent]
+                if wrapper in edges:
+                    missing.discard(child)
+            if parent == HOA + "finish_add" and ROTATION not in edges:
+                # Inlining must retain the actual SH preparation and multiply
+                # calls and the checked local layout switch in this frame.
+                missing.update(ROTATION_OPS - edges)
+                if switches[caller] != 1:
+                    missing.add(ROTATION)
+            require(not missing, f"missing call from {parent} to {sorted(missing)}")
+    for addr, name in names.items():
+        if name == BILATERAL_MIX:
+            require(switches[addr] == 1, "missing four-way bilateral mix switch")
+        if name == ROTATION:
+            require(
+                ROTATION_OPS <= {names[i] for i in graph[addr]},
+                "missing SH rotation operations",
+            )
     require(
-        fft in (2, 4),
-        f"expected two or four external RustFFT calls, found {fft}",
+        any(symbols[i].name == ENGINE + "update" for i in frames),
+        "missing hot path to BinauralEngine::update",
     )
+    # The MIMO block transforms both inputs and both ears. Count static
+    # calls, not loop trips. LLVM can inline the work, or keep one site
+    # in each of the two real-transform helpers shared by L and R.
+    brir = {i: n for i, n in fft.items() if names[i] in CONVOLVE_FFT_OWNERS}
+    brir_count = sum(brir.values())
+    require(
+        brir_count in (2, 4),
+        f"expected two or four external RustFFT calls in BRIR, found {brir_count}",
+    )
+    for addr, name in names.items():
+        if name != CONVOLVE:
+            continue
+        helpers = {i for i in graph[addr] if names[i] in CONVOLVE_FFT_HELPERS}
+        if helpers:
+            require(
+                {names[i] for i in helpers} == CONVOLVE_FFT_HELPERS
+                and set(brir) == helpers
+                and all(brir[i] == 1 for i in helpers),
+                "unverified BRIR forward and inverse FFT helpers",
+            )
+        else:
+            require(set(brir) == {addr}, "unverified inlined BRIR FFT calls")
+    expected = Counter(
+        (i, FORWARD if n > m else INVERSE)
+        for i, name in names.items()
+        for n, m in REALFFT_LAYOUTS.get(name, ())
+    )
+    require(
+        realfft == expected,
+        f"unexpected realfft call sites {realfft}, expected {expected}",
+    )
+    require(
+        fft == {**brir, **{i: 1 for i in frames if names[i] in (FORWARD, INVERSE)}},
+        f"unexpected external RustFFT call sites {fft}",
+    )
+    check_vector_paths(graph, names)
     total, path = longest_path(graph, frames, shim)
     print(
         f"Measured {len(frames)} compiled functions. Frames include return addresses."
     )
     for i in sorted(frames):
-        print(f"  {frames[i]:5} B  {symbols[i].name}")
+        print(f"  {frames[i]:5} B  {i:#x}  {symbols[i].name}")
+    print(
+        "Verified HOA realfft (1 forward, 2 inverse), handoff realfft "
+        "(1 forward, 1 inverse), both Glide::fft_run paths and "
+        f"{brir_count} BRIR RustFFT call sites."
+    )
     render_total, _ = longest_path(graph, frames, render)
     print(f"process_block with callees {render_total} B")
+    for name in (
+        ENGINE + "route",
+        VOICE,
+        GLIDE + "render",
+        GLIDE + "rebuild",
+        GLIDE + "fft_run",
+        EAR + "knot",
+        EAR + "shape",
+        EAR + "prototype",
+        TERMINAL,
+        SETTLE + "settle",
+        SETTLE + "fit",
+        GUARD + "start",
+        GUARD + "lift",
+        GUARD + "refine",
+        GUARD + "settle_endpoint",
+        DESIGN + "limit_guard",
+        GUARD_APPLY,
+        DESIGN + "project",
+        DESIGN + "reject",
+        RETIRE,
+        HOA_ADD,
+        BILATERAL_MIX,
+        SHARED + "interpolate_pair",
+        SHARED + "mix_phase::<1>",
+        SHARED + "mix_phase::<2>",
+        HOA + "finish_add",
+        FIR,
+        SHARED_FIR,
+        BILATERAL_FIR,
+    ):
+        high = max(
+            longest_path(graph, frames, i)[0] for i in frames if names[i] == name
+        )
+        print(f"{name} with callees {high} B")
     for op, d in dispatch.items():
         subtotal, _ = longest_path(graph, frames, d)
         label = op + (" (inlined into worker)" if d == stage else "")
@@ -353,7 +850,7 @@ def check(symbols, records):
     )
     print(
         f"Combined {total} B, required < {LIMIT} B. Excludes ingress polling, "
-        "writer, external runtime, OS and FFT frames."
+        "writer, external runtime, OS and RustFFT frames. Includes HOA and handoff realfft wrappers."
     )
     require(total < LIMIT, "combined render-worker stack exceeds the budget")
     return total
@@ -413,7 +910,9 @@ def main():
         ).strip()
     )
     dll = args.dll or build(llvm)
-    print(f"Analysing {dll} SHA-256 {hashlib.sha256(dll.read_bytes()).hexdigest()}")
+    image = dll.read_bytes()
+    digest = hashlib.sha256(image).hexdigest()
+    print(f"Analysing {dll} SHA-256 {digest}")
     records = unwind_records(
         subprocess.check_output(
             [llvm / "llvm-readobj.exe", "--unwind", dll], text=True, encoding="utf-8"
@@ -427,7 +926,12 @@ def main():
     ) as proc:
         symbols = disassembly(proc.stdout)
         require(proc.wait() == 0, "llvm-objdump failed")
-    check(symbols, records)
+    with dll.open("rb") as f:
+        require(
+            hashlib.file_digest(f, "sha256").hexdigest() == digest,
+            "DLL changed while LLVM was collecting stack evidence",
+        )
+    check(symbols, records, read_rdata(image))
 
 
 if __name__ == "__main__":

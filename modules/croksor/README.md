@@ -12,7 +12,25 @@ Croksor, which means Crossover, is responsible for NSp’s real-time audio proce
 | `src/observability/` | Telemetry tap and recording bypass |
 | `src/packet.rs` | Real-time processing of assemblies, workers and existing C ABIs |
 
-Build individually using [Build.ps1](Build.ps1). The fixed version and patches of ROAR 1.1 are verified by the build entry, and Inferno uses the built-in source code of the warehouse. `bridgeDll` in the product configuration should point to `nsp_croksor.dll` in this build.
+After [preparing dependencies](../../docs/build.md), run
+`./modules/croksor/Build.ps1 -Features aoip-output -Test` from the repository
+root to build and test the product feature set. Inferno uses the source in
+`modules/inferno-windows`. Set `bridgeDll` to the resulting `nsp_croksor.dll`.
+
+## ROAR speaker rendering
+
+Croksor uses ROAR 1.2.1 for object-based loudspeaker rendering (OLR). The
+host prepares the speaker geometry once per renderer. In the compact path
+it also registers individual mono elements and the 7.1.4 bed before rendering.
+Sparse blocks leave omitted elements in place. Reusing a slot for a new
+source generation resets that element's gain and interpolation history.
+Grouped rendering requires stable slots and generations.
+
+[RoarSource.ps1](RoarSource.ps1) defines the upstream commit and [seven
+ordered patches](patches/README.md). [Build.ps1](Build.ps1) checks the
+product tree at `work/roar-product-1.2.1` before the offline Cargo build.
+The [headphone path](../binaural-renderer/README.md) uses Merula's own
+renderer independently of ROAR OBR.
 
 ## C ABI contract (v0.2.0 / ABI v2)
 
@@ -32,17 +50,28 @@ The DLL exposes 47 core symbols. Product builds enable `aoip-output` for a total
 
 ### Binaural controls
 
-`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bit 0 indicates extended static bed and PCM support. Bit 1 indicates coordinated output reloads. Treat a missing symbol as zero and ignore unknown bits.
+`nsp_pipeline_binaural_capabilities()` returns a 32-bit mask. Bit 0 indicates extended static bed and PCM support. Bit 1 indicates coordinated output reloads. Bit 2 indicates the P1 renderer and version 2 headphone configuration. Check bit 2 before requesting P1 and both bits 1 and 2 before preparing a coordinated P1 reload. Treat a missing symbol as zero and ignore unknown bits.
 
-`nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. The optional SOFA and BRIR paths are read during creation. The headphone pipeline supports native device output and rejects both AoIP bindings.
+`nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. Creation prepares the selected decoder and profiles on the control thread. The first call can take longer while preparing the default measured SADIE II H7 profile. A supplied local HRIR SOFA replaces H7. An invalid profile fails creation. The BRIR path accepts a four-channel 48 kHz WAV in LL, LR, RL, RR order. A pipeline closed before its first rendered block produces no renderer tail.
+
+The headphone engine receives 480 source frames per block at 48 kHz. The selected device rate belongs to the output backend. The headphone pipeline supports native device output and rejects both AoIP bindings.
+
+Creation, standalone updates and the inner headphone payload of a coordinated reload use the same layout. The first two fields are `size` and `version` as unsigned 32-bit integers. Windows x64 callers use the following exact sizes and offsets.
+
+| Headphone version | Bytes | Layout and interpretation |
+| --- | --- | --- |
+| 1 | 88 | The original layout has `sofa` at offset 72 and `brir` at 80. Selects BiMagLS and enables near-field distance variation filtering (DVF). |
+| 2 | 96 | Keeps the original fields and appends two unsigned 32-bit integers. `decoder` at offset 88 accepts 0 for MagLS-PC or 1 for BiMagLS. `near_field_dvf` at 92 accepts 0 for disabled or 1 for enabled. |
+
+Use `decoder = 1` and `near_field_dvf = 1` for the production defaults. Unknown values and mismatched headers fail validation. A decoder change requires a new pipeline. This includes sending a version 1 update to a pipeline created with MagLS-PC.
 
 On a live binaural handle, the following calls return zero on success. A failed call leaves the previous settings, pose or caller's metrics buffer unchanged. Serialize control calls with pipeline setup, finish and destruction. Supply aligned, valid buffers that remain accessible for the duration of each call.
 
 - `nsp_pipeline_set_head_pose` takes an XYZW quaternion and position in metres, both in right/front/up axes. Use monotonic Windows QPC nanoseconds for the acquisition timestamp. Future samples and stale active samples are rejected. A zero timestamp means that pose age is unavailable. Set flag bit 0 for active tracking, bit 1 for translation and bit 2 for a recenter pulse.
-- `nsp_pipeline_update_binaural_config` publishes scalar changes for the next block. Pass null for both paths. BRIR mode requires a room loaded at creation.
-- `nsp_pipeline_binaural_metrics` reads the most recent rendered block. It returns an error before the first successful block or if the snapshot is unavailable. The pose age is reported in microseconds.
+- `nsp_pipeline_update_binaural_config` publishes scalar changes for the next block. Head radius in millimetres, HOA order (3 or 4) and DVF can change during playback. Pass null for both paths to retain the prepared profiles. BRIR mode requires a room loaded at creation.
+- `nsp_pipeline_binaural_metrics` reads the most recent rendered block. It returns an error before the first successful block or if the snapshot is unavailable. The 40-byte metrics payload reports the age of the pose consumed by that block, measured at query time. Zero denotes an inactive or untimed pose. Timed poses report at least one microsecond.
 
-For a coordinated reload, the DSP argument to `nsp_pipeline_prepare_output_reload` accepts either the existing DSP `Config` v3 or a v4 `NativeOutputReloadConfig` containing `size`, `version`, a pointer to the v3 DSP config and a pointer to the binaural config, in that order. Use v4 for simultaneous binaural and DSP changes, with an optional convolution snapshot. Preparation returns `-109` for invalid or unavailable binaural settings. Older DLLs reject the v4 header. Other DSP calls continue to use v3.
+For a coordinated reload, the DSP argument to `nsp_pipeline_prepare_output_reload` accepts either the existing DSP `Config` v3 or a 24-byte v4 `NativeOutputReloadConfig` containing `size`, `version`, a pointer to the v3 DSP config and a pointer to the binaural config, in that order. Use v4 for simultaneous binaural and DSP changes, with an optional convolution snapshot. Preparation returns `-109` for invalid or unavailable binaural settings. Older DLLs reject the v4 header. Other DSP calls continue to use v3.
 
 The pipeline serializes coordinated commits and standalone configuration writes on the control thread. The renderer and output writer each pick up changes at their own block boundaries. If audio is already queued, the first source frame processed with the new settings can differ between stages.
 

@@ -1,5 +1,5 @@
 # Public CI scope
-<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
+<!-- Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md. -->
 
 The Windows workflow validates the cleaned public checkout using the current
 `modules/` ownership and `tools/Build-Product.ps1` entry point. It is independent
@@ -48,7 +48,16 @@ workflows can reuse the same Linux lint and cross-platform test gate:
 
 The Windows workflow pins its actions by commit and prepares the recorded
 LLVM-MinGW, Zig and Rust toolchains (including `rustfmt` and `clippy`), MinHook
-and patched ROAR 1.1 sources. Cargo fetch and build use lockfiles and the same
+and [ROAR 1.2.1 with seven OLR patches](../modules/croksor/patches/README.md).
+`Prepare-Windows.ps1` and the standalone Croksor build share the pin and
+ordered patch list in [RoarSource.ps1](../modules/croksor/RoarSource.ps1).
+Both Cargo build scripts use [Stage-CargoRuntime.ps1](../tools/Stage-CargoRuntime.ps1)
+to give Croksor and the native receiver independent DLL files. The scheduler
+rejects hard-linked modules even in unelevated developer runs. A runtime copy
+and its Cargo cache entry must have equal bytes and separate file identities.
+The Core suite runs `Test-PrepareWindows.ps1` against disposable local Git
+repositories, including patch reversal, failed refresh, checkout drift and
+active-lock cases. Cargo fetch and build use lockfiles and the same
 registry configuration. Before building, `tools/ci/Lint-Windows.ps1` enforces
 `cargo fmt --check`, `cargo clippy --all-targets --no-deps --locked --offline -- -D warnings`
 on the first-party Cargo manifests (running both default features and
@@ -59,8 +68,8 @@ builds and test suites enforce `-Wall -Wextra -Werror` via
 `tools/Get-NativeWarningFlags.ps1` (and `NATIVE_WARNING_FLAGS` in
 `tools/asio-output/_asio_harness.py`), compiling vendored objects separately
 without `-Werror` and passing third-party include directories via `-isystem`.
-Builds then use their prepared offline cache. Local
-equivalents for every CI check are documented in [AGENTS.md](../AGENTS.md).
+Builds then use their prepared offline cache. See [AGENTS.md](../AGENTS.md)
+for the local setup and suite commands.
 
 The Windows build and release jobs cache pip wheels keyed on
 `tools/ci/requirements-windows-schema.txt` and install `jsonschema==4.26.0` via
@@ -70,12 +79,51 @@ three `tools/ci/requirements-*.txt` lockfiles when upgrading a pinned Python
 tool, regenerate the affected file with `uv pip compile --universal --python-version 3.12 --generate-hashes`
 (see [AGENTS.md](../AGENTS.md)), update `docs/core-source-manifest.json`, and
 verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
-`python tools/ci/Verify-Candidate.py`. The Binaural suite runs offline
-renderer and profile tests. Core also reads the unstripped x64 Croksor DLL
-with LLVM to check the combined first-party render stack against 16 KiB.
-This static estimate includes the thread wrapper and render worker. It
-excludes OS, runtime and external FFT frames, ingress polling and the separate
-writer. See the [phase evidence](binaural/VALIDATION.md) for measured scope.
+`python tools/ci/Verify-Candidate.py`.
+
+### Offline renderer contracts
+
+With the Windows toolchain and patched ROAR checkout prepared, run these
+two Core checks from the repository root with Python assertions enabled.
+
+```powershell
+python modules/croksor/Test-GainReuse.py
+python modules/croksor/Test-ZeroGain.py --kernel-only
+```
+
+The first compares cached and uncached object gains across six motion
+patterns, including cache eviction and recovery after rejected metadata.
+The second compares the patched gain kernel with the original file at the
+pinned ROAR commit. It checks 172,800 cases, permits either sign of zero
+and checks guard samples around each output plane. The separate DLL
+comparison requires independent reference and candidate builds and is
+outside `--kernel-only`.
+
+The Croksor integration test [decoded_elements.rs](../modules/croksor/tests/decoded_elements.rs)
+feeds the same decoded order 0–4 Ambisonic, bed and object planes to ROAR
+and the headphone renderer. Each renderer's mix is checked against the sum
+of its isolated elements. This exercises decoded PCM input only.
+
+The Binaural suite runs offline Rust tests for the renderer, Windows
+profile loader and CPU dispatch library. It covers the built-in SADIE II
+H7 profile, repeats library tests with the portable kernels forced, and
+checks both feature sets of the dispatch library. The synthetic SOFA
+holdout compares ear assignments and reports directional errors separately
+from diffuse power. Tests needing
+additional local SOFA files and the dense measurement runs are separate
+from hosted CI. See the [phase evidence](binaural/VALIDATION.md) for their
+inputs and results. The optional [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
+records 16 cases and fails on any block at or above 2 ms. Its Windows
+`--paced --mmcss` mode runs the benchmark thread in the same scheduling
+class as the unified renderer. It records wake latency separately. Both
+modes are silent and run outside hosted CI.
+
+Core also reads the unstripped x64 Croksor DLL with LLVM to check the
+combined first-party render stack against 16 KiB. This static estimate
+includes the thread wrapper and render worker. It excludes OS, runtime and
+external FFT frames, ingress polling and the separate writer.
+
+### Windows build and test coverage
 
 The job builds the core product, MFT, PCM, browser backend and WASAPI, then
 FreeSurround 480/240. In `.github/workflows/windows-build.yml`,
@@ -84,8 +132,10 @@ release `nsp_croksor.dll` (`--release --features aoip-output`) and executes the
 offline Rust unit tests for `modules/native-receiver`, the FSA build-time tests
 including headless `popup-test.exe` (leaving hardware-dependent
 `profile-test.exe` unexecuted), and the synthetic Media Foundation binaries
-`NspMixerTest.exe`, `NspQueueTest.exe`, and `NspRecoveryTest.exe` (leaving
-hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` unexecuted).
+`NspMixerTest.exe`, `NspQueueTest.exe`, `NspRecoveryTest.exe` and
+`NspStagingSecurityTest.exe`. The staging test checks file integrity and
+reparse-point handling and exercises additional ACL checks when elevated.
+Hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` remain unexecuted.
 During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
 `windows-build.yml`), it runs the full Croksor unit and integration test suite
 once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
@@ -113,10 +163,10 @@ synthetic profile extraction, all offline frontend JavaScript tests via
 and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
 In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also
-preserves `work/roar-product-1.1` and `build/ci-test/croksor-default`, keyed on
-`tools/ci/Prepare-Windows.ps1`, `modules/croksor/patches/roar-1.1-validated.patch`,
-Cargo lockfiles, and first-party Rust sources, while `tools/ci/Prepare-Windows.ps1`
-keeps verified `work/roar-product-1.1` checkouts and their file timestamps intact
+preserves `work/roar-product-1.2.1` and `build/ci-test/croksor-default`, keyed on
+`tools/ci/Prepare-Windows.ps1`, `modules/croksor/RoarSource.ps1`,
+the seven ordered patches, SOFA inputs, Cargo lockfiles and Rust sources, while `tools/ci/Prepare-Windows.ps1`
+keeps verified `work/roar-product-1.2.1` checkouts and their file timestamps intact
 so Cargo reuses cached `aom-roar` and `nsp-croksor` artifacts on warm runs. The
 offline differential DSP probe lives at `modules/croksor/examples/dsp_fixture.rs`
 (`cargo run --example dsp_fixture`) rather than under `modules/croksor/tests/`.
@@ -181,7 +231,14 @@ Joint CPU/OpenVINO and inference models are outside this hosted job. The local
 candidate full build additionally covered `-WasapiUpmix` using a prepared SDK.
 Model availability, inference acceptance and device playback remain distinct.
 
-## Verification status
+## Verification records
+
+Use the [Merula Windows runs](https://github.com/creep-crow/Merula/actions/workflows/windows-build.yml)
+for a given commit and the [binaural validation record](binaural/VALIDATION.md)
+for acoustic and runtime results. The older results below predate the ROAR
+1.2.1 integration.
+
+### Historical build and test results
 
 The refreshed candidate completed the full local product build with MFT, PCM,
 browser identity, WASAPI and CPU upmix. Local checks passed: 22 isolated

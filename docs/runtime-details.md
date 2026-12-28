@@ -1,10 +1,11 @@
 # Runtime architecture
+<!-- Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md. -->
 
-FSA manages the session through the Zig scheduler. The scheduler coordinates capture, the Rust receiver, Croksor and the web frontend. Croksor handles input handoff, rendering and output delivery. The build includes ROAR 1.1 with the project patch, LIRA, Inferno AoIP and ASIO.
+FSA manages the session through the Zig scheduler. The scheduler coordinates capture, the Rust receiver, Croksor and the web frontend. Croksor handles input handoff, rendering and output delivery. Speaker rendering uses [ROAR 1.2.1 with the Merula OLR patches](../modules/croksor/README.md#roar-speaker-rendering) or LIRA. The [binaural renderer](binaural/ARCHITECTURE.md) receives the original scene independently of ROAR. The build also includes Inferno AoIP and ASIO.
 
 Product build switches add Media Foundation decoding, PCM capture, browser identity, WASAPI output and the CPU upmix components. Building these components makes their artifacts available. Playback configuration determines which path runs for a session.
 
-The full build passed locally with prepared dependencies and FSA build-time checks. Live capture and device playback require separate validation. Native spatial capture requires a usable runtime layout as described in [capture compatibility](capture-compatibility.md).
+See [CI coverage](ci.md) and the [binaural validation record](binaural/VALIDATION.md) for the scope of offline checks. Live capture and device playback require separate validation. Native spatial capture requires a usable runtime layout as described in [capture compatibility](capture-compatibility.md).
 
 
 ## Startup failure and recovery

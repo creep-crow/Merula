@@ -67,6 +67,10 @@ try {
   )
   & $cargoBin @croksorTestArgs
   if($LASTEXITCODE){throw 'Croksor Rust unit tests failed'}
+  & $Python modules/croksor/Test-GainReuse.py
+  if($LASTEXITCODE){throw 'ROAR object metadata and gain cache contract failed'}
+  & $Python modules/croksor/Test-ZeroGain.py --kernel-only
+  if($LASTEXITCODE){throw 'ROAR silence kernel differs from the pinned reference'}
   $croksorDefaultCheckArgs = @(
    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
    '--config', "$root/tools/aoip/cargo-official-index.toml",
@@ -178,6 +182,18 @@ try {
   if($LASTEXITCODE){throw 'Offline suite failed: Binaural (modules/binaural-renderer/Cargo.toml)'}
   & $cargoBin '+1.97.1-x86_64-pc-windows-gnullvm' test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml --target-dir (Join-Path $root 'build/ci-test/profile-windows')
   if($LASTEXITCODE){throw 'Offline suite failed: Binaural Windows profile access'}
+  $vectorTestArgs = @(
+   '+1.97.1-x86_64-pc-windows-gnullvm', 'test', '--locked', '--offline',
+   '--target', 'x86_64-pc-windows-gnullvm',
+   '--manifest-path', 'modules/binaural-renderer/vector/Cargo.toml',
+   '--target-dir', (Join-Path $root 'build/ci-test/vector')
+  )
+  & $cargoBin @vectorTestArgs
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural instruction selection'}
+  & $cargoBin @vectorTestArgs --features force-portable
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural portable instruction selection'}
+  & $cargoBin @binauralTestArgs --lib --features nsp-vector/force-portable
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural portable kernels'}
  }
 
  if (Test-ShouldRun 'MediaFoundationDecoder') {

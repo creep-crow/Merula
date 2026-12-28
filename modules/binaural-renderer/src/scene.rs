@@ -3,6 +3,9 @@ pub const MAX_DYNAMIC_OBJECTS: usize = 160;
 /// 17 native spatial positions and five more WAVEFORMATEXTENSIBLE positions
 /// may coexist when a PCM stream is mixed with a spatial capture.
 pub const MAX_BED_CHANNELS: usize = 22;
+/// Aggregate native HOA input budget, counted in mono planes per block.
+/// It is independent of the object slots in the same scene.
+pub const MAX_HOA_INPUT_PLANES: usize = crate::MAX_SCENE_OBJECTS;
 
 /// Static bed identity. Bits 1 through 17 match Windows AudioObjectType.
 /// StereoLeft and StereoRight (18 and 19) mix into FrontLeft and FrontRight.
@@ -54,6 +57,20 @@ pub struct ObjectSlice<'a> {
 pub struct BedSlice<'a> {
     pub channel: BedChannel,
     pub pcm: &'a [f32],
+}
+
+/// Borrowed, pre-decoded world-space AmbiX field for one block.
+///
+/// Supply (order + 1)² ACN/SN3D planes, from W through at most
+/// ACN 24. The first four are pressure, left, up and front. Each plane
+/// contains exactly the same number of samples as the accompanying scene.
+/// Gain is applied once, before rotation and decoder history. Discrete LFE
+/// belongs in the accompanying scene, never in an extra HOA plane.
+#[derive(Clone, Copy, Debug)]
+pub struct HoaSceneSlice<'a> {
+    pub order: u8,
+    pub gain: f32,
+    pub channels: &'a [&'a [f32]],
 }
 
 /// Renderer-agnostic decoded block handed from Croksor `SceneIngest` to `Backend::Binaural`.

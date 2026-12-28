@@ -1,5 +1,5 @@
 # Merula user guide
-<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
+<!-- Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md. -->
 
 [中文用户手册](user-guide.zh-CN.md)
 
@@ -8,8 +8,34 @@
 Follow the [build guide](build.md) and start `build/fsa-integration/bin/Merula.exe`. Open Configuration from the tray menu. The legacy NSP installer is for a different product. Use a separate directory and stop competing audio sessions before taking over a Windows endpoint.
 
 1. Check the Windows default playback device and spatial mode.
-2. Choose the ASIO driver and channel routing or set the AoIP interface, clock and receiver subscriptions. Experimental WASAPI/LSAC requires a distinct stereo output and a matched filter.
-3. Start a session at low volume. Check each speaker before importing EQ or applying convolution. Check the active revision after switching presets.
+2. For headphones, follow the [stereo setup](#headphones) below. For speakers, choose the ASIO driver and channel routing or set the AoIP interface, clock and receiver subscriptions. Experimental WASAPI/LSAC requires a distinct stereo output and a matched filter.
+3. Start a session at low volume. Check each output channel before importing EQ or applying convolution. Check the active revision after switching presets.
+
+## Headphones
+
+1. Save your speaker calibration as a preset. In **Output & Device**, select WASAPI or ASIO, then choose **Binaural headphones**. Keep the WASAPI output separate from the capture endpoint. Disable Windows spatial sound and other headphone virtualization on the playback endpoint to avoid processing the scene twice.
+2. Keep the 7.1.4 core layout. Merula also accepts extended native bed positions and objects. Check the L/R output mapping and apply headphone EQ to those two channels. Binaural rendering cannot be combined with AoIP or LSAC.
+3. Start with **Hybrid spatial**, the built-in SADIE II H7 profile, BiMagLS, third order and 16 direct objects. H7 is a measured human profile. Localization varies by listener.
+
+### Listening modes and files
+
+| Listening mode | Setup |
+| --- | --- |
+| Hybrid spatial | For a personal measurement, select **Custom SOFA**. Supply a two-ear `SimpleFreeFieldHRIR` file at 8–192 kHz, specified in whole hertz. Merula converts it to 48 kHz on load. BiMagLS or MagLS-PC decodes the bed and objects beyond the direct limit. |
+| Reference crossfeed | Use this stereo reference to check the left/right balance. |
+| Measured room | Supply a four-channel 48 kHz BRIR WAV with up to 65,536 frames in LL, LR, RL, RR order. The first letter is the input speaker and the second is the receiving ear. |
+
+Use absolute paths to local files of at most 128 MiB each. The renderer reads them at session start. An invalid file prevents startup. Restart the session after changing a file or switching decoders.
+
+During playback, you can switch between prepared modes and adjust head radius (70–110 mm), the direct object limit (0–64), Ambisonic order (3 or 4) and near-field compensation (DVF). In hybrid mode, DVF affects direct objects closer than 1 m.
+
+### Device sample rate
+
+Rendering, EQ, delay and recording stay at 48 kHz. For ASIO or WASAPI exclusive, choose a rate the device supports from 44.1, 48 or 96 kHz. For WASAPI shared, **Follow Windows mix rate** saves `48000` and follows the endpoint's stereo mix at any of those three rates. If you specify 44.1 or 96 kHz, the mix must match.
+
+After startup or recovery, compare **Device request** with **Reported device rate** in **Signal path**. Saving checks the configuration. The driver confirms the rate when the device opens.
+
+See the [renderer guide](../modules/binaural-renderer/README.md) and [measurement limits](binaural/VALIDATION.md) for profile formats and handoff tests.
 
 ## Tray and browser
 
@@ -34,7 +60,7 @@ visualization.
 3. Open Configuration and check the current status, endpoint and configuration.
 4. Select Data source > Connect with `ws://127.0.0.1:8866/v1/telemetry`, or open
    the live-data address. Inspect input, output and channel meters.
-5. Listen at the intended speakers or receiver and check positions and volume.
+5. Check positions and volume at the intended speakers, headphones or receiver.
 
 Select Stop Merula to stop audio. Select Exit to close Merula and finish cleanup.
 Pause, camera reset and data-source controls operate the picture and displayed
@@ -47,28 +73,27 @@ Advanced > View log opens Merula logs.
 
 ## Playback configuration
 
-Open Configuration > Playback and common DSP. Keep prepared module paths and
+Open Configuration > Playback and DSP. Keep prepared module paths and
 adjust your devices and wiring.
 
 | Node | Settings |
 | --- | --- |
-| Renderer/output | Driver or endpoint, layout and sample rate. Start with the ROAR OLR preset. |
+| Renderer/output | Choose the driver or endpoint, layout and sample rate. Start with ROAR OLR for speakers or Binaural headphones for stereo headphones. |
 | ASIO routing | Match speaker names to physical outputs, starting at 1, and check the routing preview. |
 | AoIP | Sending-interface IPv4, device name, PTP master and receiver subscriptions. Start with the generated identity, TX latency and buffers. |
 | LSAC | Physical endpoint, matched filter and shared/exclusive mode. Start with shared mode and 7.1.4-to-stereo output. |
-| PCM | Unified spatial/PCM input follows the Merula session endpoint. |
-| Joint upmix | Enable PCM capture, unified input and ROAR OLR 7.1.4. Keep model and library paths. Switch upmix off to reduce CPU load. |
+| PCM | **Unified spatial + regular PCM input** follows the Merula session endpoint. The form sets `sourceStream` to `0` and disables separate PCM routing. |
+| Joint upmix | Use the 7.1.4 core layout with ROAR or binaural rendering. Select unified input and enable regular PCM capture. Set absolute paths to the Joint DLL, model and FreeSurround DLL. Disable upmix to reduce CPU load. |
 | Media Foundation | Enable Apple Music / Films & TV adaptation, then open the corresponding player. |
-| Common DSP | Master volume, per-channel trim, delay and limiter. Defaults to dB gain (`0` dB = unity, `-inf` = mute) and ms delay (48 kHz; 1 ms = 48 frames), with toggles to switch to linear gain and source frames. Bypass skips this group. |
+| Common DSP | Master volume, per-channel trim, delay and limiter. The form shows gain in dB (0 dB for unity, −∞ for mute) and delay in milliseconds. You can switch to linear gain and source frames. At 48 kHz, 1 ms equals 48 frames. Bypass skips this group. |
 | Diagnostics | Enable recording, statistics or snapshots for troubleshooting and check disk space. |
 | Backend defaults | Set startup defaults and restart the corresponding backend service. |
 
-Select Save & Apply Live or Save Only:
+The save button changes with the session and your edits.
 
-1. Common DSP and Channel Calibration (bypass, master gain, per-channel trim, delay, and limiter): select Save & Apply Live to write `playback.json` and update the running session without restarting it. If no session is running, Save & Apply Live saves `playback.json` for the next session start.
-2. Structural playback settings (renderer, layout, routing, sample rate, capture, or upmix): select Save Only, then stop and restart Merula.
-3. Output backend or AoIP parameters: select Save Only, exit and reopen Merula, then start Merula.
-4. Backend startup defaults: select Save Only and restart the corresponding backend service.
+- **Apply Live** saves `playback.json` and submits compatible changes to the running session. These include common DSP, channel calibration and the live headphone controls above. Wait for confirmation and check the active revision.
+- **Save for Next Restart** appears when no session is active or when any change needs a restart. Start a new session after changing renderer, layout, routing, sample rate, capture, upmix, decoder or profile files.
+- After changing the output backend or AoIP settings, exit and reopen Merula before starting a session. After saving backend defaults, restart the corresponding backend service.
 
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.

@@ -28,6 +28,9 @@ const QUEUE_LIMIT: usize = 4;
 // Windows PCM producers can publish several render periods in one burst.
 // Keep a bounded PCM backlog without expanding spatial or primary queues.
 const PCM_QUEUE_LIMIT: usize = 24;
+// A main spatial lane replaces its auxiliary FIFO. Both schedulers can
+// therefore hold at most this many packets across all lanes combined.
+const HANDOFF_PACKETS: usize = PCM * QUEUE_LIMIT + PCM_LANES * PCM_QUEUE_LIMIT;
 const ACTIVE_LANE: Duration = PERIOD.saturating_mul(3);
 const START_JOIN: Duration = Duration::from_micros(2500);
 const SPATIAL_WINDOWS_US: [u64; 4] = [200, 300, 400, 500];
@@ -53,8 +56,10 @@ fn primary_auxiliary_limit(lane: usize) -> usize {
 
 fn packet_due(deadline: Instant, arrival_due: Instant, previous: Option<Instant>) -> Instant {
     let offset = arrival_due.saturating_duration_since(deadline) + PERIOD / 2;
-    let cycles = (offset.as_nanos() / PERIOD.as_nanos()) as u32;
-    let target = deadline + PERIOD * cycles;
+    // Subtract only the sub-period remainder. Multiplication by a u32
+    // cycle count would wrap after about 497 days on a dormant lane.
+    let remainder = Duration::from_nanos((offset.as_nanos() % PERIOD.as_nanos()) as u64);
+    let target = deadline + (offset - remainder);
     previous.map_or(target, |last| (last + PERIOD).min(target).max(last))
 }
 
@@ -174,7 +179,6 @@ enum Poll {
 }
 
 struct PrimaryIngress {
-    lane: usize,
     main: VecDeque<Packet>,
     auxiliary: [VecDeque<Packet>; LANES],
     clock: Option<SpatialClock>,
@@ -188,9 +192,8 @@ struct PrimaryIngress {
 }
 
 impl PrimaryIngress {
-    fn new(lane: usize) -> Self {
+    fn new() -> Self {
         Self {
-            lane,
             main: VecDeque::with_capacity(QUEUE_LIMIT),
             auxiliary: std::array::from_fn(|lane| {
                 VecDeque::with_capacity(primary_auxiliary_limit(lane))
@@ -228,13 +231,14 @@ impl PrimaryIngress {
 
     fn enqueue(
         &mut self,
+        owner: usize,
         packet: Packet,
         recycle: &SyncSender<Vec<u8>>,
         trace: Option<PcmTrace>,
         discarded: &mut u64,
     ) -> bool {
         let lane = packet.lane;
-        if lane == self.lane {
+        if lane == owner {
             // A primary block is never dropped/relabelled by QPC rounding. Its
             // accepted sequence must remain contiguous unless an explicit
             // discontinuity advances the sequence forward.
@@ -283,6 +287,7 @@ impl PrimaryIngress {
 
     fn poll_at(
         &mut self,
+        owner: usize,
         now: Instant,
         finishing: bool,
         recycle: &SyncSender<Vec<u8>>,
@@ -313,11 +318,11 @@ impl PrimaryIngress {
         let oldest = slot.saturating_sub(1);
         let cutoff = main.received + PRIMARY_MATCH_WINDOW;
         let mut batch: [Option<Packet>; LANES] = std::array::from_fn(|_| None);
-        self.same[self.lane] += 1;
-        self.consumed[self.lane] = Some(main.seq);
-        batch[self.lane] = Some(main);
+        self.same[owner] += 1;
+        self.consumed[owner] = Some(main.seq);
+        batch[owner] = Some(main);
         for (lane, slot_out) in batch.iter_mut().enumerate() {
-            if lane == self.lane {
+            if lane == owner {
                 continue;
             }
             let mut best: Option<(usize, Option<u64>, u64, bool)> = None;
@@ -368,6 +373,15 @@ impl PrimaryIngress {
     }
 }
 
+/// The legacy clock changes owners on a rendered batch, never on a
+/// notification, a rejected packet, or a pending primary election.
+#[derive(Clone, Copy)]
+enum SpatialCadence {
+    Startup,
+    Pcm,
+    Spatial { expires: Instant, filled: bool },
+}
+
 pub(crate) struct Ingress {
     spatial: VecDeque<SpatialFrame>,
     spatial_clock: Option<SpatialClock>,
@@ -379,8 +393,13 @@ pub(crate) struct Ingress {
     pcm_join: Option<Instant>,
     render_epoch: Option<Instant>,
     render_tick: u64,
+    cadence: SpatialCadence,
+    pcm_floor: Option<Instant>,
     early_spatial_render: bool,
-    primary: Option<PrimaryIngress>,
+    // primary_lane selects the scheduler. Storage for both modes lives
+    // for the whole session, including elections and legacy fallbacks.
+    primary: PrimaryIngress,
+    handoff: Vec<Packet>,
     pending_primary_lane: Option<Option<usize>>,
     pub(crate) primary_lane: Option<usize>,
     pub(crate) primary_same: [u64; LANES],
@@ -410,7 +429,6 @@ impl Ingress {
             .filter(|&lane| lane < PCM)
         {
             ingress.primary_lane = Some(lane);
-            ingress.primary = Some(PrimaryIngress::new(lane));
         }
         ingress
     }
@@ -427,8 +445,11 @@ impl Ingress {
             pcm_join: None,
             render_epoch: None,
             render_tick: 0,
+            cadence: SpatialCadence::Startup,
+            pcm_floor: None,
             early_spatial_render,
-            primary: None,
+            primary: PrimaryIngress::new(),
+            handoff: Vec::with_capacity(HANDOFF_PACKETS),
             pending_primary_lane: None,
             primary_lane: None,
             primary_same: [0; LANES],
@@ -489,18 +510,15 @@ impl Ingress {
             self.pending_primary_lane = None;
             return;
         }
-        if self
-            .primary
-            .as_ref()
-            .is_some_and(|primary| primary.failure.is_some())
-        {
+        if self.primary.failure.is_some() {
             return;
         }
         let mut first_sequence = None;
         if let Some(lane) = requested {
-            first_sequence = if let Some(primary) = &mut self.primary {
+            first_sequence = if let Some(owner) = self.primary_lane {
+                let primary = &mut self.primary;
                 let last_slot =
-                    primary.consumed[primary.lane].map(|seq| seq - primary.first_sequence.unwrap());
+                    primary.consumed[owner].map(|seq| seq - primary.first_sequence.unwrap());
                 primary.auxiliary[lane]
                     .iter()
                     .filter_map(|packet| {
@@ -534,9 +552,13 @@ impl Ingress {
         // Control changes are rare and move only the packets already queued.
         // Preserve unconsumed packets across the handoff, never replay a packet
         // already used as either primary or auxiliary by the previous owner.
-        let mut packets = Vec::with_capacity(PCM * QUEUE_LIMIT + PCM_LANES * PCM_QUEUE_LIMIT);
+        // Borrow the preallocated scratch by value so that replay below
+        // can call self.enqueue. Draining keeps all backing storage.
+        let mut packets = std::mem::take(&mut self.handoff);
+        debug_assert!(packets.is_empty() && packets.capacity() >= HANDOFF_PACKETS);
         let mut consumed = [None; LANES];
-        if let Some(mut primary) = self.primary.take() {
+        let primary = &mut self.primary;
+        if self.primary_lane.is_some() {
             consumed = primary.consumed;
             self.primary_same = primary.same;
             self.primary_previous = primary.previous;
@@ -545,6 +567,9 @@ impl Ingress {
             for queue in &mut primary.auxiliary {
                 packets.extend(queue.drain(..));
             }
+            primary.clock = None;
+            primary.first_sequence = None;
+            primary.last_enqueued = None;
         } else {
             for frame in self.spatial.drain(..) {
                 packets.extend(frame.packets.into_iter().flatten());
@@ -557,7 +582,6 @@ impl Ingress {
         self.primary_lane = requested;
         self.render_boundary = None;
         if let Some(lane) = requested {
-            let mut primary = PrimaryIngress::new(lane);
             primary.consumed = consumed;
             primary.same = self.primary_same;
             primary.previous = self.primary_previous;
@@ -567,7 +591,7 @@ impl Ingress {
             packets
                 .sort_unstable_by_key(|packet| (packet.lane != lane, packet.seq, packet.received));
             let mut pcm_evicted = false;
-            for mut packet in packets {
+            for mut packet in packets.drain(..) {
                 let packet_lane = packet.lane;
                 if packet_lane == lane && packet.seq < first_sequence.unwrap() {
                     primary.discard(packet, recycle, trace, &mut self.discarded);
@@ -579,7 +603,7 @@ impl Ingress {
                     {
                         packet.discontinuity = true;
                     }
-                    if primary.enqueue(packet, recycle, trace, &mut self.discarded)
+                    if primary.enqueue(lane, packet, recycle, trace, &mut self.discarded)
                         && packet_lane == PCM
                     {
                         pcm_evicted = true;
@@ -590,7 +614,6 @@ impl Ingress {
                 upmix.reset();
             }
             self.primary_dropped = primary.dropped;
-            self.primary = Some(primary);
         } else {
             // Legacy timing is explicitly re-established on disable. This is a
             // scheduling-mode handoff, not a promise of sample-accurate crossfade.
@@ -601,15 +624,18 @@ impl Ingress {
             self.pcm_join = None;
             self.render_epoch = None;
             self.render_tick = 0;
+            self.cadence = SpatialCadence::Startup;
+            self.pcm_floor = None;
             packets.sort_unstable_by_key(|packet| (packet.received, packet.lane, packet.seq));
             // These PCM packets already own their upmix tickets. Re-enqueueing
             // them must not advance/reset the stateful upmixer a second time.
             let upmix = self.upmix.take();
-            for packet in packets {
+            for packet in packets.drain(..) {
                 self.enqueue(packet, recycle, trace);
             }
             self.upmix = upmix;
         }
+        self.handoff = packets;
     }
 
     fn replace_lane_source(
@@ -618,9 +644,10 @@ impl Ingress {
         recycle: &SyncSender<Vec<u8>>,
         trace: Option<PcmTrace>,
     ) {
-        if let Some(primary) = &mut self.primary {
+        if let Some(owner) = self.primary_lane {
+            let primary = &mut self.primary;
             primary.consumed[lane] = None;
-            if lane == primary.lane {
+            if lane == owner {
                 while let Some(packet) = primary.main.pop_front() {
                     primary.discard(packet, recycle, trace, &mut self.discarded);
                 }
@@ -679,12 +706,13 @@ impl Ingress {
             }
             std::cmp::Ordering::Equal => {}
         }
-        if let Some(primary) = &mut self.primary {
+        if let Some(owner) = self.primary_lane {
+            let primary = &mut self.primary;
             let dropped_before = primary.dropped[lane];
             if lane < PCM {
                 self.spatial_untimed += u64::from(packet.capture_ns == 0);
             }
-            let evicted = primary.enqueue(packet, recycle, trace, &mut self.discarded);
+            let evicted = primary.enqueue(owner, packet, recycle, trace, &mut self.discarded);
             let accepted = evicted || primary.dropped[lane] == dropped_before;
             self.primary_dropped = primary.dropped;
             if lane == PCM
@@ -698,6 +726,12 @@ impl Ingress {
                     upmix.submit(queued);
                 }
             }
+            return;
+        }
+        if lane >= PCM && self.pcm_floor.is_some_and(|floor| packet.received < floor) {
+            // A producer can obtain a timestamp before another producer
+            // enqueues the takeover frame, then lose its time slice.
+            self.discard(packet, recycle, trace);
             return;
         }
         let epoch = *self.render_epoch.get_or_insert(packet.received);
@@ -716,7 +750,11 @@ impl Ingress {
             }
             let first_due = packet.received + self.preroll;
             let deadline = *self.pcm_deadline[index].get_or_insert(epoch + self.preroll);
-            self.pcm_join.get_or_insert(packet.received + START_JOIN);
+            if matches!(self.cadence, SpatialCadence::Startup) {
+                // This window is only for starting a PCM clock. The first
+                // fill on a running spatial clock must not slip by 2.5 ms.
+                self.pcm_join.get_or_insert(packet.received + START_JOIN);
+            }
             let due = packet_due(
                 deadline,
                 first_due,
@@ -851,6 +889,53 @@ impl Ingress {
             )
     }
 
+    /// Drop the pre-takeover cohort, including other PCM lanes. Keep the
+    /// original packet and its upmix ticket when its timestamp belongs to the
+    /// new cohort. Pop exactly the old length so this uses the same bounded
+    /// FIFOs and cannot enqueue an upmix job twice or change a source lease.
+    fn reset_pcm_cadence(
+        &mut self,
+        first: Instant,
+        recycle: &SyncSender<Vec<u8>>,
+        trace: Option<PcmTrace>,
+    ) {
+        // Advance by whole missed slots, then bring the gate forward by
+        // less than one period. Never reuse a nominal slot already emitted.
+        let epoch = self.render_epoch.unwrap();
+        let elapsed = first.saturating_duration_since(epoch).as_nanos();
+        let tick = elapsed.div_ceil(PERIOD.as_nanos()) as u64;
+        self.render_tick = self.render_tick.max(tick);
+        let advance = self.render_at().saturating_duration_since(first);
+        if advance < PERIOD {
+            if let Some(adjusted) = epoch.checked_sub(advance) {
+                self.render_epoch = Some(adjusted);
+            } else {
+                // A monotonic clock need not be representable before boot.
+                self.render_epoch = Some(first);
+                self.render_tick = 0;
+            }
+        }
+        let gate = self.render_at();
+        let floor = self.pcm_floor.map_or(first, |prior| first.max(prior));
+        self.pcm_floor = Some(floor);
+        self.pcm_join = None;
+        self.pcm_deadline.fill(None);
+        for i in 0..PCM_LANES {
+            let mut previous = None;
+            for _ in 0..self.pcm[i].len() {
+                let (_, packet) = self.pcm[i].pop_front().unwrap();
+                if packet.received < floor {
+                    self.discard(packet, recycle, trace);
+                    continue;
+                }
+                let deadline = *self.pcm_deadline[i].get_or_insert(gate + self.preroll);
+                let due = packet_due(deadline, packet.received + self.preroll, previous);
+                previous = Some(due);
+                self.pcm[i].push_back((due, packet));
+            }
+        }
+    }
+
     fn poll_at(
         &mut self,
         now: Instant,
@@ -858,14 +943,21 @@ impl Ingress {
         trace: Option<PcmTrace>,
     ) -> Poll {
         self.apply_primary_request(recycle, trace);
-        if let Some(primary) = &mut self.primary {
-            let result =
-                primary.poll_at(now, self.disconnected, recycle, trace, &mut self.discarded);
+        if let Some(owner) = self.primary_lane {
+            let primary = &mut self.primary;
+            let result = primary.poll_at(
+                owner,
+                now,
+                self.disconnected,
+                recycle,
+                trace,
+                &mut self.discarded,
+            );
             self.primary_same = primary.same;
             self.primary_previous = primary.previous;
             self.primary_dropped = primary.dropped;
             if let Poll::Batch(batch) = &result {
-                let first = batch[primary.lane].as_ref().unwrap().received;
+                let first = batch[owner].as_ref().unwrap().received;
                 self.render_boundary = Some((first, now, now));
                 self.render_tick += 1;
                 if let Some(trace) = trace {
@@ -887,11 +979,40 @@ impl Ingress {
             };
         }
         self.seal_front(now, recycle, trace);
-        let render_at = self.render_at();
         let spatial_ready = self
             .spatial
             .front()
             .is_some_and(|frame| frame.sealed.is_some());
+        let clocked = !self.early_spatial_render;
+        let mut pcm_gate = None;
+        if clocked {
+            if spatial_ready && matches!(self.cadence, SpatialCadence::Pcm) {
+                let first = self.spatial.front().unwrap().first;
+                let gate = self.render_at();
+                if !self.disconnected
+                    && now < gate
+                    && gate.saturating_duration_since(first) >= PERIOD
+                {
+                    return Poll::Wait(Some(gate));
+                }
+                self.reset_pcm_cadence(first, recycle, trace);
+            } else if !self.disconnected && self.spatial.is_empty() {
+                // A stalled worker or an intentionally suppressed tick must
+                // not release several queued PCM blocks on the same wake.
+                let epoch = self.render_epoch.unwrap();
+                let elapsed = now.saturating_duration_since(epoch).as_nanos() / PERIOD.as_nanos();
+                self.render_tick = self.render_tick.max(elapsed as u64);
+                if let SpatialCadence::Spatial {
+                    expires,
+                    filled: true,
+                } = self.cadence
+                    && now < expires
+                {
+                    pcm_gate = Some(expires);
+                }
+            }
+        }
+        let render_at = self.render_at();
         let pcm_earliest = self.pcm.each_ref().map(|queue| {
             queue
                 .front()
@@ -912,6 +1033,7 @@ impl Ingress {
             })
         });
         let pcm_alone = self.spatial.is_empty()
+            && pcm_gate.is_none()
             && pcm_available
                 .iter()
                 .zip(pcm_ready)
@@ -925,6 +1047,12 @@ impl Ingress {
             self.render_boundary = None;
             if spatial_ready {
                 let frame = self.spatial.pop_front().unwrap();
+                if clocked {
+                    self.cadence = SpatialCadence::Spatial {
+                        expires: frame.first + ACTIVE_LANE,
+                        filled: false,
+                    };
+                }
                 // Report the effective gate; the nominal clock no longer holds
                 // this batch in the opt-in experiment.
                 let gate = if spatial_on_seal {
@@ -936,6 +1064,16 @@ impl Ingress {
                 for (dest, packet) in batch[..PCM].iter_mut().zip(frame.packets) {
                     *dest = packet;
                 }
+            } else if clocked {
+                self.cadence = match self.cadence {
+                    SpatialCadence::Spatial { expires, .. } if now < expires => {
+                        SpatialCadence::Spatial {
+                            expires,
+                            filled: true,
+                        }
+                    }
+                    _ => SpatialCadence::Pcm,
+                };
             }
             for index in 0..PCM_LANES {
                 if pcm_available[index] && pcm_ready[index] {
@@ -981,7 +1119,7 @@ impl Ingress {
                 })
                 .min()
                 .expect("PCM queues are nonempty");
-            render_at.max(pcm_at)
+            render_at.max(pcm_at).max(pcm_gate.unwrap_or(render_at))
         };
         Poll::Wait(Some(until))
     }
@@ -1043,9 +1181,8 @@ impl Ingress {
             let mut drained = 0;
             while drained < LANES * QUEUE_LIMIT
                 && !self.disconnected
-                && !self.primary.as_ref().is_some_and(|primary| {
-                    primary.main.len() == QUEUE_LIMIT || primary.failure.is_some()
-                })
+                && !(self.primary_lane.is_some()
+                    && (self.primary.main.len() == QUEUE_LIMIT || self.primary.failure.is_some()))
             {
                 match input.try_recv() {
                     Ok(packet) => self.enqueue(packet, recycle, trace.get().copied()),
@@ -1131,6 +1268,10 @@ impl PcmUpmix {
 }
 
 #[cfg(test)]
+#[path = "../../../binaural-renderer/tests/support/allocations.rs"]
+mod allocations;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc::sync_channel;
@@ -1150,6 +1291,7 @@ mod tests {
         }
     }
 
+    #[track_caller]
     fn batch(
         ingress: &mut Ingress,
         at: Instant,
@@ -1164,8 +1306,102 @@ mod tests {
     fn primary_ingress(lane: usize) -> Ingress {
         let mut ingress = Ingress::with_early_spatial_render(None, false);
         ingress.primary_lane = Some(lane);
-        ingress.primary = Some(PrimaryIngress::new(lane));
         ingress
+    }
+
+    #[test]
+    fn t9_full_elections_preserve_packets_without_heap_activity() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(PCM * QUEUE_LIMIT + PCM_LANES * PCM_QUEUE_LIMIT);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        // Fill every spatial window and every PCM FIFO. Real packet buffers
+        // must transfer ownership without cloning or premature destruction.
+        for lane in 0..LANES {
+            for seq in 0..primary_auxiliary_limit(lane) {
+                let (received, stamp) = if lane < PCM {
+                    (
+                        start + PERIOD * seq as u32,
+                        100_000_000 + seq as u64 * 10_000_000,
+                    )
+                } else {
+                    (start, 0)
+                };
+                let mut p = packet(lane, seq as u64, received, stamp);
+                p.data = vec![lane as u8, seq as u8];
+                if lane == PCM {
+                    p.upmix_ticket = Some((seq as u64, 123));
+                }
+                ingress.enqueue(p, &recycle, None);
+            }
+        }
+        // Elect a primary, transfer to a second lane, return to the legacy
+        // cadence with queued packets, then elect again. No warm-up election.
+        for (tick, owner) in [Some(0), Some(7), None, Some(3)].into_iter().enumerate() {
+            allocations::start();
+            ingress.set_primary_lane(owner).unwrap();
+            let out = batch(&mut ingress, start + 4 * PERIOD, &recycle);
+            allocations::assert_none();
+            assert_eq!(ingress.primary_lane, owner);
+            assert_eq!(ingress.discarded, 0);
+            for (lane, p) in out.into_iter().enumerate() {
+                let p = p.unwrap();
+                assert_eq!((p.lane, p.seq), (lane, tick as u64));
+                assert_eq!(p.data, [lane as u8, tick as u8]);
+                if lane == PCM {
+                    assert_eq!(p.upmix_ticket, Some((tick as u64, 123)));
+                }
+                p.recycle(&recycle);
+            }
+        }
+        // The PCM queues outlive all four spatial windows. The unplayed
+        // suffix stays queued in source order, including its original tickets.
+        for lane in PCM..LANES {
+            let pending = &ingress.primary.auxiliary[lane];
+            assert_eq!(pending.len(), PCM_QUEUE_LIMIT - QUEUE_LIMIT);
+            for (i, p) in pending.iter().enumerate() {
+                let seq = QUEUE_LIMIT + i;
+                assert_eq!((p.lane, p.seq), (lane, seq as u64));
+                assert_eq!(p.data, [lane as u8, seq as u8]);
+                if lane == PCM {
+                    assert_eq!(p.upmix_ticket, Some((seq as u64, 123)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t9_repeated_primary_changes_reuse_all_lane_storage() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(LANES);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        let mut lanes: [Option<Packet>; LANES] = std::array::from_fn(|lane| {
+            let mut p = packet(lane, 0, start, 0);
+            p.data = vec![lane as u8; 32];
+            Some(p)
+        });
+        let owners = [Some(0), Some(1), None, Some(7)];
+        allocations::start();
+        for tick in 0..1_000 {
+            let at = start + PERIOD * tick as u32;
+            for p in lanes {
+                let mut p = p.unwrap();
+                p.received = at;
+                p.capture_ns = 100_000_000 + tick as u64 * 10_000_000;
+                p.seq = tick as u64;
+                ingress.enqueue(p, &recycle, None);
+            }
+            let owner = owners[tick % owners.len()];
+            ingress.set_primary_lane(owner).unwrap();
+            lanes = batch(&mut ingress, at + Duration::from_millis(1), &recycle);
+            assert_eq!(ingress.primary_lane, owner);
+            for (index, p) in lanes.iter().enumerate() {
+                let p = p.as_ref().unwrap();
+                assert_eq!((p.lane, p.seq), (index, tick as u64));
+                assert_eq!(p.data, [index as u8; 32]);
+            }
+        }
+        allocations::assert_none();
+        assert_eq!(ingress.discarded, 0);
     }
 
     fn leased_packet(
@@ -1259,7 +1495,7 @@ mod tests {
         );
         assert_eq!(ingress.discarded, 0);
         assert_eq!(ingress.primary_dropped[0], 0);
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+        assert_eq!(ingress.primary.failure, None);
     }
 
     #[test]
@@ -1716,7 +1952,7 @@ mod tests {
 
         assert_eq!(ingress.discarded, 0);
         assert_eq!(ingress.primary_dropped[0], 0);
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+        assert_eq!(ingress.primary.failure, None);
     }
 
     #[test]
@@ -1743,16 +1979,9 @@ mod tests {
         assert_eq!(first[0].as_ref().unwrap().seq, 10);
         assert!(!first[0].as_ref().unwrap().discontinuity);
         assert_eq!(first[1].as_ref().unwrap().seq, 10);
-        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(10));
+        assert_eq!(ingress.primary.first_sequence, Some(10));
         assert_eq!(
-            ingress
-                .primary
-                .as_ref()
-                .unwrap()
-                .clock
-                .as_ref()
-                .unwrap()
-                .capture_origin,
+            ingress.primary.clock.as_ref().unwrap().capture_origin,
             Some(100_000_000)
         );
 
@@ -1760,21 +1989,14 @@ mod tests {
         assert_eq!(second[0].as_ref().unwrap().seq, 12);
         assert!(second[0].as_ref().unwrap().discontinuity);
         assert_eq!(second[1].as_ref().unwrap().seq, 12);
-        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(ingress.primary.first_sequence, Some(12));
         assert_eq!(
-            ingress
-                .primary
-                .as_ref()
-                .unwrap()
-                .clock
-                .as_ref()
-                .unwrap()
-                .capture_origin,
+            ingress.primary.clock.as_ref().unwrap().capture_origin,
             Some(120_000_000)
         );
         assert_eq!(ingress.discarded, 0);
         assert_eq!(ingress.primary_dropped[0], 0);
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+        assert_eq!(ingress.primary.failure, None);
     }
 
     #[test]
@@ -1802,20 +2024,13 @@ mod tests {
         let second = batch(&mut ingress, start + PERIOD * 2, &recycle);
         assert_eq!(second[0].as_ref().unwrap().seq, 12);
         assert!(second[0].as_ref().unwrap().discontinuity);
-        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(ingress.primary.first_sequence, Some(12));
         assert_eq!(
-            ingress
-                .primary
-                .as_ref()
-                .unwrap()
-                .clock
-                .as_ref()
-                .unwrap()
-                .capture_origin,
+            ingress.primary.clock.as_ref().unwrap().capture_origin,
             Some(120_000_000)
         );
         assert_eq!(ingress.primary_dropped[0], 0);
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+        assert_eq!(ingress.primary.failure, None);
     }
 
     #[test]
@@ -1867,23 +2082,16 @@ mod tests {
         assert_eq!(first[1].as_ref().unwrap().seq, 10);
         assert_eq!(first[0].as_ref().unwrap().seq, 1);
         assert_eq!(first[PCM].as_ref().unwrap().seq, 100);
-        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(10));
+        assert_eq!(ingress.primary.first_sequence, Some(10));
 
         let second = batch(&mut ingress, start + PERIOD * 3, &recycle);
         assert_eq!(second[1].as_ref().unwrap().seq, 12);
         assert!(second[1].as_ref().unwrap().discontinuity);
         assert_eq!(second[0].as_ref().unwrap().seq, 2);
         assert_eq!(second[PCM].as_ref().unwrap().seq, 101);
-        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(12));
+        assert_eq!(ingress.primary.first_sequence, Some(12));
         assert_eq!(
-            ingress
-                .primary
-                .as_ref()
-                .unwrap()
-                .clock
-                .as_ref()
-                .unwrap()
-                .capture_origin,
+            ingress.primary.clock.as_ref().unwrap().capture_origin,
             Some(130_000_000)
         );
 
@@ -1896,7 +2104,7 @@ mod tests {
         let third = batch(&mut ingress, start + PERIOD * 4, &recycle);
         assert_eq!(third[1].as_ref().unwrap().seq, 13);
         assert_eq!(ingress.primary_dropped[1], 0);
-        assert_eq!(ingress.primary.as_ref().unwrap().failure, None);
+        assert_eq!(ingress.primary.failure, None);
     }
 
     #[test]
@@ -1916,7 +2124,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(packets[0].as_ref().unwrap().seq, seq);
-            assert!(ingress.primary.as_ref().unwrap().main.len() <= QUEUE_LIMIT);
+            assert!(ingress.primary.main.len() <= QUEUE_LIMIT);
         }
         assert!(
             ingress
@@ -1999,7 +2207,7 @@ mod tests {
                 .seq,
             41
         );
-        assert_eq!(ingress.primary.as_ref().unwrap().first_sequence, Some(40));
+        assert_eq!(ingress.primary.first_sequence, Some(40));
         assert_eq!(ingress.primary_same[0], 2);
         assert!(ingress.pending_primary_lane.is_none());
     }
@@ -2136,6 +2344,313 @@ mod tests {
             Some(123_000_000)
         );
         assert_eq!(ingress.spatial_untimed, 0);
+    }
+
+    #[test]
+    fn spatial_takeover_rephases_once_and_recycles_only_the_old_pcm_cohort() {
+        let start = Instant::now();
+        let (recycle, pool) = sync_channel(256);
+        let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
+        let frame = |seq, at| {
+            let mut packet = stereo_pcm_packet(seq, at, 0, 42);
+            packet.source_lease = 5;
+            packet
+        };
+        // Establish a PCM-only clock using a ready auxiliary lane. Queue
+        // one old block and one fresh block on every lane in one drain.
+        ingress.enqueue(leased_packet(PCM + 1, 5, 0, start, 0), &recycle, None);
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        let old_gate = ingress.render_at();
+        let first = start + Duration::from_millis(7);
+        let stale = first - Duration::from_millis(1);
+        ingress.enqueue(frame(1, stale), &recycle, None);
+        for lane in PCM + 1..LANES {
+            ingress.enqueue(leased_packet(lane, 5, 1, stale, 0), &recycle, None);
+        }
+        let epoch = ingress.upmix.as_ref().unwrap().joint.epoch();
+        ingress.enqueue(packet(0, 0, first, 100_000_000), &recycle, None);
+        ingress.enqueue(frame(2, first), &recycle, None);
+        for lane in PCM + 1..LANES {
+            ingress.enqueue(leased_packet(lane, 5, 2, first, 0), &recycle, None);
+        }
+        let out = batch(&mut ingress, first + Duration::from_micros(200), &recycle);
+        assert_eq!(out[0].as_ref().unwrap().seq, 0);
+        assert!(out[PCM].is_none()); // pending Joint ticket cannot extend the spatial window
+        for lane in &out[PCM + 1..] {
+            assert_eq!(lane.as_ref().unwrap().seq, 2);
+        }
+        assert_eq!(ingress.discarded, PCM_LANES as u64);
+        assert_eq!(pool.try_iter().count(), PCM_LANES);
+        assert_eq!(ingress.source_leases[PCM..], [5; PCM_LANES]);
+        assert_eq!(ingress.upmix.as_ref().unwrap().joint.epoch(), epoch);
+        assert_eq!(ingress.upmix.as_ref().unwrap().last, Some((2, 42)));
+        let (due, fresh) = ingress.pcm[0].front().unwrap();
+        assert_eq!(fresh.upmix_ticket, Some((u64::from(epoch), epoch)));
+        assert_eq!(*due, first + UPMIX_PREROLL);
+        assert_eq!(ingress.render_boundary.unwrap().2, first);
+        assert!(old_gate - first < PERIOD);
+        assert_eq!(ingress.render_at(), first + PERIOD);
+
+        // A different arrival phase cannot move the new gate a second time.
+        ingress.enqueue(packet(0, 1, old_gate, 110_000_000), &recycle, None);
+        assert!(matches!(
+            ingress.poll_at(old_gate + Duration::from_micros(500), &recycle, None),
+            Poll::Wait(Some(at)) if at == first + PERIOD
+        ));
+        assert!(batch(&mut ingress, first + PERIOD, &recycle)[0].is_some());
+    }
+
+    #[test]
+    fn spatial_cadence_allows_one_pcm_fill_then_waits_and_skips_missed_ticks() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
+        batch(&mut ingress, start + Duration::from_micros(200), &recycle);
+        for seq in 0..6 {
+            ingress.enqueue(packet(PCM, seq, start + PERIOD / 2, 0), &recycle, None);
+        }
+        let first = batch(&mut ingress, start + PERIOD, &recycle);
+        assert_eq!(first[PCM].as_ref().unwrap().seq, 0);
+        for at in [
+            start + 2 * PERIOD,
+            start + ACTIVE_LANE - Duration::from_micros(1),
+        ] {
+            assert!(matches!(
+                ingress.poll_at(at, &recycle, None),
+                Poll::Wait(Some(until)) if until == start + ACTIVE_LANE
+            ));
+        }
+        // A preempted worker wakes after a large gap. Neither a timeout nor
+        // expired render slots may turn the FIFO into a catch-up burst.
+        let resumed = start + Duration::from_secs(7 * 86_400) + PERIOD / 3;
+        assert_eq!(
+            batch(&mut ingress, resumed, &recycle)[PCM]
+                .as_ref()
+                .unwrap()
+                .seq,
+            1
+        );
+        let next = start + Duration::from_secs(7 * 86_400) + PERIOD;
+        assert!(matches!(
+            ingress.poll_at(resumed, &recycle, None),
+            Poll::Wait(Some(at)) if at == next
+        ));
+        assert_eq!(
+            batch(&mut ingress, next, &recycle)[PCM]
+                .as_ref()
+                .unwrap()
+                .seq,
+            2
+        );
+        assert_eq!(ingress.discarded, 0);
+    }
+
+    #[test]
+    fn spatial_cadence_survives_one_gap_and_resets_only_on_genuine_pcm_ownership() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(leased_packet(0, 7, 0, start, 100_000_000), &recycle, None);
+        batch(&mut ingress, start + Duration::from_micros(200), &recycle);
+        for seq in 0..7 {
+            ingress.enqueue(packet(PCM, seq, start + PERIOD, 0), &recycle, None);
+        }
+        batch(&mut ingress, start + PERIOD, &recycle);
+        // The returning frame arrives before the next tick. Keep the phase
+        // and FIFO, including PCM that would be stale on a real takeover.
+        let returning = start + Duration::from_millis(18);
+        ingress.enqueue(
+            leased_packet(0, 7, 2, returning, 120_000_000),
+            &recycle,
+            None,
+        );
+        assert!(matches!(
+            ingress.poll_at(returning + Duration::from_micros(500), &recycle, None),
+            Poll::Wait(Some(at)) if at == start + PERIOD * 2
+        ));
+        let out = batch(&mut ingress, start + PERIOD * 2, &recycle);
+        assert_eq!(out[0].as_ref().unwrap().seq, 2);
+        assert_eq!(out[PCM].as_ref().unwrap().seq, 1);
+        batch(&mut ingress, start + PERIOD * 3, &recycle);
+        assert!(matches!(
+            ingress.poll_at(start + PERIOD * 4, &recycle, None),
+            Poll::Wait(Some(at)) if at == returning + ACTIVE_LANE
+        ));
+        let reopened = returning + ACTIVE_LANE;
+        assert_eq!(
+            batch(&mut ingress, reopened, &recycle)[PCM]
+                .as_ref()
+                .unwrap()
+                .seq,
+            3
+        );
+
+        // Neither a stale lease nor an already closed QPC slot can steal
+        // the clock or discard any queued PCM.
+        for (lease, ns) in [(6, 150_000_000), (7, 120_000_000)] {
+            ingress.enqueue(leased_packet(0, lease, 3, reopened, ns), &recycle, None);
+        }
+        assert_eq!(ingress.discarded, 2);
+        assert_eq!(ingress.pcm[0].len(), 3);
+        let rejoin = reopened + Duration::from_millis(1);
+        ingress.enqueue(leased_packet(0, 7, 5, rejoin, 150_000_000), &recycle, None);
+        let out = batch(&mut ingress, rejoin + Duration::from_micros(500), &recycle);
+        assert_eq!(out[0].as_ref().unwrap().seq, 5);
+        assert!(out[PCM].is_none());
+        assert_eq!(ingress.discarded, 5);
+        assert_eq!(ingress.render_at(), rejoin + PERIOD);
+    }
+
+    #[test]
+    fn pcm_deadline_does_not_wrap_after_four_billion_periods() {
+        let start = Instant::now();
+        let elapsed = Duration::from_secs(50_000_000);
+        assert_eq!(packet_due(start, start + elapsed, None), start + elapsed);
+        let half = start + elapsed + PERIOD / 2;
+        assert_eq!(packet_due(start, half, None), start + elapsed + PERIOD);
+        assert_eq!(
+            packet_due(start, half - Duration::from_nanos(1), None),
+            start + elapsed
+        );
+    }
+
+    #[test]
+    fn takeover_after_idle_with_a_queued_pcm_backlog_skips_without_rebasing_the_session() {
+        let start = Instant::now() + PERIOD;
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        for seq in 0..4 {
+            ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
+        }
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        let first = start + Duration::from_secs(50_000_000) + PERIOD / 4;
+        ingress.enqueue(packet(0, 0, first, 100_000_000), &recycle, None);
+        let at = first + Duration::from_micros(200);
+        let out = batch(&mut ingress, at, &recycle);
+        assert!(out[0].is_some());
+        assert!(out[PCM].is_none());
+        assert_eq!(ingress.discarded, 3);
+        assert_eq!(ingress.render_epoch, Some(start - 3 * (PERIOD / 4)));
+        assert_eq!(ingress.render_tick, 5_000_000_002);
+        assert_eq!(ingress.render_at(), first + PERIOD);
+        ingress.enqueue(packet(PCM, 4, first, 0), &recycle, None);
+        assert!(matches!(
+            ingress.poll_at(at, &recycle, None),
+            Poll::Wait(Some(until)) if until == first + PERIOD
+        ));
+    }
+
+    #[test]
+    fn takeover_cannot_consume_an_already_rendered_period_twice() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        // Arrival timestamp captured by a different producer before
+        // the PCM batch, with publication delayed until after that batch.
+        ingress.enqueue(packet(0, 0, start, 100_000_000), &recycle, None);
+        assert!(matches!(
+            ingress.poll_at(start + START_JOIN, &recycle, None),
+            Poll::Wait(Some(until)) if until == start + PERIOD
+        ));
+        assert!(batch(&mut ingress, start + PERIOD, &recycle)[0].is_some());
+        assert_eq!(ingress.render_at(), start + PERIOD * 2);
+    }
+
+    #[test]
+    fn unsealed_frame_and_primary_handoff_never_purge_pending_pcm() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
+        ingress.enqueue(packet(PCM, 1, start, 0), &recycle, None);
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        let first = start + PERIOD / 2;
+        ingress.enqueue(packet(2, 0, first, 100_000_000), &recycle, None);
+        assert!(matches!(
+            ingress.poll_at(first, &recycle, None),
+            Poll::Wait(Some(until)) if until == first + Duration::from_micros(200)
+        ));
+        assert_eq!(ingress.render_at(), start + PERIOD);
+        assert_eq!(ingress.pcm[0].len(), 1);
+        ingress.set_primary_lane(Some(2)).unwrap();
+        let out = batch(&mut ingress, first + Duration::from_micros(200), &recycle);
+        assert_eq!(ingress.primary_lane, Some(2));
+        assert_eq!(out[PCM].as_ref().unwrap().seq, 1);
+        assert_eq!(ingress.discarded, 0);
+        ingress.set_primary_lane(None).unwrap();
+        assert!(matches!(
+            ingress.poll_at(first, &recycle, None),
+            Poll::Wait(None)
+        ));
+        assert!(matches!(ingress.cadence, SpatialCadence::Startup));
+        assert_eq!(ingress.pcm_floor, None);
+    }
+
+    #[test]
+    fn preempted_pcm_submit_cannot_reinsert_old_audio_after_a_takeover() {
+        let start = Instant::now();
+        let (recycle, pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        ingress.enqueue(leased_packet(PCM, 3, 0, start, 0), &recycle, None);
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        let first = start + PERIOD / 2;
+        ingress.enqueue(packet(0, 0, first, 100_000_000), &recycle, None);
+        batch(&mut ingress, first + Duration::from_micros(200), &recycle);
+        for lane in PCM..LANES {
+            ingress.enqueue(leased_packet(lane, 3, 1, start, 0), &recycle, None);
+            ingress.enqueue(leased_packet(lane, 3, 2, first, 0), &recycle, None);
+        }
+        assert_eq!(ingress.discarded, PCM_LANES as u64);
+        assert_eq!(pool.try_iter().count(), PCM_LANES);
+        let out = batch(&mut ingress, first + PERIOD, &recycle);
+        assert!(out[PCM..].iter().all(|p| p.as_ref().unwrap().seq == 2));
+    }
+
+    #[test]
+    fn disconnect_drains_fresh_pcm_without_waiting_for_the_spatial_timeout() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, false);
+        for seq in 0..2 {
+            ingress.enqueue(packet(PCM, seq, start, 0), &recycle, None);
+        }
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        let first = start + PERIOD / 2;
+        ingress.enqueue(packet(0, 0, first, 100_000_000), &recycle, None);
+        for seq in 2..6 {
+            ingress.enqueue(packet(PCM, seq, first, 0), &recycle, None);
+        }
+        ingress.disconnected = true;
+        for seq in 2..6 {
+            let out = batch(&mut ingress, first, &recycle);
+            assert_eq!(out[0].is_some(), seq == 2);
+            assert_eq!(out[PCM].as_ref().unwrap().seq, seq);
+        }
+        assert_eq!(ingress.discarded, 1);
+        assert!(matches!(
+            ingress.poll_at(first, &recycle, None),
+            Poll::Finished
+        ));
+    }
+
+    #[test]
+    fn early_spatial_does_not_rephase_or_discard_queued_pcm() {
+        let start = Instant::now();
+        let (recycle, _pool) = sync_channel(64);
+        let mut ingress = Ingress::with_early_spatial_render(None, true);
+        ingress.enqueue(packet(PCM, 0, start, 0), &recycle, None);
+        ingress.enqueue(packet(PCM, 1, start, 0), &recycle, None);
+        batch(&mut ingress, start + START_JOIN, &recycle);
+        let first = start + PERIOD / 2;
+        ingress.enqueue(packet(0, 0, first, 100_000_000), &recycle, None);
+        let out = batch(&mut ingress, first + Duration::from_micros(200), &recycle);
+        assert_eq!(out[PCM].as_ref().unwrap().seq, 1);
+        assert_eq!(ingress.render_at(), start + 2 * PERIOD);
+        assert_eq!(ingress.discarded, 0);
+        assert!(ingress.pcm_floor.is_none());
     }
 
     #[test]
@@ -2627,7 +3142,6 @@ mod tests {
         let (recycle, _pool) = sync_channel(64);
         let mut ingress = Ingress::with_early_spatial_render(Some(Joint::mock_for_test()), false);
         ingress.primary_lane = Some(0);
-        ingress.primary = Some(PrimaryIngress::new(0));
 
         for seq in 0..PCM_QUEUE_LIMIT as u64 {
             ingress.enqueue(stereo_pcm_packet(seq, start, 0, 7), &recycle, None);
@@ -2651,20 +3165,9 @@ mod tests {
             None,
         );
         assert_eq!(ingress.primary_dropped[PCM], 2);
-        assert_eq!(
-            ingress.primary.as_ref().unwrap().auxiliary[PCM].len(),
-            PCM_QUEUE_LIMIT
-        );
-        assert_eq!(
-            ingress.primary.as_ref().unwrap().auxiliary[PCM]
-                .front()
-                .unwrap()
-                .seq,
-            1
-        );
-        let newest = ingress.primary.as_ref().unwrap().auxiliary[PCM]
-            .back()
-            .unwrap();
+        assert_eq!(ingress.primary.auxiliary[PCM].len(), PCM_QUEUE_LIMIT);
+        assert_eq!(ingress.primary.auxiliary[PCM].front().unwrap().seq, 1);
+        let newest = ingress.primary.auxiliary[PCM].back().unwrap();
         assert_eq!(newest.seq, PCM_QUEUE_LIMIT as u64);
         assert!(newest.upmix_eligible);
         assert_eq!(newest.upmix_ticket, Some((2, 2)));
