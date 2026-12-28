@@ -2145,10 +2145,10 @@
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
-      "sha256": "b70991ca86021f5825ba71066b32030ec9b0ae975e1cb72e959699c888236ba2",
+      "sha256": "c99eec42d98a72e5801517c579113be8544aa5151ef69b718a7fd3b3623748d0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 17422
+      "bytes": 21345
     },
     {
       "path": "modules/croksor/test_harness.py",

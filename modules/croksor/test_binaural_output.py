@@ -5,6 +5,7 @@ import ctypes as c
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import sys
 import threading
@@ -118,6 +119,25 @@ def burst_packet(block: int, start: int) -> bytes:
         struct.pack("<4I4f", ch + 1, FRAMES, 2 << ch, 5, 0, 0, 0, 1) for ch in range(2)
     )
     return header + 2 * struct.pack("<480f", *samples)
+
+
+def moving_packets(count):
+    """Deterministic, independent probes. Rotate the loudest slots every 120 ms."""
+    rng = random.Random(33058)
+    for block in range(48):
+        headers, planes = [], []
+        for slot in range(count):
+            az = math.tau * slot / count + block * 0.072
+            el = math.radians(55 * math.sin(0.42 * slot + block * 0.045))
+            radius = 0.65 + 0.5 * (math.cos(slot * 0.8) + 1)
+            x = math.sin(az) * math.cos(el) * radius
+            y = math.sin(el) * radius
+            z = -math.cos(az) * math.cos(el) * radius
+            level = 0.013 if (slot + 8 * (block // 12)) % count < 16 else 0.0005
+            headers.append(struct.pack("<4I4f", slot + 1, FRAMES, 1, 5, x, y, z, 1))
+            samples = (level * rng.uniform(-1, 1) for _ in range(FRAMES))
+            planes.append(struct.pack(f"<{FRAMES}f", *samples))
+        yield b"".join(headers + planes)
 
 
 def annex_peak(pcm: list[float]) -> float:
@@ -382,6 +402,67 @@ class HeadphoneOutputTests(unittest.TestCase):
             )
             outputs.append(pcm)
         self.assertEqual(outputs[0], outputs[1])
+
+    def test_v2_decoder_and_order_affect_the_bus_but_leave_direct_objects_alone(self):
+        count = 24
+        packets = list(moving_packets(count))
+        changes = {12: (0, 1), 24: (8, 1), 36: (16, 1), 40: (16, 0), 44: (16, 1)}
+        direct, bus = [], []
+        modes = ((1, 3), (1, 4), (0, 3), (0, 4))
+        for decoder, order in modes:
+            config = headphone_config(2, mode=1)
+            config.max_direct, config.decoder, config.order = count, decoder, order
+            with self.session(config, output_config(lookahead=48)) as (
+                handle,
+                submit,
+                pcm,
+            ):
+                metrics = HeadphoneMetrics()
+                for block, packet in enumerate(packets):
+                    if block in changes:
+                        config.max_direct, config.mode = changes[block]
+                        self.assertEqual(
+                            self.dll.nsp_pipeline_update_binaural_config(
+                                handle, c.byref(config)
+                            ),
+                            0,
+                        )
+                    submit(packet, count)
+                    self.assertEqual(
+                        self.dll.nsp_pipeline_binaural_metrics(
+                            handle, c.byref(metrics)
+                        ),
+                        0,
+                    )
+                    self.assertEqual(metrics.mode, config.mode)
+                    if block in (10, 21, 32, 39, 47):
+                        k = config.max_direct
+                        self.assertEqual(
+                            (metrics.direct, metrics.overflow), (k, count - k)
+                        )
+                    # The ABI flag describes mode fades, not individual migrations.
+                    if block in (40, 42, 44, 47):
+                        self.assertEqual(metrics.fading, int(block in (40, 44)))
+                self.assertEqual(len(pcm), len(packets) * 2 * FRAMES)
+            # Exclude startup, the 60 ms migration and the shutdown drain.
+            direct.append(pcm[4 * 2 * FRAMES : 11 * 2 * FRAMES])
+            bus.append(pcm[20 * 2 * FRAMES : 23 * 2 * FRAMES])
+
+        # Use G2's numerical residual to distinguish a connected selector from
+        # roundoff. Perceptual quality is measured in the renderer tests.
+        for clips, identical in ((direct, True), (bus, False)):
+            for i, reference in enumerate(clips):
+                energy = sum(x * x for x in reference)
+                self.assertGreater(energy, 0)
+                for j, other in enumerate(clips[:i]):
+                    diff = sum(
+                        (x - y) ** 2 for x, y in zip(reference, other, strict=True)
+                    )
+                    self.assertEqual(
+                        diff < energy * 10 ** (-110 / 10),
+                        identical,
+                        f"direct={identical}, decoder/order {modes[i]} vs {modes[j]}",
+                    )
 
     def test_v2_coordinated_reload_preserves_mode_and_gain_on_rejection(self):
         self.assertEqual(self.dll.nsp_pipeline_binaural_capabilities() & 6, 6)
