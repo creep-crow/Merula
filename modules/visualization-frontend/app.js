@@ -23,7 +23,7 @@ import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
-import {FrontendDiagnostics} from './diagnostics.js';
+import {FrontendDiagnostics,deviceRateRows,formatSampleRate} from './diagnostics.js';
 import {uiReady,t,getLanguage} from './i18n.js';
 import {syncToggleButton,syncToggleGroup,announceStatus} from './a11y.js';
 await uiReady;
@@ -1695,14 +1695,34 @@ spaciousInspector.addEventListener?.('change',()=>{
   if(!pathPreference)pathPanel.open=spaciousInspector.matches;
 });
 let signalPathTimer;
-function binauralDiagnostics(metrics){
+function frameTotal(frames,seconds){
+  if(!Number.isSafeInteger(frames)||frames<0)return null;
+  // The driver can change rate on reset. Only the host knows elapsed
+  // playback time for cumulative frames spanning multiple device clocks.
+  const total=frames.toLocaleString();
+  return Number.isFinite(seconds)&&seconds>=0?t('app.signal.frameTime',{total,seconds:seconds.toFixed(3)}):total;
+}
+function wasapiState(output){
+  if(output?.state==='recovering')return t('app.signal.wasapiRecovering');
+  if(output?.stats?.hr)return t('app.signal.wasapiError',{hr:output.stats.hr});
+  if(output?.state==='faulted')return t('app.signal.wasapiFaulted');
+  return output?.state==='running'?t('app.signal.wasapiRunning'):t('app.signal.wasapiWaiting');
+}
+function binauralDiagnostics(metrics,settings){
   const missing=t('common.unavailable');
   if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
   const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
+  const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
+  const profile=settings?.profile==='sadie-h7'?t('config.binaural.sadie'):settings?.profile==='user-sofa'?t('config.binaural.userSofa'):missing;
   // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
   // are raw block readings and can both legitimately be zero.
   return [
+    ...(metrics.mode===1&&settings?[
+      [t('config.binaural.profile'),profile],
+      [t('config.binaural.decoder'),decoder],
+      [t('config.binaural.dvf'),typeof settings.nearFieldDvf==='boolean'?t(settings.nearFieldDvf?'common.enabled':'common.notEnabled'):missing],
+    ]:[]),
     [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
     [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
     [t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing],
@@ -1748,10 +1768,17 @@ function watchSignalPath(http, generation) {
         [t('app.signal.postLimiterPeak'), peakLabel],
       ]);
       $('signalPathPreview').textContent=[backend, meter ? peakLabel : null].filter(Boolean).join(' · ');
-      $('signalPathDiagMeta').textContent=backend??'';
+      const rates=deviceRateRows(status);
+      const deviceFrames=frameTotal(status?.output?.writtenFrames??output?.writtenFrames,status?.output?.writtenSeconds);
+      const sourceFrames=frameTotal(status?.output?.sourceFrames,status?.output?.sourceSeconds);
+      const reportedRate=status?.deviceSampleRate;
+      $('signalPathDiagMeta').textContent=[backend,Number.isFinite(reportedRate)&&reportedRate>0?formatSampleRate(reportedRate):null].filter(Boolean).join(' · ');
       rows($('signalPathRows'), [
         ...(status?.rendererLayout ? [[t('app.signal.outputChain'),outputPathLabel]] : []),
-        ...(binaural ? binauralDiagnostics(status.binauralMetrics) : []),
+        ...rates,
+        ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
+        ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
+        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings) : []),
         ['Media Foundation', mft?.state ?? t('common.notReceived')],
         [t('app.signal.pcmCapture'), pcmCapture?.state ?? (pcmCapture ? t('common.loaded') : t('common.notReceived'))],
         ...(pcmCapture?.activeSources == null ? [] : [
@@ -1799,7 +1826,7 @@ function watchSignalPath(http, generation) {
         ] : []),
         [t('app.signal.ingressDrops'), `${input.discardedBlocks??'–'} / ${input.queueRejected??'–'}`],
         ] : []),
-        ...(wasapi ? [['WASAPI', output?.hr ? t('app.signal.wasapiError', {hr: output.hr}) : Number.isFinite(output?.writtenFrames) ? t('app.signal.wasapiWritten', {frames: output.writtenFrames.toLocaleString()}) : t('app.signal.wasapiWaiting')]] : []),
+        ...(wasapi ? [['WASAPI',wasapiState(status.output)]] : []),
         [t('app.signal.gainLimiter'), meter ? `${gain} dB / −${meter.reductionDb.toFixed(1)} dB` : t('common.waitingLevel')],
         ...(loudness ? [
           [t('app.signal.hardwareAttenuation'), Number.isFinite(loudness.hardwareAttenuationDb) ? `${displayNumber(loudness.hardwareAttenuationDb,1)} dB` : t('common.unavailable')],

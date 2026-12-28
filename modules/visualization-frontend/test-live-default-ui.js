@@ -211,9 +211,22 @@ for(const [backend,adapter,metrics] of [
   const status={
     rendererLayout:'7.1.4',deviceLayout:'2.0',outputBackend:backend,
     adapter,binauralMetrics:metrics,rendererInstances:1,input:{spatialBlocks:[1,2]},
+    binauralSettings:{profile:'user-sofa',decoder:'magls-pc',nearFieldDvf:false},
     // Deliberately include a stale sidecar in non-WASAPI replies.
-    output:{stats:{writtenFrames:480},loudness:{hardwareAttenuationDb:-3}},
+    output:{state:'running',stats:{writtenFrames:480},loudness:{hardwareAttenuationDb:-3}},
   };
+  if(metrics?.mode===1){
+    Object.assign(status,{sourceSampleRate:48000,configuredDeviceSampleRate:96000,
+      requestedDeviceSampleRate:96000,deviceRatePolicy:'exact',deviceSampleRate:44100,
+      deviceRateMismatch:true,deviceBufferFrames:441,rendererDelayFrames:48,
+      resamplerLookaheadSourceFrames:144,resamplerLookaheadMs:3});
+    Object.assign(status.output,{state:'playing',sourceFrames:960,sourceSeconds:0.02,writtenFrames:1401,writtenSeconds:0.02});
+  }else if(metrics?.mode===0){
+    Object.assign(status,{sourceSampleRate:48000,configuredDeviceSampleRate:48000,requestedDeviceSampleRate:null,
+      deviceRatePolicy:'system-mix',deviceSampleRate:96000,deviceBufferFrames:192,
+      rendererDelayFrames:48,resamplerLookaheadSourceFrames:0,resamplerLookaheadMs:0});
+    Object.assign(status.output,{sourceFrames:0,sourceSeconds:0,writtenFrames:0,writtenSeconds:0});
+  }
   const session=await runAppSession({
     locale:'en',
     fetchHandler:async url=>{
@@ -233,12 +246,29 @@ for(const [backend,adapter,metrics] of [
     assert.equal(rows.has('Device attenuation'),backend==='wasapi');
     assert.equal(chain.includes('ASIO'),backend==='asio');
     assert.equal(chain.includes('WASAPI'),backend==='wasapi');
-    if(backend==='wasapi')assert.equal(rows.get('WASAPI'),'480 frames written');
+    if(backend==='wasapi')assert.equal(rows.get('WASAPI'),'Running');
     if(adapter==='LSAC'){
       assert.ok(chain.includes('LSAC'));
       assert.equal(rows.has('Interaural correlation'),false);
+      assert.equal(rows.has('Head profile'),false);
+      assert.equal(rows.get('Device frames written'),'480');
+      assert.equal(rows.get('Reported device rate'),'Unavailable');
+      assert.equal(rows.has('Renderer reference delay'),false);
+      assert.equal(rows.has('Output resampler lookahead'),false);
     }else if(metrics?.mode===1){
       assert.ok(chain.includes('Hybrid spatial'));
+      assert.equal(rows.get('Head profile'),'Custom SOFA');
+      assert.equal(rows.get('Ambisonic decoder'),'MagLS-PC');
+      assert.equal(rows.get('Near-field compensation (DVF)'),'Disabled');
+      assert.equal(rows.get('Source / DSP rate'),'48,000 Hz');
+      assert.equal(rows.get('Device request'),'96,000 Hz');
+      assert.equal(rows.get('Reported device rate'),'44,100 Hz (differs from request)');
+      assert.equal(rows.get('Device buffer'),'441 frames · 10.00 ms');
+      assert.equal(rows.get('Renderer reference delay'),'48 source frames · 1.00 ms');
+      assert.equal(rows.get('Output resampler lookahead'),'144 source frames · 3.00 ms');
+      assert.equal(rows.get('Source frames'),'960 · 0.020 s');
+      assert.equal(rows.get('Device frames written'),(1401).toLocaleString()+' · 0.020 s');
+      assert.match(session.getEl('signalPathDiagMeta').textContent,/44,100 Hz/);
       assert.equal(rows.get('Direct / overflow / bed channels'),'16 / 3 / 16');
       assert.equal(rows.get('Mode crossfade'),'Active');
       assert.equal(rows.get('Head pose age'),'1250 µs');
@@ -246,6 +276,14 @@ for(const [backend,adapter,metrics] of [
       assert.equal(rows.get('Interaural correlation'),'0.625');
     }else if(metrics?.mode===0){
       assert.ok(chain.includes('Reference crossfeed'));
+      assert.equal(rows.has('Head profile'),false,'hybrid settings must not be reported as an active crossfeed stage');
+      assert.equal(rows.get('Device request'),'Follow Windows mix rate');
+      assert.equal(rows.get('Reported device rate'),'96,000 Hz');
+      assert.equal(rows.get('Device buffer'),'192 frames · 2.00 ms');
+      assert.equal(rows.get('Renderer reference delay'),'48 source frames · 1.00 ms');
+      assert.equal(rows.get('Output resampler lookahead'),'0 source frames · 0.00 ms');
+      assert.equal(rows.get('Source frames'),'0 · 0.000 s');
+      assert.equal(rows.get('Device frames written'),'0 · 0.000 s');
       assert.equal(rows.get('Direct / overflow / bed channels'),'0 / 0 / 0');
       assert.equal(rows.get('Mode crossfade'),'Idle');
       assert.equal(rows.get('Head pose age'),'Unavailable');
@@ -253,6 +291,8 @@ for(const [backend,adapter,metrics] of [
       assert.equal(rows.get('Interaural correlation'),'0.000');
     }else if(!metrics){
       assert.equal(rows.get('Binaural headphones'),'Waiting for samples');
+      assert.equal(rows.get('Reported device rate'),'Unavailable');
+      assert.equal(rows.has('Device frames written'),false);
       assert.ok(!chain.includes('Reference crossfeed'));
     }else{
       assert.ok(chain.includes(metrics.mode===2?'Measured room':'Binaural headphones'));

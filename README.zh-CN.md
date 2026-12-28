@@ -36,7 +36,7 @@ python .\modules\visualization-frontend\serve.py
 
 | 环节 | 功能与使用条件 |
 | --- | --- |
-| 捕获与渲染 | 支持 44.1、48 和 96 kHz PCM 输入，渲染端统一使用 48 kHz。扬声器路径继续将支持的扩展布局折叠为 7.1.4 声床。Croksor 集成了经适配的 ROAR 1.1 渲染器，也可选用独立的 LIRA 后端。 |
+| 捕获与渲染 | 支持 44.1、48 和 96 kHz PCM 输入，渲染端统一使用 48 kHz。扬声器路径将支持的扩展声床折叠为 7.1.4。Croksor 可使用[带 Merula OLR 补丁的 ROAR 1.2.1](modules/croksor/README.md#roar-speaker-rendering)，也可选用独立的 LIRA 后端。 |
 | [双耳耳机](modules/binaural-renderer/README.md) | 选择双耳渲染器与 WASAPI 或 ASIO 双声道输出。渲染器直接使用空间对象和扩展声床位置，渲染后可独立校准左、右声道。已验证的范围见[验证记录](docs/binaural/VALIDATION.md)。 |
 | ASIO | 需安装设备厂商驱动。时钟跟踪会处理缓冲欠载，进入静音和恢复输出时会平滑调整增益。 |
 | Inferno AoIP | 需按网络环境配置接收端订阅。自适应重采样可补偿收发端之间的时钟偏差。 |
