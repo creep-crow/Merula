@@ -13,6 +13,30 @@ const output_stream = @import("output_stream.zig");
 const a = u.a;
 const c = u.c;
 pub const Config = struct { version: u32 = 1, spatialFormat: []const u8 = "WindowsSonic", fullTiming: bool = false };
+pub const SessionScript = enum {
+    launch,
+    restore,
+    query,
+
+    pub fn resolve(script: SessionScript, root: []const u8) ![]u8 {
+        const relative: []const u8 = switch (script) {
+            .launch => "modules/zig-scheduler/Run-GameTelemetry.ps1",
+            .restore => "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
+            .query => "modules/pipeline-init/Spatial-Format.ps1",
+        };
+        const path = try u.join(&.{ root, relative });
+        defer a.free(path);
+        return module_guard.verifyModulePathWithRoot(a, root, path) catch |err| switch (err) {
+            error.ModulePathOpenFailed => return switch (script) {
+                .launch => error.SessionScriptUnavailable,
+                .restore => error.RestoreScriptUnavailable,
+                .query => error.SpatialQueryUnavailable,
+            },
+            else => return err,
+        };
+    }
+};
+
 pub fn validFormat(format: []const u8) bool {
     return knownFormat(format) != null;
 }
@@ -286,7 +310,7 @@ test "reload-dsp separates pending and active revisions across unprocessed, fail
     try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
 }
 
-test "a failed durable start keeps the stopped session and permits another start" {
+test "missing orchestrator or failed durable start keeps the stopped session and permits retry" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try tmp.dir.realpathAlloc(a, ".");
@@ -311,13 +335,32 @@ test "a failed durable start keeps the stopped session and permits another start
         .session = prior,
     };
     const generation = controller.hook_proof_generation;
-    try tmp.dir.makeDir("session.json");
+    try controller.save();
+    const session_path = try tmp.dir.realpathAlloc(a, "session.json");
+    defer a.free(session_path);
+    const original = try u.read(session_path);
+    defer a.free(original);
+    const log = try u.join(&.{ home, "never.log" });
+    defer a.free(log);
     for ([_]u32{ 42, 43 }) |owner| {
         const bytes = try u.json(.{ .ownerPid = owner, .endpoint = "next" });
         defer a.free(bytes);
         var payload = try u.parse(bytes);
         defer payload.deinit();
-        try std.testing.expectError(error.AtomicReplaceFailed, controller.command("start-session", payload.value));
+        try std.testing.expectError(error.SessionScriptUnavailable, controller.command("start-session", payload.value));
+        const next = Session{ .id = "new", .outputDirectory = home, .config = .{}, .ownerPid = owner, .endpoint = "next" };
+        {
+            // Simulate a reader that prevents the atomic replacement.
+            const reader = try module_guard.openFileNoReparse(a, session_path, module_guard.win.GENERIC_READ, module_guard.win.FILE_SHARE_READ, null, module_guard.win.OPEN_EXISTING, module_guard.win.FILE_ATTRIBUTE_NORMAL, home);
+            defer module_guard.closeHandle(reader);
+            try std.testing.expectError(error.AtomicReplaceFailed, controller.spawnWithIntent(next, &.{}, log));
+        }
+        // Empty argv fails synchronously after the durable intent was written.
+        try std.testing.expectError(error.ChildSpawn, controller.spawnWithIntent(next, &.{}, log));
+        const after = try u.read(session_path);
+        defer a.free(after);
+        try std.testing.expectEqualStrings(original, after);
+        try std.testing.expect(!u.exists(log));
         try std.testing.expectEqualStrings("stopped", controller.state);
         try std.testing.expectEqualStrings(prior.id, controller.session.?.id);
         try std.testing.expectEqual(prior.ownerPid, controller.session.?.ownerPid);
@@ -326,13 +369,27 @@ test "a failed durable start keeps the stopped session and permits another start
         try std.testing.expectEqual(generation, controller.hook_proof_generation);
         try std.testing.expect(controller.process == null and controller.ready_event == null);
     }
-    try tmp.dir.deleteDir("session.json");
-    try controller.save();
-    const session_path = try tmp.dir.realpathAlloc(a, "session.json");
-    defer a.free(session_path);
-    var saved = try u.load(session_path);
-    defer saved.deinit();
-    try std.testing.expectEqualStrings(prior.id, try u.string(u.field(saved.value, "id")));
+}
+
+test "failure before the first child exists leaves no session or persistent lock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = try Controller.init(home, home, "unused", 0, 0);
+    const path = try u.join(&.{ home, "session.json" });
+    defer a.free(path);
+    const next = Session{ .id = "first", .outputDirectory = home, .config = .{}, .ownerPid = 42, .endpoint = "next" };
+    // An existing directory cannot serve as a child log.
+    try tmp.dir.makeDir("blocked.log");
+    const log = try u.join(&.{ home, "blocked.log" });
+    defer a.free(log);
+    try std.testing.expectError(error.ChildLog, controller.spawnWithIntent(next, &.{home}, log));
+    try std.testing.expect(!u.exists(path));
+    try std.testing.expect(controller.session == null and controller.process == null);
+    const restarted = try Controller.init(home, home, "unused", 0, 0);
+    try std.testing.expectEqualStrings("idle", restarted.state);
+    try std.testing.expect(restarted.session == null);
 }
 
 test "reload-dsp retains the actual binaural commit across an overlapping failure and a locked session file" {
@@ -1402,6 +1459,9 @@ pub const Controller = struct {
         defer a.free(path);
         const body = try u.json(session.withOutputStatus(false));
         defer a.free(body);
+        try writeSessionBytes(path, body);
+    }
+    fn writeSessionBytes(path: []const u8, body: []const u8) !void {
         // An off-lock proof reader may still hold the previous session open
         // at the instant of a Windows replacement. Retry only this control
         // file, retaining the normal path checks and durable atomic write.
@@ -1415,6 +1475,31 @@ pub const Controller = struct {
             };
             return;
         }
+    }
+    const LaunchAttempt = union(enum) { spawned: u.Process, rollback_failed: anyerror };
+
+    // Called under the controller mutex and the backend's exclusive owner lock.
+    // No fallible step may follow CreateProcessW in spawnLogUnderRoot. Only a
+    // synchronous failure there proves this attempt never owned a child.
+    fn spawnWithIntent(self: *Controller, next: Session, args: []const []const u8, log: []const u8) !LaunchAttempt {
+        const path = try self.statePath("session.json");
+        defer a.free(path);
+        const prior = u.read(path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (prior) |bytes| a.free(bytes);
+        if ((self.session != null) != (prior != null)) return error.SessionRecordChanged;
+        try self.persistSession(next);
+        const child = u.spawnLogUnderRoot(args, log, self.home) catch |spawn_error| {
+            if (prior) |bytes| {
+                writeSessionBytes(path, bytes) catch |err| return .{ .rollback_failed = err };
+            } else {
+                std.fs.cwd().deleteFile(path) catch |err| return .{ .rollback_failed = err };
+            }
+            return spawn_error;
+        };
+        return .{ .spawned = child };
     }
     fn save(self: *Controller) !void {
         if (self.session) |*session| {
@@ -2263,7 +2348,7 @@ pub const Controller = struct {
                 const digest = sha256Hex(encoded);
                 active_revision = try a.dupe(u8, &digest);
             }
-            errdefer if (active_revision) |rev| a.free(rev);
+            defer if (active_revision) |rev| a.free(rev);
             const endpoint = try u.string(u.field(value, "endpoint"));
             if (endpoint.len == 0) return error.EndpointRequired;
             if (playback) |*profile| {
@@ -2282,50 +2367,31 @@ pub const Controller = struct {
                 return .{ .immediate = try self.statusLocked() };
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
+            // Prove the installation and prepare all inputs before publishing a
+            // session that recovery would otherwise have to treat as live.
+            const verified_script = try SessionScript.launch.resolve(self.root);
+            defer a.free(verified_script);
+            const powershell = try module_guard.systemPowerShellPath(a);
+            defer a.free(powershell);
             var nonce: [16]u8 = undefined;
             std.crypto.random.bytes(&nonce);
-            // Publish durable intent before replacing the stopped session.
-            // A persist failure must leave the original owner, revision and
-            // playback arena usable. No ready event or process exists yet.
-            const next: Session = blk: {
-                const id = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
-                errdefer a.free(id);
-                const dir = try u.join(&.{ self.home, "sessions", id });
-                errdefer a.free(dir);
-                const device = try a.dupe(u8, endpoint);
-                errdefer a.free(device);
-                var proposal = Session{
-                    .playback = playback,
-                    .activeConfigurationRevision = active_revision,
-                    .id = id,
-                    .outputDirectory = dir,
-                    .config = self.config,
-                    .ownerPid = owner,
-                    .endpoint = device,
-                };
-                proposal.config.spatialFormat = knownFormat(frontend) orelse return error.InvalidConfig;
-                try self.persistSession(proposal);
-                break :blk proposal;
+            var adopted = false;
+            const ident = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
+            defer if (!adopted) a.free(ident);
+            const output = try u.join(&.{ self.home, "sessions", ident });
+            defer if (!adopted) a.free(output);
+            const device = try a.dupe(u8, endpoint);
+            defer if (!adopted) a.free(device);
+            var next = Session{
+                .playback = playback,
+                .activeConfigurationRevision = active_revision,
+                .id = ident,
+                .outputDirectory = output,
+                .config = self.config,
+                .ownerPid = owner,
+                .endpoint = device,
             };
-            const ident = next.id;
-            const output = next.outputDirectory;
-            self.state = next.state;
-            self.clearFaultLocked();
-            self.resetTestSignalStatusCache();
-            self.session = next;
-            active_revision = null;
-            if (self.playback_owner) |*prior| prior.deinit();
-            self.playback_owner = playback_owner;
-            playback_owner = null;
-            self.clearPendingReloads();
-            self.reload_save_pending = false;
-            self.bumpHookProofGenerationLocked();
-            errdefer {
-                self.state = "faulted";
-                self.setFaultLocked("LaunchFailed", null);
-                self.bumpHookProofGenerationLocked();
-                self.save() catch {};
-            }
+            next.config.spatialFormat = knownFormat(frontend) orelse return error.InvalidConfig;
             const ready_name = try u.fmt("Local\\Merula.Ready.{s}", .{ident});
             defer a.free(ready_name);
             const ready_wide = try u.wide(ready_name);
@@ -2336,12 +2402,6 @@ pub const Controller = struct {
                 _ = c.CloseHandle(event);
             };
             if (c.GetLastError() == c.ERROR_ALREADY_EXISTS) return error.ReadyEventAlreadyExists;
-            const script = try u.join(&.{ self.root, "modules/zig-scheduler/Run-GameTelemetry.ps1" });
-            defer a.free(script);
-            const verified_script = try module_guard.verifyModulePathWithRoot(a, self.root, script);
-            defer a.free(verified_script);
-            const powershell = try module_guard.systemPowerShellPath(a);
-            defer a.free(powershell);
             const exe = try std.fs.selfExePathAlloc(a);
             defer a.free(exe);
             const ownerText = try u.fmt("{d}", .{owner});
@@ -2355,15 +2415,42 @@ pub const Controller = struct {
             var launchArgs = std.ArrayList([]const u8).init(a);
             defer launchArgs.deinit();
             try launchArgs.appendSlice(&.{ powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", verified_script, "-OutputDirectory", output, "-SpatialFormat", frontend, "-Managed", "-OwnerPid", ownerText, "-Endpoint", endpoint, "-SchedulerExecutable", exe, "-TelemetryPython", self.python, "-TelemetryPort", tport, "-FrontendOrigin", origin, "-ReadyEvent", ready_name });
-            if (playback) |settings| {
-                // The existing orchestrator requires a new output directory.
-                // Keep launch settings beside it until the orchestrator creates it.
-                const path = try u.fmt("{s}.playback.json", .{output});
-                try u.writeJson(path, settings);
+            const profile_path = if (playback != null) try u.fmt("{s}.playback.json", .{output}) else null;
+            defer if (profile_path) |path| a.free(path);
+            if (profile_path) |path| {
+                // The orchestrator creates the output directory itself.
                 try launchArgs.appendSlice(&.{ "-PlaybackConfig", path });
             }
             if (self.config.fullTiming) try launchArgs.append("-FullTiming");
-            self.process = try u.spawnLog(launchArgs.items, log);
+            if (profile_path) |path| try u.writeJsonUnderRoot(self.home, path, playback.?);
+            errdefer if (!adopted) {
+                if (profile_path) |path| u.remove(path);
+            };
+            const attempt = try self.spawnWithIntent(next, launchArgs.items, log);
+            adopted = true;
+            self.state = next.state;
+            self.clearFaultLocked();
+            self.resetTestSignalStatusCache();
+            self.session = next;
+            active_revision = null;
+            if (self.playback_owner) |*prior| prior.deinit();
+            self.playback_owner = playback_owner;
+            playback_owner = null;
+            self.clearPendingReloads();
+            self.reload_save_pending = false;
+            self.bumpHookProofGenerationLocked();
+            errdefer {
+                // Retain ownership if the durable rollback or a post-spawn
+                // write failed. Neither case permits a second concurrent start.
+                self.state = "faulted";
+                self.setFaultLocked("LaunchFailed", null);
+                self.bumpHookProofGenerationLocked();
+                self.save() catch {};
+            }
+            self.process = switch (attempt) {
+                .spawned => |child| child,
+                .rollback_failed => |err| return err,
+            };
             self.ready_event = ready_event;
             ready_event = null;
             self.session.?.orchestratorPid = self.process.?.pid;

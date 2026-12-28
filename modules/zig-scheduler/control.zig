@@ -170,9 +170,11 @@ fn reconfirmEndpoint(root: []const u8, home: []const u8, session: u.Value, outpu
         const now: u64 = @intCast(@max(0, std.time.timestamp()));
         if (now -| (u.number(u.field(previous.value, "checkedAt")) catch 0) < 15) return;
     }
-    try u.writeJson(attempt_path, .{ .checkedAt = std.time.timestamp() });
-    const helper = try u.join(&.{ root, "tools/zig-scheduler/Confirm-EndpointRestore.ps1" });
+    const helper = try backend.SessionScript.restore.resolve(root);
     defer a.free(helper);
+    const query = try backend.SessionScript.query.resolve(root);
+    defer a.free(query);
+    try u.writeJson(attempt_path, .{ .checkedAt = std.time.timestamp() });
     const session_path = try u.join(&.{ home, "session.json" });
     defer a.free(session_path);
     const executable = try std.fs.selfExePathAlloc(a);
@@ -255,6 +257,14 @@ pub fn isOutputConfiguredJson(bytes: []const u8) bool {
 fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     const command = args[1];
     if (std.mem.eql(u8, command, "preflight")) {
+        // The tray prepares the endpoint as soon as preflight succeeds.
+        // Reject an incomplete install before any audio or pipeline work.
+        for ([_]backend.SessionScript{ .launch, .restore, .query }) |script| {
+            const verified = try script.resolve(root);
+            a.free(verified);
+        }
+        const powershell = try module_guard.systemPowerShellPath(a);
+        a.free(powershell);
         const pid = try u.audioPid();
         _ = try u.checkTarget(pid);
         _ = try u.checkModules(pid);
@@ -421,6 +431,21 @@ pub fn runObserved(args: []const []const u8, root: []const u8, home: []const u8,
 }
 pub fn run(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     return runObserved(args, root, home, false);
+}
+
+test "preflight reports a missing session script without touching the audio host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    try std.testing.expectEqual(@as(u8, 20), try run(&.{ "scheduler", "preflight" }, home, home));
+    const failure_path = try u.join(&.{ home, "last-error.json" });
+    defer a.free(failure_path);
+    var failure = try u.load(failure_path);
+    defer failure.deinit();
+    try std.testing.expectEqualStrings("SessionScriptUnavailable", try u.string(u.field(failure.value, "error")));
+    try std.testing.expectEqualStrings("installation_incomplete", try u.string(u.field(u.field(failure.value, "fault"), "category")));
+    try std.testing.expectEqual(@as(u8, 10), try observe(home, home));
 }
 
 test "pre-start output guard rejects empty asio driver without fault exit code 20" {
