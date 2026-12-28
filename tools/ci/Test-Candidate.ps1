@@ -68,6 +68,10 @@ try {
   )
   & $cargoBin @croksorTestArgs
   if($LASTEXITCODE){throw 'Croksor Rust unit tests failed'}
+  & $Python modules/croksor/Test-GainReuse.py
+  if($LASTEXITCODE){throw 'ROAR object metadata and gain cache contract failed'}
+  & $Python modules/croksor/Test-ZeroGain.py --kernel-only
+  if($LASTEXITCODE){throw 'ROAR silence kernel differs from the pinned reference'}
   $croksorDefaultCheckArgs = @(
    '+1.97.1-x86_64-pc-windows-gnullvm', 'test',
    '--config', "$root/tools/aoip/cargo-official-index.toml",
@@ -179,6 +183,18 @@ try {
   if($LASTEXITCODE){throw 'Offline suite failed: Binaural (modules/binaural-renderer/Cargo.toml)'}
   & $cargoBin '+1.97.1-x86_64-pc-windows-gnullvm' test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml --target-dir (Join-Path $root 'build/ci-test/profile-windows')
   if($LASTEXITCODE){throw 'Offline suite failed: Binaural Windows profile access'}
+  $vectorTestArgs = @(
+   '+1.97.1-x86_64-pc-windows-gnullvm', 'test', '--locked', '--offline',
+   '--target', 'x86_64-pc-windows-gnullvm',
+   '--manifest-path', 'modules/binaural-renderer/vector/Cargo.toml',
+   '--target-dir', (Join-Path $root 'build/ci-test/vector')
+  )
+  & $cargoBin @vectorTestArgs
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural instruction selection'}
+  & $cargoBin @vectorTestArgs --features force-portable
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural portable instruction selection'}
+  & $cargoBin @binauralTestArgs --lib --features nsp-vector/force-portable
+  if($LASTEXITCODE){throw 'Offline suite failed: Binaural portable kernels'}
  }
 
  if (Test-ShouldRun 'MediaFoundationDecoder') {
@@ -320,6 +336,21 @@ try {
   $pythonTestDirs += @('modules/pipeline-init','modules/telemetry')
   if (-not $SkipCrossPlatform) {
    $pythonTestDirs += @('modules/croksor','tools/edid-probe','modules/visualization-contract')
+  } else {
+   # Linux discovers the portable Croksor contracts but cannot execute
+   # these release DLL tests. Fail on a missing artifact before unittest
+   # can classify every native check as skipped.
+   foreach ($dll in @(
+    'build/nsp-product/runtime/release/nsp_croksor.dll',
+    'build/pcm-capture-v1/NSP.PcmIngress.dll',
+    'build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll'
+   )) {
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing Core artifact: $dll" }
+   }
+   foreach ($pattern in @('test_binaural_output.py','test_pcm_ingress_unified.py','test_lira_discontinuity.py')) {
+    & $Python -m unittest discover -s modules/croksor -p $pattern -v
+    if($LASTEXITCODE){throw "Windows Croksor DLL regression failed: $pattern"}
+   }
   }
  }
  if (Test-ShouldRun 'PackageRelease') {

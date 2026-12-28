@@ -1,17 +1,20 @@
 //! Silent end-to-end renderer contracts. Only the test harness touches the
 //! system allocator. Spectra, delays, sums, and decay estimates are measured
 //! from public stereo output, independently of the renderer's private kernels.
+//! Symmetry and idealized timing require the analytical reference. Tests
+//! with a supplied SOFA still use that measured table. See phase1_scene.rs
+//! for production H7 routing, asymmetric responses and the actual HOA bus.
 use nsp_binaural::*;
 use rustfft::{FftPlanner, num_complex::Complex64 as C};
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
     f64::consts::{FRAC_PI_2, PI, TAU},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
+#[path = "support/allocations.rs"]
+mod allocations;
 
 const FS: f64 = 48_000.;
 const N: usize = 480;
@@ -27,7 +30,7 @@ fn dry(n: usize, budget: usize) -> BinauralConfig {
     let mut cfg = BinauralConfig {
         block_frames: n,
         equal_loudness_match: false,
-        ..Default::default()
+        ..BinauralConfig::reference()
     };
     cfg.hybrid.max_direct_objects = budget;
     cfg.hybrid.externalization = 0.;
@@ -95,6 +98,14 @@ fn impulse(engine: &mut BinauralEngine, xyz: [f64; 3]) -> Vec<[f32; 2]> {
         y.iter().flatten().any(|x| x.abs() > 1e-3),
         "Silent IR at {xyz:?}"
     );
+    y
+}
+
+fn complete_impulse(engine: &mut BinauralEngine, xyz: [f64; 3]) -> Vec<[f32; 2]> {
+    let mut y = impulse(engine, xyz);
+    // The bilateral delay line can still feed a 256-tap decoder after
+    // the object disappears. Observe its full duration, not just block 0.
+    y.extend(render(engine, &frame(N, &[], &[])));
     y
 }
 
@@ -263,7 +274,7 @@ fn t2_signed_160_object_and_17_bed_superposition_including_absent_voice_tails() 
     let mut direct = engine(dry(N, 1));
     let mut overflow = engine(dry(N, 0));
     let mut combined = engine(dry(N, 16));
-    let mut reference = vec![[0_f64; 2]; 2 * N];
+    let mut reference = vec![[0_f64; 2]; 3 * N];
     let mut signals = vec![[0_f32; N]; 177];
     for (i, signal) in signals.iter_mut().enumerate() {
         let t = N - 1 - (i * 37) % N;
@@ -324,7 +335,7 @@ fn t2_signed_160_object_and_17_bed_superposition_including_absent_voice_tails() 
             let (az, el) = bed_angles[i - 160];
             (cartesian(az.to_radians(), el.to_radians(), 1.), 1.)
         };
-        let response = impulse(if i < 16 { &mut direct } else { &mut overflow }, xyz);
+        let response = complete_impulse(if i < 16 { &mut direct } else { &mut overflow }, xyz);
         for (h, out) in response.iter().zip(&mut reference[t..]) {
             for (v, sum) in h.iter().zip(out) {
                 *sum += f64::from(*v) * f64::from(x[t]) * f64::from(gain);
@@ -341,7 +352,17 @@ fn t2_signed_160_object_and_17_bed_superposition_including_absent_voice_tails() 
         ),
         (16, 144, 16)
     );
-    actual.extend(render(&mut combined, &frame(N, &[], &[])));
+    let tail = combined.tail_frames();
+    assert!((1..2 * N).contains(&tail));
+    for _ in 0..2 {
+        actual.extend(render(&mut combined, &frame(N, &[], &[])));
+    }
+    assert!(
+        actual[N + tail..]
+            .iter()
+            .flatten()
+            .all(|x| f64::from(x.abs()) < MINUS_110_DB)
+    );
     assert!(reference[N..].iter().flatten().any(|x| x.abs() > 0.01));
     for (i, (a, b)) in actual
         .iter()
@@ -427,10 +448,10 @@ fn t2_one_frame_generation_churn_matches_continuous_convolution() {
     // samples arrive. Every pending output must be mixed exactly once.
     let mut e = engine(dry(1, 1));
     let mut reference = engine(dry(N, 1));
-    let mut expected = vec![[0.; 2]; N + 256];
+    let mut expected = vec![[0.; 2]; 2 * N + 256];
     let mut actual = Vec::with_capacity(expected.len());
     let directions = [(-65., -20.), (15., 10.), (70., 30.), (-135., 0.)];
-    let h = directions.map(|(az, el)| impulse(&mut reference, obj(&[], az, el).raw_xyz_m));
+    let h = directions.map(|(az, el)| complete_impulse(&mut reference, obj(&[], az, el).raw_xyz_m));
     for t in 0..256 {
         let j = t % directions.len();
         let (az, el) = directions[j];
@@ -445,7 +466,7 @@ fn t2_one_frame_generation_churn_matches_continuous_convolution() {
             out[1] += x[0] * ir[1];
         }
     }
-    for _ in 0..N {
+    for _ in 0..2 * N {
         actual.extend(render(&mut e, &frame(1, &[], &[])));
     }
     assert_samples_close(&actual, &expected);
@@ -665,7 +686,7 @@ fn room_engine(
 fn t4_lfe_gain_is_separate_from_profile_room_head_rotation_and_equal_power_fades() {
     let mut cfg = BinauralConfig {
         mode: MODES[0],
-        ..Default::default()
+        ..BinauralConfig::reference()
     };
     cfg.hybrid.lfe_gain_db = 10.;
     cfg.brir.lfe_gain_db = -10.;
@@ -738,7 +759,7 @@ fn t4_lfe_gain_is_separate_from_profile_room_head_rotation_and_equal_power_fades
 
 #[test]
 fn t4_lfe_gain_updates_are_continuous_and_unity_lfe_never_leaks() {
-    let mut cfg = BinauralConfig::default();
+    let mut cfg = BinauralConfig::reference();
     let mut e = room_engine(cfg.clone(), Arc::default(), Arc::default());
     let pcm = [0.25; N];
     let mut lfe = frame(N, &[], &[]);
@@ -944,6 +965,31 @@ fn t6_sofa_common_coloration_is_removed_at_every_cardinal_direction() {
     }
 }
 
+// For these finite, nonzero responses Jensen's relation gives a separate
+// phase check. A zero outside the unit circle increases the geometric
+// mean relative to the magnitude of the first coefficient.
+fn initial_coefficient_matches_spectrum(first: f64, h: &[C]) -> bool {
+    let last = h.len() - 1;
+    let log_sum = h.iter().map(|v| v.norm().ln()).sum::<f64>();
+    let log_mean = (2. * log_sum - h[0].norm().ln() - h[last].norm().ln()) / (2 * last) as f64;
+    let geometric = log_mean.exp();
+    first > 0. && geometric.is_finite() && geometric > 0. && (geometric - first).abs() < 1e-5
+}
+
+#[test]
+fn t7_causal_minimum_phase_can_peak_after_the_first_tap() {
+    // (1 + 0.6 z^-1)^2 has both zeros at -0.6. Reversing the taps
+    // preserves magnitude and peak position but moves the zeros outside.
+    for (impulse, valid) in [([1., 1.2, 0.36], true), ([0.36, 1.2, 1.], false)] {
+        let h = spectrum(impulse.into_iter(), 48000);
+        assert_eq!(
+            initial_coefficient_matches_spectrum(f64::from(impulse[0]), &h),
+            valid
+        );
+        assert!(impulse[1] > impulse[0] && impulse[1] > impulse[2]);
+    }
+}
+
 #[test]
 fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
     // Uniform 10 Hz measurement grid. A broad peak, an over-limit dip
@@ -956,8 +1002,8 @@ fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
     assert_eq!(ir.len(), 1024);
     let mut dirac = vec![0_f32; ir.len() + 101];
     dirac[100] = 1.;
-    // Evaluate the causal FIR for *every* output, including before the
-    // actual response peak. A delayed linear-phase inverse fails here.
+    // Evaluate the returned coefficients at every output time. This
+    // tests the offline design. P3 also checks the downstream processor.
     let y: Vec<f64> = (0..dirac.len())
         .map(|i| {
             dirac[..=i]
@@ -974,12 +1020,14 @@ fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
         .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
         .unwrap()
         .0;
+    assert!(y[..100].iter().all(|&v| v == 0.));
+    assert!(y.iter().all(|v| v.is_finite()) && y[100] > 0.);
     let pre = y[..peak].iter().map(|v| v * v).sum::<f64>();
-    assert!(
-        y[peak] > 0. && pre < 1e-10 * y[peak].powi(2),
-        "peak={peak}, pre-echo energy={pre:e}"
+    let total = y.iter().map(|v| v * v).sum::<f64>();
+    eprintln!(
+        "T7 onset=100 peak={peak} pre_peak_fraction={:.8e}",
+        pre / total
     );
-    assert_eq!(peak, 100);
     let h = spectrum(y.iter().map(|v| *v as f32), 48000);
     let gain = |hz: usize| db(h[hz].norm());
     for (hz, expected) in [
@@ -1003,11 +1051,7 @@ fn t7_inverse_impulse_pre_echo_minimum_phase_and_eq_accuracy() {
             db(v.norm())
         );
     }
-    // Jensen's formula: a minimum-phase FIR's |h[0]| equals the geometric
-    // mean spectral magnitude. Peak location alone cannot establish this.
-    let log_sum = h.iter().map(|v| v.norm().ln()).sum::<f64>();
-    let geometric = ((2. * log_sum - h[0].norm().ln() - h[24000].norm().ln()) / 48000.).exp();
-    assert!((geometric - y[100]).abs() < 1e-5);
+    assert!(initial_coefficient_matches_spectrum(y[100], &h));
 }
 
 #[test]
@@ -1118,13 +1162,13 @@ fn t8_measured_calibration_probes_both_inputs_and_caps_quiet_profile_gain() {
     let mut cfg = dry(N, 1);
     cfg.mode = MODES[2];
     cfg.equal_loudness_match = true;
-    for invalid in [0., f32::NAN, f32::INFINITY] {
+    for invalid in [0., f32::NAN, f32::INFINITY, 1e24] {
         assert!(matches!(
             BinauralEngine::with_room(cfg.clone(), Arc::default(), Some(Box::new(Matrix(invalid)))),
             Err(BinauralError::BrirLoadFailed(_))
         ));
     }
-    for scale in [0.01, 1., 2.] {
+    for scale in [0.01, 1., 2., 100.] {
         let mut e =
             BinauralEngine::with_room(cfg.clone(), Arc::default(), Some(Box::new(Matrix(scale))))
                 .unwrap();
@@ -1159,12 +1203,57 @@ fn t8_measured_calibration_probes_both_inputs_and_caps_quiet_profile_gain() {
 }
 
 #[test]
+fn t8_invalid_live_room_response_is_silent_and_cannot_contaminate_a_later_block() {
+    struct FaultyRoom;
+    impl room::MeasuredRoom for FaultyRoom {
+        fn tail_frames(&self) -> usize {
+            0
+        }
+        fn reset(&mut self) {}
+        fn process(&mut self, frames: &mut [[f32; 2]]) {
+            // Calibration probes only one input at a time. Fail when a
+            // centred source excites both inputs on the last sample.
+            for pair in frames {
+                if pair[0] > 0. && pair[1] > 0. {
+                    pair[0] = f32::INFINITY;
+                }
+            }
+        }
+    }
+    let mut cfg = dry(N, 1);
+    cfg.mode = MODES[2];
+    let mut e = BinauralEngine::with_room(cfg, Arc::default(), Some(Box::new(FaultyRoom))).unwrap();
+    let mut x = [0.; N];
+    x[N - 1] = 1.;
+    let (mut l, mut r) = ([1.; N], [1.; N]);
+    assert_eq!(
+        e.process_block(&frame(N, &[obj(&x, 0., 0.)], &[]), &mut l, &mut r),
+        Err(BinauralError::InvalidRoomResponse)
+    );
+    assert!(l.iter().chain(&r).all(|&v| v == 0.));
+    assert_eq!(e.tail_frames(), 0);
+    assert!(
+        render(&mut e, &frame(N, &[], &[]))
+            .iter()
+            .flatten()
+            .all(|&v| v == 0.)
+    );
+    let bed = BedSlice {
+        channel: BedChannel::FrontLeft,
+        pcm: &x,
+    };
+    render(&mut e, &frame(N, &[], &[bed]));
+    assert_eq!(render(&mut e, &frame(N, &[], &[]))[47], [1., 0.]);
+}
+
+#[test]
 fn t8_transient_and_late_tail_share_one_static_gain() {
-    for mode in [MODES[1], MODES[2]] {
-        let mut cfg = BinauralConfig {
-            mode,
-            ..Default::default()
-        };
+    for (mode, mut cfg) in [
+        (MODES[1], BinauralConfig::reference()),
+        (MODES[1], BinauralConfig::default()),
+        (MODES[2], BinauralConfig::reference()),
+    ] {
+        cfg.mode = mode;
         let calibrated = room_ir(cfg.clone(), 63.);
         cfg.equal_loudness_match = false;
         let raw = room_ir(cfg, 63.);
@@ -1222,6 +1311,17 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
                 .unwrap()
         };
         let decay = 3. * (crossing(-25.) - crossing(-5.)) as f64 / FS;
+        let active = &late[..crossing(-25.)];
+        assert!(
+            continuous_tail(active),
+            "missing 10 ms of active tail at RT60={rt60}"
+        );
+        // A backwards power sum stays monotone even through missing
+        // audio. Check that a dropped block between callbacks is caught.
+        let mut missing = active.to_vec();
+        missing[N / 2..N / 2 + N].fill([0.; 2]);
+        assert!(!continuous_tail(&missing));
+        // Sample-level concentration remains a transient diagnostic.
         for window in edc[..crossing(-25.)].windows(2) {
             assert!(
                 10. * (window[0] / window[1]).log10() < 1.,
@@ -1257,6 +1357,21 @@ fn t8_room_schroeder_decay_interaural_coherence_and_front_protection() {
     }
 }
 
+fn continuous_tail(active: &[[f32; 2]]) -> bool {
+    let mut silent = 0;
+    for &pair in active {
+        if pair == [0.; 2] {
+            silent += 1;
+            if silent >= N {
+                return false;
+            }
+        } else {
+            silent = 0;
+        }
+    }
+    true
+}
+
 // Independent octave-rate random streams (Voss noise) per source.
 fn pink(rng: &mut u32, octaves: &mut [f32; 10], index: usize) -> f32 {
     let mut white = || {
@@ -1269,13 +1384,13 @@ fn pink(rng: &mut u32, octaves: &mut [f32; 10], index: usize) -> f32 {
     (octaves.iter().sum::<f32>() + white()) * 0.006
 }
 
-fn pink_programme_levels(equal_loudness_match: bool) -> [f64; 3] {
+fn pink_programme_levels(cfg: &BinauralConfig, equal_loudness_match: bool) -> [f64; 3] {
     let mut engines = MODES.map(|mode| {
         room_engine(
             BinauralConfig {
                 mode,
                 equal_loudness_match,
-                ..Default::default()
+                ..cfg.clone()
             },
             Arc::default(),
             Arc::default(),
@@ -1315,45 +1430,55 @@ fn pink_programme_levels(equal_loudness_match: bool) -> [f64; 3] {
     audio.each_ref().map(|x| metrics::integrated_lufs(x))
 }
 
-#[test]
-fn t8_static_mode_levels_on_uncorrelated_pink_programme() {
-    let raw = pink_programme_levels(false);
-    let lufs = pink_programme_levels(true);
-    eprintln!("integrated stereo pink programme {raw:?} → {lufs:?} LUFS");
+fn mode_spread(cfg: &BinauralConfig) -> f64 {
+    let raw = pink_programme_levels(cfg, false);
+    let lufs = pink_programme_levels(cfg, true);
+    let profile = if cfg.hybrid.reference {
+        "analytical"
+    } else {
+        "SADIE H7"
+    };
     assert!(raw.iter().chain(&lufs).all(|x| x.is_finite()));
     let min = lufs.into_iter().fold(f64::INFINITY, f64::min);
     let max = lufs.into_iter().fold(f64::NEG_INFINITY, f64::max);
-    assert!(
-        max - min <= 0.5 && max > -60. && max < 0.,
-        "mode loudness {lufs:?}"
+    assert!(min > -60. && max < 0., "mode loudness {lufs:?}");
+    eprintln!(
+        "pink {profile} {:?} {}OA room={}: {raw:?} → {lufs:?} LUFS, spread {:.4} LU",
+        cfg.hybrid.decoder,
+        cfg.hybrid.hoa_order,
+        cfg.hybrid.externalization,
+        max - min
     );
+    max - min
 }
 
-struct Count;
-thread_local! { static COUNT: Cell<Option<(usize, usize)>>=const { Cell::new(None) }; }
-
-#[global_allocator]
-static GLOBAL: Count = Count;
-
-// SAFETY: Forward every operation unchanged to System. The TLS counter is
-// constant-initialized and only touches the current test thread.
-unsafe impl GlobalAlloc for Count {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        COUNT.with(|v| {
-            if let Some((a, d)) = v.get() {
-                v.set(Some((a + 1, d)))
+fn check_mode_levels(mut cfg: BinauralConfig) {
+    // Each render starts with the same seeded programme and measured-room
+    // matrix. Vary only the spatial decoder, order and room depth. Report
+    // every combination before enforcing the worst pairwise difference.
+    let depth = cfg.hybrid.externalization;
+    let mut worst = 0_f64;
+    for decoder in [DecoderMode::BiMagLs, DecoderMode::MagLsPc] {
+        cfg.hybrid.decoder = decoder;
+        for order in [3, 4] {
+            cfg.hybrid.hoa_order = order;
+            for level in [0., depth] {
+                cfg.hybrid.externalization = level;
+                worst = worst.max(mode_spread(&cfg));
             }
-        });
-        unsafe { System.alloc(layout) }
+        }
     }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        COUNT.with(|v| {
-            if let Some((a, d)) = v.get() {
-                v.set(Some((a, d + 1)))
-            }
-        });
-        unsafe { System.dealloc(pointer, layout) }
-    }
+    assert!(worst <= 0.5, "worst calibrated mode spread {worst} LU");
+}
+
+#[test]
+fn t8_static_mode_levels_on_uncorrelated_pink_programme() {
+    check_mode_levels(BinauralConfig::reference());
+}
+
+#[test]
+fn t8_production_h7_mode_levels_dry_and_with_room() {
+    check_mode_levels(BinauralConfig::default());
 }
 
 #[test]
@@ -1378,7 +1503,7 @@ fn t9_zero_allocations_full_scene_sofa_pose_room_and_mode_edits() {
     let (mut l, mut r) = ([0.; N], [0.; N]);
     // Include the very first block, not just a warmed-up callback. No
     // cloning configuration paths or collecting the test's own output.
-    COUNT.set(Some((0, 0)));
+    allocations::start();
     for i in 0..1_000 {
         cfg.mode = MODES[(i / 11 + 1) % 3];
         cfg.hybrid.externalization = 0.1 * (1 + i % 9) as f32;
@@ -1410,8 +1535,7 @@ fn t9_zero_allocations_full_scene_sofa_pose_room_and_mode_edits() {
             e.reset()
         }
     }
-    let counts = COUNT.replace(None);
-    assert_eq!(counts, Some((0, 0)));
+    allocations::assert_none();
     assert!(calls.load(Ordering::Relaxed) - initial_calls > 250);
 }
 
@@ -1468,8 +1592,8 @@ fn t9_invalid_config_and_unprepared_profiles_fail_closed() {
 #[test]
 fn t9_bad_scene_rejections_are_transactional_even_with_discontinuity() {
     use BinauralError::*;
-    let mut e = engine(BinauralConfig::default());
-    let mut control = engine(BinauralConfig::default());
+    let mut e = engine(BinauralConfig::reference());
+    let mut control = engine(BinauralConfig::reference());
     let mut pcm = [0.; N];
     pcm[N - 1] = 0.7;
     let good = [obj(&pcm, -59., 22.)];
@@ -1595,7 +1719,7 @@ fn t9_bad_scene_rejections_are_transactional_even_with_discontinuity() {
                 ..valid
             }
         ),
-        render(&mut engine(BinauralConfig::default()), &valid)
+        render(&mut engine(BinauralConfig::reference()), &valid)
     );
     e.reset();
     assert!(render(&mut e, &blank).iter().flatten().all(|&v| v == 0.));

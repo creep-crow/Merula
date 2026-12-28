@@ -217,8 +217,13 @@ pub fn Worker(comptime Backend: type) type {
                                 self.detail = self.errorDetail(err);
                                 self.phase = .faulted;
                             }
-                            // Bounded scheduling wait, not a per-block accumulation target.
-                            if (!self.closing and self.count == 0) self.wake.timedWait(&self.mutex, std.time.ns_per_ms) catch {};
+                            // The owner already waited for the driver (or a bounded
+                            // timeout) without holding the command mutex. Do not
+                            // add a second millisecond to each callback. Always
+                            // service a concurrent generation change immediately.
+                            if (!self.closing and self.count == 0 and self.owned == self.generation and self.phase == .idle and
+                                !(@hasDecl(Backend, "usesCallbackWait") and self.backend.usesCallbackWait()))
+                                self.wake.timedWait(&self.mutex, std.time.ns_per_ms) catch {};
                             continue;
                         }
                     }

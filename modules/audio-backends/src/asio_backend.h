@@ -4,6 +4,7 @@
 #include "audio_queue.h"
 #include "asio_device_config.h"
 #include <memory>
+#include <stdexcept>
 #include <string_view>
 
 namespace spatial {
@@ -14,6 +15,11 @@ void PrintAsioDriversJson();
 void ProbeAsioDriverJson(const std::wstring& id);
 void ShowAsioControlPanel(const std::wstring& id);
 bool IsAsioEndpoint(std::wstring_view id);
+
+class AsioRateUnsupported : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class AsioRenderer {
 public:
@@ -30,6 +36,10 @@ public:
     std::uint64_t RequiredWriteFrame() const;
     bool IsDrained(const InterleavedPcmQueue& queue) const;
     bool IsStarted() const;
+    void MuteAfterFault() noexcept; // Reject further callback consumption until shutdown.
+    bool FormatPending() const noexcept;
+    std::uint64_t DeviceFrames(double& seconds) const noexcept;
+    std::uint32_t ResamplerLookaheadSourceFrames() const noexcept;
     void Stop();
     void Pause();
     void Hold(bool enabled); // Silent callbacks without consuming queued source; worker only.
