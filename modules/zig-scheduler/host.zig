@@ -650,6 +650,8 @@ test "device and decoder startup faults keep their code and differ from hook act
         .{ .err = error.WasapiUnsupportedFormat, .category = "device_unavailable" },
         .{ .err = error.BinauralInitializationFailed, .category = "launch_failed" },
         .{ .err = error.InvalidBinauralConfig, .category = "config_invalid" },
+        .{ .err = error.LsacFilterInvalid, .category = "config_invalid" },
+        .{ .err = error.LsacFilterUnavailable, .category = "config_invalid" },
         .{ .err = error.AccessDenied, .category = "hook_activation" },
     };
     for (cases) |case| {
@@ -866,9 +868,12 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     const recording = if (desktop) |settings| settings.value.recording else @import("desktop_playback.zig").Recording{ .pcm = u.flag(args, "--record-pcm"), .telemetrySnapshots = u.flag(args, "--archive-telemetry") };
     const dll = if (desktop) |settings| try a.dupe(u8, settings.value.bridgeDll) else if (u.option(args, "--render-bridge-dll")) |path| try a.dupe(u8, path) else try u.join(&.{ root, n.default_render_bridge });
     defer a.free(dll);
+    var filter_guard: ?std.fs.File = null;
+    defer if (filter_guard) |file| file.close();
     if (desktop) |settings| {
         try settings.value.validateSpatialFormat(u.option(args, "--active-spatial-format"));
         try settings.value.validateRuntime();
+        if (settings.value.filterFile()) |path| filter_guard = try @import("lsac_filter.zig").openChecked(path);
     }
     const unified = if (desktop) |settings| std.mem.eql(u8, settings.value.sourcePolicy, "unified") else false;
     var pipeline_storage: [4]n.Pipeline = undefined;
@@ -931,6 +936,10 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         }
     }
     defer if (pcm) |*session| session.deinit();
+    if (filter_guard) |file| {
+        file.close();
+        filter_guard = null;
+    }
     // Explicit opt-in, fixed selected source; no automatic switching/merging.
     var audio: ?*playback.Session = null;
     var audio_source: usize = 0;
