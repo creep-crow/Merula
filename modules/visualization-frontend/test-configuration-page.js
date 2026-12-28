@@ -4704,6 +4704,102 @@ console.log('PASS configuration page live speaker test generator toolbar, inline
 }
 console.log('PASS configuration page lossless numeric repairError safe mode, DuplicateField EN/ZH guidance, and raw JSON duplicate-key/precision guards');
 
+{
+ // First-run guided setup checklist, inline output selector, ?setup=output redirect, and localStorage persistence.
+ const previousLanguage=getLanguage();
+ const priorLocation=globalThis.location;
+ try{
+  setLanguage('en');
+  const setupStorage=new Map();
+  const setupElements=new Map();
+  const el=id=>{if(!setupElements.has(id))setupElements.set(id,new Element());return setupElements.get(id);};
+  el('configForm').append(el('firstRunSetup'),el('fields'));
+  el('savePresetInline').hidden=true;
+  el('savePresetAs').setAttribute('aria-expanded','false');
+  let setupPlayback={renderer:'roar',outputBackend:'asio',driver:'',master:1};
+  let setupExists=false;
+  let setupRevision='setup-rev-0';
+  const setupPuts=[];
+  globalThis.localStorage={getItem:k=>setupStorage.has(k)?setupStorage.get(k):null,setItem:(k,v)=>setupStorage.set(k,String(v)),removeItem:k=>setupStorage.delete(k),clear:()=>setupStorage.clear()};
+  globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+  globalThis.window={addEventListener(){}};
+  globalThis.location={search:'?setup=output'};
+  globalThis.setTimeout=()=>1;
+  globalThis.clearTimeout=()=>{};
+  globalThis.fetch=async(url,options={})=>{
+   if(url.endsWith('/bootstrap'))return {ok:true,status:200,json:async()=>({token:'setup-tok'})};
+   if(url.endsWith('/drivers'))return {ok:true,status:200,json:async()=>({drivers:[{name:'Focusrite USB ASIO',driver:'asio:{focusrite}'},{name:'ASIO4ALL v2',driver:'asio:{asio4all}'}]})};
+   if(url.endsWith('/endpoints'))return {ok:true,status:200,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
+   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({fsa:{known:true,stale:false,message:'',endpoint:''},backend:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
+   if(url.endsWith('/presets'))return {ok:true,status:200,json:async()=>({presets:[],sessionRunning:false,activeRevision:null})};
+   if(url.endsWith('/config/playback')){
+    if(options.method==='PUT'){
+     const req=JSON.parse(options.body);
+     setupPuts.push(req);
+     setupPlayback=req.config;
+     setupExists=true;
+     setupRevision='setup-rev-'+setupPuts.length;
+    }
+    return {ok:true,status:200,json:async()=>({id:'playback',exists:setupExists,path:'D:/playback.json',revision:setupRevision,config:structuredClone(setupPlayback),formDefaults,validationError:null,validationErrorDetail:null})};
+   }
+   throw Error('Unexpected setup fixture URL '+url);
+  };
+  await import('./configuration.js?first-run-setup-test');
+
+  // 1. Unconfigured first-run with ?setup=output shows checklist, notice, Setup needed status, and focuses device selector.
+  assert.equal(el('firstRunSetup').hidden,false,'First-run setup checklist visible when playback.json is missing');
+  assert.equal(el('firstRunRedirectNotice').hidden,false,'Redirect notice shown for ?setup=output');
+  assert.equal(el('firstRunProgress').textContent,'1 of 3 complete');
+  assert.equal(el('firstRunStep2').dataset.state,'active');
+  assert.equal(el('firstRunSave').disabled,true,'Save output disabled before ASIO driver is selected');
+  assert.equal(el('sessionFormat').textContent,'Setup needed · No output');
+  assert.equal(el('statusDot').dataset.state,'setup');
+  assert.equal(focusedElement,el('firstRunDevice'),'?setup=output focuses inline device selector');
+
+  // 2. Switching to WASAPI inline enables Save output immediately.
+  el('firstRunBackendWasapi').onclick();
+  assert.equal(el('firstRunBackendWasapi').attrs['aria-pressed'],'true');
+  assert.equal(el('firstRunSave').disabled,false,'WASAPI enables Save output immediately');
+
+  // 3. Switching back to ASIO, picking a driver, and clicking Save output completes Step 2 and persists localStorage.
+  el('firstRunBackendAsio').onclick();
+  assert.equal(el('firstRunSave').disabled,true,'ASIO disables Save output while driver is empty');
+  el('firstRunDevice').value='asio:{focusrite}';
+  el('firstRunDevice').listeners.change();
+  assert.equal(el('firstRunSave').disabled,false,'Selecting ASIO driver enables Save output');
+  await el('firstRunSave').onclick();
+  assert.equal(setupPuts.length,1,'Save output writes playback.json');
+  assert.equal(setupPuts[0].config.driver,'asio:{focusrite}');
+  assert.equal(setupStorage.get('merula.config.firstRunComplete'),'1','Completion flag persisted in localStorage');
+  assert.equal(el('firstRunStep2').dataset.state,'done');
+  assert.equal(el('firstRunProgress').textContent,'2 of 3 complete');
+  assert.equal(el('firstRunRedirectNotice').hidden,true);
+  assert.notEqual(el('sessionFormat').textContent,'Setup needed · No output');
+
+  // 4. Jump to test opens calibration disclosure.
+  el('firstRunJumpTest').onclick();
+  const calPanel=el('fields').querySelectorAll('[data-section="calibration"]')[0];
+  assert.ok(calPanel&&calPanel.open,'Jump to test opens calibration panel');
+
+  // 5. Dismiss hides checklist and persists dismissal flag.
+  el('firstRunDismiss').onclick();
+  assert.equal(el('firstRunSetup').hidden,true);
+  assert.equal(setupStorage.get('merula.config.firstRunDismissed'),'1');
+
+  // 6. Existing users with playback.json bypass checklist on reload without ?setup=output.
+  globalThis.location={search:''};
+  setupStorage.clear();
+  setupExists=true;
+  await import('./configuration.js?first-run-existing-user-test');
+  assert.equal(el('firstRunSetup').hidden,true,'Existing users with playback.json bypass checklist');
+ }finally{
+  setLanguage(previousLanguage);
+  globalThis.location=priorLocation;
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS configuration page First-Run Setup checklist, inline output selector, ?setup=output redirect, and localStorage persistence');
+
 // Fault taxonomy localization, red status dot, and one-click recovery banner tests
 {
  const previousLanguage=getLanguage();
