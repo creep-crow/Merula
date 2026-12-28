@@ -5,6 +5,7 @@ const n = @import("native.zig");
 const d = @import("desktop_playback.zig");
 const Session = @import("pcm_capture.zig").Session;
 const SubmitLeased = *const fn (?*anyopaque, u64, u32, [*]const u8, usize, u64, u64) callconv(.C) c_int;
+const Submit = *const fn (?*anyopaque, u64, u32, [*]const u8, usize) callconv(.C) c_int;
 
 const TestSourceState = struct {
     ready: u32 = 0x0f,
@@ -14,6 +15,11 @@ const TestSourceState = struct {
     close_calls: usize = 0,
     fail_open: ?usize = null,
     order_valid: bool = true,
+    gains: [8]f32 = [_]f32{1} ** 8,
+    refuse: ?usize = null,
+    leased: bool = true,
+    bed: bool = false,
+    padded: bool = true,
 };
 var test_sources = TestSourceState{};
 
@@ -40,6 +46,62 @@ fn testClose(handle: ?*anyopaque) callconv(.C) void {
     const source = @intFromPtr(handle.?) - 1;
     test_sources.opened &= ~(@as(u32, 1) << @intCast(source));
     test_sources.close_calls += 1;
+}
+
+fn testSubmit(_: ?*anyopaque, _: u64, _: u32, _: [*]const u8, _: usize) callconv(.C) c_int {
+    return 0;
+}
+
+fn testOpenV2(name: [*:0]const u16, event: [*:0]const u16, ctx: ?*anyopaque, submit: ?Submit, leased: ?SubmitLeased, bed: u32, gain: f32, padded: u32) callconv(.C) ?*anyopaque {
+    if (padded != @as(u32, @intFromBool(test_sources.padded))) return null;
+    if (ctx == null or (submit == null) == (leased == null) or (leased != null) != test_sources.leased or
+        bed != @as(u32, @intFromBool(test_sources.bed))) return null;
+    const handle: *anyopaque = if (leased) |cb| testOpenLeased(name, event, ctx, cb) orelse return null else @ptrFromInt(1);
+    test_sources.gains[@intFromPtr(handle) - 1] = gain;
+    return handle;
+}
+
+fn testSetGain(handle: ?*anyopaque, gain: f32) callconv(.C) c_int {
+    const index = @intFromPtr(handle.?) - 1;
+    if (test_sources.refuse == index) return -1;
+    test_sources.gains[index] = gain;
+    return 0;
+}
+
+test "PCM stereo gain initializes fixed ingress before submission and needs both new entry points" {
+    test_sources = .{ .leased = false, .bed = true, .padded = false };
+    var pipeline: n.Pipeline = undefined;
+    pipeline.handle = @ptrFromInt(1);
+    pipeline.submit = testSubmit;
+    var session = Session{
+        .captureLib = undefined,
+        .ingressLib = undefined,
+        .capture = null,
+        .closeCapture = undefined,
+        .closeIngress = testClose,
+        .captureStats = undefined,
+        .ingressStats = undefined,
+        .pipeline = pipeline,
+        .shared = null,
+        .openIngress = undefined,
+        .ingressName = try u.wide("Local\\fixed"),
+        .ingressEvent = try u.wide("Local\\fixed-ready"),
+        .stereoGainDb = -20,
+        .preserveBed = true,
+        .allowPaddedStereo = false,
+    };
+    defer u.a.free(session.ingressName);
+    defer u.a.free(session.ingressEvent);
+    try std.testing.expectError(error.PcmStereoGainUnavailable, session.startIngress());
+    session.gainApi = .{ .open = testOpenV2, .set = testSetGain };
+    try session.startIngress();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), test_sources.gains[0], 1e-7);
+    var none: [0]n.Pipeline.PreparedLiveReload = .{};
+    try session.commitWithGain(0, &none);
+    try std.testing.expectEqual(@as(f32, 1), test_sources.gains[0]);
+    session.gainApi = null;
+    try std.testing.expectError(error.PcmStereoGainUnavailable, session.commitWithGain(-12, &none));
+    try std.testing.expectEqual(@as(f64, 0), session.gainTarget());
 }
 
 test "prepared PCM rings attach once before activation and retry a late source independently" {
@@ -95,6 +157,49 @@ test "prepared PCM rings attach once before activation and retry a late source i
     try std.testing.expectEqual(@as(usize, 0), test_sources.close_calls);
     try std.testing.expectError(error.PcmSourceUnavailable, session.attachSource(8, name, event));
     try std.testing.expectEqual(@as(u32, 0xff), session.attachedSourceMask());
+    // Reuse the synthetic, idle Croksor input handles. A DLL with v2 can
+    // accept gain edits before the first source has created a ring.
+    for (&session.ingress) |*handle| {
+        testClose(handle.*);
+        handle.* = null;
+    }
+    test_sources = .{ .ready = 0 };
+    session.gainApi = .{ .open = testOpenV2, .set = testSetGain };
+    session.stereoGainDb = -20;
+    try session.startIngress();
+    try std.testing.expectEqual(@as(u32, 0), session.attachedSourceMask());
+    const Entry = struct {
+        fail: bool = false,
+        commits: usize = 0,
+        pub fn commit(self: *@This()) !void {
+            if (self.fail) return error.OutputDspUpdate;
+            self.commits += 1;
+        }
+    };
+    var updates = [_]Entry{.{}};
+    try session.commitWithGain(-6, &updates);
+    test_sources.ready = 0x81;
+    try session.syncSources();
+    const half = try d.PcmCapture.linearGain(-6);
+    try std.testing.expectEqual(half, test_sources.gains[0]);
+    try std.testing.expectEqual(half, test_sources.gains[7]);
+    test_sources.refuse = 7;
+    try std.testing.expectError(error.PcmStereoGainFailed, session.commitWithGain(-10, &updates));
+    try std.testing.expectEqual(half, test_sources.gains[0]);
+    try std.testing.expectEqual(@as(usize, 1), updates[0].commits);
+    test_sources.refuse = null;
+    updates[0].fail = true;
+    try std.testing.expectError(error.OutputDspUpdate, session.commitWithGain(-25, &updates));
+    try std.testing.expectEqual(half, test_sources.gains[0]);
+    try std.testing.expectEqual(half, test_sources.gains[7]);
+    try std.testing.expectEqual(@as(f64, -6), session.gainTarget());
+    updates[0].fail = false;
+    try session.commitWithGain(-60, &updates);
+    test_sources.ready = 0xff;
+    try session.syncSources();
+    try std.testing.expectEqual(@as(u32, 0xff), test_sources.activated);
+    for (test_sources.gains) |gain| try std.testing.expectEqual(@as(f32, 0.001), gain);
+    try std.testing.expectEqual(@as(usize, 2), updates[0].commits);
     var report = try pipeline.finish();
     report.deinit();
 }

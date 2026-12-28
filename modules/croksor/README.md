@@ -38,15 +38,30 @@ renderer independently of ROAR OBR.
 
 ### Supported exports
 
-The DLL exposes 47 core symbols. Product builds enable `aoip-output` for a total of 60.
+The DLL exposes 48 core symbols. Product builds enable `aoip-output` for a total of 61.
 
 - **Output DSP (7):** `nsp_output_dsp_create`, `nsp_output_dsp_process`, `nsp_output_dsp_set_convolution`, `nsp_output_dsp_destroy`, `nsp_convolution_validate`, `nsp_convolution_snapshot_create`, `nsp_convolution_snapshot_destroy`
 - **Offline packet rendering (3):** `nsp_packet_create`, `nsp_packet_render`, `nsp_packet_destroy`
 - **Pipeline creation & lifecycle (11):** `nsp_pipeline_create`, `nsp_pipeline_create_with_position_mapping`, `nsp_pipeline_create_spatial`, `nsp_pipeline_create_layout`, `nsp_pipeline_create_live`, `nsp_pipeline_create_lsac_live`, `nsp_pipeline_create_unified_v2`, `nsp_pipeline_create_unified_v3`, `nsp_pipeline_progress`, `nsp_pipeline_finish`, `nsp_pipeline_destroy`
 - **Pipeline input & lane control (6):** `nsp_pipeline_submit`, `nsp_pipeline_submit_timed`, `nsp_pipeline_input`, `nsp_pipeline_submit_input_leased`, `nsp_pipeline_request_primary_lane`, `nsp_pipeline_unified_stats`
 - **Binaural headphones (5):** `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`
-- **Pipeline output & telemetry (15):** `nsp_pipeline_set_output_sink`, `nsp_pipeline_set_pool_output`, `nsp_pipeline_set_native_pool_output`, `nsp_pipeline_set_native_pool_output_v2`, `nsp_pipeline_update_output_dsp`, `nsp_pipeline_set_output_convolution`, `nsp_pipeline_prepare_output_reload`, `nsp_pipeline_commit_output_reload`, `nsp_pipeline_discard_output_reload`, `nsp_pipeline_set_test_signal`, `nsp_pipeline_set_hardware_volume_db`, `nsp_pipeline_telemetry_enable`, `nsp_pipeline_telemetry_read`, `nsp_pipeline_tap_read`, `nsp_pipeline_object_tap_read`
+- **Pipeline output & telemetry (16):** `nsp_pipeline_set_output_sink`, `nsp_pipeline_set_pool_output`, `nsp_pipeline_set_native_pool_output`, `nsp_pipeline_set_native_pool_output_v2`, `nsp_pipeline_update_output_dsp`, `nsp_pipeline_set_output_convolution`, `nsp_pipeline_prepare_output_reload`, `nsp_pipeline_commit_output_reload`, `nsp_pipeline_discard_output_reload`, `nsp_pipeline_set_test_signal`, `nsp_pipeline_set_hardware_volume_db`, `nsp_pipeline_telemetry_enable`, `nsp_pipeline_telemetry_read`, `nsp_pipeline_tap_read`, `nsp_pipeline_object_tap_read`, `nsp_pipeline_post_dsp_levels_v1`
 - **`aoip-output` feature exports (13, enabled in product builds):** `nsp_aoip_route_create`, `nsp_aoip_route_destroy`, `nsp_aoip_route_select`, `nsp_aoip_standby_create`, `nsp_aoip_standby_destroy`, `nsp_aoip_standby_status`, `nsp_aoip_standby_status_v2`, `nsp_aoip_standby_levels_v1`, `nsp_aoip_standby_first_error_v1`, `nsp_aoip_standby_slow_flows_v1`, `nsp_pipeline_set_aoip_output`, `nsp_pipeline_set_aoip_route`, `nsp_pipeline_aoip_fault`
+
+### Post-DSP output levels
+
+`int32_t nsp_pipeline_post_dsp_levels_v1(void *pipeline, PostDspLevels *out)` reads the native writer's interleaved PCM after processing and before publication. This includes bypassed audio, renderer tails and the valid portion of each DSP drain block. The measurement precedes device resampling, volume, format conversion and playback. It reports **sample peaks**. Use a separate reconstruction meter to measure true peaks.
+
+Windows x64 uses a 24-byte, 8-byte-aligned C struct. Each pipeline publishes a snapshot every 4,800 frames (100 ms at 48 kHz) and one final short window, if present, at EOF.
+
+| Offset | C field | Meaning at the end of the reported window |
+| ---: | --- | --- |
+| 0 | `uint64_t frames` | Cumulative output frames |
+| 8 | `uint64_t over_frames` | Cumulative frames with any channel strictly outside ±1, counting each frame once |
+| 16 | `float peak` | Maximum absolute sample across all channels in the latest window, linear |
+| 20 | `float max_peak` | Maximum absolute sample across all completed windows, linear |
+
+Return value 0 indicates success. Missing exports on older DLLs, unavailable snapshots, no native output pool, and no completed window mean **unknown**. A nonfinite sample invalidates the reading for the rest of that pipeline's lifetime. Failures return nonzero and leave the output unchanged. A valid silent window has positive `frames` and a zero `peak`. Serialize queries with finish and destruction. The last snapshot remains readable after finish until the pipeline is destroyed.
 
 ### Binaural controls
 
@@ -89,4 +104,4 @@ The pipeline serializes coordinated commits and standalone configuration writes 
 
 - Source & manifest check: `python modules/croksor/Check-AbiExports.py`
 - Unit tests: `python -m unittest discover -s modules/croksor -p "test_*.py"`
-- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 60 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
+- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 61 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
