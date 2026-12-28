@@ -1,9 +1,9 @@
 # Merula spatial audio observatory and configuration
 <!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
 
-In the FSA tray menu, choose [Open Web UI](http://127.0.0.1:8867/) to inspect
+In the Merula tray menu, choose [Open Web UI](http://127.0.0.1:8867/) to inspect
 a session or [Configuration](http://127.0.0.1:8867/configuration.html) to
-edit settings. Both pages run on the local Zig web host. Use FSA to start
+edit settings. Both pages run on the local Zig web host. Use Merula to start
 and stop audio sessions.
 
 The host selects English or Simplified Chinese at startup. Both pages remember
@@ -16,17 +16,17 @@ All five typefaces ship with the application.
 ## Preview without audio
 
 From the repository root, run the static server and open
-[the demo](http://127.0.0.1:8865/?demo=1). Stop it with Ctrl+C.
+[the demo](http://127.0.0.1:8870/?demo=1). Stop it with Ctrl+C.
 
 ```powershell
 python modules/visualization-frontend/serve.py
 ```
 
-The English preview serves the working tree over HTTP without an npm install.
-It has no configuration API, so **Configuration** shows a connection prompt.
-If the Zig control service uses port 8865, add `--port 8870` and open that
-port instead. The [product build](../../docs/build.md) stages its web files
-in `build/nsp-product/web`.
+The English preview serves the working tree over HTTP on port 8870 by default
+without an npm install (avoiding the Zig control service on port 8865; pass
+`--port` to override). It has no configuration API, so **Configuration** shows
+a connection prompt. The [product build](../../docs/build.md) stages its web
+files under `web/` in the product build output.
 
 ## Choose a data source
 
@@ -168,7 +168,7 @@ Session details show the endpoint, configuration path and revision. See the
 **Save & apply live** writes compatible DSP changes and requests a running
 session update. Check the result and revision for confirmation. Without a
 session, the saved settings apply at the next start. For structural changes,
-choose **Save only** and restart the session in FSA. **Backend defaults**
+choose **Save only** and restart the session in Merula. **Backend defaults**
 require a backend restart. Ctrl+S or Cmd+S uses live apply when available
 and otherwise saves the file. **Reload file** reads the stored revision.
 
