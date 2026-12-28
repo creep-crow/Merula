@@ -120,7 +120,7 @@ if($LASTEXITCODE){throw 'PCM format tests failed'}
 if($LASTEXITCODE){throw 'NSp control test build failed'}
 & "$bin/nsp-control-test.exe"
 if($LASTEXITCODE){throw 'NSp control tests failed'}
-& $clang @flags "$src/audio_layout.c" "$src/test.c" -lole32 -luuid -lpropsys -o "$bin/audio-layout-test.exe"
+& $clang @flags "$src/audio_layout.c" "$src/test.c" -lole32 -luuid -lksuser -lpropsys -o "$bin/audio-layout-test.exe"
 if($LASTEXITCODE){throw 'Audio layout test build failed'}
 & "$bin/audio-layout-test.exe"
 if($LASTEXITCODE){throw 'Audio layout tests failed'}

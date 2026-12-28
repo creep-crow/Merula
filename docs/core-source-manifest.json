@@ -1623,7 +1623,7 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "28ae97a6643fd7076a77ef61b380299560c13e111e59f9c50193e53e9929824e",
+      "sha256": "13e4c54ae881e432ccd8eaa51a8ca6441bc4532f91e3b141fe43563666a0249c",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ]
