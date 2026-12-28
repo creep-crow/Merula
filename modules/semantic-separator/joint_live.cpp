@@ -37,7 +37,8 @@ struct Live {
   for(unsigned i=0;i<B;i++){auto&r=pipeline.result[(source+i)%R];auto expected=tag(sourceEpoch,source+i);
    if(r.stamp.load(std::memory_order_acquire)!=expected){ready=false;break;}
    for(unsigned c=0;c<12;c++)out[c*B+i]=r.pcm[c].load(std::memory_order_relaxed);
-   if(r.stamp.load(std::memory_order_acquire)!=expected){ready=false;break;}
+   std::atomic_thread_fence(std::memory_order_acquire);
+   if(r.stamp.load(std::memory_order_relaxed)!=expected){ready=false;break;}
   }
   if(ready)available++;else{
    auto&input=pipeline.raw[source%R];

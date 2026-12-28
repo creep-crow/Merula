@@ -166,17 +166,35 @@ struct Joint {
   while(frame>cur&&!rawConsumedFrame.compare_exchange_weak(cur,frame,std::memory_order_release,std::memory_order_relaxed)){}
  }
  void publish(int64_t first,const float*decoded,unsigned count,unsigned epoch,int64_t fsBegin,int64_t ready){
-  unsigned skipped=first<(int64_t)postOrigin?(unsigned)std::min<int64_t>(count,(int64_t)postOrigin-first):0;uint64_t rangeFirst=(uint64_t)(first+skipped);
-  const int64_t published=(skipped<count&&(!LiveJoint||traceEnabled))?nowNs():0;
+  unsigned skipped=first<(int64_t)postOrigin?(unsigned)std::min<int64_t>(count,(int64_t)postOrigin-first):0;
+  if(skipped>=count)return;
+  if constexpr (LiveJoint){
+   if(!traceEnabled){
+    for(unsigned i=skipped;i<count;i++){uint64_t source=first+i;auto&r=raw[source%R];if(r.stamp.load(std::memory_order_acquire)!=tag(epoch,source))throw std::runtime_error("vocal timestamp mismatch");
+     auto&o=result[source%R];o.stamp.store(0,std::memory_order_relaxed);std::atomic_thread_fence(std::memory_order_release);
+     const float v=r.v.load(std::memory_order_relaxed),w=r.w.load(std::memory_order_relaxed);
+     for(unsigned c=0;c<12;c++)o.pcm[c].store(decoded[c*count+i]+(c==0?v:(c==1?w:0.f)),std::memory_order_relaxed);
+     o.stamp.store(tag(epoch,source),std::memory_order_release);
+     if(source%B==B-1){if(auto event=resultEvent.load(std::memory_order_acquire))SetEvent(event);}
+    }
+    if(!referenceFs)advanceRawConsumed((uint64_t)(first+count));
+    return;
+   }
+  }
+  uint64_t rangeFirst=(uint64_t)(first+skipped);
   for(unsigned i=skipped;i<count;i++){uint64_t source=first+i;auto&r=raw[source%R];if(r.stamp.load(std::memory_order_acquire)!=tag(epoch,source))throw std::runtime_error("vocal timestamp mismatch");
    auto&o=result[source%R];o.stamp.store(0,std::memory_order_relaxed);std::atomic_thread_fence(std::memory_order_release);
    const float v=r.v.load(std::memory_order_relaxed),w=r.w.load(std::memory_order_relaxed);
    for(unsigned c=0;c<12;c++)o.pcm[c].store(decoded[c*count+i]+(c==0?v:(c==1?w:0.f)),std::memory_order_relaxed);
+  }
+  const int64_t published=nowNs();
+  for(unsigned i=skipped;i<count;i++){uint64_t source=first+i;auto&o=result[source%R];
    if constexpr (!LiveJoint)o.readyNs.store(published,std::memory_order_relaxed);
    o.stamp.store(tag(epoch,source),std::memory_order_release);
    // Split trace intervals on consumer boundaries: a request ending at239
    // must not be charged for publication of later samples240..255.
    if constexpr (!LiveJoint){
+    auto&r=raw[source%R];
     if((source+1)%240==0||i+1==count){auto frames=(unsigned)(source+1-rangeFirst);publications.push_back({rangeFirst,frames,published});if(traceEnabled)publicationTraces.push_back({rangeFirst,activeTraceHop,frames,fsBegin,ready,published});rangeFirst=source+1;}
     if(source>=48000&&source%B==0)firstFsMs.add((published-r.submittedNs.load(std::memory_order_relaxed))*1e-6);
     if(source%B==B-1){
@@ -184,11 +202,11 @@ struct Joint {
      if(source>=48000){auto arrival=r.submittedNs.load(std::memory_order_relaxed),vready=r.vocalReadyNs.load(std::memory_order_relaxed);separationMs.add((vready-arrival)*1e-6);fsFutureWaitMs.add((fsBegin-vready)*1e-6);fsTraceMs.add((ready-fsBegin)*1e-6);publishTraceMs.add((published-ready)*1e-6);totalTraceMs.add((published-arrival)*1e-6);fsSpanMs.add((published-result[(source-B+1)%R].readyNs.load(std::memory_order_relaxed))*1e-6);}
     }
    }else{
-    if(traceEnabled&&((source+1)%240==0||i+1==count)){auto frames=(unsigned)(source+1-rangeFirst);publicationTraces.push_back({rangeFirst,activeTraceHop,frames,fsBegin,ready,published});rangeFirst=source+1;}
+    if((source+1)%240==0||i+1==count){auto frames=(unsigned)(source+1-rangeFirst);publicationTraces.push_back({rangeFirst,activeTraceHop,frames,fsBegin,ready,published});rangeFirst=source+1;}
     if(source%B==B-1){if(auto event=resultEvent.load(std::memory_order_acquire))SetEvent(event);}
    }
   }
-  if(!referenceFs&&count>skipped)advanceRawConsumed((uint64_t)(first+count));
+  if(!referenceFs)advanceRawConsumed((uint64_t)(first+count));
  }
  void writeTrace(const std::filesystem::path&folder){if(!traceEnabled)return;std::filesystem::create_directories(folder);std::ofstream hopFile(folder/"hops.csv"),pubFile(folder/"publications.csv");if(!hopFile||!pubFile)throw std::runtime_error("Cannot write timing trace");auto origin=originNs.load();
   hopFile<<"hop,inputFirst,inputFrames,submittedNs,workerBeginNs,inferBeginNs,inferEndNs\n";for(const auto&h:hopTraces)hopFile<<h.id<<','<<h.inputFirst<<','<<B<<','<<h.submitted-origin<<','<<h.workerBegin-origin<<','<<h.inferBegin-origin<<','<<h.inferEnd-origin<<'\n';
