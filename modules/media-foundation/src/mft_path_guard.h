@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
@@ -272,16 +273,8 @@ inline bool is_not_reparse_point(const std::wstring &path) {
   return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 }
 
-inline bool final_path_for_object(const std::wstring &path, bool is_dir,
-                                  std::wstring &out_canonical) {
-  if (!is_not_reparse_point(path))
-    return false;
-  const DWORD flags =
-      is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
-  ScopedHandle handle(CreateFileW(
-      path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, flags, nullptr));
+inline bool final_path_from_handle(const ScopedHandle &handle, bool is_dir,
+                                   std::wstring &out_canonical) {
   if (!handle.valid())
     return false;
 
@@ -305,6 +298,19 @@ inline bool final_path_for_object(const std::wstring &path, bool is_dir,
   if (!strip_extended_prefix(std::wstring(buf, len), stripped))
     return false;
   return canonicalize_lexical(stripped, out_canonical);
+}
+
+inline bool final_path_for_object(const std::wstring &path, bool is_dir,
+                                  std::wstring &out_canonical) {
+  if (!is_not_reparse_point(path))
+    return false;
+  const DWORD flags =
+      is_dir ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL;
+  ScopedHandle handle(CreateFileW(
+      path.c_str(), FILE_READ_ATTRIBUTES | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  return final_path_from_handle(handle, is_dir, out_canonical);
 }
 
 namespace detail {
@@ -620,29 +626,95 @@ inline bool verify_path_under_trusted_root(const std::wstring &root,
   return true;
 }
 
-inline bool resolve_trusted_owner_sid(BYTE (&out_sid)[SECURITY_MAX_SID_SIZE]) {
-  BYTE system_sid[SECURITY_MAX_SID_SIZE]{};
-  DWORD system_size = sizeof(system_sid);
-  if (CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid,
-                         &system_size)) {
-    HANDLE raw_token = nullptr;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) &&
-        raw_token) {
-      ScopedHandle token(raw_token);
-      DWORD needed = 0;
-      GetTokenInformation(token.value, TokenUser, nullptr, 0, &needed);
-      if (needed >= sizeof(TOKEN_USER)) {
-        std::vector<BYTE> buf(needed);
-        if (GetTokenInformation(token.value, TokenUser, buf.data(), needed,
-                                &needed)) {
-          const auto *user = reinterpret_cast<const TOKEN_USER *>(buf.data());
-          if (user->User.Sid && EqualSid(user->User.Sid, system_sid)) {
-            return CopySid(sizeof(out_sid), out_sid, system_sid) != FALSE;
-          }
-        }
-      }
+inline bool process_user_sid(BYTE (&out_sid)[SECURITY_MAX_SID_SIZE]) {
+  HANDLE raw = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw) || !raw)
+    return false;
+  ScopedHandle token(raw);
+  alignas(TOKEN_USER) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+  DWORD size = 0;
+  if (!GetTokenInformation(token.value, TokenUser, buf, sizeof(buf), &size))
+    return false;
+  PSID sid = reinterpret_cast<const TOKEN_USER *>(buf)->User.Sid;
+  return sid && IsValidSid(sid) && CopySid(sizeof(out_sid), out_sid, sid);
+}
+
+// The scheduler owns the shared parent. Only the MftRuntime subtree has
+// Users and ALL APPLICATION PACKAGES access. Match ProtectedDirAcl in
+// module_guard.zig without changing the permissions of either sibling.
+inline bool scheduler_parent_acl(PSECURITY_DESCRIPTOR sd, PSID user) {
+  PSID owner = nullptr;
+  PACL dacl = nullptr;
+  BOOL present = FALSE, defaulted = FALSE;
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  if (!sd || !IsValidSecurityDescriptor(sd) || !user || !IsValidSid(user) ||
+      !GetSecurityDescriptorOwner(sd, &owner, &defaulted) || !owner ||
+      !(IsWellKnownSid(owner, WinBuiltinAdministratorsSid) ||
+        IsWellKnownSid(owner, WinLocalSystemSid)) ||
+      !GetSecurityDescriptorControl(sd, &control, &revision) ||
+      !(control & SE_DACL_PROTECTED) ||
+      !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) ||
+      !present || !dacl || !IsValidAcl(dacl))
+    return false;
+
+  bool admin = false, system = false;
+  for (DWORD i = 0; i < dacl->AceCount; ++i) {
+    void *raw = nullptr;
+    if (!GetAce(dacl, i, &raw) || !raw)
+      return false;
+    auto *ace = static_cast<ACCESS_ALLOWED_ACE *>(raw);
+    constexpr size_t sid_offset = offsetof(ACCESS_ALLOWED_ACE, SidStart);
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+        (ace->Header.AceFlags & ~(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ||
+        ace->Header.AceSize < sid_offset + GetSidLengthRequired(0))
+      return false;
+    PSID sid = &ace->SidStart;
+    if (sid_offset + GetSidLengthRequired(*GetSidSubAuthorityCount(sid)) !=
+            ace->Header.AceSize ||
+        !IsValidSid(sid))
+      return false;
+    if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
+      admin |= ace->Mask == FILE_ALL_ACCESS;
+    } else if (IsWellKnownSid(sid, WinLocalSystemSid)) {
+      system |= ace->Mask == FILE_ALL_ACCESS;
+    } else if (!EqualSid(sid, user) ||
+               (ace->Mask & ~(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE))) {
+      return false;
     }
   }
+  return admin && system;
+}
+
+// Validate an existing, scheduler-provisioned directory through one read-only
+// handle. Never create a competing parent with the staging DACL.
+inline bool verify_scheduler_parent(const std::wstring &path) {
+  std::wstring lexical, final_path;
+  if (!canonicalize_lexical(path, lexical) || lexical.size() <= 3 ||
+      !verify_no_reparse_between(lexical.substr(0, 3), lexical))
+    return false;
+  ScopedHandle dir(CreateFileW(
+      lexical.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+  BYTE user[SECURITY_MAX_SID_SIZE]{};
+  if (!final_path_from_handle(dir, true, final_path) ||
+      !iequals_ascii(lexical, final_path) || !process_user_sid(user))
+    return false;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const DWORD status = GetSecurityInfo(
+      dir.value, SE_FILE_OBJECT,
+      OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, nullptr,
+      nullptr, nullptr, nullptr, &sd);
+  const bool valid = status == ERROR_SUCCESS && scheduler_parent_acl(sd, user);
+  if (sd)
+    LocalFree(sd);
+  return valid;
+}
+
+inline bool resolve_trusted_owner_sid(BYTE (&out_sid)[SECURITY_MAX_SID_SIZE]) {
+  if (process_user_sid(out_sid) && IsWellKnownSid(out_sid, WinLocalSystemSid))
+    return true;
   DWORD admin_size = sizeof(out_sid);
   return CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, out_sid,
                             &admin_size) != FALSE;

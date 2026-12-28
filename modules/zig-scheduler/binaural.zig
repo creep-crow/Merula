@@ -20,7 +20,7 @@ fn reservedDevice(segment: []const u8) bool {
 
 /// Lexical check only. The native loader checks the local volume, file type,
 /// resolved path and size on the same handle it uses to read the data.
-fn validProfilePath(path: []const u8, extension: []const u8) bool {
+pub fn validProfilePath(path: []const u8, extension: []const u8) bool {
     module_guard.validateSafeDrivePath(path) catch return false;
     var segments = std.mem.tokenizeAny(u8, path[2..], "\\/");
     while (segments.next()) |segment| {
@@ -33,6 +33,8 @@ fn validProfilePath(path: []const u8, extension: []const u8) bool {
 }
 
 pub const Mode = enum(u32) { crossfeed, hybrid, brir };
+pub const Decoder = enum(u32) { @"magls-pc" = 0, bimagls = 1 };
+const Tracker = enum { none, osc, opentrack, @"usb-imu" };
 pub const Settings = struct {
     enabled: bool = true,
     mode: Mode = .hybrid,
@@ -42,16 +44,50 @@ pub const Settings = struct {
     headRadiusMm: f32 = 87.5,
     maxDirectObjects: u32 = 16,
     hoaOrder: u32 = 3,
+    decoder: Decoder = .bimagls,
+    nearFieldDvf: bool = true,
     externalization: f32 = 0.65,
     rt60MidS: f32 = 0.28,
     roomDimsM: [3]f32 = .{ 4.2, 5, 2.8 },
     drrFrontProtectDb: f32 = 3,
     lfeGainDb: f32 = 0,
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
-    headTracking: struct { enabled: bool = false, source: enum { none, osc, opentrack, @"usb-imu" } = .none, port: u16 = 9000 } = .{},
+    headTracking: struct { enabled: bool = false, source: Tracker = .none, port: u16 = 9000 } = .{},
 
     fn range(x: f32, min: f32, max: f32) bool {
         return x >= min and x <= max;
+    }
+    // Zig's standard JSON enum parser also accepts numeric tags and numeric
+    // strings. The public format uses names only. Check before typed decoding.
+    pub fn jsonIssue(value: std.json.Value) ?ValidationIssue {
+        if (value != .object) return .{ .field = "binaural", .expected = "object" };
+        if (value.object.get("decoder")) |v| {
+            if (v != .string or std.meta.stringToEnum(Decoder, v.string) == null)
+                return .{ .field = "binaural.decoder", .expected = "bimagls | magls-pc" };
+        }
+        if (value.object.get("nearFieldDvf")) |v| {
+            if (v != .bool) return .{ .field = "binaural.nearFieldDvf", .expected = "true | false" };
+        }
+        if (value.object.get("mode")) |v| {
+            if (v != .string or std.meta.stringToEnum(Mode, v.string) == null)
+                return .{ .field = "binaural.mode", .expected = "crossfeed | hybrid | brir" };
+        }
+        if (value.object.get("headTracking")) |tracking| {
+            if (tracking != .object) return .{ .field = "binaural.headTracking", .expected = "object" };
+            if (tracking.object.get("source")) |v| {
+                if (v != .string or std.meta.stringToEnum(Tracker, v.string) == null)
+                    return .{ .field = "binaural.headTracking.source", .expected = "none | osc | opentrack | usb-imu" };
+            }
+        }
+        inline for (.{ "sofaFile", "brirFile" }) |key| {
+            if (value.object.get(key)) |v| if (v != .null and v != .string)
+                return .{ .field = "binaural." ++ key, .expected = "local path or null" };
+        }
+        inline for (.{ "hoaOrder", "headRadiusMm", "maxDirectObjects", "externalization", "rt60MidS", "drrFrontProtectDb", "lfeGainDb" }) |key| {
+            if (value.object.get(key)) |v| if (v != .integer and v != .float)
+                return .{ .field = "binaural." ++ key, .expected = "number" };
+        }
+        return null;
     }
     /// Shared by CLI/runtime validation and WebHost error reporting.
     pub fn validationIssue(self: Settings, active: bool) ?ValidationIssue {
@@ -81,13 +117,30 @@ pub const Settings = struct {
         if (self.validationIssue(true)) |issue| return issue.err;
     }
     pub fn native(self: Settings) Native {
-        return .{ .mode = @intFromEnum(self.mode), .match = @intFromBool(self.equalLoudnessMatch), .max = self.maxDirectObjects, .order = self.hoaOrder, .radius = self.headRadiusMm, .externalization = self.externalization, .rt60 = self.rt60MidS, .dimensions = self.roomDimsM, .front = self.drrFrontProtectDb, .lfe = self.lfeGainDb, .angle = self.crossfeed.angleDeg, .feed = self.crossfeed.feedDb, .cutoff = self.crossfeed.lowpassHz, .delay = self.crossfeed.itdUs };
+        return .{
+            .mode = @intFromEnum(self.mode),
+            .match = @intFromBool(self.equalLoudnessMatch),
+            .max = self.maxDirectObjects,
+            .order = self.hoaOrder,
+            .radius = self.headRadiusMm,
+            .externalization = self.externalization,
+            .rt60 = self.rt60MidS,
+            .dimensions = self.roomDimsM,
+            .front = self.drrFrontProtectDb,
+            .lfe = self.lfeGainDb,
+            .angle = self.crossfeed.angleDeg,
+            .feed = self.crossfeed.feedDb,
+            .cutoff = self.crossfeed.lowpassHz,
+            .delay = self.crossfeed.itdUs,
+            .decoder = @intFromEnum(self.decoder),
+            .near_field_dvf = @intFromBool(self.nearFieldDvf),
+        };
     }
 };
 
 pub const Native = extern struct {
     size: u32 = @sizeOf(Native),
-    version: u32 = 1,
+    version: u32 = 2,
     mode: u32,
     match: u32,
     max: u32,
@@ -104,6 +157,9 @@ pub const Native = extern struct {
     delay: f32,
     sofa: ?[*:0]const u8 = null,
     brir: ?[*:0]const u8 = null,
+    // v2 appends two 32-bit choices to the unmodified 88-byte v1 prefix.
+    decoder: u32,
+    near_field_dvf: u32,
 };
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
 /// in the same monotonic clock domain as Croksor's qpc_ns().

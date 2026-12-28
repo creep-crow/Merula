@@ -273,6 +273,17 @@ pub const Config = struct {
     pub fn binauralEnabled(self: Config) bool {
         return std.mem.eql(u8, self.renderer, "binaural");
     }
+    pub fn followsSystemMix(self: Config) bool {
+        const sink = self.wasapi orelse return false;
+        return std.mem.eql(u8, self.outputBackend, "wasapi") and
+            std.mem.eql(u8, sink.mode, "shared") and self.sampleRate == 48000;
+    }
+    pub fn requestedDeviceSampleRate(self: Config) ?f64 {
+        return if (self.followsSystemMix()) null else self.sampleRate;
+    }
+    pub fn deviceRatePolicy(self: Config) []const u8 {
+        return if (self.followsSystemMix()) "system-mix" else "exact";
+    }
     pub fn isStereoDevice(self: Config) bool {
         return self.lsacEnabled() or self.binauralEnabled();
     }
@@ -282,6 +293,10 @@ pub const Config = struct {
     pub fn filterFile(self: Config) ?[]const u8 {
         if (!self.lsacEnabled()) return null;
         return if (self.lsac) |adapter| adapter.filterFile else self.notebookFilterFile;
+    }
+    /// Runtime preflight only. Parsing, editing and saving profiles stay offline.
+    pub fn checkLsacFilter(self: Config) !void {
+        if (self.filterFile()) |path| try @import("lsac_filter.zig").check(path);
     }
     pub fn virtualBass(self: Config) ?NotebookBass {
         if (!self.lsacEnabled()) return null;
@@ -552,7 +567,9 @@ pub const Config = struct {
         if (self.binauralEnabled()) {
             // The 7.1.4 preset identifies the compatible core, not an ingress
             // channel cap. Native spatial packets can carry the full 8.1.4.4 bed.
-            if (network or self.sampleRate != 48000 or core.code != 714 or std.mem.eql(u8, self.channelOrder, "dvs-speakers")) return error.BinauralRequiresStereo48000;
+            if (network or core.code != 714 or std.mem.eql(u8, self.channelOrder, "dvs-speakers")) return error.BinauralRequiresStereo;
+            if (self.sampleRate != 44100 and self.sampleRate != 48000 and self.sampleRate != 96000)
+                return error.InvalidBinauralSampleRate;
             if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.InvalidSourcePolicy;
             const params = self.binaural orelse @import("binaural.zig").Settings{};
             try params.validate();
@@ -602,7 +619,7 @@ pub const Config = struct {
             if (settings.periodFrames < 128 or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
             try absolute(settings.dllPath);
             if (!validRenderEndpoint(settings.endpointId)) return error.InvalidWasapiEndpoint;
-            if (self.sampleRate != 48000 or !self.isStereoDevice()) return error.WasapiRequiresLsac48000;
+            if (!self.binauralEnabled() and (self.sampleRate != 48000 or !self.lsacEnabled())) return error.WasapiRequiresLsac48000;
             if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.WasapiRequiresFixedSource;
             // Keep inactive ASIO channelOrder, routing, and multi-channel
             // outputProcessing settings for switching back; WASAPI always
@@ -775,6 +792,9 @@ fn withoutBom(bytes: []const u8) []const u8 {
 }
 
 const OutputSelector = struct { outputBackend: []const u8 = "asio" };
+// Only runtime projection needs the renderer name. The independent AoIP
+// and media selectors must remain usable when another profile is unfinished.
+const RuntimeSelector = struct { outputBackend: []const u8 = "asio", renderer: []const u8 = "roar" };
 const MediaSelector = struct { mediaFoundation: ?MediaFoundation = null };
 
 /// Selector-only checks still consume the entire JSON document. Unknown fields
@@ -782,7 +802,7 @@ const MediaSelector = struct { mediaFoundation: ?MediaFoundation = null };
 fn readSelector(comptime T: type, a: std.mem.Allocator, json: []const u8) !T {
     var scan = std.json.Scanner.initCompleteInput(a, json);
     defer scan.deinit();
-    const value = try project(T, a, &scan, "");
+    const value = try project(T, a, &scan, .{});
     if (try scan.next() != .end_of_document) return error.UnexpectedToken;
     return std.json.parseFromValueLeaky(T, a, value, .{});
 }
@@ -836,10 +856,10 @@ fn isControl(name: []const u8) bool {
 /// Read keys before conversion to Value so duplicate fields still fail. Zig's
 /// typed parser accepts numeric strings and byte arrays as strings, whereas
 /// playback JSON distinguishes these types. Bound traversal by Config's shape.
-fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, backend: []const u8) !std.json.Value {
+fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, selection: RuntimeSelector) !std.json.Value {
     const token = try scan.peekNextTokenType();
     switch (@typeInfo(T)) {
-        .Optional => |opt| if (token != .null) return project(opt.child, a, scan, backend),
+        .Optional => |opt| if (token != .null) return project(opt.child, a, scan, selection),
         .Struct => |info| {
             if (token != .object_begin) return error.UnexpectedToken;
             const disabled = try disabledModule(T, a, scan);
@@ -856,16 +876,32 @@ fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, back
                     if (std.mem.eql(u8, key, field.name)) {
                         if (seen[index]) return error.DuplicateField;
                         seen[index] = true;
-                        if ((T == Config and inactive(key, backend)) or (disabled and !isControl(key))) {
+                        if ((T == Config and inactive(key, selection.outputBackend)) or (disabled and !isControl(key))) {
                             try Document.discardValue(a, scan);
                         } else {
                             const Type = if (@hasDecl(T, "jsonFieldType")) T.jsonFieldType(field) else field.type;
-                            try map.put(field.name, try project(Type, a, scan, backend));
+                            // A headphone device clock is integral. Parse before f64
+                            // rounding so near-integers cannot select a supported rate.
+                            const headphones = T == Config and std.mem.eql(u8, selection.renderer, "binaural");
+                            const projected = if (headphones and std.mem.eql(u8, key, "sampleRate"))
+                                project(u32, a, scan, selection) catch |err| switch (err) {
+                                    error.UnexpectedToken, error.InvalidNumber, error.Overflow => return error.InvalidBinauralSampleRate,
+                                    else => return err,
+                                }
+                            else
+                                project(Type, a, scan, selection) catch |err| {
+                                    if (headphones and std.mem.eql(u8, key, "binaural")) switch (err) {
+                                        error.UnexpectedToken, error.InvalidNumber, error.Overflow => return error.InvalidBinauralConfig,
+                                        else => {},
+                                    };
+                                    return err;
+                                };
+                            try map.put(field.name, projected);
                         }
                         break;
                     }
                 } else {
-                    if (T != OutputSelector and T != MediaSelector) return error.UnknownField;
+                    if (T != OutputSelector and T != MediaSelector and T != RuntimeSelector) return error.UnknownField;
                     try scan.skipValue();
                 }
             }
@@ -876,7 +912,7 @@ fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, back
             _ = try scan.next();
             var values = std.json.Array.init(a);
             while (try scan.peekNextTokenType() != .array_end) {
-                try values.append(try project(arr.child, a, scan, backend));
+                try values.append(try project(arr.child, a, scan, selection));
             }
             _ = try scan.next();
             return .{ .array = values };
@@ -888,7 +924,7 @@ fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, back
             _ = try scan.next();
             var values = std.json.Array.init(a);
             while (try scan.peekNextTokenType() != .array_end) {
-                try values.append(try project(ptr.child, a, scan, backend));
+                try values.append(try project(ptr.child, a, scan, selection));
             }
             _ = try scan.next();
             return .{ .array = values };
@@ -915,12 +951,20 @@ pub fn parseProjected(allocator: std.mem.Allocator, bytes: []const u8) !std.json
     var temp = std.heap.ArenaAllocator.init(allocator);
     defer temp.deinit();
     const a = temp.allocator();
-    const selection = try readSelector(OutputSelector, a, json);
+    const selection = try readSelector(RuntimeSelector, a, json);
     var scan = std.json.Scanner.initCompleteInput(a, json);
     defer scan.deinit();
-    const active = try project(Config, a, &scan, selection.outputBackend);
+    const active = try project(Config, a, &scan, selection);
     if (try scan.next() != .end_of_document) return error.UnexpectedToken;
-    return std.json.parseFromValue(Config, allocator, active, .{});
+    // Check the projected value, never the dormant source draft. Zig's
+    // enum decoder also accepts numeric strings, which the schema forbids.
+    const settings = jsonField(active, "binaural");
+    if (settings != .null) {
+        if (live_binaural.Settings.jsonIssue(settings)) |issue| return issue.err;
+    }
+    var result = try std.json.parseFromValue(Config, allocator, active, .{});
+    if (result.value.binauralEnabled() and result.value.binaural == null) result.value.binaural = .{};
+    return result;
 }
 
 /// Windows editors may write a UTF-8 BOM; it is not part of the JSON document.
@@ -1131,7 +1175,7 @@ fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
 fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) !?live_binaural.Native {
     const value = jsonField(request, "binaural");
     if (value == .null) return null; // Legacy DSP-only request.
-    if (value != .object) return error.InvalidBinauralConfig;
+    if (live_binaural.Settings.jsonIssue(value)) |issue| return issue.err;
     const active = startup orelse return error.RestartRequiredForStructuralChange;
     const parsed = std.json.parseFromValue(live_binaural.Settings, std.heap.page_allocator, value, .{}) catch return error.InvalidBinauralConfig;
     defer parsed.deinit();
@@ -1139,7 +1183,7 @@ fn parseLiveBinaural(request: std.json.Value, startup: ?live_binaural.Settings) 
     try next.validate();
     // Files are owned by the current session. Never silently strip a requested
     // profile change when converting the remaining live fields to the ABI.
-    if (!sameProfile(active.sofaFile, next.sofaFile) or !sameProfile(active.brirFile, next.brirFile) or
+    if (active.decoder != next.decoder or !sameProfile(active.sofaFile, next.sofaFile) or !sameProfile(active.brirFile, next.brirFile) or
         !std.meta.eql(active.headTracking, next.headTracking)) return error.RestartRequiredForStructuralChange;
     return next.native();
 }

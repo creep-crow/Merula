@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "sinc_resampler.h"
 #include "tpdf_dither.h"
 #include "wasapi_mock_platform.h"
 
@@ -34,6 +35,7 @@ void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 extern "C" {
 void* nsp_wasapi_open(const wchar_t* id);
 void* nsp_wasapi_open_v2(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames);
+void* nsp_wasapi_open_v3(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 requestedRate);
 int nsp_wasapi_publish(void* context, UINT64 first, const float* pcm, UINT32 frames, UINT32 channels, UINT32 flags,
                        void* token, void (*release)(void*));
 int nsp_wasapi_drain(void* context, UINT32 timeout);
@@ -116,6 +118,13 @@ void expect(bool cond, const std::string& msg) {
   }
 }
 
+template<class Predicate>
+void awaitMock(Predicate ready, const char* message) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  expect(ready(), message);
+}
+
 // Criterion 1: Lock-free RT render verification (0 allocations, max work < 50% period under 10s stress).
 void testLockFreeRtRender(uint32_t periodFrames) {
   auto& cfg = wasapi_mock::config();
@@ -171,8 +180,9 @@ void testLockFreeRtRender(uint32_t periodFrames) {
   expect(overflow == 0, "Unexpected overflow during RT stress");
 }
 
-// Criterion 2: 60 simulated seconds across 44.1/48 kHz, 128/480 frames, +/-100 ppm skew.
-void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, double skewPpm) {
+// Criterion 2: 60 simulated seconds with +/-100 ppm endpoint skew.
+void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, double skewPpm,
+                                bool exclusive = false) {
   auto& cfg = wasapi_mock::config();
   cfg.reset();
   cfg.sampleRate = endpointRate;
@@ -183,8 +193,10 @@ void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, do
   cfg.capturePcm = true;
   cfg.simPeriodBudget.store(0, std::memory_order_release);
 
-  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, periodFrames);
-  expect(ctx != nullptr, "open_v2 failed for rate=" + std::to_string(endpointRate));
+  void* ctx = exclusive || endpointRate == 96000
+                  ? nsp_wasapi_open_v3(L"{mock-endpoint}", exclusive, periodFrames, endpointRate)
+                  : nsp_wasapi_open_v2(L"{mock-endpoint}", 0, periodFrames);
+  expect(ctx != nullptr, "WASAPI open failed for rate=" + std::to_string(endpointRate));
 
   TokenCounter tokens;
   std::vector<float> block;
@@ -220,9 +232,8 @@ void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, do
     // Advance simulated device by 1 period.
     const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
     cfg.grantSimPeriods(1);
-    while (cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1) {
-      std::this_thread::yield();
-    }
+    awaitMock([&] { return cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1; },
+              "Simulated clock stalled");
     // Publish 48 kHz blocks paced to simulated QPC time (48000 frames / sim-sec) + preroll cushion.
     const uint64_t elapsedSimNs = cfg.simQpcNs.load(std::memory_order_acquire) - simStartNs;
     const uint64_t targetSrcFrames =
@@ -238,9 +249,8 @@ void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, do
     if (published) {
       const uint64_t idleAfterPub = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
       const uint64_t waitTarget = (std::max)(prevIdle + 1, idleAfterPub + 1);
-      while (cfg.resamplerIdleSeq.load(std::memory_order_acquire) < waitTarget) {
-        std::this_thread::yield();
-      }
+      awaitMock([&] { return cfg.resamplerIdleSeq.load(std::memory_order_acquire) >= waitTarget; },
+                "Clock test resampler stalled");
     }
 
     // Check steady-state phase error after 10 simulated seconds.
@@ -277,7 +287,8 @@ void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, do
   }
   const double excessStep = maxObservedStep - idealMaxDelta;
 
-  std::cout << "[60s Skew rate=" << endpointRate << " period=" << periodFrames << " skew=" << skewPpm
+  std::cout << "[60s Skew " << (exclusive ? "exclusive" : "shared") << " rate=" << endpointRate
+            << " period=" << periodFrames << " skew=" << skewPpm
             << "ppm] frames=" << totalFrames << " silence=" << silenceFrames << " overflow=" << overflow
             << " finalPpm=" << finalPpm << " maxSteadyPhaseMs=" << maxSteadyStatePhaseMs
             << " finalPhaseMs=" << finalPhaseMs << " excessStep=" << excessStep
@@ -286,6 +297,7 @@ void testSampleRateAndClockSkew(uint32_t endpointRate, uint32_t periodFrames, do
   expect(silenceFrames == 0, "Expected silenceFrames == 0 during 60s clock skew test");
   expect(overflow == 0, "Expected overflow == 0 during 60s clock skew test");
   expect(maxSteadyStatePhaseMs <= 2.0, "Steady-state ClockRateServo phase error exceeded +/-2.0 ms");
+  expect(std::abs(finalPpm + skewPpm) <= 3.0, "Clock servo did not track endpoint skew");
   expect(excessStep <= 0.05, "Inter-sample step exceeded ideal 1 kHz sine delta + 0.05");
   expect(rtAllocs == 0, "Expected zero RT allocations during 60s skew test");
 }
@@ -301,8 +313,8 @@ void testUnderrunSmoothing(uint32_t endpointRate) {
   cfg.capturePcm = true;
   cfg.simPeriodBudget.store(0, std::memory_order_release);
 
-  void* ctx = nsp_wasapi_open_v2(L"{mock-endpoint}", 0, 128);
-  expect(ctx != nullptr, "open_v2 failed for underrun test");
+  void* ctx = nsp_wasapi_open_v3(L"{mock-endpoint}", 0, 128, 0);
+  expect(ctx != nullptr, "open_v3 failed for underrun test");
 
   auto formatProgressStats = [&](const std::string& s) {
     return "receivedFrames=" + std::to_string(parseJsonUint64(s, "receivedFrames")) +
@@ -340,9 +352,9 @@ void testUnderrunSmoothing(uint32_t endpointRate) {
          "Timed out waiting for device start (rate=" + std::to_string(endpointRate) + "): " +
              formatProgressStats(getStatsJson(ctx)));
 
-  // Advance simulated render periods until the initial buffer drains and at least 10 ms (>= 480 frames)
+  // Advance simulated render periods until the initial buffer drains and at least 10 ms
   // of real underrun silence has been rendered.
-  constexpr uint64_t kMinUnderrunSilenceFrames = 480;
+  const uint64_t kMinUnderrunSilenceFrames = endpointRate / 100;
   const auto underrunDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
   std::string stats = getStatsJson(ctx);
   while (parseJsonUint64(stats, "silenceFrames") < kMinUnderrunSilenceFrames &&
@@ -595,7 +607,7 @@ void testPeriodBoundsAndUnsupportedFormat() {
   expect(ok128 != nullptr, "periodFrames=128 should be accepted");
   nsp_wasapi_close(ok128);
 
-  // 44.1 kHz accepted, 96 kHz rejected in shared mode.
+  // The original shared ABI still accepts 44.1 kHz and rejects 96 kHz.
   cfg.reset();
   cfg.sampleRate = 44100;
   void* ok441 = nsp_wasapi_open(L"{mock-endpoint}");
@@ -609,6 +621,374 @@ void testPeriodBoundsAndUnsupportedFormat() {
   std::cout << "[Bounds & Formats] PASS\n";
 }
 
+void testV3FormatsAndAlignment() {
+  auto& cfg = wasapi_mock::config();
+  using Mix = wasapi_mock::MockConfig::Mix;
+  auto reject = [&](UINT32 mode, UINT32 rate, HRESULT hr) {
+    expect(nsp_wasapi_open_v3(L"mock", mode, 480, rate) == nullptr, "Unexpected v3 open success");
+    expect(nsp_wasapi_last_open_error() == hr, "Wrong v3 open error");
+  };
+  cfg.reset();
+  reject(1, 0, E_INVALIDARG);
+  reject(0, 88200, E_INVALIDARG);
+  reject(1, 32000, E_INVALIDARG);
+  reject(2, 48000, E_INVALIDARG);
+  expect(!cfg.openCount.load(), "Invalid request activated a device");
+  reject(0, 44100, AUDCLNT_E_UNSUPPORTED_FORMAT);
+  reject(0, 96000, AUDCLNT_E_UNSUPPORTED_FORMAT);
+  reject(1, 96000, AUDCLNT_E_UNSUPPORTED_FORMAT);
+  expect(!cfg.initCount.load(), "A mismatched request silently changed rate or mode");
+  cfg.sampleRate = 88200;
+  reject(0, 0, AUDCLNT_E_UNSUPPORTED_FORMAT);
+  cfg.reset();
+  cfg.formatError = AUDCLNT_E_DEVICE_INVALIDATED;
+  reject(1, 48000, AUDCLNT_E_DEVICE_INVALIDATED);
+  expect(cfg.probeCount.load() == 1, "Invalidated client must not continue format probes");
+  for (auto mix : {Mix::Truncated, Mix::BadGuid, Mix::BadBits, Mix::BadMask, Mix::BadAlign, Mix::BadBytes, Mix::Missing}) {
+    cfg.reset();
+    cfg.mix = mix;
+    reject(0, 0, AUDCLNT_E_UNSUPPORTED_FORMAT);
+    expect(!cfg.initCount.load(), "Malformed mix reached Initialize");
+  }
+  cfg.reset();
+  cfg.bufferFrames = 4097;
+  reject(0, 0, AUDCLNT_E_BUFFER_SIZE_ERROR);
+  cfg.reset();
+  cfg.alignFrames = 4097;
+  reject(1, 48000, AUDCLNT_E_BUFFER_SIZE_ERROR);
+  expect(cfg.initCount.load() == 1, "Oversized alignment reached a second Initialize");
+  cfg.reset();
+  cfg.sampleRate = 96000;
+  cfg.alignFrames = 64;
+  reject(1, 96000, AUDCLNT_E_BUFFER_SIZE_ERROR);
+  expect(cfg.initCount.load() == 1, "Alignment below the device minimum reached a second Initialize");
+  for (UINT32 rate : {44100u, 48000u, 96000u}) {
+    cfg.reset();
+    cfg.sampleRate = rate;
+    cfg.mix = Mix::Extensible;
+    void* ctx = nsp_wasapi_open_v3(L"mock", 0, 480, 0);
+    expect(ctx && nsp_wasapi_last_open_error() == S_OK, "Could not follow valid shared mix");
+    const auto stats = getStatsJson(ctx);
+    expect(parseJsonUint64(stats, "requestedDeviceSampleRate") == 0 &&
+               parseJsonUint64(stats, "endpointSampleRate") == rate, "Follow-mix stats lost the actual rate");
+    expect(cfg.lastPeriodicity == 0 && cfg.lastDuration == 200000, "Wrong shared initialization duration");
+    expect(nsp_wasapi_drain(ctx, 100) == 0 && cfg.startCount == 0, "Empty drain started the device");
+    nsp_wasapi_close(ctx);
+    for (auto [bits, valid] : {std::pair{32u, 24u}, {32u, 32u}, {24u, 24u}, {16u, 16u}}) {
+      cfg.reset();
+      cfg.sampleRate = rate;
+      cfg.periodFrames = cfg.alignFrames = 512;
+      cfg.minimumPeriodFrames = 144;
+      cfg.exclusiveBits = bits;
+      cfg.exclusiveValidBits = valid;
+      cfg.exclusiveFloat = false;
+      ctx = nsp_wasapi_open_v3(L"mock", 1, 128, rate);
+      expect(ctx && cfg.initCount == 2 && cfg.openCount == 2, "Exclusive alignment retry missing");
+      expect(cfg.initRate == rate && cfg.firstDuration == std::llround(144e7 / rate) &&
+                 cfg.lastDuration == std::llround(512e7 / rate) && cfg.lastPeriodicity == cfg.lastDuration,
+             "Exclusive minimum or aligned period used the wrong timebase");
+      const auto aligned = getStatsJson(ctx);
+      expect(parseJsonUint64(aligned, "deviceBits") == bits && parseJsonUint64(aligned, "validBits") == valid &&
+                 parseJsonUint64(aligned, "deviceBufferFrames") == 512 &&
+                 std::abs(parseJsonDouble(aligned, "devicePeriodMs") - 512000. / rate) <= 0.000051,
+             "Aligned exclusive stats mismatch");
+      nsp_wasapi_close(ctx);
+    }
+  }
+  std::cout << "[v3 format negotiation, rejection and alignment] PASS\n";
+}
+
+uint64_t producedFrames(void* ctx) {
+  const auto stats = getStatsJson(ctx);
+  return parseJsonUint64(stats, "unityBypassFrames") + parseJsonUint64(stats, "sincResampledFrames");
+}
+
+// Simulated time advances only after the worker has prepared the next period.
+// This permits testing a stream much longer than either bounded ring.
+void drainNominal(void* ctx, uint64_t expectedFrames, uint64_t priorProduced = 0, uint64_t priorWritten = 0) {
+  auto& cfg = wasapi_mock::config();
+  std::atomic<int> result{1};
+  std::thread drain([&] { result.store(nsp_wasapi_drain(ctx, 4000)); });
+  awaitMock([&] { return cfg.deviceStarted.load() || result != 1; }, "v3 pre-roll timed out");
+  const auto limit = expectedFrames / cfg.periodFrames + 6;
+  for (uint64_t wake = 0; result == 1 && wake < limit; ++wake) {
+    // Include both pre-roll periods. ReleaseBuffer can return before the
+    // writer publishes its accounting, so never pace from that snapshot.
+    const uint64_t needed = (std::min)(expectedFrames, (wake + 3) * cfg.periodFrames);
+    awaitMock([&] { return result != 1 || producedFrames(ctx) >= priorProduced + needed; },
+              "v3 drain worker did not produce a period");
+    const auto before = cfg.simPeriodsCompleted.load();
+    cfg.grantSimPeriods(1);
+    awaitMock([&] { return result != 1 || cfg.simPeriodsCompleted > before; }, "v3 drain stalled");
+  }
+  drain.join();
+  expect(result == 0, "v3 drain failed rc=" + std::to_string(result.load()) +
+                          " periods=" + std::to_string(cfg.simPeriodsCompleted.load()) +
+                          " played=" + std::to_string(cfg.devPlayedFrames.load()) +
+                          " submitted=" + std::to_string(cfg.totalWrittenFrames.load()) + " " + getStatsJson(ctx));
+  expect(parseJsonUint64(getStatsJson(ctx), "writtenFrames") == priorWritten + expectedFrames,
+         "v3 device frame count disagrees with exact stream duration");
+}
+
+void testV3DurationAndImpulses(UINT32 rate, bool exclusive, UINT32 frames) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = rate;
+  cfg.periodFrames = rate / 100;
+  cfg.bufferFrames = cfg.periodFrames * 2;
+  cfg.fastSimMode = cfg.capturePcm = true;
+  cfg.simPeriodBudget = 0;
+  void* ctx = nsp_wasapi_open_v3(L"mock", exclusive, cfg.periodFrames, rate);
+  expect(ctx && cfg.initRate == rate, "v3 exact-rate initialization failed");
+  const auto open = getStatsJson(ctx);
+  const auto lookahead = rate == 44100 ? 156u : (rate == 48000 ? 144u : 143u);
+  expect(parseJsonUint64(open, "sourceSampleRate") == 48000 &&
+             parseJsonUint64(open, "resamplerLookaheadSourceFrames") == lookahead &&
+             parseJsonUint64(open, "requestedDeviceSampleRate") == rate &&
+             parseJsonUint64(open, "deviceSampleRate") == rate &&
+             std::abs(parseJsonDouble(open, "devicePeriodMs") - 10.) < 0.0001,
+         "v3 reported the wrong device or source clock");
+  std::vector<float> signal(frames * 2, 0.f);
+  if (frames >= 480) {
+    signal[200 * 2] = 0.5f;
+    signal[224 * 2 + 1] = -0.5f;
+  }
+  signal[(frames - 1) * 2] = 0.6f;
+  TokenCounter tokens;
+  const UINT32 splits[] = {1, 47, 128, 304, 4096, 733, 3839};
+  UINT32 block = 0;
+  for (UINT32 first = 0; first < frames; ++block) {
+    const auto count = (std::min)(splits[block % std::size(splits)], frames - first);
+    expect(nsp_wasapi_publish(ctx, first, signal.data() + first * 2, count, 2, 0, &tokens, releaseCallback) == 0,
+           "v3 split input rejected");
+    first += count;
+  }
+  const uint64_t expected = (static_cast<uint64_t>(frames) * rate + 47999) / 48000;
+  drainNominal(ctx, expected);
+  const auto stats = getStatsJson(ctx);
+  nsp_wasapi_close(ctx);
+  expect(tokens.releases == block && parseJsonUint64(stats, "receivedFrames") == frames &&
+             parseJsonUint64(stats, "silenceFrames") == 0 && parseJsonUint64(stats, "overflow") == 0 &&
+             std::abs(parseJsonDouble(stats, "writtenSeconds") - static_cast<double>(expected) / rate) < 1e-10,
+         "v3 drain accounting changed source units or counted planned silence");
+  expect(parseJsonUint64(stats, rate == 48000 ? "unityBypassFrames" : "sincResampledFrames") == expected,
+         "v3 incorrect resampling path or count");
+  expect(cfg.devPlayedFrames >= expected && cfg.capturedPcm.size() >= expected * 2,
+         "v3 drain returned before the mock endpoint consumed the last sample");
+  const auto& pcm = cfg.capturedPcm;
+  // At 44.1 kHz a final source impulse can peak one device sample
+  // before EOF (for 159 source frames the peak falls near device index 145.16).
+  const auto nearest = static_cast<size_t>(std::llround((frames - 1) * double(rate) / kSourceRate));
+  expect(nearest < expected && pcm[nearest * 2] > .30f && pcm[(expected - 1) * 2] > .02f,
+         "v3 lost the last-frame impulse");
+  for (size_t i = expected * 2; i < pcm.size(); ++i) {
+    expect(pcm[i] == 0.f, "v3 extended the EOF impulse into planned padding");
+  }
+  if (frames >= 480) {
+    auto peak = [&](size_t ch) {
+      size_t pos = 0;
+      for (size_t i = 1; i < expected * 3 / 4; ++i) {
+        if (std::abs(pcm[2 * i + ch]) > std::abs(pcm[2 * pos + ch])) pos = i;
+      }
+      return pos;
+    };
+    const auto l = peak(0), r = peak(1);
+    expect(std::abs(l - rate * (200. / 48000)) <= 0.51 && std::abs(r - rate * (224. / 48000)) <= 0.51 &&
+               pcm[2 * l] > 0.28f && pcm[2 * r + 1] < -0.28f,
+           "v3 stereo delay or polarity changed during sample-rate conversion");
+  }
+  expect(wasapi_mock::g_rtAllocCount == 0, "v3 render allocated");
+  std::cout << "[v3 " << (exclusive ? "exclusive" : "shared") << " " << rate << " Hz] "
+            << frames << " source -> " << expected << " device, last=" << pcm[(expected - 1) * 2] << "\n";
+}
+
+// Cross both 16,384-frame ring boundaries several times. Irregular input
+// and a final fractional device period expose dropped/duplicated samples
+// that a duration check or a single final impulse would not detect.
+void testV3BatchTimeline(UINT32 rate, bool exclusive) {
+  constexpr UINT32 frames = 55979;
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = rate;
+  cfg.periodFrames = rate / 100;
+  cfg.bufferFrames = cfg.periodFrames * 2;
+  cfg.fastSimMode = cfg.capturePcm = true;
+  cfg.simPeriodBudget = 0;
+  void* ctx = nsp_wasapi_open_v3(L"mock", exclusive, cfg.periodFrames, rate);
+  expect(ctx != nullptr, "v3 batch timeline open failed");
+
+  std::vector<float> signal(frames * 2);
+  uint32_t seed = 853761;
+  for (auto& sample : signal) {
+    seed = 1664525u * seed + 1013904223u;
+    sample = static_cast<int32_t>(seed) / 8589934592.f;
+  }
+  TokenCounter tokens;
+  constexpr UINT32 splits[] = {4096, 123, 511, 512, 513, 160, 147, 2048, 3333, 1};
+  size_t blocks = 0;
+  for (UINT32 first = 0; first < frames; ++blocks) {
+    const auto count = (std::min)(splits[blocks % std::size(splits)], frames - first);
+    expect(nsp_wasapi_publish(ctx, first, signal.data() + first * 2, count, 2, 0, &tokens, releaseCallback) == 0,
+           "v3 batch input rejected");
+    first += count;
+  }
+  constexpr auto sourceRate = static_cast<uint64_t>(kSourceRate);
+  const uint64_t length = (static_cast<uint64_t>(frames) * rate + sourceRate - 1) / sourceRate;
+  drainNominal(ctx, length);
+  const auto stats = getStatsJson(ctx);
+  nsp_wasapi_close(ctx);
+  expect(tokens.releases == blocks && parseJsonUint64(stats, "silenceFrames") == 0 &&
+             parseJsonUint64(stats, "overflow") == 0 && cfg.capturedPcm.size() >= length * 2,
+         "v3 lost data at a batch boundary");
+
+  // Recompute the time axis from each absolute output index. Keep the
+  // original contiguous input instead of using worker history or phase.
+  double peak = 0.;
+  for (size_t j = 0; j < length; ++j) {
+    std::array<float, 2> expected{};
+    if (rate == sourceRate) {
+      expected = {signal[j * 2], signal[j * 2 + 1]};
+    } else {
+      const double source = j * kSourceRate / rate;
+      spatial::HighQualitySinc::SampleContiguous(source, kSourceRate / rate, 2,
+                                                signal.data(), 0, frames, expected);
+    }
+    for (size_t channel = 0; channel < 2; ++channel) {
+      const double error = std::abs(double(cfg.capturedPcm[j * 2 + channel]) - expected[channel]);
+      if (!std::isfinite(error)) expect(false, "v3 nonfinite batch error");
+      peak = (std::max)(peak, error);
+    }
+  }
+  expect(rate == sourceRate ? peak == 0. : peak < 1e-6, "v3 batch differs from contiguous reference");
+  for (size_t j = length * 2; j < cfg.capturedPcm.size(); ++j) {
+    expect(cfg.capturedPcm[j] == 0.f, "v3 batch extended into planned silence");
+  }
+  std::cout << "[v3 " << (exclusive ? "exclusive" : "shared") << " " << rate << " Hz batch] "
+            << length << " frames, blocks=" << blocks << " peakError=" << peak << "\n";
+}
+
+void testV3SegmentBoundaries(UINT32 rate) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = rate;
+  cfg.periodFrames = rate / 100;
+  cfg.bufferFrames = cfg.periodFrames * 2;
+  cfg.fastSimMode = cfg.capturePcm = true;
+  cfg.simPeriodBudget = 0;
+  void* ctx = nsp_wasapi_open_v3(L"mock", 0, cfg.periodFrames, rate);
+  expect(ctx != nullptr, "v3 segment open failed");
+  TokenCounter tokens;
+  std::vector<float> block(480 * 2, 0.f);
+  expect(nsp_wasapi_publish(ctx, UINT64_MAX - 1, block.data(), 480, 2, 0, &tokens, releaseCallback) == -1 &&
+             tokens.releases == 0, "Overflowing source interval accepted");
+  // Short gap and partial overlap retain a single 480-frame source interval.
+  block[0] = 0.4f;
+  expect(nsp_wasapi_publish(ctx, 100, block.data(), 160, 2, 0, &tokens, releaseCallback) == 0, "First block failed");
+  block[0] = 0.f;
+  expect(nsp_wasapi_publish(ctx, 280, block.data(), 150, 2, 0, &tokens, releaseCallback) == 0, "Gap block failed");
+  block[159 * 2] = 0.5f;
+  expect(nsp_wasapi_publish(ctx, 420, block.data(), 160, 2, 0, &tokens, releaseCallback) == 0, "Overlap failed");
+  block[159 * 2] = 0.f;
+  block[1] = block[479 * 2 + 1] = -0.6f;
+  expect(nsp_wasapi_publish(ctx, 9000, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0, "Jump failed");
+  block[1] = block[479 * 2 + 1] = 0.f;
+  expect(nsp_wasapi_publish(ctx, 0, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0, "Restart failed");
+  const auto n = cfg.periodFrames;
+  drainNominal(ctx, 3 * n);
+  const auto stats = getStatsJson(ctx);
+  nsp_wasapi_close(ctx);
+  expect(parseJsonUint64(stats, "receivedFrames") == 1430 && parseJsonUint64(stats, "continuityGaps") == 3 &&
+             tokens.releases == 5, "Wrong source and continuity accounting");
+  const auto& pcm = cfg.capturedPcm;
+  expect(pcm.size() == 6 * n && pcm[0] > .3f && pcm[(n - 1) * 2] > .25f &&
+             pcm[n * 2 + 1] < -.4f && pcm[(2 * n - 1) * 2 + 1] < -.25f,
+         "A discontinuity dropped a segment boundary");
+  for (size_t i = 0; i < 3 * n; ++i) {
+    if (i >= n) expect(pcm[i * 2] == 0.f, "Sinc history leaked across a jump");
+    if (i < n || i >= 2 * n) expect(pcm[i * 2 + 1] == 0.f, "Sinc crossed a stream boundary");
+  }
+  std::cout << "[v3 discontinuity " << rate << " Hz] PASS\n";
+}
+
+void testV3Reopen(bool followMix, bool exclusive) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 44100;
+  cfg.reopenRate = 96000;
+  cfg.periodFrames = 441;
+  cfg.bufferFrames = 882;
+  cfg.fastSimMode = cfg.capturePcm = true;
+  cfg.simPeriodBudget = 0;
+  void* ctx = nsp_wasapi_open_v3(L"mock", exclusive, 441, followMix ? 0 : 44100);
+  expect(ctx != nullptr, "v3 recovery open failed");
+  std::vector<float> block(1920 * 2, 0.f);
+  TokenCounter tokens;
+  for (size_t i = 0; i < 1920; ++i) block[i * 2] = .5f;
+  expect(nsp_wasapi_publish(ctx, 0, block.data(), 1920, 2, 0, &tokens, releaseCallback) == 0,
+         "v3 recovery pre-roll failed");
+  awaitMock([&] { return cfg.deviceStarted.load(); }, "v3 device never started");
+  cfg.failNextOpens = 1;
+  cfg.injectGetBufferError = AUDCLNT_E_DEVICE_INVALIDATED;
+  cfg.grantSimPeriods(1);
+  awaitMock([&] { return nsp_wasapi_state(ctx) == 2; }, "No recoverable invalidation observed");
+  const auto recovery = getStatsJson(ctx);
+  expect(recovery.find("\"deviceSampleRate\":null") != std::string::npos &&
+             recovery.find("\"deviceBufferFrames\":null") != std::string::npos,
+         "Recovery reported a stale endpoint rate or capacity");
+  if (!followMix) {
+    awaitMock([&] { return nsp_wasapi_state(ctx) == 3; }, "Exact request followed the changed endpoint rate");
+    expect(nsp_wasapi_error(ctx) == AUDCLNT_E_UNSUPPORTED_FORMAT && cfg.initCount == 1,
+           "Changed rate was accepted after an exact request");
+    nsp_wasapi_close(ctx);
+    std::cout << "[v3 exact " << (exclusive ? "exclusive" : "shared") << " reopen mismatch] PASS\n";
+    return;
+  }
+  awaitMock([&] { return nsp_wasapi_state(ctx) == 1; }, "Follow-mix reopen failed");
+  const auto reopened = getStatsJson(ctx);
+  const auto priorWritten = parseJsonUint64(reopened, "writtenFrames");
+  const auto priorProduced = producedFrames(ctx);
+  expect(parseJsonUint64(reopened, "deviceSampleRate") == 96000 && priorWritten == 882 &&
+             parseJsonUint64(reopened, "recoveries") == 1, "Reopened endpoint stats mismatch");
+  // The first post-recovery number overlaps the previous input timeline.
+  // A stale anchor would suppress the entire new block.
+  for (size_t i = 0; i < 480; ++i) {
+    block[i * 2] = 0.f;
+    block[i * 2 + 1] = .25f;
+  }
+  expect(nsp_wasapi_publish(ctx, 300, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+         "Post-recovery publish failed");
+  drainNominal(ctx, 960, priorProduced, priorWritten);
+  const auto final = getStatsJson(ctx);
+  nsp_wasapi_close(ctx);
+  expect(std::abs(parseJsonDouble(final, "writtenSeconds") - .030) < 1e-10 &&
+             cfg.captureSegmentStarts.size() == 2 && cfg.capturedPcm.size() == (882 + 960) * 2,
+         "Cumulative duration did not preserve each device timebase");
+  const auto* fresh = cfg.capturedPcm.data() + cfg.captureSegmentStarts[1] * 2;
+  for (size_t i = 0; i < 960; ++i) expect(fresh[i * 2] == 0.f, "Old channel leaked after reopen");
+  expect(std::abs(fresh[1]) < 0.01f && std::abs(fresh[95 * 2 + 1] - 0.125f) < .003f &&
+             std::abs(fresh[400 * 2 + 1] - .25f) < .001f, "Reopen fade was not 2 ms at the new rate");
+  expect(wasapi_mock::g_rtAllocCount == 0, "Reopen allocated in the active render loop");
+  std::cout << "[v3 shared reopen 44100 -> 96000 Hz, independent source anchor and 2ms ramp] PASS\n";
+}
+
+void testV3DrainTimeout(bool exclusive) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 96000;
+  cfg.fastSimMode = true;
+  cfg.simPeriodBudget = 0;
+  void* ctx = nsp_wasapi_open_v3(L"mock", exclusive, 480, 96000);
+  expect(ctx != nullptr, "v3 drain timeout setup failed");
+  TokenCounter tokens;
+  std::vector<float> input(960 * 2, .1f);
+  expect(nsp_wasapi_publish(ctx, 0, input.data(), 960, 2, 0, &tokens, releaseCallback) == 0,
+         "v3 drain timeout input failed");
+  awaitMock([&] { return cfg.deviceStarted.load(); }, "v3 timeout endpoint never started");
+  expect(nsp_wasapi_drain(ctx, 25) == -2 && cfg.devPlayedFrames == 0, "Drain succeeded on a frozen endpoint");
+  drainNominal(ctx, 1920);
+  nsp_wasapi_close(ctx);
+}
+
 double measureDftBinDbfs(const std::vector<double>& signal, double freqHz, double sampleRate) {
   double re = 0.0;
   double im = 0.0;
@@ -619,6 +999,45 @@ double measureDftBinDbfs(const std::vector<double>& signal, double freqHz, doubl
   }
   const double mag = 2.0 * std::hypot(re, im) / static_cast<double>(signal.size());
   return 20.0 * std::log10((std::max)(mag, 1e-15));
+}
+
+void testV3Spectrum(UINT32 rate, bool exclusive) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = rate;
+  cfg.periodFrames = rate / 100;
+  cfg.bufferFrames = cfg.periodFrames * 2;
+  cfg.fastSimMode = cfg.capturePcm = true;
+  cfg.simPeriodBudget = 0;
+  void* ctx = nsp_wasapi_open_v3(L"mock", exclusive, cfg.periodFrames, rate);
+  expect(ctx != nullptr, "v3 spectral open failed");
+  TokenCounter tokens;
+  std::vector<float> block(480 * 2);
+  for (UINT32 first = 0; first < 4800; first += 480) {
+    for (UINT32 i = 0; i < 480; ++i) {
+      const double t = 2 * kPi * (first + i) / kSourceRate;
+      block[i * 2] = static_cast<float>(0.5 * std::sin(19000 * t));
+      block[i * 2 + 1] = static_cast<float>(0.5 * std::sin(23000 * t));
+    }
+    expect(nsp_wasapi_publish(ctx, first, block.data(), 480, 2, 0, &tokens, releaseCallback) == 0,
+           "v3 spectral publish failed");
+  }
+  drainNominal(ctx, rate / 10);
+  nsp_wasapi_close(ctx);
+  // Measure the inner 80 ms, covering whole cycles away from both sinc boundaries.
+  std::vector<double> left, right;
+  expect(cfg.capturedPcm.size() >= rate / 5, "Short spectral output");
+  for (size_t i = cfg.periodFrames; i < cfg.periodFrames * 9; ++i) {
+    left.push_back(cfg.capturedPcm[i * 2]);
+    right.push_back(cfg.capturedPcm[i * 2 + 1]);
+  }
+  const double fundamental = measureDftBinDbfs(left, 19000, rate);
+  const double passDb = fundamental - 20. * std::log10(.5);
+  const double spur = rate == 44100 ? measureDftBinDbfs(right, 21100, rate)
+                                    : measureDftBinDbfs(left, 29000, rate);
+  expect(std::abs(passDb) < .1 && fundamental - spur > 80., "v3 passband or alias/image rejection failed");
+  std::cout << "[v3 " << (exclusive ? "exclusive" : "shared") << " " << rate << " Hz] 19kHz error="
+            << passDb << " dB, rejection=" << fundamental - spur << " dB\n";
 }
 
 std::string formatExclusiveStats(void* ctx, const wasapi_mock::MockConfig& cfg) {
@@ -2743,6 +3162,22 @@ int main() {
   testRenderPcmRingBatchWrapAround();
   testFormatConversionBitExactParity();
   testPeriodBoundsAndUnsupportedFormat();
+  testV3FormatsAndAlignment();
+  for (UINT32 rate : {44100u, 48000u, 96000u}) {
+    testV3SegmentBoundaries(rate);
+    for (bool exclusive : {false, true}) {
+      testV3BatchTimeline(rate, exclusive);
+      if (rate != 48000) testV3Spectrum(rate, exclusive);
+      for (UINT32 frames : {1u, 128u, 159u, 160u, 480u, 481u, 48000u}) {
+        testV3DurationAndImpulses(rate, exclusive, frames);
+      }
+    }
+  }
+  testV3Reopen(true, false);
+  testV3Reopen(false, false);
+  testV3Reopen(false, true);
+  testV3DrainTimeout(false);
+  testV3DrainTimeout(true);
   testOversizedSharedBufferPrerollAndRecovery(1440, 480, 480);
   testOversizedSharedBufferPrerollAndRecovery(2048, 480, 480);
   testOversizedSharedBufferPrerollAndRecovery(1440, 128, 480);
@@ -2762,6 +3197,7 @@ int main() {
   testSingleBlockDrain(480);
   testUnderrunSmoothing(48000);
   testUnderrunSmoothing(44100);
+  testUnderrunSmoothing(96000);
   testDeviceInvalidationRecovery(FaultPoint::Padding, "GetCurrentPadding");
   testDeviceInvalidationRecovery(FaultPoint::GetBuffer, "GetBuffer");
   testDeviceInvalidationRecovery(FaultPoint::ReleaseBuffer, "ReleaseBuffer");
@@ -2776,6 +3212,12 @@ int main() {
       for (double skew : {100.0, -100.0}) {
         testSampleRateAndClockSkew(rate, period, skew);
       }
+    }
+  }
+  for (double skew : {100.0, -100.0}) {
+    testSampleRateAndClockSkew(96000, 960, skew);
+    for (UINT32 rate : {44100u, 48000u, 96000u}) {
+      testSampleRateAndClockSkew(rate, rate / 100, skew, true);
     }
   }
 

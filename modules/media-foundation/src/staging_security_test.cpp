@@ -8,6 +8,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <sddl.h>
 #include "films_tv_persistent.h"
 #else
 #include "mft_path_guard.h"
@@ -348,6 +349,87 @@ static void check_bool(const char *stage_name, bool cond, int line) {
   }
 }
 
+static PSECURITY_DESCRIPTOR parse_descriptor(const std::wstring &sddl) {
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  check_bool("parse_fixture_acl",
+             ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                 sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) && sd,
+             __LINE__);
+  return sd;
+}
+
+static void test_scheduler_parent_acl() {
+  // Tests with explicit SIDs also run as an ordinary user, without creating
+  // any protected files or needing an administrator token.
+  const std::wstring admins = L"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+  const std::wstring base = L"O:BAD:P" + admins;
+  const std::wstring rx = L"(A;OICI;FRFX;;;S-1-5-21-1-2-3-1000)";
+  PSID user = nullptr;
+  check_bool("fixture_user",
+             ConvertStringSidToSidW(L"S-1-5-21-1-2-3-1000", &user) != FALSE,
+             __LINE__);
+  auto check = [user](const char *name, const std::wstring &sddl, bool ok) {
+    auto sd = parse_descriptor(sddl);
+    check_bool(name, mft_guard::scheduler_parent_acl(sd, user) == ok, __LINE__);
+    LocalFree(sd);
+  };
+  check("scheduler_parent_user_read", base + rx, true);
+  check("scheduler_parent_system_owner", L"O:SYD:P" + admins, true);
+  check("reject_owner", L"O:BUD:P" + admins + rx, false);
+  check("reject_inheritance", L"O:BAD:" + admins + rx, false);
+  check("reject_null_dacl", L"O:BAD:PNO_ACCESS_CONTROL", false);
+  check("reject_missing_system", L"O:BAD:P(A;OICI;FA;;;BA)" + rx, false);
+  check("reject_missing_admin", L"O:BAD:P(A;OICI;FA;;;SY)" + rx, false);
+  check("reject_users", base + L"(A;OICI;FRFX;;;BU)", false);
+  check("reject_app_packages", base + L"(A;OICI;FRFX;;;S-1-15-2-1)", false);
+  check("reject_other_user", base + L"(A;;FR;;;S-1-5-21-1-2-3-1001)", false);
+  check("reject_user_write", base + L"(A;;FW;;;S-1-5-21-1-2-3-1000)", false);
+  check("reject_user_delete", base + L"(A;;SD;;;S-1-5-21-1-2-3-1000)", false);
+  check("reject_inherit_only", base + L"(A;OICIIO;FA;;;BU)", false);
+  check("reject_deny", L"O:BAD:P(D;;FR;;;WD)" + admins, false);
+  LocalFree(user);
+}
+
+static std::wstring scheduler_parent_sddl(const std::wstring &dir) {
+  constexpr auto fields = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  check_bool("read_parent_acl",
+             GetNamedSecurityInfoW(dir.c_str(), SE_FILE_OBJECT, fields,
+                                   nullptr, nullptr, nullptr, nullptr, &sd) ==
+                     ERROR_SUCCESS &&
+                 sd,
+             __LINE__);
+  LPWSTR text = nullptr;
+  check_bool("format_parent_acl",
+             ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                 sd, SDDL_REVISION_1, fields, &text, nullptr) != FALSE,
+             __LINE__);
+  std::wstring result(text);
+  LocalFree(text);
+  LocalFree(sd);
+  return result;
+}
+
+static void create_scheduler_fixture(const std::wstring &parent) {
+  BYTE sid[SECURITY_MAX_SID_SIZE]{};
+  LPWSTR user = nullptr;
+  check_bool("read_process_user",
+             mft_guard::process_user_sid(sid) && ConvertSidToStringSidW(sid, &user),
+             __LINE__);
+  std::wstring sddl = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+  if (!IsWellKnownSid(sid, WinLocalSystemSid))
+    sddl += std::wstring(L"(A;OICI;FRFX;;;") + user + L")";
+  LocalFree(user);
+  auto sd = parse_descriptor(sddl);
+  SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd, FALSE};
+  check_bool("create_shared_parent", CreateDirectoryW(parent.c_str(), &sa) != 0,
+             __LINE__);
+  check_bool("set_parent_owner",
+             SetFileSecurityW(parent.c_str(), OWNER_SECURITY_INFORMATION, sd) != 0,
+             __LINE__);
+  LocalFree(sd);
+}
+
 static void test_windows_staging_acl_reparse_and_hash() {
   wchar_t temp_buf[MAX_PATH]{};
   const DWORD n = GetTempPathW(MAX_PATH, temp_buf);
@@ -364,7 +446,24 @@ static void test_windows_staging_acl_reparse_and_hash() {
              __LINE__);
 
   const std::wstring src_dir = base + L"\\src";
-  const std::wstring stage_root = base + L"\\MftRuntime";
+  const bool elevated = mft_guard::is_process_elevated();
+  const std::wstring parent = base + L"\\Merula";
+  const std::wstring stage_root = (elevated ? parent : base) + L"\\MftRuntime";
+  std::wstring original_parent;
+  check_bool("reject_absent_parent", !mft_guard::verify_scheduler_parent(parent),
+             __LINE__);
+  check_bool("guard_did_not_create_parent",
+             GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES,
+             __LINE__);
+  if (elevated) {
+    create_scheduler_fixture(parent);
+    original_parent = scheduler_parent_sddl(parent);
+    check_bool("verify_shared_parent", mft_guard::verify_scheduler_parent(parent),
+               __LINE__);
+    check_bool("parent_is_not_staging",
+               !mft_guard::verify_protected_staging_policy(parent, true, true),
+               __LINE__);
+  }
   check_bool("create_src_dir", CreateDirectoryW(src_dir.c_str(), nullptr) != 0,
              __LINE__);
 
@@ -377,7 +476,6 @@ static void test_windows_staging_acl_reparse_and_hash() {
       write_text_file(src_dir + L"\\NspMftRoute.dll", "fixture-route-v1"),
       __LINE__);
 
-  const bool elevated = mft_guard::is_process_elevated();
   std::printf("staging_security_test: elevated=%d\n", elevated ? 1 : 0);
   std::fflush(stdout);
 
@@ -421,6 +519,19 @@ static void test_windows_staging_acl_reparse_and_hash() {
   const int rc_reuse = stage_and_verify_binaries(src_dir, stage_root, names, 2,
                                                  elevated, staged_dir_reuse);
   check_stage_rc("clean_reuse", rc_reuse, 0, __LINE__);
+  if (elevated) {
+    check_bool("reuse_shared_parent",
+               mft_guard::verify_scheduler_parent(parent) &&
+                   scheduler_parent_sddl(parent) == original_parent,
+               __LINE__);
+    check_bool("reject_child_acl_on_parent",
+               !mft_guard::verify_scheduler_parent(stage_root), __LINE__);
+    const auto link = base + L"\\alias";
+    if (run_cmd_quiet(L"cmd.exe /c mklink /J \"" + link + L"\" \"" +
+                      parent + L"\""))
+      check_bool("reject_parent_junction",
+                 !mft_guard::verify_scheduler_parent(link), __LINE__);
+  }
   check_bool("clean_reuse_same_dir",
              mft_guard::iequals_ascii(staged_dir, staged_dir_reuse), __LINE__);
   check_bool("clean_reuse_mft_rx",
@@ -832,12 +943,20 @@ static void test_windows_protected_log_open() {
 
 #endif // _WIN32
 
-int main() {
+int main(int argc, char **argv) {
   test_lexical_path_confinement();
 #ifdef _WIN32
+  test_scheduler_parent_acl();
+  if (argc == 2 && std::strcmp(argv[1], "--parent-only") == 0) {
+    std::printf("staging_security_test: scheduler parent PASS\n");
+    return 0;
+  }
   test_registered_mft_classification();
   test_windows_staging_acl_reparse_and_hash();
   test_windows_protected_log_open();
+#else
+  (void)argc;
+  (void)argv;
 #endif
   std::printf("staging_security_test: PASS\n");
   return 0;

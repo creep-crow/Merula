@@ -241,7 +241,7 @@ static inline int ensure_films_tv() {
     return 20;
 
   const bool enforce_acl = mft_guard::is_process_elevated();
-  if (!mft_guard::create_protected_staging_directory(vendor_root, enforce_acl))
+  if (!mft_guard::verify_scheduler_parent(vendor_root))
     return 24;
 
   const wchar_t *names[] = {L"NspDolbyMft.dll", L"nsp_mf_decoder.dll",

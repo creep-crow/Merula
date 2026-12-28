@@ -23,10 +23,23 @@ fn execute() !void {
     if (std.mem.eql(u8, args[1], "validate-playback")) {
         const profile = @import("desktop_playback.zig");
         const path = u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired;
-        const bytes = try u.read(path);
+        const check_filter = u.flag(args, "--check-lsac-filter");
+        const bytes = if (check_filter) try @import("lsac_filter.zig").readPlayback(path) else try u.read(path);
         defer u.a.free(bytes);
         var parsed = try profile.parseConfined(u.a, bytes, root);
         defer parsed.deinit();
+        if (check_filter) {
+            parsed.value.checkLsacFilter() catch |err| {
+                const fault = @import("fault.zig").classifyError(@errorName(err), "preflight", "", 0);
+                std.debug.print("{s}\n", .{fault.detail});
+                return err;
+            };
+            // The targeted check never echoes user paths or file contents.
+            const report = try u.json(.{ .valid = true, .lsacFilterChecked = parsed.value.lsacEnabled(), .audioDevicesOpened = false });
+            defer u.a.free(report);
+            try std.io.getStdOut().writer().print("{s}\n", .{report});
+            return;
+        }
         const processing = parsed.value.processingConfig();
         const channels = parsed.value.channelCount();
         const labels = try parsed.value.labels();
@@ -34,7 +47,59 @@ fn execute() !void {
         const aoip = std.mem.eql(u8, parsed.value.outputBackend, "aoip");
         const active = std.mem.eql(u8, parsed.value.sourcePolicy, "active");
         const unified = std.mem.eql(u8, parsed.value.sourcePolicy, "unified");
-        const result = try u.json(.{ .valid = true, .renderer = selection.backend, .rendererMode = selection.mode, .playback = parsed.value, .effectiveOutputSelection = .{ .sourcePolicy = parsed.value.sourcePolicy, .sourceStream = if (aoip and active) null else @as(?u32, parsed.value.sourceStream), .hotSwitch = aoip and !unified }, .sourceChannels = channels, .outputLayout = (try parsed.value.preset()).id, .deviceOutputLayout = parsed.value.deviceLayout(), .sourceSampleRate = @as(u32, 48000), .sourceChannelIndices = try parsed.value.sources(), .physicalChannelIndices = try parsed.value.physical(), .outputChannelLabels = labels[0..channels], .effectiveOutputLifecycle = .{ .lifetime = if (std.mem.eql(u8, parsed.value.outputBackend, "aoip")) "fsa" else "session", .noInput = "silence", .startupTimeoutMs = @as(u32, 0), .rebufferTimeoutMs = @as(u32, 0), .maxRebuffers = @as(u32, 0), .drainTimeoutMs = parsed.value.drainTimeoutMs }, .effectiveOutputProcessing = .{ .bypass = processing.bypass, .effectiveBypass = processing.bypass or processing.neutral(), .placement = "rust-output-pool", .master = processing.master, .trim = processing.trim[0..channels], .delayFrames = processing.delay_frames[0..channels], .mute = processing.mute[0..channels], .invert = processing.invert[0..channels], .limiter = .{ .enabled = processing.limiter, .ceiling = processing.ceiling, .releaseMs = processing.release_ms, .configuredLookaheadFrames = processing.lookahead_frames, .effectiveLookaheadFrames = if (processing.limiter and !processing.bypass) processing.lookahead_frames else @as(u32, 0), .detector = processing.limiterDetector() } } });
+        // Offline validation has no device observation. Keep a configured value,
+        // an exact request and the 48 kHz source clock distinct in the response.
+        const result = try u.json(.{
+            .valid = true,
+            .renderer = selection.backend,
+            .rendererMode = selection.mode,
+            .playback = parsed.value,
+            .effectiveOutputSelection = .{
+                .sourcePolicy = parsed.value.sourcePolicy,
+                .sourceStream = if (aoip and active) null else @as(?u32, parsed.value.sourceStream),
+                .hotSwitch = aoip and !unified,
+            },
+            .sourceChannels = channels,
+            .outputLayout = (try parsed.value.preset()).id,
+            .deviceOutputLayout = parsed.value.deviceLayout(),
+            .sourceSampleRate = processing.sample_rate,
+            .configuredDeviceSampleRate = parsed.value.sampleRate,
+            .requestedDeviceSampleRate = parsed.value.requestedDeviceSampleRate(),
+            .deviceRatePolicy = parsed.value.deviceRatePolicy(),
+            .deviceSampleRate = @as(?f64, null),
+            .deviceBufferFrames = @as(?u32, null),
+            .deviceBufferMs = @as(?f64, null),
+            .deviceRateMismatch = @as(?bool, null),
+            .sourceChannelIndices = try parsed.value.sources(),
+            .physicalChannelIndices = try parsed.value.physical(),
+            .outputChannelLabels = labels[0..channels],
+            .effectiveOutputLifecycle = .{
+                .lifetime = if (aoip) "fsa" else "session",
+                .noInput = "silence",
+                .startupTimeoutMs = @as(u32, 0),
+                .rebufferTimeoutMs = @as(u32, 0),
+                .maxRebuffers = @as(u32, 0),
+                .drainTimeoutMs = parsed.value.drainTimeoutMs,
+            },
+            .effectiveOutputProcessing = .{
+                .bypass = processing.bypass,
+                .effectiveBypass = processing.bypass or processing.neutral(),
+                .placement = "rust-output-pool",
+                .master = processing.master,
+                .trim = processing.trim[0..channels],
+                .delayFrames = processing.delay_frames[0..channels],
+                .mute = processing.mute[0..channels],
+                .invert = processing.invert[0..channels],
+                .limiter = .{
+                    .enabled = processing.limiter,
+                    .ceiling = processing.ceiling,
+                    .releaseMs = processing.release_ms,
+                    .configuredLookaheadFrames = processing.lookahead_frames,
+                    .effectiveLookaheadFrames = if (processing.limiter and !processing.bypass) processing.lookahead_frames else @as(u32, 0),
+                    .detector = processing.limiterDetector(),
+                },
+            },
+        });
         defer u.a.free(result);
         try std.io.getStdOut().writer().print("{s}\n", .{result});
         return;

@@ -1,7 +1,7 @@
-# Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+# Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
 param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$FullTiming,[ValidateSet('WindowsSonic','DTSXForHomeTheater','DolbyAtmosForHomeTheater','DolbyAtmosForHeadphones','DolbyAtmosForSpeakers','DTSHeadphoneX','DTSXUltra')][string]$SpatialFormat='WindowsSonic',[switch]$Managed,[int]$OwnerPid=0,[string]$Endpoint='',[string]$SchedulerExecutable='',[string]$TelemetryPython='',[int]$TelemetryPort=8866,[string]$FrontendOrigin='http://127.0.0.1:8865',[string]$PlaybackConfig='',[string]$ReadyEvent='')
 $ErrorActionPreference='Stop'
-$root=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 Set-Location -LiteralPath $root
 function Test-IsProcessElevated {
  $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
@@ -327,6 +327,41 @@ public static class MerulaPathGuard {
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern uint GetSecurityDescriptorLength(IntPtr pSecurityDescriptor);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SECURITY_ATTRIBUTES {
+        public uint nLength;
+        public IntPtr lpSecurityDescriptor;
+        public int bInheritHandle;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, ref SECURITY_ATTRIBUTES security);
+
+    public static void CreateProtectedDirectory(string path) {
+        // Match the scheduler's non-inheriting DACL and inheritable ACEs.
+        // CreateDirectoryW refuses an existing leaf and never exposes a
+        // partially configured output directory to another process.
+        string owner = "BA";
+        using (System.Security.Principal.WindowsIdentity token = System.Security.Principal.WindowsIdentity.GetCurrent()) {
+            if (token.IsSystem) owner = "SY";
+        }
+        RawSecurityDescriptor sd = new RawSecurityDescriptor("O:" + owner + "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+        byte[] data = new byte[sd.BinaryLength];
+        sd.GetBinaryForm(data, 0);
+        GCHandle pinned = GCHandle.Alloc(data, GCHandleType.Pinned);
+        try {
+            SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
+            sa.nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+            sa.lpSecurityDescriptor = pinned.AddrOfPinnedObject();
+            if (!CreateDirectoryW(path, ref sa)) {
+                int error = Marshal.GetLastWin32Error();
+                throw new IOException("CreateDirectoryW failed (" + error + ") for session output: " + path);
+            }
+        } finally {
+            pinned.Free();
+        }
+    }
+
     private static bool IsTrustedAdminSid(string sid) {
         return string.Equals(sid, SID_ADMIN, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(sid, SID_SYSTEM, StringComparison.OrdinalIgnoreCase) ||
@@ -490,7 +525,11 @@ $verifiedParent=[MerulaPathGuard]::VerifyDirectoryNoReparse($parentDir,$verified
 if([MerulaPathGuard]::ExistsOrReparse($out)){throw 'Use a new output directory'}
 [MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
 if(([IO.DriveInfo]::new([IO.Path]::GetPathRoot($verifiedParent))).AvailableFreeSpace -lt 1GB){throw 'Need 1 GiB free'}
-New-Item -ItemType Directory -Path $out|Out-Null
+if($isElevated){
+ [MerulaPathGuard]::CreateProtectedDirectory($out)
+}else{
+ New-Item -ItemType Directory -Path $out|Out-Null
+}
 $out=[MerulaPathGuard]::VerifyDirectoryNoReparse($out,$verifiedParent,$isElevated)
 $stopFile="$out.stop"
 [MerulaPathGuard]::AssertNotReparseIfExists($stopFile)
@@ -519,7 +558,12 @@ try {
  if(Test-Path -LiteralPath $stopFile){throw 'Session cancelled before activation'}
  if($ReadyEvent){
   if($ReadyEvent -cnotmatch '^Local\\Merula\.Ready\.[0-9a-f]{32}$'){throw 'Invalid session ready event'}
-  $readyHandle=[Threading.EventWaitHandle]::OpenExisting($ReadyEvent,[Security.AccessControl.EventWaitHandleRights]::Synchronize)
+  $rights=[Security.AccessControl.EventWaitHandleRights]::Synchronize
+  if('System.Threading.EventWaitHandleAcl' -as [type]){
+   $readyHandle=[Threading.EventWaitHandleAcl]::OpenExisting($ReadyEvent,$rights)
+  }else{
+   $readyHandle=[Threading.EventWaitHandle]::OpenExisting($ReadyEvent,$rights)
+  }
  }else{
   $ReadyEvent='Local\Merula.Ready.'+[guid]::NewGuid().ToString('N')
   $readyHandle=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$ReadyEvent)
@@ -553,7 +597,9 @@ try {
   if($PlaybackConfig){
    if(-not [IO.Path]::IsPathRooted($PlaybackConfig) -or $PlaybackConfig.Contains('"')){throw 'Invalid playback config path'}
    $arguments+=' --playback-config "'+$PlaybackConfig+'"'
-   $outputProfile=Get-Content -LiteralPath $PlaybackConfig -Raw | ConvertFrom-Json
+   # The scheduler writes UTF-8 without a BOM. Windows PowerShell otherwise
+   # decodes with the machine code page, potentially losing JSON delimiters.
+   $outputProfile=Get-Content -LiteralPath $PlaybackConfig -Encoding UTF8 -Raw | ConvertFrom-Json
    if($outputProfile.outputBackend -eq 'aoip'){$arguments='resident-session '+$arguments.Substring(5)}
   }
   $hostExecutable=$SchedulerExecutable

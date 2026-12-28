@@ -9,9 +9,34 @@ const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
 const n = @import("native.zig");
 const fault_mod = @import("fault.zig");
+const output_stream = @import("output_stream.zig");
 const a = u.a;
 const c = u.c;
 pub const Config = struct { version: u32 = 1, spatialFormat: []const u8 = "WindowsSonic", fullTiming: bool = false };
+pub const SessionScript = enum {
+    launch,
+    restore,
+    query,
+
+    pub fn resolve(script: SessionScript, root: []const u8) ![]u8 {
+        const relative: []const u8 = switch (script) {
+            .launch => "modules/zig-scheduler/Run-GameTelemetry.ps1",
+            .restore => "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
+            .query => "modules/pipeline-init/Spatial-Format.ps1",
+        };
+        const path = try u.join(&.{ root, relative });
+        defer a.free(path);
+        return module_guard.verifyModulePathWithRoot(a, root, path) catch |err| switch (err) {
+            error.ModulePathOpenFailed => return switch (script) {
+                .launch => error.SessionScriptUnavailable,
+                .restore => error.RestoreScriptUnavailable,
+                .query => error.SpatialQueryUnavailable,
+            },
+            else => return err,
+        };
+    }
+};
+
 pub fn validFormat(format: []const u8) bool {
     return knownFormat(format) != null;
 }
@@ -285,6 +310,108 @@ test "reload-dsp separates pending and active revisions across unprocessed, fail
     try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
 }
 
+test "new start rejects unavailable LSAC filters before publishing a session" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0 };
+    // A syntactically absolute but unusable filename exercises runtime
+    // preflight without accessing any real playback file or starting a host.
+    var payload = try u.parse(
+        \\{"ownerPid":123,"endpoint":"fixture","playback":{"outputBackend":"wasapi","outputLayout":"7.1.4",
+        \\ "bridgeDll":"C:/fixture/bridge.dll","lsac":{"enabled":true,"filterFile":"C:/fixture/invalid?.nbf"},
+        \\ "wasapi":{"dllPath":"C:/fixture/output.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"}}}
+    );
+    defer payload.deinit();
+    try std.testing.expectError(error.LsacFilterUnavailable, controller.command("start-session", payload.value));
+    try std.testing.expect(controller.session == null and controller.process == null);
+    try std.testing.expectEqualStrings("idle", controller.state);
+    try std.testing.expectError(error.FileNotFound, temp.dir.access("session.json", .{}));
+}
+
+test "missing orchestrator or failed durable start keeps the stopped session and permits retry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const prior = Session{
+        .id = "prior",
+        .outputDirectory = home,
+        .config = .{},
+        .ownerPid = 41,
+        .endpoint = "previous",
+        .state = "stopped",
+        .activeConfigurationRevision = "1" ** 64,
+        .playback = .{ .renderer = "binaural", .sampleRate = 96000 },
+    };
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = prior.state,
+        .session = prior,
+    };
+    const generation = controller.hook_proof_generation;
+    try controller.save();
+    const session_path = try tmp.dir.realpathAlloc(a, "session.json");
+    defer a.free(session_path);
+    const original = try u.read(session_path);
+    defer a.free(original);
+    const log = try u.join(&.{ home, "never.log" });
+    defer a.free(log);
+    for ([_]u32{ 42, 43 }) |owner| {
+        const bytes = try u.json(.{ .ownerPid = owner, .endpoint = "next" });
+        defer a.free(bytes);
+        var payload = try u.parse(bytes);
+        defer payload.deinit();
+        try std.testing.expectError(error.SessionScriptUnavailable, controller.command("start-session", payload.value));
+        const next = Session{ .id = "new", .outputDirectory = home, .config = .{}, .ownerPid = owner, .endpoint = "next" };
+        {
+            // Simulate a reader that prevents the atomic replacement.
+            const reader = try module_guard.openFileNoReparse(a, session_path, module_guard.win.GENERIC_READ, module_guard.win.FILE_SHARE_READ, null, module_guard.win.OPEN_EXISTING, module_guard.win.FILE_ATTRIBUTE_NORMAL, home);
+            defer module_guard.closeHandle(reader);
+            try std.testing.expectError(error.AtomicReplaceFailed, controller.spawnWithIntent(next, &.{}, log));
+        }
+        // Empty argv fails synchronously after the durable intent was written.
+        try std.testing.expectError(error.ChildSpawn, controller.spawnWithIntent(next, &.{}, log));
+        const after = try u.read(session_path);
+        defer a.free(after);
+        try std.testing.expectEqualStrings(original, after);
+        try std.testing.expect(!u.exists(log));
+        try std.testing.expectEqualStrings("stopped", controller.state);
+        try std.testing.expectEqualStrings(prior.id, controller.session.?.id);
+        try std.testing.expectEqual(prior.ownerPid, controller.session.?.ownerPid);
+        try std.testing.expectEqualStrings(prior.activeConfigurationRevision.?, controller.session.?.activeConfigurationRevision.?);
+        try std.testing.expectEqual(@as(f64, 96000), controller.session.?.playback.?.sampleRate);
+        try std.testing.expectEqual(generation, controller.hook_proof_generation);
+        try std.testing.expect(controller.process == null and controller.ready_event == null);
+    }
+}
+
+test "failure before the first child exists leaves no session or persistent lock" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = try Controller.init(home, home, "unused", 0, 0);
+    const path = try u.join(&.{ home, "session.json" });
+    defer a.free(path);
+    const next = Session{ .id = "first", .outputDirectory = home, .config = .{}, .ownerPid = 42, .endpoint = "next" };
+    // An existing directory cannot serve as a child log.
+    try tmp.dir.makeDir("blocked.log");
+    const log = try u.join(&.{ home, "blocked.log" });
+    defer a.free(log);
+    try std.testing.expectError(error.ChildLog, controller.spawnWithIntent(next, &.{home}, log));
+    try std.testing.expect(!u.exists(path));
+    try std.testing.expect(controller.session == null and controller.process == null);
+    const restarted = try Controller.init(home, home, "unused", 0, 0);
+    try std.testing.expectEqualStrings("idle", restarted.state);
+    try std.testing.expect(restarted.session == null);
+}
+
 test "reload-dsp retains the actual binaural commit across an overlapping failure and a locked session file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -299,6 +426,7 @@ test "reload-dsp retains the actual binaural commit across an overlapping failur
     const initial = Playback{
         .renderer = "binaural",
         .binaural = .{},
+        .sampleRate = 96000,
         .bridgeDll = "C:\\fixture\\bridge.dll",
         .asioDll = "C:\\fixture\\asio.dll",
         .driver = "asio:{00000000-0000-0000-0000-000000000000}",
@@ -332,8 +460,27 @@ test "reload-dsp retains the actual binaural commit across an overlapping failur
     var first = initial;
     first.master = 0.5;
     first.binaural.?.mode = .crossfeed;
+    first.binaural.?.nearFieldDvf = false;
+    first.binaural.?.headRadiusMm = 96;
+    first.binaural.?.hoaOrder = 4;
     const rev1 = "a" ** 64;
+    var structural = first;
+    structural.binaural.?.decoder = .@"magls-pc";
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, submit(&controller, structural, rev1));
+    structural = first;
+    structural.sampleRate = 44100;
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, submit(&controller, structural, rev1));
+    try std.testing.expect(!u.exists(req_path));
     const req1 = try submit(&controller, first, rev1);
+    {
+        var published_request = try u.load(req_path);
+        defer published_request.deinit();
+        const hp = u.field(published_request.value, "binaural");
+        try std.testing.expectEqualStrings("bimagls", try u.string(u.field(hp, "decoder")));
+        try std.testing.expectEqual(false, u.field(hp, "nearFieldDvf").bool);
+        try std.testing.expectEqual(@as(u64, 4), try u.number(u.field(hp, "hoaOrder")));
+        try std.testing.expectEqual(@as(u64, 48000), try u.number(u.field(u.field(published_request.value, "processing"), "sampleRate")));
+    }
     try std.testing.expect(controller.reload_save_pending);
     try std.testing.expectEqualStrings(rev1, controller.session.?.pendingConfigurationRevision.?);
     try tmp.dir.deleteDir("session.json");
@@ -370,6 +517,8 @@ test "reload-dsp retains the actual binaural commit across an overlapping failur
     try std.testing.expectEqualStrings(rev1, controller.session.?.activeConfigurationRevision.?);
     try std.testing.expectEqual(first.master, controller.session.?.playback.?.master);
     try std.testing.expectEqual(first.binaural.?.mode, controller.session.?.playback.?.binaural.?.mode);
+    try std.testing.expect(!controller.session.?.playback.?.binaural.?.nearFieldDvf);
+    try std.testing.expectEqual(@as(f64, 96000), controller.session.?.playback.?.sampleRate);
     try std.testing.expectEqualStrings("OutputConvolutionFileIO", controller.session.?.dspReloadError.?);
     try std.testing.expect(controller.session.?.pendingDspRequestRevision == null);
     try std.testing.expect(controller.session.?.pendingConfigurationRevision == null);
@@ -796,7 +945,7 @@ fn stripLiveDsp(cfg: Playback) Playback {
     copy.master = 1;
     if (copy.binauralEnabled()) {
         const settings = copy.binaural orelse @import("binaural.zig").Settings{};
-        copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking };
+        copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking, .decoder = settings.decoder };
     }
     if (copy.outputProcessing) |op| {
         copy.outputProcessing = if (op.loudness != null) .{ .loudness = op.loudness } else null;
@@ -820,7 +969,589 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
     return std.mem.eql(u8, norm_a, norm_b);
 }
 
-const Session = struct { playback: ?Playback = null, activeConfigurationRevision: ?[]const u8 = null, pendingConfigurationRevision: ?[]const u8 = null, pendingDspRequestRevision: ?u64 = null, dspReloadError: ?[]const u8 = null, id: []const u8, outputDirectory: []const u8, config: Config, ownerPid: u32, endpoint: []const u8, orchestratorPid: u32 = 0, state: []const u8 = "starting", @"error": ?[]const u8 = null, fault: ?fault_mod.Fault = null };
+const Session = struct {
+    playback: ?Playback = null,
+    activeConfigurationRevision: ?[]const u8 = null,
+    pendingConfigurationRevision: ?[]const u8 = null,
+    pendingDspRequestRevision: ?u64 = null,
+    dspReloadError: ?[]const u8 = null,
+    id: []const u8,
+    outputDirectory: []const u8,
+    config: Config,
+    ownerPid: u32,
+    endpoint: []const u8,
+    orchestratorPid: u32 = 0,
+    state: []const u8 = "starting",
+    @"error": ?[]const u8 = null,
+    fault: ?fault_mod.Fault = null,
+    sourceSampleRate: u32 = output_stream.source_rate,
+    configuredDeviceSampleRate: ?f64 = null,
+    requestedDeviceSampleRate: ?f64 = null,
+    deviceRatePolicy: ?[]const u8 = null,
+    deviceSampleRate: ?f64 = null,
+    deviceBufferFrames: ?u32 = null,
+    deviceBufferMs: ?f64 = null,
+    deviceRateMismatch: ?bool = null,
+    rendererDelayFrames: ?u32 = null,
+    rendererDelayMs: ?f64 = null,
+    resamplerLookaheadSourceFrames: ?u32 = null,
+    resamplerLookaheadMs: ?f64 = null,
+
+    fn observation(self: Session, name: []const u8, max_age_ms: u32) ?std.json.Parsed(u.Value) {
+        const path = u.join(&.{ self.outputDirectory, "observed", name }) catch return null;
+        defer a.free(path);
+        const report_handle = module_guard.openFileNoReparse(
+            a,
+            path,
+            module_guard.win.GENERIC_READ,
+            module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE | module_guard.win.FILE_SHARE_DELETE,
+            null,
+            module_guard.win.OPEN_EXISTING,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            self.outputDirectory,
+        ) catch return null;
+        const file = std.fs.File{ .handle = report_handle };
+        defer file.close();
+        const stat = file.stat() catch return null;
+        const age = std.time.nanoTimestamp() - stat.mtime;
+        if (stat.kind != .file or stat.size > 32768 or age < 0 or age > @as(i128, max_age_ms) * std.time.ns_per_ms) return null;
+        const bytes = file.readToEndAlloc(a, 32768) catch return null;
+        defer a.free(bytes);
+        return u.parse(bytes) catch null;
+    }
+
+    fn rate(value: u.Value) ?f64 {
+        const hz: f64 = switch (value) {
+            .integer => @floatFromInt(value.integer),
+            .float => value.float,
+            else => return null,
+        };
+        return if (hz >= 8000 and hz <= 384000) hz else null;
+    }
+
+    fn frameCount(value: u.Value) ?u32 {
+        return std.math.cast(u32, u.number(value) catch return null);
+    }
+
+    // Only the host opens devices. Overlay its latest observation on a copy
+    // for each status response so neither stale nor guessed rates are cached.
+    fn withOutputStatus(self: Session, running: bool) Session {
+        const profile = self.playback orelse return self;
+        var result = self;
+        result.configuredDeviceSampleRate = profile.sampleRate;
+        result.requestedDeviceSampleRate = profile.requestedDeviceSampleRate();
+        result.deviceRatePolicy = profile.deviceRatePolicy();
+        if (!running) return result;
+        const wasapi = std.mem.eql(u8, profile.outputBackend, "wasapi");
+        if (!wasapi and !std.mem.eql(u8, profile.outputBackend, "asio")) return result;
+        const name = if (wasapi) "wasapi-output.json" else "asio-output.json";
+        var report = self.observation(name, 1500) orelse return result;
+        defer report.deinit();
+        const v = report.value;
+        const backend = u.string(u.field(v, "outputBackend")) catch return result;
+        const state = u.string(u.field(v, "state")) catch return result;
+        if (!std.mem.eql(u8, backend, profile.outputBackend) or
+            rate(u.field(v, "configuredDeviceSampleRate")) != profile.sampleRate or
+            rate(u.field(v, "sourceSampleRate")) != output_stream.source_rate or
+            u.field(v, "failure") != .null) return result;
+        if (wasapi) {
+            if (!std.mem.eql(u8, state, "running")) return result;
+        } else if (!std.mem.eql(u8, state, "waiting") and !std.mem.eql(u8, state, "playing") and
+            !std.mem.eql(u8, state, "rebuffering") and !std.mem.eql(u8, state, "draining")) return result;
+        // Both delays use the source clock. A driver reset invalidates the
+        // SRC observation, but the host can still report the renderer delay.
+        if (frameCount(u.field(v, "rendererDelayFrames"))) |delay| {
+            result.rendererDelayFrames = delay;
+            result.rendererDelayMs = output_stream.sourceSeconds(delay) * 1000;
+        }
+        const actual = rate(u.field(v, "deviceSampleRate")) orelse return result;
+        if (frameCount(u.field(v, "resamplerLookaheadSourceFrames"))) |lookahead| {
+            result.resamplerLookaheadSourceFrames = lookahead;
+            result.resamplerLookaheadMs = output_stream.sourceSeconds(lookahead) * 1000;
+        }
+        const frames = frameCount(u.field(v, "deviceBufferFrames")) orelse 0;
+        const clock = output_stream.DeviceClock.read(result.requestedDeviceSampleRate, actual, frames, true);
+        result.deviceSampleRate = clock.rate;
+        result.deviceRateMismatch = clock.mismatch;
+        result.deviceBufferFrames = clock.buffer_frames;
+        result.deviceBufferMs = clock.buffer_ms;
+        return result;
+    }
+
+    fn deviceStartupError(self: Session) ?[]const u8 {
+        var report = self.observation("start-error.json", 60000) orelse return null;
+        defer report.deinit();
+        const err = u.string(u.field(report.value, "errorName")) catch return null;
+        for ([_][]const u8{ "AsioSampleRateUnsupported", "AsioBinauralAbiRequired", "WasapiSampleRateUnsupported", "WasapiUnsupportedFormat", "BinauralRendererUnavailable", "BinauralInitializationFailed" }) |name| {
+            if (std.mem.eql(u8, err, name)) return name;
+        }
+        return null;
+    }
+};
+
+// Value-only projection for the unprivileged Web host. Never forward an
+// observation, process identity, window title, path, or arbitrary error text.
+// Binding, controller readiness and cumulative frames do not prove audibility.
+const InputHealth = struct {
+    mediaFoundation: struct {
+        enabled: bool,
+        state: enum { disabled, pending, stale, @"invalid-config", @"untrusted-controller", unavailable, @"watch-ready", @"error" },
+        exitCode: ?u32 = null,
+    },
+    pcmCapture: struct {
+        enabled: bool,
+        state: enum { disabled, pending, stale, unavailable, waiting, capturing, ambiguous, stopped },
+        sourceCount: ?u8 = null,
+        ingressErrors: ?u8 = null,
+        capturedFrames: ?u64 = null,
+    },
+    output: struct {
+        state: enum { pending, stale, running, waiting, playing, rebuffering, draining, recovering, faulted, unsupported },
+        receivedFrames: ?u64 = null,
+        writtenFrames: ?u64 = null,
+    },
+
+    const Backend = enum { wasapi, asio, unsupported };
+    const Target = struct {
+        backend: Backend,
+        sample_rate: f64,
+        media: bool,
+        pcm: bool,
+
+        fn from(profile: Playback) Target {
+            return .{
+                .backend = std.meta.stringToEnum(Backend, profile.outputBackend) orelse .unsupported,
+                .sample_rate = profile.sampleRate,
+                .media = if (profile.mediaFoundation) |settings| settings.enabled else false,
+                .pcm = if (profile.pcmCapture) |settings| settings.enabled else false,
+            };
+        }
+
+        fn initial(self: Target) InputHealth {
+            return .{
+                .mediaFoundation = .{ .enabled = self.media, .state = if (self.media) .pending else .disabled },
+                .pcmCapture = .{ .enabled = self.pcm, .state = if (self.pcm) .pending else .disabled },
+                .output = .{ .state = if (self.backend == .unsupported) .unsupported else .pending },
+            };
+        }
+    };
+
+    const Report = struct {
+        doc: std.json.Parsed(Document),
+        mtime: i128,
+
+        fn read(root: []const u8, directory: []const u8, name: []const u8, limit: usize) ?Report {
+            const path = u.join(&.{ directory, name }) catch return null;
+            defer a.free(path);
+            const win = module_guard.win;
+            const report_handle = module_guard.openFileNoReparse(a, path, win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_DELETE, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, root) catch return null;
+            const file = std.fs.File{ .handle = report_handle };
+            defer file.close();
+            var info: c.BY_HANDLE_FILE_INFORMATION = undefined;
+            if (c.GetFileInformationByHandle(report_handle, &info) == 0 or info.nNumberOfLinks != 1) return null;
+            const stat = file.stat() catch return null;
+            if (stat.kind != .file or stat.size > limit or stat.mtime > std.time.nanoTimestamp()) return null;
+            const bytes = file.readToEndAlloc(a, limit) catch return null;
+            defer a.free(bytes);
+            // Bound nesting and reject duplicate keys even inside ignored fields.
+            const doc = Document.parse(a, bytes) catch return null;
+            return .{ .doc = doc, .mtime = stat.mtime };
+        }
+    };
+
+    const Sample = struct {
+        health: InputHealth,
+        media_time: ?i128 = null,
+        pcm_time: ?i128 = null,
+        output_time: ?i128 = null,
+
+        fn read(target: Target, home: []const u8, session_id: [32]u8) Sample {
+            var result = Sample{ .health = target.initial() };
+            if (target.media) {
+                if (Report.read(home, home, "mft-status.json", 4096)) |report| {
+                    defer report.doc.deinit();
+                    result.media_time = report.mtime;
+                    result.health.readMedia(report.doc.value.root);
+                }
+            }
+            // The scheduler creates sessions from a 16-byte random nonce.
+            // Derive the path from that ID, never from a report's contents.
+            for (session_id) |ch| if (!std.ascii.isHex(ch)) return result;
+            const observed = u.join(&.{ home, "sessions", &session_id, "observed" }) catch return result;
+            defer a.free(observed);
+            if (target.pcm) {
+                if (Report.read(home, observed, "pcm-capture.json", 65536)) |report| {
+                    defer report.doc.deinit();
+                    result.health.readPcm(report.doc.value.root);
+                    // Setup failure is written once, only in this session.
+                    if (result.health.pcmCapture.state != .unavailable) result.pcm_time = report.mtime;
+                }
+            }
+            const name = switch (target.backend) {
+                .wasapi => "wasapi-output.json",
+                .asio => "asio-output.json",
+                .unsupported => return result,
+            };
+            if (Report.read(home, observed, name, 32768)) |report| {
+                defer report.doc.deinit();
+                result.output_time = report.mtime;
+                result.health.readOutput(report.doc.value.root, target);
+            }
+            return result;
+        }
+
+        fn expired(now: i128, timestamp: ?i128, seconds: u32) bool {
+            const modified = timestamp orelse return false;
+            return now < modified or now - modified > @as(i128, seconds) * std.time.ns_per_s;
+        }
+
+        // Expire by writer time even if the probe itself stalls. FSA refreshes
+        // every 30 seconds, while host observations arrive once a second.
+        fn current(self: Sample, now: i128) InputHealth {
+            var health = self.health;
+            if (expired(now, self.media_time, 45)) health.mediaFoundation = .{ .enabled = true, .state = .stale };
+            if (expired(now, self.pcm_time, 2)) health.pcmCapture = .{ .enabled = true, .state = .stale };
+            if (expired(now, self.output_time, 2)) health.output = .{ .state = .stale };
+            return health;
+        }
+    };
+
+    fn readMedia(self: *InputHealth, v: u.Value) void {
+        const name = u.string(u.field(v, "state")) catch return;
+        const enabled = u.field(v, "enabled");
+        const media = &self.mediaFoundation;
+        if (enabled == .null and std.mem.eql(u8, name, "invalid-config")) {
+            media.state = .@"invalid-config";
+            return;
+        }
+        if (!u.yes(enabled)) return;
+        const code = u.field(v, "exitCode");
+        const exit_code = Session.frameCount(code);
+        if (code != .null and exit_code == null) return;
+        const state = std.meta.stringToEnum(@TypeOf(media.state), name) orelse return;
+        switch (state) {
+            .@"watch-ready" => if (exit_code != 0) return,
+            .@"error" => if (exit_code == 0) return,
+            .@"untrusted-controller", .unavailable => if (exit_code != null) return,
+            else => return,
+        }
+        media.state = state;
+        media.exitCode = exit_code;
+    }
+
+    fn countSources(values: u.Value, comptime errors: bool) ?u8 {
+        if (values != .array or values.array.items.len > 8) return null;
+        var count: u8 = 0;
+        for (values.array.items) |entry| {
+            if (errors) {
+                if (entry == .null) continue;
+                if (entry != .string) return null;
+                count += 1;
+            } else {
+                const active = u.field(entry, "active");
+                if (active != .bool) return null;
+                if (active.bool) count += 1;
+            }
+        }
+        return count;
+    }
+
+    // JSON counters are consumed by JavaScript. Never round a large integer
+    // or turn a missing observation into an apparently measured zero.
+    fn frames(v: u.Value) ?u64 {
+        const value = u.number(v) catch return null;
+        return if (value <= (1 << 53) - 1) value else null;
+    }
+
+    fn readPcm(self: *InputHealth, v: u.Value) void {
+        const pcm = &self.pcmCapture;
+        if (u.field(v, "state") != .null) {
+            const name = u.string(u.field(v, "state")) catch return;
+            if (std.mem.eql(u8, name, "unavailable")) pcm.state = .unavailable;
+            return;
+        }
+        const capture = u.field(v, "capture");
+        pcm.state = switch (u.number(u.field(capture, "state")) catch return) {
+            0 => .waiting,
+            1 => .capturing,
+            2 => .ambiguous,
+            3 => .stopped,
+            else => return,
+        };
+        pcm.sourceCount = countSources(u.field(capture, "sources"), false);
+        pcm.ingressErrors = countSources(u.field(v, "ingressErrors"), true);
+        pcm.capturedFrames = frames(u.field(capture, "frames"));
+    }
+
+    fn observedRate(value: u.Value) ?f64 {
+        // Document retains decimal and exponent tokens as number_string.
+        if (value == .number_string) return Session.rate(.{ .float = std.fmt.parseFloat(f64, value.number_string) catch return null });
+        return Session.rate(value);
+    }
+
+    fn readOutput(self: *InputHealth, v: u.Value, target: Target) void {
+        const backend = u.string(u.field(v, "outputBackend")) catch return;
+        if (!std.mem.eql(u8, backend, @tagName(target.backend)) or
+            observedRate(u.field(v, "configuredDeviceSampleRate")) != target.sample_rate or
+            observedRate(u.field(v, "sourceSampleRate")) != output_stream.source_rate) return;
+        const name = u.string(u.field(v, "state")) catch return;
+        const state = std.meta.stringToEnum(@TypeOf(self.output.state), name) orelse return;
+        switch (state) {
+            .running, .recovering, .faulted => if (target.backend != .wasapi) return,
+            .waiting, .playing, .rebuffering, .draining => if (target.backend != .asio) return,
+            else => return,
+        }
+        self.output.state = if (u.field(v, "failure") != .null) .faulted else state;
+        self.output.receivedFrames = frames(u.field(v, "receivedFrames"));
+        self.output.writtenFrames = frames(u.field(v, "writtenFrames"));
+    }
+};
+
+test "input health survives missing telemetry, redacts observations and cannot cross session generations" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const home = try temp.dir.realpathAlloc(alloc, ".");
+    const id = "a" ** 32;
+    const output = try std.fs.path.join(alloc, &.{ home, "sessions", id });
+    const media = try std.fs.path.join(alloc, &.{ home, "mft-status.json" });
+    const pcm = try std.fs.path.join(alloc, &.{ output, "observed", "pcm-capture.json" });
+    const wasapi = try std.fs.path.join(alloc, &.{ output, "observed", "wasapi-output.json" });
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{ .id = id, .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture" },
+    };
+    defer controller.resetTestSignalStatusCache();
+    var probe = TelemetryProbe{ .controller = &controller };
+    try std.testing.expect(controller.inputHealthLocked(true) == null);
+    controller.session.?.playback = .{ .outputBackend = "wasapi", .mediaFoundation = .{ .enabled = true }, .pcmCapture = .{ .enabled = true } };
+    const target = controller.telemetryProbeTarget();
+    probe.poll(target);
+    const empty = controller.inputHealthLocked(true).?;
+    try std.testing.expect(empty.mediaFoundation.state == .pending and empty.pcmCapture.state == .pending and empty.output.state == .pending);
+    try u.writeJson(media, .{ .enabled = true, .state = "error", .exitCode = 24, .errorName = "PRIVATE" });
+    try u.write(pcm,
+        \\{"capture":{"state":1,"frames":4800,"sources":[{"active":true,"pid":123456},{"active":false}]},"ingressErrors":[null,"PRIVATE"],"applicationWindow":{"title":"PRIVATE"}}
+    );
+    try u.write(wasapi,
+        \\{"outputBackend":"wasapi","state":"running","sourceSampleRate":48000,"configuredDeviceSampleRate":4.8e4,"receivedFrames":4800,"writtenFrames":9600,"endpointId":"PRIVATE"}
+    );
+    // Status uses the probe cache. A status request alone cannot load files
+    // into the projection, even if reports appeared since the last sample.
+    try std.testing.expect(controller.inputHealthLocked(true).?.mediaFoundation.state == .pending);
+    probe.poll(target);
+    const bytes = try controller.status();
+    defer a.free(bytes);
+    var parsed = try u.parse(bytes);
+    defer parsed.deinit();
+    const health = u.field(parsed.value, "inputHealth");
+    const mf = u.field(health, "mediaFoundation");
+    const capture = u.field(health, "pcmCapture");
+    const device = u.field(health, "output");
+    try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed.value, "dataState")));
+    try std.testing.expectEqualStrings("error", try u.string(u.field(mf, "state")));
+    try std.testing.expectEqual(@as(u64, 24), try u.number(u.field(mf, "exitCode")));
+    try std.testing.expectEqualStrings("capturing", try u.string(u.field(capture, "state")));
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(capture, "sourceCount")));
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(capture, "ingressErrors")));
+    try std.testing.expectEqual(@as(u64, 4800), try u.number(u.field(capture, "capturedFrames")));
+    try std.testing.expectEqualStrings("running", try u.string(u.field(device, "state")));
+    try std.testing.expectEqual(@as(u64, 4800), try u.number(u.field(device, "receivedFrames")));
+    try std.testing.expectEqual(@as(u64, 9600), try u.number(u.field(device, "writtenFrames")));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "PRIVATE") == null);
+    try std.testing.expect(u.field(u.field(parsed.value, "session"), "inputHealth") == .null);
+    const stale = controller.input_health.?.current(std.time.nanoTimestamp() + 3 * std.time.ns_per_s);
+    try std.testing.expect(stale.mediaFoundation.exitCode == 24);
+    try std.testing.expect(stale.pcmCapture.state == .stale and stale.pcmCapture.capturedFrames == null and stale.pcmCapture.sourceCount == null and stale.pcmCapture.ingressErrors == null);
+    try std.testing.expect(stale.output.state == .stale and stale.output.receivedFrames == null and stale.output.writtenFrames == null);
+    const expired = controller.input_health.?.current(std.time.nanoTimestamp() + 46 * std.time.ns_per_s);
+    try std.testing.expect(expired.mediaFoundation.state == .stale and expired.mediaFoundation.exitCode == null);
+    try u.writeJson(pcm, .{ .state = "unavailable", .errorName = "PRIVATE" });
+    probe.poll(target);
+    const later = controller.input_health.?.current(std.time.nanoTimestamp() + 60 * std.time.ns_per_s);
+    try std.testing.expect(later.pcmCapture.state == .unavailable and later.pcmCapture.capturedFrames == null);
+    const old_sample = controller.input_health;
+    controller.bumpHookProofGenerationLocked();
+    controller.updateTelemetry(target.generation, true, old_sample);
+    try std.testing.expect(controller.input_health == null and !controller.telemetry_live.load(.acquire));
+    try std.testing.expect(controller.inputHealthLocked(true).?.pcmCapture.state == .pending);
+    controller.state = "stopped";
+    const stopped = try controller.status();
+    defer a.free(stopped);
+    try std.testing.expect(std.mem.indexOf(u8, stopped, "\"inputHealth\":null") != null);
+}
+
+test "input health refuses malformed and oversized observations, future data and unsupported sources" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const media = try u.join(&.{ home, "mft-status.json" });
+    defer a.free(media);
+    const id = [_]u8{'b'} ** 32;
+    const disabled = InputHealth.Target.from(.{ .outputBackend = "aoip" });
+    const inactive = InputHealth.Sample.read(disabled, home, id).health;
+    try std.testing.expect(inactive.mediaFoundation.state == .disabled and inactive.pcmCapture.state == .disabled and inactive.output.state == .unsupported);
+    const target = InputHealth.Target.from(.{ .mediaFoundation = .{ .enabled = true }, .pcmCapture = .{ .enabled = true } });
+    for ([_][]const u8{
+        "{}",
+        " " ** 4097,
+        "{\"enabled\":true,\"state\":\"bad-name\"}",
+        "{\"enabled\":false,\"state\":\"watch-ready\",\"exitCode\":0}",
+        "{\"enabled\":true,\"state\":\"watch-ready\",\"exitCode\":24}",
+        "{\"enabled\":true,\"state\":\"error\",\"exitCode\":-1}",
+        "{\"enabled\":true,\"state\":\"error\",\"exitCode\":0,\"exitCode\":24}",
+    }) |bad| {
+        try u.write(media, bad);
+        const sample = InputHealth.Sample.read(target, home, id);
+        try std.testing.expect(sample.health.mediaFoundation.state == .pending and sample.health.mediaFoundation.exitCode == null);
+    }
+    try u.writeJson(media, .{ .enabled = true, .state = "watch-ready", .exitCode = 0 });
+    try std.testing.expect(InputHealth.Sample.read(target, home, id).health.mediaFoundation.state == .@"watch-ready");
+    {
+        const file = try std.fs.cwd().openFile(media, .{ .mode = .read_write });
+        defer file.close();
+        const future = std.time.nanoTimestamp() + 60 * std.time.ns_per_s;
+        try file.updateTimes(future, future);
+    }
+    try std.testing.expect(InputHealth.Sample.read(target, home, id).health.mediaFoundation.state == .pending);
+    var health = target.initial();
+    var pcm = try u.parse(
+        \\{"capture":{"state":2,"frames":9007199254740992,"sources":[{"active":1}]},"ingressErrors":[false]}
+    );
+    defer pcm.deinit();
+    health.readPcm(pcm.value);
+    try std.testing.expect(health.pcmCapture.state == .ambiguous and health.pcmCapture.capturedFrames == null and health.pcmCapture.sourceCount == null and health.pcmCapture.ingressErrors == null);
+    var asio = try u.parse(
+        \\{"outputBackend":"asio","state":"playing","configuredDeviceSampleRate":48000,"sourceSampleRate":48000,"receivedFrames":0,"writtenFrames":-1}
+    );
+    defer asio.deinit();
+    health.readOutput(asio.value, .{ .backend = .asio, .sample_rate = 96000, .media = false, .pcm = false });
+    try std.testing.expect(health.output.state == .pending and health.output.receivedFrames == null);
+    health.readOutput(asio.value, target);
+    try std.testing.expect(health.output.state == .playing and health.output.receivedFrames == 0 and health.output.writtenFrames == null);
+}
+
+test "reported frame counts are unsigned integer fields including zero" {
+    for ([_]u.Value{ .null, .{ .bool = true }, .{ .integer = -1 }, .{ .integer = 1 << 32 }, .{ .float = 48.5 }, .{ .string = "48" } }) |value| {
+        try std.testing.expect(Session.frameCount(value) == null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), Session.frameCount(.{ .integer = 0 }).?);
+    try std.testing.expectEqual(@as(u32, 0xffffffff), Session.frameCount(.{ .integer = 0xffffffff }).?);
+}
+
+test "binaural status separates negotiated rates from configuration and expires incompatible observations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const asio = try u.join(&.{ home, "observed", "asio-output.json" });
+    defer a.free(asio);
+    const wasapi = try u.join(&.{ home, "observed", "wasapi-output.json" });
+    defer a.free(wasapi);
+    var session = Session{
+        .id = "headphones",
+        .outputDirectory = home,
+        .config = .{},
+        .ownerPid = 123,
+        .endpoint = "fixture",
+        .playback = .{ .renderer = "binaural", .sampleRate = 96000, .driver = "asio:test" },
+    };
+    const waiting = session.withOutputStatus(true);
+    try std.testing.expectEqualStrings("exact", waiting.deviceRatePolicy.?);
+    try std.testing.expectEqual(@as(f64, 96000), waiting.requestedDeviceSampleRate.?);
+    try std.testing.expect(waiting.deviceSampleRate == null and waiting.deviceRateMismatch == null);
+    try std.testing.expect(waiting.rendererDelayFrames == null and waiting.resamplerLookaheadMs == null);
+    try u.writeJson(asio, .{
+        .outputBackend = "asio",
+        .state = "waiting",
+        .configuredDeviceSampleRate = 96000,
+        .sourceSampleRate = 48000,
+        .deviceSampleRate = null,
+        .rendererDelayFrames = 48,
+        .resamplerLookaheadSourceFrames = 144,
+    });
+    const reset = session.withOutputStatus(true);
+    try std.testing.expectEqual(@as(f64, 1), reset.rendererDelayMs.?);
+    try std.testing.expect(reset.resamplerLookaheadSourceFrames == null and reset.resamplerLookaheadMs == null);
+    try u.writeJson(asio, .{
+        .outputBackend = "asio",
+        .state = "playing",
+        .configuredDeviceSampleRate = 96000,
+        .sourceSampleRate = 48000,
+        .deviceSampleRate = 44100,
+        .deviceBufferFrames = 441,
+        .rendererDelayFrames = 0,
+        .resamplerLookaheadSourceFrames = 0,
+    });
+    const reopened = session.withOutputStatus(true);
+    try std.testing.expectEqual(@as(f64, 44100), reopened.deviceSampleRate.?);
+    try std.testing.expectEqual(@as(f64, 10), reopened.deviceBufferMs.?);
+    try std.testing.expectEqual(@as(f64, 0), reopened.rendererDelayMs.?);
+    try std.testing.expectEqual(@as(f64, 0), reopened.resamplerLookaheadMs.?);
+    try std.testing.expect(reopened.deviceRateMismatch.?);
+    try std.testing.expect(session.withOutputStatus(false).deviceSampleRate == null);
+    session.playback.?.outputBackend = "wasapi";
+    session.playback.?.sampleRate = 48000;
+    session.playback.?.wasapi = .{ .endpointId = "fixture" };
+    try std.testing.expect(session.withOutputStatus(true).deviceSampleRate == null);
+    const Report = struct {
+        outputBackend: []const u8 = "wasapi",
+        state: []const u8 = "running",
+        configuredDeviceSampleRate: u32 = 48000,
+        failure: ?[]const u8 = null,
+        sourceSampleRate: u32 = 48000,
+        deviceSampleRate: ?u32 = 96000,
+        deviceBufferFrames: u32 = 0,
+        rendererDelayFrames: u32 = 48,
+        resamplerLookaheadSourceFrames: u32 = 144,
+    };
+    for ([_]Report{ .{ .state = "recovering" }, .{ .state = "faulted" }, .{ .outputBackend = "asio" }, .{ .configuredDeviceSampleRate = 44100 }, .{ .sourceSampleRate = 96000 }, .{ .failure = "WasapiUnsupportedFormat" } }) |bad| {
+        try u.writeJson(wasapi, bad);
+        const rejected = session.withOutputStatus(true);
+        try std.testing.expect(rejected.deviceSampleRate == null and rejected.resamplerLookaheadSourceFrames == null);
+        try std.testing.expect(rejected.rendererDelayFrames == null);
+    }
+    for ([_]?u32{ null, 0 }) |missing| {
+        try u.writeJson(wasapi, Report{ .deviceSampleRate = missing });
+        const no_clock = session.withOutputStatus(true);
+        try std.testing.expect(no_clock.deviceSampleRate == null and no_clock.resamplerLookaheadMs == null);
+        try std.testing.expectEqual(@as(f64, 1), no_clock.rendererDelayMs.?);
+    }
+    try u.writeJson(wasapi, Report{});
+    const shared = session.withOutputStatus(true);
+    try std.testing.expectEqualStrings("system-mix", shared.deviceRatePolicy.?);
+    try std.testing.expectEqual(@as(u32, 48000), shared.sourceSampleRate);
+    try std.testing.expectEqual(@as(f64, 48000), shared.configuredDeviceSampleRate.?);
+    try std.testing.expectEqual(@as(f64, 96000), shared.deviceSampleRate.?);
+    try std.testing.expectEqual(@as(f64, 1), shared.rendererDelayMs.?);
+    try std.testing.expectEqual(@as(f64, 3), shared.resamplerLookaheadMs.?);
+    try std.testing.expect(shared.deviceBufferFrames == null and shared.deviceBufferMs == null);
+    try std.testing.expect(shared.requestedDeviceSampleRate == null and shared.deviceRateMismatch == null);
+    {
+        const file = try std.fs.cwd().openFile(wasapi, .{ .mode = .read_write });
+        defer file.close();
+        const old = std.time.nanoTimestamp() - 10 * std.time.ns_per_s;
+        try file.updateTimes(old, old);
+    }
+    const stale = session.withOutputStatus(true);
+    try std.testing.expect(stale.deviceSampleRate == null and stale.rendererDelayFrames == null and stale.resamplerLookaheadMs == null);
+    const startup = try u.join(&.{ home, "observed", "start-error.json" });
+    defer a.free(startup);
+    for ([_][]const u8{ "WasapiUnsupportedFormat", "AsioSampleRateUnsupported", "BinauralInitializationFailed" }) |failure| {
+        try u.writeJson(startup, .{ .errorName = failure });
+        try std.testing.expectEqualStrings(failure, session.deviceStartupError().?);
+    }
+    try u.writeJson(startup, .{ .errorName = "custom text" });
+    try std.testing.expect(session.deviceStartupError() == null);
+}
 // A superseded request can already be rendering while its acknowledgement
 // is in transit. Keep the playback and its digest in the same arena until
 // the host identifies which request was applied.
@@ -868,6 +1599,7 @@ pub const Controller = struct {
     test_signal_status_loads: u64 = 0,
     mutex: std.Thread.Mutex = .{},
     telemetry_live: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    input_health: ?InputHealth.Sample = null,
     hook_proof_generation: u64 = 1,
     hook_proof_observation: HookObservation = .{},
     hook_proof_observed_ms: u64 = 0,
@@ -886,6 +1618,9 @@ pub const Controller = struct {
     const TelemetryTarget = struct {
         running: bool,
         port: u16,
+        generation: u64,
+        health: ?InputHealth.Target = null,
+        session_id: [32]u8 = undefined,
     };
     pub const HookProofInput = struct {
         generation: u64,
@@ -922,19 +1657,32 @@ pub const Controller = struct {
     fn telemetryProbeTarget(self: *Controller) TelemetryTarget {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return .{
+        var target = TelemetryTarget{
             .running = std.mem.eql(u8, self.state, "running"),
             .port = self.telemetryPort,
+            .generation = self.hook_proof_generation,
         };
+        if (!target.running) return target;
+        const session = self.session orelse return target;
+        const profile = session.playback orelse return target;
+        if (session.id.len != target.session_id.len) return target;
+        @memcpy(&target.session_id, session.id);
+        target.health = InputHealth.Target.from(profile);
+        return target;
     }
-    fn updateTelemetryLive(self: *Controller, live: bool) void {
+    fn updateTelemetry(self: *Controller, generation: u64, live: bool, health: ?InputHealth.Sample) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (std.mem.eql(u8, self.state, "running")) {
-            self.telemetry_live.store(live, .release);
-        } else {
-            self.telemetry_live.store(false, .release);
-        }
+        if (generation != self.hook_proof_generation or !std.mem.eql(u8, self.state, "running")) return;
+        self.telemetry_live.store(live, .release);
+        self.input_health = health;
+    }
+    fn inputHealthLocked(self: *const Controller, running: bool) ?InputHealth {
+        if (!running) return null;
+        const session = self.session orelse return null;
+        const profile = session.playback orelse return null;
+        if (self.input_health) |sample| return sample.current(std.time.nanoTimestamp());
+        return InputHealth.Target.from(profile).initial();
     }
     fn hasDiskSessionLocked(self: *const Controller) bool {
         const session_path = u.join(&.{ self.home, "session.json" }) catch return true;
@@ -955,6 +1703,8 @@ pub const Controller = struct {
     }
     fn bumpHookProofGenerationLocked(self: *Controller) void {
         self.hook_proof_generation +%= 1;
+        self.input_health = null;
+        self.telemetry_live.store(false, .release);
         self.hook_proof_valid = false;
         self.hook_proof_wake_mutex.lock();
         self.hook_proof_latest_generation = self.hook_proof_generation;
@@ -1093,14 +1843,59 @@ pub const Controller = struct {
         self.fault = resolved;
         self.err = resolved.summary;
     }
+    fn persistSession(self: *Controller, session: Session) !void {
+        const path = try self.statePath("session.json");
+        defer a.free(path);
+        const body = try u.json(session.withOutputStatus(false));
+        defer a.free(body);
+        try writeSessionBytes(path, body);
+    }
+    fn writeSessionBytes(path: []const u8, body: []const u8) !void {
+        // An off-lock proof reader may still hold the previous session open
+        // at the instant of a Windows replacement. Retry only this control
+        // file, retaining the normal path checks and durable atomic write.
+        var retry_ms: u64 = 1;
+        while (true) {
+            u.write(path, body) catch |err| {
+                if (err != error.AtomicReplaceFailed or retry_ms > 8) return err;
+                std.time.sleep(retry_ms * std.time.ns_per_ms);
+                retry_ms *= 2;
+                continue;
+            };
+            return;
+        }
+    }
+    const LaunchAttempt = union(enum) { spawned: u.Process, rollback_failed: anyerror };
+
+    // Called under the controller mutex and the backend's exclusive owner lock.
+    // No fallible step may follow CreateProcessW in spawnLogUnderRoot. Only a
+    // synchronous failure there proves this attempt never owned a child.
+    fn spawnWithIntent(self: *Controller, next: Session, args: []const []const u8, log: []const u8) !LaunchAttempt {
+        const path = try self.statePath("session.json");
+        defer a.free(path);
+        const prior = u.read(path) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (prior) |bytes| a.free(bytes);
+        if ((self.session != null) != (prior != null)) return error.SessionRecordChanged;
+        try self.persistSession(next);
+        const child = u.spawnLogUnderRoot(args, log, self.home) catch |spawn_error| {
+            if (prior) |bytes| {
+                writeSessionBytes(path, bytes) catch |err| return .{ .rollback_failed = err };
+            } else {
+                std.fs.cwd().deleteFile(path) catch |err| return .{ .rollback_failed = err };
+            }
+            return spawn_error;
+        };
+        return .{ .spawned = child };
+    }
     fn save(self: *Controller) !void {
         if (self.session) |*session| {
             session.state = self.state;
             session.@"error" = self.err;
             session.fault = self.fault;
-            const path = try self.statePath("session.json");
-            defer a.free(path);
-            try u.writeJson(path, session.*);
+            try self.persistSession(session.*);
             self.reload_save_pending = false;
         }
     }
@@ -1281,11 +2076,15 @@ pub const Controller = struct {
                 self.process = null;
                 if (self.ready_event) |event| _ = c.CloseHandle(event);
                 self.ready_event = null;
+                const startup_failure = if (!clean and std.mem.eql(u8, self.state, "starting") and self.session != null)
+                    self.session.?.deviceStartupError()
+                else
+                    null;
                 self.state = if (clean) "stopped" else "faulted";
                 if (clean) {
                     self.clearFaultLocked();
                 } else {
-                    self.setFaultLocked("UncleanExit", null);
+                    self.setFaultLocked(startup_failure orelse "UncleanExit", null);
                 }
                 self.telemetry_live.store(false, .release);
                 self.bumpHookProofGenerationLocked();
@@ -1542,8 +2341,9 @@ pub const Controller = struct {
         const running = std.mem.eql(u8, self.state, "running");
         if (!running) self.telemetry_live.store(false, .release);
         const observed = self.cachedHookObservationLocked(c.GetTickCount64());
+        const session = if (self.session) |s| s.withOutputStatus(running) else null;
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .@"error" = self.err, .fault = self.fault, .session = self.session, .config = self.config });
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
@@ -1622,7 +2422,7 @@ pub const Controller = struct {
                 const digest = sha256Hex(encoded);
                 active_revision = try a.dupe(u8, &digest);
             }
-            errdefer if (active_revision) |rev| a.free(rev);
+            defer if (active_revision) |rev| a.free(rev);
             const endpoint = try u.string(u.field(value, "endpoint"));
             if (endpoint.len == 0) return error.EndpointRequired;
             if (playback) |*profile| {
@@ -1641,28 +2441,32 @@ pub const Controller = struct {
                 return .{ .immediate = try self.statusLocked() };
             }
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
+            // Prove the installation and prepare all inputs before publishing a
+            // session that recovery would otherwise have to treat as live.
+            if (playback) |profile| try profile.checkLsacFilter();
+            const verified_script = try SessionScript.launch.resolve(self.root);
+            defer a.free(verified_script);
+            const powershell = try module_guard.systemPowerShellPath(a);
+            defer a.free(powershell);
             var nonce: [16]u8 = undefined;
             std.crypto.random.bytes(&nonce);
+            var adopted = false;
             const ident = try u.fmt("{s}", .{std.fmt.fmtSliceHexLower(&nonce)});
+            defer if (!adopted) a.free(ident);
             const output = try u.join(&.{ self.home, "sessions", ident });
-            self.state = "starting";
-            self.clearFaultLocked();
-            self.resetTestSignalStatusCache();
-            self.session = .{ .playback = playback, .activeConfigurationRevision = active_revision, .id = ident, .outputDirectory = output, .config = self.config, .ownerPid = owner, .endpoint = try a.dupe(u8, endpoint) };
-            active_revision = null;
-            if (self.playback_owner) |*prior| prior.deinit();
-            self.playback_owner = playback_owner;
-            playback_owner = null;
-            self.clearPendingReloads();
-            self.session.?.config.spatialFormat = try a.dupe(u8, frontend);
-            self.bumpHookProofGenerationLocked();
-            try self.save(); // Durable intent precedes endpoint and Hook effects.
-            errdefer {
-                self.state = "faulted";
-                self.setFaultLocked("LaunchFailed", null);
-                self.bumpHookProofGenerationLocked();
-                self.save() catch {};
-            }
+            defer if (!adopted) a.free(output);
+            const device = try a.dupe(u8, endpoint);
+            defer if (!adopted) a.free(device);
+            var next = Session{
+                .playback = playback,
+                .activeConfigurationRevision = active_revision,
+                .id = ident,
+                .outputDirectory = output,
+                .config = self.config,
+                .ownerPid = owner,
+                .endpoint = device,
+            };
+            next.config.spatialFormat = knownFormat(frontend) orelse return error.InvalidConfig;
             const ready_name = try u.fmt("Local\\Merula.Ready.{s}", .{ident});
             defer a.free(ready_name);
             const ready_wide = try u.wide(ready_name);
@@ -1673,12 +2477,6 @@ pub const Controller = struct {
                 _ = c.CloseHandle(event);
             };
             if (c.GetLastError() == c.ERROR_ALREADY_EXISTS) return error.ReadyEventAlreadyExists;
-            const script = try u.join(&.{ self.root, "modules/zig-scheduler/Run-GameTelemetry.ps1" });
-            defer a.free(script);
-            const verified_script = try module_guard.verifyModulePathWithRoot(a, self.root, script);
-            defer a.free(verified_script);
-            const powershell = try module_guard.systemPowerShellPath(a);
-            defer a.free(powershell);
             const exe = try std.fs.selfExePathAlloc(a);
             defer a.free(exe);
             const ownerText = try u.fmt("{d}", .{owner});
@@ -1692,15 +2490,42 @@ pub const Controller = struct {
             var launchArgs = std.ArrayList([]const u8).init(a);
             defer launchArgs.deinit();
             try launchArgs.appendSlice(&.{ powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", verified_script, "-OutputDirectory", output, "-SpatialFormat", frontend, "-Managed", "-OwnerPid", ownerText, "-Endpoint", endpoint, "-SchedulerExecutable", exe, "-TelemetryPython", self.python, "-TelemetryPort", tport, "-FrontendOrigin", origin, "-ReadyEvent", ready_name });
-            if (playback) |settings| {
-                // The existing orchestrator requires a new output directory.
-                // Keep launch settings beside it until the orchestrator creates it.
-                const path = try u.fmt("{s}.playback.json", .{output});
-                try u.writeJson(path, settings);
+            const profile_path = if (playback != null) try u.fmt("{s}.playback.json", .{output}) else null;
+            defer if (profile_path) |path| a.free(path);
+            if (profile_path) |path| {
+                // The orchestrator creates the output directory itself.
                 try launchArgs.appendSlice(&.{ "-PlaybackConfig", path });
             }
             if (self.config.fullTiming) try launchArgs.append("-FullTiming");
-            self.process = try u.spawnLog(launchArgs.items, log);
+            if (profile_path) |path| try u.writeJsonUnderRoot(self.home, path, playback.?);
+            errdefer if (!adopted) {
+                if (profile_path) |path| u.remove(path);
+            };
+            const attempt = try self.spawnWithIntent(next, launchArgs.items, log);
+            adopted = true;
+            self.state = next.state;
+            self.clearFaultLocked();
+            self.resetTestSignalStatusCache();
+            self.session = next;
+            active_revision = null;
+            if (self.playback_owner) |*prior| prior.deinit();
+            self.playback_owner = playback_owner;
+            playback_owner = null;
+            self.clearPendingReloads();
+            self.reload_save_pending = false;
+            self.bumpHookProofGenerationLocked();
+            errdefer {
+                // Retain ownership if the durable rollback or a post-spawn
+                // write failed. Neither case permits a second concurrent start.
+                self.state = "faulted";
+                self.setFaultLocked("LaunchFailed", null);
+                self.bumpHookProofGenerationLocked();
+                self.save() catch {};
+            }
+            self.process = switch (attempt) {
+                .spawned => |child| child,
+                .rollback_failed => |err| return err,
+            };
             self.ready_event = ready_event;
             ready_event = null;
             self.session.?.orchestratorPid = self.process.?.pid;
@@ -1990,11 +2815,19 @@ const TelemetryProbe = struct {
         }
     }
 
+    fn poll(self: *TelemetryProbe, target: Controller.TelemetryTarget) void {
+        // Diagnostics remain available even when telemetry returns 404.
+        // Do all file and network work outside the controller lock.
+        const live = target.port != 0 and telemetryLive(target.port);
+        const health = if (target.health) |capture| InputHealth.Sample.read(capture, self.controller.home, target.session_id) else null;
+        self.controller.updateTelemetry(target.generation, live, health);
+    }
+
     fn run(self: *TelemetryProbe) void {
         var next_probe_at: u64 = 0;
         while (!self.stop_flag.load(.acquire)) {
             const target = self.controller.telemetryProbeTarget();
-            if (!target.running or target.port == 0) {
+            if (!target.running) {
                 self.controller.telemetry_live.store(false, .release);
                 next_probe_at = 0;
                 c.Sleep(25);
@@ -2002,8 +2835,7 @@ const TelemetryProbe = struct {
             }
             const now = c.GetTickCount64();
             if (now >= next_probe_at) {
-                const live = telemetryLive(target.port);
-                self.controller.updateTelemetryLive(live);
+                self.poll(target);
                 next_probe_at = c.GetTickCount64() + self.interval_ms;
             }
             c.Sleep(25);
@@ -2177,6 +3009,49 @@ fn timingSafeEql(lhs: []const u8, rhs: []const u8) bool {
     return diff == 0;
 }
 
+fn sendForbidden(io: *SocketIO, size: usize, prefetched: usize, message: []const u8) !void {
+    try sendResponse(io.stream, 403, "application/json", message);
+    if (size <= prefetched or size > http_request.max_body_bytes) return;
+    // On Windows closing with unread POST data can reset the connection
+    // before the client sees the 403. Finish the reply first, then allow
+    // in-flight body bytes one short deadline shared across all reads.
+    // Never allocate, parse, or dispatch the rejected body.
+    _ = c.shutdown(@intFromPtr(io.stream.handle), c.SD_SEND);
+    var drain = io.*;
+    drain.deadline = @min(io.deadline, c.GetTickCount64() + 8);
+    var remaining = size - prefetched;
+    var scratch: [4096]u8 = undefined;
+    for (0..http_request.max_body_bytes / scratch.len) |_| {
+        const count = drain.read(scratch[0..@min(remaining, scratch.len)]) catch return;
+        if (count == 0) return;
+        remaining -= count;
+        if (remaining == 0) return;
+    }
+}
+
+test "forbidden reply discards only the unread part of a split POST without dispatch" {
+    var server = try (try std.net.Address.parseIp4("127.0.0.1", 0)).listen(.{});
+    defer server.deinit();
+    const client = try std.net.tcpConnectToAddress(server.listen_address);
+    defer client.close();
+    const peer = try server.accept();
+    defer peer.stream.close();
+    var io = try SocketIO.init(peer.stream, 1000);
+    var client_io = try SocketIO.init(client, 1000);
+    // One of two body bytes was prefetched. The next byte is not part
+    // of this frame and must never be consumed as rejected content.
+    try client_io.writer().writeAll("}X");
+    try std.testing.expect(try SocketIO.waitReadable(peer.stream, 1000));
+    try sendForbidden(&io, 2, 1, "{\"error\":\"forbidden\"}");
+    var tail: [1]u8 = undefined;
+    try io.reader().readNoEof(&tail);
+    try std.testing.expectEqual(@as(u8, 'X'), tail[0]);
+    var reply: [512]u8 = undefined;
+    const bytes = try client_io.reader().readAll(&reply);
+    try std.testing.expect(std.mem.startsWith(u8, reply[0..bytes], "HTTP/1.1 403 "));
+    try std.testing.expect(std.mem.endsWith(u8, reply[0..bytes], "{\"error\":\"forbidden\"}"));
+}
+
 fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []const u8, web_token: ?[]const u8) !bool {
     var io = try SocketIO.init(stream, http_request.default_timeout_ms);
     var buffer: [12288]u8 = undefined;
@@ -2185,7 +3060,7 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
     const path = head.path;
     const validated = try http_request.validateLoopbackHeaders(head, port);
     if (!validated.isLoopbackAllowed()) {
-        try sendResponse(stream, 403, "application/json", "{\"error\":\"origin-rejected\"}");
+        try sendForbidden(&io, validated.content_length, head.prefetched.len, "{\"error\":\"origin-rejected\"}");
         return false;
     }
     if (std.mem.eql(u8, method, "GET")) {
@@ -2211,13 +3086,13 @@ fn handle(controller: *Controller, stream: std.net.Stream, port: u16, token: []c
         }
     }
     if (!std.mem.eql(u8, method, "POST") or auth_scope == .none or validated.has_origin) {
-        try sendResponse(stream, 403, "application/json", "{\"error\":\"unauthorized\"}");
+        try sendForbidden(&io, validated.content_length, head.prefetched.len, "{\"error\":\"unauthorized\"}");
         return false;
     }
     if (!std.mem.startsWith(u8, path, "/api/backend/")) return error.BadRequest;
     const action = path[13..];
     if (auth_scope == .web and !isWebAllowedAction(action)) {
-        try sendResponse(stream, 403, "application/json", "{\"error\":\"forbidden\"}");
+        try sendForbidden(&io, validated.content_length, head.prefetched.len, "{\"error\":\"forbidden\"}");
         return false;
     }
     const size = validated.content_length;
@@ -2803,7 +3678,7 @@ test "Controller.status reads cached atomic telemetry flag without blocking and 
     defer parsed_initial.deinit();
     try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed_initial.value, "dataState")));
 
-    controller.updateTelemetryLive(true);
+    controller.updateTelemetry(controller.hook_proof_generation, true, null);
     const live_json = try controller.status();
     defer a.free(live_json);
     var parsed_live = try u.parse(live_json);
