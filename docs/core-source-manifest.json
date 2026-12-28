@@ -2363,8 +2363,8 @@
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourcePath": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourceSha256": "ecd39cd385f68e073b6d5929964b929aa5606e312ba68d18f92a135b557a65d1",
-      "sha256": "d174d7ce194677e9127dd700e9c84d8d669e5d0d4d549d4f592716cc687749a1",
-      "bytes": 17549
+      "sha256": "a5bbf374574b5bf24b2dc24d856b384d9964dfe1a2c304764ad919fbc8cf02ad",
+      "bytes": 7042
     },
     {
       "path": "modules/fsa-integration/LICENSE",
@@ -6975,8 +6975,8 @@
       "path": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourcePath": "modules/zig-scheduler/Run-GameTelemetry.ps1",
       "sourceSha256": "d788a01b8afff077751c1c7c9f5d4141b1c906a6671c4e1bd8f1dc90f652e1da",
-      "sha256": "d68f5d140aae2cd108b2ed6291d02da71ed6a7ee21aea02a4858cf18f350f11d",
-      "bytes": 34375
+      "sha256": "a8df6c679ad66abc86e0216d5947ceea58c9af8453b314035c4e3db5f13acf2f",
+      "bytes": 11073
     },
     {
       "path": "modules/zig-scheduler/Test-NativeLibrary.py",
@@ -6996,8 +6996,8 @@
       "path": "modules/zig-scheduler/Test-Scheduler.py",
       "sourcePath": "modules/zig-scheduler/Test-Scheduler.py",
       "sourceSha256": "66926e7dfa6da053482cb295bb3329dee98b7ab17bd5f06b601ef8c742c528db",
-      "sha256": "ba80ecd766433edd867a483d84eaa1103772489cc36237c397776dda4139e8ab",
-      "bytes": 131045
+      "sha256": "7a47202701bbf449218aff91c39197d3773e43179938e6c6844895710e14783b",
+      "bytes": 131246
     },
     {
       "path": "modules/zig-scheduler/Test-WebHost.py",
@@ -7476,6 +7476,13 @@
       "sha256": "6c6bc2b1314b456d7bd0b069d61eb5b818e387fd16614870e6a22a4f126e288a"
     },
     {
+      "path": "tools/Merula-PathGuard.ps1",
+      "sha256": "fdf43ef22e3c6a8f9dbbe76e2d3ef84f786f76a8e7451643443c9e00553dd8e7",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 18947
+    },
+    {
       "path": "tools/Resolve-LlvmBin.ps1",
       "sha256": "0240b6b64f88d970b254cc741362d062c66b5cd7dacaf66a920ef83be975ec0d",
       "origin": "public-maintained",
@@ -7647,10 +7654,10 @@
     },
     {
       "path": "tools/ci/Invoke-InstallLayoutStage.ps1",
-      "sha256": "bbd04776f63a08ea42dfed010c198e35730373530553abe0358b772591714963",
+      "sha256": "2c619c2aabaaa4427a5aa6a4d0b67a4f01f2cf0163f8aec82bf0649c612b361b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 7201
+      "bytes": 7239
     },
     {
       "path": "tools/ci/Lint-Windows.ps1",
@@ -7673,10 +7680,10 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "53cf1c2008d2ea0015379cfaef9942f79e1f37b4b8eaf495179a001343eb9ffa",
+      "sha256": "c9b755c5946525a37cea37e114d3dc2d4c156d171b24db3e8fcb04a263c94e47",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 24433
+      "bytes": 24467
     },
     {
       "path": "tools/ci/Prepare-Windows.ps1",
@@ -7793,10 +7800,10 @@
     },
     {
       "path": "tools/ci/test_package_release.py",
-      "sha256": "671c661d67832616e32bcc2c5a02f5d363ec94b49f5b4e143ade937e80d85036",
+      "sha256": "854a8d1287b4867ea610d3e83301b776a8fa2957a00935ec47baa38decc29752",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 23104
+      "bytes": 23146
     },
     {
       "path": "tools/ci/test_toolchain_paths.py",
