@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 25507,
-      "sha256": "def9ff57c0f4befbd0d98b2ba2985afdf80f6a56e95a2c77ac0ec3676947626d"
+      "bytes": 26000,
+      "sha256": "8b36c84084bda1a0c55670fdb48fd3e61270ea30ac1dfde5ff78b055daba9d13"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 20838,
-      "sha256": "193c4f59436be716d11402e3ec6697ceed3099c13a770bbab4c82b993217a60b"
+      "bytes": 21161,
+      "sha256": "fd23cfa2a0655d39ecddc0faefcaf81c875cf63c2d410ba0a31b554475f47c81"
     },
     {
       "path": "docs/development.md",
@@ -2353,11 +2353,11 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "c31f6f9db54f078aff332f73b4ebb38764db745863148a628dbbbf06637ae20d",
+      "sha256": "13e4c54ae881e432ccd8eaa51a8ca6441bc4532f91e3b141fe43563666a0249c",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ],
-      "bytes": 8842
+      "bytes": 9456
     },
     {
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
@@ -2469,8 +2469,8 @@
       "path": "modules/fsa-integration/native/build.ps1",
       "sourcePath": "modules/fsa-integration/native/build.ps1",
       "sourceSha256": "066d12218378d267c427a9b6fcdaad1cd218e201c48d6c85b6393ca026504f15",
-      "sha256": "1e301407e766c7eea3720eeefa99ff6179b391050a4bd68fb912b6140853a4e9",
-      "bytes": 4252
+      "sha256": "cc65cf994b80b2b9d33eb66bf089a0af494b0c76a533dc1208851e37edf5f682",
+      "bytes": 601
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
@@ -6590,11 +6590,11 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "3855547787e9ffcae6331a6e1766088d222ee467120014c88fc3b0f8f80bc5d1",
+      "sha256": "6fc7cb54047901a7c5ad6fe39ae2f702bcc6023e47dac3e9856b496e5fc3804f",
       "adaptations": [
         "Omit private-recording test commands"
       ],
-      "bytes": 1921
+      "bytes": 1953
     },
     {
       "path": "modules/visualization-frontend/probe-voice.py",
