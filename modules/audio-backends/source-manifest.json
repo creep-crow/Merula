@@ -115,7 +115,7 @@
     },
     {
       "path": "tests\\asio_c_api_tests.cpp",
-      "sha256": "a9e07ccba412cc8865a8131f5324d8572b8ed92822dfc2a915530b993c836edf"
+      "sha256": "bb82ba26473ec20a67070f78a1d3ac61f997d514d284adf8fb8e6f52512c06fd"
     },
     {
       "path": "tests\\asio_c_header_test.c",
@@ -135,11 +135,15 @@
     },
     {
       "path": "tests\\asio_runtime_tests.cpp",
-      "sha256": "1feeb6472c723fb348e4bbf10cf562ef74370aa54760e07f46d9fded2d53df8c"
+      "sha256": "82c34865655836372a3a14f14ceb284361caef6f75354f2b08985a1e0adb21bc"
     },
     {
       "path": "tests\\asio_test_driver.h",
       "sha256": "b21a8243304a802ea4c87293dc7e30367b801d530ea9268538094ca76b2a8f82"
+    },
+    {
+      "path": "tests\\asio_test_harnesses.h",
+      "sha256": "0f0281582e5984a0f24f98b276ab52451030ff5b165e657c1690bbbb4f1c80df"
     },
     {
       "path": "third_party\\asio\\common\\asio.h",
