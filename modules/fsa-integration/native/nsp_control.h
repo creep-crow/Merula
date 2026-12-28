@@ -65,12 +65,22 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     out[n]=0;
     return 1;
 }
+/* Keep config_invalid on the wire. Specialize only the tray's local message. */
+static void nsp_filter_fault_message(char *category,size_t cap,const char *code) {
+    if(strcmp(category,"config_invalid"))return;
+    if(strcmp(code,"LsacFilterInvalid") && strcmp(code,"LsacFilterUnavailable"))return;
+    size_t len=strlen(code);
+    if(len<cap)memcpy(category,code,len+1);
+}
 static int nsp_extract_fault_category(const char *json,char *out,size_t out_cap) {
     if(!out || out_cap<2)return 0;
     out[0]=0;
     const char *fault_obj=nsp_json_find_value(json,"fault");
     if(!fault_obj || *fault_obj!='{')return 0;
-    return nsp_json_find_string(fault_obj,"category",out,out_cap);
+    if(!nsp_json_find_string(fault_obj,"category",out,out_cap))return 0;
+    char code[64];
+    if(nsp_json_find_string(fault_obj,"code",code,sizeof(code)))nsp_filter_fault_message(out,out_cap,code);
+    return 1;
 }
 static int nsp_json_find_u64(const char *json,const char *key,uint64_t *out) {
     if(!out)return 0;
@@ -388,7 +398,7 @@ static int nsp_parse_hook_status_ini(const char *text,int *code_out,uint64_t *ch
     }
     return have_code && have_checked && have_req;
 }
-static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
+static int nsp_read_fault_field(const char *text,const char *key,char *out,size_t cap) {
     if(!out || cap<2)return 0;
     out[0]=0;
     if(!text)return 0;
@@ -413,7 +423,7 @@ static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,s
                 while(v<e && (*v==' ' || *v=='\t'))v++;
                 size_t klen=(size_t)(k_end-s);
                 size_t vlen=(size_t)(e-v);
-                if(nsp_ascii_ieql(s,klen,"FaultCategory")){
+                if(nsp_ascii_ieql(s,klen,key)){
                     if(vlen==0 || vlen>=cap)return 0;
                     memcpy(out,v,vlen);
                     out[vlen]=0;
@@ -425,6 +435,12 @@ static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,s
         while(*p=='\r' || *p=='\n')p++;
     }
     return 0;
+}
+static int nsp_parse_hook_status_ini_fault_category(const char *text,char *out,size_t cap) {
+    if(!nsp_read_fault_field(text,"FaultCategory",out,cap))return 0;
+    char code[64];
+    if(nsp_read_fault_field(text,"FaultCode",code,sizeof(code)))nsp_filter_fault_message(out,cap,code);
+    return 1;
 }
 static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (*http_fn)(void),int (*process_fn)(const wchar_t *)) {
     if(has_pending)return NSP_UNKNOWN;
@@ -482,17 +498,23 @@ static void nsp_queue_request(LONG request) {
    a missing executable must never silently launch a legacy host. */
 static int nsp_program(wchar_t *program) {
     wchar_t script[MAX_PATH],scheduler[32];
+    if(!program)return 0;
     GetPrivateProfileStringW(L"NSP",L"Scheduler",L"Zig",scheduler,32,ini);
     if(_wcsicmp(scheduler,L"Zig"))return 0;
     GetPrivateProfileStringW(L"NSP",L"ControlExecutable",L"",program,MAX_PATH,ini);
-    if(program[0])return !wcschr(program,L'"');
+    if(program[0])return nsp_is_safe_drive_path_w(program);
     wcscpy(script,ini);
     wchar_t *slash=wcsrchr(script,L'\\');if(!slash)slash=wcsrchr(script,L'/');
     if(!slash)return 0;*slash=0;
     wchar_t relative[2*MAX_PATH];
     swprintf(relative,2*MAX_PATH,L"%ls\\..\\nsp-product\\merula-scheduler.exe",script);
     DWORD length=GetFullPathNameW(relative,MAX_PATH,program,NULL);
-    return length>0 && length<MAX_PATH && !wcschr(program,L'"');
+    return length>0 && length<MAX_PATH && nsp_is_safe_drive_path_w(program);
+}
+static int nsp_verified_program(wchar_t *program) {
+    wchar_t candidate[MAX_PATH];
+    if(!program || !nsp_program(candidate))return 0;
+    return nsp_verify_trusted_file_w(candidate,program,MAX_PATH);
 }
 static int nsp_verify_no_reparse_ancestors(const wchar_t *path) {
     if(!path || !path[0])return 0;
@@ -566,7 +588,7 @@ static int nsp_emergency_dispatch(void) {
         CloseHandle(nsp_emergency_process);nsp_emergency_process=NULL;
     }
     wchar_t program[MAX_PATH],command[2048];
-    if(!nsp_program(program))return 0;
+    if(!nsp_verified_program(program))return 0;
     swprintf(command,2048,L"\"%ls\" emergency-stop",program);
     if(!nsp_append_runtime_home(command,2048))return 0;
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
@@ -580,7 +602,7 @@ static int nsp_configured(void) {
 /* Network service follows FSA lifetime; this does not select a format or Hook. */
 static void nsp_standby_dispatch(void) {
     wchar_t program[MAX_PATH],command[4096];
-    if(!nsp_program(program))return;
+    if(!nsp_verified_program(program))return;
     swprintf(command,4096,L"\"%ls\" standby-start --owner-pid %lu",program,GetCurrentProcessId());
     if(!nsp_append_runtime_home(command,4096))return;
     if(!nsp_append_playback(command,4096,ini))return;
@@ -786,7 +808,7 @@ static int nsp_control_process(const wchar_t *action) {
         CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
     }
     wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80];
-    if(!nsp_program(program))return 20;
+    if(!nsp_verified_program(program))return 20;
     if(!nsp_runtime_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
     char request_id_utf8[80];
     snprintf(request_id_utf8,sizeof(request_id_utf8),"%lu-%llu",(unsigned long)GetCurrentProcessId(),(unsigned long long)GetTickCount64());
@@ -797,8 +819,9 @@ static int nsp_control_process(const wchar_t *action) {
         wchar_t format[80];GetPrivateProfileStringW(L"NSP",L"FrontendFormat",L"WindowsSonic",format,80,ini);
         if(wcschr(format,L'"') || wcschr(format,L' '))return NSP_UNKNOWN;
         size_t used=wcslen(command);swprintf(command+used,4096-used,L" --spatial-format %ls",format);
-        if(!nsp_append_playback(command,4096,ini))return NSP_UNKNOWN;
     }
+    if((!wcscmp(action,L"start") || !wcscmp(action,L"preflight")) &&
+       !nsp_append_playback(command,4096,ini))return NSP_UNKNOWN;
     wchar_t telemetry_python[MAX_PATH],verified_python[MAX_PATH];
     GetPrivateProfileStringW(L"NSP",L"Python",L"",telemetry_python,MAX_PATH,ini);
     if(telemetry_python[0]){

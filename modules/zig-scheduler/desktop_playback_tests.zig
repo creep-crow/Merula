@@ -363,6 +363,33 @@ test "JSON bypass is explicit and retained separately from neutral auto bypass" 
     try std.testing.expect(config.bypass and !config.neutral() and config.master == 0.25);
 }
 
+test "PCM stereo gain is an active bounded source setting independent of master" {
+    const pcm = @import("desktop_playback.zig").PcmCapture;
+    const allocator = std.testing.allocator;
+    const prefix =
+        \\{"driver":"asio:test","sourcePolicy":"unified","master":0.375,"pcmCapture":{"enabled":true,"stereoGainDb":
+    ;
+    for ([_][]const u8{ "-60.01", "0.1", "1e400", "null", "false", "\"-6\"", "[0]" }) |invalid| {
+        const bytes = try std.mem.concat(allocator, u8, &.{ prefix, invalid, "}}" });
+        defer allocator.free(bytes);
+        try std.testing.expectError(error.InvalidStereoGainDb, live_dp.parseConfined(allocator, bytes, "C:/fixture"));
+    }
+    for ([_]f64{ std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64) }) |invalid| {
+        try std.testing.expectError(error.InvalidStereoGainDb, pcm.linearGain(invalid));
+    }
+    var cfg = try live_dp.parseConfined(allocator, prefix ++ "-6.020599913279624}}", "C:/fixture");
+    defer cfg.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), try pcm.linearGain(cfg.value.pcmStereoGainDb().?), 1e-6);
+    try std.testing.expectEqual(@as(f64, 0.375), cfg.value.processingConfig().master);
+    try std.testing.expectEqual(@as(f32, 1), try pcm.linearGain((pcm{}).stereoGainDb));
+    try std.testing.expectEqual(@as(f32, 0.001), try pcm.linearGain(-60));
+    var dormant = try live_dp.parseConfined(allocator,
+        \\{"driver":"asio:test","pcmCapture":{"stereoGainDb":"draft","enabled":false}}
+    , "C:/fixture");
+    defer dormant.deinit();
+    try std.testing.expect(dormant.value.pcmStereoGainDb() == null);
+}
+
 test "PCM standby separates input endpoint from physical sink" {
     var value = valid();
     value.pcmCapture = .{ .enabled = true, .captureDll = "C:/fixture/capture.dll", .ingressDll = "C:/fixture/ingress.dll", .inputEndpointId = "{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}" };

@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
  outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
- DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,
+ DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
  linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
- parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
+ parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
  EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
@@ -134,6 +134,39 @@ assert.equal(finish({...structuredClone(preservedWasapi),outputBackend:'asio'}).
 console.log('PASS backend source selection, PCM disable, session endpoint following and dependent settings');
 
 const dspBase=finish(prepare(original,'playback'));
+{
+ assert.equal(validateStereoGainDb(undefined),0);
+ assert.equal(PCM_STEREO_GAIN.step,0.1);
+ const legacy={...dspBase,pcmCapture:{...pcm,enabled:true,routeToOutput:false}};
+ assert.equal(Object.hasOwn(finish(prepare(legacy,'playback')).pcmCapture,'stereoGainDb'),false);
+ for(const stereoGainDb of [-60,-47.123456789,-0.01,0]){
+  assert.equal(validateStereoGainDb(stereoGainDb),stereoGainDb);
+  const edited={...legacy,pcmCapture:{...legacy.pcmCapture,stereoGainDb}};
+  assert.equal(hasStructuralChanges(legacy,edited),false);
+  assert.equal(hasStructuralChanges(edited,legacy),false);
+  assert.equal(hasStructuralChanges(legacy,{...edited,pcmCapture:{...edited.pcmCapture,allowPaddedStereo:true}}),false);
+  for(const change of [{enabled:false},{sourcePid:97},{captureDll:'D:/other.dll'},{inputEndpointId:'other'},{allowPaddedStereo:false}]){
+   assert.equal(hasStructuralChanges(legacy,{...edited,pcmCapture:{...edited.pcmCapture,...change}}),true);
+  }
+  const disabled=prepare(edited,'playback');
+  disabled.pcmCapture.enabled=false;
+  assert.equal(finish(disabled).pcmCapture.stereoGainDb,stereoGainDb);
+ }
+ for(const invalid of [-60.00001,0.001,Infinity,-Infinity,NaN,null,'-3',true,[]]){
+  assert.throws(()=>validateStereoGainDb(invalid),{code:'InvalidStereoGainDb',field:'pcmCapture.stereoGainDb'});
+ }
+ const sparse={renderer:'roar',pcmCapture:{enabled:true}};
+ const changed=prepare(sparse,'playback');
+ changed.pcmCapture.stereoGainDb=-5;
+ assert.deepEqual(preserveStereoGainEdit(sparse,changed),{renderer:'roar',pcmCapture:{enabled:true,stereoGainDb:-5}});
+ assert.deepEqual(sparse,{renderer:'roar',pcmCapture:{enabled:true}});
+ for(const edit of [v=>{v.master=0.8;},v=>{v.pcmCapture.allowPaddedStereo=false;},v=>{v.outputProcessing.trim[1]=0.7;},v=>{v.routing.physicalChannels[0]=20;}]){
+  const next=structuredClone(changed);
+  edit(next);
+  assert.deepEqual(preserveStereoGainEdit(sparse,next),next,'Gain-only optimization preserves simultaneous edits');
+ }
+ console.log('PASS stereo PCM gain range, lossless defaults and live-only classification');
+}
 const dspEdited=structuredClone(dspBase);
 dspEdited.master=0.72;
 dspEdited.outputProcessing.bypass=true;
@@ -391,6 +424,46 @@ assert.ok(Math.abs(lp15kDsp-(-16.01))<0.05,`Expected ~-16.01 dB at 20 kHz for 15
 assert.ok(Math.abs(lp15k96k-(-7.27))<0.05,`Expected ~-7.27 dB at 20 kHz for 15 kHz LP Q=0.7 at 96 kHz, got ${lp15k96k}`);
 const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,DSP_SAMPLE_RATE);
 assert.ok(Math.abs(flatMag)<1e-6);
+// Precompiled biquad evaluator: at most 32 computeBiquadCoeffs calls for 16+16 channel bands across 317 frequencies,
+// matching evaluateEqMagnitudeDb within floating-point precision across all 7 filter types.
+{
+ const denseTypes=['PK','LS','HS','PK','NO','PK','LP','HP','PK','PK','AP','PK','PK','LS','HS','PK'];
+ const makeDenseBands=offset=>Array.from({length:16},(_,i)=>({
+  enabled:i!==13,
+  type:denseTypes[i],
+  frequencyHz:Math.round(25*10**((i/15)*2.8)+offset),
+  gainDb:((i%7)-3)*2.1,
+  q:0.71+(i%5)*0.85
+ }));
+ const denseGlobal=makeDenseBands(0);
+ const denseChannel=makeDenseBands(17);
+ const denseEffective=[...denseGlobal,...denseChannel];
+ const denseFreqs=Array.from({length:285},(_,i)=>20*10**((i/284)*Math.log10(20000/20)));
+ for(const band of denseEffective){
+  if(band.enabled!==false&&band.frequencyHz>20&&band.frequencyHz<20000)denseFreqs.push(band.frequencyHz);
+ }
+ denseFreqs.sort((a,b)=>a-b);
+ let coeffCalls=0;
+ const countingCoeffs=(band,sr)=>{coeffCalls++;return computeBiquadCoeffs(band,sr);};
+ const compiledGlobal=compileEqBiquads(denseGlobal,DSP_SAMPLE_RATE,countingCoeffs);
+ const compiledChannel=compileEqBiquads(denseChannel,DSP_SAMPLE_RATE,countingCoeffs);
+ assert.equal(coeffCalls,30,'Only enabled bands (15 global + 15 channel <= 32) invoke computeBiquadCoeffs');
+ const sampled=evaluateCompiledEqSamples(compiledGlobal,compiledChannel,denseFreqs,-3.5,true);
+ assert.equal(sampled.effectiveSamples.length,denseFreqs.length);
+ assert.equal(sampled.channelSamples.length,denseFreqs.length);
+ const effCompiled={sampleRate:DSP_SAMPLE_RATE,coeffs:[...compiledGlobal.coeffs,...compiledChannel.coeffs]};
+ const effEval=createEqEvaluator(effCompiled,-3.5,DSP_SAMPLE_RATE);
+ for(let i=0;i<denseFreqs.length;i++){
+  const hz=denseFreqs[i];
+  const expectedEff=evaluateEqMagnitudeDb(denseEffective,hz,-3.5,DSP_SAMPLE_RATE);
+  const expectedCh=evaluateEqMagnitudeDb(denseChannel,hz,0,DSP_SAMPLE_RATE);
+  assert.ok(Math.abs(sampled.effectiveSamples[i][1]-expectedEff)<1e-11,`Effective sample mismatch at ${hz} Hz`);
+  assert.ok(Math.abs(sampled.channelSamples[i][1]-expectedCh)<1e-11,`Channel sample mismatch at ${hz} Hz`);
+  assert.ok(Math.abs(effEval(hz)-expectedEff)<1e-11,`createEqEvaluator mismatch at ${hz} Hz`);
+  assert.ok(Math.abs(evaluateCompiledEqMagnitudeDb(effCompiled,hz,-3.5)-expectedEff)<1e-11,`evaluateCompiledEqMagnitudeDb mismatch at ${hz} Hz`);
+ }
+ assert.equal(coeffCalls,30,'Evaluating 315+ frequencies does not trigger additional computeBiquadCoeffs calls');
+}
 const eqPrepared=prepare({...original,outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[parsedEq.bands[0]],channelBands:{L:[parsedEq.bands[2]]}}}},'playback');
 assert.equal(eqPrepared.outputProcessing.eq.enabled,true);
 assert.equal(eqPrepared.outputProcessing.eq.preampDb,-3.5);

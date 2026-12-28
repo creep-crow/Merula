@@ -10,8 +10,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$native=if($ControlExecutable){[IO.Path]::GetFullPath($ControlExecutable)}else{Join-Path $root 'build/nsp-product/merula-scheduler.exe'}
-if($Scheduler -eq 'Zig' -and -not(Test-Path -LiteralPath $native -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
+$nativeCandidate=if($ControlExecutable){$ControlExecutable}else{Join-Path $root 'build/nsp-product/merula-scheduler.exe'}
 $path=(Resolve-Path -LiteralPath $Configuration).Path
 $text=[IO.File]::ReadAllText($path)
 $sections=[regex]::Matches($text,'(?ms)^\[NSP\][^\r\n]*\r?\n(?<body>.*?)(?=^\[|\z)')
@@ -253,7 +252,33 @@ function Resolve-TrustedPythonPath([string]$Candidate, [bool]$Elevated) {
  }
  return $canonical
 }
+function Resolve-TrustedControlExecutablePath([string]$Candidate, [bool]$Elevated, [string]$ConfigurationPath) {
+ if([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate.Length -gt 1024 -or $Candidate.IndexOf('"') -ge 0 -or $Candidate -notmatch '^[A-Za-z]:[\\/]' -or $Candidate.Substring(2).IndexOf(':') -ge 0){
+  throw "Untrusted ControlExecutable path '$Candidate'. Pass -ControlExecutable pointing to a local absolute merula-scheduler.exe."
+ }
+ foreach($seg in ($Candidate.Substring(2) -split '[\\/]+')){
+  if($seg -eq '.' -or $seg -eq '..'){throw "ControlExecutable path must not contain traversal segments: $Candidate"}
+ }
+ if($Scheduler -eq 'Zig' -and -not(Test-Path -LiteralPath $Candidate -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
+ Initialize-MerulaConfigPathGuardType
+ $canonical=[Merula.PathGuard]::ResolveAndVerify($Candidate, $false, $false)
+ if($Elevated){
+  try {
+   return [Merula.PathGuard]::ResolveAndVerify($Candidate, $false, $true)
+  } catch {
+   $buildPrefix=(Join-Path $root 'build').TrimEnd('\','/')+'\'
+   $defaultBuildExe=[IO.Path]::GetFullPath((Join-Path $root 'build/nsp-product/merula-scheduler.exe'))
+   if($ConfigurationPath.StartsWith($buildPrefix,[StringComparison]::OrdinalIgnoreCase) -and $canonical.Equals($defaultBuildExe,[StringComparison]::OrdinalIgnoreCase)){
+    Write-Warning "ControlExecutable '$canonical' is a local build-tree binary without Administrator-only ancestor ACLs; elevated Merula.exe requires installing or staging it in an Administrator-owned directory."
+    return $canonical
+   }
+   throw
+  }
+ }
+ return $canonical
+}
 $isElevated=Test-IsProcessElevated
+$native=Resolve-TrustedControlExecutablePath -Candidate $nativeCandidate -Elevated $isElevated -ConfigurationPath $path
 if(-not $TelemetryPython){
  $old=[regex]::Match($body,'(?mi)^Python=([^\r\n]+)')
  if($old.Success -and -not [string]::IsNullOrWhiteSpace($old.Groups[1].Value)){
@@ -275,10 +300,32 @@ if($PSBoundParameters.ContainsKey('FrontendFormat')){
 }
 if($PSBoundParameters.ContainsKey('PlaybackConfig')){
  if($PlaybackConfig){
-  if($Scheduler -ne 'Zig' -or -not [IO.Path]::IsPathRooted($PlaybackConfig) -or -not(Test-Path -LiteralPath $PlaybackConfig -PathType Leaf)){throw 'PlaybackConfig requires Zig and an existing absolute JSON path'}
-  $settings=[IO.File]::ReadAllText($PlaybackConfig)|ConvertFrom-Json
-  if($settings.renderer -and $settings.renderer -notin @('roar','olr','lira')){throw 'Unknown playback renderer'}
-  if($null -ne $settings.mode -and ($settings.renderer -eq 'lira' -or $settings.mode -ne 'olr')){throw 'Invalid playback renderer mode'}
+  # Match nsp_playback.h before reading a profile or saving an unusable path.
+  if($Scheduler -ne 'Zig' -or $PlaybackConfig.Length -ge 1023 -or $PlaybackConfig -notmatch '^[A-Za-z]:[\\/]' -or
+     $PlaybackConfig.Substring(2) -match '[:\r\n"]|[\\/]\.\.?([\\/]|$)' -or
+     -not(Test-Path -LiteralPath $PlaybackConfig -PathType Leaf) -or
+     ([IO.File]::GetAttributes($PlaybackConfig) -band [IO.FileAttributes]::ReparsePoint)){
+   throw 'PlaybackConfig requires Zig and an existing local absolute JSON path'
+  }
+  # Mirror desktop_playback.select without executing a configurable binary.
+  # Only ROAR accepts a top-level mode. Nested binaural.mode is independent.
+  $json=[IO.File]::ReadAllText($PlaybackConfig)
+  if($json -notmatch '^\s*\{'){throw 'PlaybackConfig must be a JSON object'}
+  $settings=ConvertFrom-Json -InputObject $json
+  $renderer='roar'
+  $selection=$settings.PSObject.Properties['renderer']
+  if($null -ne $selection){
+   $renderer=$selection.Value
+   if(-not $selection.Name.Equals('renderer') -or $renderer -isnot [string] -or
+      -not @('roar','olr','lira','binaural').Contains($renderer)){throw 'Unknown playback renderer'}
+  }
+  $mode=$settings.PSObject.Properties['mode']
+  if($null -ne $mode){
+   if(-not $mode.Name.Equals('mode') -or ($null -ne $mode.Value -and
+      ($renderer -cin @('lira','binaural') -or $mode.Value -isnot [string] -or -not $mode.Value.Equals('olr')))){
+    throw 'Invalid playback renderer mode'
+   }
+  }
  }
  $values.PlaybackConfig=$PlaybackConfig
 }

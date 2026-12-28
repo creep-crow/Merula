@@ -196,6 +196,7 @@ fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []con
     return if ((try file.stat()).kind == .file) path else null;
 }
 const FormDefaults = struct {
+    stereoDownmixFilter: ?[]const u8,
     pcmCapture: struct { captureDll: ?[]const u8, ingressDll: ?[]const u8, inputEndpointId: ?[]const u8 },
     wasapiUpmix: struct { dllPath: ?[]const u8, modelPath: ?[]const u8, freeSurroundDll: ?[]const u8, cpuFallbackDll: ?[]const u8 },
 };
@@ -207,7 +208,12 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
             if (playback.validRenderEndpoint(id)) endpoint = id;
         }
     }
+    const stereo = try std.fs.path.join(allocator, &.{ ctx.root, "build/nsp-product/profiles/Merula-Stereo-48k.nbf" });
+    // Offer an installed profile only. Never rewrite a user's calibration
+    // when selecting a renderer, changing devices, or loading old presets.
+    const matrix = resolveConfinedFileNoReparse(allocator, ctx.root, stereo);
     return .{
+        .stereoDownmixFilter = matrix,
         .pcmCapture = .{
             .captureDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_capture_dll)),
             .ingressDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_ingress_dll)),
@@ -324,6 +330,8 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         return .{ .code = code, .field = "renderer" };
     }
     if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId" };
+    if (err == error.InvalidStereoGainDb) return .{ .code = code, .field = "pcmCapture.stereoGainDb", .expected = "-60..0 dB" };
+    if (err == error.InvalidPaddedStereo) return .{ .code = code, .field = "pcmCapture.allowPaddedStereo", .expected = "Boolean" };
     if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled" };
     if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0" };
     if (err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
@@ -937,6 +945,11 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const suggestions = try formDefaults(ctx, arena.allocator());
     if (!parsed.value.persist) {
         if (active_matches_live) {
+            // The solo mask is transient. A gain edit in the form may still
+            // be unsaved, so keep the active input target on the wire.
+            if (live_playback.pcmCapture) |*capture| {
+                capture.stereoGainDb = backend_status.active_playback.?.value.pcmStereoGainDb() orelse 0;
+            }
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
             var reload = LiveReloadResult.request(ctx, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();
@@ -1394,26 +1407,8 @@ fn fsaSnapshot(ctx: Context) ?c.FSA_WebSnapshot {
     }
     return null;
 }
-const FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
-const FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
-const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
-const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
-const FILE_READ_ATTRIBUTES = 0x0080;
-const FILE_NAME_NORMALIZED = 0x0;
-const VOLUME_NAME_DOS = 0x0;
-
 fn queryBackendStatusRaw(ctx: Context) ?[]u8 {
     return backend.requestWeb(ctx.backend_runtime_dir, ctx.fallback_web_dir, ctx.allow_runtime_fallback, "status", .{}) catch null;
-}
-
-fn finalPathFromHandle(alloc: std.mem.Allocator, file_handle: u.c.HANDLE) ?[]u8 {
-    var buf: [4096]u16 = undefined;
-    const len = u.c.GetFinalPathNameByHandleW(file_handle, &buf, @intCast(buf.len), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (len == 0 or len >= buf.len) return null;
-    const utf8 = std.unicode.utf16LeToUtf8Alloc(alloc, buf[0..len]) catch return null;
-    defer alloc.free(utf8);
-    const stripped = module_guard.stripExtendedPrefix(utf8) catch return null;
-    return module_guard.canonicalizeLexical(alloc, stripped) catch null;
 }
 
 fn verifyNoReparseDir(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
@@ -1422,20 +1417,20 @@ fn verifyNoReparseDir(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
     const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
     const dir_handle = u.c.CreateFileW(
         wide_path.ptr,
-        FILE_READ_ATTRIBUTES,
+        module_guard.win.FILE_READ_ATTRIBUTES,
         share,
         null,
         u.c.OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        module_guard.win.FILE_FLAG_BACKUP_SEMANTICS | module_guard.win.FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
-    if (dir_handle == u.c.INVALID_HANDLE_VALUE) return null;
+    if (dir_handle == null or dir_handle == u.c.INVALID_HANDLE_VALUE) return null;
     defer _ = u.c.CloseHandle(dir_handle);
     var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
     if (u.c.GetFileInformationByHandle(dir_handle, &info) == 0) return null;
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return null;
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
-    return finalPathFromHandle(alloc, dir_handle);
+    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_DIRECTORY) == 0) return null;
+    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
+    return module_guard.finalPathFromHandle(alloc, dir_handle.?) catch null;
 }
 
 fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, candidate: []const u8) ?[]u8 {
@@ -1472,18 +1467,18 @@ fn resolveConfinedFileNoReparse(alloc: std.mem.Allocator, root_dir: []const u8, 
         share,
         null,
         u.c.OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT,
+        module_guard.win.FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
-    if (file_handle == u.c.INVALID_HANDLE_VALUE) return null;
+    if (file_handle == null or file_handle == u.c.INVALID_HANDLE_VALUE) return null;
     defer _ = u.c.CloseHandle(file_handle);
 
     var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
     if (u.c.GetFileInformationByHandle(file_handle, &info) == 0) return null;
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return null;
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
+    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_DIRECTORY) != 0) return null;
+    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return null;
 
-    const real_cand = finalPathFromHandle(alloc, file_handle) orelse return null;
+    const real_cand = module_guard.finalPathFromHandle(alloc, file_handle.?) catch return null;
     if (!module_guard.isWithinRootLexical(real_root, real_cand) or real_cand.len == real_root.len) {
         alloc.free(real_cand);
         return null;
@@ -1588,19 +1583,19 @@ fn systemNotepadPath(alloc: std.mem.Allocator) ![]u8 {
     const share = u.c.FILE_SHARE_READ | u.c.FILE_SHARE_WRITE | u.c.FILE_SHARE_DELETE;
     const file_handle = u.c.CreateFileW(
         wide_path.ptr,
-        FILE_READ_ATTRIBUTES,
+        module_guard.win.FILE_READ_ATTRIBUTES,
         share,
         null,
         u.c.OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT,
+        module_guard.win.FILE_FLAG_OPEN_REPARSE_POINT,
         null,
     );
     if (file_handle == u.c.INVALID_HANDLE_VALUE) return error.LogViewerUnavailable;
     defer _ = u.c.CloseHandle(file_handle);
     var info = std.mem.zeroes(u.c.BY_HANDLE_FILE_INFORMATION);
     if (u.c.GetFileInformationByHandle(file_handle, &info) == 0) return error.LogViewerUnavailable;
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return error.LogViewerUnavailable;
-    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.LogViewerUnavailable;
+    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_DIRECTORY) != 0) return error.LogViewerUnavailable;
+    if ((info.dwFileAttributes & module_guard.win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.LogViewerUnavailable;
     return clean;
 }
 

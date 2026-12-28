@@ -456,6 +456,10 @@ int main(){
         Expect(nsp_asio_submit(h,1,samples.data(),4096)==NSP_ASIO_INVALID,"Frame gap accepted");
         samples[0]=std::numeric_limits<float>::quiet_NaN();
         Expect(nsp_asio_submit(h,0,samples.data(),4096)==NSP_ASIO_INVALID,"Nonfinite PCM accepted");
+        Expect(nsp_asio_get_stats(h,&stats)==0&&!stats.faulted&&stats.submitted_frames==0,"NaN submit faulted handle or advanced timeline");
+        samples[0]=std::numeric_limits<float>::infinity();
+        Expect(nsp_asio_submit(h,0,samples.data(),4096)==NSP_ASIO_INVALID,"Infinite PCM accepted");
+        Expect(nsp_asio_get_stats(h,&stats)==0&&!stats.faulted&&stats.submitted_frames==0,"Inf submit faulted handle or advanced timeline");
         samples[0]=.125f;
         Expect(nsp_asio_submit(h,0,samples.data(),4096)==0,"PCM submit failed");
         std::fill(samples.begin(),samples.end(),0); // Caller may reuse immediately.
@@ -718,6 +722,54 @@ int main(){
                 Expect(pos[f] == static_cast<double>(seq) * 0.5 + 1.0, "Partial PopBatch position mismatch");
                 for (std::size_t c = 0; c < kCh; ++c)
                     Expect(batch[f * kCh + c] == static_cast<float>(seq * 10 + c), "Partial PopBatch sample mismatch");
+            }
+        }
+        // Verify AsioPcmRing::PushBatch() wrap-around, partial fills, and position fidelity.
+        {
+            constexpr std::size_t kCap = 10;
+            constexpr std::size_t kCh = 4;
+            spatial::AsioPcmRing ring(kCap, kCh);
+            std::vector<float> inBatch(kCap * kCh);
+            std::vector<double> inPos(kCap);
+            std::vector<float> outBatch(kCap * kCh, -999.f);
+            std::vector<double> outPos(kCap, -999.0);
+            Expect(ring.PushBatch(inBatch.data(), inPos.data(), 0) == 0, "Zero count PushBatch returned nonzero");
+            Expect(ring.PushBatch(nullptr, inPos.data(), 2) == 0, "Null frames PushBatch returned nonzero");
+            Expect(ring.PushBatch(inBatch.data(), nullptr, 2) == 0, "Null positions PushBatch returned nonzero");
+            auto fillSeq = [&](std::size_t startSeq, std::size_t count) {
+                for (std::size_t f = 0; f < count; ++f) {
+                    const std::size_t seq = startSeq + f;
+                    inPos[f] = static_cast<double>(seq) * 0.25 + 2.0;
+                    for (std::size_t c = 0; c < kCh; ++c)
+                        inBatch[f * kCh + c] = static_cast<float>(seq * 100 + c);
+                }
+            };
+            // Push 6 frames without wrapping, then pop 4 so write index is 6 and free is 8.
+            fillSeq(0, 6);
+            Expect(ring.PushBatch(inBatch.data(), inPos.data(), 6) == 6 && ring.Available() == 6 && ring.Free() == 4,
+                   "Initial PushBatch count mismatch");
+            Expect(ring.PopBatch(outBatch.data(), outPos.data(), 4) == 4 && ring.Available() == 2,
+                   "Pre-wrap PopBatch count mismatch");
+            // Push 7 frames across the wrap boundary (6..10 and 0..3): 2 + 7 = 9 frames available.
+            fillSeq(6, 7);
+            Expect(ring.PushBatch(inBatch.data(), inPos.data(), 7) == 7 && ring.Available() == 9 && ring.Free() == 1,
+                   "Wrapped PushBatch count mismatch");
+            // Attempt to push 4 frames when only 1 slot is free: must partially accept exactly 1 frame.
+            fillSeq(13, 4);
+            Expect(ring.PushBatch(inBatch.data(), inPos.data(), 4) == 1 && ring.Available() == kCap && ring.Free() == 0,
+                   "Partial PushBatch count mismatch");
+            // Ring is now full: PushBatch must return 0 without mutating contents.
+            fillSeq(100, 3);
+            Expect(ring.PushBatch(inBatch.data(), inPos.data(), 3) == 0 && ring.Available() == kCap,
+                   "Full ring PushBatch accepted frames");
+            // Drain all 10 frames (sequences 4..13) and verify exact sample and position parity.
+            Expect(ring.PopBatch(outBatch.data(), outPos.data(), kCap) == kCap && ring.Available() == 0,
+                   "Post-PushBatch PopBatch count mismatch");
+            for (std::size_t f = 0; f < kCap; ++f) {
+                const std::size_t seq = 4 + f;
+                Expect(outPos[f] == static_cast<double>(seq) * 0.25 + 2.0, "PushBatch position mismatch");
+                for (std::size_t c = 0; c < kCh; ++c)
+                    Expect(outBatch[f * kCh + c] == static_cast<float>(seq * 100 + c), "PushBatch sample mismatch");
             }
         }
         // Verify byte-for-byte parity between ResolveAsioChannelWriter() and WriteAsioSample()

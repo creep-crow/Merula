@@ -248,16 +248,17 @@
   </section>
   <section class="channel-panel channel-bank" aria-labelledby="channelHeading">
     <div class="panel-heading">
-      <h2 id="channelHeading" data-i18n="app.channel.heading">声道能量</h2>
+      <h2 id="channelHeading" data-i18n="app.channel.heading">渲染电平 · DSP 前</h2>
       <div class="channel-meta">
         <span id="channelLayout"></span>
         <span id="channelCaption" data-i18n="app.channel.caption" data-i18n-params='{"count":12}'>12 声道</span>
+        <span id="postDspPeak" hidden data-i18n-attr="title:app.signal.postDspHelp"></span>
         <span class="meter-scale">−60 … 0 dBFS</span>
         <div id="historyNote" class="sr-only" role="status" data-i18n="app.channel.historyRmsNote">RMS · 幅值 1 为满刻度，满幅正弦约 −3.01 dBFS</div>
       </div>
       <span id="clipSummary" class="clip-summary" role="status" aria-live="polite" hidden></span>
       <div class="channel-controls">
-        <button type="button" id="resetClip" class="reset-clip" title="清除削波" data-i18n="app.channel.resetClip" data-i18n-attr="title:app.channel.resetClip" disabled>清除削波</button>
+        <button type="button" id="resetClip" class="reset-clip" title="清除前级峰值" data-i18n="app.channel.resetClip" data-i18n-attr="title:app.channel.resetClip" disabled>清除前级峰值</button>
         <div class="history-controls segmented" role="group" aria-labelledby="channelHeading">
           <button type="button" data-window="0" class="active" aria-pressed="true" data-i18n="app.channel.windowLive">实时</button>
           <button type="button" data-window="600" aria-pressed="false" data-i18n="app.channel.window10m">10 分钟</button>

@@ -3,7 +3,8 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {flushMicrotasks,runAppHarness} from './test-app-harness.js';
+import {MockElement,flushMicrotasks,runAppHarness} from './test-app-harness.js';
+import {setLanguage} from './i18n.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');
@@ -215,12 +216,14 @@ for(const [backend,adapter,metrics] of [
     output:{state:'running',stats:{writtenFrames:480},loudness:{hardwareAttenuationDb:-3}},
   };
   if(metrics?.mode===1){
+    status.postDsp={frames:48000,overFrames:0,peak:0.5,maxPeak:0.875};
     Object.assign(status,{sourceSampleRate:48000,configuredDeviceSampleRate:96000,
       requestedDeviceSampleRate:96000,deviceRatePolicy:'exact',deviceSampleRate:44100,
       deviceRateMismatch:true,deviceBufferFrames:441,rendererDelayFrames:48,
       resamplerLookaheadSourceFrames:144,resamplerLookaheadMs:3});
     Object.assign(status.output,{state:'playing',sourceFrames:960,sourceSeconds:0.02,writtenFrames:1401,writtenSeconds:0.02});
   }else if(metrics?.mode===0){
+    status.postDsp={frames:96000,overFrames:3,peak:1.01,maxPeak:1.25};
     Object.assign(status,{sourceSampleRate:48000,configuredDeviceSampleRate:48000,requestedDeviceSampleRate:null,
       deviceRatePolicy:'system-mix',deviceSampleRate:96000,deviceBufferFrames:192,
       rendererDelayFrames:48,resamplerLookaheadSourceFrames:0,resamplerLookaheadMs:0});
@@ -240,6 +243,21 @@ for(const [backend,adapter,metrics] of [
     const readRows=id=>new Map(session.getEl(id).children.map(row=>row.children.map(cell=>cell.textContent)));
     const rows=readRows('signalPathRows');
     const chain=readRows('signalPathSummary').get('Output chain');
+    const peakRow=session.getEl('signalPathSummary').children.find(row=>row.children[0].textContent==='Post-DSP sample peak');
+    assert.ok(peakRow);
+    if(metrics?.mode===1){
+      assert.equal(peakRow.children[1].textContent,'−6.0 dBFS');
+      assert.equal(peakRow.children[1].className,'');
+      assert.equal(rows.get('Session peak after DSP'),'−1.2 dBFS');
+      assert.equal(rows.get('Output frames above 0 dBFS'),'0');
+    }else if(metrics?.mode===0){
+      assert.equal(peakRow.children[1].className,'tone-clip');
+      assert.equal(rows.get('Output frames above 0 dBFS'),'3');
+      assert.equal(rows.get('Session peak after DSP'),'+1.9 dBFS');
+    }else{
+      assert.equal(peakRow.children[1].textContent,'Unavailable');
+      assert.equal(rows.has('Output frames above 0 dBFS'),false);
+    }
     assert.equal(rows.get('Output chain'),chain);
     assert.equal(rows.has('WASAPI'),backend==='wasapi');
     assert.equal(rows.has('Device attenuation'),backend==='wasapi');
@@ -769,7 +787,7 @@ for(const expected of [
     assert.equal(fl.querySelector('.clip-badge').hidden,false,'FL reveals CLIP badge');
     assert.equal(fl.querySelector('.channel-role').hidden,true,'FL hides role tag while CLIP badge is shown');
     assert.equal(session.getEl('clipSummary').hidden,false,'panel clip summary badge is visible');
-    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip summary counts clipped channels');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路 ≥ 0 dBFS','panel clip summary counts clipped channels');
     assert.equal(session.getEl('resetClip').disabled,false,'Reset clip button is enabled');
 
     assert.equal(fr.querySelector('.meter-peak').hidden,true,'silent channel FR hides peak marker');
@@ -781,10 +799,10 @@ for(const expected of [
     let rows=inspectorRows();
     assert.equal(rows['采样峰值'],'+6.0 dBFS','inspector shows signed positive Sample peak');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows Peak hold');
-    assert.equal(rows['削波状态'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
-    assert.equal(rows['削波快照'],'1','inspector shows live Clipped snapshots count');
+    assert.equal(rows['DSP 前电平'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
+    assert.equal(rows['满刻度及以上快照'],'1','inspector shows live Snapshots ≥ 0 dBFS count');
 
-    // Second clipped snapshot in same scope increments live Clipped snapshots count.
+    // Second clipped snapshot in same scope increments live Snapshots ≥ 0 dBFS count.
     const secondClip=structuredClone(overFullScaleJson);
     secondClip.telemetrySeq=1;
     secondClip.sourceSequenceRange={start:5,endExclusive:10};
@@ -793,7 +811,7 @@ for(const expected of [
     secondClip.publishedTimeUs=101000;
     sendMsg(secondClip);
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'2','multiple clipped snapshots increment live Clipped snapshots count');
+    assert.equal(rows['满刻度及以上快照'],'2','multiple clipped snapshots increment live Snapshots ≥ 0 dBFS count');
 
     // Subsequent silent snapshot in same scope preserves prior clip latch while hiding transient peak marker.
     const quietNext=structuredClone(silenceJson);
@@ -807,9 +825,9 @@ for(const expected of [
     assert.equal(fl.querySelector('.meter-peak').hidden,false,'quiet snapshot retains peak marker during hold on FL');
     assert.equal(fl.classList.contains('clipped'),true,'FL preserves .clipped latch across silent snapshot');
     assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','FL preserves peak-hold readout');
-    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip count stays latched');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路 ≥ 0 dBFS','panel clip count stays latched');
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'2','silent snapshot does not alter latched Clipped snapshots count');
+    assert.equal(rows['满刻度及以上快照'],'2','silent snapshot does not alter latched Snapshots ≥ 0 dBFS count');
 
     // Snapshot with sampleCount === 0 hides peak marker while preserving prior clip latch.
     const noDataNext=structuredClone(quietNext);
@@ -844,8 +862,8 @@ for(const expected of [
     assert.equal(session.getEl('resetClip').disabled,true,'Reset clip disables itself after reset');
     rows=inspectorRows();
     assert.equal(rows['峰值保持'],'– dBFS','inspector clears Peak hold after reset');
-    assert.equal(rows['削波状态'],'正常','inspector shows OK after reset');
-    assert.equal(rows['削波快照'],'0','inspector resets Clipped snapshots to 0');
+    assert.equal(rows['DSP 前电平'],'不可用','a reset does not turn a missing sample into a safe level');
+    assert.equal(rows['满刻度及以上快照'],'0','inspector resets Snapshots ≥ 0 dBFS to 0');
 
     // Re-latch clip then verify scope change (streamEpoch change) clears it.
     const clipAgain=structuredClone(overFullScaleJson);
@@ -872,22 +890,22 @@ for(const expected of [
     assert.equal(fl.querySelector('.meter-peak').hidden,false,'history window displays peak marker');
     assert.equal(fl.querySelector('.meter-peak').style.transform,'translateY(-100%)','history peak marker clamps at 100%');
     assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','history peak readout shows signed positive dBFS');
-    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','history clip summary reflects overFullScale channels');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路 ≥ 0 dBFS','history clip summary reflects overFullScale channels');
     rows=inspectorRows();
-    assert.equal(rows['削波状态'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
+    assert.equal(rows['DSP 前电平'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows derived history Peak hold');
-    assert.equal(rows['削波快照'],'≥1','clipped history channel reports ≥1 instead of exact count 1');
+    assert.equal(rows['满刻度及以上快照'],'≥1','clipped history channel reports ≥1 instead of exact count 1');
 
     fr.click();
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'0','unclipped history channel with valid samples reports 0');
+    assert.equal(rows['满刻度及以上快照'],'0','unclipped history channel with valid samples reports 0');
 
     // History window with no valid samples reports unavailable clip count.
     session.windowButtons[2].click();
     await flushMicrotasks();
     fl.click();
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'不可用','history channel with no peak data reports unavailable');
+    assert.equal(rows['满刻度及以上快照'],'不可用','history channel with no peak data reports unavailable');
 
     // Re-select clipped 600s history window, then switch streamEpoch: incompatible history must be invalidated.
     historyFetchCount=0;
@@ -907,8 +925,8 @@ for(const expected of [
     assert.equal(session.getEl('clipSummary').hidden,true,'epoch switch hides clip summary from old epoch history');
     fl.click();
     rows=inspectorRows();
-    assert.equal(rows['削波状态'],'正常','inspector shows clean status for new epoch');
-    assert.equal(rows['削波快照'],'0','inspector shows 0 clipped snapshots for new epoch');
+    assert.equal(rows['DSP 前电平'],'正常','inspector shows clean status for new epoch');
+    assert.equal(rows['满刻度及以上快照'],'0','inspector shows 0 clipped snapshots for new epoch');
 
     // In-flight history fetch from epoch 2 is discarded when epoch 3 arrives before response resolves.
     session.windowButtons[1].click();
@@ -1333,4 +1351,275 @@ for(const expected of [
   }
 }
 
-console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, and parallel init/loadReplay fetches');
+// Scenario L: Steady-state 10 Hz live telemetry benchmark and regression guard for cached DOM handles,
+// dirty-checked writes, memoized URL origin parsing, layout lookup map, and deferred inspector scroll sync.
+{
+  const sockets=[];
+  class LiveBenchWebSocket {
+    static CONNECTING=0;
+    static OPEN=1;
+    static CLOSING=2;
+    static CLOSED=3;
+    constructor(url){
+      this.url=String(url);
+      this.readyState=LiveBenchWebSocket.CONNECTING;
+      this.sent=[];
+      sockets.push(this);
+      queueMicrotask(()=>{
+        this.readyState=LiveBenchWebSocket.OPEN;
+        this.onopen?.();
+      });
+    }
+    send(data){this.sent.push(data);}
+    close(){this.readyState=LiveBenchWebSocket.CLOSED;}
+  }
+
+  let querySelectorCalls=0;
+  let urlAllocations=0;
+  let layoutGeometryReads=0;
+  const domWrites={};
+  const rafQueue=[];
+  const resizeCallbacks=[];
+  let inspectorScrollHeight=900;
+  let inspectorClientHeight=400;
+  let inspectorScrollTop=0;
+  const inspectorRail=new MockElement('aside');
+  Object.defineProperties(inspectorRail,{
+    scrollHeight:{get(){layoutGeometryReads++;return inspectorScrollHeight;},configurable:true},
+    clientHeight:{get(){layoutGeometryReads++;return inspectorClientHeight;},configurable:true},
+    scrollTop:{get(){layoutGeometryReads++;return inspectorScrollTop;},set(v){inspectorScrollTop=v;},configurable:true},
+  });
+
+  const OrigURL=globalThis.URL;
+  const OrigResizeObserver=globalThis.ResizeObserver;
+  class TrackingURL extends OrigURL {
+    constructor(...args){
+      urlAllocations++;
+      super(...args);
+    }
+  }
+  class TrackingResizeObserver {
+    constructor(cb){this.cb=cb;this.targets=[];}
+    observe(target){this.targets.push(target);resizeCallbacks.push({target,cb:this.cb});}
+    disconnect(){}
+  }
+
+  function trackProp(obj,prop,label){
+    let val=obj[prop];
+    Object.defineProperty(obj,prop,{
+      configurable:true,
+      enumerable:true,
+      get(){return val;},
+      set(next){domWrites[label]=(domWrites[label]||0)+1;val=next;},
+    });
+  }
+  function trackClassList(el,label){
+    const origToggle=el.classList.toggle.bind(el.classList);
+    el.classList.toggle=(name,force)=>{
+      domWrites[`${label}.classList.${name}`]=(domWrites[`${label}.classList.${name}`]||0)+1;
+      return origToggle(name,force);
+    };
+  }
+  function trackDatasetProp(el,prop,label){
+    let val=el.dataset[prop];
+    Object.defineProperty(el.dataset,prop,{
+      configurable:true,
+      enumerable:true,
+      get(){return val;},
+      set(next){domWrites[`${label}.dataset.${prop}`]=(domWrites[`${label}.dataset.${prop}`]||0)+1;val=next;},
+    });
+  }
+
+  const session=await runAppHarness({
+    search:'',
+    hash:'',
+    locale:'en',
+    WebSocket:LiveBenchWebSocket,
+    requestAnimationFrame:cb=>{rafQueue.push(cb);return rafQueue.length;},
+    fetchHandler:async url=>{
+      if(url.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>makeCaps('fixture-route')};
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      return {ok:false,status:404,json:async()=>({})};
+    },
+    beforeImport({getEl,sourceTag,liveDot}){
+      globalThis.URL=TrackingURL;
+      globalThis.ResizeObserver=TrackingResizeObserver;
+      const baseQuerySelector=globalThis.document.querySelector.bind(globalThis.document);
+      globalThis.document.querySelector=selector=>{
+        querySelectorCalls++;
+        if(selector==='.signal-inspector')return inspectorRail;
+        return baseQuerySelector(selector);
+      };
+      // Track writes on status bar, summary header, channel metadata, upmix, and inspector elements.
+      for(const id of [
+        'liveStatus','liveDetail','liveEndpoint','sourceAddress','liveReconnect','liveDisconnect',
+        'connect','inputQuality','outputQuality','layoutLabel','sourceLabel','quality','objectCount',
+        'coverageTitle','coverage','drops','footerState','channelLayout','channelCaption','clipSummary',
+        'historyNote','selectionTitle','pcmUpmixedBedStatus',
+      ]){
+        trackProp(getEl(id),'textContent',`${id}.textContent`);
+      }
+      for(const id of [
+        'offlineOverlay','demo','liveEndpoint','liveBarSep','liveDetail','liveReconnect','liveDisconnect',
+        'liveEditEndpoint','liveSwitchDemo','liveConnectLive','connect','clipSummary','objectDetails',
+        'pcmUpmixedBed','pcmUpmixedBedRows',
+      ]){
+        trackProp(getEl(id),'hidden',`${id}.hidden`);
+      }
+      for(const id of ['connect','resetClip','objectSelect','clearSelection']){
+        trackProp(getEl(id),'disabled',`${id}.disabled`);
+      }
+      trackProp(getEl('quality'),'title','quality.title');
+      trackClassList(getEl('liveBar'),'liveBar');
+      trackClassList(sourceTag,'sourceTag');
+      trackClassList(liveDot,'liveDot');
+      trackClassList(getEl('inspector'),'inspector');
+      trackClassList(getEl('historyNote'),'historyNote');
+      trackDatasetProp(sourceTag,'state','sourceTag');
+      trackDatasetProp(getEl('inputQuality'),'quality','inputQuality');
+      trackDatasetProp(getEl('outputQuality'),'quality','outputQuality');
+      trackDatasetProp(getEl('notice'),'tone','notice');
+    },
+    afterCleanup(){
+      globalThis.URL=OrigURL;
+      globalThis.ResizeObserver=OrigResizeObserver;
+    },
+  });
+
+  const resetCounters=()=>{
+    querySelectorCalls=0;
+    urlAllocations=0;
+    layoutGeometryReads=0;
+    for(const k of Object.keys(domWrites))domWrites[k]=0;
+  };
+  const totalDomWrites=()=>Object.values(domWrites).reduce((a,b)=>a+b,0);
+  const flushNonLoopRafs=()=>{
+    // Drain any scroll-sync rAF callbacks (distinct from the main init loop).
+    const pending=[];
+    for(let i=rafQueue.length-1;i>=0;i--){
+      if(rafQueue[i].name!=='loop')pending.unshift(rafQueue.splice(i,1)[0]);
+    }
+    for(const cb of pending)cb(performance.now());
+    return pending.length;
+  };
+
+  try{
+    const ws=sockets[0];
+    assert.ok(ws,'benchmark session opens live WebSocket');
+    ws.onmessage({data:JSON.stringify({
+      schemaVersion:'0.1.0',
+      messageType:'negotiated',
+      routeId:'fixture-route',
+      mode:'both',
+      publishRateHz:10,
+      bands:['all'],
+    })});
+
+    const makeSteadySnapshot=seq=>{
+      const m=structuredClone(silenceJson);
+      m.routeId='fixture-route';
+      m.sessionId='steady-session';
+      m.streamEpoch=0;
+      m.telemetrySeq=seq;
+      m.sourceSequenceRange={start:seq*10,endExclusive:(seq+1)*10};
+      m.audioSampleRange={start:seq*4800,endExclusive:(seq+1)*4800};
+      m.sourceTimeUs=(seq+1)*100000;
+      m.publishedTimeUs=m.sourceTimeUs+1000;
+      for(const name of Object.keys(m.taps)){
+        const tap=m.taps[name];
+        tap.coverage={expectedSamples:4800,validSamples:4800,ratio:1};
+        m.coverage[name]={...tap.coverage};
+      }
+      for(const ch of m.taps['render-ready'].channels){
+        ch.meter={sampleCount:4800,sumSquares:0,meanSquare:0,samplePeak:0,rmsDbfs:null,peakDbfs:null,silent:true,overFullScale:false};
+        ch.validDurationUs=100000;
+      }
+      const objRms=0.1,objPeak=0.2;
+      m.taps['decoded-input'].objects=[{
+        objectKey:{sessionId:'steady-session',streamEpoch:0,slot:1,generation:1},
+        sourceIdent:101,
+        kind:'dynamic',
+        staticType:null,
+        spatial:{position:[1,0,-1],positionValid:true,coordinateSystem:'listener-relative-x-right-y-up-z-back',provenance:'raw',units:'source-unverified',rendererPosition:[Math.SQRT1_2,Math.SQRT1_2,0],rendererTransform:'normalize-x-negz-y'},
+        meter:{sampleCount:4800,sumSquares:objRms*objRms*4800,meanSquare:objRms*objRms,samplePeak:objPeak,rmsDbfs:10*Math.log10(objRms*objRms),peakDbfs:20*Math.log10(objPeak),silent:false,overFullScale:false},
+        activeDurationUs:100000,
+        applicationName:'MerulaBench',
+        sourceCategory:null,
+      }];
+      return m;
+    };
+
+    // Warm up with first snapshot and flush initial deferred scroll sync.
+    ws.onmessage({data:JSON.stringify(makeSteadySnapshot(0))});
+    assert.equal(session.getEl('objectCount').textContent,'1','warmup snapshot is accepted and renders 1 active object');
+    flushNonLoopRafs();
+    assert.equal(inspectorRail.dataset.scrollMore,'true','initial deferred scroll check marks overflowing inspectorRail');
+
+    // Run 20 steady-state 10 Hz snapshots with identical metadata.
+    resetCounters();
+    const rafsBefore=rafQueue.length;
+    for(let seq=1;seq<=20;seq++){
+      ws.onmessage({data:JSON.stringify(makeSteadySnapshot(seq))});
+    }
+    assert.equal(querySelectorCalls,0,'steady-state 10 Hz snapshots execute 0 document.querySelector calls');
+    assert.equal(urlAllocations,0,'steady-state 10 Hz snapshots allocate 0 new URL instances');
+    assert.equal(layoutGeometryReads,0,'steady-state 10 Hz snapshots execute 0 inspectorRail layout geometry reads');
+    assert.equal(rafQueue.length-rafsBefore,0,'steady-state 10 Hz snapshots schedule 0 inspector scroll rAFs');
+    assert.equal(totalDomWrites(),0,`steady-state 10 Hz snapshots execute 0 redundant DOM writes (got ${JSON.stringify(domWrites)})`);
+
+    // Select object -> inspector updates synchronously, schedules at most 1 rAF even across repeated snapshots.
+    const objKey=session.getEl('objectSelect').children[1].value;
+    assert.ok(objKey,'object option is populated');
+    resetCounters();
+    session.getEl('objectSelect').dispatch('change',{target:{value:objKey}});
+    assert.equal(session.getEl('inspector').children.length,4,'selecting object updates inspector rows immediately');
+    assert.equal(layoutGeometryReads,0,'selection update defers inspectorRail geometry reads off synchronous updateUI path');
+    // Second identical snapshot before rAF fires must not schedule a duplicate rAF.
+    ws.onmessage({data:JSON.stringify(makeSteadySnapshot(21))});
+    assert.equal(flushNonLoopRafs(),1,'selection/row-count change schedules at most one rAF fallback check');
+    assert.ok(layoutGeometryReads>0,'deferred rAF check reads inspectorRail geometry');
+
+    // Steady-state snapshots with object selected still perform 0 querySelector, 0 URL, 0 layout reads, 0 status bar writes.
+    resetCounters();
+    for(let seq=22;seq<=26;seq++){
+      ws.onmessage({data:JSON.stringify(makeSteadySnapshot(seq))});
+    }
+    assert.equal(querySelectorCalls,0,'selected steady-state snapshots execute 0 document.querySelector calls');
+    assert.equal(urlAllocations,0,'selected steady-state snapshots allocate 0 new URL instances');
+    assert.equal(layoutGeometryReads,0,'selected steady-state snapshots execute 0 inspectorRail layout geometry reads');
+    assert.equal(totalDomWrites(),0,`selected steady-state snapshots execute 0 redundant DOM writes (got ${JSON.stringify(domWrites)})`);
+
+    // Verify scroll, ResizeObserver, and toggle listeners update inspectorRail.dataset.scrollMore accurately.
+    inspectorScrollTop=inspectorScrollHeight-inspectorClientHeight;
+    inspectorRail.dispatch('scroll');
+    assert.equal(inspectorRail.dataset.scrollMore,undefined,'scrolling to bottom clears dataset.scrollMore');
+
+    inspectorScrollTop=0;
+    inspectorRail.dispatch('scroll');
+    assert.equal(inspectorRail.dataset.scrollMore,'true','scrolling back up restores dataset.scrollMore');
+
+    inspectorClientHeight=950;
+    for(const entry of resizeCallbacks)if(entry.target===inspectorRail)entry.cb();
+    assert.equal(inspectorRail.dataset.scrollMore,undefined,'ResizeObserver clears dataset.scrollMore when inspector no longer overflows');
+
+    inspectorClientHeight=400;
+    inspectorRail.dispatch('toggle');
+    assert.equal(inspectorRail.dataset.scrollMore,'true','toggle listener restores dataset.scrollMore when content overflows');
+
+    // Clear selection -> inspector text restores cleanly (proving inspectorText cache invalidation after rows()).
+    session.getEl('clearSelection').click();
+    assert.ok(session.getEl('inspector').textContent.length>0,'clearing selection restores empty inspector prompt text');
+    assert.equal(flushNonLoopRafs(),1,'clearing selection schedules deferred scroll check');
+
+    // Dynamic locale switch invalidates cached text cleanly.
+    setLanguage('zh');
+    ws.onmessage({data:JSON.stringify(makeSteadySnapshot(27))});
+    assert.equal(session.getEl('liveStatus').textContent,'已连接','locale change invalidates cached liveStatus text');
+    assert.equal(session.getEl('channelCaption').textContent,'12 声道','locale change invalidates cached channelCaption text');
+  }finally{
+    session.cleanup();
+  }
+}
+
+console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, parallel init/loadReplay fetches, and 10 Hz DOM-cache/scroll-sync regression benchmark');
