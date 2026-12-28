@@ -64,24 +64,40 @@ int wmain(int argc,wchar_t **argv) {
     }
     wake=CreateEventW(NULL,FALSE,FALSE,NULL);
     available_modes=1u<<MODE_NSP;current=MODE_SONIC;
-    request_nsp_toggle();assert(nsp_requested==1 && nsp_ui_locked && nsp_starting);
-    request_nsp_toggle();assert(nsp_requested==2 && nsp_ui_locked && !nsp_starting && nsp_start_cancelled());
-    request_nsp_toggle();assert(nsp_requested==2); /* Stopping never becomes start. */
-    nsp_requested=0;current=-1;available_modes=0;nsp_ui_locked=1;
-    request_nsp_toggle();assert(nsp_requested==2 && nsp_start_cancelled()); /* Fault/unknown stop needs no frontend capability. */
-    nsp_requested=3;request_nsp_toggle();assert(nsp_requested==3); /* Preserve emergency priority. */
-    nsp_requested=0;nsp_ui_locked=0;
-    assert(!nsp_start_cancelled());exit_requested=1;assert(nsp_start_cancelled());exit_requested=0;
-    request_nsp_toggle();assert(nsp_requested==0); /* Unsupported idle frontend cannot start. */
-    available_modes=1u<<MODE_STEREO;
-    nsp_ui_locked=1;manual=-1;
-    request_manual_mode(MODE_STEREO);
-    assert(nsp_next_mode==MODE_STEREO && nsp_requested==2 && manual==-1);
-    request_manual_mode(MODE_DTS);
-    assert(nsp_next_mode==MODE_STEREO && manual==-1);
-    nsp_ui_locked=0;nsp_next_mode=-1;nsp_requested=0;
-    request_manual_mode(MODE_STEREO);
-    assert(manual==MODE_STEREO && nsp_requested==0);
+    /* Without a configured playback output, start is blocked without locking. */
+    quiet_start=1;
+    request_nsp_toggle();assert(nsp_requested==0 && !nsp_ui_locked && !nsp_starting);
+    {
+        wchar_t directory[MAX_PATH],temp_ini[MAX_PATH],temp_pb[MAX_PATH];
+        GetModuleFileNameW(NULL,directory,MAX_PATH);
+        wchar_t *slash=wcsrchr(directory,L'\\');assert(slash);*slash=0;
+        assert(GetTempFileNameW(directory,L"uip",0,temp_pb));
+        assert(GetTempFileNameW(directory,L"uii",0,temp_ini));
+        FILE *f=_wfopen(temp_pb,L"wb");assert(f);
+        fputs("{\"outputBackend\":\"asio\",\"driver\":\"asio:fixture\"}",f);fclose(f);
+        assert(WritePrivateProfileStringW(L"NSP",L"PlaybackConfig",temp_pb,temp_ini));
+        wcscpy(ini,temp_ini);
+        request_nsp_toggle();assert(nsp_requested==1 && nsp_ui_locked && nsp_starting);
+        request_nsp_toggle();assert(nsp_requested==2 && nsp_ui_locked && !nsp_starting && nsp_start_cancelled());
+        request_nsp_toggle();assert(nsp_requested==2); /* Stopping never becomes start. */
+        nsp_requested=0;current=-1;available_modes=0;nsp_ui_locked=1;
+        request_nsp_toggle();assert(nsp_requested==2 && nsp_start_cancelled()); /* Fault/unknown stop needs no frontend capability. */
+        nsp_requested=3;request_nsp_toggle();assert(nsp_requested==3); /* Preserve emergency priority. */
+        nsp_requested=0;nsp_ui_locked=0;
+        assert(!nsp_start_cancelled());exit_requested=1;assert(nsp_start_cancelled());exit_requested=0;
+        request_nsp_toggle();assert(nsp_requested==0); /* Unsupported idle frontend cannot start. */
+        available_modes=1u<<MODE_STEREO;
+        nsp_ui_locked=1;manual=-1;
+        request_manual_mode(MODE_STEREO);
+        assert(nsp_next_mode==MODE_STEREO && nsp_requested==2 && manual==-1);
+        request_manual_mode(MODE_DTS);
+        assert(nsp_next_mode==MODE_STEREO && manual==-1);
+        nsp_ui_locked=0;nsp_next_mode=-1;nsp_requested=0;
+        request_manual_mode(MODE_STEREO);
+        assert(manual==MODE_STEREO && nsp_requested==0);
+        assert(DeleteFileW(temp_ini));assert(DeleteFileW(temp_pb));ini[0]=0;
+    }
+    quiet_start=0;
     manual=-1;CloseHandle(wake);wake=NULL;
     if(argc==2){
         assert(wcslen(argv[1])<MAX_PATH);wcscpy(ini,argv[1]);

@@ -3,7 +3,8 @@ param(
  [Parameter(Mandatory=$true)][string]$Python,
  [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','Binaural','MediaFoundationDecoder','PackageRelease')]
  [string[]]$Suite = @('All'),
- [switch]$ReuseBuiltScheduler
+ [switch]$ReuseBuiltScheduler,
+ [switch]$SkipCrossPlatform
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -93,8 +94,14 @@ try {
    $savedTestRoot=$env:NSP_SCHEDULER_TEST_ROOT
    $savedTestExe=$env:NSP_SCHEDULER_TEST_EXE
    $savedBridgeDll=$env:NSP_RENDER_BRIDGE_TEST_DLL
+   $stageParent="$($env:SystemDrive)\MerulaCiStage"
    try {
-    & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -Action {
+    New-Item -ItemType Directory -Path $stageParent -Force | Out-Null
+    & icacls.exe $stageParent /setowner '*S-1-5-32-544' /Q
+    if($LASTEXITCODE){throw 'Failed to set owner on elevated CI stage parent'}
+    & icacls.exe $stageParent /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /Q
+    if($LASTEXITCODE){throw 'Failed to lock ACL on elevated CI stage parent'}
+    & "$root/tools/ci/Invoke-InstallLayoutStage.ps1" -RepoRoot $root -StageParent $stageParent -Action {
      param($stageRoot)
      $stagedSchedulerExe = Join-Path $stageRoot 'build/nsp-product/merula-scheduler.exe'
      $stagedProbeExe = Join-Path $stageRoot 'build/nsp-product/native_library_probe.exe'
@@ -126,6 +133,9 @@ try {
     $env:NSP_SCHEDULER_TEST_ROOT=$savedTestRoot
     $env:NSP_SCHEDULER_TEST_EXE=$savedTestExe
     $env:NSP_RENDER_BRIDGE_TEST_DLL=$savedBridgeDll
+    if((Test-Path -LiteralPath $stageParent) -and @(Get-ChildItem -LiteralPath $stageParent -Force).Count -eq 0){
+     Remove-Item -LiteralPath $stageParent -Force -ErrorAction SilentlyContinue
+    }
    }
    $env:NSP_SCHEDULER_TEST_EXE=Join-Path $root 'build/nsp-product/merula-scheduler.exe'
    $env:NSP_RENDER_BRIDGE_TEST_DLL=Join-Path $root 'build/nsp-product/runtime/release/nsp_croksor.dll'
@@ -316,7 +326,10 @@ try {
 
  $pythonTestDirs = @()
  if (Test-ShouldRun 'Core') {
-  $pythonTestDirs += @('modules/pipeline-init','modules/telemetry','modules/croksor','tools/edid-probe','modules/visualization-contract')
+  $pythonTestDirs += @('modules/pipeline-init','modules/telemetry')
+  if (-not $SkipCrossPlatform) {
+   $pythonTestDirs += @('modules/croksor','tools/edid-probe','modules/visualization-contract')
+  }
  }
  if (Test-ShouldRun 'PackageRelease') {
   $pythonTestDirs += 'tools/ci'
@@ -329,14 +342,16 @@ try {
  if (Test-ShouldRun 'Core') {
   & $Python tools/capture-profile/test_extract.py
   if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
-  Push-Location modules/visualization-frontend
-  try {
-   $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
-   & npm run test:offline
-   if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
-  } finally { Pop-Location }
-  & node --test modules/browser-identity/atomic-file.test.mjs
-  if($LASTEXITCODE){throw 'Browser identity atomic-file contract failed'}
+  if (-not $SkipCrossPlatform) {
+   Push-Location modules/visualization-frontend
+   try {
+    $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
+    & npm run test:offline
+    if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
+   } finally { Pop-Location }
+   & node --test modules/browser-identity/atomic-file.test.mjs
+   if($LASTEXITCODE){throw 'Browser identity atomic-file contract failed'}
+  }
  }
  Write-Output 'Public candidate source/build/isolated checks completed; no device playback or package acceptance claimed.'
 } finally { Stop-Transcript }

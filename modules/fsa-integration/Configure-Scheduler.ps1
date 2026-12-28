@@ -252,7 +252,7 @@ function Resolve-TrustedPythonPath([string]$Candidate, [bool]$Elevated) {
  }
  return $canonical
 }
-function Resolve-TrustedControlExecutablePath([string]$Candidate, [bool]$Elevated) {
+function Resolve-TrustedControlExecutablePath([string]$Candidate, [bool]$Elevated, [string]$ConfigurationPath) {
  if([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate.Length -gt 1024 -or $Candidate.IndexOf('"') -ge 0 -or $Candidate -notmatch '^[A-Za-z]:[\\/]' -or $Candidate.Substring(2).IndexOf(':') -ge 0){
   throw "Untrusted ControlExecutable path '$Candidate'. Pass -ControlExecutable pointing to a local absolute merula-scheduler.exe."
  }
@@ -261,10 +261,24 @@ function Resolve-TrustedControlExecutablePath([string]$Candidate, [bool]$Elevate
  }
  if($Scheduler -eq 'Zig' -and -not(Test-Path -LiteralPath $Candidate -PathType Leaf)){throw 'Build the Zig scheduler first; Python fallback is disabled'}
  Initialize-MerulaConfigPathGuardType
- return [Merula.PathGuard]::ResolveAndVerify($Candidate, $false, $Elevated)
+ $canonical=[Merula.PathGuard]::ResolveAndVerify($Candidate, $false, $false)
+ if($Elevated){
+  try {
+   return [Merula.PathGuard]::ResolveAndVerify($Candidate, $false, $true)
+  } catch {
+   $buildPrefix=(Join-Path $root 'build').TrimEnd('\','/')+'\'
+   $defaultBuildExe=[IO.Path]::GetFullPath((Join-Path $root 'build/nsp-product/merula-scheduler.exe'))
+   if($ConfigurationPath.StartsWith($buildPrefix,[StringComparison]::OrdinalIgnoreCase) -and $canonical.Equals($defaultBuildExe,[StringComparison]::OrdinalIgnoreCase)){
+    Write-Warning "ControlExecutable '$canonical' is a local build-tree binary without Administrator-only ancestor ACLs; elevated Merula.exe requires installing or staging it in an Administrator-owned directory."
+    return $canonical
+   }
+   throw
+  }
+ }
+ return $canonical
 }
 $isElevated=Test-IsProcessElevated
-$native=Resolve-TrustedControlExecutablePath -Candidate $nativeCandidate -Elevated $isElevated
+$native=Resolve-TrustedControlExecutablePath -Candidate $nativeCandidate -Elevated $isElevated -ConfigurationPath $path
 if(-not $TelemetryPython){
  $old=[regex]::Match($body,'(?mi)^Python=([^\r\n]+)')
  if($old.Success -and -not [string]::IsNullOrWhiteSpace($old.Groups[1].Value)){
