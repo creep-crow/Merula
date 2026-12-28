@@ -77,10 +77,11 @@ ruff format tools modules
 ## Cross-Platform Unit Tests (Linux CI: `.github/workflows/lint.yml`)
 
 In parallel with the `lint` job, the `cross-platform-tests` job on
-`ubuntu-latest` runs all cross-platform Python and Node suites (plus the
-25 Python test modules in `modules/lsac-capture/tests/` with pinned
-`numpy==2.5.4`, skipping only the Windows `WinDLL` mutex ownership test on
-non-Windows):
+`ubuntu-latest` runs all cross-platform Python and Node suites (including
+`test-spatial-pattern.js` via `npm run test:offline`, with its optional replay
+fixture skipped when absent, plus the 25 Python test modules in
+`modules/lsac-capture/tests/` with pinned `numpy==2.5.4`, skipping only the
+Windows `WinDLL` mutex ownership test on non-Windows):
 
 ```bash
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
@@ -165,6 +166,11 @@ Standalone invocations of `./tools/Build-Product.ps1` (without `-SkipCroksorTest
 still run Croksor release-profile tests (`cargo test --release --features aoip-output`)
 during the build, and standalone `./tools/ci/Test-Candidate.ps1 -Suite Core`
 (without `-ReuseBuiltScheduler`) still builds `merula-scheduler.exe` fresh.
+To build `Merula.exe` and run all FSA native C tests locally (including
+`nsp-control-test.exe` and `audio-layout-test.exe` with no arguments), use
+`./modules/fsa-integration/Build-Integration.ps1` (pass `-FsaOnly` to skip
+rebuilding Zig scheduler, telemetry, and managed hook dependencies); do not use
+the deprecated legacy `modules/fsa-integration/native/build.ps1` script.
 
 Croksor feature and profile coverage split:
 

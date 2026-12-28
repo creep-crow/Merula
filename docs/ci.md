@@ -82,8 +82,10 @@ FreeSurround 480/240. In `.github/workflows/windows-build.yml`,
 `tools/Build-Product.ps1` is invoked with `-SkipCroksorTests` so it builds the
 release `nsp_croksor.dll` (`--release --features aoip-output`) and executes the
 offline Rust unit tests for `modules/native-receiver`, the FSA build-time tests
-including headless `popup-test.exe` (leaving hardware-dependent
-`profile-test.exe` unexecuted), and the synthetic Media Foundation binaries
+via `modules/fsa-integration/Build-Integration.ps1` including
+`nsp-control-test.exe`, `audio-layout-test.exe` (invoked with no arguments to
+run pure-logic assertions), and headless `popup-test.exe` (leaving
+hardware-dependent `profile-test.exe` unexecuted), and the synthetic Media Foundation binaries
 `NspMixerTest.exe`, `NspQueueTest.exe`, and `NspRecoveryTest.exe` (leaving
 hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` unexecuted).
 During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
@@ -108,8 +110,9 @@ the isolated `MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
 Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
 `modules/croksor`, `tools/edid-probe`, and `modules/visualization-contract`,
 synthetic profile extraction, all offline frontend JavaScript tests via
-`npm run test:offline` (including `test-contrast.js`, excluding
-`test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
+`npm run test:offline` (including `test-contrast.js` and
+`test-spatial-pattern.js`, which skips its optional replay fixture when absent;
+excluding `test-navigation-fixture.js`),
 and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
 In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also

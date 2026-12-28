@@ -44,7 +44,7 @@
     {
       "path": "AGENTS.md",
       "bytes": 21092,
-      "sha256": "dbd992bba51ea20d94de36700c5b1d4f591d95c70e3d08db563b2a9d9ba57ce7"
+      "sha256": "aa547479992dcbea2a8a1d49c447bd9ed2cf18495b3dc6a84e92e26744485719"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -415,7 +415,7 @@
     {
       "path": "docs/ci.md",
       "bytes": 13181,
-      "sha256": "a2484d8c28e030f3331248e236d859136117cd8f34cfc1a80d0a1cf06f6eede0"
+      "sha256": "7783efbdbe2545d409b690a2d8946cb9e6b998ed8a423a1f6d3a27dd12e8a466"
     },
     {
       "path": "docs/development.md",
@@ -1623,7 +1623,7 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "c31f6f9db54f078aff332f73b4ebb38764db745863148a628dbbbf06637ae20d",
+      "sha256": "28ae97a6643fd7076a77ef61b380299560c13e111e59f9c50193e53e9929824e",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ]
@@ -1710,7 +1710,7 @@
       "path": "modules/fsa-integration/native/build.ps1",
       "sourcePath": "modules/fsa-integration/native/build.ps1",
       "sourceSha256": "066d12218378d267c427a9b6fcdaad1cd218e201c48d6c85b6393ca026504f15",
-      "sha256": "1e301407e766c7eea3720eeefa99ff6179b391050a4bd68fb912b6140853a4e9"
+      "sha256": "cc65cf994b80b2b9d33eb66bf089a0af494b0c76a533dc1208851e37edf5f682"
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
@@ -5261,7 +5261,7 @@
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "3855547787e9ffcae6331a6e1766088d222ee467120014c88fc3b0f8f80bc5d1",
+      "sha256": "6fc7cb54047901a7c5ad6fe39ae2f702bcc6023e47dac3e9856b496e5fc3804f",
       "adaptations": [
         "Omit private-recording test commands"
       ]
