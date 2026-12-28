@@ -1632,7 +1632,7 @@
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourcePath": "modules/fsa-integration/Configure-Scheduler.ps1",
       "sourceSha256": "ecd39cd385f68e073b6d5929964b929aa5606e312ba68d18f92a135b557a65d1",
-      "sha256": "3feb1a5558c6e798822bd6e22aa0b00c51c2ccc623125fe5fd2b1aaffb85413f"
+      "sha256": "45ba2ea021e2e558acc04e35bf5e87a4bf41a334bc01f77717460b313300ad7b"
     },
     {
       "path": "modules/fsa-integration/LICENSE",
@@ -1734,13 +1734,13 @@
       "path": "modules/fsa-integration/native/films_tv.h",
       "sourcePath": "modules/fsa-integration/native/films_tv.h",
       "sourceSha256": "937cbcfe19a01ca675f22724dada170d94e5832b94b17fdc9e7d9a68f8134b6f",
-      "sha256": "7cacdaca65ab35c0ef3d28620f711b84541062a440b8305e0ee0625fd1e52d63"
+      "sha256": "54a357b53748283b46a9368b44a0ea5fe06f6a27522ca778e2aa184cff592de0"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "3bd657884b7958596e533275305bf974603527d49018004d19f9a9b446292f71"
+      "sha256": "0e01ffb3b92467358793687116c86e4299741684ef8844aa60b36a097deedad9"
     },
     {
       "path": "modules/fsa-integration/native/final_spatial_audio.manifest",
@@ -1830,11 +1830,11 @@
       "path": "modules/fsa-integration/native/nsp_control.h",
       "sourcePath": "modules/fsa-integration/native/nsp_control.h",
       "sourceSha256": "db054ad648583da8a9da7d7566e2de0b7e972b774da6dd730deb5d009a7ca19b",
-      "sha256": "5a735f746bdab9fe43afbab63a421137a338db356c416c701f00831a70ce8a8c"
+      "sha256": "8b7000917f44c3a5719b4a5b8ef432559298bdc2cc778adc0c799515d993a1e4"
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
-      "sha256": "ce55f79750be5543fd2c677b1a2ba46bafedb9b59e9605f59b6171143f857b2b"
+      "sha256": "51bf0dba4acbf76c521e1aacbc81e97cea613972eab5480a18f19a5dfa231555"
     },
     {
       "path": "modules/fsa-integration/native/nsp_exit_test.c",
@@ -1882,7 +1882,7 @@
       "path": "modules/fsa-integration/native/nsp_ui_test.c",
       "sourcePath": "modules/fsa-integration/native/nsp_ui_test.c",
       "sourceSha256": "234617ee9961ceab23af1a4b2d81c1488a2e1214d8507e528dd23ea6189da2aa",
-      "sha256": "cd15fd81ffee1e187951c8d3487a8f5e28b5098224159761a775794ae3f12385"
+      "sha256": "700842a7c5817965b5d648c7ba0a032995032a0300d135c1c08e57d7db7dc1fc"
     },
     {
       "path": "modules/fsa-integration/native/pcm_format_test.c",

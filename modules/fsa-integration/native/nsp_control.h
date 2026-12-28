@@ -460,17 +460,23 @@ static void nsp_queue_request(LONG request) {
    a missing executable must never silently launch a legacy host. */
 static int nsp_program(wchar_t *program) {
     wchar_t script[MAX_PATH],scheduler[32];
+    if(!program)return 0;
     GetPrivateProfileStringW(L"NSP",L"Scheduler",L"Zig",scheduler,32,ini);
     if(_wcsicmp(scheduler,L"Zig"))return 0;
     GetPrivateProfileStringW(L"NSP",L"ControlExecutable",L"",program,MAX_PATH,ini);
-    if(program[0])return !wcschr(program,L'"');
+    if(program[0])return nsp_is_safe_drive_path_w(program);
     wcscpy(script,ini);
     wchar_t *slash=wcsrchr(script,L'\\');if(!slash)slash=wcsrchr(script,L'/');
     if(!slash)return 0;*slash=0;
     wchar_t relative[2*MAX_PATH];
     swprintf(relative,2*MAX_PATH,L"%ls\\..\\nsp-product\\merula-scheduler.exe",script);
     DWORD length=GetFullPathNameW(relative,MAX_PATH,program,NULL);
-    return length>0 && length<MAX_PATH && !wcschr(program,L'"');
+    return length>0 && length<MAX_PATH && nsp_is_safe_drive_path_w(program);
+}
+static int nsp_verified_program(wchar_t *program) {
+    wchar_t candidate[MAX_PATH];
+    if(!program || !nsp_program(candidate))return 0;
+    return nsp_verify_trusted_file_w(candidate,program,MAX_PATH);
 }
 static int nsp_verify_no_reparse_ancestors(const wchar_t *path) {
     if(!path || !path[0])return 0;
@@ -544,7 +550,7 @@ static int nsp_emergency_dispatch(void) {
         CloseHandle(nsp_emergency_process);nsp_emergency_process=NULL;
     }
     wchar_t program[MAX_PATH],command[2048];
-    if(!nsp_program(program))return 0;
+    if(!nsp_verified_program(program))return 0;
     swprintf(command,2048,L"\"%ls\" emergency-stop",program);
     if(!nsp_append_runtime_home(command,2048))return 0;
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
@@ -558,7 +564,7 @@ static int nsp_configured(void) {
 /* Network service follows FSA lifetime; this does not select a format or Hook. */
 static void nsp_standby_dispatch(void) {
     wchar_t program[MAX_PATH],command[4096];
-    if(!nsp_program(program))return;
+    if(!nsp_verified_program(program))return;
     swprintf(command,4096,L"\"%ls\" standby-start --owner-pid %lu",program,GetCurrentProcessId());
     if(!nsp_append_runtime_home(command,4096))return;
     if(!nsp_append_playback(command,4096,ini))return;
@@ -764,7 +770,7 @@ static int nsp_control_process(const wchar_t *action) {
         CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
     }
     wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80];
-    if(!nsp_program(program))return 20;
+    if(!nsp_verified_program(program))return 20;
     if(!nsp_runtime_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
     char request_id_utf8[80];
     snprintf(request_id_utf8,sizeof(request_id_utf8),"%lu-%llu",(unsigned long)GetCurrentProcessId(),(unsigned long long)GetTickCount64());
