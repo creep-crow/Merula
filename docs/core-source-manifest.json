@@ -3313,7 +3313,7 @@
       "path": "modules/lsac-capture/lsac_capture/playback.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/playback.py",
       "sourceSha256": "2c31a5db00ebfbdc5cae0a864f7cfd0c51164df9cd7dad9218167beaab99bc9a",
-      "sha256": "a719c8ba5f4c114e89dbb2262bd8c88d526659d5dab247740f80a19c1d8a07fa"
+      "sha256": "6995282b23cea6462b8c4fc99f6517418cc08d04c7ca67abe703aa70656155b2"
     },
     {
       "path": "modules/lsac-capture/lsac_capture/playback_cli.py",
@@ -3481,7 +3481,7 @@
       "path": "modules/lsac-capture/lsac_capture/windows.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/windows.py",
       "sourceSha256": "789c8fa286890cb706429959cdd649f0c7b16ff64e3a9b4323babeef12fc5a84",
-      "sha256": "1dc1d014a9e7d2422848bbfbf9370ef8fc70ec2ddd812223c0c93d31abe2da3c"
+      "sha256": "de706059227e3a82aa71a8b8859f27bf8c71aa420fcfc8c09cee8e902a288c8b"
     },
     {
       "path": "modules/lsac-capture/prepare_survive_build.py",
@@ -3565,7 +3565,7 @@
       "path": "modules/lsac-capture/tests/test_playback.py",
       "sourcePath": "modules/lsac-capture/tests/test_playback.py",
       "sourceSha256": "f98995fa22ced9f94e63656965686bc8649ce25fdcf7f3fdadaa30418f2b9ecd",
-      "sha256": "dc25e13c6addecc9021a65b1793c27c834b93306f7d5ecbbba1bd051bd360c55"
+      "sha256": "2a9f09e0179d16a77749861b411a0dca30905ae9e2e415dbbd75d14b30b0282e"
     },
     {
       "path": "modules/lsac-capture/tests/test_pose.py",

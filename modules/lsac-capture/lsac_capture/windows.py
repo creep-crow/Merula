@@ -156,59 +156,126 @@ def pcm_format(a):
     )
 
 
+IAUDIO_CLIENT_IID = "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
+IAUDIO_CAPTURE_CLIENT_IID = "c8adbd64-e71e-48a0-a4de-185c395cd317"
+IAUDIO_RENDER_CLIENT_IID = "f294acfc-3146-4483-a7bf-addca7c260e2"
+
+
+def activate_audio_client(dev):
+    client = PTR()
+    invoke(
+        dev,
+        3,
+        (C.POINTER(GUID), DWORD, PTR, C.POINTER(PTR)),
+        (
+            C.byref(GUID(IAUDIO_CLIENT_IID)),
+            23,
+            None,
+            C.byref(client),
+        ),
+    )
+    return client
+
+
+def get_mix_format_bytes(com, client):
+    mix = PTR()
+    try:
+        invoke(client, 8, (C.POINTER(PTR),), (C.byref(mix),))
+        if not mix:
+            raise ValueError("GetMixFormat returned NULL")
+        header = C.string_at(mix, 18)
+        extra = struct.unpack_from("<H", header, 16)[0]
+        if extra > 256:
+            raise ValueError("Unreasonable endpoint format extension")
+        return C.string_at(mix, 18 + extra)
+    finally:
+        if mix:
+            com.ole.CoTaskMemFree(mix)
+
+
+def is_format_supported(com, client, mode, fmt):
+    closest = PTR()
+    try:
+        return method(client, 7, (C.c_int, PTR, C.POINTER(PTR)))(
+            client, mode, fmt, C.byref(closest)
+        )
+    finally:
+        if closest:
+            com.ole.CoTaskMemFree(closest)
+
+
+def initialize_audio_stream(client, mode, fmt, service_iid):
+    period = C.c_int64()
+    minimum = C.c_int64()
+    invoke(
+        client,
+        9,
+        (C.POINTER(C.c_int64), C.POINTER(C.c_int64)),
+        (C.byref(period), C.byref(minimum)),
+    )
+    if period.value <= 0:
+        raise ValueError("Invalid endpoint period")
+    duration = max(period.value * 4, 1000000)
+    duration = ((duration + period.value - 1) // period.value) * period.value
+    invoke(
+        client,
+        3,
+        (C.c_int, DWORD, C.c_int64, C.c_int64, PTR, PTR),
+        (mode, 0, duration, period.value if mode else 0, fmt, None),
+    )
+    capacity = DWORD()
+    latency = C.c_int64()
+    invoke(client, 4, (C.POINTER(DWORD),), (C.byref(capacity),))
+    invoke(client, 5, (C.POINTER(C.c_int64),), (C.byref(latency),))
+    if capacity.value <= 0:
+        raise ValueError("Empty audio buffer")
+    service = PTR()
+    invoke(
+        client,
+        14,
+        (C.POINTER(GUID), C.POINTER(PTR)),
+        (
+            C.byref(GUID(service_iid)),
+            C.byref(service),
+        ),
+    )
+    return service, period.value, duration, capacity.value, latency.value
+
+
 def probe_format(id):
     """Activate + IsFormatSupported only. Does not Initialize/Start a stream."""
     with COM() as com:
         dev = com.device(id)
         client = PTR()
         try:
-            invoke(
-                dev,
-                3,
-                (C.POINTER(GUID), DWORD, PTR, C.POINTER(PTR)),
-                (
-                    C.byref(GUID("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")),
-                    23,
-                    None,
-                    C.byref(client),
-                ),
-            )
-            mix = PTR()
-            invoke(client, 8, (C.POINTER(PTR),), (C.byref(mix),))
-            try:
-                raw = C.string_at(mix, 18)
-                mix_report = dict(
-                    zip(
-                        (
-                            "tag",
-                            "channels",
-                            "rate",
-                            "bytes_per_second",
-                            "align",
-                            "container_bits",
-                            "extra",
-                        ),
-                        struct.unpack_from("<HHIIHHH", raw),
-                    )
+            client = activate_audio_client(dev)
+            raw = get_mix_format_bytes(com, client)
+            mix_report = dict(
+                zip(
+                    (
+                        "tag",
+                        "channels",
+                        "rate",
+                        "bytes_per_second",
+                        "align",
+                        "container_bits",
+                        "extra",
+                    ),
+                    struct.unpack_from("<HHIIHHH", raw),
                 )
-                if mix_report["tag"] == 65534:
-                    raw = C.string_at(mix, 40)
-                    mix_report.update(
-                        valid_bits=struct.unpack_from("<H", raw, 18)[0],
-                        subformat=str(uuid.UUID(bytes_le=raw[24:40])),
-                    )
-            finally:
-                com.ole.CoTaskMemFree(mix)
+            )
+            if mix_report["tag"] == 65534 and len(raw) >= 40:
+                mix_report.update(
+                    valid_bits=struct.unpack_from("<H", raw, 18)[0],
+                    subformat=str(uuid.UUID(bytes_le=raw[24:40])),
+                )
             reports = []
             for mode in (0, 1):
                 for bits in (24, 32):
                     fmt = pcm_format(
                         dict(channels=4, rate=48000, container_bits=bits, valid_bits=24)
                     )
-                    close = PTR()
-                    hr = method(client, 7, (C.c_int, PTR, C.POINTER(PTR)))(
-                        client, mode, fmt, C.byref(close)
-                    )
+                    hr = is_format_supported(com, client, mode, fmt)
                     reports.append(
                         dict(
                             mode="shared" if mode == 0 else "exclusive",
@@ -220,8 +287,6 @@ def probe_format(id):
                             exact=hr == 0,
                         )
                     )
-                    if close:
-                        com.ole.CoTaskMemFree(close)
             return dict(
                 endpoint_id=id,
                 mix_format=mix_report,
@@ -252,70 +317,29 @@ def _capture(a, stop, submit, ready):
         reader = PTR()
         started = False
         try:
-            invoke(
-                dev,
-                3,
-                (C.POINTER(GUID), DWORD, PTR, C.POINTER(PTR)),
-                (
-                    C.byref(GUID("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")),
-                    23,
-                    None,
-                    C.byref(client),
-                ),
-            )
+            client = activate_audio_client(dev)
             fmt = pcm_format(a)
-            closest = PTR()
             mode = 1 if a.get("mode") == "exclusive" else 0
-            status = invoke(
-                client, 7, (C.c_int, PTR, C.POINTER(PTR)), (mode, fmt, C.byref(closest))
-            )
-            if closest:
-                com.ole.CoTaskMemFree(closest)
+            status = checked(is_format_supported(com, client, mode, fmt))
             if status != 0:
                 raise ValueError(
                     "Exact requested 4ch PCM format unsupported; nearest format refused"
                 )
-            period = C.c_int64()
-            minimum = C.c_int64()
-            invoke(
-                client,
-                9,
-                (C.POINTER(C.c_int64), C.POINTER(C.c_int64)),
-                (C.byref(period), C.byref(minimum)),
+            reader, period, duration, capacity, latency = initialize_audio_stream(
+                client, mode, fmt, IAUDIO_CAPTURE_CLIENT_IID
             )
-            duration = max(period.value * 4, 1000000)
-            duration = ((duration + period.value - 1) // period.value) * period.value
-            invoke(
-                client,
-                3,
-                (C.c_int, DWORD, C.c_int64, C.c_int64, PTR, PTR),
-                (mode, 0, duration, period.value if mode else 0, fmt, None),
-            )
-            capacity = DWORD()
-            latency = C.c_int64()
-            invoke(client, 4, (C.POINTER(DWORD),), (C.byref(capacity),))
-            invoke(client, 5, (C.POINTER(C.c_int64),), (C.byref(latency),))
             submit(
                 dict(
                     kind="audio_stream_configuration",
                     endpoint_id=a["endpoint_id"],
                     mode=a.get("mode"),
                     requested_duration_100ns=duration,
-                    device_period_100ns=period.value,
-                    buffer_capacity_frames=capacity.value,
-                    reported_stream_latency_100ns=latency.value,
+                    device_period_100ns=period,
+                    buffer_capacity_frames=capacity,
+                    reported_stream_latency_100ns=latency,
                     note="Capacity and API stream latency are not independently measured acoustic/input latency",
                 ),
                 None,
-            )
-            invoke(
-                client,
-                14,
-                (C.POINTER(GUID), C.POINTER(PTR)),
-                (
-                    C.byref(GUID("c8adbd64-e71e-48a0-a4de-185c395cd317")),
-                    C.byref(reader),
-                ),
             )
             invoke(client, 10)
             started = True

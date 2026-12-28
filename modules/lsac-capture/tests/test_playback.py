@@ -279,7 +279,8 @@ class PlaybackTests(unittest.TestCase):
         with (
             patch("lsac_capture.playback.COM"),
             patch("lsac_capture.playback._activate", return_value=(dev, client, {})),
-            patch("lsac_capture.playback.method", return_value=lambda *args: 0),
+            patch("lsac_capture.windows.method", return_value=lambda *args: 0),
+            patch("lsac_capture.windows.invoke", side_effect=invoke),
             patch("lsac_capture.playback.invoke", side_effect=invoke),
             patch("lsac_capture.playback.release"),
             patch("lsac_capture.playback.qpc", return_value=100),
@@ -306,6 +307,156 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed_not_acoustically_verified")
         self.assertIn((20, 10), calls)
         self.assertIn((20, 11), calls)
+
+    def test_get_mix_format_bytes_frees_pointer_on_success_and_exception(self):
+        from types import SimpleNamespace
+        from lsac_capture.windows import get_mix_format_bytes
+
+        raw = wave_format()
+        buf = C.create_string_buffer(raw)
+        freed = []
+        com = SimpleNamespace(
+            ole=SimpleNamespace(CoTaskMemFree=lambda p: freed.append(p.value))
+        )
+
+        def fake_invoke(obj, index, types=(), args=()):
+            self.assertEqual(index, 8)
+            args[0]._obj.value = C.addressof(buf)
+            return 0
+
+        with patch("lsac_capture.windows.invoke", side_effect=fake_invoke):
+            result = get_mix_format_bytes(com, C.c_void_p(20))
+        self.assertEqual(result, raw)
+        self.assertEqual(freed, [C.addressof(buf)])
+
+        bad_header = C.create_string_buffer(
+            struct.pack("<HHIIHHH", 0xFFFE, 2, 48000, 384000, 8, 32, 300)
+        )
+        freed.clear()
+
+        def fake_invoke_bad(obj, index, types=(), args=()):
+            args[0]._obj.value = C.addressof(bad_header)
+            return 0
+
+        with patch("lsac_capture.windows.invoke", side_effect=fake_invoke_bad):
+            with self.assertRaisesRegex(ValueError, "Unreasonable endpoint format"):
+                get_mix_format_bytes(com, C.c_void_p(20))
+        self.assertEqual(freed, [C.addressof(bad_header)])
+
+    def test_is_format_supported_frees_closest_on_return_and_exception(self):
+        from types import SimpleNamespace
+        from lsac_capture.windows import is_format_supported
+
+        freed = []
+        com = SimpleNamespace(
+            ole=SimpleNamespace(CoTaskMemFree=lambda p: freed.append(p.value))
+        )
+
+        def fake_method_ok(client, mode, fmt, closest_ptr):
+            closest_ptr._obj.value = 1234
+            return 1
+
+        with patch("lsac_capture.windows.method", return_value=fake_method_ok):
+            hr = is_format_supported(com, C.c_void_p(20), 0, C.c_void_p(99))
+        self.assertEqual(hr, 1)
+        self.assertEqual(freed, [1234])
+
+        freed.clear()
+
+        def fake_method_raises(client, mode, fmt, closest_ptr):
+            closest_ptr._obj.value = 5678
+            raise OSError("boom")
+
+        with patch("lsac_capture.windows.method", return_value=fake_method_raises):
+            with self.assertRaisesRegex(OSError, "boom"):
+                is_format_supported(com, C.c_void_p(20), 0, C.c_void_p(99))
+        self.assertEqual(freed, [5678])
+
+    def test_initialize_audio_stream_rejects_invalid_period_and_empty_buffer(self):
+        from lsac_capture.windows import (
+            IAUDIO_CAPTURE_CLIENT_IID,
+            initialize_audio_stream,
+        )
+
+        def invoke_bad_period(obj, index, types=(), args=()):
+            if index == 9:
+                args[0]._obj.value = 0
+                args[1]._obj.value = 0
+            return 0
+
+        with patch("lsac_capture.windows.invoke", side_effect=invoke_bad_period):
+            with self.assertRaisesRegex(ValueError, "Invalid endpoint period"):
+                initialize_audio_stream(
+                    C.c_void_p(20), 0, C.c_void_p(99), IAUDIO_CAPTURE_CLIENT_IID
+                )
+
+        def invoke_zero_capacity(obj, index, types=(), args=()):
+            if index == 9:
+                args[0]._obj.value = 100000
+                args[1]._obj.value = 100000
+            elif index == 4:
+                args[0]._obj.value = 0
+            elif index == 5:
+                args[0]._obj.value = 100000
+            return 0
+
+        with patch("lsac_capture.windows.invoke", side_effect=invoke_zero_capacity):
+            with self.assertRaisesRegex(ValueError, "Empty audio buffer"):
+                initialize_audio_stream(
+                    C.c_void_p(20), 0, C.c_void_p(99), IAUDIO_CAPTURE_CLIENT_IID
+                )
+
+    def test_capture_enforces_shared_stream_validation_and_format_cleanup(self):
+        from types import SimpleNamespace
+        from lsac_capture.windows import _capture
+
+        dev, client = C.c_void_p(10), C.c_void_p(20)
+        freed = []
+
+        class FakeCOM:
+            def __init__(self):
+                self.ole = SimpleNamespace(
+                    CoTaskMemFree=lambda p: freed.append(p.value)
+                )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def device(self, endpoint_id):
+                return dev
+
+        def invoke_bad_period(obj, index, types=(), args=()):
+            if obj.value == 10 and index == 3:
+                args[3]._obj.value = client.value
+            elif obj.value == 20 and index == 9:
+                args[0]._obj.value = 0
+                args[1]._obj.value = 0
+            return 0
+
+        def fake_is_supported(c, mode, fmt, closest_ptr):
+            closest_ptr._obj.value = 4321
+            return 0
+
+        cfg = dict(
+            endpoint_id="cap",
+            mode="shared",
+            channels=4,
+            rate=48000,
+            container_bits=32,
+            valid_bits=24,
+        )
+        with (
+            patch("lsac_capture.windows.COM", FakeCOM),
+            patch("lsac_capture.windows.invoke", side_effect=invoke_bad_period),
+            patch("lsac_capture.windows.method", return_value=fake_is_supported),
+            patch("lsac_capture.windows.release"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Invalid endpoint period"):
+                _capture(cfg, threading.Event(), lambda *a: True, threading.Event())
+        self.assertEqual(freed, [4321])
 
 
 if __name__ == "__main__":
