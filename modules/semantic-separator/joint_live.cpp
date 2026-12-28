@@ -42,7 +42,7 @@ struct Live {
   if(ready)available++;else{
    auto&input=pipeline.raw[source%R];
    lastFallbackAgeUs=input.stamp.load(std::memory_order_acquire)==tag(sourceEpoch,source)
-       ? (nowNs()-input.submittedNs.load())/1000 : -1;
+       ? (nowNs()-input.submittedNs.load(std::memory_order_relaxed))/1000 : -1;
    std::fill_n(out,12*B,0.f);fallback++;
   }
   return ready;
