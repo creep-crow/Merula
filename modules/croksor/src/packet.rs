@@ -966,11 +966,13 @@ impl Stats {
 mod backend;
 #[path = "render/binaural.rs"]
 mod binaural;
+#[path = "observability/post_dsp.rs"]
+mod post_dsp;
 use backend::{Backend, OutputLayout, RoarMode, StageLaneState};
 
 struct Pipeline {
     layout: OutputLayout,
-    progress: Arc<AtomicU64>,
+    progress: Arc<post_dsp::Progress>,
     recording: Arc<Mutex<String>>,
     lira: bool,
     notebook_post: bool,
@@ -1146,8 +1148,9 @@ impl Pipeline {
         };
         let recording_report = Arc::new(Mutex::new(recording.json()));
         let recording_result = recording_report.clone();
-        let progress = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(post_dsp::Progress::new());
         let worker_progress = progress.clone();
+        let writer_progress = progress.clone();
         let (tx, rx) = mpsc::sync_channel::<Packet>(capacity);
         let (free_tx, free_rx) = mpsc::sync_channel(capacity + 1);
         for _ in 0..capacity + 1 {
@@ -1230,6 +1233,8 @@ impl Pipeline {
             let first = out_rx.recv();
             let legacy_sink = writer_sink.lock().unwrap().claim();
             let mut pool_sink = writer_pool_sink.lock().unwrap().take();
+            let mut levels =
+                writer_progress.meter(pool_sink.as_ref().is_some_and(|sink| sink.native.is_some()));
             for packet in first.into_iter().chain(out_rx) {
                 let begin = Instant::now();
                 if let Some(trace) = writer_trace.get() {
@@ -1295,6 +1300,7 @@ impl Pipeline {
                 // DSP then mutates the exclusive pool block before publication.
                 if let Some(sink) = pool_sink.as_mut() {
                     let frames = sink.process(&mut block, false)?;
+                    levels.observe(&block.data[..frames * channels], channels);
                     if let Some(trace) = writer_trace.get() {
                         trace.mark(TraceEvent::DspEnd, packet.sequence, frames as u64, 0);
                     }
@@ -1318,9 +1324,11 @@ impl Pipeline {
                         let _ = out_free_tx.send(block);
                         break;
                     }
+                    levels.observe(&block.data[..frames * channels], channels);
                     sink.publish(block, first, frames, true)?;
                     first += frames as u64;
                 }
+                levels.flush();
                 sink.finish()?;
             }
             // Final disk flush is outside the realtime handoff lifetime.
@@ -1487,7 +1495,9 @@ impl Pipeline {
                         );
                     }
                     let render_ns = if capture_ns != 0 { qpc_ns() } else { 0 };
-                    worker_progress.fetch_add(out.data.len() as u64 * 4, Ordering::Release);
+                    worker_progress
+                        .render_bytes
+                        .fetch_add(out.data.len() as u64 * 4, Ordering::Release);
                     if capture_ns != 0 {
                         stats
                             .capture_render
@@ -3248,6 +3258,7 @@ pub unsafe extern "C" fn nsp_pipeline_progress(p: *mut c_void) -> u64 {
     }
     unsafe { &*(p as *const Pipeline) }
         .progress
+        .render_bytes
         .load(Ordering::Acquire)
 }
 
@@ -3938,6 +3949,8 @@ mod source_lease_tests {
             let late = bind();
             pipeline.finish();
             assert_eq!((configured, submitted, next), (0, 0, 0));
+            // Legacy output and external pool callbacks do not own native DSP.
+            assert!(pipeline.progress.read().is_none());
             assert!(claimed && duplicate != 0 && late != 0);
             assert_eq!(first, Ok((0, 480, 12)));
             assert_eq!(second, Ok((480, 480, 12)));
@@ -3971,6 +3984,7 @@ mod source_lease_tests {
             0
         );
         pipeline.finish();
+        assert!(pipeline.progress.read().is_none());
         assert!(matches!(
             *pipeline.sink.lock().unwrap(),
             OutputBinding::Claimed

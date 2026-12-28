@@ -1,10 +1,11 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-29. See MODIFICATIONS.md.
 // Native middle-layer adapter: canonical interleaved PCM -> renderer bed packets.
 #define NOMINMAX
 #include "pcm_ring.h"
 #include "../audio-backends/src/sinc_resampler.h"
 #include <array>
 #include <atomic>
+#include <bit>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -22,14 +23,51 @@ struct PcmIngress {
  static constexpr float kFoldHalfPower=0.7071067811865475f;
  static constexpr float kFoldQuarterPower=0.5f;
  static_assert(PCM_BED_MAX_CHANNELS<=PCM_MAX_CHANNELS);
+ struct StereoGain {
+  static constexpr uint32_t rampFrames = 720; // 15 ms on the 48 kHz output clock.
+  static_assert(std::atomic<float>::is_always_lock_free);
+  std::atomic<float> requested{1.0f}; // The only state shared with the control thread.
+  float start = 1.0f, current = 1.0f, target = 1.0f;
+  uint32_t elapsed = rampFrames;
+
+  static bool valid(float value) {
+   return std::isfinite(value) && value >= 0.001f && value <= 1.0f;
+  }
+  void prepare(bool sourceChanged, bool enabled) {
+   const float value = enabled ? requested.load(std::memory_order_relaxed) : 1.0f;
+   if (sourceChanged) {
+    start = current = target = value;
+    elapsed = rampFrames;
+   } else if (value != target) {
+    start = current;
+    target = value;
+    elapsed = 0;
+   }
+  }
+  void apply(float* frame) {
+   if (elapsed < rampFrames) {
+    ++elapsed;
+    current = std::lerp(start, target, static_cast<float>(elapsed) / rampFrames);
+   }
+   if (current != 1.0f) {
+    frame[0] *= current;
+    frame[1] *= current;
+   }
+  }
+ } stereoGain;
  struct RoutePlan {
   struct Target { uint8_t outChannel=0; float gain=0.0f; };
   struct InputRoute { uint8_t count=0; Target targets[4]{}; };
   uint32_t outChannels=0;
   uint32_t outTypes[PCM_MAX_CHANNELS]{};
   InputRoute inputs[PCM_MAX_CHANNELS]{};
-  bool folded=false;
+  bool folded=false, applyStereoGain=false;
  };
+ enum class StereoMode : uint32_t { unknown, direct, padded, other };
+ static_assert(std::atomic<StereoMode>::is_always_lock_free);
+ std::atomic<StereoMode> stereoMode{StereoMode::unknown};
+ bool allowPaddedStereo=false; // Opt-in at open only.
+ bool surroundDetected=false; // Consumer-owned, latched until the stream or generation changes.
  HANDLE mapping=nullptr,event=nullptr,stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);PcmRing*ring=nullptr;
  void*pipeline=nullptr;Submit submit=nullptr;SubmitLeased submitLeased=nullptr;std::thread worker;
  std::atomic<uint64_t>received{0},submitted{0},frames{0},gaps{0},unsupported{0},sanitizedSamples{0},downmixedBlocks{0},backpressureDrops{0};std::atomic<int>error{0};
@@ -134,6 +172,44 @@ struct PcmIngress {
   }
   return true;
  }
+ const char* stereo_mode_name() const {
+  switch (stereoMode.load(std::memory_order_relaxed)) {
+   case StereoMode::direct: return "direct";
+   case StereoMode::padded: return "padded";
+   case StereoMode::other: return "other";
+   default: return "unknown";
+  }
+ }
+ static bool has_surround_signal(const PcmDescriptor& d, const float* pcm) {
+  // Inspect raw bits before sanitization, SRC or folding. Even a subnormal
+  // value, NaN or infinity disqualifies this stream. Both signs of zero pass.
+  for (uint32_t f = 0; f < d.frames; ++f) {
+   for (uint32_t c = 2; c < d.channels; ++c) {
+    if (std::bit_cast<uint32_t>(pcm[f * d.channels + c]) & 0x7fffffffu) return true;
+   }
+  }
+  return false;
+ }
+ void prepare_stereo_gain(const PcmDescriptor& d, const float* pcm, RoutePlan& plan, bool sourceChanged) {
+  StereoMode mode = StereoMode::other;
+  if (d.channels == 2 && d.channelMask == 0x3u) {
+   mode = StereoMode::direct;
+  } else if (allowPaddedStereo && !plan.folded) {
+   // These Windows layouts put FL/FR first. 7.1 wide (0xff) only qualifies
+   // on the preserved route, where FLC/FRC are not folded into the fronts.
+   const bool eligible = (d.channels == 6 && (d.channelMask == 0x3fu || d.channelMask == 0x60fu))
+                      || (d.channels == 8 && (d.channelMask == 0x63fu || d.channelMask == 0xffu));
+   if (eligible && !surroundDetected) {
+    surroundDetected = has_surround_signal(d, pcm);
+    if (!surroundDetected) mode = StereoMode::padded;
+   }
+  }
+  if (stereoMode.load(std::memory_order_relaxed) != mode) stereoMode.store(mode, std::memory_order_relaxed);
+  // A real surround packet immediately ends padded detection. Only the front
+  // pair returns to unity over 15 ms. All other channels pass through intact.
+  stereoGain.prepare(sourceChanged, mode != StereoMode::other);
+  plan.applyStereoGain = stereoGain.current != 1.0f || stereoGain.target != 1.0f;
+ }
  void fold_frame(const float* inFrame,float* outFrame,const RoutePlan& plan){
   if(!plan.folded){
    for(uint32_t c=0;c<channels;c++){
@@ -154,7 +230,8 @@ struct PcmIngress {
   }
  }
  void reset_resampler(){resampleHead=0;resampleTail=0;resampleOutFrames=0;}
- bool push_output_frame(const float*frameSamples,const RoutePlan& plan){
+ bool push_output_frame(float*frameSamples,const RoutePlan& plan){
+  if(plan.applyStereoGain)stereoGain.apply(frameSamples);
   for(uint32_t channel=0;channel<outChannels;channel++){
    auto* out=packet.data()+outChannels*32+(channel*480+fill)*sizeof(float);
    memcpy(out,&frameSamples[channel],sizeof(float));
@@ -179,7 +256,10 @@ struct PcmIngress {
   RoutePlan plan{};
   if(d.size!=sizeof(d)||!rate_supported(d.sampleRate)||!d.frames||d.frames>PCM_MAX_FRAMES||!build_route(d.channelMask,d.channels,plan,preserveBed)){unsupported++;return true;}
   const bool firstPacket=(lease==0);
-  const bool sourceChanged=firstPacket||stream!=d.streamId||generation!=d.generation||channels!=d.channels||mask!=d.channelMask||sampleRate!=d.sampleRate;
+  const bool newStream=firstPacket||stream!=d.streamId||generation!=d.generation;
+  const bool sourceChanged=newStream||channels!=d.channels||mask!=d.channelMask||sampleRate!=d.sampleRate;
+  if(newStream)surroundDetected=false;
+  prepare_stereo_gain(d,pcm,plan,sourceChanged);
   if(sourceChanged)lease++;
   const bool discontinuity=!firstPacket&&(sourceChanged||expected!=d.firstSourceFrame);
   if(firstPacket||discontinuity){fill=0;reset_resampler();if(discontinuity){gaps++;discontinuityPending=true;if(!submitLeased)nextSequence++;}stream=d.streamId;generation=d.generation;channels=d.channels;outChannels=plan.outChannels;mask=d.channelMask;sampleRate=d.sampleRate;}
@@ -231,11 +311,13 @@ struct PcmIngress {
  }
  ~PcmIngress(){if(stop)SetEvent(stop);if(worker.joinable())worker.join();if(ring)UnmapViewOfFile(ring);if(mapping)CloseHandle(mapping);if(event)CloseHandle(event);if(stop)CloseHandle(stop);}
 };
-static void*open_ingress(const wchar_t*name,const wchar_t*event,void*pipeline,Submit submit,SubmitLeased leased,bool preserve=false) noexcept try {
- if(!name||!event||!pipeline||(!submit&&!leased))return nullptr;
+static void*open_ingress(const wchar_t*name,const wchar_t*event,void*pipeline,Submit submit,SubmitLeased leased,bool preserve=false,float stereoGain=1.0f,bool allowPaddedStereo=false) noexcept try {
+ if(!name||!event||!pipeline||((submit==nullptr)==(leased==nullptr))||!PcmIngress::StereoGain::valid(stereoGain))return nullptr;
  auto owner=std::make_unique<PcmIngress>();
  auto*p=owner.get();p->pipeline=pipeline;p->submit=submit;p->submitLeased=leased;
  p->preserveBed=preserve;
+ p->allowPaddedStereo=allowPaddedStereo;
+ p->stereoGain.requested.store(stereoGain,std::memory_order_relaxed);
  p->mapping=OpenFileMappingW(FILE_MAP_READ|FILE_MAP_WRITE,FALSE,name);p->event=OpenEventW(SYNCHRONIZE,FALSE,event);
  if(!p->mapping||!p->event||!p->stop)return nullptr;
  p->ring=(PcmRing*)MapViewOfFile(p->mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(PcmRing));
@@ -257,5 +339,31 @@ extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open_binaural(const wchar_
 extern "C" __declspec(dllexport) void*nsp_pcm_ingress_open_binaural_leased(const wchar_t*name,const wchar_t*event,void*pipeline,SubmitLeased submit){
  return open_ingress(name,event,pipeline,nullptr,submit,true);
 }
-extern "C" __declspec(dllexport) void nsp_pcm_ingress_stats(void*ctx,char*out,uint32_t n){if(!ctx||!out)return;auto*p=(PcmIngress*)ctx;snprintf(out,n,"{\"receivedPackets\":%llu,\"submittedBlocks\":%llu,\"submittedFrames\":%llu,\"discontinuities\":%llu,\"unsupported\":%llu,\"sanitizedSamples\":%llu,\"downmixedBlocks\":%llu,\"backpressureDrops\":%llu,\"error\":%d,\"browserPid\":%u,\"tabId\":%u,\"windowId\":%u,\"bindingGeneration\":%u,\"sourceKeyHi\":\"%016llx\",\"sourceKeyLo\":\"%016llx\",\"presentationClockSynchronized\":false,\"outputPolicy\":\"host-configured render input\"}",p->received.load(),p->submitted.load(),p->frames.load(),p->gaps.load(),p->unsupported.load(),p->sanitizedSamples.load(),p->downmixedBlocks.load(),p->backpressureDrops.load(),p->error.load(),p->browserPid.load(),p->tabId.load(),p->windowId.load(),p->bindingGeneration.load(),p->sourceKeyHi.load(),p->sourceKeyLo.load());}
+// An already populated ring can submit as soon as the worker starts. Install
+// the initial level during open, before any samples can reach the renderer.
+extern "C" __declspec(dllexport) void* nsp_pcm_ingress_open_v2(
+ const wchar_t* name, const wchar_t* event, void* pipeline, Submit submit, SubmitLeased leased,
+ uint32_t preserveBed, float stereoGain, uint32_t allowPaddedStereo) {
+ if (preserveBed > 1 || allowPaddedStereo > 1) return nullptr;
+ return open_ingress(name, event, pipeline, submit, leased, preserveBed != 0, stereoGain, allowPaddedStereo != 0);
+}
+extern "C" __declspec(dllexport) int32_t nsp_pcm_ingress_set_stereo_gain(void* ctx, float gain) {
+ if (!ctx || !PcmIngress::StereoGain::valid(gain)) return -1;
+ static_cast<PcmIngress*>(ctx)->stereoGain.requested.store(gain, std::memory_order_relaxed);
+ return 0;
+}
+extern "C" __declspec(dllexport) void nsp_pcm_ingress_stats(void* ctx, char* out, uint32_t n) {
+ if (!ctx || !out) return;
+ const auto* p = static_cast<PcmIngress*>(ctx);
+ snprintf(out, n,
+  "{\"receivedPackets\":%llu,\"submittedBlocks\":%llu,\"submittedFrames\":%llu,\"discontinuities\":%llu,"
+  "\"unsupported\":%llu,\"sanitizedSamples\":%llu,\"downmixedBlocks\":%llu,\"backpressureDrops\":%llu,"
+  "\"error\":%d,\"browserPid\":%u,\"tabId\":%u,\"windowId\":%u,\"bindingGeneration\":%u,"
+  "\"sourceKeyHi\":\"%016llx\",\"sourceKeyLo\":\"%016llx\",\"stereoMode\":\"%s\","
+  "\"presentationClockSynchronized\":false,\"outputPolicy\":\"host-configured render input\"}",
+  p->received.load(), p->submitted.load(), p->frames.load(), p->gaps.load(),
+  p->unsupported.load(), p->sanitizedSamples.load(), p->downmixedBlocks.load(), p->backpressureDrops.load(),
+  p->error.load(), p->browserPid.load(), p->tabId.load(), p->windowId.load(), p->bindingGeneration.load(),
+  p->sourceKeyHi.load(), p->sourceKeyLo.load(), p->stereo_mode_name());
+}
 extern "C" __declspec(dllexport) void nsp_pcm_ingress_close(void*ctx){delete (PcmIngress*)ctx;}

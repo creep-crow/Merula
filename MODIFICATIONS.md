@@ -4,6 +4,8 @@ Modified by the Merula project through 2026-12-29. The base is [BestGreed/Native
 
 ## Changes since the upstream base
 
+- 2026-12-29. Added live stereo PCM input trim, optional padded stereo detection, and per-pipeline post-DSP sample peak telemetry. The visualization distinguishes internal floating-point headroom from output overload.
+
 - 2026-12-21 to 2026-12-27. Output processing, channel calibration, true-peak limiting, per-channel EQ, FIR convolution, presets, live updates and speaker testing. Capture, rendering, transport, resampling, device recovery, telemetry, accessibility and automated test changes.
 - The modified Inferno integration includes packet parsing and transmit flow recovery changes. The FreeSurround decoder includes spectral bin and channel-energy corrections. The media decoder includes changes to E-AC-3 metadata, coupling, dithering and spectral extension, and changes to the bridge for object timing and dynamic range. See the [decoder record](modules/media-foundation/decoder/vendor/ORIGINS.json).
 - 2026-12-27. Independent desktop, local web, configuration, IPC, media transform and browser extension identities. Original FSA icon assets were removed. Updated package contents and notices. Existing NSP ABI and protocol identifiers remain for compatibility.
