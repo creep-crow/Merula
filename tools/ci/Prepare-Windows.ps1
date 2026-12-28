@@ -397,77 +397,57 @@ function Checkout-Pinned([string]$Url,[string]$Path,[string]$Revision,[int]$Stal
         Restore-FreshManagedCheckout $Url $normalizedPath $Path $Revision $StaleLockSeconds
     }
 }
-function Reset-RoarProduct([string]$SourceRepo,[string]$ProductPath,[string]$Revision,[string]$PatchPath) {
-    Assert-WorkPath $ProductPath 'ROAR product reset'
-    $normalizedProduct=Get-NormalizedPath $ProductPath
-    $expectedPatchHash=if(Test-Path -LiteralPath $PatchPath -PathType Leaf){(Get-FileHash -Algorithm SHA256 -LiteralPath $PatchPath).Hash.ToLowerInvariant()}else{$null}
-    $stateFile=Join-Path $normalizedProduct '.git/merula-roar-state.json'
-    $getDiffHash={
-        param([string]$RepoDir)
-        $tempDiff=Join-Path ([IO.Path]::GetTempPath()) ('merula-roar-diff-'+[Guid]::NewGuid().ToString('N')+'.tmp')
+function Reset-RoarProduct($Spec) {
+    Assert-WorkPath $Spec.Product 'ROAR product reset'
+    $managed=Get-RoarSourceSpec $root
+    if(($Spec.Product -ne $managed.Product) -or ($Spec.Source -ne $managed.Source)) {
+        throw 'Refusing to reset an unmanaged ROAR checkout'
+    }
+    Assert-RoarDirectory $Spec.Product
+    $abandoned=Assert-NoActiveGitLocks $Spec.Product $Spec.Product
+    if((-not $abandoned) -and (Test-Path -LiteralPath (Join-Path $Spec.Product '.git') -PathType Container)) {
+        # Derive the expected tree from the pin and all seven patches in a
+        # private index. A cache hit leaves every Cargo input timestamp intact
+        # and requires no trust in a digest supplied by the restored cache.
         try {
-            $diffProbe=Invoke-GitProbe @('-C',$RepoDir,'diff','--binary',"--output=$tempDiff",'HEAD')
-            if(($diffProbe.ExitCode -eq 0) -and (Test-Path -LiteralPath $tempDiff -PathType Leaf)) {
-                return (Get-FileHash -Algorithm SHA256 -LiteralPath $tempDiff).Hash.ToLowerInvariant()
+            if(Sync-RoarProductTree $Spec $Spec.Product -CheckOnly) {
+                Write-Output "Using cached ROAR product checkout: $($Spec.Product) ($($Spec.Revision))"
+                return
             }
-            return $null
-        } finally {
-            if(Test-Path -LiteralPath $tempDiff) {
-                Remove-Item -LiteralPath $tempDiff -Force -ErrorAction SilentlyContinue
-            }
+        } catch {
+            Write-Output "ROAR cache validation failed ($($_.Exception.Message)). Checking a fresh copy."
         }
     }
-    if(Test-Path -LiteralPath $normalizedProduct) {
-        $gitMarker=Join-Path $normalizedProduct '.git'
-        if((Test-Path -LiteralPath $normalizedProduct -PathType Container) -and (Test-Path -LiteralPath $gitMarker -PathType Container)) {
-            $hasAbandonedLock=Assert-NoActiveGitLocks $normalizedProduct $ProductPath
-            if($hasAbandonedLock) {
-                Write-Output "ROAR product checkout has demonstrably abandoned Git lock(s); rebuilding: $ProductPath"
-            } elseif(($null -ne $expectedPatchHash) -and (Test-Path -LiteralPath $stateFile -PathType Leaf)) {
-                $recordedState=$null
-                try {
-                    $recordedState=(Get-Content -LiteralPath $stateFile -Raw -Encoding Ascii) | ConvertFrom-Json
-                } catch {
-                    $recordedState=$null
-                }
-                if(($null -ne $recordedState) -and ($recordedState.revision -eq $Revision) -and ($recordedState.patchSha256 -eq $expectedPatchHash) -and (-not [string]::IsNullOrWhiteSpace([string]$recordedState.diffSha256))) {
-                    $insideProbe=Invoke-GitProbe @('-C',$normalizedProduct,'rev-parse','--is-inside-work-tree')
-                    $headProbe=if(($insideProbe.ExitCode -eq 0) -and ($insideProbe.Output -eq 'true')){Invoke-GitProbe @('-C',$normalizedProduct,'rev-parse','--verify','HEAD^{commit}')}else{@{ExitCode=1;Output=''}}
-                    $untrackedProbe=if(($headProbe.ExitCode -eq 0) -and ($headProbe.Output -eq $Revision)){Invoke-GitProbe @('-C',$normalizedProduct,'ls-files','--others')}else{@{ExitCode=1;Output='dirty'}}
-                    $stagedProbe=if(($untrackedProbe.ExitCode -eq 0) -and [string]::IsNullOrWhiteSpace($untrackedProbe.Output)){Invoke-GitProbe @('-C',$normalizedProduct,'diff','--cached','--name-only')}else{@{ExitCode=1;Output='dirty'}}
-                    if(($stagedProbe.ExitCode -eq 0) -and [string]::IsNullOrWhiteSpace($stagedProbe.Output)) {
-                        $actualDiffHash=& $getDiffHash $normalizedProduct
-                        if(($null -ne $actualDiffHash) -and ($actualDiffHash -eq [string]$recordedState.diffSha256)) {
-                            Write-Output "Using cached ROAR product checkout: $ProductPath ($Revision)"
-                            return
-                        }
-                    }
-                }
-            }
+    # Validate the entire patch stack before replacing an existing checkout.
+    # A failed patch must not destroy the last usable copy.
+    $stage=New-RoarStagingCheckout $Spec
+    $previous=$stage+'.previous'
+    try {
+        if(Test-Path -LiteralPath $Spec.Product) {
+            Assert-RoarDirectory $Spec.Product
+            $null=Assert-NoActiveGitLocks $Spec.Product $Spec.Product
+            [IO.Directory]::Move($Spec.Product,$previous)
         }
-        Remove-Item -LiteralPath $normalizedProduct -Recurse -Force
-    }
-    & git clone --shared --no-checkout $SourceRepo $normalizedProduct
-    if ($LASTEXITCODE) { throw 'ROAR product checkout failed' }
-    & git -C $normalizedProduct checkout --detach $Revision
-    if ($LASTEXITCODE) { throw 'ROAR pin checkout failed' }
-    & git -C $normalizedProduct apply --ignore-space-change $PatchPath
-    if ($LASTEXITCODE) { throw 'ROAR product patch failed' }
-    if(($null -ne $expectedPatchHash) -and (Test-Path -LiteralPath (Join-Path $normalizedProduct '.git') -PathType Container)) {
-        $appliedDiffHash=& $getDiffHash $normalizedProduct
-        if($null -eq $appliedDiffHash) { throw 'ROAR product diff verification failed' }
-        $stateJson=(@{
-            revision=$Revision
-            patchSha256=$expectedPatchHash
-            diffSha256=$appliedDiffHash
-        } | ConvertTo-Json -Compress)
-        Set-Content -LiteralPath $stateFile -Value $stateJson -NoNewline -Encoding Ascii
+        try {
+            [IO.Directory]::Move($stage,$Spec.Product)
+        } catch {
+            if((Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $Spec.Product)) {
+                [IO.Directory]::Move($previous,$Spec.Product)
+            }
+            throw
+        }
+        if(Test-Path -LiteralPath $previous) { Remove-Item -LiteralPath $previous -Recurse -Force }
+    } finally {
+        if(Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
 }
 if($Stage -in @('All','Sources')) {
+. "$PSScriptRoot/../../modules/croksor/RoarSource.ps1"
+$roarSpec=Get-RoarSourceSpec $root
+Assert-RoarDirectory $roarSpec.Source
 Checkout-Pinned 'https://github.com/TsudaKageyu/minhook.git' 'work/minhook' 'c3fcafdc10146beb5919319d0683e44e3c30d537'
-Checkout-Pinned 'https://github.com/AOMediaCodec/roar.git' 'work/roar' 'b3051102efaab6a7c44399c9bc9f986a0f822a22'
-Reset-RoarProduct 'work/roar' 'work/roar-product-1.1' 'b3051102efaab6a7c44399c9bc9f986a0f822a22' "$root/modules/croksor/patches/roar-1.1-validated.patch"
+Checkout-Pinned 'https://github.com/AOMediaCodec/roar.git' $roarSpec.Source $roarSpec.Revision
+Reset-RoarProduct $roarSpec
 $cargo=Get-NormalizedPath (Join-Path $cargoHome 'bin/cargo.exe')
 foreach ($manifest in @('modules/native-receiver/Cargo.toml','modules/croksor/Cargo.toml','modules/lsac-adapter/Cargo.toml','modules/binaural-renderer/Cargo.toml','modules/media-foundation/decoder/Cargo.toml')) {
     $registry=if($manifest -eq 'modules/croksor/Cargo.toml'){@('--config',"$root/tools/aoip/cargo-official-index.toml")}else{@()}

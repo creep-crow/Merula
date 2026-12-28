@@ -815,7 +815,8 @@ impl Timing {
 }
 struct Stats {
     input_packets: u64,
-    ingress_discarded: u64,
+    // Return the session's queues to the controller with the final counters.
+    retired_ingress: Option<Box<crate::unified_input::Ingress>>,
     spatial_boundary_timing: Option<[Timing; 4]>,
     processed: u64,
     tail_packets: u64,
@@ -935,7 +936,7 @@ impl Stats {
     fn new() -> Self {
         Self {
             input_packets: 0,
-            ingress_discarded: 0,
+            retired_ingress: None,
             spatial_boundary_timing: None,
             processed: 0,
             tail_packets: 0,
@@ -1671,7 +1672,7 @@ impl Pipeline {
                     .discarded
                     .store(ingress.discarded, Ordering::Relaxed);
             }
-            stats.ingress_discarded = ingress.map_or(0, |i| i.discarded);
+            stats.retired_ingress = ingress;
             stats.mapping = Self::finish_mapping(engine);
             stats
         });
@@ -1736,12 +1737,15 @@ impl Pipeline {
                 s
             }
         };
+        // The workers have joined. Reclaim both schedulers, their packet
+        // scratch and the optional upmixer here, outside the render worker.
+        let ingress_discarded = stats.retired_ingress.map_or(0, |i| i.discarded);
         let writer = stats.writer.unwrap_or_else(WriterStats::new);
         let enqueued = self.enqueued.load(Ordering::Acquire);
         let dropped = self.dropped.load(Ordering::Acquire);
         let backpressure_drops = self.backpressure_drops.load(Ordering::Acquire);
         let passed = enqueued > 0
-            && enqueued == stats.input_packets + stats.ingress_discarded
+            && enqueued == stats.input_packets + ingress_discarded
             && stats.processed + stats.tail_packets == writer.written
             && dropped == 0
             && stats.error.is_none();
@@ -1813,7 +1817,7 @@ impl Pipeline {
         if self.unified {
             self.report.push_str(&format!(
                 ",\"unifiedInput\":true,\"inputPacketsConsumed\":{},\"ingressDiscarded\":{}",
-                stats.input_packets, stats.ingress_discarded
+                stats.input_packets, ingress_discarded
             ));
         }
         #[cfg(feature = "aoip-output")]
@@ -2294,7 +2298,10 @@ struct PreparedOutputReload {
     live_dsp: Arc<crate::output_processing::LiveControl>,
     dsp_config: crate::output_processing::Config,
     conv: Option<PreparedConvReload>,
-    binaural: Option<(Arc<binaural::BinauralLiveControl>, [u64; 16])>,
+    binaural: Option<(
+        Arc<binaural::BinauralLiveControl>,
+        binaural::BinauralSettings,
+    )>,
 }
 
 /// Control caller only: reads and validates WAV impulse responses once into an immutable
@@ -2382,10 +2389,7 @@ unsafe fn prepare_output_reload(
         let Some(live) = p.live_binaural.as_ref() else {
             return ERR_INVALID_BINAURAL_CONFIG;
         };
-        let Some(settings) =
-            (unsafe { binaural::NativeBinauralConfig::checked_ref(request.binaural) })
-                .and_then(|native| live.prepare_settings(native))
-        else {
+        let Some(settings) = (unsafe { live.prepare_settings(request.binaural) }) else {
             return ERR_INVALID_BINAURAL_CONFIG;
         };
         (request.dsp, Some((Arc::clone(live), settings)))
@@ -2955,7 +2959,7 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(
     let tap_truncated_blocks = stats.object_tap_truncated_blocks.load(Ordering::Relaxed);
     let wake = pipeline.render_wake.as_ref().unwrap().stats();
     let wake_report = format!(
-        "{{\"timerMode\":\"{}\",\"highResolutionCreateError\":{},\"standardCreateError\":{},\"timedWaits\":{},\"eventWakes\":{},\"timerWakes\":{},\"fallbackWaits\":{},\"fallbackTimeouts\":{},\"timerArmFailures\":{},\"waitFailures\":{},\"notifyFailures\":{},\"lastTimerArmError\":{},\"lastWaitError\":{},\"lastWaitResult\":{},\"lastNotifyError\":{},\"deadlineWakes\":{},\"deadlineOverrunNsTotal\":{},\"deadlineOverrunNsMax\":{}}}",
+        "{{\"timerMode\":\"{}\",\"highResolutionCreateError\":{},\"standardCreateError\":{},\"timedWaits\":{},\"eventWakes\":{},\"timerWakes\":{},\"fallbackWaits\":{},\"fallbackTimeouts\":{},\"timerArmAttempts\":{},\"timerArmFailures\":{},\"waitFailures\":{},\"notifyFailures\":{},\"lastTimerArmError\":{},\"lastWaitError\":{},\"lastWaitResult\":{},\"lastNotifyError\":{},\"deadlineWakes\":{},\"deadlineOverrunNsTotal\":{},\"deadlineOverrunNsMax\":{}}}",
         wake.timer_mode,
         wake.high_resolution_create_error,
         wake.standard_create_error,
@@ -2964,6 +2968,7 @@ pub unsafe extern "C" fn nsp_pipeline_unified_stats(
         wake.timer_wakes,
         wake.fallback_waits,
         wake.fallback_timeouts,
+        wake.timer_arm_attempts,
         wake.timer_arm_failures,
         wake.wait_failures,
         wake.notify_failures,
@@ -3040,6 +3045,12 @@ unsafe fn submit_packet(
         {
             return -1;
         }
+        let data = unsafe { slice::from_raw_parts(data, len) };
+        if p.live_binaural.is_some()
+            && !scene_ingest::valid_binaural_packet(data, count as usize, p.n, p.unified)
+        {
+            return -1;
+        }
         if p.expansion.as_ref().is_some_and(|e| !e.admits(lane)) {
             return 0;
         }
@@ -3052,7 +3063,7 @@ unsafe fn submit_packet(
             }
             Err(mpsc::TryRecvError::Disconnected) => return -1,
         };
-        owned.extend_from_slice(unsafe { slice::from_raw_parts(data, len) });
+        owned.extend_from_slice(data);
         let packet = Packet {
             lane,
             seq,
@@ -3978,6 +3989,61 @@ mod source_lease_tests {
                 .report
                 .contains(r#"device completion"},"telemetry":"#)
         );
+    }
+
+    #[test]
+    fn t9_unified_worker_returns_ingress_storage_to_the_joining_thread() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        engine.enable_unified();
+        let mut pipeline = Pipeline::with_ingress(
+            480,
+            4,
+            false,
+            1.0,
+            "unused",
+            Backend::Roar(RoarMode::Olr(engine)),
+            false,
+            false,
+            true,
+            Some(crate::joint::Joint::mock_for_test()),
+        )
+        .unwrap();
+        // Inspect the handoff at the join boundary, before finish serializes
+        // the report and drops these resources. No input or device is needed.
+        pipeline.tx.take();
+        pipeline.render_wake.as_ref().unwrap().notify();
+        let result = pipeline.worker.take().unwrap().join().unwrap();
+        let retired = result.retired_ingress.unwrap();
+        assert_eq!(retired.discarded, 0);
+        drop(retired);
+    }
+
+    #[test]
+    fn unified_stats_exposes_timer_arming_on_an_idle_standalone_pipeline() {
+        let mut engine = Engine::new(480, 48000, false, false, false, 1.0).unwrap();
+        engine.enable_unified();
+        let mut pipeline = Pipeline::with_ingress(
+            480,
+            4,
+            false,
+            1.0,
+            "unused",
+            Backend::Roar(RoarMode::Olr(engine)),
+            false,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let ptr = std::ptr::from_mut(&mut pipeline).cast::<c_void>();
+        // Match the scheduler's unifiedStats buffer contract.
+        let mut bytes = vec![0; 4096];
+        let n = unsafe { nsp_pipeline_unified_stats(ptr, bytes.as_mut_ptr(), bytes.len()) };
+        pipeline.finish();
+        assert!(n > 0);
+        let report = std::str::from_utf8(&bytes[..n]).unwrap();
+        assert!(report.contains(r#""renderWake":{"timerMode":"#));
+        assert!(report.contains(r#""timerArmAttempts":0,"timerArmFailures":0,"#));
     }
 
     #[test]

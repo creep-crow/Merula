@@ -1,6 +1,6 @@
 # Merula modifications
 
-Modified by the Merula project through 2026-12-27. The base is [BestGreed/NativeSpatialPipe at 5979c2d](https://github.com/BestGreed/NativeSpatialPipe/tree/5979c2d644144183946107754ad9e5271696560d). Independent maintenance and distribution by creep-crow and contributors. See [NOTICE](NOTICE), [component terms](LICENSING.md) and [third-party credits](THIRD_PARTY_NOTICES.md). All original copyrights remain with their respective holders.
+Modified by the Merula project through 2026-12-28. The base is [BestGreed/NativeSpatialPipe at 5979c2d](https://github.com/BestGreed/NativeSpatialPipe/tree/5979c2d644144183946107754ad9e5271696560d). Independent maintenance and distribution by creep-crow and contributors. See [NOTICE](NOTICE), [component terms](LICENSING.md) and [third-party credits](THIRD_PARTY_NOTICES.md). All original copyrights remain with their respective holders.
 
 ## Changes since the upstream base
 
@@ -11,6 +11,10 @@ Modified by the Merula project through 2026-12-27. The base is [BestGreed/Native
   - Paired Windows 11 `audiodg.exe`/`Audiosrv.dll` AppX player identity table (`ef34866`) in `modules/pcm-capture/{first_party_player_identity.h,pcm_capture.cpp}` with offline regression suite `first_party_player_identity_test.cpp`, preserving Merula's unity 0 dB capture gain (upstream `38a027d` fixed attenuation intentionally omitted).
   - Lossless configuration document parsing (`config_document.zig` with decoded duplicate-key rejection, depth cap, and `.number_string` preservation), atomic file/write-lock coordination (`config_file.zig`, `.web.lock` `WriteLock`, `publishIfMissing`, `RevisionConflict`), schema-guided dormant-backend and disabled-module projection (`desktop_playback.zig`, `media_foundation.zig`, `aoip_resident.zig`), `.raw` WebHost exposure, and browser `repairError` safe mode (`efc3439`, `1fc2d36`, `5d167ea`, `902f9d3`), composed with Merula's `parseConfined()` / `module_guard` install-root confinement, v4 live DSP/binaural reload, and direct IPC cache.
   - AoIP resident dual-lock handoff (`startup.lock`, `resident.lock`, and exact PID/creation-time `reuseOrRetire` wait; `64bf268`) and standby forensic diagnostics (`preS24Peak`/`clippedSamples`, 16-word pre-abort `first_error` snapshot, per-flow slow-recovery isolation/telemetry, and `nsp_aoip_standby_{levels,slow_flows,first_error}_v1`; `3ff0250`), composed with Merula's AVX2+FMA 96-tap Kaiser-sinc PI-ASRC, round-aware eviction fallback, `status_v2`, and `configFingerprint` auto-restart.
+- 2026-12-27. Binaural object and bed rendering, ASIO and WASAPI rate negotiation, output clocks and tail draining, profile handling, calibration, status and regression tests. The [SADIE attribution](modules/binaural-renderer/data/NOTICE-SADIE.md) describes the measurement and transformations.
+- 2026-12-27. Ported Merula's ROAR host changes to [AOMediaCodec/roar 1.2.1](https://github.com/AOMediaCodec/roar/tree/9db9db327af0e578e0098fa4176cdb98f34b90bb). The [seven OLR patches](modules/croksor/patches/README.md) cover speaker layouts and sparse input, metadata gap recovery, single-position updates, silence handling, gain reuse, element lookup and mono mixing. Updated dependency preparation, build verification, tests and corresponding-source packaging. ROAR's [license](licenses/ROAR-LICENSE) and [patent terms](licenses/ROAR-PATENTS) are retained.
+
+- 2026-12-28. Extended the binaural engine with decoded ACN/SN3D inputs, measured-head transfer functions, time-aligned direct and HOA transitions, and protection for extremely quiet signals. Added tests for device clocks, output tails, decoded elements, motion and configuration recovery.
 
 This distribution carries dated modification notices in source comments or format-native metadata. Strict single-value and configuration formats have adjacent notice files. The [source manifest](docs/core-source-manifest.json) lists the distributed files and checksums. The archive's RELEASE-MANIFEST.json supplies the actual release commit. Historical upstream revisions describe source provenance.
 
@@ -28,6 +32,7 @@ The list covers files still present in this Merula revision. New files and remov
 - `THIRD_PARTY_NOTICES.md`
 - `contracts/visualization/v0/schema.json`
 - `docs/README.md`
+- `docs/architecture.md`
 - `docs/assets/architecture-dark.svg`
 - `docs/assets/architecture.svg`
 - `docs/build.md`
@@ -35,17 +40,21 @@ The list covers files still present in this Merula revision. New files and remov
 - `docs/core-source-manifest.json`
 - `docs/development.md`
 - `docs/release.md`
+- `docs/runtime-details.md`
 - `docs/scheduler.md`
 - `docs/telemetry-visualization.md`
 - `docs/user-guide.md`
 - `docs/user-guide.zh-CN.md`
+- `docs/wasapi-diagnostics.md`
 - `modules/audio-backends/Build-Wasapi.ps1`
 - `modules/audio-backends/Build.ps1`
 - `modules/audio-backends/CMakeLists.txt`
 - `modules/audio-backends/LICENSING.md`
+- `modules/audio-backends/README.md`
 - `modules/audio-backends/source-manifest.json`
 - `modules/audio-backends/src/asio_backend.cpp`
 - `modules/audio-backends/src/asio_backend.h`
+- `modules/audio-backends/src/asio_device_config.h`
 - `modules/audio-backends/src/asio_format.cpp`
 - `modules/audio-backends/src/asio_format.h`
 - `modules/audio-backends/src/asio_output_c.cpp`
@@ -96,6 +105,7 @@ The list covers files still present in this Merula revision. New files and remov
 - `modules/croksor/Test-SpatialRenderer.py`
 - `modules/croksor/Test-ZeroGain.py`
 - `modules/croksor/examples/dsp_fixture.rs`
+- `modules/croksor/patches/README.md`
 - `modules/croksor/src/dsp/joint.rs`
 - `modules/croksor/src/dsp/limiter_control.rs`
 - `modules/croksor/src/dsp/output_processing.rs`
@@ -411,6 +421,7 @@ The list covers files still present in this Merula revision. New files and remov
 - `tools/asio-output/Analyze-NetworkReturn.py`
 - `tools/asio-output/Test-ControlWorker.py`
 - `tools/asio-output/Test-DeviceModule.py`
+- `tools/asio-output/Test-HostAbi.zig`
 - `tools/asio-output/Test-Playback.py`
 - `tools/asio-output/Test-RealDevice.py`
 - `tools/capture-profile/ci_fast_table.py`

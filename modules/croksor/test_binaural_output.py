@@ -1,11 +1,15 @@
 """Exercise the installed ABI shapes against the release DLL with an in-memory sink."""
 
+from contextlib import contextmanager
 import ctypes as c
 import math
 import os
+from pathlib import Path
+import random
 import struct
 import sys
 import threading
+import time
 import unittest
 
 from test_pcm_ingress_unified import CROKSOR_DLL, NativeBinauralConfig
@@ -17,6 +21,27 @@ PUBLISH = c.CFUNCTYPE(
 )
 CEILING = 10 ** (-1 / 20)
 FRAMES = 480
+
+
+class HeadphoneV2(NativeBinauralConfig):
+    _fields_ = [("decoder", U32), ("near_field_dvf", U32)]
+
+
+class HeadphoneMetrics(c.Structure):
+    _fields_ = [
+        ("direct", U32),
+        ("overflow", U32),
+        ("beds", U32),
+        ("fading", U32),
+        ("age_us", c.c_uint64),
+        ("ild_db", F32),
+        ("ic", F32),
+        ("mode", U32),
+    ]
+
+
+class ReloadV4(c.Structure):
+    _fields_ = [("size", U32), ("version", U32), ("dsp", PTR), ("binaural", PTR)]
 
 
 class OutputV3(c.Structure):
@@ -45,6 +70,44 @@ class OutputV3(c.Structure):
     ]
 
 
+def headphone_config(version=1, mode=0):
+    layout = {1: NativeBinauralConfig, 2: HeadphoneV2}[version]
+    settings = layout(
+        size=c.sizeof(layout),
+        version=version,
+        mode=mode,
+        max_direct=16,
+        order=3,
+        radius_mm=87.5,
+        rt60=0.28,
+        dimensions=(4.2, 5, 2.8),
+        front_db=3,
+        angle=30,
+        feed=-4.5,
+        cutoff=700,
+        delay_us=220,
+    )
+    if version == 2:
+        settings.decoder = 1
+        settings.near_field_dvf = 1
+    return settings
+
+
+def output_config(release_ms=50, lookahead=480):
+    return OutputV3(
+        size=c.sizeof(OutputV3),
+        version=3,
+        channels=2,
+        sample_rate=48000,
+        limiter=1,
+        lookahead_frames=lookahead,
+        master=1,
+        ceiling=CEILING,
+        release_ms=release_ms,
+        trim=(F64 * 32)(*([1.0] * 32)),
+    )
+
+
 def burst_packet(block: int, start: int) -> bytes:
     # Identical L/R bypass the side filter. The old delay tap will see
     # this 12 kHz burst after it has disappeared from the shorter queue.
@@ -56,6 +119,25 @@ def burst_packet(block: int, start: int) -> bytes:
         struct.pack("<4I4f", ch + 1, FRAMES, 2 << ch, 5, 0, 0, 0, 1) for ch in range(2)
     )
     return header + 2 * struct.pack("<480f", *samples)
+
+
+def moving_packets(count):
+    """Deterministic, independent probes. Rotate the loudest slots every 120 ms."""
+    rng = random.Random(33058)
+    for block in range(48):
+        headers, planes = [], []
+        for slot in range(count):
+            az = math.tau * slot / count + block * 0.072
+            el = math.radians(55 * math.sin(0.42 * slot + block * 0.045))
+            radius = 0.65 + 0.5 * (math.cos(slot * 0.8) + 1)
+            x = math.sin(az) * math.cos(el) * radius
+            y = math.sin(el) * radius
+            z = -math.cos(az) * math.cos(el) * radius
+            level = 0.013 if (slot + 8 * (block // 12)) % count < 16 else 0.0005
+            headers.append(struct.pack("<4I4f", slot + 1, FRAMES, 1, 5, x, y, z, 1))
+            samples = (level * rng.uniform(-1, 1) for _ in range(FRAMES))
+            planes.append(struct.pack(f"<{FRAMES}f", *samples))
+        yield b"".join(headers + planes)
 
 
 def annex_peak(pcm: list[float]) -> float:
@@ -105,57 +187,78 @@ class HeadphoneOutputTests(unittest.TestCase):
     def setUpClass(cls):
         with os.add_dll_directory(str(CROKSOR_DLL.parent)):
             cls.dll = c.CDLL(str(CROKSOR_DLL))
-        config = c.POINTER(NativeBinauralConfig)
         dsp = c.POINTER(OutputV3)
         for name, args, result in [
+            ("binaural_capabilities", [], U32),
             (
                 "create_binaural_live",
-                [U32, c.c_char_p, U32, config, U32, U32, PTR],
+                [U32, c.c_char_p, U32, PTR, U32, U32, PTR],
                 PTR,
             ),
+            ("update_binaural_config", [PTR, PTR], c.c_int),
+            ("binaural_metrics", [PTR, c.POINTER(HeadphoneMetrics)], c.c_int),
             ("set_native_pool_output", [PTR, dsp, PUBLISH, PTR], c.c_int),
             ("submit", [PTR, c.c_uint64, U32, c.c_char_p, c.c_size_t], c.c_int),
+            (
+                "submit_timed",
+                [PTR, c.c_uint64, U32, c.c_char_p, c.c_size_t, c.c_uint64],
+                c.c_int,
+            ),
+            ("input", [PTR, U32], PTR),
+            (
+                "submit_input_leased",
+                [PTR, c.c_uint64, U32, c.c_char_p, c.c_size_t, c.c_uint64, c.c_uint64],
+                c.c_int,
+            ),
             ("update_output_dsp", [PTR, dsp], c.c_int),
+            ("prepare_output_reload", [PTR, PTR, PTR, c.POINTER(PTR)], c.c_int),
+            ("commit_output_reload", [PTR], c.c_int),
+            ("discard_output_reload", [PTR], None),
             ("destroy", [PTR], None),
         ]:
             fn = getattr(cls.dll, "nsp_pipeline_" + name)
             fn.argtypes, fn.restype = args, result
 
-    def capture(self, new_delay, release_ms, start):
-        config = NativeBinauralConfig(
-            size=c.sizeof(NativeBinauralConfig),
-            version=1,
-            mode=0,
-            max_direct=16,
-            order=3,
-            radius_mm=87.5,
-            rt60=0.28,
-            dimensions=(4.2, 5, 2.8),
-            front_db=3,
-            angle=30,
-            feed=-4.5,
-            cutoff=700,
-            delay_us=220,
-        )
-        dsp = OutputV3(
-            size=c.sizeof(OutputV3),
-            version=3,
-            channels=2,
-            sample_rate=48000,
-            limiter=1,
-            lookahead_frames=480,
-            master=1,
-            ceiling=CEILING,
-            release_ms=release_ms,
-            trim=(F64 * 32)(*([1.0] * 32)),
-        )
-        self.assertEqual((config.size, dsp.size), (88, 17488))
+    def test_release_embeds_one_copy_of_the_measured_head(self):
+        root = Path(__file__).resolve().parents[1]
+        h7 = (root / "binaural-renderer/data/sadie-h7.sofa").read_bytes()
+        self.assertEqual(CROKSOR_DLL.read_bytes().count(h7), 1)
+
+    def test_runtime_dll_is_not_hardlinked_to_cargo_cache(self):
+        self.assertEqual(CROKSOR_DLL.stat().st_nlink, 1)
+
+    @contextmanager
+    def session(self, config, dsp, *, lane=None, compact=False):
+        self.assertEqual(config.size, {1: 88, 2: 96}[config.version])
+        self.assertEqual(dsp.size, 17488)
         handle = self.dll.nsp_pipeline_create_binaural_live(
-            8, b"", 0, c.byref(config), 0, 0, None
+            8, b"", 0, c.byref(config), lane is not None, compact, None
         )
         self.assertTrue(handle)
         ready = threading.Event()
         lengths, output = [], []
+        seq = 0
+
+        def submit(packet, count, *, reject=False, timed=False, lease=1):
+            nonlocal seq
+            ready.clear()
+            args = (seq, count, packet, len(packet))
+            if lane is not None:
+                stamp = 0 if lane >= 8 else first_ns + seq * 10_000_000
+                rc = self.dll.nsp_pipeline_submit_input_leased(
+                    target, *args, stamp, lease
+                )
+            elif timed:
+                rc = self.dll.nsp_pipeline_submit_timed(
+                    handle, *args, first_ns + seq * 10_000_000
+                )
+            else:
+                rc = self.dll.nsp_pipeline_submit(handle, *args)
+            self.assertEqual(rc, -1 if reject else 0)
+            if reject:
+                return
+            self.assertTrue(ready.wait(5), f"No callback for block {seq}")
+            seq += 1
 
         @PUBLISH
         def collect(context, first, data, frames, channels, tail, token, release):
@@ -169,31 +272,266 @@ class HeadphoneOutputTests(unittest.TestCase):
             return 0
 
         try:
+            if lane is not None:
+                target = self.dll.nsp_pipeline_input(handle, lane)
+                self.assertTrue(target)
+            # Windows perf_counter_ns and the bridge both use QPC. Keep
+            # contiguous capture periods even if the test runner is delayed.
+            first_ns = time.perf_counter_ns() - 1_000_000_000
             self.assertEqual(
                 self.dll.nsp_pipeline_set_native_pool_output(
                     handle, c.byref(dsp), collect, None
                 ),
                 0,
             )
+            yield handle, submit, output
+        finally:
+            self.dll.nsp_pipeline_destroy(handle)
+        self.assertTrue(all(0 < n <= FRAMES and c == 2 for n, c in lengths))
+        self.assertEqual(sum(n for n, _ in lengths) * 2, len(output))
+        self.assertTrue(all(map(math.isfinite, output)))
+
+    def test_rejected_packets_leave_binaural_history_and_leases_untouched(self):
+        def row(kind, *, x=-0.4, flags=5, last=0.25, frames=FRAMES):
+            return (
+                struct.pack("<4I4f", 1, frames, kind, flags, x, 0, -1, 0),
+                bytes(4 * (FRAMES - 1)) + struct.pack("<f", last),
+            )
+
+        def pack(*rows):
+            return b"".join(header for header, _ in rows) + b"".join(
+                pcm for _, pcm in rows
+            )
+
+        def run(lane, compact, corrupt):
+            cfg = headphone_config(2, mode=1)
+            kind = 2 if lane == 8 else 1
+            with self.session(
+                cfg, output_config(lookahead=48), lane=lane, compact=compact
+            ) as (_, submit, pcm):
+                # Treat the unknown record as opaque. Its PCM still occupies
+                # one plane before the active object or front-left speaker.
+                unknown = row(1 << 31, x=math.nan, frames=0, last=math.nan)
+                submit(pack(unknown, row(kind)), 2)
+                if corrupt:
+                    invalid = [
+                        (row(kind, last=math.nan),),
+                        (row(kind, last=1.1e10),),
+                        (row(kind, frames=FRAMES - 1),),
+                        (row(2), row(2)),
+                        (row(2, last=8e9), row(262_144, last=8e9)),
+                        (row(kind), row(8, last=math.inf)),
+                    ]
+                    if kind == 1:
+                        invalid.append((row(1, x=-1_000_001),))
+                    if lane is None:
+                        invalid.append((row(1, flags=1),))
+                    for i, rows in enumerate(invalid):
+                        # A failed packet must not advance the clock, consume
+                        # a newer lease or erase the old object's coordinates.
+                        submit(
+                            pack(*rows),
+                            len(rows),
+                            reject=True,
+                            timed=i % 2 == 1,
+                            lease=(1 << 63) | 2,
+                        )
+                # Reuse the previous position and compare with an explicit
+                # refresh. A finite unused coordinate is not an update.
+                repeat = row(kind, x=1e20, flags=0) if corrupt else row(kind, flags=4)
+                submit(pack(unknown, repeat), 2)
+                submit(pack(row(2), row(262_144)), 2)
+            self.assertGreater(max(map(abs, pcm[2 * FRAMES : 4 * FRAMES])), 1e-4)
+            return pcm
+
+        for lane, compact in (
+            (None, False),
+            (0, False),
+            (0, True),
+            (8, False),
+            (8, True),
+        ):
+            with self.subTest(lane=lane, compact=compact):
+                self.assertEqual(run(lane, compact, True), run(lane, compact, False))
+
+    def capture(self, new_delay, release_ms, start):
+        dsp = output_config(release_ms)
+        with self.session(headphone_config(), dsp) as (handle, submit, output):
             for seq in range(4):
                 if seq == 1 + int(start != 0):
                     dsp.lookahead_frames = new_delay
                     self.assertEqual(
                         self.dll.nsp_pipeline_update_output_dsp(handle, c.byref(dsp)), 0
                     )
-                packet = burst_packet(seq, start)
-                ready.clear()
-                self.assertEqual(
-                    self.dll.nsp_pipeline_submit(handle, seq, 2, packet, len(packet)), 0
-                )
-                self.assertTrue(ready.wait(5), f"No callback for block {seq}")
-        finally:
-            self.dll.nsp_pipeline_destroy(handle)
-        self.assertEqual(sum(n for n, _ in lengths), 4 * FRAMES + new_delay)
-        self.assertTrue(all(0 < n <= FRAMES and c == 2 for n, c in lengths))
-        self.assertTrue(all(map(math.isfinite, output)))
+                submit(burst_packet(seq, start), 2)
+        self.assertEqual(len(output) // 2, 4 * FRAMES + new_delay)
         self.assertEqual(output[::2], output[1::2])
         return output[::2]
+
+    def test_v1_and_v2_use_the_same_measured_head(self):
+        self.assertEqual(self.dll.nsp_pipeline_binaural_capabilities() & 7, 7)
+        self.assertEqual(
+            (HeadphoneV2.decoder.offset, HeadphoneV2.near_field_dvf.offset), (88, 92)
+        )
+        self.assertEqual(c.sizeof(HeadphoneMetrics), 40)
+        # A frontal impulse preserves the measured subject's interaural differences.
+        header = struct.pack("<4I4f", 1, FRAMES, 1, 5, 0, 0, -1, 1)
+        packet = header + struct.pack("<f", 0.25) + bytes(4 * (FRAMES - 1))
+        outputs = []
+        for version in (1, 2):
+            config = headphone_config(version, mode=1)
+            with self.session(config, output_config(lookahead=48)) as (
+                handle,
+                submit,
+                pcm,
+            ):
+                metrics = HeadphoneMetrics(direct=999)
+                self.assertEqual(
+                    self.dll.nsp_pipeline_binaural_metrics(handle, c.byref(metrics)), -1
+                )
+                self.assertEqual(metrics.direct, 999)
+                submit(packet, 1)
+                self.assertEqual(
+                    self.dll.nsp_pipeline_binaural_metrics(handle, c.byref(metrics)), 0
+                )
+                self.assertEqual(
+                    (metrics.mode, metrics.direct, metrics.age_us), (1, 1, 0)
+                )
+            self.assertGreater(
+                max(abs(left - right) for left, right in zip(pcm[::2], pcm[1::2])), 1e-5
+            )
+            outputs.append(pcm)
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_v2_decoder_and_order_affect_the_bus_but_leave_direct_objects_alone(self):
+        count = 24
+        packets = list(moving_packets(count))
+        changes = {12: (0, 1), 24: (8, 1), 36: (16, 1), 40: (16, 0), 44: (16, 1)}
+        direct, bus = [], []
+        modes = ((1, 3), (1, 4), (0, 3), (0, 4))
+        for decoder, order in modes:
+            config = headphone_config(2, mode=1)
+            config.max_direct, config.decoder, config.order = count, decoder, order
+            with self.session(config, output_config(lookahead=48)) as (
+                handle,
+                submit,
+                pcm,
+            ):
+                metrics = HeadphoneMetrics()
+                for block, packet in enumerate(packets):
+                    if block in changes:
+                        config.max_direct, config.mode = changes[block]
+                        self.assertEqual(
+                            self.dll.nsp_pipeline_update_binaural_config(
+                                handle, c.byref(config)
+                            ),
+                            0,
+                        )
+                    submit(packet, count)
+                    self.assertEqual(
+                        self.dll.nsp_pipeline_binaural_metrics(
+                            handle, c.byref(metrics)
+                        ),
+                        0,
+                    )
+                    self.assertEqual(metrics.mode, config.mode)
+                    if block in (10, 21, 32, 39, 47):
+                        k = config.max_direct
+                        self.assertEqual(
+                            (metrics.direct, metrics.overflow), (k, count - k)
+                        )
+                    # The ABI flag describes mode fades, not individual migrations.
+                    if block in (40, 42, 44, 47):
+                        self.assertEqual(metrics.fading, int(block in (40, 44)))
+                self.assertEqual(len(pcm), len(packets) * 2 * FRAMES)
+            # Exclude startup, the 60 ms migration and the shutdown drain.
+            direct.append(pcm[4 * 2 * FRAMES : 11 * 2 * FRAMES])
+            bus.append(pcm[20 * 2 * FRAMES : 23 * 2 * FRAMES])
+
+        # Use G2's numerical residual to distinguish a connected selector from
+        # roundoff. Perceptual quality is measured in the renderer tests.
+        for clips, identical in ((direct, True), (bus, False)):
+            for i, reference in enumerate(clips):
+                energy = sum(x * x for x in reference)
+                self.assertGreater(energy, 0)
+                for j, other in enumerate(clips[:i]):
+                    diff = sum(
+                        (x - y) ** 2 for x, y in zip(reference, other, strict=True)
+                    )
+                    self.assertEqual(
+                        diff < energy * 10 ** (-110 / 10),
+                        identical,
+                        f"direct={identical}, decoder/order {modes[i]} vs {modes[j]}",
+                    )
+
+    def test_v2_coordinated_reload_preserves_mode_and_gain_on_rejection(self):
+        self.assertEqual(self.dll.nsp_pipeline_binaural_capabilities() & 6, 6)
+        self.assertEqual(c.sizeof(ReloadV4), 24)
+        # LFE bypasses both decoders. Its steady level isolates the DSP master.
+        packet = (
+            struct.pack("<4I4f", 1, FRAMES, 16, 5, 0, 0, 0, 1)
+            + struct.pack("<f", 0.125) * FRAMES
+        )
+        initial = headphone_config(2)
+        initial.decoder = 0  # MagLS-PC, distinct from the implicit v1 decoder.
+        with self.session(initial, output_config(lookahead=48)) as (
+            handle,
+            submit,
+            pcm,
+        ):
+            next_dsp = output_config(lookahead=48)
+            next_dsp.master = 0.5
+            next_head = headphone_config(2, mode=1)
+            next_head.near_field_dvf = 0
+            next_head.order = 4
+            next_head.radius_mm = 95
+
+            def prepare(expected):
+                request = ReloadV4(24, 4, c.addressof(next_dsp), c.addressof(next_head))
+                prepared = PTR(1)
+                rc = self.dll.nsp_pipeline_prepare_output_reload(
+                    handle, c.byref(request), None, c.byref(prepared)
+                )
+                self.assertEqual(rc, expected)
+                self.assertEqual(bool(prepared), expected == 0)
+                return prepared
+
+            def check(mode, level):
+                for _ in range(8):
+                    submit(packet, 1)
+                metrics = HeadphoneMetrics()
+                self.assertEqual(
+                    self.dll.nsp_pipeline_binaural_metrics(handle, c.byref(metrics)), 0
+                )
+                self.assertEqual(metrics.mode, mode)
+                self.assertGreaterEqual(len(pcm), 2 * FRAMES)
+                for sample in pcm[-2:]:
+                    self.assertAlmostEqual(sample, level, delta=1e-5)
+
+            check(0, 0.125)
+            for changed_decoder in (headphone_config(1), next_head):
+                self.assertEqual(
+                    self.dll.nsp_pipeline_update_binaural_config(
+                        handle, c.byref(changed_decoder)
+                    ),
+                    -1,
+                )
+            prepare(-109)
+            check(0, 0.125)
+            next_head.decoder = initial.decoder
+            # Device-rate options must never change the 48 kHz source DSP.
+            for rate in (44100, 96000):
+                next_dsp.sample_rate = rate
+                prepare(-22)
+                check(0, 0.125)
+            next_dsp.sample_rate = 48000
+            self.dll.nsp_pipeline_discard_output_reload(prepare(0))
+            check(0, 0.125)
+            prepared = prepare(0)
+            # Prepared settings are owned by the bridge after prepare returns.
+            next_dsp.master, next_head.mode = 1, 0
+            self.assertEqual(self.dll.nsp_pipeline_commit_output_reload(prepared), 0)
+            check(1, 0.0625)
 
     def test_burst_on_both_sides_of_a_live_lookahead_change(self):
         for release_ms in (0, 1, 50):

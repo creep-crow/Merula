@@ -1,0 +1,507 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -29,3 +29,6 @@
+ [dev-dependencies]
+ googletest = "0.14.4"
+ rstest = "0.17.0"
++
++[features]
++nsp-olr-batch-experiment = []
+diff --git a/src/common/layout.rs b/src/common/layout.rs
+--- a/src/common/layout.rs
++++ b/src/common/layout.rs
+@@ -257,6 +257,10 @@
+     Layout312,
+     /// 9.1.6 surround sound layout.
+     Layout916,
++    /// NSP output-only extension.
++    Layout716,
++    /// NSP output-only extension.
++    Layout914,
+     /// 22.2 surround sound layout (10.2.9.3 / A293).
+     LayoutA293,
+     /// 7.1.5.4 surround sound layout.
+@@ -299,6 +303,14 @@
+             return input_layout.speakers();
+         }
+         match self {
++            Self::Layout716 => Some(&[
++                SP_MP030, SP_MM030, SP_MP000, SP_LFE1, SP_MP090, SP_MM090, SP_MP135, SP_MM135,
++                SP_UP045, SP_UM045, SP_UP135, SP_UM135, SP_UP090, SP_UM090,
++            ]),
++            Self::Layout914 => Some(&[
++                SP_MP060, SP_MM060, SP_MP000, SP_LFE1, SP_MP135, SP_MM135, SP_MP030, SP_MM030,
++                SP_MP090, SP_MM090, SP_UP045, SP_UM045, SP_UP135, SP_UM135,
++            ]),
+             Self::SoundSystemE451 => Some(&[
+                 SP_MP030, SP_MM030, SP_MP000, SP_LFE, SP_MP110, SP_MM110, SP_UP030, SP_UM030,
+                 SP_UP110, SP_UM110, SP_BP000,
+@@ -561,7 +573,9 @@
+             OutputLayout::LayoutA293 => Ok(Self::LayoutA293),
+             OutputLayout::Layout7154 => Ok(Self::Layout7154),
+             OutputLayout::Binaural => Ok(Self::Binaural),
+-            OutputLayout::SoundSystemE451
++            OutputLayout::Layout716
++            | OutputLayout::Layout914
++            | OutputLayout::SoundSystemE451
+             | OutputLayout::SoundSystemF370
+             | OutputLayout::SoundSystemG490 => Err(OarError::InvalidParameter),
+         }
+diff --git a/src/common/config.rs b/src/common/config.rs
+--- a/src/common/config.rs
++++ b/src/common/config.rs
+@@ -137,6 +137,14 @@
+ }
+ 
+ impl ObjectBasedConfig {
++    /// NSP probe-only constructor. Not a supported IAMF/C/OBR contract.
++    #[cfg(feature = "nsp-olr-batch-experiment")]
++    pub fn new_nsp_olr_batch(num_objects: usize) -> Result<Self, OarError> {
++        if !(1..=128).contains(&num_objects) {
++            return Err(OarError::InvalidParameter);
++        }
++        Ok(Self { num_objects: ChannelCount::new(num_objects).unwrap(), rendering_config: None })
++    }
+     /// Creates a new `ObjectBasedConfig` if `num_objects` is 1 or 2.
+     pub fn new(
+         num_objects: usize,
+diff --git a/src/renderer/ear/ear_renderer.rs b/src/renderer/ear/ear_renderer.rs
+--- a/src/renderer/ear/ear_renderer.rs
++++ b/src/renderer/ear/ear_renderer.rs
+@@ -18,7 +18,7 @@
+ //! and scene-based audio elements according to target loudspeaker layouts.
+ 
+ use crate::common::definitions::{
+-    AudioElementConfig, OarError, OutputLayout, PlanarBufferMut, PlanarBufferRef,
++    AudioElementConfig, InputLayout, OarError, OutputLayout, PlanarBufferMut, PlanarBufferRef,
+     MAX_OUTPUT_CHANNEL_COUNT,
+ };
+ use crate::renderer::audio_renderer_api::AudioRenderer;
+@@ -58,6 +58,8 @@
+     },
+     /// High-Order Ambisonics to multichannel matrix.
+     Scene(AmbisonicToChannelRenderer),
++    /// Output-only 7.1.6 and 9.1.4 destinations for a discrete 7.1.4 bed.
++    NspBed([usize; 12]),
+ }
+ 
+ impl EarRenderer {
+@@ -83,6 +85,19 @@
+     fn add_element(&mut self, _id: u32, config: &AudioElementConfig) -> Result<(), OarError> {
+         self.active_mode = None;
+         let out_system = self.target_layout;
++
++        if matches!(out_system, OutputLayout::Layout716 | OutputLayout::Layout914) {
++            if !matches!(config, AudioElementConfig::ChannelBased(c) if c.layout == InputLayout::Layout714) {
++                return Err(OarError::NotSupported);
++            }
++            let map = if out_system == OutputLayout::Layout716 {
++                std::array::from_fn(|i| i)
++            } else {
++                [6, 7, 2, 3, 8, 9, 4, 5, 10, 11, 12, 13]
++            };
++            self.active_mode = Some(EarRenderingMode::NspBed(map));
++            return Ok(());
++        }
+ 
+         match *config {
+             AudioElementConfig::ChannelBased(cb) => {
+@@ -124,6 +139,7 @@
+             }
+             Some(EarRenderingMode::ChannelCustom { matrix, .. }) => (matrix.m, matrix.n),
+             Some(EarRenderingMode::Scene(ambi_to_chan)) => (ambi_to_chan.m, ambi_to_chan.channels),
++            Some(EarRenderingMode::NspBed(map)) => (map.len(), 14),
+             None => return Err(OarError::NotSupported),
+         };
+         if inputs.num_channels() != expected_in_channels
+@@ -143,6 +159,13 @@
+             }
+             Some(EarRenderingMode::Scene(ambi_to_chan)) => {
+                 element_renderer_render_ambi_to_chan(ambi_to_chan, inputs, output)
++            }
++            Some(EarRenderingMode::NspBed(map)) => {
++                output.fill(0.0);
++                for (source, &destination) in map.iter().enumerate() {
++                    output.channel_mut(destination).copy_from_slice(inputs.channel(source));
++                }
++                Ok(())
+             }
+             None => Err(OarError::NotSupported),
+         }
+diff --git a/src/renderer/audio_renderer_api.rs b/src/renderer/audio_renderer_api.rs
+--- a/src/renderer/audio_renderer_api.rs
++++ b/src/renderer/audio_renderer_api.rs
+@@ -53,6 +53,11 @@
+     ///
+     /// * `id`: Unique identifier for the audio element to remove.
+     fn remove_element(&mut self, _id: u32) -> Result<(), OarError> {
++        Err(OarError::NotSupported)
++    }
++
++    /// Discard the previous generation of a preallocated OLR element.
++    fn reset_olr_element(&mut self, _id: u32) -> Result<(), OarError> {
+         Err(OarError::NotSupported)
+     }
+ 
+diff --git a/src/renderer/audio_elements_renderer.rs b/src/renderer/audio_elements_renderer.rs
+--- a/src/renderer/audio_elements_renderer.rs
++++ b/src/renderer/audio_elements_renderer.rs
+@@ -506,6 +506,15 @@
+ 
+     fn remove_element(&mut self, id: u32) -> Result<(), OarError> {
+         self.remove_element(id)
++    }
++
++    fn reset_olr_element(&mut self, id: u32) -> Result<(), OarError> {
++        let context = self.positions_queues.get_mut(&id).ok_or(OarError::InvalidParameter)?;
++        self.sub_renderer.as_mut().ok_or(OarError::NotSupported)?.reset_olr_element(id)?;
++        context.positions.clear();
++        context.start = 0;
++        context.duration = 0;
++        Ok(())
+     }
+ 
+     fn update_element_gain(
+diff --git a/src/renderer/olr/object_renderer.rs b/src/renderer/olr/object_renderer.rs
+--- a/src/renderer/olr/object_renderer.rs
++++ b/src/renderer/olr/object_renderer.rs
+@@ -66,6 +66,19 @@
+         max_block_size: Samples,
+     ) -> Result<Self, OarError> {
+         let gain_calculator = Arc::new(CustomGainCalculator::new(output_layout)?);
++        Self::with_gain_calculator(output_layout, sample_rate, max_block_size, gain_calculator)
++    }
++
++    /// One immutable speaker geometry per host context.
++    pub(crate) fn with_gain_calculator(
++        output_layout: OutputLayout,
++        sample_rate: SampleRate,
++        max_block_size: Samples,
++        gain_calculator: Arc<dyn GainCalculator>,
++    ) -> Result<Self, OarError> {
++        if gain_calculator.gains_count() != output_layout.channels().get() {
++            return Err(OarError::InvalidParameter);
++        }
+         let output_channels = gain_calculator.gains_count();
+         Ok(ObjectRenderer {
+             gain_calculator,
+@@ -105,6 +118,20 @@
+         }
+     }
+ 
++    fn reset_olr_element(&mut self, id: u32) -> Result<(), OarError> {
++        let [element] = self.elements.as_mut_slice() else {
++            return Err(OarError::NotSupported);
++        };
++        if element.id != id {
++            return Err(OarError::InvalidParameter);
++        }
++        for channel in &mut element.channels {
++            channel.reset();
++        }
++        self.offset = 0;
++        Ok(())
++    }
++
+     fn update_element_positions(
+         &mut self,
+         id: u32,
+diff --git a/src/renderer/olr/block_processing_channel.rs b/src/renderer/olr/block_processing_channel.rs
+--- a/src/renderer/olr/block_processing_channel.rs
++++ b/src/renderer/olr/block_processing_channel.rs
+@@ -60,6 +60,14 @@
+         }
+     }
+ 
++    pub(crate) fn reset(&mut self) {
++        self.metadata_blocks.clear();
++        self.processing_queue.clear();
++        self.accumulated_duration = 0;
++        self.current_render_offset = 0;
++        self.interpreter.reset();
++    }
++
+     /// Queues a new dynamic metadata update block for this channel.
+     ///
+     /// # Parameters
+diff --git a/src/renderer/olr/interpret_object_metadata.rs b/src/renderer/olr/interpret_object_metadata.rs
+--- a/src/renderer/olr/interpret_object_metadata.rs
++++ b/src/renderer/olr/interpret_object_metadata.rs
+@@ -63,6 +63,10 @@
+     /// * `gain_calculator` - Panning backend used to compute per-speaker gains from 3D positions.
+     pub fn new(gain_calculator: Arc<dyn GainCalculator>) -> Self {
+         InterpretObjectMetadata { gain_calculator, last_block: None }
++    }
++
++    pub(crate) fn reset(&mut self) {
++        self.last_block = None;
+     }
+ 
+     /// Processes object metadata for a given object and time range, returning a processing block.
+diff --git a/src/renderer/roar_renderer.rs b/src/renderer/roar_renderer.rs
+--- a/src/renderer/roar_renderer.rs
++++ b/src/renderer/roar_renderer.rs
+@@ -30,7 +30,10 @@
+ use crate::renderer::obr::common::constants::MAX_SUPPORTED_NUM_INPUT_CHANNELS;
+ use crate::renderer::obr::renderer::ObrAudioRendererAdapter;
+ use crate::renderer::olr::object_renderer::ObjectRenderer;
++use crate::renderer::olr::custom_gain_calculator::CustomGainCalculator;
++use crate::renderer::olr::gain_calculator::GainCalculator;
+ use std::collections::HashMap;
++use std::sync::Arc;
+ 
+ const MAX_OUTPUT_CHANNELS: usize = 25;
+ 
+@@ -128,6 +131,7 @@
+     gain_scratch_buf: Vec<f32>,
+     /// Interval in samples for processing object position metadata.
+     pub(crate) object_position_metadata_samples: Samples,
++    olr_geometry: Option<(OutputLayout, Arc<dyn GainCalculator>)>,
+ }
+ 
+ impl RoarRenderer {
+@@ -324,6 +328,7 @@
+             group_gains: HashMap::new(),
+             gain_scratch_buf: vec![1.0f32; samples],
+             object_position_metadata_samples: config.samples_per_channel(),
++            olr_geometry: None,
+         })
+     }
+ 
+@@ -391,8 +396,33 @@
+         Ok(new_id)
+     }
+ 
++    /// Prepare the fixed speaker geometry before the first captured packet.
++    /// Independent contexts own independent calculators; binaural routing is unchanged.
++    pub fn prepare_olr_geometry(&mut self) -> Result<(), OarError> {
++        if self.config.output_layout() == OutputLayout::Binaural {
++            return Err(OarError::NotSupported);
++        }
++        self.shared_olr_geometry(self.config.output_layout())?;
++        Ok(())
++    }
++
++    fn shared_olr_geometry(
++        &mut self,
++        layout: OutputLayout,
++    ) -> Result<Arc<dyn GainCalculator>, OarError> {
++        if let Some((prepared_layout, calculator)) = &self.olr_geometry {
++            if *prepared_layout != layout {
++                return Err(OarError::InvalidParameter);
++            }
++            return Ok(Arc::clone(calculator));
++        }
++        let calculator: Arc<dyn GainCalculator> = Arc::new(CustomGainCalculator::new(layout)?);
++        self.olr_geometry = Some((layout, Arc::clone(&calculator)));
++        Ok(calculator)
++    }
++
+     fn instantiate_sub_renderer(
+-        &self,
++        &mut self,
+         id: u32,
+         config: &AudioElementConfig,
+         target_layout: OutputLayout,
+@@ -411,11 +441,17 @@
+             AudioElementConfig::SceneBased(_) => {
+                 Box::new(EarRenderer::with_output_layout(target_layout))
+             }
+-            AudioElementConfig::ObjectBased(_obc) => Box::new(ObjectRenderer::new(
+-                target_layout,
+-                self.config.sample_rate(),
+-                self.config.samples_per_channel(),
+-            )?),
++            AudioElementConfig::ObjectBased(_) => {
++                let rate = self.config.sample_rate();
++                let samples = self.config.samples_per_channel();
++                if self.olr_geometry.is_some() {
++                    Box::new(ObjectRenderer::with_gain_calculator(
++                        target_layout, rate, samples, self.shared_olr_geometry(target_layout)?,
++                    )?)
++                } else {
++                    Box::new(ObjectRenderer::new(target_layout, rate, samples)?)
++                }
++            }
+         };
+ 
+         let router = AudioElementsRenderer::with_backend(
+@@ -447,6 +483,14 @@
+         }
+         if self.active_elements.contains_key(&id) {
+             return Err(OarError::Busy);
++        }
++
++        // Probe-only batch elements must never reach OBR's fixed two-position state.
++        #[cfg(feature = "nsp-olr-batch-experiment")]
++        if self.config.output_layout() == OutputLayout::Binaural
++            && matches!(config, AudioElementConfig::ObjectBased(c) if c.num_objects().get() > 2)
++        {
++            return Err(OarError::NotSupported);
+         }
+ 
+         match self.individual_target_layout_for_config(config) {
+@@ -520,7 +564,7 @@
+         inputs: &[(u32, PlanarBufferRef<'_, '_>)],
+         output: &mut PlanarBufferMut<'_, '_>,
+     ) -> Result<(), OarError> {
+-        self.render_impl(inputs, output, OutputInit::ZeroFill)
++        self.render_impl(inputs, output, OutputInit::ZeroFill, false)
+     }
+ 
+     /// Processes planar input channels into a caller-zeroed `output` buffer without performing
+@@ -535,7 +579,36 @@
+         inputs: &[(u32, PlanarBufferRef<'_, '_>)],
+         output: &mut PlanarBufferMut<'_, '_>,
+     ) -> Result<(), OarError> {
+-        self.render_impl(inputs, output, OutputInit::AlreadyZeroed)
++        self.render_impl(inputs, output, OutputInit::AlreadyZeroed, false)
++    }
++
++    /// Omitted loudspeaker elements retain their local clocks and gains.
++    /// Unknown or duplicate IDs are errors, even for a sparse block.
++    pub fn render_olr_sparse(
++        &mut self,
++        inputs: &[(u32, PlanarBufferRef<'_, '_>)],
++        output: &mut PlanarBufferMut<'_, '_>,
++    ) -> Result<(), OarError> {
++        if self.config.output_layout() == OutputLayout::Binaural {
++            return Err(OarError::NotSupported);
++        }
++        self.render_impl(inputs, output, OutputInit::ZeroFill, true)
++    }
++
++    /// Reset one independently prepared object for a new source generation.
++    pub fn reset_olr_element(&mut self, id: u32) -> Result<(), OarError> {
++        if self.config.output_layout() == OutputLayout::Binaural
++            || !matches!(self.active_elements.get(&id), Some(AudioElementConfig::ObjectBased(_)))
++        {
++            return Err(OarError::NotSupported);
++        }
++        let group = self.element_to_group.get(&id).ok_or(OarError::InvalidParameter)?;
++        let renderer = self.group_renderers.get_mut(group)
++            .and_then(|renderers| renderers.iter_mut().find(|r| r.element_id == Some(id)))
++            .ok_or(OarError::InvalidParameter)?;
++        renderer.renderer.reset_olr_element(id)?;
++        self.element_gains.remove(&id);
++        Ok(())
+     }
+ 
+     fn render_impl(
+@@ -543,9 +616,8 @@
+         inputs: &[(u32, PlanarBufferRef<'_, '_>)],
+         output: &mut PlanarBufferMut<'_, '_>,
+         output_init: OutputInit,
++        sparse: bool,
+     ) -> Result<(), OarError> {
+-        self.status = Status::Rendering;
+-
+         let samples = self.config.samples_per_channel().value() as usize;
+         let out_channels = self.config.output_layout().channels().get();
+ 
+@@ -557,19 +629,19 @@
+             return Err(OarError::InvalidParameter);
+         }
+ 
+-        // Validate that all active elements have inputs provided with correct channel count
+-        for &id in &self.active_element_ids {
++        if !sparse && self.active_element_ids.len() != inputs.len() {
++            return Err(OarError::InvalidParameter);
++        }
++        for (index, &(id, data)) in inputs.iter().enumerate() {
+             let config = self.active_elements.get(&id).ok_or(OarError::InvalidParameter)?;
+-            let expected_chans = config.channels().get();
+-            let elem_input = inputs
+-                .iter()
+-                .find(|(eid, _)| *eid == id)
+-                .map(|&(_, data)| data)
+-                .ok_or(OarError::InvalidParameter)?;
+-            if elem_input.num_channels() != expected_chans {
++            if data.num_channels() != config.channels().get()
++                || data.num_samples() != samples
++                || inputs[..index].iter().any(|entry| entry.0 == id)
++            {
+                 return Err(OarError::InvalidParameter);
+             }
+         }
++        self.status = Status::Rendering;
+ 
+         if output_init == OutputInit::ZeroFill {
+             output.fill(0.0);
+@@ -583,6 +655,17 @@
+             self.group_scratch.fill(0.0);
+ 
+             for active_rdr in renderers {
++                let individual = if let Some(id) = active_rdr.element_id {
++                    let Some((_, data)) = inputs.iter().find(|entry| entry.0 == id) else {
++                        if sparse {
++                            continue;
++                        }
++                        return Err(OarError::InvalidParameter);
++                    };
++                    Some(*data)
++                } else {
++                    None
++                };
+                 self.renderer_scratch.fill(0.0);
+                 let mut scratch_slices_array: [&mut [f32]; MAX_OUTPUT_CHANNELS] =
+                     std::array::from_fn(|_| &mut [] as &mut [f32]);
+@@ -598,11 +681,7 @@
+                 if let Some(elem_id) = active_rdr.element_id {
+                     // Individual renderer (restricted element in binaural output, or loudspeaker
+                     // output)
+-                    let elem_input = inputs
+-                        .iter()
+-                        .find(|(eid, _)| *eid == elem_id)
+-                        .map(|&(_, data)| data)
+-                        .ok_or(OarError::InvalidParameter)?;
++                    let elem_input = individual.ok_or(OarError::InvalidParameter)?;
+                     active_rdr.renderer.render(elem_input, &mut renderer_scratch_buf)?;
+                     if let Some(gains) = self.element_gains.get_mut(&elem_id) {
+                         for param in gains.values_mut() {
+@@ -979,4 +1058,44 @@
+         expect_that!(out_l, eq([1.25f32, 1.5, 0.75, 0.5]));
+         expect_that!(out_r, eq([-0.875f32, -1.125, -0.25, -1.75]));
+     }
++
++    #[test]
++    fn merula_sparse_rejects_bad_shapes_before_consuming_metadata() {
++        let n = Samples::new(8).unwrap();
++        let mut r = RoarRenderer::create(
++            &Config::new(OutputLayout::Stereo, n, SampleRate::new(48000).unwrap()).unwrap(),
++        ).unwrap();
++        r.prepare_olr_geometry().unwrap();
++        let g = r.add_audio_group().unwrap();
++        let config = AudioElementConfig::ObjectBased(
++            crate::common::definitions::ObjectBasedConfig::new(1, None).unwrap()
++        );
++        for id in [9, 1] {
++            r.add_element(g, id, &config).unwrap();
++        }
++        let pcm = [&[1.0; 8][..]];
++        let x = PlanarBufferRef::new(&pcm, 1, n).unwrap();
++        let short = [&[1.0; 4][..]];
++        let small = PlanarBufferRef::new(&short, 1, Samples::new(4).unwrap()).unwrap();
++        let mut channels = [&mut [7.0; 8][..], &mut [7.0; 8][..]];
++        let mut y = PlanarBufferMut::new(&mut channels, 2, n).unwrap();
++        for input in [&[(1, x), (1, x)][..], &[(3, x)], &[(9, small)]] {
++            assert_eq!(r.render_olr_sparse(input, &mut y), Err(OarError::InvalidParameter));
++        }
++        assert_eq!(r.render(&[(9, x)], &mut y), Err(OarError::InvalidParameter));
++        assert_eq!(y.channel_mut(0), &[7.0; 8]);
++        let position = |angle| ObjectPosition::Polar(vec![
++            crate::common::definitions::PolarCoordinate::new_from_floats(angle, 0., 1.).unwrap(),
++        ]);
++        r.update_element_positions(9, &position(30.), n).unwrap();
++        r.update_element_positions(1, &position(-30.), n).unwrap();
++        r.render_olr_sparse(&[(1, x)], &mut y).unwrap();
++        assert!(y.channel_mut(1).iter().all(|&v| (v - 1.).abs() < 1e-5));
++        r.render_olr_sparse(&[(9, x)], &mut y).unwrap();
++        assert!(y.channel_mut(0).iter().all(|&v| (v - 1.).abs() < 1e-5));
++        r.reset_olr_element(9).unwrap();
++        r.update_element_positions(9, &position(-30.), n).unwrap();
++        r.render_olr_sparse(&[(9, x)], &mut y).unwrap();
++        assert!(y.channel_mut(1).iter().all(|&v| (v - 1.).abs() < 1e-5));
++    }
+ }
