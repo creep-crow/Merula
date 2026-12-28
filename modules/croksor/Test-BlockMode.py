@@ -1,14 +1,19 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-"""Compare block sizes and grouping with the pre-whole-block adapter DLL."""
+"""Compare whole-block renders with the independent 1.2.1 reference bridge."""
 
 import argparse
 import ctypes as C
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import struct
 
+from _olr_test_support import (
+    CANDIDATE,
+    REFERENCE,
+    packets as make_packets,
+    validate_pair,
+)
 from _test_harness import (
     REPO_ROOT as ROOT,
     add_llvm_dll_directory,
@@ -19,23 +24,15 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--reference",
     type=Path,
-    default=ROOT / "build/roar-block-mode-20261022/reference.dll",
+    default=REFERENCE,
 )
-parser.add_argument(
-    "--candidate", type=Path, default=ROOT / "build/roar-native/release/nsp_croksor.dll"
-)
-parser.add_argument(
-    "--output", type=Path, default=ROOT / "build/roar-block-mode-20261022"
-)
+parser.add_argument("--candidate", type=Path, default=CANDIDATE)
+parser.add_argument("--output", type=Path, default=ROOT / "build/ci-test/olr-blocks")
 args = parser.parse_args()
 OUT = args.output
 OUT.mkdir(parents=True, exist_ok=True)
-spec = importlib.util.spec_from_file_location(
-    "audit", ROOT / "tools/endpoint-probe/Analyze-RoarKernel.py"
-)
-audit = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(audit)
-packets, source = audit.packets()
+validate_pair(args.reference, args.candidate)
+packets, source = make_packets(8)
 search = add_llvm_dll_directory(root=ROOT)
 paths = [args.reference, args.candidate]
 libs = [
@@ -50,10 +47,10 @@ for frames in [32, 120, 240, 480, 960]:
                 lib.nsp_packet_create(frames, 48000, grouped, 0, scaled, 1.0)
                 for lib in libs
             ]
-            assert all(handles)
             outputs = [(C.c_float * (frames * 12))() for _ in libs]
             digest = hashlib.sha256()
             try:
+                assert all(handles)
                 for seq, packet in enumerate(packets[:8]):
                     properties = bytearray(packet[: 140 * 32])
                     for i in range(140):
@@ -84,7 +81,8 @@ for frames in [32, 120, 240, 480, 960]:
                     digest.update(bytes(outputs[1]))
             finally:
                 for lib, h in zip(libs, handles):
-                    lib.nsp_packet_destroy(h)
+                    if h:
+                        lib.nsp_packet_destroy(h)
             checks.append(
                 dict(
                     frames=frames,
@@ -100,7 +98,7 @@ result = dict(
     source=source,
     checks=checks,
     dllSha256={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths},
-    note="Synthetic block sizes from the same captured PCM, not new endpoint captures. Selected reference and candidate adapter DLLs.",
+    note="Synthetic block sizes from a deterministic 140-slot PCM fixture. Independent reference and candidate adapter DLLs.",
 )
 (OUT / "block-sizes.json").write_text(
     json.dumps(result, indent=2) + "\n", encoding="utf-8"

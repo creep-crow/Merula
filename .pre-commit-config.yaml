@@ -67,6 +67,7 @@ repos:
             'modules/lsac-adapter/Cargo.toml',
             'modules/binaural-renderer/Cargo.toml',
             'modules/binaural-renderer/profile-windows/Cargo.toml',
+            'modules/binaural-renderer/vector/Cargo.toml',
             'modules/media-foundation/decoder/Cargo.toml',
           ];
           rc = 0;

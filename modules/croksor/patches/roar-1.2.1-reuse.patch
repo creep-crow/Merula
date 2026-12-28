@@ -1,0 +1,225 @@
+diff --git a/src/renderer/olr/interpret_object_metadata.rs b/src/renderer/olr/interpret_object_metadata.rs
+--- a/src/renderer/olr/interpret_object_metadata.rs
++++ b/src/renderer/olr/interpret_object_metadata.rs
+@@ -48,11 +48,70 @@
+     gains: GainsBuffer,
+ }
+ 
++const REUSE_CAPACITY: usize = 4;
++const REUSE_WINDOW: u8 = 64;
++
++fn position_key(p: &PolarCoordinate) -> [u32; 3] {
++    [
++        p.azimuth().value().to_bits(),
++        p.elevation().value().to_bits(),
++        p.distance().value().to_bits(),
++    ]
++}
++
++#[derive(Debug, Clone, Copy)]
++struct GainEntry {
++    key: [u32; 3],
++    gains: GainsBuffer,
++    score: u8,
++}
++
++#[derive(Default, Debug)]
++struct GainReusePool {
++    slots: [Option<GainEntry>; REUSE_CAPACITY],
++    requests: u8,
++    hits: u8,
++}
++
++impl GainReusePool {
++    fn victim(&self) -> usize {
++        // Prefer an empty slot, then the least useful occupied slot.
++        self.slots.iter().enumerate()
++            .min_by_key(|(_, slot)| slot.as_ref().map(|e| e.score))
++            .map_or(0, |(idx, _)| idx)
++    }
++
++    fn lookup(&mut self, key: [u32; 3]) -> Option<GainsBuffer> {
++        let found = self.slots.iter_mut().flatten().find(|e| e.key == key).map(|e| {
++            e.score = e.score.saturating_add(2);
++            e.gains
++        });
++        self.hits += u8::from(found.is_some());
++        self.requests += 1;
++        if self.requests == REUSE_WINDOW {
++            for e in self.slots.iter_mut().flatten() {
++                e.score >>= 1;
++            }
++            if self.hits < REUSE_WINDOW / 8 {
++                self.slots[self.victim()] = None;
++            }
++            self.requests = 0;
++            self.hits = 0;
++        }
++        found
++    }
++
++    fn remember(&mut self, key: [u32; 3], gains: GainsBuffer) {
++        self.slots[self.victim()] = Some(GainEntry { key, gains, score: 1 });
++    }
++}
++
+ /// Interprets object-based metadata and calculates output channel gains for rendering.
+ #[derive(Debug)]
+ pub struct InterpretObjectMetadata {
+     gain_calculator: Arc<dyn GainCalculator>,
+     last_block: Option<CachedBlock>,
++    reuse: Option<GainReusePool>,
+ }
+ 
+ impl InterpretObjectMetadata {
+@@ -62,11 +121,15 @@
+     ///
+     /// * `gain_calculator` - Panning backend used to compute per-speaker gains from 3D positions.
+     pub fn new(gain_calculator: Arc<dyn GainCalculator>) -> Self {
+-        InterpretObjectMetadata { gain_calculator, last_block: None }
++        let reuse = gain_calculator.reuse_safe().then(GainReusePool::default);
++        InterpretObjectMetadata { gain_calculator, last_block: None, reuse }
+     }
+ 
+     pub(crate) fn reset(&mut self) {
+         self.last_block = None;
++        if let Some(pool) = self.reuse.as_mut() {
++            *pool = GainReusePool::default();
++        }
+     }
+ 
+     /// Processes object metadata for a given object and time range, returning a processing block.
+@@ -89,7 +152,7 @@
+         // Reuse the cached gains when the coordinate is unchanged; whether or not the block is
+         // contiguous, unchanged gains never require ramp interpolation.
+         if let Some(cached) = self.last_block.as_mut()
+-            && cached.coordinate == *coordinate
++            && position_key(&cached.coordinate) == position_key(coordinate)
+         {
+             cached.end_sample = end_sample;
+             if start == end_sample {
+@@ -102,14 +165,23 @@
+             ))));
+         }
+ 
+-        let n = self.gain_calculator.gains_count();
+-        let mut new_gains = GainsBuffer::new(n);
+-        self.gain_calculator.calculate_gains(
+-            coordinate.azimuth(),
+-            coordinate.elevation(),
+-            coordinate.distance(),
+-            new_gains.as_slice_mut(),
+-        )?;
++        let key = position_key(coordinate);
++        let new_gains = if let Some(gains) = self.reuse.as_mut().and_then(|p| p.lookup(key)) {
++            gains
++        } else {
++            let mut gains = GainsBuffer::new(self.gain_calculator.gains_count());
++            self.gain_calculator.calculate_gains(
++                coordinate.azimuth(),
++                coordinate.elevation(),
++                coordinate.distance(),
++                gains.as_slice_mut(),
++            )?;
++            if let Some(pool) = self.reuse.as_mut() {
++                pool.remember(key, gains);
++            }
++            gains
++        };
++        let n = new_gains.len;
+ 
+         let block = if start == end_sample {
+             None
+@@ -304,4 +376,62 @@
+         expect_eq!(block.first_sample(), 16);
+         expect_eq!(block.last_sample(), 24);
+     }
+-}
++
++    #[test]
++    fn merula_exact_gain_keys_age_reset_and_never_store_failures() {
++        #[derive(Debug, Default)]
++        struct Panner(AtomicUsize);
++        impl GainCalculator for Panner {
++            fn reuse_safe(&self) -> bool { true }
++            fn gains_count(&self) -> usize { 1 }
++            fn is_convex_hull(&self) -> bool { false }
++            fn calculate_gains(
++                &self, az: Degrees, _: Degrees, _: Distance, gains: &mut [f32],
++            ) -> Result<(), OarError> {
++                self.0.fetch_add(1, Ordering::Relaxed);
++                if az.value() == 42.0 {
++                    return Err(OarError::InvalidParameter);
++                }
++                gains[0] = az.value();
++                Ok(())
++            }
++        }
++
++        let calc = Arc::new(Panner::default());
++        let mut it = InterpretObjectMetadata::new(calc.clone());
++        let rate = SampleRate::new(48000).unwrap();
++        let n = Samples::new(8).unwrap();
++        let point = |a, e, d| PolarCoordinate::new_from_floats(a, e, d).unwrap();
++        let coords = [
++            point(1.0, 0.0, 1.0), point(1.0f32.next_up(), 0.0, 1.0),
++            point(1.0, 0.5, 1.0), point(1.0, 0.0, 0.5),
++        ];
++        for k in 0..256 {
++            let block = it.process(rate, &coords[k % 4], (8 * k) as u64, n).unwrap().unwrap();
++            if k % 4 == 1 {
++                assert!(matches!(block, ProcessingBlockVariant::Interp(_)));
++            }
++        }
++        assert_eq!(calc.0.load(Ordering::Relaxed), 4);
++        let pool = it.reuse.as_ref().unwrap();
++        assert_eq!((pool.requests, pool.hits), (0, 0));
++        assert_eq!(pool.slots.iter().flatten().count(), 4);
++        for _ in 0..2 {
++            assert!(it.process(rate, &point(42.0, 0.0, 1.0), 2048, n).is_err());
++        }
++        assert_eq!(calc.0.load(Ordering::Relaxed), 6);
++        it.reset();
++        assert_eq!(it.reuse.as_ref().unwrap().slots.iter().flatten().count(), 0);
++        it.process(rate, &coords[0], 0, n).unwrap();
++        assert_eq!(calc.0.load(Ordering::Relaxed), 7);
++        for k in 1..=255 {
++            let az = -90.0 + k as f32 * 0.25;
++            it.process(rate, &point(az, 0.0, 1.0), 8 * k, n).unwrap();
++        }
++        let pool = it.reuse.as_ref().unwrap();
++        assert_eq!((pool.requests, pool.hits), (0, 0));
++        assert!(pool.slots.iter().flatten().all(|e| e.score <= 1));
++        let other = InterpretObjectMetadata::new(Arc::new(VogPanner));
++        assert!(other.reuse.is_none());
++    }
++}
+diff --git a/src/renderer/olr/gain_calculator.rs b/src/renderer/olr/gain_calculator.rs
+--- a/src/renderer/olr/gain_calculator.rs
++++ b/src/renderer/olr/gain_calculator.rs
+@@ -20,6 +20,11 @@
+ use crate::common::definitions::{Degrees, Distance, OarError};
+ 
+ pub trait GainCalculator: std::fmt::Debug + Send + Sync {
++    /// True only for deterministic panners with lifetime-constant geometry.
++    fn reuse_safe(&self) -> bool {
++        false
++    }
++
+     /// Calculates loudspeaker gains for a target source direction and distance.
+     ///
+     /// # Arguments
+diff --git a/src/renderer/olr/custom_gain_calculator.rs b/src/renderer/olr/custom_gain_calculator.rs
+--- a/src/renderer/olr/custom_gain_calculator.rs
++++ b/src/renderer/olr/custom_gain_calculator.rs
+@@ -353,6 +353,10 @@
+ }
+ 
+ impl GainCalculator for CustomGainCalculator {
++    fn reuse_safe(&self) -> bool {
++        true
++    }
++
+     fn calculate_gains(
+         &self,
+         azimuth: Degrees,

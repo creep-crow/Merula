@@ -6,13 +6,24 @@ Run the [product build command](../README.md) from the repository root on Window
 | Dependency | Expected location |
 | --- | --- |
 | MinHook at `c3fcafdc10146beb5919319d0683e44e3c30d537` | `work/minhook` |
-| ROAR 1.1 at `b3051102efaab6a7c44399c9bc9f986a0f822a22` | Prepare `work/roar`; Croksor creates and validates `work/roar-product-1.1` |
+| [ROAR 1.2.1](https://github.com/AOMediaCodec/roar/tree/9db9db327af0e578e0098fa4176cdb98f34b90bb) at `9db9db327af0e578e0098fa4176cdb98f34b90bb` | Original checkout in `work/roar-1.2.1`, patched Cargo dependency in `work/roar-product-1.2.1` |
 | LLVM-MinGW 20261006 UCRT x86-64 | `work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64` |
 | Zig 0.13.0 x86-64 | `work/zig-bootstrap/zig-windows-x86_64-0.13.0` |
 | Rust 1.97.1 x86_64-pc-windows-gnullvm and Cargo registry cache | `work/rust/rustup` and `work/rust/cargo` |
 | OpenVINO CPU development and runtime files for `-WasapiUpmix` | `work/joint-cpu-deps/openvino` |
 
-Croksor validates and applies the in-tree ROAR patch. Populate the Cargo cache before running the offline builds. The local full build used preinstalled toolchains and a populated cache. The public CI bootstrap prepares the same module layout; see [CI scope](ci.md) for its selected features and validation status.
+In a clean checkout, run `./tools/ci/Prepare-Windows.ps1 -Stage All` to prepare
+the toolchains and fetch locked dependencies. Use `-Stage Sources` when the
+toolchains are already prepared. Both commands refresh managed source caches
+under `work/`. Keep any local dependency edits outside those directories.
+
+The bootstrap creates a separate ROAR checkout, verifies the [seven OLR
+patches](../modules/croksor/patches/README.md) in both directions and swaps in
+the validated product tree before Cargo fetches dependencies. The standalone
+[Croksor build](../modules/croksor/Build.ps1) can create a missing product
+checkout from the local pin. It rejects partial patch stacks and unexpected
+files, including ignored files. Put build outputs outside the checkout.
+See [CI scope](ci.md) for the offline checks.
 
 The build stages Merula.exe in `build/fsa-integration/bin` and the scheduler, receiver, Croksor and web assets in `build/nsp-product`. Browser identity requires Node.js at runtime when enabled. See the [README](../README.md) for capture compatibility and Node.js configuration.
 

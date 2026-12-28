@@ -130,6 +130,7 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/lsac-adapter/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' --check
+   cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/binaural-renderer/vector/Cargo.toml '--' --check
    cargo +1.97.1-x86_64-pc-windows-gnullvm fmt --manifest-path modules/media-foundation/decoder/Cargo.toml '--' --check
    ```
 2. **Rust linting** (`clippy` offline with lockfiles, all targets, default and shipped AoIP features for `croksor`, warnings denied):
@@ -140,6 +141,8 @@ This script executes:
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/lsac-adapter/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml '--' -D warnings
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/vector/Cargo.toml '--' -D warnings
+   cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --features force-portable --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/vector/Cargo.toml '--' -D warnings
    $env:HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0'
    cargo +1.97.1-x86_64-pc-windows-gnullvm clippy --all-targets --no-deps --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/media-foundation/decoder/Cargo.toml '--' -D warnings
    ```
@@ -194,10 +197,12 @@ fresh and executes every suite—including the five cross-platform suites
 `modules/visualization-frontend`, and
 `modules/browser-identity/atomic-file.test.mjs`)—so local runs and
 `.github/workflows/windows-release.yml` retain full default coverage. Passing
-`-SkipCrossPlatform` skips only those five Linux-gated suites while keeping
+`-SkipCrossPlatform` skips the five Linux-gated suites while keeping
 `modules/pipeline-init`, `modules/telemetry`,
 `tools/capture-profile/test_extract.py`, and `PackageRelease` (`tools/ci`)
-active on Windows.
+active on Windows. Core also requires the product DLLs and runs the
+Windows-specific Croksor headphone, PCM ingress and LIRA tests that
+cannot run on Linux.
 To build `Merula.exe` and run all FSA native C tests locally (including
 `nsp-control-test.exe` and `audio-layout-test.exe` with no arguments), use
 `./modules/fsa-integration/Build-Integration.ps1` (pass `-FsaOnly` to skip
@@ -290,6 +295,9 @@ cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --locked --offline --target x
 # Binaural renderer and silent headphone contracts
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml --target-dir build/ci-test/binaural-renderer
 cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/profile-windows/Cargo.toml --target-dir build/ci-test/profile-windows
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/vector/Cargo.toml --target-dir build/ci-test/vector
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --features force-portable --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/vector/Cargo.toml --target-dir build/ci-test/vector
+cargo +1.97.1-x86_64-pc-windows-gnullvm test --lib --features nsp-vector/force-portable --locked --offline --target x86_64-pc-windows-gnullvm --manifest-path modules/binaural-renderer/Cargo.toml --target-dir build/ci-test/binaural-renderer
 
 # Core checks the compiled x64 render path in the original, unstripped product DLL.
 python tools/ci/Check-BinauralStack.py --dll build/nsp-product/runtime/release/nsp_croksor.dll --llvm-bin "$llvm"
