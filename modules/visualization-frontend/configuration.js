@@ -980,7 +980,7 @@ function formatSessionState(code){
  if(code==='recovery-required')return t('config.sessionState.recoveryRequired');
  return String(code);
 }
-const FAULT_CATEGORIES=new Set(['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','process_lock','unknown']);
+const FAULT_CATEGORIES=new Set(['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','installation_incomplete','process_lock','unknown']);
 const FAULT_REASONS=new Set(['StopEvidenceRequired','OwnershipUnknown','OwnerConflict','SessionNotFaulted','BackendUnavailable','DesktopControlRequired']);
 function normalizeFaultCategory(sessionState,fault){
  if(fault&&typeof fault.category==='string'&&FAULT_CATEGORIES.has(fault.category))return fault.category;
@@ -994,9 +994,16 @@ function localizeFault(sessionState,fault){
  return {
   category,
   cause,
-  title:t(titleKey,{cause}),
+  title:category==='installation_incomplete'?cause:t(titleKey,{cause}),
   detail:t(`config.fault.category.${category}.detail`)
  };
+}
+function faultActionHint(category,fault,recovery){
+ if(category==='installation_incomplete')return '';
+ if(category==='process_lock'||fault?.recoverable===false)return t('config.fault.desktopLogHint');
+ if(recovery?.requiresDesktopControl)return t('config.fault.desktopControlHint');
+ if(recovery?.canRecover!==true)return t('config.fault.desktopLogHint');
+ return t('config.fault.webControlHint',{action:t('config.fault.stopRecover')});
 }
 function localizeFaultReason(code){
  return t(FAULT_REASONS.has(code)?`config.fault.reason.${code}`:'config.fault.reason.unknown');
@@ -1024,28 +1031,31 @@ function renderFaultRecoveryBanner(state){
  const sessionState=state?.backend?.sessionState??'faulted';
  const fault=state?.fault??state?.backend?.fault??null;
  const recovery=state?.recovery??null;
- const nextFaultKey=[sessionState,fault?.category??'',fault?.code??'',fault?.occurredAt??''].join('|');
+ const copy=localizeFault(sessionState,fault);
+ // A zero PID describes missing registration only. It is never stop evidence.
+ const unregisteredHost=copy.category==='launch_failed'&&state?.backend?.session?.orchestratorPid===0;
+ const hint=unregisteredHost?'':faultActionHint(copy.category,fault,recovery);
+ const nextFaultKey=[sessionState,fault?.category??'',fault?.code??'',fault?.occurredAt??'',unregisteredHost,hint].join('|');
  if(nextFaultKey!==lastFaultKey){
   lastFaultKey=nextFaultKey;
   faultFeedbackText='';
   faultFeedbackTone='';
  }
- const copy=localizeFault(sessionState,fault);
  const titleEl=$('faultRecoveryTitle');
  if(titleEl)titleEl.textContent=copy.title;
  const detailEl=$('faultRecoveryDetail');
- if(detailEl)detailEl.textContent=copy.detail;
- const desktopControlRequired=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
+ if(detailEl)detailEl.textContent=unregisteredHost?t('config.fault.unregisteredHost'):copy.detail;
+ const webRecoveryBlocked=Boolean(recovery?.requiresDesktopControl||recovery?.canRecover===false);
  const feedbackEl=$('faultRecoveryFeedback');
  if(feedbackEl){
-  feedbackEl.textContent=faultFeedbackText||(desktopControlRequired?t('config.fault.desktopControlHint'):'');
+  feedbackEl.textContent=faultFeedbackText||(faultActionBusy?'':hint);
   if(faultFeedbackTone)feedbackEl.dataset.tone=faultFeedbackTone;
   else delete feedbackEl.dataset.tone;
  }
  const recoverBtn=$('faultRecoverBtn');
  if(recoverBtn){
   recoverBtn.textContent=t(faultActionBusy&&faultActionKind==='recover'?'config.fault.recovering':'config.fault.stopRecover');
-  recoverBtn.disabled=faultActionBusy||desktopControlRequired;
+  recoverBtn.disabled=faultActionBusy||webRecoveryBlocked;
  }
  const openLogBtn=$('faultOpenLogBtn');
  if(openLogBtn){
