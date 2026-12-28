@@ -18,3 +18,4 @@ if($Test){
  & "$env:CARGO_HOME/bin/cargo.exe" @cargoBase test @cargoTail
  if($LASTEXITCODE){throw 'Native receiver tests failed'}
 }
+& "$root/tools/Stage-CargoRuntime.ps1" -Path "$env:CARGO_TARGET_DIR/release/nsp_native_receiver.dll"

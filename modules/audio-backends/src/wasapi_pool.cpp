@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
 #include <thread>
@@ -45,6 +46,50 @@ constexpr size_t kRenderRingFrames = 16384;
 constexpr size_t kRenderRingMask = kRenderRingFrames - 1;
 constexpr size_t kResamplerBatchFrames = 512;
 constexpr unsigned kMaxRecoveryAttempts = 8;
+
+constexpr bool supportedDeviceRate(UINT32 rate) noexcept {
+  return rate == 44100 || rate == kSourceSampleRate || rate == 96000;
+}
+
+bool sharedStereoFloat(const WAVEFORMATEX* f) noexcept {
+  if (!f || f->nChannels != 2 || f->wBitsPerSample != 32 || f->nBlockAlign != 8 ||
+      !supportedDeviceRate(f->nSamplesPerSec) || f->nAvgBytesPerSec != f->nSamplesPerSec * 8) {
+    return false;
+  }
+  if (f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+  if (f->wFormatTag != WAVE_FORMAT_EXTENSIBLE || f->cbSize < 22) return false;
+  const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f);
+  constexpr GUID ieeeFloat{WAVE_FORMAT_IEEE_FLOAT, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
+  return ext->Samples.wValidBitsPerSample == 32 &&
+         (ext->dwChannelMask == 0 || ext->dwChannelMask == 3) &&
+         std::memcmp(&ext->SubFormat, &ieeeFloat, sizeof(ieeeFloat)) == 0;
+}
+
+// Keep the fractional phase in device-rate units. At nominal clock speed
+// adding 48000 and reducing modulo the endpoint rate is exact, including
+// 160:147. The same bounded accumulator integrates non-integral servo steps.
+struct SourcePhase {
+  uint64_t whole = 0;
+  double fraction = 0;
+
+  double position(UINT32 rate) const noexcept {
+    return static_cast<double>(whole) + fraction / rate;
+  }
+
+  void advance(double ticks, UINT32 rate) noexcept {
+    fraction += ticks;
+    // With a 44.1 kHz minimum rate and at most 1.002x correction, an
+    // output sample crosses at most two source sample boundaries.
+    if (fraction >= rate) {
+      fraction -= rate;
+      ++whole;
+      if (fraction >= rate) {
+        fraction -= rate;
+        ++whole;
+      }
+    }
+  }
+};
 
 enum class PoolState : UINT32 {
   starting = 0,
@@ -363,12 +408,15 @@ struct WasapiPool {
   std::wstring endpoint;
   bool exclusive = false;
   UINT32 requestedPeriodFrames = 480;
+  UINT32 requestedRate = 0;  // Zero follows GetMixFormat, exclusive always requests an exact rate.
+  bool rateAware = false;     // v1/v2 preserve their original format limits and drain contract.
 
   std::atomic<UINT32> deviceFrames{0};
   std::atomic<UINT32> deviceBits{32};
   std::atomic<UINT32> validBits{32};
   std::atomic<bool> deviceFloat{true};
   std::atomic<UINT32> endpointSampleRate{kSourceSampleRate};
+  std::atomic<UINT32> sourceLookahead{0};
   std::atomic<REFERENCE_TIME> devicePeriod{0};
   std::atomic<REFERENCE_TIME> streamLatency{0};
 
@@ -387,7 +435,7 @@ struct WasapiPool {
   std::array<float, kResamplerBatchFrames * 2> resamplerStagePcm{};
   std::array<double, kResamplerBatchFrames> resamplerStageSrcPos{};
   spatial::ClockRateServo clockServo{};
-  double srcCursor = 0.0;
+  SourcePhase sourcePhase{};
   uint64_t expectedFirst = 0;
   bool hasFirstAnchor = false;
   uint64_t seenClockSeq = 0;
@@ -395,6 +443,7 @@ struct WasapiPool {
   uint64_t resampledInputFramesCount = 0;
   std::atomic<uint64_t> resampledUpToInputFrames{0};
   std::atomic<uint64_t> committedRenderReadPos{0};
+  std::atomic<uint64_t> drainedRenderReadPos{0};
   std::atomic<uint64_t> continuityGaps{0};
 
   // Lock-free seqlock for clock observations (render thread -> resampler worker).
@@ -431,6 +480,7 @@ struct WasapiPool {
   std::atomic<HRESULT> lastRecoverableError{S_OK};
   std::atomic<UINT64> recoveries{0};
   std::atomic<UINT64> received{0}, released{0}, written{0}, silence{0}, blocks{0}, overflow{0}, highWater{0};
+  std::atomic<double> writtenSeconds{0.0};
   std::atomic<UINT32> phase{0}, stallPhase{0};
 
 #ifdef NSP_WASAPI_TRACE
@@ -442,8 +492,8 @@ struct WasapiPool {
   bool volumeInitialized = false, volumeCom = false;
   float volumeMaxDb = 0;
 
-  explicit WasapiPool(const wchar_t* id, bool x = false, UINT32 period = 480)
-      : endpoint(id), exclusive(x), requestedPeriodFrames(period) {
+  WasapiPool(const wchar_t* id, bool x, UINT32 period, UINT32 rate, bool v3)
+      : endpoint(id), exclusive(x), requestedPeriodFrames(period), requestedRate(rate), rateAware(v3) {
 #ifdef NSP_WASAPI_TRACE
     trace.open();
 #endif
@@ -514,6 +564,7 @@ struct WasapiPool {
 
   HRESULT openEndpoint(EndpointHandles& ep, HANDLE event) {
     ep.releaseAll(false);
+    ep = {};
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&ep.enumerator));
     if (SUCCEEDED(hr)) hr = ep.enumerator->GetDevice(endpoint.c_str(), &ep.device);
     if (SUCCEEDED(hr)) hr = ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ep.client);
@@ -531,34 +582,43 @@ struct WasapiPool {
           auto& fmt = candidate.Format;
           fmt.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
           fmt.nChannels = 2;
-          fmt.nSamplesPerSec = kSourceSampleRate;
+          fmt.nSamplesPerSec = requestedRate;
           fmt.wBitsPerSample = (WORD)bits[i];
           fmt.nBlockAlign = (WORD)(2 * bits[i] / 8);
-          fmt.nAvgBytesPerSec = kSourceSampleRate * fmt.nBlockAlign;
+          fmt.nAvgBytesPerSec = requestedRate * fmt.nBlockAlign;
           fmt.cbSize = 22;
           candidate.Samples.wValidBitsPerSample = (WORD)valid[i];
           candidate.dwChannelMask = 3;
           candidate.SubFormat = {(DWORD)(i == 0 ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM),
                                  0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
-          if (ep.client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt, nullptr) == S_OK) {
+          const HRESULT probe = ep.client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt, nullptr);
+          if (probe == S_OK) {
             selected = candidate;
             ep.bits = bits[i];
             ep.validBits = valid[i];
             ep.isFloat = (i == 0);
-            ep.sampleRate = kSourceSampleRate;
+            ep.sampleRate = requestedRate;
             hr = S_OK;
+            break;
+          }
+          if (FAILED(probe) && probe != AUDCLNT_E_UNSUPPORTED_FORMAT) {
+            hr = probe;
             break;
           }
         }
       }
       if (SUCCEEDED(hr)) {
-        REFERENCE_TIME period = (std::max)(minimum, (REFERENCE_TIME)llround(requestedPeriodFrames * 10000000.0 / kSourceSampleRate));
+        REFERENCE_TIME period = (std::max)(minimum, (REFERENCE_TIME)llround(requestedPeriodFrames * 10000000.0 / ep.sampleRate));
         hr = ep.client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period, &selected.Format, nullptr);
         if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
           UINT32 aligned = 0;
           hr = ep.client->GetBufferSize(&aligned);
+          if (SUCCEEDED(hr) && (aligned == 0 || aligned > kMaxBlockFrames)) hr = AUDCLNT_E_BUFFER_SIZE_ERROR;
           if (SUCCEEDED(hr)) {
-            period = (REFERENCE_TIME)llround(aligned * 10000000.0 / kSourceSampleRate);
+            period = (REFERENCE_TIME)llround(aligned * 10000000.0 / ep.sampleRate);
+            if (period < minimum) hr = AUDCLNT_E_BUFFER_SIZE_ERROR;
+          }
+          if (SUCCEEDED(hr)) {
             ep.client->Release();
             ep.client = nullptr;
             hr = ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ep.client);
@@ -574,11 +634,8 @@ struct WasapiPool {
     WAVEFORMATEX* f = nullptr;
     if (SUCCEEDED(hr) && !exclusive) hr = ep.client->GetMixFormat(&f);
     if (SUCCEEDED(hr) && !exclusive) {
-      const bool floating = f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
-                            (f->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-                             reinterpret_cast<WAVEFORMATEXTENSIBLE*>(f)->SubFormat.Data1 == WAVE_FORMAT_IEEE_FLOAT);
-      const bool supportedRate = (f->nSamplesPerSec == 44100 || f->nSamplesPerSec == 48000);
-      if (f->nChannels != 2 || !supportedRate || f->wBitsPerSample != 32 || !floating) {
+      if (!sharedStereoFloat(f) || (!rateAware && f->nSamplesPerSec == 96000) ||
+          (requestedRate != 0 && requestedRate != f->nSamplesPerSec)) {
         hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
       } else {
         ep.sampleRate = f->nSamplesPerSec;
@@ -622,12 +679,22 @@ struct WasapiPool {
       validBits.store(ep.validBits, std::memory_order_release);
       deviceFloat.store(ep.isFloat, std::memory_order_release);
       endpointSampleRate.store(ep.sampleRate, std::memory_order_release);
+      const double initialStep = ep.sampleRate == kSourceSampleRate ? 1.002 : double(kSourceSampleRate) / ep.sampleRate;
+      sourceLookahead.store(spatial::HighQualitySinc::Radius(initialStep), std::memory_order_relaxed);
       devicePeriod.store(ep.devicePeriod, std::memory_order_release);
       streamLatency.store(ep.streamLatency, std::memory_order_release);
     } else {
       ep.releaseAll(false);
     }
     return hr;
+  }
+
+  void clearSourceHistory() noexcept {
+    srcHistory.reset();
+    resampler.Reset();
+    sourcePhase = {};
+    expectedFirst = 0;
+    hasFirstAnchor = false;
   }
 
   void resamplerRun() {
@@ -641,76 +708,45 @@ struct WasapiPool {
         reportedClockPpm.store(0.0, std::memory_order_relaxed);
         reportedClockPhaseMs.store(0.0, std::memory_order_relaxed);
         reportedClockResets.store(clockServo.Resets(), std::memory_order_relaxed);
-        srcHistory.reset();
-        resampler.Reset();
-        srcCursor = 0.0;
+        clearSourceHistory();
         resetAck.store(req, std::memory_order_release);
       }
 
       // 1. Drain available 48 kHz input blocks from lock-free InputBlockRing into SourceHistory.
       bool ingested = false;
+      bool endOfSegment = false;
       while (const InputBlock* blk = inputRing.peek()) {
-        // Leave headroom in circular source history for sinc filter lookback,
-        // including any gap silence that will be appended before this block.
-        const uint64_t unreadSrc = (srcHistory.end > static_cast<uint64_t>(srcCursor))
-                                       ? (srcHistory.end - static_cast<uint64_t>(srcCursor))
-                                       : 0;
-        uint64_t pendingGapFrames = 0;
-        if (hasFirstAnchor && blk->first > expectedFirst) {
-          const uint64_t gap = blk->first - expectedFirst;
-          if (gap <= kMaxBlockFrames) {
-            pendingGapFrames = gap;
-          }
-        }
-        if (unreadSrc + pendingGapFrames + blk->frames + 512 >= kSrcHistoryFrames) break;
-
-        if (!hasFirstAnchor) {
-          expectedFirst = blk->first;
-          hasFirstAnchor = true;
-        } else if (blk->first > expectedFirst) {
-          const uint64_t gap = blk->first - expectedFirst;
-          continuityGaps.fetch_add(1, std::memory_order_relaxed);
-          if (gap <= kMaxBlockFrames) {
-            srcHistory.appendSilence(static_cast<uint32_t>(gap));
-          } else {
-            // Large jump: realign continuity anchor without unbounded padding.
-            expectedFirst = blk->first;
-            resampler.Reset();
-          }
-        } else if (blk->first < expectedFirst) {
-          if (blk->first == 0) {
-            // Stream restarted from frame 0.
-            expectedFirst = 0;
-            resampler.Reset();
-          } else {
-            const uint64_t overlap = expectedFirst - blk->first;
-            if (overlap >= blk->frames) {
-              resampledInputFramesCount += blk->frames;
-              inputRing.consume();
-#ifdef NSP_WASAPI_MOCK_TEST
-              wasapi_mock::notifyInputConsumed();
-#endif
-              SetEvent(inputSpaceEvent);
-              ingested = true;
-              continue;
+        if (state.load(std::memory_order_acquire) != static_cast<UINT32>(PoolState::recovering)) {
+          uint64_t gap = hasFirstAnchor && blk->first > expectedFirst ? blk->first - expectedFirst : 0;
+          if (gap > kMaxBlockFrames || (hasFirstAnchor && blk->first == 0)) {
+            // Preserve every unread sample on the old side, using a zero
+            // extension for the sinc rather than borrowing from a new stream.
+            if (sourcePhase.whole < srcHistory.end) {
+              endOfSegment = true;
+              break;
             }
-            const uint32_t skip = static_cast<uint32_t>(overlap);
-            const uint32_t keep = blk->frames - skip;
-            srcHistory.appendFrames(blk->pcm.data() + static_cast<size_t>(skip) * 2, keep);
+            srcHistory.base = srcHistory.end;
+            resampler.Reset();
+            sourcePhase = {srcHistory.end, 0};
+            hasFirstAnchor = false;
+            gap = 0;
+            continuityGaps.fetch_add(1, std::memory_order_relaxed);
+          }
+          const uint64_t overlap = hasFirstAnchor && blk->first < expectedFirst ? expectedFirst - blk->first : 0;
+          if (overlap < blk->frames) {
+            const auto keep = static_cast<UINT32>(blk->frames - overlap);
+            const uint64_t unread = srcHistory.end > sourcePhase.whole ? srcHistory.end - sourcePhase.whole : 0;
+            // Reserve history for backward taps and account for short gaps.
+            if (unread + gap + keep + 512 >= kSrcHistoryFrames) break;
+            if (gap != 0) {
+              srcHistory.appendSilence(static_cast<uint32_t>(gap));
+              continuityGaps.fetch_add(1, std::memory_order_relaxed);
+            }
+            srcHistory.appendFrames(blk->pcm.data() + static_cast<size_t>(overlap) * 2, keep);
             expectedFirst = blk->first + blk->frames;
-            resampledInputFramesCount += blk->frames;
-            inputRing.consume();
-#ifdef NSP_WASAPI_MOCK_TEST
-            wasapi_mock::notifyInputConsumed();
-#endif
-            SetEvent(inputSpaceEvent);
-            ingested = true;
-            continue;
+            hasFirstAnchor = true;
           }
         }
-
-        srcHistory.appendFrames(blk->pcm.data(), blk->frames);
-        expectedFirst = blk->first + blk->frames;
         resampledInputFramesCount += blk->frames;
         inputRing.consume();
 #ifdef NSP_WASAPI_MOCK_TEST
@@ -763,9 +799,7 @@ struct WasapiPool {
       if (curState == static_cast<UINT32>(PoolState::recovering)) {
         // While recovering, discard stale pre-recovery history so publisher stays unblocked
         // and no stale pre-recovery audio bleeds into the first post-recovery block.
-        srcHistory.reset();
-        resampler.Reset();
-        srcCursor = 0.0;
+        clearSourceHistory();
         if (inputRing.available() == 0) {
           resampledUpToInputFrames.store(resampledInputFramesCount, std::memory_order_release);
         }
@@ -780,63 +814,54 @@ struct WasapiPool {
 
       // 3. Resample 48 kHz -> endpointSampleRate with HighQualitySinc + ClockRateServo.
       const UINT32 outRate = endpointSampleRate.load(std::memory_order_acquire);
-      const double step = (static_cast<double>(kSourceSampleRate) / static_cast<double>(outRate)) * clockServo.Ratio();
+      const double ticks = kSourceSampleRate * clockServo.Ratio();
+      const double step = ticks / outRate;
       activeStep.store(step, std::memory_order_relaxed);
 
       const bool isDraining = draining.load(std::memory_order_acquire) && inputRing.available() == 0;
-      const unsigned radius = spatial::HighQualitySincSession::Lookahead(step);
+      const bool unityBypass =
+          outRate == kSourceSampleRate && step == 1.0 && sourcePhase.fraction == 0;
+      // On the 48 kHz bypass reserve the full servo range so switching to
+      // fractional interpolation cannot starve the next period.
+      const unsigned requiredLookahead =
+          spatial::HighQualitySincSession::Lookahead(unityBypass ? 1.002 : step);
+      sourceLookahead.store(requiredLookahead, std::memory_order_relaxed);
       const UINT32 cap = deviceFrames.load(std::memory_order_acquire);
       const uint64_t targetFill = std::clamp<uint64_t>(
           static_cast<uint64_t>((std::max)(cap, requestedPeriodFrames)) * 3ULL,
           1024ULL,
           8192ULL);
 
-      const bool unityBypass =
-          (outRate == kSourceSampleRate) && (step == 1.0) && (std::floor(srcCursor) == srcCursor);
-      // Reserve sinc lookahead for the full ClockRateServo positive range (ratio <= 1.002)
-      // so switching from 48 kHz unity bypass to HighQualitySinc on the first non-zero clock
-      // correction never starves the active period during non-draining playback.
-      const unsigned requiredLookahead =
-          unityBypass ? spatial::HighQualitySincSession::Lookahead(1.002) : radius;
-      const double srcEnd = static_cast<double>(srcHistory.end);
-
+      // Limit the batch in source-frame units. A discontinuity has the
+      // same zero-extension boundary as EOF, but must not cross segments.
+      const auto limit = isDraining || endOfSegment
+          ? srcHistory.end
+          : srcHistory.end - (std::min<uint64_t>)(requiredLookahead, srcHistory.end);
       bool produced = false;
-      while (true) {
+      while (sourcePhase.whole < limit) {
         const uint64_t avail = renderRing.available();
-        if (!isDraining && avail >= targetFill) break;
-        const uint64_t freeFrames = avail < kRenderRingFrames ? (kRenderRingFrames - avail) : 0;
-        if (freeFrames == 0) break;
-        if (srcCursor >= srcEnd) break;
-        if (!isDraining && srcCursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
-
-        uint64_t maxToProduce = freeFrames;
-        if (!isDraining && targetFill > avail) {
-          maxToProduce = (std::min)(maxToProduce, targetFill - avail);
-        }
-        const size_t batchLimit = static_cast<size_t>((std::min<uint64_t>)(maxToProduce, kResamplerBatchFrames));
+        const uint64_t target = isDraining ? kRenderRingFrames : targetFill;
+        if (avail >= target) break;
+        const size_t batchLimit = static_cast<size_t>(
+            (std::min<uint64_t>)(target - avail, kResamplerBatchFrames));
 
         size_t count = 0;
-        double cursor = srcCursor;
+        auto next = sourcePhase;
         if (unityBypass) {
-          for (; count < batchLimit; ++count) {
-            if (cursor >= srcEnd) break;
-            if (!isDraining && cursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
-            if (const float* srcFrame = srcHistory.frame(static_cast<std::int64_t>(cursor))) {
+          for (; count < batchLimit && next.whole < limit; ++count) {
+            if (const float* srcFrame = srcHistory.frame(static_cast<std::int64_t>(next.whole))) {
               resamplerStagePcm[count * 2] = srcFrame[0];
               resamplerStagePcm[count * 2 + 1] = srcFrame[1];
             } else {
               resamplerStagePcm[count * 2] = 0.f;
               resamplerStagePcm[count * 2 + 1] = 0.f;
             }
-            cursor += step;
-            resamplerStageSrcPos[count] = cursor;
+            resamplerStageSrcPos[count] = static_cast<double>(++next.whole);
           }
         } else {
-          for (; count < batchLimit; ++count) {
-            if (cursor >= srcEnd) break;
-            if (!isDraining && cursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
+          for (; count < batchLimit && next.whole < limit; ++count) {
             resampler.SampleRing(
-                cursor,
+                next.position(outRate),
                 step,
                 2,
                 srcHistory.data.data(),
@@ -844,30 +869,34 @@ struct WasapiPool {
                 static_cast<std::int64_t>(srcHistory.base),
                 static_cast<std::int64_t>(srcHistory.end),
                 std::span<float>(&resamplerStagePcm[count * 2], 2));
-            cursor += step;
-            resamplerStageSrcPos[count] = cursor;
+            next.advance(ticks, outRate);
+            resamplerStageSrcPos[count] = next.position(outRate);
           }
         }
 
-        if (count == 0) break;
         const size_t pushed = renderRing.pushBatch(
             resamplerStagePcm.data(), resamplerStageSrcPos.data(), count);
-        if (pushed == 0) break;
+        if (!pushed) break;
         if (unityBypass) {
           unityBypassFrames.fetch_add(pushed, std::memory_order_relaxed);
         } else {
           sincResampledFrames.fetch_add(pushed, std::memory_order_relaxed);
         }
-        srcCursor = resamplerStageSrcPos[pushed - 1];
         produced = true;
-        if (pushed < count) break;
+        if (pushed < count) {
+          // Preserve the exact rational phase even on a partial commit.
+          for (size_t i = 0; i < pushed; ++i) sourcePhase.advance(ticks, outRate);
+          break;
+        }
+        sourcePhase = next;
       }
 
       if (produced) {
         SetEvent(renderReadyEvent);
       }
 
-      if (inputRing.available() == 0 && srcCursor >= static_cast<double>(srcHistory.end)) {
+      if (inputRing.available() == 0 && sourcePhase.whole >= srcHistory.end) {
+        if (rateAware && isDraining) srcHistory.base = srcHistory.end;
         resampledUpToInputFrames.store(resampledInputFramesCount, std::memory_order_release);
         if (isDraining) {
           SetEvent(renderReadyEvent);
@@ -944,6 +973,10 @@ struct WasapiPool {
       uint64_t seenRenderGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
       UINT64 devPosOrigin = 0;
       uint64_t totalDeviceFramesWritten = 0;
+      const double previousSeconds = writtenSeconds.load(std::memory_order_relaxed);
+      uint64_t segmentWritten = 0;
+      uint64_t lastDataEnd = 0;
+      uint64_t pendingDrainPos = 0;
       uint64_t writtenFramesAtAnchor = 0;
       double lastConsumedSrc = 0.0;
       const UINT32 capacity = ep.capacity;
@@ -998,10 +1031,30 @@ struct WasapiPool {
         if (!exclusive) {
           hr = ep.client->GetCurrentPadding(&padding);
           if (FAILED(hr)) break;
+          if (padding > capacity) {
+            hr = AUDCLNT_E_BUFFER_SIZE_ERROR;
+            break;
+          }
+        }
+        if (pendingDrainPos != 0) {
+          // A successful ReleaseBuffer only queues samples. Shared padding
+          // locates the last real frame. In event-exclusive mode the two
+          // alternating buffers must both advance before Stop is safe.
+          const uint64_t inFlight = exclusive ? capacity : padding;
+          if (totalDeviceFramesWritten >= lastDataEnd + inFlight) {
+            drainedRenderReadPos.store(pendingDrainPos, std::memory_order_release);
+            pendingDrainPos = 0;
+            if (draining.load(std::memory_order_acquire)) SetEvent(drainEvent);
+          }
         }
         UINT32 frames = targetFillFrames > padding ? targetFillFrames - padding : 0;
+        const bool isDrainingNow = draining.load(std::memory_order_acquire);
         if (!started && !exclusive && preStartDrain) {
           frames = (std::min)(frames, static_cast<UINT32>(preStartAvail));
+        }
+        if (rateAware && !exclusive && isDrainingNow) {
+          // Shared streams can end on the actual partial frame count.
+          frames = (std::min)(frames, static_cast<UINT32>(renderRing.available()));
         }
         if (!frames) continue;
 
@@ -1014,7 +1067,8 @@ struct WasapiPool {
         if (FAILED(hr)) break;
 
         phase.store(5, std::memory_order_relaxed);
-        const bool isDrainingNow = draining.load(std::memory_order_acquire);
+        const bool plannedEnd = rateAware && isDrainingNow &&
+            resampledUpToInputFrames.load(std::memory_order_acquire) >= received.load(std::memory_order_acquire);
 
         float* const scratch = renderScratch.data();
         const UINT32 at = static_cast<UINT32>(renderRing.popBatch(scratch, frames, lastConsumedSrc));
@@ -1023,13 +1077,17 @@ struct WasapiPool {
                       0,
                       static_cast<size_t>(frames - at) * 2 * sizeof(float));
         }
-        for (UINT32 i = 0; i < frames; ++i) {
+        // Do not extend the last impulse with a held-sample underrun
+        // fade after EOF. The device period is padded with exact zeros.
+        const UINT32 rampFrames = plannedEnd ? at : frames;
+        for (UINT32 i = 0; i < rampFrames; ++i) {
           gapRamp.Process(std::span<float>(scratch + static_cast<size_t>(i) * 2, 2), i < at);
         }
         convertStereoPcm(bytes, scratch, frames, at, ep.isFloat, ep.bits, ep.validBits, ditherState);
 
         if (at < frames) {
-          if (!isDrainingNow) {
+          if (plannedEnd && at != 0) gapRamp.Reset(static_cast<double>(ep.sampleRate));
+          if (!isDrainingNow || (rateAware && !plannedEnd)) {
             silence.fetch_add(frames - at, std::memory_order_relaxed);
           }
           seenRenderGapEpoch = clockGapEpoch.fetch_add(1, std::memory_order_release) + 1;
@@ -1045,7 +1103,13 @@ struct WasapiPool {
         deviceCursor += frames;
 #endif
         written.fetch_add(at, std::memory_order_release);
-        committedRenderReadPos.store(renderRing.readPos.load(std::memory_order_relaxed), std::memory_order_release);
+        if (at != 0) {
+          segmentWritten += at;
+          writtenSeconds.store(previousSeconds + static_cast<double>(segmentWritten) / ep.sampleRate,
+                               std::memory_order_release);
+          lastDataEnd = totalDeviceFramesWritten + at;
+          if (rateAware) pendingDrainPos = renderRing.readPos.load(std::memory_order_relaxed);
+        }
         totalDeviceFramesWritten += frames;
 
         if (!started) {
@@ -1053,6 +1117,7 @@ struct WasapiPool {
           if (FAILED(hr)) break;
           started = true;
         }
+        committedRenderReadPos.store(renderRing.readPos.load(std::memory_order_relaxed), std::memory_order_release);
 
         const uint64_t curRenderGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
         if (curRenderGapEpoch != seenRenderGapEpoch) {
@@ -1127,8 +1192,20 @@ struct WasapiPool {
         for (unsigned waitIter = 0; waitIter < 50 && resetAck.load(std::memory_order_acquire) != req; ++waitIter) {
           if (WaitForSingleObject(stop, 1) == WAIT_OBJECT_0) break;
         }
+        if (resetAck.load(std::memory_order_acquire) != req) {
+          if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) {
+            state.store(static_cast<UINT32>(PoolState::stopped), std::memory_order_release);
+          } else {
+            error.store(HRESULT_FROM_WIN32(ERROR_TIMEOUT), std::memory_order_release);
+            state.store(static_cast<UINT32>(PoolState::faulted), std::memory_order_release);
+            SetEvent(drainEvent);
+            SetEvent(inputSpaceEvent);
+          }
+          break;
+        }
         renderRing.clearConsumer();
         committedRenderReadPos.store(renderRing.readPos.load(std::memory_order_relaxed), std::memory_order_release);
+        drainedRenderReadPos.store(renderRing.readPos.load(std::memory_order_relaxed), std::memory_order_release);
 
         // Bounded backoff recovery loop.
         static constexpr DWORD kBackoffMs[kMaxRecoveryAttempts] = {25, 50, 100, 150, 200, 250, 250, 250};
@@ -1191,29 +1268,51 @@ struct WasapiPool {
 
 static std::atomic<HRESULT> lastOpenError{S_OK};
 
+static void* openPool(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 rate, bool rateAware) noexcept {
+  if (!id || !*id || exclusive > 1 || periodFrames < kMinPeriodFrames || periodFrames > kMaxPeriodFrames ||
+      (!supportedDeviceRate(rate) && (exclusive || rate != 0))) {
+    lastOpenError = E_INVALIDARG;
+    return nullptr;
+  }
+  try {
+    auto pool = std::make_unique<WasapiPool>(id, exclusive != 0, periodFrames, rate, rateAware);
+    auto* p = pool.get();
+    if (!p->handlesValid()) {
+      const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+      lastOpenError = FAILED(hr) ? hr : E_FAIL;
+      return nullptr;
+    }
+    // Prepare the sinc tables before playback, even for a nominally 48 kHz
+    // session that may need its first fractional step while running.
+    std::array<float, 2> scratch{};
+    spatial::HighQualitySinc::SampleRing(0.0, 1.0, 2, p->srcHistory.data.data(), kSrcHistoryFrames, 0, 1, scratch);
+    p->renderThread = std::thread([p] { p->run(); });
+    const DWORD wait = WaitForSingleObject(p->initEvent, 5000);
+    if (wait != WAIT_OBJECT_0 || FAILED(p->error.load(std::memory_order_acquire))) {
+      lastOpenError = wait == WAIT_OBJECT_0 ? p->error.load(std::memory_order_acquire)
+                                            : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+      return nullptr;
+    }
+    p->resamplerThread = std::thread([p] { p->resamplerRun(); });
+    lastOpenError = S_OK;
+    return pool.release();
+  } catch (const std::bad_alloc&) {
+    lastOpenError = E_OUTOFMEMORY;
+  } catch (...) {
+    lastOpenError = E_FAIL;
+  }
+  return nullptr;
+}
+
+// v3 uses device frames for periodFrames. A shared zero follows the mix on
+// initial open and recovery. All nonzero requests must match exactly.
+extern "C" NSP_WASAPI_EXPORT void* nsp_wasapi_open_v3(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames,
+                                                     UINT32 requestedRate) {
+  return openPool(id, exclusive, periodFrames, requestedRate, true);
+}
+
 extern "C" NSP_WASAPI_EXPORT void* nsp_wasapi_open_v2(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames) {
-  if (!id || !*id || exclusive > 1 || periodFrames < kMinPeriodFrames || periodFrames > kMaxPeriodFrames) {
-    lastOpenError.store(E_INVALIDARG, std::memory_order_release);
-    return nullptr;
-  }
-  auto* p = new WasapiPool(id, exclusive != 0, periodFrames);
-  if (!p->handlesValid()) {
-    lastOpenError.store(HRESULT_FROM_WIN32(GetLastError()), std::memory_order_release);
-    delete p;
-    return nullptr;
-  }
-  p->renderThread = std::thread([p] { p->run(); });
-  const DWORD wait = WaitForSingleObject(p->initEvent, 5000);
-  if (wait != WAIT_OBJECT_0 || FAILED(p->error.load(std::memory_order_acquire))) {
-    lastOpenError.store(wait == WAIT_OBJECT_0 ? p->error.load(std::memory_order_acquire)
-                                              : HRESULT_FROM_WIN32(ERROR_TIMEOUT),
-                        std::memory_order_release);
-    delete p;
-    return nullptr;
-  }
-  p->resamplerThread = std::thread([p] { p->resamplerRun(); });
-  lastOpenError.store(S_OK, std::memory_order_release);
-  return p;
+  return openPool(id, exclusive, periodFrames, exclusive ? kSourceSampleRate : 0, false);
 }
 
 extern "C" NSP_WASAPI_EXPORT void* nsp_wasapi_open(const wchar_t* id) {
@@ -1237,7 +1336,8 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_process(void*, UINT32 op, float*, UI
 
 extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first, const float* pcm, UINT32 frames, UINT32 channels, UINT32, void* token, Release release) {
   auto* p = static_cast<WasapiPool*>(context);
-  if (!p || !pcm || !release || !token || channels != 2 || !frames || frames > kMaxBlockFrames || p->isFaulted()) {
+  if (!p || !pcm || !release || !token || channels != 2 || !frames || frames > kMaxBlockFrames ||
+      first > UINT64_MAX - frames || p->isFaulted()) {
     return -1;
   }
   // Reject nonfinite/over-range output rather than silently clip or alter DSP.
@@ -1247,10 +1347,11 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first,
 
   p->clearDraining();
 
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+  std::chrono::steady_clock::time_point deadline{};
   while (!p->inputRing.push(first, pcm, frames)) {
     if (p->isFaulted() || WaitForSingleObject(p->stop, 0) == WAIT_OBJECT_0) return -1;
     const auto now = std::chrono::steady_clock::now();
+    if (deadline == std::chrono::steady_clock::time_point{}) deadline = now + std::chrono::seconds(1);
     if (now >= deadline) {
       p->stallPhase.store(p->phase.load(std::memory_order_relaxed), std::memory_order_relaxed);
       p->overflow.fetch_add(1, std::memory_order_relaxed);
@@ -1273,7 +1374,7 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_publish(void* context, UINT64 first,
 #endif
 #ifdef NSP_WASAPI_TRACE
   p->trace.mark(wasapi_trace::sink_publish, first, frames,
-                p->received.load(std::memory_order_relaxed) - p->written.load(std::memory_order_relaxed));
+                p->received.load(std::memory_order_relaxed));  // Source frames. device_write records device frames.
 #endif
   SetEvent(p->inputReadyEvent);
   release(token);
@@ -1295,27 +1396,41 @@ extern "C" NSP_WASAPI_EXPORT UINT32 nsp_wasapi_state(void* context) {
 extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UINT32 capacity) {
   if (!context || !out || !capacity) return;
   auto* p = static_cast<WasapiPool*>(context);
+  const auto state = p->state.load(std::memory_order_acquire);
+  char rate[16] = "null", buffer[16] = "null", lookahead[16] = "null";
+  if (state == static_cast<UINT32>(PoolState::running)) {
+    snprintf(rate, sizeof(rate), "%u", p->endpointSampleRate.load(std::memory_order_acquire));
+    snprintf(buffer, sizeof(buffer), "%u", p->deviceFrames.load(std::memory_order_relaxed));
+    snprintf(lookahead, sizeof(lookahead), "%u", p->sourceLookahead.load(std::memory_order_relaxed));
+  }
   snprintf(
       out,
       capacity,
-      "{\"mode\":\"%s\",\"state\":\"%s\",\"endpointSampleRate\":%u,\"deviceBits\":%u,\"validBits\":%u,"
-      "\"deviceFloat\":%s,\"deviceBufferFrames\":%u,\"devicePeriodMs\":%.6f,\"reportedStreamLatencyMs\":%.6f,"
-      "\"receivedFrames\":%llu,\"writtenFrames\":%llu,\"releasedBlocks\":%llu,\"blocks\":%llu,"
+      "{\"mode\":\"%s\",\"state\":\"%s\",\"sourceSampleRate\":%u,\"requestedDeviceSampleRate\":%u,"
+      "\"deviceSampleRate\":%s,\"endpointSampleRate\":%s,\"deviceBits\":%u,\"validBits\":%u,"
+      "\"deviceFloat\":%s,\"deviceBufferFrames\":%s,\"devicePeriodMs\":%.6f,\"reportedStreamLatencyMs\":%.6f,"
+      "\"receivedFrames\":%llu,\"writtenFrames\":%llu,\"writtenSeconds\":%.12f,\"releasedBlocks\":%llu,\"blocks\":%llu,"
+      "\"continuityGaps\":%llu,\"resamplerLookaheadSourceFrames\":%s,"
       "\"silenceFrames\":%llu,\"overflow\":%llu,\"queueHighWater\":%llu,\"nativeCopiesBeforeWasapi\":1,"
       "\"recoveries\":%llu,\"clockPpm\":%.3f,\"clockPhaseMs\":%.4f,\"clockResets\":%llu,\"unityBypassFrames\":%llu,\"sincResampledFrames\":%llu,\"phase\":%u,\"stallPhase\":%u,\"hr\":%ld}",
       p->exclusive ? "exclusive" : "shared",
-      stateName(p->state.load(std::memory_order_acquire)),
-      p->endpointSampleRate.load(std::memory_order_acquire),
+      stateName(state),
+      kSourceSampleRate,
+      p->requestedRate,
+      rate, rate,
       p->deviceBits.load(std::memory_order_relaxed),
       p->validBits.load(std::memory_order_relaxed),
       p->deviceFloat.load(std::memory_order_relaxed) ? "true" : "false",
-      p->deviceFrames.load(std::memory_order_relaxed),
+      buffer,
       p->devicePeriod.load(std::memory_order_relaxed) / 10000.,
       p->streamLatency.load(std::memory_order_relaxed) / 10000.,
       (unsigned long long)p->received.load(std::memory_order_acquire),
       (unsigned long long)p->written.load(std::memory_order_acquire),
+      p->writtenSeconds.load(std::memory_order_acquire),
       (unsigned long long)p->released.load(std::memory_order_relaxed),
       (unsigned long long)p->blocks.load(std::memory_order_relaxed),
+      (unsigned long long)p->continuityGaps.load(std::memory_order_relaxed),
+      lookahead,
       (unsigned long long)p->silence.load(std::memory_order_relaxed),
       (unsigned long long)p->overflow.load(std::memory_order_relaxed),
       (unsigned long long)p->highWater.load(std::memory_order_relaxed),
@@ -1345,6 +1460,7 @@ extern "C" NSP_WASAPI_EXPORT HRESULT nsp_wasapi_error(void* context) {
 extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout) {
   if (!context || !timeout) return -1;
   auto* p = static_cast<WasapiPool*>(context);
+  const auto generation = p->resetRequested.load(std::memory_order_acquire);
   const uint64_t targetInputFrames = p->received.load(std::memory_order_acquire);
   p->draining.store(true, std::memory_order_release);
   SetEvent(p->inputReadyEvent);
@@ -1352,16 +1468,17 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
   while (true) {
-    if (p->isFaulted()) {
+    if (p->isFaulted() || (p->rateAware &&
+        (p->state.load(std::memory_order_acquire) != static_cast<UINT32>(PoolState::running) ||
+         p->resetRequested.load(std::memory_order_acquire) != generation))) {
       p->clearDraining();
       return -3;
     }
     const bool allResampled =
         p->inputRing.available() == 0 &&
         p->resampledUpToInputFrames.load(std::memory_order_acquire) >= targetInputFrames;
-    const bool allRendered =
-        p->committedRenderReadPos.load(std::memory_order_acquire) >=
-        p->renderRing.writePos.load(std::memory_order_acquire);
+    const auto& played = p->rateAware ? p->drainedRenderReadPos : p->committedRenderReadPos;
+    const bool allRendered = played.load(std::memory_order_acquire) >= p->renderRing.writePos.load(std::memory_order_acquire);
     if (allResampled && allRendered) break;
 
     const auto now = std::chrono::steady_clock::now();
@@ -1378,6 +1495,9 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
   }
 
   const bool failed = p->isFaulted();
+  // v3 keeps planned silence active until the next publish. Its render
+  // thread has already observed actual queue progress within the timeout.
+  if (p->rateAware) return failed || p->resetRequested.load(std::memory_order_acquire) != generation ? -3 : 0;
   p->clearDraining();
   if (!failed && p->exclusive) {
     const UINT32 cap = p->deviceFrames.load(std::memory_order_relaxed);

@@ -5,6 +5,12 @@ use crate::convolution::ConvolverBank;
 use crate::convolution::{StereoMatrixConvolver, parse_wav_bytes};
 use nsp_binaural::{self as b, Snapshot, profile_file::ProfileKind, room::MeasuredRoom};
 
+const DECODER: usize = 16;
+const NEAR_FIELD_DVF: usize = 17;
+const SETTINGS_WORDS: usize = 18;
+pub(super) type BinauralSettings = [u64; SETTINGS_WORDS];
+
+/// Version 1 is also the common prefix of the version 2 wire layout.
 #[repr(C)]
 pub struct NativeBinauralConfig {
     pub size: u32,
@@ -26,22 +32,46 @@ pub struct NativeBinauralConfig {
     pub sofa: *const c_char,
     pub brir: *const c_char,
 }
+
+#[repr(C)]
+struct NativeBinauralConfigV2 {
+    base: NativeBinauralConfig,
+    decoder: u32,
+    near_field_dvf: u32,
+}
+
+struct CheckedConfig {
+    words: BinauralSettings,
+    sofa: *const c_char,
+    brir: *const c_char,
+}
+
 impl NativeBinauralConfig {
-    // Only the size/version prefix is guaranteed for a caller using a different ABI.
-    pub(super) unsafe fn checked_ref<'a>(ptr: *const Self) -> Option<&'a Self> {
+    // Read only the header until both size and version identify an exact
+    // layout. In particular, never form a v2 reference to a v1 allocation.
+    unsafe fn read_checked(ptr: *const Self) -> Option<CheckedConfig> {
         if ptr.is_null() || !ptr.is_aligned() {
             return None;
         }
         let [size, version] = unsafe { ptr.cast::<[u32; 2]>().read() };
-        if size as usize != std::mem::size_of::<Self>() || version != 1 {
-            return None;
-        }
-        unsafe { ptr.as_ref() }
+        let (base, decoder, near_field_dvf) = match (version, size as usize) {
+            (1, n) if n == size_of::<Self>() => (unsafe { &*ptr }, 1, 1),
+            (2, n) if n == size_of::<NativeBinauralConfigV2>() => {
+                let v2 = unsafe { &*ptr.cast::<NativeBinauralConfigV2>() };
+                (&v2.base, v2.decoder, v2.near_field_dvf)
+            }
+            _ => return None,
+        };
+        Some(CheckedConfig {
+            words: base.settings(decoder, near_field_dvf)?,
+            sofa: base.sofa,
+            brir: base.brir,
+        })
     }
 
-    fn settings(&self) -> Option<[u64; 16]> {
-        if self.size as usize != std::mem::size_of::<Self>()
-            || self.version != 1
+    fn settings(&self, decoder: u32, near_field_dvf: u32) -> Option<BinauralSettings> {
+        if decoder > 1
+            || near_field_dvf > 1
             || self.mode > 2
             || self.match_loudness > 1
             || self.max_direct > 64
@@ -49,14 +79,14 @@ impl NativeBinauralConfig {
         {
             return None;
         }
-        let mut w = [0; 16];
+        let mut w = [0; SETTINGS_WORDS];
         w[..4].copy_from_slice(&[
             self.mode.into(),
             self.match_loudness.into(),
             self.max_direct.into(),
             self.order.into(),
         ]);
-        for (v, x) in w[4..].iter_mut().zip([
+        for (v, x) in w[4..DECODER].iter_mut().zip([
             self.radius_mm,
             self.externalization,
             self.rt60,
@@ -72,10 +102,12 @@ impl NativeBinauralConfig {
         ]) {
             *v = x.to_bits().into();
         }
+        w[DECODER] = decoder.into();
+        w[NEAR_FIELD_DVF] = near_field_dvf.into();
         config(w).valid().then_some(w)
     }
 }
-fn config(w: [u64; 16]) -> b::BinauralConfig {
+fn config(w: BinauralSettings) -> b::BinauralConfig {
     let f = |i: usize| f32::from_bits(w[i] as u32);
     let mut cfg = b::BinauralConfig {
         mode: match w[0] {
@@ -95,6 +127,13 @@ fn config(w: [u64; 16]) -> b::BinauralConfig {
     let h = &mut cfg.hybrid;
     h.max_direct_objects = w[2] as usize;
     h.hoa_order = w[3] as u8;
+    h.decoder = match w[DECODER] {
+        0 => b::DecoderMode::MagLsPc,
+        1 => b::DecoderMode::BiMagLs,
+        _ => unreachable!("decoder validated before publication"),
+    };
+    h.near_field_dvf = w[NEAR_FIELD_DVF] != 0;
+    h.reference = false;
     h.head_radius_m = f(4) / 1000.;
     h.externalization = f(5);
     h.rt60_mid_s = f(6);
@@ -106,20 +145,31 @@ fn config(w: [u64; 16]) -> b::BinauralConfig {
 }
 pub(super) struct BinauralLiveControl {
     pose: Arc<b::AtomicHeadPoseSlot>,
-    settings: Snapshot<16>,
+    settings: Snapshot<SETTINGS_WORDS>,
     metrics: Snapshot<8>,
+    decoder: u64,
     has_room: bool,
 }
 impl BinauralLiveControl {
-    pub(super) fn prepare_settings(&self, n: &NativeBinauralConfig) -> Option<[u64; 16]> {
-        if !n.sofa.is_null() || !n.brir.is_null() || (n.mode == 2 && !self.has_room) {
+    pub(super) unsafe fn prepare_settings(
+        &self,
+        native: *const NativeBinauralConfig,
+    ) -> Option<BinauralSettings> {
+        let n = unsafe { NativeBinauralConfig::read_checked(native) }?;
+        // The decoder banks and file-backed profiles are prepared at creation.
+        // Reject changes before either standalone or coordinated publication.
+        if !n.sofa.is_null()
+            || !n.brir.is_null()
+            || (n.words[0] == 2 && !self.has_room)
+            || n.words[DECODER] != self.decoder
+        {
             return None;
         }
-        n.settings()
+        Some(n.words)
     }
 
     // Only control-thread writers can contend. The renderer reads once per block.
-    pub(super) fn publish_settings(&self, words: [u64; 16]) {
+    pub(super) fn publish_settings(&self, words: BinauralSettings) {
         while !self.settings.publish(words) {
             thread::yield_now();
         }
@@ -197,11 +247,13 @@ pub(super) struct Stage {
     lanes: StageLaneState,
     planar: Vec<f32>,
     objects: ObjectScratch,
-    last: [u64; 16],
+    last: BinauralSettings,
 }
 impl Stage {
-    unsafe fn new(native: &NativeBinauralConfig, compact: bool) -> Result<Self, String> {
-        let last = native.settings().ok_or("Invalid binaural configuration")?;
+    unsafe fn new(native: *const NativeBinauralConfig, compact: bool) -> Result<Self, String> {
+        let native = unsafe { NativeBinauralConfig::read_checked(native) }
+            .ok_or("Invalid binaural configuration")?;
+        let last = native.words;
         let mut cfg = config(last);
         let path = |p: *const c_char, kind: ProfileKind| -> Result<Option<String>, String> {
             if p.is_null() {
@@ -238,6 +290,7 @@ impl Stage {
             pose: pose.clone(),
             settings: Snapshot::new(last),
             metrics: Snapshot::new(NO_METRICS),
+            decoder: last[DECODER],
             has_room: room.is_some(),
         });
         let engine = b::BinauralEngine::with_room(cfg, pose, room).map_err(|e| format!("{e:?}"))?;
@@ -320,19 +373,15 @@ impl Stage {
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
-        let m = self
-            .engine
-            .metrics_at(if self.engine.pose_timestamp_ns() != 0 {
-                qpc_ns()
-            } else {
-                0
-            });
+        let m = self.engine.metrics();
         self.live.metrics.publish([
             m.active_direct_objects.into(),
             m.overflow_hoa_objects.into(),
             m.active_bed_channels.into(),
             m.mode_xfade_active.into(),
-            m.head_pose_age_us,
+            // Keep the timestamp of the pose consumed by this block. The
+            // control-side reader computes age without a render clock query.
+            self.engine.pose_timestamp_ns(),
             m.measured_ild_db.to_bits().into(),
             m.measured_ic.to_bits().into(),
             self.last[0],
@@ -368,10 +417,11 @@ impl Stage {
     }
 }
 
-/// Bit 0 enables extended static beds. Bit 1 enables coordinated v4 output reloads.
+/// Bit 0 enables extended static beds. Bit 1 enables coordinated v4 output
+/// reloads. Bit 2 identifies the P1 renderer and v2 headphone configuration.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsp_pipeline_binaural_capabilities() -> u32 {
-    (1 << 0) | (1 << 1)
+    (1 << 0) | (1 << 1) | (1 << 2)
 }
 
 #[unsafe(no_mangle)]
@@ -398,8 +448,6 @@ pub unsafe extern "C" fn nsp_pipeline_create_binaural_live(
         let path = unsafe { CStr::from_ptr(path) }
             .to_str()
             .map_err(|e| e.to_string())?;
-        let native = unsafe { NativeBinauralConfig::checked_ref(native) }
-            .ok_or("Invalid binaural configuration header")?;
         let mut stage = unsafe { Stage::new(native, profile == 1) }?;
         let expansion = if profile == 1 {
             let (expansion, prepared) = Expansion::new(480);
@@ -486,9 +534,7 @@ pub unsafe extern "C" fn nsp_pipeline_update_binaural_config(
         let Some(live) = (unsafe { control(p) }) else {
             return -1;
         };
-        let Some(words) = (unsafe { NativeBinauralConfig::checked_ref(native) })
-            .and_then(|n| live.prepare_settings(n))
-        else {
+        let Some(words) = (unsafe { live.prepare_settings(native) }) else {
             return -1;
         };
         // control() already checked this handle. Use the same control-only
@@ -516,6 +562,17 @@ pub struct NativeBinauralMetrics {
     pub ic: f32,
     pub mode: u32,
 }
+
+// Zero is reserved for an inactive or untimed pose, including after a reset.
+// Only a timed sample requires a clock read.
+fn pose_age_us(timestamp_ns: u64, now: impl FnOnce() -> u64) -> u64 {
+    if timestamp_ns == 0 {
+        0
+    } else {
+        (now().saturating_sub(timestamp_ns) / 1000).max(1)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_binaural_metrics(
     p: *mut c_void,
@@ -536,7 +593,7 @@ pub unsafe extern "C" fn nsp_pipeline_binaural_metrics(
             overflow: w[1] as u32,
             beds: w[2] as u32,
             fading: w[3] as u32,
-            age_us: w[4],
+            age_us: pose_age_us(w[4], qpc_ns),
             ild_db: f32::from_bits(w[5] as u32),
             ic: f32::from_bits(w[6] as u32),
             mode: w[7] as u32,
@@ -573,6 +630,24 @@ mod tests {
             delay_us: 220.,
             sofa: null(),
             brir: null(),
+        }
+    }
+
+    fn native_v2(decoder: u32, near_field_dvf: u32) -> NativeBinauralConfigV2 {
+        NativeBinauralConfigV2 {
+            base: NativeBinauralConfig {
+                size: size_of::<NativeBinauralConfigV2>() as u32,
+                version: 2,
+                ..native()
+            },
+            decoder,
+            near_field_dvf,
+        }
+    }
+
+    impl NativeBinauralConfigV2 {
+        fn ptr(&self) -> *const NativeBinauralConfig {
+            std::ptr::from_ref(self).cast()
         }
     }
 
@@ -717,12 +792,225 @@ mod tests {
         let bits = nsp_pipeline_binaural_capabilities();
         assert_eq!(bits & 1, 1, "extended static bed and PCM input");
         assert_eq!(bits & 2, 2, "coordinated v4 output reload");
+        assert_eq!(bits & 4, 4, "P1 renderer and v2 headphone configuration");
         assert_eq!(size_of::<NativeBinauralConfig>(), 88);
         assert_eq!(std::mem::offset_of!(NativeBinauralConfig, sofa), 72);
+        assert_eq!(std::mem::offset_of!(NativeBinauralConfig, brir), 80);
+        assert_eq!(size_of::<NativeBinauralConfigV2>(), 96);
+        assert_eq!(std::mem::offset_of!(NativeBinauralConfigV2, base), 0);
+        assert_eq!(std::mem::offset_of!(NativeBinauralConfigV2, decoder), 88);
+        assert_eq!(
+            std::mem::offset_of!(NativeBinauralConfigV2, near_field_dvf),
+            92
+        );
         assert_eq!(size_of::<b::HeadPose>(), 48);
         assert_eq!(std::mem::offset_of!(b::HeadPose, timestamp_ns), 32);
         assert_eq!(size_of::<NativeBinauralMetrics>(), 40);
         assert_eq!(std::mem::offset_of!(NativeBinauralMetrics, mode), 32);
+    }
+
+    #[test]
+    fn pose_age_reserves_zero_for_missing_samples_and_advances_between_queries() {
+        assert_eq!(pose_age_us(0, || panic!("no timestamp")), 0);
+        assert_eq!(pose_age_us(10_000, || 10_000), 1);
+        assert_eq!(pose_age_us(10_000, || 10_999), 1);
+        assert_eq!(pose_age_us(10_000, || 25_700), 15);
+    }
+
+    #[test]
+    fn malformed_config_is_rejected_consistently_at_all_three_entry_points() {
+        let pipe = Handle::new(&native(), 0, 0);
+        let live = unsafe { control(pipe.0) }.unwrap();
+        let prior = live.settings.read().unwrap();
+        let dsp = crate::output_processing::Config::default();
+        let reject = |ptr: *const NativeBinauralConfig| {
+            let invalid = Handle(unsafe {
+                nsp_pipeline_create_binaural_live(2, c"".as_ptr(), 0, ptr, 0, 0, null())
+            });
+            assert!(invalid.0.is_null());
+            assert_eq!(
+                unsafe { nsp_pipeline_update_binaural_config(pipe.0, ptr) },
+                -1
+            );
+            let envelope = NativeOutputReloadConfig {
+                size: size_of::<NativeOutputReloadConfig>() as u32,
+                version: OUTPUT_RELOAD_VERSION,
+                dsp: &dsp,
+                binaural: ptr,
+            };
+            let mut prepared = std::ptr::dangling_mut();
+            let rc = unsafe {
+                nsp_pipeline_prepare_output_reload(
+                    pipe.0,
+                    std::ptr::from_ref(&envelope).cast(),
+                    null(),
+                    &mut prepared,
+                )
+            };
+            assert_eq!(rc, ERR_INVALID_BINAURAL_CONFIG);
+            assert!(prepared.is_null());
+            assert_eq!(live.settings.read(), Some(prior));
+        };
+        // Only the common header is accessible for unsupported layouts.
+        for (size, version) in [(88u64, 2u64), (96, 1), (92, 2), (96, 3), (0, 0)] {
+            let header = size | (version << 32);
+            reject(std::ptr::from_ref(&header).cast());
+        }
+        let storage = [0u64; 13];
+        reject(storage.as_ptr().cast::<u8>().wrapping_add(1).cast());
+        for bad in [native_v2(2, 1), native_v2(1, 2), native_v2(u32::MAX, 0)] {
+            reject(bad.ptr());
+        }
+    }
+
+    #[test]
+    fn v1_and_v2_defaults_render_the_same_measured_frontal_response() {
+        let v1 = native();
+        let v2 = native_v2(1, 1);
+        let mut packet = impulses(&[(1, 0.)]);
+        packet[20..24].copy_from_slice(&0f32.to_le_bytes());
+        packet[24..28].copy_from_slice(&(-1f32).to_le_bytes());
+        let render = |ptr| {
+            let mut stage = unsafe { Stage::new(ptr, false) }.unwrap();
+            let cfg = config(stage.last);
+            assert!(matches!(cfg.hybrid.decoder, b::DecoderMode::BiMagLs));
+            assert!(!cfg.hybrid.reference && cfg.hybrid.near_field_dvf);
+            let mut tap = telemetry::Control::objects(false).producer();
+            let mut out = vec![0.; 960];
+            stage
+                .process(0, &[(0, 1, &packet, 0)], &mut tap, false, None, &mut out)
+                .unwrap();
+            assert_eq!(stage.engine.metrics().active_direct_objects, 1);
+            assert!(out.iter().all(|v| v.is_finite()));
+            assert!(out.iter().any(|v| v.abs() > 1e-4));
+            // The measured H7 ears are asymmetric even for a frontal source.
+            // A symmetric analytic substitution would erase that difference.
+            assert!(
+                out.chunks_exact(2)
+                    .any(|ear| (ear[0] - ear[1]).abs() > 1e-5)
+            );
+            out
+        };
+        assert_eq!(render(&v1), render(v2.ptr()));
+    }
+
+    #[test]
+    fn v2_user_profile_survives_file_removal_and_scalar_updates() {
+        use std::{ffi::CString, fs, io::Write};
+
+        let path = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("croksor-{}.sofa", std::process::id()));
+        let filename = CString::new(path.to_str().unwrap()).unwrap();
+        fs::File::create_new(&path)
+            .unwrap()
+            .write_all(include_bytes!(
+                "../../../binaural-renderer/tests/data/phase0.sofa"
+            ))
+            .unwrap();
+        let mut supplied = native_v2(1, 0);
+        supplied.base.sofa = filename.as_ptr();
+        let loaded = unsafe { Stage::new(supplied.ptr(), false) };
+        fs::remove_file(path).unwrap();
+        let mut stage = loaded.unwrap();
+
+        // A fresh request for a now-missing file must fail. The existing
+        // stage must continue rendering the profile it prepared earlier.
+        let missing = Handle(unsafe {
+            nsp_pipeline_create_binaural_live(2, c"".as_ptr(), 0, supplied.ptr(), 0, 0, null())
+        });
+        assert!(missing.0.is_null());
+        let mut update = native_v2(1, 0);
+        update.base.radius_mm = 105.;
+        update.base.order = 4;
+        let words = unsafe { stage.live.prepare_settings(update.ptr()) }.unwrap();
+        stage.live.publish_settings(words);
+        let mut packet = impulses(&[(1, -1.)]);
+        packet[20..28].fill(0);
+        let mut out = vec![0.; 960];
+        let mut tap = telemetry::Control::objects(false).producer();
+        stage
+            .process(0, &[(0, 1, &packet, 0)], &mut tap, false, None, &mut out)
+            .unwrap();
+        assert_eq!(stage.last, words);
+        assert_eq!(stage.engine.metrics().active_direct_objects, 1);
+        // The six-axis fixture has a known leftward ITD of 15.5 samples
+        // at 87.5 mm and a 7:1 pressure ratio. Check both signs and units.
+        let mut mass = [0f64; 2];
+        let mut moment = [0f64; 2];
+        for (i, pair) in out.chunks_exact(2).enumerate() {
+            for ear in 0..2 {
+                mass[ear] += f64::from(pair[ear]);
+                moment[ear] += (i as f64 - 80.) * f64::from(pair[ear]);
+            }
+        }
+        let half_itd = 0.5 * 15.5 * 105. / 87.5;
+        for (ear, expected) in [(0, 48. - half_itd), (1, 48. + half_itd)] {
+            let arrival = moment[ear] / mass[ear];
+            assert!(
+                (arrival - expected).abs() < 0.05,
+                "ear {ear}: {arrival} vs {expected}"
+            );
+        }
+        assert!((20. * (mass[0] / mass[1] / 7.).log10()).abs() < 0.1);
+    }
+
+    #[test]
+    fn v2_live_changes_keep_the_prepared_decoder_and_reach_the_renderer() {
+        let initial = native_v2(0, 0);
+        let pipe = Handle(unsafe {
+            nsp_pipeline_create_binaural_live(4, c"".as_ptr(), 0, initial.ptr(), 0, 0, null())
+        });
+        assert!(!pipe.0.is_null());
+        let live = unsafe { control(pipe.0) }.unwrap();
+        let initial_cfg = config(live.settings.read().unwrap());
+        assert!(matches!(
+            initial_cfg.hybrid.decoder,
+            b::DecoderMode::MagLsPc
+        ));
+        assert!(!initial_cfg.hybrid.near_field_dvf && !initial_cfg.hybrid.reference);
+        assert_eq!(initial_cfg.sample_rate, 48_000);
+        let mut next = native_v2(0, 1);
+        next.base.radius_mm = 110.;
+        next.base.order = 4;
+        next.base.max_direct = 0;
+        assert_eq!(
+            unsafe { nsp_pipeline_update_binaural_config(pipe.0, next.ptr()) },
+            0
+        );
+        let accepted = live.settings.read().unwrap();
+        let h = config(accepted).hybrid;
+        assert!(matches!(h.decoder, b::DecoderMode::MagLsPc));
+        assert!(h.near_field_dvf);
+        assert_eq!((h.hoa_order, h.head_radius_m), (4, 0.110));
+        // Both an explicit decoder change and the implicit v1 default are
+        // structural changes for a MagLS-PC pipeline.
+        let v1 = native();
+        let other = native_v2(1, 1);
+        for ptr in [std::ptr::from_ref(&v1), other.ptr()] {
+            assert_eq!(
+                unsafe { nsp_pipeline_update_binaural_config(pipe.0, ptr) },
+                -1
+            );
+            assert_eq!(live.settings.read(), Some(accepted));
+        }
+        let data = packet();
+        assert_eq!(
+            unsafe { nsp_pipeline_submit(pipe.0, 0, 3, data.as_ptr(), data.len()) },
+            0
+        );
+        let report = pipe.finish();
+        assert!(report.contains(r#""passed":true"#), "{report}");
+        let mut metrics = SENTINEL;
+        assert_eq!(
+            unsafe { nsp_pipeline_binaural_metrics(pipe.0, &mut metrics) },
+            0
+        );
+        assert_eq!(
+            (metrics.mode, metrics.direct, metrics.overflow, metrics.beds),
+            (1, 0, 2, 1)
+        );
+        assert!(metrics.ild_db.is_finite() && (-1.0..=1.).contains(&metrics.ic));
     }
 
     #[test]
@@ -762,10 +1050,12 @@ mod tests {
             master: 0.5,
             ..initial
         };
-        let crossfeed = NativeBinauralConfig {
-            mode: 0,
-            ..native()
-        };
+        let mut crossfeed = native_v2(1, 0);
+        crossfeed.base.mode = 0;
+        crossfeed.base.order = 4;
+        crossfeed.base.radius_mm = 95.;
+        let crossfeed_words = crossfeed.base.settings(1, 0);
+        let legacy_words = native().settings(1, 1);
         let snapshot = ConvolutionSnapshot {
             channels: 2,
             bank: Some(Box::new(
@@ -809,7 +1099,8 @@ mod tests {
             sofa: c"other.sofa".as_ptr(),
             ..native()
         };
-        for settings in [null(), &missing_room, &changed_profile] {
+        let other_decoder = native_v2(0, 1);
+        for settings in [null(), &missing_room, &changed_profile, other_decoder.ptr()] {
             assert_eq!(
                 prepare(&next, settings, &snapshot).0,
                 ERR_INVALID_BINAURAL_CONFIG
@@ -819,21 +1110,21 @@ mod tests {
             master: f64::NAN,
             ..next
         };
-        assert_ne!(prepare(&bad_dsp, &crossfeed, &snapshot).0, 0);
+        assert_ne!(prepare(&bad_dsp, crossfeed.ptr(), &snapshot).0, 0);
         let bad_ir = ConvolutionSnapshot {
             channels: 12,
             bank: None,
         };
         assert_eq!(
-            prepare(&next, &crossfeed, &bad_ir).0,
+            prepare(&next, crossfeed.ptr(), &bad_ir).0,
             crate::convolution::ERR_CHANNEL_MISMATCH
         );
-        let (rc, discarded) = prepare(&next, &crossfeed, &snapshot);
+        let (rc, discarded) = prepare(&next, crossfeed.ptr(), &snapshot);
         assert_eq!(rc, 0);
         unsafe { nsp_pipeline_discard_output_reload(discarded) };
-        assert_eq!(live.settings.read(), native().settings());
+        assert_eq!(live.settings.read(), legacy_words);
 
-        let (rc, accepted) = prepare(&next, &crossfeed, &snapshot);
+        let (rc, accepted) = prepare(&next, crossfeed.ptr(), &snapshot);
         assert_eq!(rc, 0);
         drop(snapshot);
         // Simulate the writer taking the native sink between prepare and commit.
@@ -848,13 +1139,13 @@ mod tests {
             [samples[958], samples[959]]
         };
         assert_eq!(probe(), [0.25, 0.25]);
-        assert_eq!(live.settings.read(), native().settings());
+        assert_eq!(live.settings.read(), legacy_words);
         assert_eq!(unsafe { nsp_pipeline_commit_output_reload(accepted) }, 0);
-        assert_eq!(live.settings.read(), crossfeed.settings());
+        assert_eq!(live.settings.read(), crossfeed_words);
         let [left, right] = probe();
         assert!((left + 0.125).abs() < 1e-5 && (right - 0.0625).abs() < 1e-5);
         assert_ne!(prepare(&initial, &native(), &bad_ir).0, 0);
-        assert_eq!(live.settings.read(), crossfeed.settings());
+        assert_eq!(live.settings.read(), crossfeed_words);
         assert_eq!(probe(), [left, right]);
 
         // Competing control callers may finish in either order. The last
@@ -870,7 +1161,7 @@ mod tests {
             bank: None,
         };
         for _ in 0..8 {
-            let (rc_a, a) = prepare(&next, &crossfeed, &wet);
+            let (rc_a, a) = prepare(&next, crossfeed.ptr(), &wet);
             let (rc_b, b) = prepare(&initial, &native(), &dry);
             assert_eq!((rc_a, rc_b), (0, 0));
             let barrier = std::sync::Barrier::new(2);
@@ -886,10 +1177,10 @@ mod tests {
                 assert_eq!(worker.join().unwrap(), 0);
             });
             let settings = live.settings.read();
-            let expected = if settings == crossfeed.settings() {
+            let expected = if settings == crossfeed_words {
                 [left, right]
             } else {
-                assert_eq!(settings, native().settings());
+                assert_eq!(settings, legacy_words);
                 [0.25, 0.25]
             };
             for (actual, expected) in probe().into_iter().zip(expected) {
@@ -1294,7 +1585,7 @@ mod tests {
             }
             let live = control(p).unwrap();
             assert_eq!(live.pose.load(), pose);
-            assert_eq!(live.settings.read(), cfg.settings());
+            assert_eq!(live.settings.read(), cfg.settings(1, 1));
             let data = packet();
             assert_eq!(nsp_pipeline_submit(p, 0, 3, data.as_ptr(), data.len()), 0);
         }
@@ -1303,7 +1594,12 @@ mod tests {
         assert!(report.contains(r#""renderer":"binaural""#));
         assert!(report.contains(r#""rendererDelayFrames":48,"#));
         assert!(report.contains(r#""outputChannels":2"#));
+        let snapshot = unsafe { control(p) }.unwrap().metrics.read().unwrap();
+        assert_eq!(snapshot[4], pose.timestamp_ns);
+        let before_us = (qpc_ns() - pose.timestamp_ns) / 1000;
         assert_eq!(unsafe { nsp_pipeline_binaural_metrics(p, &mut metrics) }, 0);
+        let after_us = (qpc_ns() - pose.timestamp_ns) / 1000;
+        assert!((before_us..=after_us).contains(&metrics.age_us));
         assert_eq!(
             (metrics.mode, metrics.direct, metrics.overflow, metrics.beds),
             (1, 1, 1, 1)

@@ -26,6 +26,8 @@ pub const Fault = struct {
 
 pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const u8, occurred_at: i64) Fault {
     const code = if (err_name.len > 0) err_name else "UnknownFault";
+    // A legacy start-error file always indicated a hook failure. New
+    // pre-hook failures carry a distinct source and a structured category.
     if (std.mem.eql(u8, source, "start-error") or
         std.mem.eql(u8, code, "BaselineNotVerified") or
         std.mem.eql(u8, code, "LegacyHookNeedsPythonRecovery") or
@@ -71,6 +73,9 @@ pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const
         };
     }
     if (std.mem.eql(u8, code, "InvalidConfig") or
+        std.mem.startsWith(u8, code, "BinauralRequires") or
+        std.mem.startsWith(u8, code, "BinauralConflicts") or
+        std.mem.startsWith(u8, code, "InvalidBinaural") or
         std.mem.eql(u8, code, "UntrustedModulePath") or
         std.mem.eql(u8, code, "ActivePlaybackConfiguration") or
         std.mem.eql(u8, code, "InvalidConfigurationRevision"))
@@ -133,7 +138,8 @@ pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const
             .occurredAt = occurred_at,
         };
     }
-    if (std.mem.eql(u8, code, "LaunchFailed") or
+    if (std.mem.eql(u8, source, "session-start") or
+        std.mem.eql(u8, code, "LaunchFailed") or
         std.mem.eql(u8, code, "BackendStart") or
         std.mem.eql(u8, code, "BackendTimeout") or
         std.mem.startsWith(u8, code, "ReadyEvent"))
