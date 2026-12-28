@@ -51,16 +51,23 @@ Build into a separate directory. Stop the session and exit FSA before replacing 
 | --- | --- |
 | Control CLI/`serve` | FSA sessions, status, protected stop and resume; mainly implements `control.zig/backend.zig` |
 | `host` | Manage capture, rendering and output. Unified input combines spatial and PCM lanes in one Croksor pipeline using ROAR OLR or the binaural renderer. |
-| `media-foundation` | FSA control portal, press play JSON to call the MFT controller, and write out the user directory `mft-status.json` |
+| `media-foundation` | Reports the Media Foundation controller result to `mft-status.json` in the scheduler runtime directory. |
 | `standby-start` / `aoip-resident` | AoIP resident network host owned by FSA, mute without PCM |
 | `resident-session` | Control the waiter and hook the capture session to the resident host; do not transmit PCM |
 | `web-host` | Common permission status/configuration/static front end, default 127.0.0.1:8867, does not expose audio start and stop |
-| `validate-playback --playback-config <absolute-json>` | Configuration verification and valid configuration instructions of the device without opening |
+| `validate-playback --playback-config <absolute-json>` | Check the profile structure and report the effective configuration without opening devices or reading filter data. |
+| `validate-playback --check-lsac-filter --playback-config <absolute-json>` | Check the selected [LSAC measurement filter](../../docs/lsac-adapter.md) offline. The result includes `lsacFilterChecked`, which is false for inactive profiles. |
 | Backend `select-output` action | AoIP stream selection when running, does not equal backend hot switch; needs to match owner/session |
 
 For configuration, see the [JSON Schema](playback.schema.json), [user guide](../../docs/user-guide.md) and [LSAC WASAPI example](playback.wasapi.example.json). `validate-playback` reports the core `outputLayout` and physical `deviceOutputLayout`. Re-establish the corresponding session or resident AoIP process after changing the output path. AoIP runtime selects streams using independent interfaces.
 
 The general user directory is `%LOCALAPPDATA%/Merula`, and the default playback file is `playback.json`; the explicit FSA INI PlaybackConfig can be overridden, and the current AoIP candidate uses the same directory `output.json`. `--home` is used for explicit isolation, and the isolation test status cannot be used to pretend to be an actual user session.
+
+Tray preflight and session start check the active `lsac.filterFile` or legacy
+`notebookFilterFile` before starting the audio pipeline. For
+`LsacFilterInvalid`, select the built-in stereo downmix or another 48 kHz, 12-input `NSPNBF01` matrix.
+A reverb WAV cannot serve as an LSAC measurement. For `LsacFilterUnavailable`,
+check the file permissions and select a local file outside linked folders.
 
 ## Validation and outstanding items
 

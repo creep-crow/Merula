@@ -275,10 +275,32 @@ if($PSBoundParameters.ContainsKey('FrontendFormat')){
 }
 if($PSBoundParameters.ContainsKey('PlaybackConfig')){
  if($PlaybackConfig){
-  if($Scheduler -ne 'Zig' -or -not [IO.Path]::IsPathRooted($PlaybackConfig) -or -not(Test-Path -LiteralPath $PlaybackConfig -PathType Leaf)){throw 'PlaybackConfig requires Zig and an existing absolute JSON path'}
-  $settings=[IO.File]::ReadAllText($PlaybackConfig)|ConvertFrom-Json
-  if($settings.renderer -and $settings.renderer -notin @('roar','olr','lira')){throw 'Unknown playback renderer'}
-  if($null -ne $settings.mode -and ($settings.renderer -eq 'lira' -or $settings.mode -ne 'olr')){throw 'Invalid playback renderer mode'}
+  # Match nsp_playback.h before reading a profile or saving an unusable path.
+  if($Scheduler -ne 'Zig' -or $PlaybackConfig.Length -ge 1023 -or $PlaybackConfig -notmatch '^[A-Za-z]:[\\/]' -or
+     $PlaybackConfig.Substring(2) -match '[:\r\n"]|[\\/]\.\.?([\\/]|$)' -or
+     -not(Test-Path -LiteralPath $PlaybackConfig -PathType Leaf) -or
+     ([IO.File]::GetAttributes($PlaybackConfig) -band [IO.FileAttributes]::ReparsePoint)){
+   throw 'PlaybackConfig requires Zig and an existing local absolute JSON path'
+  }
+  # Mirror desktop_playback.select without executing a configurable binary.
+  # Only ROAR accepts a top-level mode. Nested binaural.mode is independent.
+  $json=[IO.File]::ReadAllText($PlaybackConfig)
+  if($json -notmatch '^\s*\{'){throw 'PlaybackConfig must be a JSON object'}
+  $settings=ConvertFrom-Json -InputObject $json
+  $renderer='roar'
+  $selection=$settings.PSObject.Properties['renderer']
+  if($null -ne $selection){
+   $renderer=$selection.Value
+   if(-not $selection.Name.Equals('renderer') -or $renderer -isnot [string] -or
+      -not @('roar','olr','lira','binaural').Contains($renderer)){throw 'Unknown playback renderer'}
+  }
+  $mode=$settings.PSObject.Properties['mode']
+  if($null -ne $mode){
+   if(-not $mode.Name.Equals('mode') -or ($null -ne $mode.Value -and
+      ($renderer -cin @('lira','binaural') -or $mode.Value -isnot [string] -or -not $mode.Value.Equals('olr')))){
+    throw 'Invalid playback renderer mode'
+   }
+  }
  }
  $values.PlaybackConfig=$PlaybackConfig
 }

@@ -8,7 +8,7 @@
 Follow the [build guide](build.md) and start `build/fsa-integration/bin/Merula.exe`. Open Configuration from the tray menu. The legacy NSP installer is for a different product. Use a separate directory and stop competing audio sessions before taking over a Windows endpoint.
 
 1. Check the Windows default playback device and spatial mode.
-2. For headphones, follow the [stereo setup](#headphones) below. For speakers, choose the ASIO driver and channel routing or set the AoIP interface, clock and receiver subscriptions. Experimental WASAPI/LSAC requires a distinct stereo output and a matched filter.
+2. For headphones, follow the [stereo setup](#headphones) below. For speakers, choose the ASIO driver and channel routing or set the AoIP interface, clock and receiver subscriptions. ROAR and LIRA on WASAPI require a distinct stereo endpoint and an LSAC matrix.
 3. Start a session at low volume. Check each output channel before importing EQ or applying convolution. Check the active revision after switching presets.
 
 ## Headphones
@@ -83,13 +83,15 @@ adjust your devices and wiring.
 | Renderer/output | Choose the driver or endpoint, layout and sample rate. Start with ROAR OLR for speakers or Binaural headphones for stereo headphones. |
 | ASIO routing | Match speaker names to physical outputs, starting at 1, and check the routing preview. |
 | AoIP | Sending-interface IPv4, device name, PTP master and receiver subscriptions. Start with the generated identity, TX latency and buffers. |
-| LSAC | Physical endpoint, matched filter and shared/exclusive mode. Start with shared mode and 7.1.4-to-stereo output. |
+| LSAC | ROAR and LIRA on WASAPI require a 48 kHz 7.1.4-to-stereo matrix (`.nbf`). Choose **Use built-in stereo downmix**, save and restart the session, or supply your own matrix. A reverb WAV is incompatible. |
 | PCM | **Unified spatial + regular PCM input** follows the Merula session endpoint. The form sets `sourceStream` to `0` and disables separate PCM routing. |
 | Joint upmix | Use the 7.1.4 core layout with ROAR or binaural rendering. Select unified input and enable regular PCM capture. Set absolute paths to the Joint DLL, model and FreeSurround DLL. Disable upmix to reduce CPU load. |
 | Media Foundation | Enable Apple Music / Films & TV adaptation, then open the corresponding player. |
 | Common DSP | Master volume, per-channel trim, delay and limiter. The form shows gain in dB (0 dB for unity, −∞ for mute) and delay in milliseconds. You can switch to linear gain and source frames. At 48 kHz, 1 ms equals 48 frames. Bypass skips this group. |
 | Diagnostics | Enable recording, statistics or snapshots for troubleshooting and check disk space. |
 | Backend defaults | Set startup defaults and restart the corresponding backend service. |
+
+The built-in mix uses conservative gain for stereo checks. It provides no device calibration or headphone spatial cues. For spatial listening on headphones, select **Binaural headphones**. ROAR and binaural rendering support unified input. LIRA requires a fixed source stream.
 
 The save button changes with the session and your edits.
 
@@ -100,7 +102,17 @@ The save button changes with the session and your edits.
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.
 
+### Balancing stereo with Atmos
+
+With ordinary PCM capture enabled, adjust Original stereo PCM gain beside master volume. Save to apply it live. The range is −60 to 0 dB with a default of 0 dB. If stereo sounds louder, try −6 dB and adjust by ear. This trim precedes mixing and upmixing. It leaves master volume and spatial objects rendered to headphones unchanged.
+
+Check Detected PCM input in the session details. Padded stereo detection is on by default for common 5.1 and 7.1 streams carrying only front left and right. A surround intro can match temporarily. The first nonzero sample on any additional channel disqualifies that stream for the rest of its generation. Disable detection and restart the session for strict 2.0 matching.
+
+Amber ≥0 marks floating-point peaks at or above full scale before master volume and limiting. Check the post-DSP sample peak, session maximum and over-range frame count in the signal path. Red indicates samples above 0 dBFS. This meter precedes device resampling and cannot establish intersample true peaks or analog distortion. Missing levels are left unavailable.
+
 ## Recovery and updates
+
+If stereo works and Atmos goes silent, keep the session running and compare the Media Foundation state, PCM frames and received and written output frames before and after the switch. These totals should be read over time. A ready watcher only confirms controller startup. Static channels alone do not establish Atmos delivery. If the controller reports code 24, check installation and folder permissions. Keep runtime folders protected.
 
 For silence, check the application output, capture endpoint, live meters,
 volume and physical routing. For AoIP, check clock synchronization and receiver

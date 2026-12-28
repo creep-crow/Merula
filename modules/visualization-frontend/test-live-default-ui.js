@@ -215,12 +215,14 @@ for(const [backend,adapter,metrics] of [
     output:{state:'running',stats:{writtenFrames:480},loudness:{hardwareAttenuationDb:-3}},
   };
   if(metrics?.mode===1){
+    status.postDsp={frames:48000,overFrames:0,peak:0.5,maxPeak:0.875};
     Object.assign(status,{sourceSampleRate:48000,configuredDeviceSampleRate:96000,
       requestedDeviceSampleRate:96000,deviceRatePolicy:'exact',deviceSampleRate:44100,
       deviceRateMismatch:true,deviceBufferFrames:441,rendererDelayFrames:48,
       resamplerLookaheadSourceFrames:144,resamplerLookaheadMs:3});
     Object.assign(status.output,{state:'playing',sourceFrames:960,sourceSeconds:0.02,writtenFrames:1401,writtenSeconds:0.02});
   }else if(metrics?.mode===0){
+    status.postDsp={frames:96000,overFrames:3,peak:1.01,maxPeak:1.25};
     Object.assign(status,{sourceSampleRate:48000,configuredDeviceSampleRate:48000,requestedDeviceSampleRate:null,
       deviceRatePolicy:'system-mix',deviceSampleRate:96000,deviceBufferFrames:192,
       rendererDelayFrames:48,resamplerLookaheadSourceFrames:0,resamplerLookaheadMs:0});
@@ -240,6 +242,21 @@ for(const [backend,adapter,metrics] of [
     const readRows=id=>new Map(session.getEl(id).children.map(row=>row.children.map(cell=>cell.textContent)));
     const rows=readRows('signalPathRows');
     const chain=readRows('signalPathSummary').get('Output chain');
+    const peakRow=session.getEl('signalPathSummary').children.find(row=>row.children[0].textContent==='Post-DSP sample peak');
+    assert.ok(peakRow);
+    if(metrics?.mode===1){
+      assert.equal(peakRow.children[1].textContent,'−6.0 dBFS');
+      assert.equal(peakRow.children[1].className,'');
+      assert.equal(rows.get('Session peak after DSP'),'−1.2 dBFS');
+      assert.equal(rows.get('Output frames above 0 dBFS'),'0');
+    }else if(metrics?.mode===0){
+      assert.equal(peakRow.children[1].className,'tone-clip');
+      assert.equal(rows.get('Output frames above 0 dBFS'),'3');
+      assert.equal(rows.get('Session peak after DSP'),'+1.9 dBFS');
+    }else{
+      assert.equal(peakRow.children[1].textContent,'Unavailable');
+      assert.equal(rows.has('Output frames above 0 dBFS'),false);
+    }
     assert.equal(rows.get('Output chain'),chain);
     assert.equal(rows.has('WASAPI'),backend==='wasapi');
     assert.equal(rows.has('Device attenuation'),backend==='wasapi');
@@ -769,7 +786,7 @@ for(const expected of [
     assert.equal(fl.querySelector('.clip-badge').hidden,false,'FL reveals CLIP badge');
     assert.equal(fl.querySelector('.channel-role').hidden,true,'FL hides role tag while CLIP badge is shown');
     assert.equal(session.getEl('clipSummary').hidden,false,'panel clip summary badge is visible');
-    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip summary counts clipped channels');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路 ≥ 0 dBFS','panel clip summary counts clipped channels');
     assert.equal(session.getEl('resetClip').disabled,false,'Reset clip button is enabled');
 
     assert.equal(fr.querySelector('.meter-peak').hidden,true,'silent channel FR hides peak marker');
@@ -781,10 +798,10 @@ for(const expected of [
     let rows=inspectorRows();
     assert.equal(rows['采样峰值'],'+6.0 dBFS','inspector shows signed positive Sample peak');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows Peak hold');
-    assert.equal(rows['削波状态'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
-    assert.equal(rows['削波快照'],'1','inspector shows live Clipped snapshots count');
+    assert.equal(rows['DSP 前电平'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS clipping status');
+    assert.equal(rows['满刻度及以上快照'],'1','inspector shows live Snapshots ≥ 0 dBFS count');
 
-    // Second clipped snapshot in same scope increments live Clipped snapshots count.
+    // Second clipped snapshot in same scope increments live Snapshots ≥ 0 dBFS count.
     const secondClip=structuredClone(overFullScaleJson);
     secondClip.telemetrySeq=1;
     secondClip.sourceSequenceRange={start:5,endExclusive:10};
@@ -793,7 +810,7 @@ for(const expected of [
     secondClip.publishedTimeUs=101000;
     sendMsg(secondClip);
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'2','multiple clipped snapshots increment live Clipped snapshots count');
+    assert.equal(rows['满刻度及以上快照'],'2','multiple clipped snapshots increment live Snapshots ≥ 0 dBFS count');
 
     // Subsequent silent snapshot in same scope preserves prior clip latch while hiding transient peak marker.
     const quietNext=structuredClone(silenceJson);
@@ -807,9 +824,9 @@ for(const expected of [
     assert.equal(fl.querySelector('.meter-peak').hidden,false,'quiet snapshot retains peak marker during hold on FL');
     assert.equal(fl.classList.contains('clipped'),true,'FL preserves .clipped latch across silent snapshot');
     assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','FL preserves peak-hold readout');
-    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','panel clip count stays latched');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路 ≥ 0 dBFS','panel clip count stays latched');
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'2','silent snapshot does not alter latched Clipped snapshots count');
+    assert.equal(rows['满刻度及以上快照'],'2','silent snapshot does not alter latched Snapshots ≥ 0 dBFS count');
 
     // Snapshot with sampleCount === 0 hides peak marker while preserving prior clip latch.
     const noDataNext=structuredClone(quietNext);
@@ -844,8 +861,8 @@ for(const expected of [
     assert.equal(session.getEl('resetClip').disabled,true,'Reset clip disables itself after reset');
     rows=inspectorRows();
     assert.equal(rows['峰值保持'],'– dBFS','inspector clears Peak hold after reset');
-    assert.equal(rows['削波状态'],'正常','inspector shows OK after reset');
-    assert.equal(rows['削波快照'],'0','inspector resets Clipped snapshots to 0');
+    assert.equal(rows['DSP 前电平'],'不可用','a reset does not turn a missing sample into a safe level');
+    assert.equal(rows['满刻度及以上快照'],'0','inspector resets Snapshots ≥ 0 dBFS to 0');
 
     // Re-latch clip then verify scope change (streamEpoch change) clears it.
     const clipAgain=structuredClone(overFullScaleJson);
@@ -872,22 +889,22 @@ for(const expected of [
     assert.equal(fl.querySelector('.meter-peak').hidden,false,'history window displays peak marker');
     assert.equal(fl.querySelector('.meter-peak').style.transform,'translateY(-100%)','history peak marker clamps at 100%');
     assert.equal(fl.querySelector('.peak-value').textContent,'+6.0','history peak readout shows signed positive dBFS');
-    assert.equal(session.getEl('clipSummary').textContent,'1 路削波','history clip summary reflects overFullScale channels');
+    assert.equal(session.getEl('clipSummary').textContent,'1 路 ≥ 0 dBFS','history clip summary reflects overFullScale channels');
     rows=inspectorRows();
-    assert.equal(rows['削波状态'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
+    assert.equal(rows['DSP 前电平'],'达到或超过 0 dBFS','inspector shows Over 0 dBFS for clipped history channel');
     assert.equal(rows['峰值保持'],'+6.0 dBFS','inspector shows derived history Peak hold');
-    assert.equal(rows['削波快照'],'≥1','clipped history channel reports ≥1 instead of exact count 1');
+    assert.equal(rows['满刻度及以上快照'],'≥1','clipped history channel reports ≥1 instead of exact count 1');
 
     fr.click();
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'0','unclipped history channel with valid samples reports 0');
+    assert.equal(rows['满刻度及以上快照'],'0','unclipped history channel with valid samples reports 0');
 
     // History window with no valid samples reports unavailable clip count.
     session.windowButtons[2].click();
     await flushMicrotasks();
     fl.click();
     rows=inspectorRows();
-    assert.equal(rows['削波快照'],'不可用','history channel with no peak data reports unavailable');
+    assert.equal(rows['满刻度及以上快照'],'不可用','history channel with no peak data reports unavailable');
 
     // Re-select clipped 600s history window, then switch streamEpoch: incompatible history must be invalidated.
     historyFetchCount=0;
@@ -907,8 +924,8 @@ for(const expected of [
     assert.equal(session.getEl('clipSummary').hidden,true,'epoch switch hides clip summary from old epoch history');
     fl.click();
     rows=inspectorRows();
-    assert.equal(rows['削波状态'],'正常','inspector shows clean status for new epoch');
-    assert.equal(rows['削波快照'],'0','inspector shows 0 clipped snapshots for new epoch');
+    assert.equal(rows['DSP 前电平'],'正常','inspector shows clean status for new epoch');
+    assert.equal(rows['满刻度及以上快照'],'0','inspector shows 0 clipped snapshots for new epoch');
 
     // In-flight history fetch from epoch 2 is discarded when epoch 3 arrives before response resolves.
     session.windowButtons[1].click();

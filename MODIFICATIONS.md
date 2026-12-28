@@ -1,8 +1,10 @@
 # Merula modifications
 
-Modified by the Merula project through 2026-12-28. The base is [BestGreed/NativeSpatialPipe at 5979c2d](https://github.com/BestGreed/NativeSpatialPipe/tree/5979c2d644144183946107754ad9e5271696560d). Independent maintenance and distribution by creep-crow and contributors. See [NOTICE](NOTICE), [component terms](LICENSING.md) and [third-party credits](THIRD_PARTY_NOTICES.md). All original copyrights remain with their respective holders.
+Modified by the Merula project through 2026-12-29. The base is [BestGreed/NativeSpatialPipe at 5979c2d](https://github.com/BestGreed/NativeSpatialPipe/tree/5979c2d644144183946107754ad9e5271696560d). Independent maintenance and distribution by creep-crow and contributors. See [NOTICE](NOTICE), [component terms](LICENSING.md) and [third-party credits](THIRD_PARTY_NOTICES.md). All original copyrights remain with their respective holders.
 
 ## Changes since the upstream base
+
+- 2026-12-29. Added live stereo PCM input trim, optional padded stereo detection, and per-pipeline post-DSP sample peak telemetry. The visualization distinguishes internal floating-point headroom from output overload.
 
 - 2026-12-21 to 2026-12-27. Output processing, channel calibration, true-peak limiting, per-channel EQ, FIR convolution, presets, live updates and speaker testing. Capture, rendering, transport, resampling, device recovery, telemetry, accessibility and automated test changes.
 - The modified Inferno integration includes packet parsing and transmit flow recovery changes. The FreeSurround decoder includes spectral bin and channel-energy corrections. The media decoder includes changes to E-AC-3 metadata, coupling, dithering and spectral extension, and changes to the bridge for object timing and dynamic range. See the [decoder record](modules/media-foundation/decoder/vendor/ORIGINS.json).
@@ -15,6 +17,9 @@ Modified by the Merula project through 2026-12-28. The base is [BestGreed/Native
 - 2026-12-27. Ported Merula's ROAR host changes to [AOMediaCodec/roar 1.2.1](https://github.com/AOMediaCodec/roar/tree/9db9db327af0e578e0098fa4176cdb98f34b90bb). The [seven OLR patches](modules/croksor/patches/README.md) cover speaker layouts and sparse input, metadata gap recovery, single-position updates, silence handling, gain reuse, element lookup and mono mixing. Updated dependency preparation, build verification, tests and corresponding-source packaging. ROAR's [license](licenses/ROAR-LICENSE) and [patent terms](licenses/ROAR-PATENTS) are retained.
 
 - 2026-12-28. Extended the binaural engine with decoded ACN/SN3D inputs, measured-head transfer functions, time-aligned direct and HOA transitions, and protection for extremely quiet signals. Added tests for device clocks, output tails, decoded elements, motion and configuration recovery.
+- 2026-12-28. Restored session, recovery, browser and viewer files in Windows packages. Validated scripts before session startup, preserved prior session records on synchronous launch failure, created private session directories with explicit permissions, and updated the tray and web recovery guidance.
+
+- 2026-12-29. Fixed the shared parent directory check for Media Foundation, added session input diagnostics and validated active LSAC matrices before playback. Added an optional stereo downmix, localized feedback and offline regression coverage.
 
 This distribution carries dated modification notices in source comments or format-native metadata. Strict single-value and configuration formats have adjacent notice files. The [source manifest](docs/core-source-manifest.json) lists the distributed files and checksums. The archive's RELEASE-MANIFEST.json supplies the actual release commit. Historical upstream revisions describe source provenance.
 

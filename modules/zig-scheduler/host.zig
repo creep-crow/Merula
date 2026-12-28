@@ -6,6 +6,7 @@ const n = @import("native.zig");
 const binaural = @import("binaural.zig");
 const output_processing = @import("output_processing.zig");
 const routing = @import("routing.zig");
+const signal_levels = @import("signal_levels.zig");
 const primary_election = @import("primary_election.zig");
 const playback = @import("output_playback.zig");
 const asio = @import("asio_control.zig");
@@ -165,11 +166,7 @@ const Recorder = struct {
         }
     }
 };
-const BinauralSettingsReport = struct {
-    decoder: []const u8,
-    nearFieldDvf: bool,
-    profile: []const u8,
-};
+const BinauralSettingsReport = signal_levels.Headphones;
 
 const Bridge = struct {
     pipelines: []n.Pipeline,
@@ -191,6 +188,7 @@ const Bridge = struct {
     committed_dvf: ?bool = null,
     output_backend: ?[]const u8 = null,
     asio_dsp: ?*output_processing.Config = null,
+    pcm_session: ?*PcmSession = null,
     dspStatusPending: bool = false,
     audioSelected: ?usize = null,
     routeRevision: u64 = 0,
@@ -250,6 +248,15 @@ const Bridge = struct {
         var test_cache = u.FilePollCache{};
         var nextPoll: u64 = 0;
         var nextReport: u64 = 0;
+        // The bound device pipeline, unlike the display's selected source,
+        // is stable for the lifetime of this bridge. Old DLLs have no meter.
+        var levels = signal_levels.Meter{};
+        if (self.dspPipelineCount == 1) {
+            if (self.dspPipelines[0]) |sink| {
+                levels.query = sink.lib.lookup(signal_levels.Query, "nsp_pipeline_post_dsp_levels_v1");
+                levels.pipeline = sink.handle;
+            }
+        }
         while (!self.stop.load(.acquire)) {
             const now = c.GetTickCount64();
             if (now >= nextPoll) {
@@ -396,6 +403,7 @@ const Bridge = struct {
                     self.selected = next;
                     nextReport = 0;
                 }
+                if (levels.read(self.packet[32..])) |payload| self.sendSummary(payload.len);
                 if (now >= nextReport) {
                     self.report(now) catch {};
                     nextReport = now + 1000;
@@ -405,7 +413,7 @@ const Bridge = struct {
             c.Sleep(5);
         }
     }
-    fn prepareAndCommit(self: *Bridge, request: u.Value) !output_processing.Config {
+    fn prepareAndCommit(self: *Bridge, request: u.Value) !?output_processing.Config {
         self.dspRequestedConfigRevision = null;
         const revision = u.field(request, "configRevision");
         if (revision != .null) {
@@ -413,25 +421,44 @@ const Bridge = struct {
             for (revision.string) |ch| if (!std.ascii.isHex(ch)) return error.InvalidConfigurationRevision;
             self.dspRequestedConfigRevision = revision.string[0..64].*;
         }
-        return @import("desktop_playback.zig").applyLiveOutputReload(
+        const desktop = @import("desktop_playback.zig");
+        const raw_gain = u.field(request, "pcmStereoGainDb");
+        const gain: ?desktop.PcmGainChange = if (raw_gain != .null) blk: {
+            const db = jsonFloat(raw_gain) catch return error.InvalidStereoGainDb;
+            try desktop.PcmCapture.validateGain(db);
+            if (u.yes(u.field(u.field(request, "processing"), "preserveConvolution"))) return error.InvalidStereoGainDb;
+            break :blk .{ .db = db, .session = self.pcm_session orelse return error.PcmStereoGainUnavailable };
+        } else null;
+        if (u.yes(u.field(request, "pcmGainOnly"))) {
+            // Pure input edits do not touch output history, test signals,
+            // convolution files or the binaural renderer.
+            if (u.field(request, "processing") != .null or u.field(request, "binaural") != .null) return error.InvalidOutputConfig;
+            const change = gain orelse return error.InvalidStereoGainDb;
+            var none: [0]n.Pipeline.PreparedLiveReload = .{};
+            try change.session.commitWithGain(change.db, &none);
+            return null;
+        }
+        return try desktop.applyLiveOutputReloadWithPcm(
             self.dspPipelines[0..self.dspPipelineCount],
             request,
             self.dspLabels[0..self.dspChannels],
             self.dspChannels,
             self.dspConvolutionSupported,
             self.startup_binaural,
+            gain,
         );
     }
     fn applyDspReload(self: *Bridge, request: u.Value, revision: u64, now: u64) void {
         self.dspRevision = revision;
         self.dspStatusPending = true;
-        const applied = self.prepareAndCommit(request) catch |err| {
+        const output = self.prepareAndCommit(request) catch |err| {
             self.dspError = @errorName(err);
             return;
         };
         self.dspError = null;
         self.dspAppliedRevision = revision;
         self.dspAppliedConfigRevision = self.dspRequestedConfigRevision;
+        const applied = output orelse return;
         self.recordBinauralCommit(request);
         if (self.asio_dsp) |processing| {
             const previous_ir = processing.conv_enabled;
@@ -463,6 +490,7 @@ const Bridge = struct {
             .@"error" = self.dspError,
             .appliedRevision = if (self.dspAppliedRevision > 0) @as(?u64, self.dspAppliedRevision) else null,
             .appliedConfigRevision = self.appliedConfigRevision(),
+            .appliedPcmStereoGainDb = if (self.pcm_session) |session| session.gainTarget() else null,
         });
         self.dspStatusPending = false;
     }
@@ -488,6 +516,10 @@ const Bridge = struct {
         }
         return null;
     }
+    fn sendSummary(self: *Bridge, len: usize) void {
+        @memcpy(self.packet[0..32], &self.telemetry.secret);
+        self.send(self.packet[0 .. len + 32]);
+    }
     fn report(self: *Bridge, now: u64) !void {
         const Row = struct { pipeline: usize, outputBytes: ?u64, ageSeconds: ?f64, progressUpdates: u64, @"error": ?[]const u8 };
         var rows: [4]Row = undefined;
@@ -500,7 +532,21 @@ const Bridge = struct {
         var receiver_buffer: [2048]u8 = undefined;
         var receiver_status = self.receiver.routeStatus(&receiver_buffer) catch null;
         defer if (receiver_status) |*parsed| parsed.deinit();
-        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = self.currentBinauralSettings(), .binauralMetrics = self.currentBinauralMetrics(), .adapter = if (self.startup_binaural != null) "Binaural" else if (self.lsac_enabled) "LSAC" else @as(?[]const u8, null) });
+        const route = signal_levels.Route{
+            .sequence = now,
+            .rendererLayout = self.renderer_layout,
+            .deviceLayout = self.device_layout,
+            .adapter = if (self.startup_binaural != null) "Binaural" else if (self.lsac_enabled) "LSAC" else null,
+            .outputBackend = self.output_backend,
+            .rendererInstances = self.pipelines.len,
+            .unifiedSlotProfile = self.unified_slot_profile,
+            .unifiedPrimaryPolicy = self.unified_primary_policy,
+            .binauralSettings = self.currentBinauralSettings(),
+            .binauralMetrics = self.currentBinauralMetrics(),
+            .unifiedInput = if (ingress) |parsed| signal_levels.Input.project(parsed.value) else null,
+        };
+        if (route.encode(self.packet[32..])) |payload| self.sendSummary(payload.len);
+        try u.writeJsonNoSync(path, .{ .policy = "latest-active-render-output", .progressSource = "renderer-memory-counter", .pollSeconds = @as(f64, 0.1), .staleAfterSeconds = @as(f64, 1), .selectedPipeline = self.selected, .selectionChanges = self.routes.changes, .routes = rows[0..self.pipelines.len], .audioSourcePolicy = if (self.unified) "unified" else if (self.audioRoute == null) "external" else if (self.audioAutomatic) "active" else "fixed", .audioSourcePipeline = if (self.unified) @as(?usize, 0) else self.audioSelected, .rendererInstances = self.pipelines.len, .unifiedInput = if (ingress) |parsed| parsed.value else @as(u.Value, .null), .routeRevision = self.routeRevision, .routeError = self.routeError, .dspRevision = self.dspRevision, .dspAppliedRevision = self.dspAppliedRevision, .dspAppliedConfigRevision = self.appliedConfigRevision(), .dspError = self.dspError, .unifiedSlotProfile = self.unified_slot_profile, .unifiedPrimaryPolicy = self.unified_primary_policy, .receiverRoutes = if (receiver_status) |parsed| parsed.value else @as(u.Value, .null), .rendererLayout = self.renderer_layout, .deviceLayout = self.device_layout, .outputBackend = self.output_backend, .binauralSettings = route.binauralSettings, .binauralMetrics = route.binauralMetrics, .adapter = route.adapter });
     }
     fn jsonFloat(v: u.Value) !f64 {
         return switch (v) {
@@ -650,6 +696,8 @@ test "device and decoder startup faults keep their code and differ from hook act
         .{ .err = error.WasapiUnsupportedFormat, .category = "device_unavailable" },
         .{ .err = error.BinauralInitializationFailed, .category = "launch_failed" },
         .{ .err = error.InvalidBinauralConfig, .category = "config_invalid" },
+        .{ .err = error.LsacFilterInvalid, .category = "config_invalid" },
+        .{ .err = error.LsacFilterUnavailable, .category = "config_invalid" },
         .{ .err = error.AccessDenied, .category = "hook_activation" },
     };
     for (cases) |case| {
@@ -866,9 +914,12 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     const recording = if (desktop) |settings| settings.value.recording else @import("desktop_playback.zig").Recording{ .pcm = u.flag(args, "--record-pcm"), .telemetrySnapshots = u.flag(args, "--archive-telemetry") };
     const dll = if (desktop) |settings| try a.dupe(u8, settings.value.bridgeDll) else if (u.option(args, "--render-bridge-dll")) |path| try a.dupe(u8, path) else try u.join(&.{ root, n.default_render_bridge });
     defer a.free(dll);
+    var filter_guard: ?std.fs.File = null;
+    defer if (filter_guard) |file| file.close();
     if (desktop) |settings| {
         try settings.value.validateSpatialFormat(u.option(args, "--active-spatial-format"));
         try settings.value.validateRuntime();
+        if (settings.value.filterFile()) |path| filter_guard = try @import("lsac_filter.zig").openChecked(path);
     }
     const unified = if (desktop) |settings| std.mem.eql(u8, settings.value.sourcePolicy, "unified") else false;
     var pipeline_storage: [4]n.Pipeline = undefined;
@@ -926,11 +977,15 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
                 pcm = session;
             } else |err| {
                 reportPcmUnavailable(out, err) catch {};
-                if (settings.routeToOutput) return err;
+                if (settings.routeToOutput or settings.stereoGainDb != 0) return err;
             }
         }
     }
     defer if (pcm) |*session| session.deinit();
+    if (filter_guard) |file| {
+        file.close();
+        filter_guard = null;
+    }
     // Explicit opt-in, fixed selected source; no automatic switching/merging.
     var audio: ?*playback.Session = null;
     var audio_source: usize = 0;
@@ -1125,7 +1180,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     if (pcm) |*session| {
         session.startIngress() catch |err| {
             reportPcmUnavailable(out, err) catch {};
-            if (pcm_settings.?.routeToOutput) return err;
+            if (pcm_settings.?.routeToOutput or pcm_settings.?.stereoGainDb != 0) return err;
             session.stopAndFinish();
         };
     }
@@ -1162,6 +1217,10 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     } else {
         @memcpy(bridge.dspLabels[0..output_channels], render_labels);
         bridge.dspChannels = @intCast(output_channels);
+    }
+    // stopBridgeAndPcm always joins this borrower before closing ingress.
+    if (pcm) |*session| {
+        if (!session.stopped) bridge.pcm_session = session;
     }
     if (aoip_enabled) {
         for (pipelines, 0..) |*pipeline, i| {

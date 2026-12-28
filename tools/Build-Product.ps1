@@ -45,12 +45,15 @@ if($PcmCapture -or $BrowserIdentity -or $WasapiUpmix){
  Assert-DllExports 'build/pcm-capture-v1/NSP.PcmIngress.dll' @(
   'nsp_pcm_ingress_open','nsp_pcm_ingress_open_leased',
   'nsp_pcm_ingress_open_binaural','nsp_pcm_ingress_open_binaural_leased',
+  'nsp_pcm_ingress_open_v2','nsp_pcm_ingress_set_stereo_gain',
   'nsp_pcm_ingress_stats','nsp_pcm_ingress_close'
  )
 }
 $profiles=Join-Path $root 'build/nsp-product/profiles'
 New-Item -ItemType Directory -Force $profiles | Out-Null
 Copy-Item -Path "$root/modules/native-capture/profiles/*" -Destination $profiles -Recurse -Force
+& $Python (Join-Path $root 'modules/lsac-adapter/build_stereo_filter.py')
+if($LASTEXITCODE){throw 'Stereo downmix filter generation failed'}
 Build-Step 'modules/zig-scheduler/Build.ps1' @('-TargetDirectory','build/nsp-product','-SkipTests')
 $ini=Join-Path $root 'build/fsa-integration/merula.ini'
 if(-not(Test-Path -LiteralPath $ini)){
