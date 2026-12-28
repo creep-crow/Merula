@@ -160,8 +160,15 @@ def stage_trusted_install_subtree(path):
 
 class SchedulerTests(unittest.TestCase):
     def test_lsac_filter_preflight_checks_only_active_data_before_launch(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="lsac-") as tmp:
-            base = Path(tmp)
+        with tempfile.TemporaryDirectory(
+            dir=INSTALL_ROOT / "build", prefix="lsac-"
+        ) as tmp:
+            base = Path(tmp).resolve()
+            # The elevated runner's checkout and Python's private temporary
+            # directory need not be readable by the restricted preflight token.
+            # Inherit the disposable install's read ACL before creating data.
+            # cli() separately provisions home as Admin/SYSTEM-only.
+            stage_trusted_install_subtree(base)
             home = base / "home"
             profile = base / "playback.json"
             selected = base / "private-measurement.dat"
@@ -251,6 +258,15 @@ class SchedulerTests(unittest.TestCase):
                 selected.write_bytes(header + bytes(24 * taps * 4))
                 for config in (active, legacy):
                     check(config)
+            if is_windows_elevated():
+                # Identical valid bytes must remain inaccessible in private
+                # runtime storage. Do not fall back to the administrator token.
+                private = home / selected.name
+                private.write_bytes(selected.read_bytes())
+                check(
+                    {**sink, "lsac": {"enabled": True, "filterFile": str(private)}},
+                    "LsacFilterUnavailable",
+                )
             with selected.open("ab") as stream:
                 stream.write(b"x")
             check(active, "LsacFilterInvalid")
