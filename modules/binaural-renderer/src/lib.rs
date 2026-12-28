@@ -420,18 +420,22 @@ impl BinauralEngine {
             *send += (first + step * (i + 1) as f32) * x;
         }
         if let Some((v, direct)) = self.routes.voice(id) {
-            let (kernel, taps) = if let Some(profile) = self.profile.as_ref().filter(|_| direct) {
-                (profile.kernel(az, el, h.head_radius_m), hrtf::TAPS)
+            let used_sofa = self.profile.is_some() && direct;
+            let hoa_order = (!direct).then_some(h.hoa_order);
+            let key = direct_path::LookupKey::new(az, el, h.head_radius_m, used_sofa, hoa_order);
+            let (kernel, taps) = if let Some(cached) = v.cached_kernel(key) {
+                cached
             } else {
-                (
-                    hrtf::Kernel::synthetic(
-                        az,
-                        el,
-                        h.head_radius_m,
-                        (!direct).then_some(h.hoa_order),
-                    ),
-                    2,
-                )
+                let resolved = if let Some(profile) = self.profile.as_ref().filter(|_| direct) {
+                    (profile.kernel(az, el, h.head_radius_m), hrtf::TAPS)
+                } else {
+                    (
+                        hrtf::Kernel::synthetic(az, el, h.head_radius_m, hoa_order),
+                        2,
+                    )
+                };
+                v.set_cache_key(key);
+                resolved
             };
             v.render(pcm, gain, kernel, taps, &mut self.spatial);
             v.remaining = HISTORY;
@@ -601,6 +605,131 @@ impl BinauralEngine {
         {
             brir.reset();
             self.brir_alignment.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_cache_reuses_unchanged_lookups_and_invalidates_on_changes() {
+        let sofa_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/phase0.sofa");
+        let mut cfg = BinauralConfig {
+            block_frames: 64,
+            ..Default::default()
+        };
+        cfg.hybrid.externalization = 0.;
+        cfg.hybrid.sofa_path = Some(sofa_path.into());
+        let slot = Arc::new(AtomicHeadPoseSlot::default());
+        let mut engine = BinauralEngine::new(cfg.clone(), Arc::clone(&slot)).unwrap();
+        let pcm = [0.25_f32; 64];
+        let mut l = [0.0_f32; 64];
+        let mut r = [0.0_f32; 64];
+
+        let run_one = |engine: &mut BinauralEngine, pos: [f64; 3], l: &mut [f32], r: &mut [f32]| {
+            let objects = [ObjectSlice {
+                slot_id: 1,
+                generation: 1,
+                raw_xyz_m: pos,
+                gain: 1.,
+                pcm: &pcm,
+            }];
+            let scene = SceneFrame {
+                seq: 0,
+                frames: 64,
+                objects: &objects,
+                beds: &[],
+                lfe: None,
+                discontinuity: false,
+            };
+            engine.process_block(&scene, l, r).unwrap();
+        };
+
+        // Block 1: cold miss.
+        run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 0);
+        assert!(engine.is_direct_object(1, 1));
+
+        // Block 2: identical (az, el, head_radius_m, direct) -> cache hit.
+        run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 1);
+        let steady_l = l;
+        let steady_r = r;
+
+        // Block 3: still identical -> second cache hit and identical steady-state output.
+        run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 2);
+        assert_eq!(l, steady_l);
+        assert_eq!(r, steady_r);
+
+        // Block 4: direction changes -> cache miss.
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 2);
+
+        // Block 5: unchanged new direction -> cache hit.
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 3);
+
+        // Block 6: head_radius_m changes -> cache miss.
+        cfg.hybrid.head_radius_m = 0.095;
+        assert!(engine.update(&cfg));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 3);
+
+        // Block 7: direct routing changes (SOFA -> synthetic HOA) -> cache miss.
+        cfg.hybrid.max_direct_objects = 0;
+        assert!(engine.update(&cfg));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert!(!engine.is_direct_object(1, 1));
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 3);
+
+        // Block 8: unchanged HOA -> cache hit.
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 4);
+
+        // Block 9: hoa_order changes (3 -> 4) -> cache miss.
+        cfg.hybrid.hoa_order = 4;
+        assert!(engine.update(&cfg));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 4);
+
+        // Block 10: switch back to SOFA direct -> cache miss.
+        cfg.hybrid.max_direct_objects = 16;
+        assert!(engine.update(&cfg));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert!(engine.is_direct_object(1, 1));
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 4);
+
+        // Block 11: reset() clears voice pool and invalidates cache.
+        engine.reset();
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_static_voice_cache_overhead() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut voice = direct_path::Voice::default();
+        let key = direct_path::LookupKey::new(0.4, 0.2, 0.0875, true, None);
+        voice.set_cache_key(key);
+        for &voices in &[16usize, 64] {
+            let iters = 100_000usize;
+            let t0 = Instant::now();
+            let mut acc = 0.0_f32;
+            for _ in 0..iters {
+                for _ in 0..voices {
+                    let (k, _) = voice.cached_kernel(black_box(key)).unwrap();
+                    acc += k.itd;
+                }
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            black_box(acc);
+            eprintln!("static cache hit voices={voices:2}: {us:.4} us/block");
         }
     }
 }

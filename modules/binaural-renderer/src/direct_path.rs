@@ -4,6 +4,31 @@ const LEN: usize = 128;
 /// half-ITD (64 * 0.110 / 0.0875 / 2) leaves room for the cubic stencil.
 pub const REFERENCE_DELAY: usize = 48;
 const _: () = assert!(TAPS.is_power_of_two() && LEN.is_power_of_two() && TAPS <= LEN);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LookupKey {
+    az: u32,
+    el: u32,
+    head_radius_m: u32,
+    used_sofa: bool,
+    hoa_order: Option<u8>,
+}
+impl LookupKey {
+    pub fn new(
+        az: f32,
+        el: f32,
+        head_radius_m: f32,
+        used_sofa: bool,
+        hoa_order: Option<u8>,
+    ) -> Self {
+        Self {
+            az: az.to_bits(),
+            el: el.to_bits(),
+            head_radius_m: head_radius_m.to_bits(),
+            used_sofa,
+            hoa_order,
+        }
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Voice {
     primed: bool,
@@ -12,6 +37,9 @@ pub(crate) struct Voice {
     pos: usize,
     last: Kernel,
     taps: usize,
+    cache_key: Option<LookupKey>,
+    #[cfg(test)]
+    cache_hits: u64,
     pub remaining: usize,
 }
 impl Default for Voice {
@@ -23,6 +51,9 @@ impl Default for Voice {
             pos: 0,
             last: Kernel::default(),
             taps: 2,
+            cache_key: None,
+            #[cfg(test)]
+            cache_hits: 0,
             remaining: 0,
         }
     }
@@ -40,6 +71,24 @@ pub(crate) fn fractional<const N: usize>(ring: &[f32; N], pos: usize, d: f32) ->
 }
 
 impl Voice {
+    pub(crate) fn cached_kernel(&mut self, key: LookupKey) -> Option<(Kernel, usize)> {
+        if self.cache_key == Some(key) {
+            #[cfg(test)]
+            {
+                self.cache_hits += 1;
+            }
+            Some((self.last, self.taps))
+        } else {
+            None
+        }
+    }
+    pub(crate) fn set_cache_key(&mut self, key: LookupKey) {
+        self.cache_key = Some(key);
+    }
+    #[cfg(test)]
+    pub(crate) fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
     pub fn render(
         &mut self,
         input: &[f32],
