@@ -32,9 +32,24 @@ the tag contains a hyphenated SemVer prerelease identifier such as
   fixtures, and developer logs).
 - `Merula-<version>-corresponding-source.zip`: deterministic
   corresponding source archive containing tracked repository source, pinned
-  `work/minhook`, patched `work/roar-product-1.1`, resolved Cargo registry
+  `work/minhook`, patched `work/roar-product-1.2.1`, resolved Cargo registry
   sources, and third-party license texts.
 - `SHA256SUMS`: standard SHA-256 digest list for both ZIP archives.
+
+The corresponding-source ZIP includes the ROAR sources used by Cargo and
+the [seven patches](../modules/croksor/patches/README.md) in the Merula tree.
+It excludes the original `work/roar-1.2.1` cache and Git metadata. Before
+writing either ZIP, the packager checks for the `aom-roar` 1.2.1 manifest,
+the `nsp-olr-batch-experiment` feature and `src/lib.rs`. The build performs
+the separate full-tree and patch reversal checks.
+
+To reproduce those checks, keep the extracted source for comparison.
+In a separate clean checkout of the commit in `RELEASE-MANIFEST.json`,
+follow the [Windows build guide](build.md) to regenerate both ROAR Git
+checkouts. Compare the paths and SHA-256 digests under
+`work/roar-product-1.2.1/` with the source manifest's `files` map,
+excluding `.git/`. The standalone build expects checkout metadata for
+this verification.
 
 Both ZIP archives and `SHA256SUMS` are attested with GitHub build provenance
 (`actions/attest-build-provenance`). Before attaching an installer or

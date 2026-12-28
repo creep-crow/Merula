@@ -57,6 +57,9 @@ class SignalPathTests(unittest.TestCase):
                 deviceLayout="2.0",
                 adapter="Binaural",
                 binauralMetrics=metrics,
+                binauralSettings=dict(
+                    decoder="bimagls", nearFieldDvf=True, profile="sadie-h7"
+                ),
                 outputBackend="wasapi",
             )
             url = svc.info["url"] + "/v1/routes/native-route/"
@@ -74,16 +77,38 @@ class SignalPathTests(unittest.TestCase):
             first = status()
             self.assertEqual(first["outputBackend"], "wasapi")
             self.assertIsNone(first["output"]["stats"])
+            self.assertIsNone(first["deviceSampleRate"])
+            self.assertIsNone(first["rendererDelayFrames"])
+            self.assertIsNone(first["resamplerLookaheadMs"])
             (root / "wasapi-output.json").write_text(
                 json.dumps(
                     dict(
                         outputBackend="wasapi",
+                        state="running",
+                        sourceSampleRate=48000,
+                        configuredDeviceSampleRate=48000,
+                        requestedDeviceSampleRate=None,
+                        deviceRatePolicy="system-mix",
+                        deviceSampleRate=44100,
+                        deviceBufferFrames=441,
+                        rendererDelayFrames=48,
+                        resamplerLookaheadSourceFrames=144,
+                        resamplerLookaheadMs=3,
                         stats=dict(writtenFrames=480),
                         loudness=dict(hardwareAttenuationDb=-4),
                     )
                 )
             )
-            self.assertEqual(status()["output"]["stats"]["writtenFrames"], 480)
+            shared = status()
+            self.assertEqual(shared["output"]["stats"]["writtenFrames"], 480)
+            self.assertEqual(shared["deviceSampleRate"], 44100)
+            self.assertEqual(shared["deviceBufferMs"], 10)
+            self.assertEqual(shared["rendererDelayFrames"], 48)
+            self.assertEqual(shared["rendererDelayMs"], 1)
+            self.assertEqual(shared["resamplerLookaheadSourceFrames"], 144)
+            self.assertEqual(shared["resamplerLookaheadMs"], 3)
+            self.assertIsNone(shared["requestedDeviceSampleRate"])
+            self.assertIsNone(shared["deviceRateMismatch"])
             # The WASAPI report is still fresh after the backend changes.
             route["outputBackend"] = "asio"
             asio = status()
@@ -91,6 +116,44 @@ class SignalPathTests(unittest.TestCase):
                 self.assertEqual(asio[key], value)
             self.assertIsNone(asio["output"]["stats"])
             self.assertIsNone(asio["output"]["loudness"])
+            self.assertIsNone(asio["deviceSampleRate"])
+            self.assertIsNone(asio["rendererDelayMs"])
+            self.assertIsNone(asio["resamplerLookaheadSourceFrames"])
+            (root / "asio-output.json").write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="asio",
+                        state="playing",
+                        sourceSampleRate=48000,
+                        configuredDeviceSampleRate=96000,
+                        requestedDeviceSampleRate=96000,
+                        deviceRatePolicy="exact",
+                        deviceSampleRate=44100,
+                        deviceBufferFrames=441,
+                        rendererDelayFrames=48,
+                        resamplerLookaheadSourceFrames=0,
+                        resamplerLookaheadMs=0,
+                        receivedFrames=840,
+                        sourceFrames=960,
+                        sourceSeconds=0.02,
+                        writtenFrames=1401,
+                        writtenSeconds=0.02,
+                        driver="private",
+                    )
+                )
+            )
+            reset = status()
+            self.assertEqual(reset["deviceSampleRate"], 44100)
+            self.assertEqual(reset["requestedDeviceSampleRate"], 96000)
+            self.assertTrue(reset["deviceRateMismatch"])
+            self.assertEqual(reset["rendererDelayMs"], 1)
+            self.assertEqual(reset["resamplerLookaheadSourceFrames"], 0)
+            self.assertEqual(reset["resamplerLookaheadMs"], 0)
+            self.assertEqual(reset["output"]["receivedFrames"], 840)
+            self.assertEqual(reset["output"]["sourceFrames"], 960)
+            self.assertEqual(reset["output"]["writtenFrames"], 1401)
+            self.assertEqual(reset["output"]["writtenSeconds"], 0.02)
+            self.assertNotIn("private", json.dumps(reset))
             route["outputBackend"] = None
             self.assertIsNone(status()["outputBackend"])
             route["adapter"] = "LSAC"
@@ -98,6 +161,241 @@ class SignalPathTests(unittest.TestCase):
             legacy = status()
             self.assertEqual(legacy["outputBackend"], "wasapi")
             self.assertIsNone(legacy["binauralMetrics"])
+            self.assertIsNone(legacy["binauralSettings"])
+
+    def test_device_clocks_across_binaural_modes_and_rates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            route = root / "telemetry-routing.json"
+            for backend, mode in [
+                ("wasapi", "shared"),
+                ("wasapi", "exclusive"),
+                ("asio", None),
+            ]:
+                route.write_text(
+                    json.dumps(
+                        dict(
+                            adapter="Binaural",
+                            outputBackend=backend,
+                            binauralSettings=dict(
+                                decoder="magls-pc",
+                                nearFieldDvf=False,
+                                profile="user-sofa",
+                                sofaFile="D:/private/user.sofa",
+                            ),
+                        )
+                    )
+                )
+                for sample_rate in [44100, 48000, 96000]:
+                    with self.subTest(
+                        backend=backend, mode=mode, sample_rate=sample_rate
+                    ):
+                        follow = mode == "shared" and sample_rate == 48000
+                        device_rate = 96000 if follow else sample_rate
+                        requested = None if follow else sample_rate
+                        report = dict(
+                            outputBackend=backend,
+                            mode=mode,
+                            state="running" if backend == "wasapi" else "waiting",
+                            sourceSampleRate=48000,
+                            configuredDeviceSampleRate=float(sample_rate),
+                            requestedDeviceSampleRate=requested,
+                            deviceRatePolicy="system-mix" if follow else "exact",
+                            deviceSampleRate=float(device_rate),
+                            deviceBufferFrames=device_rate // 100,
+                            rendererDelayFrames=48,
+                            resamplerLookaheadSourceFrames=144,
+                            sourceFrames=480,
+                            writtenFrames=device_rate // 100,
+                        )
+                        (root / f"{backend}-output.json").write_text(json.dumps(report))
+                        status = signal_path(root)
+                        self.assertEqual(status["sourceSampleRate"], 48000)
+                        self.assertEqual(
+                            status["configuredDeviceSampleRate"], sample_rate
+                        )
+                        self.assertEqual(status["requestedDeviceSampleRate"], requested)
+                        self.assertEqual(status["deviceSampleRate"], device_rate)
+                        self.assertEqual(status["deviceBufferMs"], 10)
+                        self.assertEqual(status["rendererDelayMs"], 1)
+                        self.assertEqual(status["resamplerLookaheadMs"], 3)
+                        self.assertIs(
+                            status["deviceRateMismatch"], None if follow else False
+                        )
+                        self.assertEqual(status["output"]["sourceFrames"], 480)
+                        self.assertEqual(
+                            status["output"]["writtenFrames"], device_rate // 100
+                        )
+                        self.assertEqual(
+                            status["binauralSettings"],
+                            dict(
+                                decoder="magls-pc",
+                                nearFieldDvf=False,
+                                profile="user-sofa",
+                            ),
+                        )
+                        self.assertNotIn("private", json.dumps(status))
+
+    def test_output_delays_require_source_frames_and_an_active_report(self):
+        report = dict(
+            outputBackend="asio",
+            state="playing",
+            sourceSampleRate=48000,
+            deviceSampleRate=96000,
+            deviceBufferFrames=192,
+            rendererDelayFrames=512,
+            resamplerLookaheadSourceFrames=144,
+            # A stale millisecond conversion or a limiter setting cannot
+            # replace the current SRC frame count.
+            resamplerLookaheadMs=1.5,
+            lookaheadFrames=48,
+        )
+
+        def status(**overrides):
+            return telemetry_service._device_status(report | overrides, "asio")
+
+        self.assertAlmostEqual(status()["rendererDelayMs"], 512 / 48)
+        self.assertEqual(status()["resamplerLookaheadMs"], 3)
+        self.assertEqual(status()["deviceBufferMs"], 2)
+        self.assertEqual(status(rendererDelayFrames=0)["rendererDelayMs"], 0)
+        waiting = status(state="waiting", deviceSampleRate=None)
+        self.assertEqual(waiting["rendererDelayFrames"], 512)
+        self.assertIsNone(waiting["resamplerLookaheadSourceFrames"])
+        self.assertIsNone(waiting["resamplerLookaheadMs"])
+        for changes in [
+            dict(state="done"),
+            dict(state="faulted"),
+            dict(failure="driver"),
+            dict(sourceSampleRate=96000),
+            dict(sourceSampleRate=None),
+        ]:
+            with self.subTest(changes=changes):
+                data = status(**changes)
+                for key in (
+                    "rendererDelayFrames",
+                    "rendererDelayMs",
+                    "resamplerLookaheadSourceFrames",
+                    "resamplerLookaheadMs",
+                ):
+                    self.assertIsNone(data[key])
+        for frames in (None, -1, 1.5, True, "144", 2**32, float("nan"), float("inf")):
+            with self.subTest(frames=frames):
+                data = status(
+                    rendererDelayFrames=frames,
+                    resamplerLookaheadSourceFrames=frames,
+                    deviceBufferFrames=frames,
+                )
+                for key in (
+                    "rendererDelayFrames",
+                    "rendererDelayMs",
+                    "resamplerLookaheadSourceFrames",
+                    "resamplerLookaheadMs",
+                    "deviceBufferFrames",
+                    "deviceBufferMs",
+                ):
+                    self.assertIsNone(data[key])
+                telemetry_service.encode(data)
+        self.assertEqual(
+            status(rendererDelayFrames=2**32 - 1)["rendererDelayFrames"], 2**32 - 1
+        )
+
+    def test_device_report_age_includes_deadline_but_rejects_future_timestamps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            route = root / "telemetry-routing.json"
+            route.write_text(json.dumps(dict(outputBackend="asio")))
+            path = root / "asio-output.json"
+            path.write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="asio",
+                        state="playing",
+                        sourceSampleRate=48000,
+                        deviceSampleRate=44100,
+                        rendererDelayFrames=48,
+                        resamplerLookaheadSourceFrames=144,
+                    )
+                )
+            )
+            stamp = path.stat().st_mtime_ns
+            with mock.patch.object(telemetry_service.time, "time_ns") as clock:
+                for age in (-1, 0, 1_500_000_000, 1_500_000_001):
+                    with self.subTest(age=age):
+                        clock.return_value = stamp + age
+                        result = signal_path(root) or {}
+                        active = 0 <= age <= 1_500_000_000
+                        self.assertEqual(
+                            result.get("deviceSampleRate"), 44100 if active else None
+                        )
+                        self.assertEqual(
+                            result.get("rendererDelayMs"), 1 if active else None
+                        )
+                        self.assertEqual(
+                            result.get("resamplerLookaheadMs"), 3 if active else None
+                        )
+
+    def test_no_device_rate_from_stale_or_inconsistent_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "telemetry-routing.json").write_text(
+                json.dumps(
+                    dict(
+                        outputBackend="wasapi",
+                        adapter="Binaural",
+                        binauralSettings=dict(
+                            decoder="other", nearFieldDvf=1, profile="D:/private.sofa"
+                        ),
+                    )
+                )
+            )
+            path = root / "wasapi-output.json"
+            report = dict(
+                outputBackend="wasapi",
+                state="running",
+                sourceSampleRate=48000,
+                deviceSampleRate=44100,
+                configuredDeviceSampleRate=44100,
+                requestedDeviceSampleRate=44100,
+                deviceRatePolicy="exact",
+                deviceBufferFrames=441,
+                writtenFrames=0,
+                writtenSeconds=0,
+                stats=dict(endpointSampleRate=96000),
+            )
+            for overrides in [
+                dict(deviceSampleRate=0),
+                dict(deviceSampleRate=None),
+                dict(deviceSampleRate=True),
+                dict(state="recovering"),
+                dict(state="faulted"),
+                dict(failure="driver"),
+                dict(outputBackend="asio"),
+                dict(sourceSampleRate=96000),
+            ]:
+                with self.subTest(overrides=overrides):
+                    path.write_text(json.dumps(report | overrides))
+                    status = signal_path(root)
+                    self.assertIsNone(status["deviceSampleRate"])
+                    self.assertIsNone(status["deviceBufferFrames"])
+                    self.assertIsNone(status["deviceBufferMs"])
+                    self.assertIsNone(status["deviceRateMismatch"])
+                    self.assertEqual(
+                        status["binauralSettings"],
+                        dict(decoder=None, nearFieldDvf=None, profile=None),
+                    )
+            path.write_text(json.dumps(report))
+            status = signal_path(root)
+            self.assertEqual(status["output"]["writtenFrames"], 0)
+            self.assertEqual(status["output"]["writtenSeconds"], 0)
+            os.utime(path, (1, 1))
+            self.assertIsNone(signal_path(root)["deviceSampleRate"])
+            path.write_text(
+                json.dumps(dict(state="running", stats=dict(endpointSampleRate=96000)))
+            )
+            legacy = signal_path(root)
+            self.assertEqual(legacy["deviceSampleRate"], 96000)
+            self.assertIsNone(legacy["rendererDelayFrames"])
+            self.assertIsNone(legacy["resamplerLookaheadSourceFrames"])
 
     def test_missing_invalid_and_stale_metrics_are_not_reported_as_zero(self):
         with tempfile.TemporaryDirectory() as directory:
