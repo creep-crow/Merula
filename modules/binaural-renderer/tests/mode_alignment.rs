@@ -3,7 +3,7 @@
 use nsp_binaural::{
     BedChannel, BedSlice, BinauralConfig, BinauralEngine,
     BinauralMode::{self, DynamicHybridSpatial, MeasuredControlRoomBrir, ReferenceCrossfeed},
-    SceneFrame,
+    ObjectSlice, SceneFrame,
     room::MeasuredRoom,
 };
 use std::f64::consts::TAU;
@@ -17,22 +17,34 @@ fn config(mode: BinauralMode) -> BinauralConfig {
         mode,
         block_frames: N,
         equal_loudness_match: false,
-        ..Default::default()
+        ..BinauralConfig::reference()
     };
     cfg.hybrid.externalization = 0.;
     cfg
 }
 
 fn render(engine: &mut BinauralEngine, input: &[f32; N]) -> [[f32; 2]; N] {
+    render_centre(engine, input, false)
+}
+
+fn render_centre(engine: &mut BinauralEngine, input: &[f32; N], direct: bool) -> [[f32; 2]; N] {
+    let objects = [ObjectSlice {
+        slot_id: 0,
+        generation: 1,
+        raw_xyz_m: [0., 0., -1.],
+        gain: 1.,
+        pcm: input,
+    }];
+    let beds = [BedSlice {
+        channel: BedChannel::FrontCenter,
+        pcm: input,
+    }];
     let frame = SceneFrame {
         frames: N,
         seq: 0,
         discontinuity: false,
-        objects: &[],
-        beds: &[BedSlice {
-            channel: BedChannel::FrontCenter,
-            pcm: input,
-        }],
+        objects: if direct { &objects } else { &[] },
+        beds: if direct { &[] } else { &beds },
         lfe: None,
     };
     let (mut l, mut r) = ([f32::NAN; N], [f32::NAN; N]);
@@ -53,10 +65,11 @@ fn rms(y: &[[f32; 2]], ear: usize) -> f64 {
 
 #[test]
 fn front_centre_impulse_keeps_the_same_arrival_across_a_block_boundary() {
-    for mode in [
-        ReferenceCrossfeed,
-        DynamicHybridSpatial,
-        MeasuredControlRoomBrir,
+    for (mode, direct) in [
+        (ReferenceCrossfeed, false),
+        (DynamicHybridSpatial, true),
+        (DynamicHybridSpatial, false),
+        (MeasuredControlRoomBrir, false),
     ] {
         let mut e = BinauralEngine::with_room(
             config(mode),
@@ -66,16 +79,41 @@ fn front_centre_impulse_keeps_the_same_arrival_across_a_block_boundary() {
         .unwrap();
         let mut impulse = [0.; N];
         impulse[N - 1] = 1.;
-        let before = render(&mut e, &impulse);
+        let before = render_centre(&mut e, &impulse, direct);
         assert!(
             before.iter().all(|v| *v == [0.; 2]),
             "early output in {mode:?}"
         );
         assert!(e.tail_frames() >= FS / 1000);
-        let tail = render(&mut e, &[0.; N]);
+        let mut tail = render_centre(&mut e, &[0.; N], direct).to_vec();
+        tail.extend(render_centre(&mut e, &[0.; N], direct));
         for ear in 0..2 {
-            let onset = tail.iter().position(|v| v[ear].abs() > 1e-5);
-            assert_eq!(onset, Some(FS / 1000 - 1), "{mode:?}, ear {ear}");
+            let expected = FS / 1000 - 1;
+            if mode != DynamicHybridSpatial || direct {
+                let onset = tail.iter().position(|v| v[ear].abs() > 1e-5);
+                assert_eq!(onset, Some(expected), "{mode:?}, ear {ear}");
+            }
+            // The shared decoder FIR can contain energy on both sides
+            // of its time origin. Check its peak and signed DC group
+            // delay against the 1 ms contract, including the release.
+            let peak = tail
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1[ear].abs().total_cmp(&b.1[ear].abs()))
+                .unwrap()
+                .0;
+            assert_eq!(peak, expected, "{mode:?} direct={direct}, ear {ear}");
+            let dc = tail.iter().map(|v| f64::from(v[ear])).sum::<f64>();
+            let moment = tail
+                .iter()
+                .enumerate()
+                .map(|(i, v)| i as f64 * f64::from(v[ear]))
+                .sum::<f64>();
+            assert!(
+                (moment / dc - expected as f64).abs() < 0.05,
+                "{mode:?} direct={direct}, ear {ear}, first moment {}",
+                moment / dc
+            );
         }
     }
 }

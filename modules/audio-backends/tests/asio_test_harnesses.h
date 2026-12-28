@@ -41,6 +41,12 @@ inline double StarvationSignalValue(int signalKind, double framePos) {
         : framePos / 400000.0;
 }
 
+inline long StereoReservePeriods(double rate, long bufFrames) {
+    return rate > 48000.0
+        ? std::max(3L, static_cast<long>(std::ceil(rate * 0.008 / static_cast<double>(bufFrames))))
+        : 3L;
+}
+
 struct WindowPpmTracker {
     unsigned windowTicks = 1;
     double expectedDelta = 0.0;
@@ -275,8 +281,9 @@ inline void RunStarvationMatrix(
                             [](void* ctx) { (*static_cast<decltype(&tickImpl)>(ctx))(); },
                             &tickImpl
                         };
+                        const long periods = StereoReservePeriods(rate, bufFrames);
                         const auto initialFrames = static_cast<std::uint64_t>(
-                            std::ceil(static_cast<double>(bufFrames) * 3.0 * nominalStep)) + sincRadius;
+                            std::ceil(static_cast<double>(bufFrames) * static_cast<double>(periods) * nominalStep)) + sincRadius;
                         adapter.primeAndStart(initialFrames);
                         const unsigned warmupTicks = static_cast<unsigned>(std::lround(0.25 * rate / static_cast<double>(bufFrames)));
                         for (unsigned i = 0; i < warmupTicks; ++i) {

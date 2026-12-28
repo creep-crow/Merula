@@ -19,6 +19,399 @@ extern "C" uint32_t nsp_asio_c_config_size(void);
 extern "C" uint32_t nsp_asio_c_stats_size(void);
 extern "C" int32_t nsp_asio_c_open(const nsp_asio_config*,nsp_asio_handle*);
 extern "C" uint32_t nsp_asio_test_has_scheduling(nsp_asio_handle);
+namespace {
+nsp_asio_stats ReadStats(nsp_asio_handle h) {
+    nsp_asio_stats stats{};
+    stats.struct_size = sizeof(stats);
+    Expect(nsp_asio_get_stats(h, &stats) == NSP_ASIO_OK, "Stereo ASIO stats failed");
+    return stats;
+}
+
+uint32_t CheckDeviceProgress(nsp_asio_handle h, uint64_t expected, double duration) {
+    uint64_t frames{};
+    double seconds{};
+    uint32_t lookahead{};
+    Expect(nsp_asio_get_device_frames(h, &frames, &seconds, &lookahead) == NSP_ASIO_OK, "Device progress failed");
+    Expect(frames == expected && std::abs(seconds - duration) < 1e-12, "Device PCM count/duration mismatch");
+    return lookahead;
+}
+
+// These fixtures end just after one callback consumed a full period. A fake
+// driver has no background callback thread to drain the rest during stop().
+// Exercise the complete prepared reserve and check that no extra frame was
+// needed. The separate fault tests still stop with a non-empty ring.
+void DrainStereoReserve(nsp_asio_handle h, bool sync) {
+    const auto before = ReadStats(h);
+    Expect(before.device_sample_rate > 0 && before.device_buffer_frames > 0, "Missing ASIO reserve format");
+    const auto periods = before.device_sample_rate > 48000.
+        ? std::max(sync ? 3L : 2L, static_cast<long>(
+              std::ceil(before.device_sample_rate * .008 / before.device_buffer_frames)))
+        : sync ? 3L : 2L;
+    for (long i = 1; i < periods; ++i) current->Tick(i & 1);
+    const auto after = ReadStats(h);
+    Expect(after.callbacks == before.callbacks + periods - 1 &&
+           after.starvation_frames == before.starvation_frames &&
+           after.source_frame == before.source_frame &&
+           after.submitted_frames - after.buffered_source_frames == static_cast<uint64_t>(before.source_frame),
+           "Prepared ASIO reserve did not drain exactly");
+}
+
+void CheckMutedFault(nsp_asio_handle h) {
+    const auto before = ReadStats(h);
+    Expect(before.faulted && !before.device_sample_rate && !before.device_buffer_frames,
+           "Faulted callback fixture did not latch");
+    uint64_t frames{};
+    double seconds{};
+    uint32_t lookahead{};
+    Expect(nsp_asio_get_device_frames(h, &frames, &seconds, &lookahead) == NSP_ASIO_OK &&
+           !lookahead, "Faulted ASIO device still advertised a resampler");
+    for (int half : {0, 1}) {
+        current->Tick(half);
+        for (std::size_t i = half; i < current->memory.size(); i += 2)
+            for (float v : current->memory[i]) Expect(v == 0, "Faulted driver replayed stale PCM");
+    }
+    const auto after = ReadStats(h);
+    Expect(after.buffered_source_frames == before.buffered_source_frames &&
+           after.source_frame == before.source_frame &&
+           after.starvation_frames == before.starvation_frames, "Faulted callbacks consumed PCM");
+    CheckDeviceProgress(h, frames, seconds);
+}
+
+void TestFrozenQueueStop(nsp_asio_config config) {
+    for (bool hold : {false, true}) {
+        const std::vector<float> pcm(2 * 192000, .25f);
+        nsp_asio_handle h{};
+        Expect(nsp_asio_open(&config, &h) == NSP_ASIO_OK && nsp_asio_start(h) == NSP_ASIO_OK &&
+               nsp_asio_submit(h, 0, pcm.data(), 1024) == NSP_ASIO_OK && nsp_asio_prime(h) == NSP_ASIO_OK,
+               "Frozen queue fixture failed");
+        current->Tick();
+        if (hold) {
+            Expect(nsp_asio_hold(h, 1) == NSP_ASIO_OK, "Could not hold ASIO before stop");
+            current->Tick(1);
+            current->Tick();
+        } else {
+            // A full input queue is fatal even when no driver reset is pending.
+            Expect(nsp_asio_submit(h, 1024, pcm.data(), 192000) == NSP_ASIO_DEVICE_ERROR,
+                   "Oversized ASIO queue was accepted");
+            CheckMutedFault(h);
+        }
+        const auto start = std::chrono::steady_clock::now();
+        Expect(nsp_asio_stop(h) == NSP_ASIO_OK && nsp_asio_close(&h) == NSP_ASIO_OK,
+               "Frozen queue shutdown failed");
+        Expect(std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+               "Stop waited for a frozen ASIO ring to drain");
+    }
+}
+
+void TestServiceWait(nsp_asio_config config) {
+    nsp_asio_handle h{};
+    Expect(nsp_asio_service_wait(nullptr, 0) == NSP_ASIO_INVALID, "Null service_wait handle accepted");
+    Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_service_wait(h, 1) == NSP_ASIO_STATE,
+           "service_wait before start accepted");
+    Expect(nsp_asio_start(h) == 0 && nsp_asio_service_wait(h, 0) == 0 &&
+           nsp_asio_service_wait(h, 1001) == NSP_ASIO_INVALID &&
+           nsp_asio_service_wait(h, UINT32_MAX) == NSP_ASIO_INVALID, "Invalid service_wait timeout handling");
+    int32_t foreignResult{};
+    std::thread other([&] { foreignResult = nsp_asio_service_wait(h, 1); });
+    other.join();
+    Expect(foreignResult == NSP_ASIO_STATE, "Foreign thread entered service_wait");
+    Expect(nsp_asio_service_wait(h, 1) == 0 && !ReadStats(h).callbacks,
+           "Timeout synthesized a callback or faulted the device");
+
+    // A callback on the driver thread must wake the owner promptly and the
+    // post-wait refill must run before the caller receives control again.
+    std::vector<float> pcm(2 * 1024, .125f);
+    Expect(nsp_asio_submit(h, 0, pcm.data(), 1024) == 0 && nsp_asio_prime(h) == 0,
+           "service_wait fixture could not prime");
+    const auto initial = ReadStats(h);
+    std::atomic<bool> stopped{false};
+    std::thread callback([&] {
+        Sleep(10);
+        if (!stopped.load()) current->Tick();
+    });
+    ThreadStopGuard join{stopped, callback};
+    const auto start = std::chrono::steady_clock::now();
+    // A posted STA message may also wake the owner before the first callback.
+    for (int i = 0; i < 8; ++i) {
+        Expect(nsp_asio_service_wait(h, 1000) == 0, "ASIO wait failed");
+        if (ReadStats(h).source_frame > initial.source_frame) break;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto after = ReadStats(h);
+    callback.join();
+    Expect(elapsed < std::chrono::milliseconds(900) && after.callbacks == 1 &&
+           after.source_frame == initial.source_frame + initial.device_buffer_frames &&
+           after.starvation_frames == 0, "service_wait missed the callback or skipped refill");
+    current->Tick(1);
+    current->Tick();
+    Expect(nsp_asio_stop(h) == 0 && nsp_asio_service_wait(h, 0) == NSP_ASIO_STATE &&
+           nsp_asio_close(&h) == 0, "service_wait accepted stopped device or leaked handle");
+}
+
+void TestBinauralRates(nsp_asio_config config) {
+    config.flags = NSP_ASIO_BINAURAL_RATE | NSP_ASIO_REOPEN_ON_RESET;
+    nsp_asio_handle h{};
+    const int before = opens;
+    for (double rate : {0., 8000., 44100.5, 48000.01, 88200., 192000., 384000.}) {
+        config.device_sample_rate = rate;
+        Expect(nsp_asio_open(&config, &h) == NSP_ASIO_INVALID && !h && opens == before,
+               "Unsupported binaural rate reached the driver");
+    }
+    config.device_sample_rate = 48000;
+    config.output_channels = 1;
+    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_INVALID && !h && opens == before,
+           "Mono binaural route reached the driver");
+    config.output_channels = 2;
+    driverRate = 44100;
+    allow48k = false;
+    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_RATE_UNSUPPORTED && !h, "canSampleRate refusal ignored");
+    allow48k = true;
+    failSetRate = true;
+    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_RATE_UNSUPPORTED && !h, "setSampleRate refusal ignored");
+    failSetRate = false;
+    setRateError = .05; // Inside the legacy 0.1 Hz tolerance, but not the requested sample rate.
+    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_RATE_UNSUPPORTED && !h, "Inexact startup rate accepted");
+    setRateError = 0;
+    Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0, "Recovery after readback error failed");
+    uint64_t frames{};
+    double duration{};
+    uint32_t lookahead{};
+    Expect(nsp_asio_get_device_frames(h, nullptr, &duration, &lookahead) == NSP_ASIO_INVALID &&
+           nsp_asio_get_device_frames(h, &frames, nullptr, &lookahead) == NSP_ASIO_INVALID &&
+           nsp_asio_get_device_frames(h, &frames, &duration, nullptr) == NSP_ASIO_INVALID, "Missing progress outputs accepted");
+    driverRate = 192000;
+    current->callbacks.sampleRateDidChange(driverRate);
+    Expect(nsp_asio_service(h) == NSP_ASIO_RATE_UNSUPPORTED, "Unsupported binaural reset silently accepted");
+    const auto faulted = ReadStats(h);
+    Expect(faulted.faulted && !faulted.device_sample_rate && !faulted.device_buffer_frames,
+           "Faulted device published a stale format");
+    Expect(CheckDeviceProgress(h, 0, 0) == 0, "Faulted device reported stale lookahead");
+    Expect(nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0, "Failed binaural reset cleanup failed");
+
+    config.flags = NSP_ASIO_REOPEN_ON_RESET;
+    for (double rate : {8000., 88200., 192000., 384000.}) {
+        config.device_sample_rate = rate;
+        Expect(nsp_asio_open(&config, &h) == 0 && ReadStats(h).device_sample_rate == rate,
+               "Binaural restrictions leaked into legacy ASIO");
+        Expect(nsp_asio_close(&h) == 0, "Legacy ASIO close failed");
+    }
+    driverRate = 48000;
+    Expect(opens == releases, "ASIO rate negotiation leaked a driver");
+}
+
+void TestStereoEof(nsp_asio_config config) {
+    preferred = 128;
+    for (const uint64_t rate : {44100, 48000, 96000}) {
+        config.device_sample_rate = double(rate);
+        for (bool sync : {false, true}) {
+            config.flags = NSP_ASIO_BINAURAL_RATE | (sync ? NSP_ASIO_CLOCK_SYNC : 0u);
+            for (const uint64_t length : {0, 1, 159, 160, 161, 480, 960, 48000}) {
+                nsp_asio_handle h{};
+                Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0, "Stereo open/start failed");
+                Expect(ReadStats(h).device_sample_rate == rate && current->buffers[0].channelNum == 7 &&
+                       current->buffers[1].channelNum == 3, "Incorrect stereo rate or physical mapping");
+                current->Tick();
+                const uint32_t lookahead = rate == 44100 ? 156u : rate == 48000 && !sync ? 0u : 143u;
+                Expect(CheckDeviceProgress(h, 0, 0) == lookahead, "Incorrect initial sinc lookahead");
+                // Route channel 1 (DC) to port 7, channel 0 (last-frame impulse) to port 3.
+                uint64_t submitted = 0;
+                auto feed = [&] {
+                    while (submitted < length && ReadStats(h).buffered_source_frames < 1440) {
+                        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(submitted ? 480 : 17, length - submitted));
+                        std::vector<float> pcm(2 * n);
+                        for (uint32_t i = 0; i < n; ++i) pcm[i * 2 + 1] = -.25f;
+                        if (submitted + n == length) pcm[2 * n - 2] = .5f;
+                        Expect(nsp_asio_submit(h, submitted, pcm.data(), n) == 0, "Stereo chunk rejected");
+                        submitted += n;
+                    }
+                    if (submitted == length && !ReadStats(h).input_complete)
+                        Expect(nsp_asio_finish_input(h) == 0, "Stereo finish failed");
+                };
+                feed();
+                if (length) Expect(nsp_asio_prime(h) == 0, "Stereo prime failed");
+                else Expect(nsp_asio_prime(h) == NSP_ASIO_STATE, "Empty stream primed");
+                const uint64_t expected = (length * rate + 47999) / 48000;
+                uint64_t written = 0, peakFrame = 0;
+                float peak = 0;
+                for (uint64_t tick = 0; tick < expected / preferred + 2; ++tick) {
+                    feed();
+                    Expect(nsp_asio_service(h) == 0, "Stereo service failed");
+                    testClockNs = 1'000'000'000ULL + std::llround(double(tick * preferred) * 1e9 / double(rate));
+                    const int half = int(tick & 1);
+                    current->Tick(half);
+                    for (long i = 0; i < preferred; ++i) {
+                        const float dc = current->memory[half][i];
+                        const float impulse = current->memory[2 + half][i];
+                        if (written < expected) {
+                            Expect(dc < 0 && std::isfinite(impulse), "Missing stereo PCM or port swap");
+                            if (impulse > peak) { peak = impulse; peakFrame = written; }
+                            ++written;
+                        } else {
+                            Expect(dc == 0 && impulse == 0, "Extra frame or stale EOF padding");
+                        }
+                    }
+                    Expect(CheckDeviceProgress(h, written, double(written) / rate) == lookahead,
+                           "Nominal clock changed sinc lookahead");
+                }
+                const auto final = ReadStats(h);
+                Expect(final.drained && final.input_complete && !final.starvation_frames &&
+                       !final.buffered_source_frames && final.source_frame == length && final.submitted_frames == length,
+                       "Stereo source did not drain to its exact input end");
+                if (length) {
+                    const double ideal = double((length - 1) * rate) / 48000.;
+                    Expect(peak > .25f && std::abs(double(peakFrame) - ideal) <= .51, "Last stereo impulse lost or shifted");
+                }
+                Expect(nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0, "Stereo close failed");
+            }
+        }
+    }
+    driverRate = 48000;
+    testClockNs = 0;
+    Expect(opens == releases, "Stereo EOF leaked a driver");
+}
+
+void TestStereoReopen(nsp_asio_config config) {
+    config.flags = NSP_ASIO_BINAURAL_RATE | NSP_ASIO_REOPEN_ON_RESET | NSP_ASIO_CLOCK_SYNC;
+    config.device_sample_rate = 44100;
+    preferred = 128;
+    nsp_asio_handle h{};
+    Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0, "Stereo reopen setup failed");
+    constexpr uint32_t sourceFrames = 4800;
+    auto tone = [](double t) { return .4 * std::sin(2 * 3.141592653589793 * 997 * t); };
+    std::vector<float> pcm(2 * sourceFrames);
+    for (uint32_t f = 0; f < sourceFrames; ++f) {
+        pcm[2 * f] = static_cast<float>(tone(f / 48000.));
+        pcm[2 * f + 1] = -.5f * pcm[2 * f];
+    }
+    Expect(nsp_asio_submit(h, 0, pcm.data(), sourceFrames) == 0 && nsp_asio_finish_input(h) == 0 &&
+           nsp_asio_prime(h) == 0, "Stereo reopen prime failed");
+    uint64_t written = 0;
+    double elapsed = 0;
+    auto reopen = [&](double rate, long frames) {
+        driverRate = rate;
+        preferred = frames;
+        current->callbacks.asioMessage(kAsioBufferSizeChange, frames, nullptr, nullptr);
+        current->callbacks.sampleRateDidChange(rate);
+        current->Tick();
+        const auto pending = ReadStats(h);
+        Expect(!pending.device_sample_rate && !pending.device_buffer_frames, "Pending reset exposed a stale rate");
+        Expect(CheckDeviceProgress(h, written, elapsed) == 0, "Pending reset exposed old lookahead");
+        Expect(nsp_asio_service(h) == 0, "Supported stereo reset failed");
+        const auto active = ReadStats(h);
+        Expect(active.device_sample_rate == rate && active.device_buffer_frames == static_cast<uint32_t>(frames),
+               "Reset did not adopt actual driver format");
+        Expect(CheckDeviceProgress(h, written, elapsed) == (rate == 44100 ? 156u : 143u),
+               "Reopened device did not update sinc lookahead");
+    };
+    auto render = [&](uint64_t count) {
+        const double rate = driverRate;
+        for (uint64_t start = 0; start < count; start += preferred) {
+            Expect(nsp_asio_service(h) == 0, "Reopened stereo service failed");
+            testClockNs = 1'000'000'000ULL + std::llround((elapsed + start / rate) * 1e9);
+            current->Tick();
+            for (long i = 0; i < preferred; ++i) {
+                const auto f = start + i;
+                const float sample = current->memory[2][i];
+                Expect(current->memory[0][i] == -.5f * sample, "Stereo reset split channel phase");
+                if (f >= count) Expect(sample == 0, "Reopened device emitted extra tail samples");
+                // Exclude the 2 ms reset fade and the finite sinc input boundaries.
+                const double time = elapsed + f / rate;
+                if (f < count && f >= rate * .002 && time > .004 && time < .096)
+                    Expect(std::abs(sample - tone(time)) < 1e-5, "Stereo reset lost the fractional source phase");
+            }
+        }
+        written += count;
+        elapsed += count / rate;
+        CheckDeviceProgress(h, written, elapsed);
+    };
+    render(3 * 128);
+    Expect(nsp_asio_hold(h, 1) == 0, "Stereo hold failed");
+    current->Tick();
+    CheckDeviceProgress(h, written, elapsed);
+    Expect(nsp_asio_hold(h, 0) == 0, "Stereo resume failed");
+    reopen(96000, 256);
+    render(3 * 256);
+    reopen(48000, 64);
+    render(5 * 64);
+    reopen(44100, 128);
+    render(static_cast<uint64_t>(std::ceil((sourceFrames / 48000. - elapsed) * 44100)));
+    const auto result = ReadStats(h);
+    Expect(result.drained && !result.starvation_frames && result.source_frame == sourceFrames,
+           "Rate changes truncated or replayed source PCM");
+    Expect(nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0 && opens == releases,
+           "Stereo reopen cleanup failed");
+    driverRate = 48000;
+    testClockNs = 0;
+}
+
+void TestShortReopenTail(nsp_asio_config config) {
+    config.flags = NSP_ASIO_BINAURAL_RATE | NSP_ASIO_REOPEN_ON_RESET;
+    constexpr uint64_t frames = 16;
+    const std::vector<float> pcm(2 * frames, .25f);
+    for (uint64_t rate : {44100, 48000, 96000}) {
+        nsp_asio_handle h{};
+        config.device_sample_rate = double(rate);
+        Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0 &&
+               nsp_asio_submit(h, 0, pcm.data(), frames) == 0 && nsp_asio_finish_input(h) == 0 &&
+               nsp_asio_prime(h) == 0, "Short reopen setup failed");
+        current->callbacks.asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
+        Expect(nsp_asio_service(h) == 0, "Short reopen failed");
+        current->Tick();
+        const auto count = (frames * rate + 47999) / 48000;
+        CheckDeviceProgress(h, count, double(count) / rate);
+        Expect(current->memory[0][count - 1] > 0 && ReadStats(h).drained, "Short reopen lost source PCM");
+        for (uint64_t i = count; i < static_cast<uint64_t>(preferred); ++i)
+            Expect(current->memory[0][i] == 0 && current->memory[2][i] == 0,
+                   "Reopen ramp replayed the last sample into EOF padding");
+        Expect(nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0, "Short reopen cleanup failed");
+    }
+    driverRate = 48000;
+}
+
+void TestStereoClockDrift(nsp_asio_config config) {
+    config.flags = NSP_ASIO_BINAURAL_RATE | NSP_ASIO_CLOCK_SYNC;
+    preferred = 256;
+    constexpr uint32_t sourceFrames = 2 * 48000;
+    const std::vector<float> silence(2 * sourceFrames);
+    for (double rate : {44100., 48000., 96000.}) {
+        config.device_sample_rate = rate;
+        for (double drift : {-.001, .001}) {
+            nsp_asio_handle h{};
+            Expect(nsp_asio_open(&config, &h) == 0 && nsp_asio_start(h) == 0 &&
+                   nsp_asio_submit(h, 0, silence.data(), sourceFrames) == 0 &&
+                   nsp_asio_finish_input(h) == 0 && nsp_asio_prime(h) == 0, "Clock drift setup failed");
+            const double physicalRate = rate * (1 + drift);
+            for (uint64_t tick = 0; tick < 3 * rate / preferred && !ReadStats(h).drained; ++tick) {
+                Expect(nsp_asio_service(h) == 0, "Clock drift service failed");
+                testClockNs = 1'000'000'000ULL + std::llround(tick * preferred * 1e9 / physicalRate);
+                current->Tick();
+            }
+            const auto result = ReadStats(h);
+            Expect(result.drained && result.source_frame == sourceFrames && !result.starvation_frames,
+                   "Clock drift failed to drain exactly");
+            uint64_t written{};
+            double seconds{};
+            uint32_t lookahead{};
+            Expect(nsp_asio_get_device_frames(h, &written, &seconds, &lookahead) == 0 &&
+                   std::abs(seconds - written / rate) < 1e-12, "Silent PCM lost from device duration");
+            const uint32_t expected = rate == 44100 ? 156u : rate == 48000 && drift < 0 ? 144u : 143u;
+            Expect(lookahead == expected, "Sinc lookahead did not follow actual clock correction");
+            const double uncorrected = 2 * rate / physicalRate;
+            Expect(std::abs(written / physicalRate - 2) < .9 * std::abs(uncorrected - 2),
+                   "Clock correction did not reduce physical duration error");
+            std::cout << "Stereo " << rate << " Hz, clock " << drift * 1e6 << " ppm: "
+                      << written << " PCM frames, simulated duration error "
+                      << (written / physicalRate - 2) * 1000 << " ms\n";
+            Expect(nsp_asio_stop(h) == 0 && nsp_asio_close(&h) == 0, "Clock drift cleanup failed");
+        }
+    }
+    preferred = 128;
+    driverRate = 48000;
+    testClockNs = 0;
+    Expect(opens == releases, "Clock drift leaked a driver");
+}
+}
+
 int main(){
     try {
         LogStage("asio-c-api", "stage 1/8: ABI layout, config/thread guards, lifecycle, hold, EOF, and fault latch");
@@ -31,7 +424,7 @@ int main(){
         nsp_asio_handle h=nullptr;
         auto invalid=config;invalid.abi_version=2;
         Expect(nsp_asio_c_open(&invalid,&h)==NSP_ASIO_INVALID&&!h&&opens==0,"Version rejection opened driver");
-        invalid=config;invalid.flags=4;
+        invalid=config;invalid.flags=8;
         Expect(nsp_asio_c_open(&invalid,&h)==NSP_ASIO_INVALID&&!h,"Unknown config flags accepted");
         int32_t mtaResult=0;
         std::thread mta([&]{
@@ -85,6 +478,7 @@ int main(){
         char message[8]{};Expect(nsp_asio_last_error(message,sizeof(message))>sizeof(message)&&message[7]==0,"Error copy-out failed");
         Expect(nsp_asio_get_stats(h,&stats)==0&&stats.faulted,"Driver fault not latched");
         Expect(nsp_asio_service(h)==NSP_ASIO_STATE,"Faulted device continued");
+        CheckMutedFault(h);
         Expect(nsp_asio_stop(h)==0,"Stop failed");
         Expect(nsp_asio_start(h)==NSP_ASIO_STATE,"Stopped device restarted");
         Expect(nsp_asio_close(&h)==0&&!h&&opens==releases,"Close failed or leaked");
@@ -93,6 +487,14 @@ int main(){
         Expect(nsp_asio_c_open(&config,&h)==NSP_ASIO_DEVICE_ERROR&&!h&&opens==releases,"Open failure leaked driver");
         failCreate=0;
         Expect(nsp_asio_c_open(&config,&h)==0&&nsp_asio_close(&h)==0,"Failed open poisoned later open");
+        LogStage("asio-c-api", "stereo: exact rates, empty/short EOF, fractional reopen, and +/-1000 ppm clocks");
+        TestServiceWait(config);
+        TestFrozenQueueStop(config);
+        TestBinauralRates(config);
+        TestStereoEof(config);
+        TestStereoReopen(config);
+        TestStereoClockDrift(config);
+        TestShortReopenTail(config);
         LogStage("asio-c-api", "stage 2/8: 12-channel 7.1.4 480-frame continuity, prime, drain, and cleanup");
         // NSP's existing writer hands off 480-frame, 12-channel interleaved PCM.
         uint32_t layout[]{11,10,9,8,7,6,5,4,3,2,1,0};
@@ -207,6 +609,7 @@ int main(){
             }
             current->callbacks.asioMessage(kAsioResetRequest,0,nullptr,nullptr);
             Expect(nsp_asio_service(h)==NSP_ASIO_DEVICE_ERROR,"Reset loop bound did not trip on 4th reset");
+            CheckMutedFault(h);
             Expect(nsp_asio_stop(h)==NSP_ASIO_OK&&nsp_asio_close(&h)==NSP_ASIO_OK&&!h&&opens==releases,"Reset recovery cleanup leaked");
             driverRate=48000;preferred=128;
         }
@@ -427,6 +830,7 @@ int main(){
                         nsp_asio_stats st{}; st.struct_size = sizeof(st);
                         Expect(nsp_asio_get_stats(sh, &st) == 0 && st.starvation_frames == 0 && st.primed && st.started,
                                "C API prime-then-start stats mismatch");
+                        DrainStereoReserve(sh, false);
                         Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API prime-then-start cleanup failed");
                     }
                     // 2. Start-then-prime with concurrent BufferSwitch during nsp_asio_prime.
@@ -447,6 +851,7 @@ int main(){
                             }
                         };
                         asio_test::RunConcurrentPrimeHandoff(rate, bufFrames, "C API", CApiPrimeAdapter{sh});
+                        DrainStereoReserve(sh, false);
                         Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API start-then-prime cleanup failed");
                     }
                     // 3. Mid-sine nsp_asio_hold(1) / nsp_asio_hold(0) ramp continuity and zero-drift resume.
@@ -474,6 +879,7 @@ int main(){
                             std::uint64_t submittedFrames() const { return getStats().submitted_frames; }
                         };
                         asio_test::RunMidSineHoldRamp(rate, bufFrames, rampFrames, CApiHoldAdapter{sh});
+                        DrainStereoReserve(sh, false);
                         Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "C API hold test cleanup failed");
                     }
                 }
@@ -579,6 +985,7 @@ int main(){
                     }
                 }
                 Expect(sawFadeInNonZero, "16-bit hold fade-in produced no ramp samples");
+                DrainStereoReserve(sh, false);
                 Expect(nsp_asio_stop(sh) == 0 && nsp_asio_close(&sh) == 0 && !sh, "16-bit ASIO cleanup failed");
                 driverSampleType = ASIOSTFloat32LSB;
             }
@@ -722,7 +1129,8 @@ int main(){
                 }
                 std::uint64_t requiredWriteFrame() const { return rawStats().required_write_frame; }
                 void drainBeforeFault(const asio_test::ClockTicker& tick) {
-                    for (unsigned i = 0; i < 3; ++i) {
+                    const long periods = asio_test::StereoReservePeriods(rate, bufFrames);
+                    for (long i = 0; i < periods; ++i) {
                         service("Matrix C API drain service failed");
                         tick();
                     }
@@ -744,7 +1152,7 @@ int main(){
                 }
                 void onRecoveryTick(unsigned i, const CApiStatsView& st, double sourceAtRecovery, double nominalStep) {
                     if (i == 0) {
-                        const double expectedFirst = 3.0 * static_cast<double>(bufFrames) * nominalStep;
+                        const double expectedFirst = static_cast<double>(asio_test::StereoReservePeriods(rate, bufFrames)) * static_cast<double>(bufFrames) * nominalStep;
                         const double firstDelta = st.sourceFrame - sourceAtRecovery;
                         const double firstPpm = std::abs((firstDelta / expectedFirst - 1.0) * 1e6);
                         Expect(firstPpm <= 50.0, "Matrix C API first recovery refill rate exceeded 50 ppm");
@@ -763,6 +1171,7 @@ int main(){
                     Expect(ppm.endWindowPpm <= 10.0, "Matrix C API end playback rate exceeded 10 ppm");
                 }
                 void close() {
+                    DrainStereoReserve(ch, true);
                     Expect(nsp_asio_stop(ch) == NSP_ASIO_OK && nsp_asio_close(&ch) == NSP_ASIO_OK && !ch,
                            "Matrix C API cleanup failed");
                 }
@@ -871,6 +1280,7 @@ int main(){
                     Expect(ppm.endWindowPpm <= 10.0, "Stall-reset C API end playback rate exceeded 10 ppm");
                 }
                 void close() {
+                    DrainStereoReserve(ch, true);
                     Expect(nsp_asio_stop(ch) == NSP_ASIO_OK && nsp_asio_close(&ch) == NSP_ASIO_OK && !ch,
                            "Stall-reset C API cleanup failed");
                 }

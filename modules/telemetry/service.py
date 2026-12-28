@@ -101,6 +101,101 @@ def _new_lock():
     return threading.Lock()
 
 
+def _device_status(report, backend):
+    """Keep device clocks and source counters separate, including during a reset."""
+
+    def rate(key, values=report):
+        value = values.get(key)
+        return (
+            value if type(value) in (float, int) and 8000 <= value <= 384000 else None
+        )
+
+    def counter(key, limit=2**53):
+        value = report.get(key)
+        return value if type(value) is int and 0 <= value < limit else None
+
+    def duration(key):
+        value = report.get(key)
+        return value if type(value) in (float, int) and 0 <= value < 2**53 else None
+
+    state = report.get("state")
+    valid = (
+        backend == "wasapi"
+        and state == "running"
+        or backend == "asio"
+        and state in ("waiting", "playing", "rebuffering", "draining")
+    )
+    policy = report.get("deviceRatePolicy")
+    if policy not in ("exact", "system-mix"):
+        policy = None
+    source = 48000 if rate("sourceSampleRate") == 48000 else None
+    configured = rate("configuredDeviceSampleRate")
+    requested = rate("requestedDeviceSampleRate") if policy == "exact" else None
+    valid = valid and report.get("failure") is None
+    actual = rate("deviceSampleRate") if valid and source == 48000 else None
+    stats = report.get("stats") if backend == "wasapi" else None
+    if (
+        valid
+        and "deviceSampleRate" not in report
+        and "sourceSampleRate" not in report
+        and isinstance(stats, dict)
+    ):
+        actual = rate("endpointSampleRate", stats)
+    # The device buffer uses the observed endpoint rate. Both algorithmic
+    # delays use the 48 kHz source clock, including after a driver reset.
+    # Match the host's u32 frame fields. Zero is a valid delay reading.
+    frames = (counter("deviceBufferFrames", 2**32) or None) if actual else None
+    renderer = lookahead = None
+    if valid and source is not None:
+        renderer = counter("rendererDelayFrames", 2**32)
+        if actual is not None:
+            lookahead = counter("resamplerLookaheadSourceFrames", 2**32)
+    return dict(
+        sourceSampleRate=source,
+        configuredDeviceSampleRate=configured,
+        requestedDeviceSampleRate=requested,
+        deviceRatePolicy=policy,
+        deviceSampleRate=actual,
+        deviceRateMismatch=actual != requested
+        if actual is not None and requested is not None
+        else None,
+        deviceBufferFrames=frames,
+        deviceBufferMs=1000 * frames / actual if frames else None,
+        rendererDelayFrames=renderer,
+        rendererDelayMs=1000 * renderer / source if renderer is not None else None,
+        resamplerLookaheadSourceFrames=lookahead,
+        resamplerLookaheadMs=1000 * lookahead / source
+        if lookahead is not None
+        else None,
+        output=dict(
+            state=state,
+            receivedFrames=counter("receivedFrames"),
+            sourceFrames=counter("sourceFrames"),
+            sourceSeconds=duration("sourceSeconds"),
+            writtenFrames=counter("writtenFrames"),
+            # Totals may span multiple rates following a driver reset.
+            writtenSeconds=duration("writtenSeconds"),
+            stats=stats,
+            loudness=report.get("loudness") if backend == "wasapi" else None,
+        ),
+    )
+
+
+def _binaural_settings(route):
+    settings = route.get("binauralSettings")
+    if route.get("adapter") != "Binaural" or not isinstance(settings, dict):
+        return None
+    # Expose profile IDs, never user file names or absolute paths.
+    decoder = settings.get("decoder")
+    dvf = settings.get("nearFieldDvf")
+    profile = settings.get("profile")
+    return dict(
+        decoder=decoder if decoder in ("bimagls", "magls-pc") else None,
+        nearFieldDvf=dvf if type(dvf) is bool else None,
+        profile=profile if profile in ("sadie-h7", "user-sofa") else None,
+    )
+
+
 def signal_path(directory):
     # A bad measurement must not break strict JSON encoding of the whole route.
     def finite_value(raw):
@@ -110,8 +205,9 @@ def signal_path(directory):
     def read(path, max_age=3):
         try:
             with path.open("rb") as stream:
-                age = time.time() - os.fstat(stream.fileno()).st_mtime
-                if age > max_age:
+                stat = os.fstat(stream.fileno())
+                age = time.time_ns() - stat.st_mtime_ns
+                if not 0 <= age <= max_age * 1_000_000_000:
                     return None
                 data = stream.read(32769)
             if len(data) <= 32768:
@@ -128,12 +224,16 @@ def signal_path(directory):
     # Both ASIO and WASAPI can be stereo. A previous WASAPI status file can
     # still be fresh during a backend switch. Prefer the active route, even
     # when it explicitly reports no device, over the legacy file.
-    wasapi = {}
+    report = {}
     backend = route.get("outputBackend")
-    if backend == "wasapi" or "outputBackend" not in route:
-        wasapi = read(directory / "wasapi-output.json") or {}
-        if wasapi and backend is None:
+    if backend == "asio":
+        report = read(directory / "asio-output.json", 1.5) or {}
+    elif backend == "wasapi" or "outputBackend" not in route:
+        report = read(directory / "wasapi-output.json", 1.5) or {}
+        if report and backend is None:
             backend = "wasapi"
+    if report.get("outputBackend", backend) != backend:
+        report = {}
     metrics = route.get("binauralMetrics")
     if route.get("adapter") != "Binaural" or not isinstance(metrics, dict):
         metrics = None
@@ -152,7 +252,7 @@ def signal_path(directory):
     browser = read(directory / "browser-identity.json")
     home = os.environ.get("LOCALAPPDATA")
     mft = read(Path(home) / "Merula" / "mft-status.json", 45) if home else None
-    if not (route or wasapi or pcm or mft):
+    if not (route or report or pcm or mft):
         return None
     return dict(
         rendererInstances=route.get("rendererInstances"),
@@ -161,6 +261,7 @@ def signal_path(directory):
         adapter=route.get("adapter"),
         outputBackend=backend,
         binauralMetrics=metrics,
+        binauralSettings=_binaural_settings(route),
         input=route.get("unifiedInput"),
         unifiedSlotProfile=route.get("unifiedSlotProfile"),
         unifiedPrimaryPolicy=route.get("unifiedPrimaryPolicy"),
@@ -181,11 +282,7 @@ def signal_path(directory):
         if browser
         else None,
         mediaFoundation=mft,
-        output=dict(
-            state=wasapi.get("state"),
-            stats=wasapi.get("stats"),
-            loudness=wasapi.get("loudness"),
-        ),
+        **_device_status(report, backend),
     )
 
 

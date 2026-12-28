@@ -1,0 +1,88 @@
+diff --git a/src/renderer/olr/processing_block.rs b/src/renderer/olr/processing_block.rs
+--- a/src/renderer/olr/processing_block.rs
++++ b/src/renderer/olr/processing_block.rs
+@@ -14,6 +14,12 @@
+ 
+ use crate::common::audio_buffer::simd_utils::scalar_multiply_and_accumulate;
+ use crate::common::definitions::{OarError, PlanarBufferMut, MAX_OUTPUT_CHANNEL_COUNT};
++
++#[inline]
++fn exactly_silent(x: &[f32]) -> bool {
++    // Do not let FTZ/DAZ turn subnormal signal samples into a silence decision.
++    x.iter().all(|sample| sample.to_bits() & 0x7fff_ffff == 0)
++}
+ 
+ fn get_overlap(
+     first_sample: u64,
+@@ -82,11 +88,17 @@
+                 None => return Ok(()),
+             };
+ 
+-        if output.num_channels() < self.num_gains || output.num_samples() < num_samples {
++        if input.len() < num_samples
++            || output.num_channels() < self.num_gains
++            || output.num_samples() < num_samples
++        {
+             return Err(OarError::InvalidParameter);
+         }
+ 
+         let in_slice = &input[samples_range.clone()];
++        if exactly_silent(in_slice) {
++            return Ok(());
++        }
+         for i in 0..self.num_gains {
+             let gain = self.gains[i];
+             // Skip inactive output channels (such as LFE or unlit VBAP speakers) to avoid
+@@ -164,7 +176,10 @@
+                 None => return Ok(()),
+             };
+ 
+-        if output.num_channels() < self.num_gains || output.num_samples() < num_samples {
++        if input.len() < num_samples
++            || output.num_channels() < self.num_gains
++            || output.num_samples() < num_samples
++        {
+             return Err(OarError::InvalidParameter);
+         }
+ 
+@@ -172,6 +187,9 @@
+         let inv_transition_len = if transition_len > 0.0 { 1.0 / transition_len } else { 0.0 };
+ 
+         let in_slice = &input[samples_range.clone()];
++        if exactly_silent(in_slice) {
++            return Ok(());
++        }
+         let state_start = states_range.start;
+ 
+         for i in 0..self.num_gains {
+@@ -364,4 +382,29 @@
+         expect_that!(ch2[2], near(1.0, EPSILON));
+         expect_that!(ch2[3], near(1.0, EPSILON));
+     }
+-}
++
++    #[test]
++    fn merula_silent_overlap_preserves_other_objects_and_ramp_time() {
++        assert!(exactly_silent(&[0.0, -0.0]));
++        for v in [f32::from_bits(1), f32::MIN_POSITIVE, f32::NAN, f32::INFINITY] {
++            assert!(!exactly_silent(&[0.0, v]));
++        }
++        let mut out = [3.0; 4];
++        let mut planes = [&mut out[..]];
++        let mut y = PlanarBufferMut::new(&mut planes, 1, Samples::new(4).unwrap()).unwrap();
++        let mut ramp = InterpGainsBlock::new(0, 8, Some(&[0.]), Some(&[1.]), 1);
++        ramp.process(0, &[0., -0., 0., -0.], 4, &mut y).unwrap();
++        assert_eq!(y.channel_mut(0), &[3.; 4]);
++        ramp.process(4, &[1.; 4], 4, &mut y).unwrap();
++        assert_eq!(y.channel_mut(0), &[3.5, 3.625, 3.75, 3.875]);
++        let mut fixed = FixedGainsBlock::new(1, 3, &[1.]);
++        fixed.process(0, &[1., 0., -0., 1.], 4, &mut y).unwrap();
++        assert_eq!(y.channel_mut(0), &[3.5, 3.625, 3.75, 3.875]);
++        assert!(fixed.process(0, &[0.; 3], 4, &mut y).is_err());
++        let mut stereo = FixedGainsBlock::new(0, 4, &[1., 1.]);
++        assert!(stereo.process(0, &[0.; 4], 4, &mut y).is_err());
++        y.channel_mut(0).fill(0.);
++        fixed.process(0, &[0., f32::MIN_POSITIVE, 0., 0.], 4, &mut y).unwrap();
++        assert_eq!(y.channel_mut(0)[1], f32::MIN_POSITIVE);
++    }
++}

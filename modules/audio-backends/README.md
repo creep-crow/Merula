@@ -1,4 +1,29 @@
-# NSP native audio backend
+# Merula native audio backends
+<!-- Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. -->
+
+Croksor sends 48 kHz audio to the output adapter. The stereo headphone
+renderer and the LSAC speaker downmix use different input and device rules.
+See the [scheduler settings](../zig-scheduler/README.md#rendering-and-device-clocks)
+and [WASAPI diagnostics](../../docs/wasapi-diagnostics.md).
+
+| Path | Device negotiation |
+| --- | --- |
+| Binaural WASAPI | `nsp_wasapi_open_v3` accepts 44.1, 48 or 96 kHz in exclusive mode. Shared mode follows the supported stereo float mix for a zero request. Nonzero requests must match that mix. |
+| Binaural ASIO | `NSP_ASIO_BINAURAL_RATE` requires two channels and exact initial readback at 44.1, 48 or 96 kHz. A driver reset can change the active rate within those three values when reopening is enabled. |
+| LSAC WASAPI | Retains the 48 kHz playback setting and legacy open calls. The renderer produces a 7.1.4 bed for the measured stereo downmix. |
+
+For stereo ASIO above 48 kHz, the software queue targets at least 8 ms
+rounded up to a whole number of callbacks. A reopen recalculates the target
+and resumes from the consumed source position. The host can wait for
+callback or driver events with `nsp_asio_service_wait`. A late buffer
+switch during stop writes silence while the driver buffers are still valid.
+The queue target does not measure end-to-end latency.
+
+## Historical device and integration notes
+
+These 2026 checks describe their original configurations. The dated format
+limits and device results apply to those builds. Current offline coverage is
+listed in the [CI guide](../../docs/ci.md).
 
 The product path of 2026-11-08 connects 48 kHz two-channel devices through `outputBackend: "wasapi"`, `outputLayout: "7.1.4"` and `lsac.enabled`. ROAR or LIRA rendering 7.1.4, LSAC downmix and equal loudness compensation before common DSP. Fixed sources support ROAR or LIRA, and unified inputs use ROAR OLR. See [Module Boundary](../../docs/runtime-details.md) and [WASAPI Example](../zig-scheduler/playback.wasapi.example.json).
 
@@ -14,7 +39,9 @@ Historical real machine verification using `tools/lsac/Run-NotebookJoc.py` Using
 
 2026-10-24: Both backends support the shared channel order of 5.1.2, 5.1.4, 7.1.2, 7.1.4, 7.1.6, 9.1.4, and 9.1.6. The only preset table is `contracts/output-layouts.json`. LIRA adds `nsp_spatial_create_layout`, the old create defaults to 7.1.4; 512 frames of inherent delay and room behavior remain independent. ROAR 6DoF slots are reserved only. See [Layout Contract](../../docs/archive/core/output-layout-presets-20261023.md).
 
-Public DSP, recording and telemetry archiving are archived in the NSP hosting/bridging layer; ASIO only assumes device responsibility and is resident within the session. Side-recording is turned off by default, and when turned on, it will not write to disk in the output delivery or device callback thread. The device DLL must be matched with `libc++.dll`, `libunwind.dll` and loaded from the module directory. See [Side Recording Isolation](../../docs/archive/core/recording-isolation-20261024.md).
+## Module boundaries and offline tests
+
+Croksor owns DSP, recording and telemetry. ASIO handles the device for the session. Recording is disabled by default. When enabled, disk writes run outside the delivery and device callback threads. The device DLL must match `libc++.dll` and `libunwind.dll` in its module directory. See [Side Recording Isolation](../../docs/archive/core/recording-isolation-20261024.md).
 
 Only the modules extracted from Spatial ASIO and made available to NSP are kept: LIRA C ABI/Core, ASIO Device C ABI/Core, necessary public headers, coefficients/SDK, and isolation tests. The two sets of production DLLs are built separately without linking against the old full engine.
 
@@ -23,7 +50,7 @@ This does not include old `main.cpp`, capturers, plain PCM/WDM completion, full 
 - LIRA:`powershell -File tools/spatial-renderer/Build.ps1`.
 - ASIO independent module and C ABI: `python tools/asio-output/Test-DeviceModule.py --host-abi` (emulate driver, do not open the real device).
 - CMake: This directory provides `NSP.SpatialRenderer`, `NSP.AsioOutput`, and non-default compatible layout static targets.
-- Public host/pool block acceptance: `python tools/integration-tests/Test-OutputPool.py`.
+- Offline device and resampler tests use `./tools/ci/Test-Candidate.ps1 -Python (python -c "import sys; print(sys.executable)") -Suite Wasapi,SincResampler,Asio` from the repository root.
 
 DLL export names and existing configuration fields are preserved, and directory migration does not change sound, PCM protocols, or driver policies. For source and license, see [LICENSING.md](LICENSING.md); the complete downstream project is retained outside the workspace and is not used as a mainline build dependency. `source-manifest.json` hashed file by file when saving and extracting, subsequent modifications shall be subject to the version history.
 

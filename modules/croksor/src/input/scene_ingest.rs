@@ -17,6 +17,77 @@ fn source_channel(typ: u32) -> Option<usize> {
     }
 }
 
+// Check one borrowed packet before it can claim a lease or alter the
+// headphone worker's history. Match BinauralEngine::validate for updates and
+// samples. The renderer still validates the complete multi-lane mixture.
+pub(super) fn valid_binaural_packet(
+    data: &[u8],
+    count: usize,
+    frames: usize,
+    unified: bool,
+) -> bool {
+    const MAX_COORD_M: f64 = 1e6;
+    const MAX_PCM: f32 = 1e10;
+    const _: () = assert!(BED_CHANNELS <= u32::BITS as usize);
+    let Ok(input) = CaptureInput::new(data, count, frames) else {
+        return false;
+    };
+    let mut seen = 0_u32;
+    let mut front = [None; 2];
+    for slot in 0..count {
+        let typ = input.object_type(slot);
+        let mut alias = None;
+        if typ != 1 {
+            let Some(channel) = source_channel(typ) else {
+                // Future types are opaque, including their property and PCM.
+                continue;
+            };
+            let bit = 1 << channel;
+            if seen & bit != 0 {
+                return false;
+            }
+            seen |= bit;
+            // Front L/R and Stereo L/R are distinct records but mix into
+            // the same two planes. Both the records and their sums must fit.
+            if let Some(other) = front.get_mut(channel % MAX_BED_CHANNELS) {
+                alias = other.replace(slot);
+            }
+        }
+        let Ok(prop) = input.property(slot) else {
+            return false;
+        };
+        if typ == 1 && prop.flags & 4 != 0 && prop.xyz.iter().any(|v| v.abs() > MAX_COORD_M) {
+            return false;
+        }
+        // A fresh fixed-stream object cannot inherit a position. Preserve
+        // silent births, ordinary position reuse and unified lane policy.
+        let limit = if !unified && typ == 1 && prop.flags & 5 == 1 {
+            0
+        } else {
+            MAX_PCM.to_bits()
+        };
+        // IEEE-754 magnitude bits include infinities and NaNs above the
+        // finite limit. This reduction works on unaligned packet slices.
+        let (samples, _) = input.pcm_bytes(slot).as_chunks::<4>();
+        if samples.iter().fold(false, |bad, &word| {
+            bad | ((u32::from_le_bytes(word) & 0x7fff_ffff) > limit)
+        }) {
+            return false;
+        }
+        if let Some(other) = alias {
+            let (previous, _) = input.pcm_bytes(other).as_chunks::<4>();
+            if previous
+                .iter()
+                .zip(samples)
+                .any(|(&a, &b)| (f32::from_le_bytes(a) + f32::from_le_bytes(b)).abs() > MAX_PCM)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Keep the speaker renderers' 7.1.4 planar contract. Route lower corners to
 // their horizontal counterparts, and distribute centres at constant power.
 fn fold_legacy_bed(bed: &mut [f32], seen: &mut [bool; MAX_BED_CHANNELS], n: usize) {
@@ -707,6 +778,43 @@ mod tests {
         data
     }
 
+    #[test]
+    fn binaural_preflight_preserves_wire_limits_and_position_flags() {
+        let mut unaligned = vec![0u8];
+        unaligned.extend(packet(&[1; MAX_OBJECTS]));
+        let data = &mut unaligned[1..];
+        let valid = |data: &[u8]| valid_binaural_packet(data, MAX_OBJECTS, 480, false);
+        data[16..20].copy_from_slice(&(-1e6_f32).to_le_bytes());
+        let at = data.len() - 4;
+        for sample in [0., -0., f32::from_bits(1), -1e10, 1e10] {
+            data[at..].copy_from_slice(&sample.to_le_bytes());
+            assert!(valid(data));
+        }
+        for sample in [
+            1e10_f32.next_up(),
+            -1e10_f32.next_up(),
+            f32::NAN,
+            f32::NEG_INFINITY,
+        ] {
+            data[at..].copy_from_slice(&sample.to_le_bytes());
+            assert!(!valid(data));
+        }
+        data[at..].fill(0);
+        data[20..24].copy_from_slice(&1e6_f32.next_up().to_le_bytes());
+        assert!(!valid(data));
+        data[12..16].fill(0); // No position update, large unused values are legal.
+        assert!(valid(data));
+        data[28..32].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(!valid(data));
+
+        let mut fresh = packet(&[1]);
+        fresh[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(!valid_binaural_packet(&fresh, 1, 480, false));
+        assert!(valid_binaural_packet(&fresh, 1, 480, true));
+        fresh[32..].fill(0);
+        assert!(valid_binaural_packet(&fresh, 1, 480, false));
+    }
+
     fn unified(compact: bool) -> SceneIngest {
         let mut ingest = SceneIngest::new(480, false, !compact);
         ingest.extended_bed = true;
@@ -737,6 +845,8 @@ mod tests {
         let unknown_pcm = native.len() * 32 + 19 * 480 * 4;
         a[unknown_pcm..unknown_pcm + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         let b = packet(&pcm);
+        assert!(valid_binaural_packet(&a, native.len(), 480, true));
+        assert!(valid_binaural_packet(&b, pcm.len(), 480, true));
         let mut output = vec![0.; 960];
         for compact in [false, true] {
             let mut ingest = unified(compact);
