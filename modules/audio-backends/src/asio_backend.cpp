@@ -161,6 +161,7 @@ struct AsioRenderer::Impl {
     std::vector<double> callbackPositions;
     std::vector<std::uint8_t> activeMask;
     std::array<float,32> sincFrame{};
+    HighQualitySincSession resampler{};
     ClockRateServo clockServo;
     AudioGapRamp gapRamp;
     bool clockSync=false,inputComplete=false;
@@ -437,6 +438,7 @@ struct AsioRenderer::Impl {
             const auto gapEpoch=clockGapEpoch.load(std::memory_order_acquire);
             if(gapEpoch!=seenClockGapEpoch){
                 clockServo.MarkDiscontinuity();
+                resampler.Reset();
                 seenClockGapEpoch=gapEpoch;
                 seenClockSequence=clockSequence.load(std::memory_order_acquire);
             } else {
@@ -448,6 +450,7 @@ struct AsioRenderer::Impl {
                     const auto latestGapEpoch=clockGapEpoch.load(std::memory_order_acquire);
                     if(latestGapEpoch!=gapEpoch){
                         clockServo.MarkDiscontinuity();
+                        resampler.Reset();
                         seenClockGapEpoch=latestGapEpoch;
                         seenClockSequence=clockSequence.load(std::memory_order_acquire);
                         break;
@@ -460,7 +463,10 @@ struct AsioRenderer::Impl {
         // Missing physical output has already elapsed. Keep the virtual sample
         // clock advancing through that silence; never replay it as stale audio
         // or ask the rate servo to erase a large dropout by speeding up.
-        if(clockSync)source=std::max(source,consumed.load(std::memory_order_acquire));
+        if(clockSync){
+            const double floorSource=consumed.load(std::memory_order_acquire);
+            if(floorSource>source){source=floorSource;resampler.Reset();}
+        }
         // HQ input rendering and output sinc share this worker. Three prepared
         // periods cover observed clustered callbacks while that work runs.
         // This fixed headroom stays inside the selected capture delay.
@@ -470,8 +476,8 @@ struct AsioRenderer::Impl {
         while (frames--) {
             if (source >= static_cast<double>(queue.EndFrame())) break;
             const bool useSinc = UsesSinc();
-            if (useSinc && !inputComplete && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
-            if (useSinc) HighQualitySinc::SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
+            if (useSinc && !inputComplete && source + HighQualitySincSession::Lookahead(step) >= double(queue.EndFrame())) break;
+            if (useSinc) resampler.SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
             for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
                 double sample = 0;
                 if (useSinc) sample = sincFrame[route.sourceChannelIndices[c]];
@@ -506,6 +512,7 @@ void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     // driver handshake before capture. Arm PCM on the worker, without another
     // driver start/stop. Idle callbacks write zero and do not consume source.
     if (impl_->feeding) throw std::runtime_error("ASIO: playback is already primed.");
+    impl_->resampler.Reset();
     impl_->Fill(queue);
     impl_->primeRendered=impl_->rendered.load();impl_->clockServo.Reset();
     impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
@@ -557,6 +564,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.Close();
         p.pending.store(0, std::memory_order_release);
         p.source = p.consumed.load(std::memory_order_acquire);
+        p.resampler.Reset();
         p.clockServo.Reset();p.primeRendered=p.rendered.load(std::memory_order_acquire);
         p.seenClockGapEpoch=p.clockGapEpoch.load(std::memory_order_acquire);
         p.seenClockSequence=p.clockSequence.load(std::memory_order_acquire);
@@ -613,6 +621,7 @@ void AsioRenderer::Pause() {
 void AsioRenderer::Hold(bool enabled) {
     if(!impl_->started||!impl_->feeding)throw std::runtime_error("Hold requires active primed playback");
     if(!enabled){
+        impl_->resampler.Reset();
         impl_->clockServo.Reset();impl_->primeRendered=impl_->rendered.load();
         impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
         impl_->seenClockSequence=impl_->clockSequence.load(std::memory_order_acquire);

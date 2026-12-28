@@ -383,6 +383,7 @@ struct WasapiPool {
 
   // Owned exclusively by resampler worker thread.
   SourceHistory srcHistory{};
+  spatial::HighQualitySincSession resampler{};
   std::array<float, kResamplerBatchFrames * 2> resamplerStagePcm{};
   std::array<double, kResamplerBatchFrames> resamplerStageSrcPos{};
   spatial::ClockRateServo clockServo{};
@@ -641,6 +642,7 @@ struct WasapiPool {
         reportedClockPhaseMs.store(0.0, std::memory_order_relaxed);
         reportedClockResets.store(clockServo.Resets(), std::memory_order_relaxed);
         srcHistory.reset();
+        resampler.Reset();
         srcCursor = 0.0;
         resetAck.store(req, std::memory_order_release);
       }
@@ -673,11 +675,13 @@ struct WasapiPool {
           } else {
             // Large jump: realign continuity anchor without unbounded padding.
             expectedFirst = blk->first;
+            resampler.Reset();
           }
         } else if (blk->first < expectedFirst) {
           if (blk->first == 0) {
             // Stream restarted from frame 0.
             expectedFirst = 0;
+            resampler.Reset();
           } else {
             const uint64_t overlap = expectedFirst - blk->first;
             if (overlap >= blk->frames) {
@@ -720,6 +724,7 @@ struct WasapiPool {
       const uint64_t gapEpoch = clockGapEpoch.load(std::memory_order_acquire);
       if (gapEpoch != seenClockGapEpoch) {
         clockServo.MarkDiscontinuity();
+        resampler.Reset();
         seenClockGapEpoch = gapEpoch;
         seenClockSeq = clockSeq.load(std::memory_order_acquire);
         reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
@@ -735,6 +740,7 @@ struct WasapiPool {
           const uint64_t latestGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
           if (latestGapEpoch != gapEpoch) {
             clockServo.MarkDiscontinuity();
+            resampler.Reset();
             seenClockGapEpoch = latestGapEpoch;
             seenClockSeq = clockSeq.load(std::memory_order_acquire);
             reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
@@ -758,6 +764,7 @@ struct WasapiPool {
         // While recovering, discard stale pre-recovery history so publisher stays unblocked
         // and no stale pre-recovery audio bleeds into the first post-recovery block.
         srcHistory.reset();
+        resampler.Reset();
         srcCursor = 0.0;
         if (inputRing.available() == 0) {
           resampledUpToInputFrames.store(resampledInputFramesCount, std::memory_order_release);
@@ -777,7 +784,7 @@ struct WasapiPool {
       activeStep.store(step, std::memory_order_relaxed);
 
       const bool isDraining = draining.load(std::memory_order_acquire) && inputRing.available() == 0;
-      const unsigned radius = spatial::HighQualitySinc::Radius(step);
+      const unsigned radius = spatial::HighQualitySincSession::Lookahead(step);
       const UINT32 cap = deviceFrames.load(std::memory_order_acquire);
       const uint64_t targetFill = std::clamp<uint64_t>(
           static_cast<uint64_t>((std::max)(cap, requestedPeriodFrames)) * 3ULL,
@@ -790,7 +797,7 @@ struct WasapiPool {
       // so switching from 48 kHz unity bypass to HighQualitySinc on the first non-zero clock
       // correction never starves the active period during non-draining playback.
       const unsigned requiredLookahead =
-          unityBypass ? spatial::HighQualitySinc::Radius(1.002) : radius;
+          unityBypass ? spatial::HighQualitySincSession::Lookahead(1.002) : radius;
       const double srcEnd = static_cast<double>(srcHistory.end);
 
       bool produced = false;
@@ -828,7 +835,7 @@ struct WasapiPool {
           for (; count < batchLimit; ++count) {
             if (cursor >= srcEnd) break;
             if (!isDraining && cursor + static_cast<double>(requiredLookahead) >= srcEnd) break;
-            spatial::HighQualitySinc::SampleRing(
+            resampler.SampleRing(
                 cursor,
                 step,
                 2,

@@ -36,6 +36,7 @@ struct PcmIngress {
  bool preserveBed=false; // Set once before the consumer starts.
  std::array<unsigned char,PCM_MAX_CHANNELS*(32+480*4)> packet{};
  std::vector<float> resampleRing=std::vector<float>(RESAMPLE_RING_FRAMES*PCM_MAX_CHANNELS,0.0f);
+ spatial::HighQualitySincSession resampler{};
  int64_t resampleHead=0,resampleTail=0;uint64_t resampleOutFrames=0;
  uint32_t fill=0,channels=0,outChannels=0,mask=0,generation=0,sampleRate=0;uint64_t stream=0,expected=0,lease=0,nextSequence=0;bool discontinuityPending=false;
  std::atomic<uint32_t>browserPid{0},tabId{0},windowId{0},bindingGeneration{0};std::atomic<uint64_t>sourceKeyHi{0},sourceKeyLo{0};
@@ -153,7 +154,7 @@ struct PcmIngress {
    }
   }
  }
- void reset_resampler(){resampleHead=0;resampleTail=0;resampleOutFrames=0;}
+ void reset_resampler(){resampleHead=0;resampleTail=0;resampleOutFrames=0;resampler.Reset();}
  bool push_output_frame(const float*frameSamples,const RoutePlan& plan){
   for(uint32_t channel=0;channel<outChannels;channel++){
    auto* out=packet.data()+outChannels*32+(channel*480+fill)*sizeof(float);
@@ -201,12 +202,12 @@ struct PcmIngress {
     resampleHead=resampleTail-static_cast<int64_t>(RESAMPLE_RING_FRAMES);
    }
    const double step=static_cast<double>(sampleRate)/48000.0;
-   const int64_t radius=static_cast<int64_t>(spatial::HighQualitySinc::Radius(step));
+   const int64_t radius=static_cast<int64_t>(spatial::HighQualitySincSession::Lookahead(step));
    std::array<float,PCM_MAX_CHANNELS> outFrame{};
    while(true){
     const double position=static_cast<double>(resampleOutFrames)*static_cast<double>(sampleRate)/48000.0;
     if(static_cast<int64_t>(std::floor(position))+radius>=resampleTail)break;
-    spatial::HighQualitySinc::SampleRing(
+    resampler.SampleRing(
      position,step,outChannels,
      resampleRing.data(),RESAMPLE_RING_FRAMES,resampleHead,resampleTail,
      std::span<float>(outFrame.data(),outChannels));
