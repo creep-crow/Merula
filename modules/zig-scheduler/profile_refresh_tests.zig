@@ -233,6 +233,38 @@ test "selector cache inspection allows bootstrap metadata" {
         \\{"layout":"","symbolKey":"A","capture":{"entryRva":1,"vtableRva":[4096],"prologue":""}}
     ));
 }
+test "elevated sidecar confinement writes status into verified Admin-write directory" {
+    if (@import("builtin").os.tag != .windows or !module_guard.isProcessElevated()) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tempRoot(&tmp);
+    defer alloc.free(root);
+    const profile = try profileUnder(alloc, root);
+    defer alloc.free(profile);
+    try tmp.dir.makePath("cache");
+
+    const sidecar_candidate = try std.fmt.allocPrint(alloc, "{s}\\Merula\\Profile", .{root});
+    defer alloc.free(sidecar_candidate);
+    const verified_sidecar = try module_guard.ensureAdminWriteUserReadDirectory(alloc, sidecar_candidate);
+    defer alloc.free(verified_sidecar);
+
+    const report = r.performWithSidecar(root, "python.exe", profile, verified_sidecar, .refresh, null, &.{});
+    try std.testing.expectEqual(r.Reason.script_missing, report.reason);
+
+    const confined_status = try std.fs.path.join(alloc, &.{ verified_sidecar, r.status_file });
+    defer alloc.free(confined_status);
+    const bytes = try std.fs.cwd().readFileAlloc(alloc, confined_status, 64 * 1024);
+    defer alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("script-missing", field(parsed.value, "reason").string);
+
+    const cache_status = try std.fs.path.join(alloc, &.{ root, "cache", r.status_file });
+    defer alloc.free(cache_status);
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(cache_status, .{}));
+}
+
 test {
     _ = @import("native.zig");
 }

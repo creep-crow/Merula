@@ -4,6 +4,7 @@
 comptime {
     _ = @import("native.zig");
     _ = @import("stop_proof.zig");
+    _ = @import("common.zig");
     _ = @import("fault.zig");
     _ = @import("host.zig");
     _ = @import("routing.zig");

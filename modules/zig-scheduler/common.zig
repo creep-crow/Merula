@@ -244,6 +244,40 @@ pub fn quote(args: []const []const u8) ![]u8 {
     }
     return text.toOwnedSlice();
 }
+fn openChildLogHandle(log: ?[]const u8, attrs: *c.SECURITY_ATTRIBUTES, required_root: ?[]const u8) !c.HANDLE {
+    if (log) |log_path| {
+        if (std.fs.path.dirname(log_path)) |parent| {
+            if (module_guard.isWindowsDriveAbsolute(parent)) {
+                const clean_parent = try module_guard.ensureDirNoReparse(a, parent, required_root);
+                a.free(clean_parent);
+            } else if (required_root != null) {
+                return error.UntrustedRuntimePath;
+            }
+        }
+        const verified = module_guard.openFileNoReparse(
+            a,
+            log_path,
+            module_guard.win.GENERIC_WRITE,
+            module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE,
+            attrs,
+            module_guard.win.OPEN_ALWAYS,
+            module_guard.win.FILE_ATTRIBUTE_NORMAL,
+            required_root,
+        ) catch |err| switch (err) {
+            error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
+            else => return error.ChildLog,
+        };
+        errdefer module_guard.closeHandle(verified);
+        try module_guard.rejectHardLinkedHandle(verified);
+        module_guard.truncateHandle(verified) catch return error.ChildLog;
+        return @ptrCast(verified);
+    }
+    const logW = try wide("NUL");
+    defer a.free(logW);
+    const nul_out = c.CreateFileW(logW.ptr, c.GENERIC_WRITE, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, attrs, c.OPEN_EXISTING, c.FILE_ATTRIBUTE_NORMAL, null);
+    if (nul_out == c.INVALID_HANDLE_VALUE) return error.ChildLog;
+    return nul_out;
+}
 pub fn spawnLogUnderRoot(args: []const []const u8, log: ?[]const u8, required_root: ?[]const u8) !Process {
     if (args.len == 0) return error.ChildSpawn;
     const explicit_app = module_guard.isWindowsDriveAbsolute(args[0]);
@@ -261,38 +295,7 @@ pub fn spawnLogUnderRoot(args: []const []const u8, log: ?[]const u8, required_ro
     var attrs = std.mem.zeroes(c.SECURITY_ATTRIBUTES);
     attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
     attrs.bInheritHandle = 1;
-    const file: c.HANDLE = if (log) |log_path| blk: {
-        if (std.fs.path.dirname(log_path)) |parent| {
-            if (module_guard.isWindowsDriveAbsolute(parent)) {
-                const clean_parent = try module_guard.ensureDirNoReparse(a, parent, required_root);
-                a.free(clean_parent);
-            } else if (required_root != null) {
-                return error.UntrustedRuntimePath;
-            }
-        }
-        const verified = module_guard.openFileNoReparse(
-            a,
-            log_path,
-            module_guard.win.GENERIC_WRITE,
-            module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE,
-            &attrs,
-            module_guard.win.OPEN_ALWAYS,
-            module_guard.win.FILE_ATTRIBUTE_NORMAL,
-            required_root,
-        ) catch |err| switch (err) {
-            error.ReparsePointRejected, error.UntrustedRuntimePath, error.InvalidDesktopPlaybackPath => return err,
-            else => return error.ChildLog,
-        };
-        errdefer module_guard.closeHandle(verified);
-        module_guard.truncateHandle(verified) catch return error.ChildLog;
-        break :blk @ptrCast(verified);
-    } else blk: {
-        const logW = try wide("NUL");
-        defer a.free(logW);
-        const nul_out = c.CreateFileW(logW.ptr, c.GENERIC_WRITE, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.OPEN_EXISTING, c.FILE_ATTRIBUTE_NORMAL, null);
-        if (nul_out == c.INVALID_HANDLE_VALUE) return error.ChildLog;
-        break :blk nul_out;
-    };
+    const file = try openChildLogHandle(log, &attrs, required_root);
     defer _ = c.CloseHandle(file);
     const nul = try wide("NUL");
     defer a.free(nul);
@@ -402,7 +405,7 @@ pub fn createDeElevatedToken() !c.HANDLE {
 
     return restricted;
 }
-fn spawnLogWithRestrictedToken(token: c.HANDLE, args: []const []const u8, log: ?[]const u8) !Process {
+fn spawnLogWithRestrictedToken(token: c.HANDLE, args: []const []const u8, log: ?[]const u8, required_root: ?[]const u8) !Process {
     const app_w = try wide(args[0]);
     defer a.free(app_w);
     const command = try quote(args);
@@ -416,10 +419,7 @@ fn spawnLogWithRestrictedToken(token: c.HANDLE, args: []const []const u8, log: ?
     var attrs = std.mem.zeroes(c.SECURITY_ATTRIBUTES);
     attrs.nLength = @sizeOf(c.SECURITY_ATTRIBUTES);
     attrs.bInheritHandle = 1;
-    const logW = try wide(log orelse "NUL");
-    defer a.free(logW);
-    const file = c.CreateFileW(logW.ptr, c.GENERIC_WRITE, c.FILE_SHARE_READ | c.FILE_SHARE_WRITE, &attrs, c.CREATE_ALWAYS, c.FILE_ATTRIBUTE_NORMAL, null);
-    if (file == c.INVALID_HANDLE_VALUE) return error.ChildLog;
+    const file = try openChildLogHandle(log, &attrs, required_root);
     defer _ = c.CloseHandle(file);
     const nul = try wide("NUL");
     defer a.free(nul);
@@ -489,13 +489,13 @@ fn spawnDeElevatedViaShell(args: []const []const u8) !Process {
 /// `log` redirection (`hStdOutput`/`hStdError`). Falls back to the non-elevated
 /// Explorer shell token only when `log == null`. Fails closed if de-elevation
 /// is unavailable when elevated.
-pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
+pub fn spawnLogDeElevatedUnderRoot(args: []const []const u8, log: ?[]const u8, required_root: ?[]const u8) !Process {
     if (args.len == 0) return error.ChildSpawn;
-    if (!module_guard.isProcessElevated()) return spawnLog(args, log);
+    if (!module_guard.isProcessElevated()) return spawnLogUnderRoot(args, log, required_root);
     if (!module_guard.isWindowsDriveAbsolute(args[0])) return error.UntrustedExecutablePath;
     if (createDeElevatedToken()) |restricted| {
         defer _ = c.CloseHandle(restricted);
-        if (spawnLogWithRestrictedToken(restricted, args, log)) |proc| {
+        if (spawnLogWithRestrictedToken(restricted, args, log, required_root)) |proc| {
             return proc;
         } else |err| {
             if (log != null) return err;
@@ -504,6 +504,9 @@ pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
         if (log != null) return err;
     }
     return spawnDeElevatedViaShell(args);
+}
+pub fn spawnLogDeElevated(args: []const []const u8, log: ?[]const u8) !Process {
+    return spawnLogDeElevatedUnderRoot(args, log, null);
 }
 pub fn done(child: *Process) !?u32 {
     if (c.WaitForSingleObject(child.handle, 0) != c.WAIT_OBJECT_0) return null;
@@ -691,4 +694,104 @@ pub fn line(stream: std.net.Stream, limit: usize) ![]u8 {
         try bytes.append(ch[0]);
     }
     return error.LineTooLong;
+}
+
+fn runCmdForTest(allocator: std.mem.Allocator, argv: []const []const u8) !bool {
+    const result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv,
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    return switch (result.term) {
+        .Exited => |code| code == 0,
+        else => false,
+    };
+}
+
+test "spawnLogDeElevated rejects NTFS junctions, file symlinks, and hard links and enforces root confinement" {
+    if (@import("builtin").os.tag != .windows) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var system: [32768]u16 = undefined;
+    const size = c.GetSystemDirectoryW(&system, system.len);
+    try std.testing.expect(size > 0 and size < system.len);
+    const sys = try std.unicode.utf16LeToUtf8Alloc(alloc, system[0..size]);
+    defer alloc.free(sys);
+    const cmd_exe = try std.fs.path.join(alloc, &.{ sys, "cmd.exe" });
+    defer alloc.free(cmd_exe);
+    const hostname_exe = try std.fs.path.join(alloc, &.{ sys, "hostname.exe" });
+    defer alloc.free(hostname_exe);
+
+    const base_path = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base_path);
+
+    try tmp.dir.makePath("real-target");
+    try tmp.dir.writeFile(.{ .sub_path = "real-target/canary.log", .data = "canary-untouched" });
+    const target_dir = try tmp.dir.realpathAlloc(alloc, "real-target");
+    defer alloc.free(target_dir);
+    const canary_path = try tmp.dir.realpathAlloc(alloc, "real-target/canary.log");
+    defer alloc.free(canary_path);
+
+    // 1. NTFS directory junction at the log parent must be rejected with error.ReparsePointRejected.
+    const junction_dir = try std.fmt.allocPrint(alloc, "{s}\\junction-dir", .{base_path});
+    defer alloc.free(junction_dir);
+    try std.testing.expect(try runCmdForTest(alloc, &.{ cmd_exe, "/c", "mklink", "/J", junction_dir, target_dir }));
+    const through_junction = try std.fmt.allocPrint(alloc, "{s}\\canary.log", .{junction_dir});
+    defer alloc.free(through_junction);
+    try std.testing.expectError(
+        error.ReparsePointRejected,
+        spawnLogDeElevated(&.{ cmd_exe, "/c", "echo", "compromised" }, through_junction),
+    );
+    const after_junction = try std.fs.cwd().readFileAlloc(alloc, canary_path, 4096);
+    defer alloc.free(after_junction);
+    try std.testing.expectEqualStrings("canary-untouched", after_junction);
+
+    // 2. File symlink at the log path must be rejected with error.ReparsePointRejected.
+    const symlink_log = try std.fmt.allocPrint(alloc, "{s}\\symlink.log", .{base_path});
+    defer alloc.free(symlink_log);
+    const symlink_created = try runCmdForTest(alloc, &.{ cmd_exe, "/c", "mklink", symlink_log, canary_path });
+    if (module_guard.isProcessElevated()) {
+        try std.testing.expect(symlink_created);
+    }
+    if (symlink_created) {
+        try std.testing.expectError(
+            error.ReparsePointRejected,
+            spawnLogDeElevated(&.{ cmd_exe, "/c", "echo", "compromised" }, symlink_log),
+        );
+        const after_symlink = try std.fs.cwd().readFileAlloc(alloc, canary_path, 4096);
+        defer alloc.free(after_symlink);
+        try std.testing.expectEqualStrings("canary-untouched", after_symlink);
+    }
+
+    // 3. Hard link at the log path must be rejected with error.HardLinkRejected without truncating the target.
+    const hardlink_log = try std.fmt.allocPrint(alloc, "{s}\\hardlink.log", .{base_path});
+    defer alloc.free(hardlink_log);
+    try std.testing.expect(try runCmdForTest(alloc, &.{ cmd_exe, "/c", "mklink", "/H", hardlink_log, canary_path }));
+    try std.testing.expectError(
+        error.HardLinkRejected,
+        spawnLogDeElevated(&.{hostname_exe}, hardlink_log),
+    );
+    const after_hardlink = try std.fs.cwd().readFileAlloc(alloc, canary_path, 4096);
+    defer alloc.free(after_hardlink);
+    try std.testing.expectEqualStrings("canary-untouched", after_hardlink);
+
+    // 4. Log path outside required_root must be rejected with error.UntrustedRuntimePath.
+    try tmp.dir.makePath("confined");
+    const confined_dir = try tmp.dir.realpathAlloc(alloc, "confined");
+    defer alloc.free(confined_dir);
+    const outside_log = try std.fmt.allocPrint(alloc, "{s}\\outside.log", .{base_path});
+    defer alloc.free(outside_log);
+    try std.testing.expectError(
+        error.UntrustedRuntimePath,
+        spawnLogDeElevatedUnderRoot(&.{hostname_exe}, outside_log, confined_dir),
+    );
+
+    // 5. log == null must continue redirecting stdout/stderr to NUL without drive-path checks.
+    var nul_child = try spawnLogDeElevated(&.{hostname_exe}, null);
+    defer nul_child.close();
+    try std.testing.expect(c.WaitForSingleObject(nul_child.handle, 10_000) == c.WAIT_OBJECT_0);
+    try std.testing.expectEqual(@as(?u32, 0), try done(&nul_child));
 }

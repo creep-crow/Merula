@@ -149,10 +149,22 @@ static HANDLE capture_profile_process;
 static FSA_CaptureStatus capture_profile_last_status;
 static LONG profile_reset_requested,profile_degraded;
 static int capture_profile_data_path(const wchar_t *name,wchar_t out[MAX_PATH]) {
-    wchar_t local[MAX_PATH]={0};
+    wchar_t base[MAX_PATH]={0};
     out[0]=0;
-    if(!name || !name[0] || !GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return 0;
-    int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\%ls",local,name);
+    if(!name || !name[0])return 0;
+    for(const wchar_t *p=name;*p;++p) {
+        if(*p==L'\\' || *p==L'/' || *p==L':')return 0;
+    }
+    if(wcscmp(name,L".")==0 || wcsstr(name,L"..")!=NULL)return 0;
+    if(nsp_process_is_elevated()) {
+        DWORD env_len=GetEnvironmentVariableW(L"PROGRAMDATA",base,MAX_PATH);
+        if(env_len==0 || env_len>=MAX_PATH)return 0;
+        int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\Profile\\%ls",base,name);
+        return written>0 && written<MAX_PATH;
+    }
+    DWORD env_len=GetEnvironmentVariableW(L"LOCALAPPDATA",base,MAX_PATH);
+    if(env_len==0 || env_len>=MAX_PATH)return 0;
+    int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\%ls",base,name);
     return written>0 && written<MAX_PATH;
 }
 static void format_capture_failure_message(FSA_Language lang,const FSA_CaptureStatus *st,wchar_t *out,size_t capacity) {
@@ -257,7 +269,7 @@ static int capture_profile_pick(wchar_t *path,size_t capacity) {
 static int capture_profile_launch(const wchar_t *file) {
     if(InterlockedCompareExchange(&capture_profile_busy,0,0))return 0;
     wchar_t program[MAX_PATH],python[MAX_PATH],verified_python[MAX_PATH],command[4096];
-    if(!nsp_program(program) || !program[0])return 0;
+    if(!nsp_verified_program(program) || !program[0])return 0;
     GetPrivateProfileStringW(L"NSP",L"Python",L"",python,MAX_PATH,ini);
     if(file && file[0]) {
         if(wcslen(file)>=MAX_PATH || wcschr(file,L'"'))return 0;
@@ -300,7 +312,10 @@ static void web_publish(void) {
 static int web_start(void) {
     if(web_process){if(WaitForSingleObject(web_process,0)==WAIT_TIMEOUT)return 1;CloseHandle(web_process);web_process=NULL;}
     wchar_t exe[MAX_PATH],command[2048];
-    if(!nsp_program(exe))swprintf(exe,MAX_PATH,L"%ls\\..\\nsp-product\\merula-scheduler.exe",root);
+    if(!nsp_verified_program(exe)){
+        log_line(L"Web API Host launch rejected: untrusted or missing ControlExecutable",E_ACCESSDENIED);
+        return 0;
+    }
     swprintf(command,2048,L"\"%ls\" web-host --fsa-config \"%ls\" --owner-pid %lu --ui-language %ls",exe,ini,GetCurrentProcessId(),language==FSA_ZH?L"zh":L"en");
     PROCESS_INFORMATION child={0};DWORD stage=0;
     if(fsa_web_spawn(exe,command,&child,&stage)){CloseHandle(child.hThread);web_process=child.hProcess;return 1;}

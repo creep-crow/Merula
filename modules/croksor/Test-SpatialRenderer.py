@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import time
 
 from _test_harness import (
@@ -22,6 +23,16 @@ from _test_harness import (
     resolve_zig,
 )
 
+_ASIO_DIR = str(ROOT / "tools/asio-output")
+if _ASIO_DIR not in sys.path:
+    sys.path.insert(0, _ASIO_DIR)
+
+from _asio_harness import (  # noqa: E402
+    build_asio_clang_command,
+    build_zig_scheduler_targets,
+    run_logged,
+)
+
 BASELINE = "b6d5858b682a88cdceb05b35a640722ea2bc02f3"
 OUT = ROOT / "build/dev16-n10-renderer"
 RUN = OUT / "runs" / str(time.time_ns())
@@ -32,21 +43,15 @@ env = build_zig_env(OUT / "global", OUT / "cache", llvm_bin=LLVM)
 
 
 def run(args):
-    r = subprocess.run(
-        list(map(str, args)),
+    run_logged(
+        args,
         cwd=ROOT,
         env=env,
-        capture_output=True,
-        text=True,
+        timeout=180,
+        log_file=RUN / "test.log",
         encoding="utf-8",
         errors="replace",
-        timeout=180,
-        creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    with (RUN / "test.log").open("a", encoding="utf-8") as log:
-        log.write(r.stdout + r.stderr)
-    print(r.stdout + r.stderr, end="", flush=True)
-    r.check_returncode()
 
 
 build_croksor("build/dev16-n10-renderer", root=ROOT, runner=run)
@@ -411,82 +416,19 @@ assert not missing.exists()
 # Only the extracted backend and pinned historical renderer reference are tested.
 fake = OUT / "NSP.AsioOutput.Fake.dll"
 run(
-    [
+    build_asio_clang_command(
         LLVM / "clang++.exe",
-        "-std=c++20",
-        "-O2",
-        "-DUNICODE",
-        "-D_UNICODE",
-        "-DNOMINMAX",
-        "-DSPATIAL_AUDIO_ASIO_TESTING",
-        '-DSPATIALASIO_VERSION="n10-test"',
-        "-DNSP_ASIO_BUILD",
-        "-shared",
-        "-Imodules/audio-backends/src",
-        "-Imodules/audio-backends/tests",
-        "-Imodules/audio-backends/third_party/asio/common",
-        *[
-            ROOT / "modules/audio-backends" / p
-            for p in [
-                "tests/asio_playback_fixture.cpp",
-                "src/asio_output_c.cpp",
-                "src/asio_backend.cpp",
-                "src/asio_format.cpp",
-                "src/diagnostics.cpp",
-                "src/sinc_resampler.cpp",
-            ]
-        ],
-        "-lole32",
-        "-ladvapi32",
-        "-luser32",
-        "-luuid",
-        "-lavrt",
-        "-lwinmm",
-        "-o",
-        fake,
-    ]
+        version="n10-test",
+        output=fake,
+        sources=[ROOT / "modules/audio-backends/tests/asio_playback_fixture.cpp"],
+        include_c_api=True,
+        testing=True,
+        shared=True,
+        include_tests=True,
+        root=ROOT,
+    )
 )
-zflags = [
-    "-target",
-    "x86_64-windows-gnu",
-    "-O",
-    "ReleaseSafe",
-    "-lc",
-    "-lws2_32",
-    "-ladvapi32",
-    "-I",
-    ROOT / "modules/audio-backends/src",
-    "-I",
-    ROOT / "modules/native-capture",
-]
-run(
-    [
-        ZIG,
-        "test",
-        ROOT / "modules/zig-scheduler/output_stream_tests.zig",
-        *zflags,
-        "-femit-bin=" + str(OUT / "stream-tests.exe"),
-    ]
-)
-probe = OUT / "playback-probe.exe"
-run(
-    [
-        ZIG,
-        "build-exe",
-        ROOT / "modules/zig-scheduler/playback_probe.zig",
-        *zflags,
-        "-femit-bin=" + str(probe),
-    ]
-)
-run(
-    [
-        ZIG,
-        "build-exe",
-        ROOT / "modules/zig-scheduler/main.zig",
-        *zflags,
-        "-femit-bin=" + str(OUT / "merula-scheduler.exe"),
-    ]
-)
+probe = build_zig_scheduler_targets(ZIG, OUT, root=ROOT, runner=run)["playback_probe"]
 for case in ["normal", "tail", "rebuffer", "clock-sync"]:
     run([probe, OUT / "release/nsp_croksor.dll", fake, RUN / case, case, dll])
 # Existing OLR playback with the changed tail-capable shared handoff.
