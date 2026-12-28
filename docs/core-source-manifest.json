@@ -1277,8 +1277,8 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "70f1f3193118f00ad07d09a5849c3a18a71e6af0c412ac7c27675427ebb1ba92",
-      "bytes": 8302
+      "sha256": "babaad409c0644ca3f3ebc6dc8db9e32e25d18a31a39d24a1ae7fd9f9a7deba8",
+      "bytes": 22846
     },
     {
       "path": "modules/binaural-renderer/src/rotation.rs",
