@@ -5668,7 +5668,7 @@
       "path": "modules/zig-scheduler/common.zig",
       "sourcePath": "modules/zig-scheduler/common.zig",
       "sourceSha256": "d652f24c1ce24b9b8bd3d69b0254fbfd3397c4fd2b74ec356fae2bd5f6abfddd",
-      "sha256": "7274c65a03f958342183b49440bfc164ab4833d63005df5d324f05f804bb65a9"
+      "sha256": "9fdde592a62169bd1f9c697b46e1b7cb4e39ca00ff9303136bec7da828bab4e2"
     },
     {
       "path": "modules/zig-scheduler/config_document.zig",
