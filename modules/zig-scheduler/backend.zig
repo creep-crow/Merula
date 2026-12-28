@@ -1187,6 +1187,7 @@ pub const Controller = struct {
         if ((u.number(u.field(marker.value, "hookGeneration")) catch 0) != 2) return false;
         var hook = n.Hook.init(self.root, self.home, pid, 0, created, false) catch return false;
         defer {
+            hook.deinit();
             u.remove(hook.path);
             a.free(hook.path);
         }
@@ -1477,9 +1478,8 @@ pub const Controller = struct {
         }
         return .{ .verified = false, .code = 20 };
     }
-    fn teardownCompleteForStatus(session: u.Value, output: []const u8) bool {
-        const owner = u.number(u.field(session, "orchestratorPid")) catch return false;
-        const pid = std.math.cast(u32, owner) orelse return false;
+    fn teardownCompleteForStatusMeta(orchestrator_pid: ?u32, output: []const u8) bool {
+        const pid = orchestrator_pid orelse return false;
         if (pid == 0 or (u.processIdentity(pid) catch return false) != null) return false;
         const path = u.join(&.{ output, "endpoint.json" }) catch return false;
         defer a.free(path);
@@ -1487,50 +1487,365 @@ pub const Controller = struct {
         defer report.deinit();
         return u.yes(u.field(report.value, "restored")) and u.yes(u.field(report.value, "hookCompleted"));
     }
-    fn defaultObserveStatusProof(input: HookProofInput, _: ?*anyopaque) HookObservation {
-        const session_path = u.join(&.{ input.home, "session.json" }) catch return .{};
-        defer a.free(session_path);
-        if (!u.exists(session_path)) {
-            if (!input.has_session and (std.mem.eql(u8, input.state, "idle") or std.mem.eql(u8, input.state, "stopped"))) {
-                return .{ .verified = true, .code = 10 };
-            }
-            return .{};
+    const SessionMeta = struct {
+        output_dir: []u8,
+        orchestrator_pid: ?u32,
+    };
+    const MarkerMeta = struct {
+        hook_generation: u64,
+        pid: u32,
+        created: u64,
+        host_pid: ?u32,
+        host_created: ?u64,
+    };
+    const HostStatusProof = struct {
+        pid: u32,
+        created: u64,
+        host_pid: u32,
+        host_created: ?u64,
+        state: u64,
+        hook_enabled: bool,
+        hook_bytes_restored: bool,
+        checked_tick_ms: u64,
+    };
+    const DirectHookStatus = struct {
+        hook_enabled: bool,
+        hook_off: bool,
+    };
+    const StatusProofOps = struct {
+        now_ms_fn: *const fn (?*anyopaque) u64 = defaultNowMs,
+        inspect_target_fn: *const fn (u32, ?*anyopaque) anyerror!?u64 = defaultInspectTarget,
+        inspect_host_fn: *const fn (u32, ?*anyopaque) anyerror!?u64 = defaultInspectHost,
+        direct_probe_fn: *const fn (*StatusProofCache, []const u8, []const u8, u32, u64, ?*anyopaque) anyerror!DirectHookStatus = defaultDirectProbe,
+        ctx: ?*anyopaque = null,
+
+        fn defaultNowMs(_: ?*anyopaque) u64 {
+            return c.GetTickCount64();
         }
-        var session = u.load(session_path) catch return .{};
-        defer session.deinit();
-        const output = u.string(u.field(session.value, "outputDirectory")) catch return .{};
-        const marker_path = u.join(&.{ output, "observed/hook-session.json" }) catch return .{};
-        defer a.free(marker_path);
-        if (!u.exists(marker_path)) {
-            if (std.mem.eql(u8, input.state, "starting") or std.mem.eql(u8, input.state, "stopping")) return .{ .verified = true, .code = 11 };
-            if (std.mem.eql(u8, input.state, "idle") or std.mem.eql(u8, input.state, "stopped")) return .{ .verified = true, .code = 10 };
-            return .{};
+        fn defaultInspectTarget(pid: u32, _: ?*anyopaque) anyerror!?u64 {
+            return u.inspectProcessIdentity(pid);
         }
-        var marker = u.load(marker_path) catch return .{};
-        defer marker.deinit();
-        if ((u.number(u.field(marker.value, "hookGeneration")) catch 0) != 2) return .{};
-        const pid = std.math.cast(u32, u.number(u.field(marker.value, "pid")) catch return .{}) orelse return .{};
-        const created = u.number(u.field(marker.value, "created")) catch return .{};
-        const target_identity = u.inspectProcessIdentity(pid) catch return .{};
-        var hook_enabled = false;
-        var hook_off = false;
-        if (target_identity != created) {
-            hook_off = true;
-        } else {
-            u.debugPrivilege() catch return .{};
-            var hook = n.Hook.init(input.root, input.home, pid, 0, created, false) catch return .{};
-            defer {
-                u.remove(hook.path);
-                a.free(hook.path);
-            }
-            var actual = hook.call("status") catch return .{};
+        fn defaultInspectHost(pid: u32, _: ?*anyopaque) anyerror!?u64 {
+            return u.processIdentity(pid);
+        }
+        fn defaultDirectProbe(cache: *StatusProofCache, root: []const u8, home: []const u8, pid: u32, created: u64, _: ?*anyopaque) anyerror!DirectHookStatus {
+            try u.debugPrivilege();
+            const hook = try cache.getOrInitDirectHookLocked(root, home, pid, created);
+            var actual = try hook.call("status");
             defer actual.deinit();
             const hook_state = u.number(u.field(actual.value, "state")) catch 0;
-            hook_enabled = hook_state == 1 and u.yes(u.field(actual.value, "hookEnabled"));
-            hook_off = hook_state == 2 and u.yes(u.field(actual.value, "hookBytesRestored"));
+            return .{
+                .hook_enabled = hook_state == 1 and u.yes(u.field(actual.value, "hookEnabled")),
+                .hook_off = hook_state == 2 and u.yes(u.field(actual.value, "hookBytesRestored")),
+            };
         }
-        const teardown_complete = if (hook_off) teardownCompleteForStatus(session.value, output) else false;
+    };
+    const StatusProofCache = struct {
+        mutex: std.Thread.Mutex = .{},
+        session_path: ?[]u8 = null,
+        session_cache: u.FilePollCache = .{ .recheck_interval_ms = std.math.maxInt(u64) },
+        session_meta: ?SessionMeta = null,
+        session_parses: usize = 0,
+        marker_path: ?[]u8 = null,
+        marker_cache: u.FilePollCache = .{ .recheck_interval_ms = std.math.maxInt(u64) },
+        marker_meta: ?MarkerMeta = null,
+        marker_parses: usize = 0,
+        proof_path: ?[]u8 = null,
+        proof_cache: u.FilePollCache = .{ .recheck_interval_ms = std.math.maxInt(u64) },
+        proof_meta: ?HostStatusProof = null,
+        proof_parses: usize = 0,
+        direct_hook: ?n.Hook = null,
+        direct_hook_root: ?[]u8 = null,
+        direct_hook_home: ?[]u8 = null,
+        direct_hook_pid: u32 = 0,
+        direct_hook_created: u64 = 0,
+
+        const SessionLookup = union(enum) {
+            missing,
+            invalid,
+            ok: SessionMeta,
+        };
+        const MarkerLookup = union(enum) {
+            missing,
+            invalid,
+            ok: MarkerMeta,
+        };
+
+        fn clearSessionLocked(self: *StatusProofCache) void {
+            if (self.session_path) |p| a.free(p);
+            self.session_path = null;
+            self.session_cache.reset();
+            if (self.session_meta) |meta| a.free(meta.output_dir);
+            self.session_meta = null;
+        }
+
+        fn clearMarkerLocked(self: *StatusProofCache) void {
+            if (self.marker_path) |p| a.free(p);
+            self.marker_path = null;
+            self.marker_cache.reset();
+            self.marker_meta = null;
+        }
+
+        fn clearProofLocked(self: *StatusProofCache) void {
+            if (self.proof_path) |p| a.free(p);
+            self.proof_path = null;
+            self.proof_cache.reset();
+            self.proof_meta = null;
+        }
+
+        fn clearDirectHookLocked(self: *StatusProofCache) void {
+            if (self.direct_hook) |*hook| {
+                hook.deinit();
+                u.remove(hook.path);
+                a.free(hook.path);
+                self.direct_hook = null;
+            }
+            if (self.direct_hook_root) |p| {
+                a.free(p);
+                self.direct_hook_root = null;
+            }
+            if (self.direct_hook_home) |p| {
+                a.free(p);
+                self.direct_hook_home = null;
+            }
+            self.direct_hook_pid = 0;
+            self.direct_hook_created = 0;
+        }
+
+        fn deinit(self: *StatusProofCache) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.clearSessionLocked();
+            self.clearMarkerLocked();
+            self.clearProofLocked();
+            self.clearDirectHookLocked();
+        }
+
+        fn loadSessionMetaLocked(self: *StatusProofCache, home: []const u8, now_ms: u64) SessionLookup {
+            const session_path = u.join(&.{ home, "session.json" }) catch return .invalid;
+            defer a.free(session_path);
+            const path_matches = if (self.session_path) |cached| std.mem.eql(u8, cached, session_path) else false;
+            if (!path_matches) {
+                self.clearSessionLocked();
+                self.session_path = a.dupe(u8, session_path) catch return .invalid;
+            }
+            switch (self.session_cache.check(session_path, now_ms)) {
+                .missing => {
+                    if (self.session_meta) |meta| a.free(meta.output_dir);
+                    self.session_meta = null;
+                    return .missing;
+                },
+                .unchanged => {
+                    if (self.session_meta) |meta| return .{ .ok = meta };
+                    return .invalid;
+                },
+                .changed => |stamp| {
+                    if (self.session_meta) |meta| a.free(meta.output_dir);
+                    self.session_meta = null;
+                    var session = u.load(session_path) catch return .invalid;
+                    defer session.deinit();
+                    self.session_parses += 1;
+                    const output = u.string(u.field(session.value, "outputDirectory")) catch return .invalid;
+                    const dup_output = a.dupe(u8, output) catch return .invalid;
+                    const orch_pid: ?u32 = if (u.number(u.field(session.value, "orchestratorPid"))) |owner|
+                        std.math.cast(u32, owner)
+                    else |_|
+                        null;
+                    self.session_meta = .{
+                        .output_dir = dup_output,
+                        .orchestrator_pid = orch_pid,
+                    };
+                    self.session_cache.commit(stamp, now_ms);
+                    return .{ .ok = self.session_meta.? };
+                },
+            }
+        }
+
+        fn loadMarkerMetaLocked(self: *StatusProofCache, output_dir: []const u8, now_ms: u64) MarkerLookup {
+            const marker_path = u.join(&.{ output_dir, "observed/hook-session.json" }) catch return .invalid;
+            defer a.free(marker_path);
+            const path_matches = if (self.marker_path) |cached| std.mem.eql(u8, cached, marker_path) else false;
+            if (!path_matches) {
+                self.clearMarkerLocked();
+                self.marker_path = a.dupe(u8, marker_path) catch return .invalid;
+            }
+            switch (self.marker_cache.check(marker_path, now_ms)) {
+                .missing => {
+                    self.marker_meta = null;
+                    return .missing;
+                },
+                .unchanged => {
+                    if (self.marker_meta) |meta| return .{ .ok = meta };
+                    return .invalid;
+                },
+                .changed => |stamp| {
+                    self.marker_meta = null;
+                    var marker = u.load(marker_path) catch return .invalid;
+                    defer marker.deinit();
+                    self.marker_parses += 1;
+                    const hook_gen = u.number(u.field(marker.value, "hookGeneration")) catch 0;
+                    const pid = std.math.cast(u32, u.number(u.field(marker.value, "pid")) catch return .invalid) orelse return .invalid;
+                    const created = u.number(u.field(marker.value, "created")) catch return .invalid;
+                    const host_pid: ?u32 = if (u.number(u.field(marker.value, "hostPid"))) |hp|
+                        std.math.cast(u32, hp)
+                    else |_|
+                        null;
+                    const host_created: ?u64 = if (u.number(u.field(marker.value, "hostCreated"))) |hc|
+                        hc
+                    else |_|
+                        null;
+                    self.marker_meta = .{
+                        .hook_generation = hook_gen,
+                        .pid = pid,
+                        .created = created,
+                        .host_pid = host_pid,
+                        .host_created = host_created,
+                    };
+                    self.marker_cache.commit(stamp, now_ms);
+                    return .{ .ok = self.marker_meta.? };
+                },
+            }
+        }
+
+        fn loadHostProofLocked(self: *StatusProofCache, output_dir: []const u8, now_ms: u64) ?HostStatusProof {
+            const proof_path = u.join(&.{ output_dir, "observed/hook-status.json" }) catch return null;
+            defer a.free(proof_path);
+            const path_matches = if (self.proof_path) |cached| std.mem.eql(u8, cached, proof_path) else false;
+            if (!path_matches) {
+                self.clearProofLocked();
+                self.proof_path = a.dupe(u8, proof_path) catch return null;
+            }
+            switch (self.proof_cache.check(proof_path, now_ms)) {
+                .missing => {
+                    self.proof_meta = null;
+                    return null;
+                },
+                .unchanged => return self.proof_meta,
+                .changed => |stamp| {
+                    self.proof_meta = null;
+                    var parsed = u.load(proof_path) catch return null;
+                    defer parsed.deinit();
+                    self.proof_parses += 1;
+                    const pid = std.math.cast(u32, u.number(u.field(parsed.value, "pid")) catch return null) orelse return null;
+                    const created = u.number(u.field(parsed.value, "created")) catch return null;
+                    const host_pid = std.math.cast(u32, u.number(u.field(parsed.value, "hostPid")) catch return null) orelse return null;
+                    const host_created: ?u64 = if (u.number(u.field(parsed.value, "hostCreated"))) |hc|
+                        hc
+                    else |_|
+                        null;
+                    const state = u.number(u.field(parsed.value, "state")) catch return null;
+                    const checked_tick_ms = u.number(u.field(parsed.value, "checkedTickMs")) catch return null;
+                    self.proof_meta = .{
+                        .pid = pid,
+                        .created = created,
+                        .host_pid = host_pid,
+                        .host_created = host_created,
+                        .state = state,
+                        .hook_enabled = u.yes(u.field(parsed.value, "hookEnabled")),
+                        .hook_bytes_restored = u.yes(u.field(parsed.value, "hookBytesRestored")),
+                        .checked_tick_ms = checked_tick_ms,
+                    };
+                    self.proof_cache.commit(stamp, now_ms);
+                    return self.proof_meta;
+                },
+            }
+        }
+
+        fn tryConsumeFreshHostProofLocked(self: *StatusProofCache, output_dir: []const u8, marker: MarkerMeta, now_ms: u64, ops: StatusProofOps) ?DirectHookStatus {
+            const proof = self.loadHostProofLocked(output_dir, now_ms) orelse return null;
+            if (proof.pid != marker.pid or proof.created != marker.created) return null;
+            if (proof.host_pid == 0) return null;
+            if (marker.host_pid) |expected_host_pid| {
+                if (expected_host_pid != 0 and proof.host_pid != expected_host_pid) return null;
+            }
+            if (now_ms < proof.checked_tick_ms or (now_ms - proof.checked_tick_ms) > hook_proof_max_age_ms) return null;
+            const actual_host_created = (ops.inspect_host_fn(proof.host_pid, ops.ctx) catch return null) orelse return null;
+            const expected_host_created = marker.host_created orelse proof.host_created;
+            if (expected_host_created) |expected| {
+                if (expected != 0 and actual_host_created != expected) return null;
+            }
+            return .{
+                .hook_enabled = proof.state == 1 and proof.hook_enabled,
+                .hook_off = proof.state == 2 and proof.hook_bytes_restored,
+            };
+        }
+
+        fn getOrInitDirectHookLocked(self: *StatusProofCache, root: []const u8, home: []const u8, pid: u32, created: u64) !*n.Hook {
+            const same_target = self.direct_hook != null and
+                self.direct_hook_pid == pid and
+                self.direct_hook_created == created and
+                (if (self.direct_hook_root) |r| std.mem.eql(u8, r, root) else false) and
+                (if (self.direct_hook_home) |h| std.mem.eql(u8, h, home) else false);
+            if (!same_target) {
+                self.clearDirectHookLocked();
+                const dup_root = try a.dupe(u8, root);
+                errdefer a.free(dup_root);
+                const dup_home = try a.dupe(u8, home);
+                errdefer a.free(dup_home);
+                const hook = try n.Hook.init(dup_root, dup_home, pid, 0, created, false);
+                self.direct_hook_root = dup_root;
+                self.direct_hook_home = dup_home;
+                self.direct_hook_pid = pid;
+                self.direct_hook_created = created;
+                self.direct_hook = hook;
+            }
+            return &self.direct_hook.?;
+        }
+    };
+    var default_status_proof_cache = StatusProofCache{};
+    pub fn resetStatusProofCacheForTests() void {
+        default_status_proof_cache.deinit();
+    }
+    fn observeStatusProofWithOps(cache: *StatusProofCache, input: HookProofInput, ops: StatusProofOps) HookObservation {
+        cache.mutex.lock();
+        defer cache.mutex.unlock();
+
+        const now_ms = ops.now_ms_fn(ops.ctx);
+        const session_meta = switch (cache.loadSessionMetaLocked(input.home, now_ms)) {
+            .missing => {
+                if (!input.has_session and (std.mem.eql(u8, input.state, "idle") or std.mem.eql(u8, input.state, "stopped"))) {
+                    return .{ .verified = true, .code = 10 };
+                }
+                return .{};
+            },
+            .invalid => return .{},
+            .ok => |meta| meta,
+        };
+        const marker = switch (cache.loadMarkerMetaLocked(session_meta.output_dir, now_ms)) {
+            .missing => {
+                if (std.mem.eql(u8, input.state, "starting") or std.mem.eql(u8, input.state, "stopping")) return .{ .verified = true, .code = 11 };
+                if (std.mem.eql(u8, input.state, "idle") or std.mem.eql(u8, input.state, "stopped")) return .{ .verified = true, .code = 10 };
+                return .{};
+            },
+            .invalid => return .{},
+            .ok => |meta| meta,
+        };
+        if (marker.hook_generation != 2) return .{};
+
+        const target_identity = ops.inspect_target_fn(marker.pid, ops.ctx) catch return .{};
+        var hook_enabled = false;
+        var hook_off = false;
+        if (target_identity != marker.created) {
+            hook_off = true;
+        } else if (std.mem.eql(u8, input.state, "running")) {
+            if (cache.tryConsumeFreshHostProofLocked(session_meta.output_dir, marker, now_ms, ops)) |from_host| {
+                hook_enabled = from_host.hook_enabled;
+                hook_off = from_host.hook_off;
+            } else {
+                const direct = ops.direct_probe_fn(cache, input.root, input.home, marker.pid, marker.created, ops.ctx) catch return .{};
+                hook_enabled = direct.hook_enabled;
+                hook_off = direct.hook_off;
+            }
+        } else {
+            const direct = ops.direct_probe_fn(cache, input.root, input.home, marker.pid, marker.created, ops.ctx) catch return .{};
+            hook_enabled = direct.hook_enabled;
+            hook_off = direct.hook_off;
+        }
+        const teardown_complete = if (hook_off) teardownCompleteForStatusMeta(session_meta.orchestrator_pid, session_meta.output_dir) else false;
         return evaluateObservedStatus(input.state, hook_enabled, hook_off, teardown_complete);
+    }
+    fn defaultObserveStatusProof(input: HookProofInput, _: ?*anyopaque) HookObservation {
+        return observeStatusProofWithOps(&default_status_proof_cache, input, .{});
     }
     pub fn status(self: *Controller) ![]u8 {
         self.mutex.lock();
@@ -3817,4 +4132,150 @@ test "recover synchronously returns verified hook proof both with and without Ho
     try std.testing.expectEqual(@as(u64, 10), try u.number(u.field(parsed2.value, "observedCode")));
     try std.testing.expect(u.yes(u.field(parsed2.value, "hookVerified")));
     try std.testing.expect(stub.calls.load(.acquire) > calls_before);
+}
+
+test "defaultObserveStatusProof consumes fresh host proof while running, falls back when stale/missing/transitioning, and caches unchanged session files" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const output = try u.join(&.{ home, "sessions", "steady-1" });
+    defer a.free(output);
+    const observed_dir = try u.join(&.{ output, "observed" });
+    defer a.free(observed_dir);
+    try std.fs.cwd().makePath(observed_dir);
+
+    const session_path = try u.join(&.{ home, "session.json" });
+    defer a.free(session_path);
+    try u.writeJson(session_path, .{
+        .id = "steady-1",
+        .outputDirectory = output,
+        .orchestratorPid = @as(u32, 888),
+        .state = "running",
+    });
+
+    const marker_path = try u.join(&.{ observed_dir, "hook-session.json" });
+    defer a.free(marker_path);
+    try u.writeJson(marker_path, .{
+        .pid = @as(u32, 4242),
+        .created = @as(u64, 999001),
+        .ownerPid = @as(u32, 123),
+        .hostPid = @as(u32, 777),
+        .hostCreated = @as(u64, 555001),
+        .hookGeneration = @as(u64, 2),
+        .scheduler = "zig",
+    });
+
+    const proof_path = try u.join(&.{ observed_dir, "hook-status.json" });
+    defer a.free(proof_path);
+    try u.writeJsonNoSync(proof_path, .{
+        .pid = @as(u32, 4242),
+        .created = @as(u64, 999001),
+        .hostPid = @as(u32, 777),
+        .hostCreated = @as(u64, 555001),
+        .state = @as(u64, 1),
+        .hookEnabled = true,
+        .hookBytesRestored = false,
+        .checkedTickMs = @as(u64, 10_000),
+    });
+
+    const MockOps = struct {
+        now_ms: u64 = 10_500,
+        target_created: ?u64 = 999001,
+        host_created: ?u64 = 555001,
+        direct_calls: usize = 0,
+        direct_enabled: bool = true,
+        direct_off: bool = false,
+
+        fn nowMs(ctx: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.now_ms;
+        }
+        fn inspectTarget(_: u32, ctx: ?*anyopaque) anyerror!?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.target_created;
+        }
+        fn inspectHost(_: u32, ctx: ?*anyopaque) anyerror!?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.host_created;
+        }
+        fn directProbe(_: *Controller.StatusProofCache, _: []const u8, _: []const u8, _: u32, _: u64, ctx: ?*anyopaque) anyerror!Controller.DirectHookStatus {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.direct_calls += 1;
+            return .{ .hook_enabled = self.direct_enabled, .hook_off = self.direct_off };
+        }
+    };
+    var mock = MockOps{};
+    const ops = Controller.StatusProofOps{
+        .now_ms_fn = MockOps.nowMs,
+        .inspect_target_fn = MockOps.inspectTarget,
+        .inspect_host_fn = MockOps.inspectHost,
+        .direct_probe_fn = MockOps.directProbe,
+        .ctx = &mock,
+    };
+
+    var cache = Controller.StatusProofCache{};
+    defer cache.deinit();
+
+    const running_input = Controller.HookProofInput{
+        .generation = 1,
+        .state = "running",
+        .root = home,
+        .home = home,
+        .has_session = true,
+    };
+
+    // 1. Fresh host proof while running: verified code 0, zero direct probes, session & marker parsed once.
+    for (0..5) |i| {
+        mock.now_ms = 10_500 + i * 500;
+        const obs = Controller.observeStatusProofWithOps(&cache, running_input, ops);
+        try std.testing.expect(obs.verified);
+        try std.testing.expectEqual(@as(u8, 0), obs.code);
+    }
+    try std.testing.expectEqual(@as(usize, 0), mock.direct_calls);
+    try std.testing.expectEqual(@as(usize, 1), cache.session_parses);
+    try std.testing.expectEqual(@as(usize, 1), cache.marker_parses);
+    try std.testing.expectEqual(@as(usize, 1), cache.proof_parses);
+
+    // 2. Stale host proof (> hook_proof_max_age_ms): falls back to direct probe.
+    mock.now_ms = 10_000 + hook_proof_max_age_ms + 1;
+    const stale_fallback = Controller.observeStatusProofWithOps(&cache, running_input, ops);
+    try std.testing.expect(stale_fallback.verified);
+    try std.testing.expectEqual(@as(u8, 0), stale_fallback.code);
+    try std.testing.expectEqual(@as(usize, 1), mock.direct_calls);
+
+    // 3. Dead host process identity: falls back to direct probe even with fresh timestamp.
+    mock.now_ms = 10_500;
+    mock.host_created = null;
+    _ = Controller.observeStatusProofWithOps(&cache, running_input, ops);
+    try std.testing.expectEqual(@as(usize, 2), mock.direct_calls);
+    mock.host_created = 555001;
+
+    // 4. Missing host proof file: falls back to direct probe.
+    u.remove(proof_path);
+    _ = Controller.observeStatusProofWithOps(&cache, running_input, ops);
+    try std.testing.expectEqual(@as(usize, 3), mock.direct_calls);
+
+    // Restore fresh host proof and verify non-running states always probe directly.
+    try u.writeJsonNoSync(proof_path, .{
+        .pid = @as(u32, 4242),
+        .created = @as(u64, 999001),
+        .hostPid = @as(u32, 777),
+        .hostCreated = @as(u64, 555001),
+        .state = @as(u64, 1),
+        .hookEnabled = true,
+        .hookBytesRestored = false,
+        .checkedTickMs = @as(u64, 10_000),
+    });
+    for ([_][]const u8{ "starting", "stopping", "idle", "stopped", "recovery-required" }) |non_running| {
+        const calls_before = mock.direct_calls;
+        var input = running_input;
+        input.state = non_running;
+        _ = Controller.observeStatusProofWithOps(&cache, input, ops);
+        try std.testing.expectEqual(calls_before + 1, mock.direct_calls);
+    }
+
+    // Session and hook-session files were still never re-parsed because they did not change.
+    try std.testing.expectEqual(@as(usize, 1), cache.session_parses);
+    try std.testing.expectEqual(@as(usize, 1), cache.marker_parses);
 }

@@ -12,6 +12,7 @@ fn baseline(root: []const u8, home: []const u8) !?Baseline {
     _ = try u.checkModules(pid);
     var hook = try n.Hook.init(root, home, pid, 0, created, false);
     defer {
+        hook.deinit();
         u.remove(hook.path);
         u.a.free(hook.path);
     }

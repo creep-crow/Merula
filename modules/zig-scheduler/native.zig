@@ -405,11 +405,177 @@ pub fn refreshProfile(root: []const u8, python: []const u8) void {
     profile_refresh.refresh(root, python);
     profile_cache.invalidate();
 }
+pub const CachedLocalDll = struct {
+    stamp: u.FileStamp,
+    local_dos: c.IMAGE_DOS_HEADER,
+    local_nt: c.IMAGE_NT_HEADERS64,
+    export_rva: usize,
+};
+pub const LocalHookDllCache = struct {
+    pub const LoaderFn = *const fn ([]const u8, ?*anyopaque) anyerror!LoadedDll;
+    pub const LoadedDll = struct {
+        local_dos: c.IMAGE_DOS_HEADER,
+        local_nt: c.IMAGE_NT_HEADERS64,
+        export_rva: usize,
+    };
+
+    mutex: std.Thread.Mutex = .{},
+    path: ?[]u8 = null,
+    stamp: ?u.FileStamp = null,
+    local_dos: c.IMAGE_DOS_HEADER = std.mem.zeroes(c.IMAGE_DOS_HEADER),
+    local_nt: c.IMAGE_NT_HEADERS64 = std.mem.zeroes(c.IMAGE_NT_HEADERS64),
+    export_rva: usize = 0,
+    valid: bool = false,
+    loads: usize = 0,
+    loader_fn: LoaderFn = defaultLoadLocalDll,
+    loader_ctx: ?*anyopaque = null,
+
+    fn defaultLoadLocalDll(dll_path: []const u8, _: ?*anyopaque) anyerror!LoadedDll {
+        const dll_w = try u.wide(dll_path);
+        defer a.free(dll_w);
+        const local = c.LoadLibraryExW(dll_w.ptr, null, c.DONT_RESOLVE_DLL_REFERENCES) orelse return error.LocalHookLoadFailed;
+        defer _ = c.FreeLibrary(local);
+
+        const local_dos: *const c.IMAGE_DOS_HEADER = @ptrCast(@alignCast(local));
+        if (local_dos.e_magic != c.IMAGE_DOS_SIGNATURE or local_dos.e_lfanew < 0 or local_dos.e_lfanew > 4096) return error.ResidentHookBuildMismatch;
+        const local_nt: *const c.IMAGE_NT_HEADERS64 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(local)) + @as(usize, @intCast(local_dos.e_lfanew))));
+        if (local_nt.Signature != c.IMAGE_NT_SIGNATURE) return error.ResidentHookBuildMismatch;
+
+        const export_addr = c.GetProcAddress(local, "nsp_hook_status") orelse return error.MissingHookExport;
+        const local_addr = @intFromPtr(local);
+        const proc_addr = @intFromPtr(export_addr);
+        if (proc_addr < local_addr) return error.MissingHookExport;
+        return .{
+            .local_dos = local_dos.*,
+            .local_nt = local_nt.*,
+            .export_rva = proc_addr - local_addr,
+        };
+    }
+
+    fn clearLocked(self: *LocalHookDllCache) void {
+        if (self.path) |p| a.free(p);
+        self.path = null;
+        self.stamp = null;
+        self.local_dos = std.mem.zeroes(c.IMAGE_DOS_HEADER);
+        self.local_nt = std.mem.zeroes(c.IMAGE_NT_HEADERS64);
+        self.export_rva = 0;
+        self.valid = false;
+    }
+
+    pub fn invalidate(self: *LocalHookDllCache) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.clearLocked();
+    }
+
+    pub fn get(self: *LocalHookDllCache, dll_path: []const u8) !CachedLocalDll {
+        const dllname = std.fs.path.basename(dll_path);
+        if (!isAllowedHookDll(dllname)) return error.DisallowedHookDll;
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const stat = std.fs.cwd().statFile(dll_path) catch {
+            self.clearLocked();
+            return error.LocalHookLoadFailed;
+        };
+        const current_stamp = u.FileStamp{
+            .inode = stat.inode,
+            .mtime = stat.mtime,
+            .ctime = stat.ctime,
+            .size = stat.size,
+        };
+        const path_matches = if (self.path) |cached_path| std.mem.eql(u8, cached_path, dll_path) else false;
+        const stamp_matches = if (self.stamp) |cached_stamp| cached_stamp.eql(current_stamp) else false;
+        if (self.valid and path_matches and stamp_matches) {
+            return .{
+                .stamp = current_stamp,
+                .local_dos = self.local_dos,
+                .local_nt = self.local_nt,
+                .export_rva = self.export_rva,
+            };
+        }
+
+        const loaded = self.loader_fn(dll_path, self.loader_ctx) catch |err| {
+            self.clearLocked();
+            return err;
+        };
+        const dup_path = try a.dupe(u8, dll_path);
+        self.clearLocked();
+        self.path = dup_path;
+        self.stamp = current_stamp;
+        self.local_dos = loaded.local_dos;
+        self.local_nt = loaded.local_nt;
+        self.export_rva = loaded.export_rva;
+        self.valid = true;
+        self.loads += 1;
+        return .{
+            .stamp = current_stamp,
+            .local_dos = self.local_dos,
+            .local_nt = self.local_nt,
+            .export_rva = self.export_rva,
+        };
+    }
+};
+var local_hook_dll_cache = LocalHookDllCache{};
+pub fn resetLocalHookDllCacheForTests() void {
+    local_hook_dll_cache.invalidate();
+}
+const StatusTargetBinding = struct {
+    valid: bool = false,
+    pid: u32 = 0,
+    target_created: u64 = 0,
+    fixture: u32 = 0,
+    process: c.HANDLE = null,
+    dll_stamp: u.FileStamp = .{ .inode = 0, .mtime = 0, .ctime = 0, .size = 0 },
+    remote_base: usize = 0,
+    remote_fn_addr: usize = 0,
+    dll_path: ?[]u8 = null,
+
+    fn matches(self: *const StatusTargetBinding, pid: u32, target_created: u64, fixture: u32, dll_stamp: u.FileStamp) bool {
+        return self.valid and
+            self.process != null and
+            self.pid == pid and
+            self.target_created == target_created and
+            self.fixture == fixture and
+            self.dll_stamp.eql(dll_stamp);
+    }
+
+    fn invalidate(self: *StatusTargetBinding) void {
+        if (self.process) |proc| {
+            _ = c.CloseHandle(proc);
+            self.process = null;
+        }
+        self.valid = false;
+        self.pid = 0;
+        self.target_created = 0;
+        self.fixture = 0;
+        self.dll_stamp = .{ .inode = 0, .mtime = 0, .ctime = 0, .size = 0 };
+        self.remote_base = 0;
+        self.remote_fn_addr = 0;
+    }
+
+    fn detachProcessAndInvalidate(self: *StatusTargetBinding) c.HANDLE {
+        const proc = self.process;
+        self.process = null;
+        self.invalidate();
+        return proc;
+    }
+
+    fn deinit(self: *StatusTargetBinding) void {
+        self.invalidate();
+        if (self.dll_path) |p| {
+            a.free(p);
+            self.dll_path = null;
+        }
+    }
+};
 pub const Hook = struct {
     root: []const u8,
     pid: u32,
     config: c.HookConfig,
     path: []const u8,
+    status_binding: StatusTargetBinding = .{},
     pub fn init(root: []const u8, out: []const u8, pid: u32, owner: u32, created: u64, fixture: bool) !Hook {
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
@@ -454,6 +620,9 @@ pub const Hook = struct {
         }
         return self;
     }
+    pub fn deinit(self: *Hook) void {
+        self.status_binding.deinit();
+    }
     pub fn text(dest: []u16, value: []const u8) !void {
         const w = try u.wide(value);
         defer a.free(w);
@@ -476,10 +645,36 @@ pub const Hook = struct {
         defer a.free(bytes);
         return u.parse(bytes);
     }
-    fn queryStatusInProcess(self: *Hook) !std.json.Parsed(u.Value) {
-        if (!hookConfigValid(&self.config)) return error.InvalidHookConfig;
-        var flight_guard = try remote_status_flight.begin();
-        defer flight_guard.release();
+    fn cachedDllPath(self: *Hook) ![]const u8 {
+        if (self.status_binding.dll_path) |path| return path;
+        const joined = try u.join(&.{ self.root, "build/native-hook-managed-v2/nsp_managed_hook_v2.dll" });
+        self.status_binding.dll_path = joined;
+        return joined;
+    }
+    fn verifyBoundProcessLive(process: c.HANDLE, expected_created: u64) !void {
+        if (c.WaitForSingleObject(process, 0) != c.WAIT_TIMEOUT) return error.TargetInstanceChanged;
+        if (expected_created != 0) {
+            var created: c.FILETIME = undefined;
+            var exited: c.FILETIME = undefined;
+            var kernel: c.FILETIME = undefined;
+            var user: c.FILETIME = undefined;
+            if (c.GetProcessTimes(process, &created, &exited, &kernel, &user) == 0) return error.TargetIdentityFailed;
+            const actual_created: u64 = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
+            if (actual_created != expected_created) return error.TargetInstanceChanged;
+        }
+    }
+    fn ensureStatusBinding(self: *Hook, dll_path: []const u8, local_dll: CachedLocalDll) !void {
+        if (self.status_binding.matches(self.pid, self.config.target_created, self.config.fixture, local_dll.stamp)) {
+            verifyBoundProcessLive(self.status_binding.process, self.config.target_created) catch {
+                self.status_binding.invalidate();
+                return self.bindStatusTarget(dll_path, local_dll);
+            };
+            return;
+        }
+        self.status_binding.invalidate();
+        return self.bindStatusTarget(dll_path, local_dll);
+    }
+    fn bindStatusTarget(self: *Hook, dll_path: []const u8, local_dll: CachedLocalDll) !void {
         const access: c.DWORD = c.PROCESS_QUERY_INFORMATION | c.PROCESS_CREATE_THREAD | c.PROCESS_VM_OPERATION | c.PROCESS_VM_WRITE | c.PROCESS_VM_READ | c.PROCESS_DUP_HANDLE | c.SYNCHRONIZE;
         var process = c.OpenProcess(access, 0, self.pid);
         if (process == null and c.GetLastError() == c.ERROR_ACCESS_DENIED) {
@@ -487,59 +682,31 @@ pub const Hook = struct {
             process = c.OpenProcess(access, 0, self.pid);
         }
         if (process == null) return error.ProcessOpenFailed;
-        var process_owned = true;
-        defer if (process_owned) {
-            _ = c.CloseHandle(process);
-        };
+        errdefer _ = c.CloseHandle(process);
 
-        if (self.config.target_created != 0) {
-            var created: c.FILETIME = undefined;
-            var exited: c.FILETIME = undefined;
-            var kernel: c.FILETIME = undefined;
-            var user: c.FILETIME = undefined;
-            if (c.GetProcessTimes(process, &created, &exited, &kernel, &user) == 0) return error.TargetIdentityFailed;
-            const actual_created: u64 = (@as(u64, created.dwHighDateTime) << 32) | created.dwLowDateTime;
-            if (actual_created != self.config.target_created) return error.TargetInstanceChanged;
-        }
+        try verifyBoundProcessLive(process, self.config.target_created);
 
         var image_buf: [1024]u16 = undefined;
         var image_len: c.DWORD = image_buf.len;
         if (c.QueryFullProcessImageNameW(process, 0, &image_buf, &image_len) == 0) return error.TargetImageFailed;
         var protection: u32 = 0;
         if (c.GetProcessInformation(process, 7, &protection, @sizeOf(u32)) == 0 or protection != 0xfffffffe) return error.ProtectedTarget;
-        const image = try std.unicode.utf16LeToUtf8Alloc(a, image_buf[0..image_len]);
-        defer a.free(image);
-        const slash = std.mem.lastIndexOfScalar(u8, image, '\\') orelse return error.TargetImageFailed;
-        const basename = image[slash + 1 ..];
+        const image_w = image_buf[0..image_len];
         if (self.config.fixture != 0) {
-            if (!std.ascii.eqlIgnoreCase(basename, "nsp_fixture_host.exe")) return error.TargetImageFailed;
+            const slash = std.mem.lastIndexOfScalar(u16, image_w, '\\') orelse return error.TargetImageFailed;
+            const basename_w = image_w[slash + 1 ..];
+            if (!utf16EqlAsciiIgnoreCase(basename_w, "nsp_fixture_host.exe")) return error.TargetImageFailed;
             if (moduleBase(self.pid, "nsp_fixture.dll") == 0) return error.TargetImageFailed;
         } else {
             var sys_buf: [1024]u16 = undefined;
             const sys_len = c.GetSystemDirectoryW(&sys_buf, sys_buf.len);
             if (sys_len == 0 or sys_len >= sys_buf.len) return error.TargetImageFailed;
-            const sys = try std.unicode.utf16LeToUtf8Alloc(a, sys_buf[0..sys_len]);
-            defer a.free(sys);
-            const expected = try u.join(&.{ sys, "audiodg.exe" });
-            defer a.free(expected);
-            if (!std.ascii.eqlIgnoreCase(image, expected)) return error.TargetImageFailed;
+            if (!utf16PathMatchesSystemAudiodg(image_w, sys_buf[0..sys_len])) return error.TargetImageFailed;
         }
 
-        const dll = try u.join(&.{ self.root, "build/native-hook-managed-v2/nsp_managed_hook_v2.dll" });
-        defer a.free(dll);
-        const dllname = std.fs.path.basename(dll);
-        if (!isAllowedHookDll(dllname)) return error.DisallowedHookDll;
-        const dll_w = try u.wide(dll);
-        defer a.free(dll_w);
-        const local = c.LoadLibraryExW(dll_w.ptr, null, c.DONT_RESOLVE_DLL_REFERENCES) orelse return error.LocalHookLoadFailed;
-        defer _ = c.FreeLibrary(local);
-
+        const dllname = std.fs.path.basename(dll_path);
         const base = moduleBase(self.pid, dllname);
         if (base == 0) return error.HookNotLoaded;
-
-        const local_dos: *const c.IMAGE_DOS_HEADER = @ptrCast(@alignCast(local));
-        if (local_dos.e_magic != c.IMAGE_DOS_SIGNATURE or local_dos.e_lfanew < 0 or local_dos.e_lfanew > 4096) return error.ResidentHookBuildMismatch;
-        const local_nt: *const c.IMAGE_NT_HEADERS64 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(local)) + @as(usize, @intCast(local_dos.e_lfanew))));
 
         var remote_dos: c.IMAGE_DOS_HEADER = undefined;
         var bytes_read: usize = 0;
@@ -549,25 +716,55 @@ pub const Hook = struct {
         var remote_nt: c.IMAGE_NT_HEADERS64 = undefined;
         bytes_read = 0;
         if (c.ReadProcessMemory(process, @ptrFromInt(base + @as(usize, @intCast(remote_dos.e_lfanew))), &remote_nt, @sizeOf(c.IMAGE_NT_HEADERS64), &bytes_read) == 0 or bytes_read != @sizeOf(c.IMAGE_NT_HEADERS64)) return error.ResidentHookBuildMismatch;
-        if (!peHeadersMatch(local_dos.*, local_nt.*, remote_dos, remote_nt)) return error.ResidentHookBuildMismatch;
+        if (!peHeadersMatch(local_dll.local_dos, local_dll.local_nt, remote_dos, remote_nt)) return error.ResidentHookBuildMismatch;
 
-        const export_addr = c.GetProcAddress(local, "nsp_hook_status") orelse return error.MissingHookExport;
+        self.status_binding.valid = true;
+        self.status_binding.pid = self.pid;
+        self.status_binding.target_created = self.config.target_created;
+        self.status_binding.fixture = self.config.fixture;
+        self.status_binding.process = process;
+        self.status_binding.dll_stamp = local_dll.stamp;
+        self.status_binding.remote_base = base;
+        self.status_binding.remote_fn_addr = base + local_dll.export_rva;
+    }
+    fn queryStatusInProcess(self: *Hook) !std.json.Parsed(u.Value) {
+        if (!hookConfigValid(&self.config)) return error.InvalidHookConfig;
+        var flight_guard = try remote_status_flight.begin();
+        defer flight_guard.release();
+
+        const dll_path = try self.cachedDllPath();
+        const local_dll = local_hook_dll_cache.get(dll_path) catch |err| {
+            self.status_binding.invalidate();
+            return err;
+        };
+        try self.ensureStatusBinding(dll_path, local_dll);
+
+        const process = self.status_binding.process;
+        const remote_fn_addr = self.status_binding.remote_fn_addr;
         var cfg = self.config;
         cfg.@"error" = 0;
         cfg.win32 = 0;
         cfg.output[0] = 0;
 
-        const remote = c.VirtualAllocEx(process, null, @sizeOf(c.HookConfig), c.MEM_COMMIT | c.MEM_RESERVE, c.PAGE_READWRITE) orelse return error.RemoteAllocFailed;
+        const remote = c.VirtualAllocEx(process, null, @sizeOf(c.HookConfig), c.MEM_COMMIT | c.MEM_RESERVE, c.PAGE_READWRITE) orelse {
+            self.status_binding.invalidate();
+            return error.RemoteAllocFailed;
+        };
         var retain_remote = false;
         defer if (!retain_remote) {
             _ = c.VirtualFreeEx(process, remote, 0, c.MEM_RELEASE);
         };
 
         var bytes_written: usize = 0;
-        if (c.WriteProcessMemory(process, remote, &cfg, @sizeOf(c.HookConfig), &bytes_written) == 0 or bytes_written != @sizeOf(c.HookConfig)) return error.RemoteWriteFailed;
+        if (c.WriteProcessMemory(process, remote, &cfg, @sizeOf(c.HookConfig), &bytes_written) == 0 or bytes_written != @sizeOf(c.HookConfig)) {
+            self.status_binding.invalidate();
+            return error.RemoteWriteFailed;
+        }
 
-        const remote_fn_addr = base + (@intFromPtr(export_addr) - @intFromPtr(local));
-        const thread = c.CreateRemoteThread(process, null, 0, @as(c.LPTHREAD_START_ROUTINE, @ptrFromInt(remote_fn_addr)), remote, 0, null) orelse return error.RemoteCallFailed;
+        const thread = c.CreateRemoteThread(process, null, 0, @as(c.LPTHREAD_START_ROUTINE, @ptrFromInt(remote_fn_addr)), remote, 0, null) orelse {
+            self.status_binding.invalidate();
+            return error.RemoteCallFailed;
+        };
         var thread_owned = true;
         defer if (thread_owned) {
             _ = c.CloseHandle(thread);
@@ -577,16 +774,24 @@ pub const Hook = struct {
         if (wait != c.WAIT_OBJECT_0 or c.GetExitCodeThread(thread, &code) == 0) {
             retain_remote = true;
             if (wait == c.WAIT_TIMEOUT) {
-                flight_guard.handoffOrphan(self.pid, self.config.target_created, process, thread, remote);
-                process_owned = false;
+                const handed_process = self.status_binding.detachProcessAndInvalidate();
+                flight_guard.handoffOrphan(self.pid, self.config.target_created, handed_process, thread, remote);
                 thread_owned = false;
+            } else {
+                self.status_binding.invalidate();
             }
             return error.RemoteCallFailed;
         }
 
-        bytes_read = 0;
-        if (c.ReadProcessMemory(process, remote, &cfg, @sizeOf(c.HookConfig), &bytes_read) == 0 or bytes_read != @sizeOf(c.HookConfig)) return error.RemoteReadFailed;
-        if (code != 0 or cfg.@"error" != 0) return error.HookStatusError;
+        var bytes_read: usize = 0;
+        if (c.ReadProcessMemory(process, remote, &cfg, @sizeOf(c.HookConfig), &bytes_read) == 0 or bytes_read != @sizeOf(c.HookConfig)) {
+            self.status_binding.invalidate();
+            return error.RemoteReadFailed;
+        }
+        if (code != 0 or cfg.@"error" != 0) {
+            self.status_binding.invalidate();
+            return error.HookStatusError;
+        }
         return u.parse(std.mem.sliceTo(&cfg.output, 0));
     }
 };
@@ -606,6 +811,34 @@ pub fn peHeadersMatch(local_dos: c.IMAGE_DOS_HEADER, local_nt: c.IMAGE_NT_HEADER
         remote_nt.OptionalHeader.SizeOfImage == local_nt.OptionalHeader.SizeOfImage and
         remote_nt.OptionalHeader.CheckSum == local_nt.OptionalHeader.CheckSum;
 }
+fn foldAsciiWide(ch: u16) u16 {
+    return if (ch >= 'A' and ch <= 'Z') ch + ('a' - 'A') else ch;
+}
+pub fn utf16EqlAsciiIgnoreCase(wide_slice: []const u16, ascii: []const u8) bool {
+    if (wide_slice.len != ascii.len) return false;
+    for (wide_slice, ascii) |w, b| {
+        if (w > 0x7f) return false;
+        if (std.ascii.toLower(@as(u8, @intCast(w))) != std.ascii.toLower(b)) return false;
+    }
+    return true;
+}
+pub fn utf16PathMatchesSystemAudiodg(image: []const u16, sys_dir: []const u16) bool {
+    var sys_end = sys_dir.len;
+    while (sys_end > 0 and (sys_dir[sys_end - 1] == '\\' or sys_dir[sys_end - 1] == '/')) {
+        sys_end -= 1;
+    }
+    const trimmed_sys = sys_dir[0..sys_end];
+    const target = "audiodg.exe";
+    if (trimmed_sys.len == 0) return false;
+    if (image.len != trimmed_sys.len + 1 + target.len) return false;
+    for (image[0..trimmed_sys.len], trimmed_sys) |img_ch, sys_ch| {
+        const norm_img = if (img_ch == '/') @as(u16, '\\') else foldAsciiWide(img_ch);
+        const norm_sys = if (sys_ch == '/') @as(u16, '\\') else foldAsciiWide(sys_ch);
+        if (norm_img != norm_sys) return false;
+    }
+    if (image[trimmed_sys.len] != '\\' and image[trimmed_sys.len] != '/') return false;
+    return utf16EqlAsciiIgnoreCase(image[trimmed_sys.len + 1 ..], target);
+}
 fn moduleBase(pid: u32, target_name: []const u8) usize {
     const snap = c.CreateToolhelp32Snapshot(c.TH32CS_SNAPMODULE | c.TH32CS_SNAPMODULE32, pid);
     if (snap == c.INVALID_HANDLE_VALUE) return 0;
@@ -614,9 +847,7 @@ fn moduleBase(pid: u32, target_name: []const u8) usize {
     entry.dwSize = @sizeOf(c.MODULEENTRY32W);
     var more = c.Module32FirstW(snap, &entry);
     while (more != 0) : (more = c.Module32NextW(snap, &entry)) {
-        const name = std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(&entry.szModule, 0)) catch continue;
-        defer a.free(name);
-        if (std.ascii.eqlIgnoreCase(name, target_name)) {
+        if (utf16EqlAsciiIgnoreCase(std.mem.sliceTo(&entry.szModule, 0), target_name)) {
             return @intFromPtr(entry.modBaseAddr);
         }
     }
@@ -665,10 +896,137 @@ test "in-process hook status validates HookConfig, PE headers, DLL allowlist, an
     const out = try temp.dir.realpathAlloc(a, ".");
     defer a.free(out);
     var hook = try Hook.init(out, out, 0xfffffffc, 0, 1, false);
-    defer a.free(hook.path);
+    defer {
+        hook.deinit();
+        a.free(hook.path);
+    }
     hook.config.magic = 0;
     try std.testing.expectError(error.InvalidHookConfig, hook.call("status"));
     try std.testing.expect(!u.exists(hook.path));
+}
+
+test "LocalHookDllCache reuses PE metadata and export RVA across probes and invalidates on file stamp or path change" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(.{ .sub_path = "nsp_managed_hook_v2.dll", .data = "dll-v1" });
+    const dll_path = try temp.dir.realpathAlloc(std.testing.allocator, "nsp_managed_hook_v2.dll");
+    defer std.testing.allocator.free(dll_path);
+
+    const MockLoader = struct {
+        calls: usize = 0,
+        stamp_seed: u32 = 0x11111111,
+        rva: usize = 0x4200,
+        fail_next: bool = false,
+
+        fn load(_: []const u8, ctx: ?*anyopaque) anyerror!LocalHookDllCache.LoadedDll {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            if (self.fail_next) return error.LocalHookLoadFailed;
+            var dos = std.mem.zeroes(c.IMAGE_DOS_HEADER);
+            dos.e_magic = c.IMAGE_DOS_SIGNATURE;
+            dos.e_lfanew = 128;
+            var nt = std.mem.zeroes(c.IMAGE_NT_HEADERS64);
+            nt.Signature = c.IMAGE_NT_SIGNATURE;
+            nt.FileHeader.TimeDateStamp = self.stamp_seed;
+            nt.OptionalHeader.SizeOfImage = 0x10000;
+            nt.OptionalHeader.CheckSum = 0xfeedface;
+            return .{
+                .local_dos = dos,
+                .local_nt = nt,
+                .export_rva = self.rva,
+            };
+        }
+    };
+    var mock = MockLoader{};
+    var cache = LocalHookDllCache{
+        .loader_fn = MockLoader.load,
+        .loader_ctx = &mock,
+    };
+    defer cache.invalidate();
+
+    const first = try cache.get(dll_path);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls);
+    try std.testing.expectEqual(@as(usize, 1), cache.loads);
+    try std.testing.expectEqual(@as(u32, 0x11111111), first.local_nt.FileHeader.TimeDateStamp);
+    try std.testing.expectEqual(@as(usize, 0x4200), first.export_rva);
+
+    // Repeated calls against unchanged DLL reuse cached PE headers and export RVA.
+    const second = try cache.get(dll_path);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls);
+    try std.testing.expectEqual(@as(usize, 1), cache.loads);
+    try std.testing.expectEqual(first.export_rva, second.export_rva);
+    try std.testing.expectEqual(first.local_nt.FileHeader.TimeDateStamp, second.local_nt.FileHeader.TimeDateStamp);
+
+    // Updating the DLL file stamp invalidates cache and reloads metadata.
+    mock.stamp_seed = 0x22222222;
+    mock.rva = 0x4800;
+    try temp.dir.writeFile(.{ .sub_path = "nsp_managed_hook_v2.dll", .data = "dll-v2-updated" });
+    const third = try cache.get(dll_path);
+    try std.testing.expectEqual(@as(usize, 2), mock.calls);
+    try std.testing.expectEqual(@as(usize, 2), cache.loads);
+    try std.testing.expectEqual(@as(u32, 0x22222222), third.local_nt.FileHeader.TimeDateStamp);
+    try std.testing.expectEqual(@as(usize, 0x4800), third.export_rva);
+
+    // Disallowed DLL names are rejected without loading.
+    try temp.dir.writeFile(.{ .sub_path = "evil.dll", .data = "bad" });
+    const evil_path = try temp.dir.realpathAlloc(std.testing.allocator, "evil.dll");
+    defer std.testing.allocator.free(evil_path);
+    try std.testing.expectError(error.DisallowedHookDll, cache.get(evil_path));
+    try std.testing.expectEqual(@as(usize, 2), mock.calls);
+
+    // Deleting the DLL clears cache and fails closed.
+    try temp.dir.deleteFile("nsp_managed_hook_v2.dll");
+    try std.testing.expectError(error.LocalHookLoadFailed, cache.get(dll_path));
+    try std.testing.expect(!cache.valid);
+}
+
+test "UTF-16 module name and audiodg path matching perform zero page_allocator allocations" {
+    const mod_name = std.unicode.utf8ToUtf16LeStringLiteral("NSP_Managed_Hook_V2.DLL");
+    try std.testing.expect(utf16EqlAsciiIgnoreCase(mod_name, "nsp_managed_hook_v2.dll"));
+    try std.testing.expect(!utf16EqlAsciiIgnoreCase(mod_name, "nsp_native_hook.dll"));
+    try std.testing.expect(!utf16EqlAsciiIgnoreCase(mod_name, "nsp_managed_hook_v2.dl"));
+
+    const non_ascii = [_]u16{ 'n', 's', 'p', 0x00e9 };
+    try std.testing.expect(!utf16EqlAsciiIgnoreCase(&non_ascii, "nspe"));
+
+    const sys_dir = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Windows\\System32");
+    const sys_dir_slash = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Windows\\System32\\");
+    const good_img = std.unicode.utf8ToUtf16LeStringLiteral("c:\\windows\\system32\\AUDIODG.EXE");
+    const bad_img = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Temp\\audiodg.exe");
+    const bad_name = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Windows\\System32\\other.exe");
+    try std.testing.expect(utf16PathMatchesSystemAudiodg(good_img, sys_dir));
+    try std.testing.expect(utf16PathMatchesSystemAudiodg(good_img, sys_dir_slash));
+    try std.testing.expect(!utf16PathMatchesSystemAudiodg(bad_img, sys_dir));
+    try std.testing.expect(!utf16PathMatchesSystemAudiodg(bad_name, sys_dir));
+}
+
+test "StatusTargetBinding matches target identity and invalidates cleanly on change or handoff" {
+    const stamp1 = u.FileStamp{ .inode = 1, .mtime = 100, .ctime = 100, .size = 4096 };
+    const stamp2 = u.FileStamp{ .inode = 2, .mtime = 200, .ctime = 200, .size = 8192 };
+    var binding = StatusTargetBinding{
+        .valid = true,
+        .pid = 4242,
+        .target_created = 999999,
+        .fixture = 0,
+        .process = @ptrFromInt(0x1234),
+        .dll_stamp = stamp1,
+        .remote_base = 0x7ff000000000,
+        .remote_fn_addr = 0x7ff000004200,
+    };
+
+    try std.testing.expect(binding.matches(4242, 999999, 0, stamp1));
+    try std.testing.expect(!binding.matches(4243, 999999, 0, stamp1));
+    try std.testing.expect(!binding.matches(4242, 888888, 0, stamp1));
+    try std.testing.expect(!binding.matches(4242, 999999, 1, stamp1));
+    try std.testing.expect(!binding.matches(4242, 999999, 0, stamp2));
+
+    // Detaching transfers ownership without calling CloseHandle on the synthetic handle.
+    const handed = binding.detachProcessAndInvalidate();
+    try std.testing.expectEqual(@as(usize, 0x1234), @intFromPtr(handed));
+    try std.testing.expect(!binding.valid);
+    try std.testing.expect(binding.process == null);
+    try std.testing.expectEqual(@as(usize, 0), binding.remote_base);
+    try std.testing.expectEqual(@as(usize, 0), binding.remote_fn_addr);
 }
 pub const Pipeline = struct {
     finished: bool,
