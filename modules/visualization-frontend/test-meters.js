@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {channelDisplayName, outputAliases} from './channel-labels.js';
 import {outputLayouts, deviceLayouts} from './layout-presets.js';
 import {
-  MeterBank, atFullScale, channelPeak, followLevel, heldPeak, meterDbText, meterLevel, observeMeter,
+  MeterBank, atFullScale, channelPeak, followLevel, heldPeak, meterDbText, meterLevel, observeMeter, postDspReading,
 } from './meters.js';
 
 for (const {channels} of [...outputLayouts, ...deviceLayouts]) {
@@ -20,6 +20,18 @@ assert.equal(meterLevel(-24), 0.6);
 assert.equal(meterLevel(-48), 0.2);
 assert.equal(meterLevel(-65), 0);
 assert.equal(meterLevel(null), 0);
+
+const liveOutput={frames:4800,overFrames:0,peak:0.5,maxPeak:1};
+assert.deepEqual(postDspReading(liveOutput),{peak:'−6.0 dBFS',max:'0.0 dBFS',over:false,overFrames:0});
+assert.equal(postDspReading({...liveOutput,peak:0}).peak,'−∞ dBFS');
+assert.equal(postDspReading({...liveOutput,peak:0.99999}).peak,'<0.0 dBFS');
+assert.equal(postDspReading({...liveOutput,peak:1.00001,maxPeak:1.1,overFrames:1}).peak,'>0.0 dBFS');
+assert.equal(postDspReading({...liveOutput,peak:1.5,maxPeak:2,overFrames:12}).over,true);
+for(const change of [{frames:0},{frames:1.5},{overFrames:-1},{overFrames:4801},{overFrames:1},
+  {maxPeak:1.1},{peak:NaN},{peak:-1},{maxPeak:Infinity},{peak:1.2}]){
+  assert.equal(postDspReading({...liveOutput,...change}),null);
+}
+assert.equal(postDspReading(null),null);
 
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`);
 near(followLevel(0, 1, 0.012), 1 - Math.exp(-1));
