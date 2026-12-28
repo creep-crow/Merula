@@ -15,9 +15,9 @@ int wmain(int argc,wchar_t **argv){
  wchar_t upstream[1024];
  swprintf(upstream,1024,L"%ls\\NativeSpatialPipe",argv[1]);assert(CreateDirectoryW(upstream,NULL));
  wcscat(upstream,L"\\playback.json");file(upstream);
- wcscpy(command,L"host");assert(nsp_append_playback(command,4096,ini));assert(!wcscmp(command,L"host"));
- file(old);wcscpy(command,L"host");assert(nsp_append_playback(command,4096,ini));assert(wcsstr(command,old));
- file(user);wcscpy(command,L"host");assert(nsp_append_playback(command,4096,ini));assert(wcsstr(command,user));
+ wcscpy(command,L"host");assert(!nsp_playback_exists(ini));assert(nsp_append_playback(command,4096,ini));assert(!wcscmp(command,L"host"));
+ file(old);wcscpy(command,L"host");assert(nsp_playback_exists(ini));assert(nsp_append_playback(command,4096,ini));assert(wcsstr(command,old));
+ file(user);wcscpy(command,L"host");assert(nsp_playback_exists(ini));assert(nsp_append_playback(command,4096,ini));assert(wcsstr(command,user));
  WritePrivateProfileStringW(L"NSP",L"PlaybackConfig",old,ini);
  wcscpy(command,L"host");assert(nsp_append_playback(command,4096,ini));assert(wcsstr(command,user));
  file(custom);WritePrivateProfileStringW(L"NSP",L"PlaybackConfig",custom,ini);
