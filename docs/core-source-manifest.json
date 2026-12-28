@@ -643,8 +643,8 @@
       "path": "modules/audio-backends/source-manifest.json",
       "sourcePath": "modules/audio-backends/source-manifest.json",
       "sourceSha256": "9d72116e528c30070ba5ee754a402a6a953cf677cdaae99e0c39941310eb75fc",
-      "sha256": "b3d3b8aef39ed46653da92d97c5a81ecea1ce1b277dfce8690915bc7fdad7a15",
-      "bytes": 6740
+      "sha256": "a4d3184dd6c7d59c7836998d8bded9898bf745e0397a2469e0776ba545126b48",
+      "bytes": 6882
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
@@ -871,8 +871,8 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "33e727eadd9dfa42daebf042b3382a5b7b8e17e718dd8c069aac1c3cdc7eacec",
-      "bytes": 99816
+      "sha256": "fd08774af9087a421abecabdc9075b902f09e5fbe8ef5ea9d9bac47d60586ec8",
+      "bytes": 83637
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -906,13 +906,20 @@
       "path": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_runtime_tests.cpp",
       "sourceSha256": "55961a7d424aa69943ace8613d6b2466511590f3f3de02eca11036b6449340e0",
-      "sha256": "50716180107c4c5e7fe1690fe1f2df7f9675351bd248415cf96e90f5b9194770",
-      "bytes": 119799
+      "sha256": "9c66be2a27c2ac7a0a20eb56beb59dbac84ebcb6c2c13f31dabe529a2d8a6d0f",
+      "bytes": 105169
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
       "bytes": 5732,
       "sha256": "6a15e3b03cdb7f3c208a5eb0aacbfc981fc7f7df43afc956a210d91eacba343d"
+    },
+    {
+      "path": "modules/audio-backends/tests/asio_test_harnesses.h",
+      "sha256": "464130d996e583ff7afda2332f2f4df37f0b8a6e9bb08cbea1889f58f5d5e282",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 23596
     },
     {
       "path": "modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp",
