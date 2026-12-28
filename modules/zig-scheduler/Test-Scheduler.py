@@ -159,6 +159,102 @@ def stage_trusted_install_subtree(path):
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_lsac_filter_preflight_checks_only_active_data_before_launch(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="lsac-") as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            profile = base / "playback.json"
+            selected = base / "private-measurement.dat"
+            sink = {
+                "outputBackend": "wasapi",
+                "wasapi": {
+                    "endpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"
+                },
+            }
+            active = {**sink, "lsac": {"enabled": True, "filterFile": str(selected)}}
+            legacy = {
+                **sink,
+                "outputLayout": "2.0",
+                "notebookFilterFile": str(selected),
+            }
+            dormant = {
+                "outputBackend": "asio",
+                "driver": "asio:test",
+                "lsac": {"enabled": False, "filterFile": str(selected)},
+            }
+
+            def check(config, error=None):
+                profile.write_text(json.dumps(config), encoding="utf-8")
+                result = cli(
+                    home,
+                    "validate-playback",
+                    "--check-lsac-filter",
+                    "--playback-config",
+                    str(profile),
+                )
+                self.assertNotIn(selected.name, result.stdout + result.stderr)
+                self.assertNotIn("PRIVATE-WAVE-DATA", result.stdout + result.stderr)
+                if error:
+                    self.assertEqual(result.returncode, 20)
+                    self.assertIn(error, result.stderr)
+                    return
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertIs(report["lsacFilterChecked"], config is not dormant)
+                self.assertIs(report["audioDevicesOpened"], False)
+
+            check(dormant)
+            for config in (active, legacy):
+                check(config, "LsacFilterUnavailable")
+            selected.write_bytes(b"RIFF\x00\x00\x00\x00WAVE" + b"PRIVATE-WAVE-DATA")
+            check(dormant)
+            for config in (active, legacy):
+                check(config, "LsacFilterInvalid")
+            # Ordinary shape validation does not touch even an invalid payload.
+            ordinary = cli(home, "validate-playback", "--playback-config", str(profile))
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            if not is_windows_elevated():
+                # No launch scripts or device dependencies in this isolated root.
+                for action in ("preflight", "start"):
+                    result = subprocess.run(
+                        [
+                            str(EXE),
+                            action,
+                            "--root",
+                            str(base),
+                            "--home",
+                            str(home),
+                            "--port",
+                            "0",
+                            "--owner-pid",
+                            str(os.getpid()),
+                            "--endpoint",
+                            "fixture",
+                            "--playback-config",
+                            str(profile),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        **FLAGS,
+                    )
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    fault = json.loads(result.stdout)["fault"]
+                    self.assertEqual(fault["code"], "LsacFilterInvalid")
+                    self.assertEqual(fault["category"], "config_invalid")
+                    self.assertIn("NSPNBF01", fault["detail"])
+                    self.assertNotIn(selected.name, result.stdout + result.stderr)
+                    for name in ("session.json", "runtime.json", "sessions"):
+                        self.assertFalse((home / name).exists())
+            for taps in (32, 4096):
+                header = struct.pack("<8s4I", b"NSPNBF01", 48000, 12, taps, 0)
+                selected.write_bytes(header + bytes(24 * taps * 4))
+                for config in (active, legacy):
+                    check(config)
+            with selected.open("ab") as stream:
+                stream.write(b"x")
+            check(active, "LsacFilterInvalid")
+
     def test_binaural_playback_schema_and_cli(self):
         """Run the same profiles through Draft 2020-12 and the real Zig CLI."""
         from jsonschema import Draft202012Validator
