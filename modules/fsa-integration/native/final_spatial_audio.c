@@ -29,13 +29,14 @@ static const wchar_t *names[]={L"Stereo",L"5.1",L"7.1",L"Dolby Atmos",L"DTS:X",L
 static const GUID encoders[3]={{0xa289735d,0xfa3e,0x4e35,{0x9d,0x7d,0xb6,0xf8,0x96,0xac,0xb2,0xe7}},{0x10201b4a,0x3322,0x4967,{0xbf,0x40,0x2c,0xaa,0x9b,0xaf,0xca,0x44}},{0xb53d940c,0xb846,0x4831,{0x9f,0x76,0xd1,0x02,0xb9,0xb7,0x25,0xa0}}};
 static HWND window;
 static HICON mode_icons[MODE_COUNT];
+static HICON tray_icon_idle,tray_icon_running,tray_icon_fault;
 static HICON app_icon,app_icon_small;
 static HICON starting_icons[FSA_SPIN_FRAMES];
 static HICON success_icons[FSA_SPIN_FRAMES];
 static int success_source=-1,success_spinning,spin_kind;
 static ULONGLONG success_started;
 #define FSA_SUCCESS_INTERVAL_MS 30
-static LONG nsp_starting;
+static LONG nsp_starting,nsp_fault_state;
 static ULONGLONG spin_started;
 static int spin_timer;
 #define TIMER_NSP_SPIN 2
@@ -43,24 +44,43 @@ static void release_icons(void) {
     free_spinner(starting_icons);
     free_spinner(success_icons);success_source=-1;
     for(int i=0;i<MODE_COUNT;i++) { if(mode_icons[i]) DestroyIcon(mode_icons[i]); mode_icons[i]=NULL; }
+    if(tray_icon_idle) DestroyIcon(tray_icon_idle);
+    if(tray_icon_running) DestroyIcon(tray_icon_running);
+    if(tray_icon_fault) DestroyIcon(tray_icon_fault);
+    tray_icon_idle=tray_icon_running=tray_icon_fault=NULL;
     if(app_icon) DestroyIcon(app_icon);
     if(app_icon_small) DestroyIcon(app_icon_small);
     app_icon=app_icon_small=NULL;
 }
 static int load_mode_icons(HINSTANCE instance) {
-    (void)instance; /* Owned copies of the stock Windows application icon. */
+    int smx=GetSystemMetrics(SM_CXSMICON),smy=GetSystemMetrics(SM_CYSMICON);
+    HICON idle=merula_load_icon(instance,IDI_MERULA_APP,smx,smy);
+    HICON running=merula_load_icon(instance,IDI_MERULA_RUNNING,smx,smy);
+    HICON fault=merula_load_icon(instance,IDI_MERULA_FAULT,smx,smy);
+    if(!idle || !running || !fault) {
+        if(idle) DestroyIcon(idle);
+        if(running) DestroyIcon(running);
+        if(fault) DestroyIcon(fault);
+        return 0;
+    }
     HICON replacement[MODE_COUNT]={0};
     for(int i=0;i<MODE_COUNT;i++) {
-        replacement[i]=merula_stock_icon(GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON));
+        int res=(i==MODE_NSP)?IDI_MERULA_RUNNING:IDI_MERULA_APP;
+        replacement[i]=merula_load_icon(instance,res,smx,smy);
         if(!replacement[i]) {
             for(int j=0;j<i;j++) DestroyIcon(replacement[j]);
+            DestroyIcon(idle);DestroyIcon(running);DestroyIcon(fault);
             return 0;
         }
     }
     for(int i=0;i<MODE_COUNT;i++) { if(mode_icons[i]) DestroyIcon(mode_icons[i]); mode_icons[i]=replacement[i]; }
+    if(tray_icon_idle) DestroyIcon(tray_icon_idle);
+    if(tray_icon_running) DestroyIcon(tray_icon_running);
+    if(tray_icon_fault) DestroyIcon(tray_icon_fault);
+    tray_icon_idle=idle;tray_icon_running=running;tray_icon_fault=fault;
     free_spinner(starting_icons);
     free_spinner(success_icons);success_source=-1;
-    make_spinner(mode_icons[MODE_STEREO],GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),starting_icons);
+    make_spinner(tray_icon_idle,smx,smy,starting_icons);
     return 1;
 }
 static HANDLE wake,stop,thread;
@@ -87,13 +107,38 @@ static LONG route_lock_index=-1,route_lock_requested,route_lock_busy,route_lock_
 static wchar_t route_lock_endpoint[512];
 static LONG nsp_success_requested;
 static wchar_t profile_path[MAX_PATH];
-static int quiet_start;
+static int quiet_start,web_command_requested;
 static Rule rules[MAX_RULES];
 static wchar_t exes[MAX_RULES][MAX_PATH];
 static int rule_count,fallback=MODE_STEREO;
 static unsigned debounce_ms=500;
 static void log_line(const wchar_t *message,HRESULT hr);
 #include "nsp_control.h"
+static int nsp_playback_output_ready(const wchar_t *configuration) {
+    wchar_t path[1024];
+    int found=0;
+    if(!nsp_resolve_playback_path(configuration,path,1024,&found) || !found)return 0;
+    HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(file==INVALID_HANDLE_VALUE)return 0;
+    LARGE_INTEGER size;
+    if(!GetFileSizeEx(file,&size) || size.QuadPart<=0 || size.QuadPart>262144){
+        CloseHandle(file);
+        return 0;
+    }
+    size_t cap=(size_t)size.QuadPart;
+    char *buf=(char *)malloc(cap+1u);
+    if(!buf){CloseHandle(file);return 0;}
+    DWORD bytes_read=0;
+    BOOL ok=ReadFile(file,buf,(DWORD)cap,&bytes_read,NULL);
+    CloseHandle(file);
+    int ready=0;
+    if(ok && bytes_read==(DWORD)cap){
+        buf[bytes_read]=0;
+        ready=nsp_playback_json_output_ready(buf,(size_t)bytes_read);
+    }
+    free(buf);
+    return ready;
+}
 #include "capture_profile.h"
 #include "pipeline_init.h"
 #include "edid_menu.h"
@@ -635,9 +680,10 @@ static unsigned __stdcall worker(void *unused) {
     } else {
         InterlockedExchange(&profile_degraded,0);
         route_lock_load();check_capabilities(p);
-        if(first && !(available_modes&24) && !quiet_start)PostMessageW(window,WM_NOTICE,1,0);
     }
     capture_profile_refresh_state();
+    if(profiles_ready && !quiet_start && !web_command_requested && !nsp_playback_exists(ini))
+        PostMessageW(window,WM_WEB_COMMAND,FSA_WEB_ROUTE_CONFIG,0);
     AL_Snapshot baseline={0};SpatialSettings baseline_spatial={0};int have_baseline=0;
     ULONGLONG capability_due=GetTickCount64()+30000;
     Debounce d={-1,0}; int cached=-1,verified=-1; ULONGLONG audit=0,retry=0; int failed_target=-1;
@@ -787,29 +833,39 @@ static unsigned __stdcall worker(void *unused) {
             LONG request=InterlockedExchange(&nsp_requested,0);
             int code;
             if(request==1 && !nsp_locked) {
-                AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0)automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
-                nsp_locked=1;nsp_fault=0;
-                nsp_announced=0;
-                HRESULT selected=E_ACCESSDENIED;
-                void *audio_host=NULL;
-                if(!nsp_start_cancelled() && (InterlockedCompareExchange(&route_lock_index,0,0)<0 || route_lock_bound())){
-                    selected=al_open_audio_host(profiles[0].endpoint,&audio_host);
-                    log_line(L"Merula audio host initialization",selected);
-                    if(SUCCEEDED(selected))selected=E_ACCESSDENIED;
+                if(!nsp_playback_output_ready(ini)){
+                    log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
+                    InterlockedExchange(&nsp_starting,0);
+                    InterlockedExchange(&nsp_ui_locked,0);
+                    InterlockedExchange(&nsp_fault_state,0);
+                    if(!quiet_start)PostMessageW(window,WM_WEB_COMMAND,FSA_WEB_ROUTE_CONFIG_SETUP,0);
+                    PostMessageW(window,WM_STATUS,0,0);
+                    code=NSP_STOPPED;
+                } else {
+                    AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0)automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
+                    nsp_locked=1;nsp_fault=0;
+                    nsp_announced=0;
+                    HRESULT selected=E_ACCESSDENIED;
+                    void *audio_host=NULL;
+                    if(!nsp_start_cancelled() && (InterlockedCompareExchange(&route_lock_index,0,0)<0 || route_lock_bound())){
+                        selected=al_open_audio_host(profiles[0].endpoint,&audio_host);
+                        log_line(L"Merula audio host initialization",selected);
+                        if(SUCCEEDED(selected))selected=E_ACCESSDENIED;
+                    }
+                    if(audio_host && nsp_control(L"preflight")==NSP_PREFLIGHT && !nsp_start_cancelled()){
+                        int locked_front=InterlockedCompareExchange(&route_lock_index,0,0);
+                        unsigned required=(unsigned)InterlockedCompareExchange(&route_lock_hook_mask,0,0);
+                        int ready=locked_front<0 || route_lock_reassert(locked_front,required);
+                        if(ready && locked_front>=0 && required && pipeline_live(profiles[0].endpoint,locked_front) && !pipeline_live_flags(profiles[0].endpoint,locked_front,2))ready=SUCCEEDED(pipeline_command(L"recover"));
+                        /* Old installations retain Sonic behavior until configured. */
+                        wchar_t init[MAX_PATH];GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",init,MAX_PATH,ini);
+                        selected=!ready?E_FAIL:init[0]?pipeline_command(L"prepare"):pipeline_index()==0?switch_mode(p,MODE_SONIC):E_INVALIDARG;
+                    }
+                    int cancelled=nsp_start_cancelled();
+                    code=cancelled?NSP_BUSY:SUCCEEDED(selected)?nsp_control(L"start"):NSP_UNKNOWN;
+                    al_close_audio_host(audio_host);
+                    if(FAILED(selected) && !cancelled)nsp_fault=1;
                 }
-                if(audio_host && nsp_control(L"preflight")==NSP_PREFLIGHT && !nsp_start_cancelled()){
-                    int locked_front=InterlockedCompareExchange(&route_lock_index,0,0);
-                    unsigned required=(unsigned)InterlockedCompareExchange(&route_lock_hook_mask,0,0);
-                    int ready=locked_front<0 || route_lock_reassert(locked_front,required);
-                    if(ready && locked_front>=0 && required && pipeline_live(profiles[0].endpoint,locked_front) && !pipeline_live_flags(profiles[0].endpoint,locked_front,2))ready=SUCCEEDED(pipeline_command(L"recover"));
-                    /* Old installations retain Sonic behavior until configured. */
-                    wchar_t init[MAX_PATH];GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",init,MAX_PATH,ini);
-                    selected=!ready?E_FAIL:init[0]?pipeline_command(L"prepare"):pipeline_index()==0?switch_mode(p,MODE_SONIC):E_INVALIDARG;
-                }
-                int cancelled=nsp_start_cancelled();
-                code=cancelled?NSP_BUSY:SUCCEEDED(selected)?nsp_control(L"start"):NSP_UNKNOWN;
-                al_close_audio_host(audio_host);
-                if(FAILED(selected) && !cancelled)nsp_fault=1;
             } else if(!request) {
                 code=nsp_poll_status(nsp_locked);
             } else code=nsp_control(request==3?L"emergency-stop":request==2?L"stop":L"status");
@@ -821,6 +877,7 @@ static unsigned __stdcall worker(void *unused) {
                    (GetPrivateProfileIntW(L"NSP",L"HookHeadphones",0,ini) || GetPrivateProfileIntW(L"NSP",L"HookSpeakers",0,ini)))
                     log_line(L"Nonpersistent pipeline enumeration recovery",pipeline_command(L"recover"));
                 InterlockedExchange(&nsp_starting,0);
+                InterlockedExchange(&nsp_fault_state,0);
                 nsp_locked=0;nsp_fault=0;nsp_announced=0;nsp_fault_notified=0;have_baseline=0;audit=0;
                 LONG target=InterlockedExchange(&nsp_next_mode,-1);
                 if(target>=MODE_STEREO && target<MODE_COUNT && target!=MODE_NSP && (available_modes&(1u<<target))){
@@ -839,11 +896,12 @@ static unsigned __stdcall worker(void *unused) {
                     if(FAILED(endpoint_read) || wcscmp(default_endpoint.endpoint,profiles[0].endpoint))read=E_FAIL;
                 }
                 if(nsp_verified(code,SUCCEEDED(read) && pipeline_selected(&selection),nsp_fault)){
-                    InterlockedExchange(&nsp_starting,0);nsp_fault_notified=0;publish(MODE_NSP,UI(TXT_NSP_FRONTEND_VERIFIED));
+                    InterlockedExchange(&nsp_starting,0);InterlockedExchange(&nsp_fault_state,0);nsp_fault_notified=0;publish(MODE_NSP,UI(TXT_NSP_FRONTEND_VERIFIED));
                     if(!nsp_announced){InterlockedExchange(&nsp_success_requested,1);nsp_announced=1;PostMessageW(window,WM_STATUS,0,0);}
                 }
                 else {
                     if(code!=NSP_BUSY || nsp_fault)InterlockedExchange(&nsp_starting,0);
+                    InterlockedExchange(&nsp_fault_state,(code!=NSP_BUSY || nsp_fault)?1:0);
                     if(code==11){
                         publish(-1,UI(TXT_NSP_STARTING_STOPPING));
                     } else {
@@ -856,7 +914,7 @@ static unsigned __stdcall worker(void *unused) {
                             PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)fault_txt,0);
                         }
                     }
-                    if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;nsp_control(L"emergency-stop");}
+                    if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;InterlockedExchange(&nsp_fault_state,1);nsp_control(L"emergency-stop");}
                 }
             }
         }
@@ -948,19 +1006,20 @@ static const wchar_t *mode_display_label(int mode) {
 static void update_tray(void) {
     AcquireSRWLockShared(&state_lock);
     int known=current>=0 && current<MODE_COUNT;
+    int fault=InterlockedCompareExchange(&nsp_fault_state,0,0)!=0;
     int cp_busy=InterlockedCompareExchange(&capture_profile_busy,0,0)!=0;
-    int starting=InterlockedCompareExchange(&nsp_starting,0,0)!=0 || cp_busy || !known;
+    int starting=!fault && (InterlockedCompareExchange(&nsp_starting,0,0)!=0 || cp_busy || !known);
     ULONGLONG now=GetTickCount64();int frontend=pipeline_index();
     int source=frontend>=0?pipeline_modes[frontend]:MODE_NSP;
-    if(starting || current!=MODE_NSP)success_spinning=0;
-    if(InterlockedExchange(&nsp_success_requested,0) && !starting && current==MODE_NSP){
+    if(fault || starting || current!=MODE_NSP)success_spinning=0;
+    if(InterlockedExchange(&nsp_success_requested,0) && !fault && !starting && current==MODE_NSP){
         BOOL animation=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animation,0);
         if(animation){success_started=now;success_spinning=1;}
     }
     if(success_spinning && now-success_started>=FSA_SPIN_FRAMES*FSA_SUCCESS_INTERVAL_MS)success_spinning=0;
     if(success_spinning && success_source!=source){
         free_spinner(success_icons);success_source=-1;
-        if(make_spinner(mode_icons[source],GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),success_icons))success_source=source;
+        if(make_spinner(tray_icon_running?tray_icon_running:mode_icons[source],GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),success_icons))success_source=source;
         else success_spinning=0;
     }
     int kind=starting?1:success_spinning?2:0;
@@ -971,8 +1030,10 @@ static void update_tray(void) {
     if(!kind && spin_timer){KillTimer(window,TIMER_NSP_SPIN);spin_timer=0;}
     spin_kind=kind;
     unsigned frame=(unsigned)((GetTickCount64()-spin_started)/FSA_SPIN_INTERVAL_MS%FSA_SPIN_FRAMES);
-    tray.hIcon=starting?(starting_icons[frame]?starting_icons[frame]:mode_icons[MODE_STEREO]):
-        success_spinning?success_icons[(now-success_started)/FSA_SUCCESS_INTERVAL_MS]:mode_icons[current==MODE_NSP?source:current];
+    HICON base_icon=current==MODE_NSP?(tray_icon_running?tray_icon_running:mode_icons[source]):(tray_icon_idle?tray_icon_idle:mode_icons[MODE_STEREO]);
+    tray.hIcon=fault?(tray_icon_fault?tray_icon_fault:base_icon):
+        starting?(starting_icons[frame]?starting_icons[frame]:base_icon):
+        success_spinning?success_icons[(now-success_started)/FSA_SUCCESS_INTERVAL_MS]:base_icon;
     const wchar_t *label=current==MODE_NSP?fsa_locked_nsp_label(language,frontend):known?mode_display_label(current):UI(TXT_UNKNOWN);
     const wchar_t *tip_status=cp_busy?UI(TXT_CAPTURE_LAYOUT_BUSY):status;
     fsa_format_tray_tooltip(tray.szTip,sizeof(tray.szTip)/sizeof(*tray.szTip),label,automatic?UI(TXT_AUTO):UI(TXT_MANUAL),tip_status,UI(TXT_TRAY_WEB_HINT));
@@ -1147,6 +1208,11 @@ static void request_manual_mode(int target) {
     if(target<MODE_STEREO || target>=MODE_COUNT || target==MODE_NSP)return;
     if(route_lock_target(InterlockedCompareExchange(&route_lock_index,0,0),target)==MODE_NSP){
         if(!(available_modes&(1u<<MODE_NSP)))return;
+        if(!nsp_playback_output_ready(ini)){
+            log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
+            if(!quiet_start)web_open(FSA_WEB_ROUTE_CONFIG_SETUP);
+            return;
+        }
         AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;int running=current==MODE_NSP;ReleaseSRWLockExclusive(&state_lock);
         if(!running){InterlockedExchange(&nsp_starting,1);InterlockedExchange(&nsp_next_mode,-1);nsp_queue_request(1);SetEvent(wake);}
         return;
@@ -1209,6 +1275,11 @@ static void request_nsp_toggle(void){
     state.nsp_locked=InterlockedCompareExchange(&nsp_ui_locked,0,0);
     LONG request=fsa_nsp_toggle_request(&state);
     if(request==1 && !(InterlockedCompareExchange(&available_modes,0,0)&(1u<<MODE_NSP)))return;
+    if(request==1 && !nsp_playback_output_ready(ini)){
+        log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
+        if(!quiet_start)web_open(FSA_WEB_ROUTE_CONFIG_SETUP);
+        return;
+    }
     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
     InterlockedExchange(&nsp_starting,request==1);update_tray();
     InterlockedExchange(&nsp_next_mode,-1);InterlockedExchange(&nsp_ui_locked,1);
@@ -1309,8 +1380,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         }
         if(w==11){MessageBoxW(hwnd,UI(TXT_PROFILE_RESET_FAILED),L"Merula",MB_OK|MB_ICONWARNING);return 0;}
         if(w==4 || w==5){MessageBoxW(hwnd,UI(w==4?TXT_EDID_VERIFIED_NOTICE:TXT_EDID_FAILED_NOTICE),L"Merula",MB_OK|(w==4?MB_ICONINFORMATION:MB_ICONWARNING));return 0;}
-        const wchar_t *message=w==1?UI(TXT_NO_SPATIAL):
-            w==2?UI(TXT_CAPTURE_OK):UI(TXT_CAPTURE_FAILED);
+        if(w==1){if(!quiet_start)web_open(FSA_WEB_ROUTE_CONFIG);return 0;}
+        const wchar_t *message=w==2?UI(TXT_CAPTURE_OK):UI(TXT_CAPTURE_FAILED);
         MessageBoxW(hwnd,message,L"Merula",MB_OK|(w==2?MB_ICONINFORMATION:MB_ICONWARNING));return 0;
     }
     if(msg==WM_FAULT_NOTICE) {
@@ -1328,6 +1399,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_NSP_COMMAND && w>=1 && w<=3) {
         if(w==1 && InterlockedCompareExchange(&edid_busy,0,0))return 0;
         if(InterlockedCompareExchange(&exit_requested,0,0) && w!=3)return 0;
+        if(w==1 && !nsp_playback_output_ready(ini)){
+            log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
+            if(!quiet_start)web_open(FSA_WEB_ROUTE_CONFIG_SETUP);
+            return 0;
+        }
         AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
         InterlockedExchange(&nsp_starting,w==1);update_tray();
         InterlockedExchange(&nsp_next_mode,-1);
@@ -1337,7 +1413,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     }
     if(msg==WM_MODE_COMMAND && w<MODE_COUNT && w!=MODE_NSP){request_manual_mode((int)w);return 0;}
     if(msg==WM_MENU_COMMAND){menu();return 0;}
-    if(msg==WM_WEB_COMMAND && (w==FSA_WEB_ROUTE_HOME || w==FSA_WEB_ROUTE_CONFIG)){web_open((FSA_WebRoute)w);return 0;}
+    if(msg==WM_WEB_COMMAND && (w==FSA_WEB_ROUTE_HOME || w==FSA_WEB_ROUTE_CONFIG || w==FSA_WEB_ROUTE_CONFIG_SETUP)){web_open((FSA_WebRoute)w);return 0;}
     if(msg==WM_WEB_READY){
         if(!InterlockedCompareExchange(&exit_requested,0,0))
             ShellExecuteW(hwnd,L"open",fsa_web_route_url((FSA_WebRoute)w),NULL,NULL,SW_SHOWNORMAL);
@@ -1419,8 +1495,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     if(!mutex || GetLastError()==ERROR_ALREADY_EXISTS) { if(mutex) CloseHandle(mutex); return 0; }
     wake=CreateEventW(NULL,FALSE,FALSE,NULL); stop=CreateEventW(NULL,TRUE,FALSE,NULL);
     if(!load_mode_icons(instance)) { log_line(L"Mode icon resources unavailable",E_FAIL); return 1; }
-    app_icon=merula_stock_icon(GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON));
-    app_icon_small=merula_stock_icon(GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON));
+    app_icon=merula_load_icon(instance,IDI_MERULA_APP,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON));
+    app_icon_small=merula_load_icon(instance,IDI_MERULA_APP,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON));
     if(!app_icon || !app_icon_small) { release_icons(); return 1; }
     WNDCLASSW wc={0}; wc.lpfnWndProc=wndproc; wc.hInstance=instance; wc.lpszClassName=L"MerulaWindow";
     wc.hIcon=app_icon;
@@ -1436,6 +1512,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     if(web_mapping)web_snapshot=MapViewOfFile(web_mapping,FILE_MAP_WRITE,0,0,sizeof(FSA_WebSnapshot));
     if(web_snapshot){ZeroMemory(web_snapshot,sizeof(*web_snapshot));web_snapshot->magic=FSA_WEB_MAGIC;web_snapshot->version=1;web_snapshot->size=sizeof(*web_snapshot);web_snapshot->pid=GetCurrentProcessId();}
     web_start();
+    web_command_requested=web_command!=0;
     if(web_command) web_open(web_command==2?FSA_WEB_ROUTE_CONFIG:FSA_WEB_ROUTE_HOME);
     thread=(HANDLE)_beginthreadex(NULL,0,worker,NULL,0,NULL);
     nsp_standby_dispatch();
