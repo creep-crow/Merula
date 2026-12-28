@@ -425,8 +425,8 @@
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "86b180439acca0ef67fd612c31f02fec610ea530cfa46debe7f2b56d819dad35",
-      "bytes": 45090
+      "sha256": "87a743494de187873c924f3047382dcc38f6e81786b2bb7633af7fe847f947f1",
+      "bytes": 45783
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -446,8 +446,8 @@
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "4e68b749b04b8c5849b2ceb1a5da9648c616f9e558d92635ca70c4fa5f1aa1a4",
-      "bytes": 56665
+      "sha256": "f0bf76b12e5bfea302f584f25b838b1bb72e0fe23f2bafb238165861b8089de7",
+      "bytes": 56957
     },
     {
       "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 19879,
-      "sha256": "3cfedbb50d7c3a24bf40cbcc014564ec841604b1c03266736030e80f22ab317b"
+      "bytes": 20145,
+      "sha256": "e12597b0f07981d36c747579d0f67ddf99170df7b6034e534b92ef8074a6970d"
     },
     {
       "path": "docs/development.md",
@@ -7637,7 +7637,7 @@
     },
     {
       "path": "tools/ci/Measure-BinauralAcoustics.py",
-      "sha256": "4885e6b2a3e34431de2683db5fe0f6d48cb29d97d69b006aa468c45925684166",
+      "sha256": "a61212a0baeab070685aab1fe6f0d620bed828a9b38d721077b81cfec7cf3e80",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -7731,7 +7731,7 @@
     },
     {
       "path": "tools/ci/test_binaural_acoustics.py",
-      "sha256": "81ecd7f226ce434495a2989abcfbc2037bee85dfd7c5570c1068a969cf285309",
+      "sha256": "9fc1b374937e235d237add77899f5bf5bb1a789acceb1c5ef22d38fadd899e03",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

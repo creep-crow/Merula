@@ -817,6 +817,44 @@ def run_case(item, out, identities):
     return record
 
 
+def verify_saved(out, tasks, identities):
+    """Recheck a completed run without executing commands or writing files."""
+    inputs = json.loads((out / "inputs.json").read_text(encoding="utf-8"))
+    report = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    expected = [name for name, _ in tasks]
+    hashes = {str(path): value for path, value in identities.items()}
+    for data in (inputs, report):
+        if (
+            not isinstance(data, dict)
+            or data.get("expected") != expected
+            or data.get("inputs") != hashes
+        ):
+            raise ValueError("measurement inputs or case list changed")
+    rows = report.get("results")
+    if (
+        report.get("failures") != []
+        or report.get("changed_inputs") != []
+        or not isinstance(rows, list)
+        or len(rows) != len(tasks)
+    ):
+        raise ValueError("incomplete or failed measurement run")
+    # Paths and commands come from the current case definitions, never the log.
+    for (name, cmd), row in zip(tasks, rows, strict=True):
+        log = out / (name + ".log")
+        if (
+            not isinstance(row, dict)
+            or row.get("case") != name
+            or row.get("argv") != list(map(str, cmd))
+            or row.get("exit_code") != 0
+            or "error" in row
+            or row.get("log_sha256") != digest(log)
+            or row.get("coverage") != inspect(name, log)
+        ):
+            raise ValueError(f"inconsistent measurement evidence for {name}")
+    if any(digest(path) != value for path, value in identities.items()):
+        raise ValueError("input changed during verification")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--examples", type=Path, required=True)
@@ -825,6 +863,11 @@ def main():
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="recheck an existing --output directory with the original inputs, without rendering",
+    )
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -837,6 +880,14 @@ def main():
     inputs = {h7, hutubs, *(cmd[0] for _, cmd in tasks)}
     identities = {path: digest(path) for path in sorted(inputs)}
     out = args.output.resolve()
+    if args.verify_only:
+        try:
+            verify_saved(out, tasks, identities)
+        except (OSError, ValueError) as exc:
+            print(f"Verification failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Verified {len(tasks)} saved acoustic cases. No new measurements.")
+        return 0
     out.mkdir(parents=True, exist_ok=False)
     report = {
         "inputs": {str(k): v for k, v in identities.items()},

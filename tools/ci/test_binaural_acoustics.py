@@ -3,6 +3,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from itertools import product
+import json
 import tempfile
 import unittest
 
@@ -253,16 +254,22 @@ class AcousticCoverage(unittest.TestCase):
             log.write_text(data, encoding="utf-8")
             return acoustics.inspect(name, log)
 
-    def test_partial_or_failed_data_is_rejected(self):
+    @staticmethod
+    def g3_log():
         prefix = "P1 48000 Hz dry K=1/0 decoder=BiMagLs order=3 analytic=false dense=true suite="
-        for test, suite in acoustics.SUITES.items():
-            with self.subTest(test=test), self.assertRaises(ValueError):
-                self.inspect("BiMagLs-3-" + test, prefix + suite + "\n")
         text = prefix + "g3-all\nG3 analytic=false order=3 angular_positions=2818\n"
         for path in ("A", "B", "A->B", "B->A"):
             count = 64926720 if path == "A" else 129853440
             text += f"PASS G3 {path} tone_itd_error_us max=1 limit=20 n={count} sample=90 hz=500\n"
             text += f"PASS G3 {path} octave_pink_itd_error_us max=1 limit=20 n=33816 bins=4 centre_hz=31.5\n"
+        return text
+
+    def test_partial_or_failed_data_is_rejected(self):
+        prefix = "P1 48000 Hz dry K=1/0 decoder=BiMagLs order=3 analytic=false dense=true suite="
+        for test, suite in acoustics.SUITES.items():
+            with self.subTest(test=test), self.assertRaises(ValueError):
+                self.inspect("BiMagLs-3-" + test, prefix + suite + "\n")
+        text = self.g3_log()
         case = "BiMagLs-3-g3-all"
         self.assertEqual(self.inspect(case, text)["positions"], 2818)
         for value in ("NaN", "Inf", "1e9999", "20", "21"):
@@ -462,3 +469,56 @@ class AcousticCoverage(unittest.TestCase):
             result = acoustics.run_case(("test", [exe]), Path(root), {exe: "old"})
             self.assertIn("changed", result["error"])
             self.assertNotIn("coverage", result)
+
+    def test_saved_run_checks_identity_commands_and_raw_coverage_without_writes(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+            case = "BiMagLs-3-g3-all"
+            cmd = dict(acoustics.cases(out, out / "pp2.sofa"))[case]
+            cmd[0].write_bytes(b"fixture")
+            log = out / (case + ".log")
+            log.write_text(self.g3_log(), encoding="utf-8")
+            identities = {cmd[0]: acoustics.digest(cmd[0])}
+            header = {"inputs": {str(cmd[0]): identities[cmd[0]]}, "expected": [case]}
+            (out / "inputs.json").write_text(json.dumps(header), encoding="utf-8")
+            row = {
+                "case": case,
+                "argv": list(map(str, cmd)),
+                "exit_code": 0,
+                "log_sha256": acoustics.digest(log),
+                "coverage": {"positions": 2818},
+            }
+            report = dict(header, results=[row], failures=[], changed_inputs=[])
+
+            def check(**changes):
+                (out / "summary.json").write_text(
+                    json.dumps(report | changes), encoding="utf-8"
+                )
+                before = {p: p.read_bytes() for p in out.iterdir()}
+                acoustics.verify_saved(out, [(case, cmd)], identities)
+                self.assertEqual(before, {p: p.read_bytes() for p in out.iterdir()})
+
+            check()
+            for changes in (
+                {"results": []},
+                {"results": [row, row]},
+                {"results": [row | {"argv": row["argv"][:-1]}]},
+                {"results": [row | {"exit_code": 1}]},
+                {"results": [row | {"coverage": {}}]},
+                {"inputs": {}},
+                {"expected": []},
+                {"failures": [case]},
+                {"changed_inputs": [str(cmd[0])]},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    check(**changes)
+            log.write_text(self.g3_log().replace("n=33816", "n=0"), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                check()
+            # Re-hashing an incomplete log must not bypass the current parser.
+            with self.assertRaises(ValueError):
+                check(results=[row | {"log_sha256": acoustics.digest(log)}])
+            log.write_text(self.g3_log(), encoding="utf-8")
+            cmd[0].write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                check()

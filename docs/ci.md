@@ -103,7 +103,11 @@ from diffuse power. Tests needing additional local SOFA files and the dense meas
 from hosted CI. See the [phase evidence](binaural/VALIDATION.md) for their
 inputs and results. The [acoustic measurement runner](../tools/ci/Measure-BinauralAcoustics.py)
 retains all 33 logs and verifies the input hashes and coverage of the
-measured and interpolated grids. G4 tests integrated power in 38 overlapping
+measured and interpolated grids. For documentation reviews, pass
+`--verify-only` with the original input and output paths to recheck
+the saved run against the current case definitions and raw logs. This
+read-only check covers the original binaries. Rebuild and measure again
+after renderer changes. G4 tests integrated power in 38 overlapping
 one-ERB bands at every 48-frame window. The maximum excess loss in each ear
 and route must stay below 1.5 dB. G5 uses analytic integration over
 13 full ERB bands between 2 and 4 kHz with a 1.5 dB limit. The 5 Hz tone grid, narrow dips and gain

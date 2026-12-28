@@ -263,6 +263,13 @@ python tools/ci/Measure-BinauralAcoustics.py --examples $exe --hutubs $env:MERUL
 if ($LASTEXITCODE) { throw "Incomplete acoustic measurements" }
 ```
 
+**复核已有证据。** 仅修改报告或交接文字时，在同一工作树保留原始二进制、两份耳模和整轮输出。用以下命令按当前验收逻辑重读原始记录，检查输入摘要、用例列表、实参、返回码、日志摘要及每项覆盖数。它不写入文件，也不会重新渲染。缺失或失败的测量不能据此补成通过。复核只能证明原测量对应的二进制，无法判断新源码是否已重建。
+
+```powershell
+python tools/ci/Measure-BinauralAcoustics.py --examples $exe --hutubs $env:MERULA_TEST_HUTUBS_SOFA --output "$out/acoustics" --verify-only
+if ($LASTEXITCODE) { throw "Cannot verify saved acoustic evidence" }
+```
+
 每轮选新的 `--trace-csv` 路径。性能测量只给基准进程设置单核亲和性。分别追加 `--static --fixed-head`、`--static`、`--fixed-head` 或不追加参数，区分静态、仅转头、仅动源与同时运动。前 256 块预热，记录 2 ms 和 10 ms 超时次数及迁移数。CPU 周期、墙钟、硬件缓存计数和听感有不同的含义。
 
 在 Windows 上用[计时工具](../../tools/ci/Measure-BinauralTiming.py)一次运行 16 组。`--cpu` 由机器拓扑决定。以下示例固定逻辑处理器 2。工具为每次执行创建新目录，保留可执行文件摘要、全部原始样本、每组日志和 `summary.csv`。逐组校验时间列、时间表、摘要及实际读取的姿态时间戳。任何一块渲染耗时达到 2 ms，或节拍模式下迟到加渲染耗时达到 10 ms，工具在写完报告后返回非零结果。两者单独计数，不能相加当作掉块数。不要移除抢占期间的观测值。
