@@ -1022,8 +1022,8 @@
     },
     {
       "path": "modules/browser-identity/Build-Backend.ps1",
-      "bytes": 1620,
-      "sha256": "551fc789e8334e8a57108c031886ef7b579a7d9cf98d0da19e06b2a64e7ed314"
+      "bytes": 1612,
+      "sha256": "1f180e221c63c6672c5bff144e1b1561e81a153cef14a28bc6452e39049d2fe1"
     },
     {
       "path": "modules/browser-identity/Deploy.ps1",
@@ -1066,13 +1066,13 @@
     },
     {
       "path": "modules/browser-identity/backend.cpp",
-      "bytes": 6138,
-      "sha256": "9e51635abd1ad0f3fd8b79254d83f005c4f18b66423f1dd2b0e0693c7aeeead2"
+      "bytes": 6102,
+      "sha256": "344a7adfb7a0247fb7d4331de2aeb641e2538fd557bcc01c485b1051eab8b1f9"
     },
     {
       "path": "modules/browser-identity/binding_core.h",
-      "bytes": 10902,
-      "sha256": "3ef2e3bbdd7330fcb634283b91abd857877580a0f65ffce5a55f9d8f82e9821a"
+      "bytes": 10219,
+      "sha256": "d42b584484541c851d150e2eb1c274de7180c186e4d2b47bba2240facaa9ddd3"
     },
     {
       "path": "modules/browser-identity/extension-id.txt",

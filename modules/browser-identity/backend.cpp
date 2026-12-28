@@ -38,7 +38,7 @@ int wmain(int argc,wchar_t**argv){
    while((end=buffer.find('\n'))!=std::string::npos){auto line=buffer.substr(0,end);buffer.erase(0,end+1);std::istringstream in(line);std::string command;unsigned seq=0;in>>command>>seq;std::ostringstream out;out<<"{\"seq\":"<<seq;
     if(command=="bind"){size_t physical=0,logical=0;in>>physical>>logical;bool valid=physical>0&&physical<=128&&logical>0&&logical<=128;std::vector<Token>tokens(valid?physical+logical:0);
      for(auto&t:tokens){in>>t.text;if(t.text.size()!=32||!std::all_of(t.text.begin(),t.text.end(),[](unsigned char c){return !!isxdigit(c);}))valid=false;else{t.a=strtoull(t.text.substr(0,16).c_str(),nullptr,16);t.b=strtoull(t.text.substr(16).c_str(),nullptr,16);}}
-     double start=nowms(),structural=0,live=0;std::string reason;bool ok=valid&&b.bind(tokens,physical,reason,structural,live);if(!ok)b.clear();out<<",\"ok\":"<<(ok?"true":"false")<<",\"wallMs\":"<<nowms()-start<<",\"reason\":\""<<(valid?reason:"invalid request")<<"\",\"links\":"<<links(b);
+     double start=nowms();std::string reason;bool ok=valid&&b.bind(tokens,physical,reason);if(!ok)b.clear();out<<",\"ok\":"<<(ok?"true":"false")<<",\"wallMs\":"<<nowms()-start<<",\"reason\":\""<<(valid?reason:"invalid request")<<"\",\"links\":"<<links(b);
     }else if(command=="clear"){b.clear();out<<",\"ok\":true,\"links\":[]";}else if(command=="quit"){running=false;out<<",\"ok\":true";}else out<<",\"ok\":false";
     out<<",\"validatedQpcNs\":\""<<pcm_qpc_ns()<<"\"}\n";if(!send_line(peer,out.str()))running=false;
    }
