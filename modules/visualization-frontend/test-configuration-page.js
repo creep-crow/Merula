@@ -2930,6 +2930,136 @@ try{
    assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
    assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'var(--eq-node-rim)','Blurring non-gain handle restores theme-aware stroke in place');
    setLanguage('en');
+   scaleBtn('auto').listeners.click();
+
+   // 15. Persistent layered SVG & handle reuse: dragging without scale/geometry changes triggers
+   // zero svg.replaceChildren(), zero legendEl.replaceChildren(), and zero handle listener re-attachments.
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:920,height:240});
+   const legendNode=element('fields').querySelector('[data-eq-legend="true"]');
+   const origSvgReplace=lSvg.replaceChildren.bind(lSvg);
+   const origLegendReplace=legendNode.replaceChildren.bind(legendNode);
+   let svgReplaceCalls=0,legendReplaceCalls=0;
+   lSvg.replaceChildren=(...args)=>{svgReplaceCalls++;return origSvgReplace(...args);};
+   legendNode.replaceChildren=(...args)=>{legendReplaceCalls++;return origLegendReplace(...args);};
+   const persistHandlesBefore=lSvg.querySelectorAll('.eq-band-handle');
+   const persistEffCurveBefore=lSvg.querySelector('[data-eq-curve="effective"]');
+   const persistChCurveBefore=lSvg.querySelector('[data-eq-curve="channel"]');
+   const persistGridChildrenBefore=[...lSvg.querySelector('.eq-grid').children];
+   const persistAxesChildrenBefore=[...lSvg.querySelector('.eq-axes').children];
+   let handleListenerAdds=0;
+   const origHandleAddListeners=persistHandlesBefore.map(h=>{
+    const orig=h.addEventListener.bind(h);
+    h.addEventListener=(...args)=>{handleListenerAdds++;return orig(...args);};
+    return orig;
+   });
+   try{
+    const [pStartX,pStartY]=parseTransform(persistHandlesBefore[0]);
+    persistHandlesBefore[0].listeners.pointerdown({clientX:pStartX,clientY:pStartY,pointerId:80,preventDefault(){}});
+    dispatchWindow('pointermove',{clientX:pStartX+24,clientY:pStartY-12,pointerId:80});
+    dispatchWindow('pointermove',{clientX:pStartX+48,clientY:pStartY-20,pointerId:80});
+    assert.equal(svgReplaceCalls,0,'Pointer drag frames must not call svg.replaceChildren()');
+    assert.equal(legendReplaceCalls,0,'Pointer drag frames must not call legendEl.replaceChildren()');
+    assert.equal(handleListenerAdds,0,'Pointer drag frames must not re-attach handle event listeners');
+    const persistHandlesDuring=lSvg.querySelectorAll('.eq-band-handle');
+    assert.equal(persistHandlesDuring.length,persistHandlesBefore.length);
+    persistHandlesBefore.forEach((node,i)=>assert.equal(persistHandlesDuring[i],node,`Handle ${i} DOM node is reused during drag`));
+    assert.equal(lSvg.querySelector('[data-eq-curve="effective"]'),persistEffCurveBefore,'Effective curve path node is mutated in place');
+    assert.equal(lSvg.querySelector('[data-eq-curve="channel"]'),persistChCurveBefore,'Channel curve path node is mutated in place');
+    assert.deepEqual(lSvg.querySelector('.eq-grid').children,persistGridChildrenBefore,'Static grid layer is not rebuilt during drag');
+    assert.deepEqual(lSvg.querySelector('.eq-axes').children,persistAxesChildrenBefore,'Static axes layer is not rebuilt during drag');
+    dispatchWindow('pointerup',{pointerId:80});
+    assert.equal(svgReplaceCalls,0,'Finishing drag without scale/geometry change does not call svg.replaceChildren()');
+    assert.equal(legendReplaceCalls,0,'Finishing drag without legend key change does not call legendEl.replaceChildren()');
+   }finally{
+    lSvg.replaceChildren=origSvgReplace;
+    legendNode.replaceChildren=origLegendReplace;
+    persistHandlesBefore.forEach((h,i)=>{h.addEventListener=origHandleAddListeners[i];});
+   }
+
+   // 16. requestAnimationFrame coalescing: multiple pointermove events in one frame trigger at most one
+   // drawGraph execution, and finishDrag (pointerup, Escape, Ctrl+S, pointercancel) cancels pending frames
+   // and commits or reverts the exact final drag coordinates synchronously.
+   let rafSeq=0;
+   const rafQueue=new Map();
+   const cancelledFrames=[];
+   globalThis.window.requestAnimationFrame=cb=>{const id=++rafSeq;rafQueue.set(id,cb);return id;};
+   globalThis.window.cancelAnimationFrame=id=>{cancelledFrames.push(id);rafQueue.delete(id);};
+   const flushNextRaf=()=>{
+    const next=rafQueue.entries().next();
+    if(next.done)return false;
+    const [id,cb]=next.value;
+    rafQueue.delete(id);
+    cb(16);
+    return true;
+   };
+   try{
+    const rafHandle=lSvg.querySelectorAll('.eq-band-handle')[0];
+    const [rStartX,rStartY]=parseTransform(rafHandle);
+    const effPathEl=lSvg.querySelector('[data-eq-curve="effective"]');
+    const origSetAttr=effPathEl.setAttribute.bind(effPathEl);
+    let curveUpdates=0;
+    effPathEl.setAttribute=(k,v)=>{if(k==='d')curveUpdates++;return origSetAttr(k,v);};
+    try{
+     // 16a. 4 pointermoves within one frame coalesce into 1 rAF and 1 curve update.
+     rafHandle.listeners.pointerdown({clientX:rStartX,clientY:rStartY,pointerId:90,preventDefault(){}});
+     const gainBeforeRaf=gainInput0().value;
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-10,pointerId:90});
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-16,pointerId:90});
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-20,pointerId:90});
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-24.5,pointerId:90});
+     assert.equal(rafQueue.size,1,'Multiple pointermove events in one frame schedule only one rAF callback');
+     assert.equal(curveUpdates,0,'Curve does not redraw synchronously before rAF fires');
+     assert.equal(gainInput0().value,gainBeforeRaf,'Inputs wait for coalesced rAF callback');
+     assert.equal(flushNextRaf(),true);
+     assert.equal(curveUpdates,1,'Flushing the coalesced rAF executes drawGraph exactly once');
+     const expectedAfterFirstRaf=String(Math.round((Number(gainBeforeRaf.replace('−','-'))+3)*10)/10);
+     assert.equal(gainInput0().value,expectedAfterFirstRaf,'Coalesced rAF applies the final pointermove position');
+
+     // 16b. pointerup while a rAF is pending cancels the queued frame and commits exact final coordinates synchronously.
+     assert.equal(rafQueue.size,0);
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-24.5-8.1667,pointerId:90});
+     assert.equal(rafQueue.size,1,'Subsequent move queues a new rAF');
+     const queuedUpId=[...rafQueue.keys()][0];
+     dispatchWindow('pointerup',{pointerId:90});
+     assert.equal(rafQueue.size,0,'pointerup clears pending rAF queue');
+     assert.ok(cancelledFrames.includes(queuedUpId),'pointerup cancels the pending animation frame');
+     const expectedCommitted=String(Math.round((Number(expectedAfterFirstRaf.replace('−','-'))+1)*10)/10);
+     assert.equal(gainInput0().value,expectedCommitted,'pointerup commits the exact final un-flushed drag coordinate');
+
+     // 16c. Escape while a rAF is pending cancels the queued frame and reverts cleanly.
+     const [escX,escY]=parseTransform(rafHandle);
+     rafHandle.listeners.pointerdown({clientX:escX,clientY:escY,pointerId:91,preventDefault(){}});
+     dispatchWindow('pointermove',{clientX:escX,clientY:escY-24.5,pointerId:91});
+     const queuedEscId=[...rafQueue.keys()][0];
+     dispatchWindow('keydown',{key:'Escape'});
+     assert.ok(cancelledFrames.includes(queuedEscId),'Escape cancels pending animation frame');
+     assert.equal(gainInput0().value,expectedCommitted,'Escape discards un-flushed drag preview');
+
+     // 16d. Ctrl+S while a rAF is pending cancels the queued frame and commits exact final coordinates synchronously.
+     const [saveX,saveY]=parseTransform(rafHandle);
+     rafHandle.listeners.pointerdown({clientX:saveX,clientY:saveY,pointerId:92,preventDefault(){}});
+     dispatchWindow('pointermove',{clientX:saveX,clientY:saveY+24.5,pointerId:92});
+     const queuedSaveId=[...rafQueue.keys()][0];
+     dispatchWindow('keydown',{key:'s',ctrlKey:true});
+     assert.ok(cancelledFrames.includes(queuedSaveId),'Ctrl+S cancels pending animation frame');
+     const expectedAfterCtrlS=String(Math.round((Number(expectedCommitted.replace('−','-'))-3)*10)/10);
+     assert.equal(gainInput0().value,expectedAfterCtrlS,'Ctrl+S commits exact final un-flushed drag coordinate');
+
+     // 16e. pointercancel while a rAF is pending cancels the queued frame and reverts cleanly.
+     const [canX,canY]=parseTransform(rafHandle);
+     rafHandle.listeners.pointerdown({clientX:canX,clientY:canY,pointerId:93,preventDefault(){}});
+     dispatchWindow('pointermove',{clientX:canX,clientY:canY-24.5,pointerId:93});
+     const queuedCancelId=[...rafQueue.keys()][0];
+     dispatchWindow('pointercancel',{pointerId:93});
+     assert.ok(cancelledFrames.includes(queuedCancelId),'pointercancel cancels pending animation frame');
+     assert.equal(gainInput0().value,expectedAfterCtrlS,'pointercancel reverts un-flushed drag preview');
+    }finally{
+     effPathEl.setAttribute=origSetAttr;
+    }
+   }finally{
+    delete globalThis.window.requestAnimationFrame;
+    delete globalThis.window.cancelAnimationFrame;
+   }
   }finally{
    globalThis.window=prevWin;
   }

@@ -637,6 +637,20 @@ pub fn load_wav_file(path: &Path) -> Result<WavImpulse, ConvolutionError> {
     parse_wav_bytes(&bytes)
 }
 
+fn validate_gain_db(gain_db: f64) -> Result<f64, ConvolutionError> {
+    if !gain_db.is_finite()
+        || !(MIN_CONVOLUTION_GAIN_DB..=MAX_CONVOLUTION_GAIN_DB).contains(&gain_db)
+    {
+        return Err(ConvolutionError::new(
+            ERR_INVALID_ARG,
+            format!(
+                "Convolution gain {gain_db} dB out of range ({MIN_CONVOLUTION_GAIN_DB}..={MAX_CONVOLUTION_GAIN_DB})"
+            ),
+        ));
+    }
+    Ok(10.0_f64.powf(gain_db / 20.0))
+}
+
 fn validate_impulse(ir: &[f32], gain_linear: f64) -> Result<(), ConvolutionError> {
     if ir.is_empty() || ir.len() > MAX_CONVOLUTION_TAPS {
         return Err(ConvolutionError::new(
@@ -666,6 +680,54 @@ fn validate_impulse(ir: &[f32], gain_linear: f64) -> Result<(), ConvolutionError
         ));
     }
     Ok(())
+}
+
+struct PartitionedImpulse {
+    taps: usize,
+    head_taps_rev: [f32; PART_SIZE],
+    head_len: usize,
+    part_spectra: Vec<SplitSpectrum>,
+    part_nyq: Vec<f32>,
+}
+
+fn build_partitioned_impulse(
+    ir: &[f32],
+    gain_linear: f64,
+    real_fft: &RealFft512,
+    fft_buf: &mut [Complex32; PART_SIZE],
+    scratch: &mut [Complex32],
+) -> PartitionedImpulse {
+    let taps = ir.len();
+    let head_len = taps.min(PART_SIZE);
+    let mut head_taps_rev = [0.0_f32; PART_SIZE];
+    for (k, &src) in ir[..head_len].iter().enumerate() {
+        head_taps_rev[head_len - 1 - k] = (src as f64 * gain_linear) as f32;
+    }
+
+    let tail_taps = taps.saturating_sub(PART_SIZE);
+    let num_fft_parts = tail_taps.div_ceil(PART_SIZE);
+    let mut part_spectra = vec![SplitSpectrum::default(); num_fft_parts];
+    let mut part_nyq = vec![0.0_f32; num_fft_parts];
+    let zeros = [0.0_f32; PART_SIZE];
+    let mut part_time = [0.0_f32; PART_SIZE];
+
+    for p in 0..num_fft_parts {
+        part_time.fill(0.0);
+        let start = (p + 1) * PART_SIZE;
+        let end = (start + PART_SIZE).min(taps);
+        for (i, &src) in ir[start..end].iter().enumerate() {
+            part_time[i] = (src as f64 * gain_linear) as f32;
+        }
+        part_nyq[p] = real_fft.forward(&part_time, &zeros, fft_buf, scratch, &mut part_spectra[p]);
+    }
+
+    PartitionedImpulse {
+        taps,
+        head_taps_rev,
+        head_len,
+        part_spectra,
+        part_nyq,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -804,33 +866,22 @@ fn accumulate_input_to_stereo_outputs(
                 fdl_mac_one_avx2_fma(accum_r.spec, f0, &part_r.spectra[p]);
             }
             slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
-        }
-    } else {
-        while p < shared_parts {
-            let f0 = &fdl.spectra[slot];
-            let nyq0 = fdl.nyq[slot];
-            *accum_l.nyq += nyq0 * part_l.nyq[p];
-            *accum_r.nyq += nyq0 * part_r.nyq[p];
-            fdl_mac_one_scalar(accum_l.spec, f0, &part_l.spectra[p]);
-            fdl_mac_one_scalar(accum_r.spec, f0, &part_r.spectra[p]);
-            slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
             p += 1;
         }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = use_avx2;
-        while p < shared_parts {
-            let f0 = &fdl.spectra[slot];
-            let nyq0 = fdl.nyq[slot];
-            *accum_l.nyq += nyq0 * part_l.nyq[p];
-            *accum_r.nyq += nyq0 * part_r.nyq[p];
-            fdl_mac_one_scalar(accum_l.spec, f0, &part_l.spectra[p]);
-            fdl_mac_one_scalar(accum_r.spec, f0, &part_r.spectra[p]);
-            slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
-            p += 1;
-        }
+    let _ = use_avx2;
+
+    while p < shared_parts {
+        let f0 = &fdl.spectra[slot];
+        let nyq0 = fdl.nyq[slot];
+        *accum_l.nyq += nyq0 * part_l.nyq[p];
+        *accum_r.nyq += nyq0 * part_r.nyq[p];
+        fdl_mac_one_scalar(accum_l.spec, f0, &part_l.spectra[p]);
+        fdl_mac_one_scalar(accum_r.spec, f0, &part_r.spectra[p]);
+        slot = if slot == 0 { fdl_len - 1 } else { slot - 1 };
+        p += 1;
     }
 
     if part_l.len() > shared_parts {
@@ -903,42 +954,19 @@ impl ChannelConvolver {
     ) -> Result<Self, ConvolutionError> {
         validate_impulse(ir, gain_linear)?;
 
-        let taps = ir.len();
-        let head_len = taps.min(PART_SIZE);
-        let mut head_taps_rev = [0.0_f32; PART_SIZE];
-        for (k, &src) in ir[..head_len].iter().enumerate() {
-            head_taps_rev[head_len - 1 - k] = (src as f64 * gain_linear) as f32;
-        }
-
-        let tail_taps = taps.saturating_sub(PART_SIZE);
-        let num_fft_parts = tail_taps.div_ceil(PART_SIZE);
-        let mut part_spectra = vec![SplitSpectrum::default(); num_fft_parts];
-        let mut part_nyq = vec![0.0_f32; num_fft_parts];
-        let zeros = [0.0_f32; PART_SIZE];
-        let mut part_time = [0.0_f32; PART_SIZE];
-
-        for p in 0..num_fft_parts {
-            part_time.fill(0.0);
-            let start = (p + 1) * PART_SIZE;
-            let end = (start + PART_SIZE).min(taps);
-            for (i, &src) in ir[start..end].iter().enumerate() {
-                part_time[i] = (src as f64 * gain_linear) as f32;
-            }
-            part_nyq[p] =
-                real_fft.forward(&part_time, &zeros, fft_buf, scratch, &mut part_spectra[p]);
-        }
-
+        let partitioned = build_partitioned_impulse(ir, gain_linear, real_fft, fft_buf, scratch);
+        let num_fft_parts = partitioned.part_spectra.len();
         let staggered_pos = initial_block_pos % PART_SIZE;
         Ok(Self {
             active: true,
-            taps,
-            head_taps_rev,
-            head_len,
+            taps: partitioned.taps,
+            head_taps_rev: partitioned.head_taps_rev,
+            head_len: partitioned.head_len,
             head_ring: [0.0; PART_SIZE * 2],
             head_pos: 0,
             num_fft_parts,
-            part_spectra,
-            part_nyq,
+            part_spectra: partitioned.part_spectra,
+            part_nyq: partitioned.part_nyq,
             fdl: vec![SplitSpectrum::default(); num_fft_parts],
             fdl_nyq: vec![0.0; num_fft_parts],
             fdl_pos: 0,
@@ -1114,59 +1142,21 @@ impl ChannelConvolver {
         accum.re.fill(0.0);
         accum.im.fill(0.0);
         let mut accum_nyq = 0.0_f32;
-        let num_parts = self.num_fft_parts;
-        let mut slot = cur_slot;
-        let mut p = 0usize;
-
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            while p + 1 < num_parts {
-                let slot0 = slot;
-                let slot1 = if slot0 == 0 { num_parts - 1 } else { slot0 - 1 };
-                accum_nyq += self.fdl_nyq[slot0] * self.part_nyq[p]
-                    + self.fdl_nyq[slot1] * self.part_nyq[p + 1];
-                // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
-                unsafe {
-                    fdl_mac_two_avx2_fma(
-                        accum,
-                        &self.fdl[slot0],
-                        &self.part_spectra[p],
-                        &self.fdl[slot1],
-                        &self.part_spectra[p + 1],
-                    );
-                }
-                slot = if slot1 == 0 { num_parts - 1 } else { slot1 - 1 };
-                p += 2;
-            }
-            if p < num_parts {
-                accum_nyq += self.fdl_nyq[slot] * self.part_nyq[p];
-                // SAFETY: `use_avx2` is only true when AVX2 and FMA were detected at runtime.
-                unsafe {
-                    fdl_mac_one_avx2_fma(accum, &self.fdl[slot], &self.part_spectra[p]);
-                }
-            }
-        } else {
-            while p < num_parts {
-                accum_nyq += self.fdl_nyq[slot] * self.part_nyq[p];
-                fdl_mac_one_scalar(accum, &self.fdl[slot], &self.part_spectra[p]);
-                slot = if slot == 0 { num_parts - 1 } else { slot - 1 };
-                p += 1;
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = use_avx2;
-            while p < num_parts {
-                accum_nyq += self.fdl_nyq[slot] * self.part_nyq[p];
-                fdl_mac_one_scalar(accum, &self.fdl[slot], &self.part_spectra[p]);
-                slot = if slot == 0 { num_parts - 1 } else { slot - 1 };
-                p += 1;
-            }
-        }
+        let mut target = AccumTarget {
+            spec: accum,
+            nyq: &mut accum_nyq,
+        };
+        accumulate_single_path(
+            &mut target,
+            SpectrumSet::new(&self.fdl, &self.fdl_nyq),
+            SpectrumSet::new(&self.part_spectra, &self.part_nyq),
+            cur_slot,
+            0,
+            use_avx2,
+        );
 
         self.fdl_pos += 1;
-        if self.fdl_pos == num_parts {
+        if self.fdl_pos == self.num_fft_parts {
             self.fdl_pos = 0;
         }
 
@@ -1241,17 +1231,7 @@ impl ConvolverBank {
                 format!("Invalid convolution channel count: {}", impulses.len()),
             ));
         }
-        if !gain_db.is_finite()
-            || !(MIN_CONVOLUTION_GAIN_DB..=MAX_CONVOLUTION_GAIN_DB).contains(&gain_db)
-        {
-            return Err(ConvolutionError::new(
-                ERR_INVALID_ARG,
-                format!(
-                    "Convolution gain {gain_db} dB out of range ({MIN_CONVOLUTION_GAIN_DB}..={MAX_CONVOLUTION_GAIN_DB})"
-                ),
-            ));
-        }
-        let gain_linear = 10.0_f64.powf(gain_db / 20.0);
+        let gain_linear = validate_gain_db(gain_db)?;
         let (real_fft, scratch_len) = RealFft512::new();
         let mut fft_buf = Box::new([Complex32::default(); PART_SIZE]);
         let mut scratch = vec![Complex32::default(); scratch_len];
@@ -1335,16 +1315,7 @@ impl ConvolverBank {
                 ),
             ));
         }
-        if !gain_db.is_finite()
-            || !(MIN_CONVOLUTION_GAIN_DB..=MAX_CONVOLUTION_GAIN_DB).contains(&gain_db)
-        {
-            return Err(ConvolutionError::new(
-                ERR_INVALID_ARG,
-                format!(
-                    "Convolution gain {gain_db} dB out of range ({MIN_CONVOLUTION_GAIN_DB}..={MAX_CONVOLUTION_GAIN_DB})"
-                ),
-            ));
-        }
+        validate_gain_db(gain_db)?;
 
         let global_wav = match global_file {
             Some(path) => {
@@ -1555,17 +1526,7 @@ impl StereoMatrixConvolver {
     /// Builds a 2x2 MIMO zero-latency UPOLS convolver from four impulse slices
     /// ordered `[LL, LR, RL, RR]` on the control thread.
     pub fn from_impulses(impulses: [&[f32]; 4], gain_db: f64) -> Result<Self, ConvolutionError> {
-        if !gain_db.is_finite()
-            || !(MIN_CONVOLUTION_GAIN_DB..=MAX_CONVOLUTION_GAIN_DB).contains(&gain_db)
-        {
-            return Err(ConvolutionError::new(
-                ERR_INVALID_ARG,
-                format!(
-                    "Convolution gain {gain_db} dB out of range ({MIN_CONVOLUTION_GAIN_DB}..={MAX_CONVOLUTION_GAIN_DB})"
-                ),
-            ));
-        }
-        let gain_linear = 10.0_f64.powf(gain_db / 20.0);
+        let gain_linear = validate_gain_db(gain_db)?;
         for ir in impulses {
             validate_impulse(ir, gain_linear)?;
         }
@@ -1579,40 +1540,15 @@ impl StereoMatrixConvolver {
         let mut head_len = [0usize; 4];
         let mut part_spectra: [Vec<SplitSpectrum>; 4] = std::array::from_fn(|_| Vec::new());
         let mut part_nyq: [Vec<f32>; 4] = std::array::from_fn(|_| Vec::new());
-        let zeros = [0.0_f32; PART_SIZE];
-        let mut part_time = [0.0_f32; PART_SIZE];
 
         for (idx, ir) in impulses.into_iter().enumerate() {
-            let taps = ir.len();
-            max_taps = max_taps.max(taps);
-
-            let hlen = taps.min(PART_SIZE);
-            head_len[idx] = hlen;
-            for (k, &src) in ir[..hlen].iter().enumerate() {
-                head_taps_rev[idx][hlen - 1 - k] = (src as f64 * gain_linear) as f32;
-            }
-
-            let tail_taps = taps.saturating_sub(PART_SIZE);
-            let path_parts = tail_taps.div_ceil(PART_SIZE);
-            let mut spectra = vec![SplitSpectrum::default(); path_parts];
-            let mut nyq = vec![0.0_f32; path_parts];
-            for p in 0..path_parts {
-                part_time.fill(0.0);
-                let start = (p + 1) * PART_SIZE;
-                let end = (start + PART_SIZE).min(taps);
-                for (i, &src) in ir[start..end].iter().enumerate() {
-                    part_time[i] = (src as f64 * gain_linear) as f32;
-                }
-                nyq[p] = real_fft.forward(
-                    &part_time,
-                    &zeros,
-                    &mut fft_buf,
-                    &mut scratch,
-                    &mut spectra[p],
-                );
-            }
-            part_spectra[idx] = spectra;
-            part_nyq[idx] = nyq;
+            let partitioned =
+                build_partitioned_impulse(ir, gain_linear, &real_fft, &mut fft_buf, &mut scratch);
+            max_taps = max_taps.max(partitioned.taps);
+            head_taps_rev[idx] = partitioned.head_taps_rev;
+            head_len[idx] = partitioned.head_len;
+            part_spectra[idx] = partitioned.part_spectra;
+            part_nyq[idx] = partitioned.part_nyq;
         }
 
         let num_fft_parts = max_taps.saturating_sub(PART_SIZE).div_ceil(PART_SIZE);
