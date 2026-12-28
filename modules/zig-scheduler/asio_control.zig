@@ -8,6 +8,12 @@ const c = @cImport({
     @cInclude("asio_output_c.h");
 });
 pub const Backend = struct {
+    // InterleavedPcmQueue holds 192000 source frames. DiscardBefore erases
+    // in 4096-frame batches and retains the sinc history (at most 862 frames
+    // even at 8 kHz). Leave space for all submissions in one owner pass.
+    const submit_budget = 4;
+    const source_high_water = 192_000 - 4096 - 1024 - submit_budget * Stream.frames;
+
     pub const Config = struct {
         dll_path: [1024:0]u8 = std.mem.zeroes([1024:0]u8),
         driver_id: [4095:0]u8 = std.mem.zeroes([4095:0]u8),
@@ -17,6 +23,7 @@ pub const Backend = struct {
         physical: [32]i32 = [_]i32{0} ** 32,
         buffer_frames: i32 = 0,
         sample_rate: f64 = 48000,
+        binaural: bool = false,
         clock_sync: bool = true,
         reopen_on_reset: bool = true,
         stream: ?*Stream = null,
@@ -55,8 +62,10 @@ pub const Backend = struct {
     submit_fn: *const @TypeOf(c.nsp_asio_submit) = undefined,
     prime_fn: *const @TypeOf(c.nsp_asio_prime) = undefined,
     service_fn: *const @TypeOf(c.nsp_asio_service) = undefined,
+    service_wait_fn: ?*const @TypeOf(c.nsp_asio_service_wait) = null,
     finish_fn: *const @TypeOf(c.nsp_asio_finish_input) = undefined,
     stats_fn: *const @TypeOf(c.nsp_asio_get_stats) = undefined,
+    device_frames_fn: ?*const @TypeOf(c.nsp_asio_get_device_frames) = null,
     hold_fn: *const @TypeOf(c.nsp_asio_hold) = undefined,
     stream: ?*Stream = null,
     limits: Config = .{},
@@ -78,14 +87,30 @@ pub const Backend = struct {
             c.NSP_ASIO_INVALID => error.InvalidAsioInput,
             c.NSP_ASIO_STATE => error.AsioState,
             c.NSP_ASIO_NO_MEMORY => error.OutOfMemory,
+            c.NSP_ASIO_RATE_UNSUPPORTED => error.AsioSampleRateUnsupported,
             else => error.AsioDeviceFailure,
         };
     }
     pub fn errorDetail(self: *Backend, failure: anyerror) []const u8 {
         return switch (failure) {
-            error.InvalidAsioInput, error.AsioState, error.OutOfMemory, error.AsioDeviceFailure => std.mem.sliceTo(&self.message, 0),
+            error.InvalidAsioInput, error.AsioState, error.OutOfMemory, error.AsioDeviceFailure, error.AsioSampleRateUnsupported => std.mem.sliceTo(&self.message, 0),
             else => @errorName(failure),
         };
+    }
+    fn nativeFlags(config: *const Config, supports_binaural: bool) !u32 {
+        var flags: u32 = 0;
+        if (config.clock_sync) flags |= c.NSP_ASIO_CLOCK_SYNC;
+        if (config.reopen_on_reset) flags |= c.NSP_ASIO_REOPEN_ON_RESET;
+        if (config.binaural) {
+            if (config.source_channels != 2 or config.output_channels != 2) return error.BinauralRequiresStereo;
+            if (config.sample_rate != 44100 and config.sample_rate != 48000 and config.sample_rate != 96000)
+                return error.InvalidBinauralSampleRate;
+            // ABI v1 DLLs without the additive counter export cannot enforce
+            // the binaural clock policy across a driver reset.
+            if (!supports_binaural) return error.AsioBinauralAbiRequired;
+            flags |= c.NSP_ASIO_BINAURAL_RATE;
+        }
+        return flags;
     }
     pub fn open(self: *Backend, config: Config) !void {
         if (self.dll != null) return error.AsioAlreadyOpen;
@@ -99,6 +124,7 @@ pub const Backend = struct {
             @field(self, name ++ "_fn") = dll.lookup(*const @TypeOf(@field(c, "nsp_asio_" ++ name)), "nsp_asio_" ++ name) orelse return error.MissingAsioExport;
         }
         self.error_fn = dll.lookup(*const @TypeOf(c.nsp_asio_last_error), "nsp_asio_last_error") orelse return error.MissingAsioExport;
+        self.service_wait_fn = dll.lookup(*const @TypeOf(c.nsp_asio_service_wait), "nsp_asio_service_wait");
         if (config.stream != null) {
             inline for (.{ .{ "submit_fn", "submit" }, .{ "prime_fn", "prime" }, .{ "service_fn", "service" }, .{ "finish_fn", "finish_input" }, .{ "stats_fn", "get_stats" }, .{ "hold_fn", "hold" } }) |names| {
                 @field(self, names[0]) = dll.lookup(*const @TypeOf(@field(c, "nsp_asio_" ++ names[1])), "nsp_asio_" ++ names[1]) orelse return error.MissingAsioExport;
@@ -114,10 +140,8 @@ pub const Backend = struct {
         input.physical_channels = &config.physical;
         input.device_buffer_frames = config.buffer_frames;
         input.device_sample_rate = config.sample_rate;
-        var flags: u32 = 0;
-        if (config.clock_sync) flags |= c.NSP_ASIO_CLOCK_SYNC;
-        if (config.reopen_on_reset) flags |= c.NSP_ASIO_REOPEN_ON_RESET;
-        input.flags = flags;
+        self.device_frames_fn = dll.lookup(*const @TypeOf(c.nsp_asio_get_device_frames), "nsp_asio_get_device_frames");
+        input.flags = try nativeFlags(&config, self.device_frames_fn != null);
         try self.check(self.open_fn(&input, &self.handle));
         self.dll = dll;
         self.stream = config.stream;
@@ -142,7 +166,13 @@ pub const Backend = struct {
         if (self.handle != null) try self.check(self.close_fn(&self.handle));
         if (self.dll) |*dll| dll.close();
         self.dll = null;
+        self.service_wait_fn = null;
         self.stream = null;
+    }
+    pub fn usesCallbackWait(self: *const Backend) bool {
+        // Configuration-only and drained workers have no callbacks to wait
+        // for. Their pump returns immediately, so retain the worker sleep.
+        return self.service_wait_fn != null and self.handle != null and self.stream != null and self.state != .done;
     }
     pub fn pump(self: *Backend) !void {
         const stream = self.stream orelse return;
@@ -153,9 +183,16 @@ pub const Backend = struct {
     }
     fn pumpInner(self: *Backend, stream: *Stream) !void {
         if (self.state == .done) return;
-        if (stream.snapshot().failure) |err| return err;
+        const previous = stream.snapshot();
+        if (previous.failure) |err| return err;
         // Service/get_stats ALWAYS stay on the lifecycle owner thread.
-        try self.check(self.service_fn(self.handle));
+        // Newer drivers block here until a callback/message or the short
+        // timeout. Old DLLs retain the original non-blocking service call.
+        if (self.service_wait_fn) |wait| {
+            try self.check(wait(self.handle, 1));
+        } else {
+            try self.check(self.service_fn(self.handle));
+        }
         var stats = std.mem.zeroes(c.nsp_asio_stats);
         stats.struct_size = @sizeOf(c.nsp_asio_stats);
         try self.check(self.stats_fn(self.handle, &stats));
@@ -170,12 +207,18 @@ pub const Backend = struct {
             self.since = now;
         }
         self.last_starved = stats.starvation_frames;
-        // Fixed budget per service pass; do not accumulate an unbounded batch.
-        for (0..4) |_| {
-            const lease = stream.popLease() orelse break;
-            defer stream.releaseLease(lease);
-            try self.check(self.submit_fn(self.handle, self.next_frame, lease.pcm, lease.frames));
-            self.next_frame += lease.frames;
+        // The renderer can deliver several seconds of tail faster than the
+        // device consumes it. Keep leases upstream while the native queue is
+        // full, but continue servicing callbacks, resets and status. A callback
+        // between service (discard) and stats can lower the reported depth
+        // before storage is freed, so also bound it by the previous reading.
+        if (@max(previous.buffered_source_frames, stats.buffered_source_frames) < source_high_water) {
+            for (0..submit_budget) |_| {
+                const lease = stream.popLease() orelse break;
+                defer stream.releaseLease(lease);
+                try self.check(self.submit_fn(self.handle, self.next_frame, lease.pcm, lease.frames));
+                self.next_frame += lease.frames;
+            }
         }
         if (stream.ended() and !self.device_eof) {
             try self.check(self.finish_fn(self.handle));
@@ -186,8 +229,11 @@ pub const Backend = struct {
         // Device minimum covers ring/SRC needs. Reserve the next 480-frame
         // source delivery too, so a recovered stream need not arrive just in
         // time for every callback. Explicit thresholds retain their meaning.
+        // Waiting and held callbacks cannot free queue space. A driver reset
+        // may change the minimum, so reject an unreachable target explicitly.
+        if (!self.device_eof and stats.minimum_prime_frames > source_high_water) return error.AsioPrebufferTooLarge;
         const prebuffer = if (self.limits.prebuffer_frames == 0)
-            stats.minimum_prime_frames + Stream.frames
+            @min(stats.minimum_prime_frames +| Stream.frames, source_high_water)
         else
             @max(stats.minimum_prime_frames, self.limits.prebuffer_frames);
         const ready = stats.buffered_source_frames >= prebuffer or self.device_eof;
@@ -212,11 +258,58 @@ pub const Backend = struct {
         }
         if (self.device_eof and self.state == .draining and stats.drained != 0) self.state = .done;
         const wait_ns = self.rebuffer_wait_ns + if (self.state == .rebuffering) now - self.since else @as(u64, 0);
-        stream.metrics(stats.device_sample_rate, stats.device_buffer_frames, stats.buffered_source_frames, stats.source_frame, timing.calibration_max_frames, timing.lookahead_frames, prebuffer, wait_ns);
+        // Query cumulative valid PCM on the lifecycle owner. Callback counts
+        // include silence, and the current rate need not be the startup rate.
+        var written_frames: u64 = 0;
+        var written_seconds: f64 = 0;
+        var resampler_lookahead: u32 = 0;
+        if (self.device_frames_fn) |read| try self.check(read(self.handle, &written_frames, &written_seconds, &resampler_lookahead));
+        stream.update(.{
+            .state = self.state,
+            .submitted_frames = self.next_frame,
+            .callbacks = stats.callbacks,
+            .starvation_frames = stats.starvation_frames,
+            .rebuffers = self.rebuffers,
+            .device_sample_rate = stats.device_sample_rate,
+            .device_buffer_frames = stats.device_buffer_frames,
+            .device_observed_at = std.time.Instant.now() catch null,
+            .written_frames = if (self.device_frames_fn != null) written_frames else null,
+            .written_seconds = if (self.device_frames_fn != null) written_seconds else null,
+            .resampler_lookahead = if (self.device_frames_fn != null and stats.device_sample_rate > 0) resampler_lookahead else null,
+            .buffered_source_frames = stats.buffered_source_frames,
+            .source_frame = stats.source_frame,
+            .calibration_max_frames = timing.calibration_max_frames,
+            .lookahead_frames = timing.lookahead_frames,
+            .prebuffer_frames = prebuffer,
+            .rebuffer_wait_ns = wait_ns,
+        });
         // Only explicit session termination drains and has a bounded deadline.
         // Initial wait and later gaps never mean EOF or device stop.
         if (self.state == .draining and now - self.since >= @as(u64, self.limits.drain_timeout_ms) * std.time.ns_per_ms) return error.OutputTimeout;
-        stream.update(self.state, self.next_frame, stats.callbacks, stats.starvation_frames, self.rebuffers);
     }
 };
 pub const Worker = @import("output_control.zig").Worker(Backend);
+
+test "ASIO binaural rates require the additive v1 interface and preserve speaker flags" {
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(@as(usize, 64), @sizeOf(c.nsp_asio_config));
+    try expectEqual(@as(usize, 96), @sizeOf(c.nsp_asio_stats));
+    try expectEqual(@as(usize, 48), @offsetOf(c.nsp_asio_config, "device_sample_rate"));
+    try expectEqual(@as(usize, 56), @offsetOf(c.nsp_asio_config, "flags"));
+    try expectEqual(@as(usize, 88), @offsetOf(c.nsp_asio_stats, "device_sample_rate"));
+    var cfg = Backend.Config{ .sample_rate = 88200 };
+    try expectEqual(@as(u32, 3), try Backend.nativeFlags(&cfg, false));
+    cfg.binaural = true;
+    try std.testing.expectError(error.BinauralRequiresStereo, Backend.nativeFlags(&cfg, true));
+    cfg.output_channels = 2;
+    cfg.source_channels = 2;
+    for ([_]f64{ 0, 48000.5, 88200, std.math.inf(f64), std.math.nan(f64) }) |rate| {
+        cfg.sample_rate = rate;
+        try std.testing.expectError(error.InvalidBinauralSampleRate, Backend.nativeFlags(&cfg, true));
+    }
+    for ([_]f64{ 44100, 48000, 96000 }) |rate| {
+        cfg.sample_rate = rate;
+        try std.testing.expectError(error.AsioBinauralAbiRequired, Backend.nativeFlags(&cfg, false));
+        try expectEqual(@as(u32, 7), try Backend.nativeFlags(&cfg, true));
+    }
+}

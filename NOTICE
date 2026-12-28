@@ -1,8 +1,9 @@
 Merula
 Maintained independently by creep-crow and Merula contributors.
 Based on BestGreed/NativeSpatialPipe, revision 5979c2d644144183946107754ad9e5271696560d.
-Merula modifications through 2026-12-27 include live calibration, DSP,
-output recovery, decoder and frontend changes, packaging and product identity.
+Merula modifications through 2026-12-28 include live calibration, DSP,
+hybrid binaural rendering, output recovery, decoder and frontend changes,
+packaging and product identity.
 See MODIFICATIONS.md, LICENSING.md and THIRD_PARTY_NOTICES.md.
 This distribution has no warranty to the extent permitted by law.
 The combined GPL-covered application is distributed under GNU GPL version 3.

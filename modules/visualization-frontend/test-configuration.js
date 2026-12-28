@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,switchRenderer,deviceChannels,layoutFor,hasStructuralChanges,
+ outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,
  linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
@@ -562,3 +562,60 @@ for(const invalid of [
  assert.ok(headphones.outputProcessing.eq.channelBands.C,'validation must not truncate incompatible raw profiles');
 }
 console.log('PASS binaural profile safety, stereo DSP field attribution and default headroom');
+
+{
+ const defaults=prepare({renderer:'binaural'},'playback');
+ assert.equal(defaults.binaural.decoder,'bimagls');
+ assert.equal(defaults.binaural.nearFieldDvf,true);
+ assert.equal(defaults.binaural.sofaFile,null);
+ assert.equal(defaults.sampleRate,48000);
+ for(const [name,value,restart] of [
+  ['decoder','magls-pc',true],['nearFieldDvf',false,false],['hoaOrder',4,false],
+  ['headRadiusMm',98.5,false],['maxDirectObjects',64,false],['sofaFile','D:/Head.sofa',true],
+ ]){
+  const config=structuredClone(defaults);
+  config.binaural[name]=value;
+  assert.deepEqual(binauralErrors(config),[]);
+  assert.equal(hasStructuralChanges(defaults,config),restart,name);
+ }
+ for(const rate of [44100,48000,96000]){
+  const config={...defaults,sampleRate:rate};
+  assert.deepEqual(binauralErrors(config),[]);
+  assert.equal(hasStructuralChanges(defaults,config),rate!==48000);
+ }
+ for(const rate of [0,32000,88200,48000.5,192000,Infinity,NaN,'44100',null]){
+  const error=binauralErrors({...defaults,sampleRate:rate})[0];
+  assert.equal(error.code,'InvalidBinauralSampleRate');
+  assert.equal(error.field,'sampleRate');
+ }
+ for(const [name,value] of [
+  ['decoder','other'],['nearFieldDvf',1],['nearFieldDvf','true'],['nearFieldDvf',null],
+  ['headRadiusMm',69],['headRadiusMm',111],['maxDirectObjects',65],['maxDirectObjects',1.5],['hoaOrder',2],
+ ]){
+  const config=structuredClone(defaults);
+  config.binaural[name]=value;
+  assert.equal(binauralErrors(config)[0].field,'binaural.'+name);
+ }
+ const drafts={};
+ const speakers=prepare({...original,sampleRate:88200},'playback');
+ const headphones=switchRenderer({...structuredClone(speakers),renderer:'binaural'},speakers,drafts);
+ assert.equal(headphones.sampleRate,48000,'unsupported speaker rates do not become binaural requests');
+ headphones.sampleRate=44100;
+ const shared={...headphones,outputBackend:'wasapi',wasapi:{mode:'shared'}};
+ switchDeviceRate(shared,headphones,drafts);
+ assert.equal(shared.sampleRate,44100);
+ shared.sampleRate=96000;
+ const restored=switchRenderer({...structuredClone(shared),renderer:'roar'},shared,drafts);
+ assert.equal(restored.sampleRate,48000,'LSAC remains at 48 kHz');
+ const asio={...restored,outputBackend:'asio'};
+ switchDeviceRate(asio,restored,drafts);
+ assert.equal(asio.sampleRate,88200,'restore the earlier speaker rate');
+ const back=switchRenderer({...structuredClone(asio),renderer:'binaural'},asio,drafts);
+ assert.equal(back.sampleRate,44100,'restore the ASIO headphone rate');
+ const again={...back,outputBackend:'wasapi'};
+ switchDeviceRate(again,back,drafts);
+ assert.equal(again.sampleRate,96000,'restore the WASAPI headphone rate');
+ const aoip=switchRenderer({...structuredClone(again),renderer:'roar',outputBackend:'aoip'},again,drafts);
+ assert.equal(aoip.sampleRate,48000);
+}
+console.log('PASS binaural rate drafts, decoder/DVF defaults and structural validation');

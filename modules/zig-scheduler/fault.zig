@@ -26,6 +26,23 @@ pub const Fault = struct {
 
 pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const u8, occurred_at: i64) Fault {
     const code = if (err_name.len > 0) err_name else "UnknownFault";
+    if (std.mem.eql(u8, code, "SessionScriptUnavailable") or
+        std.mem.eql(u8, code, "RestoreScriptUnavailable") or
+        std.mem.eql(u8, code, "SpatialQueryUnavailable") or
+        std.mem.eql(u8, code, "MissingRuntimeDependency"))
+    {
+        return .{
+            .code = code,
+            .category = "installation_incomplete",
+            .summary = "Required Merula files unavailable",
+            .detail = "Check the installation and file permissions before trying to start again.",
+            .recoverable = false,
+            .logPath = log_path,
+            .occurredAt = occurred_at,
+        };
+    }
+    // A legacy start-error file always indicated a hook failure. New
+    // pre-hook failures carry a distinct source and a structured category.
     if (std.mem.eql(u8, source, "start-error") or
         std.mem.eql(u8, code, "BaselineNotVerified") or
         std.mem.eql(u8, code, "LegacyHookNeedsPythonRecovery") or
@@ -71,6 +88,9 @@ pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const
         };
     }
     if (std.mem.eql(u8, code, "InvalidConfig") or
+        std.mem.startsWith(u8, code, "BinauralRequires") or
+        std.mem.startsWith(u8, code, "BinauralConflicts") or
+        std.mem.startsWith(u8, code, "InvalidBinaural") or
         std.mem.eql(u8, code, "UntrustedModulePath") or
         std.mem.eql(u8, code, "ActivePlaybackConfiguration") or
         std.mem.eql(u8, code, "InvalidConfigurationRevision"))
@@ -133,7 +153,8 @@ pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const
             .occurredAt = occurred_at,
         };
     }
-    if (std.mem.eql(u8, code, "LaunchFailed") or
+    if (std.mem.eql(u8, source, "session-start") or
+        std.mem.eql(u8, code, "LaunchFailed") or
         std.mem.eql(u8, code, "BackendStart") or
         std.mem.eql(u8, code, "BackendTimeout") or
         std.mem.startsWith(u8, code, "ReadyEvent"))
@@ -262,11 +283,30 @@ pub fn readSessionFault(alloc: std.mem.Allocator, home: []const u8, output_dir: 
                 defer u.a.free(path);
                 if (try readFaultFile(alloc, path, candidate.hint)) |found| return found;
             }
+            // A control error in the shared home may belong to a previous
+            // start or a later stop. Never present it as this session's cause.
+            return null;
         }
     }
     const last_error = try u.join(&.{ home, "last-error.json" });
     defer u.a.free(last_error);
     return try readFaultFile(alloc, last_error, "last-error");
+}
+
+test "a previous control failure cannot replace the next session's fault" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const home = try tmp.dir.realpathAlloc(alloc, ".");
+    const last_error = try std.fs.path.join(alloc, &.{ home, "last-error.json" });
+    try u.writeJson(last_error, .{ .@"error" = "SessionScriptUnavailable" });
+    const prior = (try readSessionFault(alloc, home, null)).?;
+    try std.testing.expectEqualStrings("installation_incomplete", prior.category);
+    try std.testing.expect(!prior.recoverable);
+    const next = try std.fs.path.join(alloc, &.{ home, "sessions", "next" });
+    try std.testing.expect(try readSessionFault(alloc, home, next) == null);
 }
 
 test "classifies legacy start-error, aoip-output-fault, and last-error files into structured faults" {
