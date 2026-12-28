@@ -5527,6 +5527,15 @@ test "defaultObserveStatusProof consumes fresh host proof while running, falls b
         mutex_was_unlocked: bool = false,
         concurrent_rejected: bool = false,
 
+        fn nowMs(_: ?*anyopaque) u64 {
+            return 13_500;
+        }
+        fn inspectTarget(_: u32, _: ?*anyopaque) anyerror!?u64 {
+            return 999001;
+        }
+        fn inspectHost(_: u32, _: ?*anyopaque) anyerror!?u64 {
+            return 555001;
+        }
         fn directProbe(c_ptr: *Controller.StatusProofCache, root: []const u8, h: []const u8, pid: u32, created: u64, ctx: ?*anyopaque) anyerror!Controller.DirectHookStatus {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             if (c_ptr.mutex.tryLock()) {
@@ -5534,6 +5543,9 @@ test "defaultObserveStatusProof consumes fresh host proof while running, falls b
                 c_ptr.mutex.unlock();
             }
             const nested_ops = Controller.StatusProofOps{
+                .now_ms_fn = nowMs,
+                .inspect_target_fn = inspectTarget,
+                .inspect_host_fn = inspectHost,
                 .direct_probe_fn = directProbe,
                 .ctx = ctx,
             };
@@ -5545,9 +5557,9 @@ test "defaultObserveStatusProof consumes fresh host proof while running, falls b
     };
     var in_flight = InFlightProbe{};
     const in_flight_ops = Controller.StatusProofOps{
-        .now_ms_fn = MockOps.nowMs,
-        .inspect_target_fn = MockOps.inspectTarget,
-        .inspect_host_fn = MockOps.inspectHost,
+        .now_ms_fn = InFlightProbe.nowMs,
+        .inspect_target_fn = InFlightProbe.inspectTarget,
+        .inspect_host_fn = InFlightProbe.inspectHost,
         .direct_probe_fn = InFlightProbe.directProbe,
         .ctx = &in_flight,
     };

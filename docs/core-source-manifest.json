@@ -7038,8 +7038,8 @@
       "path": "modules/zig-scheduler/backend.zig",
       "sourcePath": "modules/zig-scheduler/backend.zig",
       "sourceSha256": "f1bdce7f54ec0f9fa9bb3dd06e7d0b109caf5192a04a833059e59b8de06003a6",
-      "sha256": "69e71851545a5a90eb29e23629909d940e5d247315e31370b5ce7365b390494a",
-      "bytes": 269713
+      "sha256": "c03f8cbc4950b017b02b8f9597a031ae4bf0f5ea4d49d621da6437a57f75c3ba",
+      "bytes": 278600
     },
     {
       "path": "modules/zig-scheduler/binaural.zig",
