@@ -1,6 +1,6 @@
 // Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
 import {t,uiReady} from './i18n.js';
 import {deviceRateRows} from './diagnostics.js';
@@ -144,6 +144,11 @@ const errorGuidance={
  UnifiedInputConflictsWithDedicatedPcm:{field:'sourcePolicy',key:'config.err.UnifiedInputConflictsWithDedicatedPcm'},
  WasapiRequiresFixedSource:{field:'sourcePolicy',key:'config.err.WasapiRequiresFixedSource'},
  InvalidPcmInputEndpoint:{field:'pcmCapture.inputEndpointId',key:'config.err.InvalidPcmInputEndpoint'},
+ InvalidStereoGainDb:{field:'pcmCapture.stereoGainDb',key:'config.err.InvalidStereoGainDb'},
+ InvalidPaddedStereo:{field:'pcmCapture.allowPaddedStereo',key:'config.err.InvalidPaddedStereo'},
+ PcmStereoGainUnavailable:{field:'pcmCapture.stereoGainDb',key:'config.err.PcmStereoGainUnavailable'},
+ PcmStereoGainFailed:{field:'pcmCapture.stereoGainDb',key:'config.err.PcmStereoGainFailed'},
+ PcmStereoGainRollbackFailed:{field:'pcmCapture.stereoGainDb',key:'config.err.PcmStereoGainRollbackFailed'},
  PcmInputEqualsOutput:{field:'pcmCapture.inputEndpointId',key:'config.err.PcmInputEqualsOutput'},
  PcmCaptureDisabled:{field:'pcmCapture.enabled',key:'config.err.PcmCaptureDisabled'},
  PcmOutputRequiresWasapi:{field:'outputBackend',key:'config.err.PcmOutputRequiresWasapi'},
@@ -908,7 +913,8 @@ function applyValidationError(detail,options={}){
  const eqText=eqInfo?formatEqValidationMessage({...detail,code,field:targetPath},baseText):null;
  const fullText=eqText??(guide?baseText:baseText+expectedText);
  message(fullText,true,options);
- const jsonOnly=code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
+ const disabledGain=['pcmCapture.stereoGainDb','pcmCapture.allowPaddedStereo'].includes(targetPath)&&findInput(targetPath)?.disabled;
+ const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
  if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
@@ -1170,6 +1176,12 @@ function inputHealthSummary(backend,playback){
   }else if(active)status=t('config.input.bound',{count:pcm.sourceCount});
   else if(waiting)status=t('config.input.noActiveSource');
   add(t('app.signal.pcmCapture'),status,advice);
+  if(active){
+   const modes=new Map([['direct','config.input.stereoDirect'],['padded','config.input.stereoPadded'],
+    ['other','config.input.stereoOther'],['mixed','config.input.stereoMixed']]);
+   const mode=modes.get(pcm.stereoMode);
+   if(mode)add(t('config.input.stereoMode'),t(mode));
+  }
   if(['waiting','capturing','ambiguous','stopped'].includes(pcm.state)&&count(pcm.capturedFrames)){
    add(t('config.input.capturedFrames'),pcm.capturedFrames.toLocaleString('en-US'));
   }
@@ -1722,7 +1734,7 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
  let shouldCloseInline=false;
  try{
   if(rawDirty&&!configOverride)throw Error(t('config.error.applyRawFirst'));
-  const config=configOverride??collect();
+  const config=configOverride??collectForWrite();
   let saved;
   try{
    saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite})});
@@ -2034,6 +2046,7 @@ function updateUnitReadout(binding){
 }
 function syncUnitInputsFromWorking(){
  if(!working)return;
+ findInput('pcmCapture.stereoGainDb')?.syncStereoGain?.();
  for(const binding of unitFieldBindings){
   const raw=getPath(working,binding.input.dataset.path);
   if(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw))){
@@ -2836,6 +2849,104 @@ function syncSchemaVersionMeta(){
   meta.hidden=true;
  }
 }
+function renderStereoGain(body){
+ const row=document.createElement('div');
+ row.className='config-field';
+ const title=document.createElement('label');
+ title.textContent=t('config.field.stereoGainDb');
+ const input=document.createElement('input');
+ input.id='pcmStereoGainDb';
+ title.setAttribute('for',input.id);
+ input.dataset.path='pcmCapture.stereoGainDb';
+ input.dataset.kind='number';
+ const footer=document.createElement('small');
+ footer.className='stereo-gain-help';
+ const note=document.createElement('span');
+ note.id='pcmStereoGainHint';
+ addDescribedBy(input,note.id);
+ const reset=document.createElement('button');
+ reset.type='button';
+ reset.dataset.resetStereoGain='true';
+ reset.textContent=t('config.stereoGain.reset');
+ reset.setAttribute('aria-controls',input.id);
+ footer.append(note,reset);
+ const paddedLabel=document.createElement('label');
+ paddedLabel.className='stereo-gain-option';
+ const padded=document.createElement('input');
+ padded.type='checkbox';
+ padded.dataset.path='pcmCapture.allowPaddedStereo';
+ padded.dataset.kind='checkbox';
+ const caption=document.createElement('span');
+ caption.textContent=t('config.stereoGain.padded');
+ const explanation=document.createElement('small');
+ explanation.id='pcmPaddedStereoHint';
+ explanation.textContent=t('config.stereoGain.paddedNote');
+ addDescribedBy(padded,explanation.id);
+ paddedLabel.append(padded,caption);
+ row.append(title,input,footer,paddedLabel,explanation);
+ body.append(row);
+ let accepted='';
+ const refresh=()=>{
+  note.className='';
+  note.textContent=t(input.disabled?'config.stereoGain.disabled':'config.stereoGain.note');
+  reset.disabled=input.disabled||input.value==='0';
+ };
+ const show=value=>{
+  setNumberText(input,value);
+  accepted=input.value;
+  refresh();
+ };
+ input.syncStereoGain=()=>{
+  const gain=working.pcmCapture?.stereoGainDb;
+  const padding=working.pcmCapture?.allowPaddedStereo;
+  padded.indeterminate=padding!==undefined&&typeof padding!=='boolean';
+  padded.checked=padding===undefined||padding===true;
+  // Omission means unity. Never coerce malformed JSON (e.g. null or "-3").
+  show(gain===undefined?0:Number.isFinite(gain)?gain:'');
+ };
+ const commit=next=>{
+  const previous=accepted,wasDirty=dirty;
+  clearFieldError(input);
+  show(next);
+  if(accepted===previous)return;
+  markDirty();
+  message(t('config.stereoGain.changed',{gain:accepted}),false,{undo:{dismissOnEdit:true,restore(){
+   if(findInput(input.dataset.path)!==input)return;
+   clearFieldError(input);
+   show(previous);
+   markDirty();
+   if(!wasDirty){
+    dirty=false;
+    $('dirtyState').dataset.tone='';
+    announceStatus($('dirtyState'),'');
+    updateActionButtons();
+   }
+   message(t('config.stereoGain.undone'));
+  }}});
+ };
+ input.syncStereoGain();
+ bindNumber(input,{
+  spec:PCM_STEREO_GAIN,identity:()=>numberContext(input),commit,
+  draft:()=>{clearFieldError(input);refresh();markDirty();},
+  preview:next=>{
+   const invalid=next==null&&input.value!==accepted;
+   note.className=invalid?'field-warning':'';
+   note.textContent=t(invalid?'config.err.InvalidStereoGainDb':'config.stereoGain.note');
+  }
+ });
+ reset.onclick=()=>{
+  if(input.disabled||findInput(input.dataset.path)!==input)return;
+  commit(PCM_STEREO_GAIN.reset);
+  input.focus?.({preventScroll:true});
+ };
+ padded.addEventListener('change',()=>{
+  if(padded.disabled||findInput(padded.dataset.path)!==padded)return;
+  padded.indeterminate=false;
+  clearFieldError(padded);
+  markDirty();
+ });
+ return enabled=>{input.disabled=!enabled;padded.disabled=!enabled;refresh();};
+}
 function renderLsacFilter(body){
  const installed=loaded?.formDefaults?.stereoDownmixFilter;
  const available=working.lsac?.enabled===true&&typeof installed==='string'&&/^[A-Za-z]:[\\/].+\.nbf$/i.test(installed);
@@ -3182,6 +3293,7 @@ function render(){
  const limiterPath=working.lsac?.enabled&&working.lsac.limiter?'lsac.limiter':'outputProcessing.limiter';
  const masterInput=field(body,lsacGain?'lsac.gain':'master',t(gainUnit==='db'?'config.field.masterDb':'config.field.master'),'number',null,'',0,'gain');
  masterLabelEl=masterInput._titleEl;
+ const enableStereoGain=renderStereoGain(body);
  field(body,'outputProcessing.bypass',t('config.field.bypass'),'checkbox',null,t('config.note.bypass'));
  field(body,limiterPath+'.enabled',t('config.field.limiterEnabled'),'checkbox');
  field(body,limiterPath+'.ceiling',t('config.field.limiterCeiling'));
@@ -3354,6 +3466,7 @@ function render(){
  const pcmIngressDll=field(body,'pcmCapture.ingressDll',t('config.field.pcmIngressDll'),'text');
  function updatePcmFields(){
   const followsSession=working.sourcePolicy==='unified';
+  enableStereoGain(pcmEnabled.checked);
   pcmEndpoint._picker.setDisabled(!pcmEnabled.checked||followsSession,{followsSession});
   for(const input of [pcmPid,pcmCaptureDll,pcmIngressDll])input.disabled=!pcmEnabled.checked;
  }
@@ -3396,13 +3509,13 @@ function render(){
  }
 
  if(working.renderer==='roar'){
-  working.positionMapping??={mode:'scaled',reference:1};
   body=group(t('config.group.positionMapping'),false,advancedPanel);
-  field(body,'positionMapping.mode',t('config.field.posMode'),'text',[
+  const mappingMode=field(body,'positionMapping.mode',t('config.field.posMode'),'text',[
    {value:'scaled',label:t('config.option.posModeScaled')},
    {value:'direction',label:t('config.option.posModeDirection')}
   ]);
-  field(body,'positionMapping.reference',t('config.field.posReference'),'number',null,t('config.note.posReference'));
+  const reference=field(body,'positionMapping.reference',t('config.field.posReference'),'number',null,t('config.note.posReference'));
+  if(!working.positionMapping){mappingMode.value='scaled';setNumberText(reference,1);}
  }
 
  // 7. Collapsed Disclosure: Developer & Diagnostics (Diagnostic Recording + Module DLL Paths)
@@ -5276,11 +5389,36 @@ function updateRoutePreview(){
   routePreview.textContent=t('config.route.incomplete');
  }
 }
+function collectForWrite(){
+ const config=collect();
+ return id==='playback'?preserveStereoGainEdit(loaded?.config,config):config;
+}
 function collect(options){
  if(!working)throw Error(t('config.error.notLoaded'));
  const value=structuredClone(working);
  const errors=[];
  for(const input of $('fields').querySelectorAll('[data-path]')){
+  if(input.dataset.path==='pcmCapture.allowPaddedStereo'){
+   if(input.indeterminate){
+    errors.push(Object.assign(Error(t('config.err.InvalidPaddedStereo')),{code:'InvalidPaddedStereo',field:input.dataset.path}));
+   }else if(!input.checked||value.pcmCapture?.allowPaddedStereo!==undefined){
+    setPath(value,input.dataset.path,input.checked);
+   }
+   continue;
+  }
+  if(input.dataset.path==='pcmCapture.stereoGainDb'){
+   // Preserve a valid draft even if capture was disabled after the edit.
+   // Omitted defaults must not create a pcmCapture block on older profiles.
+   try{
+    const gain=validateStereoGainDb(numeric(input.value,false));
+    if(gain!==0||value.pcmCapture?.stereoGainDb!==undefined)setPath(value,input.dataset.path,gain);
+   }catch(error){
+    error.code??='InvalidStereoGainDb';
+    error.field=input.dataset.path;
+    errors.push(error);
+   }
+   continue;
+  }
   if(input.dataset.path==='sampleRate'&&value.renderer==='binaural'&&input.value===''&&typeof value.sampleRate!=='number')continue;
   if(input.dataset.path==='binaural.nearFieldDvf'&&input.indeterminate)continue;
   if(input.dataset.path==='binaural.sofaFile'&&input.disabled){
@@ -5291,7 +5429,18 @@ function collect(options){
   const path=input.dataset.path;
   const kind=input.dataset.kind;
   const unitKind=input.dataset.unitKind;
+  // Do not turn omitted capture defaults into structural changes when only
+  // an input gain was edited. Explicit changes still go through setPath.
   if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;
+  if(path==='wasapiUpmix.enabled'&&!input.checked&&!value.wasapiUpmix)continue;
+  if(path==='mediaFoundation.enabled'&&!input.checked&&!value.mediaFoundation)continue;
+  if(path==='pcmCapture.sourcePid'&&input.value==='0'&&value.pcmCapture?.sourcePid===undefined)continue;
+  if((path==='pcmCapture.captureDll'||path==='pcmCapture.ingressDll')&&working.pcmCapture?.enabled
+    &&!getPath(working,path)&&input.value===getPath(loaded?.formDefaults,path))continue;
+  if(path==='wasapi.mode'&&input.value==='shared'&&value.wasapi?.mode===undefined&&loaded?.config?.outputBackend==='wasapi')continue;
+  if(path==='wasapi.periodFrames'&&input.value==='480'&&value.wasapi?.periodFrames===undefined&&loaded?.config?.outputBackend==='wasapi')continue;
+  if(path==='unifiedSlotProfile'&&input.value==='standard'&&value.unifiedSlotProfile===undefined)continue;
+  if(path==='unifiedPrimaryPolicy'&&input.value==='legacy'&&value.unifiedPrimaryPolicy===undefined)continue;
   try{
    const nextVal=kind==='checkbox'?input.checked:kind==='toggle'?isButtonPressed(input):unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
    setPath(value,path,nextVal);
@@ -5300,6 +5449,10 @@ function collect(options){
    errors.push(error);
    continue;
   }
+ }
+ if(!working.positionMapping&&value.positionMapping?.mode==='scaled'&&value.positionMapping.reference===1){
+  if(working.positionMapping===null)value.positionMapping=null;
+  else delete value.positionMapping;
  }
  for(const input of eqFieldInputs()){
   if(input.disabled)continue;
@@ -5445,7 +5598,7 @@ async function applyLive(){
   setBusy:busy=>{writeBusy=busy;},
   request:async()=>{
    if(rawDirty)throw Error(t('config.error.applyRawFirst'));
-   const config=collect();
+   const config=collectForWrite();
    soloSnapshot=new Set(soloChannels);
    const solo=soloSnapshot.size>0?activeSoloArrayFromSet(soloSnapshot,deviceChannels(config).length):undefined;
    return ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify(solo?{revision:loaded.revision,config,solo}:{revision:loaded.revision,config})});
@@ -5509,7 +5662,7 @@ async function saveConfig(){
  clearFieldErrors();writeBusy=true;if($('save'))$('save').disabled=true;renderPresetBar();
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
-  const config=collect();
+  const config=collectForWrite();
   const saved=await ensureAuthorizedWrite('config/'+targetId,{method:'PUT',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   if(!currentRequest)return;

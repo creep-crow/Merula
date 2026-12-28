@@ -40,6 +40,15 @@ class HeadphoneMetrics(c.Structure):
     ]
 
 
+class PostDspLevels(c.Structure):
+    _fields_ = [
+        ("frames", c.c_uint64),
+        ("over_frames", c.c_uint64),
+        ("peak", F32),
+        ("max_peak", F32),
+    ]
+
+
 class ReloadV4(c.Structure):
     _fields_ = [("size", U32), ("version", U32), ("dsp", PTR), ("binaural", PTR)]
 
@@ -197,6 +206,8 @@ class HeadphoneOutputTests(unittest.TestCase):
             ),
             ("update_binaural_config", [PTR, PTR], c.c_int),
             ("binaural_metrics", [PTR, c.POINTER(HeadphoneMetrics)], c.c_int),
+            ("post_dsp_levels_v1", [PTR, c.POINTER(PostDspLevels)], c.c_int),
+            ("finish", [PTR, PTR, c.c_size_t], c.c_size_t),
             ("set_native_pool_output", [PTR, dsp, PUBLISH, PTR], c.c_int),
             ("submit", [PTR, c.c_uint64, U32, c.c_char_p, c.c_size_t], c.c_int),
             (
@@ -290,6 +301,78 @@ class HeadphoneOutputTests(unittest.TestCase):
         self.assertTrue(all(0 < n <= FRAMES and c == 2 for n, c in lengths))
         self.assertEqual(sum(n for n, _ in lengths) * 2, len(output))
         self.assertTrue(all(map(math.isfinite, output)))
+
+    def test_post_dsp_levels_are_per_pipeline_and_include_bypass_and_tails(self):
+        self.assertEqual(c.sizeof(PostDspLevels), 24)
+        self.assertEqual(c.alignment(PostDspLevels), 8)
+        read = self.dll.nsp_pipeline_post_dsp_levels_v1
+        sentinel = PostDspLevels(101, 102, 103, 104)
+
+        def unavailable(handle):
+            out = PostDspLevels.from_buffer_copy(sentinel)
+            self.assertNotEqual(read(handle, c.byref(out)), 0)
+            self.assertEqual(bytes(out), bytes(sentinel))
+
+        def compare(handle, pcm, *, final=False):
+            frames = len(pcm) // 2
+            if not final:
+                frames -= frames % 4800
+            if not frames:
+                unavailable(handle)
+                return
+            start = (frames - 1) // 4800 * 4800
+            view = pcm[: frames * 2]
+            out = PostDspLevels()
+            self.assertEqual(read(handle, c.byref(out)), 0)
+            self.assertEqual(out.frames, frames)
+            self.assertEqual(out.peak, max(map(abs, view[2 * start :])))
+            self.assertEqual(out.max_peak, max(map(abs, view)))
+            self.assertEqual(
+                out.over_frames,
+                sum(
+                    max(abs(left), abs(right)) > 1
+                    for left, right in zip(view[::2], view[1::2])
+                ),
+            )
+
+        unavailable(None)
+        cfg = headphone_config(2, mode=1)
+        cfg.match_loudness = 1
+        cfg.externalization = 0.65
+        limited = output_config(lookahead=48)
+        bypassed = output_config(lookahead=48)
+        bypassed.bypass = 1
+        bypassed.master = 10 ** (-10 / 20)
+        # Both pipelines see the same coherent stereo input. The native
+        # pool delivers different samples after the two processing paths.
+        wave = struct.pack(
+            "<480f", *(0.95 * math.sin(math.tau * i / 12) for i in range(FRAMES))
+        )
+        with (
+            self.session(cfg, limited, lane=8) as a,
+            self.session(cfg, bypassed, lane=8, compact=True) as b,
+        ):
+            for handle, _, _ in (a, b):
+                unavailable(handle)
+                self.assertNotEqual(read(handle, None), 0)
+            for seq in range(21):
+                header = b"".join(
+                    struct.pack(
+                        "<4I4f", i + 1, FRAMES, 2 << i, 5 if seq == 0 else 0, 0, 0, 0, 1
+                    )
+                    for i in range(2)
+                )
+                for handle, submit, pcm in (a, b):
+                    submit(header + wave * 2, 2)
+                    if seq in (8, 9, 19, 20):
+                        compare(handle, pcm)
+            self.assertLessEqual(max(map(abs, a[2])), CEILING + 1e-6)
+            self.assertGreater(max(map(abs, b[2])), 1.0)
+            for handle, _, pcm in (a, b):
+                self.assertGreater(self.dll.nsp_pipeline_finish(handle, None, 0), 0)
+                self.assertGreater(len(pcm), 21 * FRAMES * 2)
+                compare(handle, pcm, final=True)
+            self.assertEqual(len(a[2]) - len(b[2]), 2 * limited.lookahead_frames)
 
     def test_rejected_packets_leave_binaural_history_and_leases_untouched(self):
         def row(kind, *, x=-0.4, flags=5, last=0.25, frames=FRAMES):

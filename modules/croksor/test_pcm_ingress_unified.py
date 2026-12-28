@@ -147,6 +147,7 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
         *,
         binaural: bool = False,
         active_channel: int | None = None,
+        stereo_trim: tuple[float, bool] | None = None,
     ) -> tuple[dict, bytes]:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateFileMappingW.argtypes = [
@@ -193,6 +194,16 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
             ctypes.c_void_p,
             ctypes.c_void_p,
         ]
+        if stereo_trim is not None:
+            old_args = open_ingress.argtypes
+            open_ingress = ingress_lib.nsp_pcm_ingress_open_v2
+            open_ingress.argtypes = [
+                *old_args,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_float,
+                ctypes.c_uint32,
+            ]
         open_ingress.restype = ctypes.c_void_p
         ingress_lib.nsp_pcm_ingress_stats.argtypes = [
             ctypes.c_void_p,
@@ -295,9 +306,13 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
 
                 lane_handle = croksor_lib.nsp_pipeline_input(pipeline, PCM_LANE_0)
                 self.assertTrue(lane_handle)
-                ingress = open_ingress(
-                    mapping_name, event_name, lane_handle, submit_leased_addr
-                )
+                args = (mapping_name, event_name, lane_handle)
+                if stereo_trim is None:
+                    ingress = open_ingress(*args, submit_leased_addr)
+                else:
+                    ingress = open_ingress(
+                        *args, None, submit_leased_addr, binaural, *stereo_trim
+                    )
                 self.assertTrue(ingress)
 
                 def read_ingress_stats() -> dict:
@@ -491,6 +506,33 @@ class PcmIngressUnifiedRenderTests(unittest.TestCase):
         samples = struct.unpack(f"<{len(pcm_bytes) // 4}f", pcm_bytes)
         self.assertTrue(all(math.isfinite(s) for s in samples))
         self.assertTrue(any(abs(s) > 1e-4 for s in samples))
+
+    def test_stereo_trim_follows_input_before_binaural_render(self) -> None:
+        def scenario(_publish, burst, _stats, unified, wait):
+            burst([(1, 48000, channels, mask, n * 480, 0.05) for n in range(4)])
+            wait("trimmed binaural render", lambda: unified()["pcmBlocks"] >= 4)
+
+        for channels, mask, active, padded, expected in [
+            (2, 3, None, False, 0.5),
+            (8, 0x63F, 0, True, 0.5),
+            (8, 0x63F, 0, False, 1.0),
+            (8, 0x63F, None, True, 1.0),
+        ]:
+            with self.subTest(channels=channels, active=active, padded=padded):
+                peaks = []
+                for trim in (None, (0.5, padded)):
+                    report, pcm = self._run_unified_session(
+                        "stereo-trim.f32",
+                        scenario,
+                        binaural=True,
+                        active_channel=active,
+                        stereo_trim=trim,
+                    )
+                    self.assertTrue(report["passed"], report)
+                    self.assertEqual(report["outputChannels"], 2)
+                    peaks.append(max(map(abs, memoryview(pcm).cast("f"))))
+                self.assertGreater(peaks[0], 1e-5)
+                self.assertAlmostEqual(peaks[1] / peaks[0], expected, places=4)
 
     def test_binaural_keeps_pcm_only_speakers_through_the_compact_bridge(self) -> None:
         def scenario(

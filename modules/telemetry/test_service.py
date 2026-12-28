@@ -34,6 +34,240 @@ from ws_test_client import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _level(frames=4800, over=0, peak=0.5, maximum=0.75, version=1):
+    return struct.pack("<4sIQQff", b"NSPL", version, frames, over, peak, maximum)
+
+
+def _route(sequence=1, **changes):
+    route = dict(
+        version=1,
+        sequence=sequence,
+        rendererLayout="7.1.4",
+        deviceLayout="2.0",
+        adapter="Binaural",
+        outputBackend="wasapi",
+        rendererInstances=1,
+        unifiedSlotProfile="standard",
+        unifiedPrimaryPolicy="objectCount",
+        binauralSettings=dict(decoder="bimagls", nearFieldDvf=True, profile="sadie-h7"),
+        binauralMetrics=dict(
+            mode=1,
+            direct=2,
+            overflow=0,
+            beds=12,
+            fading=0,
+            age_us=0,
+            ild_db=-2.5,
+            ic=0.25,
+        ),
+        unifiedInput=dict(
+            spatialBlocks=[3, 0, 0, 0, 0, 0, 0, 0],
+            pcmBlocks=42,
+            pcmUpmixLoaded=False,
+            upmixedPcmBlocks=0,
+            upmixedWithSpatialBlocks=0,
+            pcmUpmixFallbackBlocks=0,
+            discardedBlocks=0,
+            queueRejected=0,
+        ),
+    )
+    return b"NSPR" + json.dumps(route | changes).encode()
+
+
+class SignalReportTests(unittest.TestCase):
+    def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
+        self,
+    ):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            TelemetryService(observed_dir=directory, output_layout="2.0") as svc,
+        ):
+            url = svc.info["url"] + "/v1/routes/native-route/signal-path"
+
+            def missing(endpoint):
+                with self.assertRaises(HTTPError) as caught:
+                    urlopen(endpoint, timeout=2)
+                self.assertEqual(caught.exception.code, 404)
+                caught.exception.close()
+
+            missing(url)
+            fake_secret = bytes([svc.secret[0] ^ 1]) + svc.secret[1:]
+            svc.socket.sendto(fake_secret + b"NSPR" + b" " * 61000, svc.info["udp"])
+            for payload in (_route(99, outputBackend="asio"), _level(9999)):
+                svc.socket.sendto(fake_secret + payload, svc.info["udp"])
+                for piece in fragments(payload, 1):
+                    svc.socket.sendto(svc.secret + piece, svc.info["udp"])
+            svc.socket.sendto(svc.secret + _route(2), svc.info["udp"])
+            svc.socket.sendto(svc.secret + _level(), svc.info["udp"])
+            deadline = time.monotonic() + 2
+            while True:
+                try:
+                    with urlopen(url, timeout=2) as reply:
+                        result = json.load(reply)
+                    if result["postDsp"] and result["input"]:
+                        break
+                except HTTPError as exc:
+                    exc.close()
+                    self.assertEqual(exc.code, 404)
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            self.assertEqual(
+                result["postDsp"],
+                dict(frames=4800, overFrames=0, peak=0.5, maxPeak=0.75),
+            )
+            self.assertEqual(result["input"], json.loads(_route()[4:])["unifiedInput"])
+            self.assertEqual(result["binauralSettings"]["profile"], "sadie-h7")
+            self.assertEqual(result["binauralMetrics"]["ild_db"], -2.5)
+            self.assertEqual(result["outputBackend"], "wasapi")
+            self.assertNotIn("sequence", result)
+            self.assertNotIn("version", result)
+            self.assertNotIn(directory, json.dumps(result))
+            missing(svc.info["url"] + "/v1/status")
+            missing(svc.info["url"] + "/v1/routes/native-route/snapshot")
+            self.assertEqual(svc.query("status")["receivedBlocks"], 0)
+
+    def test_replay_and_out_of_order_never_extend_either_deadline(self):
+        now = 0.0
+        reports = telemetry_service._SignalReports(lambda: now)
+        reports.accept(_route(8))
+        reports.accept(_level(20, 1, 1.5, 1.5))
+        now = 0.75
+        for packet in (
+            _level(19, 1, 0.5, 1.5),
+            _level(20, 2, 1.25, 1.5),
+            _level(22, 0, 0.5, 0.75),
+            _level(22, 4, 1.25, 1.75),
+            _level(22, 1, 1.25, 1.5),
+            _level(22, 2, 1.25, 1.25),
+        ):
+            reports.accept(packet)
+        reports.accept(_route(7, outputBackend="asio"))
+        reports.accept(_route(8, outputBackend="asio"))
+        current = signal_path(None, reports)
+        self.assertEqual(current["postDsp"]["frames"], 20)
+        self.assertEqual(current["outputBackend"], "wasapi")
+        self.assertIsNone(
+            signal_path(None, telemetry_service._SignalReports(lambda: now))
+        )
+        now = 1.0
+        self.assertIsNone(signal_path(None, reports)["postDsp"])
+        now = 2.5
+        reports.accept(_route(8))
+        reports.accept(_level(20, 1, 1.5, 1.5))
+        self.assertIsNone(signal_path(None, reports))
+        reports.accept(_level(25, 1, 0.0, 1.5))
+        self.assertEqual(signal_path(None, reports)["postDsp"]["peak"], 0.0)
+        reports.accept(
+            _route(
+                9,
+                rendererInstances=4,
+                unifiedInput=None,
+                unifiedSlotProfile=None,
+                unifiedPrimaryPolicy=None,
+            )
+        )
+        self.assertEqual(signal_path(None, reports)["rendererInstances"], 4)
+        self.assertIsNone(signal_path(None, reports)["input"])
+
+    def test_bad_measurements_and_untrusted_route_fields_cannot_poison_cache(self):
+        reports = telemetry_service._SignalReports()
+        ingress = json.loads(_route()[4:])["unifiedInput"]
+        invalid = [
+            _level() + b"x",
+            _level()[:-1],
+            _level(version=2),
+            _level(0),
+            _level(2**53),
+            _level(4, 5, 2, 2),
+            _level(4, 0, -1),
+            _level(4, 0, 1.2, 2),
+            _level(4, 1, 0.5, 1),
+            _level(4, 0, 1, 0.25),
+            _level(4, 0, float("nan")),
+            _level(4, 1, 2.0, float("inf")),
+            _route() + b" " * 8192,
+            b"NSPR\xff",
+            b"NSPR" + b"[" * 1200 + b"]" * 1200,
+            _route().replace(b'{"version": 1', b'{"version": 2, "version": 1'),
+            _route(sequence=True),
+            _route(sequence=0),
+            _route(sequence=2**53),
+            _route(version=1.0),
+            _route(outputBackend="D:/private"),
+            _route(adapter=[]),
+            _route(rendererLayout={}),
+            _route(deviceLayout="custom"),
+            _route(rendererInstances=True),
+            _route(id="private"),
+            _route(unifiedPrimaryPolicy="private"),
+            _route(unifiedSlotProfile="private"),
+            _route(binauralSettings=dict(sofaFile="private")),
+            _route(binauralMetrics=dict(age_us="private")),
+            _route(unifiedInput=ingress | dict(spatialBlocks=[0] * 9)),
+            _route(unifiedInput=ingress | dict(pcmBlocks=False)),
+            _route(unifiedInput=ingress | dict(pcmUpmixLoaded=1)),
+            _route(unifiedInput=ingress | dict(errorName="private")),
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload[:80]):
+                reports.accept(payload)
+                self.assertIsNone(signal_path(None, reports))
+        with mock.patch.object(
+            telemetry_service, "_wire_route", side_effect=AssertionError
+        ):
+            reports.accept(_route())
+        self.assertEqual(signal_path(None, reports)["input"]["pcmBlocks"], 42)
+
+    def test_session_home_only_and_richer_file_counters_without_private_fields(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, {"LOCALAPPDATA": directory}),
+        ):
+            root = Path(directory)
+            foreign = root / "Merula"
+            foreign.mkdir()
+            (foreign / "mft-status.json").write_text(
+                '{"enabled":true,"state":"watch-ready"}'
+            )
+            home = root / "ProgramData" / "Merula" / "Runtime"
+            observed = home / "sessions" / ("a" * 32) / "observed"
+            observed.mkdir(parents=True)
+            reports = telemetry_service._SignalReports()
+            self.assertIsNone(signal_path(observed, reports))
+            (observed / "telemetry-routing.json").write_text('{"error":"private"}')
+            (observed / "wasapi-output.json").write_text('{"endpointId":"private"}')
+            self.assertIsNone(signal_path(observed, reports))
+            reports.accept(_route())
+            reports.accept(_level())
+            route = json.loads(_route()[4:])
+            route["unifiedInput"].update(
+                limiter=dict(postPeakDbfs=-4.25, handle="private"),
+                pcmUpmixWorker=dict(nonfiniteVocalHops=4, lastError="private"),
+                processId=100,
+            )
+            route["binauralMetrics"]["profilePath"] = "private"
+            (observed / "telemetry-routing.json").write_text(json.dumps(route))
+            (observed / "wasapi-output.json").write_text(
+                '{"state":"running","stats":{"writtenFrames":888,"deviceId":"private"}}'
+            )
+            (home / "mft-status.json").write_text(
+                '{"enabled":true,"state":"error","exitCode":24,"errorName":"private"}'
+            )
+            status = signal_path(observed, reports)
+            self.assertEqual(status["input"]["limiter"]["postPeakDbfs"], -4.25)
+            self.assertEqual(status["input"]["pcmUpmixWorker"]["nonfiniteVocalHops"], 4)
+            self.assertEqual(status["output"]["stats"]["writtenFrames"], 888)
+            self.assertEqual(status["postDsp"]["frames"], 4800)
+            self.assertEqual(status["mediaFoundation"]["exitCode"], 24)
+            self.assertNotIn("private", json.dumps(status))
+            self.assertNotIn("processId", status["input"])
+            with mock.patch.object(Path, "open", side_effect=PermissionError):
+                hidden = signal_path(observed, reports)
+            self.assertEqual(hidden["input"]["pcmBlocks"], 42)
+            self.assertIsNone(hidden["mediaFoundation"])
+            self.assertIsNone(hidden["output"]["stats"])
+
+
 class SignalPathTests(unittest.TestCase):
     def test_stereo_signal_path_http_uses_active_backend_and_metrics(self):
         with (
@@ -765,6 +999,7 @@ class ServiceTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as caught:
                     urlopen(svc.info["url"] + path, timeout=2)
                 self.assertEqual(caught.exception.code, 404)
+                caught.exception.close()
             with self.assertRaises(HTTPError) as caught:
                 urlopen(
                     Request(
@@ -774,6 +1009,7 @@ class ServiceTests(unittest.TestCase):
                     timeout=2,
                 )
             self.assertEqual(caught.exception.code, 403)
+            caught.exception.close()
             svc.socket.sendto(b"x" * 32 + block(), svc.info["udp"])
             time.sleep(0.05)
             self.assertEqual(svc.query("status")["receivedBlocks"], 0)
@@ -920,6 +1156,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 404)
             self.assertEqual(caught.exception.headers.get("Cache-Control"), "no-store")
             self.assertLess(len(caught.exception.read()), 512)
+            caught.exception.close()
 
             with self.assertRaises(HTTPError) as caught:
                 urlopen(
@@ -927,6 +1164,7 @@ class ServiceTests(unittest.TestCase):
                     timeout=2,
                 )
             self.assertEqual(caught.exception.code, 403)
+            caught.exception.close()
 
             svc.socket.sendto(svc.secret + block(), svc.info["udp"])
             deadline = time.monotonic() + 1.0
@@ -942,7 +1180,8 @@ class ServiceTests(unittest.TestCase):
                         body = reply.read()
                         headers = reply.headers
                         break
-                except HTTPError:
+                except HTTPError as exc:
+                    exc.close()
                     time.sleep(0.01)
             self.assertIsNotNone(body, "/v1/status did not become live")
             self.assertLess(len(body), 512)
@@ -958,6 +1197,7 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as caught:
                 urlopen(url, timeout=2)
             self.assertEqual(caught.exception.code, 404)
+            caught.exception.close()
 
     def test_http_snapshot_caches_bytes_and_status_probe_never_encodes_snapshot(self):
         parent, child = multiprocessing.Pipe()
