@@ -48,6 +48,7 @@ struct Diagnostics {
     timer_wakes: AtomicU64,
     fallback_waits: AtomicU64,
     fallback_timeouts: AtomicU64,
+    timer_arm_attempts: AtomicU64,
     timer_arm_failures: AtomicU64,
     wait_failures: AtomicU64,
     notify_failures: AtomicU64,
@@ -72,6 +73,8 @@ pub(crate) struct RenderWakeStats {
     pub(crate) timer_wakes: u64,
     pub(crate) fallback_waits: u64,
     pub(crate) fallback_timeouts: u64,
+    /// Actual SetWaitableTimer calls, including failed attempts.
+    pub(crate) timer_arm_attempts: u64,
     pub(crate) timer_arm_failures: u64,
     pub(crate) wait_failures: u64,
     pub(crate) notify_failures: u64,
@@ -164,6 +167,7 @@ impl RenderWake {
             timer_wakes: d.timer_wakes.load(Relaxed),
             fallback_waits: d.fallback_waits.load(Relaxed),
             fallback_timeouts: d.fallback_timeouts.load(Relaxed),
+            timer_arm_attempts: d.timer_arm_attempts.load(Relaxed),
             timer_arm_failures: d.timer_arm_failures.load(Relaxed),
             wait_failures: d.wait_failures.load(Relaxed),
             notify_failures: d.notify_failures.load(Relaxed),
@@ -200,6 +204,7 @@ impl RenderWake {
                 return Ok(());
             }
             let ticks = -(remaining.as_nanos().div_ceil(100).min(i64::MAX as u128) as i64);
+            self.diagnostics.timer_arm_attempts.fetch_add(1, Relaxed);
             (unsafe { SetWaitableTimer(timer, &ticks, 0, null_mut(), null_mut(), 0) }) != 0
         } else {
             false
@@ -301,9 +306,41 @@ mod tests {
         let stats = wake.stats();
         assert_eq!(stats.event_wakes, 1);
         assert_eq!(stats.timed_waits, 1);
+        assert_eq!(stats.timer_arm_attempts, u64::from(wake.timer != 0));
+        assert_eq!(
+            stats.timer_arm_attempts,
+            stats.timer_wakes + stats.timer_arm_failures
+        );
         assert_eq!(stats.timer_wakes + stats.fallback_timeouts, 1);
         assert_eq!(stats.wait_failures, 0);
         assert_eq!(stats.notify_failures, 0);
+    }
+
+    #[test]
+    fn pending_events_only_count_an_arm_when_a_timer_was_available() {
+        let mut wake = RenderWake::new().unwrap();
+        let timer = wake.timer;
+        wake.notify();
+        wake.wait_until(Some(Instant::now() + Duration::from_secs(2)))
+            .unwrap();
+        let first = wake.stats();
+        assert_eq!(first.timed_waits, 1);
+        assert_eq!(first.timer_arm_attempts, u64::from(timer != 0));
+        assert_eq!(first.event_wakes, 1);
+        assert_eq!(first.timer_wakes, 0);
+
+        // Exercise the millisecond fallback without actually idling for
+        // the full timeout. Restore the handle so Drop closes it normally.
+        wake.notify();
+        wake.timer = 0;
+        let result = wake.wait_until(Some(Instant::now() + Duration::from_secs(2)));
+        wake.timer = timer;
+        result.unwrap();
+        let second = wake.stats();
+        assert_eq!(second.event_wakes, 2);
+        assert_eq!(second.timed_waits, 2);
+        assert_eq!(second.timer_arm_attempts, first.timer_arm_attempts);
+        assert_eq!(second.fallback_waits, first.fallback_waits + 1);
     }
 
     #[test]
@@ -324,6 +361,7 @@ mod tests {
         wake.notify();
         wake.wait_until(Some(deadline)).unwrap();
         assert_eq!(wake.stats().timed_waits, 0);
+        assert_eq!(wake.stats().timer_arm_attempts, 0);
         assert_eq!(wake.stats().event_wakes, 0);
         wake.wait_until(None).unwrap();
         assert_eq!(wake.stats().event_wakes, 1);

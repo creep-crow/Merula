@@ -330,6 +330,18 @@ const FakeAsio = struct {
     starve_on_held_service: u64 = 0,
     starve_on_second_stats: u64 = 0,
     buffered_after_second_stats: ?u64 = null,
+    rate: f64 = 48000,
+    buffer: u32 = 256,
+    written_frames: u64 = 0,
+    written_seconds: f64 = 0,
+    lookahead: u32 = 0,
+    service_failure: i32 = 0,
+    service_calls: usize = 0,
+    wait_calls: usize = 0,
+    last_wait_ms: u32 = 0,
+    drained: bool = false,
+    finish_calls: u32 = 0,
+    submitted: u64 = 0,
 
     fn fromHandle(handle: AsioHandle) *FakeAsio {
         return @ptrCast(@alignCast(handle.?));
@@ -337,11 +349,20 @@ const FakeAsio = struct {
 
     fn service(handle: AsioHandle) callconv(.C) i32 {
         const self = fromHandle(handle);
+        self.service_calls += 1;
+        if (self.service_failure != 0) return self.service_failure;
         if (self.held and self.starve_on_held_service > 0) {
             self.starvation_frames += self.starve_on_held_service;
             self.starve_on_held_service = 0;
         }
         return 0;
+    }
+
+    fn serviceWait(handle: AsioHandle, timeout_ms: u32) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        self.wait_calls += 1;
+        self.last_wait_ms = timeout_ms;
+        return self.service_failure;
     }
 
     fn stats(handle: AsioHandle, out: AsioStatsPtr) callconv(.C) i32 {
@@ -358,8 +379,9 @@ const FakeAsio = struct {
         out.*.starvation_frames = self.starvation_frames;
         out.*.buffered_source_frames = self.buffered_source_frames;
         out.*.minimum_prime_frames = self.minimum_prime_frames;
-        out.*.device_sample_rate = 48000;
-        out.*.device_buffer_frames = 256;
+        out.*.device_sample_rate = self.rate;
+        out.*.device_buffer_frames = self.buffer;
+        out.*.drained = @intFromBool(self.drained);
         return 0;
     }
 
@@ -374,7 +396,20 @@ const FakeAsio = struct {
         return 0;
     }
 
-    fn submit(_: AsioHandle, _: u64, _: [*c]const f32, _: u32) callconv(.C) i32 {
+    fn submit(handle: AsioHandle, first: u64, _: [*c]const f32, frames: u32) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        if (first != self.submitted or self.finish_calls != 0) return -22;
+        if (self.buffered_source_frames + frames > 192_000) return -5;
+        self.buffered_source_frames += frames;
+        self.submitted += frames;
+        return 0;
+    }
+
+    fn deviceFrames(handle: AsioHandle, frames: [*c]u64, seconds: [*c]f64, lookahead: [*c]u32) callconv(.C) i32 {
+        const self = fromHandle(handle);
+        frames.* = self.written_frames;
+        seconds.* = self.written_seconds;
+        lookahead.* = self.lookahead;
         return 0;
     }
 
@@ -382,7 +417,8 @@ const FakeAsio = struct {
         return 0;
     }
 
-    fn finishInput(_: AsioHandle) callconv(.C) i32 {
+    fn finishInput(handle: AsioHandle) callconv(.C) i32 {
+        fromHandle(handle).finish_calls += 1;
         return 0;
     }
 
@@ -406,6 +442,50 @@ const FakeAsio = struct {
         };
     }
 };
+
+test "ASIO event wait is bounded, uses one wait per live pump and stops at EOF" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    var fake = FakeAsio{ .buffered_source_frames = 1000 };
+    var backend = try fake.initBackend(stream);
+    // Older ABI v1 drivers have no wait export.
+    try expect(!backend.usesCallbackWait());
+    try backend.pump();
+    try expect(fake.service_calls == 1 and fake.wait_calls == 0);
+    backend.service_wait_fn = FakeAsio.serviceWait;
+    backend.stream = null;
+    try expect(!backend.usesCallbackWait());
+    try backend.pump();
+    backend.stream = stream;
+    try expect(backend.usesCallbackWait());
+    try backend.pump();
+    try expect(fake.service_calls == 1 and fake.wait_calls == 1 and fake.last_wait_ms == 1);
+    // Refill on a held device is nonblocking, even on a wait-capable DLL.
+    fake.starvation_frames = 256;
+    try backend.pump();
+    try expect(fake.wait_calls == 2 and fake.service_calls == 2);
+    try expect(!fake.held and fake.hold_calls == 2 and backend.state == .playing);
+    stream.finish();
+    fake.drained = true;
+    try backend.pump();
+    try expect(!backend.usesCallbackWait() and backend.state == .done);
+    try backend.pump();
+    try expect(fake.wait_calls == 3 and fake.service_calls == 2);
+}
+
+test "ASIO event service failure releases queued leases and never falls back to a second call" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2 });
+    var fake = FakeAsio{ .service_failure = -95 };
+    var backend = try fake.initBackend(stream);
+    backend.service_wait_fn = FakeAsio.serviceWait;
+    var leases = StereoLeases{};
+    try leases.push(stream, 0, 480, false);
+    try std.testing.expectError(error.AsioSampleRateUnsupported, backend.pump());
+    try expect(stream.snapshot().state == .faulted and leases.released == 1);
+    try expect(fake.wait_calls == 1 and fake.service_calls == 0 and fake.stats_calls == 0);
+}
 
 test "same-pass rebuffer recovery refreshes last_starved before unhold" {
     const stream = try asio.Stream.create(std.testing.allocator);
@@ -470,4 +550,204 @@ test "playing starvation between first and second stats_fn triggers rebuffer on 
     try std.testing.expect(fake.held);
     try std.testing.expectEqual(@import("output_stream.zig").State.rebuffering, stream.snapshot().state);
     try std.testing.expectEqual(@as(u32, 1), stream.snapshot().rebuffers);
+}
+
+const StereoLeases = struct {
+    const pcm = [_]f32{0.25} ** (asio.Stream.frames * 2);
+    released: usize = 0,
+
+    fn release(token: ?*anyopaque) callconv(.C) void {
+        const self: *@This() = @ptrCast(@alignCast(token.?));
+        self.released += 1;
+    }
+
+    fn push(self: *@This(), stream: *asio.Stream, first: u64, frames: u32, tail: bool) !void {
+        try stream.pushLease(first, .{ .pcm = &pcm, .frames = frames, .token = self, .release_fn = release }, tail);
+    }
+};
+
+test "ASIO owner paces a full DSP tail and services a rate change while the native queue is full" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    var config = @import("output_processing.zig").Config{
+        .channels = 2,
+        .lookahead_frames = 4800,
+        .eq_enabled = true,
+        .eq_global_count = 1,
+        .conv_enabled = true,
+        .conv_tail_frames = 65535,
+    };
+    config.delay_frames[0] = 48000;
+    config.eq_global_bands[0] = .{ .enabled = 1, .frequency_hz = 10, .gain_db = 6, .q = 30 };
+    try stream.configure(config);
+    const tail = stream.timing().tail_frames;
+    try expect(tail == 214335);
+    const live = 4800;
+    var leases = StereoLeases{};
+    var fake = FakeAsio{ .rate = 44100 };
+    var backend = try fake.initBackend(stream);
+    backend.state = .waiting;
+    var first: u32 = 0;
+    var paused = false;
+    for (0..2000) |_| {
+        // Model the Rust pool. The producer can refill each returned lease
+        // immediately, but can never have more than 32 outstanding.
+        while (first < live + tail and stream.count < asio.Stream.slots) {
+            const frames = @min(live + tail - first, asio.Stream.frames);
+            try leases.push(stream, first, frames, first >= live);
+            first += frames;
+            if (first == live + tail) stream.finish();
+        }
+        const released = leases.released;
+        try backend.pump();
+        try expect(fake.buffered_source_frames + 4096 + 1024 <= 192_000);
+        if (backend.state == .done) break;
+        if (!paused and stream.count != 0 and leases.released == released) {
+            paused = true;
+            fake.rate = 96000;
+            fake.minimum_prime_frames = 512;
+            try backend.pump();
+            try expect(stream.snapshot().device_sample_rate == 96000);
+            try expect(leases.released == released and fake.finish_calls == 0);
+            // A callback after native discard can lower the stats before
+            // the consumed queue storage is reclaimed by the next service.
+            fake.buffered_source_frames -= 4096;
+            try backend.pump();
+            try expect(leases.released == released);
+        }
+        // Keep the callback frozen until backpressure takes effect. Once it
+        // resumes, drain slower than the producer to exercise repeated holds.
+        if (paused) fake.buffered_source_frames -|= 240;
+        fake.drained = fake.finish_calls == 1 and fake.buffered_source_frames == 0;
+    }
+    const done = stream.snapshot();
+    try expect(paused and done.state == .done and fake.finish_calls == 1);
+    try expect(done.received_frames == live and done.dsp_tail_frames == tail and done.submitted_frames == live + tail);
+    try expect(done.pool_blocks_received == leases.released and done.pool_blocks_released == leases.released);
+}
+
+test "ASIO live source crosses queue capacity and resumes after a gap with a larger device minimum" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2 });
+    var leases = StereoLeases{};
+    var fake = FakeAsio{};
+    var backend = try fake.initBackend(stream);
+    backend.state = .waiting;
+    backend.limits.prebuffer_frames = 48000;
+    for (0..1200) |i| {
+        if (i == 500) {
+            fake.buffered_source_frames = 0;
+            fake.starvation_frames += 128;
+            try backend.pump();
+            try expect(backend.state == .rebuffering and fake.held);
+            fake.rate = 44100;
+            fake.minimum_prime_frames = 52800;
+        }
+        try leases.push(stream, i * 480, 480, false);
+        try backend.pump();
+        if (i < 99) {
+            try expect(backend.state == .waiting);
+        } else if (i >= 500 and i < 609) {
+            try expect(backend.state == .rebuffering and fake.held);
+        } else {
+            try expect(backend.state == .playing and !fake.held);
+            fake.buffered_source_frames -= 480;
+        }
+    }
+    try expect(leases.released == 1200 and fake.submitted == 1200 * 480);
+    try expect(fake.finish_calls == 0 and fake.hold_calls == 2);
+}
+
+test "ASIO unreachable prime minimum fails without holding leases at startup or recovery" {
+    for ([_]bool{ false, true }) |recovery| {
+        const stream = try asio.Stream.create(std.testing.allocator);
+        defer stream.destroy();
+        try stream.configure(.{ .channels = 2 });
+        var fake = FakeAsio{ .minimum_prime_frames = 192001 };
+        var backend = try fake.initBackend(stream);
+        if (recovery) fake.starvation_frames = 1 else backend.state = .waiting;
+        var leases = StereoLeases{};
+        for (0..8) |i| try leases.push(stream, i * 480, 480, false);
+        try std.testing.expectError(error.AsioPrebufferTooLarge, backend.pump());
+        try expect(stream.snapshot().state == .faulted and leases.released == 8);
+    }
+}
+
+test "ASIO owner reports the active clock and cumulative device duration across a reset" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2 });
+    var fake = FakeAsio{ .rate = 44100, .buffer = 128, .lookahead = 156 };
+    var backend = try fake.initBackend(stream);
+    backend.state = .waiting;
+    try backend.pump();
+    const legacy = stream.snapshot();
+    try expect(legacy.written_frames == null and legacy.written_seconds == null and legacy.resampler_lookahead == null);
+    backend.device_frames_fn = FakeAsio.deviceFrames;
+    try backend.pump();
+    const waiting = stream.snapshot();
+    try expect(waiting.state == .waiting and waiting.device_sample_rate == 44100);
+    try expect(waiting.written_frames == 0 and waiting.written_seconds == 0 and waiting.resampler_lookahead == 156);
+    try expect(waiting.deviceClock(44100, waiting.device_observed_at).mismatch == false);
+    // The host can continue polling a stream while its owner blocks in a
+    // vendor call. A fresh file must not keep the old device reading alive.
+    var later = waiting.device_observed_at.?;
+    later.timestamp += 2 * std.os.windows.QueryPerformanceFrequency();
+    const expired = waiting.deviceClock(44100, later);
+    try expect(expired.rate == null and expired.buffer_ms == null and expired.mismatch == null);
+    try expect(waiting.deviceClock(44100, null).rate == null);
+
+    var token = StereoLeases{};
+    const publish = @import("output_stream.zig").publishPool;
+    try expect(publish(stream, 0, &StereoLeases.pcm, 480, 2, 0, &token, StereoLeases.release) == 0);
+    try expect(publish(stream, 480, &StereoLeases.pcm, 432, 2, 0, &token, StereoLeases.release) == 0);
+    try expect(publish(stream, 912, &StereoLeases.pcm, 48, 2, 1, &token, StereoLeases.release) == 0);
+    try backend.pump();
+    try expect(stream.snapshot().state == .playing and token.released == 3);
+    fake.written_frames = 441;
+    fake.written_seconds = 0.010;
+    fake.buffered_source_frames = 480;
+    fake.rate = 0;
+    fake.buffer = 0;
+    try backend.pump();
+    const pending = stream.snapshot();
+    try expect(pending.deviceClock(44100, pending.device_observed_at).rate == null and pending.resampler_lookahead == null);
+    stream.finish();
+    fake.rate = 96000;
+    fake.buffer = 256;
+    fake.lookahead = 143;
+    try backend.pump();
+    const draining = stream.snapshot();
+    try expect(draining.state == .draining and fake.finish_calls == 1 and draining.resampler_lookahead == 143);
+    const clock = draining.deviceClock(44100, draining.device_observed_at);
+    try expect(clock.rate == 96000 and clock.mismatch == true and clock.buffer_frames == 256);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.0 / 3.0), clock.buffer_ms.?, 1e-10);
+    fake.written_frames += 960;
+    fake.written_seconds += 0.010;
+    fake.buffered_source_frames = 0;
+    fake.drained = true;
+    try backend.pump();
+    try backend.pump();
+    const done = stream.snapshot();
+    try expect(done.state == .done and done.failure == null and fake.finish_calls == 1);
+    try expect(done.received_frames == 912 and done.dsp_tail_frames == 48 and done.submitted_frames == 960);
+    try expect(done.pool_blocks_received == 3 and done.pool_blocks_released == 3);
+    try expect(done.written_frames == 1401 and done.written_seconds == 0.020);
+    try expect(done.deviceClock(44100, null).rate == 96000);
+}
+
+test "unsupported ASIO reset faults the stream without publishing the previous clock" {
+    const stream = try asio.Stream.create(std.testing.allocator);
+    defer stream.destroy();
+    var fake = FakeAsio{ .rate = 96000 };
+    var backend = try fake.initBackend(stream);
+    try backend.pump();
+    fake.service_failure = -95;
+    try std.testing.expectError(error.AsioSampleRateUnsupported, backend.pump());
+    const failure = stream.snapshot();
+    try expect(failure.state == .faulted);
+    try std.testing.expectEqual(@as(?anyerror, error.AsioSampleRateUnsupported), failure.failure);
+    const clock = failure.deviceClock(96000, failure.device_observed_at);
+    try expect(clock.rate == null and clock.mismatch == null and clock.buffer_frames == null);
 }

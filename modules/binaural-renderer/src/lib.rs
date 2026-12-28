@@ -1,18 +1,34 @@
 #![forbid(unsafe_code)]
 use std::sync::Arc;
+mod assets;
+mod calibration;
+mod correction;
 pub mod crossfeed;
+#[cfg(test)]
+#[path = "../tests/support/diffuse_power.rs"]
+mod diffuse_power;
 pub mod direct_path;
+mod dtf;
+mod dvf;
+mod glide;
 pub mod hoa_bus;
+mod hoa_fir;
+mod hoa_input;
 pub mod hptf;
 pub mod hrtf;
+mod mesh;
 pub mod metrics;
 mod mixer;
 pub mod pose;
 pub mod profile_file;
 pub mod room;
+mod rotation;
 mod routing;
 pub mod scene;
+mod shared_correction;
 pub mod sofa;
+mod solver;
+pub mod upsample;
 pub use pose::*;
 pub use scene::*;
 
@@ -22,6 +38,15 @@ pub enum BinauralMode {
     ReferenceCrossfeed = 0,
     DynamicHybridSpatial = 1,
     MeasuredControlRoomBrir = 2,
+}
+
+/// Decoder selection is structural. Both supported orders are prepared before
+/// playback, but the single and bilateral layouts require different histories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecoderMode {
+    MagLsPc,
+    #[default]
+    BiMagLs,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +61,10 @@ pub struct CrossfeedConfig {
 pub struct HybridSpatialConfig {
     pub max_direct_objects: usize,
     pub hoa_order: u8,
+    pub decoder: DecoderMode,
+    /// Explicit analytic reference for offline comparisons. A caller-supplied
+    /// SOFA file always takes priority, including any errors encountered.
+    pub reference: bool,
     pub head_radius_m: f32,
     pub near_field_dvf: bool,
     pub externalization: f32,
@@ -84,6 +113,7 @@ pub enum BinauralError {
     InvalidConfig(String),
     InvalidFrameLength { expected: usize, got: usize },
     NonFiniteInput,
+    InvalidRoomResponse,
     InvalidScene,
     SofaLoadFailed(String),
     BrirLoadFailed(String),
@@ -147,8 +177,10 @@ impl Default for BinauralConfig {
             hybrid: HybridSpatialConfig {
                 max_direct_objects: 16,
                 hoa_order: 3,
+                decoder: DecoderMode::BiMagLs,
+                reference: false,
                 head_radius_m: 0.0875,
-                near_field_dvf: false,
+                near_field_dvf: true,
                 externalization: 0.65,
                 rt60_mid_s: 0.28,
                 room_dims_m: [4.2, 5., 2.8],
@@ -165,6 +197,14 @@ impl Default for BinauralConfig {
     }
 }
 impl BinauralConfig {
+    /// Use the symmetric analytic head for repeatable physical controls.
+    pub fn reference() -> Self {
+        let mut cfg = Self::default();
+        cfg.hybrid.reference = true;
+        cfg.hybrid.near_field_dvf = false;
+        cfg
+    }
+
     pub fn valid(&self) -> bool {
         let c = &self.crossfeed;
         let h = &self.hybrid;
@@ -189,13 +229,64 @@ impl BinauralConfig {
                 .is_none_or(|t| t.is_finite() && t >= 0.)
     }
 }
-const HISTORY: usize = 128;
 const MAX_SCENE_OBJECTS: usize = 8 * (MAX_DYNAMIC_OBJECTS + MAX_BED_CHANNELS);
+const MAX_PCM: f32 = 1e10;
+const MAX_GAIN: f32 = 1e6;
+
+// Flush subnormal inputs before applying gain and avoid generating
+// new subnormals on attenuation. Compare magnitude bits so the checks
+// themselves avoid arithmetic on subnormal values.
+const PCM_FLOOR: f32 = f32::MIN_POSITIVE;
+// An internal floor 72 dB below the least normal input prevents dying
+// recurrences from feeding subnormals to whole FIR and HOA banks.
+const STATE_FLOOR: f32 = PCM_FLOOR * (SPATIAL_SCALE / 4096.);
+// A single gain domain spans the direct and HOA paths, including pending
+// arrivals. This exact power of two keeps quiet normal samples away from
+// gradual underflow inside FFTs and multi-tap filters. Max validated input
+// is 1e10 * 1e6 per source, before scaling. Undo only after both buses drain.
+const SPATIAL_SCALE: f32 = (1_u32 << 24) as f32;
+
+#[inline]
+fn audible_gain(gain: f32) -> f32 {
+    if gain.abs().to_bits() < PCM_FLOOR.to_bits() {
+        0.
+    } else {
+        gain
+    }
+}
+
+#[inline]
+fn pcm_threshold(gain: f32) -> u32 {
+    if gain == 0. {
+        u32::MAX
+    } else {
+        (PCM_FLOOR / gain.abs().min(1.)).to_bits()
+    }
+}
+
+#[inline]
+fn flush_pcm(x: f32, floor: u32) -> f32 {
+    if x.abs().to_bits() < floor { 0. } else { x }
+}
+
+// Ordered magnitude bits reject NaNs and infinities as well as out-of-range
+// finite values. The non-short-circuit reduction lets the compiler check
+// multiple samples per instruction for objects, beds and native fields.
+#[inline]
+fn valid_pcm(pcm: &[f32]) -> bool {
+    pcm.iter().fold(true, |valid, x| {
+        valid & (x.abs().to_bits() <= MAX_PCM.to_bits())
+    })
+}
+
 pub struct BinauralEngine {
     config: BinauralConfig,
     slot: Arc<AtomicHeadPoseSlot>,
     pose: HeadPose,
-    profile: Option<sofa::Profile>,
+    head: assets::SpatialHead,
+    bus: hoa_bus::HoaBus,
+    // Only an opt-in bilateral session needs a separate single-bus decoder.
+    native_bus: Option<Box<hoa_bus::HoaBus>>,
     front_itd_us_per_m: f32,
     routes: routing::Routes,
     cross: crossfeed::Crossfeed,
@@ -203,6 +294,7 @@ pub struct BinauralEngine {
     measured: Option<Box<dyn room::MeasuredRoom>>,
     stereo: Vec<[f32; 2]>,
     spatial: Vec<[f32; 2]>,
+    clean: Vec<f32>,
     send: Vec<f32>,
     brir: Vec<[f32; 2]>,
     mixer: mixer::Mixer,
@@ -236,40 +328,42 @@ impl BinauralEngine {
                 "A prepared BRIR is required".into(),
             ));
         }
-        let profile = config
-            .hybrid
-            .sofa_path
-            .as_deref()
-            .map(sofa::Profile::load)
-            .transpose()?;
         let n = config.block_frames;
-        let front_itd_us_per_m = profile.as_ref().map_or(0., |p| {
-            p.kernel(0., 0., 0.0875).itd * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
+        let (head, bus) = assets::prepare(&config.hybrid, n)?;
+        let front_itd_us_per_m = head.profile.as_ref().map_or(0., |p| {
+            p.weighted_delay(p.weights(0., 0.), 0.0875) * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
         });
         let (measured_gain, measured_onset) = if let Some(room) = measured.as_deref_mut() {
             mixer::calibrate(room, n).ok_or_else(|| {
-                BinauralError::BrirLoadFailed("Silent or non-finite measured room response".into())
+                BinauralError::BrirLoadFailed(
+                    "Silent, non-finite or excessive measured room response".into(),
+                )
             })?
         } else {
             (1., 0)
         };
+        let mixer = mixer::Mixer::new(&config, measured_gain, measured_onset, head.reference_gain);
+        let routes = routing::Routes::new(n, head.glider.as_deref());
         Ok(Self {
-            profile,
+            head,
+            bus,
+            native_bus: None,
             front_itd_us_per_m,
-            mixer: mixer::Mixer::new(&config, measured_gain, measured_onset),
+            mixer,
             cross_alignment: mixer::Alignment::new(0),
             brir_alignment: mixer::Alignment::new(measured_onset),
             protect: mixer::Ramp::new(config.hybrid.drr_front_protect_db),
             meter_input: vec![[0.; 2]; n],
             slot,
             pose: HeadPose::default(),
-            routes: routing::Routes::new(),
+            routes,
             room: room::Room::new(&config.hybrid),
             measured,
             config,
             cross: Default::default(),
             stereo: vec![[0.; 2]; n],
             spatial: vec![[0.; 2]; n],
+            clean: vec![0.; n],
             send: vec![0.; n],
             brir: vec![[0.; 2]; n],
             metrics: Default::default(),
@@ -277,6 +371,10 @@ impl BinauralEngine {
     }
     pub fn reset(&mut self) {
         self.routes.reset();
+        self.bus.reset();
+        if let Some(native) = &mut self.native_bus {
+            native.reset();
+        }
         self.room.reset();
         self.cross = Default::default();
         if let Some(r) = &mut self.measured {
@@ -295,6 +393,8 @@ impl BinauralEngine {
     pub fn update(&mut self, c: &BinauralConfig) -> bool {
         if !c.valid()
             || c.block_frames != self.config.block_frames
+            || c.hybrid.decoder != self.config.hybrid.decoder
+            || c.hybrid.reference != self.config.hybrid.reference
             || (c.mode == BinauralMode::MeasuredControlRoomBrir && self.measured.is_none())
             || (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
             || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
@@ -341,7 +441,13 @@ impl BinauralEngine {
             0
         };
         if spatial {
-            tail = tail.max(HISTORY).max(self.room.tail());
+            tail = tail
+                .max(self.routes.tail_frames())
+                .max(self.bus.tail_frames())
+                .max(self.room.tail());
+            if let Some(native) = &self.native_bus {
+                tail = tail.max(native.tail_frames());
+            }
         }
         if measured && let Some(r) = &self.measured {
             tail = tail.max(self.brir_alignment.tail(r.tail_frames()));
@@ -386,7 +492,14 @@ impl BinauralEngine {
         bed: Option<BedChannel>,
         active: [bool; 3],
     ) {
-        let [world_az, world_el, _] = spherical(position);
+        let gain = audible_gain(gain);
+        let floor = pcm_threshold(gain);
+        for (dst, &x) in self.clean.iter_mut().zip(pcm) {
+            *dst = SPATIAL_SCALE * flush_pcm(x, floor);
+        }
+        let pcm = &self.clean;
+        let angles = spherical(position);
+        let [world_az, world_el, _] = angles;
         if active[0] || active[2] {
             let pan = match bed {
                 Some(BedChannel::FrontLeft) => 1.,
@@ -396,6 +509,7 @@ impl BinauralEngine {
             let gl = gain * ((1. + pan) * 0.5).sqrt();
             let gr = gain * ((1. - pan) * 0.5).sqrt();
             for (x, s) in pcm.iter().zip(&mut self.stereo) {
+                let x = x * (1. / SPATIAL_SCALE);
                 s[0] += gl * x;
                 s[1] += gr * x;
             }
@@ -403,43 +517,50 @@ impl BinauralEngine {
         if !active[1] {
             return;
         }
-        let point = if bed.is_some() {
-            self.pose.relative_direction(position)
+        let world = if bed.is_some() {
+            position
         } else {
-            self.pose.relative(position)
+            self.pose.translated(position)
         };
-        let [az, el, _] = spherical(point).map(|x| x as f32);
         let h = &self.config.hybrid;
         // Frontal dialogue protection belongs to the scene. Looking away
         // must not turn up the global room return.
         let coeff = -0.05 * ((world_az.cos() * world_el.cos()) as f32).max(0.).powi(4);
-        let first = gain * 10f32.powf(coeff * self.protect.value(0));
-        let last = gain * 10f32.powf(coeff * self.protect.value(pcm.len()));
+        let start = coeff * self.protect.value(0);
+        let end = coeff * self.protect.value(pcm.len());
+        let first = gain * 10f32.powf(start);
+        let last = if end == start {
+            first
+        } else {
+            gain * 10f32.powf(end)
+        };
         let step = (last - first) / pcm.len() as f32;
-        for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
-            *send += (first + step * (i + 1) as f32) * x;
+        // Typically the protection ramp is stationary. Accumulate the
+        // same room history even when the preview is currently muted.
+        if step == 0. {
+            let send_gain = first + step;
+            for (x, send) in pcm.iter().zip(&mut self.send) {
+                *send += send_gain * x;
+            }
+        } else {
+            for (i, (x, send)) in pcm.iter().zip(&mut self.send).enumerate() {
+                *send += (first + step * (i + 1) as u32 as f32) * x;
+            }
         }
-        if let Some((v, direct)) = self.routes.voice(id) {
-            let used_sofa = self.profile.is_some() && direct;
-            let hoa_order = (!direct).then_some(h.hoa_order);
-            let key = direct_path::LookupKey::new(az, el, h.head_radius_m, used_sofa, hoa_order);
-            let (kernel, taps) = if let Some(cached) = v.cached_kernel(key) {
-                cached
-            } else {
-                let resolved = if let Some(profile) = self.profile.as_ref().filter(|_| direct) {
-                    (profile.kernel(az, el, h.head_radius_m), hrtf::TAPS)
-                } else {
-                    (
-                        hrtf::Kernel::synthetic(az, el, h.head_radius_m, hoa_order),
-                        2,
-                    )
-                };
-                v.set_cache_key(key);
-                resolved
-            };
-            v.render(pcm, gain, kernel, taps, &mut self.spatial);
-            v.remaining = HISTORY;
-        }
+        self.routes.render(
+            routing::SpatialInput {
+                id,
+                pcm,
+                gain,
+                world,
+                pose: &self.pose,
+                head: &self.head,
+                config: h,
+            },
+            (world.map(f64::to_bits) == position.map(f64::to_bits)).then_some(angles),
+            &mut self.bus,
+            &mut self.spatial,
+        );
     }
 
     fn validate<'a>(
@@ -464,7 +585,7 @@ impl BinauralEngine {
         }
         let check = |pcm: &[f32]| {
             length(pcm.len())?;
-            if pcm.iter().any(|x| !x.is_finite() || x.abs() > 1e10) {
+            if !valid_pcm(pcm) {
                 return Err(BinauralError::NonFiniteInput);
             }
             Ok(())
@@ -487,7 +608,7 @@ impl BinauralEngine {
         for o in scene.objects {
             check(o.pcm)?;
             if !o.gain.is_finite()
-                || o.gain.abs() > 1e6
+                || o.gain.abs() > MAX_GAIN
                 || !o.raw_xyz_m.iter().all(|x| x.abs() <= pose::MAX_COORD_M)
             {
                 return Err(BinauralError::NonFiniteInput);
@@ -506,6 +627,19 @@ impl BinauralEngine {
         l: &mut [f32],
         r: &mut [f32],
     ) -> Result<(), BinauralError> {
+        self.render_scene(scene, &[], l, r)
+    }
+
+    // Keep the compiled worker's ordinary block path visible to its stack
+    // audit. The empty native input is a compile-time constant on that path.
+    #[inline(always)]
+    fn render_scene(
+        &mut self,
+        scene: &SceneFrame<'_>,
+        hoa_scenes: &[HoaSceneSlice<'_>],
+        l: &mut [f32],
+        r: &mut [f32],
+    ) -> Result<(), BinauralError> {
         let lfe = self.validate(scene, l, r)?;
         if scene.discontinuity {
             self.reset();
@@ -518,9 +652,16 @@ impl BinauralEngine {
         let direct = if active[1] {
             self.spatial.fill([0.; 2]);
             self.send.fill(0.);
+            self.bus.begin(
+                self.config.hybrid.hoa_order,
+                self.config.hybrid.head_radius_m,
+                &self.pose,
+            );
             self.routes.commit(
                 scene,
                 self.config.hybrid.max_direct_objects,
+                &self.pose,
+                &mut self.bus,
                 &mut self.spatial,
             )
         } else {
@@ -544,6 +685,26 @@ impl BinauralEngine {
             }
         }
         if active[1] {
+            if let Some(native) = &mut self.native_bus {
+                // Keep pose, order/radius fades and tails on the same clock,
+                // including blocks sent through the original API.
+                native.begin(
+                    self.config.hybrid.hoa_order,
+                    self.config.hybrid.head_radius_m,
+                    &self.pose,
+                );
+                native.add_native(hoa_scenes);
+                native.finish_add(&mut self.spatial);
+            } else {
+                self.bus.add_native(hoa_scenes);
+            }
+            self.bus.finish_add(&mut self.spatial);
+            for x in self.spatial.iter_mut().flatten() {
+                *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+            }
+            for x in &mut self.send {
+                *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
+            }
             self.room.add(&self.send, &mut self.spatial);
         }
         self.protect.advance(scene.frames);
@@ -552,6 +713,20 @@ impl BinauralEngine {
         {
             self.brir.copy_from_slice(&self.stereo);
             brir.process(&mut self.brir);
+            // A custom room can violate the linear impulse response measured
+            // at preparation. Keep failures out of the alignment history and
+            // mark the discontinuity before accepting another scene.
+            if self
+                .brir
+                .iter()
+                .flatten()
+                .any(|x| !x.is_finite() || x.abs() > mixer::ROOM_OUTPUT_LIMIT)
+            {
+                self.reset();
+                l.fill(0.);
+                r.fill(0.);
+                return Err(BinauralError::InvalidRoomResponse);
+            }
             self.brir_alignment.process(&mut self.brir);
         }
         if active[0] {
@@ -598,6 +773,10 @@ impl BinauralEngine {
         if active[1] && !remaining[1] {
             self.room.reset();
             self.routes.reset();
+            self.bus.reset();
+            if let Some(native) = &mut self.native_bus {
+                native.reset();
+            }
         }
         if active[2]
             && !remaining[2]
@@ -649,87 +828,48 @@ mod tests {
 
         // Block 1: cold miss.
         run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 0);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(0));
         assert!(engine.is_direct_object(1, 1));
 
-        // Block 2: identical (az, el, head_radius_m, direct) -> cache hit.
+        // Block 2: identical (az, el, head_radius_m, used_sofa) -> cache hit.
         run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 1);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(1));
+
+        // Allow FIR + delay history to reach steady state, then verify bit-identical output.
+        for _ in 0..8 {
+            run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
+        }
+        let hits_before = engine.routes.voice_cache_hits(1).unwrap();
         let steady_l = l;
         let steady_r = r;
-
-        // Block 3: still identical -> second cache hit and identical steady-state output.
         run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 2);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before + 1));
         assert_eq!(l, steady_l);
         assert_eq!(r, steady_r);
 
-        // Block 4: direction changes -> cache miss.
+        // Direction change with ITD shift: miss on moving block (retimed), miss on
+        // settle block (ramps from retimed to unmodified), then hit on next static block.
+        let hits_after_steady = engine.routes.voice_cache_hits(1).unwrap();
         run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 2);
-
-        // Block 5: unchanged new direction -> cache hit.
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_after_steady));
         run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 3);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_after_steady));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_after_steady + 1)
+        );
 
-        // Block 6: head_radius_m changes -> cache miss.
+        // head_radius_m change -> cache miss.
+        let hits_before_radius = engine.routes.voice_cache_hits(1).unwrap();
         cfg.hybrid.head_radius_m = 0.095;
         assert!(engine.update(&cfg));
         run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 3);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_radius));
 
-        // Block 7: direct routing changes (SOFA -> synthetic HOA) -> cache miss.
-        cfg.hybrid.max_direct_objects = 0;
-        assert!(engine.update(&cfg));
-        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert!(!engine.is_direct_object(1, 1));
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 3);
-
-        // Block 8: unchanged HOA -> cache hit.
-        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 4);
-
-        // Block 9: hoa_order changes (3 -> 4) -> cache miss.
-        cfg.hybrid.hoa_order = 4;
-        assert!(engine.update(&cfg));
-        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 4);
-
-        // Block 10: switch back to SOFA direct -> cache miss.
-        cfg.hybrid.max_direct_objects = 16;
-        assert!(engine.update(&cfg));
-        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert!(engine.is_direct_object(1, 1));
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 4);
-
-        // Block 11: reset() clears voice pool and invalidates cache.
+        // reset() clears voice pool and invalidates cache.
         engine.reset();
         run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
-        assert_eq!(engine.routes.voice(1).unwrap().0.cache_hits(), 0);
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_static_voice_cache_overhead() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let mut voice = direct_path::Voice::default();
-        let key = direct_path::LookupKey::new(0.4, 0.2, 0.0875, true, None);
-        voice.set_cache_key(key);
-        for &voices in &[16usize, 64] {
-            let iters = 100_000usize;
-            let t0 = Instant::now();
-            let mut acc = 0.0_f32;
-            for _ in 0..iters {
-                for _ in 0..voices {
-                    let (k, _) = voice.cached_kernel(black_box(key)).unwrap();
-                    acc += k.itd;
-                }
-            }
-            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-            black_box(acc);
-            eprintln!("static cache hit voices={voices:2}: {us:.4} us/block");
-        }
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(0));
     }
 }
