@@ -147,6 +147,57 @@
         </div>
         <button type="button" id="retryNow" class="reconnect-retry-btn" data-i18n="config.reconnect.retryNow">立即重试</button>
       </div>
+      <section id="firstRunSetup" class="first-run-setup" aria-labelledby="firstRunHeading" hidden>
+        <div class="first-run-header">
+          <h2 id="firstRunHeading" data-i18n="config.setup.title">首次使用设置</h2>
+          <div class="first-run-meta">
+            <span id="firstRunProgress" class="first-run-progress" role="status" aria-live="polite"></span>
+            <button type="button" id="firstRunDismiss" class="first-run-dismiss" data-i18n="config.setup.dismiss">忽略</button>
+          </div>
+        </div>
+        <p id="firstRunRedirectNotice" class="first-run-notice" role="status" hidden data-i18n="config.setup.redirectNotice">启动 Merula 前请先选择并保存输出设备。</p>
+        <ol class="first-run-steps">
+          <li id="firstRunStep1" class="first-run-step" data-state="done">
+            <div class="first-run-step-copy">
+              <span class="first-run-badge" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 16 16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>
+              </span>
+              <p class="first-run-text">
+                <span class="first-run-step-title" data-i18n="config.setup.step1Title">Windows 空间音效</span>
+                <span class="first-run-sep" aria-hidden="true">—</span>
+                <span class="first-run-step-note" data-i18n="config.setup.step1Note">默认 PCM 已就绪（Dolby Atmos / DTS:X 为可选项，无需启用即可启动）</span>
+              </p>
+            </div>
+          </li>
+          <li id="firstRunStep2" class="first-run-step" data-state="active">
+            <div class="first-run-step-copy">
+              <span class="first-run-badge" id="firstRunStep2Badge" aria-hidden="true">2</span>
+              <span class="first-run-step-title" data-i18n="config.setup.step2Title">选择输出设备</span>
+            </div>
+            <div class="first-run-controls">
+              <div id="firstRunBackendGroup" class="first-run-backend" role="group" aria-label="音频后端" data-i18n-attr="aria-label:config.setup.backendAria">
+                <button type="button" id="firstRunBackendAsio" data-setup-backend="asio" aria-pressed="true" data-i18n="config.setup.backendAsio">ASIO</button>
+                <button type="button" id="firstRunBackendWasapi" data-setup-backend="wasapi" aria-pressed="false" data-i18n="config.setup.backendWasapi">WASAPI</button>
+                <button type="button" id="firstRunBackendAoip" data-setup-backend="aoip" aria-pressed="false" data-i18n="config.setup.backendAoip">AoIP</button>
+              </div>
+              <select id="firstRunDevice" class="first-run-device" aria-label="输出设备" data-i18n-attr="aria-label:config.setup.deviceAria"></select>
+              <input id="firstRunAoipIp" class="first-run-aoip-ip" type="text" hidden autocomplete="off" aria-label="AoIP 网卡 IP" placeholder="网卡 IP（例如 192.168.1.10）" data-i18n-attr="aria-label:config.setup.aoipIpAria;placeholder:config.setup.aoipIpPlaceholder">
+              <button type="button" id="firstRunSave" class="btn-primary" data-i18n="config.setup.saveOutput">保存输出</button>
+            </div>
+          </li>
+          <li id="firstRunStep3" class="first-run-step" data-state="pending">
+            <div class="first-run-step-copy">
+              <span class="first-run-badge" id="firstRunStep3Badge" aria-hidden="true">3</span>
+              <p class="first-run-text">
+                <span class="first-run-step-title" data-i18n="config.setup.step3Title">验证输出声道</span>
+                <span class="first-run-sep" aria-hidden="true">—</span>
+                <span class="first-run-step-note" data-i18n="config.setup.step3Note">先调低音量，再启动播放会话，用粉红噪声逐声道检查</span>
+              </p>
+            </div>
+            <button type="button" id="firstRunJumpTest" class="first-run-jump" data-i18n="config.setup.jumpTest">前往测试</button>
+          </li>
+        </ol>
+      </section>
       <div id="fields"></div>
       <details id="fullJsonDetails" data-section="json" class="config-disclosure" hidden>
         <summary><span data-i18n="config.fullJson.summary">高级：完整 JSON</span><span id="schemaVersionMeta" class="schema-version-meta" hidden></span></summary>

@@ -71,16 +71,6 @@ without `-Werror` and passing third-party include directories via `-isystem`.
 Builds then use their prepared offline cache. See [AGENTS.md](../AGENTS.md)
 for the local setup and suite commands.
 
-The Windows build and release jobs cache pip wheels keyed on
-`tools/ci/requirements-windows-schema.txt` and install `jsonschema==4.26.0` via
-`python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
-for the same playback fixtures tested by the scheduler. To refresh any of the
-three `tools/ci/requirements-*.txt` lockfiles when upgrading a pinned Python
-tool, regenerate the affected file with `uv pip compile --universal --python-version 3.12 --generate-hashes`
-(see [AGENTS.md](../AGENTS.md)), update `docs/core-source-manifest.json`, and
-verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
-`python tools/ci/Verify-Candidate.py`.
-
 ### Offline renderer contracts
 
 With the Windows toolchain and patched ROAR checkout prepared, run these
@@ -109,14 +99,14 @@ profile loader and CPU dispatch library. It covers the built-in SADIE II
 H7 profile, repeats library tests with the portable kernels forced, and
 checks both feature sets of the dispatch library. The synthetic SOFA
 holdout compares ear assignments and reports directional errors separately
-from diffuse power. Tests needing
-additional local SOFA files and the dense measurement runs are separate
+from diffuse power. Tests needing additional local SOFA files and the dense measurement runs are separate
 from hosted CI. See the [phase evidence](binaural/VALIDATION.md) for their
 inputs and results. The [acoustic measurement runner](../tools/ci/Measure-BinauralAcoustics.py)
 retains all 33 logs and verifies the input hashes and coverage of the
 measured and interpolated grids. G4 tests integrated power in 38 overlapping
 one-ERB bands at every 48-frame window. The maximum excess loss in each ear
-and route must stay below 1.5 dB. The 5 Hz tone grid, narrow dips and gain
+and route must stay below 1.5 dB. G5 uses analytic integration over
+13 full ERB bands between 2 and 4 kHz with a 1.5 dB limit. The 5 Hz tone grid, narrow dips and gain
 above the louder endpoint remain visible as diagnostics. Run the [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
 separately. It records 16 cases and fails on any block at or above 2 ms. Its Windows
 `--paced --mmcss` mode runs the benchmark thread in the same scheduling
@@ -130,9 +120,88 @@ external FFT frames, ingress polling and the separate writer.
 
 ### Windows build and test coverage
 
-The job builds the core product, MFT, PCM, browser backend and WASAPI, then
-FreeSurround 480/240. In `.github/workflows/windows-build.yml`,
-`tools/Build-Product.ps1` is invoked with `-SkipCroksorTests` so it builds the
+The Windows candidate workflow (`.github/workflows/windows-build.yml`) splits
+validation into three stages while preserving a single `source-and-contracts`
+status check for branch protection:
+
+- `build-and-lint` (`windows-2022`): runs pre-build source/boundary
+  (`tools/ci/Verify-Candidate.py`) and Markdown checks, restores pinned
+  toolchains, Cargo registry, and build-scoped incremental Rust/Zig caches,
+  prepares `tools/ci/Prepare-Windows.ps1 -Stage All`, runs
+  `tools/ci/Lint-Windows.ps1`, builds the core product, MFT, PCM, browser
+  backend, WASAPI (`tools/Build-Product.ps1 -SkipCroksorTests`), and
+  FreeSurround 480/240, re-verifies the source manifest, uploads the built
+  runtime outputs (`build/nsp-product/` and companion test binaries) as a
+  short-lived run-scoped artifact (`retention-days: 1`) for the `core` shard,
+  and preserves build logs as
+  `public-windows-logs-build-and-lint-<run_id>-<run_attempt>`.
+- `test-shards` (`windows-2022`, `needs: build-and-lint`, `fail-fast: false`):
+  runs `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` in parallel across three
+  balanced matrix shards with shard-scoped incremental caches and distinct
+  run/attempt-scoped log artifacts
+  (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
+  - `core` (`-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`): downloads
+    the built product outputs, caches pip wheels keyed on
+    `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
+    installs `jsonschema==4.26.0` via
+    `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
+    for the playback fixtures tested by the scheduler, runs the full
+    Croksor unit and integration test suite once with `--features aoip-output`
+    under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
+    `overflow-checks = true`, skipping the `#[ignore]` external-model test)
+    plus a focused default-feature library build check
+    (`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
+    target directory so `build/ci-test/croksor` is not invalidated), reads the
+    unstripped x64 Croksor DLL with
+    LLVM to check the combined first-party render stack against 16 KiB (this
+    static estimate includes the thread wrapper and render worker; it excludes
+    OS, runtime and external FFT frames, ingress polling and the separate
+    writer; see the [phase evidence](binaural/VALIDATION.md) for measured
+    scope), runs Zig unit tests and `native_library_probe.exe` compilation via
+    `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
+    and executing the unified `modules/zig-scheduler/tests_root.zig` suite in
+    `-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
+    optimized unit test runs and `build/zig-local-cache` cached alongside
+    `build/zig-cache`), scheduler lifecycle (`Test-Scheduler.py`), native ASIO
+    loader (`Test-NativeLibrary.py` inside the elevated install-layout stage,
+    writing `build/ci-logs/native-library.json`), non-elevated web-host and
+    playback migration contracts (`Test-WebHostUser.ps1`, running
+    `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
+    `build/ci-logs/playback-migration.json`), Python `unittest` suites across
+    `modules/pipeline-init` and `modules/telemetry`, and synthetic profile
+    extraction (`tools/capture-profile/test_extract.py`).
+  - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
+    runs the isolated `LsacAdapter`, `Binaural` (renderer, dispatch and Windows
+    profile tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
+    `bridge-family-dolby` unit tests, without `--features upstream-fixtures`)
+    offline Rust suites.
+  - `native-cpp` (`-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`):
+    prepares only the pinned LLVM and Zig toolchains and runs the isolated
+    C/C++ and Zig host-ABI suites plus `PackageRelease` (`tools/ci`).
+- `source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-shards]`,
+  `if: always()`): verifies that both `build-and-lint` and all `test-shards`
+  succeeded so branch-protection rules targeting `source-and-contracts` remain
+  intact.
+
+Because `.github/workflows/lint.yml` (`cross-platform-tests`) already gates the
+five cross-platform Python and Node suites (`modules/croksor`,
+`tools/edid-probe`, `modules/visualization-contract`,
+`modules/visualization-frontend` via `npm run test:offline`, and
+`modules/browser-identity/atomic-file.test.mjs`), `.github/workflows/windows-build.yml`
+passes `-SkipCrossPlatform` to `tools/ci/Test-Candidate.ps1` and omits
+`actions/setup-node`. Core still runs the release-DLL tests for headphones,
+PCM ingress and the LIRA pipeline. Linux skips these device-free contracts. Omitting `-SkipCrossPlatform` (the default for local runs
+and `.github/workflows/windows-release.yml`) continues to execute all suites
+including those five cross-platform suites.
+
+To refresh any of the three `tools/ci/requirements-*.txt` lockfiles when
+upgrading a pinned Python tool, regenerate the affected file with
+`uv pip compile --universal --python-version 3.12 --generate-hashes` (see
+[AGENTS.md](../AGENTS.md)), update `docs/core-source-manifest.json`, and
+verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
+`python tools/ci/Verify-Candidate.py`.
+
+In `build-and-lint`, `tools/Build-Product.ps1 -SkipCroksorTests` builds the
 release `nsp_croksor.dll` (`--release --features aoip-output`) and executes the
 offline Rust unit tests for `modules/native-receiver`, the FSA build-time tests
 including headless `popup-test.exe` (leaving hardware-dependent
@@ -141,31 +210,6 @@ including headless `popup-test.exe` (leaving hardware-dependent
 `NspStagingSecurityTest.exe`. The staging test checks file integrity and
 reparse-point handling and exercises additional ACL checks when elevated.
 Hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` remain unexecuted.
-During `tools/ci/Test-Candidate.ps1` (invoked with `-ReuseBuiltScheduler` in
-`windows-build.yml`), it runs the full Croksor unit and integration test suite
-once with `--features aoip-output` under `[profile.test]` (`opt-level = 3`,
-`debug-assertions = true`, `overflow-checks = true`, skipping the `#[ignore]`
-external-model test) plus a focused default-feature library build check
-(`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
-target directory so `build/ci-test/croksor` is not invalidated), Zig unit tests
-and `native_library_probe.exe` compilation via `-TestOnly` (reusing the prebuilt
-`-O ReleaseSafe` `merula-scheduler.exe` and executing the unified
-`modules/zig-scheduler/tests_root.zig` suite in `-O Debug` by default, with
-`-TestOptimize ReleaseSafe` available for opt-in optimized unit test runs and
-`build/zig-local-cache` cached alongside `build/zig-cache`), scheduler
-lifecycle (`Test-Scheduler.py`), native ASIO loader (`Test-NativeLibrary.py`
-inside the elevated install-layout stage, writing
-`build/ci-logs/native-library.json`), and non-elevated web-host and playback
-migration contracts (`Test-WebHostUser.ps1`, running `Test-WebHost.py` and
-`Test-PlaybackMigration.py` and writing `build/ci-logs/playback-migration.json`),
-the isolated `MediaFoundationDecoder` offline Rust suite (`nsp-mf-decoder` and
-`bridge-family-dolby` unit tests, without `--features upstream-fixtures`),
-Python `unittest` suites across `modules/pipeline-init`, `modules/telemetry`,
-`modules/croksor`, `tools/edid-probe`, and `modules/visualization-contract`,
-synthetic profile extraction, all offline frontend JavaScript tests via
-`npm run test:offline` (including `test-contrast.js`, excluding
-`test-navigation-fixture.js` and replay-dependent `test-spatial-pattern.js`),
-and `node --test modules/browser-identity/atomic-file.test.mjs`.
 
 In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also
 preserves `work/roar-product-1.2.1` and `build/ci-test/croksor-default`, keyed on
@@ -187,10 +231,8 @@ Croksor tests (`cargo test --release --features aoip-output`) continue to run
 in `.github/workflows/windows-release.yml` and standalone local
 `tools/Build-Product.ps1` runs without `-SkipCroksorTests`.
 
-It also runs the source/boundary (`tools/ci/Verify-Candidate.py`) and Markdown
-checks before and after the build. In `.github/workflows/windows-build.yml`,
-results and logs are retained in `build/ci-logs/` with read-only permissions
-and no release is published.
+In `.github/workflows/windows-build.yml`, results and logs are retained in
+`build/ci-logs/` with read-only permissions and no release is published.
 
 ## Tag-triggered release workflow
 

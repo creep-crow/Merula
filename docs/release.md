@@ -16,7 +16,7 @@ $pythonExe = python -c "import sys; print(sys.executable)"
 ./modules/fsa-integration/Configure-Scheduler.ps1 -Configuration $ini -TelemetryPython $pythonExe
 ```
 
-The scheduler is `merula-scheduler.exe`. The default home is %LOCALAPPDATA%/Merula. The tray uses the Merula Run value, MerulaWindow, a Local\Merula mutex and creep-crow.Merula AppUserModelID. The preview, telemetry, desktop web host and optional browser extension use 8865, 8866, 8867 and 8884. The Media Foundation class is {173E4427-2284-4AF4-8930-CEEF38EF8425}. Keep system format GUIDs and existing DSP ABI names unchanged. Stop upstream sessions before using the same capture device. Do not copy upstream startup entries, playback paths or MFT registrations.
+The scheduler is `merula-scheduler.exe`. The default home is %LOCALAPPDATA%/Merula. The tray uses the Merula Run value, MerulaWindow, a Local\Merula mutex and creep-crow.Merula AppUserModelID. The control service, telemetry, desktop web host, standalone preview and optional browser extension use 8865, 8866, 8867, 8870 and 8884. The Media Foundation class is {173E4427-2284-4AF4-8930-CEEF38EF8425}. Keep system format GUIDs and existing DSP ABI names unchanged. Stop upstream sessions before using the same capture device. Do not copy upstream startup entries, playback paths or MFT registrations.
 
 ## Tag-triggered staged release workflow
 

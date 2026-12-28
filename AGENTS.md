@@ -156,7 +156,30 @@ This script executes:
 
 ## Build and Isolated Contract Tests
 
-Windows CI builds the product and runs isolated contracts with:
+Windows CI (`.github/workflows/windows-build.yml`) splits validation into three
+stages while keeping a single `source-and-contracts` status check for branch
+protection:
+
+1. **`build-and-lint` (`windows-2022`)**: verifies the source manifest and
+   Markdown encoding, prepares pinned toolchains and offline dependencies, runs
+   `./tools/ci/Lint-Windows.ps1`, builds the product and FreeSurround 480/240,
+   re-verifies the source manifest, and uploads built runtime outputs
+   (`build/nsp-product/` and companion test binaries, `retention-days: 1`) for
+   the `core` test shard.
+2. **`test-shards` (`windows-2022`, `fail-fast: false`)**: fans out
+   `./tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` across three parallel
+   shards with shard-scoped incremental caches and run/attempt-scoped log
+   artifacts (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
+   - `core`: `-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform` (downloads
+     built runtime outputs and installs cached, hash-locked `jsonschema==4.26.0`
+     via `tools/ci/requirements-windows-schema.txt`)
+   - `rust-offline`: `-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
+   - `native-cpp`: `-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`
+3. **`source-and-contracts` (`ubuntu-latest`, `if: always()`)**: aggregates
+   `build-and-lint` and `test-shards` so branch protection rules continue to
+   target a single required check.
+
+Local full build and isolated contract commands:
 
 ```powershell
 ./tools/Build-Product.ps1 -Python (python -c "import sys; print(sys.executable)") -MediaFoundation -PcmCapture -BrowserIdentity -Wasapi -SkipCroksorTests
@@ -166,8 +189,19 @@ Windows CI builds the product and runs isolated contracts with:
 
 Standalone invocations of `./tools/Build-Product.ps1` (without `-SkipCroksorTests`)
 still run Croksor release-profile tests (`cargo test --release --features aoip-output`)
-during the build, and standalone `./tools/ci/Test-Candidate.ps1 -Suite Core`
-(without `-ReuseBuiltScheduler`) still builds `merula-scheduler.exe` fresh.
+during the build, and standalone `./tools/ci/Test-Candidate.ps1` (without
+`-ReuseBuiltScheduler` or `-SkipCrossPlatform`) builds `merula-scheduler.exe`
+fresh and executes every suite—including the five cross-platform suites
+(`modules/croksor`, `tools/edid-probe`, `modules/visualization-contract`,
+`modules/visualization-frontend`, and
+`modules/browser-identity/atomic-file.test.mjs`)—so local runs and
+`.github/workflows/windows-release.yml` retain full default coverage. Passing
+`-SkipCrossPlatform` skips the five Linux-gated suites while keeping
+`modules/pipeline-init`, `modules/telemetry`,
+`tools/capture-profile/test_extract.py`, and `PackageRelease` (`tools/ci`)
+active on Windows. Core also requires the product DLLs and runs the
+Windows-specific Croksor headphone, PCM ingress and LIRA tests that
+cannot run on Linux.
 
 Croksor feature and profile coverage split:
 

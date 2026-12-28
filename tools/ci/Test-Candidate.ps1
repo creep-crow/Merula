@@ -3,7 +3,8 @@ param(
  [Parameter(Mandatory=$true)][string]$Python,
  [ValidateSet('All','Core','Wasapi','SincResampler','NativeCapture','Asio','SpatialRenderer','FreeSurround','LsacAdapter','Binaural','MediaFoundationDecoder','PackageRelease')]
  [string[]]$Suite = @('All'),
- [switch]$ReuseBuiltScheduler
+ [switch]$ReuseBuiltScheduler,
+ [switch]$SkipCrossPlatform
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
@@ -332,7 +333,25 @@ try {
 
  $pythonTestDirs = @()
  if (Test-ShouldRun 'Core') {
-  $pythonTestDirs += @('modules/pipeline-init','modules/telemetry','modules/croksor','tools/edid-probe','modules/visualization-contract')
+  $pythonTestDirs += @('modules/pipeline-init','modules/telemetry')
+  if (-not $SkipCrossPlatform) {
+   $pythonTestDirs += @('modules/croksor','tools/edid-probe','modules/visualization-contract')
+  } else {
+   # Linux discovers the portable Croksor contracts but cannot execute
+   # these release DLL tests. Fail on a missing artifact before unittest
+   # can classify every native check as skipped.
+   foreach ($dll in @(
+    'build/nsp-product/runtime/release/nsp_croksor.dll',
+    'build/pcm-capture-v1/NSP.PcmIngress.dll',
+    'build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll'
+   )) {
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Missing Core artifact: $dll" }
+   }
+   foreach ($pattern in @('test_binaural_output.py','test_pcm_ingress_unified.py','test_lira_discontinuity.py')) {
+    & $Python -m unittest discover -s modules/croksor -p $pattern -v
+    if($LASTEXITCODE){throw "Windows Croksor DLL regression failed: $pattern"}
+   }
+  }
  }
  if (Test-ShouldRun 'PackageRelease') {
   $pythonTestDirs += 'tools/ci'
@@ -345,14 +364,16 @@ try {
  if (Test-ShouldRun 'Core') {
   & $Python tools/capture-profile/test_extract.py
   if($LASTEXITCODE){throw 'Synthetic capture-profile extraction failed'}
-  Push-Location modules/visualization-frontend
-  try {
-   $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
-   & npm run test:offline
-   if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
-  } finally { Pop-Location }
-  & node --test modules/browser-identity/atomic-file.test.mjs
-  if($LASTEXITCODE){throw 'Browser identity atomic-file contract failed'}
+  if (-not $SkipCrossPlatform) {
+   Push-Location modules/visualization-frontend
+   try {
+    $env:NPM_CONFIG_UPDATE_NOTIFIER='false'
+    & npm run test:offline
+    if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
+   } finally { Pop-Location }
+   & node --test modules/browser-identity/atomic-file.test.mjs
+   if($LASTEXITCODE){throw 'Browser identity atomic-file contract failed'}
+  }
  }
  Write-Output 'Public candidate source/build/isolated checks completed; no device playback or package acceptance claimed.'
 } finally { Stop-Transcript }
