@@ -36,6 +36,7 @@ template<class F> int32_t Guard(F&& action) noexcept {
     errorText[0]=0;
     try { return action(); }
     catch(const std::bad_alloc&) { return Fail(NSP_ASIO_NO_MEMORY,"ASIO module allocation failed"); }
+    catch(const spatial::AsioRateUnsupported& e) { return Fail(NSP_ASIO_RATE_UNSUPPORTED,e.what()); }
     catch(const std::exception& e) { return Fail(NSP_ASIO_DEVICE_ERROR,e.what()); }
     catch(...) { return Fail(NSP_ASIO_DEVICE_ERROR,"Unknown ASIO module failure"); }
 }
@@ -48,7 +49,7 @@ int32_t Check(nsp_asio_handle h, bool allowFault=false) noexcept {
 template<class F> int32_t DeviceCall(nsp_asio_handle h,F&& action) {
     // Driver failures latch. Only observation and shutdown remain available.
     try { action();return NSP_ASIO_OK; }
-    catch(...) { h->faulted=true;throw; }
+    catch(...) { h->device.MuteAfterFault();h->faulted=true;throw; }
 }
 std::wstring DriverId(const char* text) {
     if(!text)throw std::invalid_argument("Null ASIO driver id");
@@ -70,11 +71,15 @@ int32_t nsp_asio_open(const nsp_asio_config* c,nsp_asio_handle* out){
         *out=nullptr;
         if(!c||c->struct_size!=sizeof(*c)||c->abi_version!=NSP_ASIO_ABI_VERSION||
            !c->source_channels||c->source_channels>32||!c->output_channels||c->output_channels>32||
-           !c->source_channel_indices||!c->driver_id_utf8||(c->flags&~(NSP_ASIO_CLOCK_SYNC|NSP_ASIO_REOPEN_ON_RESET))||
+           !c->source_channel_indices||!c->driver_id_utf8||(c->flags&~(NSP_ASIO_CLOCK_SYNC|NSP_ASIO_REOPEN_ON_RESET|NSP_ASIO_BINAURAL_RATE))||
            c->device_buffer_frames<0||!std::isfinite(c->device_sample_rate)||
            (c->device_sample_rate!=0&&(c->device_sample_rate<8000||c->device_sample_rate>384000)))
             return Fail(NSP_ASIO_INVALID,"Invalid ASIO config size, version or fields");
         spatial::AsioDeviceConfig config;
+        config.binauralRate=(c->flags&NSP_ASIO_BINAURAL_RATE)!=0;
+        if(config.binauralRate && (c->source_channels!=2 || c->output_channels!=2 ||
+                                   !spatial::IsBinauralAsioRate(c->device_sample_rate)))
+            return Fail(NSP_ASIO_INVALID,"Binaural ASIO requires stereo at 44100, 48000 or 96000 Hz");
         try { config.endpointFilter=DriverId(c->driver_id_utf8); }
         catch(const std::invalid_argument& e){return Fail(NSP_ASIO_INVALID,e.what());}
         if(!spatial::IsAsioEndpoint(config.endpointFilter))return Fail(NSP_ASIO_INVALID,"Expected asio: driver id");
@@ -123,10 +128,12 @@ int32_t nsp_asio_prime(nsp_asio_handle h){return Guard([&]() -> int32_t {
     if(h->primed||!h->queue.EndFrame())return Fail(NSP_ASIO_STATE,"Prime requires PCM and an unprimed session");
     return DeviceCall(h,[&]{h->device.Prime(h->queue);h->primed=true;});
 });}
-int32_t nsp_asio_service(nsp_asio_handle h){return Guard([&]{
+int32_t nsp_asio_service(nsp_asio_handle h){return nsp_asio_service_wait(h,0);}
+int32_t nsp_asio_service_wait(nsp_asio_handle h,uint32_t timeout_ms){return Guard([&]{
     if(auto e=Check(h))return e;
+    if(timeout_ms>1000)return Fail(NSP_ASIO_INVALID,"ASIO callback wait must be between 0 and 1000 ms");
     if(!h->device.IsStarted())return Fail(NSP_ASIO_STATE,"Start device before service");
-    return DeviceCall(h,[&]{h->device.Service(h->queue,h->primed&&!h->complete,0);h->device.DiscardConsumed(h->queue);});
+    return DeviceCall(h,[&]{h->device.Service(h->queue,h->primed&&!h->complete,timeout_ms);h->device.DiscardConsumed(h->queue);});
 });}
 int32_t nsp_asio_finish_input(nsp_asio_handle h){return Guard([&]{
     if(auto e=Check(h))return e;
@@ -146,8 +153,20 @@ int32_t nsp_asio_get_stats(nsp_asio_handle h,nsp_asio_stats* out){return Guard([
     result.faulted=h->faulted;result.stopped=h->stopped;result.drained=h->device.IsDrained(h->queue);
     result.submitted_frames=h->queue.EndFrame();result.buffered_source_frames=h->device.BufferedFrames(h->queue);
     result.required_write_frame=h->device.RequiredWriteFrame();result.callbacks=s.callbacks;result.starvation_frames=s.starvationFrames;
-    result.device_buffer_frames=s.bufferFrames;result.minimum_prime_frames=h->device.MaximumBufferFrames();
-    result.source_frame=s.sourceFrame;result.device_sample_rate=s.sampleRate;*out=result;return NSP_ASIO_OK;
+    if(!h->faulted&&!h->device.FormatPending()){
+        result.device_buffer_frames=s.bufferFrames;
+        result.device_sample_rate=s.sampleRate;
+    }
+    result.minimum_prime_frames=h->device.MaximumBufferFrames();
+    result.source_frame=s.sourceFrame;*out=result;return NSP_ASIO_OK;
+});}
+int32_t nsp_asio_get_device_frames(nsp_asio_handle h,uint64_t* frames,double* seconds,
+                                   uint32_t* lookahead){return Guard([&]() -> int32_t {
+    if(auto e=Check(h,true))return e;
+    if(!frames||!seconds||!lookahead)return Fail(NSP_ASIO_INVALID,"Device frames, duration and lookahead required");
+    *frames=h->device.DeviceFrames(*seconds);
+    *lookahead=h->faulted||h->device.FormatPending()?0:h->device.ResamplerLookaheadSourceFrames();
+    return NSP_ASIO_OK;
 });}
 int32_t nsp_asio_stop(nsp_asio_handle h){return Guard([&]{
     if(auto e=Check(h,true))return e;

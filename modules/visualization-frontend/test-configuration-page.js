@@ -14,7 +14,7 @@ function normalizeWindowsPath(value){
 function assertResolvedInstallModule(actual,relativePath){
  const exe=process.env.NSP_SCHEDULER_TEST_EXE;
  assert.ok(exe,'NSP_SCHEDULER_TEST_EXE must be set');
- const root=dirname(dirname(dirname(resolve(exe))));
+ const root=process.env.NSP_SCHEDULER_TEST_ROOT??dirname(dirname(dirname(resolve(exe))));
  const actualNorm=normalizeWindowsPath(actual);
  const expectedNorm=normalizeWindowsPath(join(root,relativePath));
  if(/^[a-z]:\\/i.test(expectedNorm)){
@@ -31,7 +31,8 @@ function validatePlayback(config){
  try{
   const file=join(dir,'playback.json');
   writeFileSync(file,JSON.stringify(config),'utf8');
-  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file],{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+  const root=process.env.NSP_SCHEDULER_TEST_ROOT;
+  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file,...(root?['--root',root]:[])],{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
   assert.equal(parsed.valid,true);
   return parsed;
  }finally{
@@ -90,6 +91,7 @@ globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPlaybackExists=true;
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
+let sessionRates={},backendError=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
  {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
@@ -107,7 +109,7 @@ globalThis.fetch=async(url,options={})=>{
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
  else if(url.endsWith('/endpoints')){endpointsFetchCount++;body={endpoints:structuredClone(mockEndpoints)};}
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback)}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,error:backendError,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback),...sessionRates}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
   if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
@@ -1327,6 +1329,9 @@ try{
  const endpointSelect=path=>element('fields').querySelectorAll('select').find(s=>s.dataset.endpointSelect===path);
  const endpointRefresh=path=>element('fields').querySelectorAll('button').find(b=>b.dataset.endpointRefresh===path);
  const endpointWarning=path=>input(path)?.parentElement?.querySelector('.field-warning');
+ const wasapiHint=()=>input('wasapi.endpointId').parentElement.querySelector('small').textContent;
+ assert.match(wasapiHint(),/Windows stereo mix/);
+ assert.doesNotMatch(wasapiHint(),/48\s*kHz|48000/i,'the shared endpoint hint must not imply a fixed device rate');
  assert.equal(endpointSelect('wasapi.endpointId').value,speakerId);
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) · Default');
  assert.equal(input('wasapi.endpointId').hidden,true);
@@ -1400,6 +1405,8 @@ try{
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) · 默认');
  assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
  assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
+ assert.match(wasapiHint(),/Windows 立体声混音格式/);
+ assert.doesNotMatch(wasapiHint(),/48\s*kHz|48000/i);
  // Parametric EQ live-apply UI: scope switching, band add/edit/delete, REW/APO import, live apply, and preset preservation.
  setLanguage('en');
  sessionState='stopped';
@@ -1650,6 +1657,8 @@ try{
  // Exercise the actual form and serializer for both headphone output paths.
  {
   const change=(path,value)=>{const control=input(path);control.value=value;control.listeners.change();};
+  const profile=()=>element('fields').querySelector('[data-binaural-profile]');
+  const chooseProfile=value=>{profile().value=value;profile().listeners.change();};
   const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
   const applyJson=config=>{
    element('rawConfig').value=JSON.stringify(config);
@@ -1669,8 +1678,13 @@ try{
   };
   applyJson(speakerConfig);
   change('renderer','binaural');
-  assert.equal(input('sampleRate').disabled,true);
-  assert.equal(input('sampleRate').value,'48000');
+  assert.equal(input('sampleRate').tag,'select');
+  assert.deepEqual(input('sampleRate').children.map(option=>option.value),['44100','48000','96000']);
+  assert.equal(input('sampleRate').value,'96000');
+  assert.equal(profile().value,'sadie-h7');
+  assert.equal(input('binaural.sofaFile').disabled,true);
+  assert.equal(input('binaural.decoder').value,'bimagls');
+  assert.equal(input('binaural.nearFieldDvf').checked,true);
   assert.equal(input('outputLayout'),undefined);
   assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
   assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
@@ -1697,6 +1711,8 @@ try{
   input('binaural.headRadiusMm').value=savedRadius;
   // Reset geometry disclosure to collapsed and validate SOFA path in hybrid mode.
   geometryDetails.open=false;geometryDetails.listeners.toggle?.();
+  chooseProfile('user-sofa');
+  assert.equal(input('binaural.sofaFile').disabled,false);
   change('binaural.sofaFile','//host/share/head.sofa');
   await element('save').onclick();
   assert.equal(liveApplies,liveBefore);
@@ -1716,6 +1732,9 @@ try{
   assert.equal(input('binaural.sofaFile'),undefined);
   assert.equal(input('binaural.brirFile'),undefined);
   assert.equal(element('fields').querySelector('[data-section="profiles"]'),null,'Head and room profiles group is hidden in crossfeed mode');
+  assert.equal(input('binaural.decoder'),undefined);
+  assert.equal(input('binaural.nearFieldDvf'),undefined);
+  assert.equal(profile(),null);
   // Edit crossfeed numbers, switch to hybrid and back, and confirm values are retained.
   input('binaural.crossfeed.angleDeg').value='35';
   input('binaural.crossfeed.feedDb').value='-6';
@@ -1754,6 +1773,32 @@ try{
   assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
   assert.match(element('result').textContent,/\.wav/);
   change('binaural.brirFile','D:/room.wav');
+  change('binaural.mode','hybrid');
+  assert.equal(profile().value,'user-sofa');
+  change('binaural.sofaFile','');
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  assert.match(element('result').textContent,/SADIE II H7/);
+  change('binaural.sofaFile','D:/head.SOFA');
+  chooseProfile('sadie-h7');
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).binaural.sofaFile,null);
+  chooseProfile('user-sofa');
+  assert.equal(input('binaural.sofaFile').value,'D:/head.SOFA');
+  change('binaural.sofaFile','');
+  change('outputBackend','wasapi');
+  assert.equal(profile().value,'user-sofa');
+  assert.equal(input('binaural.sofaFile').value,'','switching outputs must not reinstate a cleared custom profile');
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  change('outputBackend','asio');
+  change('binaural.sofaFile','D:/head.SOFA');
+  change('binaural.mode','brir');
+  assert.equal(profile(),null);
+  assert.equal(input('binaural.decoder'),undefined);
+  assert.equal(input('binaural.nearFieldDvf'),undefined);
   change('renderer','roar');
   assert.equal(input('sampleRate').value,'96000');
   assert.ok(!input('sampleRate').disabled);
@@ -1770,7 +1815,7 @@ try{
   for(const backend of ['asio','wasapi']){
    if(backend==='wasapi')change('outputBackend',backend);
    assert.equal(input('renderer').value,'binaural');
-   assert.equal(input('sampleRate').disabled,true);
+   assert.ok(!input('sampleRate').disabled);
    assert.equal(input('lsac.filterFile'),undefined);
    assert.ok(input('outputProcessing.trim.0')&&input('outputProcessing.delayFrames.1'));
    assert.equal(input('outputProcessing.trim.2'),undefined);
@@ -1784,6 +1829,8 @@ try{
    assert.equal(playback.renderer,'binaural');
    assert.equal(playback.mode,null);
    assert.equal(playback.binaural.brirFile,'D:/room.wav');
+   assert.equal(playback.binaural.sofaFile,'D:/head.SOFA');
+   assert.equal(playback.binaural.profile,undefined);
    assert.deepEqual(playback.outputProcessing.trim,speakerConfig.outputProcessing.trim.slice(6,8));
    assert.deepEqual(playback.outputProcessing.eq.channelBands,{R:[band]});
    assert.deepEqual(playback.outputProcessing.convolution.channelFiles,{L:'D:/left.wav'});
@@ -1801,6 +1848,10 @@ try{
    ['BinauralBrirRequired','binaural.brirFile'],
    ['BinauralConflictsWithLsac','lsac.enabled'],
    ['BinauralRequiresStereo48000','sampleRate'],
+   ['InvalidBinauralSampleRate','sampleRate'],
+   ['BinauralRequiresStereo','outputBackend'],
+   ['InvalidBinauralConfig','binaural.decoder'],
+   ['InvalidBinauralConfig','binaural.nearFieldDvf'],
    ['ExternalTrackerUnavailable','binaural.headTracking.enabled'],
    ['InvalidDesktopPlaybackPath','binaural.sofaFile'],
    ['InvalidCalibrationChannelCount','outputProcessing.trim.0'],
@@ -1809,19 +1860,46 @@ try{
    await submit();
    const feedback=element('result').textContent;
    assert.ok(feedback&&!feedback.includes(code),code);
+   if(code==='BinauralRequiresStereo48000')assert.match(feedback,/renderer version.*48000 Hz/);
    assert.equal(focusedElement,input(field)??element('rawConfig'),code);
    assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
   }
-  const raw={...playback,sampleRate:96000};
+  const raw={...playback,sampleRate:88200};
   applyJson(raw);
-  assert.equal(input('sampleRate').value,'96000');
+  assert.equal(input('sampleRate').value,'88200');
+  assert.equal(input('sampleRate').children[0].disabled,true);
   assert.ok(!input('sampleRate').disabled,'an invalid imported rate remains repairable');
+  const savesBeforeRate=saves;
   await submit();
+  assert.equal(saves,savesBeforeRate);
   assert.equal(focusedElement,input('sampleRate'));
+  assert.match(element('result').textContent,/44\.1, 48 or 96/);
   change('sampleRate','48000');
   await submit();
   assert.equal(playback.sampleRate,48000);
-  assert.equal(input('sampleRate').disabled,true);
+  assert.ok(!input('sampleRate').disabled);
+  for(const invalidRate of [null,'44100',48000.5]){
+   const invalid={...playback,sampleRate:invalidRate};
+   applyJson(invalid);
+   const count=saves;
+   await submit();
+   assert.equal(saves,count);
+   assert.equal(focusedElement,input('sampleRate'));
+   assert.deepEqual(JSON.parse(element('rawConfig').value),invalid);
+   if(process.env.NSP_SCHEDULER_TEST_EXE)assertValidatePlaybackError(invalid,'InvalidBinauralSampleRate');
+  }
+  for(const [path,badValue] of [['decoder','unknown'],['nearFieldDvf','false']]){
+   const invalid=structuredClone(playback);
+   invalid.binaural.mode='hybrid';
+   invalid.binaural[path]=badValue;
+   applyJson(invalid);
+   const count=saves;
+   await submit();
+   assert.equal(saves,count);
+   assert.equal(focusedElement,input('binaural.'+path));
+   assert.match(element('result').textContent,path==='decoder'?/BiMagLS.*MagLS-PC/:/DVF/);
+   assert.deepEqual(JSON.parse(element('rawConfig').value),invalid);
+  }
   const bad=structuredClone(playback);
   bad.outputProcessing.eq.channelBands.C=[band];
   applyJson(bad);
@@ -1837,8 +1915,117 @@ try{
   assert.equal(JSON.parse(element('rawConfig').value).outputProcessing.loudness,undefined);
   change('outputBackend','wasapi');element('toJson').onclick();
   assert.deepEqual(JSON.parse(element('rawConfig').value).outputProcessing.loudness,loudness);
+  change('binaural.mode','hybrid');
+  chooseProfile('sadie-h7');
+  change('binaural.headRadiusMm','92.5');
+  change('binaural.maxDirectObjects','24');
+  change('binaural.hoaOrder','4');
+  const priorDelayUnit=unitToggle('delay','ms').attrs['aria-pressed']==='true'?'ms':'frames';
+  unitToggle('delay','ms').onclick();
+  change('outputProcessing.delayFrames.0','1');
+  for(const [backend,mode] of [['wasapi','shared'],['wasapi','exclusive'],['asio',null]]){
+   if(mode)change('wasapi.mode',mode);else change('outputBackend',backend);
+   const rates=input('sampleRate');
+   assert.deepEqual(rates.children.map(option=>option.value),['44100','48000','96000']);
+   assert.equal(rates.children[1].textContent,mode==='shared'?'Follow Windows mix rate':'48 kHz');
+   for(const rate of [44100,48000,96000]){
+    const automatic=mode==='shared'&&rate===48000;
+    const dvf=rate!==44100,decoder=rate===48000?'magls-pc':'bimagls';
+    change('sampleRate',String(rate));
+    change('binaural.decoder',decoder);
+    input('binaural.nearFieldDvf').checked=dvf;
+    input('binaural.nearFieldDvf').listeners.change();
+    const count=saves;
+    await submit();
+    assert.equal(saves,count+1,element('result').textContent);
+    assert.equal(playback.outputBackend,backend);
+    if(mode)assert.equal(playback.wasapi.mode,mode);
+    assert.equal(playback.sampleRate,rate);
+    assert.equal(playback.outputProcessing.delayFrames[0],48,'1 ms uses source frames');
+    assert.equal(playback.binaural.decoder,decoder);
+    assert.equal(playback.binaural.nearFieldDvf,dvf);
+    assert.equal(playback.binaural.sofaFile,null);
+    assert.equal(playback.binaural.headRadiusMm,92.5);
+    assert.equal(playback.binaural.hoaOrder,4);
+    assert.equal(playback.binaural.maxDirectObjects,24);
+    const checked=validatePlayback(playback);
+    if(checked){
+     assert.equal(checked.sourceSampleRate,48000);
+     assert.equal(checked.configuredDeviceSampleRate,rate);
+     assert.equal(checked.requestedDeviceSampleRate,automatic?null:rate);
+     assert.equal(checked.deviceRatePolicy,automatic?'system-mix':'exact');
+     assert.equal(checked.deviceSampleRate,null,'offline validation never claims an opened endpoint');
+     assert.equal(checked.playback.binaural.decoder,decoder);
+     assert.equal(checked.playback.binaural.nearFieldDvf,dvf);
+    }
+   }
+  }
+  unitToggle('delay',priorDelayUnit).onclick();
+  change('sampleRate','44100');
+  change('outputBackend','wasapi');
+  assert.equal(input('sampleRate').value,'96000');
+  change('sampleRate','44100');
+  change('wasapi.mode','shared');
+  assert.equal(input('sampleRate').value,'96000');
+  change('sampleRate','48000');
+  change('wasapi.mode','exclusive');
+  assert.equal(input('sampleRate').value,'44100');
+  change('outputBackend','asio');
+  assert.equal(input('sampleRate').value,'44100');
+  change('outputBackend','wasapi');
+  change('wasapi.mode','shared');
+  assert.equal(input('sampleRate').value,'48000');
+  await submit();
+  currentRevision='binaural-clock';activeConfigurationRevision=currentRevision;
+  pendingConfigurationRevision=null;dspReloadError=null;
+  const summary=()=>new Map(element('runtimeConfig').querySelectorAll('.runtime-item').map(row=>row.children.map(cell=>cell.textContent)));
+  sessionRates={sourceSampleRate:48000,configuredDeviceSampleRate:48000,
+   requestedDeviceSampleRate:null,deviceRatePolicy:'system-mix',deviceSampleRate:96000,deviceBufferFrames:192};
+  await nextPoll();
+  await element('reload').onclick();
+  assert.equal(summary().get('Source / DSP rate'),'48,000 Hz');
+  assert.equal(summary().get('Configured rate'),'48,000 Hz');
+  assert.equal(summary().get('Device request'),'Follow Windows mix rate');
+  assert.equal(summary().get('Reported device rate'),'96,000 Hz');
+  assert.equal(summary().get('Device buffer'),'192 frames · 2.00 ms');
+  assert.equal(element('save').disabled,true,'clean form stays disabled');
+  assert.equal(element('save').dataset.mode,'live');
+  change('binaural.decoder','magls-pc');
+  assert.equal(element('save').dataset.mode,'restart','decoder change needs restart');
+  assert.equal(element('save').disabled,false);
+  change('binaural.decoder','bimagls');
+  input('binaural.nearFieldDvf').checked=false;
+  input('binaural.nearFieldDvf').listeners.change();
+  assert.equal(element('save').dataset.mode,'live','DVF may be updated live');
+  assert.equal(element('save').disabled,false);
+  await element('save').onclick();
+  assert.equal(playback.binaural.nearFieldDvf,false);
+  change('sampleRate','96000');
+  assert.equal(element('save').dataset.mode,'restart','device rate change needs restart');
+  assert.equal(element('save').disabled,false);
+  assert.equal(summary().get('Device request'),'Follow Windows mix rate','unapplied edits do not change reported device state');
+  sessionRates={...sessionRates,deviceRatePolicy:'exact',requestedDeviceSampleRate:44100,deviceSampleRate:48000,deviceRateMismatch:true};
+  await nextPoll();
+  assert.equal(summary().get('Reported device rate'),'48,000 Hz (differs from request)');
+  sessionRates.deviceSampleRate=0;
+  await nextPoll();
+  assert.equal(summary().get('Reported device rate'),'Unavailable');
+  assert.equal(summary().has('Device buffer'),false);
+  sessionRates.deviceSampleRate=96000;
+  sessionState='faulted';backendError='WasapiUnsupportedFormat';
+  await nextPoll();
+  assert.equal(summary().get('Reported device rate'),'Unavailable','stopped session values must not remain active');
+  assert.match(element('runtime').textContent,/WASAPI could not open/);
+  setLanguage('zh');
+  backendError='BinauralInitializationFailed';
+  await nextPoll();
+  assert.match(element('runtime').textContent,/双耳渲染启动失败/);
+  assert.ok(!element('runtime').textContent.includes('faulted'));
+  setLanguage('en');
+  backendError=null;sessionState='running';sessionRates={};
   change('outputBackend','aoip');
   assert.equal(input('renderer').value,'roar');
+  assert.equal(input('sampleRate').value,'48000');
   assert.equal(input('binaural.mode'),undefined);
   assert.equal(input('renderer').children.find(o=>o.value==='binaural').disabled,true);
   console.log('PASS binaural ASIO/WASAPI stereo form, channel migration, FIR/EQ, profile and error attribution');
@@ -4589,6 +4776,11 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   let setupPlayback={renderer:'roar',outputBackend:'asio',driver:'',master:1};
   let setupExists=false;
   let setupRevision='setup-rev-0';
+  let setupBackend=null;
+  const setupField=path=>el('fields').querySelector('[data-path="'+path+'"]');
+  // A real disabled select ignores focus(), unlike the generic mock.
+  const device=el('firstRunDevice');
+  device.focus=()=>{if(!device.disabled)focusedElement=device;};
   const setupPuts=[];
   globalThis.localStorage={getItem:k=>setupStorage.has(k)?setupStorage.get(k):null,setItem:(k,v)=>setupStorage.set(k,String(v)),removeItem:k=>setupStorage.delete(k),clear:()=>setupStorage.clear()};
   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
@@ -4600,7 +4792,7 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
    if(url.endsWith('/bootstrap'))return {ok:true,status:200,json:async()=>({token:'setup-tok'})};
    if(url.endsWith('/drivers'))return {ok:true,status:200,json:async()=>({drivers:[{name:'Focusrite USB ASIO',driver:'asio:{focusrite}'},{name:'ASIO4ALL v2',driver:'asio:{asio4all}'}]})};
    if(url.endsWith('/endpoints'))return {ok:true,status:200,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
-   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({fsa:{known:true,stale:false,message:'',endpoint:''},backend:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
+   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({fsa:{known:true,stale:false,message:'',endpoint:''},backend:setupBackend,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
    if(url.endsWith('/presets'))return {ok:true,status:200,json:async()=>({presets:[],sessionRunning:false,activeRevision:null})};
    if(url.endsWith('/config/playback')){
     if(options.method==='PUT'){
@@ -4626,8 +4818,19 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.equal(el('statusDot').dataset.state,'setup');
   assert.equal(focusedElement,el('firstRunDevice'),'?setup=output focuses inline device selector');
 
-  // 2. Switching to WASAPI inline enables Save output immediately.
+  // 2. Inline output choices must preserve the headphone renderer and per-device rate drafts.
+  setupField('renderer').value='binaural';
+  setupField('renderer').listeners.change();
+  setupField('sampleRate').value='96000';
+  setupField('sampleRate').listeners.change();
   el('firstRunBackendWasapi').onclick();
+  assert.equal(setupField('renderer').value,'binaural');
+  assert.equal(setupField('sampleRate').value,'96000');
+  el('firstRunDevice').value=mockEndpoints[0].id;
+  el('firstRunDevice').listeners.change();
+  assert.equal(setupField('wasapi.endpointId').value,mockEndpoints[0].id);
+  setupField('sampleRate').value='44100';
+  setupField('sampleRate').listeners.change();
   assert.equal(el('firstRunBackendWasapi').attrs['aria-pressed'],'true');
   assert.equal(el('firstRunSave').disabled,false,'WASAPI enables Save output immediately');
 
@@ -4640,11 +4843,18 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   await el('firstRunSave').onclick();
   assert.equal(setupPuts.length,1,'Save output writes playback.json');
   assert.equal(setupPuts[0].config.driver,'asio:{focusrite}');
+  assert.equal(setupPuts[0].config.renderer,'binaural');
+  assert.equal(setupPuts[0].config.sampleRate,96000);
+  assert.equal(setupPuts[0].config.binaural.decoder,'bimagls');
+  assert.equal(setupPuts[0].config.binaural.nearFieldDvf,true);
+  assert.equal(setupPuts[0].config.binaural.sofaFile,null);
   assert.equal(setupStorage.get('merula.config.firstRunComplete'),'1','Completion flag persisted in localStorage');
   assert.equal(el('firstRunStep2').dataset.state,'done');
   assert.equal(el('firstRunProgress').textContent,'2 of 3 complete');
   assert.equal(el('firstRunRedirectNotice').hidden,true);
   assert.notEqual(el('sessionFormat').textContent,'Setup needed · No output');
+  assert.doesNotMatch(el('sessionFormat').textContent,/kHz/,'A saved rate is not a device reading');
+  assert.equal(el('statusDot').dataset.state,'idle','Saving the first output clears setup immediately');
 
   // 4. Jump to test opens calibration disclosure.
   el('firstRunJumpTest').onclick();
@@ -4662,6 +4872,15 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   setupExists=true;
   await import('./configuration.js?first-run-existing-user-test');
   assert.equal(el('firstRunSetup').hidden,true,'Existing users with playback.json bypass checklist');
+
+  // 7. An incomplete output can coexist with a startup fault. Keep recovery visible.
+  setupExists=false;
+  setupBackend={sessionState:'faulted',fault:{category:'device_unavailable'}};
+  await import('./configuration.js?first-run-fault-test');
+  assert.equal(el('firstRunSetup').hidden,false);
+  assert.equal(el('faultRecoveryBanner').hidden,false);
+  assert.equal(el('statusDot').dataset.state,'error');
+  assert.match(el('sessionFormat').textContent,/Faulted/);
  }finally{
   setLanguage(previousLanguage);
   globalThis.location=priorLocation;
@@ -4705,7 +4924,7 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({
    control:false,
    fsa:{known:true,stale:false,message:'',endpoint:'Speakers'},
-   backend:{sessionState:mockSessionState,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base)}},
+   backend:{sessionState:mockSessionState,error:mockFault?'WasapiUnsupportedFormat':null,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base)}},
    fault:mockFault,
    recovery:mockRecovery,
    activeConfigurationRevision:null,
@@ -4761,6 +4980,13 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   assert.match(el('faultRecoveryFeedback').textContent,/blocked/i);
   assert.ok(!el('faultRecoveryFeedback').textContent.includes('StopEvidenceRequired'),'Must not leak raw StopEvidenceRequired code');
   assert.equal(el('faultOpenLogBtn').disabled,false,'Open Log stays enabled when recovery is blocked');
+
+  // The current structured error takes precedence over the legacy backend string.
+  mockFault={...mockFault,category:'device_unavailable',code:'AsioSampleRateUnsupported'};
+  await scheduledPoll();
+  assert.match(el('runtime').textContent,/ASIO driver/);
+  assert.doesNotMatch(el('runtime').textContent,/WASAPI could not open|AsioSampleRateUnsupported/);
+  assert.equal(el('faultRecoveryBanner').hidden,false);
 
   // 4. recovery-required in ZH localizes both session state and banner without raw enums.
   setLanguage('zh');
