@@ -3,7 +3,8 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
-import {flushMicrotasks,runAppHarness} from './test-app-harness.js';
+import {MockElement,flushMicrotasks,runAppHarness} from './test-app-harness.js';
+import {setLanguage} from './i18n.js';
 
 const indexHtml=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const appJs=readFileSync(new URL('./app.js',import.meta.url),'utf8');
@@ -1350,4 +1351,275 @@ for(const expected of [
   }
 }
 
-console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, and parallel init/loadReplay fetches');
+// Scenario L: Steady-state 10 Hz live telemetry benchmark and regression guard for cached DOM handles,
+// dirty-checked writes, memoized URL origin parsing, layout lookup map, and deferred inspector scroll sync.
+{
+  const sockets=[];
+  class LiveBenchWebSocket {
+    static CONNECTING=0;
+    static OPEN=1;
+    static CLOSING=2;
+    static CLOSED=3;
+    constructor(url){
+      this.url=String(url);
+      this.readyState=LiveBenchWebSocket.CONNECTING;
+      this.sent=[];
+      sockets.push(this);
+      queueMicrotask(()=>{
+        this.readyState=LiveBenchWebSocket.OPEN;
+        this.onopen?.();
+      });
+    }
+    send(data){this.sent.push(data);}
+    close(){this.readyState=LiveBenchWebSocket.CLOSED;}
+  }
+
+  let querySelectorCalls=0;
+  let urlAllocations=0;
+  let layoutGeometryReads=0;
+  const domWrites={};
+  const rafQueue=[];
+  const resizeCallbacks=[];
+  let inspectorScrollHeight=900;
+  let inspectorClientHeight=400;
+  let inspectorScrollTop=0;
+  const inspectorRail=new MockElement('aside');
+  Object.defineProperties(inspectorRail,{
+    scrollHeight:{get(){layoutGeometryReads++;return inspectorScrollHeight;},configurable:true},
+    clientHeight:{get(){layoutGeometryReads++;return inspectorClientHeight;},configurable:true},
+    scrollTop:{get(){layoutGeometryReads++;return inspectorScrollTop;},set(v){inspectorScrollTop=v;},configurable:true},
+  });
+
+  const OrigURL=globalThis.URL;
+  const OrigResizeObserver=globalThis.ResizeObserver;
+  class TrackingURL extends OrigURL {
+    constructor(...args){
+      urlAllocations++;
+      super(...args);
+    }
+  }
+  class TrackingResizeObserver {
+    constructor(cb){this.cb=cb;this.targets=[];}
+    observe(target){this.targets.push(target);resizeCallbacks.push({target,cb:this.cb});}
+    disconnect(){}
+  }
+
+  function trackProp(obj,prop,label){
+    let val=obj[prop];
+    Object.defineProperty(obj,prop,{
+      configurable:true,
+      enumerable:true,
+      get(){return val;},
+      set(next){domWrites[label]=(domWrites[label]||0)+1;val=next;},
+    });
+  }
+  function trackClassList(el,label){
+    const origToggle=el.classList.toggle.bind(el.classList);
+    el.classList.toggle=(name,force)=>{
+      domWrites[`${label}.classList.${name}`]=(domWrites[`${label}.classList.${name}`]||0)+1;
+      return origToggle(name,force);
+    };
+  }
+  function trackDatasetProp(el,prop,label){
+    let val=el.dataset[prop];
+    Object.defineProperty(el.dataset,prop,{
+      configurable:true,
+      enumerable:true,
+      get(){return val;},
+      set(next){domWrites[`${label}.dataset.${prop}`]=(domWrites[`${label}.dataset.${prop}`]||0)+1;val=next;},
+    });
+  }
+
+  const session=await runAppHarness({
+    search:'',
+    hash:'',
+    locale:'en',
+    WebSocket:LiveBenchWebSocket,
+    requestAnimationFrame:cb=>{rafQueue.push(cb);return rafQueue.length;},
+    fetchHandler:async url=>{
+      if(url.endsWith('/v1/capabilities'))return {ok:true,status:200,json:async()=>makeCaps('fixture-route')};
+      if(url.endsWith('/layout'))return {ok:true,status:200,json:async()=>structuredClone(layout714Json)};
+      if(url.endsWith('/signal-path'))return {ok:false,status:404,json:async()=>null};
+      return {ok:false,status:404,json:async()=>({})};
+    },
+    beforeImport({getEl,sourceTag,liveDot}){
+      globalThis.URL=TrackingURL;
+      globalThis.ResizeObserver=TrackingResizeObserver;
+      const baseQuerySelector=globalThis.document.querySelector.bind(globalThis.document);
+      globalThis.document.querySelector=selector=>{
+        querySelectorCalls++;
+        if(selector==='.signal-inspector')return inspectorRail;
+        return baseQuerySelector(selector);
+      };
+      // Track writes on status bar, summary header, channel metadata, upmix, and inspector elements.
+      for(const id of [
+        'liveStatus','liveDetail','liveEndpoint','sourceAddress','liveReconnect','liveDisconnect',
+        'connect','inputQuality','outputQuality','layoutLabel','sourceLabel','quality','objectCount',
+        'coverageTitle','coverage','drops','footerState','channelLayout','channelCaption','clipSummary',
+        'historyNote','selectionTitle','pcmUpmixedBedStatus',
+      ]){
+        trackProp(getEl(id),'textContent',`${id}.textContent`);
+      }
+      for(const id of [
+        'offlineOverlay','demo','liveEndpoint','liveBarSep','liveDetail','liveReconnect','liveDisconnect',
+        'liveEditEndpoint','liveSwitchDemo','liveConnectLive','connect','clipSummary','objectDetails',
+        'pcmUpmixedBed','pcmUpmixedBedRows',
+      ]){
+        trackProp(getEl(id),'hidden',`${id}.hidden`);
+      }
+      for(const id of ['connect','resetClip','objectSelect','clearSelection']){
+        trackProp(getEl(id),'disabled',`${id}.disabled`);
+      }
+      trackProp(getEl('quality'),'title','quality.title');
+      trackClassList(getEl('liveBar'),'liveBar');
+      trackClassList(sourceTag,'sourceTag');
+      trackClassList(liveDot,'liveDot');
+      trackClassList(getEl('inspector'),'inspector');
+      trackClassList(getEl('historyNote'),'historyNote');
+      trackDatasetProp(sourceTag,'state','sourceTag');
+      trackDatasetProp(getEl('inputQuality'),'quality','inputQuality');
+      trackDatasetProp(getEl('outputQuality'),'quality','outputQuality');
+      trackDatasetProp(getEl('notice'),'tone','notice');
+    },
+    afterCleanup(){
+      globalThis.URL=OrigURL;
+      globalThis.ResizeObserver=OrigResizeObserver;
+    },
+  });
+
+  const resetCounters=()=>{
+    querySelectorCalls=0;
+    urlAllocations=0;
+    layoutGeometryReads=0;
+    for(const k of Object.keys(domWrites))domWrites[k]=0;
+  };
+  const totalDomWrites=()=>Object.values(domWrites).reduce((a,b)=>a+b,0);
+  const flushNonLoopRafs=()=>{
+    // Drain any scroll-sync rAF callbacks (distinct from the main init loop).
+    const pending=[];
+    for(let i=rafQueue.length-1;i>=0;i--){
+      if(rafQueue[i].name!=='loop')pending.unshift(rafQueue.splice(i,1)[0]);
+    }
+    for(const cb of pending)cb(performance.now());
+    return pending.length;
+  };
+
+  try{
+    const ws=sockets[0];
+    assert.ok(ws,'benchmark session opens live WebSocket');
+    ws.onmessage({data:JSON.stringify({
+      schemaVersion:'0.1.0',
+      messageType:'negotiated',
+      routeId:'fixture-route',
+      mode:'both',
+      publishRateHz:10,
+      bands:['all'],
+    })});
+
+    const makeSteadySnapshot=seq=>{
+      const m=structuredClone(silenceJson);
+      m.routeId='fixture-route';
+      m.sessionId='steady-session';
+      m.streamEpoch=0;
+      m.telemetrySeq=seq;
+      m.sourceSequenceRange={start:seq*10,endExclusive:(seq+1)*10};
+      m.audioSampleRange={start:seq*4800,endExclusive:(seq+1)*4800};
+      m.sourceTimeUs=(seq+1)*100000;
+      m.publishedTimeUs=m.sourceTimeUs+1000;
+      for(const name of Object.keys(m.taps)){
+        const tap=m.taps[name];
+        tap.coverage={expectedSamples:4800,validSamples:4800,ratio:1};
+        m.coverage[name]={...tap.coverage};
+      }
+      for(const ch of m.taps['render-ready'].channels){
+        ch.meter={sampleCount:4800,sumSquares:0,meanSquare:0,samplePeak:0,rmsDbfs:null,peakDbfs:null,silent:true,overFullScale:false};
+        ch.validDurationUs=100000;
+      }
+      const objRms=0.1,objPeak=0.2;
+      m.taps['decoded-input'].objects=[{
+        objectKey:{sessionId:'steady-session',streamEpoch:0,slot:1,generation:1},
+        sourceIdent:101,
+        kind:'dynamic',
+        staticType:null,
+        spatial:{position:[1,0,-1],positionValid:true,coordinateSystem:'listener-relative-x-right-y-up-z-back',provenance:'raw',units:'source-unverified',rendererPosition:[Math.SQRT1_2,Math.SQRT1_2,0],rendererTransform:'normalize-x-negz-y'},
+        meter:{sampleCount:4800,sumSquares:objRms*objRms*4800,meanSquare:objRms*objRms,samplePeak:objPeak,rmsDbfs:10*Math.log10(objRms*objRms),peakDbfs:20*Math.log10(objPeak),silent:false,overFullScale:false},
+        activeDurationUs:100000,
+        applicationName:'MerulaBench',
+        sourceCategory:null,
+      }];
+      return m;
+    };
+
+    // Warm up with first snapshot and flush initial deferred scroll sync.
+    ws.onmessage({data:JSON.stringify(makeSteadySnapshot(0))});
+    assert.equal(session.getEl('objectCount').textContent,'1','warmup snapshot is accepted and renders 1 active object');
+    flushNonLoopRafs();
+    assert.equal(inspectorRail.dataset.scrollMore,'true','initial deferred scroll check marks overflowing inspectorRail');
+
+    // Run 20 steady-state 10 Hz snapshots with identical metadata.
+    resetCounters();
+    const rafsBefore=rafQueue.length;
+    for(let seq=1;seq<=20;seq++){
+      ws.onmessage({data:JSON.stringify(makeSteadySnapshot(seq))});
+    }
+    assert.equal(querySelectorCalls,0,'steady-state 10 Hz snapshots execute 0 document.querySelector calls');
+    assert.equal(urlAllocations,0,'steady-state 10 Hz snapshots allocate 0 new URL instances');
+    assert.equal(layoutGeometryReads,0,'steady-state 10 Hz snapshots execute 0 inspectorRail layout geometry reads');
+    assert.equal(rafQueue.length-rafsBefore,0,'steady-state 10 Hz snapshots schedule 0 inspector scroll rAFs');
+    assert.equal(totalDomWrites(),0,`steady-state 10 Hz snapshots execute 0 redundant DOM writes (got ${JSON.stringify(domWrites)})`);
+
+    // Select object -> inspector updates synchronously, schedules at most 1 rAF even across repeated snapshots.
+    const objKey=session.getEl('objectSelect').children[1].value;
+    assert.ok(objKey,'object option is populated');
+    resetCounters();
+    session.getEl('objectSelect').dispatch('change',{target:{value:objKey}});
+    assert.equal(session.getEl('inspector').children.length,4,'selecting object updates inspector rows immediately');
+    assert.equal(layoutGeometryReads,0,'selection update defers inspectorRail geometry reads off synchronous updateUI path');
+    // Second identical snapshot before rAF fires must not schedule a duplicate rAF.
+    ws.onmessage({data:JSON.stringify(makeSteadySnapshot(21))});
+    assert.equal(flushNonLoopRafs(),1,'selection/row-count change schedules at most one rAF fallback check');
+    assert.ok(layoutGeometryReads>0,'deferred rAF check reads inspectorRail geometry');
+
+    // Steady-state snapshots with object selected still perform 0 querySelector, 0 URL, 0 layout reads, 0 status bar writes.
+    resetCounters();
+    for(let seq=22;seq<=26;seq++){
+      ws.onmessage({data:JSON.stringify(makeSteadySnapshot(seq))});
+    }
+    assert.equal(querySelectorCalls,0,'selected steady-state snapshots execute 0 document.querySelector calls');
+    assert.equal(urlAllocations,0,'selected steady-state snapshots allocate 0 new URL instances');
+    assert.equal(layoutGeometryReads,0,'selected steady-state snapshots execute 0 inspectorRail layout geometry reads');
+    assert.equal(totalDomWrites(),0,`selected steady-state snapshots execute 0 redundant DOM writes (got ${JSON.stringify(domWrites)})`);
+
+    // Verify scroll, ResizeObserver, and toggle listeners update inspectorRail.dataset.scrollMore accurately.
+    inspectorScrollTop=inspectorScrollHeight-inspectorClientHeight;
+    inspectorRail.dispatch('scroll');
+    assert.equal(inspectorRail.dataset.scrollMore,undefined,'scrolling to bottom clears dataset.scrollMore');
+
+    inspectorScrollTop=0;
+    inspectorRail.dispatch('scroll');
+    assert.equal(inspectorRail.dataset.scrollMore,'true','scrolling back up restores dataset.scrollMore');
+
+    inspectorClientHeight=950;
+    for(const entry of resizeCallbacks)if(entry.target===inspectorRail)entry.cb();
+    assert.equal(inspectorRail.dataset.scrollMore,undefined,'ResizeObserver clears dataset.scrollMore when inspector no longer overflows');
+
+    inspectorClientHeight=400;
+    inspectorRail.dispatch('toggle');
+    assert.equal(inspectorRail.dataset.scrollMore,'true','toggle listener restores dataset.scrollMore when content overflows');
+
+    // Clear selection -> inspector text restores cleanly (proving inspectorText cache invalidation after rows()).
+    session.getEl('clearSelection').click();
+    assert.ok(session.getEl('inspector').textContent.length>0,'clearing selection restores empty inspector prompt text');
+    assert.equal(flushNonLoopRafs(),1,'clearing selection schedules deferred scroll check');
+
+    // Dynamic locale switch invalidates cached text cleanly.
+    setLanguage('zh');
+    ws.onmessage({data:JSON.stringify(makeSteadySnapshot(27))});
+    assert.equal(session.getEl('liveStatus').textContent,'已连接','locale change invalidates cached liveStatus text');
+    assert.equal(session.getEl('channelCaption').textContent,'12 声道','locale change invalidates cached channelCaption text');
+  }finally{
+    session.cleanup();
+  }
+}
+
+console.log('PASS live-default telemetry, unified / routing, lazy replay GET probe, Zig static HEAD/query contract, consistent #connect, generation race guards, bounded backoff, cancelable retries, offline overlay, channel meter peak/clip latches, paused history layouts, responsive Observatory layout contracts, parallel init/loadReplay fetches, and 10 Hz DOM-cache/scroll-sync regression benchmark');

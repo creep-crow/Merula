@@ -6212,7 +6212,7 @@
       "path": "modules/visualization-frontend/app.js",
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
-      "sha256": "b300a65fcc497dc762e78c740ed7eecd633e2442631b10a051447990fcc06dd5",
+      "sha256": "d9db3157db80d6e14a08bc95c52487caef937dbafe90fea20add2efe4ff9c238",
       "bytes": 120336
     },
     {
@@ -6751,7 +6751,7 @@
     {
       "path": "modules/visualization-frontend/test-live-default-ui.js",
       "origin": "public-maintained",
-      "sha256": "ddd60446b92c67ca59324d373a741b37c1edda19b0beb8a468d8c117e0a4bcbf",
+      "sha256": "05f7d99aa234a475a6bc00040e976313688c445fd1d5abe9030503abd4923e9d",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 74702
     },
