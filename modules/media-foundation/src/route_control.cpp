@@ -13,12 +13,12 @@ int nsp_route_watch_main(int,wchar_t**);
 int wmain(int argc,wchar_t** argv){
  if(argc==2&&!wcscmp(argv[1],L"ensure"))return ensure_films_tv();
  if(argc==2&&!wcscmp(argv[1],L"disable"))return disable_persistent_route();
- NativeHandle singleton;
+ mft_guard::ScopedHandle singleton;
  if(argc==3&&!wcscmp(argv[1],L"watch")){
   wchar_t absolute[32768];if(!GetFullPathNameW(argv[2],32768,absolute,nullptr))return 2;
   std::wstring name=route_mutex(absolute);
   singleton.value=CreateMutexW(nullptr,TRUE,name.c_str());
-  if(!singleton.value)return 3;if(GetLastError()==ERROR_ALREADY_EXISTS)return 0;
+  if(!singleton.valid())return 3;if(GetLastError()==ERROR_ALREADY_EXISTS)return 0;
  }
  return nsp_route_watch_main(argc,argv);
 }

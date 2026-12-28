@@ -4205,7 +4205,7 @@
     {
       "path": "modules/media-foundation/src/films_tv_persistent.h",
       "bytes": 16520,
-      "sha256": "7da47edc58f546a149e37065bf485bb253a1eaea693bc7047740060ea763e04e"
+      "sha256": "c4b153690d8215e66e87b8a59288ab5657c63e2e8bdd334fdcbbdf2d1295a131"
     },
     {
       "path": "modules/media-foundation/src/mft.cpp",
@@ -4216,7 +4216,7 @@
       "path": "modules/media-foundation/src/mft_path_guard.h",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d55f69401da64825082ef0b58e359ad6500f923c23605260a90b6ebb77ba4130"
+      "sha256": "c4763f39c93397071358b0a3f12c411e70a4a4afceb4ccbe75ed639fc96c8efd"
     },
     {
       "path": "modules/media-foundation/src/mixer_test.cpp",
@@ -4259,7 +4259,7 @@
     {
       "path": "modules/media-foundation/src/route_control.cpp",
       "bytes": 7302,
-      "sha256": "96b0688943e4b3294b88ea1041413dc0f9eebe9e0b08a93eaa4ea443eca7f2ce"
+      "sha256": "58e594ceb2f88cd69e0776077039f55282db6844647e4c46f55fbc9fec23d2a9"
     },
     {
       "path": "modules/media-foundation/src/session_clock_route.h",
@@ -4300,7 +4300,7 @@
     {
       "path": "modules/media-foundation/src/staging_security_test.cpp",
       "bytes": 31480,
-      "sha256": "9bed80ccffb8e1eaed12390c739896f2b044e276f5f764e28b6d6902c3c8703a"
+      "sha256": "a4de64c42e3a91a3bebd4004c5c1e6ba0cce070ae0d8b5aeec075ba97965c91d"
     },
     {
       "path": "modules/media-foundation/src/test_host.cpp",
