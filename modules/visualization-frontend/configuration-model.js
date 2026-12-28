@@ -176,7 +176,6 @@ export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=DSP_SAM
  }
  return totalDb;
 }
-export const EQ_CHANNEL_LABELS=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr','Lw','Rw','Ltm','Rtm'];
 const EQ_CHANNEL_ALIASES=Object.freeze({
  l:'L',r:'R',c:'C',lfe:'LFE',sub:'LFE',
  ls:'Ls',rs:'Rs',sl:'Ls',sr:'Rs',
@@ -615,7 +614,6 @@ export const MAX_LINEAR_GAIN=16;
 export const MAX_GAIN_DB=20*Math.log10(MAX_LINEAR_GAIN);
 export const MIN_DELAY_FRAMES=0;
 export const MAX_DELAY_FRAMES=48000;
-export const MAX_DELAY_MS=(MAX_DELAY_FRAMES*1000)/DSP_SAMPLE_RATE;
 // A delay is always stored as whole frames on the 48 kHz DSP bus. The
 // distance controls express that delay as propagation in air at 343 m/s.
 export const DELAY_UNITS=Object.freeze({ms:1000,m:343,cm:34300,frames:DSP_SAMPLE_RATE});
@@ -638,12 +636,6 @@ export function framesToMs(frames,sampleRate=DSP_SAMPLE_RATE){
  if(!Number.isFinite(value)||!Number.isFinite(sampleRate)||sampleRate<=0)return Number.NaN;
  const ms=(value*1000)/sampleRate;
  return ms===0?0:ms;
-}
-export function msToFrames(ms,sampleRate=DSP_SAMPLE_RATE){
- const value=Number(ms);
- if(!Number.isFinite(value)||!Number.isFinite(sampleRate)||sampleRate<=0)return Number.NaN;
- const frames=Math.round((value*sampleRate)/1000);
- return frames===0?0:frames;
 }
 export function formatDbInput(linear){
  const value=Number(linear);
@@ -770,12 +762,6 @@ export function migrateLayout(value,oldId,newId){
  value.outputProcessing.mute=next.map(c=>old.includes(c)?Boolean(mutes[old.indexOf(c)]):false);
  value.outputProcessing.invert=next.map(c=>old.includes(c)?Boolean(inverts[old.indexOf(c)]):false);
  value.outputLayout=newId;value.channelOrder='olr';value.routing={physicalChannels:physical};return value;
-}
-
-export function computeEffectiveSoloMute(mute,solo){
- const count=Array.isArray(mute)?mute.length:0;
- const anySolo=Array.isArray(solo)&&solo.some(Boolean);
- return Array.from({length:count},(_,i)=>anySolo?!solo[i]:Boolean(mute[i]));
 }
 
 function canonicalize(value){
