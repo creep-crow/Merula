@@ -19,7 +19,7 @@
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "fbea05cdc7c03b7b2be936972495e0bff3e9d0ddebfde7ff2ecaec978595b7bd",
+      "sha256": "887078152561913e5ca352c9e6e6da58e757485c736309a2265f2e2c48af128b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 9233
@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 21092,
-      "sha256": "dbd992bba51ea20d94de36700c5b1d4f591d95c70e3d08db563b2a9d9ba57ce7"
+      "bytes": 23116,
+      "sha256": "bf3f990e864a9739afd44d11dfa89b6f8591f8f66b6cccc07622a39bc87f6d74"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 13181,
-      "sha256": "a2484d8c28e030f3331248e236d859136117cd8f34cfc1a80d0a1cf06f6eede0"
+      "bytes": 15280,
+      "sha256": "f3a044207a7a5827d1a6daef37b3ed7fd534278dda2f042834abb8c7beade5df"
     },
     {
       "path": "docs/development.md",
@@ -7171,8 +7171,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 18232,
-      "sha256": "c3dba07d30f17539d7080162f442957b2b8569e2719b05972d23977667af2187"
+      "bytes": 18368,
+      "sha256": "a7db310d6e1fac21aad7cc097039e2709e6e47bceff9b8ad877f65b765507099"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
