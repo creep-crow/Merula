@@ -342,6 +342,30 @@ impl Default for Scratch {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LookupKey {
+    az: u32,
+    el: u32,
+    head_radius_m: u32,
+    profile_id: usize,
+}
+
+impl LookupKey {
+    pub(crate) fn new(
+        az: f32,
+        el: f32,
+        head_radius_m: f32,
+        profile: Option<&std::sync::Arc<crate::sofa::Profile>>,
+    ) -> Self {
+        Self {
+            az: az.to_bits(),
+            el: el.to_bits(),
+            head_radius_m: head_radius_m.to_bits(),
+            profile_id: profile.map_or(0, |p| std::sync::Arc::as_ptr(p).addr()),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Voice {
     dispatch: nsp_vector::Dispatch,
@@ -351,6 +375,10 @@ pub(crate) struct Voice {
     kernel: Stereo<TAPS>,
     itd: f32,
     taps: usize,
+    cache_key: Option<LookupKey>,
+    last_retimed: bool,
+    #[cfg(test)]
+    cache_hits: u64,
     pub remaining: usize,
 }
 
@@ -559,6 +587,49 @@ impl Voice {
         self.kernel.0.fill([0.; 2]);
         self.itd = 0.;
         self.taps = 0;
+        self.cache_key = None;
+        self.last_retimed = false;
+        #[cfg(test)]
+        {
+            self.cache_hits = 0;
+        }
+    }
+
+    pub(crate) fn has_cached_kernel(&self, key: LookupKey) -> bool {
+        self.cache_key == Some(key) && self.taps != 0
+    }
+
+    pub(crate) fn cache_if_unretimed(&mut self, key: LookupKey) {
+        self.cache_key = (!self.last_retimed && self.taps != 0).then_some(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    #[inline(never)]
+    pub(crate) fn render_cached(&mut self, input: &[f32], gain: f32, out: &mut [[f32; 2]]) {
+        #[cfg(test)]
+        {
+            self.cache_hits += 1;
+        }
+        if out.is_empty() {
+            return;
+        }
+        let silent = gain == 0. || input.iter().all(|&x| x == 0.);
+        if silent && self.remaining == 0 {
+            return;
+        }
+        self.add(input, gain, self.itd, self.taps, Curve::Static, out);
+        if silent {
+            self.remaining = self.remaining.saturating_sub(out.len());
+            if self.remaining == 0 {
+                self.clear_history();
+            }
+        } else {
+            self.remaining = HISTORY;
+        }
     }
 
     // Keep a distinct, bounded frame in the release render-worker stack audit.
@@ -571,6 +642,8 @@ impl Voice {
         taps: usize,
         out: &mut [[f32; 2]],
     ) {
+        self.cache_key = None;
+        self.last_retimed = false;
         if out.is_empty() {
             return;
         }
@@ -578,7 +651,9 @@ impl Voice {
         let taps = taps.min(TAPS);
         // The handoff uses the unmodified, fixed-pose response. Keep a
         // mutable copy only when the moving delay needs a Doppler correction.
-        let target = if self.taps != 0 && taps > 2 && target.itd != self.itd {
+        let retimed = self.taps != 0 && taps > 2 && target.itd != self.itd;
+        self.last_retimed = retimed;
+        let target = if retimed {
             let drift = 0.5 * (target.itd - self.itd) / out.len() as f32;
             self.scratch.retimed = *target;
             for (ear, v) in self.scratch.retimed.ears.iter_mut().zip([-drift, drift]) {

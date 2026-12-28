@@ -233,17 +233,7 @@ pub fn verifyPythonExecutable(allocator: std.mem.Allocator, path: []const u8) ![
     }
     defer allocator.free(lexical);
 
-    const target_handle = try openNonReparseObject(allocator, lexical, false, false);
-    defer _ = win.CloseHandle(target_handle);
-    const canonical = try finalPathForHandle(allocator, target_handle);
-    errdefer allocator.free(canonical);
-
-    if (isProcessElevated()) {
-        try verifyHandleAcl(target_handle, false);
-        try verifyParentHierarchyAclsToDriveRoot(allocator, canonical);
-    }
-
-    return canonical;
+    return verifyExecutableHandleAndAcls(allocator, lexical, false);
 }
 
 /// Resolves the `--python` CLI argument for scheduler subcommands.
@@ -286,7 +276,11 @@ pub fn systemPowerShellPath(allocator: std.mem.Allocator) ![]u8 {
     // as NTFS hard links into %SystemRoot%\WinSxS (nNumberOfLinks >= 2).
     // Reparse points are still rejected, and handle-anchored owner/DACL checks
     // plus ancestor directory ACL verification still enforce the full boundary.
-    const target_handle = try openNonReparseObject(allocator, lexical, false, true);
+    return verifyExecutableHandleAndAcls(allocator, lexical, true);
+}
+
+fn verifyExecutableHandleAndAcls(allocator: std.mem.Allocator, lexical: []const u8, allow_hard_links: bool) ![]u8 {
+    const target_handle = try openNonReparseObject(allocator, lexical, false, allow_hard_links);
     defer _ = win.CloseHandle(target_handle);
     const canonical = try finalPathForHandle(allocator, target_handle);
     errdefer allocator.free(canonical);
@@ -336,14 +330,30 @@ fn openNonReparseObject(allocator: std.mem.Allocator, path: []const u8, is_dir: 
     return handle;
 }
 
-fn finalPathForHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
+/// Resolves an open Win32 file or directory handle to a normalized canonical
+/// lexical path (`X:\...`) via `GetFinalPathNameByHandleW`.
+pub fn finalPathFromHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
     var buf: [4096]u16 = undefined;
     const len = win.GetFinalPathNameByHandleW(handle, &buf, buf.len, win.FILE_NAME_NORMALIZED | win.VOLUME_NAME_DOS);
-    if (len == 0 or len >= buf.len) return error.UntrustedModulePath;
+    if (len == 0 or len >= buf.len) return error.FinalPathResolutionFailed;
     const utf8 = try std.unicode.utf16LeToUtf8Alloc(allocator, buf[0..len]);
     defer allocator.free(utf8);
     const stripped = try stripExtendedPrefix(utf8);
     return canonicalizeLexical(allocator, stripped);
+}
+
+fn finalPathForHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
+    return finalPathFromHandle(allocator, handle) catch |err| switch (err) {
+        error.FinalPathResolutionFailed => error.UntrustedModulePath,
+        else => err,
+    };
+}
+
+fn finalPathForRuntimeHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
+    return finalPathFromHandle(allocator, handle) catch |err| switch (err) {
+        error.FinalPathResolutionFailed => error.UntrustedRuntimePath,
+        else => err,
+    };
 }
 
 fn verifyParentHierarchyAcls(allocator: std.mem.Allocator, canonical_root: []const u8, canonical_target: []const u8) !void {
@@ -386,48 +396,73 @@ fn verifyDirectoryObjectAcl(allocator: std.mem.Allocator, path: []const u8) !voi
     try verifyHandleAcl(handle, true);
 }
 
+const WRITE_MASK: u32 =
+    win.FILE_WRITE_DATA |
+    win.FILE_APPEND_DATA |
+    win.FILE_WRITE_EA |
+    win.FILE_DELETE_CHILD |
+    win.FILE_WRITE_ATTRIBUTES |
+    win.DELETE |
+    win.WRITE_DAC |
+    win.WRITE_OWNER |
+    win.GENERIC_WRITE |
+    win.GENERIC_ALL;
+
+const SecurityDescriptorSnapshot = struct {
+    sd: *anyopaque,
+    dacl: *win.ACL,
+    ace_count: u32,
+
+    fn query(handle: win.HANDLE) error{ SecurityQueryFailed, UntrustedOwner, NullDacl }!SecurityDescriptorSnapshot {
+        var owner_sid: ?*anyopaque = null;
+        var dacl: ?*win.ACL = null;
+        var sd: ?*anyopaque = null;
+        const status = win.GetSecurityInfo(
+            handle,
+            win.SE_FILE_OBJECT,
+            win.OWNER_SECURITY_INFORMATION | win.DACL_SECURITY_INFORMATION,
+            &owner_sid,
+            null,
+            &dacl,
+            null,
+            &sd,
+        );
+        if (status != 0 or sd == null) return error.SecurityQueryFailed;
+        errdefer _ = win.LocalFree(sd.?);
+
+        if (owner_sid == null or !isTrustedAdminOrSystemSid(owner_sid.?))
+            return error.UntrustedOwner;
+
+        // A NULL DACL grants Everyone full access.
+        const acl = dacl orelse return error.NullDacl;
+        var acl_info: win.ACL_SIZE_INFORMATION = std.mem.zeroes(win.ACL_SIZE_INFORMATION);
+        if (win.GetAclInformation(acl, &acl_info, @sizeOf(win.ACL_SIZE_INFORMATION), win.AclSizeInformation) == 0)
+            return error.SecurityQueryFailed;
+
+        return .{
+            .sd = sd.?,
+            .dacl = acl,
+            .ace_count = acl_info.AceCount,
+        };
+    }
+
+    fn deinit(self: SecurityDescriptorSnapshot) void {
+        _ = win.LocalFree(self.sd);
+    }
+};
+
 fn verifyHandleAcl(handle: win.HANDLE, is_dir: bool) !void {
-    var owner_sid: ?*anyopaque = null;
-    var dacl: ?*win.ACL = null;
-    var sd: ?*anyopaque = null;
-    const status = win.GetSecurityInfo(
-        handle,
-        win.SE_FILE_OBJECT,
-        win.OWNER_SECURITY_INFORMATION | win.DACL_SECURITY_INFORMATION,
-        &owner_sid,
-        null,
-        &dacl,
-        null,
-        &sd,
-    );
-    if (status != 0 or sd == null) return error.ModuleAclCheckFailed;
-    defer _ = win.LocalFree(sd.?);
-
-    if (owner_sid == null or !isTrustedAdminOrSystemSid(owner_sid.?))
-        return error.UntrustedModuleOwner;
-
-    // A NULL DACL grants Everyone full access.
-    const acl = dacl orelse return error.UntrustedModuleAcl;
-    var acl_info: win.ACL_SIZE_INFORMATION = std.mem.zeroes(win.ACL_SIZE_INFORMATION);
-    if (win.GetAclInformation(acl, &acl_info, @sizeOf(win.ACL_SIZE_INFORMATION), win.AclSizeInformation) == 0)
-        return error.ModuleAclCheckFailed;
-
-    const write_mask: u32 =
-        win.FILE_WRITE_DATA |
-        win.FILE_APPEND_DATA |
-        win.FILE_WRITE_EA |
-        win.FILE_DELETE_CHILD |
-        win.FILE_WRITE_ATTRIBUTES |
-        win.DELETE |
-        win.WRITE_DAC |
-        win.WRITE_OWNER |
-        win.GENERIC_WRITE |
-        win.GENERIC_ALL;
+    const snap = SecurityDescriptorSnapshot.query(handle) catch |err| switch (err) {
+        error.SecurityQueryFailed => return error.ModuleAclCheckFailed,
+        error.UntrustedOwner => return error.UntrustedModuleOwner,
+        error.NullDacl => return error.UntrustedModuleAcl,
+    };
+    defer snap.deinit();
 
     var i: u32 = 0;
-    while (i < acl_info.AceCount) : (i += 1) {
+    while (i < snap.ace_count) : (i += 1) {
         var ace_ptr: ?*anyopaque = null;
-        if (win.GetAce(acl, i, &ace_ptr) == 0 or ace_ptr == null)
+        if (win.GetAce(snap.dacl, i, &ace_ptr) == 0 or ace_ptr == null)
             return error.ModuleAclCheckFailed;
         const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
         var mask: u32 = 0;
@@ -470,7 +505,7 @@ fn verifyHandleAcl(handle: win.HANDLE, is_dir: bool) !void {
             => continue,
             else => return error.UntrustedModuleAcl,
         }
-        if ((mask & write_mask) == 0) continue;
+        if ((mask & WRITE_MASK) == 0) continue;
         if (isTrustedAdminOrSystemSid(sid_ptr)) continue;
         // Standard C:\Program Files directories carry an inherit-only CREATOR OWNER
         // placeholder ACE. It grants no access to the directory itself and can only
@@ -563,6 +598,15 @@ pub fn defaultWebRuntimeDir(allocator: std.mem.Allocator) ![]u8 {
     return canonicalizeLexical(allocator, joined);
 }
 
+/// Resolves `%ProgramData%\Merula\Profile` in canonical lexical form.
+pub fn defaultProfileSidecarDir(allocator: std.mem.Allocator) ![]u8 {
+    const merula_dir = try defaultProgramDataMerulaDir(allocator);
+    defer allocator.free(merula_dir);
+    const joined = try std.fmt.allocPrint(allocator, "{s}\\Profile", .{merula_dir});
+    defer allocator.free(joined);
+    return canonicalizeLexical(allocator, joined);
+}
+
 fn isNotReparsePointPath(allocator: std.mem.Allocator, path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
@@ -587,16 +631,6 @@ pub fn verifyNoReparseAncestors(allocator: std.mem.Allocator, canonical_path: []
         if (parent.len <= 3) break;
         current = parent;
     }
-}
-
-fn finalPathFromHandle(allocator: std.mem.Allocator, handle: win.HANDLE) ![]u8 {
-    var buf: [4096]u16 = undefined;
-    const len = win.GetFinalPathNameByHandleW(handle, &buf, buf.len, win.FILE_NAME_NORMALIZED | win.VOLUME_NAME_DOS);
-    if (len == 0 or len >= buf.len) return error.UntrustedRuntimePath;
-    const utf8 = try std.unicode.utf16LeToUtf8Alloc(allocator, buf[0..len]);
-    defer allocator.free(utf8);
-    const stripped = try stripExtendedPrefix(utf8);
-    return canonicalizeLexical(allocator, stripped);
 }
 
 /// Expands Windows 8.3 short filename components (e.g. `RUNNER~1`) to their
@@ -749,60 +783,31 @@ fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, 
     if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
     if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.UntrustedRuntimeDirectory;
 
-    const final_path = try finalPathFromHandle(allocator, handle);
+    const final_path = try finalPathForRuntimeHandle(allocator, handle);
     defer allocator.free(final_path);
     const expected_long = try expectedLongPath(allocator, lexical);
     defer allocator.free(expected_long);
     if (!std.ascii.eqlIgnoreCase(final_path, expected_long)) return error.ReparsePointRejected;
 
-    var owner_sid: ?*anyopaque = null;
-    var dacl: ?*win.ACL = null;
-    var sd: ?*anyopaque = null;
-    const status = win.GetSecurityInfo(
-        handle,
-        win.SE_FILE_OBJECT,
-        win.OWNER_SECURITY_INFORMATION | win.DACL_SECURITY_INFORMATION,
-        &owner_sid,
-        null,
-        &dacl,
-        null,
-        &sd,
-    );
-    if (status != 0 or sd == null) return error.UntrustedRuntimeAcl;
-    defer _ = win.LocalFree(sd.?);
-
-    if (owner_sid == null or !isTrustedAdminOrSystemSid(owner_sid.?)) return error.UntrustedRuntimeOwner;
-    const acl = dacl orelse return error.UntrustedRuntimeAcl;
+    const snap = SecurityDescriptorSnapshot.query(handle) catch |err| switch (err) {
+        error.SecurityQueryFailed, error.NullDacl => return error.UntrustedRuntimeAcl,
+        error.UntrustedOwner => return error.UntrustedRuntimeOwner,
+    };
+    defer snap.deinit();
 
     var control: u16 = 0;
     var rev: u32 = 0;
-    if (win.GetSecurityDescriptorControl(sd.?, &control, &rev) == 0) return error.UntrustedRuntimeAcl;
+    if (win.GetSecurityDescriptorControl(snap.sd, &control, &rev) == 0) return error.UntrustedRuntimeAcl;
     if ((control & win.SE_DACL_PROTECTED) == 0) return error.UntrustedRuntimeAcl;
-
-    var acl_info: win.ACL_SIZE_INFORMATION = std.mem.zeroes(win.ACL_SIZE_INFORMATION);
-    if (win.GetAclInformation(acl, &acl_info, @sizeOf(win.ACL_SIZE_INFORMATION), win.AclSizeInformation) == 0)
-        return error.UntrustedRuntimeAcl;
-
-    const write_mask: u32 =
-        win.FILE_WRITE_DATA |
-        win.FILE_APPEND_DATA |
-        win.FILE_WRITE_EA |
-        win.FILE_DELETE_CHILD |
-        win.FILE_WRITE_ATTRIBUTES |
-        win.DELETE |
-        win.WRITE_DAC |
-        win.WRITE_OWNER |
-        win.GENERIC_WRITE |
-        win.GENERIC_ALL;
 
     var current_user_sid: [68]u8 = undefined;
     const have_user_sid = if (allow_current_user_read) resolveCurrentUserSid(&current_user_sid) else false;
     var has_admin_allow = false;
 
     var i: u32 = 0;
-    while (i < acl_info.AceCount) : (i += 1) {
+    while (i < snap.ace_count) : (i += 1) {
         var ace_ptr: ?*anyopaque = null;
-        if (win.GetAce(acl, i, &ace_ptr) == 0 or ace_ptr == null) return error.UntrustedRuntimeAcl;
+        if (win.GetAce(snap.dacl, i, &ace_ptr) == 0 or ace_ptr == null) return error.UntrustedRuntimeAcl;
         const header: *const win.ACE_HEADER = @ptrCast(@alignCast(ace_ptr.?));
         if (isDenyAceType(header.AceType)) continue;
         if (header.AceType != win.ACCESS_ALLOWED_ACE_TYPE) return error.UntrustedRuntimeAcl;
@@ -817,7 +822,7 @@ fn verifyProtectedDirectory(allocator: std.mem.Allocator, dir_path: []const u8, 
             return error.UntrustedRuntimeAcl;
         }
         // Admin-write, current-user-read directory: reject any write ACE and any other user/group SID (including BUILTIN\Users).
-        if ((allowed.Mask & write_mask) != 0) return error.UntrustedRuntimeAcl;
+        if ((allowed.Mask & WRITE_MASK) != 0) return error.UntrustedRuntimeAcl;
         if (!have_user_sid or win.EqualSid(sid_ptr, &current_user_sid) == 0) return error.UntrustedRuntimeAcl;
     }
     if (!has_admin_allow) return error.UntrustedRuntimeAcl;
@@ -1029,7 +1034,7 @@ pub fn ensureDirNoReparse(allocator: std.mem.Allocator, dir_path: []const u8, re
     if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
     if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) == 0) return error.NotDir;
 
-    const final_path = try finalPathFromHandle(allocator, handle);
+    const final_path = try finalPathForRuntimeHandle(allocator, handle);
     defer allocator.free(final_path);
     const expected_long = try expectedLongPath(allocator, lexical);
     defer allocator.free(expected_long);
@@ -1115,7 +1120,7 @@ pub fn openFileNoReparse(
     if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.ReparsePointRejected;
     if ((info.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY) != 0) return error.IsDir;
 
-    const final_path = try finalPathFromHandle(allocator, handle);
+    const final_path = try finalPathForRuntimeHandle(allocator, handle);
     defer allocator.free(final_path);
     const expected_long = try expectedLongPath(allocator, lexical);
     defer allocator.free(expected_long);
@@ -1179,6 +1184,16 @@ pub fn writeAllHandle(handle: win.HANDLE, bytes: []const u8, durable: bool) !voi
     }
 }
 
+/// Rejects a verified Win32 file handle if it has more than one NTFS hard link
+/// (`nNumberOfLinks > 1`), preventing truncation or overwrite of an aliased
+/// target file through a hard link placed in a writable directory.
+pub fn rejectHardLinkedHandle(handle: win.HANDLE) !void {
+    if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    var info: win.BY_HANDLE_FILE_INFORMATION = std.mem.zeroes(win.BY_HANDLE_FILE_INFORMATION);
+    if (win.GetFileInformationByHandle(handle, &info) == 0) return error.UntrustedRuntimePath;
+    if (info.nNumberOfLinks > 1) return error.HardLinkRejected;
+}
+
 /// Truncates an already-verified Win32 file handle to zero bytes.
 pub fn truncateHandle(handle: win.HANDLE) !void {
     if (builtin.os.tag != .windows) return error.UnsupportedPlatform;
@@ -1201,7 +1216,7 @@ pub const win = struct {
     const TokenElevation: u32 = 20;
     const TOKEN_ELEVATION = extern struct { TokenIsElevated: u32 };
 
-    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const READ_CONTROL: u32 = 0x00020000;
     pub const FILE_SHARE_READ: u32 = 0x00000001;
     pub const FILE_SHARE_WRITE: u32 = 0x00000002;
@@ -1210,12 +1225,12 @@ pub const win = struct {
     pub const CREATE_ALWAYS: u32 = 2;
     pub const OPEN_EXISTING: u32 = 3;
     pub const OPEN_ALWAYS: u32 = 4;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+    pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
     pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
     const FILE_NAME_NORMALIZED: u32 = 0x0;
     const VOLUME_NAME_DOS: u32 = 0x0;
     const FILE_BEGIN: u32 = 0;

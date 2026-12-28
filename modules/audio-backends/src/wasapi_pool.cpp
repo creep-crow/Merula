@@ -431,6 +431,7 @@ struct WasapiPool {
 
   // Owned exclusively by resampler worker thread.
   SourceHistory srcHistory{};
+  spatial::HighQualitySincSession resampler{};
   std::array<float, kResamplerBatchFrames * 2> resamplerStagePcm{};
   std::array<double, kResamplerBatchFrames> resamplerStageSrcPos{};
   spatial::ClockRateServo clockServo{};
@@ -690,6 +691,7 @@ struct WasapiPool {
 
   void clearSourceHistory() noexcept {
     srcHistory.reset();
+    resampler.Reset();
     sourcePhase = {};
     expectedFirst = 0;
     hasFirstAnchor = false;
@@ -724,6 +726,7 @@ struct WasapiPool {
               break;
             }
             srcHistory.base = srcHistory.end;
+            resampler.Reset();
             sourcePhase = {srcHistory.end, 0};
             hasFirstAnchor = false;
             gap = 0;
@@ -757,6 +760,7 @@ struct WasapiPool {
       const uint64_t gapEpoch = clockGapEpoch.load(std::memory_order_acquire);
       if (gapEpoch != seenClockGapEpoch) {
         clockServo.MarkDiscontinuity();
+        resampler.Reset();
         seenClockGapEpoch = gapEpoch;
         seenClockSeq = clockSeq.load(std::memory_order_acquire);
         reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
@@ -772,6 +776,7 @@ struct WasapiPool {
           const uint64_t latestGapEpoch = clockGapEpoch.load(std::memory_order_acquire);
           if (latestGapEpoch != gapEpoch) {
             clockServo.MarkDiscontinuity();
+            resampler.Reset();
             seenClockGapEpoch = latestGapEpoch;
             seenClockSeq = clockSeq.load(std::memory_order_acquire);
             reportedClockPpm.store(clockServo.Ppm(), std::memory_order_relaxed);
@@ -818,7 +823,8 @@ struct WasapiPool {
           outRate == kSourceSampleRate && step == 1.0 && sourcePhase.fraction == 0;
       // On the 48 kHz bypass reserve the full servo range so switching to
       // fractional interpolation cannot starve the next period.
-      const unsigned requiredLookahead = spatial::HighQualitySinc::Radius(unityBypass ? 1.002 : step);
+      const unsigned requiredLookahead =
+          spatial::HighQualitySincSession::Lookahead(unityBypass ? 1.002 : step);
       sourceLookahead.store(requiredLookahead, std::memory_order_relaxed);
       const UINT32 cap = deviceFrames.load(std::memory_order_acquire);
       const uint64_t targetFill = std::clamp<uint64_t>(
@@ -854,7 +860,7 @@ struct WasapiPool {
           }
         } else {
           for (; count < batchLimit && next.whole < limit; ++count) {
-            spatial::HighQualitySinc::SampleRing(
+            resampler.SampleRing(
                 next.position(outRate),
                 step,
                 2,

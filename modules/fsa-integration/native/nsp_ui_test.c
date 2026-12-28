@@ -33,8 +33,22 @@ int wmain(int argc,wchar_t **argv) {
         assert(!nsp_program(program));
         assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Python",ini));
         assert(!nsp_program(program));
+        assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Zig",ini));
+        assert(!nsp_verified_program(program));
+        const wchar_t *bad_programs[]={
+            L"\\\\attacker\\share\\merula-scheduler.exe",
+            L"C:\\Program Files\\Merula\\..\\evil\\merula-scheduler.exe",
+            L"merula-scheduler.exe",
+            L".\\merula-scheduler.exe",
+            L"C:\\Program Files\\Merula\\merula-scheduler.exe:stream"
+        };
+        for(size_t i=0;i<sizeof(bad_programs)/sizeof(bad_programs[0]);i++){
+            assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",bad_programs[i],ini));
+            assert(!nsp_program(program));
+            assert(!nsp_verified_program(program));
+        }
         assert(DeleteFileW(temporary));ini[0]=0;
-        puts("PASS native scheduler resolution and rejection of retired Python selection");
+        puts("PASS native scheduler resolution and rejection of retired Python and untrusted ControlExecutable values");
     }
     assert(sizeof(spatial_profiles)/sizeof(spatial_profiles[0])==3);
     assert(sizeof(encoders)/sizeof(encoders[0])==3);

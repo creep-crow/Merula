@@ -116,6 +116,14 @@ $pcmFixture=Join-Path $destination ('pcm-format-test-'+[guid]::NewGuid().ToStrin
 New-Item -ItemType Directory -Path $pcmFixture | Out-Null
 & "$bin/pcm-format-test.exe" $pcmFixture
 if($LASTEXITCODE){throw 'PCM format tests failed'}
+& $clang @flags -UNDEBUG "$src/nsp_control_test.c" "$src/fluent_menu.c" -lole32 -luuid -lksuser -lpropsys -lshell32 -luser32 -lgdi32 -ldwmapi -luxtheme -ladvapi32 -lcomdlg32 -municode -o "$bin/nsp-control-test.exe"
+if($LASTEXITCODE){throw 'NSp control test build failed'}
+& "$bin/nsp-control-test.exe"
+if($LASTEXITCODE){throw 'NSp control tests failed'}
+& $clang @flags "$src/audio_layout.c" "$src/test.c" -lole32 -luuid -lksuser -lpropsys -o "$bin/audio-layout-test.exe"
+if($LASTEXITCODE){throw 'Audio layout test build failed'}
+& "$bin/audio-layout-test.exe"
+if($LASTEXITCODE){throw 'Audio layout tests failed'}
 # Prepare a separate runnable installation; preserve existing snapshots and rules.
 if(-not(Test-Path "$destination/merula.ini")){
  if($Installation -and (Test-Path -LiteralPath "$Installation/merula.ini")){Copy-Item -LiteralPath "$Installation/merula.ini" -Destination $destination}

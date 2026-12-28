@@ -11,6 +11,7 @@ from _asio_harness import (
     build_asio_clang_command,
     build_croksor,
     build_zig_env,
+    build_zig_scheduler_targets,
     copy_llvm_runtime_dlls,
     resolve_llvm_bin,
     resolve_zig,
@@ -61,50 +62,7 @@ run(
     )
 )
 copy_llvm_runtime_dlls(LLVM, OUT)
-flags = [
-    "-target",
-    "x86_64-windows-gnu",
-    "-O",
-    "ReleaseSafe",
-    "-lc",
-    "-lws2_32",
-    "-ladvapi32",
-    "-I",
-    ROOT / "modules/audio-backends/src",
-    "-I",
-    ROOT / "modules/native-capture",
-]
-run(
-    [
-        ZIG,
-        "test",
-        ROOT / "modules/zig-scheduler/output_stream_tests.zig",
-        "-target",
-        "x86_64-windows-gnu",
-        "-O",
-        "ReleaseSafe",
-        "-femit-bin=" + str(OUT / "stream-tests.exe"),
-    ]
-)
-probe = OUT / "playback-probe.exe"
-run(
-    [
-        ZIG,
-        "build-exe",
-        ROOT / "modules/zig-scheduler/playback_probe.zig",
-        *flags,
-        "-femit-bin=" + str(probe),
-    ]
-)
-run(
-    [
-        ZIG,
-        "build-exe",
-        ROOT / "modules/zig-scheduler/main.zig",
-        *flags,
-        "-femit-bin=" + str(OUT / "merula-scheduler.exe"),
-    ]
-)
+probe = build_zig_scheduler_targets(ZIG, OUT, root=ROOT, runner=run)["playback_probe"]
 results = []
 for case in [
     "normal",
