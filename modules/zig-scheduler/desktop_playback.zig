@@ -294,6 +294,10 @@ pub const Config = struct {
         if (!self.lsacEnabled()) return null;
         return if (self.lsac) |adapter| adapter.filterFile else self.notebookFilterFile;
     }
+    /// Runtime preflight only. Parsing, editing and saving profiles stay offline.
+    pub fn checkLsacFilter(self: Config) !void {
+        if (self.filterFile()) |path| try @import("lsac_filter.zig").check(path);
+    }
     pub fn virtualBass(self: Config) ?NotebookBass {
         if (!self.lsacEnabled()) return null;
         return if (self.lsac) |adapter| adapter.virtualBass else self.notebookVirtualBass;
