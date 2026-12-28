@@ -1683,6 +1683,16 @@ pub fn replay_regressions(cfg: &BinauralConfig) {
     // band whose integrated power is intact.
     let mut worst = Worst::default();
     let mut bands = Worst::default();
+    // A strong upper-octave adjustment caused 1.98 dB extra loss over a
+    // whole 826 Hz band between two H7 elevation rings. Always replay it.
+    let shadow = Direction::new(115.5, -81.25);
+    let centre = 7_427.939_758;
+    bands.record(motion_erb::replay_band(&mut p, shadow, centre), || {
+        format!(
+            "{shadow:?} centre_Hz={centre} width_Hz={:.4}",
+            erb_width(centre)
+        )
+    });
     for (az, el, hz) in [
         (110.523_429_935_894_8, -73.551_310_236_253_6, 5870.),
         (114.256_033_103_652_4, -72.633_451_324_875_8, 5690.),

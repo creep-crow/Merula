@@ -478,7 +478,9 @@ fn match_upper_octave(
         if u == 0. {
             continue;
         }
-        let strength = 0.7 * u * u * (3. - 2. * u);
+        // A stronger update reduced mean spectral error but brought a
+        // projected null into the handoff band and worsened tail ILD.
+        let strength = 0.45 * u * u * (3. - 2. * u);
         projection.reconstruct(band, response);
         for ((out, h), gain) in residual.iter_mut().zip(&*response).zip(&fitted) {
             *out = [h[0] * gain[0], h[1] * gain[1]];

@@ -418,7 +418,7 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "85c378ae19454ad6c1f7fea6c79382dead5f5def544d86a9c2f8adcc690b1cbb",
+      "sha256": "c6e2911ec5aa568d0049a5581435afde07f4f873b6c1e8e6e91b38373360d73f",
       "bytes": 57579
     },
     {
@@ -1051,7 +1051,7 @@
     },
     {
       "path": "modules/binaural-renderer/examples/measure_motion.rs",
-      "sha256": "cac2a1e0247d8e9f707667cf8d59f7065cae22f9cc339a5aa4fac805682d376c",
+      "sha256": "f97dfd2bd6e058888aacadde877a1c1e4bb6beb9d530a3df7f4ab48f4fa55609",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1339,7 +1339,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
-      "sha256": "453cb19462671d2d9409252c151b5c2003e1af1e2027f7525162e69150a1f31c",
+      "sha256": "b2be08570d2dcb770a07deb45f3d9ec412d84cfb55caed0c0a80f2991794af6e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
