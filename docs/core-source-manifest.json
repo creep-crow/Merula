@@ -14,22 +14,22 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 4396,
-      "sha256": "00fedb153345494eb6bc23f9c670b397f7d311fb0f897598d42bf43121fd279c"
+      "bytes": 4450,
+      "sha256": "1b3b99e2e4a18bf7087f0e01254209ca0da5bd1fd2f72201cf08a6ef2748a58c"
     },
     {
       "path": ".github/workflows/windows-build.yml",
-      "sha256": "c52a10cf5a7b94746506a9787ad4cec5ab20db3f5b3998f7d2f988a46eabb56b",
+      "sha256": "8a05f552b6f837ab4d124d8a8909e29d7f1929938e911b98a8bfb3504ce1ee52",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 21250
+      "bytes": 21322
     },
     {
       "path": ".github/workflows/windows-release.yml",
-      "sha256": "6b9fc98e07f4488c4e17bd843908f62d3456379b19235444616092c44fc73c2b",
+      "sha256": "165e6eb5fc437a00b93b91643c796938056854d8a114a55cea2d6f2245340dbb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 12230
+      "bytes": 12302
     },
     {
       "path": ".gitignore",
@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 24455,
-      "sha256": "1463828a5951da35d83ca84bc55e53ce44a78c68be643f61715148a8d9bd4a9e"
+      "bytes": 25507,
+      "sha256": "def9ff57c0f4befbd0d98b2ba2985afdf80f6a56e95a2c77ac0ec3676947626d"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 20145,
-      "sha256": "e12597b0f07981d36c747579d0f67ddf99170df7b6034e534b92ef8074a6970d"
+      "bytes": 20838,
+      "sha256": "193c4f59436be716d11402e3ec6697ceed3099c13a770bbab4c82b993217a60b"
     },
     {
       "path": "docs/development.md",
@@ -7802,6 +7802,13 @@
       "path": "tools/ci/test_toolchain_paths.py",
       "bytes": 14278,
       "sha256": "e0b0b7acd35e8f8656da7496c802922a4baf88d32fa07039d5986783e00ac378"
+    },
+    {
+      "path": "tools/ci/test_workflow_action_pins.py",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "32a819d2bf9f5ce4d79ae8b9f5599ea87749a7f2e7429f12643a326a3cb91c62",
+      "bytes": 7696
     },
     {
       "path": "tools/ci/test_workflow_pip_hashes.py",
