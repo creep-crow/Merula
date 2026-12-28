@@ -629,7 +629,7 @@ impl Routes {
         if s.voice != NONE {
             let fg = &mut self.foreground[s.voice];
             if e.direct || migrating {
-                let key = LookupKey::new(az, el, cfg.head_radius_m, input.head.profile.is_some());
+                let key = LookupKey::new(az, el, cfg.head_radius_m, input.head.profile.as_ref());
                 let x = if migrating {
                     &self.direct_in[..n]
                 } else {

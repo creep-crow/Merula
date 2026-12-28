@@ -347,16 +347,21 @@ pub(crate) struct LookupKey {
     az: u32,
     el: u32,
     head_radius_m: u32,
-    used_sofa: bool,
+    profile_id: usize,
 }
 
 impl LookupKey {
-    pub(crate) fn new(az: f32, el: f32, head_radius_m: f32, used_sofa: bool) -> Self {
+    pub(crate) fn new(
+        az: f32,
+        el: f32,
+        head_radius_m: f32,
+        profile: Option<&std::sync::Arc<crate::sofa::Profile>>,
+    ) -> Self {
         Self {
             az: az.to_bits(),
             el: el.to_bits(),
             head_radius_m: head_radius_m.to_bits(),
-            used_sofa,
+            profile_id: profile.map_or(0, |p| std::sync::Arc::as_ptr(p).addr()),
         }
     }
 }

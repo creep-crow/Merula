@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(engine.routes.voice_cache_hits(1), Some(0));
         assert!(engine.is_direct_object(1, 1));
 
-        // Block 2: identical (az, el, head_radius_m, used_sofa) -> cache hit.
+        // Block 2: identical (az, el, head_radius_m, profile_id) -> cache hit.
         run_one(&mut engine, [0., 1., 0.], &mut l, &mut r);
         assert_eq!(engine.routes.voice_cache_hits(1), Some(1));
 
@@ -860,12 +860,43 @@ mod tests {
             Some(hits_after_steady + 1)
         );
 
-        // head_radius_m change -> cache miss.
+        // head_radius_m change -> cache miss, then settle -> cache hit.
         let hits_before_radius = engine.routes.voice_cache_hits(1).unwrap();
         cfg.hybrid.head_radius_m = 0.095;
         assert!(engine.update(&cfg));
         run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
         assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_radius));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_radius));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_before_radius + 1)
+        );
+
+        // Replacing the SOFA Profile instance at the same direction and head radius
+        // must invalidate the cache (keep original_profile alive to avoid address reuse).
+        let original_profile = engine.head.profile.clone();
+        let replacement_profile = Arc::new(sofa::Profile::load(sofa_path).unwrap());
+        let hits_before_swap = engine.routes.voice_cache_hits(1).unwrap();
+        engine.head.profile = Some(replacement_profile);
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(engine.routes.voice_cache_hits(1), Some(hits_before_swap));
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_before_swap + 1)
+        );
+
+        // Switching from SOFA to synthetic (None) must also invalidate the cache.
+        let hits_before_synthetic = engine.routes.voice_cache_hits(1).unwrap();
+        engine.head.profile = None;
+        run_one(&mut engine, [1., 1., 0.], &mut l, &mut r);
+        assert_eq!(
+            engine.routes.voice_cache_hits(1),
+            Some(hits_before_synthetic)
+        );
+        drop(original_profile);
 
         // reset() clears voice pool and invalidates cache.
         engine.reset();
