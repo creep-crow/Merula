@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 25507,
-      "sha256": "def9ff57c0f4befbd0d98b2ba2985afdf80f6a56e95a2c77ac0ec3676947626d"
+      "bytes": 26000,
+      "sha256": "8b36c84084bda1a0c55670fdb48fd3e61270ea30ac1dfde5ff78b055daba9d13"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 20838,
-      "sha256": "193c4f59436be716d11402e3ec6697ceed3099c13a770bbab4c82b993217a60b"
+      "bytes": 21161,
+      "sha256": "fd23cfa2a0655d39ecddc0faefcaf81c875cf63c2d410ba0a31b554475f47c81"
     },
     {
       "path": "docs/development.md",
@@ -858,7 +858,7 @@
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
       "sha256": "3e0364e1d132314194bf15d96c4229ee0c41ea6c0c521198895a26ea4b439516",
       "size": 50978,
-      "bytes": 87108
+      "bytes": 66221
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -938,7 +938,7 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_mock_platform.h",
-      "bytes": 32664,
+      "bytes": 26971,
       "sha256": "37f6a43c9c162be34896e57849ba3333fb993bff4fbf9c941b50dbd53647d7b4"
     },
     {
@@ -947,7 +947,7 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
-      "bytes": 170547
+      "bytes": 161453
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -2353,11 +2353,11 @@
       "path": "modules/fsa-integration/Build-Integration.ps1",
       "sourcePath": "modules/fsa-integration/Build-Integration.ps1",
       "sourceSha256": "30bf81e24dcea3eabcf8fb9f80e91ea809f2f5073342aef285afdb44b8fbeebe",
-      "sha256": "c31f6f9db54f078aff332f73b4ebb38764db745863148a628dbbbf06637ae20d",
+      "sha256": "13e4c54ae881e432ccd8eaa51a8ca6441bc4532f91e3b141fe43563666a0249c",
       "adaptations": [
         "Omit private enumeration builder and local installation default"
       ],
-      "bytes": 8842
+      "bytes": 9456
     },
     {
       "path": "modules/fsa-integration/Configure-Scheduler.ps1",
@@ -2469,8 +2469,8 @@
       "path": "modules/fsa-integration/native/build.ps1",
       "sourcePath": "modules/fsa-integration/native/build.ps1",
       "sourceSha256": "066d12218378d267c427a9b6fcdaad1cd218e201c48d6c85b6393ca026504f15",
-      "sha256": "1e301407e766c7eea3720eeefa99ff6179b391050a4bd68fb912b6140853a4e9",
-      "bytes": 4252
+      "sha256": "cc65cf994b80b2b9d33eb66bf089a0af494b0c76a533dc1208851e37edf5f682",
+      "bytes": 601
     },
     {
       "path": "modules/fsa-integration/native/capture_profile.h",
@@ -5626,8 +5626,8 @@
       "path": "modules/pcm-capture/browser_identity_reader.h",
       "sourcePath": "modules/pcm-capture/browser_identity_reader.h",
       "sourceSha256": "add1061c35a84fd4e77ba3bee938e64c6a013a41f4e6bd10bcda594c817726ef",
-      "sha256": "6800a027c2e1662388382eb3d23e0015a45e42959743386bb848fde1e3cd1bd2",
-      "bytes": 7974
+      "sha256": "e3b2834a1844abee726a5ad07bea9373656a9d92a736eef4f5a8e8910e6b6922",
+      "bytes": 10703
     },
     {
       "path": "modules/pcm-capture/first_party_player_identity.h",
@@ -5720,8 +5720,8 @@
       "path": "modules/pcm-capture/test_multi_capture.cpp",
       "sourcePath": "modules/pcm-capture/test_multi_capture.cpp",
       "sourceSha256": "99c9e734c3b7a2a66349e291c6b245c608d7dd1598d31f142ea3df2be8048773",
-      "sha256": "9aec33a8526c78e20279193a181304aa18242e9f8ba815f80acbaba12790d1aa",
-      "bytes": 46980
+      "sha256": "3f8738322562bf44bab0eef280c22196dcd7fec8d107013713581f36689a61ea",
+      "bytes": 58263
     },
     {
       "path": "modules/pcm-capture/test_pcm_ingress_recovery.cpp",
@@ -5957,22 +5957,22 @@
       "path": "modules/semantic-separator/joint_deadline_probe.cpp",
       "sourcePath": "modules/semantic-separator/joint_deadline_probe.cpp",
       "sourceSha256": "ac8f6a719154fbe9de48ee86f0d68614417b93aef15659ac00791249fe779598",
-      "sha256": "ac8f6a719154fbe9de48ee86f0d68614417b93aef15659ac00791249fe779598",
-      "bytes": 10597
+      "sha256": "daa9722b8e5946be0245abe696736d241b28e50ee8f416e76e23f946688a7b6b",
+      "bytes": 10697
     },
     {
       "path": "modules/semantic-separator/joint_live.cpp",
       "sourcePath": "modules/semantic-separator/joint_live.cpp",
       "sourceSha256": "7699a5c9cf0859e524a5259cae6d15716a79160e85c22a89b1c181b608f0b04e",
-      "sha256": "8dc2ea091c8b358c0dd8bbdf662cfa90f2a1b3fb267ebab3a9755469cebe6b62",
-      "bytes": 7853
+      "sha256": "1b488bb5a56de042e6940a636b557081ea4f77ba4706d40e3aec5ce2c23b45c8",
+      "bytes": 7878
     },
     {
       "path": "modules/semantic-separator/joint_pipeline.h",
       "sourcePath": "modules/semantic-separator/joint_pipeline.h",
       "sourceSha256": "c1d61364f0b9dacfe09167f618b1fb49d6620a9dd2fb407a33c3edc2dfaccffe",
-      "sha256": "e095476fbd7ca99a76f856ad35a355d3a1d08f9cad68fb3679d713120127653b",
-      "bytes": 27799
+      "sha256": "42360001f94a5502fc3b4112b42f83ba5932e7771156dd9300b39a11e2e860fd",
+      "bytes": 29259
     },
     {
       "path": "modules/semantic-separator/shared_model_probe.cpp",
@@ -6090,8 +6090,8 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "f609007f5bb081ed0c2f79c3d773bc7b9e26c56eb51cf68e1453dbf16c20b177",
-      "bytes": 46030
+      "sha256": "85666687d152fe393fb12c6c970b528ecece63a2ceddf6aa88147941573cfb99",
+      "bytes": 53072
     },
     {
       "path": "modules/telemetry/soundscape.py",
@@ -6132,11 +6132,11 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "a1e494d57e975fc06a1400c2822baa63d074554b504d5251eb04d3951b38b00f",
+      "sha256": "8f1cea2ea39375fdc1fc58569a9abaf927f72cebf0362131770006147c2454a0",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ],
-      "bytes": 107237
+      "bytes": 117423
     },
     {
       "path": "modules/telemetry/test_soundscape.py",
@@ -6213,7 +6213,7 @@
       "sourcePath": "modules/visualization-frontend/app.js",
       "sourceSha256": "2f22ff5906e4be5f2fc2f93c811aed6cc9337278901456ed196aed15f573ed2a",
       "sha256": "0c021aa091e9d9a755871dddb50f375d3fe4252d1bd4e6fef2e59914b4784413",
-      "bytes": 133817
+      "bytes": 120336
     },
     {
       "path": "modules/visualization-frontend/assets/README.md",
@@ -6465,7 +6465,7 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "sha256": "c28aafb98e0c781dedf2335f5007a910d056faf4f53938a5b929f9baab0fba2b",
-      "bytes": 174622
+      "bytes": 170590
     },
     {
       "path": "modules/visualization-frontend/i18n.js",
@@ -6479,7 +6479,7 @@
       "sourcePath": "modules/visualization-frontend/index.html",
       "sourceSha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2",
       "sha256": "a11a23b4bfcbb835ae72069ac89b15b59873e971f8f0983ff0d85f783c17d5ad",
-      "bytes": 21920
+      "bytes": 21136
     },
     {
       "path": "modules/visualization-frontend/layout-presets.js",
@@ -6584,17 +6584,17 @@
       "sha256": "e26898b31facf72aa472d062369f5f0a85ca427b0434124c73d887d325a6cdb4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 27906
+      "bytes": 25927
     },
     {
       "path": "modules/visualization-frontend/package.json",
       "sourcePath": "modules/visualization-frontend/package.json",
       "sourceSha256": "d5d423c3c909d0a92d88bf3cb5a67354eaa425e152e3c5fa751f3fbadd7b47df",
-      "sha256": "3855547787e9ffcae6331a6e1766088d222ee467120014c88fc3b0f8f80bc5d1",
+      "sha256": "6fc7cb54047901a7c5ad6fe39ae2f702bcc6023e47dac3e9856b496e5fc3804f",
       "adaptations": [
         "Omit private-recording test commands"
       ],
-      "bytes": 1921
+      "bytes": 1953
     },
     {
       "path": "modules/visualization-frontend/probe-voice.py",
@@ -6685,7 +6685,7 @@
       "sha256": "f2e535f41513a84170fd56ead10960f30eb2f458ebef3f4f00e462ce3cf6e359",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8381
+      "bytes": 8287
     },
     {
       "path": "modules/visualization-frontend/test-azimuth.js",
@@ -6753,7 +6753,7 @@
       "origin": "public-maintained",
       "sha256": "1b1ce1120c7ab14d2e327b49c14d0fd4f378bbf0127b925c86167831f0af14c7",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 92845
+      "bytes": 74702
     },
     {
       "path": "modules/visualization-frontend/test-meters.js",
@@ -7046,7 +7046,7 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "sha256": "56cdc705551fa164f6183e90113620441c3c26963b1cb14584a40b47bddb267b",
-      "bytes": 9493
+      "bytes": 9237
     },
     {
       "path": "modules/zig-scheduler/common.zig",
@@ -7123,7 +7123,7 @@
       "sourcePath": "modules/zig-scheduler/host.zig",
       "sourceSha256": "fd40873bcdf6a509b686c3a6f9440c1ca3b6cfa0b296d4302d990a744fb1ea90",
       "sha256": "9e7f967c0160c862857a65053e1ebc574b20e36810bb1ee10740a4caf21ebf3d",
-      "bytes": 112814
+      "bytes": 110257
     },
     {
       "path": "modules/zig-scheduler/host_teardown.zig",
@@ -7314,7 +7314,7 @@
       "sourcePath": "modules/zig-scheduler/playback.schema.json",
       "sourceSha256": "12cea5d50d230e7567cfa1b60ebc8909a57bb280a090b0534204f9d7c40ee3fd",
       "sha256": "ed0c598177d8e91b17b9f101a1dbfcdc8c9ed8949a65f70effff90c3f76897e9",
-      "bytes": 46113
+      "bytes": 45855
     },
     {
       "path": "modules/zig-scheduler/playback.wasapi.example.json",
@@ -7423,7 +7423,7 @@
       "sourcePath": "modules/zig-scheduler/wasapi_control.zig",
       "sourceSha256": "dd657524fda4498a0916c14eacf8a9b79e86398ddb21df31ef93854282ecb659",
       "sha256": "b795eed2a1b972eb109b780215b03c81db82e696ac2705c933fa3f03ef0e1c8b",
-      "bytes": 27217
+      "bytes": 20431
     },
     {
       "path": "modules/zig-scheduler/web_host.zig",

@@ -2288,6 +2288,312 @@ class ServiceTests(unittest.TestCase):
                 child.close()
                 worker.join(timeout=5)
 
+    def test_http_responses_send_connection_close_and_release_socket_promptly(self):
+        with TelemetryService() as svc:
+            port = int(svc.info["url"].rsplit(":", 1)[1])
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as sock:
+                sock.settimeout(1.5)
+                sock.sendall(
+                    (
+                        f"GET /v1/capabilities HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"Connection: keep-alive\r\n"
+                        f"\r\n"
+                    ).encode()
+                )
+                started = time.monotonic()
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                elapsed = time.monotonic() - started
+                raw = b"".join(chunks)
+                head, body = raw.split(b"\r\n\r\n", 1)
+                headers = {
+                    line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
+                    for line in head.decode("ascii").split("\r\n")[1:]
+                    if ":" in line
+                }
+                self.assertTrue(head.startswith(b"HTTP/1.1 200 "))
+                self.assertEqual(headers.get("connection", "").lower(), "close")
+                self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
+                contract.validate(json.loads(body))
+                # Must close promptly instead of holding the slot for the 2s timeout.
+                self.assertLess(elapsed, 1.0)
+
+    def test_http_probes_stay_responsive_under_concurrent_websockets_and_http_sockets(
+        self,
+    ):
+        def wait_live(svc):
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if svc.query("status")["status"] == "live":
+                    return
+                time.sleep(0.01)
+            self.fail("Telemetry service did not reach live state")
+
+        def assert_probes_succeed(url, count=5):
+            for _ in range(count):
+                with urlopen(url + "/v1/status", timeout=2) as reply:
+                    self.assertEqual(reply.status, 200)
+                    self.assertEqual(
+                        reply.headers.get("Connection", "").lower(), "close"
+                    )
+                    self.assertEqual(json.load(reply)["status"], "live")
+                with urlopen(url + "/v1/capabilities", timeout=2) as reply:
+                    self.assertEqual(reply.status, 200)
+                    self.assertEqual(
+                        reply.headers.get("Connection", "").lower(), "close"
+                    )
+                    contract.validate(json.load(reply))
+
+        with TelemetryService() as svc:
+            stop_feed = threading.Event()
+
+            def feed_live():
+                seq = 0
+                while not stop_feed.is_set():
+                    try:
+                        svc.socket.sendto(svc.secret + block(seq=seq), svc.info["udp"])
+                    except OSError:
+                        break
+                    seq += 1
+                    stop_feed.wait(0.025)
+
+            feeder = threading.Thread(target=feed_live, daemon=True)
+            feeder.start()
+            try:
+                wait_live(svc)
+                port = int(svc.info["url"].rsplit(":", 1)[1])
+
+                # Scenario A: 4 active WebSocket subscribers + 4 concurrent idle HTTP/1.1 sockets.
+                with ExitStack() as stack:
+                    for _ in range(4):
+                        stack.enter_context(websocket(svc))
+                    for _ in range(4):
+                        idle = stack.enter_context(
+                            socket.create_connection(("127.0.0.1", port), timeout=2)
+                        )
+                        idle.sendall(b"GET /v1/capabilities HTTP/1.1\r\n")
+                    assert_probes_succeed(svc.info["url"], count=6)
+
+                # Scenario B: 8 active WebSocket subscribers, then full WebSocket pool cap.
+                with ExitStack() as stack:
+                    for _ in range(8):
+                        stack.enter_context(websocket(svc))
+                    assert_probes_succeed(svc.info["url"], count=6)
+
+                    remaining = telemetry_service.WEBSOCKET_CONNECTION_SLOTS - 8
+                    for _ in range(remaining):
+                        stack.enter_context(websocket(svc))
+                    assert_probes_succeed(svc.info["url"], count=6)
+            finally:
+                stop_feed.set()
+                feeder.join(timeout=2.0)
+
+    def test_pool_saturation_returns_http_503_with_server_busy_and_recovers(self):
+        def read_http_response(sock):
+            sock.settimeout(2.0)
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            head, body = raw.split(b"\r\n\r\n", 1)
+            lines = head.decode("ascii").split("\r\n")
+            headers = {
+                line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
+                for line in lines[1:]
+                if ":" in line
+            }
+            return lines[0], headers, json.loads(body)
+
+        with TelemetryService() as svc:
+            port = int(svc.info["url"].rsplit(":", 1)[1])
+
+            # 1. Saturate the WebSocket pool and verify the next upgrade gets HTTP 503.
+            with ExitStack() as stack:
+                ws_sockets = [
+                    stack.enter_context(websocket(svc))
+                    for _ in range(telemetry_service.WEBSOCKET_CONNECTION_SLOTS)
+                ]
+                with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2
+                ) as overflow:
+                    overflow.sendall(build_upgrade_request(port))
+                    status_line, headers, payload = read_http_response(overflow)
+                self.assertTrue(status_line.startswith("HTTP/1.1 503 "))
+                self.assertEqual(headers.get("connection", "").lower(), "close")
+                self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
+                self.assertEqual(headers.get("retry-after"), "1")
+                self.assertEqual(payload, {"error": "server-busy"})
+
+                # HTTP pool remains available while WebSocket pool is full.
+                with urlopen(svc.info["url"] + "/v1/capabilities", timeout=2) as reply:
+                    self.assertEqual(reply.status, 200)
+                    contract.validate(json.load(reply))
+
+                # Closing one WebSocket frees a slot for a new subscriber.
+                ws_sockets[0].close()
+                deadline = time.monotonic() + 2.0
+                reconnected = False
+                while time.monotonic() < deadline:
+                    try:
+                        with websocket(svc):
+                            reconnected = True
+                            break
+                    except AssertionError:
+                        time.sleep(0.02)
+                self.assertTrue(reconnected)
+
+            # 2. Saturate the HTTP pool and verify the next HTTP request gets HTTP 503.
+            with ExitStack() as stack:
+                for _ in range(telemetry_service.HTTP_CONNECTION_SLOTS):
+                    idle = stack.enter_context(
+                        socket.create_connection(("127.0.0.1", port), timeout=2)
+                    )
+                    idle.sendall(b"GET /v1/capabilities HTTP/1.1\r\n")
+                # Wait briefly so the accept loop processes all idle sockets.
+                time.sleep(0.1)
+                started = time.monotonic()
+                with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2
+                ) as overflow:
+                    overflow.sendall(
+                        (
+                            f"GET /v1/capabilities HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Connection: close\r\n"
+                            f"\r\n"
+                        ).encode()
+                    )
+                    status_line, headers, payload = read_http_response(overflow)
+                elapsed = time.monotonic() - started
+                self.assertTrue(status_line.startswith("HTTP/1.1 503 "))
+                self.assertEqual(headers.get("connection", "").lower(), "close")
+                self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
+                self.assertEqual(headers.get("retry-after"), "1")
+                self.assertEqual(payload, {"error": "server-busy"})
+                self.assertLess(elapsed, 1.0)
+
+                # Delayed client send after connect must also read 503 cleanly (no RST).
+                with socket.create_connection(
+                    ("127.0.0.1", port), timeout=2
+                ) as delayed:
+                    time.sleep(0.01)
+                    delayed.sendall(
+                        (
+                            f"GET /v1/status HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Connection: close\r\n"
+                            f"\r\n"
+                        ).encode()
+                    )
+                    status_line, headers, payload = read_http_response(delayed)
+                self.assertTrue(status_line.startswith("HTTP/1.1 503 "))
+                self.assertEqual(headers.get("connection", "").lower(), "close")
+                self.assertEqual(headers.get("cache-control", "").lower(), "no-store")
+                self.assertEqual(headers.get("retry-after"), "1")
+                self.assertEqual(payload, {"error": "server-busy"})
+
+            # After the idle HTTP sockets close, HTTP probes recover cleanly.
+            deadline = time.monotonic() + 2.5
+            recovered = False
+            while time.monotonic() < deadline:
+                try:
+                    with urlopen(
+                        svc.info["url"] + "/v1/capabilities", timeout=2
+                    ) as reply:
+                        if reply.status == 200:
+                            contract.validate(json.load(reply))
+                            recovered = True
+                            break
+                except HTTPError as exc:
+                    if exc.code != 503:
+                        raise
+                    time.sleep(0.02)
+            self.assertTrue(recovered)
+
+    def test_busy_closer_rejects_without_blocking_accept_loop(self):
+        # Unit test: _BusyCloser.reject must return immediately even when peers
+        # never send FIN and drain_timeout is long, while still delivering 503.
+        closer = telemetry_service._BusyCloser(max_pending=8, drain_timeout=0.4)
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        port = listener.getsockname()[1]
+        clients = []
+        try:
+            started = time.monotonic()
+            for _ in range(10):
+                client = socket.create_connection(("127.0.0.1", port), timeout=2)
+                client.settimeout(2.0)
+                server_side, _ = listener.accept()
+                clients.append(client)
+                closer.reject(server_side)
+            reject_elapsed = time.monotonic() - started
+            # 10 synchronous 0.4s drains would take >= 4.0s.
+            self.assertLess(reject_elapsed, 0.35)
+
+            for client in clients:
+                chunks = []
+                while True:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                head, body = raw.split(b"\r\n\r\n", 1)
+                self.assertTrue(head.startswith(b"HTTP/1.1 503 "))
+                self.assertEqual(json.loads(body), {"error": "server-busy"})
+        finally:
+            for client in clients:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+            listener.close()
+            closer.close()
+
+        # Integration test: under HTTP saturation, 16 clients that keep their
+        # write half open (no FIN) must still receive 503 without stalling the
+        # accept loop behind 16 * 50ms = 800ms of synchronous drains.
+        with TelemetryService() as svc:
+            svc_port = int(svc.info["url"].rsplit(":", 1)[1])
+            with ExitStack() as stack:
+                for _ in range(telemetry_service.HTTP_CONNECTION_SLOTS):
+                    idle = stack.enter_context(
+                        socket.create_connection(("127.0.0.1", svc_port), timeout=2)
+                    )
+                    idle.sendall(b"GET /v1/capabilities HTTP/1.1\r\n")
+                time.sleep(0.1)
+
+                started = time.monotonic()
+                rejected = []
+                for _ in range(16):
+                    sock = stack.enter_context(
+                        socket.create_connection(("127.0.0.1", svc_port), timeout=2)
+                    )
+                    sock.settimeout(2.0)
+                    rejected.append(sock)
+                for sock in rejected:
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw = b"".join(chunks)
+                    head, body = raw.split(b"\r\n\r\n", 1)
+                    self.assertTrue(head.startswith(b"HTTP/1.1 503 "))
+                    self.assertEqual(json.loads(body), {"error": "server-busy"})
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 0.65)
+
 
 class EpochTests(unittest.TestCase):
     def test_switch_between_independent_native_pipelines_accepts_sequence_restart(self):
@@ -2355,7 +2661,9 @@ class SpatialConflictSignalPathTests(unittest.TestCase):
                         {
                             "outputBackend": "wasapi",
                             "endpointId": "{0.0.0.00000000}.{private-endpoint-id}",
-                            "mode": "exclusive" if state == "bypassed_exclusive" else "shared",
+                            "mode": "exclusive"
+                            if state == "bypassed_exclusive"
+                            else "shared",
                             "state": "running",
                             "sourceSampleRate": 48000,
                             "deviceSampleRate": 48000,
@@ -2413,7 +2721,12 @@ class SpatialConflictSignalPathTests(unittest.TestCase):
             # Non-WASAPI backends never emit spatialConflict.
             self.assertIsNone(
                 telemetry_service._spatial_conflict(
-                    {"spatialConflict": {"state": "dolby_atmos_headphones", "conflict": True}},
+                    {
+                        "spatialConflict": {
+                            "state": "dolby_atmos_headphones",
+                            "conflict": True,
+                        }
+                    },
                     None,
                     "asio",
                 )
