@@ -922,5 +922,199 @@ int main() {
         assert(rs.generation == gen1 + 1 && rs.tag.generation == 2 && rs.tagSnapshotGen == 2);
     }
 
+    // Verify BrowserIdentityReader::run() metadata gating (including same-tick same-size atomic
+    // replacement), parse-failure retry, future-timestamp record rejection, snapshot deduplication,
+    // in-memory lease expiry pruning, file deletion handling, and pinned-slot retry.
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        const DWORD dirLen = GetTempPathW(MAX_PATH, tempDir);
+        assert(dirLen > 0 && dirLen < MAX_PATH);
+        const std::wstring identityPath = std::wstring(tempDir) + L"merula-identity-poll-test-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns()) + L".bin";
+        DeleteFileW(identityPath.c_str());
+
+        uint64_t writeSeq = 0;
+        auto writeAtomicBytes = [&](const BYTE* bytes, size_t len) {
+            const std::wstring tmpPath = identityPath + L".tmp-" + std::to_wstring(++writeSeq);
+            HANDLE f = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            assert(f != INVALID_HANDLE_VALUE);
+            DWORD written = 0;
+            assert(len == 0 || (WriteFile(f, bytes, static_cast<DWORD>(len), &written, nullptr) &&
+                   written == len));
+            CloseHandle(f);
+            bool moved = false;
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                if (MoveFileExW(tmpPath.c_str(), identityPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    moved = true;
+                    break;
+                }
+                Sleep(1);
+            }
+            if (!moved) DeleteFileW(tmpPath.c_str());
+            assert(moved);
+        };
+
+        auto writeIdentityFile = [&](const BrowserIdentityRecord* records, uint32_t count, uint64_t publishedQpcNs) {
+            std::vector<BYTE> buf(sizeof(BrowserIdentityHeader) + count * sizeof(BrowserIdentityRecord), 0);
+            BrowserIdentityHeader hdr{};
+            hdr.magic = BROWSER_IDENTITY_MAGIC;
+            hdr.version = BROWSER_IDENTITY_VERSION;
+            hdr.count = count;
+            hdr.recordSize = sizeof(BrowserIdentityRecord);
+            hdr.publishedQpcNs = publishedQpcNs;
+            memcpy(buf.data(), &hdr, sizeof(hdr));
+            if (count > 0 && records)
+                memcpy(buf.data() + sizeof(hdr), records, count * sizeof(BrowserIdentityRecord));
+            writeAtomicBytes(buf.data(), buf.size());
+        };
+
+        auto waitUntil = [](auto predicate, uint32_t timeoutMs = 2500) -> bool {
+            const uint64_t deadline = pcm_qpc_ns() + static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+            while (pcm_qpc_ns() < deadline) {
+                if (predicate()) return true;
+                Sleep(10);
+            }
+            return predicate();
+        };
+
+        const uint64_t selfBirth = BrowserIdentityReader::birth(GetCurrentProcess());
+        assert(selfBirth != 0);
+        auto makeLiveRecord = [&](uint32_t gen, uint64_t validatedNs) {
+            BrowserIdentityRecord r{};
+            r.hostPid = GetCurrentProcessId();
+            r.sourcePid = GetCurrentProcessId();
+            r.sourceStarted = selfBirth;
+            r.queue = 0x1000;
+            r.mapping = 0x2000;
+            r.control = 0x3000;
+            r.validatedQpcNs = validatedNs;
+            r.tag = {0x1111ULL + gen, 0x2222ULL + gen, 500u + gen, 77u, 9u, gen};
+            return r;
+        };
+
+        {
+            auto pollReaderOwner = std::make_unique<BrowserIdentityReader>();
+            auto& pollReader = *pollReaderOwner;
+            assert(pollReader.start(identityPath.c_str(), 500));
+
+            // 1. Missing file keeps snapshot_generation() stable at 0 across multiple 50 ms ticks.
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 0);
+            assert(pollReader.updates.load() == 0);
+
+            // 2. Writing a valid file publishes once; static file keeps snapshot_generation() and updates stable.
+            const uint64_t t1 = pcm_qpc_ns();
+            BrowserIdentityRecord rec1 = makeLiveRecord(1, t1);
+            writeIdentityFile(&rec1, 1, t1);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 1; }));
+            const uint64_t updatesAfter1 = pollReader.updates.load();
+            assert(updatesAfter1 == 1);
+            const auto tag1 = pollReader.lookup(rec1.hostPid, rec1.sourcePid, rec1.queue, rec1.mapping, rec1.control);
+            assert(tag1.tabId == 77u && tag1.generation == 1u);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 1);
+            assert(pollReader.updates.load() == updatesAfter1);
+
+            // 3. Consecutive same-size atomic replacements with NO Sleep are detected via file index.
+            const uint64_t t2 = pcm_qpc_ns();
+            BrowserIdentityRecord rec2 = makeLiveRecord(2, t2);
+            writeIdentityFile(&rec2, 1, t2);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 2; }));
+            const auto tag2 = pollReader.lookup(rec2.hostPid, rec2.sourcePid, rec2.queue, rec2.mapping, rec2.control);
+            assert(tag2.tabId == 77u && tag2.generation == 2u);
+
+            const uint64_t t2b = pcm_qpc_ns();
+            BrowserIdentityRecord rec2b = makeLiveRecord(3, t2b);
+            writeIdentityFile(&rec2b, 1, t2b);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 3; }));
+            const auto tag2b = pollReader.lookup(rec2b.hostPid, rec2b.sourcePid, rec2b.queue, rec2b.mapping, rec2b.control);
+            assert(tag2b.tabId == 77u && tag2b.generation == 3u);
+
+            // 4. Static file whose record lease expires is pruned in memory without re-reading disk,
+            // publishing an empty snapshot once and then staying stable.
+            const uint64_t t3 = pcm_qpc_ns();
+            const uint64_t nearExpiry = t3 > 250000000ULL ? t3 - 250000000ULL : 1ULL;
+            BrowserIdentityRecord rec3 = makeLiveRecord(4, nearExpiry);
+            writeIdentityFile(&rec3, 1, nearExpiry);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 4; }));
+            const uint64_t updatesBeforeExpiry = pollReader.updates.load();
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 5; }));
+            assert(pollReader.updates.load() == updatesBeforeExpiry);
+            const auto expiredTag = pollReader.lookup(rec3.hostPid, rec3.sourcePid, rec3.queue, rec3.mapping, rec3.control);
+            assert(expiredTag.tabId == 0);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 5);
+
+            // 5. Truncated (!sizeValid) and future-publishedQpcNs files do not cache hasFileMeta,
+            // so the reader retries on subsequent ticks without needing the file to change.
+            const uint64_t rejectedBeforeTrunc = pollReader.rejected.load();
+            const BYTE partial[8]{1, 2, 3, 4, 5, 6, 7, 8};
+            writeAtomicBytes(partial, sizeof(partial));
+            assert(waitUntil([&] { return pollReader.rejected.load() >= rejectedBeforeTrunc + 2; }));
+
+            const uint64_t rejectedBeforeFutureHdr = pollReader.rejected.load();
+            const uint64_t genBeforeFutureHdr = pollReader.snapshot_generation();
+            const uint64_t futureHdrTs = pcm_qpc_ns() + 200000000ULL;
+            BrowserIdentityRecord recFutureHdr = makeLiveRecord(5, futureHdrTs);
+            writeIdentityFile(&recFutureHdr, 1, futureHdrTs);
+            assert(waitUntil([&] { return pollReader.rejected.load() > rejectedBeforeFutureHdr; }));
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == genBeforeFutureHdr + 1; }));
+            const auto recoveredTag = pollReader.lookup(recFutureHdr.hostPid, recFutureHdr.sourcePid,
+                                                        recFutureHdr.queue, recFutureHdr.mapping, recFutureHdr.control);
+            assert(recoveredTag.tabId == 77u && recoveredTag.generation == 5u);
+
+            // 6. A record with a future validatedQpcNs is rejected at parse time and never enters
+            // cachedRecords, so it is not retroactively accepted once now catches up.
+            const uint64_t updatesBeforeFutureRec = pollReader.updates.load();
+            const uint64_t genBeforeFutureRec = pollReader.snapshot_generation();
+            const uint64_t nowForFutureRec = pcm_qpc_ns();
+            BrowserIdentityRecord recFutureVal = makeLiveRecord(6, nowForFutureRec + 150000000ULL);
+            writeIdentityFile(&recFutureVal, 1, nowForFutureRec);
+            assert(waitUntil([&] {
+                return pollReader.updates.load() == updatesBeforeFutureRec + 1 &&
+                       pollReader.snapshot_generation() == genBeforeFutureRec + 1;
+            }));
+            Sleep(220);
+            const auto futureRecTag = pollReader.lookup(recFutureVal.hostPid, recFutureVal.sourcePid,
+                                                        recFutureVal.queue, recFutureVal.mapping, recFutureVal.control);
+            assert(futureRecTag.tabId == 0);
+            assert(pollReader.snapshot_generation() == genBeforeFutureRec + 1);
+
+            // 7. Deleting a live file publishes an empty snapshot once, then stays stable.
+            const uint64_t genBeforeDelete = pollReader.snapshot_generation();
+            const uint64_t t4 = pcm_qpc_ns();
+            BrowserIdentityRecord rec4 = makeLiveRecord(7, t4);
+            writeIdentityFile(&rec4, 1, t4);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == genBeforeDelete + 1; }));
+            assert(DeleteFileW(identityPath.c_str()) != 0);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == genBeforeDelete + 2; }));
+            const auto deletedTag = pollReader.lookup(rec4.hostPid, rec4.sourcePid, rec4.queue, rec4.mapping, rec4.control);
+            assert(deletedTag.tabId == 0);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == genBeforeDelete + 2);
+
+            // 8. When all 4 snapshot slots are pinned, run() retries on the next tick once a slot frees.
+            std::array<BrowserIdentityReader::SnapshotLease, BrowserIdentityReader::kSnapshotSlots> pinned{};
+            uint64_t expectedGen = pollReader.snapshot_generation();
+            for (uint32_t i = 0; i < BrowserIdentityReader::kSnapshotSlots; ++i) {
+                const uint64_t ts = pcm_qpc_ns();
+                BrowserIdentityRecord r = makeLiveRecord(10u + i, ts);
+                writeIdentityFile(&r, 1, ts);
+                ++expectedGen;
+                assert(waitUntil([&] { return pollReader.snapshot_generation() == expectedGen; }));
+                pinned[i] = pollReader.acquire_snapshot();
+                assert(static_cast<bool>(pinned[i]));
+            }
+            assert(DeleteFileW(identityPath.c_str()) != 0);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == expectedGen);
+            pinned[0].reset();
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == expectedGen + 1; }));
+            for (uint32_t i = 1; i < BrowserIdentityReader::kSnapshotSlots; ++i) pinned[i].reset();
+        }
+        DeleteFileW(identityPath.c_str());
+    }
+
     puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and independent samples passed");
 }

@@ -375,6 +375,112 @@ class AsioHarnessTests(unittest.TestCase):
             self.assertIn("out", combined_log)
             self.assertIn("err", combined_log)
 
+    def test_zig_scheduler_build_commands_and_targets(self) -> None:
+        root = Path("/repo")
+        out_dir = Path("/out")
+        zig = Path("/zig/zig.exe")
+
+        commands = self.asio_harness.zig_scheduler_build_commands(
+            zig, out_dir, root=root
+        )
+        self.assertEqual(len(commands), 3)
+
+        expected_exe_flags = [
+            "-target",
+            "x86_64-windows-gnu",
+            "-O",
+            "ReleaseSafe",
+            "-lc",
+            "-lws2_32",
+            "-ladvapi32",
+            "-I",
+            str(root / "modules/audio-backends/src"),
+            "-I",
+            str(root / "modules/native-capture"),
+        ]
+        self.assertEqual(
+            commands[0],
+            [
+                str(zig),
+                "test",
+                str(root / "modules/zig-scheduler/output_stream_tests.zig"),
+                "-target",
+                "x86_64-windows-gnu",
+                "-O",
+                "ReleaseSafe",
+                f"-femit-bin={out_dir / 'stream-tests.exe'}",
+            ],
+        )
+        self.assertEqual(
+            commands[1],
+            [
+                str(zig),
+                "build-exe",
+                str(root / "modules/zig-scheduler/playback_probe.zig"),
+                *expected_exe_flags,
+                f"-femit-bin={out_dir / 'playback-probe.exe'}",
+            ],
+        )
+        self.assertEqual(
+            commands[2],
+            [
+                str(zig),
+                "build-exe",
+                str(root / "modules/zig-scheduler/main.zig"),
+                *expected_exe_flags,
+                f"-femit-bin={out_dir / 'merula-scheduler.exe'}",
+            ],
+        )
+
+        recorded: list[list[str]] = []
+        targets = self.asio_harness.build_zig_scheduler_targets(
+            zig, out_dir, root=root, runner=recorded.append
+        )
+        self.assertEqual(recorded, commands)
+        self.assertEqual(
+            targets,
+            {
+                "stream_tests": out_dir / "stream-tests.exe",
+                "playback_probe": out_dir / "playback-probe.exe",
+                "scheduler": out_dir / "merula-scheduler.exe",
+            },
+        )
+        self.assertIn("build_zig_scheduler_targets", self.asio_harness.__all__)
+        self.assertIn("zig_scheduler_build_commands", self.asio_harness.__all__)
+
+        logged_calls: list[tuple[list[str], dict[str, object]]] = []
+        original_run_logged = self.asio_harness.run_logged
+
+        def fake_run_logged(cmd, **kwargs):
+            logged_calls.append((cmd, kwargs))
+
+        self.asio_harness.run_logged = fake_run_logged
+        try:
+            log_path = out_dir / "zig.log"
+            custom_env = {"ZIG_GLOBAL_CACHE_DIR": "/cache"}
+            self.asio_harness.build_zig_scheduler_targets(
+                zig,
+                out_dir,
+                root=root,
+                env=custom_env,
+                timeout=120,
+                log_file=log_path,
+            )
+        finally:
+            self.asio_harness.run_logged = original_run_logged
+
+        self.assertEqual([cmd for cmd, _ in logged_calls], commands)
+        for _, kwargs in logged_calls:
+            self.assertEqual(
+                kwargs,
+                {
+                    "cwd": root,
+                    "env": custom_env,
+                    "timeout": 120,
+                    "log_file": log_path,
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

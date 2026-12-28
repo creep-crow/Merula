@@ -265,6 +265,12 @@ static void test_path_guard_lexical(void) {
     assert(!nsp_is_safe_drive_path_w(L"C:\\Python312\\python.exe:stream"));
     assert(!nsp_is_safe_drive_path_w(L"C:\\Python312\\\"python.exe\""));
     assert(nsp_is_safe_drive_path_w(L"C:\\Program Files\\Python312\\python.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"merula-scheduler.exe"));
+    assert(!nsp_is_safe_drive_path_w(L".\\merula-scheduler.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"\\\\attacker\\share\\merula-scheduler.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"C:\\Program Files\\Merula\\..\\evil\\merula-scheduler.exe"));
+    assert(!nsp_is_safe_drive_path_w(L"C:\\Program Files\\Merula\\merula-scheduler.exe:ads"));
+    assert(nsp_is_safe_drive_path_w(L"C:\\Program Files\\Merula\\merula-scheduler.exe"));
 
     wchar_t out[260];
     assert(!nsp_strip_extended_prefix_w(L"\\\\?\\UNC\\attacker\\share\\python.exe",out,260));
@@ -294,6 +300,13 @@ int wmain(void) {
     swprintf(ini,MAX_PATH,L"%ls\\test.ini",temp_dir);
     assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Zig",ini));
     assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
+    wchar_t resolved_program[MAX_PATH]={0};
+    assert(nsp_program(resolved_program));
+    assert(!nsp_verified_program(resolved_program));
+    assert(!nsp_emergency_dispatch());
+    assert(nsp_control_process(L"status")==20);
+    assert(!capture_profile_launch(NULL));
+    assert(!web_start());
 
     /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning. */
     assert(!nsp_session_marker_exists());
@@ -327,6 +340,50 @@ int wmain(void) {
     assert(nsp_status_http()==NSP_UNKNOWN);
     assert(SetEnvironmentVariableW(L"PROGRAMDATA",temp_dir));
     assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
+
+    /* Reject unsafe lexical ControlExecutable values (UNC, traversal, relative, ADS, quotes). */
+    const wchar_t *unsafe_executables[]={
+        L"\\\\attacker\\share\\merula-scheduler.exe",
+        L"C:\\Program Files\\Merula\\..\\evil\\merula-scheduler.exe",
+        L"merula-scheduler.exe",
+        L".\\merula-scheduler.exe",
+        L"C:\\Program Files\\Merula\\merula-scheduler.exe:evil",
+        L"C:\\Program Files\\\"Merula\"\\merula-scheduler.exe"
+    };
+    for(size_t i=0;i<sizeof(unsafe_executables)/sizeof(unsafe_executables[0]);i++){
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",unsafe_executables[i],ini));
+        assert(!nsp_program(resolved_program));
+        assert(!nsp_verified_program(resolved_program));
+        assert(!web_start());
+    }
+
+    /* Reject hard-linked, reparse-pointed, and (when elevated) user-writable ControlExecutable targets. */
+    wchar_t dummy_exe[MAX_PATH],hardlink_exe[MAX_PATH],symlink_exe[MAX_PATH];
+    swprintf(dummy_exe,MAX_PATH,L"%ls\\dummy-scheduler.exe",temp_dir);
+    swprintf(hardlink_exe,MAX_PATH,L"%ls\\hardlink-scheduler.exe",temp_dir);
+    swprintf(symlink_exe,MAX_PATH,L"%ls\\symlink-scheduler.exe",temp_dir);
+    HANDLE df=CreateFileW(dummy_exe,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    assert(df!=INVALID_HANDLE_VALUE);
+    CloseHandle(df);
+    if(nsp_process_is_elevated()){
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",dummy_exe,ini));
+        assert(nsp_program(resolved_program));
+        assert(!nsp_verified_program(resolved_program));
+        assert(!web_start());
+    }
+    if(CreateHardLinkW(hardlink_exe,dummy_exe,NULL)){
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",hardlink_exe,ini));
+        assert(nsp_program(resolved_program));
+        assert(!nsp_verified_program(resolved_program));
+        DeleteFileW(hardlink_exe);
+    }
+    if(CreateSymbolicLinkW(symlink_exe,dummy_exe,0)){
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",symlink_exe,ini));
+        assert(nsp_program(resolved_program));
+        assert(!nsp_verified_program(resolved_program));
+        DeleteFileW(symlink_exe);
+    }
+    DeleteFileW(dummy_exe);
 
     DeleteFileW(session_path);
     DeleteFileW(ini);

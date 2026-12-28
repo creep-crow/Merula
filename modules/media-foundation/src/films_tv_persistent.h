@@ -8,14 +8,6 @@
 #include <memory>
 #include "mft_path_guard.h"
 
-struct NativeHandle {
-  HANDLE value = nullptr;
-  ~NativeHandle() {
-    if (value && value != INVALID_HANDLE_VALUE)
-      CloseHandle(value);
-  }
-};
-
 static const CLSID kMftClass = {
     0x173e4427,
     0x2284,
@@ -27,10 +19,10 @@ static constexpr wchar_t kMftInprocKey[] =
     L"SOFTWARE\\Classes\\CLSID\\{173E4427-2284-4AF4-8930-CEEF38EF8425}\\InprocServer32";
 
 static bool file_hash(BCRYPT_HASH_HANDLE hash, const std::wstring &path) {
-  NativeHandle file;
-  file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-  if (file.value == INVALID_HANDLE_VALUE)
+  mft_guard::ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ, nullptr,
+                                           OPEN_EXISTING, 0, nullptr));
+  if (!file.valid())
     return false;
   BYTE bytes[65536];
   DWORD n = 0;
@@ -217,9 +209,9 @@ static inline int disable_persistent_route() {
                                         verified_config.c_str()))
           return 29;
         const auto mutex_name = route_mutex(verified_config);
-        NativeHandle watch;
-        watch.value = OpenMutexW(SYNCHRONIZE, FALSE, mutex_name.c_str());
-        if (watch.value) {
+        mft_guard::ScopedHandle watch(
+            OpenMutexW(SYNCHRONIZE, FALSE, mutex_name.c_str()));
+        if (watch.valid()) {
           const DWORD wait = WaitForSingleObject(watch.value, 15000);
           if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED)
             return 38;
@@ -401,9 +393,9 @@ static inline int ensure_films_tv() {
   CoUninitialize();
 
   const std::wstring name = route_mutex(verified_config);
-  NativeHandle existing;
-  existing.value = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
-  if (existing.value)
+  mft_guard::ScopedHandle existing(
+      OpenMutexW(SYNCHRONIZE, FALSE, name.c_str()));
+  if (existing.valid())
     return 0;
 
   std::wstring verified_exe;
@@ -417,9 +409,10 @@ static inline int ensure_films_tv() {
   // Store runtime log in an Administrator-protected log directory under
   // %ProgramData%\Merula\MftRuntime\Logs and validate the opened handle
   // before passing it to the elevated watcher process.
-  NativeHandle log;
+  mft_guard::ScopedHandle log;
   if (!mft_guard::open_protected_log_file(home, log_root, L"route-watch.jsonl",
-                                          enforce_acl, log.value))
+                                          enforce_acl, log.value) ||
+      !log.valid())
     return 37;
 
   std::wstring command =
@@ -435,12 +428,11 @@ static inline int ensure_films_tv() {
                       &child))
     return 34;
   CloseHandle(child.hThread);
-  NativeHandle process;
-  process.value = child.hProcess;
+  mft_guard::ScopedHandle process(child.hProcess);
   for (unsigned attempt = 0; attempt < 100; ++attempt) {
-    NativeHandle guard;
-    guard.value = OpenMutexW(SYNCHRONIZE, FALSE, name.c_str());
-    if (guard.value)
+    mft_guard::ScopedHandle guard(
+        OpenMutexW(SYNCHRONIZE, FALSE, name.c_str()));
+    if (guard.valid())
       return 0;
     if (WaitForSingleObject(process.value, 20) == WAIT_OBJECT_0)
       return 35;
