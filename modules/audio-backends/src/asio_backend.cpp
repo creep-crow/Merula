@@ -157,8 +157,8 @@ struct AsioRenderer::Impl {
     std::vector<int> bytes;
     std::vector<AsioChannelWriter> writers;
     std::vector<std::uint64_t> ditherStates;
-    std::vector<float> producerFrame, callbackBatch;
-    std::vector<double> callbackPositions;
+    std::vector<float> producerBatch, callbackBatch;
+    std::vector<double> producerPositions, callbackPositions;
     std::vector<std::uint8_t> activeMask;
     std::array<float,32> sincFrame{};
     ClockRateServo clockServo;
@@ -216,7 +216,6 @@ struct AsioRenderer::Impl {
         buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels);
         writers.resize(channels);
         ditherStates.resize(channels);
-        producerFrame.resize(channels);
         std::set<long> unique;
         for (std::size_t i = 0; i < channels; ++i) {
             ditherStates[i] = TpdfChannelSeed(i);
@@ -262,7 +261,10 @@ struct AsioRenderer::Impl {
         if (adoptDriverFormat && primeSilent) gapRamp.ResetPrimedSilent(rate);
         else gapRamp.Reset(rate);
         // A zero size follows the driver's control panel; explicit sizes are validated.
-        ring = std::make_unique<AsioPcmRing>(static_cast<std::size_t>(bufferFrames) * 4, channels);
+        const auto ringCapacity = static_cast<std::size_t>(bufferFrames) * 4;
+        producerBatch.resize(ringCapacity * channels);
+        producerPositions.resize(ringCapacity);
+        ring = std::make_unique<AsioPcmRing>(ringCapacity, channels);
         pending.store(0, std::memory_order_release);
         pendingRate.store(0.0, std::memory_order_release);
         callbacks = {BufferSwitch, RateChanged, Message, TimeSwitch};
@@ -466,23 +468,106 @@ struct AsioRenderer::Impl {
         // This fixed headroom stays inside the selected capture delay.
         const auto target = static_cast<std::uint64_t>(bufferFrames) * SoftwarePeriods();
         const auto available = ring->Available();
-        auto frames = available < target ? target - available : 0;
-        while (frames--) {
-            if (source >= static_cast<double>(queue.EndFrame())) break;
-            const bool useSinc = UsesSinc();
-            if (useSinc && !inputComplete && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
-            if (useSinc) HighQualitySinc::SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
-            for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
-                double sample = 0;
-                if (useSinc) sample = sincFrame[route.sourceChannelIndices[c]];
-                else if (source >= 0) {
-                    sample = queue.Sample(static_cast<std::uint64_t>(source), route.sourceChannelIndices[c]);
+        const auto frames = available < target ? target - available : 0;
+        if (frames == 0) return;
+        const std::size_t maxBatch = std::min<std::size_t>(
+            static_cast<std::size_t>(frames),
+            std::min(producerPositions.size(), static_cast<std::size_t>(ring->Free())));
+        if (maxBatch == 0) return;
+        const bool alwaysSinc = clockSync || std::abs(rate - 48000.0) > 0.1;
+        const bool exactUnityStep = !alwaysSinc && step == 1.0;
+        const double sincRadius = static_cast<double>(HighQualitySinc::Radius(step));
+        const double queueEnd = static_cast<double>(queue.EndFrame());
+        const auto validBegin = static_cast<std::int64_t>(queue.BaseFrame());
+        const auto validEnd = static_cast<std::int64_t>(queue.EndFrame());
+        const std::size_t outChannels = route.sourceChannelIndices.size();
+        double cursor = source;
+        std::size_t produced = 0;
+        if (alwaysSinc || (exactUnityStep && std::floor(cursor) != cursor)) {
+            while (produced < maxBatch) {
+                if (cursor >= queueEnd) break;
+                if (!inputComplete && cursor + sincRadius >= queueEnd) break;
+                HighQualitySinc::SampleRing(
+                    cursor,
+                    step,
+                    queue.Channels(),
+                    queue.RingData(),
+                    queue.RingCapacity(),
+                    validBegin,
+                    validEnd,
+                    {sincFrame.data(), queue.Channels()});
+                float* dst = producerBatch.data() + produced * outChannels;
+                for (std::size_t c = 0; c < outChannels; ++c) {
+                    dst[c] = sincFrame[route.sourceChannelIndices[c]];
                 }
-                producerFrame[c] = static_cast<float>(sample);
+                const double next = cursor + step;
+                producerPositions[produced] = next;
+                cursor = next;
+                ++produced;
             }
-            const double next = source + step;
-            if (!ring->Push(producerFrame.data(), next)) break;
-            source = next;
+        } else if (exactUnityStep) {
+            while (produced < maxBatch) {
+                if (cursor >= queueEnd) break;
+                float* dst = producerBatch.data() + produced * outChannels;
+                if (cursor >= 0.0) {
+                    const auto frameIdx = static_cast<std::uint64_t>(cursor);
+                    if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
+                        for (std::size_t c = 0; c < outChannels; ++c) {
+                            dst[c] = srcFrame[route.sourceChannelIndices[c]];
+                        }
+                    } else {
+                        std::memset(dst, 0, outChannels * sizeof(float));
+                    }
+                } else {
+                    std::memset(dst, 0, outChannels * sizeof(float));
+                }
+                const double next = cursor + step;
+                producerPositions[produced] = next;
+                cursor = next;
+                ++produced;
+            }
+        } else {
+            while (produced < maxBatch) {
+                if (cursor >= queueEnd) break;
+                const bool useSinc = std::floor(cursor) != cursor;
+                if (useSinc && !inputComplete && cursor + sincRadius >= queueEnd) break;
+                float* dst = producerBatch.data() + produced * outChannels;
+                if (useSinc) {
+                    HighQualitySinc::SampleRing(
+                        cursor,
+                        step,
+                        queue.Channels(),
+                        queue.RingData(),
+                        queue.RingCapacity(),
+                        validBegin,
+                        validEnd,
+                        {sincFrame.data(), queue.Channels()});
+                    for (std::size_t c = 0; c < outChannels; ++c) {
+                        dst[c] = sincFrame[route.sourceChannelIndices[c]];
+                    }
+                } else if (cursor >= 0.0) {
+                    const auto frameIdx = static_cast<std::uint64_t>(cursor);
+                    if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
+                        for (std::size_t c = 0; c < outChannels; ++c) {
+                            dst[c] = srcFrame[route.sourceChannelIndices[c]];
+                        }
+                    } else {
+                        std::memset(dst, 0, outChannels * sizeof(float));
+                    }
+                } else {
+                    std::memset(dst, 0, outChannels * sizeof(float));
+                }
+                const double next = cursor + step;
+                producerPositions[produced] = next;
+                cursor = next;
+                ++produced;
+            }
+        }
+        if (produced > 0) {
+            const std::size_t pushed = ring->PushBatch(producerBatch.data(), producerPositions.data(), produced);
+            if (pushed > 0) {
+                source = producerPositions[pushed - 1];
+            }
         }
     }
     void Start() {

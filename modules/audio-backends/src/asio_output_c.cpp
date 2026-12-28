@@ -116,7 +116,7 @@ int32_t nsp_asio_submit(nsp_asio_handle h,uint64_t first,const float* samples,ui
     const auto count=static_cast<std::size_t>(frames)*h->queue.Channels();
     if(!std::all_of(samples,samples+count,[](float v){return std::isfinite(v);}))
         return Fail(NSP_ASIO_INVALID,"Nonfinite PCM input");
-    return DeviceCall(h,[&]{h->queue.AppendFloat(std::vector<float>(samples,samples+count));});
+    return DeviceCall(h,[&]{h->queue.AppendFloat(samples,frames,true);});
 });}
 int32_t nsp_asio_prime(nsp_asio_handle h){return Guard([&]() -> int32_t {
     if(auto e=Check(h))return e;

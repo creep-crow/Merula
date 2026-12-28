@@ -235,6 +235,26 @@ bool AsioPcmRing::Push(const float* frame, double position) noexcept {
     write_.store(w + 1, std::memory_order_release);
     return true;
 }
+std::size_t AsioPcmRing::PushBatch(const float* frames, const double* positions, std::size_t count) noexcept {
+    if (!frames || !positions || count == 0) return 0;
+    const auto w = write_.load(std::memory_order_relaxed);
+    const auto r = read_.load(std::memory_order_acquire);
+    const auto used = w - r;
+    if (used >= capacity_) return 0;
+    const std::size_t freeFrames = static_cast<std::size_t>(capacity_ - used);
+    const std::size_t toWrite = std::min(count, freeFrames);
+    const std::size_t start = static_cast<std::size_t>(w % capacity_);
+    const std::size_t first = std::min(toWrite, capacity_ - start);
+    std::memcpy(samples_.data() + start * channels_, frames, first * channels_ * sizeof(float));
+    std::memcpy(positions_.data() + start, positions, first * sizeof(double));
+    if (first < toWrite) {
+        const std::size_t second = toWrite - first;
+        std::memcpy(samples_.data(), frames + first * channels_, second * channels_ * sizeof(float));
+        std::memcpy(positions_.data(), positions + first, second * sizeof(double));
+    }
+    write_.store(w + toWrite, std::memory_order_release);
+    return toWrite;
+}
 bool AsioPcmRing::Pop(float* frame, double& position) noexcept {
     const auto r = read_.load(std::memory_order_relaxed);
     if (r == write_.load(std::memory_order_acquire)) return false;
