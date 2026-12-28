@@ -2188,8 +2188,8 @@ test "low-latency head-tracked WASAPI stereo profile configures 120-frame cadenc
 
     // JSON round-trip parses wasapi.lowLatency and periodFrames = 64 cleanly.
     const json =
-        \\{"bridgeDll":"C:/fixture/bridge.dll","outputBackend":"wasapi","outputLayout":"2.0","renderer":"binaural",
-        \\"binaural":{"enabled":true,"mode":"hybrid_spatial"},
+        \\{"bridgeDll":"C:/fixture/bridge.dll","outputBackend":"wasapi","outputLayout":"7.1.4","renderer":"binaural",
+        \\"binaural":{"enabled":true,"mode":"hybrid"},
         \\"wasapi":{"dllPath":"C:/fixture/wasapi.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}","mode":"exclusive","periodFrames":64,"lowLatency":true}}
     ;
     var parsed = try dp.parse(std.testing.allocator, json);
