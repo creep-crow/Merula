@@ -400,6 +400,7 @@ static FSA_Text nsp_fault_text_id(const wchar_t *category) {
     if(!wcscmp(category,L"aoip_output"))return TXT_NSP_FAULT_AOIP;
     if(!wcscmp(category,L"device_unavailable"))return TXT_NSP_FAULT_DEVICE;
     if(!wcscmp(category,L"config_invalid"))return TXT_NSP_FAULT_CONFIG;
+    if(!wcscmp(category,L"installation_incomplete"))return TXT_NSP_FAULT_INSTALL;
     if(!wcscmp(category,L"stop_timeout"))return TXT_NSP_FAULT_STOP_TIMEOUT;
     if(!wcscmp(category,L"unclean_exit"))return TXT_NSP_FAULT_UNCLEAN_EXIT;
     if(!wcscmp(category,L"recovery_required"))return TXT_NSP_FAULT_RECOVERY_REQ;
@@ -1398,7 +1399,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         notice.dwInfoFlags=NIIF_ERROR;
         wcsncpy(notice.szInfoTitle,UI(TXT_NSP_FAULT_NOTIFY_TITLE),63);
         notice.szInfoTitle[63]=0;
-        swprintf(notice.szInfo,256,L"%ls. %ls",UI((FSA_Text)w),UI(TXT_NSP_FAULT_NOTIFY_HINT));
+        if(w==TXT_NSP_FAULT_INSTALL)swprintf(notice.szInfo,256,L"%ls",UI(TXT_NSP_FAULT_INSTALL));
+        else swprintf(notice.szInfo,256,L"%ls. %ls",UI((FSA_Text)w),UI(TXT_NSP_FAULT_NOTIFY_HINT));
         Shell_NotifyIconW(NIM_MODIFY,&notice);
         return 0;
     }

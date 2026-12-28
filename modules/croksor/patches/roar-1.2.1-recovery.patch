@@ -1,0 +1,135 @@
+diff --git a/src/renderer/audio_elements_renderer.rs b/src/renderer/audio_elements_renderer.rs
+--- a/src/renderer/audio_elements_renderer.rs
++++ b/src/renderer/audio_elements_renderer.rs
+@@ -240,8 +240,9 @@
+         if context.positions.is_empty() {
+             context.start = 0;
+         }
++        context.duration = context.duration.checked_add(u32::from(duration))
++            .ok_or(OarError::InvalidParameter)?;
+         context.positions.push_back(PositionsMetadataItem { positions: safe_positions, duration });
+-        context.duration += u32::from(duration);
+         Ok(())
+     }
+ 
+@@ -249,7 +250,12 @@
+     /// (`metadata_item_elapse`).
+     pub fn elapser_tick(&mut self, samples: u32) {
+         for context in self.positions_queues.values_mut() {
+-            context.start += samples;
++            if context.positions.is_empty() {
++                // At 48 kHz, an unbounded u32 cursor wraps in under 25 hours.
++                context.start = 0;
++                continue;
++            }
++            context.start = context.start.saturating_add(samples);
+             while !context.positions.is_empty() {
+                 if let Some(first) = context.positions.front() {
+                     let dur_u32 = u32::from(first.duration);
+@@ -356,7 +362,7 @@
+ 
+             // 1. Sub-frames coordinate update iteration (_sub_frames_apply_positions)
+             for (&id, ctx) in &self.positions_queues {
+-                let sample_position = processed_samples as u32 + ctx.start;
++                let sample_position = ctx.start.saturating_add(processed_samples as u32);
+                 let mut accumulated_duration = 0u32;
+                 let mut active_pos_ref: Option<&ObjectPosition> = None;
+                 let mut interpolated_pos: Option<ObjectPosition> = None;
+@@ -402,11 +408,11 @@
+                 if let Some(pos) = final_pos_ref
+                     && let Some(ref mut sub) = self.sub_renderer
+                 {
+-                    let _ = sub.update_element_positions(
++                    sub.update_element_positions(
+                         id,
+                         pos,
+                         Samples::new(current_unit_samples as u32)?,
+-                    );
++                    )?;
+                 }
+             }
+ 
+diff --git a/src/renderer/olr/object_renderer.rs b/src/renderer/olr/object_renderer.rs
+--- a/src/renderer/olr/object_renderer.rs
++++ b/src/renderer/olr/object_renderer.rs
+@@ -141,8 +141,11 @@
+         if let Some(element) = self.elements.iter_mut().find(|e| e.id == id) {
+             match positions {
+                 ObjectPosition::Polar(polar_coords) => {
++                    if polar_coords.len() != element.channels.len() {
++                        return Err(OarError::InvalidParameter);
++                    }
+                     for (channel, &coord) in element.channels.iter_mut().zip(polar_coords.iter()) {
+-                        channel.add_metadata(self.sample_rate, coord, duration)?;
++                        channel.queue_next(self.sample_rate, coord, duration)?;
+                     }
+                     Ok(())
+                 }
+@@ -328,4 +331,35 @@
+         expect_that!(right_out[2], near(5.0f32, EPSILON));
+         expect_that!(right_out[3], near(5.0f32, EPSILON));
+     }
+-}
++
++    #[test]
++    fn merula_rebases_after_a_metadata_gap_without_replaying_a_gain_ramp() {
++        let rate = SampleRate::new(48000).unwrap();
++        let frames = Samples::new(8).unwrap();
++        let mut r = ObjectRenderer::new(OutputLayout::Stereo, rate, frames).unwrap();
++        let config = AudioElementConfig::ObjectBased(ObjectBasedConfig::new(1, None).unwrap());
++        r.add_element(3, &config).unwrap();
++        let position = |angle| ObjectPosition::Polar(vec![
++            PolarCoordinate::new_from_floats(angle, 0., 1.).unwrap(),
++        ]);
++        let pcms = [&[1.; 8][..]];
++        let input = PlanarBufferRef::new(&pcms, 1, frames).unwrap();
++        let mut channels = [&mut [0.; 8][..], &mut [0.; 8][..]];
++        let mut y = PlanarBufferMut::new(&mut channels, 2, frames).unwrap();
++        r.update_element_positions(3, &position(30.), frames).unwrap();
++        r.render(input, &mut y).unwrap();
++        assert!(y.channel_mut(0).iter().all(|&x| (1. - x).abs() < 1e-5));
++        for _ in 0..3 {
++            r.render(input, &mut y).unwrap();
++            assert_eq!(y.channel_mut(0), &[0.; 8]);
++            assert_eq!(y.channel_mut(1), &[0.; 8]);
++        }
++        r.update_element_positions(3, &position(-30.), frames).unwrap();
++        r.render(input, &mut y).unwrap();
++        assert!(y.channel_mut(1).iter().all(|&x| (1. - x).abs() < 1e-5));
++        r.update_element_positions(3, &position(30.), frames).unwrap();
++        r.render(input, &mut y).unwrap();
++        assert!(y.channel_mut(0)[0].abs() < 1e-5);
++        assert!((y.channel_mut(0)[7] - 0.875).abs() < 1e-5);
++    }
++}
+diff --git a/src/renderer/olr/block_processing_channel.rs b/src/renderer/olr/block_processing_channel.rs
+--- a/src/renderer/olr/block_processing_channel.rs
++++ b/src/renderer/olr/block_processing_channel.rs
+@@ -68,6 +68,18 @@
+         self.interpreter.reset();
+     }
+ 
++    /// Positions submitted by the object renderer apply to the next available
++    /// samples. A gap cannot be repaired by writing metadata into the past.
++    pub(crate) fn queue_next(
++        &mut self,
++        rate: SampleRate,
++        coordinate: PolarCoordinate,
++        duration: Samples,
++    ) -> Result<(), OarError> {
++        self.accumulated_duration = self.accumulated_duration.max(self.current_render_offset);
++        self.add_metadata(rate, coordinate, duration)
++    }
++
+     /// Queues a new dynamic metadata update block for this channel.
+     ///
+     /// # Parameters
+@@ -162,7 +174,7 @@
+ 
+             if last_sample < end_sample {
+                 self.processing_queue.pop_front();
+-                let _ = self.refill_processing_queue(start_sample);
++                self.refill_processing_queue(start_sample)?;
+             } else if last_sample == end_sample {
+                 self.processing_queue.pop_front();
+                 break;

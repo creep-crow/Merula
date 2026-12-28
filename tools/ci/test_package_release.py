@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "Package-Release.py"
@@ -18,7 +20,9 @@ PKG = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PKG)
 
 
-def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
+def create_synthetic_workspace(
+    base: Path, *, real_inputs: tuple[str, ...] = ()
+) -> tuple[Path, Path, Path]:
     repo = base / "repo"
     repo.mkdir()
     subprocess.check_call(["git", "init", "-q"], cwd=repo)
@@ -46,6 +50,10 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+    for rel in real_inputs:
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(SCRIPT_PATH.parents[2] / rel, target)
 
     subprocess.check_call(["git", "add", "."], cwd=repo)
     subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo)
@@ -100,8 +108,8 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
     profile.parent.mkdir(parents=True, exist_ok=True)
     profile.write_text('{"profiles": []}\n', encoding="utf-8")
 
-    # External pinned sources
-    for dep in ("minhook", "roar-product-1.1"):
+    # Model upgrades with both the old product and pristine upstream present.
+    for dep in ("minhook", "roar-product-1.1", "roar-1.2.1", "roar-product-1.2.1"):
         dep_dir = repo / "work" / dep
         (dep_dir / ".git").mkdir(parents=True)
         (dep_dir / ".git" / "HEAD").write_text(
@@ -109,6 +117,13 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
         )
         (dep_dir / "src").mkdir(parents=True)
         (dep_dir / "src" / "lib.c").write_text(f"// {dep}\n", encoding="utf-8")
+    product = repo / "work/roar-product-1.2.1"
+    (product / "Cargo.toml").write_text(
+        '[package]\nname = "aom-roar"\nversion = "1.2.1"\n'
+        "[features]\nnsp-olr-batch-experiment = []\n",
+        encoding="utf-8",
+    )
+    (product / "src/lib.rs").write_text("// patched library\n", encoding="utf-8")
 
     # Fake Cargo registry
     cargo_home = base / "cargo"
@@ -133,6 +148,17 @@ def create_synthetic_workspace(base: Path) -> tuple[Path, Path, Path]:
 
 
 class PackageReleaseTests(unittest.TestCase):
+    def assert_manifest_matches(self, archive: zipfile.ZipFile) -> None:
+        manifest = json.loads(archive.read("RELEASE-MANIFEST.json"))
+        self.assertEqual(
+            manifest["files"],
+            {
+                name: hashlib.sha256(archive.read(name)).hexdigest()
+                for name in archive.namelist()
+                if name != "RELEASE-MANIFEST.json"
+            },
+        )
+
     def test_deterministic_packaging_and_exclusions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -163,6 +189,7 @@ class PackageReleaseTests(unittest.TestCase):
             self.assertEqual(src_zip.read_bytes(), (out2 / src_zip.name).read_bytes())
 
             with zipfile.ZipFile(bin_zip) as zf:
+                self.assert_manifest_matches(zf)
                 names = zf.namelist()
                 self.assertEqual(names, sorted(names))
                 for info in zf.infolist():
@@ -210,13 +237,25 @@ class PackageReleaseTests(unittest.TestCase):
                 self.assertEqual(manifest["correspondingSource"], src_zip.name)
 
             with zipfile.ZipFile(src_zip) as zf:
+                self.assert_manifest_matches(zf)
                 names = zf.namelist()
                 self.assertEqual(names, sorted(names))
                 self.assertIn("src/main.c", names)
                 for item in PKG.REQUIRED_NOTICES:
                     self.assertEqual(zf.read(item), (repo / item).read_bytes())
                 self.assertIn("work/minhook/src/lib.c", names)
-                self.assertIn("work/roar-product-1.1/src/lib.c", names)
+                self.assertEqual(
+                    [n for n in names if n.startswith("work/roar")],
+                    [
+                        "work/roar-product-1.2.1/Cargo.toml",
+                        "work/roar-product-1.2.1/src/lib.c",
+                        "work/roar-product-1.2.1/src/lib.rs",
+                    ],
+                )
+                self.assertEqual(
+                    zf.read("work/roar-product-1.2.1/src/lib.c"),
+                    (repo / "work/roar-product-1.2.1/src/lib.c").read_bytes(),
+                )
                 self.assertIn(
                     "dependency-sources/cargo/index.crates.io-test/serde-1.0.0/src/lib.rs",
                     names,
@@ -229,6 +268,167 @@ class PackageReleaseTests(unittest.TestCase):
 
             if shutil.which("sha256sum"):
                 subprocess.check_call(["sha256sum", "-c", "SHA256SUMS"], cwd=out1)
+
+    def test_windows_zip_contains_runtime_entry_points_and_viewer_data(self) -> None:
+        # Keep these consumer paths independent of RUNTIME_FILES. A tracked
+        # helper in the source ZIP alone cannot be used after installation.
+        required = (
+            "modules/zig-scheduler/Run-GameTelemetry.ps1",
+            "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
+            "modules/pipeline-init/pipeline.py",
+            "modules/pipeline-init/Spatial-Format.ps1",
+            "modules/telemetry/standalone.py",
+            "tools/capture-profile/resolve.py",
+            "modules/browser-identity/agent.mjs",
+            "modules/browser-identity/Inspect-Browser.ps1",
+            "contracts/visualization/v0/schema.json",
+            "contracts/visualization/v0/fixtures/layout.json",
+            "contracts/visualization/v0/fixtures/silence.json",
+            "contracts/visualization/v0/fixtures/history-partial-600.json",
+            "contracts/visualization/v0/fixtures/history-silent-3600.json",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(
+                base, real_inputs=required
+            )
+            out = base / "out"
+            PKG.package_release(repo, out, "v1", "HEAD", "1", cargo_home, llvm_bin)
+            with zipfile.ZipFile(out / "Merula-v1-windows-x64.zip") as archive:
+                self.assert_manifest_matches(archive)
+                for rel in required:
+                    with self.subTest(path=rel):
+                        self.assertIn(rel, archive.namelist())
+                        self.assertEqual(
+                            archive.read(rel),
+                            (SCRIPT_PATH.parents[2] / rel).read_bytes(),
+                        )
+
+    def test_changed_input_after_hashing_prevents_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(base)
+            out = base / "out"
+            digest = PKG.sha256_file
+            for changed in (
+                repo / "modules/binaural-renderer/data/NOTICE-SADIE.md",
+                repo / "work/roar-product-1.2.1/src/lib.rs",
+            ):
+
+                def edit_after_hash(path):
+                    before = digest(path)
+                    if path == changed:
+                        # The replacement has the same byte count.
+                        path.write_bytes(path.read_bytes().swapcase())
+                    return before
+
+                with (
+                    self.subTest(changed=changed),
+                    mock.patch.object(PKG, "sha256_file", edit_after_hash),
+                    self.assertRaisesRegex(
+                        ValueError, "changed while packaging: .*" + changed.name
+                    ),
+                ):
+                    PKG.package_release(
+                        repo, out, "v1", "HEAD", "1", cargo_home, llvm_bin
+                    )
+                self.assertEqual(list(out.iterdir()), [])
+
+    def test_changed_shared_notice_preserves_previous_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(base)
+            out = base / "out"
+            PKG.package_release(repo, out, "v1", "HEAD", "1", cargo_home, llvm_bin)
+            previous = {p.name: PKG.sha256_file(p) for p in out.iterdir()}
+            write_zip = PKG.write_deterministic_zip
+            for changed in (
+                repo / "modules/binaural-renderer/data/LICENSE-SAF-DVF.txt",
+                llvm_bin.parent / "LICENSE.TXT",
+            ):
+
+                def edit_between_archives(path, files, extra, meta):
+                    result = write_zip(path, files, extra, meta)
+                    if meta["archiveType"] == "windows-x64":
+                        changed.write_bytes(changed.read_bytes().swapcase())
+                    return result
+
+                with (
+                    self.subTest(changed=changed),
+                    mock.patch.object(
+                        PKG, "write_deterministic_zip", edit_between_archives
+                    ),
+                    self.assertRaisesRegex(
+                        ValueError, "changed between archives: .*" + changed.name
+                    ),
+                ):
+                    PKG.package_release(
+                        repo, out, "v1", "HEAD", "2", cargo_home, llvm_bin
+                    )
+                self.assertEqual(
+                    {p.name: PKG.sha256_file(p) for p in out.iterdir()}, previous
+                )
+
+    def test_publication_failure_rolls_back_existing_and_new_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out = base / "out"
+            out.mkdir()
+            (out / "old.zip").write_bytes(b"old")
+            (out / "SHA256SUMS").write_bytes(b"old digests")
+            files = [base / name for name in ("old.zip", "new.zip", "SHA256SUMS")]
+            for path in files:
+                path.write_bytes(b"new")
+            replace = Path.replace
+
+            def fail_last_replace(source, dest):
+                if source == files[-1]:
+                    raise PermissionError("locked checksum file")
+                return replace(source, dest)
+
+            with (
+                mock.patch.object(Path, "replace", fail_last_replace),
+                self.assertRaisesRegex(PermissionError, "locked checksum file"),
+            ):
+                PKG._publish_release(files, out)
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in out.iterdir()},
+                {"old.zip": b"old", "SHA256SUMS": b"old digests"},
+            )
+
+    def test_no_fallback_to_pristine_or_obsolete_roar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(base)
+            product = repo / "work/roar-product-1.2.1"
+            (product / "src/lib.rs").unlink()
+            out = base / "out"
+            with self.assertRaisesRegex(FileNotFoundError, r"roar-product-1\.2\.1"):
+                PKG.package_release(
+                    repo, out, "v0.1.0", "HEAD", "1", cargo_home, llvm_bin
+                )
+            self.assertEqual(list(out.glob("*.zip")), [])
+
+    def test_wrong_crate_in_product_cache_blocks_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(base)
+            manifest = repo / "work/roar-product-1.2.1/Cargo.toml"
+            patched = manifest.read_text(encoding="utf-8")
+            for invalid in (
+                patched.replace("aom-roar", "other-crate"),
+                patched.replace("1.2.1", "1.1.0"),
+                patched.partition("[features]")[0],
+            ):
+                manifest.write_text(invalid, encoding="utf-8")
+                with (
+                    self.subTest(invalid=invalid),
+                    self.assertRaisesRegex(ValueError, "Expected patched ROAR"),
+                ):
+                    PKG.package_release(
+                        repo, base / "out", "v0.1.0", "HEAD", "1", cargo_home, llvm_bin
+                    )
+            self.assertEqual(list((base / "out").glob("*.zip")), [])
 
     def test_missing_expected_binary_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
