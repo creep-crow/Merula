@@ -26,6 +26,20 @@ pub const Fault = struct {
 
 pub fn classifyError(err_name: []const u8, source: []const u8, log_path: []const u8, occurred_at: i64) Fault {
     const code = if (err_name.len > 0) err_name else "UnknownFault";
+    const invalid_filter = std.mem.eql(u8, code, "LsacFilterInvalid");
+    if (invalid_filter or std.mem.eql(u8, code, "LsacFilterUnavailable")) {
+        return .{
+            .code = code,
+            .category = "config_invalid",
+            .summary = if (invalid_filter) "Invalid LSAC filter" else "LSAC filter unavailable",
+            .detail = if (invalid_filter)
+                "Choose a 48 kHz, 12-input NSPNBF01 measurement filter (.nbf) in LSAC. A reverb WAV cannot be used as an LSAC filter."
+            else
+                "Check the LSAC filter path and read permissions. Choose a readable local .nbf file outside linked folders.",
+            .logPath = log_path,
+            .occurredAt = occurred_at,
+        };
+    }
     if (std.mem.eql(u8, code, "SessionScriptUnavailable") or
         std.mem.eql(u8, code, "RestoreScriptUnavailable") or
         std.mem.eql(u8, code, "SpatialQueryUnavailable") or

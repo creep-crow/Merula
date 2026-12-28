@@ -400,6 +400,8 @@ static FSA_Text nsp_fault_text_id(const wchar_t *category) {
     if(!wcscmp(category,L"aoip_output"))return TXT_NSP_FAULT_AOIP;
     if(!wcscmp(category,L"device_unavailable"))return TXT_NSP_FAULT_DEVICE;
     if(!wcscmp(category,L"config_invalid"))return TXT_NSP_FAULT_CONFIG;
+    if(!wcscmp(category,L"LsacFilterInvalid"))return TXT_NSP_LSAC_INVALID;
+    if(!wcscmp(category,L"LsacFilterUnavailable"))return TXT_NSP_LSAC_UNAVAILABLE;
     if(!wcscmp(category,L"installation_incomplete"))return TXT_NSP_FAULT_INSTALL;
     if(!wcscmp(category,L"stop_timeout"))return TXT_NSP_FAULT_STOP_TIMEOUT;
     if(!wcscmp(category,L"unclean_exit"))return TXT_NSP_FAULT_UNCLEAN_EXIT;

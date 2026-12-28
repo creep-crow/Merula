@@ -328,7 +328,7 @@ pub fn spawnLog(args: []const []const u8, log: ?[]const u8) !Process {
 pub fn spawn(args: []const []const u8) !Process {
     return spawnLog(args, null);
 }
-fn createDeElevatedToken() !c.HANDLE {
+pub fn createDeElevatedToken() !c.HANDLE {
     var current_token: c.HANDLE = null;
     if (c.OpenProcessToken(
         c.GetCurrentProcess(),

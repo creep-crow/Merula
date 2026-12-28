@@ -23,10 +23,23 @@ fn execute() !void {
     if (std.mem.eql(u8, args[1], "validate-playback")) {
         const profile = @import("desktop_playback.zig");
         const path = u.option(args, "--playback-config") orelse return error.PlaybackConfigRequired;
-        const bytes = try u.read(path);
+        const check_filter = u.flag(args, "--check-lsac-filter");
+        const bytes = if (check_filter) try @import("lsac_filter.zig").readPlayback(path) else try u.read(path);
         defer u.a.free(bytes);
         var parsed = try profile.parseConfined(u.a, bytes, root);
         defer parsed.deinit();
+        if (check_filter) {
+            parsed.value.checkLsacFilter() catch |err| {
+                const fault = @import("fault.zig").classifyError(@errorName(err), "preflight", "", 0);
+                std.debug.print("{s}\n", .{fault.detail});
+                return err;
+            };
+            // The targeted check never echoes user paths or file contents.
+            const report = try u.json(.{ .valid = true, .lsacFilterChecked = parsed.value.lsacEnabled(), .audioDevicesOpened = false });
+            defer u.a.free(report);
+            try std.io.getStdOut().writer().print("{s}\n", .{report});
+            return;
+        }
         const processing = parsed.value.processingConfig();
         const channels = parsed.value.channelCount();
         const labels = try parsed.value.labels();
