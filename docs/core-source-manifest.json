@@ -5074,7 +5074,7 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "812b206280fd79a58e23891997c5d310055ac5893e61e9a2fac197a546bca8d5"
+      "sha256": "0857f2eae98ccfe73332a80ba5d071cae1959cc8fb038c5e0a11c8a8bff0521c"
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.css",
@@ -5104,7 +5104,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "774282a3af9c2a7ce84e6be87b76320ddf38c01b78d0cbd85039d15c42a2f0e1"
+      "sha256": "dd7cdce33f23cb597af7e3944db3267560b94d5ca97baa1a588baf36a76c93bf"
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -5120,7 +5120,7 @@
     },
     {
       "path": "modules/visualization-frontend/eq-probe.js",
-      "sha256": "ec99f55b30c432f84776b904ef8b9f9decbaf8a9687f798501ebf737833e2471",
+      "sha256": "1c992b987d201ae734751b9be6e8bf3975ef4126d72fd9a27407430061d279d8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -5369,14 +5369,14 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "e2363643ece51c11f7a00b43710197e864512e6a92a132939b3aaaf5dcc5f3bb",
+      "sha256": "f57e66bf53f901bc01afee07e8600c9301e98212f8d38f786f4529d5826d19b8",
       "bytes": 364307
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "3d934e37e554397bc43c36630162cd65cc546404f2b6be14e225575f6fc315ac"
+      "sha256": "368d295dc20836c2b42f618e6bc501d6bdf6edad2058181e10fb5f86100dfc06"
     },
     {
       "path": "modules/visualization-frontend/test-contrast.js",
