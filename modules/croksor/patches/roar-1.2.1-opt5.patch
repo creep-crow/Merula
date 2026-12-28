@@ -1,0 +1,373 @@
+diff --git a/src/renderer/audio_renderer_api.rs b/src/renderer/audio_renderer_api.rs
+--- a/src/renderer/audio_renderer_api.rs
++++ b/src/renderer/audio_renderer_api.rs
+@@ -69,6 +69,18 @@
+         _duration: Samples,
+     ) -> Result<(), OarError> {
+         Err(OarError::NotSupported)
++    }
++
++    /// Try to mix one full-frame mono object directly into an existing group.
++    /// The router owns pending metadata and forwards it once to the OLR backend.
++    /// A false result must leave all state and output untouched for the slow path.
++    fn try_accumulate_whole_mono(
++        &mut self,
++        _input: PlanarBufferRef<'_, '_>,
++        _output: &mut PlanarBufferMut<'_, '_>,
++        _metadata: Option<(u32, PolarCoordinate, Samples)>,
++    ) -> Result<bool, OarError> {
++        Ok(false)
+     }
+ 
+     /// Updates dynamic gain parameters.
+diff --git a/src/renderer/audio_elements_renderer.rs b/src/renderer/audio_elements_renderer.rs
+--- a/src/renderer/audio_elements_renderer.rs
++++ b/src/renderer/audio_elements_renderer.rs
+@@ -25,7 +25,7 @@
+ };
+ use crate::renderer::audio_renderer_api::AudioRenderer;
+ use crate::utility::oar_utils::cartesian_to_polar_sector_float32;
+-use std::collections::{BTreeMap, HashMap, VecDeque};
++use std::collections::{BTreeMap, VecDeque};
+ 
+ /// An individual item in an audio element's position metadata queue.
+ #[derive(Debug, Clone, PartialEq)]
+@@ -54,7 +54,6 @@
+ /// Adheres strictly to zero dynamic heap allocations in the real-time `render()` loop,
+ /// slicing planar input slices (`&inputs[ch][offset..offset + sub_samples]`) without copying.
+ pub struct AudioElementsRenderer {
+-    active_elements: HashMap<u32, AudioElementConfig>,
+     positions_queues: BTreeMap<u32, ElementPositionsContext>,
+     sub_frame_samples: Option<Samples>,
+     /// An OLR instance attached to one independently prepared host object.
+@@ -70,7 +69,6 @@
+ impl std::fmt::Debug for AudioElementsRenderer {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         f.debug_struct("AudioElementsRenderer")
+-            .field("active_elements", &self.active_elements)
+             .field("positions_queues", &self.positions_queues)
+             .field("sub_frame_samples", &self.sub_frame_samples)
+             .field(
+@@ -84,7 +82,6 @@
+ impl Clone for AudioElementsRenderer {
+     fn clone(&self) -> Self {
+         Self {
+-            active_elements: self.active_elements.clone(),
+             positions_queues: self.positions_queues.clone(),
+             sub_frame_samples: self.sub_frame_samples,
+             fixed_mono: self.fixed_mono,
+@@ -118,7 +115,6 @@
+         let samples_val = sub_frame_samples.map(|s| s.value() as usize).unwrap_or(0);
+         let req_size = num_out_channels.get() * samples_val;
+         Self {
+-            active_elements: HashMap::new(),
+             positions_queues: BTreeMap::new(),
+             sub_frame_samples,
+             fixed_mono: None,
+@@ -155,7 +151,6 @@
+         let samples_val = sub_frame_samples.map(|s| s.value() as usize).unwrap_or(0);
+         let req_size = num_out_channels.get() * samples_val;
+         Self {
+-            active_elements: HashMap::new(),
+             positions_queues: BTreeMap::new(),
+             sub_frame_samples,
+             fixed_mono: None,
+@@ -214,10 +209,12 @@
+     ///
+     /// Returns `OarError::InvalidParameter` if the element ID is already registered.
+     pub fn add_element(&mut self, id: u32, config: &AudioElementConfig) -> Result<(), OarError> {
+-        if self.active_elements.contains_key(&id) {
++        if self.positions_queues.contains_key(&id) {
+             return Err(OarError::InvalidParameter);
+         }
+-        self.active_elements.insert(id, *config);
++        if let Some(ref mut sub) = self.sub_renderer {
++            sub.add_element(id, config)?;
++        }
+         self.positions_queues.insert(
+             id,
+             ElementPositionsContext {
+@@ -226,9 +223,6 @@
+                 duration: 0,
+             },
+         );
+-        if let Some(ref mut sub) = self.sub_renderer {
+-            sub.add_element(id, config)?;
+-        }
+         Ok(())
+     }
+ 
+@@ -239,13 +233,12 @@
+     /// Returns `OarError::InvalidParameter` if `id` is not registered, or propagates any error
+     /// from the underlying sub-renderer.
+     pub fn remove_element(&mut self, id: u32) -> Result<(), OarError> {
+-        if !self.active_elements.contains_key(&id) {
++        if !self.positions_queues.contains_key(&id) {
+             return Err(OarError::InvalidParameter);
+         }
+         if let Some(ref mut sub) = self.sub_renderer {
+             sub.remove_element(id)?;
+         }
+-        self.active_elements.remove(&id);
+         self.positions_queues.remove(&id);
+         if self.fixed_mono.is_some_and(|(slot, _)| slot == id) {
+             self.mono_position = None;
+@@ -265,7 +258,7 @@
+         positions: &ObjectPosition,
+         duration: Samples,
+     ) -> Result<(), OarError> {
+-        if !self.active_elements.contains_key(&id) {
++        if !self.positions_queues.contains_key(&id) {
+             return Err(OarError::InvalidParameter);
+         }
+ 
+@@ -300,7 +293,7 @@
+         };
+ 
+         self.enqueue_pending_position();
+-        let context = self.positions_queues.entry(id).or_default();
++        let context = self.positions_queues.get_mut(&id).ok_or(OarError::InvalidParameter)?;
+         if context.positions.is_empty() {
+             context.start = 0;
+         }
+@@ -586,6 +579,24 @@
+         context.start = 0;
+         context.duration = 0;
+         Ok(())
++    }
++
++    fn try_accumulate_whole_mono(
++        &mut self,
++        input: PlanarBufferRef<'_, '_>,
++        output: &mut PlanarBufferMut<'_, '_>,
++        metadata: Option<(u32, PolarCoordinate, Samples)>,
++    ) -> Result<bool, OarError> {
++        let (Some((id, n)), Some(position), None) = (self.fixed_mono, self.mono_position, metadata)
++        else {
++            return Ok(false);
++        };
++        let sub = self.sub_renderer.as_mut().ok_or(OarError::NotSupported)?;
++        if !sub.try_accumulate_whole_mono(input, output, Some((id, position, n)))? {
++            return Ok(false);
++        }
++        self.mono_position = None;
++        Ok(true)
+     }
+ 
+     fn update_element_gain(
+diff --git a/src/renderer/olr/object_renderer.rs b/src/renderer/olr/object_renderer.rs
+--- a/src/renderer/olr/object_renderer.rs
++++ b/src/renderer/olr/object_renderer.rs
+@@ -123,6 +123,31 @@
+         }
+         self.offset = 0;
+         Ok(())
++    }
++
++    fn try_accumulate_whole_mono(
++        &mut self,
++        input: PlanarBufferRef<'_, '_>,
++        output: &mut PlanarBufferMut<'_, '_>,
++        metadata: Option<(u32, PolarCoordinate, Samples)>,
++    ) -> Result<bool, OarError> {
++        let (Some((id, position, n)), [element]) = (metadata, self.elements.as_mut_slice()) else {
++            return Ok(false);
++        };
++        let [channel] = element.channels.as_mut_slice() else {
++            return Ok(false);
++        };
++        let samples = input.num_samples();
++        if element.id != id || input.num_channels() != 1 || samples != n.value() as usize
++            || samples != self.max_block_size || output.num_samples() != samples
++            || output.num_channels() != self.output_channels
++        {
++            return Ok(false);
++        }
++        channel.queue_next(self.sample_rate, position, n)?;
++        channel.process(self.sample_rate, self.offset, input.channel(0), output)?;
++        self.offset += samples as u64;
++        Ok(true)
+     }
+ 
+     fn update_single_olr_position(
+diff --git a/src/renderer/olr/block_processing_channel.rs b/src/renderer/olr/block_processing_channel.rs
+--- a/src/renderer/olr/block_processing_channel.rs
++++ b/src/renderer/olr/block_processing_channel.rs
+@@ -43,7 +43,8 @@
+ pub struct BlockProcessingChannel {
+     interpreter: InterpretObjectMetadata,
+     metadata_blocks: VecDeque<StoredMetadataBlock>,
+-    processing_queue: VecDeque<ProcessingBlockVariant>,
++    // Only one processing block is active. Future metadata stays queued separately.
++    active_block: Option<ProcessingBlockVariant>,
+     accumulated_duration: u64,
+     current_render_offset: u64,
+ }
+@@ -54,7 +55,7 @@
+         BlockProcessingChannel {
+             interpreter: InterpretObjectMetadata::new(gain_calculator),
+             metadata_blocks: VecDeque::with_capacity(METADATA_QUEUE_CAPACITY),
+-            processing_queue: VecDeque::with_capacity(METADATA_QUEUE_CAPACITY),
++            active_block: None,
+             accumulated_duration: 0,
+             current_render_offset: 0,
+         }
+@@ -62,7 +63,7 @@
+ 
+     pub(crate) fn reset(&mut self) {
+         self.metadata_blocks.clear();
+-        self.processing_queue.clear();
++        self.active_block = None;
+         self.accumulated_duration = 0;
+         self.current_render_offset = 0;
+         self.interpreter.reset();
+@@ -114,8 +115,8 @@
+         Ok(())
+     }
+ 
+-    fn refill_processing_queue(&mut self, start_sample: u64) -> Result<(), OarError> {
+-        while self.processing_queue.is_empty() {
++    fn load_active_block(&mut self, start_sample: u64) -> Result<(), OarError> {
++        while self.active_block.is_none() {
+             let Some(stored) = self.metadata_blocks.pop_front() else {
+                 break;
+             };
+@@ -131,7 +132,7 @@
+                 stored.start_sample,
+                 stored.duration,
+             )? {
+-                self.processing_queue.push_back(block);
++                self.active_block = Some(block);
+             }
+         }
+         Ok(())
+@@ -165,18 +166,18 @@
+ 
+         self.current_render_offset = end_sample;
+ 
+-        self.refill_processing_queue(start_sample)?;
+-
+-        while let Some(block) = self.processing_queue.front_mut() {
++        self.load_active_block(start_sample)?;
++
++        while let Some(block) = self.active_block.as_mut() {
+             let last_sample = block.last_sample();
+ 
+             block.process(start_sample, input, num_samples, output)?;
+ 
+             if last_sample < end_sample {
+-                self.processing_queue.pop_front();
+-                self.refill_processing_queue(start_sample)?;
++                self.active_block = None;
++                self.load_active_block(start_sample)?;
+             } else if last_sample == end_sample {
+-                self.processing_queue.pop_front();
++                self.active_block = None;
+                 break;
+             } else {
+                 break;
+diff --git a/src/renderer/roar_renderer.rs b/src/renderer/roar_renderer.rs
+--- a/src/renderer/roar_renderer.rs
++++ b/src/renderer/roar_renderer.rs
+@@ -682,7 +682,16 @@
+         let output_layout = self.config.output_layout();
+ 
+         for (&group_id, renderers) in &mut self.group_renderers {
+-            self.group_scratch.fill(0.0);
++            let mut group_planes: [&mut [f32]; MAX_OUTPUT_CHANNELS] =
++                std::array::from_fn(|_| &mut [] as &mut [f32]);
++            let mut chunks = self.group_scratch.chunks_exact_mut(samples);
++            for plane in group_planes.iter_mut().take(out_channels) {
++                *plane = chunks.next().ok_or(OarError::InvalidParameter)?;
++            }
++            let mut group_buf = PlanarBufferMut::new(
++                &mut group_planes[..out_channels], out_channels, self.config.samples_per_channel(),
++            )?;
++            group_buf.fill(0.0);
+ 
+             for active_rdr in renderers {
+                 let individual = if let Some(id) = active_rdr.element_id {
+@@ -692,6 +701,14 @@
+                         }
+                         return Err(OarError::InvalidParameter);
+                     };
++                    if output_layout != OutputLayout::Binaural
++                        && self.olr_geometry.is_some()
++                        && data.num_channels() == 1
++                        && !self.element_gains.contains_key(&id)
++                        && active_rdr.renderer.try_accumulate_whole_mono(data, &mut group_buf, None)?
++                    {
++                        continue;
++                    }
+                     Some(data)
+                 } else {
+                     None
+@@ -782,8 +799,10 @@
+                     }
+                 }
+ 
+-                for (dst, src) in self.group_scratch.iter_mut().zip(self.renderer_scratch.iter()) {
+-                    *dst += *src;
++                for (c, plane) in self.renderer_scratch.chunks_exact(samples).enumerate() {
++                    for (dst, src) in group_buf.channel_mut(c).iter_mut().zip(plane) {
++                        *dst += *src;
++                    }
+                 }
+             }
+ 
+@@ -1190,4 +1209,55 @@
+             assert!(y.channel_mut(1).iter().all(|&x| (x - 3.).abs() < 1e-5));
+         }
+     }
++
++    #[test]
++    fn merula_direct_mix_matches_queued_mix_including_gains_and_reset() {
++        let n = Samples::new(32).unwrap();
++        let cfg = Config::new(OutputLayout::Stereo, n, SampleRate::new(48000).unwrap()).unwrap();
++        let setup = |prepared| {
++            let mut r = RoarRenderer::create(&cfg).unwrap();
++            if prepared {
++                r.prepare_olr_geometry().unwrap();
++            }
++            let g = r.add_audio_group().unwrap();
++            let element = AudioElementConfig::ObjectBased(
++                crate::common::definitions::ObjectBasedConfig::new(1, None).unwrap(),
++            );
++            for id in [3, 1, 2] {
++                r.add_element(g, id, &element).unwrap();
++            }
++            r
++        };
++        let (mut direct, mut queued) = (setup(true), setup(false));
++        let audio = [&[0.125; 32][..]];
++        let x = PlanarBufferRef::new(&audio, 1, n).unwrap();
++        let gain = Gain::new_constant(Decibels::new(-6.).unwrap()).unwrap();
++        for k in 0..48 {
++            let render = |r: &mut RoarRenderer| {
++                let ids = [1, 2, 3];
++                let count = if k % 3 == 0 { 2 } else { 3 };
++                if k == 8 {
++                    r.update_element_gain(2, 0, &gain, n).unwrap();
++                    r.update_group_gain(r.active_groups()[0], &gain, n).unwrap();
++                }
++                if k == 14 {
++                    r.reset_olr_element(2).unwrap();
++                }
++                for &id in &ids[..count] {
++                    let az = ((k * 11 + id * 7) % 60) as f32 - 30.;
++                    let p = crate::common::definitions::PolarCoordinate::new_from_floats(
++                        az, 0., 1.,
++                    ).unwrap();
++                    r.update_element_positions(id, &ObjectPosition::Polar(vec![p]), n).unwrap();
++                }
++                let mut out = [0.; 64];
++                let (l, rgt) = out.split_at_mut(32);
++                let mut planes = [l, rgt];
++                let mut y = PlanarBufferMut::new(&mut planes, 2, n).unwrap();
++                r.render_olr_sparse(&ids.map(|id| (id, x))[..count], &mut y).unwrap();
++                out
++            };
++            assert_eq!(render(&mut direct), render(&mut queued));
++        }
++    }
+ }

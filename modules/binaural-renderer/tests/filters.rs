@@ -16,7 +16,7 @@ fn config(mode: BinauralMode, n: usize) -> BinauralConfig {
         mode,
         block_frames: n,
         equal_loudness_match: false,
-        ..Default::default()
+        ..BinauralConfig::reference()
     }
 }
 
@@ -368,9 +368,15 @@ fn room_reset_discards_wrapped_history_and_pending_edits() {
 fn room_size_changes_move_the_first_image_by_fractional_samples_on_each_axis() {
     const N: usize = 2400;
     let mut c = config(BinauralMode::DynamicHybridSpatial, N);
+    // The shared decoder FIR can overlap the first reflection in a small
+    // room. Subtract the isolated dry path before taking its first moment.
+    c.hybrid.externalization = 0.;
+    let mut dry = engine(&c);
     c.hybrid.externalization = 1.;
     let mut impulse = [0.; N];
     impulse[0] = 1.;
+    let mut baseline = render(&mut dry, &impulse);
+    baseline.extend(render(&mut dry, &[0.; N]));
     for axis in 0..3 {
         for width in [1., 17., 29.8] {
             // A millimetre moves a wall return by only 0.14 samples. Read
@@ -386,8 +392,9 @@ fn room_size_changes_move_the_first_image_by_fractional_samples_on_each_axis() {
                 let mut moment = 0.;
                 let mut mass = 0.;
                 for (i, pair) in y.iter().enumerate().skip(center - 3).take(7) {
-                    mass += f64::from(pair[0]);
-                    moment += i as f64 * f64::from(pair[0]);
+                    let reflection = f64::from(pair[0]) - f64::from(baseline[i][0]);
+                    mass += reflection;
+                    moment += i as f64 * reflection;
                 }
                 assert!(mass > 0.01);
                 assert!(

@@ -165,16 +165,23 @@ impl HeadPose {
         self.transform(direction, false)
     }
 
+    /// World-space vector from the listener to a finite source. Remain in
+    /// Windows axes until the shared HOA field has been encoded.
+    pub(crate) fn translated(&self, point: [f64; 3]) -> [f64; 3] {
+        let both = TRACKING | POSITION_VALID;
+        if self.flags & both != both || !self.valid_position() {
+            return point;
+        }
+        let [right, front, up] = self.pos_xyz_m.map(f64::from);
+        [point[0] - right, point[1] - up, point[2] + front]
+    }
+
     fn transform(&self, p: [f64; 3], translate: bool) -> [f64; 3] {
         if self.flags & TRACKING == 0 || (translate && !self.valid_position()) {
             return p;
         }
-        let mut rfu = [p[0], -p[2], p[1]];
-        if translate {
-            for (v, d) in rfu.iter_mut().zip(self.pos_xyz_m) {
-                *v -= f64::from(d);
-            }
-        }
+        let p = if translate { self.translated(p) } else { p };
+        let rfu = [p[0], -p[2], p[1]];
         // Inverse quaternion rotation in tracker axes, then back to Windows.
         let [x, y, z, w] = self.quat_xyzw.map(f64::from);
         // Even a normalized f32 quaternion loses unit length on rounding.

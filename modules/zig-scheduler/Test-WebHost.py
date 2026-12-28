@@ -82,12 +82,20 @@ def check_headphone_errors(request, headers, revision, saved_path):
     for field, value in (
         ("enabled", False),
         ("hoaOrder", 5),
+        ("hoaOrder", "4"),
         ("headRadiusMm", 123),
         ("maxDirectObjects", 65),
         ("externalization", 1.01),
         ("rt60MidS", 0),
         ("drrFrontProtectDb", 25),
         ("lfeGainDb", 12),
+        ("mode", 2),
+        ("decoder", "MagLsPc"),
+        ("decoder", 1),
+        ("decoder", "0"),
+        ("nearFieldDvf", 1),
+        ("nearFieldDvf", "false"),
+        ("sofaFile", list(b"C:/head.sofa")),
     ):
         reject(
             {"binaural": {field: value}}, "InvalidBinauralConfig", f"binaural.{field}"
@@ -109,6 +117,11 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "binaural.headTracking.enabled",
     )
     reject(
+        {"binaural": {"headTracking": {"source": 0}}},
+        "InvalidBinauralConfig",
+        "binaural.headTracking.source",
+    )
+    reject(
         {"lsac": lsac},
         "BinauralConflictsWithLsac",
         "lsac.enabled",
@@ -126,18 +139,14 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "notebookVirtualBass",
         expect_expected=False,
     )
-    for field, value, expect_expected in (
-        ("sampleRate", 44100, True),
-        ("outputBackend", "aoip", False),
-        ("outputLayout", "5.1.4", False),
-        ("channelOrder", "dvs-speakers", False),
+    for rate in (88200, 47999.9, "96000", None):
+        reject({"sampleRate": rate}, "InvalidBinauralSampleRate", "sampleRate")
+    for field, value in (
+        ("outputBackend", "aoip"),
+        ("outputLayout", "5.1.4"),
+        ("channelOrder", "dvs-speakers"),
     ):
-        reject(
-            {field: value},
-            "BinauralRequiresStereo48000",
-            field,
-            expect_expected=expect_expected,
-        )
+        reject({field: value}, "BinauralRequiresStereo", field, expect_expected=False)
     for field, path in (
         ("sofaFile", r"\\server\profiles\a.sofa"),
         ("sofaFile", "D:/studio/wrong.wav"),
@@ -222,12 +231,17 @@ def check_headphone_errors(request, headers, revision, saved_path):
 
 
 def check_headphone_reload(request, headers, saved_path, mock_state, root):
-    """Mode and stereo DSP edits are live. A different profile needs a fresh session."""
+    """DVF, order and stereo DSP edits are live. Decoder, profile and device rate need a new session."""
     initial = {
         "outputBackend": "asio",
         "driver": "asio:test",
         "renderer": "binaural",
-        "binaural": {"mode": "hybrid", "sofaFile": "D:/studio/current.sofa"},
+        "sampleRate": 96000,
+        "binaural": {
+            "mode": "hybrid",
+            "sofaFile": "D:/studio/current.sofa",
+            "decoder": "magls-pc",
+        },
     }
     saved_path.write_text(json.dumps(initial), encoding="utf-8")
     revision = hashlib.sha256(saved_path.read_bytes()).hexdigest()
@@ -247,7 +261,14 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
             ),
         },
     )
-    settings = {**initial["binaural"], "mode": "crossfeed", "maxDirectObjects": 32}
+    settings = {
+        **initial["binaural"],
+        "mode": "crossfeed",
+        "maxDirectObjects": 32,
+        "nearFieldDvf": False,
+        "hoaOrder": 4,
+        "headRadiusMm": 92,
+    }
     config = {
         **initial,
         "binaural": settings,
@@ -274,6 +295,10 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
     assert status == 200 and result["appliedLive"], (status, result)
     assert result["activeConfigurationRevision"] == result["revision"]
     sent = mock_state["reloads"][-1]["playback"]
+    assert sent["sampleRate"] == 96000
+    assert sent["binaural"]["decoder"] == "magls-pc"
+    assert sent["binaural"]["nearFieldDvf"] is False
+    assert sent["binaural"]["hoaOrder"] == 4 and sent["binaural"]["headRadiusMm"] == 92
     assert (
         sent["binaural"]["mode"] == "crossfeed"
         and sent["binaural"]["maxDirectObjects"] == 32
@@ -284,13 +309,13 @@ def check_headphone_reload(request, headers, saved_path, mock_state, root):
         == "D:/studio/left.wav"
     )
     snapshot = saved_path.read_bytes()
-    for profile in (
-        {"sofaFile": "D:/studio/new.sofa"},
-        {"brirFile": "C:/studio/new.wav"},
+    for change in (
+        {"sampleRate": 44100},
+        {"binaural": {**settings, "decoder": "bimagls"}},
+        {"binaural": {**settings, "sofaFile": "D:/studio/new.sofa"}},
+        {"binaural": {**settings, "brirFile": "C:/studio/new.wav"}},
     ):
-        status, detail = apply(
-            result["revision"], {**config, "binaural": {**settings, **profile}}
-        )
+        status, detail = apply(result["revision"], {**config, **change})
         assert (
             status == 409 and detail["error"] == "RestartRequiredForStructuralChange"
         ), detail

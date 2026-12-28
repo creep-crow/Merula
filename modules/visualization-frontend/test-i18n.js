@@ -4,6 +4,7 @@ import {existsSync, readFileSync, readdirSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {join} from 'node:path';
 import {messages} from './i18n-messages.js';
+import {deviceRateRows} from './diagnostics.js';
 import {t, hasMessage, localize, normalizeLanguage, setLanguage, getLanguage} from './i18n.js';
 
 // 1. Language normalization
@@ -59,10 +60,53 @@ assert.equal(t('config.field.slotDeviceChannel', {slot: 3}, 'en'), 'Output slot 
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'en'), 'C → Channel 2');
 assert.equal(t('config.route.outputItem', {channel: 'C', number: 2}, 'zh'), 'C → 第 2 路');
 assert.equal(t('config.note.wasapiPeriod', {}, 'en'), 'Range: 128–1920 frames. Default: 480.');
-assert.equal(t('config.binaural.geometryDisclosure', {}, 'en'), 'Acoustic geometry (Head radius, Direct objects, Ambisonic order)');
-assert.equal(t('config.binaural.geometryDisclosure', {}, 'zh'), '声学几何参数（头部半径、直达对象数、Ambisonics 阶数）');
+assert.equal(t('config.binaural.geometryDisclosure', {}, 'en'), 'Acoustic geometry (head radius, near field, direct objects, ambisonic order)');
+assert.equal(t('config.binaural.geometryDisclosure', {}, 'zh'), '声学几何参数（头部半径、近场补偿、直达对象数、Ambisonics 阶数）');
+for (const locale of ['en', 'zh']) {
+  assert.match(t('config.binaural.sofaNote', {}, locale), /8–192 kHz/);
+  assert.match(t('config.err.binauralDecoder', {}, locale), /BiMagLS.*MagLS-PC/);
+  assert.match(t('config.err.binauralDvf', {}, locale), /DVF/);
+}
 assert.equal(t('config.meta.schemaVersion', {version: 1}, 'en'), 'Schema v1 · Read-only');
 assert.equal(t('config.meta.schemaVersion', {version: 1}, 'zh'), '架构 v1 · 只读');
+
+// Device buffers and source timing share a panel, but use different clocks.
+{
+  const previous = getLanguage();
+  const report = {
+    sourceSampleRate: 48000, deviceSampleRate: 96000, deviceBufferFrames: 192,
+    rendererDelayFrames: 512, resamplerLookaheadSourceFrames: 144,
+  };
+  try {
+    setLanguage('zh');
+    const rows = overrides => new Map(deviceRateRows({...report, ...overrides}));
+    assert.equal(rows().get('渲染器参考延迟'), '512 源帧 · 10.67 毫秒');
+    assert.equal(rows().get('输出重采样前瞻'), '144 源帧 · 3.00 毫秒');
+    assert.equal(rows().get('设备缓冲'), '192 帧 · 2.00 毫秒');
+    assert.equal(rows({rendererDelayFrames: 0}).get('渲染器参考延迟'), '0 源帧 · 0.00 毫秒');
+    for (const bad of [undefined, null, false, '48', -1, 0.25, 2 ** 32, NaN, Infinity]) {
+      const invalid = rows({rendererDelayFrames: bad, resamplerLookaheadSourceFrames: bad,
+        resamplerLookaheadMs: 3, deviceBufferFrames: bad});
+      for (const label of ['渲染器参考延迟', '输出重采样前瞻', '设备缓冲']) {
+        assert.equal(invalid.has(label), false);
+      }
+    }
+    for (const deviceSampleRate of [null, 0, 7999, 384001, '48000']) {
+      const waiting = rows({deviceSampleRate});
+      assert.equal(waiting.has('渲染器参考延迟'), true);
+      assert.equal(waiting.has('输出重采样前瞻'), false);
+      assert.equal(waiting.has('设备缓冲'), false);
+    }
+    for (const sourceSampleRate of [undefined, 44100, '48000']) {
+      const legacy = rows({sourceSampleRate});
+      assert.equal(legacy.has('渲染器参考延迟'), false);
+      assert.equal(legacy.has('输出重采样前瞻'), false);
+      assert.equal(legacy.has('设备缓冲'), true);
+    }
+  } finally {
+    setLanguage(previous);
+  }
+}
 assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'en'), 'Select FL channel');
 assert.equal(t('app.channel.tooltip', {channel: 'FL'}, 'zh'), '选择 FL 声道');
 assert.equal(
