@@ -629,7 +629,7 @@ struct PcmCapture : QueueProbe {
                  : active.lastPacketBytes - available > q.align);
         const bool cadenceElapsed = observed >= active.lastValidatedNs &&
             observed - active.lastValidatedNs >= activeRevalidateNs;
-        const bool needValidate = cadenceElapsed || cursorAnomaly || sizeAnomaly;
+        const bool needValidate = cadenceElapsed || cursorAnomaly || sizeAnomaly || q.streamId != PcmStreamId{};
         const bool sameAfter = !needValidate || same_queue(q);
         if (cursorAnomaly || !sameAfter) {
             ++dropped; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0;

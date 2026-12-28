@@ -108,36 +108,35 @@ struct BrowserIdentityReader {
   uint32_t cachedCount=0,lastPublishedCount=0;
   uint64_t cachedPublishedQpcNs=0;
   bool hasFileMeta=false;
-  FILETIME lastWriteTime{};
+  BY_HANDLE_FILE_INFORMATION lastFileInfo{};
   uint64_t lastFileSize=0;
   while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0){
-   WIN32_FILE_ATTRIBUTE_DATA attrs{};
-   if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attrs)||(attrs.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0){
+   HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+   if(file==INVALID_HANDLE_VALUE){
     hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
    }else{
-    const uint64_t fileSize=(static_cast<uint64_t>(attrs.nFileSizeHigh)<<32)|attrs.nFileSizeLow;
-    const bool metaUnchanged=hasFileMeta&&
-     attrs.ftLastWriteTime.dwLowDateTime==lastWriteTime.dwLowDateTime&&
-     attrs.ftLastWriteTime.dwHighDateTime==lastWriteTime.dwHighDateTime&&
-     fileSize==lastFileSize;
-    if(!metaUnchanged){
-     HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-     if(file==INVALID_HANDLE_VALUE){
-      hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+    BY_HANDLE_FILE_INFORMATION fileInfo{};
+    const bool haveInfo=GetFileInformationByHandle(file,&fileInfo)!=0;
+    if(haveInfo&&(fileInfo.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0){
+     CloseHandle(file);
+     hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+    }else{
+     const uint64_t fileSize=haveInfo?((static_cast<uint64_t>(fileInfo.nFileSizeHigh)<<32)|fileInfo.nFileSizeLow):0;
+     const bool metaUnchanged=haveInfo&&hasFileMeta&&
+      fileInfo.dwVolumeSerialNumber==lastFileInfo.dwVolumeSerialNumber&&
+      fileInfo.nFileIndexHigh==lastFileInfo.nFileIndexHigh&&
+      fileInfo.nFileIndexLow==lastFileInfo.nFileIndexLow&&
+      fileInfo.ftLastWriteTime.dwLowDateTime==lastFileInfo.ftLastWriteTime.dwLowDateTime&&
+      fileInfo.ftLastWriteTime.dwHighDateTime==lastFileInfo.ftLastWriteTime.dwHighDateTime&&
+      fileSize==lastFileSize;
+     if(metaUnchanged){
+      CloseHandle(file);
      }else{
-      FILETIME actualWriteTime=attrs.ftLastWriteTime;
-      uint64_t actualFileSize=fileSize;
-      BY_HANDLE_FILE_INFORMATION fileInfo{};
-      if(GetFileInformationByHandle(file,&fileInfo)){
-       actualWriteTime=fileInfo.ftLastWriteTime;
-       actualFileSize=(static_cast<uint64_t>(fileInfo.nFileSizeHigh)<<32)|fileInfo.nFileSizeLow;
-      }
       DWORD size=GetFileSize(file,nullptr),got=0;
       const bool sizeValid=size>=32&&size<=data.size();
       const bool readOk=sizeValid&&ReadFile(file,data.data(),size,&got,nullptr)&&got==size;
       CloseHandle(file);
       if(readOk){
-       hasFileMeta=true;lastWriteTime=actualWriteTime;lastFileSize=actualFileSize;
        auto* h=reinterpret_cast<const BrowserIdentityHeader*>(data.data());
        const uint64_t now=pcm_qpc_ns();
        if(h->magic==BROWSER_IDENTITY_MAGIC&&h->version==BROWSER_IDENTITY_VERSION&&h->count<=kMaxRecords&&
@@ -147,18 +146,19 @@ struct BrowserIdentityReader {
         cachedCount=0;
         for(uint32_t i=0;i<h->count;i++){
          const auto& v=r[i];
-         if(!v.sourcePid||!v.tag.tabId||!v.tag.generation||!v.tag.browserPid||(!v.tag.sourceKeyHi&&!v.tag.sourceKeyLo))continue;
+         if(!v.sourcePid||!v.tag.tabId||!v.tag.generation||!v.tag.browserPid||(!v.tag.sourceKeyHi&&!v.tag.sourceKeyLo)||
+            v.validatedQpcNs>now||now-v.validatedQpcNs>leaseNs)continue;
          if(cachedCount<kMaxRecords)cachedRecords[cachedCount++]=v;
         }
         cachedPublishedQpcNs=h->publishedQpcNs;
+        if(haveInfo&&fileSize==size){hasFileMeta=true;lastFileInfo=fileInfo;lastFileSize=fileSize;}
+        else hasFileMeta=false;
         updates++;
        }else{
-        cachedCount=0;cachedPublishedQpcNs=0;rejected++;
+        hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;rejected++;
        }
       }else{
-       cachedCount=0;cachedPublishedQpcNs=0;rejected++;
-       if(!sizeValid){hasFileMeta=true;lastWriteTime=actualWriteTime;lastFileSize=actualFileSize;}
-       else hasFileMeta=false;
+       hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;rejected++;
       }
      }
     }
