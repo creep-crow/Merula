@@ -152,6 +152,10 @@ static int capture_profile_data_path(const wchar_t *name,wchar_t out[MAX_PATH]) 
     wchar_t base[MAX_PATH]={0};
     out[0]=0;
     if(!name || !name[0])return 0;
+    for(const wchar_t *p=name;*p;++p) {
+        if(*p==L'\\' || *p==L'/' || *p==L':')return 0;
+    }
+    if(wcscmp(name,L".")==0 || wcsstr(name,L"..")!=NULL)return 0;
     if(nsp_process_is_elevated()) {
         DWORD env_len=GetEnvironmentVariableW(L"PROGRAMDATA",base,MAX_PATH);
         if(env_len==0 || env_len>=MAX_PATH)return 0;

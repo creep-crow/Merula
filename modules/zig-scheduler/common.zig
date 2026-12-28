@@ -268,6 +268,7 @@ fn openChildLogHandle(log: ?[]const u8, attrs: *c.SECURITY_ATTRIBUTES, required_
             else => return error.ChildLog,
         };
         errdefer module_guard.closeHandle(verified);
+        try module_guard.rejectHardLinkedHandle(verified);
         module_guard.truncateHandle(verified) catch return error.ChildLog;
         return @ptrCast(verified);
     }
@@ -708,7 +709,7 @@ fn runCmdForTest(allocator: std.mem.Allocator, argv: []const []const u8) !bool {
     };
 }
 
-test "spawnLogDeElevated rejects NTFS junctions and file symlinks and enforces root confinement" {
+test "spawnLogDeElevated rejects NTFS junctions, file symlinks, and hard links and enforces root confinement" {
     if (@import("builtin").os.tag != .windows) return;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -721,6 +722,8 @@ test "spawnLogDeElevated rejects NTFS junctions and file symlinks and enforces r
     defer alloc.free(sys);
     const cmd_exe = try std.fs.path.join(alloc, &.{ sys, "cmd.exe" });
     defer alloc.free(cmd_exe);
+    const hostname_exe = try std.fs.path.join(alloc, &.{ sys, "hostname.exe" });
+    defer alloc.free(hostname_exe);
 
     const base_path = try tmp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(base_path);
@@ -763,7 +766,19 @@ test "spawnLogDeElevated rejects NTFS junctions and file symlinks and enforces r
         try std.testing.expectEqualStrings("canary-untouched", after_symlink);
     }
 
-    // 3. Log path outside required_root must be rejected with error.UntrustedRuntimePath.
+    // 3. Hard link at the log path must be rejected with error.HardLinkRejected without truncating the target.
+    const hardlink_log = try std.fmt.allocPrint(alloc, "{s}\\hardlink.log", .{base_path});
+    defer alloc.free(hardlink_log);
+    try std.testing.expect(try runCmdForTest(alloc, &.{ cmd_exe, "/c", "mklink", "/H", hardlink_log, canary_path }));
+    try std.testing.expectError(
+        error.HardLinkRejected,
+        spawnLogDeElevated(&.{hostname_exe}, hardlink_log),
+    );
+    const after_hardlink = try std.fs.cwd().readFileAlloc(alloc, canary_path, 4096);
+    defer alloc.free(after_hardlink);
+    try std.testing.expectEqualStrings("canary-untouched", after_hardlink);
+
+    // 4. Log path outside required_root must be rejected with error.UntrustedRuntimePath.
     try tmp.dir.makePath("confined");
     const confined_dir = try tmp.dir.realpathAlloc(alloc, "confined");
     defer alloc.free(confined_dir);
@@ -771,11 +786,11 @@ test "spawnLogDeElevated rejects NTFS junctions and file symlinks and enforces r
     defer alloc.free(outside_log);
     try std.testing.expectError(
         error.UntrustedRuntimePath,
-        spawnLogDeElevatedUnderRoot(&.{ cmd_exe, "/c", "echo", "compromised" }, outside_log, confined_dir),
+        spawnLogDeElevatedUnderRoot(&.{hostname_exe}, outside_log, confined_dir),
     );
 
-    // 4. log == null must continue redirecting stdout/stderr to NUL without drive-path checks.
-    var nul_child = try spawnLogDeElevated(&.{ cmd_exe, "/c", "exit", "0" }, null);
+    // 5. log == null must continue redirecting stdout/stderr to NUL without drive-path checks.
+    var nul_child = try spawnLogDeElevated(&.{hostname_exe}, null);
     defer nul_child.close();
     try std.testing.expect(c.WaitForSingleObject(nul_child.handle, 10_000) == c.WAIT_OBJECT_0);
     try std.testing.expectEqual(@as(?u32, 0), try done(&nul_child));
