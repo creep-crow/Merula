@@ -214,6 +214,7 @@
   }
   .inspector:not(.empty) .status-row:first-child b { color: var(--ink-accent); }
   .status-row b.tone-clip { color: var(--clip-text); }
+  .status-row b.tone-warn { color: var(--ink-warning); }
   :is(#inputQuality, #outputQuality)[data-quality="live"] { color: var(--ink-live); }
   :is(#inputQuality, #outputQuality):is([data-quality="gap"], [data-quality="stale"]) { color: var(--ink-warning); }
   .signal-inspector > details { margin-bottom: 6px; }
