@@ -811,8 +811,8 @@ impl ScatteringFdn {
             // 16-point stratified interaural binaural tapout AFTER each line's coprime delay `d`
             // (two staggered taps per line avoid 8-point grid aliasing at 8 kHz).
             const SUB_OFFSETS: [f32; 2] = [0.0, 53.0];
-            for k in 0..2 {
-                let base_d = d as f32 + SUB_OFFSETS[k];
+            for (k, &sub_offset) in SUB_OFFSETS.iter().enumerate() {
+                let base_d = d as f32 + sub_offset;
                 let dl = base_d - 0.5 * self.tap_itd[i][k];
                 let dr = base_d + 0.5 * self.tap_itd[i][k];
                 let il = dl as usize;
@@ -834,12 +834,12 @@ impl ScatteringFdn {
         apply_orthogonal_stage(0, &mut x);
         for s in 0..FDN_STAGES {
             let stage_base = s * FDN_LINES * SCAT_STAGE_RING;
-            for i in 0..FDN_LINES {
+            for (i, xi) in x.iter_mut().enumerate() {
                 let line_base = stage_base + i * SCAT_STAGE_RING;
                 let p = self.scat_pos[s][i];
-                self.scat_lines[line_base + p] = x[i];
+                self.scat_lines[line_base + p] = *xi;
                 let d = self.scat_delays[s][i];
-                x[i] = self.scat_lines[line_base + (p.wrapping_sub(d) & SCAT_STAGE_MASK)];
+                *xi = self.scat_lines[line_base + (p.wrapping_sub(d) & SCAT_STAGE_MASK)];
                 self.scat_pos[s][i] = (p + 1) & SCAT_STAGE_MASK;
             }
             apply_orthogonal_stage(s + 1, &mut x);
