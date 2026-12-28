@@ -14,7 +14,7 @@ function normalizeWindowsPath(value){
 function assertResolvedInstallModule(actual,relativePath){
  const exe=process.env.NSP_SCHEDULER_TEST_EXE;
  assert.ok(exe,'NSP_SCHEDULER_TEST_EXE must be set');
- const root=dirname(dirname(dirname(resolve(exe))));
+ const root=process.env.NSP_SCHEDULER_TEST_ROOT??dirname(dirname(dirname(resolve(exe))));
  const actualNorm=normalizeWindowsPath(actual);
  const expectedNorm=normalizeWindowsPath(join(root,relativePath));
  if(/^[a-z]:\\/i.test(expectedNorm)){
@@ -31,7 +31,8 @@ function validatePlayback(config){
  try{
   const file=join(dir,'playback.json');
   writeFileSync(file,JSON.stringify(config),'utf8');
-  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file],{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+  const root=process.env.NSP_SCHEDULER_TEST_ROOT;
+  const parsed=JSON.parse(execFileSync(exe,['validate-playback','--playback-config',file,...(root?['--root',root]:[])],{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
   assert.equal(parsed.valid,true);
   return parsed;
  }finally{
@@ -90,6 +91,7 @@ globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPlaybackExists=true;
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
+let sessionRates={},backendError=null,inputHealth=null,dataState=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
  {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
@@ -107,7 +109,7 @@ globalThis.fetch=async(url,options={})=>{
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
  else if(url.endsWith('/endpoints')){endpointsFetchCount++;body={endpoints:structuredClone(mockEndpoints)};}
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback)}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,error:backendError,inputHealth,dataState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback),...sessionRates}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
   if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
@@ -544,6 +546,165 @@ try{
  assert.equal(playback.outputBackend,'wasapi');assert.equal(playback.sourcePolicy,'unified');
  assert.equal(playback.outputProcessing.trim.length,12);assert.equal(playback.lsac.trim.length,2);assert.equal(playback.sampleRate,48000);
  assert.ok(input('lsac.trim.0'));assert.ok(input('lsac.delayFrames.1'));assert.equal(input('outputProcessing.trim.0'),undefined);
+ {
+  const original=structuredClone(playback);
+  const filter=()=>input('lsac.filterFile');
+  const note=()=>filter().parentElement.querySelector('small');
+  const edit=(path,value)=>{input(path).value=value;input(path).listeners.input();input(path).listeners.change();};
+  const apply=cfg=>{
+   element('rawConfig').value=JSON.stringify(cfg);
+   element('rawConfig').listeners.input();
+   element('fromJson').onclick();
+  };
+  const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
+  const downmix=()=>element('fields').querySelector('[data-stereo-downmix]');
+  const installed='C:\\Merula\\build\\nsp-product\\profiles\\Merula-Stereo-48k.nbf';
+  const beforeSelection={saves,liveApplies};
+  assert.equal(downmix(),null,'An older host offers no built-in profile');
+  for(const missing of [null,'','relative.nbf']){
+   formDefaults.stereoDownmixFilter=missing;
+   apply(original);
+   assert.equal(downmix(),null);
+  }
+  formDefaults.stereoDownmixFilter=installed;
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   await element('reload').onclick();
+   const button=downmix();
+   assert.equal(button.type,'button');
+   assert.equal(button.disabled,false);
+   assert.notEqual(button.parentElement,filter().parentElement,'The action is outside the input label');
+   assert.equal(button.attrs['aria-controls'],filter().id);
+   assert.equal(button.attrs['aria-describedby'],'stereoDownmixHelp');
+   const help=button.parentElement.querySelectorAll('small').find(node=>node.id==='stereoDownmixHelp');
+   assert.match(help.textContent,zh?/7\.1\.4.*2\.0.*音量较低.*空间定位.*设备校准.*耳机双耳渲染/:/7\.1\.4.*2\.0.*lower level.*spatial positioning.*device calibration.*Binaural headphones/);
+   const label=zh?'使用内置立体声下混':'Use built-in stereo downmix';
+   assert.equal(button.textContent,label);
+   assert.equal(filter().value,original.lsac.filterFile);
+   let prompt='';
+   answerDialog=text=>{prompt=text;return false;};
+   await button.onclick();
+   assert.match(prompt,zh?/草稿.*LSAC/:/LSAC.*draft/);
+   assert.equal(filter().value,original.lsac.filterFile);
+   assert.equal(element('save').disabled,true);
+   answerDialog=()=>true;
+   await button.onclick();
+   assert.equal(filter().value,installed);
+   assert.equal(button.disabled,true);
+   assert.match(button.textContent,zh?/已选择内置/:/selected/);
+   assert.equal(focusedElement,filter());
+   assert.equal(element('save').disabled,false);
+   assert.equal(element('undoAction').hidden,false);
+   assert.match(element('result').textContent,zh?/尚未保存/:/unsaved/);
+   element('undoAction').onclick();
+   assert.equal(filter().value,original.lsac.filterFile);
+   assert.equal(button.textContent,label);
+   assert.equal(button.disabled,false);
+   assert.equal(element('save').disabled,true,'Undo restores an initially clean form');
+   edit('lsac.filterFile','');
+   answerDialog=()=>{throw Error('An empty draft does not need a replacement prompt');};
+   await button.onclick();
+   assert.equal(filter().value,installed);
+   element('undoAction').onclick();
+   assert.equal(filter().value,'');
+   assert.equal(element('save').disabled,false,'Undo preserves earlier edits');
+   await button.onclick();
+   edit('lsac.filterFile','D:/Personal/custom.nbf');
+   assert.equal(button.disabled,false);
+   assert.equal(element('undoAction').hidden,true);
+   assert.equal(element('result').textContent,'','Editing the matrix clears the stale built-in selection message');
+   assert.equal(filter().value,'D:/Personal/custom.nbf');
+   answerDialog=()=>true;
+   element('rawConfig').listeners.input();
+   assert.equal(button.disabled,true,'Pending raw JSON takes precedence over the form');
+   await button.onclick();
+   assert.equal(filter().value,'D:/Personal/custom.nbf');
+   apply({...original,lsac:{...original.lsac,enabled:false}});
+   assert.equal(downmix(),null);
+   apply(original);
+   const replaced=downmix();
+   edit('renderer','binaural');
+   assert.equal(downmix(),null);
+   await replaced.onclick();
+   assert.equal(filter(),undefined,'A stale button cannot change the headphone draft');
+  }
+  setLanguage('en');
+  await element('reload').onclick();
+  const onlineFetch=globalThis.fetch;
+  globalThis.fetch=(url,options)=>url.endsWith('/status')?Promise.reject(new TypeError('Offline')):onlineFetch(url,options);
+  await nextPoll();
+  assert.equal(downmix().disabled,true);
+  await downmix().onclick();
+  assert.equal(filter().value,original.lsac.filterFile);
+  globalThis.fetch=onlineFetch;
+  await nextPoll();
+  assert.equal(downmix().disabled,false);
+  assert.deepEqual({saves,liveApplies},beforeSelection,'Choosing a built-in matrix never writes or applies settings');
+  assert.deepEqual(playback,original);
+  await downmix().onclick();
+  assert.deepEqual(playback,original);
+  await submit();
+  assert.equal(saves,beforeSelection.saves+1);
+  assert.equal(playback.lsac.filterFile,installed);
+  assert.equal(playback.stereoDownmixFilter,undefined,'A suggestion is never persisted as a new setting');
+  await element('reload').onclick();
+  assert.equal(downmix().disabled,true);
+  assert.equal(filter().value,installed);
+  edit('lsac.filterFile',original.lsac.filterFile);
+  await submit();
+  assert.equal(playback.lsac.filterFile,original.lsac.filterFile);
+  delete formDefaults.stereoDownmixFilter;
+  console.log('PASS optional stereo downmix draft, confirmation, undo, manual edits, offline and renderer isolation');
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   const headphones=zh?/耳机双耳渲染/:/Binaural headphones/;
+   apply(original);
+   assert.match(filter().attrs['aria-describedby'],/lsacFilterGuide/);
+   assert.match(note().textContent,/48 kHz.*7\.1\.4 → 2\.0.*NSPNBF01.*\.nbf/);
+   assert.match(note().textContent,headphones);
+   assert.match(note().textContent,/WAV/);
+   filter().value='D:/filters/reverb.WaV ';
+   filter().listeners.input();
+   assert.equal(note().className,'field-warning');
+   assert.match(note().textContent,/WAV.*NSPNBF01/);
+   assert.match(note().textContent,headphones);
+   assert.equal(filter().attrs['aria-invalid'],undefined,'A suffix alone cannot prove invalid file contents');
+   edit('renderer','lira');
+   assert.equal(input('sourcePolicy').value,'fixed');
+   assert.equal(input('sourcePolicy').children.find(o=>o.value==='unified').disabled,true);
+   assert.equal(input('sourceStream').value,'0');
+   assert.equal(note().className,'field-warning','LIRA also uses the active LSAC matrix');
+   edit('lsac.filterFile','D:/filters/renamed.nbf');
+   assert.notEqual(note().className,'field-warning');
+   // A .nbf suffix is not proof either. Show actual backend validation on
+   // the editable field, including migrated legacy paths.
+   for(const [error,field] of [['LsacFilterInvalid','lsac.filterFile'],['LsacFilterUnavailable','notebookFilterFile']]){
+    nextPutError={error,field};
+    await submit();
+    assert.equal(nextPutError,null);
+    assert.equal(focusedElement,filter());
+    assert.equal(filter().attrs['aria-invalid'],'true');
+    assert.match(filter().attrs['aria-describedby'],/lsacFilterGuide/);
+    assert.match(element('result').textContent,headphones);
+    assert.match(element('result').textContent,error==='LsacFilterInvalid'?/NSPNBF01.*WAV/:zh?/读取权限/:/read permissions/);
+   }
+   edit('lsac.filterFile','D:/filters/room.wav');
+   assert.equal(filter().attrs['aria-invalid'],undefined);
+   edit('renderer','binaural');
+   assert.equal(filter(),undefined);
+   const before=saves;
+   await submit();
+   assert.equal(saves,before+1,'An inactive speaker filter must not block headphone settings');
+   assert.equal(playback.renderer,'binaural');
+   assert.equal(playback.lsac?.enabled,false);
+  }
+  setLanguage('en');
+  playback=original;
+  await element('reload').onclick();
+  console.log('PASS LSAC matrix guidance, WAV warning, LIRA source selection and inactive speaker filter isolation');
+ }
  element('rawConfig').value=JSON.stringify({...playback,outputLayout:'2.0',lsac:null,notebookFilterFile:'D:/filters/notebook.nbf',outputProcessing:{trim:[0.82,0.91],delayFrames:[4,7]}});
  element('rawConfig').listeners.input();await element('fromJson').onclick();
  assert.equal(input('lsac.trim.0').value,'0.82');assert.equal(input('lsac.trim.1').value,'0.91');
@@ -1327,6 +1488,9 @@ try{
  const endpointSelect=path=>element('fields').querySelectorAll('select').find(s=>s.dataset.endpointSelect===path);
  const endpointRefresh=path=>element('fields').querySelectorAll('button').find(b=>b.dataset.endpointRefresh===path);
  const endpointWarning=path=>input(path)?.parentElement?.querySelector('.field-warning');
+ const wasapiHint=()=>input('wasapi.endpointId').parentElement.querySelector('small').textContent;
+ assert.match(wasapiHint(),/Windows stereo mix/);
+ assert.doesNotMatch(wasapiHint(),/48\s*kHz|48000/i,'the shared endpoint hint must not imply a fixed device rate');
  assert.equal(endpointSelect('wasapi.endpointId').value,speakerId);
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) · Default');
  assert.equal(input('wasapi.endpointId').hidden,true);
@@ -1400,6 +1564,8 @@ try{
  assert.equal(endpointSelect('wasapi.endpointId').children.find(o=>o.value===speakerId).textContent,'Speakers (Realtek High Definition Audio) · 默认');
  assert.equal(endpointWarning('pcmCapture.inputEndpointId').hidden,false);
  assert.ok(endpointWarning('pcmCapture.inputEndpointId').textContent.includes('WASAPI'));
+ assert.match(wasapiHint(),/Windows 立体声混音格式/);
+ assert.doesNotMatch(wasapiHint(),/48\s*kHz|48000/i);
  // Parametric EQ live-apply UI: scope switching, band add/edit/delete, REW/APO import, live apply, and preset preservation.
  setLanguage('en');
  sessionState='stopped';
@@ -1650,6 +1816,8 @@ try{
  // Exercise the actual form and serializer for both headphone output paths.
  {
   const change=(path,value)=>{const control=input(path);control.value=value;control.listeners.change();};
+  const profile=()=>element('fields').querySelector('[data-binaural-profile]');
+  const chooseProfile=value=>{profile().value=value;profile().listeners.change();};
   const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
   const applyJson=config=>{
    element('rawConfig').value=JSON.stringify(config);
@@ -1669,8 +1837,13 @@ try{
   };
   applyJson(speakerConfig);
   change('renderer','binaural');
-  assert.equal(input('sampleRate').disabled,true);
-  assert.equal(input('sampleRate').value,'48000');
+  assert.equal(input('sampleRate').tag,'select');
+  assert.deepEqual(input('sampleRate').children.map(option=>option.value),['44100','48000','96000']);
+  assert.equal(input('sampleRate').value,'96000');
+  assert.equal(profile().value,'sadie-h7');
+  assert.equal(input('binaural.sofaFile').disabled,true);
+  assert.equal(input('binaural.decoder').value,'bimagls');
+  assert.equal(input('binaural.nearFieldDvf').checked,true);
   assert.equal(input('outputLayout'),undefined);
   assert.equal(input('channelOrder').children.find(o=>o.value==='dvs-speakers').disabled,true);
   assert.ok(Math.abs(20*Math.log10(Number(input('outputProcessing.limiter.ceiling').value))+1)<1e-12);
@@ -1697,6 +1870,8 @@ try{
   input('binaural.headRadiusMm').value=savedRadius;
   // Reset geometry disclosure to collapsed and validate SOFA path in hybrid mode.
   geometryDetails.open=false;geometryDetails.listeners.toggle?.();
+  chooseProfile('user-sofa');
+  assert.equal(input('binaural.sofaFile').disabled,false);
   change('binaural.sofaFile','//host/share/head.sofa');
   await element('save').onclick();
   assert.equal(liveApplies,liveBefore);
@@ -1716,6 +1891,9 @@ try{
   assert.equal(input('binaural.sofaFile'),undefined);
   assert.equal(input('binaural.brirFile'),undefined);
   assert.equal(element('fields').querySelector('[data-section="profiles"]'),null,'Head and room profiles group is hidden in crossfeed mode');
+  assert.equal(input('binaural.decoder'),undefined);
+  assert.equal(input('binaural.nearFieldDvf'),undefined);
+  assert.equal(profile(),null);
   // Edit crossfeed numbers, switch to hybrid and back, and confirm values are retained.
   input('binaural.crossfeed.angleDeg').value='35';
   input('binaural.crossfeed.feedDb').value='-6';
@@ -1754,6 +1932,32 @@ try{
   assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
   assert.match(element('result').textContent,/\.wav/);
   change('binaural.brirFile','D:/room.wav');
+  change('binaural.mode','hybrid');
+  assert.equal(profile().value,'user-sofa');
+  change('binaural.sofaFile','');
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  assert.match(element('result').textContent,/SADIE II H7/);
+  change('binaural.sofaFile','D:/head.SOFA');
+  chooseProfile('sadie-h7');
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).binaural.sofaFile,null);
+  chooseProfile('user-sofa');
+  assert.equal(input('binaural.sofaFile').value,'D:/head.SOFA');
+  change('binaural.sofaFile','');
+  change('outputBackend','wasapi');
+  assert.equal(profile().value,'user-sofa');
+  assert.equal(input('binaural.sofaFile').value,'','switching outputs must not reinstate a cleared custom profile');
+  await submit();
+  assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.sofaFile'));
+  change('outputBackend','asio');
+  change('binaural.sofaFile','D:/head.SOFA');
+  change('binaural.mode','brir');
+  assert.equal(profile(),null);
+  assert.equal(input('binaural.decoder'),undefined);
+  assert.equal(input('binaural.nearFieldDvf'),undefined);
   change('renderer','roar');
   assert.equal(input('sampleRate').value,'96000');
   assert.ok(!input('sampleRate').disabled);
@@ -1770,7 +1974,7 @@ try{
   for(const backend of ['asio','wasapi']){
    if(backend==='wasapi')change('outputBackend',backend);
    assert.equal(input('renderer').value,'binaural');
-   assert.equal(input('sampleRate').disabled,true);
+   assert.ok(!input('sampleRate').disabled);
    assert.equal(input('lsac.filterFile'),undefined);
    assert.ok(input('outputProcessing.trim.0')&&input('outputProcessing.delayFrames.1'));
    assert.equal(input('outputProcessing.trim.2'),undefined);
@@ -1784,6 +1988,8 @@ try{
    assert.equal(playback.renderer,'binaural');
    assert.equal(playback.mode,null);
    assert.equal(playback.binaural.brirFile,'D:/room.wav');
+   assert.equal(playback.binaural.sofaFile,'D:/head.SOFA');
+   assert.equal(playback.binaural.profile,undefined);
    assert.deepEqual(playback.outputProcessing.trim,speakerConfig.outputProcessing.trim.slice(6,8));
    assert.deepEqual(playback.outputProcessing.eq.channelBands,{R:[band]});
    assert.deepEqual(playback.outputProcessing.convolution.channelFiles,{L:'D:/left.wav'});
@@ -1801,6 +2007,10 @@ try{
    ['BinauralBrirRequired','binaural.brirFile'],
    ['BinauralConflictsWithLsac','lsac.enabled'],
    ['BinauralRequiresStereo48000','sampleRate'],
+   ['InvalidBinauralSampleRate','sampleRate'],
+   ['BinauralRequiresStereo','outputBackend'],
+   ['InvalidBinauralConfig','binaural.decoder'],
+   ['InvalidBinauralConfig','binaural.nearFieldDvf'],
    ['ExternalTrackerUnavailable','binaural.headTracking.enabled'],
    ['InvalidDesktopPlaybackPath','binaural.sofaFile'],
    ['InvalidCalibrationChannelCount','outputProcessing.trim.0'],
@@ -1809,19 +2019,46 @@ try{
    await submit();
    const feedback=element('result').textContent;
    assert.ok(feedback&&!feedback.includes(code),code);
+   if(code==='BinauralRequiresStereo48000')assert.match(feedback,/renderer version.*48000 Hz/);
    assert.equal(focusedElement,input(field)??element('rawConfig'),code);
    assert.equal(input('bridgeDll').attrs['aria-invalid'],undefined);
   }
-  const raw={...playback,sampleRate:96000};
+  const raw={...playback,sampleRate:88200};
   applyJson(raw);
-  assert.equal(input('sampleRate').value,'96000');
+  assert.equal(input('sampleRate').value,'88200');
+  assert.equal(input('sampleRate').children[0].disabled,true);
   assert.ok(!input('sampleRate').disabled,'an invalid imported rate remains repairable');
+  const savesBeforeRate=saves;
   await submit();
+  assert.equal(saves,savesBeforeRate);
   assert.equal(focusedElement,input('sampleRate'));
+  assert.match(element('result').textContent,/44\.1, 48 or 96/);
   change('sampleRate','48000');
   await submit();
   assert.equal(playback.sampleRate,48000);
-  assert.equal(input('sampleRate').disabled,true);
+  assert.ok(!input('sampleRate').disabled);
+  for(const invalidRate of [null,'44100',48000.5]){
+   const invalid={...playback,sampleRate:invalidRate};
+   applyJson(invalid);
+   const count=saves;
+   await submit();
+   assert.equal(saves,count);
+   assert.equal(focusedElement,input('sampleRate'));
+   assert.deepEqual(JSON.parse(element('rawConfig').value),invalid);
+   if(process.env.NSP_SCHEDULER_TEST_EXE)assertValidatePlaybackError(invalid,'InvalidBinauralSampleRate');
+  }
+  for(const [path,badValue] of [['decoder','unknown'],['nearFieldDvf','false']]){
+   const invalid=structuredClone(playback);
+   invalid.binaural.mode='hybrid';
+   invalid.binaural[path]=badValue;
+   applyJson(invalid);
+   const count=saves;
+   await submit();
+   assert.equal(saves,count);
+   assert.equal(focusedElement,input('binaural.'+path));
+   assert.match(element('result').textContent,path==='decoder'?/BiMagLS.*MagLS-PC/:/DVF/);
+   assert.deepEqual(JSON.parse(element('rawConfig').value),invalid);
+  }
   const bad=structuredClone(playback);
   bad.outputProcessing.eq.channelBands.C=[band];
   applyJson(bad);
@@ -1837,11 +2074,225 @@ try{
   assert.equal(JSON.parse(element('rawConfig').value).outputProcessing.loudness,undefined);
   change('outputBackend','wasapi');element('toJson').onclick();
   assert.deepEqual(JSON.parse(element('rawConfig').value).outputProcessing.loudness,loudness);
+  change('binaural.mode','hybrid');
+  chooseProfile('sadie-h7');
+  change('binaural.headRadiusMm','92.5');
+  change('binaural.maxDirectObjects','24');
+  change('binaural.hoaOrder','4');
+  const priorDelayUnit=unitToggle('delay','ms').attrs['aria-pressed']==='true'?'ms':'frames';
+  unitToggle('delay','ms').onclick();
+  change('outputProcessing.delayFrames.0','1');
+  for(const [backend,mode] of [['wasapi','shared'],['wasapi','exclusive'],['asio',null]]){
+   if(mode)change('wasapi.mode',mode);else change('outputBackend',backend);
+   const rates=input('sampleRate');
+   assert.deepEqual(rates.children.map(option=>option.value),['44100','48000','96000']);
+   assert.equal(rates.children[1].textContent,mode==='shared'?'Follow Windows mix rate':'48 kHz');
+   for(const rate of [44100,48000,96000]){
+    const automatic=mode==='shared'&&rate===48000;
+    const dvf=rate!==44100,decoder=rate===48000?'magls-pc':'bimagls';
+    change('sampleRate',String(rate));
+    change('binaural.decoder',decoder);
+    input('binaural.nearFieldDvf').checked=dvf;
+    input('binaural.nearFieldDvf').listeners.change();
+    const count=saves;
+    await submit();
+    assert.equal(saves,count+1,element('result').textContent);
+    assert.equal(playback.outputBackend,backend);
+    if(mode)assert.equal(playback.wasapi.mode,mode);
+    assert.equal(playback.sampleRate,rate);
+    assert.equal(playback.outputProcessing.delayFrames[0],48,'1 ms uses source frames');
+    assert.equal(playback.binaural.decoder,decoder);
+    assert.equal(playback.binaural.nearFieldDvf,dvf);
+    assert.equal(playback.binaural.sofaFile,null);
+    assert.equal(playback.binaural.headRadiusMm,92.5);
+    assert.equal(playback.binaural.hoaOrder,4);
+    assert.equal(playback.binaural.maxDirectObjects,24);
+    const checked=validatePlayback(playback);
+    if(checked){
+     assert.equal(checked.sourceSampleRate,48000);
+     assert.equal(checked.configuredDeviceSampleRate,rate);
+     assert.equal(checked.requestedDeviceSampleRate,automatic?null:rate);
+     assert.equal(checked.deviceRatePolicy,automatic?'system-mix':'exact');
+     assert.equal(checked.deviceSampleRate,null,'offline validation never claims an opened endpoint');
+     assert.equal(checked.playback.binaural.decoder,decoder);
+     assert.equal(checked.playback.binaural.nearFieldDvf,dvf);
+    }
+   }
+  }
+  unitToggle('delay',priorDelayUnit).onclick();
+  change('sampleRate','44100');
+  change('outputBackend','wasapi');
+  assert.equal(input('sampleRate').value,'96000');
+  change('sampleRate','44100');
+  change('wasapi.mode','shared');
+  assert.equal(input('sampleRate').value,'96000');
+  change('sampleRate','48000');
+  change('wasapi.mode','exclusive');
+  assert.equal(input('sampleRate').value,'44100');
+  change('outputBackend','asio');
+  assert.equal(input('sampleRate').value,'44100');
+  change('outputBackend','wasapi');
+  change('wasapi.mode','shared');
+  assert.equal(input('sampleRate').value,'48000');
+  await submit();
+  currentRevision='binaural-clock';activeConfigurationRevision=currentRevision;
+  pendingConfigurationRevision=null;dspReloadError=null;
+  const summary=()=>new Map(element('runtimeConfig').querySelectorAll('.runtime-item').map(row=>row.children.map(cell=>cell.textContent)));
+  sessionRates={sourceSampleRate:48000,configuredDeviceSampleRate:48000,
+   requestedDeviceSampleRate:null,deviceRatePolicy:'system-mix',deviceSampleRate:96000,deviceBufferFrames:192};
+  await nextPoll();
+  await element('reload').onclick();
+  assert.equal(summary().get('Source / DSP rate'),'48,000 Hz');
+  assert.equal(summary().get('Configured rate'),'48,000 Hz');
+  assert.equal(summary().get('Device request'),'Follow Windows mix rate');
+  assert.equal(summary().get('Reported device rate'),'96,000 Hz');
+  assert.equal(summary().get('Device buffer'),'192 frames · 2.00 ms');
+  assert.equal(element('save').disabled,true,'clean form stays disabled');
+  assert.equal(element('save').dataset.mode,'live');
+  change('binaural.decoder','magls-pc');
+  assert.equal(element('save').dataset.mode,'restart','decoder change needs restart');
+  assert.equal(element('save').disabled,false);
+  change('binaural.decoder','bimagls');
+  input('binaural.nearFieldDvf').checked=false;
+  input('binaural.nearFieldDvf').listeners.change();
+  assert.equal(element('save').dataset.mode,'live','DVF may be updated live');
+  assert.equal(element('save').disabled,false);
+  await element('save').onclick();
+  assert.equal(playback.binaural.nearFieldDvf,false);
+  change('sampleRate','96000');
+  assert.equal(element('save').dataset.mode,'restart','device rate change needs restart');
+  assert.equal(element('save').disabled,false);
+  assert.equal(summary().get('Device request'),'Follow Windows mix rate','unapplied edits do not change reported device state');
+  sessionRates={...sessionRates,deviceRatePolicy:'exact',requestedDeviceSampleRate:44100,deviceSampleRate:48000,deviceRateMismatch:true};
+  await nextPoll();
+  assert.equal(summary().get('Reported device rate'),'48,000 Hz (differs from request)');
+  sessionRates.deviceSampleRate=0;
+  await nextPoll();
+  assert.equal(summary().get('Reported device rate'),'Unavailable');
+  assert.equal(summary().has('Device buffer'),false);
+  sessionRates.deviceSampleRate=96000;
+  sessionState='faulted';backendError='WasapiUnsupportedFormat';
+  await nextPoll();
+  assert.equal(summary().get('Reported device rate'),'Unavailable','stopped session values must not remain active');
+  assert.match(element('runtime').textContent,/WASAPI could not open/);
+  setLanguage('zh');
+  backendError='BinauralInitializationFailed';
+  await nextPoll();
+  assert.match(element('runtime').textContent,/双耳渲染启动失败/);
+  assert.ok(!element('runtime').textContent.includes('faulted'));
+  setLanguage('en');
+  backendError=null;sessionState='running';sessionRates={};
   change('outputBackend','aoip');
   assert.equal(input('renderer').value,'roar');
+  assert.equal(input('sampleRate').value,'48000');
   assert.equal(input('binaural.mode'),undefined);
   assert.equal(input('renderer').children.find(o=>o.value==='binaural').disabled,true);
   console.log('PASS binaural ASIO/WASAPI stereo form, channel migration, FIR/EQ, profile and error attribution');
+ }
+ {
+  // The editor has an unsaved AoIP draft. Only the running session's
+  // playback and fresh, explicit measurements can describe the live input.
+  const before={saves,liveApplies,playback:structuredClone(playback),draft:input('outputBackend').value};
+  const hint=()=>element('inputHealthHint').textContent;
+  const summary=()=>new Map(element('runtimeConfig').querySelectorAll('.runtime-item').map(row=>row.children.map(cell=>cell.textContent)));
+  const fixed={...playback,outputBackend:'asio',sourcePolicy:'fixed',sourceStream:2,pcmCapture:{enabled:true,routeToOutput:false}};
+  const unified={...fixed,sourcePolicy:'unified',sourceStream:0};
+  const error={enabled:true,state:'error',exitCode:24};
+  const ready={enabled:true,state:'watch-ready',exitCode:0};
+  const waiting={enabled:true,state:'waiting',sourceCount:0,ingressErrors:0,capturedFrames:48000};
+  const active={...waiting,state:'capturing',sourceCount:1,capturedFrames:0};
+  const idle={state:'waiting',receivedFrames:0,writtenFrames:0};
+  const frames={state:'running',receivedFrames:4800,writtenFrames:9600};
+  const pollHealth=async(health,current=unified)=>{
+   sessionRates={playback:current};
+   inputHealth=health;
+   await nextPoll();
+  };
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   const capture=zh?'PCM 捕获':'PCM capture';
+   const captured=zh?'PCM 累计捕获帧数':'PCM frames captured (total)';
+   const telemetry=zh?'实时遥测':'Live telemetry';
+   const counts=zh?'输出端累计接收 / 写入帧数':'Output frames received / written (total)';
+   dataState='waiting-or-stale';
+   await pollHealth({mediaFoundation:error,pcmCapture:waiting,output:idle},fixed);
+   assert.match(hint(),/Media Foundation.*24.*%ProgramData%\\Merula.*MftRuntime/);
+   assert.match(hint(),zh?/访问权限/:/access/);
+   assert.match(summary().get('Media Foundation'),/24/);
+   assert.match(summary().get(capture),zh?/暂无活动音源/:/No active source/);
+   assert.equal(summary().get(captured),'48,000','No current binding can coexist with previous capture');
+   assert.equal(summary().get(counts),'0 / 0');
+   assert.equal(element('faultRecoveryBanner').hidden,true);
+   await pollHealth({mediaFoundation:ready,pcmCapture:waiting,output:idle});
+   assert.match(summary().get('Media Foundation'),zh?/监听器已就绪/:/Watcher ready/);
+   assert.match(hint(),zh?/PCM.*端点.*PID/:/PCM.*endpoint.*PID/);
+   await pollHealth({mediaFoundation:ready,pcmCapture:active,output:idle},fixed);
+   assert.match(summary().get(capture),zh?/已绑定 1 路/:/1 source bound/);
+   assert.match(hint(),zh?/固定源流 2.*选流方式/:/fixed stream 2.*source selection policy/i);
+   assert.equal(summary().get(captured),'0','A binding does not imply frames');
+   await pollHealth({pcmCapture:waiting,output:idle},fixed);
+   assert.match(hint(),zh?/尚未收到.*固定源流 2/:/no frames.*fixed stream 2/);
+   await pollHealth({pcmCapture:active,output:idle},{...fixed,outputBackend:'wasapi',pcmCapture:{enabled:true,routeToOutput:true}});
+   assert.equal(hint(),'','Direct WASAPI PCM bypasses the fixed spatial slot');
+   await pollHealth({pcmCapture:{...active,capturedFrames:4800},output:frames},fixed);
+   assert.equal(hint(),'','Totals are not evidence of audible output or a routing error');
+   assert.match(summary().get(telemetry),zh?/状态已过期/:/out of date/);
+   assert.equal(summary().get(captured),'4,800','Missing visualization telemetry is not a capture failure');
+   assert.equal(summary().get(counts),'4,800 / 9,600');
+   dataState='live';
+   await pollHealth({pcmCapture:waiting,output:frames},fixed);
+   assert.equal(hint(),'','An idle PCM input alone must not imply silent spatial output');
+   assert.equal(summary().has(telemetry),false);
+   await pollHealth({pcmCapture:{...waiting,state:'ambiguous'},output:idle});
+   assert.match(hint(),zh?/多个应用.*PID/:/Multiple apps.*PID/);
+   await pollHealth({pcmCapture:{...active,ingressErrors:1},output:idle},fixed);
+   assert.match(hint(),zh?/入口 DLL/:/ingress DLL/);
+   for(const state of ['unavailable','stopped']){
+    await pollHealth({pcmCapture:{enabled:true,state},output:idle});
+    assert.match(hint(),zh?/捕获不可用.*采集 DLL/:/capture is unavailable.*capture DLL/);
+   }
+   await pollHealth({mediaFoundation:error,output:{...idle,state:'faulted'}});
+   assert.match(hint(),zh?/输出端报告故障/:/output reported a fault/);
+   assert.doesNotMatch(hint(),/24/);
+  }
+  setLanguage('en');
+  for(const state of ['pending','stale','disabled','unknown','unsupported']){
+   await pollHealth({mediaFoundation:{...error,state},pcmCapture:{...waiting,state,ingressErrors:1},output:{...idle,state}},fixed);
+   assert.equal(hint(),'');
+   assert.doesNotMatch([...summary().values()].join(' '),/No active source|Adapter failed|fixed source stream|input error/i);
+  }
+  for(const health of [null,{}, {mediaFoundation:{...error,enabled:false},pcmCapture:{...waiting,enabled:false}},
+   {mediaFoundation:{...error,enabled:null},pcmCapture:{...waiting,sourceCount:null},output:idle},
+   {pcmCapture:{...waiting,sourceCount:'0'},output:idle},
+   {pcmCapture:waiting,output:{...idle,receivedFrames:null}},
+   {pcmCapture:waiting,output:{...idle,receivedFrames:'0'}},
+   {pcmCapture:waiting,output:{...idle,state:'stale'}},
+   {pcmCapture:waiting,output:{...idle,state:'unsupported'}}]){
+   await pollHealth(health);
+   assert.equal(hint(),'','Missing or stale measurements must not imply silence');
+  }
+  for(const state of ['invalid-config','untrusted-controller','unavailable']){
+   await pollHealth({mediaFoundation:{...error,state}});
+   assert.match(hint(),/Media Foundation/);
+   assert.doesNotMatch(hint(),/24|MftRuntime/);
+  }
+  await pollHealth({mediaFoundation:{...error,exitCode:'24'}});
+  assert.doesNotMatch(hint(),/24|MftRuntime/);
+  backendError='WasapiUnsupportedFormat';
+  await pollHealth({mediaFoundation:error});
+  assert.equal(hint(),'');
+  assert.match(element('runtime').textContent,/WASAPI could not open/);
+  backendError=null;
+  sessionState='faulted';
+  await pollHealth({mediaFoundation:error,pcmCapture:active,output:idle});
+  assert.equal(element('faultRecoveryBanner').hidden,false);
+  assert.equal(hint(),'');
+  assert.equal(summary().has('Media Foundation'),false);
+  sessionState='running';sessionRates={};inputHealth=null;dataState=null;
+  await nextPoll();
+  assert.deepEqual({saves,liveApplies,playback,draft:input('outputBackend').value},before);
+  console.log('PASS read-only EN/ZH input diagnostics, MF adapter errors, PCM binding, fixed stream and stale status guards');
  }
  // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, auto-expanding to ±24 dB with y=179.4, not 96 kHz -7.27 dB / y~161.5).
  playback={
@@ -4589,6 +5040,11 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   let setupPlayback={renderer:'roar',outputBackend:'asio',driver:'',master:1};
   let setupExists=false;
   let setupRevision='setup-rev-0';
+  let setupBackend=null;
+  const setupField=path=>el('fields').querySelector('[data-path="'+path+'"]');
+  // A real disabled select ignores focus(), unlike the generic mock.
+  const device=el('firstRunDevice');
+  device.focus=()=>{if(!device.disabled)focusedElement=device;};
   const setupPuts=[];
   globalThis.localStorage={getItem:k=>setupStorage.has(k)?setupStorage.get(k):null,setItem:(k,v)=>setupStorage.set(k,String(v)),removeItem:k=>setupStorage.delete(k),clear:()=>setupStorage.clear()};
   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
@@ -4600,7 +5056,7 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
    if(url.endsWith('/bootstrap'))return {ok:true,status:200,json:async()=>({token:'setup-tok'})};
    if(url.endsWith('/drivers'))return {ok:true,status:200,json:async()=>({drivers:[{name:'Focusrite USB ASIO',driver:'asio:{focusrite}'},{name:'ASIO4ALL v2',driver:'asio:{asio4all}'}]})};
    if(url.endsWith('/endpoints'))return {ok:true,status:200,json:async()=>({endpoints:structuredClone(mockEndpoints)})};
-   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({fsa:{known:true,stale:false,message:'',endpoint:''},backend:null,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
+   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({fsa:{known:true,stale:false,message:'',endpoint:''},backend:setupBackend,activeConfigurationRevision:null,pendingConfigurationRevision:null,dspReloadError:null})};
    if(url.endsWith('/presets'))return {ok:true,status:200,json:async()=>({presets:[],sessionRunning:false,activeRevision:null})};
    if(url.endsWith('/config/playback')){
     if(options.method==='PUT'){
@@ -4626,8 +5082,19 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   assert.equal(el('statusDot').dataset.state,'setup');
   assert.equal(focusedElement,el('firstRunDevice'),'?setup=output focuses inline device selector');
 
-  // 2. Switching to WASAPI inline enables Save output immediately.
+  // 2. Inline output choices must preserve the headphone renderer and per-device rate drafts.
+  setupField('renderer').value='binaural';
+  setupField('renderer').listeners.change();
+  setupField('sampleRate').value='96000';
+  setupField('sampleRate').listeners.change();
   el('firstRunBackendWasapi').onclick();
+  assert.equal(setupField('renderer').value,'binaural');
+  assert.equal(setupField('sampleRate').value,'96000');
+  el('firstRunDevice').value=mockEndpoints[0].id;
+  el('firstRunDevice').listeners.change();
+  assert.equal(setupField('wasapi.endpointId').value,mockEndpoints[0].id);
+  setupField('sampleRate').value='44100';
+  setupField('sampleRate').listeners.change();
   assert.equal(el('firstRunBackendWasapi').attrs['aria-pressed'],'true');
   assert.equal(el('firstRunSave').disabled,false,'WASAPI enables Save output immediately');
 
@@ -4640,11 +5107,18 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   await el('firstRunSave').onclick();
   assert.equal(setupPuts.length,1,'Save output writes playback.json');
   assert.equal(setupPuts[0].config.driver,'asio:{focusrite}');
+  assert.equal(setupPuts[0].config.renderer,'binaural');
+  assert.equal(setupPuts[0].config.sampleRate,96000);
+  assert.equal(setupPuts[0].config.binaural.decoder,'bimagls');
+  assert.equal(setupPuts[0].config.binaural.nearFieldDvf,true);
+  assert.equal(setupPuts[0].config.binaural.sofaFile,null);
   assert.equal(setupStorage.get('merula.config.firstRunComplete'),'1','Completion flag persisted in localStorage');
   assert.equal(el('firstRunStep2').dataset.state,'done');
   assert.equal(el('firstRunProgress').textContent,'2 of 3 complete');
   assert.equal(el('firstRunRedirectNotice').hidden,true);
   assert.notEqual(el('sessionFormat').textContent,'Setup needed · No output');
+  assert.doesNotMatch(el('sessionFormat').textContent,/kHz/,'A saved rate is not a device reading');
+  assert.equal(el('statusDot').dataset.state,'idle','Saving the first output clears setup immediately');
 
   // 4. Jump to test opens calibration disclosure.
   el('firstRunJumpTest').onclick();
@@ -4662,6 +5136,15 @@ console.log('PASS configuration page lossless numeric repairError safe mode, Dup
   setupExists=true;
   await import('./configuration.js?first-run-existing-user-test');
   assert.equal(el('firstRunSetup').hidden,true,'Existing users with playback.json bypass checklist');
+
+  // 7. An incomplete output can coexist with a startup fault. Keep recovery visible.
+  setupExists=false;
+  setupBackend={sessionState:'faulted',fault:{category:'device_unavailable'}};
+  await import('./configuration.js?first-run-fault-test');
+  assert.equal(el('firstRunSetup').hidden,false);
+  assert.equal(el('faultRecoveryBanner').hidden,false);
+  assert.equal(el('statusDot').dataset.state,'error');
+  assert.match(el('sessionFormat').textContent,/Faulted/);
  }finally{
   setLanguage(previousLanguage);
   globalThis.location=priorLocation;
@@ -4692,6 +5175,7 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
  let mockSessionState='faulted';
  let mockFault={code:'HookActivationFailed',category:'hook_activation',summary:'Audio hook activation failed',detail:'hook-status.ini reported exit code 20',recoverable:true,logPath:'C:/Users/Test/Merula/session-1/observed/start-error.json',occurredAt:'2026-12-27T10:00:00Z'};
  let mockRecovery={available:true,canRecover:true,canOpenLog:true};
+ let sessionFields={};
  let recoverMode='blocked';
  const recoverCalls=[];
  const openLogCalls=[];
@@ -4705,7 +5189,7 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   if(url.endsWith('/status'))return {ok:true,status:200,json:async()=>({
    control:false,
    fsa:{known:true,stale:false,message:'',endpoint:'Speakers'},
-   backend:{sessionState:mockSessionState,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base)}},
+   backend:{sessionState:mockSessionState,error:mockFault?'WasapiUnsupportedFormat':null,fault:mockFault,session:{endpoint:'Speakers',playback:structuredClone(base),...sessionFields}},
    fault:mockFault,
    recovery:mockRecovery,
    activeConfigurationRevision:null,
@@ -4762,6 +5246,13 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   assert.ok(!el('faultRecoveryFeedback').textContent.includes('StopEvidenceRequired'),'Must not leak raw StopEvidenceRequired code');
   assert.equal(el('faultOpenLogBtn').disabled,false,'Open Log stays enabled when recovery is blocked');
 
+  // The current structured error takes precedence over the legacy backend string.
+  mockFault={...mockFault,category:'device_unavailable',code:'AsioSampleRateUnsupported'};
+  await scheduledPoll();
+  assert.match(el('runtime').textContent,/ASIO driver/);
+  assert.doesNotMatch(el('runtime').textContent,/WASAPI could not open|AsioSampleRateUnsupported/);
+  assert.equal(el('faultRecoveryBanner').hidden,false);
+
   // 4. recovery-required in ZH localizes both session state and banner without raw enums.
   setLanguage('zh');
   mockSessionState='recovery-required';
@@ -4803,6 +5294,78 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
   mockFault={code:'AoipOutputFault',category:'aoip_output',summary:'AoIP output stream fault',detail:'transport failed',recoverable:true,logPath:'C:/Users/Test/Merula/backend.log',occurredAt:'2026-12-27T10:11:00Z'};
   await scheduledPoll();
   assert.match(el('faultRecoveryFeedback').textContent,/托盘/,'Displays ZH desktop tray guidance');
+
+  // 7. Fault descriptions must never direct people to a disabled recovery button.
+  const bannerCopy=()=>['faultRecoveryTitle','faultRecoveryDetail','faultRecoveryFeedback'].map(id=>el(id).textContent).join(' ');
+  for(const language of ['en','zh']){
+   setLanguage(language);
+   sessionFields={};
+   const zh=language==='zh';
+   const action=zh?/停止并恢复/:/stop (?:&|and) recover/i;
+   const logMenu=zh?/高级.*查看日志/:/Advanced.*View log/i;
+   const tray=zh?/托盘/:/tray icon/i;
+   for(const category of ['hook_activation','aoip_output','device_unavailable','config_invalid','stop_timeout','unclean_exit','recovery_required','launch_failed','process_lock','unknown']){
+    mockFault={category,code:'FixtureFault',recoverable:category!=='process_lock'};
+    for(const [canRecover,requiresDesktopControl] of [[false,false],[false,true],[true,true]]){
+     mockRecovery={available:true,canRecover,requiresDesktopControl,canOpenLog:false};
+     await scheduledPoll();
+     assert.equal(el('faultRecoverBtn').disabled,true,category);
+     assert.equal(el('faultOpenLogBtn').disabled,true,category);
+     assert.doesNotMatch(bannerCopy(),action,category);
+     assert.doesNotMatch(bannerCopy(),/PID|config\.fault\./,category);
+     assert.match(bannerCopy(),requiresDesktopControl&&mockFault.recoverable?tray:logMenu,category);
+    }
+   }
+
+   // Only the session host's explicit numeric zero merits the unregistered-PID message.
+   mockFault={category:'launch_failed',code:'LaunchFailed',recoverable:true};
+   mockRecovery={available:true,canRecover:false,requiresDesktopControl:true,canOpenLog:false};
+   for(const orchestratorPid of [undefined,null,false,'0',1234]){
+    sessionFields=orchestratorPid===undefined?{}:{orchestratorPid};
+    await scheduledPoll();
+    assert.doesNotMatch(bannerCopy(),/PID|安装包|installation package/i);
+    assert.match(bannerCopy(),tray);
+   }
+   sessionFields={orchestratorPid:0};
+   await scheduledPoll();
+   assert.match(bannerCopy(),zh?/宿主.*PID.*未登记/:/host.*PID.*not registered/i);
+   assert.match(bannerCopy(),zh?/无法.*确认.*停止/:/does not confirm.*stopped/i);
+   assert.match(bannerCopy(),zh?/安装包.*桌面日志/:/installation package.*desktop log/i);
+   assert.match(bannerCopy(),logMenu);
+   assert.match(bannerCopy(),zh?/不要反复.*停止.*删除.*锁/:/do not.*repeatedly.*stop.*delete.*lock/i);
+   assert.doesNotMatch(bannerCopy(),action);
+   assert.equal(el('faultRecoverBtn').disabled,true);
+   assert.equal(el('faultOpenLogBtn').disabled,true);
+
+   // A missing installation needs repair, even if the host PID also reads zero.
+   mockFault={category:'installation_incomplete',code:'MissingRuntimeDependency',recoverable:false};
+   await scheduledPoll();
+   assert.match(el('faultRecoveryTitle').textContent,zh?/安装不完整/:/installation.*incomplete/i);
+   assert.match(el('faultRecoveryDetail').textContent,zh?/修复安装.*重试/:/repair.*installation.*try again/i);
+   assert.match(el('faultRecoveryDetail').textContent,zh?/文件.*权限/:/file permissions/i);
+   assert.doesNotMatch(bannerCopy(),/recover|stop merula|PID|恢复|停止|installation_incomplete/i);
+   assert.equal(el('faultRecoverBtn').disabled,true);
+   assert.match(el('runtime').textContent,zh?/安装不完整/:/installation.*incomplete/i);
+
+   for(const code of ['LsacFilterInvalid','LsacFilterUnavailable']){
+    mockFault={category:'config_invalid',code,recoverable:true};
+    await scheduledPoll();
+    assert.match(el('faultRecoveryDetail').textContent,code==='LsacFilterInvalid'?/NSPNBF01.*WAV/:zh?/读取权限/:/read permissions/);
+    assert.doesNotMatch(bannerCopy(),/LsacFilter|PID/);
+    assert.equal(el('faultRecoverBtn').disabled,true);
+   }
+
+   // Keep the generic web recovery path for eligible faults. A different
+   // category with the same PID must never inherit the launch guidance.
+   mockFault={category:'device_unavailable',code:'NoAudioHost',recoverable:true};
+   mockRecovery={available:true,canRecover:true,canOpenLog:true};
+   await scheduledPoll();
+   assert.equal(el('faultRecoverBtn').disabled,false);
+   assert.match(bannerCopy(),action);
+   assert.doesNotMatch(bannerCopy(),/PID|安装包|installation package/i);
+  }
+  assert.equal(recoverCalls.length,3,'Rendering or polling a fault must never request recovery');
+  assert.equal(openLogCalls.length,1,'Rendering or polling a fault must never open a log');
  }finally{
   setLanguage(previousLanguage);
   for(const [key,value]of Object.entries(prior))globalThis[key]=value;

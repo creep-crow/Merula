@@ -1,6 +1,32 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 //! Reliable Rust pool leases -> device owner. Descriptor-only; no PCM storage.
 const std = @import("std");
+pub const source_rate: u32 = 48000;
+// Common non-LFE reference. Independent of SRC and limiter lookahead.
+pub const binaural_delay_frames: u32 = 48;
+pub fn sourceSeconds(frames: u64) f64 {
+    return @as(f64, @floatFromInt(frames)) / source_rate;
+}
+
+/// A snapshot of the negotiated endpoint clock. The current rate can convert
+/// the current buffer, but cannot convert cumulative writes across reopens.
+pub const DeviceClock = struct {
+    rate: ?f64 = null,
+    buffer_frames: ?u32 = null,
+    buffer_ms: ?f64 = null,
+    mismatch: ?bool = null,
+
+    pub fn read(request: ?f64, actual: f64, frames: u32, available: bool) DeviceClock {
+        if (!available or !std.math.isFinite(actual) or actual < 8000 or actual > 384000) return .{};
+        return .{
+            .rate = actual,
+            .buffer_frames = if (frames > 0) frames else null,
+            .buffer_ms = if (frames > 0) @as(f64, @floatFromInt(frames)) * 1000 / actual else null,
+            .mismatch = if (request) |rate| rate != actual else null,
+        };
+    }
+};
+
 pub const State = enum { waiting, playing, rebuffering, draining, done, faulted };
 pub const Status = struct {
     state: State = .waiting,
@@ -11,6 +37,10 @@ pub const Status = struct {
     rebuffers: u32 = 0,
     device_sample_rate: f64 = 0,
     device_buffer_frames: u32 = 0,
+    written_frames: ?u64 = null,
+    written_seconds: ?f64 = null,
+    resampler_lookahead: ?u32 = null,
+    device_observed_at: ?std.time.Instant = null,
     buffered_source_frames: u64 = 0,
     source_frame: f64 = 0,
     calibration_max_frames: u32 = 0,
@@ -22,6 +52,17 @@ pub const Status = struct {
     dsp_tail_frames: u64 = 0,
     pool_blocks_received: u64 = 0,
     pool_blocks_released: u64 = 0,
+
+    pub fn deviceClock(self: *const Status, requested: f64, now: ?std.time.Instant) DeviceClock {
+        // A stalled ASIO driver can block the owner thread while the host
+        // keeps writing reports. Expire its reading even in a fresh file.
+        if (self.state != .done) {
+            const observed = self.device_observed_at orelse return .{};
+            const current = now orelse return .{};
+            if (current.order(observed) == .lt or current.since(observed) >= std.time.ns_per_s) return .{};
+        }
+        return DeviceClock.read(requested, self.device_sample_rate, self.device_buffer_frames, self.state != .faulted);
+    }
 };
 pub const Stream = struct {
     pub const frames = 480;
@@ -128,15 +169,29 @@ pub const Stream = struct {
         defer self.mutex.unlock();
         return self.status;
     }
-    pub fn update(self: *Stream, state: State, submitted: u64, callbacks: u64, starvation: u64, rebuffers: u32) void {
+    /// Publish all owner observations under one lock. Producer counters and
+    /// terminal failure belong to the queue and must survive this update.
+    pub fn update(self: *Stream, owner: Status) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.status.state == .faulted) return;
-        self.status.state = state;
-        self.status.submitted_frames = submitted;
-        self.status.callbacks = callbacks;
-        self.status.starvation_frames = starvation;
-        self.status.rebuffers = rebuffers;
+        self.status.state = owner.state;
+        self.status.submitted_frames = owner.submitted_frames;
+        self.status.callbacks = owner.callbacks;
+        self.status.starvation_frames = owner.starvation_frames;
+        self.status.rebuffers = owner.rebuffers;
+        self.status.device_sample_rate = owner.device_sample_rate;
+        self.status.device_buffer_frames = owner.device_buffer_frames;
+        self.status.device_observed_at = owner.device_observed_at;
+        self.status.written_frames = owner.written_frames;
+        self.status.written_seconds = owner.written_seconds;
+        self.status.resampler_lookahead = owner.resampler_lookahead;
+        self.status.buffered_source_frames = owner.buffered_source_frames;
+        self.status.source_frame = owner.source_frame;
+        self.status.calibration_max_frames = owner.calibration_max_frames;
+        self.status.lookahead_frames = owner.lookahead_frames;
+        self.status.prebuffer_frames = owner.prebuffer_frames;
+        self.status.rebuffer_wait_ns = owner.rebuffer_wait_ns;
     }
     pub fn fail(self: *Stream, failure: anyerror) void {
         self.mutex.lock();
@@ -152,18 +207,6 @@ pub const Stream = struct {
             lease.release_fn(lease.token);
             self.status.pool_blocks_released += 1;
         }
-    }
-    pub fn metrics(self: *Stream, rate: f64, buffer: u32, available: u64, source: f64, calibration: u32, lookahead: u32, prebuffer: u32, rebuffer_wait_ns: u64) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        self.status.device_sample_rate = rate;
-        self.status.device_buffer_frames = buffer;
-        self.status.buffered_source_frames = available;
-        self.status.source_frame = source;
-        self.status.calibration_max_frames = calibration;
-        self.status.lookahead_frames = lookahead;
-        self.status.prebuffer_frames = prebuffer;
-        self.status.rebuffer_wait_ns = rebuffer_wait_ns;
     }
 };
 /// On success ownership transfers to Stream. On failure Rust retains the token.

@@ -42,6 +42,7 @@ constexpr BOOL FALSE = 0;
 
 constexpr HRESULT S_OK = 0;
 constexpr HRESULT E_FAIL = static_cast<HRESULT>(0x80004005u);
+constexpr HRESULT E_OUTOFMEMORY = static_cast<HRESULT>(0x8007000Eu);
 constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057u);
 constexpr HRESULT E_POINTER = static_cast<HRESULT>(0x80004003u);
 constexpr HRESULT RPC_E_CHANGED_MODE = static_cast<HRESULT>(0x80010106u);
@@ -194,10 +195,17 @@ inline uint64_t steadyNowNs() noexcept {
 
 struct MockConfig {
   UINT32 sampleRate = 48000;
+  UINT32 reopenRate = 0;
   UINT32 periodFrames = 480;
+  UINT32 minimumPeriodFrames = 128;
+  UINT32 alignFrames = 0;
   UINT32 bufferFrames = 960;
   UINT32 exclusiveBits = 32;
+  UINT32 exclusiveValidBits = 0;
   bool exclusiveFloat = true;
+  enum class Mix { Float, Extensible, Truncated, BadGuid, BadBits, BadMask, BadAlign, BadBytes, Missing };
+  Mix mix = Mix::Float;
+  HRESULT formatError = S_OK;
   double skewPpm = 0.0;
   bool fastSimMode = false;
   bool capturePcm = false;
@@ -209,6 +217,8 @@ struct MockConfig {
   std::atomic<bool> forceExclusiveTimeout{false};
 
   // Runtime telemetry and capture.
+  std::atomic<UINT32> probeCount{0}, initCount{0}, initRate{0};
+  std::atomic<REFERENCE_TIME> firstDuration{0}, lastDuration{0}, lastPeriodicity{0};
   std::atomic<uint64_t> openCount{0};
   std::atomic<uint64_t> startCount{0};
   std::atomic<uint64_t> stopCount{0};
@@ -238,10 +248,16 @@ struct MockConfig {
 
   void reset() {
     sampleRate = 48000;
+    reopenRate = 0;
     periodFrames = 480;
+    minimumPeriodFrames = 128;
+    alignFrames = 0;
     bufferFrames = 960;
     exclusiveBits = 32;
+    exclusiveValidBits = 0;
     exclusiveFloat = true;
+    mix = Mix::Float;
+    formatError = S_OK;
     skewPpm = 0.0;
     fastSimMode = false;
     capturePcm = false;
@@ -252,6 +268,12 @@ struct MockConfig {
     failNextOpens.store(0);
     forceExclusiveTimeout.store(false);
     openCount.store(0);
+    probeCount.store(0);
+    initCount.store(0);
+    initRate.store(0);
+    firstDuration.store(0);
+    lastDuration.store(0);
+    lastPeriodicity.store(0);
     startCount.store(0);
     stopCount.store(0);
     releaseBufferCalls.store(0);
@@ -355,6 +377,7 @@ struct MockAudioRenderClient : IAudioRenderClient {
       return injected;
     }
     if (!ppData || numFramesRequested > bufferFrames) return E_INVALIDARG;
+    g_inActiveRenderPeriod = true;
     lastRequested = numFramesRequested;
     *ppData = reinterpret_cast<BYTE*>(scratch.data());
     return S_OK;
@@ -396,46 +419,77 @@ struct MockAudioClient : IAudioClient {
   bool exclusiveMode = false;
   MockEvent* event = nullptr;
   bool started = false;
+  uint64_t initialWritten = 0, initialPlayed = 0;
 
   HRESULT GetDevicePeriod(REFERENCE_TIME* defPeriod, REFERENCE_TIME* minPeriod) override {
     const REFERENCE_TIME p = static_cast<REFERENCE_TIME>(llround(config().periodFrames * 10000000.0 / config().sampleRate));
     if (defPeriod) *defPeriod = p;
-    if (minPeriod) *minPeriod = static_cast<REFERENCE_TIME>(llround(128 * 10000000.0 / 48000.0));
+    if (minPeriod) *minPeriod = static_cast<REFERENCE_TIME>(llround(config().minimumPeriodFrames * 10000000.0 / config().sampleRate));
     return S_OK;
   }
 
-  HRESULT IsFormatSupported(DWORD, const WAVEFORMATEX* fmt, WAVEFORMATEX**) override {
-    if (!fmt || fmt->nChannels != 2) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-    const auto& cfg = config();
-    if (fmt->wBitsPerSample != cfg.exclusiveBits) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-      const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
-      const DWORD wantSub = cfg.exclusiveFloat ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
-      if (ext->SubFormat.Data1 != wantSub) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-    }
+  HRESULT IsFormatSupported(DWORD mode, const WAVEFORMATEX* fmt, WAVEFORMATEX**) override {
+    auto& cfg = config();
+    cfg.probeCount.fetch_add(1);
+    if (FAILED(cfg.formatError)) return cfg.formatError;
+    if (mode != AUDCLNT_SHAREMODE_EXCLUSIVE || !fmt || fmt->nChannels != 2 ||
+        fmt->wFormatTag != WAVE_FORMAT_EXTENSIBLE || fmt->cbSize != 22 ||
+        fmt->nSamplesPerSec != cfg.sampleRate || fmt->wBitsPerSample != cfg.exclusiveBits ||
+        fmt->nBlockAlign != cfg.exclusiveBits / 4 ||
+        fmt->nAvgBytesPerSec != cfg.sampleRate * fmt->nBlockAlign) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+    const DWORD wantSub = cfg.exclusiveFloat ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+    const UINT32 valid = cfg.exclusiveValidBits ? cfg.exclusiveValidBits : cfg.exclusiveBits;
+    if (ext->SubFormat.Data1 != wantSub || ext->Samples.wValidBitsPerSample != valid ||
+        ext->dwChannelMask != 3) return AUDCLNT_E_UNSUPPORTED_FORMAT;
     return S_OK;
   }
 
   HRESULT GetMixFormat(WAVEFORMATEX** ppFormat) override {
     if (!ppFormat) return E_POINTER;
-    auto* fmt = static_cast<WAVEFORMATEX*>(std::calloc(1, sizeof(WAVEFORMATEX)));
-    fmt->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    using Mix = MockConfig::Mix;
+    const auto mix = config().mix;
+    *ppFormat = nullptr;
+    if (mix == Mix::Missing) return S_OK;
+    auto* ext = static_cast<WAVEFORMATEXTENSIBLE*>(std::calloc(1, sizeof(WAVEFORMATEXTENSIBLE)));
+    if (!ext) return E_OUTOFMEMORY;
+    auto* fmt = &ext->Format;
+    fmt->wFormatTag = mix == Mix::Float ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_EXTENSIBLE;
     fmt->nChannels = 2;
     fmt->nSamplesPerSec = config().sampleRate;
     fmt->wBitsPerSample = 32;
-    fmt->nBlockAlign = 8;
-    fmt->nAvgBytesPerSec = fmt->nSamplesPerSec * 8;
-    fmt->cbSize = 0;
+    fmt->nBlockAlign = mix == Mix::BadAlign ? 4 : 8;
+    fmt->nAvgBytesPerSec = fmt->nSamplesPerSec * (mix == Mix::BadBytes ? 4 : 8);
+    fmt->cbSize = mix == Mix::Float ? 0 : (mix == Mix::Truncated ? 21 : 22);
+    ext->Samples.wValidBitsPerSample = mix == Mix::BadBits ? 24 : 32;
+    ext->dwChannelMask = mix == Mix::BadMask ? 12 : 3;
+    ext->SubFormat = {WAVE_FORMAT_IEEE_FLOAT, 0, 0x10, {0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71}};
+    if (mix == Mix::BadGuid) ext->SubFormat.Data4[7] = 0;
     *ppFormat = fmt;
     return S_OK;
   }
 
-  HRESULT Initialize(DWORD shareMode, DWORD, REFERENCE_TIME, REFERENCE_TIME, const WAVEFORMATEX* fmt, const GUID*) override {
+  HRESULT Initialize(DWORD shareMode, DWORD flags, REFERENCE_TIME duration, REFERENCE_TIME periodicity,
+                     const WAVEFORMATEX* fmt, const GUID*) override {
     if (!fmt) return E_INVALIDARG;
+    auto& cfg = config();
+    const auto attempt = cfg.initCount.fetch_add(1);
+    if (attempt == 0) cfg.firstDuration.store(duration);
+    cfg.lastDuration.store(duration);
+    cfg.lastPeriodicity.store(periodicity);
+    cfg.initRate.store(fmt->nSamplesPerSec);
     exclusiveMode = (shareMode == AUDCLNT_SHAREMODE_EXCLUSIVE);
+    if (fmt->nSamplesPerSec != cfg.sampleRate || flags != AUDCLNT_STREAMFLAGS_EVENTCALLBACK ||
+        (exclusiveMode ? (duration <= 0 || duration != periodicity) : periodicity != 0)) return E_INVALIDARG;
+    if (exclusiveMode && cfg.alignFrames && !attempt) {
+      capacity = cfg.alignFrames;
+      return AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED;
+    }
     rate = fmt->nSamplesPerSec;
     periodFrames = config().periodFrames;
     capacity = exclusiveMode ? periodFrames : config().bufferFrames;
+    initialWritten = cfg.totalWrittenFrames.load();
+    initialPlayed = cfg.devPlayedFrames.load();
     if (config().capturePcm || config().captureInt16) {
       std::lock_guard<std::mutex> lock(config().captureMu);
       if (config().capturePcm) {
@@ -489,8 +543,8 @@ struct MockAudioClient : IAudioClient {
     if (!started) {
       *pNumPaddingFrames = 0;
     } else {
-      const uint64_t written = cfg.totalWrittenFrames.load(std::memory_order_acquire);
-      const uint64_t played = cfg.devPlayedFrames.load(std::memory_order_acquire);
+      const uint64_t written = cfg.totalWrittenFrames.load(std::memory_order_acquire) - initialWritten;
+      const uint64_t played = cfg.devPlayedFrames.load(std::memory_order_acquire) - initialPlayed;
       const uint64_t inBuf = written > played ? (written - played) : 0;
       *pNumPaddingFrames = static_cast<UINT32>((std::min<uint64_t>)(inBuf, capacity));
     }
@@ -522,6 +576,7 @@ struct MockDevice : IMMDevice {
         cfg.failNextOpens.fetch_sub(1, std::memory_order_acq_rel);
         return AUDCLNT_E_DEVICE_INVALIDATED;
       }
+      if (cfg.reopenRate && cfg.openCount.load() > 0) cfg.sampleRate = cfg.reopenRate;
       cfg.openCount.fetch_add(1, std::memory_order_relaxed);
       *ppv = new MockAudioClient();
       return S_OK;

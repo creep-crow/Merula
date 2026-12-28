@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
+import tomllib
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXED_ZIP_TIMESTAMP = (2020, 1, 1, 0, 0, 0)
 ZIP_FILE_MODE = 0o644 << 16
 VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+ROAR_VERSION = "1.2.1"
 
 EXPECTED_BINARIES = (
     "build/native-hook-managed-v2/nsp_managed_hook_v2.dll",
@@ -46,6 +50,7 @@ EXPECTED_BINARIES = (
     "build/audio-backends/wasapi-exclusive-v1/libunwind.dll",
     "build/nsp-product/runtime/release/nsp_croksor.dll",
     "build/nsp-product/runtime/release/libunwind.dll",
+    "build/nsp-product/profiles/Merula-Stereo-48k.nbf",
     "build/nsp-product/merula-scheduler.exe",
     "build/fsa-integration/bin/Merula.exe",
     "build/fsa-integration/bin/NspDolbyMft.dll",
@@ -89,6 +94,9 @@ REQUIRED_NOTICES = (
     "licenses/ROAR-PATENTS",
     "modules/browser-identity/extension-id.txt.NOTICE",
     "modules/zig-scheduler/playback.example.json.NOTICE",
+    "modules/binaural-renderer/data/NOTICE-SADIE.md",
+    "modules/binaural-renderer/data/NOTICE-RUST.md",
+    "modules/binaural-renderer/data/LICENSE-SAF-DVF.txt",
     "modules/audio-backends/LICENSING.md",
     "modules/audio-backends/UPSTREAM-NOTICE",
     "modules/audio-backends/UPSTREAM-LICENSE",
@@ -119,7 +127,15 @@ REQUIRED_NOTICES = (
 RUNTIME_FILES = (
     "contracts/output-layouts.json",
     "contracts/visualization/v0/schema.json",
+    # The viewer fetches layout and silence on every startup, and these two
+    # history windows in demo mode. Other contract fixtures are test-only.
+    "contracts/visualization/v0/fixtures/layout.json",
+    "contracts/visualization/v0/fixtures/silence.json",
+    "contracts/visualization/v0/fixtures/history-partial-600.json",
+    "contracts/visualization/v0/fixtures/history-silent-3600.json",
     "modules/visualization-contract/contract.py",
+    "modules/zig-scheduler/Run-GameTelemetry.ps1",
+    "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
     "modules/telemetry/standalone.py",
     "modules/telemetry/service.py",
     "modules/telemetry/engine.py",
@@ -129,6 +145,7 @@ RUNTIME_FILES = (
     "modules/telemetry/transport.py",
     "modules/browser-identity/agent.mjs",
     "modules/browser-identity/atomic-file.mjs",
+    "modules/browser-identity/Inspect-Browser.ps1",
     "modules/browser-identity/extension-id.txt",
     "modules/browser-identity/extension/manifest.json",
     "modules/browser-identity/extension/worker.js",
@@ -246,6 +263,24 @@ def collect_directory_entries(
     return entries
 
 
+def verify_roar_source(product: Path) -> None:
+    # A cache directory name alone cannot distinguish an unpacked upstream
+    # release from the patched crate used by Croksor.
+    with (product / "Cargo.toml").open("rb") as manifest:
+        crate = tomllib.load(manifest)
+    package = crate.get("package", {})
+    if (
+        package.get("name") != "aom-roar"
+        or package.get("version") != ROAR_VERSION
+        or "nsp-olr-batch-experiment" not in crate.get("features", {})
+    ):
+        raise ValueError(f"Expected patched ROAR {ROAR_VERSION} under: {product}")
+    if not (product / "src/lib.rs").is_file():
+        raise FileNotFoundError(
+            f"Missing ROAR library source: {product / 'src/lib.rs'}"
+        )
+
+
 def collect_llvm_notices(llvm_bin: Path, archive_prefix: str) -> dict[str, Path]:
     llvm_root = llvm_bin.parent
     if not llvm_root.is_dir():
@@ -347,10 +382,33 @@ def write_deterministic_zip(
                 data = all_entries[archive_path]
             else:
                 data = file_entries[archive_path].read_bytes()
+                # The manifest may sort before the payload. Check the exact
+                # bytes going into the archive against the earlier pass.
+                if sha256_bytes(data) != manifest_files[archive_path]:
+                    raise ValueError(
+                        f"Release input changed while packaging: {archive_path}"
+                    )
             archive.writestr(
                 info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9
             )
     return manifest_files
+
+
+def _publish_release(files: list[Path], output_dir: Path) -> None:
+    # The staged files and backups live on the destination volume. Restore
+    # earlier entries if a later replacement fails (e.g. a locked ZIP).
+    with ExitStack() as rollback:
+        for staged in files:
+            dest = output_dir / staged.name
+            if dest.is_file():
+                previous = staged.with_name(staged.name + ".previous")
+                dest.replace(previous)
+                rollback.callback(previous.replace, dest)
+                staged.replace(dest)
+            else:
+                staged.replace(dest)
+                rollback.callback(dest.unlink, missing_ok=True)
+        rollback.pop_all()
 
 
 def package_release(
@@ -374,6 +432,19 @@ def package_release(
     ]
     if missing:
         raise FileNotFoundError("Missing release inputs: " + ", ".join(missing))
+
+    # Validate the matching external sources before publishing either archive.
+    source_files: dict[str, Path] = {rel: root / rel for rel in tracked_files}
+    roar_product = f"roar-product-{ROAR_VERSION}"
+    verify_roar_source(root / "work" / roar_product)
+    for dep_name in ("minhook", roar_product):
+        dep_dir = root / "work" / dep_name
+        dep_entries = collect_directory_entries(
+            dep_dir, f"work/{dep_name}", exclude_git=True
+        )
+        if not dep_entries:
+            raise FileNotFoundError(f"No source files found under: {dep_dir}")
+        source_files.update(dep_entries)
 
     # 1. Assemble binary ZIP entries
     binary_files: dict[str, Path] = {}
@@ -431,34 +502,7 @@ def package_release(
             "Forbidden files matched binary release archive: " + ", ".join(forbidden)
         )
 
-    binary_zip_name = f"Merula-{version}-windows-x64.zip"
-    binary_zip_path = output_dir / binary_zip_name
-    binary_manifest_files = write_deterministic_zip(
-        binary_zip_path,
-        binary_files,
-        binary_extra,
-        {
-            "archiveType": "windows-x64",
-            "product": "Merula",
-            "correspondingSource": f"Merula-{version}-corresponding-source.zip",
-            "commit": commit,
-            "runId": run_id,
-            "version": version,
-        },
-    )
-
     # 2. Assemble corresponding source ZIP entries
-    source_files: dict[str, Path] = {rel: root / rel for rel in tracked_files}
-
-    for dep_name in ("minhook", "roar-product-1.1"):
-        dep_dir = root / "work" / dep_name
-        dep_entries = collect_directory_entries(
-            dep_dir, f"work/{dep_name}", exclude_git=True
-        )
-        if not dep_entries:
-            raise FileNotFoundError(f"No source files found under: {dep_dir}")
-        source_files.update(dep_entries)
-
     cargo_src = cargo_home / "registry" / "src"
     cargo_src_entries = collect_directory_entries(cargo_src, "dependency-sources/cargo")
     if not cargo_src_entries:
@@ -469,28 +513,54 @@ def package_release(
         collect_llvm_notices(llvm_bin, "dependency-sources/llvm-runtime-notices")
     )
 
+    # 3. Stage the pair together. A late input change must never replace an
+    # earlier successful release or expose an orphaned binary archive.
+    binary_zip_name = f"Merula-{version}-windows-x64.zip"
     source_zip_name = f"Merula-{version}-corresponding-source.zip"
-    source_zip_path = output_dir / source_zip_name
-    source_manifest_files = write_deterministic_zip(
-        source_zip_path,
-        source_files,
-        {},
-        {
-            "archiveType": "corresponding-source",
-            "product": "Merula",
-            "commit": commit,
-            "runId": run_id,
-            "version": version,
-        },
-    )
+    common = {
+        "product": "Merula",
+        "commit": commit,
+        "runId": run_id,
+        "version": version,
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".merula-release-") as tmp:
+        binary_zip_path = Path(tmp) / binary_zip_name
+        source_zip_path = Path(tmp) / source_zip_name
+        binary_manifest_files = write_deterministic_zip(
+            binary_zip_path,
+            binary_files,
+            binary_extra,
+            {
+                **common,
+                "archiveType": "windows-x64",
+                "correspondingSource": source_zip_name,
+            },
+        )
+        source_manifest_files = write_deterministic_zip(
+            source_zip_path,
+            source_files,
+            {},
+            {**common, "archiveType": "corresponding-source"},
+        )
+        # Match by input path. Cargo and LLVM notices have different archive
+        # names in the binary and corresponding source distributions.
+        shared = {
+            path: binary_manifest_files[name] for name, path in binary_files.items()
+        }
+        for name, path in source_files.items():
+            if path in shared and shared[path] != source_manifest_files[name]:
+                raise ValueError(f"Release input changed between archives: {name}")
 
-    # 3. Write standard SHA256SUMS (sorted by filename, LF-terminated)
-    archives = sorted([binary_zip_path, source_zip_path], key=lambda p: p.name)
-    checksum_lines = [f"{sha256_file(path)}  {path.name}" for path in archives]
-    sums_path = output_dir / "SHA256SUMS"
-    sums_path.write_text(
-        "\n".join(checksum_lines) + "\n", encoding="utf-8", newline="\n"
-    )
+        archives = sorted([binary_zip_path, source_zip_path], key=lambda p: p.name)
+        digests = {path.name: sha256_file(path) for path in archives}
+        sums_path = Path(tmp) / "SHA256SUMS"
+        sums_path.write_text(
+            "".join(f"{digest}  {name}\n" for name, digest in digests.items()),
+            encoding="utf-8",
+            newline="\n",
+        )
+        _publish_release([*archives, sums_path], output_dir)
 
     return {
         "version": version,
@@ -501,7 +571,7 @@ def package_release(
         "sourceArchive": source_zip_name,
         "sourceFileCount": len(source_manifest_files) + 1,
         "checksumsFile": sums_path.name,
-        "sha256": {path.name: sha256_file(path) for path in archives},
+        "sha256": digests,
     }
 
 

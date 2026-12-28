@@ -196,6 +196,7 @@ fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []con
     return if ((try file.stat()).kind == .file) path else null;
 }
 const FormDefaults = struct {
+    stereoDownmixFilter: ?[]const u8,
     pcmCapture: struct { captureDll: ?[]const u8, ingressDll: ?[]const u8, inputEndpointId: ?[]const u8 },
     wasapiUpmix: struct { dllPath: ?[]const u8, modelPath: ?[]const u8, freeSurroundDll: ?[]const u8, cpuFallbackDll: ?[]const u8 },
 };
@@ -207,7 +208,12 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
             if (playback.validRenderEndpoint(id)) endpoint = id;
         }
     }
+    const stereo = try std.fs.path.join(allocator, &.{ ctx.root, "build/nsp-product/profiles/Merula-Stereo-48k.nbf" });
+    // Offer an installed profile only. Never rewrite a user's calibration
+    // when selecting a renderer, changing devices, or loading old presets.
+    const matrix = resolveConfinedFileNoReparse(allocator, ctx.root, stereo);
     return .{
+        .stereoDownmixFilter = matrix,
         .pcmCapture = .{
             .captureDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_capture_dll)),
             .ingressDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_ingress_dll)),
@@ -245,7 +251,16 @@ fn validAbsPath(path: []const u8) bool {
 fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]const u8) ValidationErrorDetail {
     const code = @errorName(err);
     if (err == error.DuplicateField) return .{ .code = code, .field = null, .expected = "Unique keys in every JSON object" };
+    if (err == error.InvalidBinauralSampleRate) return .{ .code = code, .field = "sampleRate", .expected = "44100 | 48000 | 96000" };
     var parsed_cfg: ?std.json.Parsed(playback.Config) = if (bytes) |raw| playback.parseProjected(allocator, raw) catch null else null;
+    if (err == error.InvalidBinauralConfig and parsed_cfg == null and bytes != null) {
+        var raw = u.parse(bytes.?) catch null;
+        defer if (raw) |*p| p.deinit();
+        if (raw) |p| {
+            if (@import("binaural.zig").Settings.jsonIssue(u.field(p.value, "binaural"))) |issue|
+                return .{ .code = code, .field = issue.field, .expected = issue.expected };
+        }
+    }
     defer if (parsed_cfg) |*p| p.deinit();
 
     if (err == error.InvalidBinauralConfig or err == error.BinauralBrirRequired or err == error.ExternalTrackerUnavailable or err == error.InvalidDesktopPlaybackPath) {
@@ -265,10 +280,9 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         }
         return .{ .code = code, .field = "lsac.enabled" };
     }
-    if (err == error.BinauralRequiresStereo48000) {
+    if (err == error.BinauralRequiresStereo) {
         if (parsed_cfg) |p| {
             if (std.mem.eql(u8, p.value.outputBackend, "aoip")) return .{ .code = code, .field = "outputBackend" };
-            if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
             if (!std.mem.eql(u8, p.value.outputLayout, "7.1.4")) return .{ .code = code, .field = "outputLayout" };
         }
         return .{ .code = code, .field = "channelOrder" };
@@ -691,7 +705,7 @@ const BackendStatus = struct {
         }
         const session_val = u.field(observed.value, "session");
         const active_val = u.field(session_val, "playback");
-        const active_playback = if (active_val != .null) std.json.parseFromValue(playback.Config, a, active_val, .{ .allocate = .alloc_always }) catch null else null;
+        const active_playback = if (active_val != .null) playback.parseValue(a, active_val) catch null else null;
         return .{ .observed = observed, .running = true, .active_revision = u.string(u.field(session_val, "activeConfigurationRevision")) catch null, .active_playback = active_playback };
     }
     fn deinit(self: *BackendStatus) void {
