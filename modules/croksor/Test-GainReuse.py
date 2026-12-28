@@ -1,116 +1,191 @@
 # Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-"""Compile actual reuse/interpreter code; check bounds, opt-in, GC and output history."""
+"""Exercise the real ROAR cache, metadata clock and planar gain blocks offline."""
 
 import argparse
 from pathlib import Path
-import re
-import subprocess
 
-from _test_harness import REPO_ROOT as ROOT, prepend_llvm_to_path
+from _olr_test_support import PRODUCT, ROOT, kernel_probe, rust_path
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--source-root", type=Path, default=ROOT / "work/roar")
-parser.add_argument(
-    "--output", type=Path, default=ROOT / "build/roar-candidates-20261022/reuse-tests"
-)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--source-root", type=Path, default=PRODUCT)
+parser.add_argument("--output", type=Path, default=ROOT / "build/ci-test/olr-reuse")
 args = parser.parse_args()
-OUT = args.output.resolve()
-OUT.mkdir(parents=True, exist_ok=True)
-SOURCE = args.source_root / "src/renderer/olr"
-for name in ["processing_block", "gain_calculator", "interpret_object_metadata"]:
-    s = (SOURCE / (name + ".rs")).read_text("utf-8")
-    body = s.split("// ===== Tests =====")[0]
-    if name == "processing_block":
-        body += "\n" + s[s.index("// Exact zero only, checked") :]
-    if name == "interpret_object_metadata":
-        body += "\n" + s[s.index("const REUSE_CAPACITY") :]
-    body = re.sub(r"crate::candidate_metrics::add\(\d+\);", "", body)
-    (OUT / (name + ".rs")).write_text(body, encoding="utf-8")
-with (OUT / "interpret_object_metadata.rs").open("a", encoding="utf-8") as f:
-    f.write("""
-#[cfg(test)] mod focused {
-use super::*;
-use std::sync::atomic::{AtomicUsize,Ordering};
-#[derive(Debug)] struct Fake {calls:AtomicUsize,safe:bool,offset:f32}
-impl GainCalculator for Fake {
- fn calculate_gains(&self,az:crate::common::definitions::Degrees,el:crate::common::definitions::Degrees,d:crate::common::definitions::Distance,g:&mut[f32])->Result<(),OarError>{
-  self.calls.fetch_add(1,Ordering::Relaxed);if d.value()<0. {return Err(OarError::InvalidParameter);}
-  for(i,v)in g.iter_mut().enumerate(){*v=self.offset+az.0*0.01+el.0*0.02+d.value()*0.03+i as f32*0.125;}Ok(())
- }
- fn gains_count(&self)->usize{4} fn speaker_indices(&self)->&[usize]{&[0,1,2,3]} fn is_convex_hull(&self)->bool{true}
- fn reuse_safe(&self)->bool{self.safe}
+out = args.output.resolve()
+out.mkdir(parents=True, exist_ok=True)
+olr = args.source_root / "src/renderer/olr"
+
+# Keep the private assertions in a local copy. The release tree, ABI and
+# upstream implementation are untouched, and cfg(test) stays disabled.
+focused = out / "interpret_object_metadata.rs"
+harness = r"""
+mod focused {
+    use super::*;
+    use crate::common::definitions::{Degrees, Distance, PlanarBufferMut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Fake {
+        calls: AtomicUsize,
+        safe: bool,
+        offset: f32,
+    }
+    impl GainCalculator for Fake {
+        fn calculate_gains(
+            &self,
+            az: Degrees,
+            el: Degrees,
+            d: Distance,
+            gains: &mut [f32],
+        ) -> Result<(), OarError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if d.value() == 42.0 {
+                return Err(OarError::InvalidParameter);
+            }
+            for (i, g) in gains.iter_mut().enumerate() {
+                *g = self.offset
+                    + az.value() * 0.01
+                    + el.value() * 0.02
+                    + d.value() * 0.03
+                    + i as f32 * 0.125;
+            }
+            Ok(())
+        }
+        fn gains_count(&self) -> usize {
+            4
+        }
+        fn is_convex_hull(&self) -> bool {
+            true
+        }
+        fn reuse_safe(&self) -> bool {
+            self.safe
+        }
+    }
+
+    fn render(safe: bool, coords: &[[f32; 3]]) -> (Vec<u32>, usize) {
+        let calc = Arc::new(Fake {
+            calls: AtomicUsize::new(0),
+            safe,
+            offset: 0.,
+        });
+        let mut interpreter = InterpretObjectMetadata::new(calc.clone());
+        let mut bits = Vec::new();
+        let rate = SampleRate::new(48000).unwrap();
+        let n = Samples::new(32).unwrap();
+        for (i, c) in coords.iter().enumerate() {
+            let point = PolarCoordinate::new_from_floats(c[0], c[1], c[2]).unwrap();
+            let start = (i * 32) as u64;
+            let mut block = interpreter
+                .process(rate, &point, start, n)
+                .unwrap()
+                .unwrap();
+            let input: [f32; 32] = std::array::from_fn(|j| {
+                if i % 13 < 4 {
+                    0.
+                } else {
+                    (j as f32 - 16.) * 0.03125
+                }
+            });
+            let mut pcm = [[0.; 32]; 4];
+            let mut planes = pcm.each_mut().map(|v| &mut v[..]);
+            let mut y = PlanarBufferMut::new(&mut planes, 4, n).unwrap();
+            block.process(start, &input, 32, &mut y).unwrap();
+            bits.extend(pcm.into_iter().flatten().map(f32::to_bits));
+            assert_eq!(interpreter.reuse.is_some(), safe);
+            if let Some(pool) = &interpreter.reuse {
+                assert!(pool.slots.iter().flatten().count() <= 4);
+                assert!(pool.requests < 64 && pool.hits <= pool.requests);
+            }
+        }
+        (bits, calc.calls.load(Ordering::Relaxed))
+    }
+
+    pub fn run() {
+        for mode in 0..6 {
+            let coords: Vec<[f32; 3]> = (0..1024)
+                .map(|i| match mode {
+                    0 => [1., 2., 3.],
+                    1 => [(i % 4) as f32, 2., 3.],
+                    2 => [i as f32 * 0.03125, 2., 3.],
+                    3 => [if i % 2 == 0 { 1. } else { 1f32.next_up() }, -0., 3.],
+                    4 => [1., if i % 2 == 0 { 1. } else { 1f32.next_up() }, 3.],
+                    _ => [1., 2., if i % 2 == 0 { 1. } else { 1f32.next_up() }],
+                })
+                .collect();
+            let (a, uncached) = render(false, &coords);
+            let (b, cached) = render(true, &coords);
+            assert_eq!(a, b);
+            // ROAR 1.2.1 already caches the immediately previous coordinate.
+            assert_eq!(uncached, if mode == 0 { 1 } else { 1024 });
+            assert_eq!(cached, [1, 4, 1024, 2, 2, 2][mode]);
+        }
+        assert_eq!((REUSE_CAPACITY, REUSE_WINDOW), (4, 64));
+        let mut pool = GainReusePool::default();
+        for i in 0..4 {
+            pool.remember([i, 0, 0], GainsBuffer::new(4));
+        }
+        for i in 0..64 {
+            assert!(pool.lookup([1000 + i, 0, 0]).is_none());
+        }
+        assert_eq!(pool.slots.iter().flatten().count(), 3);
+        assert_eq!((pool.requests, pool.hits), (0, 0));
+        for i in 0..4096 {
+            let key = [10000 + i, 0, 0];
+            assert!(pool.lookup(key).is_none());
+            pool.remember(key, GainsBuffer::new(4));
+            assert!(pool.slots.iter().flatten().count() <= 4);
+        }
+        let calc = Arc::new(Fake {
+            calls: AtomicUsize::new(0),
+            safe: true,
+            offset: 0.,
+        });
+        let mut it = InterpretObjectMetadata::new(calc.clone());
+        let rate = SampleRate::new(48000).unwrap();
+        let n = Samples::new(32).unwrap();
+        let p = PolarCoordinate::new_from_floats(0., 0., 42.).unwrap();
+        for i in 0..2 {
+            assert!(it.process(rate, &p, i * 32, n).is_err());
+        }
+        assert_eq!(calc.calls.load(Ordering::Relaxed), 2);
+        assert!(it.reuse.as_ref().unwrap().slots.iter().all(Option::is_none));
+        it.process(rate, &PolarCoordinate::FRONT, 0, n).unwrap();
+        it.reset();
+        assert!(it.last_block.is_none());
+        assert!(it.reuse.as_ref().unwrap().slots.iter().all(Option::is_none));
+        it.process(rate, &PolarCoordinate::FRONT, 0, n).unwrap();
+        assert_eq!(calc.calls.load(Ordering::Relaxed), 4);
+        let fresh = InterpretObjectMetadata::new(Arc::new(Fake {
+            calls: AtomicUsize::new(0),
+            safe: true,
+            offset: 1.,
+        }));
+        assert!(fresh.reuse.unwrap().slots.iter().all(Option::is_none));
+        println!(
+            "Gain reuse passed. Pool bytes={} capacity={} window={}",
+            std::mem::size_of::<GainReusePool>(),
+            REUSE_CAPACITY,
+            REUSE_WINDOW
+        );
+    }
 }
-fn render(safe:bool,coords:&[[f32;3]])->(Vec<u32>,usize){
- let g=Arc::new(Fake{calls:AtomicUsize::new(0),safe,offset:0.});let mut e=InterpretObjectMetadata::new(g.clone());let mut bits=Vec::new();
- for(i,c)in coords.iter().enumerate(){
-  let p=PolarCoordinate::new(c[0],c[1],c[2]);let mut b=e.process(SampleRate(48000),&p,(i*32)as u64,Samples(32)).unwrap().unwrap();
-  let input:Vec<f32>=(0..32).map(|j|if i%13<4 {0.}else{(j as f32-16.)*0.03125}).collect();let mut out=vec![0.;32*4];
-  b.process((i*32)as u64,&input,32,1,&mut out).unwrap();bits.extend(out.into_iter().map(f32::to_bits));
-  if let Some(p)=&e.reuse_pool{assert!(p.entries.iter().filter(|e|e.key.is_some()).count()<=4);assert!(p.requests<64);assert!(p.hits<=p.requests);}
- }
- (bits,g.calls.load(Ordering::Relaxed))
+pub fn run() {
+    focused::run();
 }
-#[test] fn exact_reuse_preserves_pcm_and_history(){
- for mode in 0..4 {
-  let coords:Vec<[f32;3]>=(0..1024).map(|i|match mode{0=>[1.,2.,3.],1=>[(i%4)as f32,2.,3.],2=>[i as f32*0.03125,2.,3.],_=>[if i%2==0{1.}else{f32::from_bits(1f32.to_bits()+1)},-0.,3.]}).collect();
-  let(a,uncached)=render(false,&coords);let(b,cached)=render(true,&coords);assert_eq!(a,b);
-  assert_eq!(uncached,1024);if mode==0{assert_eq!(cached,1);}if mode==2{assert_eq!(cached,1024);}if mode==3{assert_eq!(cached,2);}
- }
-}
-#[test] fn gc_has_fixed_capacity_and_single_low_hit_eviction(){
- let mut p=GainReusePool::new(4);for i in 0..4{p.insert([i,0,0],GainsBuffer::new(4));}
- for i in 0..64{assert!(p.lookup([1000+i,0,0]).is_none());}
- assert_eq!(p.entries.iter().filter(|e|e.key.is_some()).count(),3);assert_eq!(p.requests,0);assert_eq!(p.hits,0);
- for i in 0..4096{let key=[10000+i,0,0];assert!(p.lookup(key).is_none());p.insert(key,GainsBuffer::new(4));assert!(p.entries.iter().filter(|e|e.key.is_some()).count()<=4);}
- println!("reuse_pool_bytes={} capacity={} window={}",std::mem::size_of::<GainReusePool>(),REUSE_CAPACITY,REUSE_WINDOW);
-}
-#[test] fn failed_calculation_is_not_cached_and_new_instance_is_empty(){
- let g=Arc::new(Fake{calls:AtomicUsize::new(0),safe:true,offset:0.});let mut e=InterpretObjectMetadata::new(g.clone());
- for i in 0..2{assert!(e.process(SampleRate(48000),&PolarCoordinate::new(0.,0.,-1.),i*32,Samples(32)).is_err());}
- assert_eq!(g.calls.load(Ordering::Relaxed),2);assert_eq!(e.reuse_pool.as_ref().unwrap().entries.iter().filter(|e|e.key.is_some()).count(),0);
- let fresh=InterpretObjectMetadata::new(Arc::new(Fake{calls:AtomicUsize::new(0),safe:true,offset:1.}));assert!(fresh.reuse_pool.unwrap().entries.iter().all(|e|e.key.is_none()));
-}
-}
-""")
-source = """
-mod common {pub mod definitions {
- #[derive(Debug,PartialEq,Copy,Clone)]pub enum OarError{InvalidParameter}
- pub const MAX_OUTPUT_CHANNEL_COUNT:usize=25;
- #[derive(Debug,Copy,Clone)]pub struct Degrees(pub f32);impl Degrees{pub fn value(self)->f32{self.0}}
- #[derive(Debug,Copy,Clone)]pub struct Distance(pub f32);impl Distance{pub fn value(self)->f32{self.0}}
- #[derive(Debug,Copy,Clone)]pub struct SampleRate(pub u32);
- #[derive(Debug,Copy,Clone)]pub struct Samples(pub u32);impl From<Samples>for u32{fn from(s:Samples)->u32{s.0}}
- #[derive(Debug,Copy,Clone)]pub struct PolarCoordinate{a:Degrees,e:Degrees,d:Distance}
- impl PolarCoordinate{pub fn new(a:f32,e:f32,d:f32)->Self{Self{a:Degrees(a),e:Degrees(e),d:Distance(d)}}pub fn azimuth(&self)->Degrees{self.a}pub fn elevation(&self)->Degrees{self.e}pub fn distance(&self)->Distance{self.d}}
-}}
-mod renderer{pub mod olr{
- #[path="BLOCK"]pub mod processing_block;
- #[path="GAIN"]pub mod gain_calculator;
- #[path="INTERP"]pub mod interpret_object_metadata;
-}}
 """
-for token, name in [
-    ("BLOCK", "processing_block"),
-    ("GAIN", "gain_calculator"),
-    ("INTERP", "interpret_object_metadata"),
-]:
-    source = source.replace(token, (OUT / (name + ".rs")).as_posix())
-(OUT / "reuse-test.rs").write_text(source, encoding="utf-8")
-env = prepend_llvm_to_path(root=ROOT)
-rust = (
-    ROOT / "work/rust/rustup/toolchains/1.97.1-x86_64-pc-windows-gnullvm/bin/rustc.exe"
+focused.write_text(
+    (olr / focused.name).read_text(encoding="utf-8") + harness,
+    encoding="utf-8",
 )
-subprocess.run(
-    [
-        str(rust),
-        "--edition=2024",
-        "--test",
-        "-O",
-        str(OUT / "reuse-test.rs"),
-        "-o",
-        str(OUT / "reuse-test.exe"),
-    ],
-    env=env,
-    check=True,
+kernel_probe(
+    args.source_root,
+    out,
+    "reuse",
+    f"""
+mod renderer {{ pub mod olr {{
+    #[path={rust_path(olr / "processing_block.rs")}] pub mod processing_block;
+    #[path={rust_path(olr / "gain_calculator.rs")}] pub mod gain_calculator;
+    #[path={rust_path(focused)}] pub mod interpret_object_metadata;
+}} }}
+fn main() {{ renderer::olr::interpret_object_metadata::run(); }}
+""",
 )
-subprocess.run([str(OUT / "reuse-test.exe"), "--nocapture"], env=env, check=True)

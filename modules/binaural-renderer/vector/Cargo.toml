@@ -1,0 +1,11 @@
+[package]
+name = "nsp-vector"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[features]
+# CI and diagnostic A/B builds can exercise the same kernels on the
+# fallback path without requiring a second machine.
+force-portable = []
