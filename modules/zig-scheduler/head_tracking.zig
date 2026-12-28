@@ -654,14 +654,33 @@ pub const Worker = struct {
         }
         defer _ = c.CloseHandle(handle);
 
-        var dcb: c.DCB = std.mem.zeroes(c.DCB);
-        dcb.DCBlength = @sizeOf(c.DCB);
-        if (c.GetCommState(handle, &dcb) != 0) {
+        const Win32Dcb = extern struct {
+            DCBlength: c.DWORD = 28,
+            BaudRate: c.DWORD = 0,
+            flags: c.DWORD = 0,
+            wReserved: c.WORD = 0,
+            XonLim: c.WORD = 0,
+            XoffLim: c.WORD = 0,
+            ByteSize: c.BYTE = 0,
+            Parity: c.BYTE = 0,
+            StopBits: c.BYTE = 0,
+            XonChar: u8 = 0,
+            XoffChar: u8 = 0,
+            ErrorChar: u8 = 0,
+            EofChar: u8 = 0,
+            EvtChar: u8 = 0,
+            wReserved1: c.WORD = 0,
+        };
+        comptime {
+            std.debug.assert(@sizeOf(Win32Dcb) == 28);
+        }
+        var dcb = Win32Dcb{};
+        if (c.GetCommState(handle, @ptrCast(&dcb)) != 0) {
             dcb.BaudRate = 921600;
             dcb.ByteSize = 8;
             dcb.Parity = c.NOPARITY;
             dcb.StopBits = c.ONESTOPBIT;
-            _ = c.SetCommState(handle, &dcb);
+            _ = c.SetCommState(handle, @ptrCast(&dcb));
         }
 
         var timeouts: c.COMMTIMEOUTS = std.mem.zeroes(c.COMMTIMEOUTS);

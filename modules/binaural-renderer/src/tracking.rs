@@ -483,8 +483,8 @@ impl PoseTracker {
         }
 
         let alpha = 1. - (-dt_s / OMEGA_TAU_S).exp();
-        for i in 0..3 {
-            self.omega[i] += alpha * (raw_omega[i] - self.omega[i]);
+        for (omega, &raw) in self.omega.iter_mut().zip(raw_omega.iter()) {
+            *omega += alpha * (raw - *omega);
         }
         // Recover reversal gain smoothly over ~20 ms when motion is consistent.
         let rec_alpha = 1. - (-dt_s / 0.020).exp();

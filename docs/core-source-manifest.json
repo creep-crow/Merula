@@ -1410,9 +1410,9 @@
     },
     {
       "path": "modules/binaural-renderer/src/tracking.rs",
-      "sha256": "20f4ce28c3b521750608f6f1b2778ae8fa5bf684c3405a8b00af77f2bd64d2bd",
+      "sha256": "ef902f0c24ef1106bdc4ee627c902ee6a455d617137e20a7ebfee12a2a839bc7",
       "origin": "public-maintained",
-      "bytes": 26816
+      "bytes": 26844
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
@@ -7252,9 +7252,9 @@
     },
     {
       "path": "modules/zig-scheduler/head_tracking.zig",
-      "sha256": "b75430ecb98a8daf79b8a7292ef6fe14aec1ee780b09d13e27d417093ba680ed",
+      "sha256": "d40e66a9050c9b104fd8e3fc8e4cf4e7479c058df1e52f11317fcc29958e3f1b",
       "origin": "public-maintained",
-      "bytes": 33583
+      "bytes": 34169
     },
     {
       "path": "modules/zig-scheduler/host.zig",
