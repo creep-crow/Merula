@@ -29,6 +29,8 @@ _DEFLATE_TRAILER = b"\x00\x00\xff\xff"
 _VALID_WINDOW_BITS = frozenset(str(bits) for bits in range(8, 16))
 HTTP_CONNECTION_SLOTS = 32
 WEBSOCKET_CONNECTION_SLOTS = 16
+BUSY_CLOSE_MAX_PENDING = 64
+BUSY_CLOSE_TIMEOUT_S = 0.05
 
 
 def encode(value):
@@ -47,32 +49,185 @@ _BUSY_RESPONSE = (
 ).encode("ascii") + _BUSY_BODY
 
 
-def _send_busy(request):
+def _close_quietly(sock):
     try:
-        deadline = time.monotonic() + 0.05
-        request.settimeout(0.05)
-        request.sendall(_BUSY_RESPONSE)
-        try:
-            request.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            request.settimeout(remaining)
-            try:
-                if not request.recv(4096):
-                    break
-            except OSError:
-                break
+        sock.close()
     except OSError:
         pass
-    finally:
+
+
+class _BusyCloser:
+    """Non-blocking 503 responder and bounded background socket drainer."""
+
+    def __init__(
+        self,
+        max_pending=BUSY_CLOSE_MAX_PENDING,
+        drain_timeout=BUSY_CLOSE_TIMEOUT_S,
+    ):
+        self._max_pending = max_pending
+        self._drain_timeout = drain_timeout
+        self._cond = threading.Condition()
+        self._pending = {}
+        self._to_close = []
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name="telemetry-busy-closer", daemon=True
+        )
+        self._thread.start()
+
+    def reject(self, request):
         try:
-            request.close()
+            request.setblocking(False)
+            try:
+                sent = request.send(_BUSY_RESPONSE)
+            except BlockingIOError:
+                sent = 0
+            if sent >= len(_BUSY_RESPONSE):
+                remaining = None
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            else:
+                remaining = memoryview(_BUSY_RESPONSE)[sent:]
         except OSError:
-            pass
+            _close_quietly(request)
+            return
+
+        close_now = False
+        with self._cond:
+            if self._closed:
+                close_now = True
+            else:
+                if len(self._pending) >= self._max_pending:
+                    evicted = next(iter(self._pending))
+                    del self._pending[evicted]
+                    self._to_close.append(evicted)
+                self._pending[request] = [
+                    remaining,
+                    time.monotonic() + self._drain_timeout,
+                ]
+                self._cond.notify()
+        if close_now:
+            _close_quietly(request)
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        with self._cond:
+            sockets = list(self._pending) + list(self._to_close)
+            self._pending.clear()
+            self._to_close.clear()
+        for sock in sockets:
+            _close_quietly(sock)
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._closed and not self._pending and not self._to_close:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                expired = list(self._to_close)
+                self._to_close.clear()
+                now = time.monotonic()
+                for sock, (_, deadline) in list(self._pending.items()):
+                    if deadline <= now:
+                        del self._pending[sock]
+                        expired.append(sock)
+                if not self._pending:
+                    items = None
+                else:
+                    rlist = []
+                    wlist = []
+                    next_deadline = None
+                    for sock, (remaining, deadline) in self._pending.items():
+                        if remaining is not None:
+                            wlist.append(sock)
+                        else:
+                            rlist.append(sock)
+                        if next_deadline is None or deadline < next_deadline:
+                            next_deadline = deadline
+                    items = (rlist, wlist, max(0.0, min(0.01, next_deadline - now)))
+            for sock in expired:
+                _close_quietly(sock)
+            if items is None:
+                continue
+            rlist, wlist, timeout = items
+            try:
+                readable, writable, _ = select.select(rlist, wlist, [], timeout)
+            except (OSError, ValueError):
+                bad = []
+                with self._cond:
+                    for sock in list(self._pending):
+                        if sock.fileno() < 0:
+                            del self._pending[sock]
+                            bad.append(sock)
+                for sock in bad:
+                    _close_quietly(sock)
+                continue
+
+            to_close = []
+            for sock in writable:
+                with self._cond:
+                    entry = self._pending.get(sock)
+                    if entry is None or entry[0] is None:
+                        continue
+                    remaining = entry[0]
+                try:
+                    sent = sock.send(remaining)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    with self._cond:
+                        if sock in self._pending:
+                            del self._pending[sock]
+                            to_close.append(sock)
+                    continue
+                if sent <= 0:
+                    with self._cond:
+                        if sock in self._pending:
+                            del self._pending[sock]
+                            to_close.append(sock)
+                    continue
+                if sent >= len(remaining):
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    with self._cond:
+                        entry = self._pending.get(sock)
+                        if entry is not None:
+                            entry[0] = None
+                else:
+                    with self._cond:
+                        entry = self._pending.get(sock)
+                        if entry is not None:
+                            entry[0] = remaining[sent:]
+
+            for sock in readable:
+                done = False
+                try:
+                    for _ in range(16):
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            done = True
+                            break
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    done = True
+                if done:
+                    with self._cond:
+                        if sock in self._pending:
+                            del self._pending[sock]
+                            to_close.append(sock)
+
+            for sock in to_close:
+                _close_quietly(sock)
 
 
 def deflate_payload(data):
@@ -735,6 +890,7 @@ def run(
     http_slots = threading.BoundedSemaphore(HTTP_CONNECTION_SLOTS)
     ws_slots = threading.BoundedSemaphore(WEBSOCKET_CONNECTION_SLOTS)
     slot_state = threading.local()
+    busy_closer = _BusyCloser()
     origins = set(allowed_origins)
     encoded_key = encoded_body = compressed_body = None
 
@@ -777,7 +933,7 @@ def run(
 
         def process_request(self, request, address):
             if not http_slots.acquire(False):
-                _send_busy(request)
+                busy_closer.reject(request)
                 return
             try:
                 super().process_request(request, address)
@@ -1119,6 +1275,7 @@ def run(
     try:
         server = Server(("127.0.0.1", http_port), Handler)
     except OSError as exc:
+        busy_closer.close()
         ingress.close()
         connection.send(
             {"error": f"Telemetry cannot listen on 127.0.0.1:{http_port}: {exc}"}
@@ -1205,5 +1362,6 @@ def run(
     finally:
         server.shutdown()
         server.server_close()
+        busy_closer.close()
         ingress.close()
         connection.close()
