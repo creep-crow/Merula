@@ -15,6 +15,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -232,6 +233,102 @@ int main() {
         InterleavedPcmQueue precision(2);
         precision.AppendFloat({1e-8F, -1e-8F});
         Expect(precision.Sample(0,0)==1e-8F && precision.Sample(0,1)==-1e-8F,"float PCM quantized before ASIO");
+        // Verify InterleavedPcmQueue fixed ring wrap-around past 262,144 frames,
+        // 192,000-frame capacity limit without mutating EndFrame(), non-finite rejection,
+        // and HighQualitySinc::SampleRing parity with SampleContiguous across wrap boundaries.
+        {
+            constexpr std::size_t kCh = 4;
+            constexpr std::size_t kBlock = 4096;
+            InterleavedPcmQueue straddleQ(kCh);
+            Expect(straddleQ.RingCapacity() == 262144, "InterleavedPcmQueue ring capacity mismatch");
+            std::vector<float> block(kBlock * kCh);
+            auto sampleAt = [](std::uint64_t absF, std::size_t c) -> float {
+                const double t = static_cast<double>(absF) / 48000.0;
+                return static_cast<float>(
+                    0.5 * std::sin(6.28318530717958647692 * (300.0 + 170.0 * static_cast<double>(c)) * t));
+            };
+            auto fillBlock = [&](std::uint64_t startFrame, std::size_t frames) {
+                for (std::size_t f = 0; f < frames; ++f) {
+                    for (std::size_t c = 0; c < kCh; ++c) {
+                        block[f * kCh + c] = sampleAt(startFrame + f, c);
+                    }
+                }
+            };
+            // Advance past 262,144 frames while keeping an 8,192-frame window straddling the wrap boundary.
+            std::uint64_t posFrame = 0;
+            for (int i = 0; i < 65; ++i) {
+                fillBlock(posFrame, kBlock);
+                straddleQ.AppendFloat(block.data(), kBlock, (i % 2) == 0);
+                posFrame += kBlock;
+                if (straddleQ.EndFrame() > 8192) {
+                    straddleQ.DiscardBefore(static_cast<double>(straddleQ.EndFrame() - 8192));
+                }
+            }
+            Expect(straddleQ.BaseFrame() < 262144 && straddleQ.EndFrame() > 262144,
+                   "Straddle queue did not span 262,144-frame ring boundary");
+            // Build contiguous reference of [BaseFrame, EndFrame) and verify Sample(), Frame(), and SampleRing().
+            const std::uint64_t refBase = straddleQ.BaseFrame();
+            const std::size_t refFrames = straddleQ.FrameCount();
+            std::vector<float> contiguous(refFrames * kCh);
+            for (std::size_t f = 0; f < refFrames; ++f) {
+                const std::uint64_t absF = refBase + f;
+                const float* fp = straddleQ.Frame(static_cast<std::int64_t>(absF));
+                Expect(fp != nullptr, "Wrapped InterleavedPcmQueue::Frame returned null");
+                for (std::size_t c = 0; c < kCh; ++c) {
+                    const float ef = sampleAt(absF, c);
+                    contiguous[f * kCh + c] = ef;
+                    Expect(fp[c] == ef && straddleQ.Sample(absF, c) == static_cast<double>(ef),
+                           "Wrapped InterleavedPcmQueue sample mismatch");
+                }
+            }
+            Expect(straddleQ.Frame(static_cast<std::int64_t>(refBase - 1)) == nullptr &&
+                   straddleQ.Frame(static_cast<std::int64_t>(straddleQ.EndFrame())) == nullptr,
+                   "Out-of-range InterleavedPcmQueue::Frame did not return null");
+            for (double step : {0.5, 48000.0 / 44100.0}) {
+                for (int offset = -32; offset <= 32; offset += 7) {
+                    const double p = 262144.0 + static_cast<double>(offset) + 0.37;
+                    std::array<float, kCh> outRing{}, outContig{};
+                    HighQualitySinc::SampleRing(
+                        p, step, kCh, straddleQ.RingData(), straddleQ.RingCapacity(),
+                        static_cast<std::int64_t>(refBase), static_cast<std::int64_t>(straddleQ.EndFrame()),
+                        outRing);
+                    HighQualitySinc::SampleContiguous(
+                        p, step, kCh, contiguous.data(),
+                        static_cast<std::int64_t>(refBase), refFrames,
+                        outContig);
+                    for (std::size_t c = 0; c < kCh; ++c) {
+                        Expect(std::abs(outRing[c] - outContig[c]) <= 1e-6f,
+                               "SampleRing vs SampleContiguous parity mismatch across wrap boundary");
+                    }
+                }
+            }
+            // Verify 192,000-frame buffered capacity limit rejects overflow without mutating EndFrame().
+            InterleavedPcmQueue capQ(2);
+            std::vector<float> chunk(48000 * 2, 0.25f);
+            for (int i = 0; i < 4; ++i) capQ.AppendFloat(chunk.data(), 48000, true);
+            Expect(capQ.FrameCount() == 192000 && capQ.EndFrame() == 192000, "Queue did not reach 192,000-frame capacity");
+            bool overflowThrew = false;
+            try {
+                float extra[2]{0.1f, 0.2f};
+                capQ.AppendFloat(extra, 1, true);
+            } catch (const std::runtime_error&) {
+                overflowThrew = true;
+            }
+            Expect(overflowThrew && capQ.EndFrame() == 192000 && capQ.FrameCount() == 192000,
+                   "192,000-frame overflow did not throw cleanly without mutating EndFrame");
+            // Verify non-finite rejection when validated=false does not mutate EndFrame().
+            capQ.DiscardBefore(1000.0);
+            const auto endBeforeNan = capQ.EndFrame();
+            bool nanThrew = false;
+            try {
+                float bad[2]{std::numeric_limits<float>::quiet_NaN(), 0.0f};
+                capQ.AppendFloat(bad, 1, false);
+            } catch (const std::runtime_error&) {
+                nanThrew = true;
+            }
+            Expect(nanThrew && capQ.EndFrame() == endBeforeNan,
+                   "Non-finite AppendFloat mutated EndFrame or failed to throw");
+        }
         LogStage("asio-runtime", "stage 2/10: 16-channel mapping, pause, underrun, reset, diagnostics, failure cleanup");
         AsioDeviceConfig config;
         config.name=L"ASIO";

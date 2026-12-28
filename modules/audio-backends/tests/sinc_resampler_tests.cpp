@@ -576,6 +576,59 @@ void TestSessionDiscontinuityReset() {
     }
     Expect(outIdx > 800, "Incremental streaming produced too few frames");
     Expect(maxStreamDiff < 1e-6, "Incremental streaming diverged from batch two-stage output");
+
+    // Verify forward jump with stage1End < needBegin && needEnd <= stage1End + 512 invalidates Stage 1 cache
+    // so stepping back into [oldStage1End, needBegin) never reads an uncomputed hole (contiguous and ring).
+    {
+        spatial::HighQualitySincSession jumpContig, jumpRing, freshSess;
+        std::array<float, kCh> outA{}, outB{}, outFresh{};
+        // 1. Prime Stage 1 around pos=500 (pos2=250 -> needBegin~154, needEnd~346).
+        jumpContig.SampleContiguous(500.0, 4.0, kCh, full.data(), 0, kRingCap, outA);
+        jumpRing.SampleRing(500.0, 4.0, kCh, full.data(), kRingCap, 0, static_cast<std::int64_t>(kRingCap), outB);
+        // 2. Forward jump to pos=1000 (pos2=500 -> needBegin~404 > stage1End~346, needEnd~596 <= stage1End + 512).
+        jumpContig.SampleContiguous(1000.0, 4.0, kCh, full.data(), 0, kRingCap, outA);
+        jumpRing.SampleRing(1000.0, 4.0, kCh, full.data(), kRingCap, 0, static_cast<std::int64_t>(kRingCap), outB);
+        // 3. Step back into the gap [346, 404) -> pos=750 (pos2=375).
+        jumpContig.SampleContiguous(750.0, 4.0, kCh, full.data(), 0, kRingCap, outA);
+        jumpRing.SampleRing(750.0, 4.0, kCh, full.data(), kRingCap, 0, static_cast<std::int64_t>(kRingCap), outB);
+        freshSess.SampleContiguous(750.0, 4.0, kCh, full.data(), 0, kRingCap, outFresh);
+        for (std::size_t c = 0; c < kCh; ++c) {
+            Expect(std::abs(static_cast<double>(outA[c]) - outFresh[c]) < 1e-6,
+                   "Forward-jump gap left uncomputed Stage 1 hole (contiguous)");
+            Expect(std::abs(static_cast<double>(outB[c]) - outFresh[c]) < 1e-6,
+                   "Forward-jump gap left uncomputed Stage 1 hole (ring)");
+        }
+    }
+
+    // Verify switching out of two-stage mode (step <= 2.05 or step > 4.01) invalidates Stage 1 cache
+    // even if the caller mutates the same buffer in-place without calling Reset() before switching back.
+    for (double nonTwoStageStep : {1.0, 6.0}) {
+        std::vector<float> mutableBuf = full;
+        spatial::HighQualitySincSession modeContig, modeRing, freshSess;
+        std::array<float, kCh> outC{}, outR{}, outFresh{};
+        modeContig.SampleContiguous(800.0, 4.0, kCh, mutableBuf.data(), 0, kRingCap, outC);
+        modeRing.SampleRing(800.0, 4.0, kCh, mutableBuf.data(), kRingCap, 0, static_cast<std::int64_t>(kRingCap), outR);
+
+        // Leave two-stage mode.
+        modeContig.SampleContiguous(800.0, nonTwoStageStep, kCh, mutableBuf.data(), 0, kRingCap, outC);
+        modeRing.SampleRing(800.0, nonTwoStageStep, kCh, mutableBuf.data(), kRingCap, 0,
+                            static_cast<std::int64_t>(kRingCap), outR);
+
+        // Mutate the same buffer in-place (same pointer, no Reset()).
+        std::fill(mutableBuf.begin(), mutableBuf.end(), -0.25f);
+
+        // Return to two-stage mode at the same position.
+        modeContig.SampleContiguous(800.0, 4.0, kCh, mutableBuf.data(), 0, kRingCap, outC);
+        modeRing.SampleRing(800.0, 4.0, kCh, mutableBuf.data(), kRingCap, 0, static_cast<std::int64_t>(kRingCap), outR);
+        freshSess.SampleContiguous(800.0, 4.0, kCh, mutableBuf.data(), 0, kRingCap, outFresh);
+        for (std::size_t c = 0; c < kCh; ++c) {
+            Expect(std::abs(static_cast<double>(outC[c]) - outFresh[c]) < 1e-6,
+                   "Non-two-stage branch failed to invalidate Stage 1 cache (contiguous)");
+            Expect(std::abs(static_cast<double>(outR[c]) - outFresh[c]) < 1e-6,
+                   "Non-two-stage branch failed to invalidate Stage 1 cache (ring)");
+        }
+    }
+
     std::cout << "[Session Discontinuity Reset & Streaming] frames=" << outIdx << " maxDiff=" << std::scientific
               << std::setprecision(2) << maxStreamDiff << std::defaultfloat << " PASS\n";
 }

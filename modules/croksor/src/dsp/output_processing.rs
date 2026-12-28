@@ -8519,11 +8519,10 @@ const XFADE_FRAMES: u32 = 256;
 const LIVE_DIRTY_BIT: u8 = 0x80;
 const LIVE_INDEX_MASK: u8 = 0x03;
 
-/// Wait-free triple-buffered parameter handoff from control thread to audio thread.
-/// Audio thread never locks, allocates, or deallocates.
-pub struct LiveControl {
-    channels: u32,
-    slots: [std::cell::UnsafeCell<Config>; 3],
+/// Wait-free triple-buffered value handoff from control thread(s) to a single
+/// audio thread. The audio thread never locks, allocates, or deallocates.
+struct TripleBuffer<T> {
+    slots: [std::cell::UnsafeCell<T>; 3],
     middle: std::sync::atomic::AtomicU8,
     back: std::sync::Mutex<u8>,
 }
@@ -8531,14 +8530,13 @@ pub struct LiveControl {
 // SAFETY: Access to the three slot indices is strictly partitioned at all times:
 // `back` is owned exclusively by the control thread (serialized by `back` mutex),
 // `front` is owned exclusively by the audio thread (`Processor`), and `middle`
-// is transferred atomically via `middle.swap()`. `Config` is `Copy + Send`.
-unsafe impl Sync for LiveControl {}
-unsafe impl Send for LiveControl {}
+// is transferred atomically via `middle.swap()`. `T` is `Copy + Send`.
+unsafe impl<T: Copy + Send> Sync for TripleBuffer<T> {}
+unsafe impl<T: Copy + Send> Send for TripleBuffer<T> {}
 
-impl LiveControl {
-    fn new(initial: Config) -> Self {
+impl<T: Copy + Send> TripleBuffer<T> {
+    fn new(initial: T) -> Self {
         Self {
-            channels: initial.channels,
             slots: [
                 std::cell::UnsafeCell::new(initial),
                 std::cell::UnsafeCell::new(initial),
@@ -8546,6 +8544,48 @@ impl LiveControl {
             ],
             middle: std::sync::atomic::AtomicU8::new(1),
             back: std::sync::Mutex::new(2),
+        }
+    }
+
+    fn publish(&self, value: T) {
+        let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = *back as usize;
+        // SAFETY: `idx` is exclusively owned by the control thread while holding `back`.
+        unsafe {
+            *self.slots[idx].get() = value;
+        }
+        let prev = self
+            .middle
+            .swap(LIVE_DIRTY_BIT | *back, std::sync::atomic::Ordering::AcqRel);
+        *back = prev & LIVE_INDEX_MASK;
+    }
+
+    #[inline]
+    fn poll(&self, front: &mut u8) -> Option<T> {
+        if (self.middle.load(std::sync::atomic::Ordering::Acquire) & LIVE_DIRTY_BIT) == 0 {
+            return None;
+        }
+        let prev = self
+            .middle
+            .swap(*front, std::sync::atomic::Ordering::AcqRel);
+        *front = prev & LIVE_INDEX_MASK;
+        // SAFETY: `*front` is now exclusively owned by the audio thread.
+        Some(unsafe { *self.slots[*front as usize].get() })
+    }
+}
+
+/// Wait-free triple-buffered parameter handoff from control thread to audio thread.
+/// Audio thread never locks, allocates, or deallocates.
+pub struct LiveControl {
+    channels: u32,
+    buffer: TripleBuffer<Config>,
+}
+
+impl LiveControl {
+    fn new(initial: Config) -> Self {
+        Self {
+            channels: initial.channels,
+            buffer: TripleBuffer::new(initial),
         }
     }
 
@@ -8565,29 +8605,12 @@ impl LiveControl {
 
     /// Control thread only. The reload owns a config validated against this handle.
     pub(crate) fn publish_prepared(&self, config: Config) {
-        let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = *back as usize;
-        // SAFETY: `idx` is exclusively owned by the control thread while holding `back`.
-        unsafe {
-            *self.slots[idx].get() = config;
-        }
-        let prev = self
-            .middle
-            .swap(LIVE_DIRTY_BIT | *back, std::sync::atomic::Ordering::AcqRel);
-        *back = prev & LIVE_INDEX_MASK;
+        self.buffer.publish(config);
     }
 
     #[inline]
     fn poll(&self, front: &mut u8) -> Option<Config> {
-        if (self.middle.load(std::sync::atomic::Ordering::Acquire) & LIVE_DIRTY_BIT) == 0 {
-            return None;
-        }
-        let prev = self
-            .middle
-            .swap(*front, std::sync::atomic::Ordering::AcqRel);
-        *front = prev & LIVE_INDEX_MASK;
-        // SAFETY: `*front` is now exclusively owned by the audio thread.
-        Some(unsafe { *self.slots[*front as usize].get() })
+        self.buffer.poll(front)
     }
 }
 
@@ -8595,59 +8618,26 @@ impl LiveControl {
 /// Audio thread never locks, allocates, or deallocates.
 pub struct TestSignalControl {
     channels: u32,
-    slots: [std::cell::UnsafeCell<TestSignalConfig>; 3],
-    middle: std::sync::atomic::AtomicU8,
-    back: std::sync::Mutex<u8>,
+    buffer: TripleBuffer<TestSignalConfig>,
 }
-
-// SAFETY: Access to the three slot indices is strictly partitioned at all times:
-// `back` is owned exclusively by the control thread (serialized by `back` mutex),
-// `front` is owned exclusively by the audio thread (`Processor`), and `middle`
-// is transferred atomically via `middle.swap()`. `TestSignalConfig` is `Copy + Send`.
-unsafe impl Sync for TestSignalControl {}
-unsafe impl Send for TestSignalControl {}
 
 impl TestSignalControl {
     fn new(channels: u32) -> Self {
-        let initial = TestSignalConfig::default();
         Self {
             channels,
-            slots: [
-                std::cell::UnsafeCell::new(initial),
-                std::cell::UnsafeCell::new(initial),
-                std::cell::UnsafeCell::new(initial),
-            ],
-            middle: std::sync::atomic::AtomicU8::new(1),
-            back: std::sync::Mutex::new(2),
+            buffer: TripleBuffer::new(TestSignalConfig::default()),
         }
     }
 
     pub fn publish(&self, config: TestSignalConfig) -> Result<(), String> {
         config.validate(self.channels)?;
-        let mut back = self.back.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = *back as usize;
-        // SAFETY: `idx` is exclusively owned by the control thread while holding `back`.
-        unsafe {
-            *self.slots[idx].get() = config;
-        }
-        let prev = self
-            .middle
-            .swap(LIVE_DIRTY_BIT | *back, std::sync::atomic::Ordering::AcqRel);
-        *back = prev & LIVE_INDEX_MASK;
+        self.buffer.publish(config);
         Ok(())
     }
 
     #[inline]
     fn poll(&self, front: &mut u8) -> Option<TestSignalConfig> {
-        if (self.middle.load(std::sync::atomic::Ordering::Acquire) & LIVE_DIRTY_BIT) == 0 {
-            return None;
-        }
-        let prev = self
-            .middle
-            .swap(*front, std::sync::atomic::Ordering::AcqRel);
-        *front = prev & LIVE_INDEX_MASK;
-        // SAFETY: `*front` is now exclusively owned by the audio thread.
-        Some(unsafe { *self.slots[*front as usize].get() })
+        self.buffer.poll(front)
     }
 }
 
@@ -12718,5 +12708,80 @@ mod test_signal_tests {
             "FIR must not be fed stale audio while full bypass is active"
         );
         live_conv.reclaim_retired();
+    }
+
+    #[test]
+    fn triple_buffer_send_sync_handoff_and_poison_recovery() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TripleBuffer<Config>>();
+        assert_send_sync::<LiveControl>();
+        assert_send_sync::<TestSignalControl>();
+
+        let buf = std::sync::Arc::new(TripleBuffer::new(0_u64));
+        let mut front = 0_u8;
+        assert_eq!(buf.poll(&mut front), None);
+
+        // Coalesced publishes before poll deliver the latest value.
+        buf.publish(11);
+        buf.publish(22);
+        assert_eq!(buf.poll(&mut front), Some(22));
+        assert_eq!(buf.poll(&mut front), None);
+
+        // Poisoning `back` mutex must still allow subsequent publishes to recover.
+        let poison_buf = std::sync::Arc::clone(&buf);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_buf.back.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(buf.back.is_poisoned());
+        buf.publish(33);
+        assert_eq!(buf.poll(&mut front), Some(33));
+        assert_eq!(buf.poll(&mut front), None);
+    }
+
+    #[test]
+    fn triple_buffer_concurrent_publish_and_poll_no_torn_reads() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        struct Pair(u64, u64);
+
+        let buf = std::sync::Arc::new(TripleBuffer::new(Pair(0, !0)));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for tid in 0_u64..4 {
+            let b = std::sync::Arc::clone(&buf);
+            handles.push(std::thread::spawn(move || {
+                for seq in 1_u64..=5_000 {
+                    let v = (tid << 32) | seq;
+                    b.publish(Pair(v, !v));
+                }
+            }));
+        }
+
+        let consumer_buf = std::sync::Arc::clone(&buf);
+        let consumer_done = std::sync::Arc::clone(&done);
+        let consumer = std::thread::spawn(move || {
+            let mut front = 0_u8;
+            let mut observed = 0_u64;
+            while !consumer_done.load(std::sync::atomic::Ordering::Acquire) {
+                if let Some(Pair(a, b)) = consumer_buf.poll(&mut front) {
+                    assert_eq!(a, !b, "torn read detected in TripleBuffer");
+                    observed += 1;
+                }
+            }
+            if let Some(Pair(a, b)) = consumer_buf.poll(&mut front) {
+                assert_eq!(a, !b, "torn read detected in final TripleBuffer poll");
+                observed += 1;
+            }
+            observed
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        buf.publish(Pair(0xDEAD_BEEF, !0xDEAD_BEEF));
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let observed = consumer.join().unwrap();
+        assert!(observed > 0, "consumer should observe published updates");
     }
 }

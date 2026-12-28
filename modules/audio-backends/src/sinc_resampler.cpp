@@ -1133,7 +1133,8 @@ struct HighQualitySincSession::State {
         const std::int64_t validEnd = baseFrame + static_cast<std::int64_t>(frameCount);
 
         if (!stage1Valid || lastUseRing || lastInputPtr != frames || stage1Channels != channels ||
-            needBegin < stage1Begin || needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
+            needBegin < stage1Begin || needBegin > stage1End ||
+            needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
             stage1Begin = needBegin;
             stage1End = needBegin;
             stage1Channels = channels;
@@ -1190,7 +1191,7 @@ struct HighQualitySincSession::State {
             0, std::max<std::int64_t>(validBegin, validEnd - static_cast<std::int64_t>(ringCapacity)));
 
         if (!stage1Valid || !lastUseRing || lastInputPtr != ringData || lastRingCapacity != ringCapacity ||
-            stage1Channels != channels || needBegin < stage1Begin ||
+            stage1Channels != channels || needBegin < stage1Begin || needBegin > stage1End ||
             needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
             stage1Begin = needBegin;
             stage1End = needBegin;
@@ -1274,6 +1275,7 @@ void HighQualitySincSession::SampleContiguous(
 
     const PolyphaseTables& tables = GetTables();
     if (step <= kTwoStageMinStep) {
+        state_->stage1Valid = false;
         PolyphaseSpec spec{};
         state_->SelectSingleStageBank(position, step, tables, spec);
         EvaluatePolyphaseContiguous(spec, frames, baseFrame, frameCount, channels, out);
@@ -1283,6 +1285,7 @@ void HighQualitySincSession::SampleContiguous(
         state_->SampleTwoStageContiguous(position, step, channels, frames, baseFrame, frameCount, tables, out);
         return;
     }
+    state_->stage1Valid = false;
     HighQualitySinc::SampleContiguous(position, step, channels, frames, baseFrame, frameCount, out);
 }
 
@@ -1301,6 +1304,7 @@ void HighQualitySincSession::SampleRing(
 
     const PolyphaseTables& tables = GetTables();
     if (step <= kTwoStageMinStep) {
+        state_->stage1Valid = false;
         PolyphaseSpec spec{};
         state_->SelectSingleStageBank(position, step, tables, spec);
         EvaluatePolyphaseRing(spec, ringData, ringCapacity, validBegin, validEnd, channels, out);
@@ -1310,6 +1314,7 @@ void HighQualitySincSession::SampleRing(
         state_->SampleTwoStageRing(position, step, channels, ringData, ringCapacity, validBegin, validEnd, tables, out);
         return;
     }
+    state_->stage1Valid = false;
     HighQualitySinc::SampleRing(position, step, channels, ringData, ringCapacity, validBegin, validEnd, out);
 }
 
