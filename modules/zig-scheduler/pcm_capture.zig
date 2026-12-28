@@ -131,18 +131,31 @@ pub const Session = struct {
                 safe_identity.nodeExe = verified_node;
                 safe_identity.agentScript = verified_script;
                 safe_identity.backendExe = verified_backend;
-                const file = try u.join(&.{ out, "browser-identity-config.json" });
+                const verified_out_owned: ?[]u8 = if (module_guard.isWindowsDriveAbsolute(out))
+                    try module_guard.ensureDirNoReparse(u.a, out, null)
+                else if (module_guard.isProcessElevated())
+                    return error.UntrustedRuntimePath
+                else
+                    null;
+                defer if (verified_out_owned) |dir| u.a.free(dir);
+                const effective_out = verified_out_owned orelse out;
+                const verified_root: ?[]const u8 = verified_out_owned;
+                const file = try u.join(&.{ effective_out, "browser-identity-config.json" });
                 defer u.a.free(file);
-                try u.writeJson(file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
+                if (verified_root) |root_dir| {
+                    try u.writeJsonUnderRoot(root_dir, file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
+                } else {
+                    try u.writeJson(file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
+                }
                 const host = try u.fmt("{d}", .{pid});
                 defer u.a.free(host);
                 const owner = try u.fmt("{d}", .{u.c.GetCurrentProcessId()});
                 defer u.a.free(owner);
-                const log = try u.join(&.{ out, "browser-identity-agent.log" });
+                const log = try u.join(&.{ effective_out, "browser-identity-agent.log" });
                 defer u.a.free(log);
-                stopPath = try u.join(&.{ out, "browser-identity.stop" });
+                stopPath = try u.join(&.{ effective_out, "browser-identity.stop" });
                 u.remove(stopPath.?);
-                agent = u.spawnLogDeElevated(&.{ verified_node, verified_script, "--config", file, "--host-pid", host, "--owner-pid", owner, "--output", out }, log) catch null;
+                agent = u.spawnLogDeElevatedUnderRoot(&.{ verified_node, verified_script, "--config", file, "--host-pid", host, "--owner-pid", owner, "--output", effective_out }, log, verified_root) catch null;
             }
         }
         return .{ .captureLib = cap, .ingressLib = ing, .capture = capture, .closeCapture = closeCap, .closeIngress = closeIng, .captureStats = cs, .ingressStats = is, .pipeline = pipeline, .shared = shared, .openIngress = openIng, .ingressName = wn, .ingressEvent = we, .identity = binding, .agent = agent, .agentStopPath = stopPath, .openLeasedIngress = openLeased, .sourceMask = sourceMask, .activateSource = activateSource };

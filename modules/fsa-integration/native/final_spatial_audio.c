@@ -104,10 +104,18 @@ static HANDLE capture_profile_process;
 static FSA_CaptureStatus capture_profile_last_status;
 static LONG profile_reset_requested,profile_degraded;
 static int capture_profile_data_path(const wchar_t *name,wchar_t out[MAX_PATH]) {
-    wchar_t local[MAX_PATH]={0};
+    wchar_t base[MAX_PATH]={0};
     out[0]=0;
-    if(!name || !name[0] || !GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH))return 0;
-    int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\%ls",local,name);
+    if(!name || !name[0])return 0;
+    if(nsp_process_is_elevated()) {
+        DWORD env_len=GetEnvironmentVariableW(L"PROGRAMDATA",base,MAX_PATH);
+        if(env_len==0 || env_len>=MAX_PATH)return 0;
+        int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\Profile\\%ls",base,name);
+        return written>0 && written<MAX_PATH;
+    }
+    DWORD env_len=GetEnvironmentVariableW(L"LOCALAPPDATA",base,MAX_PATH);
+    if(env_len==0 || env_len>=MAX_PATH)return 0;
+    int written=swprintf(out,MAX_PATH,L"%ls\\Merula\\%ls",base,name);
     return written>0 && written<MAX_PATH;
 }
 static void format_capture_failure_message(FSA_Language lang,const FSA_CaptureStatus *st,wchar_t *out,size_t capacity) {

@@ -563,6 +563,15 @@ pub fn defaultWebRuntimeDir(allocator: std.mem.Allocator) ![]u8 {
     return canonicalizeLexical(allocator, joined);
 }
 
+/// Resolves `%ProgramData%\Merula\Profile` in canonical lexical form.
+pub fn defaultProfileSidecarDir(allocator: std.mem.Allocator) ![]u8 {
+    const merula_dir = try defaultProgramDataMerulaDir(allocator);
+    defer allocator.free(merula_dir);
+    const joined = try std.fmt.allocPrint(allocator, "{s}\\Profile", .{merula_dir});
+    defer allocator.free(joined);
+    return canonicalizeLexical(allocator, joined);
+}
+
 fn isNotReparsePointPath(allocator: std.mem.Allocator, path: []const u8) !bool {
     if (builtin.os.tag != .windows) return true;
     const wide = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);

@@ -112,6 +112,14 @@ pub fn profilePath() ![]u8 {
     return u.join(&.{ base, "Merula", profile_file });
 }
 
+/// Provisions and verifies the Admin-write, current-user-read directory
+/// (`%ProgramData%\Merula\Profile`) for elevated sidecar status and log files.
+pub fn elevatedSidecarDir() ![]u8 {
+    const dir = try module_guard.defaultProfileSidecarDir(a);
+    defer a.free(dir);
+    return module_guard.ensureAdminWriteUserReadDirectory(a, dir);
+}
+
 /// Refresh the cached profile. Never fails the caller: the outcome is written to
 /// the status file and failures are printed. The hook's own assertions still
 /// decide whether the cached profile may be used.
@@ -121,7 +129,15 @@ pub fn refresh(root: []const u8, python: []const u8) void {
         return;
     };
     defer a.free(profile);
-    const report = refreshAt(root, python, profile);
+    const sidecar_owned: ?[]u8 = if (module_guard.isProcessElevated())
+        elevatedSidecarDir() catch |err| {
+            std.debug.print("capture profile refresh skipped: {s}\n", .{@errorName(err)});
+            return;
+        }
+    else
+        null;
+    defer if (sidecar_owned) |dir| a.free(dir);
+    const report = performWithSidecar(root, python, profile, sidecar_owned, .refresh, null, &.{"--reuse-pdb-profile"});
     if (!report.ok) std.debug.print("capture profile refresh: {s} (table {s})\n", .{
         report.reason.text(),
         report.table orelse "<none>",
@@ -142,24 +158,40 @@ pub fn resolveAt(root: []const u8, python: []const u8, profile: []const u8, extr
     return perform(root, python, profile, .resolve, null, extra);
 }
 
+/// Like `resolveAt`, confining sidecar status and log writes to `sidecar_root`
+/// when provided (e.g. an Admin-write, current-user-read `%ProgramData%` dir).
+pub fn resolveAtWithSidecar(root: []const u8, python: []const u8, profile: []const u8, sidecar_root: ?[]const u8, extra: []const []const u8) Report {
+    return performWithSidecar(root, python, profile, sidecar_root, .resolve, null, extra);
+}
+
 /// Offline import. A single-profile file is validated as-is; a PDB replaces the
 /// symbol-server download for the selector.
 pub fn importAt(root: []const u8, python: []const u8, profile: []const u8, file: []const u8, kind: ImportKind) Report {
     return perform(root, python, profile, if (kind == .pdb) .import_pdb else .import_profile, file, &.{});
 }
 
+/// Like `importAt`, confining sidecar status and log writes to `sidecar_root`
+/// when provided.
+pub fn importAtWithSidecar(root: []const u8, python: []const u8, profile: []const u8, sidecar_root: ?[]const u8, file: []const u8, kind: ImportKind) Report {
+    return performWithSidecar(root, python, profile, sidecar_root, if (kind == .pdb) .import_pdb else .import_profile, file, &.{});
+}
+
 pub fn perform(root: []const u8, python: []const u8, profile: []const u8, action: Action, file: ?[]const u8, extra: []const []const u8) Report {
+    return performWithSidecar(root, python, profile, null, action, file, extra);
+}
+
+pub fn performWithSidecar(root: []const u8, python: []const u8, profile: []const u8, sidecar_root: ?[]const u8, action: Action, file: ?[]const u8, extra: []const []const u8) Report {
     var timer = std.time.Timer.start() catch null;
     var report = Report{ .action = action, .python = python, .profile = profile };
-    evaluate(root, profile, file, extra, &report);
+    evaluate(root, profile, sidecar_root, file, extra, &report);
     if (timer) |*value| report.elapsed_ms = value.read() / std.time.ns_per_ms;
-    writeStatus(profile, report) catch |err| {
+    writeStatusUnderRoot(sidecar_root, profile, report) catch |err| {
         std.debug.print("capture profile status write failed: {s}\n", .{@errorName(err)});
     };
     return report;
 }
 
-fn evaluate(root: []const u8, profile: []const u8, file: ?[]const u8, extra: []const []const u8, report: *Report) void {
+fn evaluate(root: []const u8, profile: []const u8, sidecar_root: ?[]const u8, file: ?[]const u8, extra: []const []const u8, report: *Report) void {
     // Both candidates are always recorded, even when the selector is missing, so
     // the status file answers "where did it look" for every failure.
     const table = resolveTable(root, report) catch {
@@ -205,7 +237,8 @@ fn evaluate(root: []const u8, profile: []const u8, file: ?[]const u8, extra: []c
         return;
     };
     defer a.free(verified_script);
-    const log = u.join(&.{ std.fs.path.dirname(profile) orelse ".", log_file }) catch {
+    const log_dir = sidecar_root orelse (std.fs.path.dirname(profile) orelse ".");
+    const log = u.join(&.{ log_dir, log_file }) catch {
         fail(report, .internal_error, "cannot name the selector log");
         return;
     };
@@ -223,7 +256,7 @@ fn evaluate(root: []const u8, profile: []const u8, file: ?[]const u8, extra: []c
         args.appendSlice(&.{ flag, path }) catch return;
     }
     if (extra.len != 0) args.appendSlice(extra) catch return;
-    var child = u.spawnLogDeElevated(args.items, log) catch |err| {
+    var child = u.spawnLogDeElevatedUnderRoot(args.items, log, sidecar_root) catch |err| {
         fail(report, .python_spawn, @errorName(err));
         return;
     };
@@ -309,7 +342,12 @@ pub fn inspectProfile(bytes: []const u8) !ProfileInfo {
 /// Record one refresh attempt. Overwritten on every session start so a stale
 /// success cannot hide a later failure.
 pub fn writeStatus(profile: []const u8, report: Report) !void {
-    const path = try u.join(&.{ std.fs.path.dirname(profile) orelse ".", status_file });
+    try writeStatusUnderRoot(null, profile, report);
+}
+
+pub fn writeStatusUnderRoot(sidecar_root: ?[]const u8, profile: []const u8, report: Report) !void {
+    const status_dir = sidecar_root orelse (std.fs.path.dirname(profile) orelse ".");
+    const path = try u.join(&.{ status_dir, status_file });
     defer a.free(path);
     const status = .{
         .schema = 1,
@@ -330,7 +368,11 @@ pub fn writeStatus(profile: []const u8, report: Report) !void {
         .selectorExit = report.selector_exit,
         .elapsedMs = report.elapsed_ms,
     };
-    try u.writeJson(path, status);
+    if (sidecar_root) |verified_root| {
+        try u.writeJsonUnderRoot(verified_root, path, status);
+    } else {
+        try u.writeJson(path, status);
+    }
 }
 
 fn fail(report: *Report, reason: Reason, detail: []const u8) void {
