@@ -640,6 +640,16 @@ export function prepare(config,id){
  return value;
 }
 export const MIN_LINEAR_GAIN=0;
+// This is an input trim in dB, independent of the output unit selector.
+// Step sizes govern gestures only. Typed values and stored presets are not rounded.
+export const PCM_STEREO_GAIN=Object.freeze({min:-60,max:0,step:0.1,fine:0.01,reset:0,unit:'dB'});
+export function validateStereoGainDb(value){
+ if(value===undefined)return PCM_STEREO_GAIN.reset;
+ if(!Number.isFinite(value)||value<PCM_STEREO_GAIN.min||value>PCM_STEREO_GAIN.max){
+  throw Object.assign(Error(t('config.err.InvalidStereoGainDb')),{code:'InvalidStereoGainDb',field:'pcmCapture.stereoGainDb'});
+ }
+ return value;
+}
 export const MAX_LINEAR_GAIN=16;
 export const MAX_GAIN_DB=20*Math.log10(MAX_LINEAR_GAIN);
 export const MIN_DELAY_FRAMES=0;
@@ -806,14 +816,37 @@ function canonicalize(value){
  return value;
 }
 
-function stripLiveDspFields(config){
+function normalizedPlayback(config){
  const copy=finish(prepare(config,'playback'));
  // The form renders omitted paths as empty strings. Both select the
  // scheduler's install defaults, but any explicit module change is structural.
  if(copy.bridgeDll==='')delete copy.bridgeDll;
  if(copy.asioDll==='')delete copy.asioDll;
  if(copy.wasapi?.dllPath==='')delete copy.wasapi.dllPath;
+ return copy;
+}
+
+// Keep a gain-only write as small as the loaded document. Materializing the
+// form's implicit speaker map, limiter or EQ would change the native request.
+export function preserveStereoGainEdit(saved,next){
+ if(saved?.pcmCapture?.enabled!==true||next?.pcmCapture?.enabled!==true)return next;
+ const gain=next.pcmCapture.stereoGainDb;
+ if(gain===undefined)return next;
+ const edited=structuredClone(saved);
+ edited.pcmCapture.stereoGainDb=validateStereoGainDb(gain);
+ const comparable=config=>JSON.stringify(canonicalize(normalizedPlayback(config)));
+ return comparable(edited)===comparable(next)?edited:next;
+}
+
+function stripLiveDspFields(config){
+ const copy=normalizedPlayback(config);
  delete copy.master;
+ if(copy.pcmCapture){
+  delete copy.pcmCapture.stereoGainDb;
+  // Missing and explicit true are the same default. A real policy change
+  // changes the capture stream classifier and needs a new session.
+  if(copy.pcmCapture.allowPaddedStereo===true)delete copy.pcmCapture.allowPaddedStereo;
+ }
  if(copy.outputProcessing){
   delete copy.outputProcessing.bypass;
   delete copy.outputProcessing.trim;

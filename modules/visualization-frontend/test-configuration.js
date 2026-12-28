@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
  outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,
- DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,
+ DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
  linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
  EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
@@ -134,6 +134,39 @@ assert.equal(finish({...structuredClone(preservedWasapi),outputBackend:'asio'}).
 console.log('PASS backend source selection, PCM disable, session endpoint following and dependent settings');
 
 const dspBase=finish(prepare(original,'playback'));
+{
+ assert.equal(validateStereoGainDb(undefined),0);
+ assert.equal(PCM_STEREO_GAIN.step,0.1);
+ const legacy={...dspBase,pcmCapture:{...pcm,enabled:true,routeToOutput:false}};
+ assert.equal(Object.hasOwn(finish(prepare(legacy,'playback')).pcmCapture,'stereoGainDb'),false);
+ for(const stereoGainDb of [-60,-47.123456789,-0.01,0]){
+  assert.equal(validateStereoGainDb(stereoGainDb),stereoGainDb);
+  const edited={...legacy,pcmCapture:{...legacy.pcmCapture,stereoGainDb}};
+  assert.equal(hasStructuralChanges(legacy,edited),false);
+  assert.equal(hasStructuralChanges(edited,legacy),false);
+  assert.equal(hasStructuralChanges(legacy,{...edited,pcmCapture:{...edited.pcmCapture,allowPaddedStereo:true}}),false);
+  for(const change of [{enabled:false},{sourcePid:97},{captureDll:'D:/other.dll'},{inputEndpointId:'other'},{allowPaddedStereo:false}]){
+   assert.equal(hasStructuralChanges(legacy,{...edited,pcmCapture:{...edited.pcmCapture,...change}}),true);
+  }
+  const disabled=prepare(edited,'playback');
+  disabled.pcmCapture.enabled=false;
+  assert.equal(finish(disabled).pcmCapture.stereoGainDb,stereoGainDb);
+ }
+ for(const invalid of [-60.00001,0.001,Infinity,-Infinity,NaN,null,'-3',true,[]]){
+  assert.throws(()=>validateStereoGainDb(invalid),{code:'InvalidStereoGainDb',field:'pcmCapture.stereoGainDb'});
+ }
+ const sparse={renderer:'roar',pcmCapture:{enabled:true}};
+ const changed=prepare(sparse,'playback');
+ changed.pcmCapture.stereoGainDb=-5;
+ assert.deepEqual(preserveStereoGainEdit(sparse,changed),{renderer:'roar',pcmCapture:{enabled:true,stereoGainDb:-5}});
+ assert.deepEqual(sparse,{renderer:'roar',pcmCapture:{enabled:true}});
+ for(const edit of [v=>{v.master=0.8;},v=>{v.pcmCapture.allowPaddedStereo=false;},v=>{v.outputProcessing.trim[1]=0.7;},v=>{v.routing.physicalChannels[0]=20;}]){
+  const next=structuredClone(changed);
+  edit(next);
+  assert.deepEqual(preserveStereoGainEdit(sparse,next),next,'Gain-only optimization preserves simultaneous edits');
+ }
+ console.log('PASS stereo PCM gain range, lossless defaults and live-only classification');
+}
 const dspEdited=structuredClone(dspBase);
 dspEdited.master=0.72;
 dspEdited.outputProcessing.bypass=true;

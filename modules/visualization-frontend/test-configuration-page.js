@@ -91,7 +91,7 @@ globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPlaybackExists=true;
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
-let sessionRates={},backendError=null;
+let sessionRates={},backendError=null,inputHealth=null,dataState=null;
 let mockEndpoints=[
  {id:'{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}',name:'Speakers (Realtek High Definition Audio)',isDefault:true},
  {id:'{0.0.0.00000000}.{aae198db-ab16-4130-aa7d-095c64105833}',name:'VB-Audio Virtual Cable',isDefault:false},
@@ -109,7 +109,7 @@ globalThis.fetch=async(url,options={})=>{
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
  else if(url.endsWith('/endpoints')){endpointsFetchCount++;body={endpoints:structuredClone(mockEndpoints)};}
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,error:backendError,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback),...sessionRates}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,error:backendError,inputHealth,dataState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback),...sessionRates}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
   if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
@@ -546,6 +546,165 @@ try{
  assert.equal(playback.outputBackend,'wasapi');assert.equal(playback.sourcePolicy,'unified');
  assert.equal(playback.outputProcessing.trim.length,12);assert.equal(playback.lsac.trim.length,2);assert.equal(playback.sampleRate,48000);
  assert.ok(input('lsac.trim.0'));assert.ok(input('lsac.delayFrames.1'));assert.equal(input('outputProcessing.trim.0'),undefined);
+ {
+  const original=structuredClone(playback);
+  const filter=()=>input('lsac.filterFile');
+  const note=()=>filter().parentElement.querySelector('small');
+  const edit=(path,value)=>{input(path).value=value;input(path).listeners.input();input(path).listeners.change();};
+  const apply=cfg=>{
+   element('rawConfig').value=JSON.stringify(cfg);
+   element('rawConfig').listeners.input();
+   element('fromJson').onclick();
+  };
+  const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
+  const downmix=()=>element('fields').querySelector('[data-stereo-downmix]');
+  const installed='C:\\Merula\\build\\nsp-product\\profiles\\Merula-Stereo-48k.nbf';
+  const beforeSelection={saves,liveApplies};
+  assert.equal(downmix(),null,'An older host offers no built-in profile');
+  for(const missing of [null,'','relative.nbf']){
+   formDefaults.stereoDownmixFilter=missing;
+   apply(original);
+   assert.equal(downmix(),null);
+  }
+  formDefaults.stereoDownmixFilter=installed;
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   await element('reload').onclick();
+   const button=downmix();
+   assert.equal(button.type,'button');
+   assert.equal(button.disabled,false);
+   assert.notEqual(button.parentElement,filter().parentElement,'The action is outside the input label');
+   assert.equal(button.attrs['aria-controls'],filter().id);
+   assert.equal(button.attrs['aria-describedby'],'stereoDownmixHelp');
+   const help=button.parentElement.querySelectorAll('small').find(node=>node.id==='stereoDownmixHelp');
+   assert.match(help.textContent,zh?/7\.1\.4.*2\.0.*音量较低.*空间定位.*设备校准.*耳机双耳渲染/:/7\.1\.4.*2\.0.*lower level.*spatial positioning.*device calibration.*Binaural headphones/);
+   const label=zh?'使用内置立体声下混':'Use built-in stereo downmix';
+   assert.equal(button.textContent,label);
+   assert.equal(filter().value,original.lsac.filterFile);
+   let prompt='';
+   answerDialog=text=>{prompt=text;return false;};
+   await button.onclick();
+   assert.match(prompt,zh?/草稿.*LSAC/:/LSAC.*draft/);
+   assert.equal(filter().value,original.lsac.filterFile);
+   assert.equal(element('save').disabled,true);
+   answerDialog=()=>true;
+   await button.onclick();
+   assert.equal(filter().value,installed);
+   assert.equal(button.disabled,true);
+   assert.match(button.textContent,zh?/已选择内置/:/selected/);
+   assert.equal(focusedElement,filter());
+   assert.equal(element('save').disabled,false);
+   assert.equal(element('undoAction').hidden,false);
+   assert.match(element('result').textContent,zh?/尚未保存/:/unsaved/);
+   element('undoAction').onclick();
+   assert.equal(filter().value,original.lsac.filterFile);
+   assert.equal(button.textContent,label);
+   assert.equal(button.disabled,false);
+   assert.equal(element('save').disabled,true,'Undo restores an initially clean form');
+   edit('lsac.filterFile','');
+   answerDialog=()=>{throw Error('An empty draft does not need a replacement prompt');};
+   await button.onclick();
+   assert.equal(filter().value,installed);
+   element('undoAction').onclick();
+   assert.equal(filter().value,'');
+   assert.equal(element('save').disabled,false,'Undo preserves earlier edits');
+   await button.onclick();
+   edit('lsac.filterFile','D:/Personal/custom.nbf');
+   assert.equal(button.disabled,false);
+   assert.equal(element('undoAction').hidden,true);
+   assert.equal(element('result').textContent,'','Editing the matrix clears the stale built-in selection message');
+   assert.equal(filter().value,'D:/Personal/custom.nbf');
+   answerDialog=()=>true;
+   element('rawConfig').listeners.input();
+   assert.equal(button.disabled,true,'Pending raw JSON takes precedence over the form');
+   await button.onclick();
+   assert.equal(filter().value,'D:/Personal/custom.nbf');
+   apply({...original,lsac:{...original.lsac,enabled:false}});
+   assert.equal(downmix(),null);
+   apply(original);
+   const replaced=downmix();
+   edit('renderer','binaural');
+   assert.equal(downmix(),null);
+   await replaced.onclick();
+   assert.equal(filter(),undefined,'A stale button cannot change the headphone draft');
+  }
+  setLanguage('en');
+  await element('reload').onclick();
+  const onlineFetch=globalThis.fetch;
+  globalThis.fetch=(url,options)=>url.endsWith('/status')?Promise.reject(new TypeError('Offline')):onlineFetch(url,options);
+  await nextPoll();
+  assert.equal(downmix().disabled,true);
+  await downmix().onclick();
+  assert.equal(filter().value,original.lsac.filterFile);
+  globalThis.fetch=onlineFetch;
+  await nextPoll();
+  assert.equal(downmix().disabled,false);
+  assert.deepEqual({saves,liveApplies},beforeSelection,'Choosing a built-in matrix never writes or applies settings');
+  assert.deepEqual(playback,original);
+  await downmix().onclick();
+  assert.deepEqual(playback,original);
+  await submit();
+  assert.equal(saves,beforeSelection.saves+1);
+  assert.equal(playback.lsac.filterFile,installed);
+  assert.equal(playback.stereoDownmixFilter,undefined,'A suggestion is never persisted as a new setting');
+  await element('reload').onclick();
+  assert.equal(downmix().disabled,true);
+  assert.equal(filter().value,installed);
+  edit('lsac.filterFile',original.lsac.filterFile);
+  await submit();
+  assert.equal(playback.lsac.filterFile,original.lsac.filterFile);
+  delete formDefaults.stereoDownmixFilter;
+  console.log('PASS optional stereo downmix draft, confirmation, undo, manual edits, offline and renderer isolation');
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   const headphones=zh?/耳机双耳渲染/:/Binaural headphones/;
+   apply(original);
+   assert.match(filter().attrs['aria-describedby'],/lsacFilterGuide/);
+   assert.match(note().textContent,/48 kHz.*7\.1\.4 → 2\.0.*NSPNBF01.*\.nbf/);
+   assert.match(note().textContent,headphones);
+   assert.match(note().textContent,/WAV/);
+   filter().value='D:/filters/reverb.WaV ';
+   filter().listeners.input();
+   assert.equal(note().className,'field-warning');
+   assert.match(note().textContent,/WAV.*NSPNBF01/);
+   assert.match(note().textContent,headphones);
+   assert.equal(filter().attrs['aria-invalid'],undefined,'A suffix alone cannot prove invalid file contents');
+   edit('renderer','lira');
+   assert.equal(input('sourcePolicy').value,'fixed');
+   assert.equal(input('sourcePolicy').children.find(o=>o.value==='unified').disabled,true);
+   assert.equal(input('sourceStream').value,'0');
+   assert.equal(note().className,'field-warning','LIRA also uses the active LSAC matrix');
+   edit('lsac.filterFile','D:/filters/renamed.nbf');
+   assert.notEqual(note().className,'field-warning');
+   // A .nbf suffix is not proof either. Show actual backend validation on
+   // the editable field, including migrated legacy paths.
+   for(const [error,field] of [['LsacFilterInvalid','lsac.filterFile'],['LsacFilterUnavailable','notebookFilterFile']]){
+    nextPutError={error,field};
+    await submit();
+    assert.equal(nextPutError,null);
+    assert.equal(focusedElement,filter());
+    assert.equal(filter().attrs['aria-invalid'],'true');
+    assert.match(filter().attrs['aria-describedby'],/lsacFilterGuide/);
+    assert.match(element('result').textContent,headphones);
+    assert.match(element('result').textContent,error==='LsacFilterInvalid'?/NSPNBF01.*WAV/:zh?/读取权限/:/read permissions/);
+   }
+   edit('lsac.filterFile','D:/filters/room.wav');
+   assert.equal(filter().attrs['aria-invalid'],undefined);
+   edit('renderer','binaural');
+   assert.equal(filter(),undefined);
+   const before=saves;
+   await submit();
+   assert.equal(saves,before+1,'An inactive speaker filter must not block headphone settings');
+   assert.equal(playback.renderer,'binaural');
+   assert.equal(playback.lsac?.enabled,false);
+  }
+  setLanguage('en');
+  playback=original;
+  await element('reload').onclick();
+  console.log('PASS LSAC matrix guidance, WAV warning, LIRA source selection and inactive speaker filter isolation');
+ }
  element('rawConfig').value=JSON.stringify({...playback,outputLayout:'2.0',lsac:null,notebookFilterFile:'D:/filters/notebook.nbf',outputProcessing:{trim:[0.82,0.91],delayFrames:[4,7]}});
  element('rawConfig').listeners.input();await element('fromJson').onclick();
  assert.equal(input('lsac.trim.0').value,'0.82');assert.equal(input('lsac.trim.1').value,'0.91');
@@ -2030,6 +2189,126 @@ try{
   assert.equal(input('renderer').children.find(o=>o.value==='binaural').disabled,true);
   console.log('PASS binaural ASIO/WASAPI stereo form, channel migration, FIR/EQ, profile and error attribution');
  }
+ {
+  // The editor has an unsaved AoIP draft. Only the running session's
+  // playback and fresh, explicit measurements can describe the live input.
+  const before={saves,liveApplies,playback:structuredClone(playback),draft:input('outputBackend').value};
+  const hint=()=>element('inputHealthHint').textContent;
+  const summary=()=>new Map(element('runtimeConfig').querySelectorAll('.runtime-item').map(row=>row.children.map(cell=>cell.textContent)));
+  const fixed={...playback,outputBackend:'asio',sourcePolicy:'fixed',sourceStream:2,pcmCapture:{enabled:true,routeToOutput:false}};
+  const unified={...fixed,sourcePolicy:'unified',sourceStream:0};
+  const error={enabled:true,state:'error',exitCode:24};
+  const ready={enabled:true,state:'watch-ready',exitCode:0};
+  const waiting={enabled:true,state:'waiting',sourceCount:0,ingressErrors:0,capturedFrames:48000};
+  const active={...waiting,state:'capturing',sourceCount:1,capturedFrames:0};
+  const idle={state:'waiting',receivedFrames:0,writtenFrames:0};
+  const frames={state:'running',receivedFrames:4800,writtenFrames:9600};
+  const pollHealth=async(health,current=unified)=>{
+   sessionRates={playback:current};
+   inputHealth=health;
+   await nextPoll();
+  };
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   const capture=zh?'PCM 捕获':'PCM capture';
+   const captured=zh?'PCM 累计捕获帧数':'PCM frames captured (total)';
+   const telemetry=zh?'实时遥测':'Live telemetry';
+   const modeLabel=zh?'PCM 输入识别结果':'Detected PCM input';
+   const counts=zh?'输出端累计接收 / 写入帧数':'Output frames received / written (total)';
+   dataState='waiting-or-stale';
+   await pollHealth({mediaFoundation:error,pcmCapture:waiting,output:idle},fixed);
+   assert.match(hint(),/Media Foundation.*24.*%ProgramData%\\Merula.*MftRuntime/);
+   assert.match(hint(),zh?/访问权限/:/access/);
+   assert.match(summary().get('Media Foundation'),/24/);
+   assert.match(summary().get(capture),zh?/暂无活动音源/:/No active source/);
+   assert.equal(summary().get(captured),'48,000','No current binding can coexist with previous capture');
+   assert.equal(summary().get(counts),'0 / 0');
+   assert.equal(element('faultRecoveryBanner').hidden,true);
+   await pollHealth({mediaFoundation:ready,pcmCapture:waiting,output:idle});
+   assert.match(summary().get('Media Foundation'),zh?/监听器已就绪/:/Watcher ready/);
+   assert.match(hint(),zh?/PCM.*端点.*PID/:/PCM.*endpoint.*PID/);
+   await pollHealth({mediaFoundation:ready,pcmCapture:active,output:idle},fixed);
+   assert.match(summary().get(capture),zh?/已绑定 1 路/:/1 source bound/);
+   assert.match(hint(),zh?/固定源流 2.*选流方式/:/fixed stream 2.*source selection policy/i);
+   assert.equal(summary().get(captured),'0','A binding does not imply frames');
+   assert.equal(summary().has(modeLabel),false);
+   for(const [stereoMode,label] of [
+    ['direct',zh?/声明.*2\.0/:/Declared.*2\.0/],
+    ['padded',zh?/补零立体声/:/Zero-padded stereo/],
+    ['other',zh?/多声道或其他/:/Multichannel or other/],
+    ['mixed',zh?/混合输入类型/:/Mixed input types/]
+   ]){
+    await pollHealth({pcmCapture:{...active,stereoMode},output:frames});
+    assert.match(summary().get(modeLabel),label);
+   }
+   for(const update of [{sourceCount:0},{sourceCount:null},{state:'waiting'},{state:'stale'},{enabled:false},{stereoMode:'unexpected'},{stereoMode:null}]){
+    await pollHealth({pcmCapture:{...active,stereoMode:'padded',...update},output:frames});
+    assert.equal(summary().has(modeLabel),false,'Only known active modes may appear');
+   }
+   await pollHealth({pcmCapture:waiting,output:idle},fixed);
+   assert.match(hint(),zh?/尚未收到.*固定源流 2/:/no frames.*fixed stream 2/);
+   await pollHealth({pcmCapture:active,output:idle},{...fixed,outputBackend:'wasapi',pcmCapture:{enabled:true,routeToOutput:true}});
+   assert.equal(hint(),'','Direct WASAPI PCM bypasses the fixed spatial slot');
+   await pollHealth({pcmCapture:{...active,capturedFrames:4800},output:frames},fixed);
+   assert.equal(hint(),'','Totals are not evidence of audible output or a routing error');
+   assert.match(summary().get(telemetry),zh?/状态已过期/:/out of date/);
+   assert.equal(summary().get(captured),'4,800','Missing visualization telemetry is not a capture failure');
+   assert.equal(summary().get(counts),'4,800 / 9,600');
+   dataState='live';
+   await pollHealth({pcmCapture:waiting,output:frames},fixed);
+   assert.equal(hint(),'','An idle PCM input alone must not imply silent spatial output');
+   assert.equal(summary().has(telemetry),false);
+   await pollHealth({pcmCapture:{...waiting,state:'ambiguous'},output:idle});
+   assert.match(hint(),zh?/多个应用.*PID/:/Multiple apps.*PID/);
+   await pollHealth({pcmCapture:{...active,ingressErrors:1},output:idle},fixed);
+   assert.match(hint(),zh?/入口 DLL/:/ingress DLL/);
+   for(const state of ['unavailable','stopped']){
+    await pollHealth({pcmCapture:{enabled:true,state},output:idle});
+    assert.match(hint(),zh?/捕获不可用.*采集 DLL/:/capture is unavailable.*capture DLL/);
+   }
+   await pollHealth({mediaFoundation:error,output:{...idle,state:'faulted'}});
+   assert.match(hint(),zh?/输出端报告故障/:/output reported a fault/);
+   assert.doesNotMatch(hint(),/24/);
+  }
+  setLanguage('en');
+  for(const state of ['pending','stale','disabled','unknown','unsupported']){
+   await pollHealth({mediaFoundation:{...error,state},pcmCapture:{...waiting,state,ingressErrors:1},output:{...idle,state}},fixed);
+   assert.equal(hint(),'');
+   assert.doesNotMatch([...summary().values()].join(' '),/No active source|Adapter failed|fixed source stream|input error/i);
+  }
+  for(const health of [null,{}, {mediaFoundation:{...error,enabled:false},pcmCapture:{...waiting,enabled:false}},
+   {mediaFoundation:{...error,enabled:null},pcmCapture:{...waiting,sourceCount:null},output:idle},
+   {pcmCapture:{...waiting,sourceCount:'0'},output:idle},
+   {pcmCapture:waiting,output:{...idle,receivedFrames:null}},
+   {pcmCapture:waiting,output:{...idle,receivedFrames:'0'}},
+   {pcmCapture:waiting,output:{...idle,state:'stale'}},
+   {pcmCapture:waiting,output:{...idle,state:'unsupported'}}]){
+   await pollHealth(health);
+   assert.equal(hint(),'','Missing or stale measurements must not imply silence');
+  }
+  for(const state of ['invalid-config','untrusted-controller','unavailable']){
+   await pollHealth({mediaFoundation:{...error,state}});
+   assert.match(hint(),/Media Foundation/);
+   assert.doesNotMatch(hint(),/24|MftRuntime/);
+  }
+  await pollHealth({mediaFoundation:{...error,exitCode:'24'}});
+  assert.doesNotMatch(hint(),/24|MftRuntime/);
+  backendError='WasapiUnsupportedFormat';
+  await pollHealth({mediaFoundation:error});
+  assert.equal(hint(),'');
+  assert.match(element('runtime').textContent,/WASAPI could not open/);
+  backendError=null;
+  sessionState='faulted';
+  await pollHealth({mediaFoundation:error,pcmCapture:active,output:idle});
+  assert.equal(element('faultRecoveryBanner').hidden,false);
+  assert.equal(hint(),'');
+  assert.equal(summary().has('Media Foundation'),false);
+  sessionState='running';sessionRates={};inputHealth=null;dataState=null;
+  await nextPoll();
+  assert.deepEqual({saves,liveApplies,playback,draft:input('outputBackend').value},before);
+  console.log('PASS read-only EN/ZH input diagnostics, MF adapter errors, PCM binding, fixed stream and stale status guards');
+ }
  // Regression: 96 kHz ASIO device still plots EQ response at the fixed 48 kHz DSP sample rate (15 kHz LP Q=0.7 -> -16.01 dB at 20 kHz, auto-expanding to ±24 dB with y=179.4, not 96 kHz -7.27 dB / y~161.5).
  playback={
   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'fixed',sourceStream:0,
@@ -2999,6 +3278,201 @@ try{
  assert.equal(gainLockNoteZh.textContent,'不适用');
  setLanguage('en');
 
+ // Source trim is in dB before upmixing. It must never affect the master,
+ // inherit the output unit selector, or require a restart by itself.
+ {
+  const path='pcmCapture.stereoGainDb';
+  const gain=()=>input(path);
+  const padded=()=>input('pcmCapture.allowPaddedStereo');
+  const changePadded=enabled=>{padded().checked=enabled;padded().listeners.change();};
+  const reset=()=>element('fields').querySelector('[data-reset-stereo-gain]');
+  const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
+  const key=(key,shiftKey=false)=>gain().listeners.keydown({key,shiftKey,preventDefault(){}});
+  const type=value=>{
+   gain().listeners.focus();
+   gain().value=String(value);
+   gain().listeners.input();
+   key('Enter');
+  };
+  const toggle=enabled=>{
+   const checkbox=input('pcmCapture.enabled');
+   checkbox.checked=enabled;
+   checkbox.listeners.change();
+  };
+  const base={
+   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'unified',sourceStream:0,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+   sampleRate:48000,master:0.75,mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+   pcmCapture:{enabled:true,captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll'}
+  };
+  answerDialog=()=>true;
+  playback=structuredClone(base);
+  sessionState='running';currentRevision='stereo-draft-base';activeConfigurationRevision=currentRevision;
+  pendingConfigurationRevision=null;dspReloadError=null;liveApplyMode='applied';presetActivateMode='applied';
+  for(const sparse of [
+   {renderer:'roar',outputBackend:'asio',driver:'asio:{fixture}',sourcePolicy:'unified',pcmCapture:{enabled:true}},
+   {renderer:'binaural',outputBackend:'wasapi',wasapi:{endpointId:mockEndpoints[0].id},sourcePolicy:'unified',pcmCapture:{enabled:true}}
+  ]){
+   playback=structuredClone(sparse);
+   currentRevision='sparse-'+sparse.renderer;activeConfigurationRevision=currentRevision;
+   await nextPoll();await element('reload').onclick();
+   type(-3);
+   assert.equal(element('save').dataset.mode,'live',sparse.renderer);
+   await submit();
+   assert.deepEqual(playback,{...sparse,pcmCapture:{enabled:true,stereoGainDb:-3}});
+   input('pcmCapture.captureDll').value='D:/other.dll';
+   input('pcmCapture.captureDll').listeners.input();
+   assert.equal(element('save').dataset.mode,'restart','Explicitly changing a capture module remains structural');
+  }
+  playback=structuredClone(base);
+  currentRevision='stereo-draft-base';activeConfigurationRevision=currentRevision;
+  await nextPoll();
+  await element('reload').onclick();
+  assert.equal(gain().value,'0');
+  assert.equal(gain().attrs.role,'spinbutton');
+  assert.equal(gain().attrs['aria-valuemin'],'-60');
+  assert.equal(gain().attrs['aria-valuemax'],'0');
+  assert.equal(gain().dataset.displayUnit,'dB');
+  assert.equal(reset().type,'button');
+  assert.equal(reset().disabled,true);
+  assert.equal(element('save').disabled,true);
+  assert.match(gain().parentElement.querySelector('span').textContent,/FL \+ FR.*spatial objects.*master volume/);
+  assert.equal(padded().checked,true);
+  assert.equal(padded().disabled,false);
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).pcmCapture.stereoGainDb,undefined);
+  assert.equal(JSON.parse(element('rawConfig').value).pcmCapture.allowPaddedStereo,undefined);
+  key('ArrowDown');
+  assert.equal(gain().value,'−0.1');
+  key('Escape');
+  assert.equal(gain().value,'0');
+  assert.equal(element('save').disabled,true,'Cancelling a gesture leaves no dirty state');
+  key('ArrowDown');key('ArrowDown',true);key('Enter');
+  assert.equal(gain().value,'−0.11');
+  assert.equal(element('undoAction').hidden,false);
+  assert.equal(element('save').dataset.mode,'live','A legacy PCM profile needs no structural edit for the stereo gain');
+  element('undoAction').onclick();
+  assert.equal(gain().value,'0');
+  assert.equal(element('save').disabled,true);
+  type(-7.123456789);
+  unitToggle('gain','linear').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  assert.equal(input('master').value,'0.75');
+  const before={saves,liveApplies};
+  await submit();
+  assert.equal(saves,before.saves);
+  assert.equal(liveApplies,before.liveApplies+1);
+  assert.equal(playback.pcmCapture.stereoGainDb,-7.123456789);
+  assert.deepEqual(playback,{...base,pcmCapture:{...base.pcmCapture,stereoGainDb:-7.123456789}},'A single gain edit must not materialize any DSP or routing defaults');
+  assert.equal(playback.master,base.master);
+  assert.equal(element('save').disabled,true);
+  await element('reload').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  element('savePresetAs').onclick();
+  element('presetNameInput').value='Stereo trim';
+  await element('confirmSavePreset').onclick();
+  assert.equal(presetStore.get('Stereo trim').config.pcmCapture.stereoGainDb,-7.123456789);
+  reset().onclick();
+  assert.equal(gain().value,'0');
+  element('undoAction').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  gain().listeners.dblclick({preventDefault(){}});
+  assert.equal(gain().value,'0');
+  await submit();
+  assert.equal(playback.pcmCapture.stereoGainDb,0);
+  element('presetSelect').value='Stereo trim';element('presetSelect').listeners.change();
+  await element('applyPreset').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  assert.equal(element('dirtyState').dataset.tone,'live');
+  assert.equal(playback.master,base.master);
+  changePadded(false);
+  assert.equal(element('save').dataset.mode,'restart');
+  changePadded(true);
+  assert.equal(element('save').dataset.mode,'live');
+  type(-60);
+  key('ArrowDown');key('Enter');
+  assert.equal(gain().value,'−60');
+  for(const bad of ['−60.1','0.1','NaN','-inf','1e400','']){
+   type(bad);
+   assert.equal(gain().value,'−60','Invalid typed input must restore the last accepted value');
+  }
+  changePadded(false);
+  toggle(false);
+  assert.equal(gain().disabled,true);
+  assert.equal(padded().disabled,true);
+  assert.equal(reset().disabled,true);
+  assert.equal(element('save').dataset.mode,'restart');
+  await submit();
+  assert.equal(playback.pcmCapture.enabled,false);
+  assert.equal(playback.pcmCapture.stereoGainDb,-60);
+  assert.equal(playback.pcmCapture.allowPaddedStereo,false);
+  await element('reload').onclick();
+  toggle(true);
+  assert.equal(gain().disabled,false);
+  assert.equal(padded().disabled,false);
+  assert.equal(padded().checked,false);
+  assert.equal(gain().value,'−60');
+  unitToggle('gain','db').onclick();
+  sessionState='stopped';activeConfigurationRevision=null;
+  await nextPoll();
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   playback=structuredClone(base);
+   await element('reload').onclick();
+   assert.match(gain().parentElement.querySelector('label').textContent,zh?/原始立体声增益/:/Original stereo PCM gain/);
+   assert.match(gain().parentElement.querySelector('span').textContent,zh?/上混前.*FL \+ FR.*空间对象.*主音量/:/before upmixing.*FL \+ FR/);
+   const explain=gain().parentElement.querySelectorAll('small').find(item=>item.id===padded().attrs['aria-describedby']);
+   assert.match(explain.textContent,zh?/2\.0.*5\.1.*7\.1.*数字零.*暂时匹配.*不再匹配/:/2\.0.*5\.1.*7\.1.*digital zero.*multichannel intro.*this stream/i);
+   for(const bad of ['true',0,null]){
+    const raw=JSON.stringify({...base,pcmCapture:{...base.pcmCapture,allowPaddedStereo:bad}});
+    element('rawConfig').value=raw;
+    element('rawConfig').listeners.input();element('fromJson').onclick();
+    const count=saves;
+    await submit();
+    assert.equal(saves,count);
+    assert.equal(padded().indeterminate,true);
+    assert.equal(focusedElement,padded());
+    assert.match(element('result').textContent,/true.*false/);
+   }
+   for(const invalid of [null,'-3',false,1,-61]){
+    const raw=JSON.stringify({...base,pcmCapture:{...base.pcmCapture,stereoGainDb:invalid}});
+    element('rawConfig').value=raw;
+    element('rawConfig').listeners.input();element('fromJson').onclick();
+    const priorSaves=saves;
+    await submit();
+    assert.equal(saves,priorSaves);
+    assert.equal(focusedElement,gain());
+    assert.match(element('result').textContent,/−60.*0 dB/);
+    assert.equal(element('rawConfig').value,raw);
+   }
+   type(-12);
+   for(const error of ['InvalidStereoGainDb','PcmStereoGainUnavailable','PcmStereoGainFailed','PcmStereoGainRollbackFailed']){
+    nextPutError={error,field:path};
+    await submit();
+    assert.equal(focusedElement,gain());
+    assert.match(element('result').textContent,zh?/立体声增益/:/stereo (?:PCM )?gain/i);
+    assert.ok(!element('result').textContent.includes(error));
+   }
+   await submit();
+   assert.equal(playback.pcmCapture.stereoGainDb,-12);
+   changePadded(false);
+   await submit();
+   assert.equal(playback.pcmCapture.allowPaddedStereo,false);
+   sessionState='running';activeConfigurationRevision=currentRevision;
+   await nextPoll();await element('reload').onclick();
+   assert.equal(padded().checked,false);
+   type(-1.25);
+   assert.equal(element('save').dataset.mode,'live');
+   await submit();
+   assert.equal(playback.pcmCapture.allowPaddedStereo,false);
+   assert.equal(playback.pcmCapture.stereoGainDb,-1.25);
+   sessionState='stopped';activeConfigurationRevision=null;
+   await nextPoll();
+  }
+  setLanguage('en');
+  console.log('PASS manual stereo PCM gain, 0.1 dB steps, precision, reset, undo, live apply, presets, disabled draft and bilingual errors');
+ }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 
@@ -5082,6 +5556,14 @@ console.log('PASS configuration page First-Run Setup checklist, inline output se
    assert.doesNotMatch(bannerCopy(),/recover|stop merula|PID|恢复|停止|installation_incomplete/i);
    assert.equal(el('faultRecoverBtn').disabled,true);
    assert.match(el('runtime').textContent,zh?/安装不完整/:/installation.*incomplete/i);
+
+   for(const code of ['LsacFilterInvalid','LsacFilterUnavailable']){
+    mockFault={category:'config_invalid',code,recoverable:true};
+    await scheduledPoll();
+    assert.match(el('faultRecoveryDetail').textContent,code==='LsacFilterInvalid'?/NSPNBF01.*WAV/:zh?/读取权限/:/read permissions/);
+    assert.doesNotMatch(bannerCopy(),/LsacFilter|PID/);
+    assert.equal(el('faultRecoverBtn').disabled,true);
+   }
 
    // Keep the generic web recovery path for eligible faults. A different
    // category with the same PID must never inherit the launch guidance.

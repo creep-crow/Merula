@@ -157,6 +157,110 @@ test "hot output control writes only route intent and preserves capture session"
     try std.testing.expectError(error.OutputRouteUnavailable, controller.command("select-output", testRequest.value));
 }
 
+test "reload-dsp keeps the unified endpoint, acknowledges stereo gain, and isolates transient Solo" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const endpoint = "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}";
+    const initial = Playback{
+        .driver = "asio:test",
+        .asioDll = "C:/fixture/asio.dll",
+        .bridgeDll = "C:/fixture/bridge.dll",
+        .sourcePolicy = "unified",
+        .master = 0.375,
+        .pcmCapture = .{ .enabled = true, .inputEndpointId = endpoint, .captureDll = "C:/fixture/cap.dll", .ingressDll = "C:/fixture/ing.dll" },
+    };
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{ .id = "gain", .outputDirectory = home, .config = .{}, .ownerPid = 123, .endpoint = endpoint, .playback = initial, .activeConfigurationRevision = "0" ** 64 },
+    };
+    defer if (controller.playback_owner) |*parsed| parsed.deinit();
+    defer controller.clearPendingReloads();
+    const request_file = try u.join(&.{ home, "observed", "dsp-reload-request.json" });
+    defer a.free(request_file);
+    const status = try u.join(&.{ home, "observed", "dsp-reload-status.json" });
+    defer a.free(status);
+    const Fixture = struct {
+        fn submit(target: *Controller, profile: Playback, revision: []const u8, transient: bool) !u64 {
+            const bytes = try u.json(.{ .playback = profile, .revision = revision, .preserveConvolution = transient });
+            defer a.free(bytes);
+            var parsed = try u.parse(bytes);
+            defer parsed.deinit();
+            a.free(try target.command("reload-dsp", parsed.value));
+            return target.session.?.pendingDspRequestRevision.?;
+        }
+    };
+    var saved = initial;
+    saved.pcmCapture.?.inputEndpointId = "";
+    saved.pcmCapture.?.stereoGainDb = -12.5;
+    const first = try Fixture.submit(&controller, saved, "1" ** 64, false);
+    var wire = try u.load(request_file);
+    defer wire.deinit();
+    try std.testing.expect(u.yes(u.field(wire.value, "pcmGainOnly")));
+    try std.testing.expectEqual(@as(f64, -12.5), u.field(wire.value, "pcmStereoGainDb").float);
+    try std.testing.expect(u.field(wire.value, "processing") == .null);
+    try std.testing.expectEqual(@as(f64, 0), controller.session.?.playback.?.pcmStereoGainDb().?);
+    try std.testing.expectError(error.DspReloadBusy, Fixture.submit(&controller, saved, "0" ** 64, true));
+    try u.writeJson(status, .{ .revision = first, .configRevision = "1" ** 64, .applied = true, .appliedPcmStereoGainDb = -12.5 });
+    try controller.tick();
+    try std.testing.expectEqualStrings("1" ** 64, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqualStrings(endpoint, controller.session.?.playback.?.pcmCapture.?.inputEndpointId);
+    try std.testing.expectEqual(@as(f64, -12.5), controller.session.?.playback.?.pcmStereoGainDb().?);
+    saved.pcmCapture.?.stereoGainDb = -48;
+    const solo = try Fixture.submit(&controller, saved, "1" ** 64, true);
+    var mask = try u.load(request_file);
+    defer mask.deinit();
+    try std.testing.expect(u.field(mask.value, "pcmStereoGainDb") == .null);
+    try std.testing.expect(u.yes(u.field(u.field(mask.value, "processing"), "preserveConvolution")));
+    try u.writeJson(status, .{ .revision = solo, .configRevision = "1" ** 64, .applied = true });
+    try controller.tick();
+    try std.testing.expectEqual(@as(f64, -12.5), controller.session.?.playback.?.pcmStereoGainDb().?);
+    saved.master = 0.25;
+    const mixed = try Fixture.submit(&controller, saved, "2" ** 64, false);
+    var combined = try u.load(request_file);
+    defer combined.deinit();
+    try std.testing.expectEqual(@as(f64, 0.25), u.field(u.field(combined.value, "processing"), "master").float);
+    try std.testing.expectEqual(@as(f64, -48), try Controller.jsonFloat(u.field(combined.value, "pcmStereoGainDb")));
+    // A legacy host's success for DSP only must not promote a gain it ignored.
+    try u.writeJson(status, .{ .revision = mixed, .configRevision = "2" ** 64, .applied = true });
+    try controller.tick();
+    try std.testing.expect(controller.session.?.dspReloadError != null);
+    try std.testing.expectEqualStrings("1" ** 64, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqual(@as(f64, 0.375), controller.session.?.playback.?.master);
+    try std.testing.expectEqual(@as(f64, -12.5), controller.session.?.playback.?.pcmStereoGainDb().?);
+    // Overlapping fader movements do not rebuild DSP or IRs. Returning to
+    // the original target still sends an explicit undo for an in-flight edit.
+    saved.master = 0.375;
+    const earlier = try Fixture.submit(&controller, saved, "3" ** 64, false);
+    saved.pcmCapture.?.stereoGainDb = -12.5;
+    const undo = try Fixture.submit(&controller, saved, "4" ** 64, false);
+    var latest = try u.load(request_file);
+    defer latest.deinit();
+    try std.testing.expect(undo > earlier and u.yes(u.field(latest.value, "pcmGainOnly")));
+    try std.testing.expectEqual(@as(f64, -12.5), u.field(latest.value, "pcmStereoGainDb").float);
+    try u.writeJson(status, .{
+        .revision = undo,
+        .configRevision = "4" ** 64,
+        .applied = false,
+        .@"error" = "PcmStereoGainFailed",
+        .appliedRevision = earlier,
+        .appliedConfigRevision = "3" ** 64,
+        .appliedPcmStereoGainDb = -48,
+    });
+    try controller.tick();
+    try std.testing.expectEqualStrings("3" ** 64, controller.session.?.activeConfigurationRevision.?);
+    try std.testing.expectEqual(@as(f64, -48), controller.session.?.playback.?.pcmStereoGainDb().?);
+    try std.testing.expectEqualStrings("PcmStereoGainFailed", controller.session.?.dspReloadError.?);
+    saved.pcmCapture.?.allowPaddedStereo = false;
+    try std.testing.expectError(error.RestartRequiredForStructuralChange, Fixture.submit(&controller, saved, "5" ** 64, false));
+}
+
 test "reload-dsp separates pending and active revisions across unprocessed, failed, and consecutive saves" {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -308,6 +412,26 @@ test "reload-dsp separates pending and active revisions across unprocessed, fail
     defer structural_req.deinit();
     try std.testing.expectError(error.RestartRequiredForStructuralChange, controller.command("reload-dsp", structural_req.value));
     try std.testing.expectEqualStrings(rev2, controller.session.?.activeConfigurationRevision.?);
+}
+
+test "new start rejects unavailable LSAC filters before publishing a session" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    var controller = Controller{ .root = home, .home = home, .python = "unused", .port = 0, .telemetryPort = 0 };
+    // A syntactically absolute but unusable filename exercises runtime
+    // preflight without accessing any real playback file or starting a host.
+    var payload = try u.parse(
+        \\{"ownerPid":123,"endpoint":"fixture","playback":{"outputBackend":"wasapi","outputLayout":"7.1.4",
+        \\ "bridgeDll":"C:/fixture/bridge.dll","lsac":{"enabled":true,"filterFile":"C:/fixture/invalid?.nbf"},
+        \\ "wasapi":{"dllPath":"C:/fixture/output.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}"}}}
+    );
+    defer payload.deinit();
+    try std.testing.expectError(error.LsacFilterUnavailable, controller.command("start-session", payload.value));
+    try std.testing.expect(controller.session == null and controller.process == null);
+    try std.testing.expectEqualStrings("idle", controller.state);
+    try std.testing.expectError(error.FileNotFound, temp.dir.access("session.json", .{}));
 }
 
 test "missing orchestrator or failed durable start keeps the stopped session and permits retry" {
@@ -923,6 +1047,12 @@ fn validRevisionHex(rev: []const u8) bool {
 fn stripLiveDsp(cfg: Playback) Playback {
     var copy = cfg;
     copy.master = 1;
+    if (copy.pcmCapture) |*pcm| {
+        pcm.stereoGainDb = 0;
+        // Unified input follows the session endpoint. The saved document
+        // often omits the endpoint that was resolved on start.
+        if (std.mem.eql(u8, copy.sourcePolicy, "unified")) pcm.inputEndpointId = "";
+    }
     if (copy.binauralEnabled()) {
         const settings = copy.binaural orelse @import("binaural.zig").Settings{};
         copy.binaural = .{ .sofaFile = settings.sofaFile, .brirFile = settings.brirFile, .headTracking = settings.headTracking, .decoder = settings.decoder };
@@ -947,6 +1077,16 @@ pub fn onlyLiveDspChanged(a_cfg: Playback, b_cfg: Playback) !bool {
     const norm_b = try u.json(stripLiveDsp(b_cfg));
     defer a.free(norm_b);
     return std.mem.eql(u8, norm_a, norm_b);
+}
+
+fn unchangedExceptPcmGain(active: Playback, next: Playback) !bool {
+    var copy = next;
+    if (copy.pcmCapture) |*capture| capture.stereoGainDb = active.pcmStereoGainDb() orelse 0;
+    const first = try u.json(active);
+    defer a.free(first);
+    const second = try u.json(copy);
+    defer a.free(second);
+    return std.mem.eql(u8, first, second);
 }
 
 const Session = struct {
@@ -1062,12 +1202,416 @@ const Session = struct {
         var report = self.observation("start-error.json", 60000) orelse return null;
         defer report.deinit();
         const err = u.string(u.field(report.value, "errorName")) catch return null;
-        for ([_][]const u8{ "AsioSampleRateUnsupported", "AsioBinauralAbiRequired", "WasapiSampleRateUnsupported", "WasapiUnsupportedFormat", "BinauralRendererUnavailable", "BinauralInitializationFailed" }) |name| {
+        for ([_][]const u8{ "AsioSampleRateUnsupported", "AsioBinauralAbiRequired", "WasapiSampleRateUnsupported", "WasapiUnsupportedFormat", "BinauralRendererUnavailable", "BinauralInitializationFailed", "PcmStereoGainUnavailable" }) |name| {
             if (std.mem.eql(u8, err, name)) return name;
         }
         return null;
     }
 };
+
+// Value-only projection for the unprivileged Web host. Never forward an
+// observation, process identity, window title, path, or arbitrary error text.
+// Binding, controller readiness and cumulative frames do not prove audibility.
+const InputHealth = struct {
+    mediaFoundation: struct {
+        enabled: bool,
+        state: enum { disabled, pending, stale, @"invalid-config", @"untrusted-controller", unavailable, @"watch-ready", @"error" },
+        exitCode: ?u32 = null,
+    },
+    pcmCapture: struct {
+        enabled: bool,
+        state: enum { disabled, pending, stale, unavailable, waiting, capturing, ambiguous, stopped },
+        sourceCount: ?u8 = null,
+        ingressErrors: ?u8 = null,
+        capturedFrames: ?u64 = null,
+        stereoMode: ?StereoMode = null,
+    },
+    output: struct {
+        state: enum { pending, stale, running, waiting, playing, rebuffering, draining, recovering, faulted, unsupported },
+        receivedFrames: ?u64 = null,
+        writtenFrames: ?u64 = null,
+    },
+
+    const Backend = enum { wasapi, asio, unsupported };
+    const StereoMode = enum { direct, padded, other, mixed };
+
+    // Project anonymous mode tags only. An idle ring can retain the last
+    // descriptor of a retired source, so its old tag must not participate.
+    fn activeStereoMode(sources: u.Value, reports: u.Value) ?StereoMode {
+        if (sources != .array or sources.array.items.len > 8 or reports != .array or reports.array.items.len > 8) return null;
+        var result: ?StereoMode = null;
+        for (sources.array.items, 0..) |entry, index| {
+            if (!u.yes(u.field(entry, "active")) or index >= reports.array.items.len) continue;
+            const slot = u.field(entry, "slot");
+            if (slot != .null and (u.number(slot) catch continue) != index) continue;
+            const report = reports.array.items[index];
+            const failure = u.field(report, "error");
+            if (failure != .null and (u.number(failure) catch continue) != 0) continue;
+            const tag = u.string(u.field(report, "stereoMode")) catch continue;
+            const mode = std.meta.stringToEnum(StereoMode, tag) orelse continue;
+            if (mode == .mixed) continue;
+            if (result != null and result != mode) return .mixed;
+            result = mode;
+        }
+        return result;
+    }
+    const Target = struct {
+        backend: Backend,
+        sample_rate: f64,
+        media: bool,
+        pcm: bool,
+
+        fn from(profile: Playback) Target {
+            return .{
+                .backend = std.meta.stringToEnum(Backend, profile.outputBackend) orelse .unsupported,
+                .sample_rate = profile.sampleRate,
+                .media = if (profile.mediaFoundation) |settings| settings.enabled else false,
+                .pcm = if (profile.pcmCapture) |settings| settings.enabled else false,
+            };
+        }
+
+        fn initial(self: Target) InputHealth {
+            return .{
+                .mediaFoundation = .{ .enabled = self.media, .state = if (self.media) .pending else .disabled },
+                .pcmCapture = .{ .enabled = self.pcm, .state = if (self.pcm) .pending else .disabled },
+                .output = .{ .state = if (self.backend == .unsupported) .unsupported else .pending },
+            };
+        }
+    };
+
+    const Report = struct {
+        doc: std.json.Parsed(Document),
+        mtime: i128,
+
+        fn read(root: []const u8, directory: []const u8, name: []const u8, limit: usize) ?Report {
+            const path = u.join(&.{ directory, name }) catch return null;
+            defer a.free(path);
+            const win = module_guard.win;
+            const report_handle = module_guard.openFileNoReparse(a, path, win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_DELETE, null, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, root) catch return null;
+            const file = std.fs.File{ .handle = report_handle };
+            defer file.close();
+            var info: c.BY_HANDLE_FILE_INFORMATION = undefined;
+            if (c.GetFileInformationByHandle(report_handle, &info) == 0 or info.nNumberOfLinks != 1) return null;
+            const stat = file.stat() catch return null;
+            if (stat.kind != .file or stat.size > limit or stat.mtime > std.time.nanoTimestamp()) return null;
+            const bytes = file.readToEndAlloc(a, limit) catch return null;
+            defer a.free(bytes);
+            // Bound nesting and reject duplicate keys even inside ignored fields.
+            const doc = Document.parse(a, bytes) catch return null;
+            return .{ .doc = doc, .mtime = stat.mtime };
+        }
+    };
+
+    const Sample = struct {
+        health: InputHealth,
+        media_time: ?i128 = null,
+        pcm_time: ?i128 = null,
+        output_time: ?i128 = null,
+
+        fn read(target: Target, home: []const u8, session_id: [32]u8) Sample {
+            var result = Sample{ .health = target.initial() };
+            if (target.media) {
+                if (Report.read(home, home, "mft-status.json", 4096)) |report| {
+                    defer report.doc.deinit();
+                    result.media_time = report.mtime;
+                    result.health.readMedia(report.doc.value.root);
+                }
+            }
+            // The scheduler creates sessions from a 16-byte random nonce.
+            // Derive the path from that ID, never from a report's contents.
+            for (session_id) |ch| if (!std.ascii.isHex(ch)) return result;
+            const observed = u.join(&.{ home, "sessions", &session_id, "observed" }) catch return result;
+            defer a.free(observed);
+            if (target.pcm) {
+                if (Report.read(home, observed, "pcm-capture.json", 65536)) |report| {
+                    defer report.doc.deinit();
+                    result.health.readPcm(report.doc.value.root);
+                    // Setup failure is written once, only in this session.
+                    if (result.health.pcmCapture.state != .unavailable) result.pcm_time = report.mtime;
+                }
+            }
+            const name = switch (target.backend) {
+                .wasapi => "wasapi-output.json",
+                .asio => "asio-output.json",
+                .unsupported => return result,
+            };
+            if (Report.read(home, observed, name, 32768)) |report| {
+                defer report.doc.deinit();
+                result.output_time = report.mtime;
+                result.health.readOutput(report.doc.value.root, target);
+            }
+            return result;
+        }
+
+        fn expired(now: i128, timestamp: ?i128, seconds: u32) bool {
+            const modified = timestamp orelse return false;
+            return now < modified or now - modified > @as(i128, seconds) * std.time.ns_per_s;
+        }
+
+        // Expire by writer time even if the probe itself stalls. FSA refreshes
+        // every 30 seconds, while host observations arrive once a second.
+        fn current(self: Sample, now: i128) InputHealth {
+            var health = self.health;
+            if (expired(now, self.media_time, 45)) health.mediaFoundation = .{ .enabled = true, .state = .stale };
+            if (expired(now, self.pcm_time, 2)) health.pcmCapture = .{ .enabled = true, .state = .stale };
+            if (expired(now, self.output_time, 2)) health.output = .{ .state = .stale };
+            return health;
+        }
+    };
+
+    fn readMedia(self: *InputHealth, v: u.Value) void {
+        const name = u.string(u.field(v, "state")) catch return;
+        const enabled = u.field(v, "enabled");
+        const media = &self.mediaFoundation;
+        if (enabled == .null and std.mem.eql(u8, name, "invalid-config")) {
+            media.state = .@"invalid-config";
+            return;
+        }
+        if (!u.yes(enabled)) return;
+        const code = u.field(v, "exitCode");
+        const exit_code = Session.frameCount(code);
+        if (code != .null and exit_code == null) return;
+        const state = std.meta.stringToEnum(@TypeOf(media.state), name) orelse return;
+        switch (state) {
+            .@"watch-ready" => if (exit_code != 0) return,
+            .@"error" => if (exit_code == 0) return,
+            .@"untrusted-controller", .unavailable => if (exit_code != null) return,
+            else => return,
+        }
+        media.state = state;
+        media.exitCode = exit_code;
+    }
+
+    fn countSources(values: u.Value, comptime errors: bool) ?u8 {
+        if (values != .array or values.array.items.len > 8) return null;
+        var count: u8 = 0;
+        for (values.array.items) |entry| {
+            if (errors) {
+                if (entry == .null) continue;
+                if (entry != .string) return null;
+                count += 1;
+            } else {
+                const active = u.field(entry, "active");
+                if (active != .bool) return null;
+                if (active.bool) count += 1;
+            }
+        }
+        return count;
+    }
+
+    // JSON counters are consumed by JavaScript. Never round a large integer
+    // or turn a missing observation into an apparently measured zero.
+    fn frames(v: u.Value) ?u64 {
+        const value = u.number(v) catch return null;
+        return if (value <= (1 << 53) - 1) value else null;
+    }
+
+    fn readPcm(self: *InputHealth, v: u.Value) void {
+        const pcm = &self.pcmCapture;
+        pcm.stereoMode = null;
+        if (u.field(v, "state") != .null) {
+            const name = u.string(u.field(v, "state")) catch return;
+            if (std.mem.eql(u8, name, "unavailable")) pcm.state = .unavailable;
+            return;
+        }
+        const capture = u.field(v, "capture");
+        pcm.state = switch (u.number(u.field(capture, "state")) catch return) {
+            0 => .waiting,
+            1 => .capturing,
+            2 => .ambiguous,
+            3 => .stopped,
+            else => return,
+        };
+        pcm.sourceCount = countSources(u.field(capture, "sources"), false);
+        if (pcm.state == .capturing and (pcm.sourceCount orelse 0) > 0)
+            pcm.stereoMode = activeStereoMode(u.field(capture, "sources"), u.field(v, "ingressSources"));
+        pcm.ingressErrors = countSources(u.field(v, "ingressErrors"), true);
+        pcm.capturedFrames = frames(u.field(capture, "frames"));
+    }
+
+    fn observedRate(value: u.Value) ?f64 {
+        // Document retains decimal and exponent tokens as number_string.
+        if (value == .number_string) return Session.rate(.{ .float = std.fmt.parseFloat(f64, value.number_string) catch return null });
+        return Session.rate(value);
+    }
+
+    fn readOutput(self: *InputHealth, v: u.Value, target: Target) void {
+        const backend = u.string(u.field(v, "outputBackend")) catch return;
+        if (!std.mem.eql(u8, backend, @tagName(target.backend)) or
+            observedRate(u.field(v, "configuredDeviceSampleRate")) != target.sample_rate or
+            observedRate(u.field(v, "sourceSampleRate")) != output_stream.source_rate) return;
+        const name = u.string(u.field(v, "state")) catch return;
+        const state = std.meta.stringToEnum(@TypeOf(self.output.state), name) orelse return;
+        switch (state) {
+            .running, .recovering, .faulted => if (target.backend != .wasapi) return,
+            .waiting, .playing, .rebuffering, .draining => if (target.backend != .asio) return,
+            else => return,
+        }
+        self.output.state = if (u.field(v, "failure") != .null) .faulted else state;
+        self.output.receivedFrames = frames(u.field(v, "receivedFrames"));
+        self.output.writtenFrames = frames(u.field(v, "writtenFrames"));
+    }
+};
+
+test "input health reports stereo gain modes from active PCM slots only" {
+    const target = InputHealth.Target.from(.{ .pcmCapture = .{ .enabled = true } });
+    var health = target.initial();
+    const Case = struct { state: u32 = 1, first: bool = true, second: bool = true, a: []const u8 = "direct", b: []const u8 = "padded", expected: ?InputHealth.StereoMode };
+    for ([_]Case{
+        .{ .expected = .mixed },
+        .{ .first = false, .expected = .padded },
+        .{ .second = false, .expected = .direct },
+        .{ .a = "other", .b = "other", .expected = .other },
+        .{ .a = "unknown", .b = "PRIVATE", .expected = null },
+        .{ .a = "mixed", .b = "unknown", .expected = null },
+        .{ .first = false, .second = false, .expected = null },
+        .{ .state = 2, .expected = null },
+    }) |case| {
+        const bytes = try u.json(.{
+            .capture = .{ .state = case.state, .sources = .{ .{ .active = case.first }, .{ .active = case.second } } },
+            .ingressSources = .{ .{ .stereoMode = case.a }, .{ .stereoMode = case.b } },
+        });
+        defer a.free(bytes);
+        var parsed = try u.parse(bytes);
+        defer parsed.deinit();
+        health.readPcm(parsed.value);
+        try std.testing.expectEqual(case.expected, health.pcmCapture.stereoMode);
+    }
+}
+
+test "input health survives missing telemetry, redacts observations and cannot cross session generations" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const home = try temp.dir.realpathAlloc(alloc, ".");
+    const id = "a" ** 32;
+    const output = try std.fs.path.join(alloc, &.{ home, "sessions", id });
+    const media = try std.fs.path.join(alloc, &.{ home, "mft-status.json" });
+    const pcm = try std.fs.path.join(alloc, &.{ output, "observed", "pcm-capture.json" });
+    const wasapi = try std.fs.path.join(alloc, &.{ output, "observed", "wasapi-output.json" });
+    var controller = Controller{
+        .root = home,
+        .home = home,
+        .python = "unused",
+        .port = 0,
+        .telemetryPort = 0,
+        .state = "running",
+        .session = .{ .id = id, .outputDirectory = output, .config = .{}, .ownerPid = 123, .endpoint = "fixture" },
+    };
+    defer controller.resetTestSignalStatusCache();
+    var probe = TelemetryProbe{ .controller = &controller };
+    try std.testing.expect(controller.inputHealthLocked(true) == null);
+    controller.session.?.playback = .{ .outputBackend = "wasapi", .mediaFoundation = .{ .enabled = true }, .pcmCapture = .{ .enabled = true } };
+    const target = controller.telemetryProbeTarget();
+    probe.poll(target);
+    const empty = controller.inputHealthLocked(true).?;
+    try std.testing.expect(empty.mediaFoundation.state == .pending and empty.pcmCapture.state == .pending and empty.output.state == .pending);
+    try u.writeJson(media, .{ .enabled = true, .state = "error", .exitCode = 24, .errorName = "PRIVATE" });
+    try u.write(pcm,
+        \\{"capture":{"state":1,"frames":4800,"sources":[{"active":true,"pid":123456},{"active":false}]},"ingressSources":[{"stereoMode":"padded","sourceKeyHi":"PRIVATE"},{"stereoMode":"direct"}],"ingressErrors":[null,"PRIVATE"],"applicationWindow":{"title":"PRIVATE"}}
+    );
+    try u.write(wasapi,
+        \\{"outputBackend":"wasapi","state":"running","sourceSampleRate":48000,"configuredDeviceSampleRate":4.8e4,"receivedFrames":4800,"writtenFrames":9600,"endpointId":"PRIVATE"}
+    );
+    // Status uses the probe cache. A status request alone cannot load files
+    // into the projection, even if reports appeared since the last sample.
+    try std.testing.expect(controller.inputHealthLocked(true).?.mediaFoundation.state == .pending);
+    probe.poll(target);
+    const bytes = try controller.status();
+    defer a.free(bytes);
+    var parsed = try u.parse(bytes);
+    defer parsed.deinit();
+    const health = u.field(parsed.value, "inputHealth");
+    const mf = u.field(health, "mediaFoundation");
+    const capture = u.field(health, "pcmCapture");
+    const device = u.field(health, "output");
+    try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed.value, "dataState")));
+    try std.testing.expectEqualStrings("error", try u.string(u.field(mf, "state")));
+    try std.testing.expectEqual(@as(u64, 24), try u.number(u.field(mf, "exitCode")));
+    try std.testing.expectEqualStrings("capturing", try u.string(u.field(capture, "state")));
+    try std.testing.expectEqualStrings("padded", try u.string(u.field(capture, "stereoMode")));
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(capture, "sourceCount")));
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(capture, "ingressErrors")));
+    try std.testing.expectEqual(@as(u64, 4800), try u.number(u.field(capture, "capturedFrames")));
+    try std.testing.expectEqualStrings("running", try u.string(u.field(device, "state")));
+    try std.testing.expectEqual(@as(u64, 4800), try u.number(u.field(device, "receivedFrames")));
+    try std.testing.expectEqual(@as(u64, 9600), try u.number(u.field(device, "writtenFrames")));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "PRIVATE") == null);
+    try std.testing.expect(u.field(u.field(parsed.value, "session"), "inputHealth") == .null);
+    const stale = controller.input_health.?.current(std.time.nanoTimestamp() + 3 * std.time.ns_per_s);
+    try std.testing.expect(stale.mediaFoundation.exitCode == 24);
+    try std.testing.expect(stale.pcmCapture.state == .stale and stale.pcmCapture.capturedFrames == null and stale.pcmCapture.sourceCount == null and stale.pcmCapture.ingressErrors == null);
+    try std.testing.expect(stale.pcmCapture.stereoMode == null);
+    try std.testing.expect(stale.output.state == .stale and stale.output.receivedFrames == null and stale.output.writtenFrames == null);
+    const expired = controller.input_health.?.current(std.time.nanoTimestamp() + 46 * std.time.ns_per_s);
+    try std.testing.expect(expired.mediaFoundation.state == .stale and expired.mediaFoundation.exitCode == null);
+    try u.writeJson(pcm, .{ .state = "unavailable", .errorName = "PRIVATE" });
+    probe.poll(target);
+    const later = controller.input_health.?.current(std.time.nanoTimestamp() + 60 * std.time.ns_per_s);
+    try std.testing.expect(later.pcmCapture.state == .unavailable and later.pcmCapture.capturedFrames == null);
+    const old_sample = controller.input_health;
+    controller.bumpHookProofGenerationLocked();
+    controller.updateTelemetry(target.generation, true, old_sample);
+    try std.testing.expect(controller.input_health == null and !controller.telemetry_live.load(.acquire));
+    try std.testing.expect(controller.inputHealthLocked(true).?.pcmCapture.state == .pending);
+    controller.state = "stopped";
+    const stopped = try controller.status();
+    defer a.free(stopped);
+    try std.testing.expect(std.mem.indexOf(u8, stopped, "\"inputHealth\":null") != null);
+}
+
+test "input health refuses malformed and oversized observations, future data and unsupported sources" {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const home = try temp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const media = try u.join(&.{ home, "mft-status.json" });
+    defer a.free(media);
+    const id = [_]u8{'b'} ** 32;
+    const disabled = InputHealth.Target.from(.{ .outputBackend = "aoip" });
+    const inactive = InputHealth.Sample.read(disabled, home, id).health;
+    try std.testing.expect(inactive.mediaFoundation.state == .disabled and inactive.pcmCapture.state == .disabled and inactive.output.state == .unsupported);
+    const target = InputHealth.Target.from(.{ .mediaFoundation = .{ .enabled = true }, .pcmCapture = .{ .enabled = true } });
+    for ([_][]const u8{
+        "{}",
+        " " ** 4097,
+        "{\"enabled\":true,\"state\":\"bad-name\"}",
+        "{\"enabled\":false,\"state\":\"watch-ready\",\"exitCode\":0}",
+        "{\"enabled\":true,\"state\":\"watch-ready\",\"exitCode\":24}",
+        "{\"enabled\":true,\"state\":\"error\",\"exitCode\":-1}",
+        "{\"enabled\":true,\"state\":\"error\",\"exitCode\":0,\"exitCode\":24}",
+    }) |bad| {
+        try u.write(media, bad);
+        const sample = InputHealth.Sample.read(target, home, id);
+        try std.testing.expect(sample.health.mediaFoundation.state == .pending and sample.health.mediaFoundation.exitCode == null);
+    }
+    try u.writeJson(media, .{ .enabled = true, .state = "watch-ready", .exitCode = 0 });
+    try std.testing.expect(InputHealth.Sample.read(target, home, id).health.mediaFoundation.state == .@"watch-ready");
+    {
+        const file = try std.fs.cwd().openFile(media, .{ .mode = .read_write });
+        defer file.close();
+        const future = std.time.nanoTimestamp() + 60 * std.time.ns_per_s;
+        try file.updateTimes(future, future);
+    }
+    try std.testing.expect(InputHealth.Sample.read(target, home, id).health.mediaFoundation.state == .pending);
+    var health = target.initial();
+    var pcm = try u.parse(
+        \\{"capture":{"state":2,"frames":9007199254740992,"sources":[{"active":1}]},"ingressErrors":[false]}
+    );
+    defer pcm.deinit();
+    health.readPcm(pcm.value);
+    try std.testing.expect(health.pcmCapture.state == .ambiguous and health.pcmCapture.capturedFrames == null and health.pcmCapture.sourceCount == null and health.pcmCapture.ingressErrors == null);
+    var asio = try u.parse(
+        \\{"outputBackend":"asio","state":"playing","configuredDeviceSampleRate":48000,"sourceSampleRate":48000,"receivedFrames":0,"writtenFrames":-1}
+    );
+    defer asio.deinit();
+    health.readOutput(asio.value, .{ .backend = .asio, .sample_rate = 96000, .media = false, .pcm = false });
+    try std.testing.expect(health.output.state == .pending and health.output.receivedFrames == null);
+    health.readOutput(asio.value, target);
+    try std.testing.expect(health.output.state == .playing and health.output.receivedFrames == 0 and health.output.writtenFrames == null);
+}
 
 test "reported frame counts are unsigned integer fields including zero" {
     for ([_]u.Value{ .null, .{ .bool = true }, .{ .integer = -1 }, .{ .integer = 1 << 32 }, .{ .float = 48.5 }, .{ .string = "48" } }) |value| {
@@ -1189,6 +1733,8 @@ const PendingReload = struct {
     request: u64,
     revision: []const u8,
     owner: std.json.Parsed(Playback),
+    stereo_gain_db: ?f64 = null,
+    pcm_gain_only: bool = false,
 };
 
 pub const Controller = struct {
@@ -1229,6 +1775,7 @@ pub const Controller = struct {
     test_signal_status_loads: u64 = 0,
     mutex: std.Thread.Mutex = .{},
     telemetry_live: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    input_health: ?InputHealth.Sample = null,
     hook_proof_generation: u64 = 1,
     hook_proof_observation: HookObservation = .{},
     hook_proof_observed_ms: u64 = 0,
@@ -1247,6 +1794,9 @@ pub const Controller = struct {
     const TelemetryTarget = struct {
         running: bool,
         port: u16,
+        generation: u64,
+        health: ?InputHealth.Target = null,
+        session_id: [32]u8 = undefined,
     };
     pub const HookProofInput = struct {
         generation: u64,
@@ -1283,19 +1833,32 @@ pub const Controller = struct {
     fn telemetryProbeTarget(self: *Controller) TelemetryTarget {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return .{
+        var target = TelemetryTarget{
             .running = std.mem.eql(u8, self.state, "running"),
             .port = self.telemetryPort,
+            .generation = self.hook_proof_generation,
         };
+        if (!target.running) return target;
+        const session = self.session orelse return target;
+        const profile = session.playback orelse return target;
+        if (session.id.len != target.session_id.len) return target;
+        @memcpy(&target.session_id, session.id);
+        target.health = InputHealth.Target.from(profile);
+        return target;
     }
-    fn updateTelemetryLive(self: *Controller, live: bool) void {
+    fn updateTelemetry(self: *Controller, generation: u64, live: bool, health: ?InputHealth.Sample) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (std.mem.eql(u8, self.state, "running")) {
-            self.telemetry_live.store(live, .release);
-        } else {
-            self.telemetry_live.store(false, .release);
-        }
+        if (generation != self.hook_proof_generation or !std.mem.eql(u8, self.state, "running")) return;
+        self.telemetry_live.store(live, .release);
+        self.input_health = health;
+    }
+    fn inputHealthLocked(self: *const Controller, running: bool) ?InputHealth {
+        if (!running) return null;
+        const session = self.session orelse return null;
+        const profile = session.playback orelse return null;
+        if (self.input_health) |sample| return sample.current(std.time.nanoTimestamp());
+        return InputHealth.Target.from(profile).initial();
     }
     fn hasDiskSessionLocked(self: *const Controller) bool {
         const session_path = u.join(&.{ self.home, "session.json" }) catch return true;
@@ -1316,6 +1879,8 @@ pub const Controller = struct {
     }
     fn bumpHookProofGenerationLocked(self: *Controller) void {
         self.hook_proof_generation +%= 1;
+        self.input_health = null;
+        self.telemetry_live.store(false, .release);
         self.hook_proof_valid = false;
         self.hook_proof_wake_mutex.lock();
         self.hook_proof_latest_generation = self.hook_proof_generation;
@@ -1610,9 +2175,12 @@ pub const Controller = struct {
         for (self.pending_reloads.items) |*item| item.owner.deinit();
         self.pending_reloads.clearAndFree(a);
     }
-    fn promoteReload(self: *Controller, request_id: u64, revision: []const u8) bool {
+    fn promoteReload(self: *Controller, request_id: u64, revision: []const u8, gain: ?f64) bool {
         for (self.pending_reloads.items, 0..) |item, i| {
             if (item.request != request_id or !std.mem.eql(u8, item.revision, revision)) continue;
+            // Older hosts ignore unknown request fields. Never report a gain
+            // edit as active without confirmation of the actual target.
+            if (item.stereo_gain_db != null and item.stereo_gain_db != gain) return false;
             const applied = self.pending_reloads.swapRemove(i);
             if (self.playback_owner) |*prior| prior.deinit();
             self.playback_owner = applied.owner;
@@ -1638,6 +2206,7 @@ pub const Controller = struct {
         const ack_cfg_rev: ?[]const u8 = u.string(u.field(ack.value, "configRevision")) catch null;
         const applied_req = u.number(u.field(ack.value, "appliedRevision")) catch null;
         const applied_cfg = u.string(u.field(ack.value, "appliedConfigRevision")) catch null;
+        const applied_gain = jsonFloat(u.field(ack.value, "appliedPcmStereoGainDb")) catch null;
         if (ack_rev < pending_req) {
             // An older acknowledgement must never complete the newest edit.
             // Once an in-flight commit is confirmed, earlier snapshots cannot
@@ -1659,14 +2228,14 @@ pub const Controller = struct {
         }
         const consistent = (applied_req == null and applied_cfg == null) or
             (applied_req == pending_req and applied_cfg != null and ack_cfg_rev != null and std.mem.eql(u8, applied_cfg.?, ack_cfg_rev.?));
-        if (ack_applied and ack_err == null and consistent and ack_cfg_rev != null and self.promoteReload(ack_rev, ack_cfg_rev.?)) {
+        if (ack_applied and ack_err == null and consistent and ack_cfg_rev != null and self.promoteReload(ack_rev, ack_cfg_rev.?, applied_gain)) {
             session.dspReloadError = null;
         } else {
             session.dspReloadError = if (ack_err) |msg| try a.dupe(u8, msg) else if (ack_applied) "DspReloadRevisionMismatch" else "DspReloadFailed";
             // A failed request can be the first acknowledgement we see after
             // a successful earlier commit. A transient edit may reuse a digest.
             if (!ack_applied and applied_req != null and applied_req.? < pending_req and applied_cfg != null) {
-                _ = self.promoteReload(applied_req.?, applied_cfg.?);
+                _ = self.promoteReload(applied_req.?, applied_cfg.?, applied_gain);
             }
         }
         session.pendingConfigurationRevision = null;
@@ -1954,7 +2523,7 @@ pub const Controller = struct {
         const observed = self.cachedHookObservationLocked(c.GetTickCount64());
         const session = if (self.session) |s| s.withOutputStatus(running) else null;
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config });
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
@@ -2054,6 +2623,7 @@ pub const Controller = struct {
             if (self.process != null or (!std.mem.eql(u8, self.state, "idle") and !std.mem.eql(u8, self.state, "stopped"))) return error.RecoveryRequired;
             // Prove the installation and prepare all inputs before publishing a
             // session that recovery would otherwise have to treat as live.
+            if (playback) |profile| try profile.checkLsacFilter();
             const verified_script = try SessionScript.launch.resolve(self.root);
             defer a.free(verified_script);
             const powershell = try module_guard.systemPowerShellPath(a);
@@ -2177,12 +2747,29 @@ pub const Controller = struct {
             if (self.pending_reloads.items.len >= max_pending_reloads) return error.DspReloadBusy;
             var next_owner: ?std.json.Parsed(Playback) = try @import("desktop_playback.zig").parseValue(a, u.field(value, "playback"));
             defer if (next_owner) |*parsed| parsed.deinit();
-            try next_owner.?.value.validate();
+            const owner_allocator = next_owner.?.arena.allocator();
+            try next_owner.?.value.resolvePcmInput(owner_allocator, session.endpoint);
             if (!try onlyLiveDspChanged(active_playback, next_owner.?.value)) return error.RestartRequiredForStructuralChange;
+            const preserve_convolution = u.yes(u.field(value, "preserveConvolution"));
+            const active_gain = active_playback.pcmStereoGainDb();
+            var gain_pending = false;
+            var output_pending = false;
+            for (self.pending_reloads.items) |item| {
+                gain_pending = gain_pending or item.stereo_gain_db != null;
+                output_pending = output_pending or !item.pcm_gain_only;
+            }
+            if (preserve_convolution) {
+                // A transient mask must not supersede an unacknowledged
+                // permanent gain or carry a draft target into the session.
+                if (gain_pending) return error.DspReloadBusy;
+                if (next_owner.?.value.pcmCapture) |*capture| capture.stereoGainDb = active_gain orelse 0;
+            }
+            const next_gain = next_owner.?.value.pcmStereoGainDb();
+            const gain = if (gain_pending or next_gain != active_gain) next_gain else null;
+            const gain_only = gain != null and !output_pending and
+                try unchangedExceptPcmGain(active_playback, next_owner.?.value);
             const dsp = next_owner.?.value.processingConfig();
             try dsp.validate();
-            const preserve_convolution = u.yes(u.field(value, "preserveConvolution"));
-            const owner_allocator = next_owner.?.arena.allocator();
             const config_revision = if (u.field(value, "revision") != .null) blk: {
                 const supplied = try u.string(u.field(value, "revision"));
                 if (!validRevisionHex(supplied)) return error.InvalidConfigurationRevision;
@@ -2213,9 +2800,12 @@ pub const Controller = struct {
             const gcount = @min(@as(usize, dsp.eq_global_count), @import("output_processing.zig").max_eq_bands);
             // No fallible ownership transfer after publishing to the host.
             try self.pending_reloads.ensureUnusedCapacity(a, 1);
-            try u.writeJson(path, .{
+            if (gain_only) {
+                try u.writeJson(path, .{ .revision = revision, .configRevision = config_revision, .pcmGainOnly = true, .pcmStereoGainDb = gain });
+            } else try u.writeJson(path, .{
                 .revision = revision,
                 .configRevision = config_revision,
+                .pcmStereoGainDb = gain,
                 .binaural = if (next_owner.?.value.binauralEnabled()) next_owner.?.value.binaural orelse @import("binaural.zig").Settings{} else null,
                 .processing = .{
                     .channels = dsp.channels,
@@ -2243,7 +2833,13 @@ pub const Controller = struct {
                         null,
                 },
             });
-            self.pending_reloads.appendAssumeCapacity(.{ .request = revision, .revision = config_revision, .owner = next_owner.? });
+            self.pending_reloads.appendAssumeCapacity(.{
+                .request = revision,
+                .revision = config_revision,
+                .owner = next_owner.?,
+                .stereo_gain_db = gain,
+                .pcm_gain_only = gain_only,
+            });
             next_owner = null;
             self.session.?.pendingConfigurationRevision = config_revision;
             self.session.?.pendingDspRequestRevision = revision;
@@ -2425,11 +3021,19 @@ const TelemetryProbe = struct {
         }
     }
 
+    fn poll(self: *TelemetryProbe, target: Controller.TelemetryTarget) void {
+        // Diagnostics remain available even when telemetry returns 404.
+        // Do all file and network work outside the controller lock.
+        const live = target.port != 0 and telemetryLive(target.port);
+        const health = if (target.health) |capture| InputHealth.Sample.read(capture, self.controller.home, target.session_id) else null;
+        self.controller.updateTelemetry(target.generation, live, health);
+    }
+
     fn run(self: *TelemetryProbe) void {
         var next_probe_at: u64 = 0;
         while (!self.stop_flag.load(.acquire)) {
             const target = self.controller.telemetryProbeTarget();
-            if (!target.running or target.port == 0) {
+            if (!target.running) {
                 self.controller.telemetry_live.store(false, .release);
                 next_probe_at = 0;
                 c.Sleep(25);
@@ -2437,8 +3041,7 @@ const TelemetryProbe = struct {
             }
             const now = c.GetTickCount64();
             if (now >= next_probe_at) {
-                const live = telemetryLive(target.port);
-                self.controller.updateTelemetryLive(live);
+                self.poll(target);
                 next_probe_at = c.GetTickCount64() + self.interval_ms;
             }
             c.Sleep(25);
@@ -3281,7 +3884,7 @@ test "Controller.status reads cached atomic telemetry flag without blocking and 
     defer parsed_initial.deinit();
     try std.testing.expectEqualStrings("waiting-or-stale", try u.string(u.field(parsed_initial.value, "dataState")));
 
-    controller.updateTelemetryLive(true);
+    controller.updateTelemetry(controller.hook_proof_generation, true, null);
     const live_json = try controller.status();
     defer a.free(live_json);
     var parsed_live = try u.parse(live_json);
