@@ -154,20 +154,20 @@ assert.equal(t('config.sync.runningUnknown', {}, 'zh'), '会话运行中 · 当�
 assert.ok(!t('config.sync.runningUnknown', {}, 'zh').includes('· ·'));
 
 // Per-channel peak/clip latch labels (#58)
-assert.equal(t('app.channel.clipSummary', {count: 1}, 'en'), '1 clipped');
-assert.equal(t('app.channel.clipSummary', {count: 1}, 'zh'), '1 路削波');
-assert.equal(t('app.channel.resetClip', {}, 'en'), 'Clear clip');
-assert.equal(t('app.channel.resetClip', {}, 'zh'), '清除削波');
+assert.equal(t('app.channel.clipSummary', {count: 1}, 'en'), '1 ≥ 0 dBFS');
+assert.equal(t('app.channel.clipSummary', {count: 1}, 'zh'), '1 路 ≥ 0 dBFS');
+assert.equal(t('app.channel.resetClip', {}, 'en'), 'Reset pre-DSP peaks');
+assert.equal(t('app.channel.resetClip', {}, 'zh'), '清除前级峰值');
 assert.equal(t('app.inspector.peakHold', {}, 'en'), 'Peak hold');
 assert.equal(t('app.inspector.peakHold', {}, 'zh'), '峰值保持');
-assert.equal(t('app.inspector.clippingStatus', {}, 'en'), 'Clipping');
-assert.equal(t('app.inspector.clippingStatus', {}, 'zh'), '削波状态');
+assert.equal(t('app.inspector.clippingStatus', {}, 'en'), 'Pre-DSP level');
+assert.equal(t('app.inspector.clippingStatus', {}, 'zh'), 'DSP 前电平');
 assert.equal(t('app.inspector.clippingOver', {}, 'en'), '0 dBFS or above');
 assert.equal(t('app.inspector.clippingOver', {}, 'zh'), '达到或超过 0 dBFS');
 assert.equal(t('app.inspector.clippingOk', {}, 'en'), 'OK');
 assert.equal(t('app.inspector.clippingOk', {}, 'zh'), '正常');
-assert.equal(t('app.inspector.clipSnapshots', {}, 'en'), 'Clipped snapshots');
-assert.equal(t('app.inspector.clipSnapshots', {}, 'zh'), '削波快照');
+assert.equal(t('app.inspector.clipSnapshots', {}, 'en'), 'Snapshots ≥ 0 dBFS');
+assert.equal(t('app.inspector.clipSnapshots', {}, 'zh'), '满刻度及以上快照');
 assert.equal(t('common.unavailable', {}, 'en'), 'Unavailable');
 assert.equal(t('common.unavailable', {}, 'zh'), '不可用');
 

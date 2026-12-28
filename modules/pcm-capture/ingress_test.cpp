@@ -1,9 +1,10 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
+// Modified by the Merula project, 2026-12-29. See MODIFICATIONS.md.
 #include "pcm_ingress.cpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <vector>
 static std::vector<unsigned char> last;static uint64_t calls=0;
 static int accept(void*,uint64_t seq,uint32_t channels,const unsigned char*data,size_t bytes){assert(seq==calls++);assert(channels==2);last.assign(data,data+bytes);return 0;}
@@ -12,18 +13,19 @@ struct Output {
  HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
  std::atomic<uint32_t> calls{0};
  float expected;
- explicit Output(float value) : expected(value) { assert(ready); }
+ uint32_t channels;
+ Output(float value, uint32_t count) : expected(value), channels(count) { assert(ready); }
  ~Output() { CloseHandle(ready); }
 };
 
 static int accept_source(void* context, uint64_t seq, uint32_t channels, const unsigned char* data, size_t bytes) {
  auto& output = *static_cast<Output*>(context);
  assert(seq == output.calls.load());
- assert(channels == 2 && bytes == 2 * (32 + 480 * sizeof(float)));
+ assert(channels == output.channels && bytes == channels * (32 + 480 * sizeof(float)));
  for (uint32_t sample = 0; sample < 480; ++sample) {
   float left, right;
-  memcpy(&left, data + 64 + sample * sizeof(float), sizeof(float));
-  memcpy(&right, data + 64 + (480 + sample) * sizeof(float), sizeof(float));
+  memcpy(&left, data + channels * 32 + sample * sizeof(float), sizeof(float));
+  memcpy(&right, data + channels * 32 + (480 + sample) * sizeof(float), sizeof(float));
   assert(left == output.expected && right == -output.expected);
  }
  ++output.calls;
@@ -42,9 +44,12 @@ struct Source {
  HANDLE mapping, event;
  PcmRing* ring;
  Output output;
+ float input;
  void* ingress;
 
- Source(uint32_t lane, float value, bool preserve = false, bool leased = false) : output(value) {
+ Source(uint32_t lane, float value, bool preserve = false, bool leased = false,
+        std::optional<float> gain = std::nullopt, bool padded = false)
+     : output(value * gain.value_or(1.0f), padded ? 8u : 2u), input(value) {
   swprintf(mappingName, 80, L"Local\\Merula-ingress-test-%lu-%u", GetCurrentProcessId(), lane);
   swprintf(eventName, 80, L"%ls-ready", mappingName);
   mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(PcmRing), mappingName);
@@ -56,23 +61,33 @@ struct Source {
   ring->version = PCM_RING_VERSION;
   ring->slots = PCM_SLOTS;
   ring->slotBytes = sizeof(PcmSlot);
-  if (leased) {
-   ingress = nsp_pcm_ingress_open_binaural_leased(mappingName, eventName, &output, accept_source_leased);
+  if (gain) {
+   // A hot producer can have a complete packet queued before open returns.
+   publish(0, 0, 480);
+   ingress = nsp_pcm_ingress_open_v2(mappingName, eventName, &output, leased ? nullptr : accept_source,
+                                     leased ? accept_source_leased : nullptr, preserve, *gain, padded);
+  } else if (leased) {
+   ingress = (preserve ? nsp_pcm_ingress_open_binaural_leased : nsp_pcm_ingress_open_leased)(
+       mappingName, eventName, &output, accept_source_leased);
   } else {
    ingress = (preserve ? nsp_pcm_ingress_open_binaural : nsp_pcm_ingress_open)(
        mappingName, eventName, &output, accept_source);
   }
   assert(ingress);
   assert(static_cast<PcmIngress*>(ingress)->preserveBed == preserve);
+  assert(static_cast<PcmIngress*>(ingress)->allowPaddedStereo == padded);
  }
 
  void publish(uint32_t index, uint64_t firstFrame, uint32_t frames) {
   auto& slot = ring->blocks[index];
   assert(InterlockedCompareExchange(&slot.ready, 0, 0) == 0);
-  slot.descriptor = {sizeof(PcmDescriptor), 123, 456, 1, 48000, 2, 3, frames, 99, firstFrame, 0, 0, 0, 0, 0, {}};
+  const uint32_t count = output.channels;
+  slot.descriptor = {sizeof(PcmDescriptor), 123, 456, 1, 48000, count, count == 8 ? 0x63fu : 3u,
+                     frames, 99, firstFrame, 0, 0, 0, 0, 0, {}};
   for (uint32_t sample = 0; sample < frames; ++sample) {
-   slot.pcm[sample * 2] = output.expected;
-   slot.pcm[sample * 2 + 1] = -output.expected;
+   slot.pcm[sample * count] = input;
+   slot.pcm[sample * count + 1] = -input;
+   for (uint32_t c = 2; c < count; ++c) slot.pcm[sample * count + c] = 0.0f;
   }
   InterlockedExchange(&slot.ready, 1);
   assert(SetEvent(event));
@@ -96,11 +111,42 @@ static void test_independent_rings() {
  first.publish(1, 300, 180);
  assert(WaitForSingleObject(first.output.ready, 5000) == WAIT_OBJECT_0);
  assert(first.output.calls == 1 && second.output.calls == 1);
- Source native(10, 0.25f, true), leased(11, 0.375f, true, true);
+ Source native(10, 0.25f, true), leased(11, 0.375f, true, true), ordinaryLeased(12, 0.5f, false, true);
  native.publish(0, 0, 480);
  leased.publish(0, 0, 480);
+ ordinaryLeased.publish(0, 0, 480);
  assert(WaitForSingleObject(native.output.ready, 5000) == WAIT_OBJECT_0);
  assert(WaitForSingleObject(leased.output.ready, 5000) == WAIT_OBJECT_0);
+ assert(WaitForSingleObject(ordinaryLeased.output.ready, 5000) == WAIT_OBJECT_0);
+}
+
+static void test_stereo_gain_open() {
+ for (uint32_t mode = 0; mode < 8; ++mode) {
+  Source source(20 + mode, 0.625f, mode & 1, mode & 2, mode == 0 ? 0.001f : 0.25f, mode & 4);
+  assert(WaitForSingleObject(source.output.ready, 5000) == WAIT_OBJECT_0);
+  assert(source.output.calls == 1);
+ }
+ assert(nsp_pcm_ingress_set_stereo_gain(nullptr, 1.0f) == -1);
+ Source source(28, 0.5f, false, false, 1.0f);
+ assert(WaitForSingleObject(source.output.ready, 5000) == WAIT_OBJECT_0);
+ auto invalid = [&](Submit submit, SubmitLeased leased, uint32_t preserve, float gain, uint32_t padded = 0) {
+  assert(!nsp_pcm_ingress_open_v2(source.mappingName, source.eventName, &source.output,
+                                  submit, leased, preserve, gain, padded));
+ };
+ invalid(nullptr, nullptr, 0, 1.0f);
+ invalid(accept_source, accept_source_leased, 0, 1.0f);
+ invalid(accept_source, nullptr, 2, 1.0f);
+ invalid(accept_source, nullptr, 0, 1.0f, 2);
+ for (float gain : {-1.0f, 0.0f, std::nextafter(0.001f, 0.0f), std::nextafter(1.0f, 2.0f),
+                    std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                    -std::numeric_limits<float>::infinity()}) {
+  invalid(accept_source, nullptr, 0, gain);
+  assert(nsp_pcm_ingress_set_stereo_gain(source.ingress, gain) == -1);
+ }
+ assert(ResetEvent(source.output.ready));
+ source.publish(1, 480, 480);
+ assert(WaitForSingleObject(source.output.ready, 5000) == WAIT_OBJECT_0);
+ assert(source.output.calls == 2);
 }
 
 static int accept_lease(void* context, uint64_t seq, uint32_t, const unsigned char*, size_t,
@@ -161,6 +207,216 @@ static int capture_packet(void* context, uint64_t seq, uint32_t chCount, const u
  out.bedTypes.push_back(std::move(types));
  out.channels.push_back(std::move(planar));
  return 0;
+}
+
+static void expect_stereo_mode(PcmIngress& ingress, const char* mode) {
+ char stats[1024]{}, field[64]{};
+ nsp_pcm_ingress_stats(&ingress, stats, sizeof(stats));
+ snprintf(field, sizeof(field), "\"stereoMode\":\"%s\"", mode);
+ assert(strstr(stats, field) && stats[strlen(stats) - 1] == '}');
+}
+
+// Compare to a unity pass through the same route, including the sinc startup
+// transient. The envelope runs on output samples, independent of capture rate.
+static void test_stereo_gain_ramp_and_bypass() {
+ for (bool preserve : {false, true}) {
+  for (uint32_t rate : {44100u, 48000u, 96000u}) {
+   // BC alone and BL/BR/BC both fold to two outputs in the speaker route.
+   struct Case { uint32_t mask; bool allowPadded; bool eligible; };
+   for (auto [mask, allowPadded, eligible] : {
+      Case{0x3, false, true}, Case{0x3, true, true}, Case{0x4, true, false}, Case{0x30, true, false},
+      Case{0x100, true, false}, Case{0x130, true, false}, Case{0x3f, false, false}, Case{0x63f, false, false},
+      Case{0x3f, true, true}, Case{0x60f, true, true}, Case{0x63f, true, true}, Case{0xff, true, preserve},
+      Case{0x2d63f, true, false}, Case{0x3f6ff, true, false}}) {
+    PcmIngress reference, controlled;
+    CapturedPackets unity, result;
+    reference.pipeline = &unity;
+    controlled.pipeline = &result;
+    reference.submitLeased = controlled.submitLeased = capture_packet;
+    reference.preserveBed = controlled.preserveBed = preserve;
+    controlled.allowPaddedStereo = allowPadded;
+    expect_stereo_mode(controlled, "unknown");
+    const uint32_t channels = __builtin_popcount(mask);
+    const uint32_t frames = rate / 100;
+    std::vector<float> pcm(frames * channels);
+    for (uint32_t f = 0; f < frames; ++f) {
+     for (uint32_t c = 0; c < channels; ++c) {
+      pcm[f * channels + c] = c >= 2 ? (f % 2 ? -0.0f : 0.0f)
+                                      : (c % 2 ? -1.0f : 1.0f) * (0.25f + ((f + c) % 17) / 64.0f);
+     }
+    }
+    pcm[0] = -0.0f;
+    size_t rise = 0, reverse = 0;
+    for (uint32_t block = 0; block < 6; ++block) {
+     const size_t produced = result.channels.size() * 480 + controlled.fill;
+     if (block == 1) rise = produced;
+     if (block == 2) reverse = produced;
+     // Repeated targets must not restart a ramp. Invalid edits keep the last target.
+     const float gain = block == 0 ? 0.001f : block == 1 ? 1.0f : 0.25f;
+     assert(nsp_pcm_ingress_set_stereo_gain(&controlled, gain) == 0);
+     assert(nsp_pcm_ingress_set_stereo_gain(&controlled, 1.01f) == -1);
+     PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, rate, channels, mask, frames, 99, block * frames, 0, 0, 0, 0, 0, {}};
+     assert(reference.consume(d, pcm.data()));
+     assert(controlled.consume(d, pcm.data()));
+     expect_stereo_mode(controlled, mask == 3 ? "direct" : eligible ? "padded" : "other");
+    }
+    assert(result.channels.size() >= 5 && rise > 0 && reverse > rise && reverse - rise < 720);
+    assert(unity.seqs == result.seqs && unity.leases == result.leases && unity.bedTypes == result.bedTypes);
+    assert(unity.channelCounts == result.channelCounts);
+    const double peak = 0.001f + (1.0 - 0.001f) * (reverse - rise) / 720.0;
+    for (size_t b = 0; b < result.channels.size(); ++b) {
+     for (size_t c = 0; c < result.channels[b].size(); ++c) {
+      const auto& original = unity.channels[b][c];
+      const auto& actual = result.channels[b][c];
+      if (!eligible || c >= 2) {
+       assert(memcmp(original.data(), actual.data(), 480 * sizeof(float)) == 0);
+       continue;
+      }
+      for (size_t f = 0; f < 480; ++f) {
+       const size_t index = b * 480 + f;
+       if (index < rise) {
+        assert(actual[f] == original[f] * 0.001f);
+       } else if (index + 1 >= reverse + 720) {
+        assert(actual[f] == original[f] * 0.25f);
+       } else {
+        const double level = index < reverse
+         ? 0.001f + (1.0 - 0.001f) * (index + 1 - rise) / 720.0
+         : peak + (0.25 - peak) * (index + 1 - reverse) / 720.0;
+        assert(std::abs(actual[f] - original[f] * level) <= 2e-7);
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}
+
+static void test_padded_surround_latch() {
+ // The last sample of the last raw channel must veto the entire packet,
+ // even for subnormals or values sanitization would turn into silence.
+ for (float marker : {std::numeric_limits<float>::denorm_min(), -std::numeric_limits<float>::denorm_min(),
+                      std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+                      -std::numeric_limits<float>::infinity(), 0.5f}) {
+  PcmIngress ingress;
+  CapturedPackets packets;
+  ingress.pipeline = &packets;
+  ingress.submitLeased = capture_packet;
+  ingress.allowPaddedStereo = true;
+  assert(nsp_pcm_ingress_set_stereo_gain(&ingress, 0.25f) == 0);
+  PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, 48000, 8, 0x63f, 480, 99, 0, 0, 0, 0, 0, 0, {}};
+  std::vector<float> pcm(480 * 8);
+  for (uint32_t f = 0; f < 480; ++f) {
+   pcm[f * 8] = 0.5f;
+   pcm[f * 8 + 1] = -0.75f;
+  }
+  auto push = [&](bool padded) {
+   assert(ingress.consume(d, pcm.data()));
+   expect_stereo_mode(ingress, padded ? "padded" : "other");
+   const auto& packet = packets.channels.back();
+   for (uint32_t f = 0; f < 480; ++f) {
+    for (uint32_t c = 0; c < 8; ++c) {
+     float expected = pcm[f * 8 + c];
+     if (!std::isfinite(expected)) expected = 0.0f;
+     if (padded && c < 2) expected *= 0.25f;
+     assert(memcmp(&packet[c][f], &expected, sizeof(float)) == 0);
+    }
+   }
+   d.firstSourceFrame += d.frames;
+  };
+  pcm.back() = marker;
+  push(false);
+  pcm.back() = 0.0f;
+  push(false);
+  d.firstSourceFrame += 2000;
+  push(false); // Neither a gap nor a sample rate change unlocks detection.
+  d.sampleRate = 96000;
+  assert(ingress.consume(d, pcm.data()));
+  expect_stereo_mode(ingress, "other");
+  d.sampleRate = 48000;
+  push(false);
+  ++d.generation;
+  push(true);
+  ++d.generation;
+  pcm[2] = marker;
+  push(false);
+  ++d.streamId;
+  pcm[2] = 0.0f;
+  push(true);
+ }
+}
+
+static void test_padded_release() {
+ // The first nonzero surround channel ends the padded mode. The already
+ // attenuated fronts return to unity while all surround samples pass intact.
+ for (uint32_t channel = 2; channel < 8; ++channel) {
+  PcmIngress ingress;
+  CapturedPackets packets;
+  ingress.pipeline = &packets;
+  ingress.submitLeased = capture_packet;
+  ingress.allowPaddedStereo = true;
+  PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, 48000, 8, 0x63f, 480, 99, 0, 0, 0, 0, 0, 0, {}};
+  std::vector<float> pcm(480 * 8);
+  for (uint32_t f = 0; f < 480; ++f) {
+   pcm[f * 8] = 0.5f;
+   pcm[f * 8 + 1] = -0.75f;
+  }
+  for (uint32_t b = 0; b < 4; ++b) {
+   pcm[479 * 8 + channel] = b == 1 ? 0.3125f : 0.0f;
+   assert(nsp_pcm_ingress_set_stereo_gain(&ingress, b ? 0.001f : 0.25f) == 0);
+   assert(ingress.consume(d, pcm.data()));
+   expect_stereo_mode(ingress, b ? "other" : "padded");
+   d.firstSourceFrame += d.frames;
+   for (uint32_t f = 0; f < 480; ++f) {
+    const double gain = b ? 0.25 + 0.75 * std::min(1.0, ((b - 1) * 480 + f + 1) / 720.0) : 0.25;
+    for (uint32_t c = 0; c < 8; ++c) {
+     const float actual = packets.channels[b][c][f], original = pcm[8 * f + c];
+     if (c >= 2 || gain == 1.0) assert(memcmp(&actual, &original, sizeof(float)) == 0);
+     else assert(std::abs(actual - original * gain) <= 1e-7);
+    }
+   }
+  }
+  assert(ingress.gaps == 0 && ingress.lease == 1);
+ }
+}
+
+static void test_stereo_gain_source_changes() {
+ PcmIngress ingress;
+ CapturedPackets packets;
+ ingress.pipeline = &packets;
+ ingress.submitLeased = capture_packet;
+ PcmDescriptor d{sizeof(PcmDescriptor), 1, 2, 1, 48000, 2, 3, 480, 99, 0, 0, 0, 0, 0, 0, {}};
+ auto push = [&](uint32_t frames, float gain, float expected) {
+  const auto before = packets.channels.size();
+  d.frames = frames;
+  std::vector<float> pcm(frames * d.channels, 0.5f);
+  assert(nsp_pcm_ingress_set_stereo_gain(&ingress, gain) == 0);
+  assert(ingress.consume(d, pcm.data()));
+  d.firstSourceFrame += frames;
+  if (frames < 480) {
+   assert(packets.channels.size() == before);
+   return;
+  }
+  assert(packets.channels.size() == before + 1);
+  for (const auto& channel : packets.channels.back()) {
+   for (float sample : channel) assert(sample == expected);
+  }
+ };
+ push(480, 1.0f, 0.5f);
+ push(123, 0.5f, 0.0f);
+ ++d.generation;
+ push(480, 0.5f, 0.25f);
+ push(100, 1.0f, 0.0f);
+ ++d.streamId;
+ push(480, 1.0f, 0.5f);
+ push(50, 0.125f, 0.0f);
+ d.channels = 6;
+ d.channelMask = 0x3fu;
+ push(480, 0.125f, 0.5f);
+ d.channels = 2;
+ d.channelMask = 3;
+ push(480, 0.25f, 0.125f);
+ assert(ingress.gaps == 4 && ingress.lease == 5);
 }
 
 static double goertzel_power(const std::vector<float>& samples, double freqHz, double sampleRate) {
@@ -444,6 +700,13 @@ static void test_nan_inf_continuity() {
 }
 
 int main(){
+ test_stereo_gain_open();
+ test_stereo_gain_ramp_and_bypass();
+ test_stereo_gain_source_changes();
+ test_padded_surround_latch();
+ test_padded_release();
+ puts("PASS stereo gain: preloaded rings, 720-frame retargeting at 44.1/48/96 kHz, source resets and strict bypass");
+ puts("PASS optional 5.1/7.1 padding, raw surround latch, mode stats and 720-frame front-only release");
  test_source_leases();
  test_layout_beacons();
  test_preserved_pcm_positions();

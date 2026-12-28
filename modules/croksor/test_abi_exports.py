@@ -109,7 +109,7 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertEqual(result["problems"], [])
         self.assertEqual(result["crateVersion"], "0.2.0")
         self.assertEqual(result["abiVersion"], 2)
-        self.assertEqual(result["coreExports"], 47)
+        self.assertEqual(result["coreExports"], 48)
         self.assertEqual(result["featureExports"].get("aoip-output"), 13)
         self.assertEqual(result["removedExports"], 12)
         manifest = MOD.load_manifest(MODULE_DIR)
@@ -118,6 +118,7 @@ class AbiExportsContractTests(unittest.TestCase):
         for symbol in BINAURAL_EXPORTS:
             self.assertIn(symbol, core_exports)
         self.assertIn("nsp_pipeline_update_output_dsp", core_exports)
+        self.assertIn("nsp_pipeline_post_dsp_levels_v1", core_exports)
         self.assertIn("nsp_pipeline_set_output_convolution", core_exports)
         self.assertIn("nsp_output_dsp_set_convolution", core_exports)
         self.assertIn("nsp_convolution_validate", core_exports)
@@ -133,14 +134,14 @@ class AbiExportsContractTests(unittest.TestCase):
         self.assertIn("nsp_aoip_standby_first_error_v1", aoip_exports)
         self.assertIn("nsp_aoip_standby_slow_flows_v1", aoip_exports)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
-        self.assertEqual(len(expected), 60)
+        self.assertEqual(len(expected), 61)
         readme = (MODULE_DIR / "README.md").read_text(encoding="utf-8")
         supported = readme.partition("### Supported exports")[2].partition("\n### ")[0]
         self.assertCountEqual(re.findall(r"`(nsp_\w+)`", supported), expected)
 
     def test_coff_export_table_exact_match_passes(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
-        for features, count in [([], 47), (["aoip-output"], 60)]:
+        for features, count in [([], 48), (["aoip-output"], 61)]:
             with self.subTest(features=features):
                 expected = sorted(MOD.expected_exports(manifest, features))
                 self.assertEqual(len(expected), count)
@@ -153,7 +154,11 @@ class AbiExportsContractTests(unittest.TestCase):
     def test_coff_export_table_rejects_missing_symbol(self) -> None:
         manifest = MOD.load_manifest(MODULE_DIR)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
-        for symbol in ("nsp_pipeline_create_unified_v3", *BINAURAL_EXPORTS):
+        for symbol in (
+            "nsp_pipeline_create_unified_v3",
+            "nsp_pipeline_post_dsp_levels_v1",
+            *BINAURAL_EXPORTS,
+        ):
             with self.subTest(symbol=symbol):
                 problems = MOD.verify_coff_exports(
                     _format_coff(sorted(expected - {symbol})), manifest, ["aoip-output"]

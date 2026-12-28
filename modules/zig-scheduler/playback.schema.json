@@ -997,6 +997,18 @@
         "ingressDll": {
           "type": "string"
         },
+        "stereoGainDb": {
+          "type": "number",
+          "minimum": -60,
+          "maximum": 0,
+          "default": 0,
+          "description": "Gain in dB for original FL/FR stereo PCM before rendering or upmix. Spatial objects and multichannel PCM are unaffected."
+        },
+        "allowPaddedStereo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also recognize FL/FR stereo carried in an eight-channel container with six silent channels. Changes take effect at the next session."
+        },
         "inputEndpointId": {
           "type": "string",
           "description": "Independent capture endpoint. Unified input follows the Merula session endpoint, so saved profiles may omit this field."
