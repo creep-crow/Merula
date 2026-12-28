@@ -916,7 +916,7 @@
       "path": "modules/binaural-renderer/src/direct_path.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "45dd7a114888a038e850f41e7d11ea0ac7fd433d2778c74bcac28a5dc6cf4ab1"
+      "sha256": "adcf0b8f1b5ea23b5f46daaff75a79196257d81f52b2066648c974dc21c2cb44"
     },
     {
       "path": "modules/binaural-renderer/src/hoa_bus.rs",

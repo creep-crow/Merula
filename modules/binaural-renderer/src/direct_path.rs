@@ -160,10 +160,9 @@ impl Voice {
             let c0 = cubic_weights(REFERENCE_DELAY as f32 - target.itd * 0.5);
             let c1 = cubic_weights(REFERENCE_DELAY as f32 + target.itd * 0.5);
             let mut rev = [[0.0f32; TAPS]; 2];
-            for k in 0..length {
-                let j = length - 1 - k;
-                rev[0][k] = target.ears[0][j];
-                rev[1][k] = target.ears[1][j];
+            for (ear_rev, ear_src) in rev.iter_mut().zip(&target.ears) {
+                ear_rev[..length].copy_from_slice(&ear_src[..length]);
+                ear_rev[..length].reverse();
             }
             let rev0 = &rev[0][..length];
             let rev1 = &rev[1][..length];
