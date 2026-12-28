@@ -5466,7 +5466,7 @@
     {
       "path": "modules/visualization-frontend/test-render-performance.js",
       "sourcePath": "modules/visualization-frontend/test-render-performance.js",
-      "sha256": "83453e7adceefc5669d521ea20c58df2e8247c5d5dec54834f53c0ab45ed1e54",
+      "sha256": "eb2bca3d34adfe9bc40fae819e2f8d8896f5e9c753dd35db85d06a1bf6233dfe",
       "bytes": 30281
     },
     {
@@ -5497,7 +5497,7 @@
       "path": "modules/visualization-frontend/test-toilet-occlusion.js",
       "sourcePath": "modules/visualization-frontend/test-toilet-occlusion.js",
       "sourceSha256": "cdec9f63f07e1cb2f1a326bf88a51dbebea98e0fcfbdd187d88dc6d8b22782b5",
-      "sha256": "76719a25ee926a297e48be127a4750b26195df3a5abba9e755dd4081c798cedc"
+      "sha256": "0f911036c0cfa094f6c7cf7427c7915db04cc74982affbc37a4a99db5536b9b8"
     },
     {
       "path": "modules/visualization-frontend/test-transient-visual.js",
@@ -5509,13 +5509,13 @@
       "path": "modules/visualization-frontend/test-view-camera.js",
       "sourcePath": "modules/visualization-frontend/test-view-camera.js",
       "sourceSha256": "2c3eb4565b874174aa2444883d5f6316fe13f02ca9fc637a895304f2341d0366",
-      "sha256": "4fec93667cc053c2aeea3939511cf1404f427f171fc5cf931c623b226a883785"
+      "sha256": "4f3004c1fdc7b9897cf3f8973742ae6e5e9882280f830985488db5c7bfbc92d7"
     },
     {
       "path": "modules/visualization-frontend/test-view-sources.js",
       "sourcePath": "modules/visualization-frontend/test-view-sources.js",
       "sourceSha256": "8ba04eb2b12232fdb27572c66ee91f367656a60ae47a364f8a5bfa1610d0bff0",
-      "sha256": "8ba04eb2b12232fdb27572c66ee91f367656a60ae47a364f8a5bfa1610d0bff0"
+      "sha256": "c6673a4e8bb7c782c3fb097eebdab981d5543f4fba8938e1bf95e44ac4a57dff"
     },
     {
       "path": "modules/visualization-frontend/test-visual-space.js",
@@ -5539,7 +5539,7 @@
       "path": "modules/visualization-frontend/test-weak-field.js",
       "sourcePath": "modules/visualization-frontend/test-weak-field.js",
       "sourceSha256": "5cc3a0f683df8c80131bff249755d34bd6c8c4f1e82436dcbd44360284356119",
-      "sha256": "763f8504b0b3a035aac9a729d0f1887a5b7de6bab1e6a46b27df80341704f9c2",
+      "sha256": "cac065bb52a59f4a7eaf2fc0e1f7b437ab1bf019eaa8efaa3b10e3e53e677581",
       "bytes": 15256
     },
     {
@@ -5558,7 +5558,7 @@
       "path": "modules/visualization-frontend/view-camera.js",
       "sourcePath": "modules/visualization-frontend/view-camera.js",
       "sourceSha256": "5763def0c429af8ed4d6bf8fb7aec4b445ba0ae748c3b05d719f4ca2c7db7b3d",
-      "sha256": "a7447b74145cdba5af139bed6194eb421505108408709a51866dc1a7382ae424"
+      "sha256": "23615d8bbd3e139b5781f12d50d80541617f0b6f3a9692dbe54bb5991d451e18"
     },
     {
       "path": "modules/visualization-frontend/visual-space.js",
@@ -5582,7 +5582,7 @@
       "path": "modules/visualization-frontend/weak-field.js",
       "sourcePath": "modules/visualization-frontend/weak-field.js",
       "sourceSha256": "9cca6ff55d32af3a7a5d448c7eedd3385670f56a44901b2b600e120cf7450703",
-      "sha256": "1dabbc7f9715843d59a0787c724ed5e8867c6821d24b2e82b8ac65d6330df885",
+      "sha256": "535359dd1e9414452af413ccd0727c094f37e4f543498e9088ee86f9b463e968",
       "bytes": 21136
     },
     {
