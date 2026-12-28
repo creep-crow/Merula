@@ -418,15 +418,15 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c6e2911ec5aa568d0049a5581435afde07f4f873b6c1e8e6e91b38373360d73f",
-      "bytes": 57579
+      "sha256": "f689a9441f6291d725c7834d193f8536568d85229616632358d84ec745d5e6ca",
+      "bytes": 57706
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b46cb7f9dfd7610c555c3c0161fc954b114d5cda155b3589b86c177146d4b917",
-      "bytes": 45791
+      "sha256": "43cacbe5736516976992f6da994f73c1320be1908c9fd665a2648bd47dc7618a",
+      "bytes": 46282
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -446,8 +446,8 @@
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f0bf76b12e5bfea302f584f25b838b1bb72e0fe23f2bafb238165861b8089de7",
-      "bytes": 56957
+      "sha256": "a7d52843cf3a7a3cebc294eed4b2b86525f3d41eedec7a628dc6caadcf95d479",
+      "bytes": 57123
     },
     {
       "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
@@ -458,10 +458,10 @@
     },
     {
       "path": "docs/binaural/VALIDATION.md",
-      "sha256": "eed686f11807fa6d2fd3369af88f10893ac72d33a6df3c29a6a4ebaa25d208ef",
+      "sha256": "b2bf9d1651601dc10214d4511a1bf3a08a8796ba03da52d48b1b16d9dce65040",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 20930
+      "bytes": 40356
     },
     {
       "path": "docs/build.md",

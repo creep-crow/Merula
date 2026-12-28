@@ -279,6 +279,8 @@ python tools/ci/Measure-BinauralTiming.py --exe "$exe/measure_spatial.exe" --cpu
 python tools/ci/Measure-BinauralTiming.py --exe "$exe/measure_spatial.exe" --cpu 2 --paced --mmcss --output "$out/paced"
 ```
 
-连续压力与真实节拍两轮均保留 160 个动态对象和 17 个床。单核 2 ms 预算按有节拍的 480 帧回调逐块验收，连续模式照样计数和返回超限，分别报告。固定 K=16 时，每组竞争者的两次换路至少间隔 1,920 帧（40 ms），只有两段淡化的首尾重叠。同时检查 127 帧和 480 帧的分块、候选重新排名、退场补位和显式改 K。第二轮以固定 10 ms 时间表运行，给当前测试线程申请与统一入口相同的 MMCSS `Pro Audio` 普通优先级。结束后退出该类别。单独记录迟到时间和超过整周期的次数。基准不打开设备，不启动服务，不修改系统调度策略。
+连续压力与真实节拍两轮均保留 160 个动态对象和 17 个床。单核 2 ms 预算按有节拍的 480 帧回调逐块验收，连续模式照样计数和返回超限，分别报告。固定 K=16 时，每组竞争者的两次换路至少间隔 1,920 帧（40 ms），只有两段淡化的首尾重叠。同时检查 127 帧和 480 帧的分块、候选重新排名、退场补位和显式改 K。第二轮以固定 10 ms 时间表运行，给当前测试线程申请与播放宿主相同的 MMCSS `Pro Audio` 普通优先级。结束后退出该类别。单独记录迟到时间和超过整周期的次数。基准不打开设备，不启动服务，不修改系统调度策略。
+
+如需分辨调度与处理开销，用同一程序和参数仅保留 `--paced`，另存到新的输出目录。这组普通线程对照不代表产品调度。对达到周期末的每一块，统计开始时已超期、渲染不到 2 ms 却超期的数量以及连续超期区间。统计可以重叠。检查会话结束报告中 `rendererScheduling` 和 `outputHandoffScheduling` 的 `requested`、`registered`、`prioritySet`、`reverted`。直接调用 DLL 时须确认宿主设置。
 
 `--suite lf-grid --dense --sofa <绝对路径> --radius-mm 87.5` 可复测个人耳模。外部回归用环境变量 `MERULA_TEST_SADIE_DIR`、`MERULA_TEST_HUTUBS_SOFA`、`MERULA_TEST_SRIR_SOFA` 和 `MERULA_G5_HUTUBS_SOFA` 提供受试者目录、自由场、房间及 G5 参照文件。指定这些路径后运行 `cargo $tc test @common --no-fail-fast -- --include-ignored --nocapture`。没有这些输入时只报告实际执行的内置用例。
