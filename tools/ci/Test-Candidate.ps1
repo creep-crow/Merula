@@ -335,8 +335,8 @@ try {
    & npm run test:offline
    if($LASTEXITCODE){throw 'Frontend offline contracts failed'}
   } finally { Pop-Location }
-  & node --test modules/browser-identity/atomic-file.test.mjs
-  if($LASTEXITCODE){throw 'Browser identity atomic-file contract failed'}
+  & node --test modules/browser-identity/atomic-file.test.mjs modules/browser-identity/media-internals-cache.test.mjs
+  if($LASTEXITCODE){throw 'Browser identity Node contract failed'}
  }
  Write-Output 'Public candidate source/build/isolated checks completed; no device playback or package acceptance claimed.'
 } finally { Stop-Transcript }

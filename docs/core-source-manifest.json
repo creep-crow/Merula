@@ -13,8 +13,8 @@
       "path": ".github/workflows/lint.yml",
       "sourcePath": ".github/workflows/lint.yml",
       "origin": "public-maintained",
-      "bytes": 4396,
-      "sha256": "00fedb153345494eb6bc23f9c670b397f7d311fb0f897598d42bf43121fd279c"
+      "bytes": 4440,
+      "sha256": "ee92ce58788acaadb1439d661b8a54e2264b4706e6585b6e7793358dc4232eab"
     },
     {
       "path": ".github/workflows/windows-build.yml",
@@ -1050,7 +1050,7 @@
       "path": "modules/browser-identity/agent.mjs",
       "sourcePath": "modules/browser-identity/agent.mjs",
       "sourceSha256": "c8f245bdc267cbf8eab9dfc582f2acb6d67f456c2ceb1203b2208bc8f37017ea",
-      "sha256": "a12465a90338b007dad3213f7b878533151c330aa5e9a5ad6f223b22fd53f0fe"
+      "sha256": "5eb4987bc8961efd7b40a7b9589b0c3997b137dd739d1930639bcc39538a912a"
     },
     {
       "path": "modules/browser-identity/atomic-file.mjs",
@@ -1097,6 +1097,18 @@
       "sourcePath": "modules/browser-identity/extension/worker.js",
       "sourceSha256": "4e4b250e90a049e8fbd789d918776c852ee9ec4c8db4b230eb0a49bd9ab8a4cf",
       "sha256": "29f2aeb1c0c0728d3c6fb77ccd2b34dbc28a93f7dcdfaab29a5461e9123fba5e"
+    },
+    {
+      "path": "modules/browser-identity/media-internals-cache.mjs",
+      "sha256": "ff14c07365945d345ff2dd6439d9244e357a79b1f107d8b10a38c4a6e3e92ebc",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/browser-identity/media-internals-cache.test.mjs",
+      "sha256": "ea0b68d2410d6b32cd1d606f1e5d1429322cb84eb0e8af89657252c7a3107316",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/browser-identity/registry.h",
@@ -6180,7 +6192,7 @@
     },
     {
       "path": "tools/ci/Package-Release.py",
-      "sha256": "d53cd6b16a04be5e5b5004b8ea24bd7e910851653ad5ec6f290b2b4e75869772",
+      "sha256": "2a4641b2c38efbb6887861091c8cd44602198e4e7899a57dde1325d28b325f04",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -6192,8 +6204,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 18232,
-      "sha256": "c3dba07d30f17539d7080162f442957b2b8569e2719b05972d23977667af2187"
+      "bytes": 18281,
+      "sha256": "b680b2e890254c458d23c44d5165716a57376d64f218b12e9555dcc27e33c3ab"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
