@@ -33,10 +33,13 @@
   }
   .clip-summary {
     grid-column: 3;
-    color: var(--clip-text);
+    color: var(--ink-warning);
     font-size: var(--text-sm);
     font-weight: 600;
   }
+  #postDspPeak { color: var(--ink-primary); font-variant-numeric: tabular-nums; }
+  #postDspPeak[data-over="true"] { color: var(--clip-text); font-weight: 650; }
+  .channel-meta:has(#postDspPeak:not([hidden])) .meter-scale { display: none; }
   .channel-controls { grid-column: 4; }
   .history-controls button { min-width: 48px; }
   .channel-meta:has(#historyNote:not(.sr-only)) { flex-wrap: wrap; row-gap: 2px; }
@@ -188,16 +191,17 @@
   }
   .channel.selected::before { background-color: var(--accent); }
   .channel.selected .channel-name { color: var(--text-on-active); }
-  .channel.clipped .channel-name { color: var(--clip-text); }
+  /* The floating-point renderer precedes master gain and the limiter. */
+  .channel.clipped .channel-name { color: var(--ink-warning); }
   .channel.clipped .channel-name::before {
     content: "";
     position: absolute;
     inset: -6px 0 auto;
     height: 2px;
-    background-color: var(--clip-border);
+    background-color: var(--status-warn);
   }
   .clip-badge {
-    color: var(--clip-text);
+    color: var(--ink-warning);
     font-size: var(--text-sm);
     line-height: 1.15;
     font-weight: 600;
@@ -274,6 +278,14 @@
   }
   @container meter-caption (max-width: 17.5rem) {
     .meter-scale { display: none; }
+    .channel-meta:has(#postDspPeak:not([hidden])) #channelCaption { display: none; }
+  }
+  @container meter-caption (max-width: 14rem) {
+    .channel-meta:has(#postDspPeak:not([hidden])) #channelLayout { display: none; }
+    #postDspPeak::before { display: none; }
+  }
+  @container meter-caption (max-width: 11rem) {
+    #postDspPeak { display: none; }
   }
   @media (max-width: 767px) {
     .meter-strip { --track-size: 44px; --lane-inset: 6px; padding-inline: 4px; }
@@ -283,6 +295,7 @@
       padding-inline: 10px;
     }
     .channel-meta { grid-row: 2; grid-column: 1 / -1; }
+    .channel-bank .panel-heading h2 { white-space: normal; }
     .clip-summary { grid-column: 2; grid-row: 1; }
     .channel-controls { grid-column: 1 / -1; justify-content: space-between; }
     .channels { grid-template-columns: repeat(min(var(--channel-count), 4), minmax(0, 1fr)); }

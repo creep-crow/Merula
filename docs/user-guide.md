@@ -102,6 +102,14 @@ The save button changes with the session and your edits.
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.
 
+### Balancing stereo with Atmos
+
+With ordinary PCM capture enabled, adjust Original stereo PCM gain beside master volume. Save to apply it live. The range is −60 to 0 dB with a default of 0 dB. If stereo sounds louder, try −6 dB and adjust by ear. This trim precedes mixing and upmixing. It leaves master volume and spatial objects rendered to headphones unchanged.
+
+Check Detected PCM input in the session details. Padded stereo detection is on by default for common 5.1 and 7.1 streams carrying only front left and right. A surround intro can match temporarily. The first nonzero sample on any additional channel disqualifies that stream for the rest of its generation. Disable detection and restart the session for strict 2.0 matching.
+
+Amber ≥0 marks floating-point peaks at or above full scale before master volume and limiting. Check the post-DSP sample peak, session maximum and over-range frame count in the signal path. Red indicates samples above 0 dBFS. This meter precedes device resampling and cannot establish intersample true peaks or analog distortion. Missing levels are left unavailable.
+
 ## Recovery and updates
 
 If stereo works and Atmos goes silent, keep the session running and compare the Media Foundation state, PCM frames and received and written output frames before and after the switch. These totals should be read over time. A ready watcher only confirms controller startup. Static channels alone do not establish Atmos delivery. If the controller reports code 24, check installation and folder permissions. Keep runtime folders protected.

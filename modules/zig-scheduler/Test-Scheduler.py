@@ -338,6 +338,34 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, (config, result.stderr))
                 return json.loads(result.stdout)
 
+            pcm = {**asio, "sourcePolicy": "unified", "master": 0.375}
+            legacy_pcm = check({**pcm, "pcmCapture": {"enabled": True}})
+            self.assertEqual(legacy_pcm["playback"]["pcmCapture"]["stereoGainDb"], 0)
+            self.assertIs(
+                legacy_pcm["playback"]["pcmCapture"]["allowPaddedStereo"], True
+            )
+            for flag in (False, True, "true", None, 1):
+                result = check(
+                    {**pcm, "pcmCapture": {"enabled": True, "allowPaddedStereo": flag}},
+                    None if isinstance(flag, bool) else "InvalidPaddedStereo",
+                )
+                if isinstance(flag, bool):
+                    self.assertIs(
+                        result["playback"]["pcmCapture"]["allowPaddedStereo"], flag
+                    )
+            for db in (-60, -7.75, 0, 0.1, -61, None, True, "-6"):
+                valid_gain = type(db) in (int, float) and -60 <= db <= 0
+                result = check(
+                    {**pcm, "pcmCapture": {"enabled": True, "stereoGainDb": db}},
+                    None if valid_gain else "InvalidStereoGainDb",
+                )
+                if valid_gain:
+                    self.assertEqual(
+                        result["playback"]["pcmCapture"]["stereoGainDb"], db
+                    )
+                    self.assertEqual(
+                        result["effectiveOutputProcessing"]["master"], 0.375
+                    )
             exclusive = {**wasapi, "wasapi": {**sink["wasapi"], "mode": "exclusive"}}
             for base in (asio, wasapi, exclusive):
                 for rate in (44100, 48000, 96000):

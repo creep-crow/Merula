@@ -45,6 +45,7 @@ if($PcmCapture -or $BrowserIdentity -or $WasapiUpmix){
  Assert-DllExports 'build/pcm-capture-v1/NSP.PcmIngress.dll' @(
   'nsp_pcm_ingress_open','nsp_pcm_ingress_open_leased',
   'nsp_pcm_ingress_open_binaural','nsp_pcm_ingress_open_binaural_leased',
+  'nsp_pcm_ingress_open_v2','nsp_pcm_ingress_set_stereo_gain',
   'nsp_pcm_ingress_stats','nsp_pcm_ingress_close'
  )
 }

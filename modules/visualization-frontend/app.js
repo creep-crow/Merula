@@ -3,7 +3,7 @@ import {signedAngle,updateAzimuth,closestPoint,stepPoint,channelFrame,sceneFrame
 import {assert, createValidator} from "./data.js";
 import {outputLayouts,deviceLayouts} from './layout-presets.js';
 import {channelDisplayName} from './channel-labels.js';
-import {MeterBank, atFullScale, channelPeak, meterDbText, observeMeter} from './meters.js';
+import {MeterBank, atFullScale, channelPeak, meterDbText, observeMeter, postDspReading} from './meters.js';
 import {mapPosition,referenceScale,cloudDepthStyle,burstOffset,staticBedDirection} from './visual-space.js';
 import {updateCloudEnvelope} from './cloud-field.js';
 import {SPECTRUM_POINT_COUNT,getSpectrumField,evaluateSpectrumField,spectrumLayoutSignature,spectrumFrameSignature} from './spectrum-field.js';
@@ -261,6 +261,17 @@ function frameChannels(frame){
   });
 }
 const meterBank=new MeterBank($('channels'),state.channelLatches,selectItem);
+let outputLevel=null;
+function showOutputLevel(){
+  const chip=$('postDspPeak');
+  const visible=outputLevel&&state.source==='socket'&&!state.paused&&!state.window&&
+    hasLiveSnapshot()&&state.snapshot.dataOrigin==='measured'&&performance.now()-outputLevel.at<1500;
+  chip.hidden=!visible;
+  if(!visible)return;
+  const text=t('app.signal.postDspBrief',{peak:outputLevel.peak});
+  if(chip.textContent!==text)chip.textContent=text;
+  if(chip.dataset.over!==String(outputLevel.over))chip.dataset.over=String(outputLevel.over);
+}
 meterBank.build(channelIds);
 $('channels').addEventListener('keydown',event=>{
   if(event.key==='Escape'&&!event.altKey&&!event.metaKey&&!event.ctrlKey&&state.selected){
@@ -295,10 +306,12 @@ function updateChannelBank(){
   const stale=Boolean(reading&&!history&&['disconnected','stale'].includes(quality('render-ready')));
   const {clippedCount,hasPeak}=meterBank.update(channels,{history,selected:state.selected,stale,now:presentationTime(),latches:view.channelLatches});
   const summary=$('clipSummary');
+  if(clippedCount)summary.title=t('app.channel.preDspHelp');
   summary.hidden=clippedCount===0;
   const text=clippedCount?t('app.channel.clipSummary',{count:clippedCount}):'';
   if(summary.textContent!==text)summary.textContent=text;
   $('resetClip').disabled=history||(!clippedCount&&!hasPeak);
+  showOutputLevel();
   updateHistoryControls();
 }
 function displayedUpmix(){
@@ -516,9 +529,9 @@ function updateInspector(){
     const hold=peakHoldDbfs==null&&c.meter.silent&&(history||latch)?'−∞':meterDbText(peakHoldDbfs,true);
     rows(target,[
       ['RMS',`${c.meter.silent?'−∞':meterDbText(c.meter.rmsDbfs,true)} dBFS`],
-      [t('app.aside.samplePeak'),c.meter.samplePeak==null?t('common.unknown'):`${c.meter.silent?'−∞':meterDbText(c.meter.peakDbfs,true)} dBFS`,atFullScale(c.meter)?'clip':''],
-      [t('app.inspector.peakHold'),`${hold} dBFS`,peakHoldDbfs!=null&&peakHoldDbfs>=0?'clip':''],
-      [t('app.inspector.clippingStatus'),clipped?t('app.inspector.clippingOver'):t('app.inspector.clippingOk'),clipped?'clip':''],
+      [t('app.aside.samplePeak'),c.meter.samplePeak==null?t('common.unknown'):`${c.meter.silent?'−∞':meterDbText(c.meter.peakDbfs,true)} dBFS`,atFullScale(c.meter)?'warn':''],
+      [t('app.inspector.peakHold'),`${hold} dBFS`,peakHoldDbfs!=null&&peakHoldDbfs>=0?'warn':''],
+      [t('app.inspector.clippingStatus'),clipped?t('app.inspector.clippingOver'):c.meter.sampleCount?t('app.inspector.clippingOk'):t('common.unavailable'),clipped?'warn':''],
       [t('app.inspector.clipSnapshots'),clipSnapshots],
       [t('app.inspector.spatialPosition'),c.channelId==='LFE'?t('app.inspector.nonDirectional'):direction?t('app.inspector.idealDirection'):t('common.unknown')],
       [t('app.inspector.tap'),'render-ready'],
@@ -1336,7 +1349,7 @@ document.addEventListener('keydown',e=>{
   if(!$('connection').hidden){e.preventDefault();showSources(false);return;}
   if(!isInteractiveTarget(e.target))$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1574,13 +1587,20 @@ function watchSignalPath(http, generation) {
       const adapter=binaural?t(modeKey||'config.binaural.title'):status?.adapter;
       const backend=wasapi?'WASAPI':status?.outputBackend==='asio'?'ASIO':status?.outputBackend==='aoip'?'AoIP':null;
       const outputPathLabel=[status?.rendererLayout,adapter,status?.deviceLayout,backend].filter(Boolean).join(' → ')||'–';
-      const peakLabel=meter?`${displayNumber(meter.postPeakDbfs,1)} dBFS`:'–';
+      const measured=postDspReading(status?.postDsp);
+      outputLevel=measured?{...measured,at:performance.now()}:null;
+      showOutputLevel();
+      const peakLabel=measured?.peak??t('common.unavailable');
+      const peakRow=[t('app.signal.postDspPeak'),peakLabel,measured?.over?'clip':''];
+      const maxRow=measured?[t('app.signal.postDspMax'),measured.max,measured.overFrames?'clip':'']:null;
       rows($('signalPathSummary'), [
         [t('app.signal.outputChain'), outputPathLabel],
         [t('app.signal.spatialStream'), input ? activity(spatial, previous?.spatial) : t('common.waitingSample')],
-        [t('app.signal.postLimiterPeak'), peakLabel],
+        peakRow,
+        ...(maxRow?[maxRow]:[]),
       ]);
-      $('signalPathPreview').textContent=[backend, meter ? peakLabel : null].filter(Boolean).join(' · ');
+      $('signalPathPreview').textContent=[backend,measured?peakLabel:null].filter(Boolean).join(' · ');
+      $('signalPathSummary').title=t('app.signal.postDspHelp');
       const rates=deviceRateRows(status);
       const deviceFrames=frameTotal(status?.output?.writtenFrames??output?.writtenFrames,status?.output?.writtenSeconds);
       const sourceFrames=frameTotal(status?.output?.sourceFrames,status?.output?.sourceSeconds);
@@ -1592,8 +1612,8 @@ function watchSignalPath(http, generation) {
         ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
         ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
         ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings) : []),
-        ['Media Foundation', mft?.state ?? t('common.notReceived')],
-        [t('app.signal.pcmCapture'), pcmCapture?.state ?? (pcmCapture ? t('common.loaded') : t('common.notReceived'))],
+        ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
+        ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
         ...(pcmCapture?.activeSources == null ? [] : [
           [t('app.signal.pcmStreams'), `${pcmCapture.activeSources} / ${pcmCapture.attachedSources} / ${pcmCapture.slotLimit}`],
           [t('app.signal.pcmCapacityMisses'), String(pcmCapture.capacityMisses)],
@@ -1639,13 +1659,15 @@ function watchSignalPath(http, generation) {
         ] : []),
         [t('app.signal.ingressDrops'), `${input.discardedBlocks??'–'} / ${input.queueRejected??'–'}`],
         ] : []),
-        ...(wasapi ? [['WASAPI',wasapiState(status.output)]] : []),
-        [t('app.signal.gainLimiter'), meter ? `${gain} dB / −${meter.reductionDb.toFixed(1)} dB` : t('common.waitingLevel')],
+        ...(wasapi&&status.output?.state ? [['WASAPI',wasapiState(status.output)]] : []),
+        ...(meter ? [[t('app.signal.gainLimiter'), `${gain} dB / −${meter.reductionDb.toFixed(1)} dB`]] : []),
         ...(loudness ? [
           [t('app.signal.hardwareAttenuation'), Number.isFinite(loudness.hardwareAttenuationDb) ? `${displayNumber(loudness.hardwareAttenuationDb,1)} dB` : t('common.unavailable')],
           [t('app.signal.loudnessGain'), Array.isArray(meter?.loudnessGainDb)&&meter.loudnessGainDb.every(Number.isFinite) ? meter.loudnessGainDb.map(db=>`+${db.toFixed(1)} dB`).join(' / ') : t('common.waitingLevel')],
         ] : []),
-        [t('app.signal.postLimiterPeak'), meter ? `${displayNumber(meter.postPeakDbfs,1)} dBFS` : '–'],
+        ...(!measured&&meter&&meter.frames>0 ? [[t('app.signal.postLimiterPeak'),`${displayNumber(meter.postPeakDbfs,1)} dBFS`]] : []),
+        peakRow,
+        ...(maxRow?[maxRow,[t('app.signal.postDspOver'),measured.overFrames.toLocaleString(),measured.overFrames?'clip':'']]:[]),
       ]);
       upmixAvailable=Boolean(input?.pcmUpmixLoaded);
       if (!input) { previous = undefined; upmixActivity=''; updateUpmixPanel(); return; }
@@ -1656,6 +1678,8 @@ function watchSignalPath(http, generation) {
       updateUpmixPanel();
     } catch {
       if (generation === socketGeneration) {
+        outputLevel=null;
+        showOutputLevel();
         $('signalPath').hidden = true;
         previous=undefined;upmixActivity='';updateUpmixPanel();
       }

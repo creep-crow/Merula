@@ -31,6 +31,7 @@
     "nsp_pipeline_finish",
     "nsp_pipeline_input",
     "nsp_pipeline_object_tap_read",
+    "nsp_pipeline_post_dsp_levels_v1",
     "nsp_pipeline_prepare_output_reload",
     "nsp_pipeline_progress",
     "nsp_pipeline_request_primary_lane",

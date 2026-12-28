@@ -506,6 +506,10 @@
   .config-field:has(> input[type="checkbox"]) { grid-template-columns: auto minmax(0, 1fr); cursor: pointer; }
   .config-field > input[type="checkbox"] { grid-row: 1; grid-column: 1; }
   .config-field > :is(small, .field-error, .field-warning) { grid-column: 1 / -1; }
+  .stereo-gain-help { display: flex; gap: 10px; align-items: start; }
+  .stereo-gain-help > span { flex: 1; min-width: 0; }
+  .stereo-gain-help > button { flex: 0 0 auto; }
+  .stereo-gain-option { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   .field-error { margin-top: 6px; font-size: var(--text-sm); user-select: text; }
   .config-field > input[data-numeric] { background-color: var(--bg-well); }
   .endpoint-picker-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
