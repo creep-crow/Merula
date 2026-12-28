@@ -99,6 +99,7 @@
   .source-tag.measured .status-dot { background: var(--status-live); }
   .status-dot:is([data-state="stale"], [data-state="offline"]),
   .offline .live-bar-dot, .source-tag[data-state="offline"] .status-dot { background: var(--status-warn); }
+  .status-dot[data-state="setup"] { background: var(--accent); }
   .status-dot[data-state="error"] {
     background: var(--clip-border);
     box-shadow: 0 0 6px color-mix(in srgb, var(--clip-border) 75%, transparent);
