@@ -43,11 +43,11 @@ jobs:
       CARGO_TERM_COLOR: never
     steps:
       - name: Check out public candidate
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
       - name: Cache pip wheels
@@ -86,7 +86,7 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "MERULA_CI_PYTHON=$stagedPython" -Encoding Ascii
           Add-Content -Path $env:GITHUB_PATH -Value $dstDir -Encoding Ascii
       - name: Set up Node for isolated frontend tests
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
       - name: Verify public source and documentation
@@ -156,7 +156,7 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "bundle_name=$bundleName" -Encoding Ascii
       - name: Upload staged release bundle
         id: upload-release-bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package-release.outputs.bundle_name }}
           path: build/release/
@@ -164,7 +164,7 @@ jobs:
           retention-days: 14
       - name: Preserve build logs
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-logs/
@@ -181,7 +181,7 @@ jobs:
       attestations: write
     steps:
       - name: Download staged release bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build-and-package.outputs.release_bundle_name }}
           path: release-bundle
@@ -190,7 +190,7 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
       - name: Attest release archives and checksums
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             release-bundle/*.zip
@@ -205,7 +205,7 @@ jobs:
       contents: write
     steps:
       - name: Download staged release bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build-and-package.outputs.release_bundle_name }}
           path: release-bundle

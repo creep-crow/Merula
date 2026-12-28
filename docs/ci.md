@@ -22,7 +22,11 @@ workflows can reuse the same Linux lint and cross-platform test gate:
   `test_workflow_pip_hashes.py` which verifies every workflow `pip install` uses
   `--require-hashes --only-binary=:all: --no-deps` and keeps
   `tools/ci/requirements-lsac-tests.txt` aligned with
-  `modules/lsac-capture/upstreams.lock.json`), Croksor ABI
+  `modules/lsac-capture/upstreams.lock.json`, and
+  `test_workflow_action_pins.py` which verifies every non-local `uses:` entry
+  across `.github/workflows/*.yml` pins a full 40-character lowercase commit SHA
+  with a trailing `# vX.Y.Z` version comment while allowing local `./` reusable
+  workflow calls), Croksor ABI
   export tests
   (`python -m unittest discover -s modules/croksor -p 'test_abi_exports.py' -v`),
   validates `.github/workflows/*.yml` with `actionlint`, and runs
@@ -70,7 +74,13 @@ three `tools/ci/requirements-*.txt` lockfiles when upgrading a pinned Python
 tool, regenerate the affected file with `uv pip compile --universal --python-version 3.12 --generate-hashes`
 (see [AGENTS.md](../AGENTS.md)), update `docs/core-source-manifest.json`, and
 verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
-`python tools/ci/Verify-Candidate.py`. The Binaural suite runs offline
+`python tools/ci/Verify-Candidate.py`. Similarly, when refreshing a pinned
+GitHub Action across `.github/workflows/*.yml`, resolve the target release tag
+to its full 40-character commit SHA, update the trailing `# vX.Y.Z` version
+comment, refresh `docs/core-source-manifest.json`, and verify with
+`python -m unittest discover -s tools/ci -p 'test_*.py' -v`,
+`actionlint .github/workflows/*.yml`, and `python tools/ci/Verify-Candidate.py`
+(see [AGENTS.md](../AGENTS.md)). The Binaural suite runs offline
 renderer and profile tests. Core also reads the unstripped x64 Croksor DLL
 with LLVM to check the combined first-party render stack against 16 KiB.
 This static estimate includes the thread wrapper and render worker. It
