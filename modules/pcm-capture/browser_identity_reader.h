@@ -99,18 +99,99 @@ struct BrowserIdentityReader {
   return {};
  }
  bool start(const wchar_t*file,uint32_t leaseMs){if(worker.joinable()||!file||!*file||leaseMs<100||leaseMs>5000)return false;path=file;leaseNs=(uint64_t)leaseMs*1000000;started.store(true,std::memory_order_release);worker=std::thread([this]{run();});return true;}
- void run(){std::vector<BYTE>data(32+128*96);std::map<uint32_t,std::pair<HANDLE,uint64_t>>processes;
-  while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0){std::array<BrowserIdentityRecord,kMaxRecords>next{};uint32_t nextCount=0;HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-   if(file!=INVALID_HANDLE_VALUE){DWORD size=GetFileSize(file,nullptr),got=0;if(size>=32&&size<=data.size()&&ReadFile(file,data.data(),size,&got,nullptr)&&got==size){auto*h=(BrowserIdentityHeader*)data.data();uint64_t now=pcm_qpc_ns();
-     if(h->magic==BROWSER_IDENTITY_MAGIC&&h->version==BROWSER_IDENTITY_VERSION&&h->count<=128&&h->recordSize==sizeof(BrowserIdentityRecord)&&size==32+h->count*sizeof(BrowserIdentityRecord)&&h->publishedQpcNs<=now&&now-h->publishedQpcNs<=leaseNs){
-      auto*r=(BrowserIdentityRecord*)(data.data()+32);for(uint32_t i=0;i<h->count;i++){auto&v=r[i];if(!v.sourcePid||!v.tag.tabId||!v.tag.generation||!v.tag.browserPid||(!v.tag.sourceKeyHi&&!v.tag.sourceKeyLo)||v.validatedQpcNs>now||now-v.validatedQpcNs>leaseNs)continue;
-       auto it=processes.find(v.sourcePid);if(it==processes.end()||WaitForSingleObject(it->second.first,0)==WAIT_OBJECT_0){if(it!=processes.end()){CloseHandle(it->second.first);processes.erase(it);}HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,v.sourcePid);if(p)it=processes.emplace(v.sourcePid,std::make_pair(p,birth(p))).first;else continue;}
-       if(it->second.second==v.sourceStarted&&nextCount<kMaxRecords)next[nextCount++]=v;
-      }updates++;
-     }else rejected++;
-    }else rejected++;CloseHandle(file);
-   }publish_snapshot(next.data(),nextCount);WaitForSingleObject(stop,50);
-  }for(auto&[pid,p]:processes)CloseHandle(p.first);
+ void run(){
+  std::vector<BYTE> data(32+128*96);
+  std::map<uint32_t,std::pair<HANDLE,uint64_t>> processes;
+  std::array<BrowserIdentityRecord,kMaxRecords> cachedRecords{};
+  std::array<BrowserIdentityRecord,kMaxRecords> lastPublished{};
+  std::array<BrowserIdentityRecord,kMaxRecords> next{};
+  uint32_t cachedCount=0,lastPublishedCount=0;
+  uint64_t cachedPublishedQpcNs=0;
+  bool hasFileMeta=false;
+  FILETIME lastWriteTime{};
+  uint64_t lastFileSize=0;
+  while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0){
+   WIN32_FILE_ATTRIBUTE_DATA attrs{};
+   if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attrs)||(attrs.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0){
+    hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+   }else{
+    const uint64_t fileSize=(static_cast<uint64_t>(attrs.nFileSizeHigh)<<32)|attrs.nFileSizeLow;
+    const bool metaUnchanged=hasFileMeta&&
+     attrs.ftLastWriteTime.dwLowDateTime==lastWriteTime.dwLowDateTime&&
+     attrs.ftLastWriteTime.dwHighDateTime==lastWriteTime.dwHighDateTime&&
+     fileSize==lastFileSize;
+    if(!metaUnchanged){
+     HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+     if(file==INVALID_HANDLE_VALUE){
+      hasFileMeta=false;cachedCount=0;cachedPublishedQpcNs=0;
+     }else{
+      FILETIME actualWriteTime=attrs.ftLastWriteTime;
+      uint64_t actualFileSize=fileSize;
+      BY_HANDLE_FILE_INFORMATION fileInfo{};
+      if(GetFileInformationByHandle(file,&fileInfo)){
+       actualWriteTime=fileInfo.ftLastWriteTime;
+       actualFileSize=(static_cast<uint64_t>(fileInfo.nFileSizeHigh)<<32)|fileInfo.nFileSizeLow;
+      }
+      DWORD size=GetFileSize(file,nullptr),got=0;
+      const bool sizeValid=size>=32&&size<=data.size();
+      const bool readOk=sizeValid&&ReadFile(file,data.data(),size,&got,nullptr)&&got==size;
+      CloseHandle(file);
+      if(readOk){
+       hasFileMeta=true;lastWriteTime=actualWriteTime;lastFileSize=actualFileSize;
+       auto* h=reinterpret_cast<const BrowserIdentityHeader*>(data.data());
+       const uint64_t now=pcm_qpc_ns();
+       if(h->magic==BROWSER_IDENTITY_MAGIC&&h->version==BROWSER_IDENTITY_VERSION&&h->count<=kMaxRecords&&
+          h->recordSize==sizeof(BrowserIdentityRecord)&&size==32+h->count*sizeof(BrowserIdentityRecord)&&
+          h->publishedQpcNs<=now&&now-h->publishedQpcNs<=leaseNs){
+        auto* r=reinterpret_cast<const BrowserIdentityRecord*>(data.data()+32);
+        cachedCount=0;
+        for(uint32_t i=0;i<h->count;i++){
+         const auto& v=r[i];
+         if(!v.sourcePid||!v.tag.tabId||!v.tag.generation||!v.tag.browserPid||(!v.tag.sourceKeyHi&&!v.tag.sourceKeyLo))continue;
+         if(cachedCount<kMaxRecords)cachedRecords[cachedCount++]=v;
+        }
+        cachedPublishedQpcNs=h->publishedQpcNs;
+        updates++;
+       }else{
+        cachedCount=0;cachedPublishedQpcNs=0;rejected++;
+       }
+      }else{
+       cachedCount=0;cachedPublishedQpcNs=0;rejected++;
+       if(!sizeValid){hasFileMeta=true;lastWriteTime=actualWriteTime;lastFileSize=actualFileSize;}
+       else hasFileMeta=false;
+      }
+     }
+    }
+   }
+   uint32_t nextCount=0;
+   if(cachedCount>0){
+    const uint64_t now=pcm_qpc_ns();
+    if(cachedPublishedQpcNs<=now&&now-cachedPublishedQpcNs<=leaseNs){
+     for(uint32_t i=0;i<cachedCount;i++){
+      const auto& v=cachedRecords[i];
+      if(v.validatedQpcNs>now||now-v.validatedQpcNs>leaseNs)continue;
+      auto it=processes.find(v.sourcePid);
+      if(it==processes.end()||WaitForSingleObject(it->second.first,0)==WAIT_OBJECT_0){
+       if(it!=processes.end()){CloseHandle(it->second.first);processes.erase(it);}
+       HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,v.sourcePid);
+       if(p)it=processes.emplace(v.sourcePid,std::make_pair(p,birth(p))).first;
+       else continue;
+      }
+      if(it->second.second==v.sourceStarted&&nextCount<kMaxRecords)next[nextCount++]=v;
+     }
+    }else{
+     cachedCount=0;cachedPublishedQpcNs=0;
+    }
+   }
+   const bool changed=nextCount!=lastPublishedCount||
+    (nextCount>0&&memcmp(next.data(),lastPublished.data(),nextCount*sizeof(BrowserIdentityRecord))!=0);
+   if(changed&&publish_snapshot(next.data(),nextCount)){
+    if(nextCount>0)memcpy(lastPublished.data(),next.data(),nextCount*sizeof(BrowserIdentityRecord));
+    lastPublishedCount=nextCount;
+   }
+   WaitForSingleObject(stop,50);
+  }
+  for(auto& [pid,p]:processes)CloseHandle(p.first);
  }
  BrowserIdentityTag lookup_at(uint32_t host,uint32_t source,uint64_t queue,uint64_t mapping,uint64_t control,uint64_t now,uint64_t& validatedQpcNs,uint64_t& snapshotGen) const {
   validatedQpcNs=0;snapshotGen=0;

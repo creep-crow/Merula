@@ -383,6 +383,8 @@ int main() {
     const auto packetsBeforeReplay = capture.transports[1].packets.load();
     reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {3, 4});
     changed = reused.info;
+    cursors[1].lastValidatedNs = cursors[1].lastValidatedNs >= PcmCapture::activeRevalidateNs
+        ? cursors[1].lastValidatedNs - PcmCapture::activeRevalidateNs : 0;
     reused.append(4);
     poll(1);
     assert(capture.transports[1].packets == packetsBeforeReplay);
@@ -566,6 +568,102 @@ int main() {
 
         assert(capture.inspect(q.info.base, inspected, allowed, false));
         assert(inspected.sampleRate == 48000u && inspected.channels == 2u && inspected.mask == 0xcu);
+        q.info = inspected;
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active);
+    }
+
+    // Active APPX capture: steady-state packets within activeRevalidateNs must issue <= 3 readCalls
+    // (<= 4 when wrapping), while cadence expiry or size anomaly still triggers same_queue and retires.
+    {
+        for (uint32_t s = 0; s < PCM_SLOTS; ++s)
+            InterlockedExchange(&capture.transports[1].ring->blocks[s].ready, 0);
+        const std::set<DWORD> allowed{GetCurrentProcessId()};
+        const PcmStreamId appxSid{0x11223344ULL, 0x55667788ULL};
+        auto& q = sources[1];
+        q.control = {};
+        q.configure_format(48000, 2, 0x3u, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, appxSid);
+        QueueInfo inspected{};
+        assert(capture.inspect(q.info.base, inspected, allowed, true));
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active);
+        poll(1);
+        assert(cursors[1].ready);
+
+        // Steady-state non-wrapping APPX packet within activeRevalidateNs: <= 3 readCalls.
+        cursors[1].lastValidatedNs = pcm_qpc_ns();
+        q.append(0.25f, 480);
+        const uint64_t appxActiveBefore = capture.readCalls.load();
+        poll(1);
+        const uint64_t appxActiveCalls = capture.readCalls.load() - appxActiveBefore;
+        assert(appxActiveCalls <= 3);
+        const uint32_t appxIdx1 = (cursors[1].index - 1) % PCM_SLOTS;
+        assert(capture.transports[1].ring->blocks[appxIdx1].ready == 1);
+        InterlockedExchange(&capture.transports[1].ring->blocks[appxIdx1].ready, 0);
+
+        // Steady-state wrapping APPX packet within activeRevalidateNs: <= 4 readCalls.
+        const uint64_t appxNearEnd = q.info.capacity - 480 * q.info.align + 16;
+        q.control[2] = appxNearEnd;
+        cursors[1].local = appxNearEnd;
+        cursors[1].lastValidatedNs = pcm_qpc_ns();
+        q.append(0.35f, 480);
+        const uint64_t appxWrapBefore = capture.readCalls.load();
+        poll(1);
+        const uint64_t appxWrapCalls = capture.readCalls.load() - appxWrapBefore;
+        assert(appxWrapCalls <= 4);
+        const uint32_t appxIdx2 = (cursors[1].index - 1) % PCM_SLOTS;
+        assert(capture.transports[1].ring->blocks[appxIdx2].ready == 1);
+        InterlockedExchange(&capture.transports[1].ring->blocks[appxIdx2].ready, 0);
+
+        // Same-size in-place APPX streamId mutation skips validation within activeRevalidateNs,
+        // then retires without publishing once activeRevalidateNs elapses.
+        q.write_object_and_stat(48000, 2, 0x3u, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT,
+                                0, 0, {0x99aabbccULL, 0xddeeff00ULL});
+        assert(!capture.same_queue(capture.queues[1]));
+        cursors[1].lastValidatedNs = pcm_qpc_ns();
+        q.append(0.45f, 480);
+        const uint64_t appxMutBefore = capture.readCalls.load();
+        poll(1);
+        assert(capture.readCalls.load() - appxMutBefore <= 3);
+        assert(capture.pool.slots[1].active);
+        const uint32_t appxIdx3 = (cursors[1].index - 1) % PCM_SLOTS;
+        InterlockedExchange(&capture.transports[1].ring->blocks[appxIdx3].ready, 0);
+
+        const uint64_t packetsBeforeAppxRetire = capture.transports[1].packets.load();
+        cursors[1].lastValidatedNs = cursors[1].lastValidatedNs >= PcmCapture::activeRevalidateNs
+            ? cursors[1].lastValidatedNs - PcmCapture::activeRevalidateNs : 0;
+        q.append(0.55f, 480);
+        poll(1);
+        assert(!capture.pool.slots[1].active);
+        assert(capture.transports[1].packets.load() == packetsBeforeAppxRetire);
+        assert(capture.transports[1].ring->blocks[cursors[1].index % PCM_SLOTS].ready == 0);
+
+        // Re-admit APPX queue and verify sizeAnomaly retires immediately within activeRevalidateNs.
+        assert(capture.inspect(q.info.base, inspected, allowed, true));
+        q.info = inspected;
+        *found = inspected;
+        capture.select_sources(candidates);
+        assert(capture.pool.slots[1].active);
+        poll(1);
+        q.append(0.65f, 480);
+        poll(1);
+        InterlockedExchange(&capture.transports[1].ring->blocks[(cursors[1].index - 1) % PCM_SLOTS].ready, 0);
+
+        q.write_object_and_stat(48000, 2, 0xcu, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT,
+                                0, 0, inspected.streamId);
+        cursors[1].lastValidatedNs = pcm_qpc_ns();
+        const uint64_t packetsBeforeAppxAnomaly = capture.transports[1].packets.load();
+        q.append(0.75f, 240); // Different byte delta triggers sizeAnomaly immediately.
+        poll(1);
+        assert(!capture.pool.slots[1].active);
+        assert(capture.transports[1].packets.load() == packetsBeforeAppxAnomaly);
+
+        // Restore slot 1 to a healthy non-APPX queue for subsequent tests.
+        q.control = {};
+        q.configure_format(48000, 2, 0xcu, WAVE_FORMAT_EXTENSIBLE);
+        assert(capture.inspect(q.info.base, inspected, allowed, false));
         q.info = inspected;
         *found = inspected;
         capture.select_sources(candidates);
@@ -920,6 +1018,142 @@ int main() {
         tagged.browserIdentity.publish_snapshot(&rec, 1);
         tagged.capture_one(0, tagged.pool.slots[0], tagged.queues[0], rs);
         assert(rs.generation == gen1 + 1 && rs.tag.generation == 2 && rs.tagSnapshotGen == 2);
+    }
+
+    // Verify BrowserIdentityReader::run() metadata gating, snapshot deduplication,
+    // in-memory lease expiry pruning, file deletion handling, and pinned-slot retry.
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        const DWORD dirLen = GetTempPathW(MAX_PATH, tempDir);
+        assert(dirLen > 0 && dirLen < MAX_PATH);
+        const std::wstring identityPath = std::wstring(tempDir) + L"merula-identity-poll-test-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns()) + L".bin";
+        DeleteFileW(identityPath.c_str());
+
+        auto writeIdentityFile = [&](const BrowserIdentityRecord* records, uint32_t count, uint64_t publishedQpcNs) {
+            std::vector<BYTE> buf(sizeof(BrowserIdentityHeader) + count * sizeof(BrowserIdentityRecord), 0);
+            BrowserIdentityHeader hdr{};
+            hdr.magic = BROWSER_IDENTITY_MAGIC;
+            hdr.version = BROWSER_IDENTITY_VERSION;
+            hdr.count = count;
+            hdr.recordSize = sizeof(BrowserIdentityRecord);
+            hdr.publishedQpcNs = publishedQpcNs;
+            memcpy(buf.data(), &hdr, sizeof(hdr));
+            if (count > 0 && records)
+                memcpy(buf.data() + sizeof(hdr), records, count * sizeof(BrowserIdentityRecord));
+            HANDLE f = CreateFileW(identityPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            assert(f != INVALID_HANDLE_VALUE);
+            DWORD written = 0;
+            assert(WriteFile(f, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr) &&
+                   written == buf.size());
+            CloseHandle(f);
+        };
+
+        auto waitUntil = [](auto predicate, uint32_t timeoutMs = 2500) -> bool {
+            const uint64_t deadline = pcm_qpc_ns() + static_cast<uint64_t>(timeoutMs) * 1000000ULL;
+            while (pcm_qpc_ns() < deadline) {
+                if (predicate()) return true;
+                Sleep(10);
+            }
+            return predicate();
+        };
+
+        const uint64_t selfBirth = BrowserIdentityReader::birth(GetCurrentProcess());
+        assert(selfBirth != 0);
+        auto makeLiveRecord = [&](uint32_t gen, uint64_t validatedNs) {
+            BrowserIdentityRecord r{};
+            r.hostPid = GetCurrentProcessId();
+            r.sourcePid = GetCurrentProcessId();
+            r.sourceStarted = selfBirth;
+            r.queue = 0x1000;
+            r.mapping = 0x2000;
+            r.control = 0x3000;
+            r.validatedQpcNs = validatedNs;
+            r.tag = {0x1111ULL + gen, 0x2222ULL + gen, 500u + gen, 77u, 9u, gen};
+            return r;
+        };
+
+        {
+            auto pollReaderOwner = std::make_unique<BrowserIdentityReader>();
+            auto& pollReader = *pollReaderOwner;
+            assert(pollReader.start(identityPath.c_str(), 500));
+
+            // 1. Missing file keeps snapshot_generation() stable at 0 across multiple 50 ms ticks.
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 0);
+            assert(pollReader.updates.load() == 0);
+
+            // 2. Writing a valid file publishes once; static file keeps snapshot_generation() and updates stable.
+            const uint64_t t1 = pcm_qpc_ns();
+            BrowserIdentityRecord rec1 = makeLiveRecord(1, t1);
+            writeIdentityFile(&rec1, 1, t1);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 1; }));
+            const uint64_t updatesAfter1 = pollReader.updates.load();
+            assert(updatesAfter1 == 1);
+            const auto tag1 = pollReader.lookup(rec1.hostPid, rec1.sourcePid, rec1.queue, rec1.mapping, rec1.control);
+            assert(tag1.tabId == 77u && tag1.generation == 1u);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 1);
+            assert(pollReader.updates.load() == updatesAfter1);
+
+            // 3. Updating the file on disk publishes a fresh snapshot.
+            const uint64_t t2 = pcm_qpc_ns();
+            BrowserIdentityRecord rec2 = makeLiveRecord(2, t2);
+            writeIdentityFile(&rec2, 1, t2);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 2; }));
+            const auto tag2 = pollReader.lookup(rec2.hostPid, rec2.sourcePid, rec2.queue, rec2.mapping, rec2.control);
+            assert(tag2.tabId == 77u && tag2.generation == 2u);
+
+            // 4. Static file whose record lease expires is pruned in memory without re-reading disk,
+            // publishing an empty snapshot once and then staying stable.
+            Sleep(30);
+            const uint64_t t3 = pcm_qpc_ns();
+            const uint64_t nearExpiry = t3 > 250000000ULL ? t3 - 250000000ULL : 1ULL;
+            BrowserIdentityRecord rec3 = makeLiveRecord(3, nearExpiry);
+            writeIdentityFile(&rec3, 1, nearExpiry);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 3; }));
+            const uint64_t updatesBeforeExpiry = pollReader.updates.load();
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 4; }));
+            assert(pollReader.updates.load() == updatesBeforeExpiry);
+            const auto expiredTag = pollReader.lookup(rec3.hostPid, rec3.sourcePid, rec3.queue, rec3.mapping, rec3.control);
+            assert(expiredTag.tabId == 0);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 4);
+
+            // 5. Deleting a live file publishes an empty snapshot once, then stays stable.
+            const uint64_t t4 = pcm_qpc_ns();
+            BrowserIdentityRecord rec4 = makeLiveRecord(4, t4);
+            writeIdentityFile(&rec4, 1, t4);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 5; }));
+            assert(DeleteFileW(identityPath.c_str()) != 0);
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == 6; }));
+            const auto deletedTag = pollReader.lookup(rec4.hostPid, rec4.sourcePid, rec4.queue, rec4.mapping, rec4.control);
+            assert(deletedTag.tabId == 0);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == 6);
+
+            // 6. When all 4 snapshot slots are pinned, run() retries on the next tick once a slot frees.
+            std::array<BrowserIdentityReader::SnapshotLease, BrowserIdentityReader::kSnapshotSlots> pinned{};
+            uint64_t expectedGen = pollReader.snapshot_generation();
+            for (uint32_t i = 0; i < BrowserIdentityReader::kSnapshotSlots; ++i) {
+                Sleep(60);
+                const uint64_t ts = pcm_qpc_ns();
+                BrowserIdentityRecord r = makeLiveRecord(10u + i, ts);
+                writeIdentityFile(&r, 1, ts);
+                ++expectedGen;
+                assert(waitUntil([&] { return pollReader.snapshot_generation() == expectedGen; }));
+                pinned[i] = pollReader.acquire_snapshot();
+                assert(static_cast<bool>(pinned[i]));
+            }
+            assert(DeleteFileW(identityPath.c_str()) != 0);
+            Sleep(160);
+            assert(pollReader.snapshot_generation() == expectedGen);
+            pinned[0].reset();
+            assert(waitUntil([&] { return pollReader.snapshot_generation() == expectedGen + 1; }));
+            for (uint32_t i = 1; i < BrowserIdentityReader::kSnapshotSlots; ++i) pinned[i].reset();
+        }
+        DeleteFileW(identityPath.c_str());
     }
 
     puts("PCM multi capture: four prepared, eight candidates, ninth rejected, reuse and independent samples passed");
