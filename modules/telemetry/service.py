@@ -24,10 +24,46 @@ PERMESSAGE_DEFLATE_HEADER = (
 )
 _DEFLATE_TRAILER = b"\x00\x00\xff\xff"
 _VALID_WINDOW_BITS = frozenset(str(bits) for bits in range(8, 16))
+HTTP_CONNECTION_SLOTS = 32
+WEBSOCKET_CONNECTION_SLOTS = 16
 
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+
+_BUSY_BODY = encode({"error": "server-busy"})
+_BUSY_RESPONSE = (
+    "HTTP/1.1 503 Service Unavailable\r\n"
+    "Content-Type: application/json; charset=utf-8\r\n"
+    f"Content-Length: {len(_BUSY_BODY)}\r\n"
+    "Connection: close\r\n"
+    "Cache-Control: no-store\r\n"
+    "Retry-After: 1\r\n"
+    "\r\n"
+).encode("ascii") + _BUSY_BODY
+
+
+def _send_busy(request):
+    try:
+        request.settimeout(0.05)
+        request.sendall(_BUSY_RESPONSE)
+        try:
+            request.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            request.settimeout(0.0)
+            request.recv(4096)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    finally:
+        try:
+            request.close()
+        except OSError:
+            pass
 
 
 def deflate_payload(data):
@@ -201,7 +237,9 @@ def run(
     engine = SoundscapeEngine(output_layout=output_layout)
     reassembler = Reassembler()
     lock = _new_lock()
-    slots = threading.BoundedSemaphore(8)
+    http_slots = threading.BoundedSemaphore(HTTP_CONNECTION_SLOTS)
+    ws_slots = threading.BoundedSemaphore(WEBSOCKET_CONNECTION_SLOTS)
+    slot_state = threading.local()
     origins = set(allowed_origins)
     encoded_key = encoded_body = compressed_body = None
 
@@ -231,6 +269,7 @@ def run(
     class Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = False
+        request_queue_size = 64
 
         def server_bind(self):
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -238,20 +277,23 @@ def run(
             super().server_bind()
 
         def process_request(self, request, address):
-            if not slots.acquire(False):
-                request.close()
+            if not http_slots.acquire(False):
+                _send_busy(request)
                 return
             try:
                 super().process_request(request, address)
             except Exception:
-                slots.release()
+                http_slots.release()
                 raise
 
         def process_request_thread(self, request, address):
+            slot_state.holds_http = True
             try:
                 super().process_request_thread(request, address)
             finally:
-                slots.release()
+                if getattr(slot_state, "holds_http", False):
+                    slot_state.holds_http = False
+                    http_slots.release()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -275,19 +317,23 @@ def run(
         def log_message(self, *args):
             pass
 
-        def reply_bytes(self, body, code=200):
+        def reply_bytes(self, body, code=200, extra_headers=()):
+            self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-store")
+            for name, value in extra_headers:
+                self.send_header(name, value)
             if self.headers.get("Origin") in origins:
                 self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
                 self.send_header("Vary", "Origin")
             self.end_headers()
             self.wfile.write(body)
 
-        def reply(self, value, code=200):
-            self.reply_bytes(encode(value), code)
+        def reply(self, value, code=200, extra_headers=()):
+            self.reply_bytes(encode(value), code, extra_headers=extra_headers)
 
         def do_GET(self):
             port = self.server.server_port
@@ -437,114 +483,137 @@ def run(
             use_deflate = negotiate_permessage_deflate(
                 self.headers.get_all("Sec-WebSocket-Extensions") or []
             )
-            self.send_response(101)
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header(
-                "Sec-WebSocket-Accept",
-                base64.b64encode(
-                    hashlib.sha1(
-                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
-                    ).digest()
-                ).decode(),
-            )
-            if use_deflate:
-                self.send_header("Sec-WebSocket-Extensions", PERMESSAGE_DEFLATE_HEADER)
-            self.end_headers()
-            self.close_connection = True
-            ws_buffer = bytearray()
-            prev_timeout = self.connection.gettimeout()
-            self.connection.settimeout(0.0)
+            if not ws_slots.acquire(False):
+                self.reply(
+                    {"error": "server-busy"},
+                    503,
+                    extra_headers=(("Retry-After", "1"),),
+                )
+                return
             try:
-                chunk = self.rfile.read1(65536)
-                if chunk:
-                    ws_buffer.extend(chunk)
-            except BlockingIOError:
-                pass
-            finally:
-                self.connection.settimeout(prev_timeout)
-            try:
-                opcode, body = self.read_frame(ws_buffer, allow_deflate=use_deflate)
-                if opcode != 1:
-                    raise ValueError("subscribe required")
-                request = contract.loads(body.decode())
-                contract.validate(request)
-                if (
-                    request["schemaVersion"],
-                    request["messageType"],
-                    request["routeId"],
-                    request["mode"],
-                    request["publishRateHz"],
-                    request["bands"],
-                ) not in [
-                    (VERSION, "subscribe", engine.route, mode, rate, ["all"])
-                    for rate in (1, 10)
-                    for mode in ("sound-spectrum", "sound-navigation", "both")
-                ]:
-                    raise ValueError("unsupported subscription")
-                response = dict(request, messageType="negotiated")
-                self.send_frame(1, encode(response))
-                self.connection.settimeout(0.2)
-                last = None
-                deadline = 0
-                while True:
-                    if time.monotonic() >= deadline:
-                        with lock:
-                            live = engine.status()["status"] == "live"
-                            latest = engine.latest if live else None
-                            body = None
-                            raw_for_deflate = None
-                            snap_key = None
-                            if latest is not None:
-                                ident = (latest["streamEpoch"], latest["telemetrySeq"])
-                                if ident != last:
-                                    raw = snapshot_bytes(latest)
-                                    if use_deflate:
-                                        if compressed_body is not None:
-                                            body = compressed_body
-                                        else:
-                                            snap_key = encoded_key
-                                            raw_for_deflate = raw
-                                    else:
-                                        body = raw
-                        if raw_for_deflate is not None:
-                            body = deflate_payload(raw_for_deflate)
-                            with lock:
-                                if encoded_key == snap_key and compressed_body is None:
-                                    compressed_body = body
-                        if body is not None:
-                            self.send_frame(1, body, compressed=use_deflate)
-                            last = ident
-                        deadline = time.monotonic() + 1 / request["publishRateHz"]
-                    if not ws_buffer:
-                        if not select.select([self.connection], [], [], 0.02)[0]:
-                            continue
-                        chunk = self.connection.recv(4096)
-                        if not chunk:
-                            break
-                        ws_buffer.extend(chunk)
-                    closed = False
-                    while ws_buffer:
-                        opcode, body = self.read_frame(
-                            ws_buffer, allow_deflate=use_deflate
-                        )
-                        if opcode == 8:
-                            self.send_frame(8, body)
-                            closed = True
-                            break
-                        if opcode == 9:
-                            self.send_frame(10, body)
-                        elif opcode != 10:
-                            raise ValueError("unexpected message")
-                    if closed:
-                        break
-            except (ValueError, UnicodeError, KeyError, TypeError):
+                if getattr(slot_state, "holds_http", False):
+                    slot_state.holds_http = False
+                    http_slots.release()
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header(
+                    "Sec-WebSocket-Accept",
+                    base64.b64encode(
+                        hashlib.sha1(
+                            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+                        ).digest()
+                    ).decode(),
+                )
+                if use_deflate:
+                    self.send_header(
+                        "Sec-WebSocket-Extensions", PERMESSAGE_DEFLATE_HEADER
+                    )
+                self.end_headers()
+                self.close_connection = True
+                ws_buffer = bytearray()
+                prev_timeout = self.connection.gettimeout()
+                self.connection.settimeout(0.0)
                 try:
-                    self.send_frame(8, struct.pack("!H", 1008) + b"unsupported message")
+                    chunk = self.rfile.read1(65536)
+                    if chunk:
+                        ws_buffer.extend(chunk)
+                except BlockingIOError:
+                    pass
+                finally:
+                    self.connection.settimeout(prev_timeout)
+                try:
+                    opcode, body = self.read_frame(ws_buffer, allow_deflate=use_deflate)
+                    if opcode != 1:
+                        raise ValueError("subscribe required")
+                    request = contract.loads(body.decode())
+                    contract.validate(request)
+                    if (
+                        request["schemaVersion"],
+                        request["messageType"],
+                        request["routeId"],
+                        request["mode"],
+                        request["publishRateHz"],
+                        request["bands"],
+                    ) not in [
+                        (VERSION, "subscribe", engine.route, mode, rate, ["all"])
+                        for rate in (1, 10)
+                        for mode in ("sound-spectrum", "sound-navigation", "both")
+                    ]:
+                        raise ValueError("unsupported subscription")
+                    response = dict(request, messageType="negotiated")
+                    self.send_frame(1, encode(response))
+                    self.connection.settimeout(0.2)
+                    last = None
+                    deadline = 0
+                    while True:
+                        if time.monotonic() >= deadline:
+                            with lock:
+                                live = engine.status()["status"] == "live"
+                                latest = engine.latest if live else None
+                                body = None
+                                raw_for_deflate = None
+                                snap_key = None
+                                if latest is not None:
+                                    ident = (
+                                        latest["streamEpoch"],
+                                        latest["telemetrySeq"],
+                                    )
+                                    if ident != last:
+                                        raw = snapshot_bytes(latest)
+                                        if use_deflate:
+                                            if compressed_body is not None:
+                                                body = compressed_body
+                                            else:
+                                                snap_key = encoded_key
+                                                raw_for_deflate = raw
+                                        else:
+                                            body = raw
+                            if raw_for_deflate is not None:
+                                body = deflate_payload(raw_for_deflate)
+                                with lock:
+                                    if (
+                                        encoded_key == snap_key
+                                        and compressed_body is None
+                                    ):
+                                        compressed_body = body
+                            if body is not None:
+                                self.send_frame(1, body, compressed=use_deflate)
+                                last = ident
+                            deadline = time.monotonic() + 1 / request["publishRateHz"]
+                        if not ws_buffer:
+                            if not select.select([self.connection], [], [], 0.02)[0]:
+                                continue
+                            chunk = self.connection.recv(4096)
+                            if not chunk:
+                                break
+                            ws_buffer.extend(chunk)
+                        closed = False
+                        while ws_buffer:
+                            opcode, body = self.read_frame(
+                                ws_buffer, allow_deflate=use_deflate
+                            )
+                            if opcode == 8:
+                                self.send_frame(8, body)
+                                closed = True
+                                break
+                            if opcode == 9:
+                                self.send_frame(10, body)
+                            elif opcode != 10:
+                                raise ValueError("unexpected message")
+                        if closed:
+                            break
+                except (ValueError, UnicodeError, KeyError, TypeError):
+                    try:
+                        self.send_frame(
+                            8, struct.pack("!H", 1008) + b"unsupported message"
+                        )
+                    except OSError:
+                        pass
                 except OSError:
                     pass
-            except OSError:
-                pass
+            finally:
+                ws_slots.release()
 
     try:
         server = Server(("127.0.0.1", http_port), Handler)
