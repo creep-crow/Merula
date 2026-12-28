@@ -507,6 +507,12 @@ def main():
                 checks.append("host-origin-and-cross-site-protection")
                 initial = get("/api/web/config/playback")
                 paths = initial["formDefaults"]
+                stereo = root / "build/nsp-product/profiles/Merula-Stereo-48k.nbf"
+                supplied = paths["stereoDownmixFilter"]
+                assert (Path(supplied) if supplied else None) == (
+                    stereo.resolve() if stereo.is_file() else None
+                )
+                assert "stereoDownmixFilter" not in initial["config"]
                 pcm_dir = root / "build/pcm-capture-v1"
                 for key, name in [
                     ("captureDll", "NSP.PcmCapture.dll"),
@@ -1379,6 +1385,23 @@ def main():
                     "mode": "pending",
                 }
                 mock_token = "mock-backend-token"
+                health = {
+                    "mediaFoundation": {
+                        "enabled": True,
+                        "state": "error",
+                        "exitCode": 24,
+                    },
+                    "pcmCapture": {
+                        "enabled": True,
+                        "state": "waiting",
+                        "sourceCount": 0,
+                    },
+                    "output": {
+                        "state": "running",
+                        "receivedFrames": 0,
+                        "writtenFrames": 480,
+                    },
+                }
 
                 class MockBackendHandler(http.server.BaseHTTPRequestHandler):
                     protocol_version = "HTTP/1.1"
@@ -1403,6 +1426,8 @@ def main():
                                 "backend": "ready",
                                 "scheduler": "zig",
                                 "sessionState": mock_state["session_state"],
+                                "inputHealth": health,
+                                "dataState": "waiting-or-stale",
                                 "session": {
                                     "id": "mock-session",
                                     "playback": mock_state["playback"],
@@ -1559,6 +1584,9 @@ def main():
                         encoding="utf-8",
                     )
                     live_status = get("/api/web/status")
+                    assert live_status["backend"]["inputHealth"] == health
+                    assert live_status["backend"]["dataState"] == "waiting-or-stale"
+                    checks.append("input-health-without-live-render-telemetry")
                     assert (
                         live_status["activeConfigurationRevision"]
                         == offline_apply["revision"]

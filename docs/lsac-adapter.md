@@ -12,6 +12,18 @@ cargo test --locked --manifest-path modules/lsac-adapter/Cargo.toml
 
 Croksor links this crate for the product LSAC path; Zig configures the session and its WASAPI output. Standalone hosts must supply block ownership, frame alignment, an output sink and their limiter policy.
 
+## Built-in stereo matrix
+
+**Use built-in stereo downmix** fills the LSAC draft with the installed
+`build/nsp-product/profiles/Merula-Stereo-48k.nbf`. Save and restart the
+session to apply it. The [generator](../modules/lsac-adapter/build_stereo_filter.py)
+places the direct gain at tap zero and pads the remaining 31 taps with
+silence. For each side it combines the corresponding front, side, rear and
+two height feeds with center and LFE. Opposite-side feeds have zero gain.
+The per-side absolute sum is about 0.573, giving 4.84 dB of sample headroom
+for twelve coherent full-scale inputs before further gain or bass processing.
+It provides ordinary stereo without calibration or binaural spatial cues.
+
 ## FIR input
 
 The adapter reads the `NSPNBF01` format. The header is eight ASCII bytes followed by four little-endian unsigned 32-bit words. The words contain the sample rate (48000), input channel count (12), tap count (32–4096), and reserved value (zero). The payload contains 24 arrays of little-endian float32 FIR taps in output-ear-major order. Each ear has one array per input channel in FL, FR, C, LFE, SL, SR, BL, BR, TFL, TFR, TBL, TBR order. Supply filters measured or designed for the intended device.
