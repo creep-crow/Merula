@@ -161,11 +161,16 @@ pub trait RoomReverbEngine: Send {
     );
 }
 
+/// Default 10 ms render block cadence at 48 kHz.
+pub const DEFAULT_BLOCK_FRAMES: usize = 480;
+/// Low-latency 2.50 ms head-tracked stereo render block cadence at 48 kHz.
+pub const LOW_LATENCY_BLOCK_FRAMES: usize = 120;
+
 impl Default for BinauralConfig {
     fn default() -> Self {
         Self {
             sample_rate: SAMPLE_RATE_HZ,
-            block_frames: 480,
+            block_frames: DEFAULT_BLOCK_FRAMES,
             mode: BinauralMode::DynamicHybridSpatial,
             equal_loudness_match: true,
             crossfeed: CrossfeedConfig {
@@ -202,6 +207,13 @@ impl BinauralConfig {
         let mut cfg = Self::default();
         cfg.hybrid.reference = true;
         cfg.hybrid.near_field_dvf = false;
+        cfg
+    }
+
+    /// Low-latency 120-frame (2.50 ms at 48 kHz) head-tracked stereo profile.
+    pub fn low_latency() -> Self {
+        let mut cfg = Self::default();
+        cfg.block_frames = LOW_LATENCY_BLOCK_FRAMES;
         cfg
     }
 
@@ -785,5 +797,77 @@ impl BinauralEngine {
             brir.reset();
             self.brir_alignment.reset();
         }
+    }
+}
+
+#[cfg(test)]
+mod low_latency_tests {
+    use super::*;
+
+    #[test]
+    fn low_latency_profile_uses_120_frame_cadence_while_default_stays_480() {
+        let default_cfg = BinauralConfig::default();
+        assert_eq!(default_cfg.block_frames, DEFAULT_BLOCK_FRAMES);
+        assert_eq!(default_cfg.block_frames, 480);
+        assert!(default_cfg.valid());
+
+        let low_cfg = BinauralConfig::low_latency();
+        assert_eq!(low_cfg.block_frames, LOW_LATENCY_BLOCK_FRAMES);
+        assert_eq!(low_cfg.block_frames, 120);
+        assert!(low_cfg.valid());
+    }
+
+    #[test]
+    fn engine_processes_120_frame_blocks_with_dynamic_head_pose() {
+        let slot = Arc::new(AtomicHeadPoseSlot::default());
+        let mut engine = BinauralEngine::new(BinauralConfig::low_latency(), Arc::clone(&slot))
+            .expect("120-frame low-latency BinauralEngine must initialize");
+
+        let mut pcm = [0.0_f32; LOW_LATENCY_BLOCK_FRAMES];
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            let t = i as f32 / SAMPLE_RATE_HZ as f32;
+            *sample = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        }
+        let mut out_l = [0.0_f32; LOW_LATENCY_BLOCK_FRAMES];
+        let mut out_r = [0.0_f32; LOW_LATENCY_BLOCK_FRAMES];
+
+        // Process 8 consecutive 120-frame blocks (20 ms) while rotating head pose every block.
+        let mut energy = 0.0_f64;
+        for step in 0..8_u64 {
+            let yaw = (step as f32) * 0.05;
+            assert!(slot.publish(HeadPose {
+                quat_xyzw: [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()],
+                timestamp_ns: (step + 1) * 2_500_000,
+                flags: 1,
+                ..Default::default()
+            }));
+            let obj = ObjectSlice {
+                slot_id: 1,
+                generation: 1,
+                raw_xyz_m: [1.0, 0.0, 0.0],
+                gain: 1.0,
+                pcm: &pcm,
+            };
+            let scene = SceneFrame {
+                seq: step + 1,
+                frames: LOW_LATENCY_BLOCK_FRAMES,
+                objects: &[obj],
+                beds: &[],
+                lfe: None,
+                discontinuity: false,
+            };
+            engine
+                .process_block(&scene, &mut out_l, &mut out_r)
+                .expect("120-frame block must succeed");
+            for (&l, &r) in out_l.iter().zip(&out_r) {
+                assert!(l.is_finite() && r.is_finite());
+                energy += (l as f64) * (l as f64) + (r as f64) * (r as f64);
+            }
+        }
+        assert!(
+            energy > 1e-3,
+            "expected audible stereo output at 120-frame cadence"
+        );
+        assert_eq!(engine.pose_timestamp_ns(), 8 * 2_500_000);
     }
 }

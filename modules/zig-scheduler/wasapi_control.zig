@@ -7,16 +7,19 @@ const playback = @import("desktop_playback.zig");
 const stream = @import("output_stream.zig");
 
 const unsupported_format: i32 = @bitCast(@as(u32, 0x88890008)); // AUDCLNT_E_UNSUPPORTED_FORMAT
+const low_latency_flag: u32 = 1;
 
 const OpenApi = struct {
     const Open = *const fn ([*:0]const u16) callconv(.C) ?*anyopaque;
     const OpenV2 = *const fn ([*:0]const u16, u32, u32) callconv(.C) ?*anyopaque;
     const OpenV3 = *const fn ([*:0]const u16, u32, u32, u32) callconv(.C) ?*anyopaque;
+    const OpenV4 = *const fn ([*:0]const u16, u32, u32, u32, u32) callconv(.C) ?*anyopaque;
     const LastError = *const fn () callconv(.C) i32;
 
     shared: Open,
     v2: ?OpenV2,
     v3: ?OpenV3,
+    v4: ?OpenV4 = null,
     last_error: ?LastError,
 
     fn open(self: OpenApi, endpoint: [*:0]const u16, config: *const playback.Config) !*anyopaque {
@@ -26,9 +29,13 @@ const OpenApi = struct {
         const binaural = config.binauralEnabled();
         if (config.sampleRate != 48000 and (!binaural or (config.sampleRate != 44100 and config.sampleRate != 96000)))
             return error.WasapiSampleRateUnsupported;
+        // Low-latency head-tracked sessions require v4 so they never silently
+        // degrade to legacy 20 ms shared buffers or 1,024-frame ring clamps.
         // Only old 48 kHz profiles can use a pre-v3 DLL. Never retry a failed
-        // v3 negotiation with a less restrictive format or a different mode.
-        const handle = if (binaural and self.v3 != null)
+        // v3/v4 negotiation with a less restrictive format or a different mode.
+        const handle = if (config.lowLatencyWasapi())
+            (self.v4 orelse return error.MissingNativeExport)(endpoint, @intFromBool(exclusive), sink.periodFrames, @intFromFloat(config.requestedDeviceSampleRate() orelse 0), low_latency_flag)
+        else if (binaural and self.v3 != null)
             self.v3.?(endpoint, @intFromBool(exclusive), sink.periodFrames, @intFromFloat(config.requestedDeviceSampleRate() orelse 0))
         else if (config.sampleRate != 48000)
             return error.WasapiSampleRateUnsupported
@@ -68,6 +75,8 @@ pub const Session = struct {
     configured_rate: f64,
     requested_rate: ?f64,
     rate_policy: []const u8,
+    low_latency: bool = false,
+    render_block_frames: u32 = stream.Stream.frames,
     renderer_delay: ?u32 = null,
     volume: ?VolumeControl = null,
     pub fn init(config: *const playback.Config) !Session {
@@ -80,6 +89,7 @@ pub const Session = struct {
             .shared = try u.symbol(OpenApi.Open, &lib, "nsp_wasapi_open"),
             .v2 = lib.lookup(OpenApi.OpenV2, "nsp_wasapi_open_v2"),
             .v3 = lib.lookup(OpenApi.OpenV3, "nsp_wasapi_open_v3"),
+            .v4 = lib.lookup(OpenApi.OpenV4, "nsp_wasapi_open_v4"),
             .last_error = lib.lookup(OpenApi.LastError, "nsp_wasapi_last_open_error"),
         };
         const close = try u.symbol(*const fn (?*anyopaque) callconv(.C) void, &lib, "nsp_wasapi_close");
@@ -104,6 +114,8 @@ pub const Session = struct {
             .configured_rate = config.sampleRate,
             .requested_rate = config.requestedDeviceSampleRate(),
             .rate_policy = config.deviceRatePolicy(),
+            .low_latency = config.lowLatencyWasapi(),
+            .render_block_frames = config.renderBlockFrames(),
             .renderer_delay = if (config.binauralEnabled()) stream.binaural_delay_frames else null,
         };
     }
@@ -180,10 +192,17 @@ pub const Session = struct {
         const clock = self.deviceClock(stats.value, status.name);
         const received = u.number(u.field(stats.value, "receivedFrames")) catch null;
         const lookahead = if (clock.rate != null) u.number(u.field(stats.value, "resamplerLookaheadSourceFrames")) catch null else null;
+        const period_ms: ?f64 = if (clock.rate != null) switch (u.field(stats.value, "devicePeriodMs")) {
+            .float => |v| v,
+            .integer => |v| @floatFromInt(v),
+            else => null,
+        } else null;
         try u.writeJsonNoSync(path, .{
             .outputBackend = "wasapi",
             .endpointId = endpoint,
             .mode = self.mode,
+            .lowLatency = self.low_latency,
+            .renderBlockFrames = self.render_block_frames,
             .outputLayout = "2.0",
             .sourceStream = source,
             .state = status.name,
@@ -195,6 +214,7 @@ pub const Session = struct {
             .deviceRateMismatch = clock.mismatch,
             .deviceBufferFrames = clock.buffer_frames,
             .deviceBufferMs = clock.buffer_ms,
+            .devicePeriodMs = period_ms,
             .rendererDelayFrames = self.renderer_delay,
             .resamplerLookaheadSourceFrames = lookahead,
             .resamplerLookaheadMs = if (lookahead) |frames| stream.sourceSeconds(frames) * 1000 else null,
@@ -407,4 +427,68 @@ test "WASAPI output preserves null clock observations and drains only once on ev
     try std.testing.expectError(error.WasapiUnsupportedFormat, session.drain());
     try std.testing.expectError(error.WasapiUnsupportedFormat, session.drain());
     try std.testing.expectEqual(@as(u32, 1), fake.drains);
+}
+
+test "WASAPI v4 dispatches 120-frame low-latency profile and preserves honest telemetry" {
+    const Fake = struct {
+        var version: u32 = 0;
+        var mode: u32 = 0;
+        var period: u32 = 0;
+        var rate: u32 = 0;
+        var flags: u32 = 0;
+        var sentinel: u32 = 1;
+
+        fn shared(_: [*:0]const u16) callconv(.C) ?*anyopaque {
+            version = 1;
+            return &sentinel;
+        }
+        fn v2(_: [*:0]const u16, exclusive: u32, frames: u32) callconv(.C) ?*anyopaque {
+            version = 2;
+            mode = exclusive;
+            period = frames;
+            return &sentinel;
+        }
+        fn v3(_: [*:0]const u16, exclusive: u32, frames: u32, requested: u32) callconv(.C) ?*anyopaque {
+            version = 3;
+            mode = exclusive;
+            period = frames;
+            rate = requested;
+            return &sentinel;
+        }
+        fn v4(_: [*:0]const u16, exclusive: u32, frames: u32, requested: u32, f: u32) callconv(.C) ?*anyopaque {
+            version = 4;
+            mode = exclusive;
+            period = frames;
+            rate = requested;
+            flags = f;
+            return &sentinel;
+        }
+    };
+
+    const id = std.unicode.utf8ToUtf16LeStringLiteral("fixture");
+    var config = playback.Config.lowLatencyHeadTrackedStereo("C:\\fixture\\bridge.dll", "C:\\fixture\\wasapi.dll", "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}", "exclusive", 64);
+    try std.testing.expect(config.lowLatencyWasapi());
+    try std.testing.expectEqual(@as(u32, 120), config.renderBlockFrames());
+    try std.testing.expectEqual(@as(u32, 472), config.nominalWasapiBufferingFrames(64, 0, 128));
+    try std.testing.expectEqual(@as(u32, 600), config.nominalWasapiBufferingFrames(128, 0, 128));
+
+    var api = OpenApi{ .shared = Fake.shared, .v2 = Fake.v2, .v3 = Fake.v3, .v4 = Fake.v4, .last_error = null };
+    _ = try api.open(id, &config);
+    try std.testing.expectEqual(@as(u32, 4), Fake.version);
+    try std.testing.expectEqual(@as(u32, 1), Fake.mode);
+    try std.testing.expectEqual(@as(u32, 64), Fake.period);
+    try std.testing.expectEqual(@as(u32, 48000), Fake.rate);
+    try std.testing.expectEqual(low_latency_flag, Fake.flags);
+
+    // Missing v4 export fails explicitly rather than degrading to legacy buffering.
+    api.v4 = null;
+    try std.testing.expectError(error.MissingNativeExport, api.open(id, &config));
+
+    // Disabling lowLatency restores default 480-frame cadence and v3 dispatch.
+    config.wasapi.?.lowLatency = false;
+    config.wasapi.?.periodFrames = 128;
+    try std.testing.expect(!config.lowLatencyWasapi());
+    try std.testing.expectEqual(@as(u32, 480), config.renderBlockFrames());
+    _ = try api.open(id, &config);
+    try std.testing.expectEqual(@as(u32, 3), Fake.version);
 }

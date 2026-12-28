@@ -36,6 +36,7 @@ extern "C" {
 void* nsp_wasapi_open(const wchar_t* id);
 void* nsp_wasapi_open_v2(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames);
 void* nsp_wasapi_open_v3(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 requestedRate);
+void* nsp_wasapi_open_v4(const wchar_t* id, UINT32 exclusive, UINT32 periodFrames, UINT32 requestedRate, UINT32 flags);
 int nsp_wasapi_publish(void* context, UINT64 first, const float* pcm, UINT32 frames, UINT32 channels, UINT32 flags,
                        void* token, void (*release)(void*));
 int nsp_wasapi_drain(void* context, UINT32 timeout);
@@ -3155,6 +3156,528 @@ void testFormatConversionBitExactParity() {
   std::cout << "[Format Conversion Bit-Exact Parity (5 formats)] PASS\n";
 }
 
+void testLowLatencyExclusiveBufferingBudget() {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.minimumPeriodFrames = 64;
+
+  // Low-latency v4 rejects periodFrames < 64 and unknown flags, while v2/v3 keep >= 128.
+  expect(nsp_wasapi_open_v4(L"{mock-endpoint}", 1, 63, 48000, 1) == nullptr,
+         "Low-latency v4 must reject periodFrames=63");
+  expect(nsp_wasapi_last_open_error() == E_INVALIDARG, "Expected E_INVALIDARG for periodFrames=63");
+  expect(nsp_wasapi_open_v4(L"{mock-endpoint}", 1, 64, 48000, 2) == nullptr,
+         "v4 must reject unknown flag bits");
+  expect(nsp_wasapi_last_open_error() == E_INVALIDARG, "Expected E_INVALIDARG for unknown v4 flags");
+  expect(nsp_wasapi_open_v3(L"{mock-endpoint}", 1, 64, 48000) == nullptr,
+         "Legacy v3 must preserve >= 128 periodFrames bound");
+
+  struct Case {
+    UINT32 period;
+    uint64_t expectedTotalFrames;
+    double expectedMs;
+  };
+  constexpr UINT32 kRenderBlockFrames = 120;
+  constexpr UINT32 kBinauralDelayFrames = 48;
+  constexpr UINT32 kLimiterLookaheadFrames = 48;
+
+  for (const Case& c : {Case{64u, 472u, 9.833333}, Case{128u, 600u, 12.5}}) {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = c.period;
+    cfg.minimumPeriodFrames = 64;
+    cfg.bufferFrames = c.period * 2;
+    cfg.fastSimMode = true;
+    cfg.capturePcm = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 1, c.period, 48000, 1);
+    expect(ctx != nullptr, "open_v4 failed for low-latency exclusive period " + std::to_string(c.period));
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    uint64_t frame = 0;
+    for (int i = 0; i < 8; ++i) {
+      fillSineBlock(block, frame, kRenderBlockFrames);
+      expect(nsp_wasapi_publish(ctx, frame, block.data(), kRenderBlockFrames, 2, 0, &tokens, releaseCallback) == 0,
+             "120-frame publish failed in low-latency exclusive test");
+      frame += kRenderBlockFrames;
+    }
+
+    const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < 4) &&
+           std::chrono::steady_clock::now() < startDeadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    expect(cfg.deviceStarted.load(std::memory_order_acquire), "Low-latency exclusive device did not start");
+
+    const std::string stats = getStatsJson(ctx);
+    const uint64_t lookahead = parseJsonUint64(stats, "resamplerLookaheadSourceFrames");
+    const uint64_t ringTarget = parseJsonUint64(stats, "renderRingTargetFillFrames");
+    const uint64_t devBuf = parseJsonUint64(stats, "deviceBufferFrames");
+    const double periodMs = parseJsonDouble(stats, "devicePeriodMs");
+    const uint64_t bypassFrames = parseJsonUint64(stats, "unityBypassFrames");
+    const uint64_t sincFrames = parseJsonUint64(stats, "sincResampledFrames");
+    const uint64_t exclusiveDoubleBuffer = devBuf * 2ULL;
+    const uint64_t totalNominalFrames = kRenderBlockFrames + kBinauralDelayFrames + kLimiterLookaheadFrames +
+                                        lookahead + ringTarget + exclusiveDoubleBuffer;
+    const double totalNominalMs = static_cast<double>(totalNominalFrames) * 1000.0 / 48000.0;
+
+    expect(nsp_wasapi_drain(ctx, 2000) == 0, "Low-latency exclusive drain failed");
+    const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[Low-Latency Exclusive " << c.period << "f] lookahead=" << lookahead
+              << " ringTarget=" << ringTarget << " devBuf=" << devBuf << " (2x=" << exclusiveDoubleBuffer << ")"
+              << " periodMs=" << periodMs << " totalFrames=" << totalNominalFrames
+              << " totalMs=" << totalNominalMs << " rtAllocs=" << rtAllocs << "\n";
+
+    expect(lookahead == 0, "Expected 0-frame lookahead during 48 kHz low-latency unity bypass");
+    expect(ringTarget == 128, "Expected 128-frame RenderPcmRing targetFill in low-latency exclusive mode");
+    expect(devBuf == c.period, "Expected deviceBufferFrames to match exclusive period");
+    expect(std::fabs(periodMs - (static_cast<double>(c.period) * 1000.0 / 48000.0)) < 0.01,
+           "Unexpected devicePeriodMs in low-latency exclusive stats");
+    expect(bypassFrames > 0 && sincFrames == 0, "Expected pure 48 kHz unity bypass in 0 ppm exclusive test");
+    expect(totalNominalFrames == c.expectedTotalFrames, "Nominal low-latency buffering frame total mismatch");
+    expect(std::fabs(totalNominalMs - c.expectedMs) < 0.01, "Nominal low-latency buffering ms mismatch");
+    expect(rtAllocs == 0, "Expected zero RT allocations in low-latency exclusive test");
+  }
+}
+
+void testLowLatencySharedAudioClient3AndFallback() {
+  auto& cfg = wasapi_mock::config();
+
+  // Case 1: IAudioClient3 supported -> negotiates minimal engine period (128f) without 20 ms Initialize().
+  {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 128;
+    cfg.bufferFrames = 960;
+    cfg.sharedBufferFrames = 128;
+    cfg.supportAudioClient3 = true;
+    cfg.sharedMinPeriodFrames = 128;
+    cfg.sharedFundamentalPeriodFrames = 128;
+    cfg.sharedDefaultPeriodFrames = 480;
+    cfg.sharedMaxPeriodFrames = 480;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 0, 480, 0, 1);
+    expect(ctx != nullptr, "open_v4 failed for IAudioClient3 shared low-latency stream");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    for (uint64_t f = 0; f < 960; f += 120) {
+      fillSineBlock(block, f, 120);
+      expect(nsp_wasapi_publish(ctx, f, block.data(), 120, 2, 0, &tokens, releaseCallback) == 0,
+             "120-frame publish failed in IAudioClient3 shared test");
+    }
+    expect(nsp_wasapi_drain(ctx, 2000) == 0, "IAudioClient3 shared drain failed");
+
+    const std::string stats = getStatsJson(ctx);
+    const uint64_t devBuf = parseJsonUint64(stats, "deviceBufferFrames");
+    const uint64_t ringTarget = parseJsonUint64(stats, "renderRingTargetFillFrames");
+    const uint64_t lookahead = parseJsonUint64(stats, "resamplerLookaheadSourceFrames");
+    const double periodMs = parseJsonDouble(stats, "devicePeriodMs");
+    const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[Low-Latency Shared IAudioClient3] init3Count=" << cfg.initSharedStreamCount.load()
+              << " lastSharedPeriod=" << cfg.lastSharedPeriodFrames.load() << " legacyInitCount=" << cfg.initCount.load()
+              << " devBuf=" << devBuf << " ringTarget=" << ringTarget << " periodMs=" << periodMs
+              << " rtAllocs=" << rtAllocs << "\n";
+
+    expect(cfg.initSharedStreamCount.load() == 1, "Expected IAudioClient3::InitializeSharedAudioStream to be called");
+    expect(cfg.lastSharedPeriodFrames.load() == 128, "Expected minimal shared engine period (128f) to be requested");
+    expect(cfg.initCount.load() == 0, "Expected legacy 20 ms Initialize() not to be called when IAudioClient3 succeeds");
+    expect(devBuf == 128, "Expected shared buffer size to match negotiated IAudioClient3 buffer");
+    expect(ringTarget == 128, "Expected RenderPcmRing targetFill to scale to 128f shared engine period");
+    expect(lookahead == 0, "Expected 0-frame lookahead during 48 kHz low-latency shared unity bypass");
+    expect(std::fabs(periodMs - (128.0 * 1000.0 / 48000.0)) < 0.01, "Expected 2.67 ms devicePeriodMs");
+    expect(rtAllocs == 0, "Expected zero RT allocations in IAudioClient3 shared test");
+  }
+
+  // Case 2: IAudioClient3 QueryInterface returns E_NOINTERFACE -> clean fallback to IAudioClient::Initialize (20 ms).
+  {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.supportAudioClient3 = false;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 0, 480, 0, 1);
+    expect(ctx != nullptr, "open_v4 failed when falling back from unavailable IAudioClient3");
+    nsp_wasapi_close(ctx);
+
+    expect(cfg.initSharedStreamCount.load() == 0, "Expected InitializeSharedAudioStream not called without QI");
+    expect(cfg.initCount.load() == 1 && cfg.lastDuration.load() == 200000,
+           "Expected fallback to 20 ms IAudioClient::Initialize");
+  }
+
+  // Case 3: IAudioClient3::InitializeSharedAudioStream returns E_NOTIMPL -> clean fallback to IAudioClient::Initialize.
+  {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = 480;
+    cfg.bufferFrames = 960;
+    cfg.supportAudioClient3 = true;
+    cfg.initSharedStreamError = E_NOTIMPL;
+    cfg.fastSimMode = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 0, 480, 0, 1);
+    expect(ctx != nullptr, "open_v4 failed when InitializeSharedAudioStream returned E_NOTIMPL");
+    nsp_wasapi_close(ctx);
+
+    expect(cfg.initSharedStreamCount.load() == 1, "Expected InitializeSharedAudioStream attempt before fallback");
+    expect(cfg.initCount.load() == 1 && cfg.lastDuration.load() == 200000,
+           "Expected fallback to 20 ms IAudioClient::Initialize after E_NOTIMPL");
+  }
+
+  std::cout << "[Low-Latency Shared IAudioClient3 + Fallback] PASS\n";
+}
+
+void testLowLatencyUnityBypassToSincTransition(double skewPpm) {
+  auto& cfg = wasapi_mock::config();
+  cfg.reset();
+  cfg.sampleRate = 48000;
+  cfg.periodFrames = 64;
+  cfg.minimumPeriodFrames = 64;
+  cfg.bufferFrames = 128;
+  cfg.skewPpm = skewPpm;
+  cfg.fastSimMode = true;
+  cfg.capturePcm = true;
+  cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+  void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 1, 64, 48000, 1);
+  expect(ctx != nullptr, "open_v4 failed for low-latency bypass-to-sinc test");
+
+  TokenCounter tokens;
+  std::vector<float> block;
+  constexpr UINT32 kPubBlock = 120;
+  uint64_t srcFrame = 0;
+
+  // Initial preroll in unity bypass (0-frame lookahead).
+  for (int i = 0; i < 4; ++i) {
+    fillSineBlock(block, srcFrame, kPubBlock);
+    expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPubBlock, 2, 0, &tokens, releaseCallback) == 0,
+           "preroll publish failed in low-latency bypass-to-sinc test");
+    srcFrame += kPubBlock;
+  }
+
+  const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+          cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+         std::chrono::steady_clock::now() < startDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  expect(cfg.deviceStarted.load(std::memory_order_acquire), "Device did not start in low-latency bypass-to-sinc test");
+
+  const std::string initialStats = getStatsJson(ctx);
+  expect(parseJsonUint64(initialStats, "resamplerLookaheadSourceFrames") == 0,
+         "Expected 0-frame lookahead at start of low-latency bypass-to-sinc test");
+  expect(parseJsonUint64(initialStats, "unityBypassFrames") > 0,
+         "Expected unity bypass frames before clock skew engaged");
+
+  const uint64_t simStartNs = cfg.simQpcNs.load(std::memory_order_acquire);
+  bool sawSinc = false;
+  uint64_t sincLookahead = 0;
+  for (uint64_t p = 0; p < 1500; ++p) {
+    const uint64_t elapsedNs = cfg.simQpcNs.load(std::memory_order_acquire) - simStartNs;
+    const uint64_t targetSrc = static_cast<uint64_t>(static_cast<double>(elapsedNs) * kSourceRate / 1e9) + 480ULL;
+    while (srcFrame < targetSrc) {
+      fillSineBlock(block, srcFrame, kPubBlock);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kPubBlock, 2, 0, &tokens, releaseCallback) == 0,
+             "steady publish failed in low-latency bypass-to-sinc test");
+      srcFrame += kPubBlock;
+    }
+
+    const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const uint64_t prevIdle = cfg.resamplerIdleSeq.load(std::memory_order_acquire);
+    cfg.grantSimPeriods(1);
+    const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1 ||
+            cfg.resamplerIdleSeq.load(std::memory_order_acquire) <= prevIdle) &&
+           std::chrono::steady_clock::now() < periodDeadline) {
+      std::this_thread::yield();
+    }
+    expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1,
+           "Timed out waiting for period in low-latency bypass-to-sinc test");
+
+    if ((p % 25) == 24) {
+      const std::string st = getStatsJson(ctx);
+      if (parseJsonUint64(st, "sincResampledFrames") > 0) {
+        sawSinc = true;
+        sincLookahead = parseJsonUint64(st, "resamplerLookaheadSourceFrames");
+        if (p > 400) break;
+      }
+    }
+  }
+
+  const std::string finalStats = getStatsJson(ctx);
+  const uint64_t bypassFrames = parseJsonUint64(finalStats, "unityBypassFrames");
+  const uint64_t sincFrames = parseJsonUint64(finalStats, "sincResampledFrames");
+  const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+  std::vector<float> captured;
+  {
+    std::lock_guard<std::mutex> lock(cfg.captureMu);
+    captured = cfg.capturedPcm;
+  }
+  nsp_wasapi_close(ctx);
+
+  const double idealMaxDelta = kSineAmp * 2.0 * kPi * kSineFreqHz / kSourceRate;
+  double maxExcessStep = 0.0;
+  const size_t nFrames = captured.size() / 2;
+  for (size_t i = 1; i < nFrames; ++i) {
+    const double dL = std::fabs(static_cast<double>(captured[i * 2]) - static_cast<double>(captured[(i - 1) * 2]));
+    const double dR = std::fabs(static_cast<double>(captured[i * 2 + 1]) - static_cast<double>(captured[(i - 1) * 2 + 1]));
+    maxExcessStep = (std::max)(maxExcessStep, (std::max)(dL, dR) - idealMaxDelta);
+  }
+
+  std::cout << "[Low-Latency Bypass->Sinc skew=" << skewPpm << "ppm] bypass=" << bypassFrames
+            << " sinc=" << sincFrames << " sincLookahead=" << sincLookahead
+            << " maxExcessStep=" << maxExcessStep << " rtAllocs=" << rtAllocs << "\n";
+
+  expect(sawSinc && sincFrames > 0, "Expected HighQualitySinc to engage under clock skew in low-latency mode");
+  expect(sincLookahead >= 143, "Expected honest sinc lookahead (>= 143) once ClockRateServo leaves unity");
+  expect(maxExcessStep <= 0.05, "Waveform discontinuity > 0.05 across low-latency bypass-to-sinc transition");
+  expect(rtAllocs == 0, "Expected zero RT allocations in low-latency bypass-to-sinc test");
+}
+
+// Offline non-divisor device period fixture (periodFrames = 317):
+// verifies 120-frame cadence drain with in-flight ReleaseBuffer completion,
+// AUDCLNT_E_DEVICE_INVALIDATED recovery without pre-recovery audio leak,
+// and unity-bypass-to-sinc transition with zero RT heap allocations.
+void testNonDivisorPeriod317Fixture() {
+  constexpr UINT32 kPeriod317 = 317;
+  constexpr UINT32 kBlock120 = 120;
+  auto& cfg = wasapi_mock::config();
+
+  // Part 1: Full drain and in-flight ReleaseBuffer completion at 317f period with 120f blocks.
+  {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = kPeriod317;
+    cfg.minimumPeriodFrames = 64;
+    cfg.bufferFrames = kPeriod317 * 2;
+    cfg.fastSimMode = true;
+    cfg.capturePcm = true;
+    cfg.simPeriodBudget.store(UINT64_MAX, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 1, kPeriod317, 48000, 1);
+    expect(ctx != nullptr, "open_v4 failed for 317-frame non-divisor drain fixture");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    constexpr uint64_t kBlocks = 15;  // 1,800 frames (non-multiple of 317).
+    constexpr uint64_t kTotalInput = kBlocks * kBlock120;
+    for (uint64_t b = 0; b < kBlocks; ++b) {
+      fillSineBlock(block, b * kBlock120, kBlock120);
+      expect(nsp_wasapi_publish(ctx, b * kBlock120, block.data(), kBlock120, 2, 0, &tokens, releaseCallback) == 0,
+             "publish failed in 317f drain fixture");
+    }
+
+    const int drainRc = nsp_wasapi_drain(ctx, 2000);
+    const std::string stats = getStatsJson(ctx);
+    const uint64_t devBuf = parseJsonUint64(stats, "deviceBufferFrames");
+    const uint64_t ringTarget = parseJsonUint64(stats, "renderRingTargetFillFrames");
+    const uint64_t written = parseJsonUint64(stats, "writtenFrames");
+    const uint64_t releaseCalls = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const uint64_t totalReleased = cfg.totalWrittenFrames.load(std::memory_order_acquire);
+    const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[Non-Divisor 317f Drain] drainRc=" << drainRc << " devBuf=" << devBuf
+              << " ringTarget=" << ringTarget << " written=" << written
+              << " releaseCalls=" << releaseCalls << " totalReleased=" << totalReleased
+              << " rtAllocs=" << rtAllocs << "\n";
+
+    expect(drainRc == 0, "Expected 317f non-divisor drain to succeed");
+    expect(devBuf == kPeriod317, "Expected deviceBufferFrames == 317");
+    expect(ringTarget == kPeriod317, "Expected RenderPcmRing targetFill scaled to 317");
+    expect(written == kTotalInput, "Expected all 1,800 frames written across 317f periods");
+    // Exclusive drain must wait for in-flight alternating buffer to advance past last data frame.
+    expect(totalReleased >= kTotalInput + kPeriod317,
+           "Expected in-flight ReleaseBuffer completion past lastDataEnd + capacity");
+    expect(tokens.releases.load(std::memory_order_acquire) == kBlocks, "Expected all published tokens released");
+    expect(rtAllocs == 0, "Expected zero RT allocations in 317f drain fixture");
+  }
+
+  // Part 2: AUDCLNT_E_DEVICE_INVALIDATED recovery at 317f period (no stale pre-recovery leak).
+  {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = kPeriod317;
+    cfg.minimumPeriodFrames = 64;
+    cfg.bufferFrames = kPeriod317 * 2;
+    cfg.fastSimMode = false;
+    cfg.capturePcm = true;
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 1, kPeriod317, 48000, 1);
+    expect(ctx != nullptr, "open_v4 failed for 317f invalidation recovery fixture");
+
+    TokenCounter tokens;
+    std::atomic<bool> stopPub{false};
+    std::thread publisher([&] {
+      std::vector<float> block;
+      uint64_t frame = 0;
+      while (!stopPub.load(std::memory_order_acquire)) {
+        fillSineBlock(block, frame, kBlock120);
+        if (nsp_wasapi_publish(ctx, frame, block.data(), kBlock120, 2, 0, &tokens, releaseCallback) != 0) break;
+        frame += kBlock120;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    });
+
+    const auto steadyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((nsp_wasapi_state(ctx) != 1 || !cfg.deviceStarted.load(std::memory_order_acquire) ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < 3) &&
+           std::chrono::steady_clock::now() < steadyDeadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    expect(nsp_wasapi_state(ctx) == 1 && cfg.deviceStarted.load(std::memory_order_acquire),
+           "317f recovery fixture did not reach running state");
+
+    const uint64_t opensBefore = cfg.openCount.load(std::memory_order_acquire);
+    cfg.injectReleaseBufferError.store(AUDCLNT_E_DEVICE_INVALIDATED, std::memory_order_release);
+
+    bool recovered = false;
+    const auto recoverDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+    while (std::chrono::steady_clock::now() < recoverDeadline) {
+      if (nsp_wasapi_state(ctx) == 1 && cfg.openCount.load(std::memory_order_acquire) > opensBefore) {
+        recovered = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const uint64_t releasesAtRecovery = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+    const auto postDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (cfg.releaseBufferCalls.load(std::memory_order_acquire) < releasesAtRecovery + 3 &&
+           std::chrono::steady_clock::now() < postDeadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    stopPub.store(true, std::memory_order_release);
+    publisher.join();
+
+    const std::string stats = getStatsJson(ctx);
+    const uint64_t recoveries = parseJsonUint64(stats, "recoveries");
+    const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+    std::vector<float> captured;
+    std::vector<size_t> segStarts;
+    {
+      std::lock_guard<std::mutex> lock(cfg.captureMu);
+      captured = cfg.capturedPcm;
+      segStarts = cfg.captureSegmentStarts;
+    }
+    nsp_wasapi_close(ctx);
+
+    double resumedInitialMag = 0.0;
+    if (segStarts.size() >= 2 && segStarts[1] < captured.size() / 2) {
+      resumedInitialMag = std::fabs(static_cast<double>(captured[segStarts[1] * 2]));
+    }
+    std::cout << "[Non-Divisor 317f Recovery] recovered=" << recovered << " recoveries=" << recoveries
+              << " segments=" << segStarts.size() << " resumedInitialMag=" << resumedInitialMag
+              << " rtAllocs=" << rtAllocs << "\n";
+
+    expect(recovered && recoveries >= 1, "317f fixture failed to recover from AUDCLNT_E_DEVICE_INVALIDATED");
+    expect(segStarts.size() >= 2, "Expected >= 2 segments across 317f device invalidation recovery");
+    expect(resumedInitialMag <= 0.05, "Expected smooth AudioGapRamp fade-in after 317f recovery");
+    expect(rtAllocs == 0, "Expected zero RT allocations in 317f recovery fixture");
+  }
+
+  // Part 3: Unity-bypass-to-sinc transition at 317f non-divisor period under +100 ppm clock skew.
+  {
+    cfg.reset();
+    cfg.sampleRate = 48000;
+    cfg.periodFrames = kPeriod317;
+    cfg.minimumPeriodFrames = 64;
+    cfg.bufferFrames = kPeriod317 * 2;
+    cfg.skewPpm = 100.0;
+    cfg.fastSimMode = true;
+    cfg.capturePcm = true;
+    cfg.simPeriodBudget.store(0, std::memory_order_release);
+
+    void* ctx = nsp_wasapi_open_v4(L"{mock-endpoint}", 1, kPeriod317, 48000, 1);
+    expect(ctx != nullptr, "open_v4 failed for 317f bypass-to-sinc fixture");
+
+    TokenCounter tokens;
+    std::vector<float> block;
+    uint64_t srcFrame = 0;
+    for (int i = 0; i < 6; ++i) {
+      fillSineBlock(block, srcFrame, kBlock120);
+      expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kBlock120, 2, 0, &tokens, releaseCallback) == 0,
+             "preroll publish failed in 317f bypass-to-sinc fixture");
+      srcFrame += kBlock120;
+    }
+
+    const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!cfg.deviceStarted.load(std::memory_order_acquire) ||
+            cfg.releaseBufferCalls.load(std::memory_order_acquire) < 1) &&
+           std::chrono::steady_clock::now() < startDeadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    expect(cfg.deviceStarted.load(std::memory_order_acquire), "317f bypass-to-sinc fixture did not start");
+    expect(parseJsonUint64(getStatsJson(ctx), "resamplerLookaheadSourceFrames") == 0,
+           "Expected 0-frame initial lookahead in 317f low-latency mode");
+
+    auto waitResamplerCaughtUp = [&](const char* msg) {
+      const uint64_t targetBlocks = cfg.resamplerPublishedBlocks.load(std::memory_order_acquire);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) < targetBlocks &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      expect(cfg.resamplerIdleConsumedBlocks.load(std::memory_order_acquire) >= targetBlocks, msg);
+    };
+
+    const uint64_t simStartNs = cfg.simQpcNs.load(std::memory_order_acquire);
+    for (uint64_t p = 0; p < 300; ++p) {
+      const uint64_t elapsedNs = cfg.simQpcNs.load(std::memory_order_acquire) - simStartNs;
+      const uint64_t targetSrc = static_cast<uint64_t>(static_cast<double>(elapsedNs) * kSourceRate / 1e9) + 720ULL;
+      bool published = false;
+      while (srcFrame < targetSrc) {
+        fillSineBlock(block, srcFrame, kBlock120);
+        expect(nsp_wasapi_publish(ctx, srcFrame, block.data(), kBlock120, 2, 0, &tokens, releaseCallback) == 0,
+               "steady publish failed in 317f bypass-to-sinc fixture");
+        srcFrame += kBlock120;
+        published = true;
+      }
+      if (published) {
+        waitResamplerCaughtUp("Timed out waiting for resampler in 317f bypass-to-sinc fixture");
+      }
+      const uint64_t prevReleases = cfg.releaseBufferCalls.load(std::memory_order_acquire);
+      cfg.grantSimPeriods(1);
+      const auto periodDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while ((cfg.simPeriodsCompleted.load(std::memory_order_acquire) < p + 1 ||
+              cfg.releaseBufferCalls.load(std::memory_order_acquire) < prevReleases + 1) &&
+             std::chrono::steady_clock::now() < periodDeadline) {
+        std::this_thread::yield();
+      }
+      expect(cfg.simPeriodsCompleted.load(std::memory_order_acquire) >= p + 1,
+             "Timed out waiting for 317f period in bypass-to-sinc fixture");
+    }
+
+    const std::string finalStats = getStatsJson(ctx);
+    const uint64_t bypassFrames = parseJsonUint64(finalStats, "unityBypassFrames");
+    const uint64_t sincFrames = parseJsonUint64(finalStats, "sincResampledFrames");
+    const uint64_t lookahead = parseJsonUint64(finalStats, "resamplerLookaheadSourceFrames");
+    const uint64_t rtAllocs = wasapi_mock::g_rtAllocCount.load(std::memory_order_acquire);
+    nsp_wasapi_close(ctx);
+
+    std::cout << "[Non-Divisor 317f Bypass->Sinc] bypass=" << bypassFrames << " sinc=" << sincFrames
+              << " lookahead=" << lookahead << " rtAllocs=" << rtAllocs << "\n";
+
+    expect(bypassFrames > 0, "Expected initial unity bypass frames in 317f fixture");
+    expect(sincFrames > 0, "Expected HighQualitySinc engagement in 317f fixture");
+    expect(lookahead >= 143, "Expected sinc lookahead >= 143 once skew engaged in 317f fixture");
+    expect(rtAllocs == 0, "Expected zero RT allocations in 317f bypass-to-sinc fixture");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3205,6 +3728,11 @@ int main() {
   testInt16PostRecoveryPartialBlockBoundary(true);
   testInt16PostRecoveryPartialBlockBoundary(false);
   testExclusiveTimeoutInjectionRecovery();
+  testLowLatencyExclusiveBufferingBudget();
+  testLowLatencySharedAudioClient3AndFallback();
+  testLowLatencyUnityBypassToSincTransition(100.0);
+  testLowLatencyUnityBypassToSincTransition(-100.0);
+  testNonDivisorPeriod317Fixture();
 
   // 60 simulated seconds across 44.1/48 kHz, 128/480 periods, +100/-100 ppm skew.
   for (uint32_t rate : {44100u, 48000u}) {

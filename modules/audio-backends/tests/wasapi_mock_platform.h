@@ -45,6 +45,8 @@ constexpr HRESULT E_FAIL = static_cast<HRESULT>(0x80004005u);
 constexpr HRESULT E_OUTOFMEMORY = static_cast<HRESULT>(0x8007000Eu);
 constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057u);
 constexpr HRESULT E_POINTER = static_cast<HRESULT>(0x80004003u);
+constexpr HRESULT E_NOTIMPL = static_cast<HRESULT>(0x80004001u);
+constexpr HRESULT E_NOINTERFACE = static_cast<HRESULT>(0x80004002u);
 constexpr HRESULT RPC_E_CHANGED_MODE = static_cast<HRESULT>(0x80010106u);
 constexpr HRESULT AUDCLNT_E_UNSUPPORTED_FORMAT = static_cast<HRESULT>(0x88890008u);
 constexpr HRESULT AUDCLNT_E_BUFFER_SIZE_ERROR = static_cast<HRESULT>(0x88890016u);
@@ -97,10 +99,22 @@ struct WAVEFORMATEXTENSIBLE {
 };
 
 struct IUnknown {
+  std::atomic<uint32_t> refCount{1};
   virtual ~IUnknown() = default;
+  virtual HRESULT QueryInterface(int, void** ppv) {
+    if (ppv) *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  virtual uint32_t AddRef() {
+    return refCount.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
   virtual uint32_t Release() {
-    delete this;
-    return 0;
+    const uint32_t prev = refCount.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) {
+      delete this;
+      return 0;
+    }
+    return prev - 1;
   }
 };
 
@@ -135,6 +149,14 @@ struct IAudioClient : IUnknown {
   virtual HRESULT Stop() = 0;
 };
 
+struct IAudioClient3 : IAudioClient {
+  virtual HRESULT GetSharedModeEnginePeriod(const WAVEFORMATEX* pFormat, UINT32* pDefaultPeriodInFrames,
+                                            UINT32* pFundamentalPeriodInFrames, UINT32* pMinPeriodInFrames,
+                                            UINT32* pMaxPeriodInFrames) = 0;
+  virtual HRESULT InitializeSharedAudioStream(DWORD streamFlags, UINT32 periodInFrames, const WAVEFORMATEX* pFormat,
+                                              const GUID* audioSessionGuid) = 0;
+};
+
 struct IMMDevice : IUnknown {
   virtual HRESULT Activate(int iid, DWORD clsCtx, void* params, void** ppv) = 0;
 };
@@ -151,6 +173,7 @@ enum MockIid : int {
   kIidRenderClient = 3,
   kIidAudioClock = 4,
   kIidEndpointVolume = 5,
+  kIidAudioClient3 = 6,
 };
 
 template <typename T>
@@ -158,6 +181,7 @@ struct MockIidOf;
 template <> struct MockIidOf<MMDeviceEnumerator> { static constexpr int value = kIidEnumerator; };
 template <> struct MockIidOf<IMMDeviceEnumerator> { static constexpr int value = kIidEnumerator; };
 template <> struct MockIidOf<IAudioClient> { static constexpr int value = kIidAudioClient; };
+template <> struct MockIidOf<IAudioClient3> { static constexpr int value = kIidAudioClient3; };
 template <> struct MockIidOf<IAudioRenderClient> { static constexpr int value = kIidRenderClient; };
 template <> struct MockIidOf<IAudioClock> { static constexpr int value = kIidAudioClock; };
 template <> struct MockIidOf<IAudioEndpointVolume> { static constexpr int value = kIidEndpointVolume; };
@@ -200,6 +224,14 @@ struct MockConfig {
   UINT32 minimumPeriodFrames = 128;
   UINT32 alignFrames = 0;
   UINT32 bufferFrames = 960;
+  UINT32 sharedBufferFrames = 0;
+  bool supportAudioClient3 = true;
+  HRESULT sharedPeriodError = S_OK;
+  HRESULT initSharedStreamError = S_OK;
+  UINT32 sharedMinPeriodFrames = 128;
+  UINT32 sharedFundamentalPeriodFrames = 128;
+  UINT32 sharedDefaultPeriodFrames = 480;
+  UINT32 sharedMaxPeriodFrames = 480;
   UINT32 exclusiveBits = 32;
   UINT32 exclusiveValidBits = 0;
   bool exclusiveFloat = true;
@@ -218,6 +250,7 @@ struct MockConfig {
 
   // Runtime telemetry and capture.
   std::atomic<UINT32> probeCount{0}, initCount{0}, initRate{0};
+  std::atomic<UINT32> initSharedStreamCount{0}, lastSharedPeriodFrames{0};
   std::atomic<REFERENCE_TIME> firstDuration{0}, lastDuration{0}, lastPeriodicity{0};
   std::atomic<uint64_t> openCount{0};
   std::atomic<uint64_t> startCount{0};
@@ -253,6 +286,14 @@ struct MockConfig {
     minimumPeriodFrames = 128;
     alignFrames = 0;
     bufferFrames = 960;
+    sharedBufferFrames = 0;
+    supportAudioClient3 = true;
+    sharedPeriodError = S_OK;
+    initSharedStreamError = S_OK;
+    sharedMinPeriodFrames = 128;
+    sharedFundamentalPeriodFrames = 128;
+    sharedDefaultPeriodFrames = 480;
+    sharedMaxPeriodFrames = 480;
     exclusiveBits = 32;
     exclusiveValidBits = 0;
     exclusiveFloat = true;
@@ -271,6 +312,8 @@ struct MockConfig {
     probeCount.store(0);
     initCount.store(0);
     initRate.store(0);
+    initSharedStreamCount.store(0);
+    lastSharedPeriodFrames.store(0);
     firstDuration.store(0);
     lastDuration.store(0);
     lastPeriodicity.store(0);
@@ -412,7 +455,7 @@ struct MockAudioRenderClient : IAudioRenderClient {
   }
 };
 
-struct MockAudioClient : IAudioClient {
+struct MockAudioClient : IAudioClient3 {
   UINT32 rate = 48000;
   UINT32 capacity = 960;
   UINT32 periodFrames = 480;
@@ -420,6 +463,69 @@ struct MockAudioClient : IAudioClient {
   MockEvent* event = nullptr;
   bool started = false;
   uint64_t initialWritten = 0, initialPlayed = 0;
+
+  HRESULT QueryInterface(int iid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (iid == kIidAudioClient) {
+      AddRef();
+      *ppv = static_cast<IAudioClient*>(this);
+      return S_OK;
+    }
+    if (iid == kIidAudioClient3 && config().supportAudioClient3) {
+      AddRef();
+      *ppv = static_cast<IAudioClient3*>(this);
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+
+  HRESULT GetSharedModeEnginePeriod(const WAVEFORMATEX* pFormat, UINT32* pDefaultPeriodInFrames,
+                                    UINT32* pFundamentalPeriodInFrames, UINT32* pMinPeriodInFrames,
+                                    UINT32* pMaxPeriodInFrames) override {
+    if (!pFormat || !pDefaultPeriodInFrames || !pFundamentalPeriodInFrames || !pMinPeriodInFrames ||
+        !pMaxPeriodInFrames) {
+      return E_POINTER;
+    }
+    auto& cfg = config();
+    if (FAILED(cfg.sharedPeriodError)) return cfg.sharedPeriodError;
+    if (pFormat->nSamplesPerSec != cfg.sampleRate) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    *pDefaultPeriodInFrames = cfg.sharedDefaultPeriodFrames;
+    *pFundamentalPeriodInFrames = cfg.sharedFundamentalPeriodFrames;
+    *pMinPeriodInFrames = cfg.sharedMinPeriodFrames;
+    *pMaxPeriodInFrames = cfg.sharedMaxPeriodFrames;
+    return S_OK;
+  }
+
+  HRESULT InitializeSharedAudioStream(DWORD streamFlags, UINT32 periodInFrames, const WAVEFORMATEX* pFormat,
+                                      const GUID*) override {
+    if (!pFormat) return E_INVALIDARG;
+    auto& cfg = config();
+    cfg.initSharedStreamCount.fetch_add(1, std::memory_order_relaxed);
+    cfg.lastSharedPeriodFrames.store(periodInFrames, std::memory_order_relaxed);
+    if (FAILED(cfg.initSharedStreamError)) return cfg.initSharedStreamError;
+    if (pFormat->nSamplesPerSec != cfg.sampleRate || streamFlags != AUDCLNT_STREAMFLAGS_EVENTCALLBACK ||
+        periodInFrames < cfg.sharedMinPeriodFrames || periodInFrames > cfg.sharedMaxPeriodFrames) {
+      return E_INVALIDARG;
+    }
+    exclusiveMode = false;
+    cfg.initRate.store(pFormat->nSamplesPerSec);
+    rate = pFormat->nSamplesPerSec;
+    periodFrames = periodInFrames;
+    capacity = cfg.sharedBufferFrames > 0 ? cfg.sharedBufferFrames : periodInFrames;
+    initialWritten = cfg.totalWrittenFrames.load();
+    initialPlayed = cfg.devPlayedFrames.load();
+    if (cfg.capturePcm || cfg.captureInt16) {
+      std::lock_guard<std::mutex> lock(cfg.captureMu);
+      if (cfg.capturePcm) {
+        cfg.captureSegmentStarts.push_back(cfg.capturedPcm.size() / 2);
+      }
+      if (cfg.captureInt16) {
+        cfg.captureInt16SegmentStarts.push_back(cfg.capturedInt16.size() / 2);
+      }
+    }
+    return S_OK;
+  }
 
   HRESULT GetDevicePeriod(REFERENCE_TIME* defPeriod, REFERENCE_TIME* minPeriod) override {
     const REFERENCE_TIME p = static_cast<REFERENCE_TIME>(llround(config().periodFrames * 10000000.0 / config().sampleRate));

@@ -324,7 +324,11 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
     if (err == error.AoipRequires48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
     if (err == error.WasapiConfigRequired or err == error.InvalidWasapiEndpoint) return .{ .code = code, .field = "wasapi.endpointId" };
     if (err == error.InvalidWasapiMode) return .{ .code = code, .field = "wasapi.mode" };
-    if (err == error.InvalidWasapiPeriod) return .{ .code = code, .field = "wasapi.periodFrames", .expected = "128..1920" };
+    if (err == error.LowLatencyRequiresBinaural) return .{ .code = code, .field = "wasapi.lowLatency", .expected = "false unless renderer is binaural" };
+    if (err == error.InvalidWasapiPeriod) {
+        const low_latency = if (parsed_cfg) |p| if (p.value.wasapi) |sink| sink.lowLatency else false else false;
+        return .{ .code = code, .field = "wasapi.periodFrames", .expected = if (low_latency) "64..1920" else "128..1920" };
+    }
     if (err == error.WasapiRequiresLsac48000) {
         if (parsed_cfg) |p| if (p.value.sampleRate != 48000) return .{ .code = code, .field = "sampleRate", .expected = "48000" };
         return .{ .code = code, .field = "renderer" };

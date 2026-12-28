@@ -66,6 +66,7 @@ pub const Status = struct {
 };
 pub const Stream = struct {
     pub const frames = 480;
+    pub const low_latency_frames = 120;
     pub const channels = 12;
     pub const slots = 32;
     pub const samples = frames * channels;

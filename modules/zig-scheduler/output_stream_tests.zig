@@ -96,3 +96,32 @@ test "stream reports configured timing without owning sample processing" {
     try std.testing.expectEqual(@as(u32, 50), timing.tail_frames);
     try std.testing.expect(!value.snapshot().dsp_bypassed);
 }
+test "low-latency 120-frame stereo leases preserve ownership and 48-frame binaural delay" {
+    try std.testing.expectEqual(@as(u32, 480), S.frames);
+    try std.testing.expectEqual(@as(u32, 120), S.low_latency_frames);
+    try std.testing.expectEqual(@as(u32, 48), pool.binaural_delay_frames);
+
+    const stream = try S.create(std.testing.allocator);
+    defer stream.destroy();
+    try stream.configure(.{ .channels = 2, .master = 1.0 });
+
+    const data = [_]f32{0.25} ** (S.low_latency_frames * 2);
+    var tokens = [_]Token{ .{}, .{}, .{}, .{} };
+    for (0..4) |i| {
+        const frame_index: u64 = @intCast(i * S.low_latency_frames);
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            pool.publishPool(stream, frame_index, &data, S.low_latency_frames, 2, 0, &tokens[i], Token.release),
+        );
+    }
+    stream.finish();
+    for (0..4) |i| {
+        const block = stream.popLease().?;
+        try std.testing.expectEqual(@as(u32, 120), block.frames);
+        try std.testing.expect(block.pcm == data[0..].ptr);
+        stream.releaseLease(block);
+        try std.testing.expectEqual(@as(u32, 1), tokens[i].returns);
+    }
+    try std.testing.expectEqual(@as(u64, 480), stream.snapshot().received_frames);
+    try std.testing.expect(stream.ended());
+}

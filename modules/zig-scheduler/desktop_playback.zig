@@ -182,7 +182,9 @@ pub const PositionMapping = struct { mode: []const u8 = "scaled", reference: f64
 pub const Routing = struct { sourceChannelIndices: ?[]const u32 = null, physicalChannels: ?[]const u32 = null };
 pub const RoarCustomLayout = struct { version: u32 = 1, measurementFile: ?[]const u8 = null };
 pub const Recording = struct { pcm: bool = false, telemetrySnapshots: bool = false, rawStreamStats: bool = false };
-pub const Wasapi = struct { dllPath: []const u8 = "", endpointId: []const u8, mode: []const u8 = "shared", periodFrames: u32 = 480 };
+pub const Wasapi = struct { dllPath: []const u8 = "", endpointId: []const u8, mode: []const u8 = "shared", periodFrames: u32 = 480, lowLatency: bool = false };
+pub const default_render_block_frames: u32 = @import("output_stream.zig").Stream.frames;
+pub const low_latency_render_block_frames: u32 = @import("output_stream.zig").Stream.low_latency_frames;
 pub const BrowserIdentity = struct { enabled: bool = false, nodeExe: []const u8 = "", agentScript: []const u8 = "", backendExe: []const u8 = "", identityFile: []const u8 = "", devtoolsUrl: []const u8 = "http://127.0.0.1:9229", devtoolsActivePortFile: ?[]const u8 = null, metadataPort: u16 = 8884, extensionId: []const u8 = "", leaseMs: u32 = 500, sourceTabId: u32 = 0 };
 pub const PcmCapture = struct {
     enabled: bool = false,
@@ -295,6 +297,38 @@ pub const Config = struct {
     }
     pub fn binauralEnabled(self: Config) bool {
         return std.mem.eql(u8, self.renderer, "binaural");
+    }
+    pub fn lowLatencyWasapi(self: Config) bool {
+        const sink = self.wasapi orelse return false;
+        return std.mem.eql(u8, self.outputBackend, "wasapi") and self.binauralEnabled() and sink.lowLatency;
+    }
+    pub fn renderBlockFrames(self: Config) u32 {
+        return if (self.lowLatencyWasapi()) low_latency_render_block_frames else default_render_block_frames;
+    }
+    pub fn lowLatencyHeadTrackedStereo(bridge_dll: []const u8, wasapi_dll: []const u8, endpoint_id: []const u8, mode: []const u8, period_frames: u32) Config {
+        return .{
+            .outputBackend = "wasapi",
+            .renderer = "binaural",
+            .outputLayout = "7.1.4",
+            .sampleRate = 48000,
+            .bridgeDll = bridge_dll,
+            .wasapi = .{
+                .dllPath = wasapi_dll,
+                .endpointId = endpoint_id,
+                .mode = mode,
+                .periodFrames = period_frames,
+                .lowLatency = true,
+            },
+            .binaural = .{},
+        };
+    }
+    pub fn nominalWasapiBufferingFrames(self: Config, device_buffer_frames: u32, resampler_lookahead_frames: u32, ring_target_fill_frames: u32) u32 {
+        const output_stream = @import("output_stream.zig");
+        const renderer_delay: u32 = if (self.binauralEnabled()) output_stream.binaural_delay_frames else 0;
+        const limiter_lookahead: u32 = self.processingConfig().timing().lookahead_frames;
+        const exclusive = if (self.wasapi) |sink| std.mem.eql(u8, sink.mode, "exclusive") else false;
+        const device_total: u32 = if (exclusive) device_buffer_frames * 2 else device_buffer_frames;
+        return self.renderBlockFrames() + renderer_delay + limiter_lookahead + resampler_lookahead_frames + ring_target_fill_frames + device_total;
     }
     pub fn followsSystemMix(self: Config) bool {
         const sink = self.wasapi orelse return false;
@@ -639,7 +673,9 @@ pub const Config = struct {
         } else if (wasapi) {
             const settings = self.wasapi orelse return error.WasapiConfigRequired;
             if (!std.mem.eql(u8, settings.mode, "shared") and !std.mem.eql(u8, settings.mode, "exclusive")) return error.InvalidWasapiMode;
-            if (settings.periodFrames < 128 or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
+            if (settings.lowLatency and !self.binauralEnabled()) return error.LowLatencyRequiresBinaural;
+            const min_period: u32 = if (settings.lowLatency) 64 else 128;
+            if (settings.periodFrames < min_period or settings.periodFrames > 1920) return error.InvalidWasapiPeriod;
             try absolute(settings.dllPath);
             if (!validRenderEndpoint(settings.endpointId)) return error.InvalidWasapiEndpoint;
             if (!self.binauralEnabled() and (self.sampleRate != 48000 or !self.lsacEnabled())) return error.WasapiRequiresLsac48000;

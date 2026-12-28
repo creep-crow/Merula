@@ -2143,3 +2143,59 @@ test "parseConfined isolates dormant backend drafts while keeping active paths c
         dp.parseConfined(std.testing.allocator, "{\"outputBackend\":\"asio\",\"driver\":\"asio:test\",\"wasapi\":{\"mode\":\"shared\",\"m\\u006fde\":\"exclusive\"}}", root),
     );
 }
+
+test "low-latency head-tracked WASAPI stereo profile configures 120-frame cadence and 64f/128f budgets" {
+    const dp = @import("desktop_playback.zig");
+    const endpoint = "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}";
+
+    // Default WASAPI profile retains 480-frame cadence and 128-frame minimum period.
+    var standard = wasapi();
+    try standard.validate();
+    try std.testing.expect(!standard.lowLatencyWasapi());
+    try std.testing.expectEqual(@as(u32, 480), standard.renderBlockFrames());
+
+    // Low-latency head-tracked stereo profile at 64-frame Exclusive period.
+    var low64 = Config.lowLatencyHeadTrackedStereo("C:/fixture/bridge.dll", "C:/fixture/wasapi.dll", endpoint, "exclusive", 64);
+    try low64.validate();
+    try std.testing.expect(low64.lowLatencyWasapi());
+    try std.testing.expectEqual(@as(u32, 120), low64.renderBlockFrames());
+    try std.testing.expectEqual(@as(u32, 48), low64.processingConfig().timing().lookahead_frames);
+    // 120 (render) + 48 (binaural FIR) + 48 (limiter) + 0 (sinc bypass) + 128 (ring) + 128 (2x64 WASAPI) = 472 frames (9.83 ms).
+    try std.testing.expectEqual(@as(u32, 472), low64.nominalWasapiBufferingFrames(64, 0, 128));
+
+    // Low-latency head-tracked stereo profile at 128-frame Exclusive period.
+    var low128 = Config.lowLatencyHeadTrackedStereo("C:/fixture/bridge.dll", "C:/fixture/wasapi.dll", endpoint, "exclusive", 128);
+    try low128.validate();
+    // 120 (render) + 48 (binaural FIR) + 48 (limiter) + 0 (sinc bypass) + 128 (ring) + 256 (2x128 WASAPI) = 600 frames (12.50 ms).
+    try std.testing.expectEqual(@as(u32, 600), low128.nominalWasapiBufferingFrames(128, 0, 128));
+
+    // Period lower bound is 64 in low-latency mode (63 rejected).
+    low64.wasapi.?.periodFrames = 63;
+    try std.testing.expectError(error.InvalidWasapiPeriod, low64.validate());
+    low64.wasapi.?.periodFrames = 64;
+
+    // Shared mode is also valid in low-latency mode (IAudioClient3 path with fallback).
+    var low_shared = Config.lowLatencyHeadTrackedStereo("C:/fixture/bridge.dll", "C:/fixture/wasapi.dll", endpoint, "shared", 128);
+    try low_shared.validate();
+    try std.testing.expect(low_shared.lowLatencyWasapi());
+    try std.testing.expectEqual(@as(u32, 120), low_shared.renderBlockFrames());
+
+    // Low-latency WASAPI profile requires the binaural renderer.
+    var non_binaural = wasapi();
+    non_binaural.wasapi.?.lowLatency = true;
+    non_binaural.wasapi.?.periodFrames = 64;
+    try std.testing.expectError(error.LowLatencyRequiresBinaural, non_binaural.validate());
+
+    // JSON round-trip parses wasapi.lowLatency and periodFrames = 64 cleanly.
+    const json =
+        \\{"bridgeDll":"C:/fixture/bridge.dll","outputBackend":"wasapi","outputLayout":"2.0","renderer":"binaural",
+        \\"binaural":{"enabled":true,"mode":"hybrid_spatial"},
+        \\"wasapi":{"dllPath":"C:/fixture/wasapi.dll","endpointId":"{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}","mode":"exclusive","periodFrames":64,"lowLatency":true}}
+    ;
+    var parsed = try dp.parse(std.testing.allocator, json);
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.lowLatencyWasapi());
+    try std.testing.expectEqual(@as(u32, 120), parsed.value.renderBlockFrames());
+    try std.testing.expectEqual(@as(u32, 64), parsed.value.wasapi.?.periodFrames);
+    try std.testing.expectEqual(@as(u32, 472), parsed.value.nominalWasapiBufferingFrames(64, 0, 128));
+}
