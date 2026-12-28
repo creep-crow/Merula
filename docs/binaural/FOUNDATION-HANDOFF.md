@@ -247,7 +247,14 @@ foreach ($order in 3,4) {
 
 G4 以[架构 §7.1](./ARCHITECTURE.md)的听觉带宽为准。完整运动用 25 Hz 间隔实测，完整交接网格分别用 25 Hz 和 5 Hz 间隔计算。中心从 2 至 16 kHz，按 ERB-rate 等分取 38 个。频带边缘按实际交叠积分，动静两侧在同一频带上累加功率后再比较。每次标准交接有 3,840 帧及 3,793 个连续窗口。每一路的 `ERB_loss_dB` 必须严格小于 1.5。持续保留 `DIAG` 单音异常及频带上冲，核对所有双向重放。运动与交接的快速 CI 子集还包括四个代表性频带、固定风险角度和中心单音达到 1 dB 的附加频带。
 
-完整复测可使用[声学测量工具](../../tools/ci/Measure-BinauralAcoustics.py)。在同一工作树内构建以上三个示例，设置 `MERULA_TEST_HUTUBS_SOFA` 为本地 HUTUBS pp2 原始 HRIR 文件的绝对路径。工具分组执行 33 项测量，包括上述 G3/G4、H7 和 pp2 的低频网格，以及 G5 的三个头模。对二进制和文件计算摘要，逐项保存原始日志、退出码与覆盖数，复算重放及频带峰值，检查双向重放计数、频带宽度、滑窗与全部频点数量。输入发生变化、测量失败或覆盖不完整时返回非零。用新目录保存每轮结果。计时验收应在声学任务退出后另跑。
+**单点复核。** 开发中遇到窄谷，先用下面的命令重放一个方位角、仰角和中心频率。随后的 `DIAG` 行区分静态 A/B、双向切换、单音与 1 ERB、左耳与右耳及同步双耳功率和。按 1、10、20 ms 滑窗显示两端电平、下陷和上冲。超线时间以满足条件的滑窗起点数除以 48 得到毫秒数，可含多段。左右相加前保留同一时刻，功率和不能代替每耳结果或感知响度。该命令只作排查，不能单独判定阶段通过。
+
+```powershell
+& "$exe/measure_motion.exe" --suite handoff-probe --order 4 --magls-pc --point 107.3778452536578 -71.9474299959206 5220.5
+& "$exe/measure_motion.exe" --suite handoff-probe --order 4 --magls-pc --point 110.5234299358948 -73.5513102362536 5870
+```
+
+**完整复测。** 渲染算法、参考文件或验收测法改变后，在候选版本集中执行一次[声学测量工具](../../tools/ci/Measure-BinauralAcoustics.py)。在同一工作树内构建以上三个示例，设置 `MERULA_TEST_HUTUBS_SOFA` 为本地 HUTUBS pp2 原始 HRIR 文件的绝对路径。工具分组执行 33 项测量，包括上述 G3/G4、H7 和 pp2 的低频网格，以及 G5 的三个头模。对二进制和文件计算摘要，逐项保存原始日志、退出码与覆盖数，复算重放及频带峰值，检查双向重放计数、频带宽度、滑窗与全部频点数量。输入发生变化、测量失败或覆盖不完整时返回非零。用新目录保存每轮结果。计时验收应在声学任务退出后另跑。
 
 ```powershell
 python tools/ci/Measure-BinauralAcoustics.py --examples $exe --hutubs $env:MERULA_TEST_HUTUBS_SOFA --output "$out/acoustics" --jobs 4
@@ -256,7 +263,7 @@ if ($LASTEXITCODE) { throw "Incomplete acoustic measurements" }
 
 每轮选新的 `--trace-csv` 路径。性能测量只给基准进程设置单核亲和性。分别追加 `--static --fixed-head`、`--static`、`--fixed-head` 或不追加参数，区分静态、仅转头、仅动源与同时运动。前 256 块预热，记录 2 ms 和 10 ms 超时次数及迁移数。CPU 周期、墙钟、硬件缓存计数和听感有不同的含义。
 
-在 Windows 上用[计时工具](../../tools/ci/Measure-BinauralTiming.py)一次运行 16 组。`--cpu` 由机器拓扑决定。以下示例固定逻辑处理器 2。工具为每次执行创建新目录，保留可执行文件摘要、全部原始样本、每组日志和 `summary.csv`。逐组校验时间列、时间表、摘要及实际读取的姿态时间戳。任何一个计时块达到 2 ms，工具就会在写完报告后返回非零结果。不要移除抢占期间的观测值。
+在 Windows 上用[计时工具](../../tools/ci/Measure-BinauralTiming.py)一次运行 16 组。`--cpu` 由机器拓扑决定。以下示例固定逻辑处理器 2。工具为每次执行创建新目录，保留可执行文件摘要、全部原始样本、每组日志和 `summary.csv`。逐组校验时间列、时间表、摘要及实际读取的姿态时间戳。任何一块渲染耗时达到 2 ms，或节拍模式下迟到加渲染耗时达到 10 ms，工具在写完报告后返回非零结果。两者单独计数，不能相加当作掉块数。不要移除抢占期间的观测值。
 
 ```powershell
 python tools/ci/Measure-BinauralTiming.py --exe "$exe/measure_spatial.exe" --cpu 2 --output "$out/continuous"

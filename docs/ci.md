@@ -107,10 +107,15 @@ measured and interpolated grids. G4 tests integrated power in 38 overlapping
 one-ERB bands at every 48-frame window. The maximum excess loss in each ear
 and route must stay below 1.5 dB. G5 uses analytic integration over
 13 full ERB bands between 2 and 4 kHz with a 1.5 dB limit. The 5 Hz tone grid, narrow dips and gain
-above the louder endpoint remain visible as diagnostics. Run the [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
+above the louder endpoint remain visible as diagnostics. For a single
+witness, run `measure_motion --suite handoff-probe --point AZ_DEG EL_DEG HZ`
+with the matching decoder and order. Compare the tone and its 1 ERB
+neighborhood over 1, 10 and 20 ms before changing the renderer.
+Run the [single-CPU timing matrix](../tools/ci/Measure-BinauralTiming.py)
 separately. It records 16 cases and fails on any block at or above 2 ms. Its Windows
 `--paced --mmcss` mode runs the benchmark thread in the same scheduling
-class as the unified renderer. It records wake latency separately. Both
+class as the unified renderer. It records wake latency separately and
+also fails if that delay plus rendering reaches the 10 ms period. Both
 modes are silent and run outside hosted CI.
 
 Core also reads the unstripped x64 Croksor DLL with LLVM to check the

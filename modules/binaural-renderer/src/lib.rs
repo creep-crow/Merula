@@ -4,6 +4,9 @@ mod assets;
 mod calibration;
 mod correction;
 pub mod crossfeed;
+#[cfg(test)]
+#[path = "../tests/support/diffuse_power.rs"]
+mod diffuse_power;
 pub mod direct_path;
 mod dtf;
 mod dvf;

@@ -83,7 +83,21 @@ fn evaluate(profile: &Profile, degree: u8, order: u8, cut: bool) -> f64 {
     let mut peak = 0_f64;
     let mut power = 0.;
     let mut count = 0;
-    let mut diffuse = 0_f64;
+    let mut sampled = 0_f64;
+    let mut bands = crate::diffuse_power::DiffusePower::default();
+    for [x, y, z] in sphere::withheld() {
+        let sh = encode(y.atan2(x) as f32, z.asin() as f32, order);
+        for ear in 0..2 {
+            let response = (0..bank[0].len()).map(|i| {
+                bank.iter()
+                    .zip(&sh)
+                    .map(|(h, g)| h[i][ear] * g)
+                    .sum::<f32>()
+            });
+            bands.add(response, 1. / sphere::TEST_ROWS as f64);
+        }
+    }
+    let diffuse = bands.worst_erb_db();
     for hz in [
         500., 1500., 2000., 2500., 3000., 3500., 4000., 8000., 16000.,
     ] {
@@ -119,12 +133,12 @@ fn evaluate(profile: &Profile, degree: u8, order: u8, cut: bool) -> f64 {
         }
         if (2000.0..=4000.).contains(&hz) {
             let db = 10. * (joint / sphere::TEST_ROWS as f64).log10();
-            diffuse = diffuse.max(db.abs());
+            sampled = sampled.max(db.abs());
         }
     }
     let rms = (power / count as f64).sqrt();
     eprintln!(
-        "synthetic d{degree} cap={cut} {order}OA training={} held={} n={count} condition<={condition:.6} RMS={rms:.5} peak={peak:.5} diffuse={diffuse:.5} dB",
+        "synthetic d{degree} cap={cut} {order}OA training={} held={} n={count} condition<={condition:.6} RMS={rms:.5} peak={peak:.5} diffuse_ERB={diffuse:.5} sampled={sampled:.5} dB",
         profile.measurements().len(),
         sphere::TEST_ROWS
     );

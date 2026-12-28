@@ -1013,6 +1013,17 @@ mod tests {
                 // A measured asymmetric head must never be mirrored to fit
                 // the ACN parity optimization in the runtime convolver.
                 assert!(bank[0].iter().any(|p| (p[0] - p[1]).abs() > 1e-4));
+                // SN3D orthogonality gives the full-sphere mean power of
+                // each channel independently. Retain the per-frequency
+                // covariance check against the actual H7 measurement grid.
+                let mut diffuse = crate::diffuse_power::DiffusePower::default();
+                for (acn, filter) in bank.iter().enumerate() {
+                    let weight = 1. / (2 * acn.isqrt() + 1) as f64;
+                    for ear in 0..2 {
+                        diffuse.add(filter.iter().map(|v| v[ear]), weight);
+                    }
+                }
+                let bands = diffuse.worst_erb_db();
                 let (mut worst_cov, mut worst_level) = (0_f64, 0_f64);
                 for i in 0..=16 {
                     let omega = TAU * (2000. + 125. * i as f64) / 48_000.;
@@ -1052,14 +1063,15 @@ mod tests {
                         .sum::<f64>()
                         .sqrt();
                     let level = 10. * (cov[1][0][0].re + cov[1][1][1].re).log10();
+                    assert!(difference.is_finite() && level.is_finite());
                     worst_cov = worst_cov.max(difference);
                     worst_level = worst_level.max(level.abs());
                 }
                 eprintln!(
-                    "H7 order={order} bilateral={bilateral} max covariance error {worst_cov:.5}, diffuse deviation {worst_level:.3} dB"
+                    "H7 order={order} bilateral={bilateral} max covariance error {worst_cov:.5}, diffuse 1 ERB {bands:.4} dB, sampled {worst_level:.3} dB"
                 );
                 assert!(worst_cov < 0.08);
-                assert!(worst_level <= 1.5);
+                assert!(bands <= 1.5);
             }
         }
     }

@@ -833,8 +833,10 @@ mod tests {
     fn diffuse_power(label: &str, case: &str, output: &Mesh, table: &[Kernel]) {
         let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT);
         let mut diffuse = vec![0.; BINS];
+        let mut bands = crate::diffuse_power::DiffusePower::default();
         for (&w, k) in output.areas().iter().zip(table) {
             for h in &k.ears {
+                bands.add(h.iter().copied(), f64::from(w) / (TAU * 2.));
                 let x = spectrum(fft.as_ref(), h);
                 for (pwr, b) in diffuse.iter_mut().zip(x) {
                     *pwr += f64::from(w * b.norm_sqr()) / (TAU * 2.);
@@ -847,10 +849,10 @@ mod tests {
             let max = 10. * power.iter().copied().fold(0., f64::max).log10();
             eprintln!("{label} {case} diffuse {lo}..{hi} Hz {min:+.3}…{max:+.3} dB");
             assert!(min.is_finite() && max.is_finite());
-            if lo == 2000. {
-                assert!(min >= -1.5 && max <= 1.5);
-            }
         }
+        let worst = bands.worst_erb_db();
+        eprintln!("{label} {case} diffuse 2–4 kHz worst 1 ERB {worst:.4} dB");
+        assert!(worst <= 1.5);
     }
 
     // Compare total LF ITD and contralateral log magnitude at 4–16 kHz.

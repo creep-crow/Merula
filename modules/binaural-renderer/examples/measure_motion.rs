@@ -17,6 +17,8 @@
 //! route. The worst rise on each route is replayed through the renderer.
 //! Tone excursions are diagnostics. The G4 loss gate integrates power over
 //! a full ERB at each listener-band centre before comparing the endpoints.
+//! For quick triage, `--suite handoff-probe --point AZ_DEG EL_DEG HZ`
+//! replays one tone and its full band in both directions. Diagnostic only.
 //! `--suite lf-grid [--sofa ABSOLUTE_PATH] [--radius-mm 87.5] [--dense]`
 //! probes impulse phase at 31.5 Hz and every 5 Hz from 30 to 1500. Uses
 //! H7 by default. Only this suite accepts a local free-field SOFA file.
@@ -2703,6 +2705,7 @@ fn main() {
     let mut radius = None;
     let mut order = 3;
     let mut suite = "all".to_owned();
+    let mut point = None;
     let mut five_hz = false;
     let mut interpolated = false;
     let mut args = std::env::args().skip(1);
@@ -2733,6 +2736,16 @@ fn main() {
             }
             "--order" => order = args.next().unwrap().parse().unwrap(),
             "--suite" => suite = args.next().unwrap(),
+            "--point" => {
+                assert!(point.is_none(), "supply a single --point");
+                let mut number = || {
+                    args.next()
+                        .expect("expected azimuth elevation Hz")
+                        .parse::<f64>()
+                        .expect("invalid --point coordinate")
+                };
+                point = Some((Direction::new(number(), number()), number()));
+            }
             _ => panic!("unknown argument {option}"),
         }
     }
@@ -2746,9 +2759,15 @@ fn main() {
             | "splits"
             | "motion"
             | "handoff-risk"
+            | "handoff-probe"
             | "handoff-grid"
             | "lf-grid"
     ));
+    assert_eq!(
+        point.is_some(),
+        suite == "handoff-probe",
+        "use --suite handoff-probe with --point AZ_DEG EL_DEG HZ"
+    );
     assert!(
         !raw || matches!(suite.as_str(), "handoff-risk" | "handoff-grid"),
         "--raw requires --suite handoff-risk or handoff-grid"
@@ -2792,6 +2811,11 @@ fn main() {
         std::process::exit(2);
     }
     let mut pass = true;
+    if let Some((d, hz)) = point {
+        assert!(!dense && !analytic, "handoff-probe uses H7 at one position");
+        assert!(d.az.abs() <= 180. && d.el.abs() <= 90. && (2000.0..=16000.).contains(&hz));
+        motion_erb::probe(&cfg, d, hz);
+    }
     if suite == "all" || suite == "g3" {
         pass &= g3(&cfg, dense);
     }

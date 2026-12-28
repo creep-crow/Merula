@@ -282,6 +282,34 @@ fn opposite_phasors_survive_unequal_levels_and_mid_fade_reversal() {
     }
 }
 
+// The entire band traverses a segment at one common interpolation time.
+// Minimize the sum of squared complex pressures, never the sum of minima.
+fn segment_power<const N: usize>(a: &[Complex64; N], b: &[Complex64; N]) -> f64 {
+    let d: [_; N] = std::array::from_fn(|i| b[i] - a[i]);
+    let dot = a.iter().zip(d).map(|(x, y)| (x * y.conj()).re).sum::<f64>();
+    let norm = d.iter().map(Complex64::norm_sqr).sum::<f64>();
+    let t = (-dot / norm.max(1e-30)).clamp(0., 1.);
+    let power = a
+        .iter()
+        .zip(d)
+        .map(|(x, y)| (x + t * y).norm_sqr())
+        .sum::<f64>();
+    assert!(power.is_finite());
+    power / N as f64
+}
+
+#[test]
+fn simultaneous_band_power_rejects_broad_loss_and_separates_staggered_nulls() {
+    let one = Complex64::new(1., 0.);
+    let zero = Complex64::default();
+    assert_eq!(segment_power(&[one, one], &[-one, -one]), 0.);
+    assert_eq!(segment_power(&[one, zero], &[zero, one]), 0.25);
+    assert_eq!(segment_power(&[one; 64], &[one; 64]), 1.);
+    let mut narrow = [one; 64];
+    narrow[31] = -one;
+    assert_eq!(segment_power(&[one; 64], &narrow), 63. / 64.);
+}
+
 #[test]
 fn low_elevation_crossover_survives_every_linear_segment() {
     // Stopping the shared LF fit at 1.5 kHz used to reverse phase near
@@ -312,10 +340,15 @@ fn low_elevation_crossover_survives_every_linear_segment() {
                     &profile.kernel(az, el, radius),
                     position,
                 );
-                let a = pressure(work.direct[ear].iter().copied(), hz);
-                let b = pressure(work.bus[ear].iter().copied(), hz);
-                let floor = a.norm().min(b.norm());
-                assert!(floor > 1e-5);
+                // Equal midpoint quadrature across the complete 1 ERB.
+                // Both regression bands have spacing below 5 Hz.
+                let width = 24.7 * (1. + 0.00437 * hz);
+                let freqs: [_; 64] =
+                    std::array::from_fn(|i| hz + width * ((i as f64 + 0.5) / 64. - 0.5));
+                let a = freqs.map(|f| pressure(work.direct[ear].iter().copied(), f));
+                let b = freqs.map(|f| pressure(work.bus[ear].iter().copied(), f));
+                let floor = segment_power(&a, &a).min(segment_power(&b, &b));
+                assert!(floor > 1e-10);
                 for reverse in [false, true] {
                     let mut h = [[0.; 2]; TAPS];
                     let mut previous = a;
@@ -323,19 +356,21 @@ fn low_elevation_crossover_survives_every_linear_segment() {
                     for k in 1..=model.design.intervals {
                         g.ears[ear].knot(model.design, &mut work, k, reverse, &mut h, ear);
                         let u = k as f64 / model.design.intervals as f64;
-                        let current = a * (1. - u) + b * u + pressure(h.iter().map(|x| x[ear]), hz);
-                        assert!(current.is_finite());
-                        // Closest approach of the segment to complex zero.
-                        let d = current - previous;
-                        let t = (-(previous * d.conj()).re / d.norm_sqr().max(1e-30)).clamp(0., 1.);
-                        minimum = minimum.min((previous + t * d).norm());
+                        let current = std::array::from_fn(|i| {
+                            a[i] * (1. - u)
+                                + b[i] * u
+                                + pressure(h.iter().map(|x| x[ear]), freqs[i])
+                        });
+                        minimum = minimum.min(segment_power(&previous, &current));
                         previous = current;
                     }
-                    let loss = 20. * (floor / minimum).log10();
-                    eprintln!("{mode:?} {order}OA {degrees}° reverse={reverse} dip {loss} dB");
+                    let loss = 10. * (floor / minimum).log10();
+                    eprintln!(
+                        "{mode:?} {order}OA {degrees}° reverse={reverse} 1 ERB dip {loss} dB"
+                    );
                     assert!(
                         loss < 1.5,
-                        "{mode:?} {order}OA {degrees}° reverse={reverse} dip {loss} dB"
+                        "{mode:?} {order}OA {degrees}° reverse={reverse} 1 ERB dip {loss} dB"
                     );
                 }
             }

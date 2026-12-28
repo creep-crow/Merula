@@ -205,6 +205,11 @@ def run_case(exe, args, scene, decoder, order):
     }
 
 
+def exit_status(results):
+    """A late wakeup can miss the period even when rendering finishes in budget."""
+    return int(any(r["ge_2ms"] or r.get("missed_periods", 0) for r in results))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
@@ -263,7 +268,10 @@ def main():
         writer.writerows(results)
     misses = sum(row["ge_2ms"] for row in results)
     print(f"{misses} of {len(results) * args.blocks} blocks at or above 2 ms")
-    return int(misses > 0)
+    if args.paced:
+        missed = sum(row["missed_periods"] for row in results)
+        print(f"{missed} blocks missed their 10 ms period including start delay")
+    return exit_status(results)
 
 
 if __name__ == "__main__":

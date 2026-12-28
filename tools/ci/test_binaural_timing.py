@@ -60,6 +60,7 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(report["worst_block_cycles"], 100)
         self.assertEqual(report["max_cycles"], 102)
         self.assertNotIn("missed_periods", report)
+        self.assertEqual(timing.exit_status([report]), 1)
 
     def test_render_time_and_late_wakeup_are_distinct(self):
         rows = [row(0, 1_000_000, late=9_000_000), row(1, 1_500_000, late=1)]
@@ -68,6 +69,18 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(report["ge_10ms"], 0)
         self.assertEqual(report["missed_periods"], 1)
         self.assertEqual(report["max_late_start_ns"], 9_000_000)
+        self.assertEqual(timing.exit_status([report]), 1)
+
+    def test_deadline_and_render_budget_are_independent(self):
+        def trace(elapsed, late):
+            return timing.summarize(
+                [row(0, elapsed, late=late)], blocks=1, moving=False, paced=True
+            )
+
+        within = trace(1_999_999, 8_000_000)
+        self.assertEqual(timing.exit_status([within]), 0)
+        self.assertEqual(timing.exit_status([within, trace(2_000_000, 0)]), 1)
+        self.assertEqual(timing.exit_status([trace(1_999_999, 8_000_001), within]), 1)
 
     def test_rejects_missing_invalid_or_inconsistent_rows(self):
         for rows, moving in [

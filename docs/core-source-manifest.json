@@ -418,36 +418,36 @@
       "path": "docs/binaural/ARCHITECTURE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c6096c45584b77c84c0043039900231cea2c15a0d65ea2956d87ed9c6f84a9a4",
-      "bytes": 54900
+      "sha256": "eb596e929bffb3ce677e8c2a6ed7cf91e143f76af41972f063bb8557907909b3",
+      "bytes": 56353
     },
     {
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "97b401571018dc54994218486db375a980d639756f5d9794b5f0b5d28cacc965",
-      "bytes": 43383
+      "sha256": "0a6a113402554ddfe2027c51a82ece945b7bb28fa6d794f3cb8d8826ddc7476d",
+      "bytes": 44357
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
-      "sha256": "015b382d9003987c4a806075d12b638bd93181ef54225797a70797d910efba6c",
+      "sha256": "a3bf95bc91dad52429fa2b227eb5c73082ba3e892cf1408b5864796456ce9a3b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 102559
+      "bytes": 102603
     },
     {
       "path": "docs/binaural/RESEARCH-REPORT.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b36ce27223a06cca5b3a95f2b39f68316fb687beb8643012f0d5f37e5ed9a6eb",
-      "bytes": 83748
+      "sha256": "0fa87e58f00542f8d820da67e2a2243b7706a4d10ba35a4cece8208426e41184",
+      "bytes": 84236
     },
     {
       "path": "docs/binaural/STITCH-LOOP-GUIDE.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6d70a3cf14d7fea3435d56504c981c3e5576cc3af641f74711b9fa17e35bc14b",
-      "bytes": 55288
+      "sha256": "38887b02e906edfe57614156f1017fc44891316de2c9fe0f75eb828ad42ed82e",
+      "bytes": 56100
     },
     {
       "path": "docs/binaural/UPSTREAM-3BRANCH-AUDIT.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 19378,
-      "sha256": "4943707d7a977ea91545978f47ea9114194b040f63df78b863e68b98aec9ff32"
+      "bytes": 19669,
+      "sha256": "5d167c3e07981caaafc18afd7ada877dba3b46bbbb87dab964f1c9dc0bf07d76"
     },
     {
       "path": "docs/development.md",
@@ -1051,7 +1051,7 @@
     },
     {
       "path": "modules/binaural-renderer/examples/measure_motion.rs",
-      "sha256": "89c00476dc516079e4a16e5200e08e10606a7398d15aef9c8c7868e34fb03801",
+      "sha256": "d86592ce3249fbb6aeb1f956a18b8962ea17dd0f9260c4b0168d2fa2474769f4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1076,7 +1076,7 @@
     },
     {
       "path": "modules/binaural-renderer/examples/support/motion_erb.rs",
-      "sha256": "e0595acdb6584559e67e403322083798f5968422387584120250d80d38c45c5f",
+      "sha256": "942bf62b0e33fc64a6493fe9cd16024700db743ff0b42e3b4f7c4157e6a172fb",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1183,7 +1183,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/glide/tests.rs",
-      "sha256": "00ceee93c5ce513f43c380095b75e6a075d240f358849fd60c980dd4d27e94b1",
+      "sha256": "54264aadb5b0dc5e40b0031b130ce4fdb423adb483ef8e4468acf6a1f8850629",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1230,8 +1230,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "515ca76e6cb327cbd716c2da8fcce783a4315ccfa4b9101cbff487f37006a281",
-      "bytes": 26048
+      "sha256": "87567c3ce4149fd6684b5bba757106877681f84d8ba443952043889ffeb1ab14",
+      "bytes": 26126
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1333,19 +1333,19 @@
     },
     {
       "path": "modules/binaural-renderer/src/solver.rs",
-      "sha256": "d9ff324dc19afaf6e312fc8fd5e79d8c2de15621c78c6aa77a93f22ba92b6019",
+      "sha256": "9db8e328c52af162aebb10db84af21a40ccc6f0faf080230efdacfa13929bf1f",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/src/solver/holdout.rs",
-      "sha256": "89a813330c9a9e7a190eaf3a4e7434ee4abb0be4e9822b4fd379ea6d0f2a600c",
+      "sha256": "2eaef800c51e2878f0f57a0abeb260651c2c6061d2e4fc24d2cb59cfae2de2c6",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
-      "sha256": "8be526d79a6e63a8759680293bde872620bf38bd5e218c501ae21888eeb4b460",
+      "sha256": "0275c304ce05742f8ac8b2b72b1b2ad4cbf4a4cbd05a73676a9272b47fa59b83",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1500,7 +1500,7 @@
     },
     {
       "path": "modules/binaural-renderer/tests/phase1_holdout.rs",
-      "sha256": "dd14ec74bdac0d7d7456136b0a017d50d2816db5fd5acf7534c7d9a5bd77f40f",
+      "sha256": "353ceca7c0468d1c67d2fc938ffe08cb3442dff1d34e9a7076903a74d9dffc68",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -1531,6 +1531,12 @@
     {
       "path": "modules/binaural-renderer/tests/support/allocations.rs",
       "sha256": "9b4181fcd9a2dfb4dcbf29f56075986020cf63d2f16ead5ea0b99681cce25d4d",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
+    },
+    {
+      "path": "modules/binaural-renderer/tests/support/diffuse_power.rs",
+      "sha256": "0d2ebcfad377dc00991e829ee054a752e2449137a129e2fa2925c1ba65e49db6",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -7631,7 +7637,7 @@
     },
     {
       "path": "tools/ci/Measure-BinauralTiming.py",
-      "sha256": "54465f5191614ebb065989c23fd01b5dd0aeaea0f8dd8c8bc56f88514f173902",
+      "sha256": "d15ee731462e0a3d8f3359f3364eac467878df5d83e3087f1d020487b400aeca",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
@@ -7738,7 +7744,7 @@
     },
     {
       "path": "tools/ci/test_binaural_timing.py",
-      "sha256": "157ab041526566b822490c77d134787fe6b88ebe0788f0815ab38aa16b473b95",
+      "sha256": "f75fb452b2b056ebe82f3c1516f6c4bd8d9db6de6a4274e364e107ef000131d6",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },

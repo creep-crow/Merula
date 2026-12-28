@@ -7,6 +7,8 @@ use nsp_binaural::{
 use rustfft::num_complex::Complex64;
 use std::{f64::consts::TAU, sync::Arc};
 
+#[path = "support/diffuse_power.rs"]
+mod diffuse_power;
 #[path = "support/holdout_sphere.rs"]
 mod sphere;
 
@@ -91,12 +93,36 @@ fn directional_check_rejects_reversed_ears_at_identical_diffuse_power() {
     }
 }
 
+#[test]
+fn diffuse_gate_distinguishes_a_spectral_zero_from_broad_attenuation() {
+    let mut flat = diffuse_power::DiffusePower::default();
+    flat.add([1.], 0.5);
+    flat.add([0., -1.], 0.5);
+    assert!(flat.worst_erb_db() < 1e-12);
+    let mut broad = diffuse_power::DiffusePower::default();
+    broad.add([1.], 0.5);
+    assert!((broad.worst_erb_db() - 10. * 2_f64.log10()).abs() < 1e-12);
+
+    // Remove exactly one conjugate DFT pair at the lower G5 centre.
+    let h: Vec<_> = (0..960)
+        .map(|i| {
+            let x = (TAU * 2000. * f64::from(i) / 48_000.).cos();
+            [(f64::from(i == 0) - 2. * x / 960.) as f32, 0.]
+        })
+        .collect();
+    assert!(transfer(&h, 2000.)[0].norm() < 1e-6);
+    let mut narrow = diffuse_power::DiffusePower::default();
+    narrow.add(h.iter().map(|v| v[0]), 1.);
+    assert!(narrow.worst_erb_db() < 1.5);
+}
+
 fn check_path(engine: &mut BinauralEngine, cfg: &BinauralConfig, direct: bool) {
     let order = cfg.hybrid.hoa_order;
     let mut impulse = [0.; N];
     impulse[0] = 1.;
     let mut max_itd = 0_f64;
     let mut bands = [Band::default(); 17];
+    let mut diffuse = diffuse_power::DiffusePower::default();
     let mut peak = 0_f64;
     let mut peak_at = (0., 0., 0, 0);
     for [front, side, up] in sphere::withheld() {
@@ -120,6 +146,9 @@ fn check_path(engine: &mut BinauralEngine, cfg: &BinauralConfig, direct: bool) {
         assert_eq!(m.overflow_hoa_objects, u32::from(!direct));
         let tail = render(engine, &frame());
         let ir: Vec<_> = samples.into_iter().chain(tail).collect();
+        for ear in 0..2 {
+            diffuse.add(ir.iter().map(|x| x[ear]), 1. / sphere::TEST_ROWS as f64);
+        }
         let expected = sphere::pressure(order, side);
         let lag = 3. * 0.0875 * side / 343.;
         for hz in [31.5, 40., 50., 63., 100., 125., 250., 500., 1000., 1500.] {
@@ -143,7 +172,8 @@ fn check_path(engine: &mut BinauralEngine, cfg: &BinauralConfig, direct: bool) {
             }
         }
     }
-    let worst = bands
+    let worst = diffuse.worst_erb_db();
+    let sampled = bands
         .iter()
         .map(|b| b.diffuse_db().abs())
         .fold(0., f64::max);
@@ -155,7 +185,7 @@ fn check_path(engine: &mut BinauralEngine, cfg: &BinauralConfig, direct: bool) {
     let decoder = cfg.hybrid.decoder;
     eprintln!(
         "synthetic {order}OA {decoder:?} direct={direct} held={} ITD={max_itd:.4} us \
-         RMS={rms:.4} peak={:.4} diffuse={worst:.4} dB mirrored_RMS={mirrored:.4} \
+         RMS={rms:.4} peak={:.4} diffuse_ERB={worst:.4} sampled={sampled:.4} dB mirrored_RMS={mirrored:.4} \
          signed_peak={peak:+.4} dB az={az:.5} el={el:.5} ear={ear} hz={hz}",
         sphere::TEST_ROWS,
         peak.abs()

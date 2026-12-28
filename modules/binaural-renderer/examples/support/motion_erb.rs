@@ -329,6 +329,82 @@ impl Auditory {
     }
 }
 
+// A focused replay can explain a grid witness without re-running thousands
+// of directions. Durations count window starts, including disjoint events.
+// The sum is synchronous binaural power, not loudness or a substitute for
+// either individual ear.
+#[cfg(not(test))]
+pub(super) fn probe(cfg: &BinauralConfig, d: Direction, hz: f64) {
+    let mut p = Probe::new(cfg, N, true);
+    let path = Sweep::Handoff(d).positions(N);
+    let ir = [true, false].map(|direct| p.impulse(d, direct, None));
+    let band = Band::new(hz);
+    let cells = band
+        .weights
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| (((band.first + i) * STEP) as f64, w))
+        .collect();
+    println!(
+        "DIAG {d:?} centre_Hz={hz} width_Hz={} step_Hz={STEP}",
+        band.width
+    );
+    for (stimulus, tones) in [("tone", vec![(hz, 1.)]), ("ERB", cells)] {
+        for (direct, route) in [(true, "A->B"), (false, "B->A")] {
+            let mut endpoints = [[0.; 2]; 2];
+            let mut moving = vec![[0.; 2]; (path.len() - 1) * N];
+            let add = |v: &mut Stereo, z: Phasor, weight: f64| {
+                for (power, pressure) in v.iter_mut().zip(z) {
+                    *power += weight * pressure.norm_sqr();
+                }
+            };
+            for &(f, weight) in &tones {
+                for (v, h) in endpoints.iter_mut().zip(&ir) {
+                    add(v, response(h, f), weight);
+                }
+                let signal = sweep_signal(&mut p, direct, &path, true, f);
+                assert_eq!(signal.len(), 3840 + moving.len());
+                for (v, &z) in moving.iter_mut().zip(&signal[3840..]) {
+                    add(v, z, weight);
+                }
+            }
+            for (index, ear) in ["L", "R", "sum"].into_iter().enumerate() {
+                let power = |v: Stereo| if index == 2 { v[0] + v[1] } else { v[index] };
+                let [a, b] = endpoints.map(power);
+                let db = |x: f64| {
+                    assert!(x.is_finite() && x > 0.);
+                    10. * x.log10()
+                };
+                let low = db(a.min(b));
+                let high = db(a.max(b));
+                for ms in [1, 10, 20] {
+                    let n = ms * WINDOW;
+                    let (mut loss, mut rise) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    let (mut below, mut above) = (0, 0);
+                    // Use a fresh sum so the loud endpoint cannot erase
+                    // a very quiet final window through cancellation.
+                    for window in moving.windows(n) {
+                        let y = db(window.iter().copied().map(power).sum::<f64>() / n as f64);
+                        let down = low - y;
+                        let up = y - high;
+                        loss = loss.max(down);
+                        rise = rise.max(up);
+                        below += usize::from(down >= LIMIT);
+                        above += usize::from(up >= LIMIT);
+                    }
+                    println!(
+                        "DIAG {route} {stimulus} {ear} window_ms={ms} A_dB={:.7} B_dB={:.7} loss_dB={loss:.7} rise_dB={rise:.7} loss_ge_1.5_ms={:.6} rise_ge_1.5_ms={:.6}",
+                        db(a),
+                        db(b),
+                        below as f64 / WINDOW as f64,
+                        above as f64 / WINDOW as f64
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn replay_band(p: &mut Probe, d: Direction, hz: f64) -> f64 {
     let sweep = Sweep::Handoff(d);
