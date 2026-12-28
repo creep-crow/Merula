@@ -184,7 +184,26 @@ pub const RoarCustomLayout = struct { version: u32 = 1, measurementFile: ?[]cons
 pub const Recording = struct { pcm: bool = false, telemetrySnapshots: bool = false, rawStreamStats: bool = false };
 pub const Wasapi = struct { dllPath: []const u8 = "", endpointId: []const u8, mode: []const u8 = "shared", periodFrames: u32 = 480 };
 pub const BrowserIdentity = struct { enabled: bool = false, nodeExe: []const u8 = "", agentScript: []const u8 = "", backendExe: []const u8 = "", identityFile: []const u8 = "", devtoolsUrl: []const u8 = "http://127.0.0.1:9229", devtoolsActivePortFile: ?[]const u8 = null, metadataPort: u16 = 8884, extensionId: []const u8 = "", leaseMs: u32 = 500, sourceTabId: u32 = 0 };
-pub const PcmCapture = struct { enabled: bool = false, captureDll: []const u8 = "", ingressDll: []const u8 = "", inputEndpointId: []const u8 = "", sourcePid: u32 = 0, routeToOutput: bool = false, browserIdentity: ?BrowserIdentity = null };
+pub const PcmCapture = struct {
+    enabled: bool = false,
+    captureDll: []const u8 = "",
+    ingressDll: []const u8 = "",
+    inputEndpointId: []const u8 = "",
+    sourcePid: u32 = 0,
+    routeToOutput: bool = false,
+    browserIdentity: ?BrowserIdentity = null,
+    stereoGainDb: f64 = 0,
+    allowPaddedStereo: bool = true,
+
+    pub fn validateGain(db: f64) !void {
+        if (!std.math.isFinite(db) or db < -60 or db > 0) return error.InvalidStereoGainDb;
+    }
+
+    pub fn linearGain(db: f64) !f32 {
+        try validateGain(db);
+        return @floatCast(std.math.pow(f64, 10, db / 20));
+    }
+};
 pub const MediaFoundation = struct { enabled: bool = false };
 pub const Upmix = struct {
     enabled: bool = false,
@@ -270,6 +289,10 @@ pub const Config = struct {
     pub fn browserBinding(self: Config) ?BrowserIdentity {
         return self.browserIdentity orelse if (self.pcmCapture) |capture| capture.browserIdentity else null;
     }
+    pub fn pcmStereoGainDb(self: Config) ?f64 {
+        const pcm = self.pcmCapture orelse return null;
+        return if (pcm.enabled) pcm.stereoGainDb else null;
+    }
     pub fn binauralEnabled(self: Config) bool {
         return std.mem.eql(u8, self.renderer, "binaural");
     }
@@ -293,6 +316,10 @@ pub const Config = struct {
     pub fn filterFile(self: Config) ?[]const u8 {
         if (!self.lsacEnabled()) return null;
         return if (self.lsac) |adapter| adapter.filterFile else self.notebookFilterFile;
+    }
+    /// Runtime preflight only. Parsing, editing and saving profiles stay offline.
+    pub fn checkLsacFilter(self: Config) !void {
+        if (self.filterFile()) |path| try @import("lsac_filter.zig").check(path);
     }
     pub fn virtualBass(self: Config) ?NotebookBass {
         if (!self.lsacEnabled()) return null;
@@ -645,6 +672,7 @@ pub const Config = struct {
         if (self.pcmCapture) |capture| {
             if (capture.routeToOutput and !capture.enabled) return error.PcmCaptureDisabled;
             if (capture.enabled) {
+                try PcmCapture.validateGain(capture.stereoGainDb);
                 try absolute(capture.captureDll);
                 try absolute(capture.ingressDll);
                 if (!unified) {
@@ -879,7 +907,19 @@ fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, sele
                             // A headphone device clock is integral. Parse before f64
                             // rounding so near-integers cannot select a supported rate.
                             const headphones = T == Config and std.mem.eql(u8, selection.renderer, "binaural");
-                            const projected = if (headphones and std.mem.eql(u8, key, "sampleRate"))
+                            if (T == PcmCapture and std.mem.eql(u8, key, "allowPaddedStereo")) {
+                                const kind = try scan.peekNextTokenType();
+                                if (kind != .true and kind != .false) return error.InvalidPaddedStereo;
+                            }
+                            const projected = if (T == PcmCapture and std.mem.eql(u8, key, "stereoGainDb")) gain: {
+                                if (try scan.peekNextTokenType() != .number) return error.InvalidStereoGainDb;
+                                const db = std.json.innerParse(f64, a, scan, .{ .max_value_len = scan.input.len }) catch |err| switch (err) {
+                                    error.UnexpectedToken, error.InvalidNumber, error.Overflow => return error.InvalidStereoGainDb,
+                                    else => return err,
+                                };
+                                try PcmCapture.validateGain(db);
+                                break :gain std.json.Value{ .float = db };
+                            } else if (headphones and std.mem.eql(u8, key, "sampleRate"))
                                 project(u32, a, scan, selection) catch |err| switch (err) {
                                     error.UnexpectedToken, error.InvalidNumber, error.Overflow => return error.InvalidBinauralSampleRate,
                                     else => return err,
@@ -1209,6 +1249,23 @@ pub fn applyLiveOutputReload(
     convolution_supported: bool,
     startup: ?live_binaural.Settings,
 ) !processing.Config {
+    return applyLiveOutputReloadWithPcm(pipelines, request_val, labels, expected_channels, convolution_supported, startup, null);
+}
+
+pub const PcmGainChange = struct {
+    session: *@import("pcm_capture.zig").Session,
+    db: f64,
+};
+
+pub fn applyLiveOutputReloadWithPcm(
+    pipelines: anytype,
+    request_val: std.json.Value,
+    labels: []const []const u8,
+    expected_channels: u32,
+    convolution_supported: bool,
+    startup: ?live_binaural.Settings,
+    gain: ?PcmGainChange,
+) !processing.Config {
     const headphones = try parseLiveBinaural(request_val, startup);
     var first_pipeline: @TypeOf(pipelines[0]) = null;
     for (pipelines) |maybe_pipeline| {
@@ -1260,8 +1317,10 @@ pub fn applyLiveOutputReload(
         }
     }
 
-    for (prepared[0..prepared_count]) |*entry| {
-        try entry.commit();
+    if (gain) |change| {
+        try change.session.commitWithGain(change.db, prepared[0..prepared_count]);
+    } else {
+        for (prepared[0..prepared_count]) |*entry| try entry.commit();
     }
     return cfg;
 }

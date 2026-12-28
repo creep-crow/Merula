@@ -50,6 +50,7 @@ EXPECTED_BINARIES = (
     "build/audio-backends/wasapi-exclusive-v1/libunwind.dll",
     "build/nsp-product/runtime/release/nsp_croksor.dll",
     "build/nsp-product/runtime/release/libunwind.dll",
+    "build/nsp-product/profiles/Merula-Stereo-48k.nbf",
     "build/nsp-product/merula-scheduler.exe",
     "build/fsa-integration/bin/Merula.exe",
     "build/fsa-integration/bin/NspDolbyMft.dll",

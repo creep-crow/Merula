@@ -20,7 +20,7 @@ fn reservedDevice(segment: []const u8) bool {
 
 /// Lexical check only. The native loader checks the local volume, file type,
 /// resolved path and size on the same handle it uses to read the data.
-fn validProfilePath(path: []const u8, extension: []const u8) bool {
+pub fn validProfilePath(path: []const u8, extension: []const u8) bool {
     module_guard.validateSafeDrivePath(path) catch return false;
     var segments = std.mem.tokenizeAny(u8, path[2..], "\\/");
     while (segments.next()) |segment| {

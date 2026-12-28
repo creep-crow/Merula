@@ -141,6 +141,23 @@ def check_headphone_errors(request, headers, revision, saved_path):
     )
     for rate in (88200, 47999.9, "96000", None):
         reject({"sampleRate": rate}, "InvalidBinauralSampleRate", "sampleRate")
+    for db in (0.125, -60.1, "-6", True, None):
+        reject(
+            {
+                "sourcePolicy": "unified",
+                "pcmCapture": {"enabled": True, "stereoGainDb": db},
+            },
+            "InvalidStereoGainDb",
+            "pcmCapture.stereoGainDb",
+        )
+    reject(
+        {
+            "sourcePolicy": "unified",
+            "pcmCapture": {"enabled": True, "allowPaddedStereo": 1},
+        },
+        "InvalidPaddedStereo",
+        "pcmCapture.allowPaddedStereo",
+    )
     for field, value in (
         ("outputBackend", "aoip"),
         ("outputLayout", "5.1.4"),
@@ -228,6 +245,89 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "outputProcessing.convolution.channelFiles.C",
         expect_expected=False,
     )
+
+
+def check_pcm_stereo_gain(request, headers, saved_path, mock_state, root):
+    initial = {
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "sourcePolicy": "unified",
+        "master": 0.375,
+        "pcmCapture": {"enabled": True},
+    }
+    saved_path.write_text(json.dumps(initial), encoding="utf-8")
+    revision = hashlib.sha256(saved_path.read_bytes()).hexdigest()
+    mock_state.update(
+        session_state="running",
+        mode="apply",
+        active_rev=revision,
+        pending_rev=None,
+        dsp_error=None,
+        playback={
+            **initial,
+            "bridgeDll": str(
+                root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+            ),
+            "asioDll": str(
+                root / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+            ),
+            "pcmCapture": {
+                "enabled": True,
+                "captureDll": str(root / "build/pcm-capture-v1/NSP.PcmCapture.dll"),
+                "ingressDll": str(root / "build/pcm-capture-v1/NSP.PcmIngress.dll"),
+                "inputEndpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+            },
+        },
+    )
+    config = {**initial, "pcmCapture": {"enabled": True, "stereoGainDb": -7.75}}
+    status, body, _ = request(
+        "POST",
+        "/api/web/dsp/apply",
+        json.dumps({"revision": revision, "config": config}),
+        headers,
+    )
+    assert status == 200, body
+    result = json.loads(body)
+    assert result["appliedLive"] and result["config"] == config
+    saved = saved_path.read_bytes()
+    assert json.loads(saved) == config
+    assert result["revision"] == hashlib.sha256(saved).hexdigest()
+    structural = {
+        **config,
+        "pcmCapture": {**config["pcmCapture"], "allowPaddedStereo": False},
+    }
+    status, body, _ = request(
+        "POST",
+        "/api/web/dsp/apply",
+        json.dumps({"revision": result["revision"], "config": structural}),
+        headers,
+    )
+    assert (
+        status == 409
+        and json.loads(body)["error"] == "RestartRequiredForStructuralChange"
+    )
+    assert saved_path.read_bytes() == saved
+    for solo in (True, False):
+        status, body, _ = request(
+            "POST",
+            "/api/web/dsp/apply",
+            json.dumps(
+                {
+                    "revision": result["revision"],
+                    "config": {
+                        **initial,
+                        "pcmCapture": {"enabled": True, "stereoGainDb": -50},
+                    },
+                    "persist": False,
+                    "solo": [solo] + [False] * 11,
+                }
+            ),
+            headers,
+        )
+        assert status == 200 and json.loads(body)["transient"], body
+        sent = mock_state["reloads"][-1]["playback"]
+        assert sent["master"] == 0.375 and sent["pcmCapture"]["stereoGainDb"] == -7.75
+        assert saved_path.read_bytes() == saved
 
 
 def check_headphone_reload(request, headers, saved_path, mock_state, root):
@@ -507,6 +607,12 @@ def main():
                 checks.append("host-origin-and-cross-site-protection")
                 initial = get("/api/web/config/playback")
                 paths = initial["formDefaults"]
+                stereo = root / "build/nsp-product/profiles/Merula-Stereo-48k.nbf"
+                supplied = paths["stereoDownmixFilter"]
+                assert (Path(supplied) if supplied else None) == (
+                    stereo.resolve() if stereo.is_file() else None
+                )
+                assert "stereoDownmixFilter" not in initial["config"]
                 pcm_dir = root / "build/pcm-capture-v1"
                 for key, name in [
                     ("captureDll", "NSP.PcmCapture.dll"),
@@ -1379,6 +1485,23 @@ def main():
                     "mode": "pending",
                 }
                 mock_token = "mock-backend-token"
+                health = {
+                    "mediaFoundation": {
+                        "enabled": True,
+                        "state": "error",
+                        "exitCode": 24,
+                    },
+                    "pcmCapture": {
+                        "enabled": True,
+                        "state": "waiting",
+                        "sourceCount": 0,
+                    },
+                    "output": {
+                        "state": "running",
+                        "receivedFrames": 0,
+                        "writtenFrames": 480,
+                    },
+                }
 
                 class MockBackendHandler(http.server.BaseHTTPRequestHandler):
                     protocol_version = "HTTP/1.1"
@@ -1403,6 +1526,8 @@ def main():
                                 "backend": "ready",
                                 "scheduler": "zig",
                                 "sessionState": mock_state["session_state"],
+                                "inputHealth": health,
+                                "dataState": "waiting-or-stale",
                                 "session": {
                                     "id": "mock-session",
                                     "playback": mock_state["playback"],
@@ -1559,6 +1684,9 @@ def main():
                         encoding="utf-8",
                     )
                     live_status = get("/api/web/status")
+                    assert live_status["backend"]["inputHealth"] == health
+                    assert live_status["backend"]["dataState"] == "waiting-or-stale"
+                    checks.append("input-health-without-live-render-telemetry")
                     assert (
                         live_status["activeConfigurationRevision"]
                         == offline_apply["revision"]
@@ -2008,6 +2136,10 @@ def main():
                         request, headers, saved_path, mock_state, root
                     )
                     checks.append("binaural-live-dsp-and-profile-restart-boundary")
+                    check_pcm_stereo_gain(
+                        request, headers, saved_path, mock_state, root
+                    )
+                    checks.append("stereo-pcm-live-gain-and-transient-solo-isolation")
 
                     # Minimal config omitting module paths starts cleanly via control.zig
                     # and reports its first activeConfigurationRevision equal to Web's raw file revision.

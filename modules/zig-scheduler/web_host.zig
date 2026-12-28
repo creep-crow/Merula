@@ -196,6 +196,7 @@ fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []con
     return if ((try file.stat()).kind == .file) path else null;
 }
 const FormDefaults = struct {
+    stereoDownmixFilter: ?[]const u8,
     pcmCapture: struct { captureDll: ?[]const u8, ingressDll: ?[]const u8, inputEndpointId: ?[]const u8 },
     wasapiUpmix: struct { dllPath: ?[]const u8, modelPath: ?[]const u8, freeSurroundDll: ?[]const u8, cpuFallbackDll: ?[]const u8 },
 };
@@ -207,7 +208,12 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
             if (playback.validRenderEndpoint(id)) endpoint = id;
         }
     }
+    const stereo = try std.fs.path.join(allocator, &.{ ctx.root, "build/nsp-product/profiles/Merula-Stereo-48k.nbf" });
+    // Offer an installed profile only. Never rewrite a user's calibration
+    // when selecting a renderer, changing devices, or loading old presets.
+    const matrix = resolveConfinedFileNoReparse(allocator, ctx.root, stereo);
     return .{
+        .stereoDownmixFilter = matrix,
         .pcmCapture = .{
             .captureDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_capture_dll)),
             .ingressDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_ingress_dll)),
@@ -324,6 +330,8 @@ fn describePlaybackError(allocator: std.mem.Allocator, err: anyerror, bytes: ?[]
         return .{ .code = code, .field = "renderer" };
     }
     if (err == error.InvalidPcmInputEndpoint or err == error.PcmInputEqualsOutput) return .{ .code = code, .field = "pcmCapture.inputEndpointId" };
+    if (err == error.InvalidStereoGainDb) return .{ .code = code, .field = "pcmCapture.stereoGainDb", .expected = "-60..0 dB" };
+    if (err == error.InvalidPaddedStereo) return .{ .code = code, .field = "pcmCapture.allowPaddedStereo", .expected = "Boolean" };
     if (err == error.PcmCaptureDisabled or err == error.BrowserIdentityRequiresPcm) return .{ .code = code, .field = "pcmCapture.enabled" };
     if (err == error.CustomRoutingRequired or err == error.InvalidSourceChannelCount) return .{ .code = code, .field = "routing.sourceChannelIndices.0" };
     if (err == error.CustomRoutingNeedsCustomOrder or err == error.DvsOrderRequires714 or err == error.UnknownOutputOrder) {
@@ -937,6 +945,11 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
     const suggestions = try formDefaults(ctx, arena.allocator());
     if (!parsed.value.persist) {
         if (active_matches_live) {
+            // The solo mask is transient. A gain edit in the form may still
+            // be unsaved, so keep the active input target on the wire.
+            if (live_playback.pcmCapture) |*capture| {
+                capture.stereoGainDb = backend_status.active_playback.?.value.pcmStereoGainDb() orelse 0;
+            }
             const live_rev = backend_status.active_revision orelse parsed.value.revision;
             var reload = LiveReloadResult.request(ctx, live_playback, live_rev, true) catch return send(stream, 409, .{ .@"error" = "DspReloadFailed" });
             defer reload.deinit();

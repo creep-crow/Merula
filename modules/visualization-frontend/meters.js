@@ -15,6 +15,25 @@ export function meterDbText(db, signed = false) {
   return (signed && db > 0 ? '+' : '') + value.replace('-', '−');
 }
 
+// Actual output-pool samples, before device SRC. The legacy limiter meter
+// can be absent or frozen across bypass changes; never synthesize a reading.
+export function postDspReading(data) {
+  if (!data) return null;
+  const {frames, overFrames, peak, maxPeak} = data;
+  if (!Number.isSafeInteger(frames) || frames < 1 ||
+      !Number.isSafeInteger(overFrames) || overFrames < 0 || overFrames > frames ||
+      !Number.isFinite(peak) || !Number.isFinite(maxPeak) || peak < 0 || maxPeak < peak ||
+      (maxPeak > 1) !== (overFrames > 0)) return null;
+  const format = value => {
+    if (value === 0) return '−∞ dBFS';
+    const db = 20 * Math.log10(value);
+    if (db > 0 && db < 0.05) return '>0.0 dBFS';
+    if (db < 0 && db > -0.05) return '<0.0 dBFS';
+    return meterDbText(db, true) + ' dBFS';
+  };
+  return {peak:format(peak), max:format(maxPeak), over:peak > 1, overFrames};
+}
+
 export function meterLevel(db) {
   return db == null ? 0 : Math.min(1, Math.max(0, (db + 60) / 60));
 }
@@ -104,7 +123,8 @@ function createLane(id, select) {
   button.onclick = () => select(id);
   const head = span('channel-name', name);
   const role = span('channel-role sr-only', ' ' + channelRole(id));
-  const badge = span('clip-badge', 'CLIP');
+  const badge = span('clip-badge', '≥0');
+  badge.title = t('app.channel.preDspHelp');
   badge.hidden = true;
   head.append(role, badge);
   const track = span('meter-track');

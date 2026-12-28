@@ -112,6 +112,34 @@ Restore the file header comment, update `docs/core-source-manifest.json`, and
 verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
 `python tools/ci/Verify-Candidate.py`.
 
+### Refreshing Pinned GitHub Actions SHAs
+
+Every non-local `uses:` entry across `.github/workflows/*.yml` must pin a full
+40-character lowercase hexadecimal commit SHA with a trailing `# vX.Y.Z`
+version comment (local `./` reusable workflow calls such as
+`./.github/workflows/lint.yml` remain allowed), enforced by
+`tools/ci/test_workflow_action_pins.py`.
+
+When upgrading a pinned GitHub Action locally:
+
+1. Resolve the target release tag to its underlying commit SHA (preferring the
+   dereferenced `^{}` commit SHA when the tag is annotated):
+
+   ```bash
+   git ls-remote --tags https://github.com/actions/checkout.git refs/tags/v7.0.1^{} refs/tags/v7.0.1
+   ```
+
+2. Update the `<owner>/<repo>@<40-char-sha> # vX.Y.Z` reference in every
+   affected workflow under `.github/workflows/*.yml`.
+3. Refresh the LF-normalized SHA-256 entries in `docs/core-source-manifest.json`.
+4. Verify locally:
+
+   ```bash
+   python -m unittest discover -s tools/ci -p 'test_*.py' -v
+   actionlint .github/workflows/*.yml
+   python tools/ci/Verify-Candidate.py
+   ```
+
 ## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`, `.github/workflows/windows-release.yml`)
 
 After bootstrapping pinned toolchains with `./tools/ci/Prepare-Windows.ps1 -Stage All`,
