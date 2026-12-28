@@ -3,7 +3,7 @@
 use crate::{
     BinauralError, HeadPose, HybridSpatialConfig, MAX_BED_CHANNELS, MAX_SCENE_OBJECTS, ObjectSlice,
     SceneFrame,
-    direct_path::{HISTORY, Voice},
+    direct_path::{HISTORY, LookupKey, Voice},
     dvf::{Dvf, TAIL_FRAMES},
     glide,
     hoa_bus::{HoaBus, SourceState},
@@ -345,6 +345,13 @@ impl Routes {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn voice_cache_hits(&self, id: u32) -> Option<u64> {
+        let i = self.active.find(id)?;
+        let voice = self.sources[self.active.entries[i].state].voice;
+        (voice != NONE).then(|| self.foreground[voice].voice.cache_hits())
+    }
+
     pub(crate) fn begin(&mut self) {
         self.next.clear();
     }
@@ -622,14 +629,7 @@ impl Routes {
         if s.voice != NONE {
             let fg = &mut self.foreground[s.voice];
             if e.direct || migrating {
-                let kernel = self.kernel.as_mut();
-                let taps = if let Some(profile) = input.head.profile.as_deref() {
-                    profile.kernel_into(az, el, cfg.head_radius_m, kernel);
-                    TAPS
-                } else {
-                    kernel.set_synthetic(az, el, cfg.head_radius_m);
-                    2
-                };
+                let key = LookupKey::new(az, el, cfg.head_radius_m, input.head.profile.as_ref());
                 let x = if migrating {
                     &self.direct_in[..n]
                 } else {
@@ -637,7 +637,20 @@ impl Routes {
                 };
                 let y = &mut self.scratch[..n];
                 y.fill([0.; 2]);
-                fg.voice.render(x, input.gain, kernel, taps, y);
+                if !migrating && fg.voice.has_cached_kernel(key) {
+                    fg.voice.render_cached(x, input.gain, y);
+                } else {
+                    let kernel = self.kernel.as_mut();
+                    let taps = if let Some(profile) = input.head.profile.as_deref() {
+                        profile.kernel_into(az, el, cfg.head_radius_m, kernel);
+                        TAPS
+                    } else {
+                        kernel.set_synthetic(az, el, cfg.head_radius_m);
+                        2
+                    };
+                    fg.voice.render(x, input.gain, kernel, taps, y);
+                    fg.voice.cache_if_unretimed(key);
+                }
                 fg.field
                     .process(y, side, distance, cfg.head_radius_m, cfg.near_field_dvf);
                 // The correction follows the input weight, independent of the
@@ -651,7 +664,7 @@ impl Routes {
                             work,
                             &input,
                             glide::Target {
-                                kernel,
+                                kernel: self.kernel.as_ref(),
                                 direction: [az, el],
                                 distance,
                                 reverse: e.direct,

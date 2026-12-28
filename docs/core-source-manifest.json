@@ -1168,7 +1168,7 @@
       "path": "modules/binaural-renderer/src/direct_path.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "eab858beafd90029c87e141ef5aa404d52f09e1b83d2152b8cd49ac5a7d6303d",
+      "sha256": "64ec24e736c314c179d38bf073a37dd25dca13cd68203b940bbf5fecbcacdb55",
       "bytes": 48233
     },
     {
@@ -1280,7 +1280,7 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "87567c3ce4149fd6684b5bba757106877681f84d8ba443952043889ffeb1ab14",
+      "sha256": "e53efa9ed284e0874b73866822f550667f849e485ac8d000347e8c7fec89f2f3",
       "bytes": 26126
     },
     {
@@ -1334,7 +1334,7 @@
     },
     {
       "path": "modules/binaural-renderer/src/routing.rs",
-      "sha256": "6aff41b221140548f3d3cedd89e6cd6bc09a2937ab0b3899ce0c01cbf30d7319",
+      "sha256": "8a6b7071db1616ad340d24f95badd2b0739a34043bc3a20b09d4ae8798c3ba68",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 23730
