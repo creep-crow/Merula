@@ -425,15 +425,15 @@
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "87a743494de187873c924f3047382dcc38f6e81786b2bb7633af7fe847f947f1",
-      "bytes": 45783
+      "sha256": "b46cb7f9dfd7610c555c3c0161fc954b114d5cda155b3589b86c177146d4b917",
+      "bytes": 45791
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
-      "sha256": "a3bf95bc91dad52429fa2b227eb5c73082ba3e892cf1408b5864796456ce9a3b",
+      "sha256": "6cc11d1945011a24319f51278e92fdcf8003fb1b96b20fd76bdbbf0e0f41a8f8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 102603
+      "bytes": 103061
     },
     {
       "path": "docs/binaural/RESEARCH-REPORT.md",
