@@ -2,7 +2,9 @@
 """Separate service process: raw UDP ingress, metering, read-only HTTP/WebSocket."""
 
 import base64
+from collections import deque
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -16,6 +18,7 @@ import time
 from urllib.parse import urlparse, parse_qs
 import zlib
 from engine import VERSION, contract
+from layout_presets import LAYOUTS
 from soundscape import SoundscapeEngine
 from transport import Reassembler
 
@@ -24,10 +27,207 @@ PERMESSAGE_DEFLATE_HEADER = (
 )
 _DEFLATE_TRAILER = b"\x00\x00\xff\xff"
 _VALID_WINDOW_BITS = frozenset(str(bits) for bits in range(8, 16))
+HTTP_CONNECTION_SLOTS = 32
+WEBSOCKET_CONNECTION_SLOTS = 16
+BUSY_CLOSE_MAX_PENDING = 64
+BUSY_CLOSE_TIMEOUT_S = 0.05
 
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+
+
+_BUSY_BODY = encode({"error": "server-busy"})
+_BUSY_RESPONSE = (
+    "HTTP/1.1 503 Service Unavailable\r\n"
+    "Content-Type: application/json; charset=utf-8\r\n"
+    f"Content-Length: {len(_BUSY_BODY)}\r\n"
+    "Connection: close\r\n"
+    "Cache-Control: no-store\r\n"
+    "Retry-After: 1\r\n"
+    "\r\n"
+).encode("ascii") + _BUSY_BODY
+
+
+def _close_quietly(sock):
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+class _BusyCloser:
+    """Non-blocking 503 responder and bounded background socket drainer."""
+
+    def __init__(
+        self,
+        max_pending=BUSY_CLOSE_MAX_PENDING,
+        drain_timeout=BUSY_CLOSE_TIMEOUT_S,
+    ):
+        self._max_pending = max_pending
+        self._drain_timeout = drain_timeout
+        self._cond = threading.Condition()
+        self._pending = {}
+        self._to_close = []
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name="telemetry-busy-closer", daemon=True
+        )
+        self._thread.start()
+
+    def reject(self, request):
+        try:
+            request.setblocking(False)
+            try:
+                sent = request.send(_BUSY_RESPONSE)
+            except BlockingIOError:
+                sent = 0
+            if sent >= len(_BUSY_RESPONSE):
+                remaining = None
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            else:
+                remaining = memoryview(_BUSY_RESPONSE)[sent:]
+        except OSError:
+            _close_quietly(request)
+            return
+
+        close_now = False
+        with self._cond:
+            if self._closed:
+                close_now = True
+            else:
+                if len(self._pending) >= self._max_pending:
+                    evicted = next(iter(self._pending))
+                    del self._pending[evicted]
+                    self._to_close.append(evicted)
+                self._pending[request] = [
+                    remaining,
+                    time.monotonic() + self._drain_timeout,
+                ]
+                self._cond.notify()
+        if close_now:
+            _close_quietly(request)
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        with self._cond:
+            sockets = list(self._pending) + list(self._to_close)
+            self._pending.clear()
+            self._to_close.clear()
+        for sock in sockets:
+            _close_quietly(sock)
+
+    def _run(self):
+        while True:
+            with self._cond:
+                while not self._closed and not self._pending and not self._to_close:
+                    self._cond.wait()
+                if self._closed:
+                    return
+                expired = list(self._to_close)
+                self._to_close.clear()
+                now = time.monotonic()
+                for sock, (_, deadline) in list(self._pending.items()):
+                    if deadline <= now:
+                        del self._pending[sock]
+                        expired.append(sock)
+                if not self._pending:
+                    items = None
+                else:
+                    rlist = []
+                    wlist = []
+                    next_deadline = None
+                    for sock, (remaining, deadline) in self._pending.items():
+                        if remaining is not None:
+                            wlist.append(sock)
+                        else:
+                            rlist.append(sock)
+                        if next_deadline is None or deadline < next_deadline:
+                            next_deadline = deadline
+                    items = (rlist, wlist, max(0.0, min(0.01, next_deadline - now)))
+            for sock in expired:
+                _close_quietly(sock)
+            if items is None:
+                continue
+            rlist, wlist, timeout = items
+            try:
+                readable, writable, _ = select.select(rlist, wlist, [], timeout)
+            except (OSError, ValueError):
+                bad = []
+                with self._cond:
+                    for sock in list(self._pending):
+                        if sock.fileno() < 0:
+                            del self._pending[sock]
+                            bad.append(sock)
+                for sock in bad:
+                    _close_quietly(sock)
+                continue
+
+            to_close = []
+            for sock in writable:
+                with self._cond:
+                    entry = self._pending.get(sock)
+                    if entry is None or entry[0] is None:
+                        continue
+                    remaining = entry[0]
+                try:
+                    sent = sock.send(remaining)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    with self._cond:
+                        if sock in self._pending:
+                            del self._pending[sock]
+                            to_close.append(sock)
+                    continue
+                if sent <= 0:
+                    with self._cond:
+                        if sock in self._pending:
+                            del self._pending[sock]
+                            to_close.append(sock)
+                    continue
+                if sent >= len(remaining):
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    with self._cond:
+                        entry = self._pending.get(sock)
+                        if entry is not None:
+                            entry[0] = None
+                else:
+                    with self._cond:
+                        entry = self._pending.get(sock)
+                        if entry is not None:
+                            entry[0] = remaining[sent:]
+
+            for sock in readable:
+                done = False
+                try:
+                    for _ in range(16):
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            done = True
+                            break
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    done = True
+                if done:
+                    with self._cond:
+                        if sock in self._pending:
+                            del self._pending[sock]
+                            to_close.append(sock)
+
+            for sock in to_close:
+                _close_quietly(sock)
 
 
 def deflate_payload(data):
@@ -101,6 +301,168 @@ def _new_lock():
     return threading.Lock()
 
 
+_LEVEL = struct.Struct("<4sIQQff")
+_ROUTE_FIELDS = frozenset(
+    "version sequence rendererLayout deviceLayout adapter outputBackend rendererInstances "
+    "unifiedSlotProfile unifiedPrimaryPolicy binauralSettings binauralMetrics unifiedInput".split()
+)
+_INPUT_COUNTS = frozenset(
+    "pcmBlocks upmixedPcmBlocks upmixedWithSpatialBlocks pcmUpmixFallbackBlocks "
+    "discardedBlocks queueRejected".split()
+)
+_BINAURAL_COUNTS = frozenset("mode direct overflow beds fading age_us".split())
+_ROUTE_CHOICES = {
+    "adapter": (None, "Binaural", "LSAC"),
+    "outputBackend": (None, "wasapi", "asio", "aoip"),
+    "unifiedSlotProfile": (None, "standard", "dtsxHtCompact"),
+    "unifiedPrimaryPolicy": (None, "legacy", "objectCount"),
+}
+
+
+def _counter(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def _finite(value):
+    return type(value) in (int, float) and -(2**53) < value < 2**53
+
+
+def _unique_keys(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _wire_route(data):
+    """Validate the complete NSPR v1 projection, including all nested keys."""
+    try:
+        route = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(route, dict)
+        or route.keys() != _ROUTE_FIELDS
+        or type(route["version"]) is not int
+        or route["version"] != 1
+        or not _counter(route["sequence"])
+        or not route["sequence"]
+        or type(route["rendererInstances"]) is not int
+        or route["rendererInstances"] not in (1, 4)
+        or any(
+            not isinstance(route[key], str) or route[key] not in LAYOUTS
+            for key in ("rendererLayout", "deviceLayout")
+        )
+        or any(route[key] not in allowed for key, allowed in _ROUTE_CHOICES.items())
+    ):
+        return None
+    settings = route["binauralSettings"]
+    if settings is not None and (
+        not isinstance(settings, dict)
+        or settings.keys() != {"decoder", "nearFieldDvf", "profile"}
+        or route["adapter"] != "Binaural"
+        or settings["decoder"] not in ("bimagls", "magls-pc")
+        or type(settings["nearFieldDvf"]) is not bool
+        or settings["profile"] not in ("sadie-h7", "user-sofa")
+    ):
+        return None
+    metrics = route["binauralMetrics"]
+    if metrics is not None and (
+        not isinstance(metrics, dict)
+        or metrics.keys() != _BINAURAL_COUNTS | {"ild_db", "ic"}
+        or route["adapter"] != "Binaural"
+        or not all(_counter(metrics[key]) for key in _BINAURAL_COUNTS)
+        or metrics["mode"] not in (0, 1, 2)
+        or not _finite(metrics["ild_db"])
+        or not _finite(metrics["ic"])
+        or abs(metrics["ic"]) > 1
+    ):
+        return None
+    ingress = route["unifiedInput"]
+    if ingress is not None and (
+        not isinstance(ingress, dict)
+        or ingress.keys() != _INPUT_COUNTS | {"spatialBlocks", "pcmUpmixLoaded"}
+        or route["rendererInstances"] != 1
+        or type(ingress["pcmUpmixLoaded"]) is not bool
+        or not all(_counter(ingress[key]) for key in _INPUT_COUNTS)
+        or not isinstance(ingress["spatialBlocks"], list)
+        or len(ingress["spatialBlocks"]) != 8
+        or not all(_counter(v) for v in ingress["spatialBlocks"])
+    ):
+        return None
+    return route
+
+
+class _SignalReports:
+    """Session-local observations. Only accept direct, authenticated datagrams."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._readers = threading.Lock()
+        self._pending = deque(maxlen=8)
+        self._level = self._route = None
+        self._level_at = self._route_at = 0
+
+    def accept(self, payload):
+        if payload[:4] == b"NSPR" and 4 < len(payload) <= 8192:
+            with self._lock:
+                self._pending.append((self.clock(), payload[4:]))
+            return
+        if len(payload) != _LEVEL.size:
+            return
+        tag, version, frames, over, peak, maximum = _LEVEL.unpack(payload)
+        if (
+            tag != b"NSPL"
+            or version != 1
+            or not 0 < frames < 2**53
+            or over > frames
+            or not 0 <= peak <= maximum
+            or not math.isfinite(maximum)
+            or (maximum > 1) != (over > 0)
+        ):
+            return
+        with self._lock:
+            # Preserve the high-water marks after expiry. Replays must not
+            # revive an idle meter or reset the cumulative over-range count.
+            previous = self._level or {}
+            delta = frames - previous.get("frames", 0)
+            new_over = over - previous.get("overFrames", 0)
+            old_max = previous.get("maxPeak", 0)
+            if (
+                delta <= 0
+                or not 0 <= new_over <= delta
+                or maximum < old_max
+                or (new_over == 0 and (peak > 1 or maximum > max(1, old_max)))
+                or (new_over == delta and peak <= 1)
+            ):
+                return
+            self._level = dict(
+                frames=frames, overFrames=over, peak=peak, maxPeak=maximum
+            )
+            self._level_at = self.clock()
+
+    def snapshot(self):
+        # Only HTTP threads decode JSON. The ingress loop never waits on
+        # parsing, disk access, or the telemetry engine's publication lock.
+        with self._readers:
+            with self._lock:
+                pending = tuple(self._pending)
+                self._pending.clear()
+            for at, data in pending:
+                route = _wire_route(data)
+                if route and (
+                    not self._route or route["sequence"] > self._route["sequence"]
+                ):
+                    self._route, self._route_at = route, at
+            with self._lock:
+                now = self.clock()
+                return (
+                    self._route if 0 <= now - self._route_at < 2.5 else None,
+                    self._level if 0 <= now - self._level_at < 1 else None,
+                )
+
+
 def _device_status(report, backend):
     """Keep device clocks and source counters separate, including during a reset."""
 
@@ -119,6 +481,19 @@ def _device_status(report, backend):
         return value if type(value) in (float, int) and 0 <= value < 2**53 else None
 
     state = report.get("state")
+    if state not in (
+        "running",
+        "waiting",
+        "playing",
+        "rebuffering",
+        "draining",
+        "recovering",
+        "faulted",
+        "done",
+        "failed",
+        "stopped",
+    ):
+        state = None
     valid = (
         backend == "wasapi"
         and state == "running"
@@ -175,10 +550,115 @@ def _device_status(report, backend):
             writtenFrames=counter("writtenFrames"),
             # Totals may span multiple rates following a driver reset.
             writtenSeconds=duration("writtenSeconds"),
-            stats=stats,
-            loudness=report.get("loudness") if backend == "wasapi" else None,
+            stats=_measurements(
+                stats,
+                "mode state sourceSampleRate requestedDeviceSampleRate deviceSampleRate "
+                "endpointSampleRate deviceBits validBits deviceFloat deviceBufferFrames "
+                "devicePeriodMs reportedStreamLatencyMs receivedFrames writtenFrames "
+                "writtenSeconds releasedBlocks blocks continuityGaps resamplerLookaheadSourceFrames "
+                "silenceFrames overflow queueHighWater nativeCopiesBeforeWasapi recoveries "
+                "clockPpm clockPhaseMs clockResets unityBypassFrames sincResampledFrames phase stallPhase hr",
+                labels={
+                    "mode": ("shared", "exclusive"),
+                    "state": ("running", "recovering", "faulted"),
+                },
+            ),
+            loudness=_measurements(
+                report.get("loudness"),
+                "hardwareAttenuationDb referenceSplDb estimatedSplDb",
+            )
+            if backend == "wasapi"
+            else None,
         ),
     )
+
+
+def _measurements(record, fields, *, arrays="", labels=None):
+    """Pick named scalar measurements, not files, process identities or error text."""
+    if not isinstance(record, dict):
+        return None
+    result = {}
+    for key in fields.split():
+        if key not in record:
+            continue
+        value = record[key]
+        if labels and key in labels:
+            result[key] = value if value in labels[key] else None
+        elif value is None or type(value) is bool or _finite(value):
+            result[key] = value
+    for key in arrays.split():
+        values = record.get(key)
+        if isinstance(values, list) and len(values) <= 8 and all(map(_finite, values)):
+            result[key] = values
+    return result or None
+
+
+def _disk_input(raw):
+    if not isinstance(raw, dict):
+        return None
+    result = (
+        _measurements(
+            raw,
+            "objectTapTruncatedRecords objectTapTruncatedBlocks expansionDrops objectBudgetDrops "
+            "preparedSpatialSlots preparedPcmSlots pcmBlocks spatialIncompleteBatches spatialLateBlocks "
+            "spatialDuplicateBlocks spatialUntimedBlocks spatialOver500WithLateInput outputPoolAcquireMaxNs "
+            "mixedBlocks discardedBlocks queueRejected backpressureDrops rendererFailed pcmUpmixLoaded "
+            "upmixedPcmBlocks upmixedWithSpatialBlocks pcmUpmixFallbackBlocks",
+            arrays="spatialBlocks pcmBlocksByLane spatialSealBucketsUs200300400500Over "
+            "spatialWindowClosuresUs200300400500 primarySameByLane primaryPreviousByLane primaryDroppedByLane",
+        )
+        or {}
+    )
+    for key, value in (
+        (
+            "limiter",
+            _measurements(
+                raw.get("limiter"),
+                "gainDb appliedGainDb masterDb ceilingDbfs lookaheadMs prePeakDbfs postPeakDbfs "
+                "peakHoldDbfs reductionDb maxReductionDb limitedPercent frames detector",
+                arrays="loudnessGainDb",
+                labels={"detector": ("linked-true-peak-4x", "linked-sample-peak")},
+            ),
+        ),
+        (
+            "pcmUpmixWorker",
+            _measurements(
+                raw.get("pcmUpmixWorker"),
+                "configuredBackend inferenceBackend cpuStandbyReady cpuFailover candidateAvailable "
+                "latencyFrames latencyMs upmixDelayMs srcFilterDelayFrames modelHops meanInferenceUs "
+                "maxInferenceUs availableBlocks fallbackBlocks warmupBlocks inputDrops errors resets "
+                "postDrops queueHighWater handoffPcmCopiedBytes experimentalDirect48 mmcssRegistered "
+                "postMmcssRegistered inferenceMmcssRegistered inferenceEfficientCorePreferred "
+                "postEfficientCorePreferred nonfiniteVocalHops lastFallbackAgeUs",
+                labels={
+                    "configuredBackend": ("cpu", "npu"),
+                    "inferenceBackend": (
+                        "CPU-ORT",
+                        "DirectML/CPU-ORT",
+                        "GPU-OpenVINO",
+                        "CPU-OpenVINO",
+                        "NPU-OpenVINO-shared-fixed",
+                        "NPU-OpenVINO",
+                    ),
+                },
+            ),
+        ),
+        (
+            "renderWake",
+            _measurements(
+                raw.get("renderWake"),
+                "timerMode highResolutionCreateError standardCreateError timedWaits eventWakes timerWakes "
+                "fallbackWaits fallbackTimeouts timerArmAttempts timerArmFailures waitFailures notifyFailures "
+                "lastTimerArmError lastWaitError lastWaitResult lastNotifyError deadlineWakes deadlineOverrunNsTotal deadlineOverrunNsMax",
+                labels={
+                    "timerMode": ("highResolution", "standard", "millisecondFallback")
+                },
+            ),
+        ),
+    ):
+        if value:
+            result[key] = value
+    return result or None
 
 
 def _binaural_settings(route):
@@ -196,15 +676,17 @@ def _binaural_settings(route):
     )
 
 
-def signal_path(directory):
+def signal_path(directory, reports=None):
     # A bad measurement must not break strict JSON encoding of the whole route.
     def finite_value(raw):
         value = float(raw)
         return value if math.isfinite(value) else None
 
-    def read(path, max_age=3):
+    def read(name, max_age=3, *, root=directory):
+        if root is None:
+            return None
         try:
-            with path.open("rb") as stream:
+            with (root / name).open("rb") as stream:
                 stat = os.fstat(stream.fileno())
                 age = time.time_ns() - stat.st_mtime_ns
                 if not 0 <= age <= max_age * 1_000_000_000:
@@ -212,7 +694,10 @@ def signal_path(directory):
                 data = stream.read(32769)
             if len(data) <= 32768:
                 value = json.loads(
-                    data, parse_float=finite_value, parse_constant=finite_value
+                    data,
+                    parse_float=finite_value,
+                    parse_constant=finite_value,
+                    object_pairs_hook=_unique_keys,
                 )
                 if isinstance(value, dict):
                     return value
@@ -220,25 +705,57 @@ def signal_path(directory):
             return None
         return None
 
-    route = read(directory / "telemetry-routing.json") or {}
+    route = read("telemetry-routing.json") or {}
+    # A full same-session host report contains additional counters. The
+    # authenticated projection works when the runtime ACL hides that report.
+    wire, level = reports.snapshot() if reports else (None, None)
+    if wire and not all(
+        route.get(key) == wire[key]
+        for key in (
+            "rendererLayout",
+            "deviceLayout",
+            "adapter",
+            "outputBackend",
+            "rendererInstances",
+        )
+    ):
+        route = wire
+    ingress = _disk_input(route.get("unifiedInput"))
+    if wire and not ingress:
+        ingress = wire["unifiedInput"]
     # Both ASIO and WASAPI can be stereo. A previous WASAPI status file can
     # still be fresh during a backend switch. Prefer the active route, even
     # when it explicitly reports no device, over the legacy file.
     report = {}
     backend = route.get("outputBackend")
     if backend == "asio":
-        report = read(directory / "asio-output.json", 1.5) or {}
+        report = read("asio-output.json", 1.5) or {}
     elif backend == "wasapi" or "outputBackend" not in route:
-        report = read(directory / "wasapi-output.json", 1.5) or {}
-        if report and backend is None:
-            backend = "wasapi"
+        report = read("wasapi-output.json", 1.5) or {}
+    if not report.keys() & {
+        "state",
+        "stats",
+        "sourceSampleRate",
+        "receivedFrames",
+        "writtenFrames",
+    }:
+        report = {}
+    if report and backend is None:
+        backend = "wasapi"
     if report.get("outputBackend", backend) != backend:
         report = {}
-    metrics = route.get("binauralMetrics")
-    if route.get("adapter") != "Binaural" or not isinstance(metrics, dict):
-        metrics = None
-    pcm = read(directory / "pcm-capture.json")
-    capture = (pcm.get("capture") or {}) if pcm else {}
+    metrics = (
+        _measurements(
+            route.get("binauralMetrics"),
+            "mode direct overflow beds fading age_us ild_db ic",
+        )
+        if route.get("adapter") == "Binaural"
+        else None
+    )
+    pcm = read("pcm-capture.json")
+    capture = pcm.get("capture") if pcm else None
+    if not isinstance(capture, dict):
+        capture = {}
     sources = capture.get("sources")
     active_pcm = (
         sum(
@@ -246,44 +763,115 @@ def signal_path(directory):
             for source in sources
             if isinstance(source, dict)
         )
-        if isinstance(sources, list)
+        if isinstance(sources, list) and len(sources) <= 8
         else None
     )
-    browser = read(directory / "browser-identity.json")
-    home = os.environ.get("LOCALAPPDATA")
-    mft = read(Path(home) / "Merula" / "mft-status.json", 45) if home else None
-    if not (route or report or pcm or mft):
-        return None
-    return dict(
-        rendererInstances=route.get("rendererInstances"),
-        rendererLayout=route.get("rendererLayout"),
-        deviceLayout=route.get("deviceLayout"),
-        adapter=route.get("adapter"),
-        outputBackend=backend,
+    browser = read("browser-identity.json")
+    # The launcher owns <home>/sessions/<nonce>/observed. A per-user MFT
+    # file from another installation must not make this session look live.
+    mft = None
+    if (
+        directory
+        and directory.name.lower() == "observed"
+        and directory.parent.parent.name.lower() == "sessions"
+    ):
+        mft = _measurements(
+            read("mft-status.json", 45, root=directory.parent.parent.parent),
+            "enabled state exitCode",
+            labels={
+                "state": (
+                    "disabled",
+                    "watch-ready",
+                    "invalid-config",
+                    "untrusted-controller",
+                    "unavailable",
+                    "error",
+                )
+            },
+        )
+    profile = route.get("unifiedSlotProfile")
+
+    def layout(value):
+        return value if isinstance(value, str) and value in LAYOUTS else None
+
+    def choice(name):
+        value = route.get(name)
+        return value if value in _ROUTE_CHOICES[name] else None
+
+    result = dict(
+        rendererInstances=route.get("rendererInstances")
+        if type(route.get("rendererInstances")) is int
+        and route["rendererInstances"] in (1, 4)
+        else None,
+        rendererLayout=layout(route.get("rendererLayout")),
+        deviceLayout=layout(route.get("deviceLayout")),
+        adapter=choice("adapter"),
+        outputBackend=backend if backend in _ROUTE_CHOICES["outputBackend"] else None,
         binauralMetrics=metrics,
         binauralSettings=_binaural_settings(route),
-        input=route.get("unifiedInput"),
-        unifiedSlotProfile=route.get("unifiedSlotProfile"),
-        unifiedPrimaryPolicy=route.get("unifiedPrimaryPolicy"),
-        receiverRoutes=route.get("receiverRoutes"),
+        input=ingress,
+        unifiedSlotProfile=profile
+        if isinstance(profile, str)
+        and len(profile) <= 32
+        and profile.isascii()
+        and profile.isalnum()
+        else None,
+        unifiedPrimaryPolicy=choice("unifiedPrimaryPolicy"),
+        receiverRoutes=_measurements(
+            route.get("receiverRoutes"),
+            "capacityDrops recycledRoutes staleSourceDrops backpressureDrops discontinuities resyncCount registeredSlots slotLimit",
+            arrays="leases",
+        ),
         pcm=dict(
-            state=pcm.get("state"),
-            browserIdentity=pcm.get("browserIdentity"),
+            state="unavailable" if pcm.get("state") == "unavailable" else None,
+            browserIdentity=pcm.get("browserIdentity")
+            if type(pcm.get("browserIdentity")) is bool
+            else None,
             activeSources=active_pcm,
-            attachedSources=pcm.get("attachedSources"),
-            slotLimit=capture.get("slotLimit"),
-            capacityMisses=capture.get("capacityMisses"),
+            attachedSources=pcm.get("attachedSources")
+            if _counter(pcm.get("attachedSources"))
+            else None,
+            slotLimit=capture.get("slotLimit")
+            if _counter(capture.get("slotLimit"))
+            else None,
+            capacityMisses=capture.get("capacityMisses")
+            if _counter(capture.get("capacityMisses"))
+            else None,
         )
         if pcm
         else None,
-        browserIdentity=dict(
-            state=browser.get("state"), bindCount=browser.get("bindCount")
-        )
-        if browser
-        else None,
+        browserIdentity=_measurements(
+            browser,
+            "state bindCount",
+            labels={
+                "state": (
+                    "starting",
+                    "awaiting-browser-connection",
+                    "backend-error",
+                    "recovering-diagnostic-page",
+                    "awaiting-physical-stream",
+                    "bound",
+                    "unbound",
+                    "stopped",
+                )
+            },
+        ),
         mediaFoundation=mft,
+        postDsp=level,
         **_device_status(report, backend),
     )
+    # A private or unrecognised file alone cannot establish a live route.
+    if not any(
+        value is not None
+        for key, value in result.items()
+        if key not in ("output", "pcm", "mediaFoundation", "browserIdentity")
+    ) and not any(
+        value is not None
+        for key in ("output", "pcm", "mediaFoundation")
+        for value in (result[key] or {}).values()
+    ):
+        return None
+    return result
 
 
 def run(
@@ -297,8 +885,12 @@ def run(
 ):
     engine = SoundscapeEngine(output_layout=output_layout)
     reassembler = Reassembler()
+    reports = _SignalReports()
     lock = _new_lock()
-    slots = threading.BoundedSemaphore(8)
+    http_slots = threading.BoundedSemaphore(HTTP_CONNECTION_SLOTS)
+    ws_slots = threading.BoundedSemaphore(WEBSOCKET_CONNECTION_SLOTS)
+    slot_state = threading.local()
+    busy_closer = _BusyCloser()
     origins = set(allowed_origins)
     encoded_key = encoded_body = compressed_body = None
 
@@ -328,6 +920,11 @@ def run(
     class Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = False
+        request_queue_size = 64
+
+        def service_actions(self):
+            # Keep the sequence watermark current even with no browser open.
+            reports.snapshot()
 
         def server_bind(self):
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -335,20 +932,23 @@ def run(
             super().server_bind()
 
         def process_request(self, request, address):
-            if not slots.acquire(False):
-                request.close()
+            if not http_slots.acquire(False):
+                busy_closer.reject(request)
                 return
             try:
                 super().process_request(request, address)
             except Exception:
-                slots.release()
+                http_slots.release()
                 raise
 
         def process_request_thread(self, request, address):
+            slot_state.holds_http = True
             try:
                 super().process_request_thread(request, address)
             finally:
-                slots.release()
+                if getattr(slot_state, "holds_http", False):
+                    slot_state.holds_http = False
+                    http_slots.release()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -372,19 +972,23 @@ def run(
         def log_message(self, *args):
             pass
 
-        def reply_bytes(self, body, code=200):
+        def reply_bytes(self, body, code=200, extra_headers=()):
+            self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-store")
+            for name, value in extra_headers:
+                self.send_header(name, value)
             if self.headers.get("Origin") in origins:
                 self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
                 self.send_header("Vary", "Origin")
             self.end_headers()
             self.wfile.write(body)
 
-        def reply(self, value, code=200):
-            self.reply_bytes(encode(value), code)
+        def reply(self, value, code=200, extra_headers=()):
+            self.reply_bytes(encode(value), code, extra_headers=extra_headers)
 
         def do_GET(self):
             port = self.server.server_port
@@ -425,7 +1029,9 @@ def run(
                 self.websocket()
                 return
             if path.path == "/v1/routes/native-route/signal-path":
-                value = signal_path(Path(observed_dir)) if observed_dir else None
+                value = signal_path(
+                    Path(observed_dir) if observed_dir else None, reports
+                )
                 if value is None:
                     self.reply({"error": "not-found-or-not-ready"}, 404)
                 else:
@@ -534,118 +1140,142 @@ def run(
             use_deflate = negotiate_permessage_deflate(
                 self.headers.get_all("Sec-WebSocket-Extensions") or []
             )
-            self.send_response(101)
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header(
-                "Sec-WebSocket-Accept",
-                base64.b64encode(
-                    hashlib.sha1(
-                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
-                    ).digest()
-                ).decode(),
-            )
-            if use_deflate:
-                self.send_header("Sec-WebSocket-Extensions", PERMESSAGE_DEFLATE_HEADER)
-            self.end_headers()
-            self.close_connection = True
-            ws_buffer = bytearray()
-            prev_timeout = self.connection.gettimeout()
-            self.connection.settimeout(0.0)
+            if not ws_slots.acquire(False):
+                self.reply(
+                    {"error": "server-busy"},
+                    503,
+                    extra_headers=(("Retry-After", "1"),),
+                )
+                return
             try:
-                chunk = self.rfile.read1(65536)
-                if chunk:
-                    ws_buffer.extend(chunk)
-            except BlockingIOError:
-                pass
-            finally:
-                self.connection.settimeout(prev_timeout)
-            try:
-                opcode, body = self.read_frame(ws_buffer, allow_deflate=use_deflate)
-                if opcode != 1:
-                    raise ValueError("subscribe required")
-                request = contract.loads(body.decode())
-                contract.validate(request)
-                if (
-                    request["schemaVersion"],
-                    request["messageType"],
-                    request["routeId"],
-                    request["mode"],
-                    request["publishRateHz"],
-                    request["bands"],
-                ) not in [
-                    (VERSION, "subscribe", engine.route, mode, rate, ["all"])
-                    for rate in (1, 10)
-                    for mode in ("sound-spectrum", "sound-navigation", "both")
-                ]:
-                    raise ValueError("unsupported subscription")
-                response = dict(request, messageType="negotiated")
-                self.send_frame(1, encode(response))
-                self.connection.settimeout(0.2)
-                last = None
-                deadline = 0
-                while True:
-                    if time.monotonic() >= deadline:
-                        with lock:
-                            live = engine.status()["status"] == "live"
-                            latest = engine.latest if live else None
-                            body = None
-                            raw_for_deflate = None
-                            snap_key = None
-                            if latest is not None:
-                                ident = (latest["streamEpoch"], latest["telemetrySeq"])
-                                if ident != last:
-                                    raw = snapshot_bytes(latest)
-                                    if use_deflate:
-                                        if compressed_body is not None:
-                                            body = compressed_body
-                                        else:
-                                            snap_key = encoded_key
-                                            raw_for_deflate = raw
-                                    else:
-                                        body = raw
-                        if raw_for_deflate is not None:
-                            body = deflate_payload(raw_for_deflate)
-                            with lock:
-                                if encoded_key == snap_key and compressed_body is None:
-                                    compressed_body = body
-                        if body is not None:
-                            self.send_frame(1, body, compressed=use_deflate)
-                            last = ident
-                        deadline = time.monotonic() + 1 / request["publishRateHz"]
-                    if not ws_buffer:
-                        if not select.select([self.connection], [], [], 0.02)[0]:
-                            continue
-                        chunk = self.connection.recv(4096)
-                        if not chunk:
-                            break
-                        ws_buffer.extend(chunk)
-                    closed = False
-                    while ws_buffer:
-                        opcode, body = self.read_frame(
-                            ws_buffer, allow_deflate=use_deflate
-                        )
-                        if opcode == 8:
-                            self.send_frame(8, body)
-                            closed = True
-                            break
-                        if opcode == 9:
-                            self.send_frame(10, body)
-                        elif opcode != 10:
-                            raise ValueError("unexpected message")
-                    if closed:
-                        break
-            except (ValueError, UnicodeError, KeyError, TypeError):
+                if getattr(slot_state, "holds_http", False):
+                    slot_state.holds_http = False
+                    http_slots.release()
+                self.send_response(101)
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Connection", "Upgrade")
+                self.send_header(
+                    "Sec-WebSocket-Accept",
+                    base64.b64encode(
+                        hashlib.sha1(
+                            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+                        ).digest()
+                    ).decode(),
+                )
+                if use_deflate:
+                    self.send_header(
+                        "Sec-WebSocket-Extensions", PERMESSAGE_DEFLATE_HEADER
+                    )
+                self.end_headers()
+                self.close_connection = True
+                ws_buffer = bytearray()
+                prev_timeout = self.connection.gettimeout()
+                self.connection.settimeout(0.0)
                 try:
-                    self.send_frame(8, struct.pack("!H", 1008) + b"unsupported message")
+                    chunk = self.rfile.read1(65536)
+                    if chunk:
+                        ws_buffer.extend(chunk)
+                except BlockingIOError:
+                    pass
+                finally:
+                    self.connection.settimeout(prev_timeout)
+                try:
+                    opcode, body = self.read_frame(ws_buffer, allow_deflate=use_deflate)
+                    if opcode != 1:
+                        raise ValueError("subscribe required")
+                    request = contract.loads(body.decode())
+                    contract.validate(request)
+                    if (
+                        request["schemaVersion"],
+                        request["messageType"],
+                        request["routeId"],
+                        request["mode"],
+                        request["publishRateHz"],
+                        request["bands"],
+                    ) not in [
+                        (VERSION, "subscribe", engine.route, mode, rate, ["all"])
+                        for rate in (1, 10)
+                        for mode in ("sound-spectrum", "sound-navigation", "both")
+                    ]:
+                        raise ValueError("unsupported subscription")
+                    response = dict(request, messageType="negotiated")
+                    self.send_frame(1, encode(response))
+                    self.connection.settimeout(0.2)
+                    last = None
+                    deadline = 0
+                    while True:
+                        if time.monotonic() >= deadline:
+                            with lock:
+                                live = engine.status()["status"] == "live"
+                                latest = engine.latest if live else None
+                                body = None
+                                raw_for_deflate = None
+                                snap_key = None
+                                if latest is not None:
+                                    ident = (
+                                        latest["streamEpoch"],
+                                        latest["telemetrySeq"],
+                                    )
+                                    if ident != last:
+                                        raw = snapshot_bytes(latest)
+                                        if use_deflate:
+                                            if compressed_body is not None:
+                                                body = compressed_body
+                                            else:
+                                                snap_key = encoded_key
+                                                raw_for_deflate = raw
+                                        else:
+                                            body = raw
+                            if raw_for_deflate is not None:
+                                body = deflate_payload(raw_for_deflate)
+                                with lock:
+                                    if (
+                                        encoded_key == snap_key
+                                        and compressed_body is None
+                                    ):
+                                        compressed_body = body
+                            if body is not None:
+                                self.send_frame(1, body, compressed=use_deflate)
+                                last = ident
+                            deadline = time.monotonic() + 1 / request["publishRateHz"]
+                        if not ws_buffer:
+                            if not select.select([self.connection], [], [], 0.02)[0]:
+                                continue
+                            chunk = self.connection.recv(4096)
+                            if not chunk:
+                                break
+                            ws_buffer.extend(chunk)
+                        closed = False
+                        while ws_buffer:
+                            opcode, body = self.read_frame(
+                                ws_buffer, allow_deflate=use_deflate
+                            )
+                            if opcode == 8:
+                                self.send_frame(8, body)
+                                closed = True
+                                break
+                            if opcode == 9:
+                                self.send_frame(10, body)
+                            elif opcode != 10:
+                                raise ValueError("unexpected message")
+                        if closed:
+                            break
+                except (ValueError, UnicodeError, KeyError, TypeError):
+                    try:
+                        self.send_frame(
+                            8, struct.pack("!H", 1008) + b"unsupported message"
+                        )
+                    except OSError:
+                        pass
                 except OSError:
                     pass
-            except OSError:
-                pass
+            finally:
+                ws_slots.release()
 
     try:
         server = Server(("127.0.0.1", http_port), Handler)
     except OSError as exc:
+        busy_closer.close()
         ingress.close()
         connection.send(
             {"error": f"Telemetry cannot listen on 127.0.0.1:{http_port}: {exc}"}
@@ -689,11 +1319,16 @@ def run(
             if select.select([ingress], [], [], 0.01)[0]:
                 for _ in range(32):
                     try:
-                        data = ingress.recv(60000)
+                        # Avoid WSAEMSGSIZE before authentication when a bad
+                        # datagram is larger than any supported audio block.
+                        data = ingress.recv(65535)
                     except BlockingIOError:
                         break
-                    if data[:32] == secret:
+                    if len(data) >= 36 and hmac.compare_digest(data[:32], secret):
                         payload = data[32:]
+                        if payload[:4] in (b"NSPL", b"NSPR"):
+                            reports.accept(payload)
+                            continue
                         if payload[:4] == b"NSPF":
                             payload = reassembler.add(payload)
                         if payload:
@@ -727,5 +1362,6 @@ def run(
     finally:
         server.shutdown()
         server.server_close()
+        busy_closer.close()
         ingress.close()
         connection.close()

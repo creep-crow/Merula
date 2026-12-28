@@ -1,8 +1,8 @@
 // Adapted from BestGreed/NativeSpatialPipe, 2026-12-27.
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,evaluateEqMagnitudeDb,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS} from './configuration-model.js';
+import {orders,getPath,setPath,prepare,numeric,parseConfigJson,finish,outputLayouts,layoutFor,deviceChannels,migrateLayout,switchRenderer,switchDeviceRate,binauralErrors,updateSourceSelection,hasStructuralChanges,DSP_SAMPLE_RATE,BINAURAL_DEVICE_RATES,EQ_FILTER_TYPES,EQ_MAX_BANDS,EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes,defaultEqConfig,compileEqBiquads,createEqEvaluator,evaluateCompiledEqSamples,parseEqFilterText,isAbsoluteFilePath,linearToDb,formatDbInput,formatMsInput,formatDelayInput,parseGainInput,parseDelayInput,DELAY_UNITS,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit} from './configuration-model.js';
 import {bindNumber,delayNumber,eqNumbers,fieldNumber,gainNumber,pendingNumber,setNumberText,settleNumber} from './numeric.js';
-import {t,uiReady} from './i18n.js';
+import {getLanguage,t,uiReady} from './i18n.js';
 import {deviceRateRows} from './diagnostics.js';
 import {visuallyHideLabel,syncToggleGroup,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 import {attachResponseProbe} from './eq-probe.js';
@@ -144,6 +144,11 @@ const errorGuidance={
  UnifiedInputConflictsWithDedicatedPcm:{field:'sourcePolicy',key:'config.err.UnifiedInputConflictsWithDedicatedPcm'},
  WasapiRequiresFixedSource:{field:'sourcePolicy',key:'config.err.WasapiRequiresFixedSource'},
  InvalidPcmInputEndpoint:{field:'pcmCapture.inputEndpointId',key:'config.err.InvalidPcmInputEndpoint'},
+ InvalidStereoGainDb:{field:'pcmCapture.stereoGainDb',key:'config.err.InvalidStereoGainDb'},
+ InvalidPaddedStereo:{field:'pcmCapture.allowPaddedStereo',key:'config.err.InvalidPaddedStereo'},
+ PcmStereoGainUnavailable:{field:'pcmCapture.stereoGainDb',key:'config.err.PcmStereoGainUnavailable'},
+ PcmStereoGainFailed:{field:'pcmCapture.stereoGainDb',key:'config.err.PcmStereoGainFailed'},
+ PcmStereoGainRollbackFailed:{field:'pcmCapture.stereoGainDb',key:'config.err.PcmStereoGainRollbackFailed'},
  PcmInputEqualsOutput:{field:'pcmCapture.inputEndpointId',key:'config.err.PcmInputEqualsOutput'},
  PcmCaptureDisabled:{field:'pcmCapture.enabled',key:'config.err.PcmCaptureDisabled'},
  PcmOutputRequiresWasapi:{field:'outputBackend',key:'config.err.PcmOutputRequiresWasapi'},
@@ -908,7 +913,8 @@ function applyValidationError(detail,options={}){
  const eqText=eqInfo?formatEqValidationMessage({...detail,code,field:targetPath},baseText):null;
  const fullText=eqText??(guide?baseText:baseText+expectedText);
  message(fullText,true,options);
- const jsonOnly=code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
+ const disabledGain=['pcmCapture.stereoGainDb','pcmCapture.allowPaddedStereo'].includes(targetPath)&&findInput(targetPath)?.disabled;
+ const jsonOnly=disabledGain||code==='BinauralRequiresStereoDsp'||(!findInput(targetPath)&&/^(?:binaural(?:\.|$)|lsac\.|notebookFilterFile|notebookVirtualBass|outputProcessing\.loudness|outputLayout$)/.test(targetPath));
  if(code==='InvalidJson'||code==='DuplicateField'||code==='SyntaxError'||code==='UnknownField'||(code==='LossyNumber'&&!targetPath)||jsonOnly){
   const fullJson=$('fullJsonDetails');
   if(fullJson)fullJson.open=true;
@@ -1170,6 +1176,12 @@ function inputHealthSummary(backend,playback){
   }else if(active)status=t('config.input.bound',{count:pcm.sourceCount});
   else if(waiting)status=t('config.input.noActiveSource');
   add(t('app.signal.pcmCapture'),status,advice);
+  if(active){
+   const modes=new Map([['direct','config.input.stereoDirect'],['padded','config.input.stereoPadded'],
+    ['other','config.input.stereoOther'],['mixed','config.input.stereoMixed']]);
+   const mode=modes.get(pcm.stereoMode);
+   if(mode)add(t('config.input.stereoMode'),t(mode));
+  }
   if(['waiting','capturing','ambiguous','stopped'].includes(pcm.state)&&count(pcm.capturedFrames)){
    add(t('config.input.capturedFrames'),pcm.capturedFrames.toLocaleString('en-US'));
   }
@@ -1722,7 +1734,7 @@ async function savePreset(name,configOverride=null,successKey='config.preset.sav
  let shouldCloseInline=false;
  try{
   if(rawDirty&&!configOverride)throw Error(t('config.error.applyRawFirst'));
-  const config=configOverride??collect();
+  const config=configOverride??collectForWrite();
   let saved;
   try{
    saved=await ensureAuthorizedWrite(presetUrl(trimmed),{method:'PUT',body:JSON.stringify({config,overwrite})});
@@ -2034,6 +2046,7 @@ function updateUnitReadout(binding){
 }
 function syncUnitInputsFromWorking(){
  if(!working)return;
+ findInput('pcmCapture.stereoGainDb')?.syncStereoGain?.();
  for(const binding of unitFieldBindings){
   const raw=getPath(working,binding.input.dataset.path);
   if(raw!==undefined&&raw!==null&&Number.isFinite(Number(raw))){
@@ -2836,6 +2849,104 @@ function syncSchemaVersionMeta(){
   meta.hidden=true;
  }
 }
+function renderStereoGain(body){
+ const row=document.createElement('div');
+ row.className='config-field';
+ const title=document.createElement('label');
+ title.textContent=t('config.field.stereoGainDb');
+ const input=document.createElement('input');
+ input.id='pcmStereoGainDb';
+ title.setAttribute('for',input.id);
+ input.dataset.path='pcmCapture.stereoGainDb';
+ input.dataset.kind='number';
+ const footer=document.createElement('small');
+ footer.className='stereo-gain-help';
+ const note=document.createElement('span');
+ note.id='pcmStereoGainHint';
+ addDescribedBy(input,note.id);
+ const reset=document.createElement('button');
+ reset.type='button';
+ reset.dataset.resetStereoGain='true';
+ reset.textContent=t('config.stereoGain.reset');
+ reset.setAttribute('aria-controls',input.id);
+ footer.append(note,reset);
+ const paddedLabel=document.createElement('label');
+ paddedLabel.className='stereo-gain-option';
+ const padded=document.createElement('input');
+ padded.type='checkbox';
+ padded.dataset.path='pcmCapture.allowPaddedStereo';
+ padded.dataset.kind='checkbox';
+ const caption=document.createElement('span');
+ caption.textContent=t('config.stereoGain.padded');
+ const explanation=document.createElement('small');
+ explanation.id='pcmPaddedStereoHint';
+ explanation.textContent=t('config.stereoGain.paddedNote');
+ addDescribedBy(padded,explanation.id);
+ paddedLabel.append(padded,caption);
+ row.append(title,input,footer,paddedLabel,explanation);
+ body.append(row);
+ let accepted='';
+ const refresh=()=>{
+  note.className='';
+  note.textContent=t(input.disabled?'config.stereoGain.disabled':'config.stereoGain.note');
+  reset.disabled=input.disabled||input.value==='0';
+ };
+ const show=value=>{
+  setNumberText(input,value);
+  accepted=input.value;
+  refresh();
+ };
+ input.syncStereoGain=()=>{
+  const gain=working.pcmCapture?.stereoGainDb;
+  const padding=working.pcmCapture?.allowPaddedStereo;
+  padded.indeterminate=padding!==undefined&&typeof padding!=='boolean';
+  padded.checked=padding===undefined||padding===true;
+  // Omission means unity. Never coerce malformed JSON (e.g. null or "-3").
+  show(gain===undefined?0:Number.isFinite(gain)?gain:'');
+ };
+ const commit=next=>{
+  const previous=accepted,wasDirty=dirty;
+  clearFieldError(input);
+  show(next);
+  if(accepted===previous)return;
+  markDirty();
+  message(t('config.stereoGain.changed',{gain:accepted}),false,{undo:{dismissOnEdit:true,restore(){
+   if(findInput(input.dataset.path)!==input)return;
+   clearFieldError(input);
+   show(previous);
+   markDirty();
+   if(!wasDirty){
+    dirty=false;
+    $('dirtyState').dataset.tone='';
+    announceStatus($('dirtyState'),'');
+    updateActionButtons();
+   }
+   message(t('config.stereoGain.undone'));
+  }}});
+ };
+ input.syncStereoGain();
+ bindNumber(input,{
+  spec:PCM_STEREO_GAIN,identity:()=>numberContext(input),commit,
+  draft:()=>{clearFieldError(input);refresh();markDirty();},
+  preview:next=>{
+   const invalid=next==null&&input.value!==accepted;
+   note.className=invalid?'field-warning':'';
+   note.textContent=t(invalid?'config.err.InvalidStereoGainDb':'config.stereoGain.note');
+  }
+ });
+ reset.onclick=()=>{
+  if(input.disabled||findInput(input.dataset.path)!==input)return;
+  commit(PCM_STEREO_GAIN.reset);
+  input.focus?.({preventScroll:true});
+ };
+ padded.addEventListener('change',()=>{
+  if(padded.disabled||findInput(padded.dataset.path)!==padded)return;
+  padded.indeterminate=false;
+  clearFieldError(padded);
+  markDirty();
+ });
+ return enabled=>{input.disabled=!enabled;padded.disabled=!enabled;refresh();};
+}
 function renderLsacFilter(body){
  const installed=loaded?.formDefaults?.stereoDownmixFilter;
  const available=working.lsac?.enabled===true&&typeof installed==='string'&&/^[A-Za-z]:[\\/].+\.nbf$/i.test(installed);
@@ -3182,6 +3293,7 @@ function render(){
  const limiterPath=working.lsac?.enabled&&working.lsac.limiter?'lsac.limiter':'outputProcessing.limiter';
  const masterInput=field(body,lsacGain?'lsac.gain':'master',t(gainUnit==='db'?'config.field.masterDb':'config.field.master'),'number',null,'',0,'gain');
  masterLabelEl=masterInput._titleEl;
+ const enableStereoGain=renderStereoGain(body);
  field(body,'outputProcessing.bypass',t('config.field.bypass'),'checkbox',null,t('config.note.bypass'));
  field(body,limiterPath+'.enabled',t('config.field.limiterEnabled'),'checkbox');
  field(body,limiterPath+'.ceiling',t('config.field.limiterCeiling'));
@@ -3354,6 +3466,7 @@ function render(){
  const pcmIngressDll=field(body,'pcmCapture.ingressDll',t('config.field.pcmIngressDll'),'text');
  function updatePcmFields(){
   const followsSession=working.sourcePolicy==='unified';
+  enableStereoGain(pcmEnabled.checked);
   pcmEndpoint._picker.setDisabled(!pcmEnabled.checked||followsSession,{followsSession});
   for(const input of [pcmPid,pcmCaptureDll,pcmIngressDll])input.disabled=!pcmEnabled.checked;
  }
@@ -3396,13 +3509,13 @@ function render(){
  }
 
  if(working.renderer==='roar'){
-  working.positionMapping??={mode:'scaled',reference:1};
   body=group(t('config.group.positionMapping'),false,advancedPanel);
-  field(body,'positionMapping.mode',t('config.field.posMode'),'text',[
+  const mappingMode=field(body,'positionMapping.mode',t('config.field.posMode'),'text',[
    {value:'scaled',label:t('config.option.posModeScaled')},
    {value:'direction',label:t('config.option.posModeDirection')}
   ]);
-  field(body,'positionMapping.reference',t('config.field.posReference'),'number',null,t('config.note.posReference'));
+  const reference=field(body,'positionMapping.reference',t('config.field.posReference'),'number',null,t('config.note.posReference'));
+  if(!working.positionMapping){mappingMode.value='scaled';setNumberText(reference,1);}
  }
 
  // 7. Collapsed Disclosure: Developer & Diagnostics (Diagnostic Recording + Module DLL Paths)
@@ -3888,9 +4001,11 @@ function renderParametricEq(channelLabels){
  let activeKeyboardBandIndex=null;
  let pendingFocusBandIndex=null;
  let restoringHandleFocus=false;
- function syncBandInputsFromGraph(idx,target,{updateFreq=true,updateGain=true}={}){
-  const fInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
-  const gInput=tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
+ const bandRowInputs=new Map();
+ function syncBandInputsFromGraph(idx,target,{updateFreq=true,updateGain=true,inputs=null}={}){
+  const cached=inputs??bandRowInputs.get(idx);
+  const fInput=cached?.freqIn??tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`);
+  const gInput=cached?.gainIn??tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`);
   if(updateFreq&&fInput){
    setNumberText(fInput,target.frequencyHz);
    if(!fInput.disabled){
@@ -3910,13 +4025,380 @@ function renderParametricEq(channelLabels){
   20*10**(((x-plotX0)/plotW)*(logMax-logMin))));
  const dbToY=(db,scaleDb=activeScaleDb)=>plotMidY-(Math.min(scaleDb,Math.max(-scaleDb,db))/scaleDb)*plotHalfH;
  const yToDb=(y,scaleDb=activeScaleDb)=>((plotMidY-y)/plotHalfH)*scaleDb;
- // Updating a band replaces SVG children. Cache screen geometry for the
- // gesture so reading the next pointer position never forces a plot reflow.
+ // Cache screen geometry for the gesture so reading the next pointer position
+ // never forces a plot reflow.
  let dragInverse=null;
  function invalidateDragGeometry(){dragInverse=null;}
  const readoutWidths=new Map();
+ const gridLayer=svgEl('g',{class:'eq-grid','aria-hidden':'true'});
+ const axesLayer=svgEl('g',{class:'eq-axes','aria-hidden':'true'});
+ const curvesLayer=svgEl('g',{class:'eq-curves'});
+ const offScaleLayer=svgEl('g',{class:'eq-off-scale-layer'});
+ const stemLayer=svgEl('g',{class:'eq-band-stems','stroke-dasharray':'2 3','stroke-width':'1'});
+ const handlesLayer=svgEl('g',{class:'eq-band-handles'});
+ const readoutLayer=svgEl('g',{class:'eq-readout-layer'});
+ const preampLineEl=svgEl('line',{
+  'data-eq-curve':'preamp','stroke-dasharray':'1 4','stroke-linecap':'round','stroke-width':1
+ });
+ const channelCurveEl=svgEl('path',{
+  'data-eq-curve':'channel',fill:'none','stroke-dasharray':'5 4','stroke-width':1.5
+ });
+ const effectiveCurveEl=svgEl('path',{
+  'data-eq-curve':'effective',fill:'none','stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'
+ });
+ let channelCurveMounted=false;
+ curvesLayer.append(preampLineEl,effectiveCurveEl);
+ svg.append(gridLayer,axesLayer,curvesLayer,offScaleLayer,stemLayer,handlesLayer,readoutLayer);
  const plotProbe=attachResponseProbe(svg,svgEl,clientToSvgPoint);
  const frequencyFormat=new Intl.NumberFormat('en-US',{maximumFractionDigits:1});
+ function createOffScaleNode(top){
+  const g=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':top?'top':'bottom','pointer-events':'none'});
+  const line=svgEl('line',{'stroke-width':2,'stroke-dasharray':'4 3'});
+  const text=svgEl('text',{'text-anchor':'end'});
+  g.append(line,text);
+  return {g,line,text,mounted:false};
+ }
+ const offScaleTop=createOffScaleNode(true);
+ const offScaleBottom=createOffScaleNode(false);
+ function syncOffScaleNode(node,top,visible){
+  if(visible){
+   const y=top?plotY0:plotY1;
+   node.line.setAttribute('x1',String(plotX0));
+   node.line.setAttribute('x2',String(plotX1));
+   node.line.setAttribute('y1',String(y));
+   node.line.setAttribute('y2',String(y));
+   node.text.setAttribute('x',String(plotX1-6));
+   node.text.setAttribute('y',String(y+(top?17:-7)));
+   node.text.textContent=t(top?'config.eq.offScaleTop':'config.eq.offScaleBottom',{scale:activeScaleDb});
+   if(!node.mounted){
+    offScaleLayer.append(node.g);
+    node.mounted=true;
+   }
+  }else if(node.mounted){
+   node.g.remove();
+   node.mounted=false;
+  }
+ }
+ const readoutGroup=svgEl('g',{
+  class:'eq-drag-readout','data-eq-readout':'true','pointer-events':'none','aria-hidden':'true'
+ });
+ const readoutBox=svgEl('rect',{rx:4,'stroke-width':1});
+ const readoutTexts=[svgEl('text',{'text-anchor':'middle'}),svgEl('text',{'text-anchor':'middle'})];
+ readoutGroup.append(readoutBox,readoutTexts[0]);
+ let readoutLineCount=1;
+ let readoutMounted=false;
+ function clearReadout(){
+  if(!readoutMounted)return;
+  readoutGroup.remove();
+  readoutMounted=false;
+ }
+ function showReadout(meta){
+  if(!meta){clearReadout();return;}
+  const {idx,safeFreq,usesGain,band,handleDb,hx,hy}=meta;
+  const freq=frequencyFormat.format(safeFreq).replaceAll(',',' ');
+  const label=t(usesGain?'config.eq.readoutGain':'config.eq.readoutNoGain',{
+   index:idx+1,type:band.type,freq:`${freq} Hz`,gain:formatSignedDb(handleDb),
+   q:Number.isFinite(Number(band.q))?Number(band.q).toFixed(2):t('common.unavailable')
+  });
+  readoutGroup.setAttribute('data-band-index',String(idx));
+  const parts=label.split(' · ');
+  const lines=plotW<344?[parts.slice(0,2).join(' · '),parts.slice(2).join(' · ')]:[label];
+  if(lines.length!==readoutLineCount){
+   if(lines.length===2)readoutGroup.append(readoutTexts[1]);
+   else readoutTexts[1].remove();
+   readoutLineCount=lines.length;
+  }
+  const activeTexts=lines.length===2?readoutTexts:[readoutTexts[0]];
+  for(let i=0;i<lines.length;i++)activeTexts[i].textContent=lines[i];
+  if(!readoutMounted){
+   readoutLayer.append(readoutGroup);
+   readoutMounted=true;
+  }
+  const height=10+17*lines.length;
+  // Tabular digits have equal advances. Only measure a new label shape
+  // when the number of digits or the localized units change.
+  const shape=lines.join('\n').replace(/\d/g,'0');
+  if(!readoutWidths.has(shape)){
+   readoutWidths.set(shape,Math.ceil(Math.max(...activeTexts.map(text=>text.getComputedTextLength?.()??300)))+20);
+  }
+  const width=Math.min(plotW-4,readoutWidths.get(shape));
+  const x=Math.max(plotX0+2,Math.min(plotX1-width-2,hx-width/2));
+  const gap=idx>=9?18:16;
+  const y=hy-gap-height>=plotY0?hy-gap-height:hy+gap;
+  readoutBox.setAttribute('width',String(width));
+  readoutBox.setAttribute('height',String(height));
+  readoutBox.setAttribute('x',x.toFixed(1));
+  readoutBox.setAttribute('y',y.toFixed(1));
+  for(let i=0;i<lines.length;i++){
+   activeTexts[i].setAttribute('x',(x+width/2).toFixed(1));
+   activeTexts[i].setAttribute('y',(y+18+i*17).toFixed(1));
+  }
+ }
+ const stemPool=[];
+ const handleEntries=[];
+ let currentHandleMeta=[];
+ let lastGridKey='';
+ let lastLegendKey='';
+
+ function createHandleEntry(idx){
+  const g=svgEl('g',{
+   class:'eq-band-handle',
+   'data-band-index':String(idx),
+   tabindex:'0',
+   role:'slider',
+   'aria-valuemin':String(EQ_BOUNDS.frequencyHz.min),
+   'aria-valuemax':String(EQ_BOUNDS.frequencyHz.max)
+  });
+  // The hit area is independent of the visible node. A hollow, dashed node
+  // has no gain control and moves horizontally only.
+  const hit=svgEl('rect',{class:'eq-handle-hit',x:-22,y:-22,width:44,height:44,fill:'transparent'});
+  const node=svgEl('circle',{
+   class:'eq-handle-node',r:idx>=9?12:10,fill:'var(--eq-node-fill)',stroke:'var(--eq-node-rim)',
+   'stroke-width':1.5
+  });
+  const label=svgEl('text',{'font-weight':600,'text-anchor':'middle',y:4.5});
+  label.textContent=String(idx+1);
+  g.append(hit,node,label);
+  let titleEl=null;
+  let haloCircle=null;
+  const showHighlight=()=>{
+   if(haloCircle)return;
+   haloCircle=svgEl('circle',{class:'eq-handle-ring',r:idx>=9?15:14,fill:'none','stroke-width':2});
+   g.append(haloCircle);
+  };
+  const clearHandleHighlightInPlace=()=>{
+   haloCircle?.remove();
+   haloCircle=null;
+  };
+  const setTitleText=text=>{
+   if(text){
+    if(!titleEl){
+     titleEl=svgEl('title');
+     g.append(titleEl);
+    }
+    titleEl.textContent=text;
+   }else if(titleEl){
+    titleEl.remove();
+    titleEl=null;
+   }
+  };
+  g.addEventListener('focus',()=>{
+   if(restoringHandleFocus||activeDragBandIndex!==null)return;
+   activeKeyboardBandIndex=idx;
+   showHighlight();
+   showReadout(currentHandleMeta[idx]);
+  });
+  g.addEventListener('pointerenter',event=>{
+   if(activeDragBandIndex!==null||activeKeyboardBandIndex!==null||event.pointerType!=='mouse')return;
+   showReadout(currentHandleMeta[idx]);
+  });
+  g.addEventListener('pointerleave',()=>{
+   if(activeDragBandIndex===null&&activeKeyboardBandIndex===null)clearReadout();
+  });
+  g.addEventListener('pointerdown',event=>{
+   if(activeDragBandIndex!==null||event.isPrimary===false||(event.button!==undefined&&event.button!==0))return;
+   const startPt=clientToSvgPoint(event.clientX,event.clientY);
+   if(!startPt)return;
+   event.preventDefault?.();
+   document.activeElement?.blur?.();
+   const scope=eqScope;
+   const current=working.outputProcessing?.eq;
+   const target=getEqBandsForScope(current,scope)[idx];
+   if(!target)return;
+   const usesGain=eqBandUsesGain(target.type);
+   // Preview locally. Cancellation never writes a rounded value, mutates an
+   // undo record or marks the form dirty, even if the view was resized.
+   const preview=structuredClone(current);
+   const draft=getEqBandsForScope(preview,scope)[idx];
+   const dragInputs=bandRowInputs.get(idx)??{
+    freqIn:tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="frequencyHz"]`),
+    gainIn:tableWrap.querySelector(`[data-eq-row="${idx}"][data-eq-prop="gainDb"]`)
+   };
+   const currentPlot=captureTarget(svg);
+   const stillCurrent=()=>currentPlot()&&getEqBandsForScope(working?.outputProcessing?.eq,scope)[idx]===target;
+   const pointerId=event.pointerId;
+   const samePointer=other=>other?.pointerId===undefined||pointerId===undefined||other.pointerId===pointerId;
+   if(pointerId!==undefined&&typeof svg.setPointerCapture==='function'){
+    try{svg.setPointerCapture(pointerId);}catch{}
+   }
+   const startHz=Number.isFinite(Number(target.frequencyHz))?Number(target.frequencyHz):1000;
+   const startGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
+   const startX=freqToX(startHz);
+   let dx=0,db=0,previous=startPt,started=false,finished=false;
+   let dragFrameId=null,dragFramePending=false;
+   const scheduleFrame=typeof window?.requestAnimationFrame==='function'
+    ?cb=>window.requestAnimationFrame(cb)
+    :(typeof globalThis.requestAnimationFrame==='function'?cb=>globalThis.requestAnimationFrame(cb):null);
+   const cancelFrame=typeof window?.cancelAnimationFrame==='function'
+    ?id=>window.cancelAnimationFrame(id)
+    :(typeof globalThis.cancelAnimationFrame==='function'?id=>globalThis.cancelAnimationFrame(id):null);
+   const cancelPendingDragFrame=()=>{
+    if(dragFrameId!==null){
+     cancelFrame?.(dragFrameId);
+     dragFrameId=null;
+    }
+    dragFramePending=false;
+   };
+   const flushDragFrame=()=>{
+    dragFrameId=null;
+    dragFramePending=false;
+    if(finished||!stillCurrent())return;
+    syncBandInputsFromGraph(idx,draft,{updateGain:usesGain,inputs:dragInputs});
+    drawGraph(preview);
+   };
+   activeKeyboardBandIndex=null;
+   activeDragBandIndex=idx;
+   showHighlight();
+   showReadout(currentHandleMeta[idx]);
+   const onMove=moveEvent=>{
+    if(finished||!samePointer(moveEvent))return;
+    if(!stillCurrent()){cancelDrag();return;}
+    if(!started&&Math.hypot(moveEvent.clientX-event.clientX,moveEvent.clientY-event.clientY)<3)return;
+    const pt=clientToSvgPoint(moveEvent.clientX,moveEvent.clientY);
+    if(!pt)return;
+    started=true;
+    const gear=moveEvent.shiftKey?0.2:1;
+    dx+=(pt.x-previous.x)*gear;
+    db+=(yToDb(pt.y)-yToDb(previous.y))*gear;
+    previous=pt;
+    draft.frequencyHz=Math.abs(dx)<1e-6?target.frequencyHz:Math.round(xToFreq(startX+dx)*10)/10;
+    if(usesGain){
+     const gain=Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,startGain+db));
+     draft.gainDb=Math.abs(db)<1e-6?target.gainDb:Math.round(gain*10)/10;
+    }
+    if(scheduleFrame){
+     if(!dragFramePending){
+      dragFramePending=true;
+      dragFrameId=scheduleFrame(flushDragFrame);
+     }
+    }else{
+     syncBandInputsFromGraph(idx,draft,{updateGain:usesGain,inputs:dragInputs});
+     drawGraph(preview);
+    }
+   };
+   function finishDrag(cancelled){
+    if(finished)return;
+    finished=true;
+    cancelPendingDragFrame();
+    window.removeEventListener?.('pointermove',onMove);
+    window.removeEventListener?.('pointerup',commitDrag);
+    window.removeEventListener?.('pointercancel',cancelDrag);
+    window.removeEventListener?.('keydown',onDragKey,true);
+    window.removeEventListener?.('scroll',invalidateDragGeometry,true);
+    window.removeEventListener?.('resize',cancelDrag);
+    window.removeEventListener?.('blur',cancelDrag);
+    svg.removeEventListener?.('lostpointercapture',cancelDrag);
+    if(pointerId!==undefined&&typeof svg.releasePointerCapture==='function'){
+     try{svg.releasePointerCapture(pointerId);}catch{}
+    }
+    activeDragBandIndex=null;
+    invalidateDragGeometry();
+    if(svg.isConnected===false)return;
+    const valid=stillCurrent();
+    const changed=started&&(draft.frequencyHz!==target.frequencyHz||draft.gainDb!==target.gainDb);
+    if(valid&&changed&&!cancelled){
+     target.frequencyHz=draft.frequencyHz;
+     if(usesGain)target.gainDb=draft.gainDb;
+     syncBandInputsFromGraph(idx,target,{updateGain:usesGain,inputs:dragInputs});
+     clearScopedFeedback('eq');
+     markDirty();
+    }else if(started&&scope===eqScope&&getEqBandsForScope(working?.outputProcessing?.eq,scope)[idx]===target){
+     syncBandInputsFromGraph(idx,target,{updateGain:usesGain,inputs:dragInputs});
+    }
+    syncScopeErrorIndicators();
+    drawGraph();
+    updateActionButtons();
+   }
+   function commitDrag(other){if(samePointer(other))finishDrag(false);}
+   function cancelDrag(other){if(samePointer(other))finishDrag(true);}
+   function onDragKey(keyEvent){
+    if((keyEvent.ctrlKey||keyEvent.metaKey)&&keyEvent.key?.toLowerCase()==='s'){
+     finishDrag(false);
+     return;
+    }
+    if(keyEvent.key!=='Escape')return;
+    keyEvent.preventDefault?.();
+    keyEvent.stopPropagation?.();
+    cancelDrag();
+   }
+   window.addEventListener?.('pointermove',onMove);
+   window.addEventListener?.('pointerup',commitDrag);
+   window.addEventListener?.('pointercancel',cancelDrag);
+   window.addEventListener?.('keydown',onDragKey,true);
+   window.addEventListener?.('scroll',invalidateDragGeometry,true);
+   window.addEventListener?.('resize',cancelDrag);
+   window.addEventListener?.('blur',cancelDrag);
+   svg.addEventListener?.('lostpointercapture',cancelDrag);
+  });
+  g.addEventListener('keydown',event=>{
+   const key=event?.key;
+   if(key==='Escape'){
+    event.preventDefault?.();
+    svg.focus?.({preventScroll:true});
+    return;
+   }
+   if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(key))return;
+   event.preventDefault?.();
+   const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
+   if(!target)return;
+   const bandUsesGain=eqBandUsesGain(target.type);
+   const fine=Boolean(event.shiftKey);
+   const isPage=key==='PageUp'||key==='PageDown';
+   const isHorizontal=key==='ArrowLeft'||key==='ArrowRight'||key==='Home'||key==='End'||(isPage&&!bandUsesGain);
+   const originalValue=isHorizontal?target.frequencyHz:target.gainDb;
+   if(key==='Home'||key==='End'){
+    target.frequencyHz=key==='Home'?EQ_BOUNDS.frequencyHz.min:EQ_BOUNDS.frequencyHz.max;
+   }else if(isHorizontal){
+    const curFreq=Number.isFinite(Number(target.frequencyHz))
+     ?Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,Number(target.frequencyHz)))
+     :1000;
+    const deltaLog=(key==='ArrowRight'||key==='PageUp'?1:-1)*(isPage?0.1:fine?0.004:0.02);
+    let nextFreq=Math.round((curFreq*(10**deltaLog))*10)/10;
+    if(key==='ArrowRight'&&nextFreq<=curFreq&&curFreq<EQ_BOUNDS.frequencyHz.max){
+     nextFreq=Math.round((curFreq+0.1)*10)/10;
+    }else if(key==='ArrowLeft'&&nextFreq>=curFreq&&curFreq>EQ_BOUNDS.frequencyHz.min){
+     nextFreq=Math.round((curFreq-0.1)*10)/10;
+    }
+    target.frequencyHz=Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,nextFreq));
+   }else if(bandUsesGain){
+    const curGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
+    const deltaDb=(key==='ArrowUp'||key==='PageUp'?1:-1)*(isPage?3:fine?0.1:0.5);
+    target.gainDb=Math.round(Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,curGain+deltaDb))*10)/10;
+   }else{
+    return;
+   }
+   if((isHorizontal?target.frequencyHz:target.gainDb)===originalValue)return;
+   syncBandInputsFromGraph(idx,target,{updateFreq:isHorizontal,updateGain:!isHorizontal&&bandUsesGain});
+   clearScopedFeedback('eq');
+   activeKeyboardBandIndex=idx;
+   pendingFocusBandIndex=idx;
+   drawGraph();
+   markDirty();
+   updateActionButtons();
+   if(bandUsesGain){
+    announceStatus(eqLiveStatusEl,'config.eq.handleAnnounceGain',{
+     index:idx+1,
+     freq:formatEqFreq(target.frequencyHz),
+     gain:formatSignedDb(target.gainDb)
+    });
+   }else{
+    announceStatus(eqLiveStatusEl,'config.eq.handleAnnounceNoGain',{
+     index:idx+1,
+     type:target.type,
+     freq:formatEqFreq(target.frequencyHz)
+    });
+   }
+  });
+  g.addEventListener('blur',()=>{
+   if(restoringHandleFocus)return;
+   if(activeKeyboardBandIndex===idx){
+    activeKeyboardBandIndex=null;
+    if(activeDragBandIndex!==idx)clearHandleHighlightInPlace();
+    if(activeDragBandIndex===null)clearReadout();
+   }
+  });
+  return {g,hit,node,label,showHighlight,clearHandleHighlightInPlace,setTitleText};
+ }
  function clientToSvgPoint(clientX,clientY){
   if(!Number.isFinite(clientX)||!Number.isFinite(clientY))return null;
   if(typeof svg.getScreenCTM==='function'){
@@ -3994,20 +4476,17 @@ function renderParametricEq(channelLabels){
    }
   }
   sampleFreqs.sort((a,b)=>a-b);
-  const effectiveSamples=[];
-  const channelSamples=[];
-  for(const hz of sampleFreqs){
-   const effDb=evaluateEqMagnitudeDb(effectiveBands,hz,curPreamp,sr);
-   effectiveSamples.push([hz,effDb]);
-   upper=Math.max(upper,effDb);
-   lower=Math.min(lower,effDb);
-   if(isChannelScope){
-    const chDb=evaluateEqMagnitudeDb(bands,hz,0,sr);
-    channelSamples.push([hz,chDb]);
-    upper=Math.max(upper,chDb);
-    lower=Math.min(lower,chDb);
-   }
-  }
+  const globalCompiled=compileEqBiquads(globalBands,sr);
+  const channelCompiled=isChannelScope?compileEqBiquads(bands,sr):null;
+  const effectiveCompiled=isChannelScope
+   ?{sampleRate:sr,coeffs:[...globalCompiled.coeffs,...channelCompiled.coeffs]}
+   :globalCompiled;
+  const effectiveEvaluator=createEqEvaluator(effectiveCompiled,curPreamp,sr);
+  const sampled=evaluateCompiledEqSamples(globalCompiled,channelCompiled,sampleFreqs,curPreamp,isChannelScope);
+  const effectiveSamples=sampled.effectiveSamples;
+  const channelSamples=sampled.channelSamples;
+  upper=Math.max(upper,sampled.upper);
+  lower=Math.min(lower,sampled.lower);
 
   activeScaleDb=eqGraphScaleMode==='auto'?(upper>12||lower< -12?24:12):Number(eqGraphScaleMode);
   toggleText.textContent=t(curEq?.enabled?'config.eq.on':'config.eq.off');
@@ -4038,119 +4517,112 @@ function renderParametricEq(channelLabels){
   }
   pendingFocusBandIndex=null;
 
-  legendEl.replaceChildren();
-  if(!curEq?.enabled){
-   const preview=document.createElement('span');
-   preview.className='eq-preview';
-   preview.textContent=t('config.eq.previewOnly');
-   legendEl.append(preview);
-  }
-  appendLegendItem(
-   'eq-legend-swatch-effective',
-   isChannelScope
-    ?t('config.eq.legendEffectiveChannel',{scope:scopeDisplayLabel(eqScope)})
-    :t('config.eq.legendEffectiveGlobal'),
-   'effective'
-  );
-  if(isChannelScope){
+  const legendKey=`${eqScope}|${Boolean(curEq?.enabled)}|${getLanguage()}|${formatSignedDb(curPreamp)}`;
+  if(legendKey!==lastLegendKey){
+   lastLegendKey=legendKey;
+   legendEl.replaceChildren();
+   if(!curEq?.enabled){
+    const preview=document.createElement('span');
+    preview.className='eq-preview';
+    preview.textContent=t('config.eq.previewOnly');
+    legendEl.append(preview);
+   }
    appendLegendItem(
-    'eq-legend-swatch-channel',
-    t('config.eq.legendChannelBands',{scope:scopeDisplayLabel(eqScope)}),
-    'channel'
+    'eq-legend-swatch-effective',
+    isChannelScope
+     ?t('config.eq.legendEffectiveChannel',{scope:scopeDisplayLabel(eqScope)})
+     :t('config.eq.legendEffectiveGlobal'),
+    'effective'
    );
-  }
-  appendLegendItem(
-   'eq-legend-swatch-preamp',
-   t('config.eq.legendPreamp',{db:formatSignedDb(curPreamp)}),
-   'preamp'
-  );
-
-  restoringHandleFocus=restoreBandIndex!==null;
-  try{
-   svg.replaceChildren();
-  }finally{
-   restoringHandleFocus=false;
+   if(isChannelScope){
+    appendLegendItem(
+     'eq-legend-swatch-channel',
+     t('config.eq.legendChannelBands',{scope:scopeDisplayLabel(eqScope)}),
+     'channel'
+    );
+   }
+   appendLegendItem(
+    'eq-legend-swatch-preamp',
+    t('config.eq.legendPreamp',{db:formatSignedDb(curPreamp)}),
+    'preamp'
+   );
   }
 
   // The neutral ruler is in screen space. Keep every frequency grid line, but
   // thin the labels on narrow displays instead of scaling text below 13 px.
-  const grid=svgEl('g',{class:'eq-grid','aria-hidden':'true'});
-  const axes=svgEl('g',{class:'eq-axes','aria-hidden':'true'});
-  const gridSteps=activeScaleDb===24?[24,18,12,6,0,-6,-12,-18,-24]:[12,6,0,-6,-12];
-  const bothSides=svgViewW-plotX1>=48;
-  for(const db of gridSteps){
-   const y=dbToY(db);
-   grid.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y,y2:y,class:db===0?'eq-zero-line':'eq-grid-line'}));
-   const value=db===0?'0 dB':(db>0?`+${db}`:`−${Math.abs(db)}`);
-   const left=svgEl('text',{x:plotX0-9,y:y+4.5,'text-anchor':'end'});
-   left.textContent=value;
-   axes.append(left);
-   if(bothSides){
-    const right=svgEl('text',{x:plotX1+9,y:y+4.5});
-    right.textContent=value;
-    axes.append(right);
-   }
-  }
-  const ticks=[20,50,100,200,500,1000,2000,5000,10000,20000];
-  if(plotW>=600){
-   for(const decade of [10,100,1000]){
-    for(const multiple of [3,4,6,7,8,9]){
-     const x=freqToX(decade*multiple);
-     grid.append(svgEl('line',{x1:x,x2:x,y1:plotY0,y2:plotY1,class:'eq-minor-line'}));
+  const gridKey=`${svgViewW}|${svgViewH}|${plotX0}|${plotX1}|${plotY0}|${plotY1}|${activeScaleDb}`;
+  if(gridKey!==lastGridKey){
+   lastGridKey=gridKey;
+   gridLayer.replaceChildren();
+   axesLayer.replaceChildren();
+   const gridSteps=activeScaleDb===24?[24,18,12,6,0,-6,-12,-18,-24]:[12,6,0,-6,-12];
+   const bothSides=svgViewW-plotX1>=48;
+   for(const db of gridSteps){
+    const y=dbToY(db);
+    gridLayer.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y,y2:y,class:db===0?'eq-zero-line':'eq-grid-line'}));
+    const value=db===0?'0 dB':(db>0?`+${db}`:`−${Math.abs(db)}`);
+    const left=svgEl('text',{x:plotX0-9,y:y+4.5,'text-anchor':'end'});
+    left.textContent=value;
+    axesLayer.append(left);
+    if(bothSides){
+     const right=svgEl('text',{x:plotX1+9,y:y+4.5});
+     right.textContent=value;
+     axesLayer.append(right);
     }
    }
+   const ticks=[20,50,100,200,500,1000,2000,5000,10000,20000];
+   if(plotW>=600){
+    for(const decade of [10,100,1000]){
+     for(const multiple of [3,4,6,7,8,9]){
+      const x=freqToX(decade*multiple);
+      gridLayer.append(svgEl('line',{x1:x,x2:x,y1:plotY0,y2:plotY1,class:'eq-minor-line'}));
+     }
+    }
+   }
+   for(const hz of ticks){
+    const x=freqToX(hz);
+    gridLayer.append(svgEl('line',{x1:x,x2:x,y1:plotY0,y2:plotY1,class:'eq-grid-line'}));
+    if(plotW<600&&![20,100,500,2000,20000].includes(hz))continue;
+    const last=hz===20000;
+    const txt=svgEl('text',{x:last&&bothSides?x+10:x,y:plotY1+22,'text-anchor':last?'end':'middle'});
+    txt.textContent=last?'20k Hz':hz>=1000?`${hz/1000}k`:String(hz);
+    axesLayer.append(txt);
+   }
   }
-  for(const hz of ticks){
-   const x=freqToX(hz);
-   grid.append(svgEl('line',{x1:x,x2:x,y1:plotY0,y2:plotY1,class:'eq-grid-line'}));
-   if(plotW<600&&![20,100,500,2000,20000].includes(hz))continue;
-   const last=hz===20000;
-   const txt=svgEl('text',{x:last&&bothSides?x+10:x,y:plotY1+22,'text-anchor':last?'end':'middle'});
-   txt.textContent=last?'20k Hz':hz>=1000?`${hz/1000}k`:String(hz);
-   axes.append(txt);
-  }
-  svg.append(grid,axes);
 
   plotProbe({
    left:plotX0,right:plotX1,top:plotY0,bottom:plotY1,
    x:freqToX,y:dbToY,hz:xToFreq,
-   response:hz=>evaluateEqMagnitudeDb(effectiveBands,hz,curPreamp,sr),
+   response:effectiveEvaluator,
    editing:()=>activeDragBandIndex!==null||activeKeyboardBandIndex!==null
   });
 
   // Effective curves are evaluated at the DSP rate and are never tinted by
   // an area fill. Preamp and channel contributions remain distinguishable.
-  svg.append(svgEl('line',{
-   'data-eq-curve':'preamp',x1:plotX0,x2:plotX1,y1:dbToY(curPreamp),y2:dbToY(curPreamp),
-   'stroke-dasharray':'1 4','stroke-linecap':'round','stroke-width':1
-  }));
+  const preampY=String(dbToY(curPreamp));
+  preampLineEl.setAttribute('x1',String(plotX0));
+  preampLineEl.setAttribute('x2',String(plotX1));
+  preampLineEl.setAttribute('y1',preampY);
+  preampLineEl.setAttribute('y2',preampY);
   const curvePath=samples=>samples.map(([hz,db],i)=>
    `${i===0?'M':'L'} ${freqToX(hz).toFixed(2)},${dbToY(db).toFixed(2)}`
   ).join(' ');
   if(isChannelScope){
-   svg.append(svgEl('path',{
-    'data-eq-curve':'channel',d:curvePath(channelSamples),fill:'none',
-    'stroke-dasharray':'5 4','stroke-width':1.5
-   }));
+   channelCurveEl.setAttribute('d',curvePath(channelSamples));
+   if(!channelCurveMounted){
+    curvesLayer.replaceChildren(preampLineEl,channelCurveEl,effectiveCurveEl);
+    channelCurveMounted=true;
+   }
+  }else if(channelCurveMounted){
+   curvesLayer.replaceChildren(preampLineEl,effectiveCurveEl);
+   channelCurveMounted=false;
   }
-  svg.append(svgEl('path',{
-   'data-eq-curve':'effective',d:curvePath(effectiveSamples),fill:'none',
-   'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'
-  }));
+  effectiveCurveEl.setAttribute('d',curvePath(effectiveSamples));
 
-  function drawOffScale(top){
-   const y=top?plotY0:plotY1;
-   const g=svgEl('g',{class:'eq-off-scale-indicator','data-eq-off-scale':top?'top':'bottom','pointer-events':'none'});
-   const text=svgEl('text',{x:plotX1-6,y:y+(top?17:-7),'text-anchor':'end'});
-   text.textContent=t(top?'config.eq.offScaleTop':'config.eq.offScaleBottom',{scale:activeScaleDb});
-   g.append(svgEl('line',{x1:plotX0,x2:plotX1,y1:y,y2:y,'stroke-width':2,'stroke-dasharray':'4 3'}),text);
-   svg.append(g);
-  }
-  if(clipTop)drawOffScale(true);
-  if(clipBottom)drawOffScale(false);
+  syncOffScaleNode(offScaleTop,true,clipTop);
+  syncOffScaleNode(offScaleBottom,false,clipBottom);
 
   // Vertical connector stems from each handle to the effective composite curve.
-  const stemGroup=svgEl('g',{class:'eq-band-stems','stroke-dasharray':'2 3','stroke-width':'1'});
   const handleMeta=bands.map((band,idx)=>{
    const usesGain=eqBandUsesGain(band.type);
    const rawFreq=Number(band.frequencyHz);
@@ -4163,308 +4635,95 @@ function renderParametricEq(channelLabels){
    const handleOffScale=usesGain&&band.enabled!==false?(handleDb>activeScaleDb?'top':(handleDb< -activeScaleDb?'bottom':null)):null;
    const hx=freqToX(safeFreq);
    const hy=dbToY(handleDb);
-   const curveY=dbToY(evaluateEqMagnitudeDb(effectiveBands,clampedFreq,curPreamp,sr));
+   const curveY=dbToY(effectiveEvaluator(clampedFreq));
+   let stemEntry=stemPool[idx];
    if(Math.abs(curveY-hy)>0.5){
-    stemGroup.append(svgEl('line',{
-     class:'eq-band-stem',
-     'data-band-index':String(idx),
-     x1:hx.toFixed(1),
-     x2:hx.toFixed(1),
-     y1:hy.toFixed(1),
-     y2:curveY.toFixed(1),
-     'stroke-opacity':band.enabled!==false?'0.7':'0.35'
-    }));
+    if(!stemEntry){
+     stemEntry={
+      line:svgEl('line',{class:'eq-band-stem','data-band-index':String(idx)}),
+      attached:false
+     };
+     stemPool[idx]=stemEntry;
+    }
+    stemEntry.line.setAttribute('x1',hx.toFixed(1));
+    stemEntry.line.setAttribute('x2',hx.toFixed(1));
+    stemEntry.line.setAttribute('y1',hy.toFixed(1));
+    stemEntry.line.setAttribute('y2',curveY.toFixed(1));
+    stemEntry.line.setAttribute('stroke-opacity',band.enabled!==false?'0.7':'0.35');
+    if(!stemEntry.attached){
+     stemLayer.append(stemEntry.line);
+     stemEntry.attached=true;
+    }
+   }else if(stemEntry?.attached){
+    stemEntry.line.remove();
+    stemEntry.attached=false;
    }
    return {band,idx,usesGain,bandOutOfRange,safeFreq,clampedFreq,handleDb,handleOffScale,hx,hy};
   });
-  svg.append(stemGroup);
+  for(let i=bands.length;i<stemPool.length;i++){
+   if(stemPool[i]?.attached){
+    stemPool[i].line.remove();
+    stemPool[i].attached=false;
+   }
+  }
+  currentHandleMeta=handleMeta;
 
-  // Band handles anchored to individual gain (or 0 dB for non-gain filters)
+  // Reconcile persistent band handles in place without recreating listeners.
+  while(handleEntries.length>bands.length){
+   const removed=handleEntries.pop();
+   removed.g.remove();
+  }
+  while(handleEntries.length<bands.length){
+   const entry=createHandleEntry(handleEntries.length);
+   handleEntries.push(entry);
+   handlesLayer.append(entry.g);
+  }
   handleMeta.forEach(({band,idx,usesGain,bandOutOfRange,safeFreq,clampedFreq,handleDb,handleOffScale,hx,hy})=>{
+   const entry=handleEntries[idx];
+   const {g,hit,node}=entry;
    const isActive=activeDragBandIndex===idx||activeKeyboardBandIndex===idx;
    const handleTooltip=t(usesGain?'config.eq.handleGainAria':'config.eq.handleNoGainAria',{index:idx+1,type:eqFilterTypeLabel(band.type)});
    const valueText=usesGain
     ?t('config.eq.handleValueGain',{freq:formatEqFreq(safeFreq),gain:formatSignedDb(handleDb)})
     :t('config.eq.handleValueNoGain',{freq:formatEqFreq(safeFreq)});
-   const handleAttrs={
-    class:usesGain?'eq-band-handle':'eq-band-handle eq-band-handle-nogain',
-    transform:`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`,
-    'data-band-index':String(idx),
-    'data-band-uses-gain':String(usesGain),
-    tabindex:'0',
-    role:'slider',
-    'aria-label':handleTooltip,
-    'aria-valuetext':Number.isFinite(Number(band.q))?`${valueText} · Q ${Number(band.q).toFixed(2)}`:valueText,
-    'aria-valuemin':String(EQ_BOUNDS.frequencyHz.min),
-    'aria-valuemax':String(EQ_BOUNDS.frequencyHz.max),
-    'aria-valuenow':String(Math.round(clampedFreq*10)/10)
-   };
-   if(handleOffScale)handleAttrs['data-off-scale']=handleOffScale;
-   const g=svgEl('g',handleAttrs);
+   g.setAttribute('class',usesGain?'eq-band-handle':'eq-band-handle eq-band-handle-nogain');
+   g.setAttribute('transform',`translate(${hx.toFixed(1)}, ${hy.toFixed(1)})`);
+   g.setAttribute('data-band-index',String(idx));
+   g.setAttribute('data-band-uses-gain',String(usesGain));
+   g.setAttribute('aria-label',handleTooltip);
+   g.setAttribute('aria-valuetext',Number.isFinite(Number(band.q))?`${valueText} · Q ${Number(band.q).toFixed(2)}`:valueText);
+   g.setAttribute('aria-valuenow',String(Math.round(clampedFreq*10)/10));
    g.setAttribute('data-band-enabled',String(band.enabled!==false));
-   if(bandOutOfRange)g.setAttribute('aria-invalid','true');
-   if(!usesGain){
-    const title=svgEl('title');
-    title.textContent=handleTooltip;
-    g.append(title);
+   if(handleOffScale){
+    g.setAttribute('data-off-scale',handleOffScale);
+   }else{
+    g.removeAttribute?.('data-off-scale');
+    if(g.attrs)delete g.attrs['data-off-scale'];
    }
-   // The hit area is independent of the visible node. A hollow, dashed node
-   // has no gain control and moves horizontally only.
-   const hit=svgEl('rect',{class:'eq-handle-hit',x:-22,y:-Math.min(22,hy),width:44,height:44,fill:'transparent'});
-   const node=svgEl('circle',{
-    class:'eq-handle-node',r:idx>=9?12:10,fill:'var(--eq-node-fill)',stroke:'var(--eq-node-rim)',
-    'stroke-width':1.5
-   });
-   if(!usesGain)node.setAttribute('stroke-dasharray','3 2');
-   const label=svgEl('text',{'font-weight':600,'text-anchor':'middle',y:4.5});
-   label.textContent=String(idx+1);
-   g.append(hit,node,label);
-   let haloCircle=null;
-   const showHighlight=()=>{
-    if(haloCircle)return;
-    haloCircle=svgEl('circle',{class:'eq-handle-ring',r:idx>=9?15:14,fill:'none','stroke-width':2});
-    g.append(haloCircle);
-   };
-   const clearHandleHighlightInPlace=()=>{
-    haloCircle?.remove();
-    haloCircle=null;
-   };
-   if(isActive)showHighlight();
-   g.addEventListener('focus',()=>{
-    if(restoringHandleFocus||activeDragBandIndex!==null)return;
-    activeKeyboardBandIndex=idx;
-    showHighlight();
-    showReadout(handleMeta[idx]);
-   });
-   g.addEventListener('pointerenter',event=>{
-    if(activeDragBandIndex!==null||activeKeyboardBandIndex!==null||event.pointerType!=='mouse')return;
-    showReadout(handleMeta[idx]);
-   });
-   g.addEventListener('pointerleave',()=>{
-    if(activeDragBandIndex===null&&activeKeyboardBandIndex===null)clearReadout();
-   });
-   g.addEventListener('pointerdown',event=>{
-    if(activeDragBandIndex!==null||event.isPrimary===false||(event.button!==undefined&&event.button!==0))return;
-    const startPt=clientToSvgPoint(event.clientX,event.clientY);
-    if(!startPt)return;
-    event.preventDefault?.();
-    document.activeElement?.blur?.();
-    const scope=eqScope;
-    const current=working.outputProcessing?.eq;
-    const target=getEqBandsForScope(current,scope)[idx];
-    if(!target)return;
-    // Preview locally. Cancellation never writes a rounded value, mutates an
-    // undo record or marks the form dirty, even if the view was resized.
-    const preview=structuredClone(current);
-    const draft=getEqBandsForScope(preview,scope)[idx];
-    const currentPlot=captureTarget(svg);
-    const stillCurrent=()=>currentPlot()&&getEqBandsForScope(working?.outputProcessing?.eq,scope)[idx]===target;
-    const pointerId=event.pointerId;
-    const samePointer=other=>other?.pointerId===undefined||pointerId===undefined||other.pointerId===pointerId;
-    if(pointerId!==undefined&&typeof svg.setPointerCapture==='function'){
-     try{svg.setPointerCapture(pointerId);}catch{}
-    }
-    const startHz=Number.isFinite(Number(target.frequencyHz))?Number(target.frequencyHz):1000;
-    const startGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
-    const startX=freqToX(startHz);
-    let dx=0,db=0,previous=startPt,started=false,finished=false;
-    activeKeyboardBandIndex=null;
-    activeDragBandIndex=idx;
-    showHighlight();
-    showReadout(handleMeta[idx]);
-    const onMove=moveEvent=>{
-     if(finished||!samePointer(moveEvent))return;
-     if(!stillCurrent()){cancelDrag();return;}
-     if(!started&&Math.hypot(moveEvent.clientX-event.clientX,moveEvent.clientY-event.clientY)<3)return;
-     const pt=clientToSvgPoint(moveEvent.clientX,moveEvent.clientY);
-     if(!pt)return;
-     started=true;
-     const gear=moveEvent.shiftKey?0.2:1;
-     dx+=(pt.x-previous.x)*gear;
-     db+=(yToDb(pt.y)-yToDb(previous.y))*gear;
-     previous=pt;
-     draft.frequencyHz=Math.abs(dx)<1e-6?target.frequencyHz:Math.round(xToFreq(startX+dx)*10)/10;
-     if(usesGain){
-      const gain=Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,startGain+db));
-      draft.gainDb=Math.abs(db)<1e-6?target.gainDb:Math.round(gain*10)/10;
-     }
-     syncBandInputsFromGraph(idx,draft,{updateGain:usesGain});
-     drawGraph(preview);
-    };
-    function finishDrag(cancelled){
-     if(finished)return;
-     finished=true;
-     window.removeEventListener?.('pointermove',onMove);
-     window.removeEventListener?.('pointerup',commitDrag);
-     window.removeEventListener?.('pointercancel',cancelDrag);
-     window.removeEventListener?.('keydown',onDragKey,true);
-     window.removeEventListener?.('scroll',invalidateDragGeometry,true);
-     window.removeEventListener?.('resize',cancelDrag);
-     window.removeEventListener?.('blur',cancelDrag);
-     svg.removeEventListener?.('lostpointercapture',cancelDrag);
-     if(pointerId!==undefined&&typeof svg.releasePointerCapture==='function'){
-      try{svg.releasePointerCapture(pointerId);}catch{}
-     }
-     activeDragBandIndex=null;
-     invalidateDragGeometry();
-     if(svg.isConnected===false)return;
-     const valid=stillCurrent();
-     const changed=started&&(draft.frequencyHz!==target.frequencyHz||draft.gainDb!==target.gainDb);
-     if(valid&&changed&&!cancelled){
-      target.frequencyHz=draft.frequencyHz;
-      if(usesGain)target.gainDb=draft.gainDb;
-      clearScopedFeedback('eq');
-      markDirty();
-     }else if(started&&scope===eqScope&&getEqBandsForScope(working?.outputProcessing?.eq,scope)[idx]===target){
-      syncBandInputsFromGraph(idx,target,{updateGain:usesGain});
-     }
-     syncScopeErrorIndicators();
-     drawGraph();
-     updateActionButtons();
-    }
-    function commitDrag(other){if(samePointer(other))finishDrag(false);}
-    function cancelDrag(other){if(samePointer(other))finishDrag(true);}
-    function onDragKey(keyEvent){
-     if((keyEvent.ctrlKey||keyEvent.metaKey)&&keyEvent.key?.toLowerCase()==='s'){
-      finishDrag(false);
-      return;
-     }
-     if(keyEvent.key!=='Escape')return;
-     keyEvent.preventDefault?.();
-     keyEvent.stopPropagation?.();
-     cancelDrag();
-    }
-    window.addEventListener?.('pointermove',onMove);
-    window.addEventListener?.('pointerup',commitDrag);
-    window.addEventListener?.('pointercancel',cancelDrag);
-    window.addEventListener?.('keydown',onDragKey,true);
-    window.addEventListener?.('scroll',invalidateDragGeometry,true);
-    window.addEventListener?.('resize',cancelDrag);
-    window.addEventListener?.('blur',cancelDrag);
-    svg.addEventListener?.('lostpointercapture',cancelDrag);
-   });
-   g.addEventListener('keydown',event=>{
-    const key=event?.key;
-    if(key==='Escape'){
-     event.preventDefault?.();
-     svg.focus?.({preventScroll:true});
-     return;
-    }
-    if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown'].includes(key))return;
-    event.preventDefault?.();
-    const target=getEqBandsForScope(ensureEqState(),eqScope,true)[idx];
-    if(!target)return;
-    const bandUsesGain=eqBandUsesGain(target.type);
-    const fine=Boolean(event.shiftKey);
-    const isPage=key==='PageUp'||key==='PageDown';
-    const isHorizontal=key==='ArrowLeft'||key==='ArrowRight'||key==='Home'||key==='End'||(isPage&&!bandUsesGain);
-    const originalValue=isHorizontal?target.frequencyHz:target.gainDb;
-    if(key==='Home'||key==='End'){
-     target.frequencyHz=key==='Home'?EQ_BOUNDS.frequencyHz.min:EQ_BOUNDS.frequencyHz.max;
-    }else if(isHorizontal){
-     const curFreq=Number.isFinite(Number(target.frequencyHz))
-      ?Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,Number(target.frequencyHz)))
-      :1000;
-     const deltaLog=(key==='ArrowRight'||key==='PageUp'?1:-1)*(isPage?0.1:fine?0.004:0.02);
-     let nextFreq=Math.round((curFreq*(10**deltaLog))*10)/10;
-     if(key==='ArrowRight'&&nextFreq<=curFreq&&curFreq<EQ_BOUNDS.frequencyHz.max){
-      nextFreq=Math.round((curFreq+0.1)*10)/10;
-     }else if(key==='ArrowLeft'&&nextFreq>=curFreq&&curFreq>EQ_BOUNDS.frequencyHz.min){
-      nextFreq=Math.round((curFreq-0.1)*10)/10;
-     }
-     target.frequencyHz=Math.min(EQ_BOUNDS.frequencyHz.max,Math.max(EQ_BOUNDS.frequencyHz.min,nextFreq));
-    }else if(bandUsesGain){
-     const curGain=Number.isFinite(Number(target.gainDb))?Number(target.gainDb):0;
-     const deltaDb=(key==='ArrowUp'||key==='PageUp'?1:-1)*(isPage?3:fine?0.1:0.5);
-     target.gainDb=Math.round(Math.min(EQ_BOUNDS.gainDb.max,Math.max(EQ_BOUNDS.gainDb.min,curGain+deltaDb))*10)/10;
-    }else{
-     return;
-    }
-    if((isHorizontal?target.frequencyHz:target.gainDb)===originalValue)return;
-    syncBandInputsFromGraph(idx,target,{updateFreq:isHorizontal,updateGain:!isHorizontal&&bandUsesGain});
-    clearScopedFeedback('eq');
-    activeKeyboardBandIndex=idx;
-    pendingFocusBandIndex=idx;
-    drawGraph();
-    markDirty();
-    updateActionButtons();
-    if(bandUsesGain){
-     announceStatus(eqLiveStatusEl,'config.eq.handleAnnounceGain',{
-      index:idx+1,
-      freq:formatEqFreq(target.frequencyHz),
-      gain:formatSignedDb(target.gainDb)
-     });
-    }else{
-     announceStatus(eqLiveStatusEl,'config.eq.handleAnnounceNoGain',{
-      index:idx+1,
-      type:target.type,
-      freq:formatEqFreq(target.frequencyHz)
-     });
-    }
-   });
-   g.addEventListener('blur',()=>{
-    if(restoringHandleFocus)return;
-    if(activeKeyboardBandIndex===idx){
-     activeKeyboardBandIndex=null;
-     if(activeDragBandIndex!==idx)clearHandleHighlightInPlace();
-     if(activeDragBandIndex===null)clearReadout();
-    }
-   });
-   svg.append(g);
+   if(bandOutOfRange){
+    g.setAttribute('aria-invalid','true');
+   }else{
+    g.removeAttribute?.('aria-invalid');
+    if(g.attrs)delete g.attrs['aria-invalid'];
+   }
+   entry.setTitleText(usesGain?null:handleTooltip);
+   hit.setAttribute('y',String(-Math.min(22,hy)));
+   if(!usesGain){
+    node.setAttribute('stroke-dasharray','3 2');
+   }else{
+    node.removeAttribute?.('stroke-dasharray');
+    if(node.attrs)delete node.attrs['stroke-dasharray'];
+   }
+   if(isActive)entry.showHighlight();
+   else entry.clearHandleHighlightInPlace();
   });
 
-  function clearReadout(){
-   svg.querySelector('.eq-drag-readout')?.remove();
-  }
-  function showReadout({idx,safeFreq,usesGain,band,handleDb,hx,hy}){
-   clearReadout();
-   const freq=frequencyFormat.format(safeFreq).replaceAll(',',' ');
-   const label=t(usesGain?'config.eq.readoutGain':'config.eq.readoutNoGain',{
-    index:idx+1,type:band.type,freq:`${freq} Hz`,gain:formatSignedDb(handleDb),
-    q:Number.isFinite(Number(band.q))?Number(band.q).toFixed(2):t('common.unavailable')
-   });
-   const group=svgEl('g',{
-    class:'eq-drag-readout','data-eq-readout':'true','data-band-index':idx,
-    'pointer-events':'none','aria-hidden':'true'
-   });
-   const box=svgEl('rect',{rx:4,'stroke-width':1});
-   group.append(box);
-   const parts=label.split(' · ');
-   const lines=plotW<344?[parts.slice(0,2).join(' · '),parts.slice(2).join(' · ')]:[label];
-   const texts=lines.map(line=>{
-    const text=svgEl('text',{'text-anchor':'middle'});
-    text.textContent=line;
-    group.append(text);
-    return text;
-   });
-   svg.append(group);
-   const height=10+17*lines.length;
-   // Tabular digits have equal advances. Only measure a new label shape
-   // when the number of digits or the localized units change.
-   const shape=lines.join('\n').replace(/\d/g,'0');
-   if(!readoutWidths.has(shape)){
-    readoutWidths.set(shape,Math.ceil(Math.max(...texts.map(text=>text.getComputedTextLength?.()??300)))+20);
-   }
-   const width=Math.min(plotW-4,readoutWidths.get(shape));
-   const x=Math.max(plotX0+2,Math.min(plotX1-width-2,hx-width/2));
-   const gap=idx>=9?18:16;
-   const y=hy-gap-height>=plotY0?hy-gap-height:hy+gap;
-   box.setAttribute('width',String(width));
-   box.setAttribute('height',String(height));
-   box.setAttribute('x',x.toFixed(1));
-   box.setAttribute('y',y.toFixed(1));
-   texts.forEach((text,i)=>{
-    text.setAttribute('x',(x+width/2).toFixed(1));
-    text.setAttribute('y',(y+18+i*17).toFixed(1));
-   });
-  }
   const activeMeta=handleMeta[activeDragBandIndex??activeKeyboardBandIndex];
   if(activeMeta)showReadout(activeMeta);
+  else clearReadout();
   if(restoreBandIndex!==null&&Number.isInteger(restoreBandIndex)){
-   const nextHandle=Array.from(svg.querySelectorAll('.eq-band-handle')).find(
-    el=>(el.getAttribute?.('data-band-index')??el.attrs?.['data-band-index'])===String(restoreBandIndex)
-   );
-   if(nextHandle){
+   const nextHandle=handleEntries[restoreBandIndex]?.g;
+   if(nextHandle&&document.activeElement!==nextHandle){
     restoringHandleFocus=true;
     try{nextHandle.focus?.({preventScroll:true});}finally{restoringHandleFocus=false;}
    }
@@ -4488,6 +4747,7 @@ function renderParametricEq(channelLabels){
   activeDragBandIndex=null;
   activeKeyboardBandIndex=null;
   pendingFocusBandIndex=null;
+  bandRowInputs.clear();
   tableWrap.replaceChildren();
   const curEq=working.outputProcessing?.eq??null;
   const bands=getEqBandsForScope(curEq,eqScope,false);
@@ -4618,6 +4878,7 @@ function renderParametricEq(channelLabels){
    syncGainLock(band.type);
    tdGain.append(gainIn,gainLockNote);
    tr.append(tdGain);
+   bandRowInputs.set(idx,{freqIn,gainIn});
 
    // Q input
    const tdQ=document.createElement('td');
@@ -5276,11 +5537,36 @@ function updateRoutePreview(){
   routePreview.textContent=t('config.route.incomplete');
  }
 }
+function collectForWrite(){
+ const config=collect();
+ return id==='playback'?preserveStereoGainEdit(loaded?.config,config):config;
+}
 function collect(options){
  if(!working)throw Error(t('config.error.notLoaded'));
  const value=structuredClone(working);
  const errors=[];
  for(const input of $('fields').querySelectorAll('[data-path]')){
+  if(input.dataset.path==='pcmCapture.allowPaddedStereo'){
+   if(input.indeterminate){
+    errors.push(Object.assign(Error(t('config.err.InvalidPaddedStereo')),{code:'InvalidPaddedStereo',field:input.dataset.path}));
+   }else if(!input.checked||value.pcmCapture?.allowPaddedStereo!==undefined){
+    setPath(value,input.dataset.path,input.checked);
+   }
+   continue;
+  }
+  if(input.dataset.path==='pcmCapture.stereoGainDb'){
+   // Preserve a valid draft even if capture was disabled after the edit.
+   // Omitted defaults must not create a pcmCapture block on older profiles.
+   try{
+    const gain=validateStereoGainDb(numeric(input.value,false));
+    if(gain!==0||value.pcmCapture?.stereoGainDb!==undefined)setPath(value,input.dataset.path,gain);
+   }catch(error){
+    error.code??='InvalidStereoGainDb';
+    error.field=input.dataset.path;
+    errors.push(error);
+   }
+   continue;
+  }
   if(input.dataset.path==='sampleRate'&&value.renderer==='binaural'&&input.value===''&&typeof value.sampleRate!=='number')continue;
   if(input.dataset.path==='binaural.nearFieldDvf'&&input.indeterminate)continue;
   if(input.dataset.path==='binaural.sofaFile'&&input.disabled){
@@ -5291,7 +5577,18 @@ function collect(options){
   const path=input.dataset.path;
   const kind=input.dataset.kind;
   const unitKind=input.dataset.unitKind;
+  // Do not turn omitted capture defaults into structural changes when only
+  // an input gain was edited. Explicit changes still go through setPath.
   if(path==='pcmCapture.enabled'&&!input.checked&&!value.pcmCapture)continue;
+  if(path==='wasapiUpmix.enabled'&&!input.checked&&!value.wasapiUpmix)continue;
+  if(path==='mediaFoundation.enabled'&&!input.checked&&!value.mediaFoundation)continue;
+  if(path==='pcmCapture.sourcePid'&&input.value==='0'&&value.pcmCapture?.sourcePid===undefined)continue;
+  if((path==='pcmCapture.captureDll'||path==='pcmCapture.ingressDll')&&working.pcmCapture?.enabled
+    &&!getPath(working,path)&&input.value===getPath(loaded?.formDefaults,path))continue;
+  if(path==='wasapi.mode'&&input.value==='shared'&&value.wasapi?.mode===undefined&&loaded?.config?.outputBackend==='wasapi')continue;
+  if(path==='wasapi.periodFrames'&&input.value==='480'&&value.wasapi?.periodFrames===undefined&&loaded?.config?.outputBackend==='wasapi')continue;
+  if(path==='unifiedSlotProfile'&&input.value==='standard'&&value.unifiedSlotProfile===undefined)continue;
+  if(path==='unifiedPrimaryPolicy'&&input.value==='legacy'&&value.unifiedPrimaryPolicy===undefined)continue;
   try{
    const nextVal=kind==='checkbox'?input.checked:kind==='toggle'?isButtonPressed(input):unitKind?resolveUnitRawValue(input,unitKind):(kind==='integer'||kind==='number'?numeric(input.value,kind==='integer')-Number(input.dataset.offset??0):input.value);
    setPath(value,path,nextVal);
@@ -5300,6 +5597,10 @@ function collect(options){
    errors.push(error);
    continue;
   }
+ }
+ if(!working.positionMapping&&value.positionMapping?.mode==='scaled'&&value.positionMapping.reference===1){
+  if(working.positionMapping===null)value.positionMapping=null;
+  else delete value.positionMapping;
  }
  for(const input of eqFieldInputs()){
   if(input.disabled)continue;
@@ -5445,7 +5746,7 @@ async function applyLive(){
   setBusy:busy=>{writeBusy=busy;},
   request:async()=>{
    if(rawDirty)throw Error(t('config.error.applyRawFirst'));
-   const config=collect();
+   const config=collectForWrite();
    soloSnapshot=new Set(soloChannels);
    const solo=soloSnapshot.size>0?activeSoloArrayFromSet(soloSnapshot,deviceChannels(config).length):undefined;
    return ensureAuthorizedWrite('dsp/apply',{method:'POST',body:JSON.stringify(solo?{revision:loaded.revision,config,solo}:{revision:loaded.revision,config})});
@@ -5509,7 +5810,7 @@ async function saveConfig(){
  clearFieldErrors();writeBusy=true;if($('save'))$('save').disabled=true;renderPresetBar();
  try{
   if(rawDirty)throw Error(t('config.error.applyRawFirst'));
-  const config=collect();
+  const config=collectForWrite();
   const saved=await ensureAuthorizedWrite('config/'+targetId,{method:'PUT',body:JSON.stringify({revision:loaded.revision,config})});
   const currentRequest=id===targetId&&tabGeneration===startTabGen&&writeGeneration===startWriteGen;
   if(!currentRequest)return;

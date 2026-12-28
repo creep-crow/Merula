@@ -141,6 +141,23 @@ def check_headphone_errors(request, headers, revision, saved_path):
     )
     for rate in (88200, 47999.9, "96000", None):
         reject({"sampleRate": rate}, "InvalidBinauralSampleRate", "sampleRate")
+    for db in (0.125, -60.1, "-6", True, None):
+        reject(
+            {
+                "sourcePolicy": "unified",
+                "pcmCapture": {"enabled": True, "stereoGainDb": db},
+            },
+            "InvalidStereoGainDb",
+            "pcmCapture.stereoGainDb",
+        )
+    reject(
+        {
+            "sourcePolicy": "unified",
+            "pcmCapture": {"enabled": True, "allowPaddedStereo": 1},
+        },
+        "InvalidPaddedStereo",
+        "pcmCapture.allowPaddedStereo",
+    )
     for field, value in (
         ("outputBackend", "aoip"),
         ("outputLayout", "5.1.4"),
@@ -228,6 +245,89 @@ def check_headphone_errors(request, headers, revision, saved_path):
         "outputProcessing.convolution.channelFiles.C",
         expect_expected=False,
     )
+
+
+def check_pcm_stereo_gain(request, headers, saved_path, mock_state, root):
+    initial = {
+        "outputBackend": "asio",
+        "driver": "asio:test",
+        "sourcePolicy": "unified",
+        "master": 0.375,
+        "pcmCapture": {"enabled": True},
+    }
+    saved_path.write_text(json.dumps(initial), encoding="utf-8")
+    revision = hashlib.sha256(saved_path.read_bytes()).hexdigest()
+    mock_state.update(
+        session_state="running",
+        mode="apply",
+        active_rev=revision,
+        pending_rev=None,
+        dsp_error=None,
+        playback={
+            **initial,
+            "bridgeDll": str(
+                root / "build/nsp-product/runtime/release/nsp_croksor.dll"
+            ),
+            "asioDll": str(
+                root / "build/backend-relocation-20261022/asio/NSP.AsioOutput.dll"
+            ),
+            "pcmCapture": {
+                "enabled": True,
+                "captureDll": str(root / "build/pcm-capture-v1/NSP.PcmCapture.dll"),
+                "ingressDll": str(root / "build/pcm-capture-v1/NSP.PcmIngress.dll"),
+                "inputEndpointId": "{0.0.0.00000000}.{77b2c5f3-cf42-4d93-8770-8528e102135e}",
+            },
+        },
+    )
+    config = {**initial, "pcmCapture": {"enabled": True, "stereoGainDb": -7.75}}
+    status, body, _ = request(
+        "POST",
+        "/api/web/dsp/apply",
+        json.dumps({"revision": revision, "config": config}),
+        headers,
+    )
+    assert status == 200, body
+    result = json.loads(body)
+    assert result["appliedLive"] and result["config"] == config
+    saved = saved_path.read_bytes()
+    assert json.loads(saved) == config
+    assert result["revision"] == hashlib.sha256(saved).hexdigest()
+    structural = {
+        **config,
+        "pcmCapture": {**config["pcmCapture"], "allowPaddedStereo": False},
+    }
+    status, body, _ = request(
+        "POST",
+        "/api/web/dsp/apply",
+        json.dumps({"revision": result["revision"], "config": structural}),
+        headers,
+    )
+    assert (
+        status == 409
+        and json.loads(body)["error"] == "RestartRequiredForStructuralChange"
+    )
+    assert saved_path.read_bytes() == saved
+    for solo in (True, False):
+        status, body, _ = request(
+            "POST",
+            "/api/web/dsp/apply",
+            json.dumps(
+                {
+                    "revision": result["revision"],
+                    "config": {
+                        **initial,
+                        "pcmCapture": {"enabled": True, "stereoGainDb": -50},
+                    },
+                    "persist": False,
+                    "solo": [solo] + [False] * 11,
+                }
+            ),
+            headers,
+        )
+        assert status == 200 and json.loads(body)["transient"], body
+        sent = mock_state["reloads"][-1]["playback"]
+        assert sent["master"] == 0.375 and sent["pcmCapture"]["stereoGainDb"] == -7.75
+        assert saved_path.read_bytes() == saved
 
 
 def check_headphone_reload(request, headers, saved_path, mock_state, root):
@@ -2036,6 +2136,10 @@ def main():
                         request, headers, saved_path, mock_state, root
                     )
                     checks.append("binaural-live-dsp-and-profile-restart-boundary")
+                    check_pcm_stereo_gain(
+                        request, headers, saved_path, mock_state, root
+                    )
+                    checks.append("stereo-pcm-live-gain-and-transient-solo-isolation")
 
                     # Minimal config omitting module paths starts cleanly via control.zig
                     # and reports its first activeConfigurationRevision equal to Web's raw file revision.

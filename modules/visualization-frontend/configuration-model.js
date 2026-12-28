@@ -160,6 +160,79 @@ export function computeBiquadCoeffs(band,sampleRate=DSP_SAMPLE_RATE){
  const invA0=1/a0;
  return {b0:b0*invA0,b1:b1*invA0,b2:b2*invA0,a1:a1*invA0,a2:a2*invA0};
 }
+export function compileEqBiquads(bands,sampleRate=DSP_SAMPLE_RATE,computeCoeffs=computeBiquadCoeffs){
+ const coeffs=[];
+ for(const band of bands??[]){
+  if(!band||band.enabled===false)continue;
+  coeffs.push(computeCoeffs(band,sampleRate));
+ }
+ return {sampleRate,coeffs};
+}
+function evaluateBiquadCoeffsAtTrig(coeffs,cosW,sinW,cos2W,sin2W,baseDb=0){
+ let totalDb=baseDb;
+ for(let i=0;i<coeffs.length;i++){
+  const {b0,b1,b2,a1,a2}=coeffs[i];
+  const numRe=b0+b1*cosW+b2*cos2W;
+  const numIm=-(b1*sinW+b2*sin2W);
+  const denRe=1+a1*cosW+a2*cos2W;
+  const denIm=-(a1*sinW+a2*sin2W);
+  const numMag=Math.sqrt(numRe*numRe+numIm*numIm);
+  const denMag=Math.sqrt(denRe*denRe+denIm*denIm);
+  totalDb+=20*Math.log10(Math.max(1e-12,numMag/Math.max(1e-12,denMag)));
+ }
+ return totalDb;
+}
+export function evaluateCompiledEqMagnitudeDb(compiled,freqHz,preampDb=0){
+ const sampleRate=compiled?.sampleRate||DSP_SAMPLE_RATE;
+ const coeffs=compiled?.coeffs??[];
+ const baseDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ if(coeffs.length===0)return baseDb;
+ const w=(2*Math.PI*freqHz)/sampleRate;
+ const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+ return evaluateBiquadCoeffsAtTrig(coeffs,cosW,sinW,cos2W,sin2W,baseDb);
+}
+export function createEqEvaluator(bandsOrCompiled,preampDb=0,sampleRate=DSP_SAMPLE_RATE){
+ const compiled=Array.isArray(bandsOrCompiled)||!bandsOrCompiled?.coeffs
+  ?compileEqBiquads(bandsOrCompiled,sampleRate)
+  :bandsOrCompiled;
+ const baseDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ const sr=compiled.sampleRate||sampleRate;
+ const coeffs=compiled.coeffs;
+ return freqHz=>{
+  if(coeffs.length===0)return baseDb;
+  const w=(2*Math.PI*freqHz)/sr;
+  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+  return evaluateBiquadCoeffsAtTrig(coeffs,cosW,sinW,cos2W,sin2W,baseDb);
+ };
+}
+export function evaluateCompiledEqSamples(globalCompiled,channelCompiled,sampleFreqs,preampDb=0,includeChannel=false){
+ const sr=globalCompiled?.sampleRate||channelCompiled?.sampleRate||DSP_SAMPLE_RATE;
+ const globalCoeffs=globalCompiled?.coeffs??[];
+ const channelCoeffs=includeChannel?(channelCompiled?.coeffs??[]):[];
+ const baseDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ const effectiveSamples=[];
+ const channelSamples=[];
+ let upper=baseDb,lower=baseDb;
+ const twoPiOverSr=(2*Math.PI)/sr;
+ for(let i=0;i<sampleFreqs.length;i++){
+  const hz=sampleFreqs[i];
+  const w=twoPiOverSr*hz;
+  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+  const globalDb=evaluateBiquadCoeffsAtTrig(globalCoeffs,cosW,sinW,cos2W,sin2W,baseDb);
+  let effDb=globalDb;
+  if(includeChannel){
+   const chDb=evaluateBiquadCoeffsAtTrig(channelCoeffs,cosW,sinW,cos2W,sin2W,0);
+   channelSamples.push([hz,chDb]);
+   if(chDb>upper)upper=chDb;
+   if(chDb<lower)lower=chDb;
+   effDb=globalDb+chDb;
+  }
+  effectiveSamples.push([hz,effDb]);
+  if(effDb>upper)upper=effDb;
+  if(effDb<lower)lower=effDb;
+ }
+ return {effectiveSamples,channelSamples,upper,lower};
+}
 export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=DSP_SAMPLE_RATE){
  const w=(2*Math.PI*freqHz)/sampleRate;
  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
@@ -641,6 +714,16 @@ export function prepare(config,id){
  return value;
 }
 export const MIN_LINEAR_GAIN=0;
+// This is an input trim in dB, independent of the output unit selector.
+// Step sizes govern gestures only. Typed values and stored presets are not rounded.
+export const PCM_STEREO_GAIN=Object.freeze({min:-60,max:0,step:0.1,fine:0.01,reset:0,unit:'dB'});
+export function validateStereoGainDb(value){
+ if(value===undefined)return PCM_STEREO_GAIN.reset;
+ if(!Number.isFinite(value)||value<PCM_STEREO_GAIN.min||value>PCM_STEREO_GAIN.max){
+  throw Object.assign(Error(t('config.err.InvalidStereoGainDb')),{code:'InvalidStereoGainDb',field:'pcmCapture.stereoGainDb'});
+ }
+ return value;
+}
 export const MAX_LINEAR_GAIN=16;
 export const MAX_GAIN_DB=20*Math.log10(MAX_LINEAR_GAIN);
 export const MIN_DELAY_FRAMES=0;
@@ -820,14 +903,37 @@ function canonicalize(value){
  return value;
 }
 
-function stripLiveDspFields(config){
+function normalizedPlayback(config){
  const copy=finish(prepare(config,'playback'));
  // The form renders omitted paths as empty strings. Both select the
  // scheduler's install defaults, but any explicit module change is structural.
  if(copy.bridgeDll==='')delete copy.bridgeDll;
  if(copy.asioDll==='')delete copy.asioDll;
  if(copy.wasapi?.dllPath==='')delete copy.wasapi.dllPath;
+ return copy;
+}
+
+// Keep a gain-only write as small as the loaded document. Materializing the
+// form's implicit speaker map, limiter or EQ would change the native request.
+export function preserveStereoGainEdit(saved,next){
+ if(saved?.pcmCapture?.enabled!==true||next?.pcmCapture?.enabled!==true)return next;
+ const gain=next.pcmCapture.stereoGainDb;
+ if(gain===undefined)return next;
+ const edited=structuredClone(saved);
+ edited.pcmCapture.stereoGainDb=validateStereoGainDb(gain);
+ const comparable=config=>JSON.stringify(canonicalize(normalizedPlayback(config)));
+ return comparable(edited)===comparable(next)?edited:next;
+}
+
+function stripLiveDspFields(config){
+ const copy=normalizedPlayback(config);
  delete copy.master;
+ if(copy.pcmCapture){
+  delete copy.pcmCapture.stereoGainDb;
+  // Missing and explicit true are the same default. A real policy change
+  // changes the capture stream classifier and needs a new session.
+  if(copy.pcmCapture.allowPaddedStereo===true)delete copy.pcmCapture.allowPaddedStereo;
+ }
  if(copy.outputProcessing){
   delete copy.outputProcessing.bypass;
   delete copy.outputProcessing.trim;

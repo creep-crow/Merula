@@ -77,10 +77,11 @@ ruff format tools modules
 ## Cross-Platform Unit Tests (Linux CI: `.github/workflows/lint.yml`)
 
 In parallel with the `lint` job, the `cross-platform-tests` job on
-`ubuntu-latest` runs all cross-platform Python and Node suites (plus the
-25 Python test modules in `modules/lsac-capture/tests/` with pinned
-`numpy==2.5.4`, skipping only the Windows `WinDLL` mutex ownership test on
-non-Windows):
+`ubuntu-latest` runs all cross-platform Python and Node suites (including
+`test-spatial-pattern.js` via `npm run test:offline`, with its optional replay
+fixture skipped when absent, plus the 25 Python test modules in
+`modules/lsac-capture/tests/` with pinned `numpy==2.5.4`, skipping only the
+Windows `WinDLL` mutex ownership test on non-Windows):
 
 ```bash
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
@@ -110,6 +111,34 @@ printf 'jsonschema==4.26.0\n' | uv pip compile --universal --python-version 3.12
 Restore the file header comment, update `docs/core-source-manifest.json`, and
 verify with `python -m unittest discover -s tools/ci -p 'test_*.py' -v` and
 `python tools/ci/Verify-Candidate.py`.
+
+### Refreshing Pinned GitHub Actions SHAs
+
+Every non-local `uses:` entry across `.github/workflows/*.yml` must pin a full
+40-character lowercase hexadecimal commit SHA with a trailing `# vX.Y.Z`
+version comment (local `./` reusable workflow calls such as
+`./.github/workflows/lint.yml` remain allowed), enforced by
+`tools/ci/test_workflow_action_pins.py`.
+
+When upgrading a pinned GitHub Action locally:
+
+1. Resolve the target release tag to its underlying commit SHA (preferring the
+   dereferenced `^{}` commit SHA when the tag is annotated):
+
+   ```bash
+   git ls-remote --tags https://github.com/actions/checkout.git refs/tags/v7.0.1^{} refs/tags/v7.0.1
+   ```
+
+2. Update the `<owner>/<repo>@<40-char-sha> # vX.Y.Z` reference in every
+   affected workflow under `.github/workflows/*.yml`.
+3. Refresh the LF-normalized SHA-256 entries in `docs/core-source-manifest.json`.
+4. Verify locally:
+
+   ```bash
+   python -m unittest discover -s tools/ci -p 'test_*.py' -v
+   actionlint .github/workflows/*.yml
+   python tools/ci/Verify-Candidate.py
+   ```
 
 ## Native Windows Lint Checks (Windows CI: `.github/workflows/windows-build.yml`, `.github/workflows/windows-release.yml`)
 
@@ -202,6 +231,11 @@ fresh and executes every suite—including the five cross-platform suites
 active on Windows. Core also requires the product DLLs and runs the
 Windows-specific Croksor headphone, PCM ingress and LIRA tests that
 cannot run on Linux.
+To build `Merula.exe` and run all FSA native C tests locally (including
+`nsp-control-test.exe` and `audio-layout-test.exe` with no arguments), use
+`./modules/fsa-integration/Build-Integration.ps1` (pass `-FsaOnly` to skip
+rebuilding Zig scheduler, telemetry, and managed hook dependencies); do not use
+the deprecated legacy `modules/fsa-integration/native/build.ps1` script.
 
 Croksor feature and profile coverage split:
 

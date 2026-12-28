@@ -2214,6 +2214,7 @@ try{
    const capture=zh?'PCM 捕获':'PCM capture';
    const captured=zh?'PCM 累计捕获帧数':'PCM frames captured (total)';
    const telemetry=zh?'实时遥测':'Live telemetry';
+   const modeLabel=zh?'PCM 输入识别结果':'Detected PCM input';
    const counts=zh?'输出端累计接收 / 写入帧数':'Output frames received / written (total)';
    dataState='waiting-or-stale';
    await pollHealth({mediaFoundation:error,pcmCapture:waiting,output:idle},fixed);
@@ -2231,6 +2232,20 @@ try{
    assert.match(summary().get(capture),zh?/已绑定 1 路/:/1 source bound/);
    assert.match(hint(),zh?/固定源流 2.*选流方式/:/fixed stream 2.*source selection policy/i);
    assert.equal(summary().get(captured),'0','A binding does not imply frames');
+   assert.equal(summary().has(modeLabel),false);
+   for(const [stereoMode,label] of [
+    ['direct',zh?/声明.*2\.0/:/Declared.*2\.0/],
+    ['padded',zh?/补零立体声/:/Zero-padded stereo/],
+    ['other',zh?/多声道或其他/:/Multichannel or other/],
+    ['mixed',zh?/混合输入类型/:/Mixed input types/]
+   ]){
+    await pollHealth({pcmCapture:{...active,stereoMode},output:frames});
+    assert.match(summary().get(modeLabel),label);
+   }
+   for(const update of [{sourceCount:0},{sourceCount:null},{state:'waiting'},{state:'stale'},{enabled:false},{stereoMode:'unexpected'},{stereoMode:null}]){
+    await pollHealth({pcmCapture:{...active,stereoMode:'padded',...update},output:frames});
+    assert.equal(summary().has(modeLabel),false,'Only known active modes may appear');
+   }
    await pollHealth({pcmCapture:waiting,output:idle},fixed);
    assert.match(hint(),zh?/尚未收到.*固定源流 2/:/no frames.*fixed stream 2/);
    await pollHealth({pcmCapture:active,output:idle},{...fixed,outputBackend:'wasapi',pcmCapture:{enabled:true,routeToOutput:true}});
@@ -2915,6 +2930,136 @@ try{
    assert.equal(handlesAfterApBlur[3].querySelectorAll('circle').length,1,'Blurring non-gain handle removes active halo circle in place');
    assert.equal(handlesAfterApBlur[3].querySelector('circle').attrs.stroke,'var(--eq-node-rim)','Blurring non-gain handle restores theme-aware stroke in place');
    setLanguage('en');
+   scaleBtn('auto').listeners.click();
+
+   // 15. Persistent layered SVG & handle reuse: dragging without scale/geometry changes triggers
+   // zero svg.replaceChildren(), zero legendEl.replaceChildren(), and zero handle listener re-attachments.
+   lSvg.getBoundingClientRect=()=>({left:0,top:0,width:920,height:240});
+   const legendNode=element('fields').querySelector('[data-eq-legend="true"]');
+   const origSvgReplace=lSvg.replaceChildren.bind(lSvg);
+   const origLegendReplace=legendNode.replaceChildren.bind(legendNode);
+   let svgReplaceCalls=0,legendReplaceCalls=0;
+   lSvg.replaceChildren=(...args)=>{svgReplaceCalls++;return origSvgReplace(...args);};
+   legendNode.replaceChildren=(...args)=>{legendReplaceCalls++;return origLegendReplace(...args);};
+   const persistHandlesBefore=lSvg.querySelectorAll('.eq-band-handle');
+   const persistEffCurveBefore=lSvg.querySelector('[data-eq-curve="effective"]');
+   const persistChCurveBefore=lSvg.querySelector('[data-eq-curve="channel"]');
+   const persistGridChildrenBefore=[...lSvg.querySelector('.eq-grid').children];
+   const persistAxesChildrenBefore=[...lSvg.querySelector('.eq-axes').children];
+   let handleListenerAdds=0;
+   const origHandleAddListeners=persistHandlesBefore.map(h=>{
+    const orig=h.addEventListener.bind(h);
+    h.addEventListener=(...args)=>{handleListenerAdds++;return orig(...args);};
+    return orig;
+   });
+   try{
+    const [pStartX,pStartY]=parseTransform(persistHandlesBefore[0]);
+    persistHandlesBefore[0].listeners.pointerdown({clientX:pStartX,clientY:pStartY,pointerId:80,preventDefault(){}});
+    dispatchWindow('pointermove',{clientX:pStartX+24,clientY:pStartY-12,pointerId:80});
+    dispatchWindow('pointermove',{clientX:pStartX+48,clientY:pStartY-20,pointerId:80});
+    assert.equal(svgReplaceCalls,0,'Pointer drag frames must not call svg.replaceChildren()');
+    assert.equal(legendReplaceCalls,0,'Pointer drag frames must not call legendEl.replaceChildren()');
+    assert.equal(handleListenerAdds,0,'Pointer drag frames must not re-attach handle event listeners');
+    const persistHandlesDuring=lSvg.querySelectorAll('.eq-band-handle');
+    assert.equal(persistHandlesDuring.length,persistHandlesBefore.length);
+    persistHandlesBefore.forEach((node,i)=>assert.equal(persistHandlesDuring[i],node,`Handle ${i} DOM node is reused during drag`));
+    assert.equal(lSvg.querySelector('[data-eq-curve="effective"]'),persistEffCurveBefore,'Effective curve path node is mutated in place');
+    assert.equal(lSvg.querySelector('[data-eq-curve="channel"]'),persistChCurveBefore,'Channel curve path node is mutated in place');
+    assert.deepEqual(lSvg.querySelector('.eq-grid').children,persistGridChildrenBefore,'Static grid layer is not rebuilt during drag');
+    assert.deepEqual(lSvg.querySelector('.eq-axes').children,persistAxesChildrenBefore,'Static axes layer is not rebuilt during drag');
+    dispatchWindow('pointerup',{pointerId:80});
+    assert.equal(svgReplaceCalls,0,'Finishing drag without scale/geometry change does not call svg.replaceChildren()');
+    assert.equal(legendReplaceCalls,0,'Finishing drag without legend key change does not call legendEl.replaceChildren()');
+   }finally{
+    lSvg.replaceChildren=origSvgReplace;
+    legendNode.replaceChildren=origLegendReplace;
+    persistHandlesBefore.forEach((h,i)=>{h.addEventListener=origHandleAddListeners[i];});
+   }
+
+   // 16. requestAnimationFrame coalescing: multiple pointermove events in one frame trigger at most one
+   // drawGraph execution, and finishDrag (pointerup, Escape, Ctrl+S, pointercancel) cancels pending frames
+   // and commits or reverts the exact final drag coordinates synchronously.
+   let rafSeq=0;
+   const rafQueue=new Map();
+   const cancelledFrames=[];
+   globalThis.window.requestAnimationFrame=cb=>{const id=++rafSeq;rafQueue.set(id,cb);return id;};
+   globalThis.window.cancelAnimationFrame=id=>{cancelledFrames.push(id);rafQueue.delete(id);};
+   const flushNextRaf=()=>{
+    const next=rafQueue.entries().next();
+    if(next.done)return false;
+    const [id,cb]=next.value;
+    rafQueue.delete(id);
+    cb(16);
+    return true;
+   };
+   try{
+    const rafHandle=lSvg.querySelectorAll('.eq-band-handle')[0];
+    const [rStartX,rStartY]=parseTransform(rafHandle);
+    const effPathEl=lSvg.querySelector('[data-eq-curve="effective"]');
+    const origSetAttr=effPathEl.setAttribute.bind(effPathEl);
+    let curveUpdates=0;
+    effPathEl.setAttribute=(k,v)=>{if(k==='d')curveUpdates++;return origSetAttr(k,v);};
+    try{
+     // 16a. 4 pointermoves within one frame coalesce into 1 rAF and 1 curve update.
+     rafHandle.listeners.pointerdown({clientX:rStartX,clientY:rStartY,pointerId:90,preventDefault(){}});
+     const gainBeforeRaf=gainInput0().value;
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-10,pointerId:90});
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-16,pointerId:90});
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-20,pointerId:90});
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-24.5,pointerId:90});
+     assert.equal(rafQueue.size,1,'Multiple pointermove events in one frame schedule only one rAF callback');
+     assert.equal(curveUpdates,0,'Curve does not redraw synchronously before rAF fires');
+     assert.equal(gainInput0().value,gainBeforeRaf,'Inputs wait for coalesced rAF callback');
+     assert.equal(flushNextRaf(),true);
+     assert.equal(curveUpdates,1,'Flushing the coalesced rAF executes drawGraph exactly once');
+     const expectedAfterFirstRaf=String(Math.round((Number(gainBeforeRaf.replace('−','-'))+3)*10)/10);
+     assert.equal(gainInput0().value,expectedAfterFirstRaf,'Coalesced rAF applies the final pointermove position');
+
+     // 16b. pointerup while a rAF is pending cancels the queued frame and commits exact final coordinates synchronously.
+     assert.equal(rafQueue.size,0);
+     dispatchWindow('pointermove',{clientX:rStartX,clientY:rStartY-24.5-8.1667,pointerId:90});
+     assert.equal(rafQueue.size,1,'Subsequent move queues a new rAF');
+     const queuedUpId=[...rafQueue.keys()][0];
+     dispatchWindow('pointerup',{pointerId:90});
+     assert.equal(rafQueue.size,0,'pointerup clears pending rAF queue');
+     assert.ok(cancelledFrames.includes(queuedUpId),'pointerup cancels the pending animation frame');
+     const expectedCommitted=String(Math.round((Number(expectedAfterFirstRaf.replace('−','-'))+1)*10)/10);
+     assert.equal(gainInput0().value,expectedCommitted,'pointerup commits the exact final un-flushed drag coordinate');
+
+     // 16c. Escape while a rAF is pending cancels the queued frame and reverts cleanly.
+     const [escX,escY]=parseTransform(rafHandle);
+     rafHandle.listeners.pointerdown({clientX:escX,clientY:escY,pointerId:91,preventDefault(){}});
+     dispatchWindow('pointermove',{clientX:escX,clientY:escY-24.5,pointerId:91});
+     const queuedEscId=[...rafQueue.keys()][0];
+     dispatchWindow('keydown',{key:'Escape'});
+     assert.ok(cancelledFrames.includes(queuedEscId),'Escape cancels pending animation frame');
+     assert.equal(gainInput0().value,expectedCommitted,'Escape discards un-flushed drag preview');
+
+     // 16d. Ctrl+S while a rAF is pending cancels the queued frame and commits exact final coordinates synchronously.
+     const [saveX,saveY]=parseTransform(rafHandle);
+     rafHandle.listeners.pointerdown({clientX:saveX,clientY:saveY,pointerId:92,preventDefault(){}});
+     dispatchWindow('pointermove',{clientX:saveX,clientY:saveY+24.5,pointerId:92});
+     const queuedSaveId=[...rafQueue.keys()][0];
+     dispatchWindow('keydown',{key:'s',ctrlKey:true});
+     assert.ok(cancelledFrames.includes(queuedSaveId),'Ctrl+S cancels pending animation frame');
+     const expectedAfterCtrlS=String(Math.round((Number(expectedCommitted.replace('−','-'))-3)*10)/10);
+     assert.equal(gainInput0().value,expectedAfterCtrlS,'Ctrl+S commits exact final un-flushed drag coordinate');
+
+     // 16e. pointercancel while a rAF is pending cancels the queued frame and reverts cleanly.
+     const [canX,canY]=parseTransform(rafHandle);
+     rafHandle.listeners.pointerdown({clientX:canX,clientY:canY,pointerId:93,preventDefault(){}});
+     dispatchWindow('pointermove',{clientX:canX,clientY:canY-24.5,pointerId:93});
+     const queuedCancelId=[...rafQueue.keys()][0];
+     dispatchWindow('pointercancel',{pointerId:93});
+     assert.ok(cancelledFrames.includes(queuedCancelId),'pointercancel cancels pending animation frame');
+     assert.equal(gainInput0().value,expectedAfterCtrlS,'pointercancel reverts un-flushed drag preview');
+    }finally{
+     effPathEl.setAttribute=origSetAttr;
+    }
+   }finally{
+    delete globalThis.window.requestAnimationFrame;
+    delete globalThis.window.cancelAnimationFrame;
+   }
   }finally{
    globalThis.window=prevWin;
   }
@@ -3263,6 +3408,201 @@ try{
  assert.equal(gainLockNoteZh.textContent,'不适用');
  setLanguage('en');
 
+ // Source trim is in dB before upmixing. It must never affect the master,
+ // inherit the output unit selector, or require a restart by itself.
+ {
+  const path='pcmCapture.stereoGainDb';
+  const gain=()=>input(path);
+  const padded=()=>input('pcmCapture.allowPaddedStereo');
+  const changePadded=enabled=>{padded().checked=enabled;padded().listeners.change();};
+  const reset=()=>element('fields').querySelector('[data-reset-stereo-gain]');
+  const submit=()=>element('configForm').listeners.submit({preventDefault(){}});
+  const key=(key,shiftKey=false)=>gain().listeners.keydown({key,shiftKey,preventDefault(){}});
+  const type=value=>{
+   gain().listeners.focus();
+   gain().value=String(value);
+   gain().listeners.input();
+   key('Enter');
+  };
+  const toggle=enabled=>{
+   const checkbox=input('pcmCapture.enabled');
+   checkbox.checked=enabled;
+   checkbox.listeners.change();
+  };
+  const base={
+   renderer:'roar',mode:'olr',outputBackend:'asio',outputLayout:'7.1.4',sourcePolicy:'unified',sourceStream:0,
+   bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',
+   sampleRate:48000,master:0.75,mediaFoundation:{enabled:false},positionMapping:{mode:'scaled',reference:1},
+   pcmCapture:{enabled:true,captureDll:'D:/capture.dll',ingressDll:'D:/ingress.dll'}
+  };
+  answerDialog=()=>true;
+  playback=structuredClone(base);
+  sessionState='running';currentRevision='stereo-draft-base';activeConfigurationRevision=currentRevision;
+  pendingConfigurationRevision=null;dspReloadError=null;liveApplyMode='applied';presetActivateMode='applied';
+  for(const sparse of [
+   {renderer:'roar',outputBackend:'asio',driver:'asio:{fixture}',sourcePolicy:'unified',pcmCapture:{enabled:true}},
+   {renderer:'binaural',outputBackend:'wasapi',wasapi:{endpointId:mockEndpoints[0].id},sourcePolicy:'unified',pcmCapture:{enabled:true}}
+  ]){
+   playback=structuredClone(sparse);
+   currentRevision='sparse-'+sparse.renderer;activeConfigurationRevision=currentRevision;
+   await nextPoll();await element('reload').onclick();
+   type(-3);
+   assert.equal(element('save').dataset.mode,'live',sparse.renderer);
+   await submit();
+   assert.deepEqual(playback,{...sparse,pcmCapture:{enabled:true,stereoGainDb:-3}});
+   input('pcmCapture.captureDll').value='D:/other.dll';
+   input('pcmCapture.captureDll').listeners.input();
+   assert.equal(element('save').dataset.mode,'restart','Explicitly changing a capture module remains structural');
+  }
+  playback=structuredClone(base);
+  currentRevision='stereo-draft-base';activeConfigurationRevision=currentRevision;
+  await nextPoll();
+  await element('reload').onclick();
+  assert.equal(gain().value,'0');
+  assert.equal(gain().attrs.role,'spinbutton');
+  assert.equal(gain().attrs['aria-valuemin'],'-60');
+  assert.equal(gain().attrs['aria-valuemax'],'0');
+  assert.equal(gain().dataset.displayUnit,'dB');
+  assert.equal(reset().type,'button');
+  assert.equal(reset().disabled,true);
+  assert.equal(element('save').disabled,true);
+  assert.match(gain().parentElement.querySelector('span').textContent,/FL \+ FR.*spatial objects.*master volume/);
+  assert.equal(padded().checked,true);
+  assert.equal(padded().disabled,false);
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).pcmCapture.stereoGainDb,undefined);
+  assert.equal(JSON.parse(element('rawConfig').value).pcmCapture.allowPaddedStereo,undefined);
+  key('ArrowDown');
+  assert.equal(gain().value,'−0.1');
+  key('Escape');
+  assert.equal(gain().value,'0');
+  assert.equal(element('save').disabled,true,'Cancelling a gesture leaves no dirty state');
+  key('ArrowDown');key('ArrowDown',true);key('Enter');
+  assert.equal(gain().value,'−0.11');
+  assert.equal(element('undoAction').hidden,false);
+  assert.equal(element('save').dataset.mode,'live','A legacy PCM profile needs no structural edit for the stereo gain');
+  element('undoAction').onclick();
+  assert.equal(gain().value,'0');
+  assert.equal(element('save').disabled,true);
+  type(-7.123456789);
+  unitToggle('gain','linear').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  assert.equal(input('master').value,'0.75');
+  const before={saves,liveApplies};
+  await submit();
+  assert.equal(saves,before.saves);
+  assert.equal(liveApplies,before.liveApplies+1);
+  assert.equal(playback.pcmCapture.stereoGainDb,-7.123456789);
+  assert.deepEqual(playback,{...base,pcmCapture:{...base.pcmCapture,stereoGainDb:-7.123456789}},'A single gain edit must not materialize any DSP or routing defaults');
+  assert.equal(playback.master,base.master);
+  assert.equal(element('save').disabled,true);
+  await element('reload').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  element('savePresetAs').onclick();
+  element('presetNameInput').value='Stereo trim';
+  await element('confirmSavePreset').onclick();
+  assert.equal(presetStore.get('Stereo trim').config.pcmCapture.stereoGainDb,-7.123456789);
+  reset().onclick();
+  assert.equal(gain().value,'0');
+  element('undoAction').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  gain().listeners.dblclick({preventDefault(){}});
+  assert.equal(gain().value,'0');
+  await submit();
+  assert.equal(playback.pcmCapture.stereoGainDb,0);
+  element('presetSelect').value='Stereo trim';element('presetSelect').listeners.change();
+  await element('applyPreset').onclick();
+  assert.equal(gain().value,'−7.123456789');
+  assert.equal(element('dirtyState').dataset.tone,'live');
+  assert.equal(playback.master,base.master);
+  changePadded(false);
+  assert.equal(element('save').dataset.mode,'restart');
+  changePadded(true);
+  assert.equal(element('save').dataset.mode,'live');
+  type(-60);
+  key('ArrowDown');key('Enter');
+  assert.equal(gain().value,'−60');
+  for(const bad of ['−60.1','0.1','NaN','-inf','1e400','']){
+   type(bad);
+   assert.equal(gain().value,'−60','Invalid typed input must restore the last accepted value');
+  }
+  changePadded(false);
+  toggle(false);
+  assert.equal(gain().disabled,true);
+  assert.equal(padded().disabled,true);
+  assert.equal(reset().disabled,true);
+  assert.equal(element('save').dataset.mode,'restart');
+  await submit();
+  assert.equal(playback.pcmCapture.enabled,false);
+  assert.equal(playback.pcmCapture.stereoGainDb,-60);
+  assert.equal(playback.pcmCapture.allowPaddedStereo,false);
+  await element('reload').onclick();
+  toggle(true);
+  assert.equal(gain().disabled,false);
+  assert.equal(padded().disabled,false);
+  assert.equal(padded().checked,false);
+  assert.equal(gain().value,'−60');
+  unitToggle('gain','db').onclick();
+  sessionState='stopped';activeConfigurationRevision=null;
+  await nextPoll();
+  for(const lang of ['en','zh']){
+   setLanguage(lang);
+   const zh=lang==='zh';
+   playback=structuredClone(base);
+   await element('reload').onclick();
+   assert.match(gain().parentElement.querySelector('label').textContent,zh?/原始立体声增益/:/Original stereo PCM gain/);
+   assert.match(gain().parentElement.querySelector('span').textContent,zh?/上混前.*FL \+ FR.*空间对象.*主音量/:/before upmixing.*FL \+ FR/);
+   const explain=gain().parentElement.querySelectorAll('small').find(item=>item.id===padded().attrs['aria-describedby']);
+   assert.match(explain.textContent,zh?/2\.0.*5\.1.*7\.1.*数字零.*暂时匹配.*不再匹配/:/2\.0.*5\.1.*7\.1.*digital zero.*multichannel intro.*this stream/i);
+   for(const bad of ['true',0,null]){
+    const raw=JSON.stringify({...base,pcmCapture:{...base.pcmCapture,allowPaddedStereo:bad}});
+    element('rawConfig').value=raw;
+    element('rawConfig').listeners.input();element('fromJson').onclick();
+    const count=saves;
+    await submit();
+    assert.equal(saves,count);
+    assert.equal(padded().indeterminate,true);
+    assert.equal(focusedElement,padded());
+    assert.match(element('result').textContent,/true.*false/);
+   }
+   for(const invalid of [null,'-3',false,1,-61]){
+    const raw=JSON.stringify({...base,pcmCapture:{...base.pcmCapture,stereoGainDb:invalid}});
+    element('rawConfig').value=raw;
+    element('rawConfig').listeners.input();element('fromJson').onclick();
+    const priorSaves=saves;
+    await submit();
+    assert.equal(saves,priorSaves);
+    assert.equal(focusedElement,gain());
+    assert.match(element('result').textContent,/−60.*0 dB/);
+    assert.equal(element('rawConfig').value,raw);
+   }
+   type(-12);
+   for(const error of ['InvalidStereoGainDb','PcmStereoGainUnavailable','PcmStereoGainFailed','PcmStereoGainRollbackFailed']){
+    nextPutError={error,field:path};
+    await submit();
+    assert.equal(focusedElement,gain());
+    assert.match(element('result').textContent,zh?/立体声增益/:/stereo (?:PCM )?gain/i);
+    assert.ok(!element('result').textContent.includes(error));
+   }
+   await submit();
+   assert.equal(playback.pcmCapture.stereoGainDb,-12);
+   changePadded(false);
+   await submit();
+   assert.equal(playback.pcmCapture.allowPaddedStereo,false);
+   sessionState='running';activeConfigurationRevision=currentRevision;
+   await nextPoll();await element('reload').onclick();
+   assert.equal(padded().checked,false);
+   type(-1.25);
+   assert.equal(element('save').dataset.mode,'live');
+   await submit();
+   assert.equal(playback.pcmCapture.allowPaddedStereo,false);
+   assert.equal(playback.pcmCapture.stereoGainDb,-1.25);
+   sessionState='stopped';activeConfigurationRevision=null;
+   await nextPoll();
+  }
+  setLanguage('en');
+  console.log('PASS manual stereo PCM gain, 0.1 dB steps, precision, reset, undo, live apply, presets, disabled draft and bilingual errors');
+ }
  console.log('PASS configuration page renders progressive disclosure, ASIO driver names, WASAPI endpoint picker, live WASAPI calibration, runtime summary, structured errors, live DSP, preset switcher bar, backend tab, and EN/ZH localization');
 }finally{setLanguage('en');for(const [key,value]of Object.entries(prior))globalThis[key]=value;}
 

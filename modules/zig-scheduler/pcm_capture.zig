@@ -16,6 +16,20 @@ const Submit = *const fn (?*anyopaque, u64, u32, [*]const u8, usize) callconv(.C
 const first_pcm_lane = 8;
 const pcm_sources = 8;
 
+pub const StereoGainApi = struct {
+    const Open = *const fn ([*:0]const u16, [*:0]const u16, ?*anyopaque, ?Submit, ?SubmitLeased, u32, f32, u32) callconv(.C) ?*anyopaque;
+    const Set = *const fn (?*anyopaque, f32) callconv(.C) c_int;
+    open: Open,
+    set: Set,
+
+    pub fn resolve(lib: *std.DynLib) ?StereoGainApi {
+        return .{
+            .open = lib.lookup(Open, "nsp_pcm_ingress_open_v2") orelse return null,
+            .set = lib.lookup(Set, "nsp_pcm_ingress_set_stereo_gain") orelse return null,
+        };
+    }
+};
+
 // Both DLLs must support the extended speaker tags. An older bridge or
 // ingress DLL continues using the original 7.1.4 packet contract.
 fn supportsExtendedBed(pipeline: *n.Pipeline) bool {
@@ -46,6 +60,13 @@ pub const Session = struct {
     ingressName: [:0]u16,
     ingressEvent: [:0]u16,
     openLeasedIngress: ?OpenIngressLeased = null,
+    gainApi: ?StereoGainApi = null,
+    preserveBed: bool = false,
+    stereoGainDb: f64 = 0,
+    allowPaddedStereo: bool = true,
+    // Only source attachment and live control share this lock. The PCM
+    // worker interpolates its own target without a callback into Zig.
+    gainMutex: std.Thread.Mutex = .{},
     sourceMask: ?SourceMask = null,
     activateSource: ?ActivateSource = null,
     ingressErrors: [pcm_sources]?anyerror = [_]?anyerror{null} ** pcm_sources,
@@ -58,6 +79,9 @@ pub const Session = struct {
         errdefer cap.close();
         var ing = try u.library(settings.ingressDll);
         errdefer ing.close();
+        try d.PcmCapture.validateGain(settings.stereoGainDb);
+        const gain_api = StereoGainApi.resolve(&ing);
+        if (settings.stereoGainDb != 0 and gain_api == null) return error.PcmStereoGainUnavailable;
         const openCap = try u.symbol(*const fn (u32, [*:0]const u16, u32, [*:0]const u16, [*:0]const u16) callconv(.C) ?*anyopaque, &cap, "nsp_pcm_capture_open");
         const closeCap = try u.symbol(Close, &cap, "nsp_pcm_capture_close");
         const closeIng = try u.symbol(Close, &ing, "nsp_pcm_ingress_close");
@@ -131,21 +155,57 @@ pub const Session = struct {
                 safe_identity.nodeExe = verified_node;
                 safe_identity.agentScript = verified_script;
                 safe_identity.backendExe = verified_backend;
-                const file = try u.join(&.{ out, "browser-identity-config.json" });
+                const verified_out_owned: ?[]u8 = if (module_guard.isWindowsDriveAbsolute(out))
+                    try module_guard.ensureDirNoReparse(u.a, out, null)
+                else if (module_guard.isProcessElevated())
+                    return error.UntrustedRuntimePath
+                else
+                    null;
+                defer if (verified_out_owned) |dir| u.a.free(dir);
+                const effective_out = verified_out_owned orelse out;
+                const verified_root: ?[]const u8 = verified_out_owned;
+                const file = try u.join(&.{ effective_out, "browser-identity-config.json" });
                 defer u.a.free(file);
-                try u.writeJson(file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
+                if (verified_root) |root_dir| {
+                    try u.writeJsonUnderRoot(root_dir, file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
+                } else {
+                    try u.writeJson(file, .{ .inputEndpointId = settings.inputEndpointId, .browserIdentity = safe_identity });
+                }
                 const host = try u.fmt("{d}", .{pid});
                 defer u.a.free(host);
                 const owner = try u.fmt("{d}", .{u.c.GetCurrentProcessId()});
                 defer u.a.free(owner);
-                const log = try u.join(&.{ out, "browser-identity-agent.log" });
+                const log = try u.join(&.{ effective_out, "browser-identity-agent.log" });
                 defer u.a.free(log);
-                stopPath = try u.join(&.{ out, "browser-identity.stop" });
+                stopPath = try u.join(&.{ effective_out, "browser-identity.stop" });
                 u.remove(stopPath.?);
-                agent = u.spawnLogDeElevated(&.{ verified_node, verified_script, "--config", file, "--host-pid", host, "--owner-pid", owner, "--output", out }, log) catch null;
+                agent = u.spawnLogDeElevatedUnderRoot(&.{ verified_node, verified_script, "--config", file, "--host-pid", host, "--owner-pid", owner, "--output", effective_out }, log, verified_root) catch null;
             }
         }
-        return .{ .captureLib = cap, .ingressLib = ing, .capture = capture, .closeCapture = closeCap, .closeIngress = closeIng, .captureStats = cs, .ingressStats = is, .pipeline = pipeline, .shared = shared, .openIngress = openIng, .ingressName = wn, .ingressEvent = we, .identity = binding, .agent = agent, .agentStopPath = stopPath, .openLeasedIngress = openLeased, .sourceMask = sourceMask, .activateSource = activateSource };
+        return .{
+            .captureLib = cap,
+            .ingressLib = ing,
+            .capture = capture,
+            .closeCapture = closeCap,
+            .closeIngress = closeIng,
+            .captureStats = cs,
+            .ingressStats = is,
+            .pipeline = pipeline,
+            .shared = shared,
+            .openIngress = openIng,
+            .ingressName = wn,
+            .ingressEvent = we,
+            .identity = binding,
+            .agent = agent,
+            .agentStopPath = stopPath,
+            .openLeasedIngress = openLeased,
+            .sourceMask = sourceMask,
+            .activateSource = activateSource,
+            .gainApi = gain_api,
+            .preserveBed = extended,
+            .stereoGainDb = settings.stereoGainDb,
+            .allowPaddedStereo = settings.allowPaddedStereo,
+        };
     }
     pub fn startIngress(self: *Session) !void {
         if (self.sourceMask != null) {
@@ -153,7 +213,9 @@ pub const Session = struct {
             for (self.ingress) |handle| {
                 if (handle != null) return;
             }
-            return error.PcmIngressOpen;
+            // A quiet unified session may have no ring yet. Continue polling
+            // so later sources can inherit the most recent committed gain.
+            for (self.ingressErrors) |failure| if (failure != null) return error.PcmIngressOpen;
         } else {
             try self.attachSource(0, self.ingressName, self.ingressEvent);
         }
@@ -187,15 +249,25 @@ pub const Session = struct {
     /// Called by the control thread after the source has created its mapping.
     pub fn attachSource(self: *Session, source: u32, name: [:0]const u16, event: [:0]const u16) !void {
         if (source >= self.ingress.len) return error.PcmSourceUnavailable;
+        self.gainMutex.lock();
+        defer self.gainMutex.unlock();
         if (self.ingress[source] != null or self.stopped) return error.PcmIngressAlreadyStarted;
+        const gain = try d.PcmCapture.linearGain(self.stereoGainDb);
+        if (self.gainApi == null and self.stereoGainDb != 0) return error.PcmStereoGainUnavailable;
         if (self.shared) |pipeline| {
             const submit = try u.symbol(SubmitLeased, &pipeline.lib, "nsp_pipeline_submit_input_leased");
             const handle = try pipeline.input(first_pcm_lane + source);
-            self.ingress[source] = self.openLeasedIngress.?(name.ptr, event.ptr, handle, submit) orelse return error.PcmIngressOpen;
+            self.ingress[source] = (if (self.gainApi) |api|
+                api.open(name.ptr, event.ptr, handle, null, submit, @intFromBool(self.preserveBed), gain, @intFromBool(self.allowPaddedStereo))
+            else
+                self.openLeasedIngress.?(name.ptr, event.ptr, handle, submit)) orelse return error.PcmIngressOpen;
         } else {
             if (source != 0) return error.PcmSourceUnavailable;
             const pipeline = &self.pipeline.?;
-            self.ingress[source] = self.openIngress(name.ptr, event.ptr, pipeline.handle, pipeline.submit) orelse return error.PcmIngressOpen;
+            self.ingress[source] = (if (self.gainApi) |api|
+                api.open(name.ptr, event.ptr, pipeline.handle, pipeline.submit, null, @intFromBool(self.preserveBed), gain, @intFromBool(self.allowPaddedStereo))
+            else
+                self.openIngress(name.ptr, event.ptr, pipeline.handle, pipeline.submit)) orelse return error.PcmIngressOpen;
         }
         if (self.activateSource) |activate| {
             if (activate(self.capture, source) != 0) {
@@ -204,6 +276,45 @@ pub const Session = struct {
                 return error.PcmSourceActivation;
             }
         }
+    }
+    pub fn gainTarget(self: *Session) f64 {
+        self.gainMutex.lock();
+        defer self.gainMutex.unlock();
+        return self.stereoGainDb;
+    }
+
+    fn restoreGain(self: *Session, count: usize, prior: f32) !void {
+        var failed = false;
+        for (self.ingress[0..count]) |handle| {
+            if (handle != null and self.gainApi.?.set(handle, prior) != 0) failed = true;
+        }
+        if (failed) return error.PcmStereoGainRollbackFailed;
+    }
+
+    /// Every output pipeline has been prepared before entering this block.
+    /// Pin the set of attached rings until both input and output commit.
+    pub fn commitWithGain(self: *Session, db: f64, prepared: anytype) !void {
+        const gain = try d.PcmCapture.linearGain(db);
+        self.gainMutex.lock();
+        defer self.gainMutex.unlock();
+        if (self.stopped) return error.PcmStereoGainUnavailable;
+        const api = self.gainApi orelse return error.PcmStereoGainUnavailable;
+        const prior = try d.PcmCapture.linearGain(self.stereoGainDb);
+        if (db != self.stereoGainDb) {
+            for (self.ingress, 0..) |handle, source| {
+                if (handle != null and api.set(handle, gain) != 0) {
+                    try self.restoreGain(source, prior);
+                    return error.PcmStereoGainFailed;
+                }
+            }
+        }
+        for (prepared) |*entry| {
+            entry.commit() catch |err| {
+                if (db != self.stereoGainDb) try self.restoreGain(self.ingress.len, prior);
+                return err;
+            };
+        }
+        self.stereoGainDb = db;
     }
     pub fn refreshWindowLabels(self: *Session, capture_stats: u.Value, now: u64) !void {
         const sources = u.field(capture_stats, "sources");
@@ -259,7 +370,7 @@ pub const Session = struct {
         try self.refreshWindowLabels(cs.value, u.c.GetTickCount64());
         const path = try u.join(&.{ out, "pcm-capture.json" });
         defer u.a.free(path);
-        try u.writeJsonNoSync(path, .{ .inputEndpointId = settings.inputEndpointId, .routeToOutput = settings.routeToOutput, .sharedMemoryVersion = @as(u32, 3), .browserIdentity = if (self.identity) |identity| identity.enabled else false, .capture = cs.value, .ingress = ingress[0], .ingressSources = ingress, .ingressErrors = errors, .attachedSources = attached, .applicationWindow = self.windowLabels[0], .applicationWindows = self.windowLabels, .rendererProgress = if (self.shared) |p| p.progress() else self.pipeline.?.progress(), .mixesSpatialAndPcm = self.shared != null, .appliesWindowsSessionVolume = false });
+        try u.writeJsonNoSync(path, .{ .inputEndpointId = settings.inputEndpointId, .routeToOutput = settings.routeToOutput, .stereoGainDb = self.gainTarget(), .stereoGainSupported = self.gainApi != null, .sharedMemoryVersion = @as(u32, 3), .browserIdentity = if (self.identity) |identity| identity.enabled else false, .capture = cs.value, .ingress = ingress[0], .ingressSources = ingress, .ingressErrors = errors, .attachedSources = attached, .applicationWindow = self.windowLabels[0], .applicationWindows = self.windowLabels, .rendererProgress = if (self.shared) |p| p.progress() else self.pipeline.?.progress(), .mixesSpatialAndPcm = self.shared != null, .appliesWindowsSessionVolume = false });
     }
     pub fn stopAndFinish(self: *Session) void {
         if (self.stopped) return;

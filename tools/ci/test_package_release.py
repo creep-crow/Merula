@@ -298,6 +298,7 @@ class PackageReleaseTests(unittest.TestCase):
         # helper in the source ZIP alone cannot be used after installation.
         required = (
             "modules/zig-scheduler/Run-GameTelemetry.ps1",
+            "tools/Merula-PathGuard.ps1",
             "tools/zig-scheduler/Confirm-EndpointRestore.ps1",
             "modules/pipeline-init/pipeline.py",
             "modules/pipeline-init/Spatial-Format.ps1",
