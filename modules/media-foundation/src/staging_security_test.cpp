@@ -617,7 +617,10 @@ static void test_windows_staging_acl_reparse_and_hash() {
     check_stage_rc("reject_missing_app_pkg_reuse_stage", rc_no_app_pkg, 25,
                    __LINE__);
 
-    // 5c. Restore protected ACL and verify reuse succeeds again, then grant BUILTIN\Users Modify -> must fail closed.
+    // 5c. Restore protected ACL and verify reuse succeeds again, then verify
+    //     direct verify_handle_acl checks (including CREATOR OWNER
+    //     INHERIT_ONLY_ACE divergence from verify_protected_staging_policy) and
+    //     create_protected_staging_file before testing BUILTIN\Users Modify.
     check_bool(
         "restore_protected_dir_acl",
         run_cmd_quiet(
@@ -633,6 +636,70 @@ static void test_windows_staging_acl_reparse_and_hash() {
                    stage_and_verify_binaries(src_dir, stage_root, names, 2,
                                              true, dummy_out),
                    0, __LINE__);
+
+    {
+      check_bool("verify_handle_acl_rejects_null",
+                 !mft_guard::verify_handle_acl(nullptr, false), __LINE__);
+      check_bool("verify_handle_acl_rejects_invalid",
+                 !mft_guard::verify_handle_acl(INVALID_HANDLE_VALUE, true),
+                 __LINE__);
+      mft_guard::ScopedHandle dir_h(CreateFileW(
+          staged_dir.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+          OPEN_EXISTING,
+          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      check_bool("verify_handle_acl_open_dir", dir_h.valid(), __LINE__);
+      check_bool("verify_handle_acl_dir_ok",
+                 mft_guard::verify_handle_acl(dir_h.value, true), __LINE__);
+      check_bool("verify_handle_acl_dir_type_mismatch",
+                 !mft_guard::verify_handle_acl(dir_h.value, false), __LINE__);
+
+      const std::wstring cfg_path = staged_dir + L"\\merula-mft.ini";
+      check_bool("create_protected_staging_file_new",
+                 mft_guard::create_protected_staging_file(cfg_path, true),
+                 __LINE__);
+      check_bool("create_protected_staging_file_existing",
+                 mft_guard::create_protected_staging_file(cfg_path, true),
+                 __LINE__);
+      check_bool("create_protected_staging_file_policy",
+                 mft_guard::verify_protected_staging_policy(cfg_path, false,
+                                                            true),
+                 __LINE__);
+      mft_guard::ScopedHandle file_h(CreateFileW(
+          cfg_path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+          nullptr));
+      check_bool("verify_handle_acl_open_file", file_h.valid(), __LINE__);
+      check_bool("verify_handle_acl_file_ok",
+                 mft_guard::verify_handle_acl(file_h.value, false), __LINE__);
+      check_bool("verify_handle_acl_file_type_mismatch",
+                 !mft_guard::verify_handle_acl(file_h.value, true), __LINE__);
+
+      // Adding CREATOR OWNER (OI)(CI)(IO)F on a directory remains allowed by
+      // verify_handle_acl (explicit INHERIT_ONLY_ACE exemption) while
+      // verify_protected_staging_policy rejects it under strict staging rules.
+      check_bool("grant_creator_owner_io_dir",
+                 run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                               L"\" /grant *S-1-3-0:(OI)(CI)(IO)F /Q"),
+                 __LINE__);
+      check_bool("verify_handle_acl_allows_creator_owner_io_dir",
+                 mft_guard::verify_handle_acl(dir_h.value, true), __LINE__);
+      check_bool(
+          "verify_protected_staging_policy_rejects_creator_owner_io_dir",
+          !mft_guard::verify_protected_staging_policy(staged_dir, true, true),
+          __LINE__);
+      check_bool(
+          "remove_creator_owner_io_dir",
+          run_cmd_quiet(L"icacls.exe \"" + staged_dir +
+                        L"\" /remove *S-1-3-0 /Q"),
+          __LINE__);
+      check_bool(
+          "verify_protected_staging_policy_restored_after_creator_owner",
+          mft_guard::verify_protected_staging_policy(staged_dir, true, true),
+          __LINE__);
+    }
+
     check_bool("grant_users_modify_dir",
                run_cmd_quiet(L"icacls.exe \"" + staged_dir +
                              L"\" /grant *S-1-5-32-545:(OI)(CI)M /Q"),

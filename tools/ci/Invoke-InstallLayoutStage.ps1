@@ -20,6 +20,7 @@ param(
         'build/capture-fixture/nsp_fixture.dll',
         'modules/telemetry',
         'modules/zig-scheduler/Run-GameTelemetry.ps1',
+        'tools/Merula-PathGuard.ps1',
         'modules/pipeline-init/Spatial-Format.ps1',
         'modules/visualization-contract/contract.py',
         'contracts/output-layouts.json',

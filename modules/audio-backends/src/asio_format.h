@@ -26,6 +26,7 @@ public:
     std::uint64_t Available() const noexcept;
     std::uint64_t Free() const noexcept;
     bool Push(const float* frame, double sourcePosition) noexcept;
+    std::size_t PushBatch(const float* frames, const double* positions, std::size_t count) noexcept;
     bool Pop(float* frame, double& sourcePosition) noexcept;
     std::size_t PopBatch(float* frames, double* positions, std::size_t maxFrames) noexcept;
 private:
