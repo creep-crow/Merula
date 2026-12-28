@@ -196,6 +196,7 @@ fn installedFile(allocator: std.mem.Allocator, root: []const u8, relative: []con
     return if ((try file.stat()).kind == .file) path else null;
 }
 const FormDefaults = struct {
+    stereoDownmixFilter: ?[]const u8,
     pcmCapture: struct { captureDll: ?[]const u8, ingressDll: ?[]const u8, inputEndpointId: ?[]const u8 },
     wasapiUpmix: struct { dllPath: ?[]const u8, modelPath: ?[]const u8, freeSurroundDll: ?[]const u8, cpuFallbackDll: ?[]const u8 },
 };
@@ -207,7 +208,12 @@ fn formDefaults(ctx: Context, allocator: std.mem.Allocator) !FormDefaults {
             if (playback.validRenderEndpoint(id)) endpoint = id;
         }
     }
+    const stereo = try std.fs.path.join(allocator, &.{ ctx.root, "build/nsp-product/profiles/Merula-Stereo-48k.nbf" });
+    // Offer an installed profile only. Never rewrite a user's calibration
+    // when selecting a renderer, changing devices, or loading old presets.
+    const matrix = resolveConfinedFileNoReparse(allocator, ctx.root, stereo);
     return .{
+        .stereoDownmixFilter = matrix,
         .pcmCapture = .{
             .captureDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_capture_dll)),
             .ingressDll = try installedFile(allocator, ctx.root, module_guard.defaultRelativePath(.pcm_ingress_dll)),

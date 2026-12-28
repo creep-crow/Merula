@@ -256,6 +256,13 @@ pub fn isOutputConfiguredJson(bytes: []const u8) bool {
 fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
     const command = args[1];
     if (std.mem.eql(u8, command, "preflight")) {
+        if (u.option(args, "--playback-config")) |path| {
+            const bytes = try @import("lsac_filter.zig").readPlayback(path);
+            defer a.free(bytes);
+            var playback = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
+            defer playback.deinit();
+            try playback.value.checkLsacFilter();
+        }
         // The tray prepares the endpoint as soon as preflight succeeds.
         // Reject an incomplete install before any audio or pipeline work.
         for ([_]backend.SessionScript{ .launch, .restore, .query }) |script| {
@@ -285,10 +292,11 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
         var playback_revision: ?[64]u8 = null;
         if (u.option(args, "--playback-config")) |path| {
             if (!std.fs.path.isAbsolute(path)) return error.PlaybackProfileRequiresAbsolutePath;
-            const bytes = try u.read(path);
+            const bytes = try @import("lsac_filter.zig").readPlayback(path);
             defer a.free(bytes);
             if (!isOutputConfiguredJson(bytes)) return error.OutputConfigurationRequired;
             playback = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
+            try playback.?.value.checkLsacFilter();
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
             playback_revision = std.fmt.bytesToHex(digest, .lower);

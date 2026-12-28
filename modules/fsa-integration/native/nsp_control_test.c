@@ -149,6 +149,10 @@ static void test_parse_and_mapping(void) {
     const char *with_fault="{\"checkedAt\":1000,\"sessionState\":\"faulted\",\"fault\":{\"code\":\"HookActivationFailed\",\"category\":\"hook_activation\"}}";
     assert(nsp_extract_fault_category(with_fault,fault_cat,sizeof(fault_cat)));
     assert(!strcmp(fault_cat,"hook_activation"));
+    assert(nsp_extract_fault_category("{\"fault\":{\"code\":\"LsacFilterInvalid\",\"category\":\"config_invalid\"}}",fault_cat,sizeof(fault_cat)));
+    assert(!strcmp(fault_cat,"LsacFilterInvalid"));
+    assert(nsp_extract_fault_category("{\"fault\":{\"code\":\"LsacFilterUnavailable\",\"category\":\"device_unavailable\"}}",fault_cat,sizeof(fault_cat)));
+    assert(!strcmp(fault_cat,"device_unavailable"));
     assert(!nsp_extract_fault_category(run_ok,fault_cat,sizeof(fault_cat)));
     assert(fault_cat[0]==0);
 
@@ -201,6 +205,16 @@ static void test_parse_and_mapping(void) {
     assert(!strcmp(ini_fault_cat,"hook_activation"));
     assert(!nsp_parse_hook_status_ini_fault_category("[OTHER]\nFaultCategory=aoip_output\n",ini_fault_cat,sizeof(ini_fault_cat)));
     assert(!nsp_parse_hook_status_ini_fault_category("[NSP]\nCode=20\n",ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCode=LsacFilterUnavailable\nFaultCategory=config_invalid\n",ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!strcmp(ini_fault_cat,"LsacFilterUnavailable"));
+    assert(nsp_parse_hook_status_ini_fault_category("[NSP]\nFaultCategory=config_invalid\n[OTHER]\nFaultCode=LsacFilterInvalid\n",ini_fault_cat,sizeof(ini_fault_cat)));
+    assert(!strcmp(ini_fault_cat,"config_invalid"));
+#ifdef _WIN32
+    assert(nsp_fault_text_id(L"LsacFilterInvalid")==TXT_NSP_LSAC_INVALID);
+    assert(nsp_fault_text_id(L"LsacFilterUnavailable")==TXT_NSP_LSAC_UNAVAILABLE);
+    assert(wcsstr(fsa_text(FSA_ZH,TXT_NSP_LSAC_INVALID),L".nbf"));
+    assert(wcsstr(fsa_text(FSA_EN,TXT_NSP_LSAC_UNAVAILABLE),L".nbf"));
+#endif
 }
 
 static void test_dispatch_boundary(void) {
