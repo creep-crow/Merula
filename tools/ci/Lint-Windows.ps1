@@ -30,6 +30,7 @@ $crates = @(
     @{ Name = 'lsac-adapter'; Manifest = 'modules/lsac-adapter/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
     @{ Name = 'binaural-renderer'; Manifest = 'modules/binaural-renderer/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
     @{ Name = 'profile-windows'; Manifest = 'modules/binaural-renderer/profile-windows/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{} },
+    @{ Name = 'vector'; Manifest = 'modules/binaural-renderer/vector/Cargo.toml'; Config = @(); FeatureSets = @('', 'force-portable'); Env = @{} },
     @{ Name = 'mf-decoder'; Manifest = 'modules/media-foundation/decoder/Cargo.toml'; Config = @(); FeatureSets = @(''); Env = @{ HARLETTY_BUILD_OMNIPHONY_COMMIT = 'nsp-vendored-bridge-api-0.6.0' } }
 )
 
