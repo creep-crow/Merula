@@ -551,6 +551,163 @@
   #confirmAction::backdrop { background: rgb(14 14 14 / 55%); }
   #confirmText { margin-block: 12px 20px; font: 400 var(--text-body)/1.55 var(--font-ui); color: var(--ink-secondary); }
   #confirmAction .config-actions-buttons { justify-content: end; }
+  .first-run-setup {
+    margin-top: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-panel);
+    overflow: hidden;
+  }
+  .first-run-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 16px;
+    padding: 9px var(--section-pad);
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .first-run-header h2 {
+    margin: 0;
+    font: 600 var(--text-sm)/1.35 var(--font-display);
+    color: var(--ink-primary);
+  }
+  .first-run-meta {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: var(--text-micro);
+  }
+  .first-run-progress { color: var(--text-muted); font-family: var(--font-mono); }
+  .first-run-dismiss {
+    min-height: var(--ctl-h-sm);
+    padding: 2px 6px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: var(--text-micro);
+  }
+  .first-run-notice {
+    margin: 0;
+    padding: 8px var(--section-pad);
+    background: var(--accent-surface);
+    border-bottom: 1px solid var(--border-hairline);
+    color: var(--text-on-active);
+    font-size: var(--text-sm);
+  }
+  .first-run-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .first-run-step {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    padding: 9px var(--section-pad);
+    border-inline-start: 2px solid transparent;
+  }
+  .first-run-step + .first-run-step { border-top: 1px solid var(--border-hairline); }
+  .first-run-step[data-state="active"] {
+    background: var(--bg-raised);
+    border-inline-start-color: var(--accent);
+  }
+  .first-run-step[data-state="pending"] { color: var(--text-muted); }
+  .first-run-step-copy {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+  .first-run-badge {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 1px solid var(--border-control);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font: 600 11px/1 var(--font-mono);
+    flex: none;
+  }
+  .first-run-badge .icon { width: 12px; height: 12px; stroke-width: 2.25; }
+  .first-run-step[data-state="done"] .first-run-badge {
+    border-color: var(--status-live);
+    color: var(--ink-live);
+  }
+  .first-run-step[data-state="active"] .first-run-badge {
+    border-color: var(--accent);
+    color: var(--ink-accent);
+  }
+  .first-run-text {
+    margin: 0;
+    min-width: 0;
+    font-size: var(--text-sm);
+  }
+  .first-run-step-title { font-weight: 500; color: var(--ink-primary); }
+  .first-run-step[data-state="pending"] .first-run-step-title { color: var(--ink-secondary); }
+  .first-run-sep { margin-inline: 6px; color: var(--text-muted); }
+  .first-run-step-note { color: var(--text-muted); }
+  .first-run-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .first-run-backend {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    gap: 2px;
+    border: 1px solid var(--border-control);
+    border-radius: var(--radius-ctl);
+    background: var(--bg-well);
+  }
+  .first-run-backend button {
+    min-height: var(--ctl-h-sm);
+    padding: 2px 9px;
+    border: 1px solid transparent;
+    border-radius: calc(var(--radius-ctl) - 1px);
+    background: transparent;
+    color: var(--ink-secondary);
+    font-size: var(--text-micro);
+    font-weight: 500;
+  }
+  .first-run-backend button[aria-pressed="true"] {
+    background: var(--accent-surface);
+    border-color: var(--accent);
+    color: var(--text-on-active);
+  }
+  .first-run-device, .first-run-aoip-ip {
+    min-width: 190px;
+    max-width: 100%;
+    min-height: var(--ctl-h);
+    background-color: var(--bg-well);
+  }
+  .first-run-step[data-state="active"] .first-run-device,
+  .first-run-step[data-state="active"] .first-run-aoip-ip {
+    border-color: var(--accent);
+  }
+  .first-run-jump {
+    min-height: var(--ctl-h-sm);
+    padding: 3px 10px;
+    background: var(--bg-well);
+    color: var(--ink-secondary);
+    font-size: var(--text-micro);
+    flex: none;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .first-run-dismiss:hover, .first-run-backend button:hover, .first-run-jump:hover {
+      color: var(--ink-primary);
+    }
+    .first-run-jump:hover { background: var(--bg-raised); }
+  }
   @media (hover: hover) and (pointer: fine) {
     .config-tabs button:enabled:hover { color: var(--ink-primary); }
     .preset-action:enabled:hover { background: var(--bg-surface); }
@@ -580,6 +737,8 @@
 @layer overrides {
   @media (forced-colors: active) {
     .config-tabs button[aria-pressed="true"] { border-bottom-color: Highlight; }
+    .first-run-setup, .first-run-header, .first-run-step, .first-run-backend { border-color: ButtonBorder; }
+    .first-run-step[data-state="active"], .first-run-backend button[aria-pressed="true"] { border-color: Highlight; }
     .config-dock, #confirmAction, .config-disclosure > summary, .config-subdisclosure, .config-field[data-protocol] { border-color: ButtonBorder; }
     .configuration [aria-invalid="true"] { border-color: Mark; outline: 2px solid Mark; }
     .configuration :focus-visible, .configuration [aria-invalid="true"]:focus-visible {
