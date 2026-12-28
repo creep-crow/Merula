@@ -6373,7 +6373,7 @@
       "path": "modules/visualization-frontend/configuration-model.js",
       "sourcePath": "modules/visualization-frontend/configuration-model.js",
       "sourceSha256": "3000996c39c9d8f35cded181654ec78c5a5de47b1cde2506109e588919b1ecbd",
-      "sha256": "da814ccf23802bea55fe3aae87555c847d6397a96f161f7becf48a793ff11ba9",
+      "sha256": "888bd364990b787d748dde385d1178193847dde65d44bf2987467fea29a084da",
       "bytes": 40270
     },
     {
@@ -6408,7 +6408,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "cbf3f076db23e024cb2c300bf90821a5dbf8d478cb8a16211a94e6da98464fd7",
+      "sha256": "f19b764527e15c90ec9d16e7843f1ae4933a2df1c23eb16bad829d2fdbe9ab9a",
       "bytes": 266190
     },
     {
@@ -6427,7 +6427,7 @@
     },
     {
       "path": "modules/visualization-frontend/eq-probe.js",
-      "sha256": "ec99f55b30c432f84776b904ef8b9f9decbaf8a9687f798501ebf737833e2471",
+      "sha256": "1c992b987d201ae734751b9be6e8bf3975ef4126d72fd9a27407430061d279d8",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 3370
@@ -6712,14 +6712,14 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "e6b4319bcb532b2e52ec0a67fd09e336bde3e8e096c49d2bf55df017a08199a4",
+      "sha256": "1e24caacb6e3c1462522c0754a2bd68aba2a13f01b0cccd5b9ee0afd88505690",
       "bytes": 411735
     },
     {
       "path": "modules/visualization-frontend/test-configuration.js",
       "sourcePath": "modules/visualization-frontend/test-configuration.js",
       "sourceSha256": "9a8e7c2f0f03d2b0177d93a5805616ff3459cffbec44d225e679f3773e6d7909",
-      "sha256": "e05def21f5c79b00c150baac9bea161a782c1fd8bc9151fff8ebdd532dca63c3",
+      "sha256": "38e0886e4e81b571e67c4ac1f6075632697402f9ab871bbda37e12963ad616e6",
       "bytes": 41461
     },
     {
