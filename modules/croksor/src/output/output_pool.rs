@@ -106,6 +106,11 @@ unsafe extern "C" fn release(token: *mut c_void) {
     }
 }
 impl Sink {
+    pub fn set_hptf_gate(&mut self, gate: [f32; 2]) {
+        if let Some(processor) = self.native.as_mut() {
+            processor.set_hptf_gate(gate);
+        }
+    }
     pub fn process(&mut self, block: &mut Block, finish: bool) -> Result<usize, String> {
         let capacity = (block.data.len() / block.channels) as u32;
         if let Some(processor) = self.native.as_mut() {

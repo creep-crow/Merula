@@ -82,9 +82,11 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
     let text = [
         provenance.title.as_deref(),
         provenance.database_name.as_deref(),
+        provenance.listener_short_name.as_deref(),
         provenance.receiver_description.as_deref(),
         provenance.room_description.as_deref(),
         provenance.listener_description.as_deref(),
+        provenance.origin.as_deref(),
         provenance.comment.as_deref(),
     ]
     .into_iter()
@@ -92,22 +94,44 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
     .collect::<Vec<_>>()
     .join(" ")
     .to_ascii_lowercase();
-    let negated = ["uncompensated", "not compensated", "without headphone"]
-        .into_iter()
-        .any(|phrase| text.contains(phrase));
-    if !negated
-        && [
-            "headphone eq",
-            "headphone compensation",
-            "hp eq",
-            "hptf",
-            "compensated",
-            "equalized for",
-            "impulcifer",
-            "hesuvi",
-        ]
-        .into_iter()
-        .any(|phrase| text.contains(phrase))
+    let has_phrase = |haystack: &str, needle: &str| {
+        let words = |value: &str| {
+            value
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let haystack = words(haystack);
+        let needle = words(needle);
+        needle.len() <= haystack.len()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle.as_slice())
+    };
+    let baked = [
+        "headphone eq",
+        "headphone compensation",
+        "hp eq",
+        "hptf",
+        "impulcifer",
+        "hesuvi",
+        "equalized for headphone",
+        "compensated for headphone",
+    ];
+    let negated = [
+        "no headphone eq",
+        "without headphone",
+        "without hp eq",
+        "without hptf",
+        "not headphone compensated",
+        "uncompensated headphone",
+    ];
+    if text
+        .split(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'))
+        .any(|clause| {
+            baked.iter().any(|phrase| has_phrase(clause, phrase))
+                && !negated.iter().any(|phrase| has_phrase(clause, phrase))
+        })
     {
         return BrirCompensation::BakedIn;
     }
@@ -119,23 +143,16 @@ fn classify_provenance(provenance: &crate::sofa::Provenance) -> BrirCompensation
     }
     if ["eardrum", "drp", "tympanic", "5128"]
         .into_iter()
-        .any(|phrase| text.contains(phrase))
+        .any(|phrase| has_phrase(&text, phrase))
     {
         return BrirCompensation::Uncompensated(ReferencePlane::Eardrum);
     }
     if text.contains("free field") || text.contains("free-field") {
         return BrirCompensation::Uncompensated(ReferencePlane::FreeField);
     }
-    if [
-        "diffuse field",
-        "diffuse-field",
-        "ku100",
-        "wdr",
-        "kemar",
-        "uncompensated",
-    ]
-    .into_iter()
-    .any(|phrase| text.contains(phrase))
+    if ["diffuse field", "diffuse-field", "ku100", "ku 100", "wdr"]
+        .into_iter()
+        .any(|phrase| has_phrase(&text, phrase))
     {
         return BrirCompensation::Uncompensated(ReferencePlane::DiffuseField);
     }
@@ -436,6 +453,30 @@ mod tests {
         assert_eq!(
             classify_provenance(&with_comment("headphone compensated Impulcifer")),
             BrirCompensation::BakedIn
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("KU 100 diffuse-field compensated")),
+            BrirCompensation::Uncompensated(ReferencePlane::DiffuseField)
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("free-field compensated")),
+            BrirCompensation::Uncompensated(ReferencePlane::FreeField)
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("eardrum DRP 5128")),
+            BrirCompensation::Uncompensated(ReferencePlane::Eardrum)
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("no headphone eq")),
+            BrirCompensation::Unknown
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("uncompensated room, headphone eq applied")),
+            BrirCompensation::BakedIn
+        );
+        assert_eq!(
+            classify_provenance(&with_comment("uncompensated")),
+            BrirCompensation::Unknown
         );
         assert_eq!(
             classify_provenance(&with_comment(

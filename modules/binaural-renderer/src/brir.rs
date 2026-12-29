@@ -7,8 +7,13 @@ mod trim;
 
 use crate::{
     BedChannel, BinauralError, HeadPose, MAX_BED_CHANNELS, MAX_GAIN, MAX_SCENE_OBJECTS, SceneFrame,
-    audible_gain, brir_profile::BrirCompensation, brir_profile::PreparedBrir, flush_pcm,
-    nupols::Nupols, pcm_threshold, routing::bed_id, valid_pcm,
+    audible_gain,
+    brir_profile::{BrirCompensation, PreparedBrir},
+    flush_pcm,
+    nupols::Nupols,
+    pcm_threshold,
+    routing::bed_id,
+    valid_pcm,
 };
 use projection::{Pan, Projection};
 

@@ -9312,6 +9312,7 @@ pub struct Processor {
     pub(crate) target_hptf_mix: f64,
     pub(crate) hptf_xfade_left: u32,
     pub(crate) hptf_pending_retire: bool,
+    pub(crate) hptf_dirty: bool,
     pub(crate) hptf_gate: [f32; 2],
     test_signal: Option<std::sync::Arc<TestSignalControl>>,
     test_signal_front: u8,
@@ -9440,6 +9441,7 @@ impl Processor {
             target_hptf_mix: 0.,
             hptf_xfade_left: 0,
             hptf_pending_retire: false,
+            hptf_dirty: false,
             hptf_gate: [1., 1.],
             test_signal: None,
             test_signal_front: 0,
@@ -9623,6 +9625,7 @@ impl Processor {
         self.target_hptf_mix = self.hptf_mix;
         self.hptf_xfade_left = 0;
         self.hptf_pending_retire = false;
+        self.hptf_dirty = false;
     }
 
     /// Control thread only: attaches a wait-free HpTF snapshot handoff.
@@ -9641,7 +9644,11 @@ impl Processor {
     /// clamped here so downstream callers can interpolate safely in the audio
     /// loop without additional validation.
     pub(crate) fn set_hptf_gate(&mut self, gate: [f32; 2]) {
-        self.hptf_gate = [gate[0].clamp(0.0, 1.0), gate[1].clamp(0.0, 1.0)];
+        let next = [gate[0].clamp(0.0, 1.0), gate[1].clamp(0.0, 1.0)];
+        if next == [0.0, 0.0] && self.hptf_gate != [0.0, 0.0] {
+            self.hptf_dirty = true;
+        }
+        self.hptf_gate = next;
     }
 
     /// Control thread only: attaches wait-free live convolution handoff handle.
@@ -9690,6 +9697,36 @@ impl Processor {
         self.conv.is_some() && (self.conv_mix > 0.0 || self.target_conv_mix > 0.0)
     }
 
+    #[inline]
+    fn active_hptf_tail_frames(&self) -> u32 {
+        if self.hptf_mix == 0.0 && self.target_hptf_mix == 0.0 {
+            return 0;
+        }
+        let main_tail = self.hptf_conv.as_ref().map_or(0, |bank| bank.tail_frames());
+        let tail = if self.hptf_xfade_left > 0 {
+            let prev_tail = self
+                .hptf_prev
+                .as_ref()
+                .map_or(0, |bank| bank.tail_frames())
+                .min(self.hptf_xfade_left);
+            main_tail.max(prev_tail)
+        } else {
+            main_tail
+        };
+        if self.target_hptf_mix == 0.0 {
+            let audible_fade_frames =
+                ((self.hptf_mix * XFADE_FRAMES as f64).ceil() as u32).saturating_sub(1);
+            tail.min(audible_fade_frames)
+        } else {
+            tail
+        }
+    }
+
+    #[inline]
+    fn has_active_hptf(&self) -> bool {
+        self.hptf_conv.is_some() && (self.hptf_mix > 0.0 || self.target_hptf_mix > 0.0)
+    }
+
     /// Attaches a wait-free `TestSignalControl` handle for transient speaker
     /// verification signals without altering persisted `Config` ABI v2.
     pub fn attach_test_signal_control(&mut self) -> std::sync::Arc<TestSignalControl> {
@@ -9719,6 +9756,11 @@ impl Processor {
             || self.bypass_mix != self.target_bypass_mix
             || self.conv_mix != self.target_conv_mix
             || self.conv_xfade_left != 0
+            || self.hptf_mix != self.target_hptf_mix
+            || self.hptf_xfade_left != 0
+            || self.hptf_prev.is_some()
+            || self.hptf_pending_retire
+            || self.hptf_dirty
             || self.delay_xfade_left != 0
             || self.lookahead_xfade_left != 0
             || !self.eq.is_settled()
@@ -9807,32 +9849,91 @@ impl Processor {
     }
 
     fn poll_live_hptf(&mut self) {
+        if self.hptf_xfade_left > 0 {
+            return;
+        }
         let Some(live) = self.hptf_live.as_ref() else {
             return;
         };
         let Some(next) = live.poll() else {
             return;
         };
-        if let Some(old) = self.hptf_conv.take() {
-            live.retire(old);
+        let active = next.as_ref().is_some_and(|bank| bank.enabled());
+        if active {
+            let incoming = next.unwrap();
+            if self
+                .hptf_conv
+                .as_ref()
+                .is_some_and(|old| old.fingerprint() == incoming.fingerprint())
+            {
+                live.retire(incoming);
+                self.target_hptf_mix = 1.0;
+            } else if self.hptf_conv.is_some() && self.hptf_mix > 0.0 {
+                if let Some(prev) = self.hptf_prev.take() {
+                    live.retire(prev);
+                }
+                self.hptf_prev = self.hptf_conv.take();
+                self.hptf_conv = Some(incoming);
+                self.hptf_xfade_left = XFADE_FRAMES;
+                self.target_hptf_mix = 1.0;
+                self.hptf_dirty = false;
+            } else {
+                if let Some(old) = self.hptf_conv.take() {
+                    live.retire(old);
+                }
+                self.hptf_conv = Some(incoming);
+                self.hptf_mix = 0.0;
+                self.target_hptf_mix = 1.0;
+                self.hptf_dirty = false;
+            }
+        } else {
+            if let Some(unused) = next {
+                live.retire(unused);
+            }
+            self.target_hptf_mix = 0.0;
+            if self.hptf_mix == 0.0 {
+                if let Some(old) = self.hptf_conv.take() {
+                    live.retire(old);
+                }
+                if let Some(prev) = self.hptf_prev.take() {
+                    live.retire(prev);
+                }
+                self.hptf_pending_retire = false;
+                self.hptf_dirty = true;
+            } else {
+                self.hptf_pending_retire = true;
+            }
         }
-        self.hptf_prev = None;
-        self.hptf_conv = next;
-        self.hptf_mix = 0.0;
-        self.target_hptf_mix = self
-            .hptf_conv
-            .as_ref()
-            .is_some_and(|bank| bank.enabled())
-            .then_some(1.0)
-            .unwrap_or(0.0);
-        self.hptf_xfade_left = 0;
-        self.hptf_pending_retire = false;
     }
 
     /// Clears stale FIR convolution history and settles any in-progress bank swap
     /// or fade while the wet path is completely inaudible under full bypass.
     /// Wait-free and allocation-free on the audio thread.
     fn clear_convolution_for_full_bypass(&mut self) {
+        if self.target_hptf_mix == 0.0 {
+            self.hptf_mix = 0.0;
+            self.hptf_xfade_left = 0;
+            self.hptf_pending_retire = false;
+            self.hptf_dirty = true;
+            if let Some(live) = self.hptf_live.as_ref() {
+                if let Some(old) = self.hptf_conv.take() {
+                    live.retire(old);
+                }
+                if let Some(prev) = self.hptf_prev.take() {
+                    live.retire(prev);
+                }
+            } else {
+                // Without a live retire queue, keep the banks owned by the
+                // processor and clear their delay lines. Dropping a bank here
+                // would free its heap allocation on the audio thread.
+                if let Some(bank) = self.hptf_conv.as_mut() {
+                    bank.reset();
+                }
+                if let Some(bank) = self.hptf_prev.as_mut() {
+                    bank.reset();
+                }
+            }
+        }
         for _ in 0..2 {
             if self.conv_mix != self.target_conv_mix {
                 self.conv_mix = self.target_conv_mix;
@@ -10380,7 +10481,11 @@ impl Processor {
             self.has_input |= frames > 0;
             return Ok(());
         }
-        if self.config.neutral() && settled && self.live.is_none() && !self.has_active_convolution()
+        if self.config.neutral()
+            && settled
+            && self.live.is_none()
+            && !self.has_active_convolution()
+            && !self.has_active_hptf()
         {
             if samples.iter().any(|s| !s.is_finite()) {
                 return Err("Invalid output sample".into());
@@ -10580,24 +10685,103 @@ impl Processor {
 
     #[inline(always)]
     fn process_hptf_frame(&mut self, frame: &mut [f32], position: usize, block_frames: usize) {
-        if frame.len() < 2 || (self.hptf_mix <= 0.0 && self.target_hptf_mix <= 0.0) {
+        if frame.len() < 2 {
             return;
         }
-        let t = position as f32 / block_frames.max(1) as f32;
+        if self.hptf_mix <= 0.0 && self.target_hptf_mix <= 0.0 {
+            if self.hptf_dirty {
+                if let Some(bank) = self.hptf_conv.as_mut() {
+                    bank.reset();
+                }
+                self.hptf_dirty = false;
+            }
+            if self.hptf_pending_retire {
+                if let Some(live) = self.hptf_live.as_ref() {
+                    if let Some(old) = self.hptf_conv.take() {
+                        live.retire(old);
+                    }
+                    if let Some(old) = self.hptf_prev.take() {
+                        live.retire(old);
+                    }
+                }
+                self.hptf_pending_retire = false;
+                self.hptf_dirty = true;
+            }
+            return;
+        }
+        let t = (position + 1) as f32 / block_frames.max(1) as f32;
         let gate = self.hptf_gate[0] + (self.hptf_gate[1] - self.hptf_gate[0]) * t;
         let mix = (self.hptf_mix as f32 * gate).clamp(0.0, 1.0);
         if mix == 0.0 {
+            if self.hptf_dirty {
+                if let Some(bank) = self.hptf_conv.as_mut() {
+                    bank.reset();
+                }
+                self.hptf_dirty = false;
+            }
+            if self.hptf_mix == 0.0 && self.target_hptf_mix == 0.0 && self.hptf_pending_retire {
+                if let Some(live) = self.hptf_live.as_ref() {
+                    if let Some(old) = self.hptf_conv.take() {
+                        live.retire(old);
+                    }
+                    if let Some(old) = self.hptf_prev.take() {
+                        live.retire(old);
+                    }
+                }
+                self.hptf_pending_retire = false;
+                self.hptf_dirty = true;
+            }
             return;
         }
-        let Some(bank) = self.hptf_conv.as_mut() else {
-            return;
-        };
         let dry_l = frame[0];
         let dry_r = frame[1];
-        let wet_l = bank.process_sample(0, dry_l);
-        let wet_r = bank.process_sample(1, dry_r);
+        let (wet_l, wet_r) = {
+            let Some(bank) = self.hptf_conv.as_mut() else {
+                return;
+            };
+            (bank.process_sample(0, dry_l), bank.process_sample(1, dry_r))
+        };
+        let wet_l = if wet_l.is_finite() { wet_l } else { 0.0 };
+        let wet_r = if wet_r.is_finite() { wet_r } else { 0.0 };
+        let (wet_l, wet_r) = if let Some(prev) = self.hptf_prev.as_mut() {
+            let old_l = prev.process_sample(0, dry_l);
+            let old_r = prev.process_sample(1, dry_r);
+            let old_l = if old_l.is_finite() { old_l } else { 0.0 };
+            let old_r = if old_r.is_finite() { old_r } else { 0.0 };
+            let t = ((XFADE_FRAMES.saturating_sub(self.hptf_xfade_left) + 1) as f32
+                / XFADE_FRAMES as f32)
+                .min(1.0);
+            (
+                old_l.mul_add(1.0 - t, wet_l * t),
+                old_r.mul_add(1.0 - t, wet_r * t),
+            )
+        } else {
+            (wet_l, wet_r)
+        };
         frame[0] = dry_l.mul_add(1.0 - mix, wet_l * mix);
         frame[1] = dry_r.mul_add(1.0 - mix, wet_r * mix);
+        if self.hptf_xfade_left > 0 {
+            self.hptf_xfade_left -= 1;
+            if self.hptf_xfade_left == 0 {
+                if let Some(live) = self.hptf_live.as_ref() {
+                    if let Some(prev) = self.hptf_prev.take() {
+                        live.retire(prev);
+                    }
+                }
+            }
+        }
+        if self.hptf_mix == 0.0 && self.target_hptf_mix == 0.0 && self.hptf_pending_retire {
+            if let Some(live) = self.hptf_live.as_ref() {
+                if let Some(old) = self.hptf_conv.take() {
+                    live.retire(old);
+                }
+                if let Some(old) = self.hptf_prev.take() {
+                    live.retire(old);
+                }
+            }
+            self.hptf_pending_retire = false;
+            self.hptf_dirty = true;
+        }
     }
     fn process_unchecked(&mut self, samples: &mut [f32]) {
         let channels = self.channels();
@@ -10876,6 +11060,28 @@ impl Processor {
                     } else {
                         self.hptf_mix + delta.clamp(-hptf_step, hptf_step)
                     };
+                    if self.hptf_mix == 0.0
+                        && self.target_hptf_mix == 0.0
+                        && self.hptf_pending_retire
+                    {
+                        if let Some(live) = self.hptf_live.as_ref() {
+                            if let Some(old) = self.hptf_conv.take() {
+                                live.retire(old);
+                            }
+                            if let Some(old) = self.hptf_prev.take() {
+                                live.retire(old);
+                            }
+                        } else if let Some(bank) = self.hptf_conv.as_mut() {
+                            bank.reset();
+                            if let Some(prev) = self.hptf_prev.as_mut() {
+                                prev.reset();
+                            }
+                        } else if let Some(prev) = self.hptf_prev.as_mut() {
+                            prev.reset();
+                        }
+                        self.hptf_pending_retire = false;
+                        self.hptf_dirty = true;
+                    }
                 }
                 self.process_hptf_frame(
                     &mut aligned[..channels],
@@ -11381,8 +11587,11 @@ impl Processor {
                 } else {
                     self.active_conv_tail_frames()
                 };
-                self.max_delay + self.lookahead + eq_tail + conv_tail
+                let hptf_tail = self.active_hptf_tail_frames();
+                self.hptf_gate = [self.hptf_gate[1], self.hptf_gate[1]];
+                self.max_delay + self.lookahead + eq_tail + conv_tail + hptf_tail
             } else {
+                self.hptf_gate = [self.hptf_gate[1], self.hptf_gate[1]];
                 0
             };
         }

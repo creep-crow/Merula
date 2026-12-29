@@ -1,7 +1,7 @@
 /// Length of each prepared minimum-phase DTF at 48 kHz.
 pub const TAPS: usize = 128;
-#[derive(Clone, Copy)]
-pub(crate) struct Kernel {
+#[derive(Clone, Copy, Debug)]
+pub struct Kernel {
     pub ears: [[f32; TAPS]; 2],
     /// Propagation delay in samples, right minus left.
     pub itd: f32,

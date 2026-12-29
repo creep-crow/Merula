@@ -212,7 +212,7 @@ impl Control {
         if !shared.enabled.load(Ordering::Acquire) || data.len() != BLOCK_SAMPLES {
             return;
         }
-        let words = shared.pose.read().unwrap_or_else(identity_words);
+        let words = shared.pose.read().unwrap_or_else(|_| identity_words());
         let quat = std::array::from_fn(|i| f32::from_bits(words[i] as u32));
         let pos = std::array::from_fn(|i| f32::from_bits(words[4 + i] as u32));
         let meta = TapMeta {

@@ -35,6 +35,7 @@ mod transfer;
 pub mod upsample;
 pub use brir_profile::{BrirCompensation, ReferencePlane};
 pub use dtf::CommonTransferFunction;
+pub use hrtf::Kernel;
 pub use pose::*;
 pub use scene::*;
 pub use sofa::Provenance;
@@ -323,7 +324,6 @@ pub struct BinauralEngine {
     cross: crossfeed::Crossfeed,
     room: room::Room,
     measured: Option<MeasuredRoomState>,
-    measured_compensation: Option<BrirCompensation>,
     stereo: Vec<[f32; 2]>,
     spatial: Vec<[f32; 2]>,
     // First used to sanitize each source, then written once by Mixer with
@@ -393,10 +393,6 @@ impl BinauralEngine {
             ));
         }
         let n = config.block_frames;
-        let measured_compensation = measured.as_ref().map(|state| match state {
-            MeasuredRoomState::Matrix(_) => BrirCompensation::Unknown,
-            MeasuredRoomState::Scene(room) => room.compensation(),
-        });
         let (head, bus) = assets::prepare(&config.hybrid, n)?;
         let front_itd_us_per_m = head.profile.as_ref().map_or(0., |p| {
             p.weighted_delay(p.weights(0., 0.), 0.0875) * 1e6 / (SAMPLE_RATE_HZ as f32 * 0.0875)
@@ -436,7 +432,6 @@ impl BinauralEngine {
             routes,
             room: room::Room::new(&config.hybrid),
             measured,
-            measured_compensation,
             config,
             cross: Default::default(),
             stereo: vec![[0.; 2]; n],
@@ -470,17 +465,29 @@ impl BinauralEngine {
     }
 
     pub fn measured_compensation(&self) -> Option<BrirCompensation> {
-        self.measured_compensation
+        self.measured.as_ref().map(|state| match state {
+            MeasuredRoomState::Matrix(_) => BrirCompensation::Unknown,
+            MeasuredRoomState::Scene(room) => room.compensation(),
+        })
     }
 
     pub fn hptf_active_gain_range(&self) -> [f32; 2] {
-        match self.measured_compensation {
-            Some(BrirCompensation::Uncompensated(_)) => [1., 1.],
-            Some(BrirCompensation::BakedIn | BrirCompensation::Unknown) => self
-                .mixer
+        self.hptf_active_gain_range_for_policy(0)
+    }
+
+    pub fn hptf_active_gain_range_for_policy(&self, policy: u32) -> [f32; 2] {
+        let complement = || {
+            self.mixer
                 .last_mode3_weight()
-                .map(|weight| (1. - weight * weight).clamp(0., 1.)),
-            None => [1., 1.],
+                .map(|weight| (1. - weight * weight).clamp(0., 1.))
+        };
+        match policy {
+            1 => complement(),
+            2 => [1., 1.],
+            _ => match self.measured_compensation() {
+                None | Some(BrirCompensation::Uncompensated(_)) => [1., 1.],
+                Some(BrirCompensation::BakedIn | BrirCompensation::Unknown) => complement(),
+            },
         }
     }
 

@@ -8,12 +8,10 @@ mod resample;
 mod tests;
 
 pub use crate::dtf::CommonTransferFunction;
+pub use crate::hrtf::Kernel;
 pub use crate::upsample::Refinement;
 use crate::{
-    BinauralError, HrtfProvider, SAMPLE_RATE_HZ,
-    direct_path::MAX_ITD,
-    hrtf::{Kernel, TAPS},
-    mesh::Mesh,
+    BinauralError, HrtfProvider, SAMPLE_RATE_HZ, direct_path::MAX_ITD, hrtf::TAPS, mesh::Mesh,
     profile_file::ProfileKind,
 };
 use container::{Asset, Kind};

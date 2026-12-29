@@ -133,6 +133,16 @@ class SignalReportTests(unittest.TestCase):
             reports.accept(packet)
             self.assertIsNone(reports.binaspect())
 
+    def test_binaspect_expires_after_two_point_five_seconds(self):
+        now = [10.0]
+        reports = telemetry_service._SignalReports(lambda: now[0])
+        reports.accept(_binaspect())
+        self.assertEqual(reports.binaspect()["sequence"], 1)
+        now[0] = 12.49
+        self.assertIsNotNone(reports.binaspect())
+        now[0] = 12.5
+        self.assertIsNone(reports.binaspect())
+
     def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
         self,
     ):
@@ -159,12 +169,13 @@ class SignalReportTests(unittest.TestCase):
                 svc.secret + _route(2, headTracking=_tracking()), svc.info["udp"]
             )
             svc.socket.sendto(svc.secret + _level(), svc.info["udp"])
+            svc.socket.sendto(svc.secret + _binaspect(1), svc.info["udp"])
             deadline = time.monotonic() + 2
             while True:
                 try:
                     with urlopen(url, timeout=2) as reply:
                         result = json.load(reply)
-                    if result["postDsp"] and result["input"]:
+                    if result["postDsp"] and result["input"] and result["binaspect"]:
                         break
                 except HTTPError as exc:
                     exc.close()
@@ -180,6 +191,7 @@ class SignalReportTests(unittest.TestCase):
             self.assertEqual(result["binauralMetrics"]["ild_db"], -2.5)
             self.assertEqual(result["headTracking"], _tracking())
             self.assertEqual(result["outputBackend"], "wasapi")
+            self.assertEqual(result["binaspect"]["sequence"], 1)
             self.assertNotIn("sequence", result)
             self.assertNotIn("version", result)
             self.assertNotIn(directory, json.dumps(result))

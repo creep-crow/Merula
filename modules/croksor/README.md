@@ -44,7 +44,7 @@ The DLL exposes 57 core symbols. Product builds enable `aoip-output` for a total
 - **Offline packet rendering (3):** `nsp_packet_create`, `nsp_packet_render`, `nsp_packet_destroy`
 - **Pipeline creation & lifecycle (11):** `nsp_pipeline_create`, `nsp_pipeline_create_with_position_mapping`, `nsp_pipeline_create_spatial`, `nsp_pipeline_create_layout`, `nsp_pipeline_create_live`, `nsp_pipeline_create_lsac_live`, `nsp_pipeline_create_unified_v2`, `nsp_pipeline_create_unified_v3`, `nsp_pipeline_progress`, `nsp_pipeline_finish`, `nsp_pipeline_destroy`
 - **Pipeline input & lane control (6):** `nsp_pipeline_submit`, `nsp_pipeline_submit_timed`, `nsp_pipeline_input`, `nsp_pipeline_submit_input_leased`, `nsp_pipeline_request_primary_lane`, `nsp_pipeline_unified_stats`
-- **Binaural headphones:** the frozen `NativeBinauralConfig` v4 ABI remains unchanged. The core exports include `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`, the v1 TLV extension (`nsp_pipeline_prepare_binaural_ext_v1`, `nsp_pipeline_commit_binaural_ext_v1`, `nsp_pipeline_discard_binaural_ext_v1`), HpTF snapshot v1 (`nsp_hptf_snapshot_create`, `nsp_hptf_snapshot_prepare`, `nsp_hptf_snapshot_commit`, `nsp_hptf_snapshot_discard`, `nsp_hptf_snapshot_destroy`) and the 10 Hz Binaspect reader (`nsp_pipeline_binaspect_read_v1`).
+- **Binaural headphones (14):** the frozen `NativeBinauralConfig` v4 ABI remains unchanged. The core exports include `nsp_pipeline_binaural_capabilities`, `nsp_pipeline_create_binaural_live`, `nsp_pipeline_set_head_pose`, `nsp_pipeline_update_binaural_config`, `nsp_pipeline_binaural_metrics`, the v1 TLV extension (`nsp_pipeline_prepare_binaural_ext_v1`, `nsp_pipeline_commit_binaural_ext_v1`, `nsp_pipeline_discard_binaural_ext_v1`), HpTF snapshot v1 (`nsp_hptf_snapshot_create`, `nsp_hptf_snapshot_prepare`, `nsp_hptf_snapshot_commit`, `nsp_hptf_snapshot_discard`, `nsp_hptf_snapshot_destroy`) and the 10 Hz Binaspect reader (`nsp_pipeline_binaspect_read_v1`).
 - **Pipeline output & telemetry (16):** `nsp_pipeline_set_output_sink`, `nsp_pipeline_set_pool_output`, `nsp_pipeline_set_native_pool_output`, `nsp_pipeline_set_native_pool_output_v2`, `nsp_pipeline_update_output_dsp`, `nsp_pipeline_set_output_convolution`, `nsp_pipeline_prepare_output_reload`, `nsp_pipeline_commit_output_reload`, `nsp_pipeline_discard_output_reload`, `nsp_pipeline_set_test_signal`, `nsp_pipeline_set_hardware_volume_db`, `nsp_pipeline_telemetry_enable`, `nsp_pipeline_telemetry_read`, `nsp_pipeline_tap_read`, `nsp_pipeline_object_tap_read`, `nsp_pipeline_post_dsp_levels_v1`
 - **`aoip-output` feature exports (13, enabled in product builds):** `nsp_aoip_route_create`, `nsp_aoip_route_destroy`, `nsp_aoip_route_select`, `nsp_aoip_standby_create`, `nsp_aoip_standby_destroy`, `nsp_aoip_standby_status`, `nsp_aoip_standby_status_v2`, `nsp_aoip_standby_levels_v1`, `nsp_aoip_standby_first_error_v1`, `nsp_aoip_standby_slow_flows_v1`, `nsp_pipeline_set_aoip_output`, `nsp_pipeline_set_aoip_route`, `nsp_pipeline_aoip_fault`
 
@@ -70,6 +70,20 @@ Return value 0 indicates success. Missing exports on older DLLs, unavailable sna
 `nsp_pipeline_create_binaural_live` creates a stereo renderer and returns a null handle on failure. Creation prepares the selected decoder and profiles on the control thread. The first call can take longer while preparing the default measured SADIE II H7 profile. A supplied local HRIR SOFA replaces H7. An invalid profile fails creation. Directional rooms accept `SingleRoomMIMOSRIR` SOFA and 32-bit Impulcifer (16 tracks) or HeSuVi (14 tracks) WAV. Four-channel 48 kHz WAV in LL, LR, RL, RR order retains the stereo matrix path. A pipeline closed before its first rendered block produces no renderer tail.
 
 The headphone engine receives 480 source frames per block at 48 kHz. The selected device rate belongs to the output backend. The headphone pipeline supports native device output and rejects both AoIP bindings.
+
+The v1 TLV envelope keeps the v4 base configuration frozen. Tag `0x80000001`
+contains the existing v1-v4 payload, `0x00000002` toggles Binaspect, and
+`0x80000003` selects HpTF compensation policy `0` (automatic), `1` (bypass in
+BRIR mode), or `2` (always apply). Unknown required tags fail closed with
+`-110`. Unknown optional tags are skipped after the bounded length and pointer
+checks. Duplicate tags and malformed entries return `-111`.
+
+HpTF snapshot v1 accepts immutable stereo 48 kHz impulse responses up to 65,536
+taps. A zero-tap snapshot clears the slot. Preparation clones the bank on the
+control thread, and commit publishes it through the same writer handoff used by
+the output pool. The 10 Hz Binaspect reader exports a fixed 2,488-byte native
+snapshot. Scheduler packets use authenticated `NSPB` framing and are independent
+of the existing `NSPL` and `NSPR` reports.
 
 Creation, standalone updates and the inner headphone payload of a coordinated reload use the same layout. The first two fields are `size` and `version` as unsigned 32-bit integers. Windows x64 callers use the following exact sizes and offsets.
 
@@ -109,4 +123,4 @@ The pipeline serializes coordinated commits and standalone configuration writes 
 
 - Source & manifest check: `python modules/croksor/Check-AbiExports.py`
 - Unit tests: `python -m unittest discover -s modules/croksor -p "test_*.py"`
-- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 61 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
+- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 70 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.

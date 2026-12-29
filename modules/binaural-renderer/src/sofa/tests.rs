@@ -108,7 +108,8 @@ fn malformed_files_and_wrong_sample_rate_fail_closed() {
         Err(BinauralError::SofaLoadFailed(reason)) => {
             assert!(reason.contains("Degenerate [0,0,0]") && reason.contains("M=0"));
         }
-        other => panic!("expected degenerate ReceiverPosition rejection, got {other:?}"),
+        Ok(_) => panic!("expected degenerate ReceiverPosition rejection"),
+        Err(other) => panic!("expected degenerate ReceiverPosition rejection, got {other:?}"),
     }
     refused(
         changed(&[0., 0., 0., 1., 0., 0., 0., 0., 1.], 3, 0.),
@@ -637,6 +638,29 @@ fn bundled_h7_preserves_orientation_and_measured_receiver_separation() {
     verify_measured(&profile, 2818, 48000, 256);
     near(profile.measured_radius_m().unwrap(), 0.09, 1e-7);
     near_vector(profile.directions()[0], [0., 0., -1.]);
+    assert_eq!(
+        profile.measured_kernels().len(),
+        profile.measured_distances_m().len()
+    );
+    assert_eq!(
+        profile.measured_total_itd().len(),
+        profile.measured_kernels().len()
+    );
+    assert_eq!(profile.common_transfer_function().sample_rate_hz, 48_000);
+    assert_eq!(
+        profile.common_transfer_function().fft_len,
+        (profile.common_transfer_function().magnitude.len() - 1) * 2
+    );
+    let phase0 = Profile::load(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/phase0.sofa"
+    ))
+    .unwrap();
+    assert_eq!(
+        phase0.measured_kernels().len(),
+        phase0.measured_distances_m().len()
+    );
+    assert!(phase0.metadata().provenance.title.is_none());
 }
 
 #[test]

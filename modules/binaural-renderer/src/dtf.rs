@@ -456,6 +456,42 @@ mod tests {
     }
 
     #[test]
+    fn common_transfer_function_matches_independent_quadrature_at_every_bin() {
+        let taps = 32;
+        let weights = [1.0_f32, 3.0];
+        let mut ir = [0.0_f32; 4 * 32];
+        for (index, sample) in ir.iter_mut().enumerate() {
+            let n = (index % taps) as f32;
+            *sample = (0.07 * n + 0.13 * (index / taps) as f32).sin() * (1.0 + 0.01 * n);
+        }
+        let (_, ctf) = prepare(&DIRS, &weights, &ir, taps, &[[0., 0.], [0., 0.]]).unwrap();
+        let area = f64::from(weights.iter().sum::<f32>());
+        for k in 0..=ctf.fft_len / 2 {
+            let omega = 2.0 * PI * k as f64 / ctf.fft_len as f64;
+            let power = ir
+                .chunks_exact(2 * taps)
+                .zip(weights)
+                .map(|(pair, weight)| {
+                    let response = |samples: &[f32]| {
+                        samples
+                            .iter()
+                            .enumerate()
+                            .map(|(n, &value)| C::from_polar(f64::from(value), -omega * n as f64))
+                            .sum::<C>()
+                            .norm_sqr()
+                    };
+                    f64::from(weight) * (response(&pair[..taps]) + response(&pair[taps..]))
+                })
+                .sum::<f64>()
+                / (2.0 * area);
+            assert!(
+                (ctf.magnitude[k] - power.sqrt() as f32).abs() < 1e-5,
+                "bin {k}"
+            );
+        }
+    }
+
+    #[test]
     fn dispersive_ears_count_minimum_phase_delay_once() {
         // Complementary two-tap filters have constant joint power. Their
         // phase delay is frequency dependent, even at low frequencies.

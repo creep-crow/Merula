@@ -485,6 +485,7 @@ pub(super) struct Stage {
     planar: Vec<f32>,
     objects: ObjectScratch,
     last: BinauralSettings,
+    last_hptf_gate: [f32; 2],
 }
 impl Stage {
     unsafe fn new(native: *const NativeBinauralConfig, compact: bool) -> Result<Self, String> {
@@ -530,6 +531,7 @@ impl Stage {
             lanes: Default::default(),
             planar: vec![0.; 960],
             last,
+            last_hptf_gate: [1., 1.],
         })
     }
     pub(super) fn process<'a>(
@@ -552,6 +554,9 @@ impl Stage {
         let live = &self.live;
         let lanes = &mut self.lanes;
         let scratch = &mut self.objects;
+        let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
+        let mut gate_start = transition.hptf_gain_range(engine, policy);
+        let mut gate_end = gate_start;
         let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
             let discontinuity = lanes.should_reset(
                 block.discontinuity,
@@ -626,6 +631,11 @@ impl Stage {
                         timing,
                     )
                     .map_err(|e| format!("Binaural render: {e:?}"))?;
+                let gate = transition.hptf_gain_range(engine, policy);
+                if start == 0 {
+                    gate_start = gate;
+                }
+                gate_end = gate;
                 #[cfg(test)]
                 phase2_profiles::observe_slice(live, start, frames, engine);
             }
@@ -637,12 +647,13 @@ impl Stage {
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
-        self.live
-            .binaspect
-            .set_enabled(self.live.binaspect_enabled.load(Ordering::Acquire));
-        self.live
-            .binaspect
-            .push(out, seq, self.last[0], self.engine.pose_timestamp_ns());
+        self.live.binaspect.push(
+            out,
+            seq,
+            self.last[0] as u32,
+            self.engine.pose_timestamp_ns(),
+        );
+        self.last_hptf_gate = [gate_start[0], gate_end[1]];
         let m = self.engine.metrics();
         let (ild, ic) = self
             .transition
@@ -661,6 +672,9 @@ impl Stage {
             self.last[0],
         ]);
         Ok(Some(pcm))
+    }
+    pub(super) fn last_hptf_gate(&self) -> [f32; 2] {
+        self.last_hptf_gate
     }
     pub(super) fn finish(&mut self) -> Result<Vec<f32>, String> {
         // A pipeline can fail to start after binding its output callback.
@@ -862,7 +876,7 @@ pub unsafe extern "C" fn nsp_pipeline_update_binaural_config(
 struct PreparedBinauralExt {
     output_updates: Arc<Mutex<()>>,
     live: Arc<BinauralLiveControl>,
-    request: PreparedHeadphones,
+    request: Option<PreparedHeadphones>,
     binaspect_enabled: Option<bool>,
     hptf_compensation_policy: Option<u32>,
 }
@@ -900,9 +914,6 @@ unsafe fn prepare_binaural_ext(
         if item.len > TLV_MAX_PAYLOAD || (item.len > 0 && item.payload.is_null()) {
             return ERR_INVALID_TLV;
         }
-        if item.len > 0 && !item.payload.is_aligned() {
-            return ERR_INVALID_TLV;
-        }
         if seen[..seen_len].contains(&item.tag) {
             return ERR_INVALID_TLV;
         }
@@ -910,11 +921,11 @@ unsafe fn prepare_binaural_ext(
         seen_len += 1;
         match item.tag {
             TAG_BASE_CONFIG_V4 => {
-                if item.len < 8 || !item.payload.cast::<u32>().is_aligned() {
+                if item.len < 8 || !item.payload.cast::<NativeBinauralConfig>().is_aligned() {
                     return ERR_INVALID_TLV;
                 }
                 let header = unsafe { item.payload.cast::<[u32; 2]>().read_unaligned() };
-                if header[0] as usize != item.len {
+                if header[0] != item.len {
                     return ERR_INVALID_TLV;
                 }
                 base = Some(item.payload.cast());
@@ -943,12 +954,11 @@ unsafe fn prepare_binaural_ext(
             _ => {}
         }
     }
-    let Some(base) = base else {
-        return ERR_INVALID_TLV;
-    };
-    let Some(request) = (unsafe { live.prepare_reload(base) }) else {
-        return -1;
-    };
+    let had_base = base.is_some();
+    let request = base.and_then(|base| unsafe { live.prepare_reload(base) });
+    if had_base && request.is_none() {
+        return ERR_INVALID_BINAURAL_CONFIG;
+    }
     let prepared = Box::new(PreparedBinauralExt {
         output_updates: Arc::clone(&pipeline.output_updates),
         live,
@@ -988,15 +998,18 @@ pub unsafe extern "C" fn nsp_pipeline_commit_binaural_ext_v1(prepared: *mut c_vo
             .output_updates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !prepared.live.can_commit(&prepared.request) {
-            return ERR_INVALID_BINAURAL_CONFIG;
+        if let Some(request) = prepared.request {
+            if !prepared.live.can_commit(&request) {
+                return ERR_INVALID_BINAURAL_CONFIG;
+            }
+            prepared.live.publish_reload(request);
         }
-        prepared.live.publish_reload(prepared.request);
         if let Some(enabled) = prepared.binaspect_enabled {
             prepared
                 .live
                 .binaspect_enabled
                 .store(enabled, Ordering::Release);
+            prepared.live.binaspect.set_enabled(enabled);
         }
         if let Some(policy) = prepared.hptf_compensation_policy {
             prepared
@@ -1012,7 +1025,7 @@ pub unsafe extern "C" fn nsp_pipeline_commit_binaural_ext_v1(prepared: *mut c_vo
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsp_pipeline_discard_binaural_ext_v1(prepared: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if !prepared.is_null() {
+        if !prepared.is_null() && prepared.cast::<PreparedBinauralExt>().is_aligned() {
             unsafe {
                 drop(Box::from_raw(prepared.cast::<PreparedBinauralExt>()));
             }
@@ -1028,6 +1041,7 @@ struct HptfSnapshot {
 }
 
 struct PreparedHptf {
+    output_updates: Arc<Mutex<()>>,
     pool_sink: Arc<Mutex<Option<crate::output_pool::Sink>>>,
     live_hptf: Arc<Mutex<Option<Arc<crate::convolution::ConvolutionLiveControl>>>>,
     bank: Option<Box<crate::convolution::ConvolverBank>>,
@@ -1043,15 +1057,13 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_create(
     out_snapshot: *mut *mut c_void,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if out_snapshot.is_null()
-            || !out_snapshot.is_aligned()
-            || sample_rate_hz != 48_000
-            || flags != 0
-            || taps > 65_536
-        {
+        if out_snapshot.is_null() || !out_snapshot.is_aligned() {
             return crate::convolution::ERR_INVALID_ARG;
         }
         unsafe { *out_snapshot = std::ptr::null_mut() };
+        if sample_rate_hz != 48_000 || flags != 0 || taps > 65_536 {
+            return crate::convolution::ERR_INVALID_ARG;
+        }
         let bank = if taps == 0 {
             None
         } else {
@@ -1108,6 +1120,7 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_prepare(
             .map(|bank| Box::new(bank.clone_fresh()));
         unsafe {
             *out_prepared = Box::into_raw(Box::new(PreparedHptf {
+                output_updates: Arc::clone(&pipeline.output_updates),
                 pool_sink: Arc::clone(&pipeline.pool_sink),
                 live_hptf: Arc::clone(&pipeline.live_hptf),
                 bank,
@@ -1126,18 +1139,10 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_commit(prepared: *mut c_void) -> i32 
     }
     catch_unwind(AssertUnwindSafe(|| {
         let prepared = unsafe { Box::from_raw(prepared.cast::<PreparedHptf>()) };
-        let live = prepared
-            .live_hptf
+        let _update = prepared
+            .output_updates
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        if let Some(live) = live {
-            if live.validate_update(prepared.bank.as_deref()).is_err() {
-                return crate::convolution::ERR_CHANNEL_MISMATCH;
-            }
-            live.publish_prepared(prepared.bank);
-            return 0;
-        }
+            .unwrap_or_else(|error| error.into_inner());
         let mut bank = prepared.bank;
         let mut pool = prepared
             .pool_sink
@@ -1146,11 +1151,41 @@ pub unsafe extern "C" fn nsp_hptf_snapshot_commit(prepared: *mut c_void) -> i32 
         if let Some(sink) = pool.as_mut()
             && let Some(processor) = sink.native.as_mut()
         {
+            let live = prepared
+                .live_hptf
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if let Some(live_control) = live.as_ref()
+                && live_control.validate_update(bank.as_deref()).is_err()
+            {
+                return crate::convolution::ERR_CHANNEL_MISMATCH;
+            }
+            let live_bank = bank.as_ref().map(|value| Box::new(value.clone_fresh()));
             processor.set_prepared_hptf(bank.take());
+            drop(pool);
+            drop(_update);
+            if let Some(live) = live {
+                live.publish_prepared(live_bank);
+            }
             return 0;
         }
         drop(pool);
-        crate::convolution::ERR_CHANNEL_MISMATCH
+        drop(_update);
+        let live = prepared
+            .live_hptf
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(live) = live {
+            if live.validate_update(bank.as_deref()).is_err() {
+                return crate::convolution::ERR_CHANNEL_MISMATCH;
+            }
+            live.publish_prepared(bank);
+            0
+        } else {
+            crate::convolution::ERR_CHANNEL_MISMATCH
+        }
     }))
     .unwrap_or(crate::convolution::ERR_INVALID_ARG)
 }
@@ -1188,7 +1223,7 @@ pub struct NativeBinauralMetrics {
 
 // Zero is reserved for an inactive or untimed pose, including after a reset.
 // Only a timed sample requires a clock read.
-fn pose_age_us(timestamp_ns: u64, now: impl FnOnce() -> u64) -> u64 {
+pub(super) fn pose_age_us(timestamp_ns: u64, now: impl FnOnce() -> u64) -> u64 {
     if timestamp_ns == 0 {
         0
     } else {
@@ -1417,6 +1452,7 @@ mod tests {
     #[test]
     fn capabilities_and_native_layout_match_the_windows_abi() {
         let bits = nsp_pipeline_binaural_capabilities();
+        assert_eq!(bits, 0x3ff);
         assert_eq!(bits & 1, 1, "extended static bed and PCM input");
         assert_eq!(bits & 2, 2, "coordinated v4 output reload");
         assert_eq!(bits & 4, 4, "P1 renderer and v2 headphone configuration");

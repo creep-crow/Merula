@@ -138,6 +138,23 @@ impl Transition {
         self.progress < FADE
     }
 
+    pub(super) fn hptf_gain_range(&self, engine: &b::BinauralEngine, policy: u32) -> [f32; 2] {
+        let current = engine.hptf_active_gain_range_for_policy(policy);
+        let Some(old) = self.previous.as_ref() else {
+            return current;
+        };
+        if !self.fading() || self.warmup > 0 {
+            return current;
+        }
+        let angle = std::f32::consts::FRAC_PI_2 * (self.progress.min(FADE) as f32 / FADE as f32);
+        let (new_weight, old_weight) = angle.sin_cos();
+        let previous = old.engine.hptf_active_gain_range_for_policy(policy);
+        [
+            (old_weight * previous[0] + new_weight * current[0]).clamp(0.0, 1.0),
+            (old_weight * previous[1] + new_weight * current[1]).clamp(0.0, 1.0),
+        ]
+    }
+
     pub(super) fn correlation(&self) -> Option<(f32, f32)> {
         self.meter.map(b::metrics::Correlation::finish)
     }

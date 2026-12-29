@@ -268,7 +268,7 @@ impl PcmTrace {
         unsafe { (self.callback)(self.context as *mut c_void, event as u32, sequence, a, b) }
     }
 }
-fn qpc_ns() -> u64 {
+pub(crate) fn qpc_ns() -> u64 {
     static HZ: OnceLock<u64> = OnceLock::new();
     let hz = *HZ.get_or_init(|| {
         let mut n = 0;
@@ -765,6 +765,7 @@ struct OutputPacket {
     sequence: u64,
     capture_ns: u64,
     render_ns: u64,
+    hptf_gate: [f32; 2],
     queued: Instant,
 }
 struct Timing {
@@ -1240,6 +1241,7 @@ impl Pipeline {
             let mut pool_sink = writer_pool_sink.lock().unwrap().take();
             let mut levels =
                 writer_progress.meter(pool_sink.as_ref().is_some_and(|sink| sink.native.is_some()));
+            let mut last_hptf_gate = [1.0_f32, 1.0_f32];
             for packet in first.into_iter().chain(out_rx) {
                 let begin = Instant::now();
                 if let Some(trace) = writer_trace.get() {
@@ -1249,6 +1251,7 @@ impl Pipeline {
                     stats.queue.add(packet.queued.elapsed().as_nanos() as u64);
                 }
                 let mut block = packet.data;
+                last_hptf_gate = packet.hptf_gate;
                 let buf = &block.data;
                 // Reliable output boundary, not a diagnostic tap. Legacy sinks
                 // borrow synchronously; pool sinks transfer a releasable lease.
@@ -1304,6 +1307,7 @@ impl Pipeline {
                 // Keep raw renderer recording/telemetry semantics unchanged.
                 // DSP then mutates the exclusive pool block before publication.
                 if let Some(sink) = pool_sink.as_mut() {
+                    sink.set_hptf_gate(packet.hptf_gate);
                     let frames = sink.process(&mut block, false)?;
                     levels.observe(&block.data[..frames * channels], channels);
                     if let Some(trace) = writer_trace.get() {
@@ -1324,6 +1328,7 @@ impl Pipeline {
                         crate::output_pool::TAIL_STALL_TIMEOUT,
                     )?;
                     block.data.resize(n as usize * channels, 0.);
+                    sink.set_hptf_gate([last_hptf_gate[1], last_hptf_gate[1]]);
                     let frames = sink.process(&mut block, true)?;
                     if frames == 0 {
                         let _ = out_free_tx.send(block);
@@ -1532,6 +1537,7 @@ impl Pipeline {
                             sequence,
                             capture_ns,
                             render_ns,
+                            hptf_gate: engine.last_hptf_gate(),
                             queued: Instant::now(),
                         })
                         .map_err(|_| "Writer queue full or failed".to_string())?;
@@ -1632,6 +1638,7 @@ impl Pipeline {
                     if !tail.is_empty() && matches!(engine.as_ref(), Backend::Binaural(_)) {
                         crate::output_pool::limit_binaural_tail(&pool, capacity)?;
                     }
+                    let tail_gate = engine.last_hptf_gate();
                     for chunk in tail.chunks(n as usize * channels) {
                         let mut out = crate::output_pool::receive_tail_block(
                             &pool,
@@ -1646,6 +1653,7 @@ impl Pipeline {
                                 sequence: 0,
                                 capture_ns: 0,
                                 render_ns: 0,
+                                hptf_gate: [tail_gate[1], tail_gate[1]],
                                 queued: Instant::now(),
                             })
                             .map_err(|_| "Writer failed during tail".to_string())?;
@@ -2029,7 +2037,10 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         processor.enable_live_control(p.unified);
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
-        let live_hptf = processor.attach_live_hptf();
+        let live_hptf = p
+            .live_binaural
+            .as_ref()
+            .map(|_| processor.attach_live_hptf());
         let test_signal = processor.attach_test_signal_control();
         if p.unified
             && let Some(trace) = PcmTrace::from_sink(publish.unwrap(), context)
@@ -2038,7 +2049,9 @@ pub unsafe extern "C" fn nsp_pipeline_set_native_pool_output_v2(
         }
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
-        *p.live_hptf.lock().unwrap() = Some(live_hptf);
+        if let Some(live_hptf) = live_hptf {
+            *p.live_hptf.lock().unwrap() = Some(live_hptf);
+        }
         *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq,
@@ -2609,13 +2622,18 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_output(
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
-        let live_hptf = processor.attach_live_hptf();
+        let live_hptf = p
+            .live_binaural
+            .as_ref()
+            .map(|_| processor.attach_live_hptf());
         let test_signal = processor.attach_test_signal_control();
         let output = crate::output_pool::aoip::Output::start(network, dsp.channels as usize)?;
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
-        *p.live_hptf.lock().unwrap() = Some(live_hptf);
+        if let Some(live_hptf) = live_hptf {
+            *p.live_hptf.lock().unwrap() = Some(live_hptf);
+        }
         *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,
@@ -2653,7 +2671,10 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         let mut processor = crate::output_processing::Processor::new(dsp)?;
         let live = processor.attach_live_control();
         let live_conv = processor.attach_live_convolution();
-        let live_hptf = processor.attach_live_hptf();
+        let live_hptf = p
+            .live_binaural
+            .as_ref()
+            .map(|_| processor.attach_live_hptf());
         let test_signal = processor.attach_test_signal_control();
         let output = unsafe {
             crate::output_pool::aoip::RoutedOutput::attach(
@@ -2666,7 +2687,9 @@ pub unsafe extern "C" fn nsp_pipeline_set_aoip_route(
         p.aoip = Some(output.metrics());
         *p.live_dsp.lock().unwrap() = Some(live);
         *p.live_conv.lock().unwrap() = Some(live_conv);
-        *p.live_hptf.lock().unwrap() = Some(live_hptf);
+        if let Some(live_hptf) = live_hptf {
+            *p.live_hptf.lock().unwrap() = Some(live_hptf);
+        }
         *p.test_signal.lock().unwrap() = Some(test_signal);
         *pool = Some(crate::output_pool::Sink {
             lsac_eq: None,

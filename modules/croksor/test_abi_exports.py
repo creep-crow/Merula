@@ -47,6 +47,7 @@ OWNER_REQUIRED_LOOKUPS: dict[str, set[str]] = {
     "host.zig": {
         "nsp_pipeline_post_dsp_levels_v1",
         "nsp_pipeline_request_primary_lane",
+        "nsp_pipeline_binaspect_read_v1",
     },
 }
 
@@ -143,7 +144,7 @@ class AbiExportsContractTests(unittest.TestCase):
             self.assertEqual(
                 problems,
                 [
-                    "Missing required lookups in host.zig: nsp_pipeline_post_dsp_levels_v1"
+                    "Missing required lookups in host.zig: nsp_pipeline_binaspect_read_v1, nsp_pipeline_post_dsp_levels_v1"
                 ],
             )
 

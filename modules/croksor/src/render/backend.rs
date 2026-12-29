@@ -98,6 +98,12 @@ impl Backend {
     pub(super) fn channels(&self) -> usize {
         self.layout().channels
     }
+    pub(super) fn last_hptf_gate(&self) -> [f32; 2] {
+        match self {
+            Self::Binaural(b) => b.last_hptf_gate(),
+            _ => [1., 1.],
+        }
+    }
     pub(super) fn process_into<'a>(
         &'a mut self,
         seq: u64,

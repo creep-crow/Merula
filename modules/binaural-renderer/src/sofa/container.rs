@@ -120,23 +120,29 @@ impl Reader {
         text(self.file.global_attribute(name).map_err(invalid)?)
     }
 
-    fn optional_global(&self, name: &str) -> Option<String> {
-        self.file
-            .global_attribute(name)
-            .ok()
-            .and_then(|attribute| attribute.value.as_string())
+    fn optional_text(value: Option<String>) -> Option<String> {
+        value
             .map(|value| value.trim_end_matches('\0').trim().to_owned())
             .filter(|value| !value.is_empty())
     }
 
+    fn optional_global(&self, name: &str) -> Option<String> {
+        Self::optional_text(
+            self.file
+                .global_attribute(name)
+                .ok()
+                .and_then(|attribute| attribute.value.as_string()),
+        )
+    }
+
     fn optional_var_attr(&self, variable: &str, name: &str) -> Option<String> {
-        self.file
-            .variable(variable)
-            .ok()
-            .and_then(|var| var.attribute(name))
-            .and_then(|attribute| attribute.value.as_string())
-            .map(|value| value.trim_end_matches('\0').trim().to_owned())
-            .filter(|value| !value.is_empty())
+        Self::optional_text(
+            self.file
+                .variable(variable)
+                .ok()
+                .and_then(|var| var.attribute(name))
+                .and_then(|attribute| attribute.value.as_string()),
+        )
     }
 
     pub fn legacy_ari(&self) -> bool {
