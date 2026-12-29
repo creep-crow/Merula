@@ -139,65 +139,74 @@ external FFT frames, ingress polling and the separate writer.
 ### Windows build and test coverage
 
 The Windows candidate workflow (`.github/workflows/windows-build.yml`) splits
-validation into three stages while preserving a single `source-and-contracts`
-status check for branch protection:
+validation into four jobs (with `CARGO_INCREMENTAL=0`, lockfile-keyed
+`actions/cache/restore` at job start, and pruned `main`/`alphadev`-only
+`actions/cache/save` on exact key misses) while preserving a single
+`source-and-contracts` status check for branch protection:
 
 - `build-and-lint` (`windows-2022`): runs pre-build source/boundary
   (`tools/ci/Verify-Candidate.py`) and Markdown checks, restores pinned
-  toolchains, Cargo registry, and build-scoped incremental Rust/Zig caches,
-  prepares `tools/ci/Prepare-Windows.ps1 -Stage All`, runs
-  `tools/ci/Lint-Windows.ps1`, builds the core product, MFT, PCM, browser
+  toolchains, Cargo registry, lockfile-keyed `rust-target-build`, and
+  build-scoped Zig caches, prepares `tools/ci/Prepare-Windows.ps1 -Stage All`,
+  runs `tools/ci/Lint-Windows.ps1`, builds the core product, MFT, PCM, browser
   backend, WASAPI (`tools/Build-Product.ps1 -SkipCroksorTests`), and
   FreeSurround 480/240, re-verifies the source manifest, uploads the built
   runtime outputs (`build/nsp-product/` and companion test binaries) as a
-  short-lived run-scoped artifact (`retention-days: 1`) for the `core` shard,
-  and preserves build logs as
+  short-lived run-scoped artifact (`retention-days: 1`) for `test-core`, prunes
+  and saves `rust-target-build` on `main`/`alphadev` pushes when the exact
+  lockfile key missed, and preserves build logs as
   `public-windows-logs-build-and-lint-<run_id>-<run_attempt>`.
-- `test-shards` (`windows-2022`, `needs: build-and-lint`, `fail-fast: false`):
-  runs `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` in parallel across three
-  balanced matrix shards with shard-scoped incremental caches and distinct
-  run/attempt-scoped log artifacts
+- `test-core` (`windows-2022`, `needs: build-and-lint`): runs
+  `tools/ci/Test-Candidate.ps1 -Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`,
+  downloading the built product outputs, caching pip wheels keyed on
+  `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
+  installing `jsonschema==4.26.0` via
+  `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
+  for the playback fixtures tested by the scheduler, restoring lockfile-keyed
+  `rust-target-core` (pruning and saving only on `main`/`alphadev` pushes when
+  the exact lockfile key missed), running the full Croksor unit and integration
+  test suite once with `--features aoip-output` under `[profile.test]`
+  (`opt-level = 3`, `debug-assertions = true`, `overflow-checks = true`,
+  skipping the `#[ignore]` external-model test) plus a focused default-feature
+  library build check (`cargo test --lib --no-run` in the isolated
+  `build/ci-test/croksor-default` target directory so `build/ci-test/croksor`
+  is not invalidated), reading the unstripped x64 Croksor DLL with LLVM to
+  check the combined first-party render stack against 16 KiB (this static
+  estimate includes the thread wrapper and render worker; it excludes OS,
+  runtime and external FFT frames, ingress polling and the separate writer; see
+  the [phase evidence](binaural/VALIDATION.md) for measured scope), running Zig
+  unit tests and `native_library_probe.exe` compilation via `-TestOnly`
+  (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe` and executing
+  the unified `modules/zig-scheduler/tests_root.zig` suite in `-O Debug` by
+  default, with `-TestOptimize ReleaseSafe` available for opt-in optimized unit
+  test runs and `build/zig-local-cache` cached alongside `build/zig-cache`),
+  scheduler lifecycle (`Test-Scheduler.py`), native ASIO loader
+  (`Test-NativeLibrary.py` inside the elevated install-layout stage, writing
+  `build/ci-logs/native-library.json`), non-elevated web-host and playback
+  migration contracts (`Test-WebHostUser.ps1`, running `Test-WebHost.py` and
+  `Test-PlaybackMigration.py` and writing
+  `build/ci-logs/playback-migration.json`), Python `unittest` suites across
+  `modules/pipeline-init` and `modules/telemetry`, and synthetic profile
+  extraction (`tools/capture-profile/test_extract.py`), and preserving logs as
+  `public-windows-logs-core-<run_id>-<run_attempt>`.
+- `test-independent` (`windows-2022`, no `needs`, `fail-fast: false`): starts
+  concurrently with `build-and-lint` at `t=0` and runs
+  `tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` in parallel across two
+  independent matrix shards with distinct run/attempt-scoped log artifacts
   (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
-  - `core` (`-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`): downloads
-    the built product outputs, caches pip wheels keyed on
-    `tools/ci/requirements-windows-schema.txt` (`~/AppData/Local/pip/Cache`),
-    installs `jsonschema==4.26.0` via
-    `python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt`
-    for the playback fixtures tested by the scheduler, runs the full
-    Croksor unit and integration test suite once with `--features aoip-output`
-    under `[profile.test]` (`opt-level = 3`, `debug-assertions = true`,
-    `overflow-checks = true`, skipping the `#[ignore]` external-model test)
-    plus a focused default-feature library build check
-    (`cargo test --lib --no-run` in the isolated `build/ci-test/croksor-default`
-    target directory so `build/ci-test/croksor` is not invalidated), reads the
-    unstripped x64 Croksor DLL with
-    LLVM to check the combined first-party render stack against 16 KiB (this
-    static estimate includes the thread wrapper and render worker; it excludes
-    OS, runtime and external FFT frames, ingress polling and the separate
-    writer; see the [phase evidence](binaural/VALIDATION.md) for measured
-    scope), runs Zig unit tests and `native_library_probe.exe` compilation via
-    `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
-    and executing the unified `modules/zig-scheduler/tests_root.zig` suite in
-    `-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
-    optimized unit test runs and `build/zig-local-cache` cached alongside
-    `build/zig-cache`), scheduler lifecycle (`Test-Scheduler.py`), native ASIO
-    loader (`Test-NativeLibrary.py` inside the elevated install-layout stage,
-    writing `build/ci-logs/native-library.json`), non-elevated web-host and
-    playback migration contracts (`Test-WebHostUser.ps1`, running
-    `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
-    `build/ci-logs/playback-migration.json`), Python `unittest` suites across
-    `modules/pipeline-init` and `modules/telemetry`, and synthetic profile
-    extraction (`tools/capture-profile/test_extract.py`).
   - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
-    runs the isolated `LsacAdapter`, `Binaural` (renderer, dispatch and Windows
+    restores lockfile-keyed `rust-target-rust-offline` (pruning and saving only
+    on `main`/`alphadev` pushes when the exact lockfile key missed) and runs
+    the isolated `LsacAdapter`, `Binaural` (renderer, dispatch and Windows
     profile tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
     `bridge-family-dolby` unit tests, without `--features upstream-fixtures`)
     offline Rust suites.
   - `native-cpp` (`-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`):
     prepares only the pinned LLVM and Zig toolchains and runs the isolated
     C/C++ and Zig host-ABI suites plus `PackageRelease` (`tools/ci`).
-- `source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-shards]`,
-  `if: always()`): verifies that both `build-and-lint` and all `test-shards`
+- `source-and-contracts` (`ubuntu-latest`,
+  `needs: [build-and-lint, test-core, test-independent]`, `if: always()`):
+  verifies that `build-and-lint`, `test-core`, and `test-independent` all
   succeeded so branch-protection rules targeting `source-and-contracts` remain
   intact.
 
@@ -237,12 +246,20 @@ and `NspStagingSecurityTest.exe`. The staging test checks file integrity and
 reparse-point handling and exercises additional ACL checks when elevated.
 Hardware-dependent `NspMftTest.exe` and `NspSpatialTest.exe` remain unexecuted.
 
-In `.github/workflows/windows-build.yml`, the `rust-target-*` cache also
-preserves `work/roar-product-1.2.1` and `build/ci-test/croksor-default`, keyed on
-`tools/ci/Prepare-Windows.ps1`, `modules/croksor/RoarSource.ps1`,
-the seven ordered patches, SOFA inputs, Cargo lockfiles and Rust sources, while `tools/ci/Prepare-Windows.ps1`
-keeps verified `work/roar-product-1.2.1` checkouts and their file timestamps intact
-so Cargo reuses cached `aom-roar` and `nsp-croksor` artifacts on warm runs. The
+In `.github/workflows/windows-build.yml`, all three Windows jobs set
+`CARGO_INCREMENTAL=0` and split `rust-target-*` caching into
+`actions/cache/restore` at job start and `actions/cache/save` after builds or
+tests. Keys hash `runner.os`, `tools/ci/Prepare-Windows.ps1`, ROAR patch inputs
+where applicable (`modules/croksor/RoarSource.ps1` and
+`modules/croksor/patches/roar-1.2.1-*.patch`), and the relevant `Cargo.lock`
+files (excluding `.rs` and `.sofa` source globs). Pull requests remain
+read-only against shared Rust caches; only `push` runs on `main` or `alphadev`
+whose exact lockfile key missed prune `incremental` directories, `*.exe`,
+`*.pdb`, and stale `*.d` files from cached Cargo target directories before
+saving, preserving compiled `.rlib`/`.rmeta` artifacts,
+`build/ci-test/croksor-default`, and `work/roar-product-1.2.1` (whose verified
+checkout and file timestamps remain intact so `tools/ci/Prepare-Windows.ps1`
+reuses cached `aom-roar` and `nsp-croksor` artifacts on warm runs). The
 offline differential DSP probe lives at `modules/croksor/examples/dsp_fixture.rs`
 (`cargo run --example dsp_fixture`) rather than under `modules/croksor/tests/`.
 

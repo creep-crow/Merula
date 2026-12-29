@@ -185,28 +185,41 @@ This script executes:
 
 ## Build and Isolated Contract Tests
 
-Windows CI (`.github/workflows/windows-build.yml`) splits validation into three
-stages while keeping a single `source-and-contracts` status check for branch
+Windows CI (`.github/workflows/windows-build.yml`) splits validation into four
+jobs (with `CARGO_INCREMENTAL=0`, lockfile-keyed `actions/cache/restore` at job
+start, and pruned `main`/`alphadev`-only `actions/cache/save` on exact key
+misses) while keeping a single `source-and-contracts` status check for branch
 protection:
 
 1. **`build-and-lint` (`windows-2022`)**: verifies the source manifest and
-   Markdown encoding, prepares pinned toolchains and offline dependencies, runs
+   Markdown encoding, restores pinned toolchains, Cargo registry, and
+   lockfile-keyed `rust-target-build` plus Zig caches, prepares
+   `./tools/ci/Prepare-Windows.ps1 -Stage All`, runs
    `./tools/ci/Lint-Windows.ps1`, builds the product and FreeSurround 480/240,
-   re-verifies the source manifest, and uploads built runtime outputs
+   re-verifies the source manifest, uploads built runtime outputs
    (`build/nsp-product/` and companion test binaries, `retention-days: 1`) for
-   the `core` test shard.
-2. **`test-shards` (`windows-2022`, `fail-fast: false`)**: fans out
-   `./tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` across three parallel
-   shards with shard-scoped incremental caches and run/attempt-scoped log
-   artifacts (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
-   - `core`: `-Suite Core -ReuseBuiltScheduler -SkipCrossPlatform` (downloads
-     built runtime outputs and installs cached, hash-locked `jsonschema==4.26.0`
-     via `tools/ci/requirements-windows-schema.txt`)
+   `test-core`, and on `main`/`alphadev` pushes (when the lockfile key missed)
+   prunes `incremental` directories, `*.exe`, `*.pdb`, and stale `*.d` files
+   before saving `rust-target-build` while preserving `.rlib`/`.rmeta`
+   artifacts and `work/roar-product-1.2.1` timestamps.
+2. **`test-core` (`windows-2022`, `needs: build-and-lint`)**: downloads built
+   runtime outputs, installs cached, hash-locked `jsonschema==4.26.0` via
+   `tools/ci/requirements-windows-schema.txt`, restores `rust-target-core`,
+   runs `./tools/ci/Test-Candidate.ps1 -Suite Core -ReuseBuiltScheduler -SkipCrossPlatform`,
+   prunes and saves `rust-target-core` on `main`/`alphadev` pushes when the
+   lockfile key missed, and uploads `public-windows-logs-core-<run_id>-<run_attempt>`.
+3. **`test-independent` (`windows-2022`, no `needs`, `fail-fast: false`)**:
+   starts concurrently with `build-and-lint` at `t=0` and runs
+   `./tools/ci/Test-Candidate.ps1 -SkipCrossPlatform` across two parallel
+   shards with run/attempt-scoped log artifacts
+   (`public-windows-logs-<shard>-<run_id>-<run_attempt>`):
    - `rust-offline`: `-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`
+     (restores lockfile-keyed `rust-target-rust-offline` and prunes/saves only
+     on `main`/`alphadev` pushes when the lockfile key missed)
    - `native-cpp`: `-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`
-3. **`source-and-contracts` (`ubuntu-latest`, `if: always()`)**: aggregates
-   `build-and-lint` and `test-shards` so branch protection rules continue to
-   target a single required check.
+4. **`source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-core, test-independent]`, `if: always()`)**:
+   aggregates `build-and-lint`, `test-core`, and `test-independent` so branch
+   protection rules continue to target a single required check.
 
 Local full build and isolated contract commands:
 

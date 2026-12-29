@@ -28,6 +28,7 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/work/rust/cargo
       RUSTUP_HOME: ${{ github.workspace }}/work/rust/rustup
       CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
     steps:
       - name: Check out public candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,8 +88,9 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             cargo-registry-${{ runner.os }}-
-      - name: Cache incremental Rust lint and build outputs
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      - name: Restore Rust lint and build target cache
+        id: restore_rust_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             work/roar-product-1.2.1
@@ -96,10 +98,10 @@ jobs:
             build/nsp-product/receiver
             build/nsp-product/runtime
             build/media-foundation/decoder
-          key: rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-${{ hashFiles('modules/native-receiver/Cargo.toml', 'modules/native-receiver/src/**/*.rs', 'modules/croksor/Cargo.toml', 'modules/croksor/src/**/*.rs', 'modules/croksor/tests/**/*.rs', 'modules/croksor/examples/**/*.rs', 'modules/lsac-adapter/Cargo.toml', 'modules/lsac-adapter/src/**/*.rs', 'modules/binaural-renderer/Cargo.toml', 'modules/binaural-renderer/src/**/*.rs', 'modules/binaural-renderer/tests/**/*.rs', 'modules/binaural-renderer/examples/**/*.rs', 'modules/binaural-renderer/data/*.sofa', 'modules/binaural-renderer/tests/data/*.sofa', 'modules/binaural-renderer/profile-windows/Cargo.toml', 'modules/binaural-renderer/profile-windows/src/**/*.rs', 'modules/binaural-renderer/vector/Cargo.toml', 'modules/binaural-renderer/vector/src/**/*.rs', 'modules/media-foundation/decoder/Cargo.toml', 'modules/media-foundation/decoder/src/**/*.rs') }}
+          key: rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
-            rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-
             rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-
+            rust-target-build-${{ runner.os }}-
       - name: Cache incremental Zig build outputs
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -151,6 +153,60 @@ jobs:
             build/backend-relocation-20261022/lira/*.dll
           if-no-files-found: error
           retention-days: 1
+      - name: Prune Rust lint and build target cache
+        if: >-
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alphadev') &&
+          steps.restore_rust_cache.outputs.cache-hit != 'true'
+        run: |
+          $targetDirs = @(
+            'build/ci-lint',
+            'build/nsp-product/receiver',
+            'build/nsp-product/runtime',
+            'build/media-foundation/decoder'
+          )
+          foreach ($dir in $targetDirs) {
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            Get-ChildItem -LiteralPath $dir -Directory -Recurse -Filter 'incremental' -ErrorAction SilentlyContinue |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -in @('.exe', '.pdb') } |
+              ForEach-Object {
+                $depFile = [IO.Path]::ChangeExtension($_.FullName, '.d')
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $depFile -PathType Leaf) {
+                  Remove-Item -LiteralPath $depFile -Force -ErrorAction SilentlyContinue
+                }
+              }
+            Get-ChildItem -LiteralPath $dir -File -Recurse -Filter '*.d' -ErrorAction SilentlyContinue |
+              ForEach-Object {
+                $stem = Join-Path $_.DirectoryName $_.BaseName
+                $hasArtifact = (
+                  (Test-Path -LiteralPath "$stem.rlib") -or
+                  (Test-Path -LiteralPath "$stem.rmeta") -or
+                  (Test-Path -LiteralPath "$stem.dll") -or
+                  (Test-Path -LiteralPath "$stem.lib") -or
+                  (Test-Path -LiteralPath "$stem.a")
+                )
+                if (-not $hasArtifact) {
+                  Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+              }
+          }
+      - name: Save Rust lint and build target cache
+        if: >-
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alphadev') &&
+          steps.restore_rust_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/roar-product-1.2.1
+            build/ci-lint
+            build/nsp-product/receiver
+            build/nsp-product/runtime
+            build/media-foundation/decoder
+          key: rust-target-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
       - name: Preserve logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,7 +216,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  test-shards:
+  test-core:
     needs: build-and-lint
     runs-on: windows-2022
     timeout-minutes: 45
@@ -169,32 +225,11 @@ jobs:
     defaults:
       run:
         shell: powershell
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: core
-            suites: Core
-            needs_product: true
-            needs_jsonschema: true
-            needs_rust: true
-            needs_zig: true
-          - shard: rust-offline
-            suites: LsacAdapter,Binaural,MediaFoundationDecoder
-            needs_product: false
-            needs_jsonschema: false
-            needs_rust: true
-            needs_zig: false
-          - shard: native-cpp
-            suites: Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease
-            needs_product: false
-            needs_jsonschema: false
-            needs_rust: false
-            needs_zig: true
     env:
       CARGO_HOME: ${{ github.workspace }}/work/rust/cargo
       RUSTUP_HOME: ${{ github.workspace }}/work/rust/rustup
       CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
     steps:
       - name: Check out public candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -205,7 +240,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Cache pip wheels
-        if: ${{ matrix.needs_jsonschema }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/AppData/Local/pip/Cache
@@ -213,11 +247,9 @@ jobs:
           restore-keys: |
             pip-windows-schema-${{ runner.os }}-
       - name: Install the playback schema validator
-        if: ${{ matrix.needs_jsonschema }}
         run: |
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/ci/requirements-windows-schema.txt
       - name: Stage Administrator-owned Python runtime for elevated boundary checks
-        if: ${{ matrix.needs_product }}
         run: |
           $srcPython = (Get-Command python.exe).Source
           $srcDir = Split-Path -Parent $srcPython
@@ -252,6 +284,151 @@ jobs:
             work/rust/cargo/bin
           key: windows-toolchains-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}
       - name: Cache Cargo registry and git databases
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/rust/cargo/registry/index
+            work/rust/cargo/registry/cache
+            work/rust/cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+      - name: Restore Rust test target cache (core)
+        id: restore_rust_cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/roar-product-1.2.1
+            build/ci-test/croksor
+            build/ci-test/croksor-default
+          key: rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}
+          restore-keys: |
+            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-
+            rust-target-core-${{ runner.os }}-
+      - name: Cache incremental Zig test outputs
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            build/zig-cache
+            build/zig-local-cache
+          key: zig-cache-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/zig-scheduler/**/*.zig', 'modules/zig-scheduler/Build.ps1', 'modules/native-capture/*.h', 'modules/audio-backends/src/*.h', 'tools/asio-output/Test-HostAbi.zig') }}
+          restore-keys: |
+            zig-cache-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+            zig-cache-build-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+      - name: Prepare pinned build tools and public dependencies
+        run: ./tools/ci/Prepare-Windows.ps1 -Stage All
+      - name: Download built product outputs for Core shard
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nsp-product-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build
+      - name: Run isolated contracts (core)
+        run: |
+          $pythonExe = if ($env:MERULA_CI_PYTHON) { $env:MERULA_CI_PYTHON } else { (Get-Command python.exe).Source }
+          ./tools/ci/Test-Candidate.ps1 -Python $pythonExe -Suite Core -ReuseBuiltScheduler -SkipCrossPlatform
+      - name: Prune Rust test target cache (core)
+        if: >-
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alphadev') &&
+          steps.restore_rust_cache.outputs.cache-hit != 'true'
+        run: |
+          $targetDirs = @(
+            'build/ci-test/croksor',
+            'build/ci-test/croksor-default'
+          )
+          foreach ($dir in $targetDirs) {
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            Get-ChildItem -LiteralPath $dir -Directory -Recurse -Filter 'incremental' -ErrorAction SilentlyContinue |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -in @('.exe', '.pdb') } |
+              ForEach-Object {
+                $depFile = [IO.Path]::ChangeExtension($_.FullName, '.d')
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $depFile -PathType Leaf) {
+                  Remove-Item -LiteralPath $depFile -Force -ErrorAction SilentlyContinue
+                }
+              }
+            Get-ChildItem -LiteralPath $dir -File -Recurse -Filter '*.d' -ErrorAction SilentlyContinue |
+              ForEach-Object {
+                $stem = Join-Path $_.DirectoryName $_.BaseName
+                $hasArtifact = (
+                  (Test-Path -LiteralPath "$stem.rlib") -or
+                  (Test-Path -LiteralPath "$stem.rmeta") -or
+                  (Test-Path -LiteralPath "$stem.dll") -or
+                  (Test-Path -LiteralPath "$stem.lib") -or
+                  (Test-Path -LiteralPath "$stem.a")
+                )
+                if (-not $hasArtifact) {
+                  Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+              }
+          }
+      - name: Save Rust test target cache (core)
+        if: >-
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alphadev') &&
+          steps.restore_rust_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/roar-product-1.2.1
+            build/ci-test/croksor
+            build/ci-test/croksor-default
+          key: rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}
+      - name: Preserve logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: public-windows-logs-core-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-logs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  test-independent:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: powershell
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: rust-offline
+            suites: LsacAdapter,Binaural,MediaFoundationDecoder
+            needs_rust: true
+            needs_zig: false
+          - shard: native-cpp
+            suites: Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease
+            needs_rust: false
+            needs_zig: true
+    env:
+      CARGO_HOME: ${{ github.workspace }}/work/rust/cargo
+      RUSTUP_HOME: ${{ github.workspace }}/work/rust/rustup
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Check out public candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Cache pinned Windows toolchains
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            work/rust-bootstrap/llvm-fast/llvm-mingw-20261006-ucrt-x86_64
+            work/zig-bootstrap/zig-windows-x86_64-0.13.0
+            work/rust/rustup
+            work/rust/cargo/bin
+          key: windows-toolchains-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}
+      - name: Cache Cargo registry and git databases
         if: ${{ matrix.needs_rust }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -262,21 +439,10 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('modules/native-receiver/Cargo.lock', 'modules/croksor/Cargo.lock', 'modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
             cargo-registry-${{ runner.os }}-
-      - name: Cache incremental Rust test outputs (core)
-        if: ${{ matrix.shard == 'core' }}
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            work/roar-product-1.2.1
-            build/ci-test/croksor
-            build/ci-test/croksor-default
-          key: rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}-${{ hashFiles('modules/croksor/Cargo.toml', 'modules/croksor/src/**/*.rs', 'modules/croksor/tests/**/*.rs', 'modules/croksor/examples/**/*.rs', 'modules/binaural-renderer/Cargo.toml', 'modules/binaural-renderer/src/**/*.rs', 'modules/binaural-renderer/data/*.sofa', 'modules/binaural-renderer/vector/src/**/*.rs', 'modules/binaural-renderer/profile-windows/src/**/*.rs') }}
-          restore-keys: |
-            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-${{ hashFiles('modules/croksor/Cargo.lock') }}-
-            rust-target-core-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1', 'modules/croksor/RoarSource.ps1', 'modules/croksor/patches/roar-1.2.1-*.patch') }}-
-      - name: Cache incremental Rust test outputs (rust-offline)
+      - name: Restore Rust test target cache (rust-offline)
+        id: restore_rust_cache
         if: ${{ matrix.shard == 'rust-offline' }}
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             build/ci-test/lsac-adapter
@@ -284,10 +450,10 @@ jobs:
             build/ci-test/profile-windows
             build/ci-test/vector
             build/ci-test/media-foundation-decoder
-          key: rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-${{ hashFiles('modules/lsac-adapter/Cargo.toml', 'modules/lsac-adapter/src/**/*.rs', 'modules/binaural-renderer/Cargo.toml', 'modules/binaural-renderer/src/**/*.rs', 'modules/binaural-renderer/tests/**/*.rs', 'modules/binaural-renderer/examples/**/*.rs', 'modules/binaural-renderer/data/*.sofa', 'modules/binaural-renderer/tests/data/*.sofa', 'modules/binaural-renderer/profile-windows/Cargo.toml', 'modules/binaural-renderer/profile-windows/src/**/*.rs', 'modules/binaural-renderer/vector/Cargo.toml', 'modules/binaural-renderer/vector/src/**/*.rs', 'modules/media-foundation/decoder/Cargo.toml', 'modules/media-foundation/decoder/src/**/*.rs') }}
+          key: rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
           restore-keys: |
-            rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}-
             rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-
+            rust-target-rust-offline-${{ runner.os }}-
       - name: Cache incremental Zig test outputs
         if: ${{ matrix.needs_zig }}
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -307,28 +473,70 @@ jobs:
         run: |
           ./tools/ci/Prepare-Windows.ps1 -Stage LLVM
           ./tools/ci/Prepare-Windows.ps1 -Stage Zig
-      - name: Download built product outputs for Core shard
-        if: ${{ matrix.needs_product }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: nsp-product-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build
       - name: Run isolated contracts (${{ matrix.shard }})
         env:
           SHARD_SUITES: ${{ matrix.suites }}
-          SHARD_REUSE_SCHEDULER: ${{ matrix.needs_product }}
         run: |
           $suites = $env:SHARD_SUITES.Split(',', [StringSplitOptions]::RemoveEmptyEntries)
-          $pythonExe = if ($env:MERULA_CI_PYTHON) { $env:MERULA_CI_PYTHON } else { (Get-Command python.exe).Source }
-          $testParams = @{
-            Python = $pythonExe
-            Suite = $suites
-            SkipCrossPlatform = $true
+          $pythonExe = (Get-Command python.exe).Source
+          ./tools/ci/Test-Candidate.ps1 -Python $pythonExe -Suite $suites -SkipCrossPlatform
+      - name: Prune Rust test target cache (rust-offline)
+        if: >-
+          matrix.shard == 'rust-offline' &&
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alphadev') &&
+          steps.restore_rust_cache.outputs.cache-hit != 'true'
+        run: |
+          $targetDirs = @(
+            'build/ci-test/lsac-adapter',
+            'build/ci-test/binaural-renderer',
+            'build/ci-test/profile-windows',
+            'build/ci-test/vector',
+            'build/ci-test/media-foundation-decoder'
+          )
+          foreach ($dir in $targetDirs) {
+            if (-not (Test-Path -LiteralPath $dir)) { continue }
+            Get-ChildItem -LiteralPath $dir -Directory -Recurse -Filter 'incremental' -ErrorAction SilentlyContinue |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $dir -File -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Extension -in @('.exe', '.pdb') } |
+              ForEach-Object {
+                $depFile = [IO.Path]::ChangeExtension($_.FullName, '.d')
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $depFile -PathType Leaf) {
+                  Remove-Item -LiteralPath $depFile -Force -ErrorAction SilentlyContinue
+                }
+              }
+            Get-ChildItem -LiteralPath $dir -File -Recurse -Filter '*.d' -ErrorAction SilentlyContinue |
+              ForEach-Object {
+                $stem = Join-Path $_.DirectoryName $_.BaseName
+                $hasArtifact = (
+                  (Test-Path -LiteralPath "$stem.rlib") -or
+                  (Test-Path -LiteralPath "$stem.rmeta") -or
+                  (Test-Path -LiteralPath "$stem.dll") -or
+                  (Test-Path -LiteralPath "$stem.lib") -or
+                  (Test-Path -LiteralPath "$stem.a")
+                )
+                if (-not $hasArtifact) {
+                  Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+                }
+              }
           }
-          if ($env:SHARD_REUSE_SCHEDULER -eq 'true') {
-            $testParams.ReuseBuiltScheduler = $true
-          }
-          ./tools/ci/Test-Candidate.ps1 @testParams
+      - name: Save Rust test target cache (rust-offline)
+        if: >-
+          matrix.shard == 'rust-offline' &&
+          github.event_name == 'push' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/alphadev') &&
+          steps.restore_rust_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            build/ci-test/lsac-adapter
+            build/ci-test/binaural-renderer
+            build/ci-test/profile-windows
+            build/ci-test/vector
+            build/ci-test/media-foundation-decoder
+          key: rust-target-rust-offline-${{ runner.os }}-${{ hashFiles('tools/ci/Prepare-Windows.ps1') }}-${{ hashFiles('modules/lsac-adapter/Cargo.lock', 'modules/binaural-renderer/Cargo.lock', 'modules/binaural-renderer/profile-windows/Cargo.lock', 'modules/binaural-renderer/vector/Cargo.lock', 'modules/media-foundation/decoder/Cargo.lock') }}
       - name: Preserve logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -339,22 +547,24 @@ jobs:
           retention-days: 14
 
   source-and-contracts:
-    needs: [build-and-lint, test-shards]
+    needs: [build-and-lint, test-core, test-independent]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
-      - name: Verify Windows build and test shards succeeded
+      - name: Verify Windows build and test jobs succeeded
         env:
           BUILD_RESULT: ${{ needs.build-and-lint.result }}
-          SHARDS_RESULT: ${{ needs.test-shards.result }}
+          CORE_RESULT: ${{ needs.test-core.result }}
+          INDEPENDENT_RESULT: ${{ needs.test-independent.result }}
         run: |
           set -euo pipefail
           echo "build-and-lint: ${BUILD_RESULT}"
-          echo "test-shards: ${SHARDS_RESULT}"
-          if [[ "${BUILD_RESULT}" != "success" || "${SHARDS_RESULT}" != "success" ]]; then
-            echo "::error::Windows candidate validation failed (build-and-lint=${BUILD_RESULT}, test-shards=${SHARDS_RESULT})."
+          echo "test-core: ${CORE_RESULT}"
+          echo "test-independent: ${INDEPENDENT_RESULT}"
+          if [[ "${BUILD_RESULT}" != "success" || "${CORE_RESULT}" != "success" || "${INDEPENDENT_RESULT}" != "success" ]]; then
+            echo "::error::Windows candidate validation failed (build-and-lint=${BUILD_RESULT}, test-core=${CORE_RESULT}, test-independent=${INDEPENDENT_RESULT})."
             exit 1
           fi
