@@ -959,8 +959,101 @@ function applyValidationError(detail,options={}){
   }
  }
  expandAncestors(focusTarget);
- focusTarget.scrollIntoView?.({block:'center'});
- focusTarget.focus?.();
+ scrollControlIntoView(focusTarget);
+ focusTarget.focus?.({preventScroll:true});
+}
+function isHorizontalScrollContainer(el){
+ if(!el||typeof el.scrollWidth!=='number'||typeof el.clientWidth!=='number'||typeof el.scrollLeft!=='number')return false;
+ if(el.scrollWidth<=el.clientWidth)return false;
+ if(typeof getComputedStyle==='function'){
+  const overflowX=getComputedStyle(el)?.overflowX;
+  if(overflowX&&overflowX!=='auto'&&overflowX!=='scroll'&&overflowX!=='overlay')return false;
+ }
+ return true;
+}
+function scrollInlineAncestors(target){
+ let ancestor=target.parentElement;
+ while(ancestor&&ancestor!==document.body&&ancestor!==document.documentElement){
+  if(isHorizontalScrollContainer(ancestor)&&typeof ancestor.getBoundingClientRect==='function'){
+   const cRect=ancestor.getBoundingClientRect();
+   const tRect=target.getBoundingClientRect();
+   if(Number.isFinite(cRect?.left)&&Number.isFinite(cRect?.right)&&Number.isFinite(tRect?.left)&&Number.isFinite(tRect?.right)){
+    const viewW=cRect.right-cRect.left;
+    const targetW=tRect.right-tRect.left;
+    const maxScroll=Math.max(0,ancestor.scrollWidth-ancestor.clientWidth);
+    if(targetW>=viewW){
+     if(tRect.left<cRect.left||tRect.left>cRect.left){
+      ancestor.scrollLeft=Math.max(0,Math.min(maxScroll,Math.round(ancestor.scrollLeft+(tRect.left-cRect.left))));
+     }
+    }else{
+     const pad=Math.min(12,Math.max(0,(viewW-targetW)/2));
+     if(tRect.left<cRect.left+pad){
+      ancestor.scrollLeft=Math.max(0,Math.round(ancestor.scrollLeft+(tRect.left-(cRect.left+pad))));
+     }else if(tRect.right>cRect.right-pad){
+      ancestor.scrollLeft=Math.min(maxScroll,Math.round(ancestor.scrollLeft+(tRect.right-(cRect.right-pad))));
+     }
+    }
+   }
+  }
+  ancestor=ancestor.parentElement;
+ }
+}
+function scrollControlIntoView(target){
+ if(!target)return;
+ if(typeof target.getBoundingClientRect!=='function'||typeof window?.scrollTo!=='function'){
+  target.scrollIntoView?.({block:'center',inline:'nearest'});
+  return;
+ }
+ scrollInlineAncestors(target);
+ const topbarBottom=document.querySelector?.('.merula-topbar')?.getBoundingClientRect?.().bottom??0;
+ const navEl=$('configNavigator');
+ const compactNav=navEl&&!navEl.hidden&&window.matchMedia?.('(max-width: 1259px)')?.matches;
+ const navHeight=compactNav?(navEl.getBoundingClientRect?.().height??0):0;
+ const dockEl=$('configDock');
+ const dockTop=dockEl&&!dockEl.hidden?(dockEl.getBoundingClientRect?.().top??window.innerHeight):window.innerHeight;
+ const safeTop=topbarBottom+navHeight+12;
+ const safeBottom=Math.max(safeTop+40,Math.min(window.innerHeight,dockTop)-12);
+ const rect=target.getBoundingClientRect();
+ const currentY=Number.isFinite(window.scrollY)?window.scrollY:0;
+ const currentX=Number.isFinite(window.scrollX)?window.scrollX:0;
+ const viewW=Number.isFinite(window.innerWidth)&&window.innerWidth>0?window.innerWidth:0;
+ const needsVertical=rect.top<safeTop||rect.bottom>safeBottom;
+ const needsHorizontal=viewW>0&&Number.isFinite(rect.left)&&Number.isFinite(rect.right)&&(rect.left<0||rect.right>viewW);
+ if(!needsVertical&&!needsHorizontal)return;
+ let desiredY=currentY;
+ if(needsVertical){
+  const absTop=rect.top+currentY;
+  const absBottom=rect.bottom+currentY;
+  const safeCenter=(safeTop+safeBottom)/2;
+  desiredY=Math.max(0,(absTop+absBottom)/2-safeCenter);
+  const tabsEl=$('configTabs');
+  if(tabsEl&&!tabsEl.hidden&&typeof tabsEl.getBoundingClientRect==='function'){
+   const tabsRect=tabsEl.getBoundingClientRect();
+   const tabsAbsTop=tabsRect.top+currentY;
+   const tabsAbsBottom=tabsRect.bottom+currentY;
+   if(tabsAbsTop-desiredY<topbarBottom&&tabsAbsBottom-desiredY>topbarBottom){
+    if(absBottom<=safeBottom&&absTop>=safeTop){
+     desiredY=0;
+    }else{
+     desiredY=Math.max(desiredY,tabsAbsBottom-topbarBottom+4);
+    }
+   }
+  }
+  if(absTop-desiredY<safeTop){
+   desiredY=Math.max(0,absTop-safeTop);
+  }
+ }
+ let desiredX=currentX;
+ if(needsHorizontal){
+  const targetW=rect.right-rect.left;
+  const pad=Math.min(12,Math.max(0,(viewW-targetW)/2));
+  if(rect.left<pad){
+   desiredX=Math.max(0,currentX+(rect.left-pad));
+  }else if(rect.right>viewW-pad){
+   desiredX=Math.max(0,currentX+(rect.right-(viewW-pad)));
+  }
+ }
+ window.scrollTo({top:Math.max(0,Math.round(desiredY)),left:Math.max(0,Math.round(desiredX)),behavior:'auto'});
 }
 function formatBackendLabel(backend){
  if(backend==='asio')return t('config.backend.asio');
@@ -1435,7 +1528,7 @@ function renderFirstRunSetup(){
   const target=backend==='aoip'?aoipInput:deviceSelect;
   if(target&&!target.disabled){
    setupRedirectHandled=true;
-   target.scrollIntoView?.({block:'center'});
+   scrollControlIntoView(target);
    target.focus?.({preventScroll:true});
   }
  }
@@ -1493,7 +1586,7 @@ if(firstRunJumpTest)firstRunJumpTest.onclick=()=>{
  const calPanel=$('fields')?.querySelector?.('[data-section="calibration"]');
  if(calPanel)calPanel.open=true;
  const target=testSignalUi.waveButtons[0]??testSignalUi.rowBindings[0]?.btn??calPanel?.querySelector?.('summary')??calPanel;
- target?.scrollIntoView?.({block:'center'});
+ scrollControlIntoView(target);
  target?.focus?.({preventScroll:true});
 };
 // An unsaved playback template has no ASIO driver by design. Keep the first
@@ -1506,7 +1599,7 @@ function needsFirstOutput(){
 const chooseOutput=$('chooseOutput');
 if(chooseOutput)chooseOutput.onclick=()=>{
  const field=findInput(registeredDrivers.length?'driver':'outputBackend')??findInput('outputBackend');
- field?.scrollIntoView?.({block:'center'});
+ scrollControlIntoView(field);
  field?.focus?.({preventScroll:true});
 };
 function updateActionButtons(){
@@ -3387,7 +3480,7 @@ function render(){
   for(let i=0;i<channelLabels.length;i++){
    const row=document.createElement('tr');const slot=document.createElement('th');slot.scope='row';slot.textContent=String(i+1);row.append(slot);
    const speaker=document.createElement('td');
-   if(working.channelOrder==='custom')field(speaker,`routing.sourceChannelIndices.${i}`,t('config.field.slotChannel',{slot:i+1}),'integer',channelLabels.map((label,value)=>({value,label})));
+   if(working.channelOrder==='custom'){field(speaker,`routing.sourceChannelIndices.${i}`,t('config.field.slotChannel',{slot:i+1}),'integer',channelLabels.map((label,value)=>({value,label})));visuallyHideLabel(speaker);}
    else speaker.textContent=channelLabels[source?.[i]]??'?';
    row.append(speaker);
    const device=document.createElement('td');field(device,`routing.physicalChannels.${i}`,t('config.field.slotDeviceChannel',{slot:i+1}),'integer',null,'',1);visuallyHideLabel(device);row.append(device);
@@ -4999,8 +5092,11 @@ function renderParametricEq(channelLabels){
   renderBandTable();markDirty();updateActionButtons();
   if(event?.detail===0){
    const freq=tableWrap.querySelector(`[data-eq-row="${list.length-1}"][data-eq-prop="frequencyHz"]`);
-   freq?.focus?.();
-   freq?.select?.();
+   if(freq){
+    scrollControlIntoView(freq);
+    freq.focus?.({preventScroll:true});
+    freq.select?.();
+   }
   }
  });
 

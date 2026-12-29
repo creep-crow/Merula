@@ -23,21 +23,49 @@ export function createConfigNavigator(rail, fields) {
   if (!rail) return () => {};
   const map = rail.querySelector('figure');
   const nav = rail.querySelector('nav');
-  let links = [], active, pending = false;
-  const desktop = matchMedia('(min-width: 1260px)');
-  const topbar = document.querySelector('.merula-topbar');
+  let links = [], active, pending = false, needsReveal = false, lastNavWidth = 0;
+  const desktop = typeof matchMedia === 'function' ? matchMedia('(min-width: 1260px)') : {matches: false};
+  const topbar = document.querySelector?.('.merula-topbar');
 
-  function mark(link) {
-    if (link === active) return;
+  function revealPill(link) {
+    if (!link || desktop.matches || !nav || typeof nav.scrollWidth !== 'number') return;
+    if (nav.scrollWidth <= nav.clientWidth) {
+      if (typeof nav.scrollLeft === 'number' && nav.scrollLeft !== 0) nav.scrollLeft = 0;
+      return;
+    }
+    const left = link.offsetLeft;
+    const right = left + link.offsetWidth;
+    const viewLeft = nav.scrollLeft;
+    const viewRight = viewLeft + nav.clientWidth;
+    if (left < viewLeft + 12) {
+      nav.scrollLeft = Math.max(0, left - 12);
+    } else if (right > viewRight - 12) {
+      nav.scrollLeft = Math.min(nav.scrollWidth - nav.clientWidth, right - nav.clientWidth + 12);
+    }
+  }
+
+  function mark(link, forceReveal = false) {
+    if (link === active) {
+      if (forceReveal) revealPill(link);
+      return;
+    }
     active?.removeAttribute('aria-current');
     link?.setAttribute('aria-current', 'location');
     active = link;
+    revealPill(link);
   }
 
   function follow() {
     pending = false;
-    if (!links.length || !desktop.matches) return;
-    const top = topbar.getBoundingClientRect().bottom + 72;
+    if (!links.length || rail.hidden) return;
+    const navWidth = nav?.clientWidth ?? 0;
+    const shouldReveal = needsReveal || navWidth !== lastNavWidth;
+    needsReveal = false;
+    lastNavWidth = navWidth;
+    const topbarBottom = topbar?.getBoundingClientRect?.().bottom ?? 0;
+    const top = desktop.matches
+      ? topbarBottom + 72
+      : topbarBottom + (rail.offsetHeight || 44) + 28;
     let current = links[0];
     for (const section of links) {
       if (section.target.getBoundingClientRect().top > top) break;
@@ -45,28 +73,48 @@ export function createConfigNavigator(rail, fields) {
     }
     // Small sections near the end of the form can never reach the top edge.
     // In that case retain the explicitly focused location while it is visible.
-    const focus = links.find(({target}) => target.contains(document.activeElement));
+    const focus = links.find(({target}) => target.contains?.(document.activeElement));
     if (focus && focus.target.getBoundingClientRect().bottom > top &&
         focus.target.getBoundingClientRect().top < innerHeight - 65) current = focus;
-    mark(current.button);
+    mark(current.button, shouldReveal);
   }
 
   function schedule() {
-    if (!pending && desktop.matches && links.length) {
+    if (!pending && !rail.hidden && links.length) {
       pending = true;
       requestAnimationFrame(follow);
     }
   }
+  function scheduleReveal() {
+    needsReveal = true;
+    schedule();
+  }
   window.addEventListener('scroll', schedule, {passive: true});
-  window.addEventListener('resize', schedule);
-  fields.parentElement.addEventListener('toggle', schedule, true);
-  fields.parentElement.addEventListener('focusin', schedule);
-  const observer = new ResizeObserver(schedule);
-  observer.observe(fields);
+  window.addEventListener('resize', scheduleReveal);
+  if (typeof desktop.addEventListener === 'function') {
+    desktop.addEventListener('change', scheduleReveal);
+  } else if (typeof desktop.addListener === 'function') {
+    desktop.addListener(scheduleReveal);
+  }
+  fields.parentElement?.addEventListener('toggle', schedule, true);
+  fields.parentElement?.addEventListener('focusin', schedule);
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(entries => {
+      if (!entries?.length || entries.some(entry => entry.target === rail || entry.target === nav)) {
+        needsReveal = true;
+      }
+      schedule();
+    });
+    observer.observe(fields);
+    observer.observe(rail);
+    if (nav) observer.observe(nav);
+  }
 
   return function update(layout, labels) {
     links = [];
     active = null;
+    needsReveal = false;
+    lastNavWidth = nav?.clientWidth ?? 0;
     rail.hidden = !layout;
     nav.replaceChildren();
     map.replaceChildren();
@@ -97,7 +145,7 @@ export function createConfigNavigator(rail, fields) {
           heading.focus({preventScroll: true});
         }
         target.scrollIntoView({block: 'start', inline: 'nearest'});
-        mark(button);
+        mark(button, true);
       });
     }
     mountSpeakerMap(map, fields.querySelector('[data-section="calibration"]'), layout, labels);
