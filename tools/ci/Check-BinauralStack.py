@@ -821,6 +821,11 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
                 any(names[c] == TRANSITION for h in hosts for c in graph[h]),
                 "missing SceneIngest -> Transition::render edge",
             )
+            retain_hosts = {stage} | hosts
+            require(
+                any(names[c] in (RETAIN, POLL) for h in retain_hosts for c in graph[h]),
+                f"missing call from {STAGE} to {[RETAIN]}",
+            )
         else:
             require(
                 render in graph[i] or any(render in graph[n] for n in graph[i]),
@@ -970,7 +975,6 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
             expected_paths[EAR + "start"].add(TURN)
             expected_paths[TURN] = {WINDING + "resolve"}
             wrappers[TURN, WINDING + "resolve"] = WINDING + "extra_turns"
-        expected_paths[STAGE] = {RETAIN}
         expected_paths[TRANSITION] = {RENDER_FRAME}
         expected_paths[RENDER_FRAME] = {BLOCK, TIMED}
         expected_paths[BLOCK] = {RENDER_AT}

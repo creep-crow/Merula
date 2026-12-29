@@ -50,6 +50,7 @@ HRESULT nsp_wasapi_last_open_error();
 }
 
 namespace wasapi_pool_test {
+bool isDraining(void* context) noexcept;
 size_t renderRingCapacity() noexcept;
 void* createRenderRing();
 void destroyRenderRing(void* ring);
@@ -807,6 +808,8 @@ void drainNominal(void* ctx, uint64_t expectedFrames, uint64_t priorProduced = 0
   auto& cfg = wasapi_mock::config();
   std::atomic<int> result{1};
   std::thread drain([&] { result.store(nsp_wasapi_drain(ctx, 4000)); });
+  awaitMock([&] { return wasapi_pool_test::isDraining(ctx) || result != 1; },
+            "Timed out waiting for nsp_wasapi_drain to enter draining state");
   awaitMock([&] { return cfg.deviceStarted.load() || result != 1; }, "v3 pre-roll timed out");
   const auto limit = expectedFrames / cfg.periodFrames + 6;
   for (uint64_t wake = 0; result == 1 && wake < limit; ++wake) {
@@ -1912,6 +1915,8 @@ void testGapSilenceHeadroomPreservesUnreadAudio() {
     drainRc.store(nsp_wasapi_drain(ctx, 2000), std::memory_order_release);
     drainDone.store(true, std::memory_order_release);
   });
+  awaitMock([&] { return wasapi_pool_test::isDraining(ctx) || drainDone.load(std::memory_order_acquire); },
+            "Timed out waiting for nsp_wasapi_drain to enter draining state");
 
   uint64_t produced = 0;
   const auto flushDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -2525,6 +2530,8 @@ void testDrainResumePartialTailZeroSkew() {
     drainRc = nsp_wasapi_drain(h.ctx, 2000);
     drainDone.store(true, std::memory_order_release);
   });
+  awaitMock([&] { return wasapi_pool_test::isDraining(h.ctx) || drainDone.load(std::memory_order_acquire); },
+            "Timed out waiting for nsp_wasapi_drain to enter draining state");
 
   // Wait for draining=true to flush any held-back resampler lookahead frames
   // before stepping periods (on 48 kHz zero-lookahead unity bypass, all
@@ -2660,6 +2667,8 @@ void testDrainResumePartialTailSkewed(double skewPpm) {
     drainRc = nsp_wasapi_drain(h.ctx, 2000);
     drainDone.store(true, std::memory_order_release);
   });
+  awaitMock([&] { return wasapi_pool_test::isDraining(h.ctx) || drainDone.load(std::memory_order_acquire); },
+            "Timed out waiting for nsp_wasapi_drain to enter draining state");
 
   h.waitProducedAtLeast(producedBeforeDrain + 1,
                         "Timed out waiting for nsp_wasapi_drain to flush lookahead in skewed drain-resume test");

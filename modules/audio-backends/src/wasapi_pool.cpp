@@ -1579,6 +1579,11 @@ extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_drain(void* context, UINT32 timeout)
 #ifdef NSP_WASAPI_MOCK_TEST
 namespace wasapi_pool_test {
 
+bool isDraining(void* context) noexcept {
+  return context != nullptr &&
+         static_cast<WasapiPool*>(context)->draining.load(std::memory_order_acquire);
+}
+
 size_t renderRingCapacity() noexcept {
   return kRenderRingFrames;
 }

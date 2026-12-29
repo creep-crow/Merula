@@ -52,6 +52,7 @@ def fixture(
     outlined_endpoints=False,
     phase2=False,
     outlined_room=False,
+    outlined_poll=False,
     inline_tiers=False,
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
@@ -234,7 +235,11 @@ def fixture(
         frame = add(stack.RENDER_FRAME, 7, timed)
         transition = add(stack.TRANSITION, frame, frame)
         retain = add(stack.RETAIN)
-        methods[4][1].append(add(stack.POLL, retain) if outlined_room else retain)
+        poll = add(stack.POLL, retain)
+        if outlined_poll:
+            methods[5][1].append(poll)
+        else:
+            methods[4][1].append(poll if outlined_room else retain)
         caller = methods[4 if inline_decode else 5][1]
         caller[caller.index(7)] = transition
         emit = add(stack.EARLY + "emit", vector(stack.EARLY + "emit"))
@@ -445,6 +450,34 @@ class BinauralStackTests(unittest.TestCase):
                         ),
                         (19 - int(inline)) * 48,
                     )
+
+    def test_outlined_decode_retain_edge_cannot_be_borrowed_by_decoy(self):
+        symbols, records, rdata = fixture(
+            phase2=True,
+            inline_decode=False,
+            outlined_poll=True,
+        )
+        self.assertEqual(self.run_gate(symbols, records, rdata), 19 * 48)
+
+        symbols, records, rdata = fixture(
+            phase2=True,
+            inline_decode=False,
+            outlined_poll=True,
+            brir_decoy=True,
+        )
+        by_name = {stack.logical_name(fn.name): i for i, fn in symbols.items()}
+        decode = symbols[by_name[stack.DECODE + f"<{stack.STAGE}::{{closure#0}}>"]]
+        poll = by_name[stack.POLL]
+        update = by_name[stack.ENGINE + "update"]
+        matrix = by_name[stack.MATRIX + "process"]
+        poll_edge = hex(poll)
+        update_edge = hex(update)
+        matrix_edge = hex(matrix)
+        decode.lines = [line.replace(poll_edge, update_edge) for line in decode.lines]
+        decoy = symbols[update]
+        decoy.lines = [line.replace(matrix_edge, poll_edge) for line in decoy.lines]
+        with self.assertRaisesRegex(ValueError, "missing call from .*retain_active"):
+            self.run_gate(symbols, records, rdata)
 
     def test_phase2_timing_room_and_all_tiers_obey_the_same_combined_limit(self):
         for name, depth in (

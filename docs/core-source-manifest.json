@@ -966,9 +966,9 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "72333d5f42e5a1bdeb2c90417980fa8c933aa90f66312c4644abcbd31548a669",
+      "sha256": "a3e7729e13a2c33a1b971fbaaf27db345360164411e3605dcd78553c7022898e",
       "size": 50978,
-      "bytes": 68368
+      "bytes": 69917
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -1074,11 +1074,11 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "e7ad2fe3696123466b0a04169048d4e5e399539dce50b1ab19c03739601c3c5b",
+      "sha256": "7ba891dd49d50adae366e65f4f2fa131576f235088c5e17973e3797724ddc8e7",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
-      "bytes": 169145
+      "bytes": 169908
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -2531,8 +2531,8 @@
       "sourcePath": "modules/croksor/src/render/binaspect.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 11730,
-      "sha256": "c86e97f5b7254c8df5be7c07602a29b9e9cee4755376b76d2c9b60bbfc2c1d54"
+      "bytes": 11696,
+      "sha256": "9a98dcd9b603f83dea398d51e0ee4dff17549eba077c71e20c8049a3242f6cf4"
     },
     {
       "path": "modules/croksor/src/render/binaural.rs",
@@ -8157,10 +8157,10 @@
     },
     {
       "path": "tools/ci/Check-BinauralStack.py",
-      "sha256": "3b7ec3fd98947a72145e5fe27922fda321a250c5a981e8c4003df7d1c3d4737b",
+      "sha256": "78f95211b4736d55f117ba66edf3244c075b133ffad60b1b892b65a213884167",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 49397
+      "bytes": 52523
     },
     {
       "path": "tools/ci/Check-Phase2Motion.py",
@@ -8330,10 +8330,10 @@
     },
     {
       "path": "tools/ci/test_binaural_stack.py",
-      "sha256": "b5f317aaffd13c479f283647cec3c1dfa26641e6d2d573f2bbee687ecd1aeca8",
+      "sha256": "1a26834ed511906d614480321080f7ee25f3c457e31d491acf7f4eeb3e68f61b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 56916
+      "bytes": 60865
     },
     {
       "path": "tools/ci/test_binaural_timing.py",

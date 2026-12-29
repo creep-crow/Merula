@@ -227,7 +227,6 @@ impl Control {
             .store(timestamp_ns, Ordering::Release);
 
         shared.ring.push(data, meta);
-        shared.wake.notify_one();
     }
 
     pub(super) fn snapshot(&self) -> NativeBinaspectSnapshotV1 {
