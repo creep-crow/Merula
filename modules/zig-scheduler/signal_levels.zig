@@ -198,6 +198,12 @@ pub const Binaspect = struct {
             std.mem.writeInt(i16, dest[at..][0..2], value, .little);
             at += 2;
         }
+        // Preserve the strict v1 trailer at the same offset. Version two
+        // appends its eight metric bytes after the complete 2,492-byte v1
+        // projection so existing framing readers can still inspect the
+        // prefix safely.
+        std.mem.writeInt(u64, dest[at..][0..8], 0, .little);
+        at += 8;
         std.mem.writeInt(i16, dest[at..][0..2], sample.band_ic_low_q15, .little);
         at += 2;
         std.mem.writeInt(i16, dest[at..][0..2], sample.band_ic_high_q15, .little);
@@ -206,7 +212,6 @@ pub const Binaspect = struct {
         at += 2;
         std.mem.writeInt(i16, dest[at..][0..2], sample.zero_lag_ic_q15, .little);
         at += 2;
-        std.mem.writeInt(u64, dest[at..][0..8], 0, .little);
         return dest[0..wire_size_v2];
     }
 

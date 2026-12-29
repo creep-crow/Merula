@@ -1978,13 +1978,14 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
     // Binaural library routes are dispatched before the static-file fallback.
     // They are always loopback and token protected, including reads, because
     // library metadata can reveal user-selected paths.
-    if (std.mem.startsWith(u8, path, "/api/web/binaural/")) {
+    const route_path = staticRoutePath(path);
+    if (std.mem.startsWith(u8, route_path, "/api/web/binaural/")) {
         if (!authorized) return send(stream, 403, .{ .@"error" = "WriteAuthorizationRequired" });
         if (is_head) return backend.sendHead(stream, 405, "application/json; charset=utf-8", 0);
         if (!is_get and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
         if (size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
         const body = if (size == 0) "" else try http_request.readBodyInto(&io, &buffer, head, size);
-        const routed = try sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, path, body);
+        const routed = try sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body);
         if (routed) return;
     }
     if (is_get or is_head) {
