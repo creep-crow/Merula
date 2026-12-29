@@ -882,8 +882,12 @@ mod tests {
         let null_result =
             unsafe { nsp_pipeline_binaspect_read_v2(std::ptr::null_mut(), &mut output) };
         assert_eq!(null_result, -1);
-        let misaligned_result =
-            unsafe { nsp_pipeline_binaspect_read_v2(1usize as *mut std::ffi::c_void, &mut output) };
+        let misaligned_result = unsafe {
+            nsp_pipeline_binaspect_read_v2(
+                std::ptr::dangling_mut::<std::ffi::c_void>(),
+                &mut output,
+            )
+        };
         assert_eq!(misaligned_result, -1);
         assert_eq!(output.size, 2496);
         assert_eq!(output.version, 2);
