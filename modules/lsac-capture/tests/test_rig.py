@@ -41,7 +41,7 @@ class RigTests(unittest.TestCase):
             patch.object(
                 Path, "replace", side_effect=[PermissionError(13, "sharing"), None]
             ) as replace,
-            patch("lsac_capture.rig_session.time.sleep"),
+            patch("lsac_capture._survive_runtime.time.sleep"),
         ):
             atomic_json("status.json", dict(phase="active"))
         self.assertEqual(write.call_count, 1)

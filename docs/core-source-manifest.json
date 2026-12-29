@@ -4354,6 +4354,13 @@
       "bytes": 14394
     },
     {
+      "path": "modules/lsac-capture/lsac_capture/_survive_runtime.py",
+      "sha256": "dd6c85b94e89c2c9041d5a08baa99a2be7927c427e81ce4097ff0d014e9752b6",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 6972
+    },
+    {
       "path": "modules/lsac-capture/lsac_capture/audio_levels.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/audio_levels.py",
       "sourceSha256": "4befd316ebe42b5193492c2dd318476b8e7304541fd12dfa8d76073d136371d8",
@@ -4483,8 +4490,8 @@
       "path": "modules/lsac-capture/lsac_capture/receiver_session.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/receiver_session.py",
       "sourceSha256": "99fe83618e3c4c1a827310111c6b69039fa53a8ddc722e1e8433cef953598e5f",
-      "sha256": "321c03401c2d65c5acb10ffc8587b9682b04dde5631514dc02b259a49fc9c858",
-      "bytes": 9133
+      "sha256": "4a925f37688c962f4a9f468cdac0c50533eb4bdf2f6b4457a1e3f3903acb008c",
+      "bytes": 7129
     },
     {
       "path": "modules/lsac-capture/lsac_capture/rig_capture.py",
@@ -4497,8 +4504,8 @@
       "path": "modules/lsac-capture/lsac_capture/rig_session.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/rig_session.py",
       "sourceSha256": "4f519a5070dc5dd804ec6275cb5825384ad34c0792a017e04119db0ff3d669f3",
-      "sha256": "b45d6f9e666e96e54ebf31be6b5b45ab9c7c2969a5f31363c85c09f7da9f6413",
-      "bytes": 12060
+      "sha256": "1335d8086ec775794772812958ebd73e1e4439125464dfd62d43f68dd22c395e",
+      "bytes": 9281
     },
     {
       "path": "modules/lsac-capture/lsac_capture/scan_analysis.py",
@@ -4630,8 +4637,8 @@
       "path": "modules/lsac-capture/lsac_capture/tracker_worker.py",
       "sourcePath": "modules/lsac-capture/lsac_capture/tracker_worker.py",
       "sourceSha256": "a6f44a30373143e425a3cef30a1d1bf225a27712324461d3e75fe652f8ec1b50",
-      "sha256": "90fb3a7d25cda601670b961d633b4baee2d336389be604f6566792e88258423d",
-      "bytes": 5192
+      "sha256": "f43d263ec3611bffeee63300919d55691015aa8b328c4ae20bbfd33c0fae9cb9",
+      "bytes": 3422
     },
     {
       "path": "modules/lsac-capture/lsac_capture/tracking.py",
@@ -4770,8 +4777,8 @@
       "path": "modules/lsac-capture/tests/test_rig.py",
       "sourcePath": "modules/lsac-capture/tests/test_rig.py",
       "sourceSha256": "e5ff977900e97f2dc5c09a039da2274b18d77579964b7df1677c09903a0b36ce",
-      "sha256": "34c73659f38553315c98b70ed4a793552ea2068f44d4ebac936ddc62be4507d2",
-      "bytes": 3546
+      "sha256": "da1913dee21bf21cacc3cb3eb52838f83a142221157277b27e625ef643b7a79b",
+      "bytes": 3551
     },
     {
       "path": "modules/lsac-capture/tests/test_scan_analysis.py",
@@ -4828,6 +4835,13 @@
       "sourceSha256": "cde2783a6899567c244e87a3305ea8518a4d311ccd948c4eeec7cb5ef866322e",
       "sha256": "2e746880603ce06b45b32a44410ecb0d2d1ed48d177a2afd4d8494c7cdc9e142",
       "bytes": 21698
+    },
+    {
+      "path": "modules/lsac-capture/tests/test_survive_runtime.py",
+      "sha256": "8ef80bc91cbf8383485f2868d392439ceb5f73e28ac28a07c9996f2e9e9fc1c5",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 9446
     },
     {
       "path": "modules/lsac-capture/tests/test_tap_capture_review.py",

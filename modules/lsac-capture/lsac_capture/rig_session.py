@@ -7,54 +7,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import queue
-import subprocess
 import sys
-import threading
 import time
 import uuid
 
-from .receiver_session import DLL, DLL_SHA, ROOT
+from ._survive_runtime import (
+    EventTail as EventTail,
+    atomic_json as atomic_json,
+    register_dll_directories,
+    run_supervised_worker,
+    run_worker,
+)
+from .receiver_session import DLL, DLL_SHA, ROOT as ROOT
 
 RECEIVERS = ["4E482CC871-2YX", "C0531DBB07-2YX"]
 TRACKERS = {"A": "LHR-C9F2A107", "B": "LHR-7712DB4C"}
-
-
-def atomic_json(path, data):
-    path = Path(path)
-    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    temp.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
-    # Windows readers/antivirus can briefly deny replacement of an open file.
-    # Keep acquisition independent of that short telemetry contention.
-    deadline = time.monotonic() + 1
-    while True:
-        try:
-            temp.replace(path)
-            return
-        except PermissionError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.01)
-
-
-class EventTail:
-    """Binary cursor preserves UTF-8 and partial JSON lines across writes."""
-
-    def __init__(self, path, at_end=False):
-        self.path = Path(path)
-        self.offset = self.path.stat().st_size if at_end and self.path.exists() else 0
-        self.partial = b""
-
-    def read(self):
-        if not self.path.exists():
-            return []
-        with self.path.open("rb") as source:
-            source.seek(self.offset)
-            data = source.read()
-            self.offset = source.tell()
-        lines = (self.partial + data).split(b"\n")
-        self.partial = lines.pop()
-        return [json.loads(line) for line in lines if line.strip()]
 
 
 def worker(folder, seconds):
@@ -64,16 +31,10 @@ def worker(folder, seconds):
     folder = Path(folder).resolve()
     os.chdir(folder)
     rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
-    _handles = [
-        os.add_dll_directory(str(DLL.parent)),
-        os.add_dll_directory(
-            str(ROOT / "work/lsac-toolchain/llvm-mingw-20261006-ucrt-x86_64/bin")
-        ),
-    ]
-    stop = threading.Event()
-    pending = queue.Queue(16384)
+    _handles = register_dll_directories(DLL)
     counts = Counter()
     errors = []
+    last = 0.0
     state = dict(
         world_id=rig["world_id"],
         worker_pid=os.getpid(),
@@ -85,100 +46,70 @@ def worker(folder, seconds):
         },
     )
 
-    def submit(e, raw=None):
-        try:
-            pending.put_nowait(e)
-            return True
-        except queue.Full:
-            errors.append("callback_queue_overflow")
+    def on_event(e, stop):
+        counts[e["kind"]] += 1
+        serial = e.get("serial")
+        if serial in state["trackers"]:
+            device = state["trackers"][serial]
+            device["counts"][e["kind"]] = device["counts"].get(e["kind"], 0) + 1
+            if e["kind"] == "pose":
+                device["last_pose"] = e
+            if e["kind"] == "tracker_ready":
+                device["config_ready"] = e
+        if e["kind"] == "tracker_callback_error":
+            errors.append(e.get("error", "callback_error"))
             stop.set()
-            return False
+        return True
 
-    def write():
-        try:
-            last = 0
-            with (folder / "events.jsonl").open(
-                "x", encoding="utf-8", buffering=1
-            ) as target:
-                while True:
-                    e = pending.get()
-                    if e is None:
-                        break
-                    counts[e["kind"]] += 1
-                    serial = e.get("serial")
-                    if serial in state["trackers"]:
-                        device = state["trackers"][serial]
-                        device["counts"][e["kind"]] = (
-                            device["counts"].get(e["kind"], 0) + 1
-                        )
-                        if e["kind"] == "pose":
-                            device["last_pose"] = e
-                        if e["kind"] == "tracker_ready":
-                            device["config_ready"] = e
-                    if e["kind"] == "tracker_callback_error":
-                        errors.append(e.get("error", "callback_error"))
-                        stop.set()
-                    target.write(json.dumps(e, allow_nan=False) + "\n")
-                    now = time.monotonic()
-                    if now - last > 0.5:
-                        live = pylsl.local_clock()
-                        state.update(
-                            updated_unix=time.time(),
-                            updated_lsl=live,
-                            counts=dict(counts),
-                            errors=list(errors),
-                        )
-                        fresh = [
-                            d["last_pose"]
-                            and d["last_pose"].get("valid")
-                            and 0 <= live - d["last_pose"]["arrival_lsl"] < 0.5
-                            for d in state["trackers"].values()
-                        ]
-                        state["phase"] = (
-                            "both_pose_streaming_unvalidated"
-                            if all(fresh)
-                            else "waiting_for_both_poses"
-                        )
-                        atomic_json(folder / "status.json", state)
-                        last = now
-        except BaseException as exc:
-            errors.append(repr(exc))
-            stop.set()
+    def after_event(e, stop):
+        nonlocal last
+        now = time.monotonic()
+        if now - last > 0.5:
+            live = pylsl.local_clock()
+            state.update(
+                updated_unix=time.time(),
+                updated_lsl=live,
+                counts=dict(counts),
+                errors=list(errors),
+            )
+            fresh = [
+                d["last_pose"]
+                and d["last_pose"].get("valid")
+                and 0 <= live - d["last_pose"]["arrival_lsl"] < 0.5
+                for d in state["trackers"].values()
+            ]
+            state["phase"] = (
+                "both_pose_streaming_unvalidated"
+                if all(fresh)
+                else "waiting_for_both_poses"
+            )
+            atomic_json(folder / "status.json", state)
+            last = now
 
-    writer = threading.Thread(target=write, name="rig-spool")
-    writer.start()
-    start = time.monotonic()
-
-    def watch():
-        while not stop.wait(0.05):
-            if (folder / "STOP").exists() or time.monotonic() - start >= seconds:
+    def on_watch_tick(submit, stop):
+        for path in sorted((folder / "commands").glob("*.json")):
+            try:
+                command = json.loads(path.read_text(encoding="utf-8"))
+                if command.get("kind") != "operator_marker" or not isinstance(
+                    command.get("label"), str
+                ):
+                    raise ValueError("Only operator_marker commands supported")
+                event = dict(
+                    kind="operator_marker",
+                    label=command["label"],
+                    request_id=path.stem,
+                    arrival_lsl=pylsl.local_clock(),
+                    request_unix=command.get("request_unix"),
+                    world_id=rig["world_id"],
+                )
+                submit(event)
+                path.rename(folder / "handled" / path.name)
+            except BaseException as exc:
+                errors.append("command: " + repr(exc))
                 stop.set()
                 break
-            for path in sorted((folder / "commands").glob("*.json")):
-                try:
-                    command = json.loads(path.read_text(encoding="utf-8"))
-                    if command.get("kind") != "operator_marker" or not isinstance(
-                        command.get("label"), str
-                    ):
-                        raise ValueError("Only operator_marker commands supported")
-                    event = dict(
-                        kind="operator_marker",
-                        label=command["label"],
-                        request_id=path.stem,
-                        arrival_lsl=pylsl.local_clock(),
-                        request_unix=command.get("request_unix"),
-                        world_id=rig["world_id"],
-                    )
-                    submit(event)
-                    path.rename(folder / "handled" / path.name)
-                except BaseException as exc:
-                    errors.append("command: " + repr(exc))
-                    stop.set()
-                    break
 
-    threading.Thread(target=watch, daemon=True).start()
-    atomic_json(folder / "status.json", state)
-    try:
+    def run_tracker(submit, stop):
         Tracker(
             DLL,
             "./libsurvive-config.json",
@@ -189,18 +120,31 @@ def worker(folder, seconds):
             receiver_serials=RECEIVERS,
             reviewed_sha256=DLL_SHA,
         ).run(stop)
-    except BaseException as exc:
-        errors.append(repr(exc))
-        raise
-    finally:
-        stop.set()
-        if writer.is_alive():
-            pending.put(None, timeout=2)
-        writer.join(timeout=5)
+
+    def on_close():
         state.update(
             phase="closed", errors=errors, counts=dict(counts), updated_unix=time.time()
         )
         atomic_json(folder / "status.json", state)
+
+    run_worker(
+        folder,
+        run_tracker,
+        spool_name="events.jsonl",
+        queue_size=16384,
+        writer_name="rig-spool",
+        writer_join_timeout=5,
+        watch_interval=0.05,
+        seconds=seconds,
+        on_overflow=lambda: errors.append("callback_queue_overflow"),
+        on_event=on_event,
+        after_event=after_event,
+        on_writer_error=lambda exc: errors.append(repr(exc)),
+        on_watch_tick=on_watch_tick,
+        on_before_run=lambda: atomic_json(folder / "status.json", state),
+        on_run_error=lambda exc: errors.append(repr(exc)),
+        on_close=on_close,
+    )
 
 
 def supervise(folder, seed_config, seconds=7200, resume_rig=None):
@@ -249,45 +193,45 @@ def supervise(folder, seed_config, seconds=7200, resume_rig=None):
             world_continuity_basis="exact_prior_saved_base_station_config; no physical base/laptop movement assumed",
         )
     atomic_json(folder / "rig.json", rig)
-    with (folder / "native.log").open("w", encoding="utf-8") as log:
-        child = subprocess.Popen(
-            [
-                sys.executable,
-                "-u",
-                "-m",
-                "lsac_capture.rig_session",
-                "worker",
-                str(folder),
-                "--seconds",
-                str(seconds),
-            ],
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            creationflags=0x08000000,
-        )
-        meta = dict(
+    meta = {}
+
+    def on_start(worker_pid, started_unix):
+        meta.update(
             supervisor_pid=os.getpid(),
-            worker_pid=child.pid,
+            worker_pid=worker_pid,
             receiver_serials=RECEIVERS,
             pairing_enabled=False,
-            started_unix=time.time(),
+            started_unix=started_unix,
         )
         atomic_json(folder / "process.json", meta)
-        stop_at = None
-        start = time.monotonic()
-        while child.poll() is None:
-            if (folder / "STOP").exists() or time.monotonic() - start >= seconds:
-                if stop_at is None:
-                    (folder / "STOP").touch()
-                    stop_at = time.monotonic()
-                elif time.monotonic() - stop_at > 6:
-                    child.terminate()
-                    child.wait(timeout=5)
-                    meta["forced_termination"] = True
-                    break
-            time.sleep(0.1)
-        meta.update(exit_code=child.returncode, ended_unix=time.time())
+
+    def on_finish(exit_info):
+        if exit_info["forced_termination"]:
+            meta["forced_termination"] = True
+        meta.update(
+            exit_code=exit_info["exit_code"],
+            ended_unix=exit_info["ended_unix"],
+        )
         atomic_json(folder / "process.json", meta)
+
+    run_supervised_worker(
+        folder,
+        [
+            sys.executable,
+            "-u",
+            "-m",
+            "lsac_capture.rig_session",
+            "worker",
+            str(folder),
+            "--seconds",
+            str(seconds),
+        ],
+        seconds,
+        grace_seconds=6,
+        poll_interval=0.1,
+        on_start=on_start,
+        on_finish=on_finish,
+    )
     return meta
 
 
