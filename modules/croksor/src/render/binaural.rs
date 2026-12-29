@@ -905,7 +905,6 @@ unsafe fn prepare_binaural_ext(
     let mut binaspect_enabled = None;
     let mut hptf_compensation_policy = None;
     let mut seen = [0u32; TLV_MAX_ENTRIES as usize];
-    let mut seen_len = 0usize;
     let items = if entry_count == 0 {
         &[][..]
     } else {
@@ -913,7 +912,7 @@ unsafe fn prepare_binaural_ext(
         // caller retains ownership for the duration of this control call.
         unsafe { slice::from_raw_parts(entries, entry_count as usize) }
     };
-    for item in items {
+    for (seen_len, item) in items.iter().enumerate() {
         if item.len > TLV_MAX_PAYLOAD || (item.len > 0 && item.payload.is_null()) {
             return ERR_INVALID_TLV;
         }
@@ -921,7 +920,6 @@ unsafe fn prepare_binaural_ext(
             return ERR_INVALID_TLV;
         }
         seen[seen_len] = item.tag;
-        seen_len += 1;
         match item.tag {
             TAG_BASE_CONFIG_V4 => {
                 if item.len < 8 || !item.payload.cast::<NativeBinauralConfig>().is_aligned() {
