@@ -14,7 +14,7 @@ for field names and values. The
 [WASAPI example](../modules/zig-scheduler/playback.wasapi.example.json)
 illustrates the stereo output path. Apply backend changes by restarting the
 corresponding session. Browser identity is optional and uses Node.js at
-runtime. See the [project README](../README.md#optional-nodejs-runtime).
+runtime. See the [project README](../README.md#build-from-source).
 
 
 FSA handles runtime control. Saving web settings leaves a running session

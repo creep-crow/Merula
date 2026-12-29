@@ -5,7 +5,6 @@ const en = Object.freeze({
   // Workspace and controls
   'config.testSignal.stoppingLabel': 'Checking test signal…',
   'common.menu': 'More options',
-  'common.theme': 'Light theme',
   'common.close': 'Close',
   'common.continue': 'Continue',
   'app.scene.objectSlot': 'OBJ {slot}',
@@ -644,6 +643,7 @@ const en = Object.freeze({
   'config.input.expired': 'Status expired',
   'config.input.telemetryWaiting': 'Pending or out of date',
   'config.input.outputFault': 'The output reported a fault. Check the output device and the session log.',
+  'config.input.mediaFoundation': 'Media Foundation',
   'config.input.watcherReady': 'Watcher ready',
   'config.input.failed': 'Adapter failed',
   'config.input.failedCode': 'Adapter failed (code {code})',
@@ -1283,7 +1283,6 @@ const zh = Object.freeze({
   // Workspace and controls
   'config.testSignal.stoppingLabel': '正在确认测试音状态…',
   'common.menu': '更多选项',
-  'common.theme': '浅色主题',
   'common.close': '关闭',
   'common.continue': '继续',
   'app.scene.objectSlot': '对象 {slot}',
@@ -1922,6 +1921,7 @@ const zh = Object.freeze({
   'config.input.expired': '状态已过期',
   'config.input.telemetryWaiting': '等待数据或状态已过期',
   'config.input.outputFault': '输出端报告故障，请检查输出设备和会话日志。',
+  'config.input.mediaFoundation': 'Media Foundation',
   'config.input.watcherReady': '监听器已就绪',
   'config.input.failed': '适配失败',
   'config.input.failedCode': '适配失败（代码 {code}）',
