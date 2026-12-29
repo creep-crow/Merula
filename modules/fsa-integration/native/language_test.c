@@ -67,6 +67,10 @@ int main(void) {
     assert(wcsstr(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON),L"[NSP] Python")!=NULL);
     assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON))<256);
     assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON))<256);
+    assert(wcsstr(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_PYTHON_INVALID),L"[NSP] Python")!=NULL);
+    assert(wcsstr(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_PYTHON_INVALID),L"[NSP] Python")!=NULL);
+    assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_PYTHON_INVALID))<256);
+    assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_PYTHON_INVALID))<256);
     assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_PROGRAM_MISSING))<256);
     assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_PROGRAM_MISSING))<256);
     assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_FAILED))<256);

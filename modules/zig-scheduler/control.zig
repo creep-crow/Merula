@@ -238,6 +238,7 @@ fn action(args: []const []const u8, root: []const u8, home: []const u8) !u8 {
         if (u.option(args, "--playback-config")) |path| {
             const bytes = try @import("lsac_filter.zig").readPlayback(path);
             defer a.free(bytes);
+            if (!isOutputConfiguredJson(bytes)) return error.OutputConfigurationRequired;
             var playback = try @import("desktop_playback.zig").parseConfined(a, bytes, root);
             defer playback.deinit();
             try playback.value.checkLsacFilter();
@@ -452,6 +453,40 @@ test "pre-start output guard matches shared readiness fixture matrix" {
     }
     try std.testing.expectEqual(@as(u8, 10), exitCodeForError(error.OutputConfigurationRequired));
     try std.testing.expectEqual(@as(u8, 20), exitCodeForError(error.InvalidDesktopPlayback));
+}
+
+test "preflight and start both return OutputConfigurationRequired/10 for incomplete WASAPI and AoIP profiles" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(home);
+    const profiles = [_]struct { name: []const u8, body: []const u8 }{
+        .{ .name = "wasapi-missing-endpoint.json", .body = "{\"outputBackend\":\"wasapi\",\"wasapi\":{}}" },
+        .{ .name = "aoip-missing-mac.json", .body = "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}" },
+    };
+    const last_error_path = try u.join(&.{ home, "last-error.json" });
+    defer a.free(last_error_path);
+    const status_path = try u.join(&.{ home, "hook-status.json" });
+    defer a.free(status_path);
+    for (profiles) |case| {
+        const cfg_path = try u.join(&.{ home, case.name });
+        defer a.free(cfg_path);
+        try u.write(cfg_path, case.body);
+        try std.testing.expectEqual(@as(u8, 10), try run(&.{ "scheduler", "preflight", "--playback-config", cfg_path }, home, home));
+        {
+            var status = try u.load(status_path);
+            defer status.deinit();
+            try std.testing.expectEqualStrings("OutputConfigurationRequired", try u.string(u.field(status.value, "error")));
+        }
+        try std.testing.expect(!u.exists(last_error_path));
+        try std.testing.expectEqual(@as(u8, 10), try run(&.{ "scheduler", "start", "--owner-pid", "1", "--endpoint", "fixture", "--playback-config", cfg_path }, home, home));
+        {
+            var status = try u.load(status_path);
+            defer status.deinit();
+            try std.testing.expectEqualStrings("OutputConfigurationRequired", try u.string(u.field(status.value, "error")));
+        }
+        try std.testing.expect(!u.exists(last_error_path));
+    }
 }
 
 test "orphan retirement ignores replacement runtime and requires dead session processes" {

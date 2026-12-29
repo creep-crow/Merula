@@ -269,6 +269,7 @@ typedef enum {
     FSA_CAPTURE_LAUNCH_BUSY,
     FSA_CAPTURE_LAUNCH_PROGRAM_MISSING,
     FSA_CAPTURE_LAUNCH_INVALID_FILE,
+    FSA_CAPTURE_LAUNCH_PYTHON_INVALID,
     FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED,
     FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING,
     FSA_CAPTURE_LAUNCH_CREATE_FAILED
@@ -279,6 +280,8 @@ static FSA_Text capture_launch_error_text(FSA_CaptureLaunchResult result) {
             return TXT_CAPTURE_LAYOUT_BUSY;
         case FSA_CAPTURE_LAUNCH_PROGRAM_MISSING:
             return TXT_CAPTURE_LAUNCH_PROGRAM_MISSING;
+        case FSA_CAPTURE_LAUNCH_PYTHON_INVALID:
+            return TXT_CAPTURE_LAUNCH_PYTHON_INVALID;
         case FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED:
         case FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING:
             return TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON;
@@ -304,32 +307,65 @@ static void fsa_format_balloon_notice(FSA_Language lang,FSA_Text body_id,FSA_Tex
         }
     }
 }
-static void capture_profile_report_launch_failure(FSA_CaptureLaunchResult result) {
+static void capture_profile_report_launch_failure(FSA_CaptureLaunchResult result,HRESULT hr) {
     FSA_Text text_id=capture_launch_error_text(result);
-    log_line(fsa_text(FSA_EN,text_id),E_FAIL);
+    log_line(fsa_text(FSA_EN,text_id),FAILED(hr)?hr:E_FAIL);
     if(window)PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)text_id,(LPARAM)TXT_CAPTURE_LAUNCH_NOTIFY_TITLE);
 }
 /* Explicit user action only: the scheduler owns the selector, status file and
  * offline modes, so FSA never rebuilds that logic. */
-static FSA_CaptureLaunchResult capture_profile_launch(const wchar_t *file) {
-    if(InterlockedCompareExchange(&capture_profile_busy,0,0))return FSA_CAPTURE_LAUNCH_BUSY;
-    wchar_t program[MAX_PATH],python[MAX_PATH],verified_python[MAX_PATH],command[4096];
-    if(!nsp_verified_program(program) || !program[0])return FSA_CAPTURE_LAUNCH_PROGRAM_MISSING;
+static FSA_CaptureLaunchResult capture_profile_launch(const wchar_t *file,HRESULT *error_out) {
+    if(error_out)*error_out=S_OK;
+    if(InterlockedCompareExchange(&capture_profile_busy,0,0)){
+        if(error_out)*error_out=HRESULT_FROM_WIN32(ERROR_BUSY);
+        return FSA_CAPTURE_LAUNCH_BUSY;
+    }
+    wchar_t candidate[MAX_PATH],program[MAX_PATH],python[MAX_PATH],verified_python[MAX_PATH],command[4096];
+    if(!nsp_program(candidate) || !candidate[0]){
+        if(error_out)*error_out=HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        return FSA_CAPTURE_LAUNCH_PROGRAM_MISSING;
+    }
+    NSP_TrustResult prog_trust=nsp_verify_trusted_file_status_w(candidate,program,MAX_PATH);
+    if(prog_trust!=NSP_TRUST_OK || !program[0]){
+        DWORD err=GetLastError();
+        if(error_out)*error_out=(prog_trust==NSP_TRUST_UNTRUSTED_ACL)?E_ACCESSDENIED:(err?HRESULT_FROM_WIN32(err):HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+        return FSA_CAPTURE_LAUNCH_PROGRAM_MISSING;
+    }
     GetPrivateProfileStringW(L"NSP",L"Python",L"",python,MAX_PATH,ini);
     if(file && file[0]) {
-        if(wcslen(file)>=MAX_PATH || wcschr(file,L'"'))return FSA_CAPTURE_LAUNCH_INVALID_FILE;
+        if(wcslen(file)>=MAX_PATH || wcschr(file,L'"')){
+            if(error_out)*error_out=E_INVALIDARG;
+            return FSA_CAPTURE_LAUNCH_INVALID_FILE;
+        }
         swprintf(command,4096,L"\"%ls\" profile-import --file \"%ls\"",program,file);
     } else swprintf(command,4096,L"\"%ls\" profile-resolve",program);
     if(python[0]) {
-        if(!nsp_verify_trusted_file_w(python,verified_python,MAX_PATH))return FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED;
+        NSP_TrustResult py_trust=nsp_verify_trusted_file_status_w(python,verified_python,MAX_PATH);
+        if(py_trust==NSP_TRUST_UNTRUSTED_ACL){
+            if(error_out)*error_out=E_ACCESSDENIED;
+            return FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED;
+        }
+        if(py_trust!=NSP_TRUST_OK){
+            DWORD err=GetLastError();
+            if(error_out)*error_out=err?HRESULT_FROM_WIN32(err):E_INVALIDARG;
+            return FSA_CAPTURE_LAUNCH_PYTHON_INVALID;
+        }
         size_t used=wcslen(command);
-        if(used+wcslen(verified_python)+12>=4096)return FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED;
+        if(used+wcslen(verified_python)+12>=4096){
+            if(error_out)*error_out=E_INVALIDARG;
+            return FSA_CAPTURE_LAUNCH_PYTHON_INVALID;
+        }
         swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
     } else if(nsp_process_is_elevated()) {
+        if(error_out)*error_out=E_ACCESSDENIED;
         return FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING;
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
-    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return FSA_CAPTURE_LAUNCH_CREATE_FAILED;
+    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child)){
+        DWORD err=GetLastError();
+        if(error_out)*error_out=err?HRESULT_FROM_WIN32(err):E_FAIL;
+        return FSA_CAPTURE_LAUNCH_CREATE_FAILED;
+    }
     CloseHandle(child.hThread);
     InterlockedExchange(&capture_profile_busy,1);
     capture_profile_process=child.hProcess;
@@ -726,9 +762,31 @@ static HRESULT switch_mode(SpatialPolicy *p,int mode) {
     }
     return hr;
 }
+static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io) {
+    LONG pending=InterlockedExchange(&nsp_requested,0);
+    LONG starting=InterlockedExchange(&nsp_starting,0);
+    if(!pending && !starting)return 0;
+    InterlockedExchange(&nsp_next_mode,-1);
+    if(pending==1 || starting){
+        nsp_record_fault_category_ascii("installation_incomplete");
+        if(nsp_locked_io)*nsp_locked_io=0;
+        if(nsp_fault_io)*nsp_fault_io=0;
+        InterlockedExchange(&nsp_ui_locked,0);
+        InterlockedExchange(&nsp_fault_state,1);
+        web_nsp_code=NSP_UNKNOWN;
+        log_line(L"Merula start failed: scheduler executable missing or unconfigured",HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+        publish(-1,UI(TXT_NSP_FAULT_INSTALL));
+        if(nsp_fault_notified_io && !*nsp_fault_notified_io){
+            *nsp_fault_notified_io=1;
+            if(window)PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)TXT_NSP_FAULT_INSTALL,0);
+        }
+        if(window)PostMessageW(window,WM_STATUS,0,0);
+    }
+    return 1;
+}
 static unsigned __stdcall worker(void *unused) {
     (void)unused; HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);
-    if(FAILED(hr)) { InterlockedExchange(&nsp_starting,0);publish(-1,UI(TXT_COM_FAILED)); return exit_only_worker(); }
+    if(FAILED(hr)) { InterlockedExchange(&nsp_starting,0);InterlockedExchange(&nsp_requested,0);InterlockedExchange(&nsp_ui_locked,0);publish(-1,UI(TXT_COM_FAILED)); return exit_only_worker(); }
     SpatialPolicy *p=NULL;
     hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
     if(FAILED(hr))log_line(L"Spatial interface unavailable; PCM only",hr);
@@ -736,6 +794,8 @@ static unsigned __stdcall worker(void *unused) {
     int profiles_ready=initialize_profiles(&first);
     if(!profiles_ready) {
         InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&nsp_requested,0);
+        InterlockedExchange(&nsp_ui_locked,0);
         InterlockedExchange(&available_modes,0);
         InterlockedExchange(&profile_degraded,1);
         publish(-1,UI(TXT_INIT_FAILED));
@@ -908,26 +968,43 @@ static unsigned __stdcall worker(void *unused) {
                     AcquireSRWLockExclusive(&state_lock);if(InterlockedCompareExchange(&route_lock_index,0,0)<0)automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
                     nsp_locked=1;nsp_fault=0;
                     nsp_announced=0;
+                    nsp_clear_fault_category();
                     HRESULT selected=E_ACCESSDENIED;
                     void *audio_host=NULL;
                     if(!nsp_start_cancelled() && (InterlockedCompareExchange(&route_lock_index,0,0)<0 || route_lock_bound())){
                         selected=al_open_audio_host(profiles[0].endpoint,&audio_host);
                         log_line(L"Merula audio host initialization",selected);
                         if(SUCCEEDED(selected))selected=E_ACCESSDENIED;
+                        else nsp_record_fault_category_ascii("device_unavailable");
                     }
-                    if(audio_host && nsp_control(L"preflight")==NSP_PREFLIGHT && !nsp_start_cancelled()){
-                        int locked_front=InterlockedCompareExchange(&route_lock_index,0,0);
-                        unsigned required=(unsigned)InterlockedCompareExchange(&route_lock_hook_mask,0,0);
-                        int ready=locked_front<0 || route_lock_reassert(locked_front,required);
-                        if(ready && locked_front>=0 && required && pipeline_live(profiles[0].endpoint,locked_front) && !pipeline_live_flags(profiles[0].endpoint,locked_front,2))ready=SUCCEEDED(pipeline_command(L"recover"));
-                        /* Old installations retain Sonic behavior until configured. */
-                        wchar_t init[MAX_PATH];GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",init,MAX_PATH,ini);
-                        selected=!ready?E_FAIL:init[0]?pipeline_command(L"prepare"):pipeline_index()==0?switch_mode(p,MODE_SONIC):E_INVALIDARG;
+                    int preflight_code=NSP_UNKNOWN;
+                    if(audio_host){
+                        preflight_code=nsp_control(L"preflight");
+                        if(preflight_code==NSP_PREFLIGHT && !nsp_start_cancelled()){
+                            int locked_front=InterlockedCompareExchange(&route_lock_index,0,0);
+                            unsigned required=(unsigned)InterlockedCompareExchange(&route_lock_hook_mask,0,0);
+                            int ready=locked_front<0 || route_lock_reassert(locked_front,required);
+                            if(ready && locked_front>=0 && required && pipeline_live(profiles[0].endpoint,locked_front) && !pipeline_live_flags(profiles[0].endpoint,locked_front,2))ready=SUCCEEDED(pipeline_command(L"recover"));
+                            /* Old installations retain Sonic behavior until configured. */
+                            wchar_t init[MAX_PATH];GetPrivateProfileStringW(L"NSP",L"PipelineInitScript",L"",init,MAX_PATH,ini);
+                            selected=!ready?E_FAIL:init[0]?pipeline_command(L"prepare"):pipeline_index()==0?switch_mode(p,MODE_SONIC):E_INVALIDARG;
+                        }
                     }
                     int cancelled=nsp_start_cancelled();
-                    code=cancelled?NSP_BUSY:SUCCEEDED(selected)?nsp_control(L"start"):NSP_UNKNOWN;
-                    al_close_audio_host(audio_host);
-                    if(FAILED(selected) && !cancelled)nsp_fault=1;
+                    if(!cancelled && audio_host && preflight_code==NSP_STOPPED){
+                        al_close_audio_host(audio_host);
+                        log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
+                        InterlockedExchange(&nsp_starting,0);
+                        InterlockedExchange(&nsp_ui_locked,0);
+                        InterlockedExchange(&nsp_fault_state,0);
+                        if(!quiet_start)PostMessageW(window,WM_WEB_COMMAND,FSA_WEB_ROUTE_CONFIG_SETUP,0);
+                        PostMessageW(window,WM_STATUS,0,0);
+                        code=NSP_STOPPED;
+                    } else {
+                        code=cancelled?NSP_BUSY:SUCCEEDED(selected)?nsp_control(L"start"):NSP_UNKNOWN;
+                        al_close_audio_host(audio_host);
+                        if(FAILED(selected) && !cancelled)nsp_fault=1;
+                    }
                 }
             } else if(!request) {
                 code=nsp_poll_status(nsp_locked);
@@ -980,6 +1057,8 @@ static unsigned __stdcall worker(void *unused) {
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;InterlockedExchange(&nsp_fault_state,1);nsp_control(L"emergency-stop");}
                 }
             }
+        } else if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0) || InterlockedCompareExchange(&nsp_starting,0,0))) {
+            nsp_handle_unconfigured_request(&nsp_locked,&nsp_fault,&nsp_fault_notified);
         }
         InterlockedExchange(&nsp_ui_locked,nsp_locked);
         if(nsp_locked){
@@ -1365,8 +1444,9 @@ static void menu(void) {
         if(InterlockedCompareExchange(&nsp_ui_locked,0,0) || InterlockedCompareExchange(&capture_profile_busy,0,0))return;
         wchar_t file[MAX_PATH]={0};
         if(command==FSA_CMD_CAPTURE_IMPORT && !capture_profile_pick(file,MAX_PATH))return;
-        FSA_CaptureLaunchResult launch_res=capture_profile_launch(command==FSA_CMD_CAPTURE_IMPORT?file:NULL);
-        if(launch_res!=FSA_CAPTURE_LAUNCH_OK)capture_profile_report_launch_failure(launch_res);
+        HRESULT launch_hr=S_OK;
+        FSA_CaptureLaunchResult launch_res=capture_profile_launch(command==FSA_CMD_CAPTURE_IMPORT?file:NULL,&launch_hr);
+        if(launch_res!=FSA_CAPTURE_LAUNCH_OK)capture_profile_report_launch_failure(launch_res,launch_hr);
         else {update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
         return;
     }
@@ -1422,9 +1502,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                !InterlockedCompareExchange(&nsp_ui_locked,0,0) && !InterlockedCompareExchange(&capture_profile_busy,0,0)) {
                 wchar_t file[MAX_PATH]={0};
                 if(capture_profile_pick(file,MAX_PATH)) {
-                    FSA_CaptureLaunchResult launch_res=capture_profile_launch(file);
+                    HRESULT launch_hr=S_OK;
+                    FSA_CaptureLaunchResult launch_res=capture_profile_launch(file,&launch_hr);
                     if(launch_res==FSA_CAPTURE_LAUNCH_OK){update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
-                    else capture_profile_report_launch_failure(launch_res);
+                    else capture_profile_report_launch_failure(launch_res,launch_hr);
                 }
             } else if(choice==2) {
                 wchar_t refresh_log[MAX_PATH];
@@ -1464,6 +1545,18 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_NSP_COMMAND && w>=1 && w<=3) {
         if(w==1 && InterlockedCompareExchange(&edid_busy,0,0))return 0;
         if(InterlockedCompareExchange(&exit_requested,0,0) && w!=3)return 0;
+        if(w==1 && !nsp_configured()){
+            nsp_record_fault_category_ascii("installation_incomplete");
+            InterlockedExchange(&nsp_starting,0);
+            InterlockedExchange(&nsp_next_mode,-1);
+            InterlockedExchange(&nsp_fault_state,1);
+            web_nsp_code=NSP_UNKNOWN;
+            log_line(L"Merula start failed: scheduler executable missing or unconfigured",HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+            publish(-1,UI(TXT_NSP_FAULT_INSTALL));
+            PostMessageW(hwnd,WM_FAULT_NOTICE,(WPARAM)TXT_NSP_FAULT_INSTALL,0);
+            update_tray();
+            return 0;
+        }
         if(w==1 && !nsp_playback_output_ready(ini)){
             log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
             if(!quiet_start)web_open(FSA_WEB_ROUTE_CONFIG_SETUP);

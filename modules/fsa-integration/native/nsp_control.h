@@ -957,17 +957,29 @@ static int nsp_control_process(const wchar_t *action) {
     wchar_t telemetry_python[MAX_PATH],verified_python[MAX_PATH];
     GetPrivateProfileStringW(L"NSP",L"Python",L"",telemetry_python,MAX_PATH,ini);
     if(telemetry_python[0]){
-        if(!nsp_verify_trusted_file_w(telemetry_python,verified_python,MAX_PATH)){nsp_record_fault_category_ascii("config_invalid");return 20;}
+        NSP_TrustResult py_trust=nsp_verify_trusted_file_status_w(telemetry_python,verified_python,MAX_PATH);
+        if(py_trust!=NSP_TRUST_OK){
+            DWORD err=GetLastError();
+            log_line(py_trust==NSP_TRUST_UNTRUSTED_ACL?L"Sonic Merula rejected untrusted [NSP] Python":L"Sonic Merula rejected invalid [NSP] Python path",
+                     py_trust==NSP_TRUST_UNTRUSTED_ACL?E_ACCESSDENIED:(err?HRESULT_FROM_WIN32(err):E_INVALIDARG));
+            nsp_record_fault_category_ascii("config_invalid");
+            return 20;
+        }
         size_t used=wcslen(command);
         if(used+wcslen(verified_python)+12>=4096){nsp_record_fault_category_ascii("config_invalid");return 20;}
         swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
     } else if(nsp_process_is_elevated() && !wcscmp(action,L"start")){
-        log_line(L"Sonic Merula start rejected: [NSP] Python must be configured when elevated",E_FAIL);
+        log_line(L"Sonic Merula start rejected: [NSP] Python must be configured when elevated",E_ACCESSDENIED);
         nsp_record_fault_category_ascii("config_invalid");
         return 20;
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
-    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child)){nsp_record_fault_category_ascii("launch_failed");return 20;}
+    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child)){
+        DWORD err=GetLastError();
+        log_line(L"Sonic Merula control process launch failed",err?HRESULT_FROM_WIN32(err):E_FAIL);
+        nsp_record_fault_category_ascii("launch_failed");
+        return 20;
+    }
     DWORD wait=WaitForSingleObject(child.hProcess,45000),code=20;
     if(wait==WAIT_OBJECT_0)GetExitCodeProcess(child.hProcess,&code);
     CloseHandle(child.hThread);

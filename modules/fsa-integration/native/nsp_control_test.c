@@ -293,11 +293,16 @@ static void test_parse_and_mapping(void) {
     assert(wcsstr(fsa_text(FSA_EN,TXT_NSP_LSAC_UNAVAILABLE),L".nbf"));
     /* Verify Capture layout launch failure mapping and localized balloon formatting in EN and ZH. */
     assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_PROGRAM_MISSING)==TXT_CAPTURE_LAUNCH_PROGRAM_MISSING);
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_PYTHON_INVALID)==TXT_CAPTURE_LAUNCH_PYTHON_INVALID);
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_PYTHON_INVALID)!=TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON);
     assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING)==TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON);
     assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED)==TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON);
     assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_CREATE_FAILED)==TXT_CAPTURE_LAUNCH_FAILED);
     assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_INVALID_FILE)==TXT_CAPTURE_LAUNCH_FAILED);
     wchar_t balloon_title[64]={0},balloon_body[256]={0};
+    fsa_format_balloon_notice(FSA_EN,TXT_CAPTURE_LAUNCH_PYTHON_INVALID,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE,balloon_title,64,balloon_body,256);
+    assert(!wcscmp(balloon_title,fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE)));
+    assert(wcsstr(balloon_body,L"[NSP] Python")!=NULL && wcsstr(balloon_body,L"Elevated")==NULL);
     fsa_format_balloon_notice(FSA_EN,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE,balloon_title,64,balloon_body,256);
     assert(!wcscmp(balloon_title,fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE)));
     assert(wcsstr(balloon_body,L"[NSP] Python")!=NULL);
@@ -404,8 +409,30 @@ int wmain(void) {
     nsp_get_fault_category(recorded_cat,64);
     assert(!wcscmp(recorded_cat,L"installation_incomplete"));
     assert(nsp_fault_text_id(recorded_cat)==TXT_NSP_FAULT_INSTALL);
-    assert(capture_profile_launch(NULL)==FSA_CAPTURE_LAUNCH_PROGRAM_MISSING);
+    HRESULT launch_hr=S_OK;
+    assert(capture_profile_launch(NULL,&launch_hr)==FSA_CAPTURE_LAUNCH_PROGRAM_MISSING);
+    assert(launch_hr==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
     assert(!web_start());
+
+    /* Missing scheduler must clear any pending start request/spinner instead of retaining it. */
+    int test_locked=1,test_fault=1,test_notified=0;
+    nsp_clear_fault_category();
+    nsp_queue_request(1);
+    InterlockedExchange(&nsp_starting,1);
+    InterlockedExchange(&nsp_ui_locked,1);
+    InterlockedExchange(&nsp_next_mode,MODE_STEREO);
+    InterlockedExchange(&nsp_fault_state,0);
+    assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==1);
+    assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+    assert(InterlockedCompareExchange(&nsp_starting,0,0)==0);
+    assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==0);
+    assert(InterlockedCompareExchange(&nsp_next_mode,0,0)==-1);
+    assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
+    assert(test_locked==0 && test_fault==0 && test_notified==1);
+    nsp_get_fault_category(recorded_cat,64);
+    assert(!wcscmp(recorded_cat,L"installation_incomplete"));
+    assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==0);
+    InterlockedExchange(&nsp_fault_state,0);
 
     /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning. */
     assert(!nsp_session_marker_exists());
@@ -469,6 +496,16 @@ int wmain(void) {
         assert(nsp_program(resolved_program));
         assert(!nsp_verified_program(resolved_program));
         assert(!web_start());
+    } else {
+        /* Normal user: invalid/missing [NSP] Python must report a configuration error, not an elevation requirement. */
+        wchar_t missing_python[MAX_PATH];
+        swprintf(missing_python,MAX_PATH,L"%ls\\missing-python.exe",temp_dir);
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",dummy_exe,ini));
+        assert(WritePrivateProfileStringW(L"NSP",L"Python",missing_python,ini));
+        launch_hr=S_OK;
+        assert(capture_profile_launch(NULL,&launch_hr)==FSA_CAPTURE_LAUNCH_PYTHON_INVALID);
+        assert(launch_hr==HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+        assert(WritePrivateProfileStringW(L"NSP",L"Python",NULL,ini));
     }
     if(CreateHardLinkW(hardlink_exe,dummy_exe,NULL)){
         assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",hardlink_exe,ini));

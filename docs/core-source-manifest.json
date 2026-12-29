@@ -2617,7 +2617,7 @@
       "path": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourcePath": "modules/fsa-integration/native/final_spatial_audio.c",
       "sourceSha256": "afff628bbcbe9acde307122fe25e3da4d4a39a8ee2af65ed3b55f4c836d0d86f",
-      "sha256": "0c6113cbc83337d20e34e09b82fc55b1034f6439a7c0dc37abc56a13e6bdd755",
+      "sha256": "68990e9fbcee46ac56324bb2cd9a5298cb1f7650b388956b7eecd33c1218cfbd",
       "bytes": 90647
     },
     {
@@ -2669,14 +2669,14 @@
       "path": "modules/fsa-integration/native/language.h",
       "sourcePath": "modules/fsa-integration/native/language.h",
       "sourceSha256": "e4b0a9604397e51dbd5fa845e7462d1c7de3e5045538d98cbac89e2888f7529a",
-      "sha256": "153c1c1c1eee6432936d1d89c5abb44713692fb84cf513d1722498089535d177",
+      "sha256": "8f3f997578e282e0868db74e17b7a431a106c087ed01e60aee662a215228fffd",
       "bytes": 18903
     },
     {
       "path": "modules/fsa-integration/native/language_test.c",
       "sourcePath": "modules/fsa-integration/native/language_test.c",
       "sourceSha256": "facf126792eb2080cdf2b8d44be4e068feb95c388cfb38682aeea4953b05d44a",
-      "sha256": "ba5138bbdd43f0a86e9a5c5cc4790293ba710e0d9b9a829bd9add585c979cdbe",
+      "sha256": "6a6ca11c9b3951aa6b6adfd9bfb48c2de17cd1cfe1120abcbf604baf1078c76a",
       "bytes": 6819
     },
     {
@@ -2721,12 +2721,12 @@
       "path": "modules/fsa-integration/native/nsp_control.h",
       "sourcePath": "modules/fsa-integration/native/nsp_control.h",
       "sourceSha256": "db054ad648583da8a9da7d7566e2de0b7e972b774da6dd730deb5d009a7ca19b",
-      "sha256": "db45eabf260b612ee82adbd3533ac3d0668dbf58d24383606f448cc8a58ba4a6",
+      "sha256": "958f1d8b7101703e6d3d8d791d835b4a7775b4dbafbc81fda7f71b151454708c",
       "bytes": 43547
     },
     {
       "path": "modules/fsa-integration/native/nsp_control_test.c",
-      "sha256": "4701d474ffa0777dc7a2c70cf0b3aa2fa01af3ee24593fae1501d8627ba24942",
+      "sha256": "36c3e3b6604ff57a9b694bbdbdb1ba7ffd4e4c42e058dfec4d3a9a200b46a2ea",
       "bytes": 29463
     },
     {
@@ -2746,7 +2746,7 @@
     {
       "path": "modules/fsa-integration/native/nsp_path_guard.h",
       "origin": "public-maintained",
-      "sha256": "69cb48d4b7aa7b525ea154bb10da9e7366671096074e9af164c876f345b57411",
+      "sha256": "4bd99bfa42eb5ff5517ae35f6a10cae1677c45e7795cff52416e39cbcf1258d5",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 12458
     },
@@ -7194,7 +7194,7 @@
       "path": "modules/zig-scheduler/control.zig",
       "sourcePath": "modules/zig-scheduler/control.zig",
       "sourceSha256": "dd26561f7119271ecaf4e52ce292a0f1105eb8509106c84820ec9d0671cc22c3",
-      "sha256": "2512962f4bed55b3e50cdfae50c5a1f3d1a2ef24118c94e5ca8a35744b17a191",
+      "sha256": "ba3275e37cab5398a8ede7d95f030143df52f0a759cfba3f30f8cba6a7b72d58",
       "bytes": 36893
     },
     {

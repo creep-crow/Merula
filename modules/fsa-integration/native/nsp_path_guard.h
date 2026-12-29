@@ -68,6 +68,12 @@ static inline int nsp_strip_extended_prefix_w(const wchar_t *final_path, wchar_t
 #include <windows.h>
 #include <aclapi.h>
 
+typedef enum {
+    NSP_TRUST_OK = 0,
+    NSP_TRUST_INVALID_PATH,
+    NSP_TRUST_UNTRUSTED_ACL
+} NSP_TrustResult;
+
 static inline int nsp_process_is_elevated(void) {
     HANDLE token = NULL;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token)
@@ -135,21 +141,26 @@ static inline HANDLE nsp_open_non_reparse_w(const wchar_t *path, int is_dir) {
 
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(handle, &info)) {
+        DWORD err = GetLastError();
         CloseHandle(handle);
+        SetLastError(err ? err : ERROR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     }
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         CloseHandle(handle);
+        SetLastError(ERROR_CANT_ACCESS_FILE);
         return INVALID_HANDLE_VALUE;
     }
     if (is_dir) {
         if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             CloseHandle(handle);
+            SetLastError(ERROR_DIRECTORY);
             return INVALID_HANDLE_VALUE;
         }
     } else {
         if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || info.nNumberOfLinks > 1) {
             CloseHandle(handle);
+            SetLastError(ERROR_CANT_ACCESS_FILE);
             return INVALID_HANDLE_VALUE;
         }
     }
@@ -290,34 +301,51 @@ static inline int nsp_verify_parent_hierarchy_acls_w(const wchar_t *canonical_fi
  * (rejecting reparse points and hard links) and, when running elevated,
  * verifies Administrator/SYSTEM/TrustedInstaller ownership and absence of
  * non-admin write ACEs directly on the open file handle and its ancestor
- * directory hierarchy. */
-static inline int nsp_verify_trusted_file_w(const wchar_t *path, wchar_t *canonical_out, size_t out_cap) {
-    if (!nsp_is_safe_drive_path_w(path) || !canonical_out || out_cap < 4) return 0;
+ * directory hierarchy. Distinguishes invalid/missing paths from elevated ACL
+ * rejections and preserves a meaningful Win32 error in `GetLastError()`. */
+static inline NSP_TrustResult nsp_verify_trusted_file_status_w(const wchar_t *path, wchar_t *canonical_out, size_t out_cap) {
+    if (!nsp_is_safe_drive_path_w(path) || !canonical_out || out_cap < 4) {
+        SetLastError(ERROR_INVALID_NAME);
+        return NSP_TRUST_INVALID_PATH;
+    }
     HANDLE handle = nsp_open_non_reparse_w(path, 0);
-    if (handle == INVALID_HANDLE_VALUE) return 0;
+    if (handle == INVALID_HANDLE_VALUE) return NSP_TRUST_INVALID_PATH;
 
     wchar_t raw_final[4096];
     DWORD final_len = GetFinalPathNameByHandleW(handle, raw_final, 4096, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (final_len == 0 || final_len >= 4096) {
+        DWORD err = GetLastError();
         CloseHandle(handle);
-        return 0;
+        SetLastError(err ? err : ERROR_INVALID_NAME);
+        return NSP_TRUST_INVALID_PATH;
     }
 
     if (!nsp_strip_extended_prefix_w(raw_final, canonical_out, out_cap)) {
         CloseHandle(handle);
-        return 0;
+        SetLastError(ERROR_INVALID_NAME);
+        return NSP_TRUST_INVALID_PATH;
     }
     int ok = 1;
     if (nsp_process_is_elevated()) {
         ok = nsp_verify_handle_acl(handle, 0);
     }
     CloseHandle(handle);
-    if (!ok) return 0;
+    if (!ok) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NSP_TRUST_UNTRUSTED_ACL;
+    }
 
     if (nsp_process_is_elevated()) {
-        if (!nsp_verify_parent_hierarchy_acls_w(canonical_out)) return 0;
+        if (!nsp_verify_parent_hierarchy_acls_w(canonical_out)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return NSP_TRUST_UNTRUSTED_ACL;
+        }
     }
-    return 1;
+    return NSP_TRUST_OK;
+}
+
+static inline int nsp_verify_trusted_file_w(const wchar_t *path, wchar_t *canonical_out, size_t out_cap) {
+    return nsp_verify_trusted_file_status_w(path, canonical_out, out_cap) == NSP_TRUST_OK;
 }
 #endif
 
