@@ -1854,8 +1854,8 @@
       "path": "modules/binaural-renderer/tests/phase2_integration.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "d2363bdd9832458848d7b53eaacc1da5fc3260b4f7738c24a7ec26f85890eb84",
-      "bytes": 27435
+      "sha256": "beb8efffa244f128751db2421df5e82293617db925da232668ba3e7a81afcdbb",
+      "bytes": 29106
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_late.rs",
@@ -1889,8 +1889,8 @@
       "path": "modules/binaural-renderer/tests/phase2_realtime.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "e1dac2320ce748b8aeac5f97d92f9a29a30ba623241bf06c8d9611b8a99e6a89",
-      "bytes": 15464
+      "sha256": "f1cee6f14afb1fcf8eb2b1de59f89ffa85ed8942570579ccbf428f246b457215",
+      "bytes": 18080
     },
     {
       "path": "modules/binaural-renderer/tests/phase2_reference.rs",

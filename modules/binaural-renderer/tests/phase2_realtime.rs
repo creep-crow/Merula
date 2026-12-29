@@ -14,7 +14,7 @@ use nsp_binaural::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -49,23 +49,43 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
     // thread. The render loop still owns `engine`, while these writers exercise
     // the same atomics and seqlock slot used by the product host.
     let stop = Arc::new(AtomicBool::new(false));
+    let clock_ns = Arc::new(AtomicU64::new(1_000_000_000));
+    let drop_pose = Arc::new(AtomicBool::new(false));
+    let published = Arc::new(AtomicU64::new(0));
     let pose_stop = Arc::clone(&stop);
     let pose_slot = Arc::clone(&slot);
+    let pose_clock = Arc::clone(&clock_ns);
+    let pose_drop = Arc::clone(&drop_pose);
+    let pose_published = Arc::clone(&published);
     let pose_writer = thread::spawn(move || {
         let mut tick = 0_u64;
         while !pose_stop.load(Ordering::Relaxed) {
-            let phase = tick as f32 * 0.018;
-            let (s, c) = phase.sin_cos();
-            let _ = pose_slot.publish(HeadPose {
-                quat_xyzw: [0., 0., s, c],
-                pos_xyz_m: [0.1 * s, 0.05 * c, 0.],
-                flags: 3,
-                timestamp_ns: 2_000_000_000 + tick * 2_500_000,
-            });
-            tick = tick.wrapping_add(1);
-            thread::sleep(Duration::from_micros(2_500));
+            if !pose_drop.load(Ordering::Acquire) {
+                let timestamp_ns = pose_clock.load(Ordering::Acquire);
+                if timestamp_ns > 0 {
+                    let phase = tick as f32 * 0.018;
+                    let (s, c) = phase.sin_cos();
+                    if pose_slot.publish(HeadPose {
+                        quat_xyzw: [0., 0., s, c],
+                        pos_xyz_m: [0.1 * s, 0.05 * c, 0.],
+                        flags: if tick.is_multiple_of(433) { 7 } else { 3 },
+                        timestamp_ns,
+                    }) {
+                        pose_published.fetch_add(1, Ordering::Release);
+                    }
+                    tick = tick.wrapping_add(1);
+                }
+            }
+            thread::sleep(Duration::from_micros(500));
         }
     });
+    for _ in 0..100 {
+        if published.load(Ordering::Acquire) > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(published.load(Ordering::Acquire) > 0);
     let control_request = Arc::new(AtomicUsize::new(16));
     let control_stop = Arc::clone(&stop);
     let control_request_writer = Arc::clone(&control_request);
@@ -108,7 +128,8 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
     let mut left = [0_f32; STEP];
     let mut right = [0_f32; STEP];
     let mut probe = Probe::new();
-    let (mut full, mut switches, mut stale, mut fading) = (0, 0, 0, 0);
+    let (mut full, mut switches, mut stale, mut fading, mut observed_pose_updates) =
+        (0, 0, 0, 0, 0);
     let mut mode_steady = [0; 3];
     let modes = [
         BinauralMode::DynamicHybridSpatial,
@@ -133,23 +154,17 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
         objects[(i * 7) % OBJECTS].raw_xyz_m = cartesian(i as f64 * 0.035, 0.05, 0.75);
         let active = if i % 37 >= 34 { 103 } else { OBJECTS };
         full += usize::from(i >= WARMUP && active == OBJECTS);
-        let poses: [_; SLICES] = std::array::from_fn(|j| {
+        let timestamps: [_; SLICES] = std::array::from_fn(|j| {
             let k = i * SLICES + j;
-            let (s, c) = (k as f32 * 0.004).sin_cos();
-            HeadPose {
-                quat_xyzw: [0., 0., s, c],
-                pos_xyz_m: [0.1 * s, 0.05 * c, 0.],
-                flags: if k.is_multiple_of(433) { 7 } else { 3 },
-                timestamp_ns: 1_000_000_000 + k as u64 * 2_500_000,
-            }
+            1_000_000_000 + k as u64 * 2_500_000
         });
         probe.measure(i, mode as usize, || {
             assert!(engine.update(&cfg));
-            for (j, pose) in poses.iter().enumerate() {
+            for (j, &timestamp_ns) in timestamps.iter().enumerate() {
                 let drop = i % 257 >= 242;
-                if !drop {
-                    assert!(slot.publish(*pose));
-                }
+                drop_pose.store(drop, Ordering::Release);
+                clock_ns.store(timestamp_ns, Ordering::Release);
+                let slice_now_ns = timestamp_ns + 50_000;
                 let scene = SceneFrame {
                     seq: (i * SLICES + j) as u64,
                     frames: STEP,
@@ -159,19 +174,12 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
                     lfe: None,
                 };
                 engine
-                    .process_block_timed(
-                        &scene,
-                        &mut left,
-                        &mut right,
-                        pose.timestamp_ns + 50_000,
-                        2_500_000,
-                    )
+                    .process_block_timed(&scene, &mut left, &mut right, slice_now_ns, 2_500_000)
                     .unwrap();
                 assert!(left.iter().chain(&right).all(|x| x.is_finite()));
                 let status = engine.pose_status();
-                if !drop {
-                    assert_eq!(status.timestamp_ns, pose.timestamp_ns);
-                }
+                assert!(status.timestamp_ns <= slice_now_ns);
+                observed_pose_updates += usize::from(status.timestamp_ns > 0);
                 stale += usize::from(i >= WARMUP && status.stale);
             }
         });
@@ -195,6 +203,8 @@ fn g8_engine_has_no_render_heap_activity_or_synchronization_waits() {
     stop.store(true, Ordering::Release);
     pose_writer.join().expect("pose writer panicked");
     control_writer.join().expect("control writer panicked");
+    assert!(published.load(Ordering::Acquire) > 0);
+    assert!(observed_pose_updates > 0);
     assert!(mode_steady.into_iter().all(|n| n > 250));
     assert!(stale > 0 && fading > 0);
     probe.report("binaural-engine-4x120", full, switches, 0);

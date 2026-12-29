@@ -2,7 +2,7 @@
 //! these checks do not measure physical sensor or device latency.
 use nsp_binaural::{
     ActiveTransfer, AtomicHeadPoseSlot, BedChannel, BedSlice, BinauralConfig, BinauralEngine,
-    BinauralError, BinauralMode, HeadPose, ObjectSlice, POSE_STEP_FRAMES, SceneFrame,
+    BinauralError, BinauralMode, DecoderMode, HeadPose, ObjectSlice, POSE_STEP_FRAMES, SceneFrame,
     brir::BrirRoom,
     brir_profile::{BrirEmitter, PreparedBrir},
 };
@@ -696,9 +696,48 @@ fn retention_rejects_incompatible_or_audibly_changed_resources() {
         ActiveTransfer::Fade
     );
     cfg.equal_loudness_match = true;
-    assert!(engine.update(&cfg));
+    assert!(replacement.update(&cfg));
+    allocations::start();
     assert_eq!(
         engine.retain_active(&mut replacement, true),
+        ActiveTransfer::KeepCurrent
+    );
+    allocations::assert_none();
+    // The scalar edit is adopted by the live engine in place. No mode fade is
+    // started and the replacement remains a dormant ownership bank.
+    assert!(!engine.metrics().mode_xfade_active);
+    let mut expected = with_directional_room(cfg.clone(), &slot);
+    let pcm = [0.25_f32; N];
+    let beds = [BedSlice {
+        channel: BedChannel::FrontLeft,
+        pcm: &pcm,
+    }];
+    let mut frame = SceneFrame {
+        seq: 0,
+        frames: N,
+        discontinuity: false,
+        objects: &[],
+        beds: &beds,
+        lfe: None,
+    };
+    let (mut left, mut right) = ([0.; N], [0.; N]);
+    let (mut expected_left, mut expected_right) = ([0.; N], [0.; N]);
+    for seq in 0..9 {
+        frame.seq = seq;
+        engine.process_block(&frame, &mut left, &mut right).unwrap();
+        expected
+            .process_block(&frame, &mut expected_left, &mut expected_right)
+            .unwrap();
+    }
+    assert_eq!(left, expected_left);
+    assert_eq!(right, expected_right);
+    assert!(left.iter().chain(&right).any(|x| x.abs() > 1e-4));
+    assert!(!engine.metrics().mode_xfade_active);
+    let mut trimmed_cfg = cfg.clone();
+    trimmed_cfg.brir.decay_trim_s = Some(0.25);
+    let mut trimmed = with_directional_room(trimmed_cfg, &slot);
+    assert_eq!(
+        engine.retain_active(&mut trimmed, true),
         ActiveTransfer::Fade
     );
     cfg.mode = BinauralMode::DynamicHybridSpatial;
@@ -710,6 +749,10 @@ fn retention_rejects_incompatible_or_audibly_changed_resources() {
     );
     engine.reset();
     replacement.reset();
+    let mut magls_cfg = cfg.clone();
+    magls_cfg.hybrid.decoder = DecoderMode::MagLsPc;
+    let mut magls = with_directional_room(magls_cfg, &slot);
+    assert_eq!(engine.retain_active(&mut magls, true), ActiveTransfer::Fade);
     let mut other_slot = with_directional_room(cfg.clone(), &Arc::default());
     assert_eq!(
         engine.retain_active(&mut other_slot, true),
