@@ -966,9 +966,9 @@
       "path": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourcePath": "modules/audio-backends/src/wasapi_pool.cpp",
       "sourceSha256": "8d1251cb50ddde40d9e634aab36d6f5d0a13833753ec2b008bc590abb060012b",
-      "sha256": "b9cbe692d93e6587f5a254560b4b0ca24b00a7f6416c8a32ab0f1f84a4b5eff5",
+      "sha256": "9faef464631ac48330150d96b0abc6d13f16e759b0a86d48060499ed3493c315",
       "size": 50978,
-      "bytes": 72798
+      "bytes": 72822
     },
     {
       "path": "modules/audio-backends/src/wasapi_trace.h",
@@ -1322,8 +1322,8 @@
       "path": "modules/binaural-renderer/src/direct_path.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f32d7529dbec2fcdcc8c0e37164a52e4376eb898d762dfeb478d660e8ef1a0d9",
-      "bytes": 53633
+      "sha256": "b8b7168b684aaf0749a5ff73b1ead770ebbd6d88ab28e2f372d160699f83c57c",
+      "bytes": 53674
     },
     {
       "path": "modules/binaural-renderer/src/dtf.rs",
@@ -1399,15 +1399,15 @@
       "path": "modules/binaural-renderer/src/hoa_bus.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6895e6e94a28e2ae42e4bba1d87e8168174e50d87ae1f306f02df22bad2dc8b3",
-      "bytes": 83422
+      "sha256": "bffd81ca7ac837dbdbd4a269d47331e5609a353d8801e928c8b3ba650855feea",
+      "bytes": 83490
     },
     {
       "path": "modules/binaural-renderer/src/hoa_fir.rs",
-      "sha256": "09991e49beb1c3926f4ecef9b01da1dbdb13f79d5423796100830cc803c5b617",
+      "sha256": "a39549b1aaa2d7113146ca7afac599d7a008a7953c7a3b1e173a94a8a623a291",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 39324
+      "bytes": 39378
     },
     {
       "path": "modules/binaural-renderer/src/hoa_input.rs",
@@ -1462,8 +1462,8 @@
       "path": "modules/binaural-renderer/src/nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "3e3810d5e352aaaa532a737720bdf1670e2f0d3377f811da9553cb6e1ed0e517",
-      "bytes": 26970
+      "sha256": "2ed9fcde6ee6727c0e7783c30950f601830a021bc235e42d5c5b135e88c2fcd4",
+      "bytes": 26961
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",
@@ -1490,8 +1490,8 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "2c3fbe4ae2fce171915a79472abc8349e69080fb1d67ce9dbfa040f70ff48c57",
-      "bytes": 11356
+      "sha256": "76ca5bc476af19302b2866740a52166ac77a683b0d4f46b1056ed0d90b4a685f",
+      "bytes": 11414
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
@@ -1504,15 +1504,15 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "626e3f0c85056fbec991d103d255be5b5b520a9fc80ef4408c3ee9ecf72a4cb5",
-      "bytes": 30693
+      "sha256": "c8064f12394c3a8c5d8a93b07ff1ce8ee90912a06c1be1dca07e6e586b1fb7c3",
+      "bytes": 30744
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f37802db94bd98da359dd950ead57b150ffd91355a94032abaeaaabaf3c65712",
-      "bytes": 11875
+      "sha256": "2aa698698379dfdb7982193bd218bbcf4276e64636513c196c90c72e9662cc2f",
+      "bytes": 11909
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge.rs",
@@ -1532,15 +1532,15 @@
       "path": "modules/binaural-renderer/src/room/late/scatter.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "be93fa02ff143e664afc4fe0418947205fc6fa321e80ea8fd64c17b6824ae3dd",
-      "bytes": 9157
+      "sha256": "cd2e936942cd38c8ddc55cd1cdadb8852ed24a219eb69ad87aa4ea5575ebf320",
+      "bytes": 9174
     },
     {
       "path": "modules/binaural-renderer/src/room/late/velvet.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "39bf7fb8de5e7d6519f6b56483feb71027ff3d8f6800743ac5896ff8f4e4a851",
-      "bytes": 9784
+      "sha256": "0e317d21a835186e907a55cb55f676309934e6511b65ae0415bbb59b58996905",
+      "bytes": 9801
     },
     {
       "path": "modules/binaural-renderer/src/rotation.rs",

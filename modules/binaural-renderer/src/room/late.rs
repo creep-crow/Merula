@@ -82,6 +82,7 @@ impl Readout {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
     }
@@ -147,6 +148,7 @@ impl Late {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.incident.capacity() * std::mem::size_of::<[f32; 8]>()

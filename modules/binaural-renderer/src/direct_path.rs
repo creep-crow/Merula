@@ -804,6 +804,7 @@ impl Voice {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         scratch: &mut Scratch,

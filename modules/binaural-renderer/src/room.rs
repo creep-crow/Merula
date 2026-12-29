@@ -6,6 +6,7 @@ use crate::{BedChannel, HeadPose, HybridSpatialConfig, SAMPLE_RATE_HZ, mixer::FA
 /// Admission ceiling for all three preallocated room banks, including their
 /// bounded early ring and late state. Control-thread profile exchanges must
 /// reject a topology whose measured working set exceeds this value.
+#[cfg(test)]
 pub(crate) const ROOM_WORKING_SET_LIMIT_BYTES: usize = 1_258_291;
 
 mod alignment;
@@ -137,10 +138,12 @@ pub(crate) struct Room {
 }
 
 impl Room {
+    #[cfg(test)]
     pub(crate) const fn working_set_budget_bytes() -> usize {
         ROOM_WORKING_SET_LIMIT_BYTES
     }
 
+    #[cfg(test)]
     pub(crate) fn working_set_bytes(&self) -> usize {
         let bank_bytes = self
             .banks
@@ -165,7 +168,7 @@ mod working_set_tests {
 
     #[test]
     fn all_three_preallocated_banks_fit_the_admission_ceiling() {
-        let room = Room::new(&HybridSpatialConfig::default());
+        let room = Room::new(&crate::BinauralConfig::reference().hybrid);
         assert!(room.working_set_bytes() <= ROOM_WORKING_SET_LIMIT_BYTES);
     }
 }

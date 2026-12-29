@@ -649,7 +649,7 @@ struct WasapiPool {
         // A few drivers reject WAVE_FORMAT_EXTENSIBLE even though they
         // accept the equivalent two-channel PCM format.  Probe that legacy
         // form before declaring the endpoint unusable.
-        if (FAILED(hr)) {
+        if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
           WAVEFORMATEXTENSIBLE pcmCandidate{};
           auto& fmt = pcmCandidate.Format;
           fmt.wFormatTag = WAVE_FORMAT_PCM;

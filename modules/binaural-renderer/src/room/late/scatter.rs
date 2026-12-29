@@ -133,6 +133,7 @@ impl Network {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.flight.ring.capacity() * std::mem::size_of::<Lane>()

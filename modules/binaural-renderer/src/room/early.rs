@@ -483,6 +483,7 @@ impl Materials {
         self.0[index]
     }
 
+    #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         self.0.capacity() * std::mem::size_of::<Finish>()
     }
@@ -636,6 +637,7 @@ impl Walls {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.nodes.capacity() * std::mem::size_of::<Node>()
     }
@@ -666,6 +668,7 @@ impl Early {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn working_set_bytes(&self) -> usize {
         let incident_heap = self
             .lines

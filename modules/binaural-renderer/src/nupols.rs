@@ -31,9 +31,9 @@ pub enum Schedule {
 
 impl Schedule {
     pub const fn for_block(block_frames: usize) -> Self {
-        if block_frames != 0 && block_frames % 60 == 0 {
+        if block_frames != 0 && block_frames.is_multiple_of(60) {
             Self::FiveSmooth60
-        } else if block_frames != 0 && block_frames % 64 == 0 {
+        } else if block_frames != 0 && block_frames.is_multiple_of(64) {
             Self::PowerOfTwo64
         } else {
             // Arbitrary host callbacks retain the established power-of-two
@@ -478,10 +478,8 @@ impl<const B: usize> Tier<B> {
         for job in &jobs {
             let slot = if stagger_middle_inverse && matches!(job, Work::Inverse(_)) {
                 schedule_slots.saturating_sub(1)
-            } else if total == 0 {
-                0
             } else {
-                units * schedule_slots / total
+                (units * schedule_slots).checked_div(total).unwrap_or(0)
             };
             offsets[slot + 1] += 1;
             if !stagger_middle_inverse || !matches!(job, Work::Inverse(_)) {

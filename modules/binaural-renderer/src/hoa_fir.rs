@@ -49,6 +49,7 @@ impl Spectrum {
         out[HOP] = self.nyquist;
     }
 
+    #[cfg(test)]
     fn add_product(&mut self, x: &Self, h: &Self) {
         self.add_product_dispatch(x, h, nsp_vector::Dispatch::default());
     }
@@ -503,6 +504,7 @@ fn add_bilateral(
 // Each output lane is independent. Hold its pending window in registers
 // while advancing the paired ACNs and remaining rows in source order.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn add_shared(
     dispatch: nsp_vector::Dispatch,
     out: &mut [f32],
