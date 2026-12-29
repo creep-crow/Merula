@@ -8,6 +8,70 @@ const stream = @import("output_stream.zig");
 
 const unsupported_format: i32 = @bitCast(@as(u32, 0x88890008)); // AUDCLNT_E_UNSUPPORTED_FORMAT
 
+// Optional v1 observation. A pre-P2 DLL provides no evidence of an "off" state.
+const NativeSpatialStatus = extern struct {
+    size: u32 = @sizeOf(NativeSpatialStatus),
+    version: u32 = 1,
+    format: u32 = 0,
+    max_dynamic_objects: u32 = 0,
+    count_valid: u32 = 0,
+    count_mismatch: u32 = 0,
+    double_spatialization: u32 = 0,
+    exclusive: u32 = 0,
+};
+const ReadSpatialStatus = *const fn (?*anyopaque, *NativeSpatialStatus) callconv(.C) c_int;
+
+pub const SpatialAudio = struct {
+    pub const Format = enum(u32) {
+        unknown = 0,
+        off = 1,
+        WindowsSonic = 2,
+        DolbyAtmosForHeadphones = 3,
+        DTSHeadphoneX = 4,
+        unavailable = 5,
+        DolbyAtmosForSpeakers = 6,
+        DolbyAtmosForHomeTheater = 7,
+        DTSXUltra = 8,
+        DTSXForHomeTheater = 9,
+
+        fn conflicts(self: Format, shared: bool) bool {
+            return shared and switch (self) {
+                .WindowsSonic, .DolbyAtmosForHeadphones, .DTSHeadphoneX => true,
+                .DolbyAtmosForSpeakers, .DolbyAtmosForHomeTheater, .DTSXUltra, .DTSXForHomeTheater => true,
+                .unknown, .off, .unavailable => false,
+            };
+        }
+    };
+    format: Format = .unavailable,
+    maxDynamicObjects: ?u32 = null,
+    countMismatch: bool = false,
+    doubleSpatialization: bool = false,
+
+    // Only the selected output endpoint is relevant. The capture endpoint's
+    // frontend format can be active even on a different, entirely clean sink.
+    pub fn fromReport(report: u.Value, cfg: *const playback.Config) ?SpatialAudio {
+        if (!cfg.binauralEnabled() or !std.mem.eql(u8, cfg.outputBackend, "wasapi")) return null;
+        const sink = cfg.wasapi orelse return null;
+        const id = u.string(u.field(report, "endpointId")) catch return null;
+        const mode = u.string(u.field(report, "mode")) catch return null;
+        if (id.len == 0 or !std.mem.eql(u8, id, sink.endpointId) or !std.mem.eql(u8, mode, sink.mode)) return null;
+        if (!std.mem.eql(u8, mode, "shared") and !std.mem.eql(u8, mode, "exclusive")) return null;
+        const value = u.field(report, "spatialAudio");
+        const name = u.string(u.field(value, "format")) catch return null;
+        const format = std.meta.stringToEnum(Format, name) orelse return null;
+        const count = u.field(value, "maxDynamicObjects");
+        const mismatch = u.field(value, "countMismatch");
+        const warning = u.field(value, "doubleSpatialization");
+        if (mismatch != .bool or warning != .bool or warning.bool != format.conflicts(std.mem.eql(u8, mode, "shared"))) return null;
+        return .{
+            .format = format,
+            .maxDynamicObjects = if (count == .null) null else std.math.cast(u32, u.number(count) catch return null) orelse return null,
+            .countMismatch = mismatch.bool,
+            .doubleSpatialization = warning.bool,
+        };
+    }
+};
+
 const OpenApi = struct {
     const Open = *const fn ([*:0]const u16) callconv(.C) ?*anyopaque;
     const OpenV2 = *const fn ([*:0]const u16, u32, u32) callconv(.C) ?*anyopaque;
@@ -61,6 +125,8 @@ pub const Session = struct {
     drainFn: *const fn (?*anyopaque, u32) callconv(.C) c_int,
     errorFn: *const fn (?*anyopaque) callconv(.C) i32,
     stateFn: ?*const fn (?*anyopaque) callconv(.C) u32 = null,
+    spatialFn: ?ReadSpatialStatus = null,
+    spatial_audio: ?SpatialAudio = null,
     statsFn: *const fn (?*anyopaque, [*]u8, u32) callconv(.C) void,
     drain_timeout: u32,
     drain_result: ?c_int = null,
@@ -98,6 +164,7 @@ pub const Session = struct {
             .drainFn = drain_fn,
             .errorFn = err,
             .stateFn = state_fn,
+            .spatialFn = if (config.binauralEnabled()) lib.lookup(ReadSpatialStatus, "nsp_wasapi_spatial_status") else null,
             .statsFn = stats,
             .drain_timeout = config.drainTimeoutMs,
             .mode = sink.mode,
@@ -154,6 +221,26 @@ pub const Session = struct {
     pub fn stateName(self: *Session) []const u8 {
         return self.observation().name;
     }
+    // Called only from the host control loop while the sink is alive. Never
+    // let an invalidated endpoint or a failed read retain a previous alert.
+    pub fn pollSpatial(self: *Session, state: []const u8) void {
+        self.spatial_audio = null;
+        if (self.drain_result != null or !std.mem.eql(u8, state, "running")) return;
+        const read = self.spatialFn orelse return;
+        var wire = NativeSpatialStatus{};
+        if (read(self.handle, &wire) != 0 or wire.size != @sizeOf(NativeSpatialStatus) or wire.version != 1 or
+            wire.exclusive != @intFromBool(std.mem.eql(u8, self.mode, "exclusive")) or
+            wire.count_valid > 1 or wire.count_mismatch > 1) return;
+        const format = std.meta.intToEnum(SpatialAudio.Format, wire.format) catch return;
+        const warning = format.conflicts(std.mem.eql(u8, self.mode, "shared"));
+        if (wire.double_spatialization != @intFromBool(warning)) return;
+        self.spatial_audio = .{
+            .format = format,
+            .maxDynamicObjects = if (wire.count_valid == 1) wire.max_dynamic_objects else null,
+            .countMismatch = wire.count_mismatch == 1,
+            .doubleSpatialization = warning,
+        };
+    }
     fn deviceClock(self: *const Session, stats: u.Value, state: []const u8) stream.DeviceClock {
         if (stats != .object or !std.mem.eql(u8, state, "running")) return .{};
         const reported_state = u.field(stats, "state");
@@ -177,6 +264,9 @@ pub const Session = struct {
             .estimatedSplDb = if (volume.attenuation) |db| volume.reference + db else null,
         } else null;
         const status = self.observation();
+        const stats_state = u.field(stats.value, "state");
+        const still_running = self.drain_result == null and std.mem.eql(u8, status.name, "running") and
+            (stats_state == .null or (stats_state == .string and std.mem.eql(u8, stats_state.string, "running")));
         const clock = self.deviceClock(stats.value, status.name);
         const received = u.number(u.field(stats.value, "receivedFrames")) catch null;
         const lookahead = if (clock.rate != null) u.number(u.field(stats.value, "resamplerLookaheadSourceFrames")) catch null else null;
@@ -187,6 +277,7 @@ pub const Session = struct {
             .outputLayout = "2.0",
             .sourceStream = source,
             .state = status.name,
+            .spatialAudio = if (still_running) self.spatial_audio else null,
             .sourceSampleRate = stream.source_rate,
             .configuredDeviceSampleRate = self.configured_rate,
             .requestedDeviceSampleRate = self.requested_rate,
@@ -305,6 +396,104 @@ test "WASAPI v3 distinguishes shared follow, exact rates and pre-v3 compatibilit
         _ = try api.open(id, &config);
         try std.testing.expect(Fake.version == 2 and Fake.mode == 1 and Fake.period == 256);
     }
+}
+
+test "WASAPI binaural spatial report uses the active format and clears stale alerts" {
+    const Fake = struct {
+        wire: NativeSpatialStatus = .{},
+        result: c_int = 0,
+        calls: u32 = 0,
+        fn status(handle: ?*anyopaque, out: *NativeSpatialStatus) callconv(.C) c_int {
+            const self: *@This() = @ptrCast(@alignCast(handle.?));
+            self.calls += 1;
+            if (out.size != 32 or out.version != 1) return -1;
+            out.* = self.wire;
+            return self.result;
+        }
+        fn err(_: ?*anyopaque) callconv(.C) i32 {
+            return 0;
+        }
+        fn stats(_: ?*anyopaque, bytes: [*]u8, _: u32) callconv(.C) void {
+            @memcpy(bytes[0..2], "{}");
+        }
+    };
+    var fake = Fake{};
+    var session = Session{
+        .lib = undefined,
+        .handle = &fake,
+        .publish = undefined,
+        .closeFn = undefined,
+        .drainFn = undefined,
+        .errorFn = Fake.err,
+        .statsFn = Fake.stats,
+        .drain_timeout = 500,
+        .mode = "shared",
+        .configured_rate = 48000,
+        .requested_rate = null,
+        .rate_policy = "system-mix",
+    };
+    session.pollSpatial("running");
+    try std.testing.expect(session.spatial_audio == null and fake.calls == 0);
+    session.spatialFn = Fake.status;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(u.a, ".");
+    defer u.a.free(dir);
+    const path = try u.join(&.{ dir, "wasapi-output.json" });
+    defer u.a.free(path);
+    // The index is the raw DLL code. In particular code 6 must survive the
+    // entire status path as Atmos for Speakers, distinct from code 3.
+    const formats = [_]SpatialAudio.Format{
+        .unknown,               .off,                      .WindowsSonic, .DolbyAtmosForHeadphones, .DTSHeadphoneX, .unavailable,
+        .DolbyAtmosForSpeakers, .DolbyAtmosForHomeTheater, .DTSXUltra,    .DTSXForHomeTheater,
+    };
+    for (formats, 0..) |format, wire_code| {
+        for ([_]bool{ false, true }) |exclusive| {
+            const active = wire_code >= 2 and wire_code != 5;
+            const expected = active and !exclusive;
+            session.mode = if (exclusive) "exclusive" else "shared";
+            fake.wire = .{
+                .format = @intCast(wire_code),
+                .exclusive = @intFromBool(exclusive),
+                .double_spatialization = @intFromBool(expected),
+                .count_valid = 1,
+                .max_dynamic_objects = if (format == .unknown) 16 else 0,
+                .count_mismatch = @intFromBool(format == .unknown or active),
+            };
+            session.pollSpatial("running");
+            try session.report(path, "sink", 0);
+            const report = try u.load(path);
+            defer report.deinit();
+            const cfg = playback.Config{ .renderer = "binaural", .outputBackend = "wasapi", .wasapi = .{ .endpointId = "sink", .mode = session.mode } };
+            const observed = SpatialAudio.fromReport(report.value, &cfg).?;
+            try std.testing.expectEqual(format, observed.format);
+            try std.testing.expectEqual(expected, observed.doubleSpatialization);
+            try std.testing.expectEqual(fake.wire.max_dynamic_objects, observed.maxDynamicObjects.?);
+            try std.testing.expectEqual(fake.wire.count_mismatch == 1, observed.countMismatch);
+        }
+    }
+    session.mode = "shared";
+    fake.wire = .{ .format = 2, .double_spatialization = 1 };
+    session.pollSpatial("running");
+    try std.testing.expect(session.spatial_audio.?.doubleSpatialization and session.spatial_audio.?.maxDynamicObjects == null);
+    const calls = fake.calls;
+    session.pollSpatial("recovering");
+    try std.testing.expect(session.spatial_audio == null and fake.calls == calls);
+    fake.result = -1;
+    session.pollSpatial("running");
+    try std.testing.expect(session.spatial_audio == null);
+    fake.result = 0;
+    for ([_]NativeSpatialStatus{ .{ .version = 2 }, .{ .size = 0 }, .{ .format = 99 }, .{ .exclusive = 1 }, .{ .format = 1, .double_spatialization = 1 } }) |invalid| {
+        fake.wire = invalid;
+        session.pollSpatial("running");
+        try std.testing.expect(session.spatial_audio == null);
+    }
+    session.spatialFn = null;
+    session.pollSpatial("running");
+    try std.testing.expect(session.spatial_audio == null);
+    session.drain_result = 0;
+    session.pollSpatial("running");
+    try std.testing.expect(session.spatial_audio == null);
 }
 
 test "WASAPI output preserves null clock observations and drains only once on every exit" {

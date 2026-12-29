@@ -85,11 +85,13 @@ element('savePresetInline').hidden=true;
 element('savePresetAs').setAttribute('aria-expanded','false');
 let nextPoll=null,timerSeq=0;
 const activeTimers=new Map();
-globalThis.window={addEventListener(){}};answerDialog=()=>true;
+let configKeydown;
+globalThis.window={addEventListener(type,fn){if(type==='keydown')configKeydown=fn;}};answerDialog=()=>true;
 globalThis.setTimeout=(fn,delay=0)=>{const id=++timerSeq;activeTimers.set(id,{fn,delay});nextPoll=()=>{activeTimers.delete(id);return fn();};return id;};
 globalThis.clearTimeout=id=>{activeTimers.delete(id);};
 let saves=0,liveApplies=0,presetActivations=0,sessionState=null,activeConfigurationRevision=null,pendingConfigurationRevision=null,dspReloadError=null,liveApplyMode='applied',presetActivateMode='applied',currentRevision='fixture-revision';
 let nextPlaybackExists=true;
+let profileRollback=null;
 let nextPutError=null,nextGetValidationDetail=null,holdNextActivation=null,holdNextLiveApply=null;
 let sessionRates={},backendError=null,inputHealth=null,dataState=null;
 let mockEndpoints=[
@@ -99,6 +101,9 @@ let mockEndpoints=[
 ];
 let endpointsFetchCount=0;
 const presetStore=new Map();
+const recenterPosts=[];
+let midiQueries=0;
+const midiDevice='\\\\?\\usb#vid_1234&pid_1060#device';
 let presetSeq=0;
 let playback={renderer:'roar',bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{fixture}',master:1};
 let backendConfig={version:1,spatialFormat:'WindowsSonic',fullTiming:false};
@@ -109,7 +114,23 @@ globalThis.fetch=async(url,options={})=>{
  if(url.endsWith('/bootstrap'))body={token:'fixture'};
  else if(url.endsWith('/drivers'))body={drivers:[{name:'Fixture driver',driver:'asio:{fixture}'}]};
  else if(url.endsWith('/endpoints')){endpointsFetchCount++;body={endpoints:structuredClone(mockEndpoints)};}
- else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,error:backendError,inputHealth,dataState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback),...sessionRates}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError};
+ else if(url.endsWith('/status'))body={fsa:{known:true,stale:false,message:'fixture',endpoint:'fixture'},backend:sessionState?{sessionState,error:backendError,inputHealth,dataState,config:{version:1,spatialFormat:'WindowsSonic',fullTiming:false},session:{endpoint:'fixture',playback:structuredClone(playback),...sessionRates}}:null,activeConfigurationRevision,pendingConfigurationRevision,dspReloadError,profileRollback};
+ else if(url.endsWith('/head-tracking/recenter')){
+  assert.equal(options.method,'POST');
+  assert.equal(options.headers['X-NSP-Token'],'fixture');
+  assert.equal(options.headers['Content-Type'],'application/json');
+  recenterPosts.push(JSON.parse(options.body));
+  body={queued:true,revisionUs:7000+recenterPosts.length};
+ }
+ else if(url.endsWith('/head-tracking/midi-inputs')){
+  assert.equal(options.headers['X-NSP-Token'],'fixture');
+  midiQueries++;
+  body={inputsOpened:false,devices:[
+   {name:'Unusable port',midiDevice:null,selectable:false},
+   {name:'Supperware fixture',midiDevice,selectable:true},
+   {name:'Ambiguous port',midiDevice:'\\\\?\\duplicate',selectable:false}
+  ]};
+ }
  else if(url.endsWith('/dsp/apply')){
   const request=JSON.parse(options.body);
   if(holdNextLiveApply){const gate=holdNextLiveApply;holdNextLiveApply=null;await gate;}
@@ -1911,11 +1932,12 @@ try{
   element('toJson').onclick();
   const savedCrossfeed=JSON.parse(element('rawConfig').value).binaural.crossfeed;
   assert.deepEqual(savedCrossfeed,{angleDeg:35,feedDb:-6,lowpassHz:850,itdUs:260});
-  // Switch to brir mode: only LFE gain and BRIR WAV file shown; crossfeed, synthetic room, geometry, and SOFA hidden.
+  // Measured room settings replace synthetic room and crossfeed controls.
   document.activeElement=input('binaural.mode');
   change('binaural.mode','brir');
   assert.equal(focusedElement,input('binaural.mode'),'Focus stays on Listening mode after switching to brir');
   assert.ok(input('binaural.equalLoudnessMatch')&&input('binaural.lfeGainDb')&&input('binaural.brirFile'));
+  assert.equal(input('binaural.decayTrimS').value,'');
   assert.equal(input('binaural.externalization'),undefined);
   assert.equal(input('binaural.rt60MidS'),undefined);
   assert.equal(input('binaural.headRadiusMm'),undefined);
@@ -1924,19 +1946,53 @@ try{
   await submit();
   assert.equal(saves,before);
   assert.equal(focusedElement,input('binaural.brirFile'));
-  assert.match(element('result').textContent,/four-channel BRIR/);
+  assert.match(element('result').textContent,/multichannel BRIR/);
   change('binaural.brirFile','D:/room.sofa');
+  change('binaural.decayTrimS','-0.25');
   await submit();
   assert.equal(saves,before);
+  assert.equal(focusedElement,input('binaural.decayTrimS'));
+  assert.match(element('result').textContent,/zero or more seconds/);
+  change('binaural.decayTrimS','0.25');
+  await submit();
+  assert.equal(saves,before+1);
+  assert.equal(input('binaural.brirFile').attrs['aria-invalid'],undefined);
+  assert.equal(playback.binaural.brirFile,'D:/room.sofa');
+  assert.equal(playback.binaural.decayTrimS,0.25);
+  change('binaural.decayTrimS','0');
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).binaural.decayTrimS,0);
+  change('binaural.mode','crossfeed');
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).binaural.decayTrimS,0,'switching modes retains the selected room and explicit zero');
+  change('binaural.mode','brir');
+  change('binaural.brirFile','');
+  change('binaural.mode','hybrid');
+  element('toJson').onclick();
+  const removedRoom=JSON.parse(element('rawConfig').value);
+  assert.equal(removedRoom.binaural.mode,'hybrid');
+  assert.equal(removedRoom.binaural.brirFile,null);
+  assert.equal(removedRoom.binaural.decayTrimS,null,'removing the room clears its hidden decay limit');
+  validatePlayback(removedRoom);
+  change('binaural.mode','brir');
+  assert.equal(input('binaural.decayTrimS').value,'');
+  change('binaural.brirFile','D:/room.sofa');
+  change('binaural.decayTrimS','0.25');
+  change('binaural.decayTrimS','');
+  element('toJson').onclick();
+  assert.equal(JSON.parse(element('rawConfig').value).binaural.decayTrimS,null);
+  change('binaural.brirFile','D:/room.txt');
+  await submit();
+  assert.equal(saves,before+1);
   assert.equal(focusedElement,input('binaural.brirFile'));
   assert.equal(input('binaural.brirFile').attrs['aria-invalid'],'true');
-  assert.match(element('result').textContent,/\.wav/);
+  assert.match(element('result').textContent,/\.wav or \.sofa/);
   change('binaural.brirFile','D:/room.wav');
   change('binaural.mode','hybrid');
   assert.equal(profile().value,'user-sofa');
   change('binaural.sofaFile','');
   await submit();
-  assert.equal(saves,before);
+  assert.equal(saves,before+1);
   assert.equal(focusedElement,input('binaural.sofaFile'));
   assert.match(element('result').textContent,/SADIE II H7/);
   change('binaural.sofaFile','D:/head.SOFA');
@@ -1950,7 +2006,7 @@ try{
   assert.equal(profile().value,'user-sofa');
   assert.equal(input('binaural.sofaFile').value,'','switching outputs must not reinstate a cleared custom profile');
   await submit();
-  assert.equal(saves,before);
+  assert.equal(saves,before+1);
   assert.equal(focusedElement,input('binaural.sofaFile'));
   change('outputBackend','asio');
   change('binaural.sofaFile','D:/head.SOFA');
@@ -2068,6 +2124,85 @@ try{
   assert.equal(focusedElement,element('rawConfig'));
   assert.deepEqual(JSON.parse(element('rawConfig').value),bad);
   assert.match(element('result').textContent,/only L and R/);
+  {
+   const start=structuredClone(playback);
+   assert.equal(start.binaural.headTracking,undefined,'old profiles keep tracking omitted');
+   applyJson(start);
+   const tracker=key=>input('binaural.headTracking.'+key);
+   const source=value=>change('binaural.headTracking.source',value);
+   const saveTracking=async expected=>{
+    const count=saves;
+    await submit();
+    assert.equal(saves,count+1,element('result').textContent);
+    assert.deepEqual(playback.binaural.headTracking,expected);
+    const checked=validatePlayback(playback);
+    if(checked)for(const [key,value] of Object.entries(expected))assert.equal(checked.playback.binaural.headTracking[key],value);
+   };
+   assert.equal(tracker('source').value,'none');
+   assert.equal(tracker('enabled').checked,false);
+   source('opentrack');
+   tracker('enabled').checked=true;
+   tracker('enabled').listeners.change();
+   change('binaural.headTracking.invertAxes','5');
+   await saveTracking({enabled:true,source:'opentrack',port:4242,invertAxes:5});
+   source('osc');
+   assert.equal(tracker('invertAxes'),undefined);
+   assert.equal(tracker('oscPath').value,'/SceneRotator/quaternions');
+   change('binaural.headTracking.port','8000');
+   change('binaural.headTracking.oscPath','/x//q');
+   const beforeInvalid=saves;
+   await submit();
+   assert.equal(saves,beforeInvalid);
+   assert.equal(focusedElement,tracker('oscPath'));
+   assert.match(element('result').textContent,/OSC address/);
+   source('opentrack');
+   element('toJson').onclick();
+   const restoredOpenTrack=JSON.parse(element('rawConfig').value);
+   assert.equal(restoredOpenTrack.binaural.headTracking.source,'opentrack');
+   assert.equal(restoredOpenTrack.binaural.headTracking.oscPath,undefined);
+   validatePlayback(restoredOpenTrack);
+   source('osc');
+   change('binaural.headTracking.port','8000');
+   change('binaural.headTracking.oscPath','/q');
+   await saveTracking({enabled:true,source:'osc',port:8000,invertAxes:0,oscPath:'/q'});
+   source('usb-imu');
+   await submit();
+   assert.equal(saves,beforeInvalid+1);
+   assert.equal(focusedElement,tracker('serialPort'));
+   change('binaural.headTracking.serialPort','7');
+   await saveTracking({enabled:true,source:'usb-imu',port:8000,invertAxes:0,oscPath:'/q',serialPort:7});
+   source('midi');
+   await submit();
+   assert.equal(focusedElement,tracker('midiDevice'));
+   const picker=element('fields').querySelector('[data-midi-inputs]');
+   assert.equal(midiQueries,0,'opening the MIDI configuration must not scan devices');
+   await element('fields').querySelector('[data-scan-midi]').onclick();
+   assert.equal(midiQueries,1);
+   assert.equal(tracker('midiDevice').value,'','listing inputs never activates the first device');
+   assert.equal(picker.disabled,false);
+   assert.deepEqual(picker.children.map(item=>item.value),['',midiDevice]);
+   picker.value=midiDevice;picker.listeners.change();
+   assert.equal(tracker('midiDevice').value,midiDevice);
+   await saveTracking({enabled:true,source:'midi',port:8000,invertAxes:0,oscPath:'/q',serialPort:7,midiDevice});
+   change('binaural.headTracking.midiDevice','invalid');
+   source('usb-imu');
+   change('binaural.headTracking.serialPort','not-a-number');
+   source('osc');
+   change('binaural.headTracking.port','');
+   change('binaural.headTracking.oscPath','');
+   source('none');
+   element('toJson').onclick();
+   const restoredDraft=JSON.parse(element('rawConfig').value);
+   assert.deepEqual(restoredDraft.binaural.headTracking,{enabled:false,source:'none',port:8000,invertAxes:0,oscPath:'/q',serialPort:7,midiDevice});
+   validatePlayback(restoredDraft);
+   source('opentrack');
+   source('none');
+   assert.equal(tracker('enabled').checked,false);
+   assert.equal(tracker('serialPort'),undefined);
+   applyJson(start);
+   await submit();
+   assert.equal(playback.binaural.headTracking,undefined);
+  }
   const loudness={referenceSplDb:80,levels:[{splDb:40,lowDb:2,highDb:0.5},{splDb:80,lowDb:0,highDb:0}]};
   applyJson({...playback,outputProcessing:{...playback.outputProcessing,loudness}});
   change('outputBackend','asio');element('toJson').onclick();
@@ -2147,6 +2282,144 @@ try{
   assert.equal(summary().get('Device request'),'Follow Windows mix rate');
   assert.equal(summary().get('Reported device rate'),'96,000 Hz');
   assert.equal(summary().get('Device buffer'),'192 frames · 2.00 ms');
+  {
+   const confirmed=structuredClone(playback);
+   const initialSession=sessionState;
+   sessionState='running';
+   await nextPoll();
+   const before=liveApplies;
+   liveApplyMode='pending';
+   chooseProfile('user-sofa');
+   change('binaural.sofaFile','D:/bad.sofa');
+   await element('save').onclick();
+   assert.equal(liveApplies,before+1,'SOFA file changes are submitted live');
+   profileRollback={failed:currentRevision,restored:'binaural-clock'};
+   playback=structuredClone(confirmed);currentRevision=profileRollback.restored;
+   pendingConfigurationRevision=null;dspReloadError='InvalidBinauralConfig';
+   await nextPoll();
+   assert.equal(profile().value,'sadie-h7');
+   assert.equal(JSON.parse(element('rawConfig').value).binaural.sofaFile,null);
+   assert.match(element('result').textContent,/restored the previous settings/);
+   chooseProfile('user-sofa');
+   change('binaural.sofaFile','D:/retry.sofa');
+   await element('save').onclick();
+   assert.equal(liveApplies,before+2,'retry uses the restored document revision');
+   change('binaural.sofaFile','D:/newer-draft.sofa');
+   profileRollback={failed:currentRevision,restored:'binaural-clock'};
+   playback=structuredClone(confirmed);currentRevision=profileRollback.restored;
+   pendingConfigurationRevision=null;dspReloadError='InvalidBinauralConfig';
+   await nextPoll();
+   assert.equal(input('binaural.sofaFile').value,'D:/newer-draft.sofa');
+   liveApplyMode='applied';
+   await element('save').onclick();
+   assert.equal(liveApplies,before+3);
+   assert.equal(playback.binaural.sofaFile,'D:/newer-draft.sofa');
+   profileRollback=null;
+   playback=confirmed;sessionState=initialSession;
+   currentRevision='binaural-clock';activeConfigurationRevision=currentRevision;
+   pendingConfigurationRevision=null;dspReloadError=null;
+   await nextPoll();
+   await element('reload').onclick();
+  }
+  {
+   const before={saves,liveApplies};
+   const button=element('fields').querySelector('[data-recenter]');
+   const feedback=button.parentElement.querySelector('small');
+   const raw=element('rawConfig').value;
+   assert.equal(button.type,'button');
+   assert.equal(button.attrs['aria-keyshortcuts'],'Control+Alt+H');
+   assert.equal(button.disabled,true,'an enabled draft cannot arm a live recenter command');
+   const active=structuredClone(playback);
+   active.binaural.headTracking={enabled:true,source:'opentrack'};
+   sessionRates.id='tracking-one';
+   sessionRates.playback=active;
+   sessionRates.headTrackingStatus={fresh:false,fault:'stale',recenteredUs:null};
+   await nextPoll();
+   await button.onclick();
+   assert.equal(recenterPosts.length,0);
+   assert.match(feedback.textContent,/paused/);
+   sessionRates.headTrackingStatus={fresh:true,fault:null,recenteredUs:null};
+   await nextPoll();
+   assert.equal(button.disabled,false);
+   await button.onclick();
+   assert.deepEqual(recenterPosts,[{sessionId:'tracking-one'}]);
+   assert.match(feedback.textContent,/Waiting for the next pose/);
+   assert.equal(button.disabled,true);
+   await button.onclick();
+   assert.equal(recenterPosts.length,1,'pending requests coalesce');
+   sessionRates.headTrackingStatus.recenteredUs=6999;
+   await nextPoll();
+   assert.match(feedback.textContent,/Waiting for the next pose/,'old ACK cannot satisfy new command');
+   sessionRates.headTrackingStatus.recenteredUs=7001;
+   await nextPoll();
+   assert.match(feedback.textContent,/Forward direction set/);
+   assert.equal(button.disabled,false);
+   let prevented=0;
+   const shortcut={key:'H',ctrlKey:true,altKey:true,target:button,preventDefault(){prevented++;}};
+   for(const ignore of [{repeat:true},{altKey:false},{isComposing:true},{target:input('binaural.mode')},{target:{isContentEditable:true}}]){
+    await configKeydown({...shortcut,...ignore});
+   }
+   assert.equal(prevented,0);
+   await configKeydown(shortcut);
+   assert.equal(prevented,1);
+   assert.deepEqual(recenterPosts[1],{sessionId:'tracking-one'});
+   sessionRates.id='tracking-two';
+   sessionRates.headTrackingStatus.recenteredUs=7002;
+   await nextPoll();
+   assert.match(feedback.textContent,/Tracking is live/,'a new session cannot acknowledge the previous request');
+   assert.equal(element('rawConfig').value,raw);
+   assert.deepEqual({saves,liveApplies},before);
+   delete sessionRates.id;
+   delete sessionRates.playback;
+   delete sessionRates.headTrackingStatus;
+   await nextPoll();
+  }
+  const spatialBefore={saves,liveApplies};
+  const spatialBanner=element('spatialWarning'),exclusive=element('spatialExclusive');
+  const spatialReport=async(format,warning,active=playback)=>{
+   sessionRates.spatialAudio={format,doubleSpatialization:warning,maxDynamicObjects:12,countMismatch:false};
+   sessionRates.playback=active;
+   await nextPoll();
+  };
+  assert.equal(spatialBanner.hidden,true);
+  for(const [format,label] of [
+   ['WindowsSonic','Windows Sonic'],['DolbyAtmosForHeadphones','Dolby Atmos for Headphones'],['DTSHeadphoneX','DTS Headphone:X'],
+   ['DolbyAtmosForSpeakers','Dolby Atmos for Speakers'],['DolbyAtmosForHomeTheater','Dolby Atmos for Home Theater'],
+   ['DTSXUltra','DTS:X Ultra'],['DTSXForHomeTheater','DTS:X for Home Theater'],
+  ]){
+   await spatialReport(format,true);
+   assert.equal(spatialBanner.hidden,false);
+   assert.equal(exclusive.disabled,false);
+   assert.equal(summary().get('Windows spatial sound'),label);
+   assert.ok(element('spatialWarningDetail').textContent.includes(label));
+   await spatialReport(format,false,{...playback,wasapi:{...playback.wasapi,mode:'exclusive'}});
+   assert.equal(spatialBanner.hidden,true);
+   assert.equal(summary().get('Windows spatial sound'),label);
+  }
+  for(const [format,label] of [['off','Off'],['unknown','Unknown'],['unavailable','Unavailable']]){
+   await spatialReport(format,false);
+   assert.equal(summary().get('Windows spatial sound'),label);
+   assert.equal(spatialBanner.hidden,true);
+  }
+  await spatialReport('WindowsSonic',true,{...playback,wasapi:{...playback.wasapi,mode:'exclusive'}});
+  assert.equal(spatialBanner.hidden,true,'a stale shared warning cannot override exclusive mode');
+  await spatialReport('WindowsSonic',true,{...playback,wasapi:{...playback.wasapi,endpointId:'different'}});
+  assert.equal(exclusive.disabled,true,'do not overwrite an unrelated endpoint draft');
+  await spatialReport('DolbyAtmosForSpeakers',true);
+  exclusive.onclick();
+  assert.equal(input('wasapi.mode').value,'exclusive');
+  assert.equal(element('save').dataset.mode,'restart');
+  assert.equal(exclusive.hidden,true);
+  assert.equal(spatialBanner.hidden,false,'the running device still needs protection');
+  assert.match(element('spatialWarningDetail').textContent,/Save and restart/);
+  assert.deepEqual({saves,liveApplies},spatialBefore,'the shortcut edits only the draft');
+  delete sessionRates.playback;
+  delete sessionRates.spatialAudio;
+  await nextPoll();
+  await element('reload').onclick();
+  assert.equal(spatialBanner.hidden,true,'expired report clears the alert');
+  assert.equal(input('wasapi.mode').value,'shared');
+  console.log('PASS Windows spatial sound warnings, recovery and explicit WASAPI exclusive draft');
   assert.equal(element('save').disabled,true,'clean form stays disabled');
   assert.equal(element('save').dataset.mode,'live');
   change('binaural.decoder','magls-pc');

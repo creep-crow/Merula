@@ -1085,7 +1085,7 @@ pub const Pipeline = struct {
     }
     pub fn initBinaural(dll: []const u8, path: []const u8, capacity: u32, config: @import("desktop_playback.zig").Config, record: bool) !Pipeline {
         const unified = std.mem.eql(u8, config.sourcePolicy, "unified");
-        return initOptionsBass(dll, path, capacity, false, 1, null, 714, record, null, null, unified, config.wasapiUpmix, config.unifiedSlotProfile, config.binaural orelse binaural.Settings{});
+        return initOptionsBass(dll, path, capacity, false, 1, null, 714, record, null, null, unified, config.wasapiUpmix, config.unifiedSlotProfile, &config);
     }
     pub fn setHeadPose(self: *Pipeline, pose: *const binaural.HeadPose) !void {
         const apply = try u.symbol(*const fn (?*anyopaque, *const binaural.HeadPose) callconv(.C) c_int, &self.lib, "nsp_pipeline_set_head_pose");
@@ -1116,7 +1116,7 @@ pub const Pipeline = struct {
     fn initOptions(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: ?bool, notebook: ?[]const u8) !Pipeline {
         return initOptionsBass(dll, path, capacity, scaled, reference, lira_dll, code, record, notebook, null, false, null, .standard, null);
     }
-    fn initOptionsBass(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: ?bool, notebook: ?[]const u8, bass: ?@import("desktop_playback.zig").NotebookBass, unified: bool, upmix: ?@import("desktop_playback.zig").Upmix, slot_profile: @import("desktop_playback.zig").UnifiedSlotProfile, headphones: ?binaural.Settings) !Pipeline {
+    fn initOptionsBass(dll: []const u8, path: []const u8, capacity: u32, scaled: bool, reference: f64, lira_dll: ?[]const u8, code: u32, record: ?bool, notebook: ?[]const u8, bass: ?@import("desktop_playback.zig").NotebookBass, unified: bool, upmix: ?@import("desktop_playback.zig").Upmix, slot_profile: @import("desktop_playback.zig").UnifiedSlotProfile, headphones: ?*const @import("desktop_playback.zig").Config) !Pipeline {
         // scaled/reference belong to ROAR's OLR adapter, not shared input or LIRA.
         if (lira_dll == null) {
             if (!std.math.isFinite(reference) or reference <= 0) return error.InvalidPositionReference;
@@ -1167,20 +1167,19 @@ pub const Pipeline = struct {
             p.progressFn = try u.symbol(@TypeOf(p.progressFn.?), &lib, "nsp_pipeline_progress");
             const filter_ptr = if (filter) |value| value.ptr else null;
             const upmix_ptr = if (upmix_abi) |*value| value else null;
-            if (headphones) |params| {
-                try requireBinauralV2(lib.lookup(Capabilities, "nsp_pipeline_binaural_capabilities"));
-                try params.validate();
-                var cfg = params.native();
+            if (headphones) |desktop| {
+                const params = desktop.binaural orelse binaural.Settings{};
+                var cfg = try binauralCreationConfig(lib.lookup(Capabilities, "nsp_pipeline_binaural_capabilities"), desktop);
                 const sofa = if (params.sofaFile) |file| try a.dupeZ(u8, file) else null;
                 defer if (sofa) |file| a.free(file);
                 const brir = if (params.brirFile) |file| try a.dupeZ(u8, file) else null;
                 defer if (brir) |file| a.free(file);
-                cfg.sofa = if (sofa) |file| file.ptr else null;
-                cfg.brir = if (brir) |file| file.ptr else null;
+                cfg.base.base.sofa = if (sofa) |file| file.ptr else null;
+                cfg.base.base.brir = if (brir) |file| file.ptr else null;
                 const create = try u.symbol(*const fn (u32, [*:0]const u8, u32, *const binaural.Native, u32, u32, ?*const UpmixAbi) callconv(.C) ?*anyopaque, &lib, "nsp_pipeline_create_binaural_live");
                 // A null handle alone cannot distinguish profile, upmix and
                 // other creation failures. The native log has the cause.
-                p.handle = create(capacity, z.ptr, @intFromBool(record orelse false), &cfg, @intFromBool(unified), @intFromEnum(slot_profile), upmix_ptr) orelse
+                p.handle = create(capacity, z.ptr, @intFromBool(record orelse false), &cfg.base.base, @intFromBool(unified), @intFromEnum(slot_profile), upmix_ptr) orelse
                     return error.BinauralInitializationFailed;
             } else if (slot_profile == .standard) {
                 const create = try u.symbol(Create, &lib, "nsp_pipeline_create_unified_v2");
@@ -1270,6 +1269,7 @@ pub const Pipeline = struct {
             -106 => error.InvalidConvolutionTapCount,
             -107 => error.NonFiniteConvolutionSample,
             -108 => error.ExcessiveConvolutionGain,
+            -109 => error.InvalidBinauralConfig,
             else => error.OutputConvolutionUpdate,
         };
     }
@@ -1367,14 +1367,79 @@ pub const Pipeline = struct {
     const Capabilities = *const fn () callconv(.C) u32;
     const mixed_reload: u32 = 1 << 1;
     const binaural_v2: u32 = 1 << 2;
-    fn requireBinauralV2(capabilities: ?Capabilities) !void {
-        const get = capabilities orelse return error.BinauralRendererUnavailable;
-        if (get() & binaural_v2 == 0) return error.BinauralRendererUnavailable;
+    const timed_tracking: u32 = 1 << 3;
+    const multichannel_brir: u32 = 1 << 4;
+    const profile_reload: u32 = 1 << 5;
+    const brir_decay: u32 = 1 << 6;
+
+    /// This is an initial prediction horizon, not a latency reading. Device
+    /// negotiation follows pipeline creation. Include one requested period only
+    /// if its frame count and rate are known. Croksor adds the sub-block offset.
+    fn predictionUs(desktop: *const @import("desktop_playback.zig").Config) u32 {
+        const stream = @import("output_stream.zig");
+        const dsp = desktop.outputProcessing orelse @import("desktop_playback.zig").OutputProcessing{};
+        const limiter_frames = if (!dsp.bypass and dsp.limiter.enabled) dsp.limiter.lookaheadFrames else 0;
+        var seconds = stream.sourceSeconds(@as(u64, stream.binaural_delay_frames) + limiter_frames);
+        const frames = if (std.mem.eql(u8, desktop.outputBackend, "wasapi"))
+            if (desktop.wasapi) |device| device.periodFrames else 0
+        else
+            desktop.bufferFrames;
+        if (desktop.requestedDeviceSampleRate()) |rate| {
+            if (std.math.isFinite(rate) and rate > 0) seconds += @as(f64, @floatFromInt(frames)) / rate;
+        }
+        return @intFromFloat(@round(@min(seconds * std.time.us_per_s, 15_000)));
     }
-    fn requireMixedReload(capabilities: ?Capabilities) !void {
+
+    /// Keep full storage alive until the bridge returns. Preserve the v2 header
+    /// unless tracking (v3) or measured-room shortening (v4) needs an extension.
+    pub fn binauralCreationConfig(capabilities: ?Capabilities, desktop: *const @import("desktop_playback.zig").Config) !binaural.NativeV4 {
+        const get = capabilities orelse return error.BinauralRendererUnavailable;
+        const params = desktop.binaural orelse binaural.Settings{};
+        try params.validate();
+        var required = binaural_v2;
+        if (params.headTracking.enabled) required |= timed_tracking;
+        if (params.decayTrimS != null) required |= multichannel_brir | brir_decay;
+        // Legacy matrices and Impulcifer both use WAV. The native loader
+        // checks the channel layout on the same file handle used for import.
+        if (params.brirFile) |path| {
+            if (std.ascii.endsWithIgnoreCase(path, ".sofa")) required |= multichannel_brir;
+        }
+        if (get() & required != required) return error.BinauralRendererUnavailable;
+        var cfg = binaural.NativeV3{ .base = params.native(), .prediction_us = 0 };
+        if (params.headTracking.enabled) {
+            cfg = params.nativeV3();
+            cfg.prediction_us = predictionUs(desktop);
+        }
+        return binaural.NativeV4.init(cfg, params.decayTrimS);
+    }
+
+    pub fn binauralReloadConfig(capabilities: ?Capabilities, params: binaural.Native, trim: ?f32) !binaural.NativeV4 {
+        // prepareLiveReload receives the v2 prefix by value. Forwarding a v3
+        // header here would invite a read past the end of that copy.
+        if (params.version != 2 or params.size != @sizeOf(binaural.Native)) return error.InvalidBinauralConfig;
         const get = capabilities orelse return error.BinauralReloadUnavailable;
-        const required = mixed_reload | binaural_v2;
+        var required = mixed_reload | binaural_v2;
+        var cfg = binaural.NativeV3{ .base = params, .prediction_us = 0 };
+        if (params.sofa != null or params.brir != null) {
+            required |= profile_reload;
+            cfg.base.version = 3;
+            cfg.base.size = @sizeOf(binaural.NativeV3);
+            cfg.flags = 2; // Replace both profiles, preserve the tracking clock.
+            // Empty strings are explicit removals inside the scheduler only.
+            if (params.sofa) |path| {
+                if (path[0] == 0) cfg.base.sofa = null;
+            }
+            if (params.brir) |path| {
+                if (path[0] == 0) cfg.base.brir = null;
+                if (std.ascii.endsWithIgnoreCase(std.mem.span(path), ".sofa")) required |= multichannel_brir;
+            }
+        }
+        if (trim) |seconds| {
+            if (cfg.base.brir == null or !std.math.isFinite(seconds) or seconds < 0) return error.InvalidBinauralConfig;
+            required |= multichannel_brir | brir_decay;
+        }
         if (get() & required != required) return error.BinauralReloadUnavailable;
+        return binaural.NativeV4.init(cfg, trim);
     }
     pub fn loadConvolutionSnapshot(
         self: *Pipeline,
@@ -1405,25 +1470,36 @@ pub const Pipeline = struct {
         conv_snapshot: ?*const ConvolutionSnapshot,
         headphones: ?binaural.Native,
     ) !PreparedLiveReload {
+        return self.prepareLiveReloadWithDecay(processing, conv_snapshot, headphones, null);
+    }
+    pub fn prepareLiveReloadWithDecay(
+        self: *Pipeline,
+        processing: @import("output_processing.zig").Config,
+        conv_snapshot: ?*const ConvolutionSnapshot,
+        headphones: ?binaural.Native,
+        trim: ?f32,
+    ) !PreparedLiveReload {
         const Config = @import("output_processing.zig").NativeConfig;
         const Prepare = *const fn (?*anyopaque, *const anyopaque, ?*const anyopaque, *?*anyopaque) callconv(.C) c_int;
         const Commit = *const fn (?*anyopaque) callconv(.C) c_int;
         const Discard = *const fn (?*anyopaque) callconv(.C) void;
         if (self.handle == null) return error.NoDspPipelineAvailable;
-        if (headphones != null) {
-            try requireMixedReload(self.lib.lookup(Capabilities, "nsp_pipeline_binaural_capabilities"));
-        }
+        if (trim != null and headphones == null) return error.InvalidBinauralConfig;
+        const native: ?binaural.NativeV4 = if (headphones) |params|
+            try binauralReloadConfig(self.lib.lookup(Capabilities, "nsp_pipeline_binaural_capabilities"), params, trim)
+        else
+            null;
         const prepare_fn = try u.symbol(Prepare, &self.lib, "nsp_pipeline_prepare_output_reload");
         const commit_fn = try u.symbol(Commit, &self.lib, "nsp_pipeline_commit_output_reload");
         const discard_fn = try u.symbol(Discard, &self.lib, "nsp_pipeline_discard_output_reload");
         const config = Config.from(processing);
         const snap_handle: ?*const anyopaque = if (conv_snapshot) |snap| snap.handle orelse return error.OutputConvolutionUpdate else null;
         var prepared_handle: ?*anyopaque = null;
-        const rc = if (headphones) |*params| blk: {
-            const mixed = NativeOutputReloadConfig{ .dsp = &config, .headphones = params };
+        // The v4 envelope borrows the full allocation until prepare returns.
+        const rc = if (native) |*cfg| blk: {
+            const mixed = NativeOutputReloadConfig{ .dsp = &config, .headphones = &cfg.base.base };
             break :blk prepare_fn(self.handle, &mixed, snap_handle, &prepared_handle);
         } else prepare_fn(self.handle, &config, snap_handle, &prepared_handle);
-        if (rc == -109) return error.InvalidBinauralConfig;
         if (rc != 0) return mapConvolutionError(rc);
         if (prepared_handle == null) return error.OutputDspUpdate;
         return .{
@@ -1485,14 +1561,15 @@ test "mixed reload ABI requires explicit support from the loaded bridge" {
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Pipeline.NativeOutputReloadConfig));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Pipeline.NativeOutputReloadConfig, "dsp"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Pipeline.NativeOutputReloadConfig, "headphones"));
-    try std.testing.expectError(error.BinauralRendererUnavailable, Pipeline.requireBinauralV2(null));
-    try std.testing.expectError(error.BinauralRendererUnavailable, Pipeline.requireBinauralV2(&Fake.legacy));
-    try Pipeline.requireBinauralV2(&Fake.v2Only);
-    try Pipeline.requireBinauralV2(&Fake.mixed);
-    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.requireMixedReload(null));
-    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.requireMixedReload(&Fake.legacy));
-    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.requireMixedReload(&Fake.v2Only));
-    try Pipeline.requireMixedReload(&Fake.mixed);
+    try std.testing.expectError(error.BinauralRendererUnavailable, Pipeline.binauralCreationConfig(null, &.{}));
+    try std.testing.expectError(error.BinauralRendererUnavailable, Pipeline.binauralCreationConfig(&Fake.legacy, &.{}));
+    _ = try Pipeline.binauralCreationConfig(&Fake.v2Only, &.{});
+    _ = try Pipeline.binauralCreationConfig(&Fake.mixed, &.{});
+    const params = (binaural.Settings{}).native();
+    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.binauralReloadConfig(null, params, null));
+    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.binauralReloadConfig(&Fake.legacy, params, null));
+    try std.testing.expectError(error.BinauralReloadUnavailable, Pipeline.binauralReloadConfig(&Fake.v2Only, params, null));
+    _ = try Pipeline.binauralReloadConfig(&Fake.mixed, params, null);
 }
 
 pub const Receiver = struct {

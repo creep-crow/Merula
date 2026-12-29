@@ -1269,7 +1269,7 @@ impl PcmUpmix {
 
 #[cfg(test)]
 #[path = "../../../binaural-renderer/tests/support/allocations.rs"]
-mod allocations;
+pub(crate) mod allocations;
 
 #[cfg(test)]
 mod tests {

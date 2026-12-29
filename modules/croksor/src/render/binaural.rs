@@ -1,13 +1,25 @@
-//! Additive headphone ABI. File access and FFT planning are confined to creation.
+//! Additive headphone ABI. File access and FFT planning are confined to
+//! control-side construction and preparation of a replacement.
 use super::*;
 #[cfg(test)]
 use crate::convolution::ConvolverBank;
 use crate::convolution::{StereoMatrixConvolver, parse_wav_bytes};
 use nsp_binaural::{self as b, Snapshot, profile_file::ProfileKind, room::MeasuredRoom};
+use std::sync::atomic::AtomicBool;
+
+#[path = "profile_exchange.rs"]
+mod profile_exchange;
+use profile_exchange::{ProfileExchange, Replacement, Transition};
+#[path = "direct_budget.rs"]
+mod direct_budget;
+use direct_budget::DirectBudget;
 
 const DECODER: usize = 16;
 const NEAR_FIELD_DVF: usize = 17;
-const SETTINGS_WORDS: usize = 18;
+// Private snapshot only. Scalar values can be applied to the matching bank
+// even if several file and mode changes race with a single render callback.
+const BANK_ID: usize = 18;
+const SETTINGS_WORDS: usize = 19;
 pub(super) type BinauralSettings = [u64; SETTINGS_WORDS];
 
 /// Version 1 is also the common prefix of the version 2 wire layout.
@@ -40,10 +52,32 @@ struct NativeBinauralConfigV2 {
     near_field_dvf: u32,
 }
 
+const TRACKING: u32 = 1;
+const REPLACE_PROFILES: u32 = 2;
+
+#[repr(C)]
+struct NativeBinauralConfigV3 {
+    base: NativeBinauralConfigV2,
+    flags: u32,
+    prediction_us: u32,
+}
+
+/// Optional decay shortening for a directional room. The v4 DSP envelope
+/// and this inner headphone header are independent versioned structures.
+#[repr(C)]
+struct NativeBinauralConfigV4 {
+    base: NativeBinauralConfigV3,
+    decay_trim_s: f32,
+    reserved: u32,
+}
+
 struct CheckedConfig {
     words: BinauralSettings,
     sofa: *const c_char,
     brir: *const c_char,
+    flags: u32,
+    prediction_us: u32,
+    decay_trim_s: Option<f32>,
 }
 
 impl NativeBinauralConfig {
@@ -54,11 +88,44 @@ impl NativeBinauralConfig {
             return None;
         }
         let [size, version] = unsafe { ptr.cast::<[u32; 2]>().read() };
-        let (base, decoder, near_field_dvf) = match (version, size as usize) {
-            (1, n) if n == size_of::<Self>() => (unsafe { &*ptr }, 1, 1),
+        let mut decay_trim_s = None;
+        let (base, decoder, near_field_dvf, flags, prediction_us) = match (version, size as usize) {
+            (1, n) if n == size_of::<Self>() => (unsafe { &*ptr }, 1, 1, 0, 0),
             (2, n) if n == size_of::<NativeBinauralConfigV2>() => {
                 let v2 = unsafe { &*ptr.cast::<NativeBinauralConfigV2>() };
-                (&v2.base, v2.decoder, v2.near_field_dvf)
+                (&v2.base, v2.decoder, v2.near_field_dvf, 0, 0)
+            }
+            (3 | 4, n)
+                if (version == 3 && n == size_of::<NativeBinauralConfigV3>())
+                    || (version == 4 && n == size_of::<NativeBinauralConfigV4>()) =>
+            {
+                let v3 = unsafe { &*ptr.cast::<NativeBinauralConfigV3>() };
+                if version == 4 {
+                    let v4 = unsafe { &*ptr.cast::<NativeBinauralConfigV4>() };
+                    if v4.reserved != 0
+                        || !v4.decay_trim_s.is_finite()
+                        || v4.decay_trim_s < 0.
+                        || v3.base.base.brir.is_null()
+                    {
+                        return None;
+                    }
+                    decay_trim_s = Some(v4.decay_trim_s);
+                }
+                if !(matches!(v3.flags, TRACKING | REPLACE_PROFILES)
+                    || (version == 4 && v3.flags == 0))
+                    || v3.prediction_us > 15_000
+                    || (v3.flags != TRACKING && v3.prediction_us != 0)
+                {
+                    return None;
+                }
+                let v2 = &v3.base;
+                (
+                    &v2.base,
+                    v2.decoder,
+                    v2.near_field_dvf,
+                    v3.flags,
+                    v3.prediction_us,
+                )
             }
             _ => return None,
         };
@@ -66,6 +133,9 @@ impl NativeBinauralConfig {
             words: base.settings(decoder, near_field_dvf)?,
             sofa: base.sofa,
             brir: base.brir,
+            flags,
+            prediction_us,
+            decay_trim_s,
         })
     }
 
@@ -148,24 +218,87 @@ pub(super) struct BinauralLiveControl {
     settings: Snapshot<SETTINGS_WORDS>,
     metrics: Snapshot<8>,
     decoder: u64,
-    has_room: bool,
+    has_room: AtomicBool,
+    tracking: Option<u64>,
+    profiles: ProfileExchange,
 }
+
+pub(super) struct PreparedHeadphones {
+    ticket: u64,
+    words: BinauralSettings,
+    bank: Option<Box<Replacement>>,
+}
+
 impl BinauralLiveControl {
+    #[cfg(test)]
     pub(super) unsafe fn prepare_settings(
         &self,
         native: *const NativeBinauralConfig,
     ) -> Option<BinauralSettings> {
+        let request = unsafe { self.prepare_reload(native) }?;
+        request.bank.is_none().then_some(request.words)
+    }
+
+    pub(super) unsafe fn prepare_reload(
+        &self,
+        native: *const NativeBinauralConfig,
+    ) -> Option<PreparedHeadphones> {
         let n = unsafe { NativeBinauralConfig::read_checked(native) }?;
-        // The decoder banks and file-backed profiles are prepared at creation.
-        // Reject changes before either standalone or coordinated publication.
-        if !n.sofa.is_null()
-            || !n.brir.is_null()
-            || (n.words[0] == 2 && !self.has_room)
-            || n.words[DECODER] != self.decoder
-        {
+        if n.words[DECODER] != self.decoder || n.flags == TRACKING {
             return None;
         }
-        Some(n.words)
+        let mut words = n.words;
+        let ticket = self.profiles.reserve()?;
+        let bank = if n.flags == REPLACE_PROFILES {
+            // Reserve the sequence before file I/O so a slow completion cannot
+            // roll back a newer successfully committed request.
+            words[BANK_ID] = ticket;
+            let (engine, room) = unsafe { prepare_engine(&n, &self.pose, self.tracking) }.ok()?;
+            Some(Box::new(Replacement {
+                engine,
+                words,
+                room,
+            }))
+        } else {
+            if !n.sofa.is_null()
+                || !n.brir.is_null()
+                || (n.words[0] == 2 && !self.has_room.load(Ordering::Acquire))
+            {
+                return None;
+            }
+            words[BANK_ID] = self.profiles.committed();
+            None
+        };
+        Some(PreparedHeadphones {
+            ticket,
+            words,
+            bank,
+        })
+    }
+
+    // Both the mixed reload and the scalar ABI hold output_updates from
+    // this check through publication. Never partially commit a stale handle.
+    pub(super) fn can_commit(&self, request: &PreparedHeadphones) -> bool {
+        let id = request.words[BANK_ID];
+        if request.bank.is_some() {
+            id > self.profiles.latest_edit()
+        } else {
+            id == self.profiles.committed()
+                && (request.words[0] != 2 || self.has_room.load(Ordering::Acquire))
+        }
+    }
+
+    pub(super) fn publish_reload(&self, request: PreparedHeadphones) {
+        self.profiles.note_edit(request.ticket);
+        if let Some(bank) = request.bank {
+            self.has_room.store(bank.room.is_some(), Ordering::Release);
+            self.profiles.publish(bank);
+        }
+        self.publish_settings(request.words);
+    }
+
+    pub(super) fn output_edited(&self) {
+        self.profiles.invalidate_preparations();
     }
 
     // Only control-thread writers can contend. The renderer reads once per block.
@@ -202,6 +335,7 @@ impl ObjectScratch {
         &'a mut self,
         input: &'a SceneIngest,
         slots: &[usize],
+        range: std::ops::Range<usize>,
     ) -> Result<&'a [b::ObjectSlice<'a>], String> {
         let memory = self
             .0
@@ -227,12 +361,12 @@ impl ObjectScratch {
                 raw_xyz_m: state.position.ok_or("Missing object position")?,
                 // Live packets carry already weighted PCM, as in the OLR live constructors.
                 gain: 1.,
-                pcm: SceneIngest::block(
+                pcm: &SceneIngest::block(
                     input.compact.as_ref().map(|x| &x.0),
                     &input.pcm,
                     input.n,
                     slot,
-                ),
+                )[range.clone()],
             });
         }
         // SAFETY: objects.len() == slots.len(), and every write succeeded.
@@ -240,10 +374,84 @@ impl ObjectScratch {
     }
 }
 
+fn block_size(tracking: Option<u64>) -> usize {
+    if tracking.is_some() {
+        b::POSE_STEP_FRAMES
+    } else {
+        480
+    }
+}
+
+// The linked API uses one 480-frame transport packet in both modes. Only a
+// caller that explicitly opted into tracking changes the internal hop.
+unsafe fn prepare_engine(
+    native: &CheckedConfig,
+    slot: &Arc<b::AtomicHeadPoseSlot>,
+    tracking: Option<u64>,
+) -> Result<(Box<b::BinauralEngine>, Option<profile_exchange::RoomKey>), String> {
+    let mut cfg = config(native.words);
+    cfg.block_frames = block_size(tracking);
+    let path = |p: *const c_char, kind: ProfileKind| -> Result<Option<String>, String> {
+        if p.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: all paths supplied by the control caller remain valid
+        // through preparation. Neither the worker nor the ticket borrows them.
+        let s = unsafe { CStr::from_ptr(p) }
+            .to_str()
+            .map_err(|e| e.to_string())?;
+        kind.validate(s).map_err(|e| e.to_string())?;
+        Ok(Some(s.into()))
+    };
+    cfg.hybrid.sofa_path = path(native.sofa, ProfileKind::Sofa)?;
+    cfg.brir.brir_path = path(native.brir, ProfileKind::Brir)?;
+    cfg.brir.decay_trim_s = native.decay_trim_s;
+    let mut identity = None;
+    let room = if let Some(file) = &cfg.brir.brir_path {
+        let bytes = ProfileKind::Brir.read(file).map_err(|e| e.to_string())?;
+        identity = Some(profile_exchange::RoomKey::new(&bytes, native.decay_trim_s));
+        if file.to_ascii_lowercase().ends_with(".sofa")
+            || b::brir_profile::is_multichannel_wav(&bytes)
+        {
+            let profile =
+                b::brir_profile::PreparedBrir::from_file_bytes(file, bytes, cfg.brir.decay_trim_s)
+                    .map_err(|e| format!("{e:?}"))?;
+            let brir =
+                b::brir::BrirRoom::new(profile, cfg.block_frames).map_err(|e| format!("{e:?}"))?;
+            return b::BinauralEngine::with_brir(cfg, slot.clone(), brir)
+                .map(|engine| (Box::new(engine), identity))
+                .map_err(|e| format!("{e:?}"));
+        }
+        if native.decay_trim_s.is_some() {
+            return err("Decay trim requires a multichannel WAV or room SOFA");
+        }
+        let wav = parse_wav_bytes(&bytes).map_err(|e| e.to_string())?;
+        if wav.channels.len() != 4 {
+            return err("Expected a four-channel matrix or a supported multichannel BRIR");
+        }
+        let ir = [
+            wav.channels[0].as_slice(),
+            wav.channels[1].as_slice(),
+            wav.channels[2].as_slice(),
+            wav.channels[3].as_slice(),
+        ];
+        Some(Box::new(Matrix(
+            StereoMatrixConvolver::from_impulses(ir, 0.).map_err(|e| e.to_string())?,
+        )) as Box<dyn MeasuredRoom>)
+    } else {
+        None
+    };
+    b::BinauralEngine::with_room(cfg, slot.clone(), room)
+        .map(|engine| (Box::new(engine), identity))
+        .map_err(|e| format!("{e:?}"))
+}
+
 pub(super) struct Stage {
     pub(super) ingest: SceneIngest,
     pub(super) live: Arc<BinauralLiveControl>,
-    engine: b::BinauralEngine,
+    engine: Box<b::BinauralEngine>,
+    transition: Transition,
+    budget: DirectBudget,
     lanes: StageLaneState,
     planar: Vec<f32>,
     objects: ObjectScratch,
@@ -253,47 +461,26 @@ impl Stage {
     unsafe fn new(native: *const NativeBinauralConfig, compact: bool) -> Result<Self, String> {
         let native = unsafe { NativeBinauralConfig::read_checked(native) }
             .ok_or("Invalid binaural configuration")?;
+        if native.flags == REPLACE_PROFILES {
+            return err("Profile replacement requires an active pipeline");
+        }
         let last = native.words;
-        let mut cfg = config(last);
-        let path = |p: *const c_char, kind: ProfileKind| -> Result<Option<String>, String> {
-            if p.is_null() {
-                return Ok(None);
-            }
-            let s = unsafe { CStr::from_ptr(p) }
-                .to_str()
-                .map_err(|e| e.to_string())?;
-            kind.validate(s).map_err(|e| e.to_string())?;
-            Ok(Some(s.into()))
-        };
-        cfg.hybrid.sofa_path = path(native.sofa, ProfileKind::Sofa)?;
-        cfg.brir.brir_path = path(native.brir, ProfileKind::Brir)?;
-        let room = if let Some(file) = &cfg.brir.brir_path {
-            let bytes = ProfileKind::Brir.read(file).map_err(|e| e.to_string())?;
-            let wav = parse_wav_bytes(&bytes).map_err(|e| e.to_string())?;
-            if wav.channels.len() != 4 {
-                return err("BRIR WAV must have four channels (LL, LR, RL, RR)");
-            }
-            let ir = [
-                wav.channels[0].as_slice(),
-                wav.channels[1].as_slice(),
-                wav.channels[2].as_slice(),
-                wav.channels[3].as_slice(),
-            ];
-            Some(Box::new(Matrix(
-                StereoMatrixConvolver::from_impulses(ir, 0.).map_err(|e| e.to_string())?,
-            )) as Box<dyn MeasuredRoom>)
-        } else {
-            None
-        };
+        let tracking = (native.flags == TRACKING).then(|| {
+            // Initialize the QPC frequency on the control thread.
+            let _ = qpc_ns();
+            u64::from(native.prediction_us) * 1000
+        });
         let pose = Arc::new(b::AtomicHeadPoseSlot::new());
+        let (engine, room) = unsafe { prepare_engine(&native, &pose, tracking) }?;
         let live = Arc::new(BinauralLiveControl {
-            pose: pose.clone(),
+            pose,
             settings: Snapshot::new(last),
             metrics: Snapshot::new(NO_METRICS),
             decoder: last[DECODER],
-            has_room: room.is_some(),
+            has_room: AtomicBool::new(!native.brir.is_null()),
+            tracking,
+            profiles: ProfileExchange::default(),
         });
-        let engine = b::BinauralEngine::with_room(cfg, pose, room).map_err(|e| format!("{e:?}"))?;
         let mut ingest = SceneIngest::new(480, false, !compact);
         ingest.extended_bed = true;
         Ok(Self {
@@ -304,6 +491,8 @@ impl Stage {
                 RENDER_SLOTS
             }),
             engine,
+            transition: Transition::new(block_size(tracking), room),
+            budget: DirectBudget::new(last[2] as usize),
             live,
             lanes: Default::default(),
             planar: vec![0.; 960],
@@ -322,49 +511,98 @@ impl Stage {
         if out.len() != 960 {
             return err("Expected 480 stereo frames");
         }
-        if let Some(w) = self.live.settings.read()
-            && w != self.last
-            && self.engine.update(&config(w))
-        {
-            self.last = w;
-        }
+        let frames = block_size(self.live.tracking);
+        let budget = &mut self.budget;
+        let last = &mut self.last;
         let planar = &mut self.planar[..];
         let engine = &mut self.engine;
+        let transition = &mut self.transition;
+        let live = &self.live;
         let lanes = &mut self.lanes;
         let scratch = &mut self.objects;
         let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
-            let objects = scratch.gather(input, block.dynamic)?;
-            let mut beds = [b::BedSlice {
-                channel: b::BedChannel::FrontLeft,
-                pcm: &[],
-            }; b::MAX_BED_CHANNELS - 1];
-            let mut count = 0;
-            let mut lfe = None;
-            for (i, channel) in b::BedChannel::ALL.into_iter().enumerate() {
-                if !block.seen_bed[i] {
-                    continue;
-                }
-                let pcm = &input.bed_samples()[i * 480..(i + 1) * 480];
-                if channel == b::BedChannel::LowFrequency {
-                    lfe = Some(pcm);
-                } else {
-                    beds[count] = b::BedSlice { channel, pcm };
-                    count += 1;
+            let discontinuity = lanes.should_reset(
+                block.discontinuity,
+                480,
+                transition.tail(engine.tail_frames()),
+            );
+            // Decode first. A malformed packet must neither consume a pending
+            // asset nor advance the requested direct-object limit.
+            let old_bank = last[BANK_ID];
+            transition.poll(&live.profiles, engine, last, discontinuity);
+            if old_bank != last[BANK_ID] {
+                *budget = DirectBudget::new(last[2] as usize);
+            }
+            let w = live
+                .settings
+                .read()
+                .filter(|w| w[BANK_ID] == last[BANK_ID])
+                .unwrap_or(*last);
+            let metrics = engine.metrics();
+            let active = if discontinuity {
+                0
+            } else {
+                (metrics.active_direct_objects + metrics.overflow_hoa_objects) as usize
+            };
+            let next = budget.advance(w[2] as usize, active, live.tracking.is_some());
+            if w != *last || next != *budget {
+                let mut cfg = config(w);
+                cfg.block_frames = frames;
+                cfg.hybrid.max_direct_objects = next.effective();
+                if engine.update(&cfg) {
+                    if w[0] != last[0] {
+                        transition.retarget_cold(&live.profiles, engine);
+                    }
+                    *last = w;
+                    *budget = next;
                 }
             }
-            let discontinuity = lanes.should_reset(block.discontinuity, 480, engine.tail_frames());
-            let frame = b::SceneFrame {
-                seq,
-                frames: 480,
-                discontinuity,
-                objects,
-                beds: &beds[..count],
-                lfe,
-            };
-            let (l, r) = planar.split_at_mut(480);
-            engine
-                .process_block(&frame, l, r)
-                .map_err(|e| format!("Binaural render: {e:?}"))?;
+            let (left, right) = planar.split_at_mut(480);
+            let deadline = live.tracking.map(|ns| qpc_ns().saturating_add(ns));
+            for start in (0..480).step_by(frames) {
+                let end = start + frames;
+                let objects = scratch.gather(input, block.dynamic, start..end)?;
+                let mut beds = [b::BedSlice {
+                    channel: b::BedChannel::FrontLeft,
+                    pcm: &[],
+                }; b::MAX_BED_CHANNELS - 1];
+                let mut count = 0;
+                let mut lfe = None;
+                for (i, channel) in b::BedChannel::ALL.into_iter().enumerate() {
+                    if !block.seen_bed[i] {
+                        continue;
+                    }
+                    let pcm = &input.bed_samples()[i * 480 + start..i * 480 + end];
+                    if channel == b::BedChannel::LowFrequency {
+                        lfe = Some(pcm);
+                    } else {
+                        beds[count] = b::BedSlice { channel, pcm };
+                        count += 1;
+                    }
+                }
+                let frame = b::SceneFrame {
+                    seq,
+                    frames,
+                    discontinuity: discontinuity && start == 0,
+                    objects,
+                    beds: &beds[..count],
+                    lfe,
+                };
+                let timing = deadline.map(|base| {
+                    let now = qpc_ns();
+                    let offset = end as u64 * 1_000_000_000 / u64::from(b::SAMPLE_RATE_HZ);
+                    (now, base.saturating_add(offset).saturating_sub(now))
+                });
+                transition
+                    .render(
+                        &live.profiles,
+                        engine,
+                        &frame,
+                        (&mut left[start..end], &mut right[start..end]),
+                        timing,
+                    )
+                    .map_err(|e| format!("Binaural render: {e:?}"))?;
+            }
             Ok(planar)
         };
         let pcm = self
@@ -374,16 +612,20 @@ impl Stage {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
         let m = self.engine.metrics();
+        let (ild, ic) = self
+            .transition
+            .correlation()
+            .unwrap_or((m.measured_ild_db, m.measured_ic));
         self.live.metrics.publish([
             m.active_direct_objects.into(),
             m.overflow_hoa_objects.into(),
             m.active_bed_channels.into(),
-            m.mode_xfade_active.into(),
+            (m.mode_xfade_active || self.transition.fading()).into(),
             // Keep the timestamp of the pose consumed by this block. The
             // control-side reader computes age without a render clock query.
             self.engine.pose_timestamp_ns(),
-            m.measured_ild_db.to_bits().into(),
-            m.measured_ic.to_bits().into(),
+            ild.to_bits().into(),
+            ic.to_bits().into(),
             self.last[0],
         ]);
         Ok(Some(pcm))
@@ -394,22 +636,29 @@ impl Stage {
         if self.ingest.mapping.frames == 0 {
             return Ok(Vec::new());
         }
-        let n = self.engine.tail_frames();
+        let n = self.transition.tail(self.engine.tail_frames());
+        let frames = block_size(self.live.tracking);
         let mut tail = Vec::with_capacity(n * 2);
         let frame = b::SceneFrame {
             seq: 0,
-            frames: 480,
+            frames,
             discontinuity: false,
             objects: &[],
             beds: &[],
             lfe: None,
         };
-        for offset in (0..n).step_by(480) {
+        for offset in (0..n).step_by(frames) {
             let (l, r) = self.planar.split_at_mut(480);
-            self.engine
-                .process_block(&frame, l, r)
+            self.transition
+                .render(
+                    &self.live.profiles,
+                    &mut self.engine,
+                    &frame,
+                    (&mut l[..frames], &mut r[..frames]),
+                    self.live.tracking.map(|ns| (qpc_ns(), ns)),
+                )
                 .map_err(|e| format!("{e:?}"))?;
-            for i in 0..(n - offset).min(480) {
+            for i in 0..(n - offset).min(frames) {
                 tail.extend([l[i], r[i]]);
             }
         }
@@ -419,9 +668,11 @@ impl Stage {
 
 /// Bit 0 enables extended static beds. Bit 1 enables coordinated v4 output
 /// reloads. Bit 2 identifies the P1 renderer and v2 headphone configuration.
+/// Bits 3, 4 and 5 enable timed tracking, multichannel rooms and v3 profile
+/// replacement respectively. Bit 6 adds the v4 measured-room decay trim.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsp_pipeline_binaural_capabilities() -> u32 {
-    (1 << 0) | (1 << 1) | (1 << 2)
+    0b111_1111
 }
 
 #[unsafe(no_mangle)]
@@ -534,7 +785,7 @@ pub unsafe extern "C" fn nsp_pipeline_update_binaural_config(
         let Some(live) = (unsafe { control(p) }) else {
             return -1;
         };
-        let Some(words) = (unsafe { live.prepare_settings(native) }) else {
+        let Some(request) = (unsafe { live.prepare_reload(native) }) else {
             return -1;
         };
         // control() already checked this handle. Use the same control-only
@@ -544,7 +795,10 @@ pub unsafe extern "C" fn nsp_pipeline_update_binaural_config(
             .output_updates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        live.publish_settings(words);
+        if !live.can_commit(&request) {
+            return -1;
+        }
+        live.publish_reload(request);
         0
     })
     .unwrap_or(-1000)
@@ -610,7 +864,7 @@ mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
 
-    fn native() -> NativeBinauralConfig {
+    pub(super) fn native() -> NativeBinauralConfig {
         NativeBinauralConfig {
             size: size_of::<NativeBinauralConfig>() as u32,
             version: 1,
@@ -633,7 +887,7 @@ mod tests {
         }
     }
 
-    fn native_v2(decoder: u32, near_field_dvf: u32) -> NativeBinauralConfigV2 {
+    pub(super) fn native_v2(decoder: u32, near_field_dvf: u32) -> NativeBinauralConfigV2 {
         NativeBinauralConfigV2 {
             base: NativeBinauralConfig {
                 size: size_of::<NativeBinauralConfigV2>() as u32,
@@ -675,14 +929,14 @@ mod tests {
         data
     }
 
-    struct Handle(*mut c_void);
+    pub(super) struct Handle(pub(super) *mut c_void);
     impl Drop for Handle {
         fn drop(&mut self) {
             unsafe { nsp_pipeline_destroy(self.0) }
         }
     }
     impl Handle {
-        fn new(cfg: &NativeBinauralConfig, unified: u32, profile: u32) -> Self {
+        pub(super) fn new(cfg: &NativeBinauralConfig, unified: u32, profile: u32) -> Self {
             let p = unsafe {
                 nsp_pipeline_create_binaural_live(4, c"".as_ptr(), 0, cfg, unified, profile, null())
             };
@@ -1639,3 +1893,11 @@ mod tests {
         assert_eq!(render(1), full);
     }
 }
+
+#[cfg(test)]
+#[path = "phase2_realtime.rs"]
+mod phase2_realtime;
+
+#[cfg(test)]
+#[path = "phase2_profiles.rs"]
+mod phase2_profiles;

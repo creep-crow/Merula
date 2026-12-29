@@ -47,27 +47,45 @@ impl Ramp {
 pub(crate) fn calibrate(
     room: &mut dyn crate::room::MeasuredRoom,
     block: usize,
-) -> Option<(f32, usize)> {
+) -> Option<(f32, usize, usize)> {
     let duration = room.tail_frames().min(65_535) + 1;
     let mut scratch = vec![[0.; 2]; block];
     let mut energy = 0f64;
     let mut absolute = [0_f64; 2];
-    let mut envelope = vec![0f32; duration];
-    for ear in 0..2 {
+    let mut ears = [vec![0.; duration], vec![0.; duration]];
+    let mut first = usize::MAX;
+    let mut last = 0;
+    for input in 0..2 {
         room.reset();
         for offset in (0..duration).step_by(block) {
             scratch.fill([0.; 2]);
             if offset == 0 {
-                scratch[0][ear] = 1.;
+                scratch[0][input] = 1.;
             }
             room.process(&mut scratch);
-            for (level, pair) in envelope[offset..].iter_mut().zip(&scratch) {
-                for (x, sum) in pair.iter().zip(&mut absolute) {
-                    *sum += f64::from(*x).abs();
-                    energy += f64::from(*x).powi(2);
-                    *level = level.max(x.abs());
+            for (i, pair) in scratch.iter().take(duration - offset).enumerate() {
+                for (ear, &x) in pair.iter().enumerate() {
+                    absolute[ear] += f64::from(x).abs();
+                    energy += f64::from(x).powi(2);
+                    ears[ear][offset + i] = x;
                 }
             }
+        }
+        // This is a rendered impulse. Discard single-precision FFT residue
+        // before the onset search so a delayed partition cannot look ready
+        // at its first transform boundary. Do not modify the room itself.
+        for samples in &mut ears {
+            let peak = samples.iter().fold(0_f32, |v, x| v.max(x.abs()));
+            let floor = peak * (8. * f32::EPSILON);
+            for x in samples {
+                if x.abs() < floor {
+                    *x = 0.;
+                }
+            }
+        }
+        if let Some(onset) = crate::brir_profile::column_arrival(&ears) {
+            first = first.min(onset);
+            last = last.max(onset);
         }
     }
     room.reset();
@@ -76,7 +94,8 @@ pub(crate) fn calibrate(
     let input_bound = f64::from(crate::MAX_PCM)
         * (crate::MAX_SCENE_OBJECTS as f64 * f64::from(crate::MAX_GAIN)
             + crate::MAX_BED_CHANNELS as f64);
-    if !energy.is_finite()
+    if first == usize::MAX
+        || !energy.is_finite()
         || energy <= 1e-20
         || absolute
             .iter()
@@ -85,10 +104,7 @@ pub(crate) fn calibrate(
         return None;
     }
     let gain = (2. / energy).sqrt().min(10_f64.powf(6. / 20.)) as f32;
-    // Earliest arrival over the entire stereo matrix at −50 dB relative
-    // to peak. Preserve the L/R difference and intentional room predelay.
-    let threshold = envelope.iter().copied().fold(0f32, f32::max) * 10f32.powf(-2.5);
-    Some((gain, envelope.iter().position(|x| *x > threshold)?))
+    Some((gain, first, last))
 }
 
 /// Align the two stereo paths to the direct/HOA centre before mixing.
@@ -137,13 +153,12 @@ impl Alignment {
     }
 }
 
-fn gains(c: &BinauralConfig, measured_gain: f32, spatial: [f32; 2]) -> [f32; 3] {
+fn gains(c: &BinauralConfig, measured_gain: f32, spatial: [f32; 2], room_power: f32) -> [f32; 3] {
     if !c.equal_loudness_match {
         return [1.; 3];
     }
     // Dry gains are measured against a fixed pink-power reference using
     // the actual prepared filters. Account separately for the room return.
-    let room_power = crate::room::reference_power();
     [
         1.,
         spatial[usize::from(c.hybrid.hoa_order - 3)]
@@ -167,7 +182,8 @@ fn unit(mode: BinauralMode) -> [f32; 3] {
 pub(crate) struct Mixer {
     measured_gain: f32,
     spatial: [f32; 2],
-    measured_onset: usize,
+    room_power: f32,
+    measured_warmup: usize,
     warming: usize,
     mode: BinauralMode,
     current: [f32; 3],
@@ -181,35 +197,80 @@ impl Mixer {
     pub fn new(
         c: &BinauralConfig,
         measured_gain: f32,
-        measured_onset: usize,
+        measured_warmup: usize,
         spatial: [f32; 2],
+    ) -> Self {
+        Self::with_power(
+            c,
+            measured_gain,
+            measured_warmup,
+            spatial,
+            crate::room::reference_power(),
+        )
+    }
+
+    fn with_power(
+        c: &BinauralConfig,
+        measured_gain: f32,
+        measured_warmup: usize,
+        spatial: [f32; 2],
+        room_power: f32,
     ) -> Self {
         Self {
             measured_gain,
             spatial,
-            measured_onset,
+            room_power,
+            measured_warmup,
             warming: 0,
             mode: c.mode,
             current: unit(c.mode),
             origin: unit(c.mode),
             angle: 0.,
             fade: 0,
-            trim: gains(c, measured_gain, spatial).map(Ramp::new),
+            trim: gains(c, measured_gain, spatial, room_power).map(Ramp::new),
             lfe: bass(c).map(Ramp::new),
         }
     }
     pub fn reset(&mut self, c: &BinauralConfig) {
-        *self = Self::new(c, self.measured_gain, self.measured_onset, self.spatial);
+        *self = Self::with_power(
+            c,
+            self.measured_gain,
+            self.measured_warmup,
+            self.spatial,
+            self.room_power,
+        );
     }
+
+    /// A selected room fit changes the static reference, not the
+    /// instantaneous level of a programme or its tail.
+    pub(super) fn set_room_power(&mut self, c: &BinauralConfig, power: f32, active: bool) {
+        self.room_power = power;
+        let hybrid = gains(c, self.measured_gain, self.spatial, power)[1];
+        if active {
+            self.trim[1].set(hybrid);
+        } else {
+            self.trim[1] = Ramp::new(hybrid);
+        }
+    }
+
+    /// Swap only the calibration and ramps owned by the measured room.
+    /// Both mode vectors are stationary during a resource-only handoff.
+    pub(super) fn swap_measured(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.measured_gain, &mut other.measured_gain);
+        std::mem::swap(&mut self.measured_warmup, &mut other.measured_warmup);
+        std::mem::swap(&mut self.trim[2], &mut other.trim[2]);
+        std::mem::swap(&mut self.lfe[2], &mut other.lfe[2]);
+    }
+
     pub fn update(&mut self, c: &BinauralConfig) {
         if self.mode != c.mode {
             // A dormant convolver has no history. Keep the old mode audible
             // while filling a long predelay, then start the 20 ms transition.
             self.warming = if c.mode == BinauralMode::MeasuredControlRoomBrir
                 && self.current[2] == 0.
-                && self.measured_onset > REFERENCE_DELAY
+                && self.measured_warmup > REFERENCE_DELAY
             {
-                self.measured_onset
+                self.measured_warmup
             } else {
                 0
             };
@@ -225,10 +286,10 @@ impl Mixer {
                 self.fade = FADE;
             }
         }
-        for (r, g) in self
-            .trim
-            .iter_mut()
-            .zip(gains(c, self.measured_gain, self.spatial))
+        for (r, g) in
+            self.trim
+                .iter_mut()
+                .zip(gains(c, self.measured_gain, self.spatial, self.room_power))
         {
             r.set(g);
         }
@@ -239,14 +300,24 @@ impl Mixer {
     pub fn active(&self) -> [bool; 3] {
         std::array::from_fn(|i| self.current[i] > 0. || self.mode as usize == i)
     }
+    pub fn warmup_frames(&self) -> usize {
+        if self.active()[2] {
+            self.measured_warmup
+        } else {
+            REFERENCE_DELAY
+        }
+    }
     pub fn fading(&self) -> bool {
         self.fade != 0
     }
+    // Keep the complete mixing step visible to the x64 render-stack audit.
+    #[inline(never)]
     pub fn mix(
         &mut self,
         inputs: [&[[f32; 2]]; 3],
         dst: &mut [[f32; 2]],
         lfe: Option<&[f32]>,
+        bass_out: &mut [f32],
         left: &mut [f32],
         right: &mut [f32],
     ) {
@@ -284,6 +355,7 @@ impl Mixer {
                 }
             }
             let low = lfe.map_or(0., |x| crate::flush_pcm(x[i], crate::PCM_FLOOR.to_bits())) * bass;
+            bass_out[i] = low;
             left[i] = crate::flush_pcm(output[0] + low, crate::PCM_FLOOR.to_bits());
             right[i] = crate::flush_pcm(output[1] + low, crate::PCM_FLOOR.to_bits());
         }

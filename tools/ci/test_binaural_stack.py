@@ -48,7 +48,11 @@ def fixture(
     handoff_inverse=None,
     outlined_reject=False,
     outlined_winding=False,
+    outlined_turn=False,
     outlined_endpoints=False,
+    phase2=False,
+    outlined_room=False,
+    inline_tiers=False,
 ):
     # A tiny Windows x64 call graph with two mutually exclusive dispatches.
     # No Windows binaries or build tools are needed by Linux CI.
@@ -189,8 +193,13 @@ def fixture(
             calls[calls.index(child)] = len(methods)
         methods.append((wrapper, [child]))
 
+    winding_parent = 36
+    if outlined_turn:
+        winding_parent = len(methods)
+        outline(stack.TURN, 61, 36)
+        methods[36][1].append(winding_parent)
     if outlined_winding:
-        outline(stack.WINDING + "extra_turns", 61, 36)
+        outline(stack.WINDING + "extra_turns", 61, winding_parent)
     if outlined_reject:
         outline(stack.DESIGN + "reject_low", 54, 52, 52, 62, 75, 85, 86, 88, 88)
     if outlined_endpoints:
@@ -208,6 +217,57 @@ def fixture(
             ("forward", "inverse_second_half"), brir_helpers, strict=True
         ):
             methods.append((f"<nsp_croksor::convolution::RealFft512>::{op}", calls))
+    if phase2:
+
+        def add(name, *calls):
+            methods.append((name, list(calls)))
+            return len(methods) - 1
+
+        def vector(owner):
+            return add(stack.VECTOR + owner + "::{closure#1}>")
+
+        # Both 480-frame and 120-frame entries share the original renderer.
+        # Keep all P1 edges, including the legacy matrix callback.
+        body = add(stack.RENDER_AT + " (.llvm.56789)", *methods[7][1])
+        methods[7] = (stack.BLOCK, [body])
+        timed = add(stack.TIMED, body)
+        frame = add(stack.RENDER_FRAME, 7, timed)
+        transition = add(stack.TRANSITION, frame, frame)
+        retain = add(stack.RETAIN)
+        methods[4][1].append(add(stack.POLL, retain) if outlined_room else retain)
+        caller = methods[4 if inline_decode else 5][1]
+        caller[caller.index(7)] = transition
+        emit = add(stack.EARLY + "emit", vector(stack.EARLY + "emit"))
+        read = add(stack.EARLY + "read")
+        if outlined_room:
+            emit = add(stack.ROOM + "reflect", emit)
+            read = add("<nsp_binaural::room::Bank>::sample", read)
+        methods[8][1].append(emit)
+        methods[body][1].extend([add(stack.POSE_SAMPLE), add(stack.ROOM + "add", read)])
+
+        # Model the three overlap-save tiers and the direct FIR closure.
+        # Keep the shapes independent of the checked tool's layout table.
+        owner = stack.SLICE_VECTOR if inline_tiers else stack.PLANAR_VECTOR
+        calls = [vector(owner)]
+        for hop in (64, 512, 4096):
+            tier = f"<nsp_binaural::nupols::Tier<{hop}>>::"
+            forward = add(tier + "forward", (2 * hop, hop + 1))
+            inverse = add(tier + "inverse", (hop + 1, 2 * hop))
+            step = add(
+                tier + ("add" if inline_tiers else "execute"),
+                forward,
+                vector(tier + "execute"),
+                inverse,
+            )
+            if outlined_room and not inline_tiers:
+                step = add(tier + "add", step)
+            calls.append(step)
+        render = add(
+            stack.NUPOLS_PLANAR if inline_tiers else stack.NUPOLS_RENDER, *calls
+        )
+        if outlined_room and not inline_tiers:
+            render = add(stack.NUPOLS_PLANAR, render)
+        methods[body][1].append(add(stack.BRIR_RENDER, render))
     if copy_size is not None:
         methods.append((stack.INVERSE, ["*0x40(%rcx)"]))
     assembly = []
@@ -308,6 +368,201 @@ class BinauralStackTests(unittest.TestCase):
                 # Glide render, knot, settle, shape, prototype, project,
                 # boundary solve, dot.
                 self.assertEqual(self.run_gate(*fixture(inline=inline)), 16 * 48)
+
+    def test_old_dll_cannot_supply_phase2_evidence(self):
+        with self.assertRaisesRegex(ValueError, "missing Phase 2"):
+            stack.check(*fixture(), require_phase2=True)
+        # One remaining marker in a partially linked DLL must not make
+        # automatic detection fall back to the legacy graph either.
+        symbols, records, rdata = fixture()
+        symbols[0x18000FF00] = stack.Function(stack.TIMED)
+        with self.assertRaisesRegex(ValueError, "missing SceneIngest"):
+            self.run_gate(symbols, records, rdata)
+
+    def test_two_profile_renders_are_siblings_and_include_both_timed_entries(self):
+        for inline in (False, True):
+            for outlined in (False, True):
+                with self.subTest(inline=inline, outlined=outlined):
+                    # Transition, per-engine dispatch and the common
+                    # renderer add three frames to the P1 graph.
+                    self.assertEqual(
+                        self.run_gate(
+                            *fixture(
+                                phase2=True,
+                                inline_decode=inline,
+                                outlined_room=outlined,
+                            )
+                        ),
+                        (19 - int(inline)) * 48,
+                    )
+
+    def test_phase2_timing_room_and_all_tiers_obey_the_same_combined_limit(self):
+        for name, depth in (
+            (stack.RETAIN, 5),
+            (stack.TRANSITION, 19),
+            (stack.TIMED, 19),
+            (stack.POSE_SAMPLE, 10),
+            (stack.EARLY + "emit", 12),
+            (stack.EARLY + "read", 11),
+            (stack.BRIR_RENDER, 14),
+            *(
+                (tier + op, 14)
+                for tier in stack.TIERS.values()
+                for op in ("forward", "inverse")
+            ),
+        ):
+            with self.subTest(name=name):
+                size = 16384 - (depth - 1) * 48 - 8
+                self.assertEqual(
+                    self.run_gate(*fixture(phase2=True, frame_sizes={name: size - 16})),
+                    16368,
+                )
+                with self.assertRaisesRegex(ValueError, "combined"):
+                    self.run_gate(*fixture(phase2=True, frame_sizes={name: size}))
+
+    def test_profile_handoff_pose_and_room_cannot_use_decoy_edges(self):
+        for caller, callee in (
+            (stack.STAGE, stack.RETAIN),
+            (stack.TRANSITION, stack.RENDER_FRAME),
+            (stack.RENDER_FRAME, stack.BLOCK),
+            (stack.RENDER_FRAME, stack.TIMED),
+            (stack.TIMED, stack.RENDER_AT),
+            (stack.BLOCK, stack.RENDER_AT),
+            (stack.RENDER_AT, stack.POSE_SAMPLE),
+            (stack.RENDER_AT, stack.BRIR_RENDER),
+            (stack.RENDER_AT, stack.ROOM + "add"),
+            (stack.ENGINE + "route", stack.EARLY + "emit"),
+            (stack.ROOM + "add", stack.EARLY + "read"),
+            (stack.BRIR_RENDER, stack.NUPOLS_RENDER),
+            *((stack.NUPOLS_RENDER, tier + "execute") for tier in stack.TIERS.values()),
+            *(
+                (tier + "execute", tier + op)
+                for tier in stack.TIERS.values()
+                for op in ("forward", "inverse")
+            ),
+        ):
+            with self.subTest(caller=caller, callee=callee):
+                symbols, records, rdata = fixture(phase2=True)
+                by_name = {stack.logical_name(fn.name): i for i, fn in symbols.items()}
+                source = symbols[by_name[caller]]
+                edge = hex(by_name[callee])
+                # Preserve the original symbol and the other call from
+                # Transition::render. Remove only this individual call.
+                location = next(
+                    i for i, line in enumerate(source.lines) if edge in line
+                )
+                source.lines[location] = source.lines[location].replace(
+                    edge, "0x180001d00"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "missing call|missing hot path"
+                ):
+                    self.run_gate(symbols, records, rdata)
+
+    def test_phase2_cannot_borrow_a_vector_or_fft_dispatch_from_another_tier(self):
+        for tier in stack.TIERS.values():
+            for op in ("forward", "inverse", "execute"):
+                with self.subTest(tier=tier, op=op):
+                    symbols, records, rdata = fixture(phase2=True)
+                    if op == "execute":
+                        owner = stack.VECTOR + tier + "execute::{closure#1}>"
+                        node = next(fn for fn in symbols.values() if fn.name == owner)
+                        node.name = owner.replace(tier, stack.EARLY)
+                        expected = "unexpected vector caller"
+                    else:
+                        node = next(
+                            fn for fn in symbols.values() if fn.name == tier + op
+                        )
+                        node.lines = [
+                            line.replace("*0x20(%r10)", "*0x28(%r10)")
+                            for line in node.lines
+                        ]
+                        expected = "indirect branch"
+                    with self.assertRaisesRegex(ValueError, expected):
+                        self.run_gate(symbols, records, rdata)
+
+    def test_inlined_tiers_must_reach_their_own_transforms(self):
+        symbols, records, rdata = fixture(phase2=True, inline_tiers=True)
+        self.assertEqual(self.run_gate(symbols, records, rdata), 19 * 48)
+        by_name = {fn.name: i for i, fn in symbols.items()}
+        # Preserve both helper names and all call counts. Swap only the
+        # forward transform targets of two different inlined tiers.
+        for hop, other in ((64, 4096), (4096, 64)):
+            tier = stack.TIERS[hop]
+            fn = symbols[by_name[tier + "add"]]
+            before = hex(by_name[tier + "forward"])
+            after = hex(by_name[stack.TIERS[other] + "forward"])
+            fn.lines = [line.replace(before, after) for line in fn.lines]
+        with self.assertRaisesRegex(ValueError, "missing call .*forward"):
+            self.run_gate(symbols, records, rdata)
+
+    def test_outlined_winding_closure_keeps_both_directions_and_solver(self):
+        for wrapper in (True, False):
+            with self.subTest(wrapper=wrapper):
+                symbols, records, rdata = fixture(
+                    phase2=True, outlined_turn=True, outlined_winding=wrapper
+                )
+                self.assertEqual(self.run_gate(symbols, records, rdata), 19 * 48)
+                turn = next(i for i, fn in symbols.items() if fn.name == stack.TURN)
+                caller = symbols[0x180001000 + 36 * 256]
+                for i, line in enumerate(caller.lines):
+                    if hex(turn) in line:
+                        caller.lines[i] = line.replace(hex(turn), "0x180001d00")
+                        with self.assertRaisesRegex(
+                            ValueError, "unwrap both directions"
+                        ):
+                            self.run_gate(symbols, records, rdata)
+                        caller.lines[i] = line
+                closure = symbols[turn]
+                closure.lines[1] = (
+                    closure.lines[1].partition("callq")[0] + "callq\t0x180001d00"
+                )
+                with self.assertRaisesRegex(ValueError, "missing call .*resolve"):
+                    self.run_gate(symbols, records, rdata)
+
+    def test_no_unwind_vector_thunk_checks_branch_bytes_and_the_real_closure(self):
+        for owner in (stack.EARLY + "emit", stack.TIERS[512] + "execute"):
+            with self.subTest(owner=owner):
+                symbols, records, rdata = fixture(phase2=True, inline_tiers=True)
+                closure = owner + "::{closure#1}"
+                source = next(
+                    i
+                    for i, fn in symbols.items()
+                    if fn.name == stack.VECTOR + closure + ">"
+                )
+                del records[source]
+                target = 0x18000F000
+                rel32 = struct.pack("<i", target - source - 5).hex(" ")
+                jump = f"{source:x}: e9 {rel32}\tjmp\t{target:#x}"
+                padding = f"{source + 5:x}: cc\tint3"
+                fn = symbols[source]
+                fn.lines = [jump, padding]
+                symbols[target] = stack.Function(closure, [f"{target:x}: c3\tretq"])
+                self.assertEqual(self.run_gate(symbols, records, rdata), 19 * 48)
+                for changed in (
+                    [jump.replace("e9 ", "e8 "), padding],
+                    [jump.replace(rel32, "00 00 00 00"), padding],
+                    [f"{source:x}: e9 fb ff ff ff\tjmp\t{source:#x}", padding],
+                    [f"{source:x}: e9 00 00 00 00\tjmp\t{source + 5:#x}", padding],
+                    [jump, padding.replace("cc\tint3", "50\tpushq\t%rax")],
+                ):
+                    fn.lines = changed
+                    with self.assertRaisesRegex(ValueError, "vector jump"):
+                        self.run_gate(symbols, records, rdata)
+                fn.lines = [jump, padding]
+                symbols[target].name = closure.replace("#1", "#2")
+                with self.assertRaisesRegex(ValueError, "vector closure jump"):
+                    self.run_gate(symbols, records, rdata)
+                symbols[target].name = closure
+                # Even a 5-byte jump must carry the measured destination's
+                # full stack cost. An oversized nested closure must fail.
+                symbols[target].lines = [
+                    f"{target:x}: 48 81 ec 00 3f 00 00\tsubq\t$0x3f00, %rsp",
+                    f"{target + 7:x}: c3\tretq",
+                ]
+                records[target] = record(target, 8, 0x3F00)
+                with self.assertRaisesRegex(ValueError, "combined"):
+                    self.run_gate(symbols, records, rdata)
 
     def test_strict_combined_limit_counts_return_addresses(self):
         size = 16384 - 15 * 48 - 8
@@ -491,6 +746,34 @@ class BinauralStackTests(unittest.TestCase):
             with self.subTest(transforms=transforms):
                 with self.assertRaisesRegex(ValueError, "realfft"):
                     self.run_gate(*fixture(transforms=transforms))
+
+    def test_nupols_tiers_require_their_fixed_realfft_shapes(self):
+        def transform(n, m):
+            return stack.Branch(
+                "callq",
+                "*0x20(%r11)",
+                (("movq", f"${m:#x}, 0x28(%rsp)", 1), ("movl", f"${n:#x}, %r9d", 2)),
+            )
+
+        for width in (64, 512, 4096):
+            with self.subTest(width=width):
+                tier = f"<nsp_binaural::nupols::Tier<{width}>>::"
+                forward = transform(2 * width, width + 1)
+                inverse = transform(width + 1, 2 * width)
+                self.assertEqual(
+                    stack.realfft_target(forward, tier + "forward"), stack.FORWARD
+                )
+                self.assertEqual(
+                    stack.realfft_target(inverse, tier + "inverse"), stack.INVERSE
+                )
+                for wrong, owner in (
+                    (forward, tier + "inverse"),
+                    (inverse, tier + "forward"),
+                    (transform(2 * width, width), tier + "forward"),
+                    (transform(256, 129), "<nsp_binaural::nupols::Tier<128>>::forward"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "realfft"):
+                        stack.realfft_target(wrong, owner)
 
     def test_realfft_codegen_copies_use_the_largest_measured_frame(self):
         self.assertEqual(self.run_gate(*fixture(copy_size=200)), 14 * 48 + 208)

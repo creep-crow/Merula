@@ -7,6 +7,13 @@ comptime {
     _ = @import("common.zig");
     _ = @import("fault.zig");
     _ = @import("host.zig");
+    _ = @import("tracker.zig");
+    _ = @import("tracker_protocols.zig");
+    _ = @import("tracker_midi.zig");
+    _ = @import("phase2_native_tests.zig");
+    _ = @import("tracker_bridge_tests.zig");
+    _ = @import("profile_reload.zig");
+    _ = @import("profile_worker.zig");
     _ = @import("routing.zig");
     _ = @import("presets.zig");
     _ = @import("http_request.zig");

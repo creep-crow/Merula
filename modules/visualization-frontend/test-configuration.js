@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,
+ outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,switchTrackerSource,deviceChannels,layoutFor,hasStructuralChanges,
  DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
  linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
@@ -597,7 +597,9 @@ for(const outputBackend of ['asio','wasapi']){
  next.binaural.mode='crossfeed';next.binaural.lfeGainDb=-3;
  assert.equal(hasStructuralChanges(saved,next),false);
  next.binaural.sofaFile='C:/input.sofa';
- assert.equal(hasStructuralChanges(saved,next),true);
+ assert.equal(hasStructuralChanges(saved,next),false);
+ next.binaural.brirFile='C:/room.sofa';
+ assert.equal(hasStructuralChanges(saved,next),false);
  const speakers=switchRenderer({...next,renderer:'roar'},saved);
  assert.equal(speakers.outputProcessing.trim.length,12);
  assert.equal(Boolean(speakers.lsac?.enabled),outputBackend==='wasapi');
@@ -637,6 +639,28 @@ for(const invalid of [
 console.log('PASS binaural profile safety, stereo DSP field attribution and default headroom');
 
 {
+ const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ assert.equal(base.binaural.decayTrimS,null);
+ const limited=structuredClone(base);
+ limited.binaural.decayTrimS=0.23;
+ assert.equal(binauralErrors(limited)[0].field,'binaural.decayTrimS');
+ for(const path of ['D:/room.SOFA','D:/room.wav']){
+  limited.binaural.brirFile=path;
+  for(const trim of [null,0,0.23,2]){
+   limited.binaural.decayTrimS=trim;
+   assert.deepEqual(binauralErrors(limited),[]);
+   assert.equal(hasStructuralChanges(base,limited),false);
+   assert.equal(prepare(finish(structuredClone(limited)),'playback').binaural.decayTrimS,trim);
+  }
+  for(const trim of [NaN,Infinity,-0.01,1e40,'0.05',false,{}]){
+   limited.binaural.decayTrimS=trim;
+   assert.equal(binauralErrors(limited)[0].field,'binaural.decayTrimS');
+  }
+ }
+}
+console.log('PASS measured decay trim preserves null and zero and rejects invalid room settings');
+
+{
  const defaults=prepare({renderer:'binaural'},'playback');
  assert.equal(defaults.binaural.decoder,'bimagls');
  assert.equal(defaults.binaural.nearFieldDvf,true);
@@ -644,7 +668,7 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
  assert.equal(defaults.sampleRate,48000);
  for(const [name,value,restart] of [
   ['decoder','magls-pc',true],['nearFieldDvf',false,false],['hoaOrder',4,false],
-  ['headRadiusMm',98.5,false],['maxDirectObjects',64,false],['sofaFile','D:/Head.sofa',true],
+  ['headRadiusMm',70,false],['headRadiusMm',98.5,false],['headRadiusMm',110,false],['maxDirectObjects',64,false],['sofaFile','D:/Head.sofa',false],
  ]){
   const config=structuredClone(defaults);
   config.binaural[name]=value;
@@ -692,3 +716,43 @@ console.log('PASS binaural profile safety, stereo DSP field attribution and defa
  assert.equal(aoip.sampleRate,48000);
 }
 console.log('PASS binaural rate drafts, decoder/DVF defaults and structural validation');
+
+{
+ const base=prepare({renderer:'binaural',outputBackend:'asio'},'playback');
+ const tracked=headTracking=>({...base,binaural:{...base.binaural,headTracking}});
+ const draft={source:'none',enabled:true,port:65536,oscPath:'/x//q',serialPort:0,midiDevice:'bad'};
+ switchTrackerSource(draft,{port:8000,oscPath:'/q',midiDevice:'invalid'});
+ assert.deepEqual(draft,{source:'none',enabled:false,port:8000,oscPath:'/q'});
+ assert.deepEqual(binauralErrors(tracked(draft)),[]);
+ const active={source:'osc',enabled:true,oscPath:'/x//q',serialPort:7};
+ switchTrackerSource(active,{oscPath:'/q'});
+ assert.equal(active.serialPort,7);
+ assert.equal(binauralErrors(tracked(active))[0].field,'binaural.headTracking.oscPath');
+ for(const profile of [
+  {},{enabled:false,source:'opentrack',port:9000},
+  {enabled:true,source:'opentrack',invertAxes:7},
+  {enabled:true,source:'osc',port:8000,oscPath:'/q'},
+  {enabled:true,source:'osc',oscPath:'/'+'a'.repeat(127)},
+  {enabled:true,source:'usb-imu',serialPort:4096},
+  {enabled:true,source:'midi',midiDevice:'\\\\?\\usb#vid_1234&pid_1234#测试'}
+ ]){
+  const config=tracked(profile);
+  assert.deepEqual(binauralErrors(config),[]);
+  assert.deepEqual(finish(prepare(config,'playback')).binaural.headTracking,profile);
+  assert.equal(hasStructuralChanges(base,config),Object.keys(profile).length>0);
+ }
+ for(const [profile,key] of [
+  [null,''],[[],''],[{enabled:true},'.enabled'],[{enabled:'true'},'.enabled'],[{source:0},'.source'],
+  [{enabled:true,source:'opentrack',port:9000},'.port'],[{port:0},'.port'],[{port:65536},'.port'],
+  [{port:'4242'},'.port'],[{port:1.5},'.port'],[{invertAxes:8},'.invertAxes'],
+  [{enabled:true,source:'osc',invertAxes:2},'.invertAxes'],
+  [{enabled:true,source:'usb-imu'},'.serialPort'],[{serialPort:0},'.serialPort'],[{serialPort:4097},'.serialPort'],
+  [{enabled:true,source:'midi'},'.midiDevice'],[{midiDevice:'1'},'.midiDevice'],[{midiDevice:'\\\\?\\usb\0'},'.midiDevice'],
+  [{midiDevice:'\\\\?\\'+'测'.repeat(341)},'.midiDevice'],
+  ...['/','/a//b','/x/','/q*','/?q','/a[b]','/q,','/q#','/x{}','/点','/q\n','/q\0','/'+'a'.repeat(128)].map(oscPath=>[{oscPath},'.oscPath'])
+ ]){
+  const issues=binauralErrors(tracked(profile));
+  assert.equal(issues[0]?.field,'binaural.headTracking'+key,JSON.stringify(profile));
+ }
+}
+console.log('PASS tracker input bounds, disabled drafts, structural reloads and OSC addresses');

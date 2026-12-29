@@ -1,5 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod timeline;
+pub use timeline::{POSE_STEP_FRAMES, PoseStatus, PoseTimeline};
+
 pub(crate) const MAX_COORD_M: f64 = 1e6;
 const TRACKING: u32 = 1;
 const POSITION_VALID: u32 = 2;
@@ -45,14 +48,18 @@ impl<const N: usize> Snapshot<N> {
         }
     }
     pub fn publish(&self, value: [u64; N]) -> bool {
-        self.publish_if(value, |_| true)
+        self.publish_if(value, |_, _| true)
     }
-    fn publish_if(&self, value: [u64; N], accept: impl FnOnce(&[AtomicU64; N]) -> bool) -> bool {
+    fn publish_if(
+        &self,
+        mut value: [u64; N],
+        prepare: impl FnOnce(&[AtomicU64; N], &mut [u64; N]) -> bool,
+    ) -> bool {
         let seq = self.epoch.load(Ordering::Acquire);
         // Check policy before claiming the slot. The CAS also validates that
         // the words examined by the policy still belong to this generation.
         if seq & 1 != 0
-            || !accept(&self.words)
+            || !prepare(&self.words, &mut value)
             || self
                 .epoch
                 .compare_exchange(
@@ -90,7 +97,14 @@ impl<const N: usize> Snapshot<N> {
 
 const TIMESTAMP: usize = 7;
 const FLAGS: usize = 8;
+const UPPER: u64 = u64::MAX << 32;
+const HAS_ORIGIN: u64 = 1 << 63;
+const GENERATION_STEP: u64 = 1 << 32;
 
+/// The low halves of words 0..7 and 8 are the raw packet. The high halves
+/// hold the reference position and orientation and a reference generation.
+/// A single epoch protects both. This latches even a one-report recenter
+/// request when several device reports arrive between render callbacks.
 pub struct AtomicHeadPoseSlot(Snapshot<9>);
 impl Default for AtomicHeadPoseSlot {
     fn default() -> Self {
@@ -113,29 +127,61 @@ impl AtomicHeadPoseSlot {
             return false;
         }
         pose.quat_xyzw = pose.quat_xyzw.map(|v| v / norm);
-        self.0.publish_if(pose.words(), |current| {
-            pose.flags & TRACKING == 0
-                || pose.timestamp_ns == 0
-                || current[FLAGS].load(Ordering::Relaxed) & u64::from(TRACKING) == 0
-                || current[TIMESTAMP].load(Ordering::Relaxed) <= pose.timestamp_ns
+        self.0.publish_if(pose.words(), |current, next| {
+            let flags = current[FLAGS].load(Ordering::Relaxed);
+            let enabled = pose.flags & TRACKING != 0;
+            if enabled
+                && pose.timestamp_ns != 0
+                && flags & u64::from(TRACKING) != 0
+                && current[TIMESTAMP].load(Ordering::Relaxed) > pose.timestamp_ns
+            {
+                return false;
+            }
+            if !enabled || pose.flags & RECENTER != 0 {
+                // Invalidate the previous predictor even if the disable or
+                // recenter packet is overwritten before a reader sees it.
+                next[FLAGS] |= flags.wrapping_add(GENERATION_STEP) & (UPPER ^ HAS_ORIGIN);
+                if enabled {
+                    next[FLAGS] |= HAS_ORIGIN;
+                    let n = if pose.flags & POSITION_VALID != 0 {
+                        7
+                    } else {
+                        4
+                    };
+                    for word in &mut next[..n] {
+                        *word |= *word << 32;
+                    }
+                }
+            } else {
+                next[FLAGS] |= flags & UPPER;
+                if flags & HAS_ORIGIN != 0 {
+                    for (dst, src) in next[..TIMESTAMP].iter_mut().zip(current) {
+                        *dst |= src.load(Ordering::Relaxed) & UPPER;
+                    }
+                }
+            }
+            true
         })
     }
+    /// Latest raw normalized packet, before applying any recenter reference.
     pub fn try_load(&self) -> Option<HeadPose> {
-        let w = self.0.read()?;
-        let f = |i: usize| f32::from_bits(w[i] as u32);
-        Some(HeadPose {
-            quat_xyzw: std::array::from_fn(f),
-            pos_xyz_m: std::array::from_fn(|i| f(i + 4)),
-            timestamp_ns: w[TIMESTAMP],
-            flags: w[FLAGS] as u32,
-        })
+        self.0.read().map(HeadPose::from_words)
     }
-    /// Defaults to inactive on contention. Renderers retain their last pose via `try_load`.
+    /// Defaults to inactive on contention. Renderers retain their last pose via `PoseTimeline`.
     pub fn load(&self) -> HeadPose {
         self.try_load().unwrap_or_default()
     }
 }
 impl HeadPose {
+    fn from_words(w: [u64; 9]) -> Self {
+        let f = |i: usize| f32::from_bits(w[i] as u32);
+        Self {
+            quat_xyzw: std::array::from_fn(f),
+            pos_xyz_m: std::array::from_fn(|i| f(i + 4)),
+            timestamp_ns: w[TIMESTAMP],
+            flags: w[FLAGS] as u32,
+        }
+    }
     fn valid_position(&self) -> bool {
         self.pos_xyz_m
             .iter()
@@ -349,6 +395,74 @@ mod tests {
         snapshot.epoch.store(u64::MAX - 1, Ordering::Relaxed);
         assert!(snapshot.publish([3, 4]));
         assert_eq!(snapshot.read(), Some([3, 4]));
+    }
+
+    #[test]
+    fn preempted_writer_preserves_complete_rendered_pose_and_reference() {
+        let slot = AtomicHeadPoseSlot::new();
+        let report = HeadPose {
+            pos_xyz_m: [1., 2., 3.],
+            timestamp_ns: 10,
+            flags: TRACKING | POSITION_VALID | RECENTER,
+            ..HeadPose::default()
+        };
+        assert!(slot.publish(report));
+        let mut timeline = PoseTimeline::default();
+        let good = timeline.sample(&slot, 10, 0, 120);
+        assert_eq!(good.pos_xyz_m, [0.; 3]);
+        slot.0.epoch.store(3, Ordering::Release);
+        assert!(!slot.publish(HeadPose::default()));
+        assert!(slot.try_load().is_none());
+        assert_eq!(timeline.sample(&slot, 1000, 0, 120), good);
+        assert!(timeline.status().contended);
+        slot.0.epoch.store(4, Ordering::Release);
+        assert!(slot.publish(HeadPose {
+            flags: TRACKING | POSITION_VALID,
+            pos_xyz_m: [4., 5., 6.],
+            timestamp_ns: 2000,
+            ..report
+        }));
+        assert_eq!(timeline.sample(&slot, 2000, 0, 120).pos_xyz_m, [3.; 3]);
+        assert!(!timeline.status().contended);
+        slot.0.epoch.store(7, Ordering::Release);
+        assert_eq!(
+            timeline.sample(&slot, 120_000_000, 0, 120).pos_xyz_m,
+            [3.; 3]
+        );
+        assert!(timeline.status().contended && timeline.status().stale);
+        slot.0.epoch.store(8, Ordering::Release);
+        let fading = timeline.sample(&slot, 120_000_000, 0, 120);
+        assert!(!timeline.status().contended && timeline.status().stale);
+        assert!((2.9..3.).contains(&fading.pos_xyz_m[0]));
+    }
+
+    #[test]
+    fn simultaneous_recenter_requests_never_mix_references_and_reports() {
+        let slot = AtomicHeadPoseSlot::new();
+        let start = Barrier::new(3);
+        let writer = |offset| {
+            start.wait();
+            for t in (offset..10_000).step_by(2) {
+                let v = t as f32;
+                slot.publish(HeadPose {
+                    quat_xyzw: [1., -1., v, 1.],
+                    pos_xyz_m: [v, -v, v + 1.],
+                    timestamp_ns: t,
+                    flags: TRACKING | POSITION_VALID | RECENTER,
+                });
+            }
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| writer(1));
+            scope.spawn(|| writer(2));
+            start.wait();
+            let mut render = PoseTimeline::default();
+            for _ in 0..10_000 {
+                let pose = render.sample(&slot, 0, 0, 120);
+                assert_eq!(pose.pos_xyz_m, [0.; 3]);
+                assert_close(pose.relative_direction([0., 0., -1.]), [0., 0., -1.]);
+            }
+        });
     }
 
     #[test]

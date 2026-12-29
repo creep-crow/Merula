@@ -1,0 +1,280 @@
+"""Contract tests for the silent Phase 2 runner."""
+
+from __future__ import annotations
+
+from importlib.util import module_from_spec, spec_from_file_location
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = spec_from_file_location("phase2_evidence", ROOT / "tools/ci/phase2_evidence.py")
+assert SPEC and SPEC.loader
+phase2 = module_from_spec(SPEC)
+SPEC.loader.exec_module(phase2)
+METER = spec_from_file_location(
+    "phase2_meter", ROOT / "tools/ci/Measure-Phase2Loudness.py"
+)
+assert METER and METER.loader
+meter = module_from_spec(METER)
+METER.loader.exec_module(meter)
+
+
+class Phase2EvidenceTests(unittest.TestCase):
+    G8 = {
+        "path": "croksor-stage-4x120",
+        "blocks": 1152,
+        "frames": 480,
+        "objects": 160,
+        "beds": 17,
+        "full_blocks": 1084,
+        "mode_switches": 22,
+        "resource_replacements": 8,
+        "allocations": 0,
+        "deallocations": 0,
+        "lock_waits": 0,
+    }
+
+    def test_plan_covers_each_stage_without_unrequested_timing(self):
+        env = phase2.environment()
+        checks = list(phase2.checks(phase2.STAGES, ROOT, env, False))
+        names = [check.name for check in checks]
+        self.assertEqual(
+            {item.stage for item in checks},
+            {"source", *(f"P2.{i}" for i in range(1, 9))},
+        )
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual((names[0], names[-1]), ("manifest-before", "manifest-after"))
+        self.assertNotIn("deadlines", names)
+        for item in checks:
+            if "test" in item.command:
+                self.assertIn("--locked", item.command)
+                self.assertIn("--offline", item.command)
+            if item.name.startswith("loudness"):
+                self.assertEqual(
+                    "--multichannel" in item.command, item.name == "loudness"
+                )
+        timed = list(phase2.checks(["P2.5"], ROOT, env, True))
+        self.assertEqual(
+            [item.name for item in timed],
+            [
+                "manifest-before",
+                "phase2_nupols",
+                "phase2_profiles",
+                "deadlines",
+                "manifest-after",
+            ],
+        )
+
+    def test_verdict_never_upgrades_missing_or_blocked(self):
+        self.assertEqual(phase2.verdict([]), phase2.MISSING)
+        self.assertEqual(
+            phase2.verdict([{"status": phase2.PASS}, {"status": phase2.MISSING}]),
+            phase2.MISSING,
+        )
+        self.assertEqual(
+            phase2.verdict([{"status": phase2.PASS}, {"status": phase2.BLOCKED}]),
+            phase2.BLOCKED,
+        )
+        self.assertEqual(phase2.verdict([{"status": phase2.PASS}]), phase2.PASS)
+
+    def test_g8_null_lock_measurement_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = (
+                "test result: ok. 1 passed; 0 failed;\n"
+                "G8_JSON "
+                + json.dumps(
+                    self.G8 | {"path": "binaural-engine-4x120", "lock_waits": None}
+                )
+                + "\n"
+            )
+            check = phase2.Check(
+                "P2.8", "phase2_realtime", [sys.executable, "-c", f"print({log!r})"]
+            )
+            record = phase2.run(check, Path(tmp), phase2.environment())
+            self.assertEqual(record["status"], phase2.MISSING)
+            self.assertIsNone(record["result"]["lock_waits"])
+            self.assertEqual(record["sha256"], phase2.digest(Path(tmp) / record["log"]))
+
+    def test_missing_test_and_bad_rt_evidence_do_not_count(self):
+        log = "test result: ok. 1 passed; 0 failed;\n"
+        valid = self.G8
+        self.assertEqual(
+            phase2.check_results(
+                "product-stress", log + "G8_JSON " + json.dumps(valid), ROOT
+            ),
+            valid,
+        )
+        for changes in (
+            {"blocks": 999},
+            {"full_blocks": 999},
+            {"resource_replacements": 0},
+            {"mode_switches": 0},
+            {"path": "binaural-engine-4x120"},
+            {"allocations": 1},
+            {"deallocations": 1},
+            {"lock_waits": 1},
+            {"blocks": True},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                phase2.check_results(
+                    "product-stress",
+                    log + "G8_JSON " + json.dumps(valid | changes),
+                    ROOT,
+                )
+        for data in ("", "test result: ok. 0 passed; 0 failed;", log):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                phase2.check_results("phase2_realtime", data, ROOT)
+
+    def test_clocked_measurements_are_opt_in_and_rechecked(self):
+        plan = list(phase2.checks(["P2.8"], ROOT, phase2.environment(), True, 2))
+        timed = [item for item in plan if item.name.startswith("timed-")]
+        self.assertEqual([item.name for item in timed], ["timed-motion", "timed-edits"])
+        for item in timed:
+            self.assertEqual(dict(item.settings)["MERULA_G8_CPU"], "2")
+            self.assertIn("--release", item.command)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            path = output / "timed-motion.csv"
+            header = "block,elapsed_ns,late_start_ns,missed_period\n"
+            rows = [f"{i},2500000,500000,0\n" for i in range(2048)]
+            path.write_text(header + "".join(rows), encoding="utf-8")
+            self.assertEqual(
+                phase2.timing_result("timed-motion", output)["measured"][
+                    "max_with_lateness_ms"
+                ],
+                3.0,
+            )
+            for last in (
+                "",
+                "2046,2500000,500000,0\n",
+                "2047,9500000,500000,0\n",
+                "2047,9500000,500000,1\n",
+            ):
+                path.write_text(header + "".join(rows[:-1]) + last, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    phase2.timing_result("timed-motion", output)
+
+    def test_g7_can_distinguish_room_warmup_from_a_longer_fade(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for multi, expected in [(True, 62), (False, 48)]:
+                warmup = meter.room_fixture(Path(tmp) / "test.wav", multi)
+                self.assertEqual(warmup, expected)
+                # One cold selection. The first 480-frame block cannot finish
+                # a 960-frame fade. The third block must be fully settled.
+                trace = [[0, 2, 1], [1, 2, int(multi)], [2, 2, 0]]
+                meter.validate_switches(trace, {0: 2}, warmup)
+                for index in range(3):
+                    wrong = [row.copy() for row in trace]
+                    wrong[index][2] ^= 1
+                    with self.assertRaises(ValueError):
+                        meter.validate_switches(wrong, {0: 2}, warmup)
+
+    def test_g7_requires_all_evidence_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            path = out / "loudness/summary.json"
+            path.parent.mkdir()
+            spread = dict.fromkeys(("44100", "48000", "96000"), 0.5)
+            cases = {}
+            for case in (
+                "crossfeed",
+                "hybrid",
+                "brir",
+                "limited",
+                "unlimited",
+                "stepped_sine",
+                "broadband",
+            ):
+                row = {
+                    "reconstruction_hz": 192000,
+                    "dbtp": -1.0,
+                    "integrated_lufs": -23.5 if case == "hybrid" else -23.0,
+                }
+                cases[case] = {"rates": dict.fromkeys(spread, row)}
+            valid = {
+                "passed": True,
+                "errors": [],
+                "room_channels": 16,
+                "room_warmup_frames": 62,
+                "lfe_max_error": 0.0,
+                "cases": cases,
+                "spread_lu": spread,
+                "worst_dbtp": -1.0,
+            }
+            path.write_text(json.dumps(valid), encoding="utf-8")
+            result = phase2.check_results("loudness", "", out)
+            self.assertEqual(result["worst_dbtp"], -1.0)
+            for changes in (
+                {"cases": {}},
+                {"room_channels": 4},
+                {"room_warmup_frames": 48},
+                {"lfe_max_error": 0.01},
+                {"spread_lu": {}},
+                {"spread_lu": spread | {"44100": 0.5001}},
+                {"spread_lu": spread | {"48000": 0.49}},
+                {"worst_dbtp": -1.01},
+                {"worst_dbtp": -0.99},
+                {"worst_dbtp": float("nan")},
+                {"errors": ["missing rate"]},
+            ):
+                path.write_text(json.dumps(valid | changes), encoding="utf-8")
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    phase2.check_results("loudness", "", out)
+
+    def test_focused_success_cannot_certify_hardware_or_overwrite_previous_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "new run"
+            args = ["phase2", "--stage", "P2.1", "--output", str(output)]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(phase2, "revision", return_value="a" * 40),
+                patch.object(
+                    phase2,
+                    "run",
+                    side_effect=lambda check, *_: {
+                        "stage": check.stage,
+                        "status": phase2.PASS,
+                    },
+                ),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(phase2.main(), 0)
+                report = json.loads((output / "summary.json").read_bytes())
+                self.assertEqual(report["focused"], phase2.PASS)
+                self.assertEqual(
+                    report["stage_checks"], {"P2.1": phase2.PASS, "source": phase2.PASS}
+                )
+                self.assertEqual(report["phase2"], phase2.MISSING)
+                with self.assertRaises(SystemExit), patch("sys.stderr"):
+                    phase2.main()
+
+    def test_changed_revision_is_blocked_even_when_checks_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "changed"
+            args = ["phase2", "--stage", "P2.1", "--output", str(output)]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(phase2, "revision", side_effect=["a" * 40, "b" * 40]),
+                patch.object(
+                    phase2,
+                    "run",
+                    side_effect=lambda check, *_: {
+                        "stage": check.stage,
+                        "status": phase2.PASS,
+                    },
+                ),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(phase2.main(), 1)
+            report = json.loads((output / "summary.json").read_bytes())
+            self.assertEqual(report["phase2"], phase2.BLOCKED)
+            self.assertEqual(report["stage_checks"]["source"], phase2.BLOCKED)
+
+
+if __name__ == "__main__":
+    unittest.main()

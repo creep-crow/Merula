@@ -15,6 +15,7 @@ fn execute() !void {
     const args = try std.process.argsAlloc(u.a);
     defer std.process.argsFree(u.a, args);
     if (args.len < 2) return error.CommandRequired;
+    if (std.mem.eql(u8, args[1], "list-tracker-midi")) return @import("tracker_midi.zig").listCommand(args);
     const exe = try std.fs.selfExePathAlloc(u.a);
     defer u.a.free(exe);
     const inferred = std.fs.path.dirname(std.fs.path.dirname(std.fs.path.dirname(exe) orelse return error.RootRequired) orelse return error.RootRequired) orelse return error.RootRequired;

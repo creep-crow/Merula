@@ -2,8 +2,8 @@
 
 Count simultaneous frames from the Rust thread trampoline through both
 binaural Backend dispatches and their first-party callees. Include the BRIR
-trait callbacks and the realfft wrappers for HOA and A/B handoff. The scope
-ends at external runtime, OS and RustFFT calls.
+trait callbacks and the realfft wrappers for HOA, A/B handoff and all three
+NUPOLS tiers. The scope ends at external runtime, OS and RustFFT calls.
 This is a static bound on the selected compiled frames. It excludes ingress
 polling, thread startup above the trampoline and the separate writer thread.
 """
@@ -33,6 +33,38 @@ DECODE_HELPERS = {
     "<nsp_croksor::packet::scene_ingest::SceneIngest>::block",
 }
 ENGINE = "<nsp_binaural::BinauralEngine>::"
+BLOCK = ENGINE + "process_block"
+TIMED = ENGINE + "process_block_timed"
+RENDER_AT = ENGINE + "render_scene_at"
+EXCHANGE = "nsp_croksor::packet::binaural::profile_exchange::"
+RENDER_FRAME = EXCHANGE + "render_frame"
+TRANSITION = "<" + EXCHANGE + "Transition>::render"
+POLL = "<" + EXCHANGE + "Transition>::poll"
+RETAIN = ENGINE + "retain_active"
+POSE_SAMPLE = "<nsp_binaural::pose::timeline::PoseTimeline>::sample"
+EARLY = "<nsp_binaural::room::early::Early>::"
+ROOM = "<nsp_binaural::room::Room>::"
+BRIR_RENDER = "<nsp_binaural::brir::BrirRoom>::process_scene"
+NUPOLS = "<nsp_binaural::nupols::Nupols>::"
+NUPOLS_RENDER = NUPOLS + "render::<alloc::vec::Vec<f32>>"
+NUPOLS_PLANAR = NUPOLS + "process_planar"
+PLANAR_VECTOR = NUPOLS + "render<alloc::vec::Vec<f32>>"
+SLICE_VECTOR = NUPOLS + "render<&[f32]>"
+TIERS = {hop: f"<nsp_binaural::nupols::Tier<{hop}>>::" for hop in (64, 512, 4096)}
+P2_ANCHORS = {
+    TIMED,
+    RENDER_AT,
+    RENDER_FRAME,
+    TRANSITION,
+    RETAIN,
+    POSE_SAMPLE,
+    EARLY + "emit",
+    EARLY + "read",
+    BRIR_RENDER,
+    NUPOLS_RENDER,
+    NUPOLS_PLANAR,
+    *(tier + op for tier in TIERS.values() for op in ("execute", "forward", "inverse")),
+}
 MATRIX = "<nsp_croksor::packet::binaural::Matrix as nsp_binaural::room::MeasuredRoom>::"
 CONVOLVER = "<nsp_croksor::convolution::StereoMatrixConvolver>::"
 CONVOLVE = CONVOLVER + "advance_fft_block"
@@ -53,6 +85,7 @@ ROUTER = "<nsp_binaural::routing::Routes>::render"
 RETIRE = "<nsp_binaural::routing::Foreground>::retire"
 GLIDE = "<nsp_binaural::glide::Glide>::"
 EAR = "<nsp_binaural::glide::Ear>::"
+TURN = EAR + "start::{closure#0}"
 DESIGN = "<nsp_binaural::glide::design::Design>::"
 GUARD = "<nsp_binaural::glide::guard::Guard>::"
 PRESSURE = "<nsp_binaural::glide::guard::Wave>::pressure"
@@ -96,13 +129,19 @@ REALFFT_LAYOUTS = {
     DESIGN + "forward": ((768, 385),),
     DESIGN + "inverse": ((385, 768),),
 }
+# Each overlap-save tier transforms two hops and keeps exactly B + 1
+# frequency bins. Require each direction on its own monomorphized helper.
+for hop, tier in TIERS.items():
+    REALFFT_LAYOUTS[tier + "forward"] = ((2 * hop, hop + 1),)
+    REALFFT_LAYOUTS[tier + "inverse"] = ((hop + 1, 2 * hop),)
 REGISTER = r"%r(?:[89]|1[0-5]|ax|bx|cx|dx|si|di|bp)"
 ROOM_SLOTS = {
     ENGINE + "reset": ("0x18",),
     ENGINE + "retire_inactive": ("0x18",),
     ENGINE + "update": ("0x18",),
     ENGINE + "tail_frames": ("0x20",),
-    ENGINE + "process_block": ("0x18", "0x28"),
+    BLOCK: ("0x18", "0x28"),
+    RENDER_AT: ("0x18", "0x28"),
 }
 
 
@@ -196,6 +235,14 @@ def check_vector_paths(graph, names):
         GLIDE + "add": {GLIDE + "add", GLIDE + "render"},
         BILATERAL_MIX: {BILATERAL_MIX},
     }
+    if RENDER_AT in names.values():
+        # LLVM writes type arguments without the turbofish separator
+        # inside the demangled closure owner.
+        paths[PLANAR_VECTOR] = {NUPOLS_RENDER, NUPOLS_PLANAR}
+        paths[EARLY + "emit"] = {EARLY + "emit"}
+        for tier in TIERS.values():
+            owner = tier + "execute"
+            paths[owner] = {owner, tier + "add"}
     for width in (15, 25, 32):
         owner = f"<nsp_binaural::hoa_bus::Motion<{width}>>::mix"
         callers = {owner, HOA + "flush"}
@@ -212,6 +259,12 @@ def check_vector_paths(graph, names):
             match = re.fullmatch(r"(.+)::\{closure#\d+\}>", name[len(VECTOR) :])
             require(match is not None, f"unknown vector kernel {name}")
             owner = match[1]
+            # The direct FIR closure reads the prepared planes, never the
+            # caller's generic slice. LLVM can fold its Vec and slice bodies
+            # to one address and print either name. The caller must still
+            # be the planar path, and the actual target frame is measured.
+            if owner == SLICE_VECTOR:
+                owner = PLANAR_VECTOR
             require(
                 names[caller] in paths.get(owner, ()),
                 f"unexpected vector caller {names[caller]} for {owner}",
@@ -259,6 +312,7 @@ def inspect_frame(address, function, record):
     branches = []
     prior = deque(maxlen=16)
     returned = False
+    vector_thunk = False
     for line in function.lines:
         if cursor == end:
             break
@@ -266,12 +320,37 @@ def inspect_frame(address, function, record):
         require(len(parts) >= 2 and ":" in parts[0], f"malformed instruction {line}")
         pc, raw = parts[0].split(":", 1)
         require(int(pc, 16) == cursor, f"disassembly gap at {cursor:#x}")
-        length = len(bytes.fromhex(raw))
+        code = bytes.fromhex(raw)
+        length = len(code)
         require(0 < length <= 15, f"invalid instruction length at {cursor:#x}")
         cursor += length
         op = parts[1].strip()
         arg = parts[2].split("#")[0].strip() if len(parts) >= 3 else ""
         require(op != "<unknown>", f"undecodable instruction at {pc}")
+        if vector_thunk:
+            require(
+                op == "int3" and code == b"\xcc",
+                f"non-padding after vector jump at {pc}",
+            )
+            continue
+        if (
+            not record
+            and cursor - length == address
+            and op == "jmp"
+            and function.name.startswith(VECTOR)
+        ):
+            # Some AVX2 adapters consist of a single near jump to their
+            # outlined closure. Verify its rel32 bytes, then verify the
+            # exact closure symbol during graph traversal. Conservatively
+            # charge an extra return address even for this tail call.
+            vector_thunk = True
+            require(
+                length == 5
+                and code[0] == 0xE9
+                and Branch(op, arg).target
+                == cursor + struct.unpack_from("<i", code, 1)[0],
+                f"invalid vector jump at {pc}",
+            )
         if op.startswith("push") or (op == "subq" and arg.endswith(", %rsp")):
             require(cursor <= address + prologue, f"dynamic stack allocation at {pc}")
             if op == "pushq":
@@ -297,9 +376,14 @@ def inspect_frame(address, function, record):
         returned |= op.startswith("ret")
         prior.append((op, arg, cursor))
     require(
-        cursor > address and (cursor == end if record else returned),
+        cursor > address and (cursor == end if record else returned or vector_thunk),
         "incomplete function disassembly",
     )
+    if vector_thunk:
+        require(
+            not address <= branches[0].target < cursor,
+            "vector jump into the thunk or its padding",
+        )
     require(
         allocated == size, f"unwind says {size} bytes, instructions reserve {allocated}"
     )
@@ -524,6 +608,7 @@ def logical_name(name):
 def check_endpoint_sites(caller, branches, symbols):
     """Count separate static sites before the call graph merges equal edges."""
     if caller not in (
+        TRANSITION,
         EAR + "start",
         EAR + "knot",
         GUARD + "lift",
@@ -535,9 +620,15 @@ def check_endpoint_sites(caller, branches, symbols):
         for b in branches
         if b.op == "callq" and b.target is not None
     )
-    if caller == EAR + "start":
+    if caller == TRANSITION:
+        # Current and fading engines run in sequence, calling the same
+        # render helper. The two frames must not be summed together.
+        require(sites[RENDER_FRAME] == 2, "missing call to render both profile banks")
+    elif caller == EAR + "start":
         # Direct, bus and radially weighted direct spectra.
         require(sites[DESIGN + "forward"] >= 3, f"missing call to forward in {caller}")
+        if sites[TURN]:
+            require(sites[TURN] == 2, "missing call to unwrap both directions")
         # The shared path records its own minimum. The bilateral path
         # either outlines its test or records the second minimum directly.
         direct = sites[BUS_MINIMUM]
@@ -564,7 +655,7 @@ def check_endpoint_sites(caller, branches, symbols):
             )
 
 
-def check(symbols, records, rdata=None):
+def check(symbols, records, rdata=None, *, require_phase2=False):
     def unique(label, predicate):
         hits = [addr for addr, fn in symbols.items() if predicate(fn.name)]
         require(len(hits) == 1, f"expected one {label} symbol, found {len(hits)}")
@@ -591,7 +682,11 @@ def check(symbols, records, rdata=None):
     prefix = [shim, body]
     if any(f.name == closure[0] for f in symbols.values()):
         prefix.append(named(closure[0]))
-    stage, render = named(STAGE), named(ENGINE + "process_block")
+    stage, render = named(STAGE), named(BLOCK)
+    # Older release DLLs have only process_block. The presence of *any*
+    # new anchor commits the entire DLL to checking the full P2 graph.
+    phase2 = any(logical_name(fn.name) in P2_ANCHORS for fn in symbols.values())
+    require(phase2 or not require_phase2, "missing Phase 2 renderer in supplied DLL")
     dispatch = {}
     for op in ("process_into", "process_unified"):
         name = BACKEND + op
@@ -622,6 +717,16 @@ def check(symbols, records, rdata=None):
             f"{fn.name} frame is {frames[addr]} bytes (limit < {LIMIT})",
         )
         direct = {b.target for b in branches if b.target is not None}
+        if caller.startswith(VECTOR) and addr not in records and branches:
+            target = branches[0].target
+            require(
+                len(branches) == 1
+                and branches[0].op == "jmp"
+                and target in symbols
+                and logical_name(symbols[target].name) == caller[len(VECTOR) : -1]
+                and first_party(symbols[target].name),
+                f"unverified vector closure jump in {fn.name}",
+            )
         if addr in graph:
             # Restrict multi-backend dispatch to the actual binaural branch.
             require(graph[addr] <= direct, f"missing required call from {fn.name}")
@@ -648,7 +753,7 @@ def check(symbols, records, rdata=None):
                 verify_switch(branch, fn, records.get(addr), rdata)
                 switches[addr] += 1
             elif (
-                slot and branch.op == "callq" and slot[1] in ROOM_SLOTS.get(fn.name, ())
+                slot and branch.op == "callq" and slot[1] in ROOM_SLOTS.get(caller, ())
             ):
                 # The only production MeasuredRoom is Croksor's four-way Matrix.
                 method = {"0x18": "reset", "0x20": "tail_frames", "0x28": "process"}[
@@ -678,6 +783,9 @@ def check(symbols, records, rdata=None):
         graph[addr] = children
         pending.extend(children)
 
+    # LLVM gives cross-unit helpers a numeric suffix. Compare their logical
+    # names here only, keeping each address and its own frame in the graph.
+    names = {i: logical_name(symbols[i].name) for i in frames}
     ingests = [
         i
         for i in symbols
@@ -686,24 +794,32 @@ def check(symbols, records, rdata=None):
     if not ingests:
         # The product's aoip-output build can inline the whole decoder into
         # Stage. Require its compact, telemetry and sample-access call sites
-        # plus a direct renderer edge in that same measured frame.
-        helpers = {symbols[i].name for i in graph[stage]}
+        # plus the actual render edge, through the transition on P2.
+        helpers = {names[i] for i in graph[stage]}
         require(
-            DECODE_HELPERS <= helpers and render in graph[stage],
+            DECODE_HELPERS <= helpers and (phase2 or render in graph[stage]),
             "missing binaural SceneIngest path",
         )
         print("SceneIngest::decode_sources inlined into Stage::process")
-    for i in ingests:
-        require(
-            i in frames
-            and (render in graph[i] or any(render in graph[n] for n in graph[i])),
-            "missing SceneIngest -> process_block edge",
-        )
+    for i in ingests or [stage]:
+        require(i in frames, "missing binaural SceneIngest path")
+        if phase2:
+            # The decoder's render closure may be outlined. Never let a
+            # sibling (e.g. an update or drain) stand in for this call.
+            hosts = {i} | {
+                n for n in graph[i] if names[n].startswith(STAGE + "::{closure#")
+            }
+            require(
+                any(names[c] == TRANSITION for h in hosts for c in graph[h]),
+                "missing SceneIngest -> Transition::render edge",
+            )
+        else:
+            require(
+                render in graph[i] or any(render in graph[n] for n in graph[i]),
+                "missing SceneIngest -> process_block edge",
+            )
     # A symbol used only in setup, cleanup or by a sibling renderer proves
     # nothing about the active signal path. Require compiled call edges.
-    # LLVM gives cross-unit helpers a numeric suffix. Compare their logical
-    # names here only, keeping each address and its own frame in the graph.
-    names = {i: logical_name(symbols[i].name) for i in frames}
     # LLVM may fold one wrapper into its parent. An outlined wrapper must
     # carry the same required edge in each reachable copy of its own frame.
     # Key by both endpoints. The return path can outline several helpers,
@@ -726,6 +842,23 @@ def check(symbols, records, rdata=None):
         CROSSOVER + "settle",
     ):
         wrappers[parent, DESIGN + "reject"] = DESIGN + "reject_low"
+    if phase2:
+        wrappers[STAGE, RETAIN] = POLL
+        wrappers[ENGINE + "route", EARLY + "emit"] = ROOM + "reflect"
+        wrappers[ROOM + "add", EARLY + "read"] = "<nsp_binaural::room::Bank>::sample"
+        # The generic render loop can be inlined into process_planar.
+        # Similarly, each tier can inline execute into its own add method.
+        # In both cases check the inner calls on the actual owning frame.
+        planar = NUPOLS_RENDER if NUPOLS_RENDER in names.values() else NUPOLS_PLANAR
+        if planar == NUPOLS_RENDER:
+            wrappers[BRIR_RENDER, planar] = NUPOLS_PLANAR
+        tier_owners = {}
+        for tier in TIERS.values():
+            if tier + "execute" in names.values():
+                tier_owners[tier] = tier + "execute"
+                wrappers[planar, tier + "execute"] = tier + "add"
+            else:
+                tier_owners[tier] = tier + "add"
     for (_, child), wrapper in wrappers.items():
         for i, name in names.items():
             if name == wrapper:
@@ -733,8 +866,8 @@ def check(symbols, records, rdata=None):
                     child in {names[j] for j in graph[i]},
                     f"missing call from {name} to {child}",
                 )
-    for parent, expected in {
-        ENGINE + "process_block": {
+    expected_paths = {
+        RENDER_AT if phase2 else BLOCK: {
             ENGINE + "route",
             MIX,
             COMMIT,
@@ -820,7 +953,28 @@ def check(symbols, records, rdata=None):
         HOA + "finish_add": {HOA + "flush", FIR},
         FIR: {BILATERAL_FIR, SHARED_FIR},
         MATRIX + "process": {CONVOLVE},
-    }.items():
+    }
+    if phase2:
+        if TURN in names.values():
+            # LLVM can outline the signed winding step shared by both
+            # directions. It must still reach the measured solver.
+            expected_paths[EAR + "start"].remove(WINDING + "resolve")
+            expected_paths[EAR + "start"].add(TURN)
+            expected_paths[TURN] = {WINDING + "resolve"}
+            wrappers[TURN, WINDING + "resolve"] = WINDING + "extra_turns"
+        expected_paths[STAGE] = {RETAIN}
+        expected_paths[TRANSITION] = {RENDER_FRAME}
+        expected_paths[RENDER_FRAME] = {BLOCK, TIMED}
+        expected_paths[BLOCK] = {RENDER_AT}
+        expected_paths[TIMED] = {RENDER_AT}
+        expected_paths[RENDER_AT].update({BRIR_RENDER, ROOM + "add", POSE_SAMPLE})
+        expected_paths[ENGINE + "route"].add(EARLY + "emit")
+        expected_paths[ROOM + "add"] = {EARLY + "read"}
+        expected_paths[BRIR_RENDER] = {planar}
+        expected_paths[planar] = set(tier_owners.values())
+        for tier, owner in tier_owners.items():
+            expected_paths[owner] = {tier + "forward", tier + "inverse"}
+    for parent, expected in expected_paths.items():
         callers = [i for i in frames if names[i] == parent]
         require(callers, f"missing hot path to {parent}")
         for caller in callers:
@@ -898,7 +1052,28 @@ def check(symbols, records, rdata=None):
     )
     render_total, _ = longest_path(graph, frames, render)
     print(f"process_block with callees {render_total} B")
+    p2_paths = ()
+    if phase2:
+        print(
+            "Verified timed and fixed render entries and NUPOLS realfft "
+            "(64, 512 and 4096 frames, one forward and inverse per tier)."
+        )
+        p2_paths = (
+            RETAIN,
+            TRANSITION,
+            RENDER_FRAME,
+            TIMED,
+            RENDER_AT,
+            POSE_SAMPLE,
+            EARLY + "emit",
+            ROOM + "add",
+            EARLY + "read",
+            BRIR_RENDER,
+            planar,
+            *tier_owners.values(),
+        )
     for name in (
+        *p2_paths,
         ENGINE + "route",
         VOICE,
         GLIDE + "render",
@@ -953,7 +1128,7 @@ def check(symbols, records, rdata=None):
     )
     print(
         f"Combined {total} B, required < {LIMIT} B. Excludes ingress polling, "
-        "writer, external runtime, OS and RustFFT frames. Includes HOA and handoff realfft wrappers."
+        "writer, external runtime, OS and RustFFT frames. Includes realfft wrappers."
     )
     require(total < LIMIT, "combined render-worker stack exceeds the budget")
     return total
@@ -997,6 +1172,11 @@ def main():
         "--dll", type=Path, help="inspect the supplied release DLL instead of building"
     )
     parser.add_argument("--llvm-bin", type=Path)
+    parser.add_argument(
+        "--require-phase2",
+        action="store_true",
+        help="reject a legacy DLL when collecting Phase 2 measurements",
+    )
     args = parser.parse_args()
     llvm = args.llvm_bin or Path(
         subprocess.check_output(
@@ -1034,7 +1214,7 @@ def main():
             hashlib.file_digest(f, "sha256").hexdigest() == digest,
             "DLL changed while LLVM was collecting stack evidence",
         )
-    check(symbols, records, read_rdata(image))
+    check(symbols, records, read_rdata(image), require_phase2=args.require_phase2)
 
 
 if __name__ == "__main__":

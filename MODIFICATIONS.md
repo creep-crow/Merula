@@ -4,6 +4,8 @@ Modified by the Merula project through 2026-12-29. The base is [BestGreed/Native
 
 ## Changes since the upstream base
 
+- 2026-12-29. Added directional room reflections, a diffuse tail, multichannel room responses and live profile replacement to the Merula headphone renderer. Added head tracking, Windows spatial sound diagnostics, output peak protection and [Phase 2 validation tools](docs/binaural/FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划). Interoperability references include Martin Pollow’s [CCTrack protocol](https://github.com/mpollow/CCTrack/blob/main/docs/protocol.md) (2026, CC BY 4.0), Supperware’s [MIDI](https://github.com/Supperware/ht-api-juce/blob/main/supperware/Tracker.h) and [Bridgehead OSC](https://supperware.net/headtracker/profile-txt/) formats and the [Impulcifer speaker order](https://github.com/jaakkopasanen/Impulcifer/blob/master/constants.py).
+
 - 2026-12-29. Added live stereo PCM input trim, optional padded stereo detection, and per-pipeline post-DSP sample peak telemetry. The visualization distinguishes internal floating-point headroom from output overload.
 
 - 2026-12-21 to 2026-12-27. Output processing, channel calibration, true-peak limiting, per-channel EQ, FIR convolution, presets, live updates and speaker testing. Capture, rendering, transport, resampling, device recovery, telemetry, accessibility and automated test changes.

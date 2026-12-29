@@ -38,6 +38,7 @@ typedef enum {
     TXT_RESET_PROFILES, TXT_PROFILE_INIT_RECOVERY,
     TXT_PROFILE_RESET_OK, TXT_PROFILE_RESET_FAILED,
     TXT_NSP_LSAC_INVALID, TXT_NSP_LSAC_UNAVAILABLE,
+    TXT_NSP_SPATIAL_WARNING, TXT_NSP_SPATIAL_HINT, TXT_NSP_SPATIAL_CLEAR,
     TXT_COUNT
 } FSA_Text;
 
@@ -146,6 +147,9 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Failed to reset audio profiles. See the log for details.",L"重置音频配置失败。详情请查看日志。"}
         ,{L"LSAC requires a 48 kHz 12-to-2 .nbf matrix. Choose a valid file or use binaural rendering.",L"LSAC 需要 48 kHz 的 12→2 .nbf 矩阵。请选择有效文件或切换到双耳渲染。"}
         ,{L"Cannot read the LSAC filter. Check the local .nbf path and read permissions.",L"无法读取 LSAC 滤波器。请检查本地 .nbf 文件的路径和读取权限。"}
+        ,{L"Spatial sound may be applied twice",L"空间音效可能被重复应用"}
+        ,{L"Windows spatial sound is active on the shared output. Open Configuration to select WASAPI Exclusive, then save and restart the session.",L"共享输出设备已开启 Windows 空间音效。点击此通知打开配置，选择 WASAPI 独占，保存后重启会话。"}
+        ,{L"The risk of double spatial processing has cleared.",L"重复空间化风险已解除。"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];

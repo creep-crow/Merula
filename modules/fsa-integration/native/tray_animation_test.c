@@ -3,7 +3,10 @@
 #include <windows.h>
 #include <shellapi.h>
 static HICON last_tray_icon;
+static NOTIFYICONDATAW last_notice;
+static int notice_count;
 static BOOL WINAPI record_tray(DWORD message,PNOTIFYICONDATAW data) {
+    if(message==NIM_MODIFY && (data->uFlags&NIF_INFO)){last_notice=*data;notice_count++;}
     (void)message;last_tray_icon=data->hIcon;return TRUE;
 }
 #define Shell_NotifyIconW record_tray
@@ -52,6 +55,21 @@ int wmain(void) {
     spin_started-=FSA_SPIN_INTERVAL_MS*4;wndproc(window,WM_TIMER,TIMER_NSP_SPIN,0);
     assert(IsWindow(window) && last_tray_icon!=starting_icons[0]);
     nsp_starting=0;current=MODE_NSP;update_tray();assert(!spin_timer && last_tray_icon==tray_icon_running);
+    language=FSA_EN;
+    wndproc(window,WM_SPATIAL_NOTICE,NSP_SPATIAL_WARNING,0);
+    assert(spatial_balloon && notice_count==1 && last_notice.dwInfoFlags==NIIF_WARNING);
+    assert(wcsstr(last_notice.szInfo,L"WASAPI Exclusive") && nsp_fault_state==0);
+    wndproc(window,WM_SPATIAL_NOTICE,NSP_SPATIAL_MISSING,0);
+    assert(!spatial_balloon && notice_count==2 && last_notice.szInfo[0]==0);
+    wndproc(window,WM_SPATIAL_NOTICE,NSP_SPATIAL_MISSING,0);
+    assert(notice_count==2);
+    language=FSA_ZH;
+    wndproc(window,WM_SPATIAL_NOTICE,NSP_SPATIAL_WARNING,0);
+    assert(spatial_balloon && !wcscmp(last_notice.szInfoTitle,fsa_text(FSA_ZH,TXT_NSP_SPATIAL_WARNING)));
+    wndproc(window,WM_SPATIAL_NOTICE,NSP_SPATIAL_CLEAR,0);
+    assert(!spatial_balloon && last_notice.dwInfoFlags==NIIF_INFO);
+    assert(!wcscmp(last_notice.szInfo,fsa_text(FSA_ZH,TXT_NSP_SPATIAL_CLEAR)));
+    language=FSA_EN;
     nsp_fault_state=1;update_tray();assert(!spin_timer && last_tray_icon==tray_icon_fault);
     nsp_fault_state=0;
     nsp_starting=1;current=-1;update_tray();assert(spin_timer);

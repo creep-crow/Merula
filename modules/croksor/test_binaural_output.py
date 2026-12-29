@@ -27,6 +27,14 @@ class HeadphoneV2(NativeBinauralConfig):
     _fields_ = [("decoder", U32), ("near_field_dvf", U32)]
 
 
+class HeadphoneV3(HeadphoneV2):
+    _fields_ = [("flags", U32), ("prediction_us", U32)]
+
+
+class HeadphoneV4(HeadphoneV3):
+    _fields_ = [("decay_trim_s", F32), ("reserved", U32)]
+
+
 class HeadphoneMetrics(c.Structure):
     _fields_ = [
         ("direct", U32),
@@ -80,7 +88,9 @@ class OutputV3(c.Structure):
 
 
 def headphone_config(version=1, mode=0):
-    layout = {1: NativeBinauralConfig, 2: HeadphoneV2}[version]
+    layout = {1: NativeBinauralConfig, 2: HeadphoneV2, 3: HeadphoneV3, 4: HeadphoneV4}[
+        version
+    ]
     settings = layout(
         size=c.sizeof(layout),
         version=version,
@@ -96,9 +106,11 @@ def headphone_config(version=1, mode=0):
         cutoff=700,
         delay_us=220,
     )
-    if version == 2:
+    if version >= 2:
         settings.decoder = 1
         settings.near_field_dvf = 1
+    if version == 3:
+        settings.flags = 1
     return settings
 
 
@@ -240,7 +252,7 @@ class HeadphoneOutputTests(unittest.TestCase):
 
     @contextmanager
     def session(self, config, dsp, *, lane=None, compact=False):
-        self.assertEqual(config.size, {1: 88, 2: 96}[config.version])
+        self.assertEqual(config.size, {1: 88, 2: 96, 3: 104, 4: 112}[config.version])
         self.assertEqual(dsp.size, 17488)
         handle = self.dll.nsp_pipeline_create_binaural_live(
             8, b"", 0, c.byref(config), lane is not None, compact, None
@@ -301,6 +313,72 @@ class HeadphoneOutputTests(unittest.TestCase):
         self.assertTrue(all(0 < n <= FRAMES and c == 2 for n, c in lengths))
         self.assertEqual(sum(n for n, _ in lengths) * 2, len(output))
         self.assertTrue(all(map(math.isfinite, output)))
+
+    def test_phase2_headers_reject_wrong_sizes_flags_and_missing_assets(self):
+        self.assertEqual(self.dll.nsp_pipeline_binaural_capabilities() & 0x7F, 0x7F)
+        self.assertEqual(
+            (HeadphoneV3.flags.offset, HeadphoneV3.prediction_us.offset), (96, 100)
+        )
+        self.assertEqual(
+            (HeadphoneV4.decay_trim_s.offset, HeadphoneV4.reserved.offset), (104, 108)
+        )
+        params = headphone_config(3)
+        params.prediction_us = 4000
+        with self.session(params, output_config(lookahead=48)) as (handle, submit, pcm):
+            for version, size, flags in [
+                (3, 96, 1),
+                (3, 112, 1),
+                (4, 104, 2),
+                (4, 112, 2),
+                (3, 104, 3),
+            ]:
+                invalid = headphone_config(4)
+                invalid.version, invalid.size, invalid.flags = version, size, flags
+                self.assertEqual(
+                    self.dll.nsp_pipeline_update_binaural_config(
+                        handle, c.byref(invalid)
+                    ),
+                    -1,
+                )
+            submit(burst_packet(0, 0), 2)
+            self.assertTrue(any(abs(x) > 0.01 for x in pcm))
+
+    @unittest.skipUnless(
+        os.environ.get("MERULA_TEST_SRIR_SOFA"), "external measured room"
+    )
+    def test_phase2_wdr_in_memory_preserves_direction_and_drain_across_transport_hops(
+        self,
+    ):
+        # The two sources have the same legacy stereo pan. Their responses
+        # in the measured room differ despite that identical downmix.
+        path = Path(os.environ["MERULA_TEST_SRIR_SOFA"]).resolve(strict=True)
+        samples = struct.pack("<f", 0.25) + bytes(4 * (FRAMES - 1))
+
+        def render(kind, version):
+            params = headphone_config(version, mode=2)
+            params.brir = str(path).encode("utf-8")
+            dsp = output_config(lookahead=48)
+            dsp.limiter = 0
+            data = struct.pack("<4I4f", 1, FRAMES, kind, 5, 0, 0, 0, 1) + samples
+            with self.session(params, dsp) as (handle, submit, output):
+                submit(data, 1)
+                self.assertGreater(self.dll.nsp_pipeline_finish(handle, None, 0), 0)
+            self.assertGreater(len(output), 2 * 16_000)
+            self.assertGreater(max(map(abs, output)), 1e-4)
+            self.assertGreater(sum(x * x for x in output[2 * 2448 :]), 1e-10)
+            return output
+
+        front = render(8, 2)
+        back = render(131072, 2)
+        self.assertGreater(
+            max(abs(a - b) for a, b in zip(front, back, strict=True)), 1e-4
+        )
+        for kind, expected in [(8, front), (131072, back)]:
+            timed = render(kind, 3)
+            self.assertEqual(len(timed), len(expected))
+            self.assertLess(
+                max(abs(a - b) for a, b in zip(timed, expected, strict=True)), 1e-6
+            )
 
     def test_post_dsp_levels_are_per_pipeline_and_include_bypass_and_tails(self):
         self.assertEqual(c.sizeof(PostDspLevels), 24)

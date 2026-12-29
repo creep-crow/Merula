@@ -12,6 +12,7 @@
 #include <avrt.h>
 #define NSP_WASAPI_EXPORT __declspec(dllexport)
 #endif
+#include "spatial_endpoint_windows.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -483,6 +484,13 @@ struct WasapiPool {
   std::atomic<double> writtenSeconds{0.0};
   std::atomic<UINT32> phase{0}, stallPhase{0};
 
+#ifndef NSP_WASAPI_MOCK_TEST
+  // The monitor owns a control thread. The render and resampler threads never
+  // call WinRT or query an endpoint.
+  std::unique_ptr<spatial::SpatialEndpointMonitor> spatialMonitor;
+  UINT64 monitoredRecovery = 0;
+#endif
+
 #ifdef NSP_WASAPI_TRACE
   wasapi_trace::Trace trace;
 #endif
@@ -560,6 +568,37 @@ struct WasapiPool {
     float level = 0;
     if (!volume || FAILED(volume->GetMasterVolumeLevel(&level)) || !std::isfinite(level)) return unavailable;
     return (std::min)(0., double(level) - volumeMaxDb);
+  }
+
+  int spatialStatus(NspWasapiSpatialStatus* out) noexcept {
+    if (!out || reinterpret_cast<std::uintptr_t>(out) % alignof(NspWasapiSpatialStatus) != 0 ||
+        out->size != sizeof(NspWasapiSpatialStatus) || out->version != 1) return -1;
+    *out = {};
+    out->exclusive = exclusive;
+#ifndef NSP_WASAPI_MOCK_TEST
+    // The host calls this only for binaural output. Leave all other paths,
+    // including pre-P2 hosts, free of spatial COM work and extra threads.
+    if (state.load(std::memory_order_acquire) != static_cast<UINT32>(PoolState::running)) {
+      spatialMonitor.reset();
+      return 0;
+    }
+    const auto generation = recoveries.load(std::memory_order_acquire);
+    if (!spatialMonitor || monitoredRecovery != generation) {
+      spatialMonitor.reset();
+      try {
+        spatialMonitor = std::make_unique<spatial::SpatialEndpointMonitor>(endpoint, exclusive);
+        monitoredRecovery = generation;
+      } catch (...) {
+        return 0;  // Diagnostic startup failure is not a playback failure.
+      }
+    }
+    // A recovery may have started while an old subscription was torn down.
+    // Never label a reading from that generation as the new endpoint's.
+    const auto snapshot = spatialMonitor->status();
+    if (state.load(std::memory_order_acquire) == static_cast<UINT32>(PoolState::running) &&
+        recoveries.load(std::memory_order_acquire) == generation) *out = snapshot;
+#endif
+    return 0;
   }
 
   HRESULT openEndpoint(EndpointHandles& ep, HANDLE event) {
@@ -1391,6 +1430,11 @@ extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_trace_mark(void* context, UINT32 ki
 extern "C" NSP_WASAPI_EXPORT UINT32 nsp_wasapi_state(void* context) {
   return context ? static_cast<WasapiPool*>(context)->state.load(std::memory_order_acquire)
                  : static_cast<UINT32>(PoolState::faulted);
+}
+
+// Serialize calls on the same control thread as nsp_wasapi_close.
+extern "C" NSP_WASAPI_EXPORT int nsp_wasapi_spatial_status(void* context, NspWasapiSpatialStatus* out) {
+  return context ? static_cast<WasapiPool*>(context)->spatialStatus(out) : -1;
 }
 
 extern "C" NSP_WASAPI_EXPORT void nsp_wasapi_stats(void* context, char* out, UINT32 capacity) {

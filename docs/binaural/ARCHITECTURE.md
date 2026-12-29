@@ -4,7 +4,7 @@
 
 - [研究报告](./RESEARCH-REPORT.md)保存文献、许可线索和最初设计依据。[上游三分支全栈审计](./UPSTREAM-3BRANCH-AUDIT.md)记录对 `BestGreed/Native_Spatial_pipe`（`alpha-dev`/`OBR`/`codex/experimental-hoa-object-ingress`）的逐层优劣研判、分期借鉴与避坑红线。参数冲突按本文分阶段的规格执行。
 - [工程交接](./FOUNDATION-HANDOFF.md)给出接口边界、逐文件分工、T1–T9 和复现命令。[Stitch 指南](./STITCH-LOOP-GUIDE.md)给出每个 Loop 的审核范围。
-- §1–2 定义 P0 共用链路，§3.1–3.3 定义 P1 定位，§3.4、§4.3 和 §5.2 定义后续 P2，§4.1–4.2 定义后续 P3。§7–8 定义验收与依赖关系。
+- §1–2 定义 P0 共用链路，§3.1–3.3 定义 P1 定位，§3.4、§4.3 和 §5.2 定义 [P2 分段实施](./FOUNDATION-HANDOFF.md#6-phase-2-分段实施计划)，§4.1–4.2 定义 P3。§7–8 定义验收与依赖关系。
 
 ## 1. 三种监听模式与响度
 
@@ -137,7 +137,7 @@ P1 控制线程使用纯 Rust `netcdf-reader 0.13.1` 的 NetCDF-4 特性、`ruba
 
 ### 3.4 P2 · 动态外化、参考监听和实测房间
 
-P2 以下列方案为后续目标。P0 的声道对称、旧四通道矩阵或简单房间尾音不能证明这些能力已就绪。
+以下是 P2 的验收规格。当前实现把方向房间交给 `BrirRoom`，保留 `MeasuredRoom` 供旧四通道矩阵使用。实际覆盖和真机缺项见[验证记录](./VALIDATION.md)。
 
 #### Path C 三轨与真实房间对齐
 

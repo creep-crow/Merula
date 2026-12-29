@@ -41,9 +41,9 @@ pub fn start() {
 }
 
 pub fn assert_none() {
-    assert_eq!(
-        COUNT.replace(None),
-        Some((0, 0)),
-        "render thread (allocations, frees)"
-    );
+    assert_eq!(finish(), (0, 0), "render thread (allocations, frees)");
+}
+
+pub fn finish() -> (usize, usize) {
+    COUNT.replace(None).expect("allocator probe was not armed")
 }
