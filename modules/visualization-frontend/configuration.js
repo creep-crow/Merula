@@ -2275,7 +2275,7 @@ function field(container,path,label,type='number',options=null,note='',offset=0,
   input._edited=false;
   setNumberText(input,Number.isFinite(rawVal)?formatUnitValue(unitKind,rawVal):'');
   input._renderedValue=input.value;
- }else if(type==='checkbox')input.checked=value??false;else input.value=value==null?'':offset?value+offset:value;
+ }else if(type==='checkbox')input.checked=value??false;else input.value=value==null?'':path==='binaural.sofaLibrary'&&Array.isArray(value)?JSON.stringify(value):offset?value+offset:value;
  if(offset)input.dataset.offset=String(offset);
  const spec=unitKind
   ?()=>unitKind==='gain'?gainNumber(gainUnit):delayNumber(delayUnit)
@@ -5906,6 +5906,19 @@ function collect(options){
   if(input.dataset.path==='binaural.nearFieldDvf'&&input.indeterminate)continue;
   if(input.dataset.path==='binaural.sofaFile'&&input.disabled){
    value.binaural.sofaFile=null;
+   continue;
+  }
+  if(input.dataset.path==='binaural.sofaLibrary'){
+   if(!input._fieldEdited&&(input._initialConfigured===undefined||input._initialConfigured===null))continue;
+   try{
+    const text=String(input.value).trim();
+    const parsed=text===''?null:JSON.parse(text);
+    if(parsed!==null&&!Array.isArray(parsed))throw Error(t('config.error.invalidResponse'));
+    setPath(value,input.dataset.path,parsed);
+   }catch(error){
+    error.field=input.dataset.path;
+    errors.push(error);
+   }
    continue;
   }
   if(input.disabled)continue;

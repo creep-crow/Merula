@@ -567,7 +567,6 @@ SCHEMA = {
         SUBSCRIPTION,
         HISTORY,
         BINASPECT,
-        HOA_INPUT,
     ],
 }
 
@@ -1039,10 +1038,7 @@ def validate(message):
         pose_valid = message.get("poseValid", pose["valid"])
         pose_stale = message.get("poseStale", pose["stale"])
         require(pose["valid"] == pose_valid, "direct pose validity mismatch")
-        require(
-            pose["stale"] == (not pose_valid or pose_stale),
-            "direct pose stale mismatch",
-        )
+        require(pose["stale"] == pose_stale, "direct pose stale mismatch")
         if pose_valid:
             require(
                 abs(sum(x * x for x in pose["quat"]) - 1.0) <= 1e-3,

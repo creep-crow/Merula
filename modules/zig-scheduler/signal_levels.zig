@@ -460,11 +460,14 @@ test "binaspect v2 carries metrics and publishes same-sequence pose transitions"
     sample.zero_lag_ic_q15 = 789;
     var reader = Binaspect{ .query_v2 = Stub.query, .pipeline = &sample };
     var wire: [2500]u8 = undefined;
+    sample.flags = FLAG_POSE_VALID;
+    try std.testing.expect(reader.read(&wire) == null);
+    sample.flags = FLAG_POSE_VALID | FLAG_EXT_METRICS;
     const first = reader.read(&wire).?;
     try std.testing.expectEqual(@as(usize, 2500), first.len);
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, first[4..][0..4], .little));
     try std.testing.expectEqual(@as(i16, 123), std.mem.readInt(i16, first[2492..][0..2], .little));
-    sample.flags = FLAG_POSE_STALE;
+    sample.flags = FLAG_POSE_STALE | FLAG_EXT_METRICS;
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 0 };
     try std.testing.expect(reader.read(&wire) != null);
     try std.testing.expect(reader.read(&wire) == null);

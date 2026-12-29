@@ -187,7 +187,7 @@ const readDefaultView=()=>{try{const value=JSON.parse(localStorage.getItem('meru
 const readCanvasShortcuts=()=>{try{return localStorage.getItem('merula.canvasShortcuts')!=='false';}catch{return true;}};
 let defaultView=namedView('oblique',readDefaultView(),[],1);
 const state = {mode:'navigation', source:'socket', connectionState:'connecting', paused:false, reduced:matchMedia('(prefers-reduced-motion: reduce)').matches, canvasShortcuts:readCanvasShortcuts(),
-  snapshot:null, layout:null, selected:null, window:0, history:null, received:0, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
+  snapshot:null, layout:null, selected:null, window:0, history:null, received:0, directPose:null, events:new Map(), objects:new Map(), weakEchoes:new Map(), transientUntil:new Map(), onsetHistory:new Map(), channelLatches:new Map(), scope:'', ...defaultView, error:''};
 const objectKeyBySlot = new Map(), weakEchoKeyBySlot = new Map();
 function setObjectEntry(key,entry){
   const slot=entry.object.objectKey.slot,prev=objectKeyBySlot.get(slot);
@@ -321,7 +321,7 @@ function accept(m,{validated=false}={}){
     setPaused(false);
     const historyIncompatible=state.history&&!(state.source==='socket'?historyMatchesSnapshot(state.history,m):historyMatchesScope(state.history,m));
     if(state.scope!==''||historyIncompatible||(state.window&&!state.history))invalidateHistory();
-    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
+    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.directPose=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
   }else if(state.source==='socket'&&(state.window||state.history||pendingHistory)&&((state.snapshot&&(state.snapshot.meterRevision!==m.meterRevision||state.snapshot.layoutRevision!==m.layoutRevision))||(state.history&&!historyMatchesSnapshot(state.history,m)))){
     invalidateHistory();
   }
@@ -787,12 +787,26 @@ const projected=[0,0,0];
 // lower rim above the pivot, but should never change which edge is inked.
 const lowerRim=listenerLines.map(([a,b])=>a[1]<listenerCore[1]&&b[1]<listenerCore[1]);
 let listenerMesh;
+function measuredListenerTransform(pose,height){
+  if(pose?.status!=='measured'||!Array.isArray(pose.pose?.quat)||pose.pose.quat.length!==4)return null;
+  const [qx,qy,qz,qw]=pose.pose.quat;
+  const position=Array.isArray(pose.pose.position)&&pose.pose.position.length===3?pose.pose.position:[0,0,0];
+  return point=>{
+    const v=[point[0]-listenerCenter[0],point[1]-listenerCenter[1],point[2]-listenerCenter[2]];
+    const uv=[qy*v[2]-qz*v[1],qz*v[0]-qx*v[2],qx*v[1]-qy*v[0]];
+    const uuv=[qy*uv[2]-qz*uv[1],qz*uv[0]-qx*uv[2],qx*uv[1]-qy*uv[0]];
+    const rotated=[v[0]+2*(qw*uv[0]+uuv[0]),v[1]+2*(qw*uv[1]+uuv[1]),v[2]+2*(qw*uv[2]+uuv[2])];
+    return [listenerCenter[0]+position[0]+rotated[0],listenerCenter[1]+position[1]+rotated[1]+height,listenerCenter[2]+position[2]+rotated[2]];
+  };
+}
 function posedReference(){
   const {yaw,pitch,roll}=listenerFollow,height=state.listenerHeight;
+  const measured=measuredListenerTransform(state.directPose,height);
+  const pose=measured??listenerTransform(listenerCenter,listenerFollow,height);
+  const key=measured?JSON.stringify(state.directPose):'';
   if(listenerMesh&&listenerMesh.yaw===yaw&&listenerMesh.pitch===pitch
-      &&listenerMesh.roll===roll&&listenerMesh.height===height)return listenerMesh;
-  const pose=listenerTransform(listenerCenter,listenerFollow,height);
-  listenerMesh={yaw,pitch,roll,height,pose,lowerRim,core:pose(listenerCore),
+      &&listenerMesh.roll===roll&&listenerMesh.height===height&&listenerMesh.measuredKey===key)return listenerMesh;
+  listenerMesh={yaw,pitch,roll,height,measuredKey:key,pose,lowerRim,core:pose(listenerCore),
     lines:listenerLines.map(([a,b])=>[pose(a),pose(b)]),
     cone:listenerConeFaces.map(face=>face.map(pose))};
   return listenerMesh;
@@ -1263,7 +1277,7 @@ function viewFitPoints(now){
       :object.spatial.positionValid?positionAt(value,now):null;
     if(p?.every(Number.isFinite))points.push(p);
   }
-  const pose=listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
+  const pose=measuredListenerTransform(state.directPose,state.listenerHeight)??listenerTransform(listenerCenter,listenerFollow,state.listenerHeight);
   for(const [a,b] of listenerLines){points.push(pose(a),pose(b));}
   return points;
 }
@@ -1563,7 +1577,7 @@ function syncHistoryWindow(seconds){
   syncToggleGroup(historyButtons,b=>Number(b.dataset.window)===seconds,'active');
   updateHistoryControls();
 }
-function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.binaspect=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';resetUiDomCache();lastInspectorSelection=undefined;lastInspectorRowCount=-1;syncHistoryWindow(0);updateLiveBar();}
+function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.directPose=null;state.binaspect=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';resetUiDomCache();lastInspectorSelection=undefined;lastInspectorRowCount=-1;syncHistoryWindow(0);updateLiveBar();}
 if($('resetClip'))$('resetClip').onclick=()=>{state.channelLatches.clear();pausedFrame?.channelLatches.clear();updateUI();};
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};

@@ -2152,52 +2152,6 @@
         "directPose"
       ],
       "additionalProperties": false
-    },
-    {
-      "type": "object",
-      "properties": {
-        "state": {
-          "enum": [
-            "live",
-            "unavailable",
-            "not-implemented"
-          ]
-        },
-        "order": {
-          "anyOf": [
-            {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 4
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "channelCount": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 25
-        },
-        "channels": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "minItems": 0,
-          "maxItems": 25
-        }
-      },
-      "required": [
-        "state",
-        "order",
-        "channelCount",
-        "channels"
-      ],
-      "additionalProperties": false
     }
   ]
 }

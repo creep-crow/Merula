@@ -2594,7 +2594,7 @@ const zh = Object.freeze({
   'config.binaural.lowLatencyMode': '低延迟模式',
   'config.binaural.lowLatencyAuto': '自动',
   'config.binaural.lowLatencyStandard': '标准',
-  'config.binaural.lowLatencyJit': '即时编译',
+  'config.binaural.lowLatencyJit': '即时渲染',
   'config.binaural.sofaLibrary': 'SOFA 库',
   'config.binaural.sofaLibraryNote': '选择已扫描的 SOFA 库',
   'config.binaural.calibrationSource': '耳机校准来源',

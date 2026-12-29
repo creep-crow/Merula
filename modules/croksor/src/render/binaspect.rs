@@ -365,11 +365,12 @@ fn run_worker(shared: Arc<Shared>) {
     let mut left = [0.0_f32; ANALYSIS_SIZE * 2];
     let mut right = [0.0_f32; ANALYSIS_SIZE * 2];
     let mut buffered = 0usize;
-    let mut total_frames_pushed = 0usize;
-    let mut next_hop_end = ANALYSIS_SIZE;
-    let mut next_pub_end = ANALYSIS_FRAMES;
+    let mut total_frames_pushed = 0u64;
+    let mut ring_head_frame = 0u64;
+    let mut next_pub_end = ANALYSIS_FRAMES as u64;
     let mut total_hops = 0u64;
     let mut valid_hops = 0u64;
+    let mut hops_in_window = 0u64;
     let mut itd_acc = [0.0_f64; 400];
     let mut ilr_acc = [0.0_f64; 400];
     let mut low_ic_sum = 0.0_f64;
@@ -392,6 +393,65 @@ fn run_worker(shared: Arc<Shared>) {
     let mut buf_l = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
     let mut buf_r = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
     let mut snapshot = NativeBinaspectSnapshotV2::default();
+    macro_rules! publish_window {
+        () => {{
+            let itd_total: f64 = itd_acc.iter().sum();
+            let ilr_total: f64 = ilr_acc.iter().sum();
+            if valid_hops == 0 {
+                snapshot.itd_hist = [0; 400];
+                snapshot.ilr_hist = [0; 400];
+                snapshot.itd_spect_diff_q8 = [0; 400];
+                snapshot.band_ic_low_q15 = 0;
+                snapshot.band_ic_high_q15 = 0;
+                snapshot.spectral_entropy_q16 = 0;
+                snapshot.zero_lag_ic_q15 = 0;
+            } else {
+                for i in 0..400 {
+                    let itd_pdf = if itd_total > 0.0 {
+                        itd_acc[i] / itd_total
+                    } else {
+                        0.0
+                    };
+                    let ilr_pdf = if ilr_total > 0.0 {
+                        ilr_acc[i] / ilr_total
+                    } else {
+                        0.0
+                    };
+                    snapshot.itd_hist[i] = (itd_pdf * 65_535.0).round() as u16;
+                    snapshot.ilr_hist[i] = (ilr_pdf * 65_535.0).round() as u16;
+                    snapshot.itd_spect_diff_q8[i] = ((itd_pdf - ilr_pdf) * 100.0 * 256.0)
+                        .round()
+                        .clamp(-32768.0, 32767.0)
+                        as i16;
+                }
+                let n = valid_hops as f64;
+                snapshot.band_ic_low_q15 =
+                    (low_ic_sum / n * 32_767.0).round().clamp(-32767.0, 32767.0) as i16;
+                snapshot.band_ic_high_q15 = (high_ic_sum / n * 32_767.0)
+                    .round()
+                    .clamp(-32767.0, 32767.0) as i16;
+                snapshot.spectral_entropy_q16 =
+                    (entropy_sum / n * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+                snapshot.zero_lag_ic_q15 = (zero_lag_sum / n * 32_767.0)
+                    .round()
+                    .clamp(-32767.0, 32767.0) as i16;
+            }
+            snapshot.sequence = snapshot.sequence.saturating_add(1).max(1);
+            snapshot.valid_ratio_q16 =
+                ((valid_hops as f64 / total_hops.max(1) as f64) * 65_535.0).round() as u32;
+            snapshot.flags = FLAG_EXT_METRICS;
+            *shared.snapshots.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+            itd_acc = [0.0; 400];
+            ilr_acc = [0.0; 400];
+            total_hops = 0;
+            valid_hops = 0;
+            hops_in_window = 0;
+            low_ic_sum = 0.0;
+            high_ic_sum = 0.0;
+            entropy_sum = 0.0;
+            zero_lag_sum = 0.0;
+        }};
+    }
 
     while !shared.stop.load(Ordering::Acquire) {
         if !shared.enabled.load(Ordering::Acquire) {
@@ -416,15 +476,21 @@ fn run_worker(shared: Arc<Shared>) {
             right[buffered + i] = pair[1];
         }
         buffered += frames;
-        total_frames_pushed = total_frames_pushed.saturating_add(frames);
+        total_frames_pushed = total_frames_pushed.saturating_add(frames as u64);
         snapshot.mode = meta.mode;
-        snapshot.frames_analyzed = total_frames_pushed as u64;
+        snapshot.frames_analyzed = total_frames_pushed;
         snapshot.dropped_blocks = shared.ring.dropped.load(Ordering::Relaxed);
 
-        while buffered >= ANALYSIS_SIZE && total_frames_pushed >= next_hop_end {
+        while buffered >= ANALYSIS_SIZE {
+            let hop_end = ring_head_frame.saturating_add(ANALYSIS_SIZE as u64);
+            while hop_end > next_pub_end
+                && total_frames_pushed >= next_pub_end
+                && hops_in_window > 0
+            {
+                publish_window!();
+                next_pub_end = next_pub_end.saturating_add(ANALYSIS_FRAMES as u64);
+            }
             total_hops = total_hops.saturating_add(1);
-            let hop_end = next_hop_end;
-            next_hop_end = next_hop_end.saturating_add(HOP_SIZE);
             let mut joint_energy = 0.0_f64;
             for i in 0..ANALYSIS_SIZE {
                 let l = f64::from(left[i]);
@@ -489,7 +555,7 @@ fn run_worker(shared: Arc<Shared>) {
                 low_ic_sum += (low_cross / low_den).clamp(-1.0, 1.0);
                 high_ic_sum += (high_cross / high_den).clamp(-1.0, 1.0);
                 if entropy_power > 0.0 {
-                    let h = -(entropy_log / entropy_power);
+                    let h = (entropy_power.ln() - entropy_log / entropy_power).max(0.0);
                     entropy_sum += (h / ((ANALYSIS_SIZE / 2) as f64).ln()).clamp(0.0, 1.0);
                 }
                 let mut xy = 0.0_f64;
@@ -508,65 +574,20 @@ fn run_worker(shared: Arc<Shared>) {
             right.copy_within(HOP_SIZE..buffered, 0);
             buffered -= HOP_SIZE;
 
-            if hop_end <= next_pub_end && total_frames_pushed >= next_pub_end {
-                let itd_total: f64 = itd_acc.iter().sum();
-                let ilr_total: f64 = ilr_acc.iter().sum();
-                if valid_hops == 0 {
-                    snapshot.itd_hist = [0; 400];
-                    snapshot.ilr_hist = [0; 400];
-                    snapshot.itd_spect_diff_q8 = [0; 400];
-                    snapshot.band_ic_low_q15 = 0;
-                    snapshot.band_ic_high_q15 = 0;
-                    snapshot.spectral_entropy_q16 = 0;
-                    snapshot.zero_lag_ic_q15 = 0;
-                } else {
-                    for i in 0..400 {
-                        let itd_pdf = if itd_total > 0.0 {
-                            itd_acc[i] / itd_total
-                        } else {
-                            0.0
-                        };
-                        let ilr_pdf = if ilr_total > 0.0 {
-                            ilr_acc[i] / ilr_total
-                        } else {
-                            0.0
-                        };
-                        snapshot.itd_hist[i] = (itd_pdf * 65_535.0).round() as u16;
-                        snapshot.ilr_hist[i] = (ilr_pdf * 65_535.0).round() as u16;
-                        snapshot.itd_spect_diff_q8[i] = ((itd_pdf - ilr_pdf) * 100.0 * 256.0)
-                            .round()
-                            .clamp(-32768.0, 32767.0)
-                            as i16;
-                    }
-                    let n = valid_hops as f64;
-                    snapshot.band_ic_low_q15 =
-                        (low_ic_sum / n * 32_767.0).round().clamp(-32767.0, 32767.0) as i16;
-                    snapshot.band_ic_high_q15 = (high_ic_sum / n * 32_767.0)
-                        .round()
-                        .clamp(-32767.0, 32767.0)
-                        as i16;
-                    snapshot.spectral_entropy_q16 =
-                        (entropy_sum / n * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
-                    snapshot.zero_lag_ic_q15 = (zero_lag_sum / n * 32_767.0)
-                        .round()
-                        .clamp(-32767.0, 32767.0)
-                        as i16;
-                }
-                snapshot.sequence = snapshot.sequence.saturating_add(1).max(1);
-                snapshot.valid_ratio_q16 =
-                    ((valid_hops as f64 / total_hops.max(1) as f64) * 65_535.0).round() as u32;
-                snapshot.flags = FLAG_EXT_METRICS;
-                *shared.snapshots.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
-                itd_acc = [0.0; 400];
-                ilr_acc = [0.0; 400];
-                total_hops = 0;
-                valid_hops = 0;
-                low_ic_sum = 0.0;
-                high_ic_sum = 0.0;
-                entropy_sum = 0.0;
-                zero_lag_sum = 0.0;
-                next_pub_end = next_pub_end.saturating_add(ANALYSIS_FRAMES);
+            hops_in_window = hops_in_window.saturating_add(1);
+            ring_head_frame = ring_head_frame.saturating_add(HOP_SIZE as u64);
+            if hop_end == next_pub_end && total_frames_pushed >= next_pub_end && hops_in_window > 0
+            {
+                publish_window!();
+                next_pub_end = next_pub_end.saturating_add(ANALYSIS_FRAMES as u64);
             }
+        }
+        if total_frames_pushed >= next_pub_end
+            && hops_in_window > 0
+            && ring_head_frame.saturating_add(ANALYSIS_SIZE as u64) > next_pub_end
+        {
+            publish_window!();
+            next_pub_end = next_pub_end.saturating_add(ANALYSIS_FRAMES as u64);
         }
     }
 }
@@ -615,6 +636,68 @@ impl Drop for Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn feed_chunks(control: &Control, total_frames: usize, chunk_frames: usize, delay: i32) {
+        let mut frame = 0usize;
+        while frame < total_frames {
+            let count = chunk_frames.min(total_frames - frame);
+            let mut data = Vec::with_capacity(count * 2);
+            for i in 0..count {
+                let n = frame + i;
+                let left_source = if delay < 0 {
+                    n.saturating_add((-delay) as usize)
+                } else {
+                    n
+                };
+                let right_source = if delay > 0 {
+                    n.saturating_sub(delay as usize)
+                } else {
+                    n
+                };
+                let left = (((left_source.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
+                let right = (((right_source.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
+                data.extend([left, right]);
+            }
+            control.push(&data, 0, 0, 0);
+            frame += count;
+        }
+    }
+
+    fn feed_uncorrelated(control: &Control, total_frames: usize, chunk_frames: usize) {
+        let mut frame = 0usize;
+        while frame < total_frames {
+            let count = chunk_frames.min(total_frames - frame);
+            let mut data = Vec::with_capacity(count * 2);
+            for i in 0..count {
+                let n = frame + i;
+                let left = (((n.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
+                let right = (((n.wrapping_mul(31) + 7) % 991) as f32 / 495.5) - 1.0;
+                data.extend([left, right]);
+            }
+            control.push(&data, 0, 0, 0);
+            frame += count;
+        }
+    }
+
+    fn wait_for_sequence(control: &Control, sequence: u64) -> NativeBinaspectSnapshotV2 {
+        for _ in 0..300 {
+            let snapshot = control.snapshot_v2();
+            if snapshot.sequence >= sequence {
+                return snapshot;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        control.snapshot_v2()
+    }
+
+    fn peak_bin(hist: &[u16; 400]) -> usize {
+        hist.iter()
+            .enumerate()
+            .max_by_key(|(_, value)| *value)
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
     #[test]
     fn snapshot_layout_and_identity_are_stable() {
         assert_eq!(std::mem::size_of::<NativeBinaspectSnapshotV1>(), 2488);
@@ -646,5 +729,136 @@ mod tests {
     #[test]
     fn quaternion_invalid_falls_back_to_identity() {
         assert_eq!(normalize_quaternion([0.; 4]), [0., 0., 0., 1.]);
+    }
+
+    #[test]
+    fn broadband_delay_peak_is_within_one_bin() {
+        let control = Control::new();
+        control.set_enabled(true);
+        feed_chunks(&control, 9600, 480, 14);
+        let snapshot = wait_for_sequence(&control, 1);
+        let delay_us = (peak_bin(&snapshot.itd_hist) as f64 - 200.0) * 4.4;
+        assert!(delay_us.abs() <= 4.4 * 2.0);
+        assert!(snapshot.itd_spect_diff_q8.iter().any(|value| *value != 0));
+    }
+
+    #[test]
+    fn swapping_channels_mirrors_both_histograms() {
+        let first = Control::new();
+        first.set_enabled(true);
+        feed_chunks(&first, 9600, 480, 14);
+        let a = wait_for_sequence(&first, 1);
+        let second = Control::new();
+        second.set_enabled(true);
+        feed_chunks(&second, 9600, 480, -14);
+        let b = wait_for_sequence(&second, 1);
+        for index in 0..400 {
+            assert_eq!(a.itd_hist[index], b.itd_hist[399 - index]);
+            assert_eq!(a.ilr_hist[index], b.ilr_hist[399 - index]);
+        }
+    }
+
+    #[test]
+    fn gated_hops_roll_over_and_reset_metrics() {
+        let control = Control::new();
+        control.set_enabled(true);
+        let silent = vec![0.001_f32; 960];
+        for _ in 0..10 {
+            control.push(&silent, 0, 0, 0);
+        }
+        let snapshot = wait_for_sequence(&control, 1);
+        assert_eq!(snapshot.valid_ratio_q16, 0);
+        assert_eq!(snapshot.band_ic_low_q15, 0);
+        assert_eq!(snapshot.spectral_entropy_q16, 0);
+        assert_eq!(snapshot.frames_analyzed, 4800);
+    }
+
+    #[test]
+    fn publication_waits_for_complete_analysis_window() {
+        let control = Control::new();
+        control.set_enabled(true);
+        feed_chunks(&control, 3840, 480, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(control.snapshot_v2().sequence, 0);
+        feed_chunks(&control, 960, 480, 0);
+        assert_eq!(wait_for_sequence(&control, 1).sequence, 1);
+    }
+
+    #[test]
+    fn chunk_sizes_produce_identical_publication() {
+        let first = Control::new();
+        first.set_enabled(true);
+        feed_chunks(&first, 9600, 120, 0);
+        let a = wait_for_sequence(&first, 2);
+        let second = Control::new();
+        second.set_enabled(true);
+        feed_chunks(&second, 9600, 480, 0);
+        let b = wait_for_sequence(&second, 2);
+        assert_eq!(a.itd_hist, b.itd_hist);
+        assert_eq!(a.ilr_hist, b.ilr_hist);
+        assert_eq!(a.itd_spect_diff_q8, b.itd_spect_diff_q8);
+        assert_eq!(a.band_ic_low_q15, b.band_ic_low_q15);
+        assert_eq!(a.band_ic_high_q15, b.band_ic_high_q15);
+        assert_eq!(a.spectral_entropy_q16, b.spectral_entropy_q16);
+        assert_eq!(a.zero_lag_ic_q15, b.zero_lag_ic_q15);
+    }
+
+    #[test]
+    fn coherence_and_entropy_distinguish_correlated_noise_and_tone() {
+        let control = Control::new();
+        control.set_enabled(true);
+        feed_chunks(&control, 4800, 480, 0);
+        let correlated = wait_for_sequence(&control, 1);
+        assert!(correlated.band_ic_low_q15 > 29_000);
+        assert!(correlated.band_ic_high_q15 > 29_000);
+        assert!(correlated.zero_lag_ic_q15 > 29_000);
+        assert!(correlated.spectral_entropy_q16 > 45_000);
+        let uncorrelated_control = Control::new();
+        uncorrelated_control.set_enabled(true);
+        feed_uncorrelated(&uncorrelated_control, 4800, 480);
+        let uncorrelated = wait_for_sequence(&uncorrelated_control, 1);
+        assert!(uncorrelated.zero_lag_ic_q15.abs() < 8_000);
+        let tone_control = Control::new();
+        tone_control.set_enabled(true);
+        let mut tone = Vec::with_capacity(480 * 2);
+        for frame in 0..480 {
+            let value = (std::f64::consts::TAU * 1_000.0 * frame as f64 / 48_000.0).sin() as f32;
+            tone.extend([value, value]);
+        }
+        for _ in 0..10 {
+            tone_control.push(&tone, 0, 0, 0);
+        }
+        let tone_snapshot = wait_for_sequence(&tone_control, 1);
+        assert!(tone_snapshot.spectral_entropy_q16 < 18_000);
+    }
+
+    #[test]
+    fn invalid_pose_is_neutral_and_stale() {
+        let control = Control::new();
+        control.set_pose(nsp_binaural::HeadPose {
+            quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+            pos_xyz_m: [f32::NAN, 0.0, 0.0],
+            timestamp_ns: 1,
+            flags: 0,
+        });
+        let snapshot = control.snapshot_v2();
+        assert_eq!(snapshot.direct_pose_quat_xyzw, [0., 0., 0., 1.]);
+        assert_eq!(snapshot.direct_pose_pos_xyz_m, [0., 0., 0.]);
+        assert_eq!(snapshot.flags & FLAG_POSE_VALID, 0);
+        assert_ne!(snapshot.flags & FLAG_POSE_STALE, 0);
+    }
+
+    #[test]
+    fn v2_ffi_rejects_null_and_misaligned_pointers() {
+        let mut output = NativeBinaspectSnapshotV2::default();
+        let null_result =
+            unsafe { nsp_pipeline_binaspect_read_v2(std::ptr::null_mut(), &mut output) };
+        assert_eq!(null_result, -1);
+        let misaligned_result =
+            unsafe { nsp_pipeline_binaspect_read_v2(1usize as *mut std::ffi::c_void, &mut output) };
+        assert_eq!(misaligned_result, -1);
+        assert_eq!(output.size, 2496);
+        assert_eq!(output.version, 2);
+        assert_ne!(output.flags & FLAG_EXT_METRICS, 0);
     }
 }

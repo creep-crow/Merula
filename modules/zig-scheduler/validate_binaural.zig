@@ -78,25 +78,23 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     const sample_rate = u.field(value, "sampleRate");
     const effective_rate: u64 = if (sample_rate == .null) 48000 else if (sample_rate == .integer and sample_rate.integer >= 0)
         @intCast(sample_rate.integer)
-    else if (sample_rate == .float and std.math.isFinite(sample_rate.float) and sample_rate.float >= 0 and @trunc(sample_rate.float) == sample_rate.float)
-        @intCast(sample_rate.float)
+    else if (sample_rate == .float and std.math.isFinite(sample_rate.float) and sample_rate.float >= 0 and
+        @floor(sample_rate.float) == sample_rate.float and
+        sample_rate.float <= @as(f64, @floatFromInt(std.math.maxInt(u32))))
+        @intFromFloat(sample_rate.float)
     else
         return error.InvalidBinauralSampleRate;
     if (!allowedRate(effective_rate)) return error.InvalidBinauralSampleRate;
-    // Keep the host parser as the structural/confined-path authority. Older
-    // isolated branches reject the newer headphone rates, so the frozen
-    // six-rate set above remains authoritative for this offline command.
-    const projected = try projectForPlayback(&value, effective_rate);
-    defer u.a.free(projected);
-    var parsed = playback.parseConfined(u.a, projected, root) catch return error.InvalidBinauralConfig;
-    defer parsed.deinit();
     const binaural = u.field(value, "binaural");
     if (binaural != .null and binaural != .object) return error.InvalidBinauralConfig;
     if (binaural == .object) {
         const low_latency = u.field(binaural, "lowLatencyMode");
         if (low_latency != .null and !validString(low_latency, &.{ "auto", "standard", "jit" })) return error.InvalidBinauralConfig;
         const sofa_library = u.field(binaural, "sofaLibrary");
-        if (sofa_library != .null and sofa_library != .string and sofa_library != .object) return error.InvalidBinauralConfig;
+        if (sofa_library != .null and sofa_library != .array) return error.InvalidBinauralConfig;
+        if (sofa_library == .array) for (sofa_library.array.items) |entry| {
+            if (entry != .object) return error.InvalidBinauralConfig;
+        };
     }
     const processing = u.field(value, "outputProcessing");
     if (processing != .null and processing != .object) return error.InvalidBinauralConfig;
@@ -112,6 +110,13 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
             if (source == .string and !std.mem.eql(u8, source.string, "bypass") and fir_file == .null) return error.InvalidBinauralConfig;
         }
     }
+    // Keep the host parser as the structural/confined-path authority. Older
+    // isolated branches reject the newer headphone rates, so the frozen
+    // six-rate set above remains authoritative for this offline command.
+    const projected = try projectForPlayback(&value, effective_rate);
+    defer u.a.free(projected);
+    var parsed = playback.parseConfined(u.a, projected, root) catch return error.InvalidBinauralConfig;
+    defer parsed.deinit();
     const check_assets = u.flag(args, "--check-assets");
     try checkAssets(args, root, path);
     const libraries = u.option(args, "--libraries");
@@ -137,4 +142,22 @@ pub fn run(args: []const []const u8, root: []const u8) !void {
     });
     defer u.a.free(report);
     try std.io.getStdOut().writer().print("{s}\n", .{report});
+}
+
+test "binaural extension validation accepts Track B values" {
+    var parsed = try u.parse("{\"renderer\":\"binaural\",\"sampleRate\":48000.0,\"binaural\":{\"lowLatencyMode\":\"jit\",\"sofaLibrary\":[{\"id\":\"room\"}]},\"outputProcessing\":{\"headphoneCalibration\":{\"source\":\"bypass\",\"compensationPolicy\":\"auto\"}}}");
+    defer parsed.deinit();
+    const sample_rate = u.field(parsed.value, "sampleRate");
+    try std.testing.expect(sample_rate == .float);
+    try std.testing.expectEqual(@as(u64, 48000), @intFromFloat(sample_rate.float));
+    const projected = try projectForPlayback(&parsed.value, 48000);
+    defer u.a.free(projected);
+    try std.testing.expect(std.mem.indexOf(u8, projected, "headphoneCalibration") == null);
+}
+
+test "binaural rate and extension helpers reject invalid values" {
+    try std.testing.expect(allowedRate(44100));
+    try std.testing.expect(!allowedRate(32000));
+    try std.testing.expect(validString(.{ .string = "model-5128" }, &.{ "bypass", "model-5128", "personal" }));
+    try std.testing.expect(!validString(.{ .string = "invalid" }, &.{ "bypass", "model-5128", "personal" }));
 }

@@ -1,4 +1,4 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import {OutputDrafts,isRevisionConflict,scopedUndo} from './output-drafts.js';
 const draft = new OutputDrafts({asio:{sampleRate:48000},binaural:{lowLatencyMode:'auto'}});
 assert.deepEqual(Object.keys(draft.outputs).sort(), ['aoip','asio','wasapi']);
