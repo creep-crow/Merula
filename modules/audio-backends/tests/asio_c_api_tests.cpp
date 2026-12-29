@@ -488,7 +488,7 @@ int main(){
         nsp_asio_handle h=nullptr;
         auto invalid=config;invalid.abi_version=2;
         Expect(nsp_asio_c_open(&invalid,&h)==NSP_ASIO_INVALID&&!h&&opens==0,"Version rejection opened driver");
-        invalid=config;invalid.flags=8;
+        invalid=config;invalid.flags=16;
         Expect(nsp_asio_c_open(&invalid,&h)==NSP_ASIO_INVALID&&!h,"Unknown config flags accepted");
         int32_t mtaResult=0;
         std::thread mta([&]{

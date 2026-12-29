@@ -42,9 +42,9 @@ const fn length(microseconds: usize) -> usize {
 pub(super) const POWER: f32 = 0.049;
 const TRIM: Lane = [0.034_452_61, 0.024_006_83, 0.017_075_48, 0.012_178_19];
 
-// The latest wall is 30 m away in the validated centred layout. A read
-// cursor has space for over 170 ms, including head-centre and jitter offsets.
-const HISTORY: usize = 8192;
+// The latest wall is bounded by the validated 12 m layout. A read cursor has
+// space for over 85 ms, including head-centre and jitter offsets.
+const HISTORY: usize = 4096;
 const MAX_DECAY: usize = length(800_000);
 const RELEASE: usize = length(5_000);
 

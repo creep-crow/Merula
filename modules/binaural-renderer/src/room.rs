@@ -162,17 +162,6 @@ impl Room {
     }
 }
 
-#[cfg(test)]
-mod working_set_tests {
-    use super::*;
-
-    #[test]
-    fn all_three_preallocated_banks_fit_the_admission_ceiling() {
-        let room = Room::new(&crate::BinauralConfig::reference().hybrid);
-        assert!(room.working_set_bytes() <= ROOM_WORKING_SET_LIMIT_BYTES);
-    }
-}
-
 impl Room {
     pub fn new(c: &HybridSpatialConfig) -> Self {
         let materials = early::Materials::new();
@@ -349,5 +338,16 @@ impl Room {
         if !self.rendering() {
             self.reset();
         }
+    }
+}
+
+#[cfg(test)]
+mod working_set_tests {
+    use super::*;
+
+    #[test]
+    fn all_three_preallocated_banks_fit_the_admission_ceiling() {
+        let room = Room::new(&crate::BinauralConfig::reference().hybrid);
+        assert!(room.working_set_bytes() <= Room::working_set_budget_bytes());
     }
 }

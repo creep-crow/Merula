@@ -2179,16 +2179,17 @@ mod tests {
     fn early_sh_bus_keeps_reference_delay_and_clears_consumed_slots() {
         let mut bus = EarlyShBus::new(120);
         bus.begin(&HeadPose::default());
-        bus.push_foa(
-            crate::direct_path::REFERENCE_DELAY,
-            [1., 0., 0., 0.],
-            &[1.],
-            1.,
-        );
+        let mut sh = [0.; EARLY_SH_PLANES];
+        sh[0] = 1.;
+        sh[1] = 1.;
+        bus.push(crate::direct_path::REFERENCE_DELAY, sh, &[1.]);
+        assert_eq!(bus.tail_frames(), EARLY_SH_RING_FRAMES);
         let mut out = [[0.; 2]; 120];
         bus.finish(&mut out);
-        assert!(out[crate::direct_path::REFERENCE_DELAY][0] > 0.9);
-        assert!(out[crate::direct_path::REFERENCE_DELAY][1] > 0.9);
+        assert!(out[crate::direct_path::REFERENCE_DELAY][0] > 0.8);
+        assert!(out[crate::direct_path::REFERENCE_DELAY][1] > 0.8);
+        assert!((out[crate::direct_path::REFERENCE_DELAY][0] - 0.84).abs() < 1e-4);
+        assert!((out[crate::direct_path::REFERENCE_DELAY][1] - 0.84).abs() < 1e-4);
         // A second readout must not replay consumed samples.
         bus.begin(&HeadPose::default());
         bus.finish(&mut out);

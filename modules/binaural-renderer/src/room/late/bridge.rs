@@ -114,10 +114,10 @@ impl Bridge {
             }
             let b = if i < STEPS {
                 let value = &history[at & (HISTORY - 1)];
-                // The FDN/DVN return already carries the unified RT60
-                // envelope. Applying the bridge pole here would count that
-                // decay twice and create a short-room seam dip.
-                diffuse_pressure(value, read)
+                // Match the continuous incident-tap envelope through the
+                // bridge crossfade. The bridge contributes the same RT60
+                // decay as the discrete incident path.
+                diffuse_pressure(value, read).map(|x| x * decay)
             } else {
                 [0.; 2]
             };

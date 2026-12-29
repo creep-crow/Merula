@@ -288,10 +288,14 @@ fn layer1_dynamic_motion_is_bounded() {
 
 #[test]
 fn layer1_room_working_set_and_ring_aliasing_are_proven() {
-    assert!(MAX_ROOM_WORKING_SET_BYTES <= 1_258_291);
+    const {
+        assert!(MAX_ROOM_WORKING_SET_BYTES <= 1_258_291);
+    }
     assert_eq!(EARLY_RING_FRAMES, 4_096);
     assert!(EARLY_RING_FRAMES.is_power_of_two());
-    assert!(REFERENCE_DELAY < EARLY_RING_FRAMES);
+    const {
+        assert!(REFERENCE_DELAY < EARLY_RING_FRAMES);
+    }
     let source =
         fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/room/early.rs")).unwrap();
     assert!(
@@ -431,13 +435,15 @@ mutation_gate!(mutation_02_early_ring_is_power_of_two, {
     assert_eq!(EARLY_RING_FRAMES & (EARLY_RING_FRAMES - 1), 0);
 });
 mutation_gate!(mutation_03_room_ring_has_margin, {
+    const {
+        assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + 480);
+    }
     let mut seen = [false; EARLY_RING_FRAMES];
     for cursor in 0..EARLY_RING_FRAMES * 3 {
         let index = cursor & (EARLY_RING_FRAMES - 1);
         assert!(!seen[index] || cursor >= EARLY_RING_FRAMES);
         seen[index] = true;
     }
-    assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + 480);
 });
 mutation_gate!(mutation_04_domain_has_lower_wall_margin, {
     let mut c = config(480, 1.0);
@@ -533,7 +539,9 @@ mutation_gate!(mutation_13_no_dataset_literals_in_room, {
 mutation_gate!(mutation_14_three_bank_budget_is_explicit, {
     let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/room.rs")).unwrap();
     assert!(text.contains("banks: [Bank; 3]"));
-    assert!(MAX_ROOM_WORKING_SET_BYTES <= 1_258_291);
+    const {
+        assert!(MAX_ROOM_WORKING_SET_BYTES <= 1_258_291);
+    }
 });
 
 // Ten metamorphic invariants.  Each compares a transformation of the same

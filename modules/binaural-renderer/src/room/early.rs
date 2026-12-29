@@ -273,10 +273,10 @@ impl Tap {
 // A wall receives every source. Group by fractional phase before running
 // the allpasses, leaving just two contiguous scaled adds per ray. Adjacent
 // phase weights sum to 1 and their first moment is the exact travel time.
-// Every quarter of a sample is a third-order Thiran, including a pure
+// Every third of a sample is a third-order Thiran, including a pure
 // 3-frame delay. Wrap from the final phase to the *same* first filter
 // one sample later, so there is no phase jump at an integer boundary.
-const PHASES: usize = 4;
+const PHASES: usize = 3;
 const BASE: f64 = 2. + 2. / PHASES as f64;
 
 #[derive(Clone, Copy)]
