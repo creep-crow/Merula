@@ -352,9 +352,19 @@ jobs:
           $dstDir = 'C:\MerulaCiPython'
           if (Test-Path -LiteralPath $dstDir) { Remove-Item -LiteralPath $dstDir -Recurse -Force }
           New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+          & icacls.exe $dstDir /setowner '*S-1-5-32-544' /Q
+          if ($LASTEXITCODE) { throw 'Failed to set owner on staged CI Python root' }
+          & icacls.exe $dstDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-5-11:(OI)(CI)RX' /Q
+          if ($LASTEXITCODE) { throw 'Failed to lock ACL on staged CI Python root' }
           & robocopy $srcDir $dstDir /E /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "Failed to stage CI Python runtime (robocopy exit $LASTEXITCODE)" }
           $global:LASTEXITCODE = 0
+          & icacls.exe $dstDir /setowner '*S-1-5-32-544' /T /Q
+          if ($LASTEXITCODE) { throw 'Failed to set owner on staged CI Python tree' }
+          Get-ChildItem -LiteralPath $dstDir -Force | ForEach-Object {
+            & icacls.exe $_.FullName /reset /T /Q
+            if ($LASTEXITCODE) { throw "Failed to reset inherited ACL on $($_.FullName)" }
+          }
           $stagedPython = Join-Path $dstDir 'python.exe'
           & $stagedPython -c "import jsonschema; print(jsonschema.__version__)"
           if ($LASTEXITCODE) { throw 'Staged CI Python smoke check failed' }
