@@ -7283,10 +7283,10 @@
     },
     {
       "path": "modules/zig-scheduler/module_guard.zig",
-      "sha256": "d3e8ddf613b13d88091f4301831dd1976899adbc7f3f6175c4a2f68c521ca993",
+      "sha256": "78d6d8f8ac16687d6d661f2b26b7d0336aac52108459c4ef67e584150f9b2e96",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 78355
+      "bytes": 81693
     },
     {
       "path": "modules/zig-scheduler/native.zig",
