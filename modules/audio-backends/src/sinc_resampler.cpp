@@ -667,6 +667,7 @@ struct ContiguousSlice {
 
 // Splits [firstFrame, firstFrame + tapCount) intersected with [validBegin, validEnd)
 // in a power-of-two ring buffer into at most 2 contiguous slices.
+template <bool ClampNonNegative>
 std::size_t BuildRingSlices(
     const float* ringData,
     std::size_t ringCapacity,
@@ -677,40 +678,11 @@ std::size_t BuildRingSlices(
     std::size_t channels,
     ContiguousSlice (&slices)[2]) noexcept {
     const std::int64_t windowEnd = firstFrame + static_cast<std::int64_t>(tapCount);
-    const std::int64_t effectiveBegin = std::max<std::int64_t>(
-        0, std::max<std::int64_t>(validBegin, validEnd - static_cast<std::int64_t>(ringCapacity)));
-    const std::int64_t lo = std::max<std::int64_t>(firstFrame, effectiveBegin);
-    const std::int64_t hi = std::min<std::int64_t>(windowEnd, validEnd);
-    if (lo >= hi) return 0;
-
-    const std::size_t total = static_cast<std::size_t>(hi - lo);
-    const std::size_t tapOffset = static_cast<std::size_t>(lo - firstFrame);
-    const std::size_t mask = ringCapacity - 1;
-    const std::size_t startIdx = static_cast<std::size_t>(lo) & mask;
-    const std::size_t untilWrap = ringCapacity - startIdx;
-
-    if (total <= untilWrap) {
-        slices[0] = {ringData + startIdx * channels, tapOffset, total};
-        return 1;
-    }
-    slices[0] = {ringData + startIdx * channels, tapOffset, untilWrap};
-    slices[1] = {ringData, tapOffset + untilWrap, total - untilWrap};
-    return 2;
-}
-
-// Same as BuildRingSlices but allows negative frame indices (used by Stage 1 intermediate ring).
-std::size_t BuildSignedRingSlices(
-    const float* ringData,
-    std::size_t ringCapacity,
-    std::int64_t validBegin,
-    std::int64_t validEnd,
-    std::int64_t firstFrame,
-    std::size_t tapCount,
-    std::size_t channels,
-    ContiguousSlice (&slices)[2]) noexcept {
-    const std::int64_t windowEnd = firstFrame + static_cast<std::int64_t>(tapCount);
-    const std::int64_t effectiveBegin = std::max<std::int64_t>(
+    std::int64_t effectiveBegin = std::max<std::int64_t>(
         validBegin, validEnd - static_cast<std::int64_t>(ringCapacity));
+    if constexpr (ClampNonNegative) {
+        effectiveBegin = std::max<std::int64_t>(0, effectiveBegin);
+    }
     const std::int64_t lo = std::max<std::int64_t>(firstFrame, effectiveBegin);
     const std::int64_t hi = std::min<std::int64_t>(windowEnd, validEnd);
     if (lo >= hi) return 0;
@@ -758,6 +730,7 @@ inline void EvaluatePolyphaseContiguous(
     for (std::size_t c = 0; c < channels; ++c) out[c] = sums[c];
 }
 
+template <bool ClampNonNegative>
 inline void EvaluatePolyphaseRing(
     const PolyphaseSpec& spec,
     const float* ringData,
@@ -769,7 +742,7 @@ inline void EvaluatePolyphaseRing(
     alignas(32) float sums[kMaxChannels]{};
     if (ringData != nullptr && validEnd > validBegin) {
         ContiguousSlice slices[2];
-        const std::size_t numSlices = BuildRingSlices(
+        const std::size_t numSlices = BuildRingSlices<ClampNonNegative>(
             ringData, ringCapacity, validBegin, validEnd, spec.firstFrame, spec.tapCount, channels, slices);
         for (std::size_t s = 0; s < numSlices; ++s) {
             if (spec.exactPhase) {
@@ -789,58 +762,87 @@ inline void EvaluatePolyphaseRing(
     for (std::size_t c = 0; c < channels; ++c) out[c] = sums[c];
 }
 
-void HalfBandDecimateBoundaryContig(
-    std::int64_t centerFrame,
-    const float* frames,
-    std::int64_t validBegin,
-    std::int64_t validEnd,
-    std::size_t channels,
-    const PolyphaseTables& tables,
-    float* out) noexcept {
-    for (std::size_t c = 0; c < channels; ++c) out[c] = 0.0f;
-    if (frames == nullptr || validEnd <= validBegin) return;
+struct ContiguousFrameView {
+    static constexpr bool kUseRing = false;
 
-    if (centerFrame >= validBegin && centerFrame < validEnd) {
-        const float* p = frames + static_cast<std::size_t>(centerFrame - validBegin) * channels;
-        const float w = tables.halfBandCenter;
-        for (std::size_t c = 0; c < channels; ++c) out[c] = p[c] * w;
+    const float* data = nullptr;
+    std::int64_t validBegin = 0;
+    std::int64_t validEnd = 0;
+
+    ContiguousFrameView(const float* frames, std::int64_t baseFrame, std::size_t frameCount) noexcept
+        : data(frames),
+          validBegin(baseFrame),
+          validEnd(baseFrame + static_cast<std::int64_t>(frameCount)) {}
+
+    std::size_t CacheRingCapacity() const noexcept { return 0; }
+
+    const float* FramePtr(std::int64_t frame, std::size_t channels) const noexcept {
+        return data + static_cast<std::size_t>(frame - validBegin) * channels;
     }
-    for (std::size_t j = 0; j < kHalfBandOddPairs; ++j) {
-        const std::int64_t off = static_cast<std::int64_t>(2 * j + 1);
-        const float w = tables.halfBandOdd[j];
-        const std::int64_t fL = centerFrame - off;
-        const std::int64_t fR = centerFrame + off;
-        const bool hasL = (fL >= validBegin && fL < validEnd);
-        const bool hasR = (fR >= validBegin && fR < validEnd);
-        if (hasL && hasR) {
-            const float* pL = frames + static_cast<std::size_t>(fL - validBegin) * channels;
-            const float* pR = frames + static_cast<std::size_t>(fR - validBegin) * channels;
-            for (std::size_t c = 0; c < channels; ++c) out[c] += (pL[c] + pR[c]) * w;
-        } else if (hasL) {
-            const float* pL = frames + static_cast<std::size_t>(fL - validBegin) * channels;
-            for (std::size_t c = 0; c < channels; ++c) out[c] += pL[c] * w;
-        } else if (hasR) {
-            const float* pR = frames + static_cast<std::size_t>(fR - validBegin) * channels;
-            for (std::size_t c = 0; c < channels; ++c) out[c] += pR[c] * w;
+
+    const float* InteriorHalfBandCenterPtr(std::int64_t centerFrame, std::size_t channels) const noexcept {
+        if (data != nullptr &&
+            centerFrame - kHalfBandRadius >= validBegin &&
+            centerFrame + kHalfBandRadius < validEnd) {
+            return FramePtr(centerFrame, channels);
         }
+        return nullptr;
     }
-}
+};
 
-void HalfBandDecimateBoundaryRing(
+struct RingFrameView {
+    static constexpr bool kUseRing = true;
+
+    const float* data = nullptr;
+    std::size_t ringCapacity = 0;
+    std::size_t ringMask = 0;
+    std::int64_t validBegin = 0;
+    std::int64_t validEnd = 0;
+
+    RingFrameView(
+        const float* ringData,
+        std::size_t capacity,
+        std::int64_t rawValidBegin,
+        std::int64_t rawValidEnd) noexcept
+        : data(ringData),
+          ringCapacity(capacity),
+          ringMask(capacity - 1),
+          validBegin(std::max<std::int64_t>(
+              0, std::max<std::int64_t>(rawValidBegin, rawValidEnd - static_cast<std::int64_t>(capacity)))),
+          validEnd(rawValidEnd) {}
+
+    std::size_t CacheRingCapacity() const noexcept { return ringCapacity; }
+
+    const float* FramePtr(std::int64_t frame, std::size_t channels) const noexcept {
+        return data + (static_cast<std::size_t>(frame) & ringMask) * channels;
+    }
+
+    const float* InteriorHalfBandCenterPtr(std::int64_t centerFrame, std::size_t channels) const noexcept {
+        if (data != nullptr &&
+            centerFrame - kHalfBandRadius >= validBegin &&
+            centerFrame + kHalfBandRadius < validEnd) {
+            const std::size_t centerIdx = static_cast<std::size_t>(centerFrame) & ringMask;
+            constexpr std::size_t kHbRadiusU = static_cast<std::size_t>(kHalfBandRadius);
+            if (centerIdx >= kHbRadiusU && centerIdx + kHbRadiusU < ringCapacity) {
+                return data + centerIdx * channels;
+            }
+        }
+        return nullptr;
+    }
+};
+
+template <class FrameView>
+void HalfBandDecimateBoundary(
     std::int64_t centerFrame,
-    const float* ringData,
-    std::size_t ringCapacity,
-    std::int64_t effectiveBegin,
-    std::int64_t validEnd,
+    const FrameView& view,
     std::size_t channels,
     const PolyphaseTables& tables,
     float* out) noexcept {
     for (std::size_t c = 0; c < channels; ++c) out[c] = 0.0f;
-    if (ringData == nullptr || validEnd <= effectiveBegin) return;
+    if (view.data == nullptr || view.validEnd <= view.validBegin) return;
 
-    const std::size_t mask = ringCapacity - 1;
-    if (centerFrame >= effectiveBegin && centerFrame < validEnd) {
-        const float* p = ringData + (static_cast<std::size_t>(centerFrame) & mask) * channels;
+    if (centerFrame >= view.validBegin && centerFrame < view.validEnd) {
+        const float* p = view.FramePtr(centerFrame, channels);
         const float w = tables.halfBandCenter;
         for (std::size_t c = 0; c < channels; ++c) out[c] = p[c] * w;
     }
@@ -849,17 +851,17 @@ void HalfBandDecimateBoundaryRing(
         const float w = tables.halfBandOdd[j];
         const std::int64_t fL = centerFrame - off;
         const std::int64_t fR = centerFrame + off;
-        const bool hasL = (fL >= effectiveBegin && fL < validEnd);
-        const bool hasR = (fR >= effectiveBegin && fR < validEnd);
+        const bool hasL = (fL >= view.validBegin && fL < view.validEnd);
+        const bool hasR = (fR >= view.validBegin && fR < view.validEnd);
         if (hasL && hasR) {
-            const float* pL = ringData + (static_cast<std::size_t>(fL) & mask) * channels;
-            const float* pR = ringData + (static_cast<std::size_t>(fR) & mask) * channels;
+            const float* pL = view.FramePtr(fL, channels);
+            const float* pR = view.FramePtr(fR, channels);
             for (std::size_t c = 0; c < channels; ++c) out[c] += (pL[c] + pR[c]) * w;
         } else if (hasL) {
-            const float* pL = ringData + (static_cast<std::size_t>(fL) & mask) * channels;
+            const float* pL = view.FramePtr(fL, channels);
             for (std::size_t c = 0; c < channels; ++c) out[c] += pL[c] * w;
         } else if (hasR) {
-            const float* pR = ringData + (static_cast<std::size_t>(fR) & mask) * channels;
+            const float* pR = view.FramePtr(fR, channels);
             for (std::size_t c = 0; c < channels; ++c) out[c] += pR[c] * w;
         }
     }
@@ -945,7 +947,7 @@ void HighQualitySinc::SampleRing(
     const PolyphaseTables& tables = GetTables();
     PolyphaseSpec spec{};
     if (TrySelectStaticPolyphase(position, step, tables, spec)) {
-        EvaluatePolyphaseRing(spec, ringData, ringCapacity, validBegin, validEnd, channels, out);
+        EvaluatePolyphaseRing<true>(spec, ringData, ringCapacity, validBegin, validEnd, channels, out);
         return;
     }
 
@@ -963,7 +965,7 @@ void HighQualitySinc::SampleRing(
         dc += ComputeProtoWeightsChunk(tables.proto, f, count, position, scale, chunkWeights);
         if (ringData != nullptr && validEnd > validBegin) {
             ContiguousSlice slices[2];
-            const std::size_t numSlices = BuildRingSlices(
+            const std::size_t numSlices = BuildRingSlices<true>(
                 ringData, ringCapacity, validBegin, validEnd, f, count, channels, slices);
             for (std::size_t s = 0; s < numSlices; ++s) {
                 AccumulateSpanExact(slices[s].pcm, chunkWeights + slices[s].tapOffset, slices[s].count, channels, sums);
@@ -1086,40 +1088,12 @@ struct HighQualitySincSession::State {
         FillPolyphaseSpec(position, customBank, kFirstOffsetCompact, kTapsCompact, spec);
     }
 
-    void EvaluateStage2FromStage1(
-        const PolyphaseSpec& spec,
-        std::int64_t validBegin,
-        std::int64_t validEnd,
-        std::size_t channels,
-        std::span<float> out) const noexcept {
-        alignas(32) float sums[kMaxChannels]{};
-        ContiguousSlice slices[2];
-        const std::size_t numSlices = BuildSignedRingSlices(
-            stage1Ring, kStage1RingFrames, validBegin, validEnd, spec.firstFrame, spec.tapCount, channels, slices);
-        for (std::size_t s = 0; s < numSlices; ++s) {
-            if (spec.exactPhase) {
-                AccumulateSpanExact(slices[s].pcm, spec.row0 + slices[s].tapOffset, slices[s].count, channels, sums);
-            } else {
-                AccumulateSpanInterp(
-                    slices[s].pcm,
-                    spec.row0 + slices[s].tapOffset,
-                    spec.row1 + slices[s].tapOffset,
-                    spec.alpha,
-                    slices[s].count,
-                    channels,
-                    sums);
-            }
-        }
-        for (std::size_t c = 0; c < channels; ++c) out[c] = sums[c];
-    }
-
-    void SampleTwoStageContiguous(
+    template <class FrameView>
+    void SampleTwoStage(
         double position,
         double step,
         std::size_t channels,
-        const float* frames,
-        std::int64_t baseFrame,
-        std::size_t frameCount,
+        const FrameView& view,
         const PolyphaseTables& tables,
         std::span<float> out) noexcept {
         const double pos2 = position * 0.5;
@@ -1129,36 +1103,31 @@ struct HighQualitySincSession::State {
 
         const std::int64_t needBegin = spec.firstFrame;
         const std::int64_t needEnd = spec.firstFrame + static_cast<std::int64_t>(spec.tapCount);
-        const std::int64_t validBegin = baseFrame;
-        const std::int64_t validEnd = baseFrame + static_cast<std::int64_t>(frameCount);
 
-        if (!stage1Valid || lastUseRing || lastInputPtr != frames || stage1Channels != channels ||
+        if (!stage1Valid || lastUseRing != FrameView::kUseRing || lastInputPtr != view.data ||
+            lastRingCapacity != view.CacheRingCapacity() || stage1Channels != channels ||
             needBegin < stage1Begin || needBegin > stage1End ||
             needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
             stage1Begin = needBegin;
             stage1End = needBegin;
             stage1Channels = channels;
-            lastInputPtr = frames;
-            lastRingCapacity = 0;
-            lastUseRing = false;
+            lastInputPtr = view.data;
+            lastRingCapacity = view.CacheRingCapacity();
+            lastUseRing = FrameView::kUseRing;
             stage1Valid = true;
         }
 
-        const std::int64_t completeEnd = FloorDiv2(validEnd - 1 - kHalfBandRadius) + 1;
+        const std::int64_t completeEnd = FloorDiv2(view.validEnd - 1 - kHalfBandRadius) + 1;
         const std::int64_t computeFrom = std::max<std::int64_t>(stage1End, needBegin);
 
         for (std::int64_t m = computeFrom; m < needEnd; ++m) {
             float* dst = stage1Ring + (static_cast<std::size_t>(m) & kStage1RingMask) * channels;
             const std::int64_t centerFrame = m * 2;
-            if (frames != nullptr &&
-                centerFrame - kHalfBandRadius >= validBegin &&
-                centerFrame + kHalfBandRadius < validEnd) {
-                const float* centerPtr = frames + static_cast<std::size_t>(centerFrame - validBegin) * channels;
+            if (const float* centerPtr = view.InteriorHalfBandCenterPtr(centerFrame, channels)) {
                 HalfBandDecimateFrame(
                     centerPtr, tables.halfBandCenter, tables.halfBandOdd, kHalfBandOddPairs, channels, dst);
             } else {
-                HalfBandDecimateBoundaryContig(
-                    centerFrame, frames, validBegin, validEnd, channels, tables, dst);
+                HalfBandDecimateBoundary(centerFrame, view, channels, tables, dst);
             }
         }
 
@@ -1167,77 +1136,7 @@ struct HighQualitySincSession::State {
         const std::int64_t minKeep = std::max<std::int64_t>(stage1Begin, needEnd - static_cast<std::int64_t>(kStage1RingFrames));
         stage1Begin = std::min<std::int64_t>(minKeep, stage1End);
 
-        EvaluateStage2FromStage1(spec, needBegin, needEnd, channels, out);
-    }
-
-    void SampleTwoStageRing(
-        double position,
-        double step,
-        std::size_t channels,
-        const float* ringData,
-        std::size_t ringCapacity,
-        std::int64_t validBegin,
-        std::int64_t validEnd,
-        const PolyphaseTables& tables,
-        std::span<float> out) noexcept {
-        const double pos2 = position * 0.5;
-        const double step2 = step * 0.5;
-        PolyphaseSpec spec{};
-        SelectSingleStageBank(pos2, step2, tables, spec);
-
-        const std::int64_t needBegin = spec.firstFrame;
-        const std::int64_t needEnd = spec.firstFrame + static_cast<std::int64_t>(spec.tapCount);
-        const std::int64_t effectiveBegin = std::max<std::int64_t>(
-            0, std::max<std::int64_t>(validBegin, validEnd - static_cast<std::int64_t>(ringCapacity)));
-
-        if (!stage1Valid || !lastUseRing || lastInputPtr != ringData || lastRingCapacity != ringCapacity ||
-            stage1Channels != channels || needBegin < stage1Begin || needBegin > stage1End ||
-            needEnd > stage1End + static_cast<std::int64_t>(kStage1RingFrames)) {
-            stage1Begin = needBegin;
-            stage1End = needBegin;
-            stage1Channels = channels;
-            lastInputPtr = ringData;
-            lastRingCapacity = ringCapacity;
-            lastUseRing = true;
-            stage1Valid = true;
-        }
-
-        const std::int64_t completeEnd = FloorDiv2(validEnd - 1 - kHalfBandRadius) + 1;
-        const std::int64_t computeFrom = std::max<std::int64_t>(stage1End, needBegin);
-        const std::size_t ringMask = ringCapacity - 1;
-        const std::size_t hbRadiusU = static_cast<std::size_t>(kHalfBandRadius);
-
-        for (std::int64_t m = computeFrom; m < needEnd; ++m) {
-            float* dst = stage1Ring + (static_cast<std::size_t>(m) & kStage1RingMask) * channels;
-            const std::int64_t centerFrame = m * 2;
-            if (ringData != nullptr &&
-                centerFrame - kHalfBandRadius >= effectiveBegin &&
-                centerFrame + kHalfBandRadius < validEnd) {
-                const std::size_t centerIdx = static_cast<std::size_t>(centerFrame) & ringMask;
-                if (centerIdx >= hbRadiusU && centerIdx + hbRadiusU < ringCapacity) {
-                    HalfBandDecimateFrame(
-                        ringData + centerIdx * channels,
-                        tables.halfBandCenter,
-                        tables.halfBandOdd,
-                        kHalfBandOddPairs,
-                        channels,
-                        dst);
-                } else {
-                    HalfBandDecimateBoundaryRing(
-                        centerFrame, ringData, ringCapacity, effectiveBegin, validEnd, channels, tables, dst);
-                }
-            } else {
-                HalfBandDecimateBoundaryRing(
-                    centerFrame, ringData, ringCapacity, effectiveBegin, validEnd, channels, tables, dst);
-            }
-        }
-
-        const std::int64_t newCachedEnd = std::max<std::int64_t>(stage1End, std::min<std::int64_t>(needEnd, completeEnd));
-        stage1End = newCachedEnd;
-        const std::int64_t minKeep = std::max<std::int64_t>(stage1Begin, needEnd - static_cast<std::int64_t>(kStage1RingFrames));
-        stage1Begin = std::min<std::int64_t>(minKeep, stage1End);
-
-        EvaluateStage2FromStage1(spec, needBegin, needEnd, channels, out);
+        EvaluatePolyphaseRing<false>(spec, stage1Ring, kStage1RingFrames, needBegin, needEnd, channels, out);
     }
 };
 
@@ -1282,7 +1181,8 @@ void HighQualitySincSession::SampleContiguous(
         return;
     }
     if (step <= kTwoStageMaxStep) {
-        state_->SampleTwoStageContiguous(position, step, channels, frames, baseFrame, frameCount, tables, out);
+        const ContiguousFrameView view(frames, baseFrame, frameCount);
+        state_->SampleTwoStage(position, step, channels, view, tables, out);
         return;
     }
     state_->stage1Valid = false;
@@ -1307,11 +1207,12 @@ void HighQualitySincSession::SampleRing(
         state_->stage1Valid = false;
         PolyphaseSpec spec{};
         state_->SelectSingleStageBank(position, step, tables, spec);
-        EvaluatePolyphaseRing(spec, ringData, ringCapacity, validBegin, validEnd, channels, out);
+        EvaluatePolyphaseRing<true>(spec, ringData, ringCapacity, validBegin, validEnd, channels, out);
         return;
     }
     if (step <= kTwoStageMaxStep) {
-        state_->SampleTwoStageRing(position, step, channels, ringData, ringCapacity, validBegin, validEnd, tables, out);
+        const RingFrameView view(ringData, ringCapacity, validBegin, validEnd);
+        state_->SampleTwoStage(position, step, channels, view, tables, out);
         return;
     }
     state_->stage1Valid = false;

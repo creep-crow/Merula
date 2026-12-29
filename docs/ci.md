@@ -177,7 +177,8 @@ status check for branch protection:
     writer; see the [phase evidence](binaural/VALIDATION.md) for measured
     scope), runs Zig unit tests and `native_library_probe.exe` compilation via
     `-TestOnly` (reusing the prebuilt `-O ReleaseSafe` `merula-scheduler.exe`
-    and executing the unified `modules/zig-scheduler/tests_root.zig` suite in
+    and executing the unified `modules/zig-scheduler/tests_root.zig` suite,
+    including `signal_levels.zig` and `lsac_filter.zig`, in
     `-O Debug` by default, with `-TestOptimize ReleaseSafe` available for opt-in
     optimized unit test runs and `build/zig-local-cache` cached alongside
     `build/zig-cache`), scheduler lifecycle (`Test-Scheduler.py`), native ASIO
@@ -186,8 +187,12 @@ status check for branch protection:
     playback migration contracts (`Test-WebHostUser.ps1`, running
     `Test-WebHost.py` and `Test-PlaybackMigration.py` and writing
     `build/ci-logs/playback-migration.json`), Python `unittest` suites across
-    `modules/pipeline-init` and `modules/telemetry`, and synthetic profile
-    extraction (`tools/capture-profile/test_extract.py`).
+    `modules/pipeline-init` and `modules/telemetry`, live recording isolation
+    (`modules/croksor/Test-RecordingIsolation.py`, writing
+    `build/ci-logs/recording-isolation.json`), standalone spatial renderer DLL
+    loading (`tools/spatial-renderer/Test-Load.py`), synthetic profile
+    extraction (`tools/capture-profile/test_extract.py`), and offline profile
+    import validation (`tools/capture-profile/test_resolve.py`).
   - `rust-offline` (`-Suite LsacAdapter,Binaural,MediaFoundationDecoder -SkipCrossPlatform`):
     runs the isolated `LsacAdapter`, `Binaural` (renderer, dispatch and Windows
     profile tests), and `MediaFoundationDecoder` (`nsp-mf-decoder` and
@@ -195,7 +200,10 @@ status check for branch protection:
     offline Rust suites.
   - `native-cpp` (`-Suite Wasapi,SincResampler,NativeCapture,Asio,SpatialRenderer,FreeSurround,PackageRelease -SkipCrossPlatform`):
     prepares only the pinned LLVM and Zig toolchains and runs the isolated
-    C/C++ and Zig host-ABI suites plus `PackageRelease` (`tools/ci`).
+    C/C++ and Zig host-ABI suites (including
+    `tools/asio-output/Test-ControlWorker.py` for the fake-DLL ASIO
+    owner-worker lifecycle test in `output_control_tests.zig`) plus
+    `PackageRelease` (`tools/ci`).
 - `source-and-contracts` (`ubuntu-latest`, `needs: [build-and-lint, test-shards]`,
   `if: always()`): verifies that both `build-and-lint` and all `test-shards`
   succeeded so branch-protection rules targeting `source-and-contracts` remain
