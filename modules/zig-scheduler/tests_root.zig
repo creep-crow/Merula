@@ -2,6 +2,7 @@
 // Imports every standalone scheduler test module so `zig test` compiles,
 // links, and deduplicates all unit tests in a single invocation.
 comptime {
+    _ = @import("native.zig");
     _ = @import("stop_proof.zig");
     _ = @import("common.zig");
     _ = @import("fault.zig");

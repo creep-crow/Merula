@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
- DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
- linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
+ outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,
+ DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
+ linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
  parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
  EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
 } from './configuration-model.js';
@@ -232,7 +232,6 @@ assert.equal(MIN_LINEAR_GAIN,0);
 assert.equal(MAX_LINEAR_GAIN,16);
 assert.equal(MIN_DELAY_FRAMES,0);
 assert.equal(MAX_DELAY_FRAMES,48000);
-assert.equal(MAX_DELAY_MS,1000);
 assert.equal(MUTE_DB_TOKEN,'-inf');
 
 // linearToDb & dbToLinear conversions and zero-gain mute handling
@@ -250,19 +249,12 @@ assert.ok(Math.abs(dbToLinear(MAX_GAIN_DB)-16)<1e-12);
 assert.ok(Number.isNaN(dbToLinear(Number.NaN)));
 assert.ok(Number.isNaN(dbToLinear(Infinity)));
 
-// framesToMs & msToFrames conversions at 48 kHz
+// framesToMs conversions at 48 kHz
 assert.equal(framesToMs(0),0);
 assert.equal(framesToMs(48),1);
 assert.equal(framesToMs(24),0.5);
 assert.equal(framesToMs(48000),1000);
-assert.equal(msToFrames(0),0);
-assert.equal(msToFrames(1),48);
-assert.equal(msToFrames(0.5),24);
-assert.equal(msToFrames(1000),48000);
-assert.equal(msToFrames(-0),0);
-assert.equal(Object.is(msToFrames(-0),0),true);
 assert.ok(Number.isNaN(framesToMs(Number.NaN)));
-assert.ok(Number.isNaN(msToFrames(Number.NaN)));
 
 // Input formatting & lossless 48 kHz frame round-trips
 assert.equal(formatDbInput(1),'0');
@@ -589,10 +581,7 @@ const wasapiMuteInvert=structuredClone(wasapiBase);
 wasapiMuteInvert.lsac.mute=[true,false];
 wasapiMuteInvert.lsac.invert=[false,true];
 assert.equal(hasStructuralChanges(wasapiBase,wasapiMuteInvert),false);
-assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,false,false]),[false,true,false,false]);
-assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,true,false]),[true,true,false,true]);
-assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,true,true,false]),[true,false,false,true]);
-console.log('PASS per-channel mute/invert defaults, speaker-identity migration, live-DSP classification, and ephemeral solo mute computation');
+console.log('PASS per-channel mute/invert defaults, speaker-identity migration, and live-DSP classification');
 
 for(const outputBackend of ['asio','wasapi']){
  const base=prepare({...original,outputBackend,lsac:outputBackend==='wasapi'?{enabled:true,filterFile:'C:/test.nbf'}:null},'playback');
