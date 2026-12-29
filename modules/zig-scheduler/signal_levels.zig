@@ -30,9 +30,15 @@ pub const BinaspectSnapshot = extern struct {
     itd_spect_diff_q8: [400]i16,
     direct_pose_quat_xyzw: [4]f32,
     direct_pose_pos_xyz_m: [3]f32,
+    reserved: u32,
     pose_age_us: u64,
 };
 pub const BinaspectQuery = *const fn (?*anyopaque, *BinaspectSnapshot) callconv(.C) c_int;
+
+comptime {
+    if (@sizeOf(BinaspectSnapshot) != 2488) @compileError("unexpected Binaspect snapshot size");
+    if (@offsetOf(BinaspectSnapshot, "pose_age_us") != 2480) @compileError("unexpected pose age offset");
+}
 
 pub const Binaspect = struct {
     query: ?BinaspectQuery = null,
@@ -47,40 +53,47 @@ pub const Binaspect = struct {
         var sample: BinaspectSnapshot = undefined;
         if (query(self.pipeline, &sample) != 0 or sample.size != @sizeOf(BinaspectSnapshot) or
             sample.version != 1 or sample.sequence <= self.last_sequence or
+            sample.sequence >= (1 << 53) or sample.frames_analyzed >= (1 << 53) or
+            sample.dropped_blocks >= (1 << 53) or sample.pose_age_us >= (1 << 53) or
+            sample.reserved != 0 or
             sample.valid_ratio_q16 > 65_535 or sample.mode > 2 or sample.tap_point > 8 or
             !validPose(sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
         @memcpy(dest[0..4], "NSPB");
-        std.mem.writeInt(u32, dest[4..8], 1, .little);
+        std.mem.writeInt(u32, dest[4..][0..4], 1, .little);
         var at: usize = 8;
-        std.mem.writeInt(u64, dest[at .. at + 8], sample.sequence, .little);
+        std.mem.writeInt(u64, dest[at..][0..8], sample.sequence, .little);
         at += 8;
-        std.mem.writeInt(u64, dest[at .. at + 8], sample.frames_analyzed, .little);
+        std.mem.writeInt(u64, dest[at..][0..8], sample.frames_analyzed, .little);
         at += 8;
-        std.mem.writeInt(u64, dest[at .. at + 8], sample.dropped_blocks, .little);
+        std.mem.writeInt(u64, dest[at..][0..8], sample.dropped_blocks, .little);
         at += 8;
         for ([_]u32{ sample.mode, sample.tap_point, sample.flags, sample.valid_ratio_q16 }) |value| {
-            std.mem.writeInt(u32, dest[at .. at + 4], value, .little);
+            std.mem.writeInt(u32, dest[at..][0..4], value, .little);
             at += 4;
         }
-        std.mem.writeInt(u64, dest[at .. at + 8], sample.pose_age_us, .little);
+        std.mem.writeInt(u64, dest[at..][0..8], sample.pose_age_us, .little);
         at += 8;
-        for (sample.direct_pose_quat_xyzw ++ sample.direct_pose_pos_xyz_m) |value| {
-            std.mem.writeInt(u32, dest[at .. at + 4], @bitCast(value), .little);
+        for (sample.direct_pose_quat_xyzw) |value| {
+            std.mem.writeInt(u32, dest[at..][0..4], @bitCast(value), .little);
+            at += 4;
+        }
+        for (sample.direct_pose_pos_xyz_m) |value| {
+            std.mem.writeInt(u32, dest[at..][0..4], @bitCast(value), .little);
             at += 4;
         }
         for (sample.itd_hist) |value| {
-            std.mem.writeInt(u16, dest[at .. at + 2], value, .little);
+            std.mem.writeInt(u16, dest[at..][0..2], value, .little);
             at += 2;
         }
         for (sample.ilr_hist) |value| {
-            std.mem.writeInt(u16, dest[at .. at + 2], value, .little);
+            std.mem.writeInt(u16, dest[at..][0..2], value, .little);
             at += 2;
         }
         for (sample.itd_spect_diff_q8) |value| {
-            std.mem.writeInt(i16, dest[at .. at + 2], value, .little);
+            std.mem.writeInt(i16, dest[at..][0..2], value, .little);
             at += 2;
         }
-        std.mem.writeInt(u64, dest[at .. at + 8], 0, .little);
+        std.mem.writeInt(u64, dest[at..][0..8], 0, .little);
         self.last_sequence = sample.sequence;
         return dest[0..wire_size];
     }
@@ -114,11 +127,11 @@ pub const Meter = struct {
             sample.max_peak < sample.peak or (sample.max_peak > 1) != (sample.over_frames > 0)) return null;
         // Explicit wire order: Python struct <4sIQQff. No PCM or native pointers.
         @memcpy(dest[0..4], "NSPL");
-        std.mem.writeInt(u32, dest[4..8], 1, .little);
-        std.mem.writeInt(u64, dest[8..16], sample.frames, .little);
-        std.mem.writeInt(u64, dest[16..24], sample.over_frames, .little);
-        std.mem.writeInt(u32, dest[24..28], @bitCast(sample.peak), .little);
-        std.mem.writeInt(u32, dest[28..32], @bitCast(sample.max_peak), .little);
+        std.mem.writeInt(u32, dest[4..][0..4], 1, .little);
+        std.mem.writeInt(u64, dest[8..][0..8], sample.frames, .little);
+        std.mem.writeInt(u64, dest[16..][0..8], sample.over_frames, .little);
+        std.mem.writeInt(u32, dest[24..][0..4], @bitCast(sample.peak), .little);
+        std.mem.writeInt(u32, dest[28..][0..4], @bitCast(sample.max_peak), .little);
         self.last_frames = sample.frames;
         return dest[0..32];
     }
@@ -271,4 +284,35 @@ test "public signal route carries bounded source counters only" {
     try std.testing.expectEqual(@as(usize, 8), status.object.count());
     try std.testing.expectEqual(@as(u64, 120_000), try u.number(u.field(status, "ageUs")));
     try std.testing.expectEqualStrings("stale", try u.string(u.field(status, "fault")));
+}
+
+test "binaspect wire framing validates pose and sequence watermark" {
+    const Stub = struct {
+        fn query(ctx: ?*anyopaque, out: *BinaspectSnapshot) callconv(.C) c_int {
+            const src: *const BinaspectSnapshot = @ptrCast(@alignCast(ctx orelse return -1));
+            out.* = src.*;
+            return 0;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 2488), @sizeOf(BinaspectSnapshot));
+    try std.testing.expectEqual(@as(usize, 2480), @offsetOf(BinaspectSnapshot, "pose_age_us"));
+    var sample: BinaspectSnapshot = std.mem.zeroes(BinaspectSnapshot);
+    sample.size = @sizeOf(BinaspectSnapshot);
+    sample.version = 1;
+    sample.sequence = 1;
+    sample.mode = 2;
+    sample.valid_ratio_q16 = 65_535;
+    sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
+    var reader = Binaspect{ .query = Stub.query, .pipeline = &sample };
+    var wire: [2492]u8 = undefined;
+    const packet = reader.read(&wire).?;
+    try std.testing.expectEqualStrings("NSPB", packet[0..4]);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, packet[8..][0..8], .little));
+    try std.testing.expect(reader.read(&wire) == null);
+    sample.sequence = 2;
+    sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 0 };
+    try std.testing.expect(reader.read(&wire) == null);
+    sample.sequence = 3;
+    sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
+    try std.testing.expect(reader.read(&wire) != null);
 }

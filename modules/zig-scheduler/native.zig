@@ -1,5 +1,6 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const binaural = @import("binaural.zig");
+const signal_levels = @import("signal_levels.zig");
 const std = @import("std");
 const u = @import("common.zig");
 const module_guard = @import("module_guard.zig");
@@ -1085,6 +1086,7 @@ pub const Pipeline = struct {
         return query();
     }
     pub fn prepareBinauralExtension(self: *Pipeline, entries: []const binaural.TlvEntry) !*anyopaque {
+        if (entries.len > 64) return error.BinauralExtensionUnavailable;
         const prepare = try u.symbol(*const fn (?*anyopaque, [*]const binaural.TlvEntry, u32, *?*anyopaque) callconv(.C) c_int, &self.lib, "nsp_pipeline_prepare_binaural_ext_v1");
         var out: ?*anyopaque = null;
         if (prepare(self.handle, entries.ptr, @intCast(entries.len), &out) != 0) return error.BinauralExtensionUnavailable;
@@ -1115,8 +1117,8 @@ pub const Pipeline = struct {
     pub fn hptfSnapshotDestroy(self: *Pipeline, snapshot: *anyopaque) void {
         if (u.symbol(*const fn (*anyopaque) callconv(.C) void, &self.lib, "nsp_hptf_snapshot_destroy") catch null) |destroy| destroy(snapshot);
     }
-    pub fn binaspectRead(self: *Pipeline, out: *anyopaque) !c_int {
-        const read = try u.symbol(*const fn (?*anyopaque, *anyopaque) callconv(.C) c_int, &self.lib, "nsp_pipeline_binaspect_read_v1");
+    pub fn binaspectRead(self: *Pipeline, out: *signal_levels.BinaspectSnapshot) !c_int {
+        const read = try u.symbol(*const fn (?*anyopaque, *signal_levels.BinaspectSnapshot) callconv(.C) c_int, &self.lib, "nsp_pipeline_binaspect_read_v1");
         return read(self.handle, out);
     }
     pub fn initUnified(dll: []const u8, path: []const u8, scaled: bool, reference: f64, config: @import("desktop_playback.zig").Config) !Pipeline {

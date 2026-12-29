@@ -38,12 +38,21 @@ def _level(frames=4800, over=0, peak=0.5, maximum=0.75, version=1):
     return struct.pack("<4sIQQff", b"NSPL", version, frames, over, peak, maximum)
 
 
-def _binaspect(sequence=1, *, pose=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)):
+def _binaspect(
+    sequence=1,
+    *,
+    frames=4800,
+    dropped=0,
+    pose_age=0,
+    reserved=0,
+    pose=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+):
     packet = bytearray(telemetry_service._BINASPECT_SIZE)
-    struct.pack_into("<4sIQQQ", packet, 0, b"NSPB", 1, sequence, 4800, 0)
-    struct.pack_into("<IIIIQ", packet, 32, 1, 0, 1, 65535, 0)
+    struct.pack_into("<4sIQQQ", packet, 0, b"NSPB", 1, sequence, frames, dropped)
+    struct.pack_into("<IIIIQ", packet, 32, 1, 0, 1, 65535, pose_age)
     struct.pack_into("<7f", packet, 56, *pose)
     struct.pack_into("<400H", packet, 84, *([1] + [0] * 399))
+    struct.pack_into("<Q", packet, 2484, reserved)
     return bytes(packet)
 
 
@@ -110,6 +119,19 @@ class SignalReportTests(unittest.TestCase):
         self.assertEqual(reports.binaspect()["sequence"], 1)
         reports.accept(_binaspect(3)[:-1])
         self.assertEqual(reports.binaspect()["sequence"], 1)
+
+    def test_binaspect_rejects_bounds_and_reserved_trailer(self):
+        for packet in (
+            _binaspect(0),
+            _binaspect(2**53),
+            _binaspect(1, frames=2**53),
+            _binaspect(1, dropped=2**53),
+            _binaspect(1, pose_age=2**53),
+            _binaspect(2, reserved=1),
+        ):
+            reports = telemetry_service._SignalReports(lambda: 10.0)
+            reports.accept(packet)
+            self.assertIsNone(reports.binaspect())
 
     def test_direct_udp_auth_fallback_without_disk_or_audio_and_snapshot_isolation(
         self,

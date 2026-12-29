@@ -2,6 +2,7 @@
 """Separate service process: raw UDP ingress, metering, read-only HTTP/WebSocket."""
 
 import base64
+import copy
 from collections import deque
 import hashlib
 import hmac
@@ -316,7 +317,16 @@ def _decode_binaspect(payload):
     mode, tap_point, flags, valid_ratio = struct.unpack_from("<IIII", payload, 32)
     pose_age = struct.unpack_from("<Q", payload, 48)[0]
     pose = struct.unpack_from("<7f", payload, 56)
-    if mode > 2 or tap_point > 8 or valid_ratio > 65_535:
+    if (
+        not 0 < sequence < 2**53
+        or not 0 <= frames < 2**53
+        or not 0 <= dropped < 2**53
+        or not 0 <= pose_age < 2**53
+        or struct.unpack_from("<Q", payload, 2484)[0] != 0
+        or mode > 2
+        or tap_point > 8
+        or valid_ratio > 65_535
+    ):
         return None
     if not all(math.isfinite(value) for value in pose) or any(
         abs(value) > 1e6 for value in pose[4:]
@@ -568,7 +578,7 @@ class _SignalReports:
             now = self.clock()
             if self._binaspect is None or not 0 <= now - self._binaspect_at < 2.5:
                 return None
-            return self._binaspect.copy()
+            return copy.deepcopy(self._binaspect)
 
 
 def _device_status(report, backend, *, binaural=False):
