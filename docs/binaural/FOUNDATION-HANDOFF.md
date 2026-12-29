@@ -123,7 +123,7 @@
 | `src/dsp/output_processing.rs`、`src/dsp/convolution.rs` | P0 双声道 EQ、向量化实数 FFT 错相 UPOLS 卷积（`2954822`）、延迟和限幅。实测房间与校准不能重复卷积。P2 单独准备 BRIR 能量归一化和多级 NUPOLS。P3 独立部署左右耳 HpTF，验证 65,536 taps 上限与头尾交接。 |
 | `abi-exports.json`、`Check-AbiExports.py`、`test_abi_exports.py`、`README.md` | P0 核对 Rust 源码、清单、文档、生成 DLL 与 Zig 的符号及布局。确认旧导出仍在、已移除导出未恢复、未声明的 `nsp_*` 会失败。 |
 
-**导出核对。** 审计中 42/52 是过期断言，46/56 只含新增的四个双耳操作。加入能力查询与 3 个 AoIP 备机诊断查询（`nsp_aoip_standby_{levels,slow_flows,first_error}_v1`）后的清单为 **47 个核心符号，启用 `aoip-output` 共 60 个**（47 核心 + 13 `aoip-output`）。后续以[导出清单](../../modules/croksor/abi-exports.json)与实际 DLL 的完整集合为准。功能测试还要验证以下调用。
+**导出核对。** 审计中 42/52 是过期断言，46/56 只含新增的四个双耳操作，加入能力查询与 3 个 AoIP 备机诊断查询（`nsp_aoip_standby_{levels,slow_flows,first_error}_v1`）后的前版清单为 47/60。在 `87359df` 新增 `nsp_pipeline_post_dsp_levels_v1` 后，当前清单为 **48 个核心符号，启用 `aoip-output` 共 61 个**（48 核心 + 13 `aoip-output`）。后续以[导出清单](../../modules/croksor/abi-exports.json)与实际 DLL 的完整集合为准。功能测试还要验证以下调用。
 
 | 符号 | 调用契约 |
 |---|---|

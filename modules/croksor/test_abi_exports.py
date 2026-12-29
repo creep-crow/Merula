@@ -34,26 +34,35 @@ def _format_coff(names: list[str]) -> str:
 
 class AbiExportsContractTests(unittest.TestCase):
     def test_scheduler_pipeline_lookups_have_a_matching_export(self) -> None:
-        native = MODULE_DIR.parent / "zig-scheduler" / "native.zig"
-        lookups = set(re.findall(r'"(nsp_pipeline_\w+)"', native.read_text("utf-8")))
+        scheduler_dir = MODULE_DIR.parent / "zig-scheduler"
+        pattern = re.compile(
+            r'"(nsp_(?:pipeline|aoip|output_dsp|convolution|packet)_\w+)"'
+        )
+        lookups: set[str] = set()
+        for zig_file in sorted(scheduler_dir.glob("*.zig")):
+            lookups.update(pattern.findall(zig_file.read_text("utf-8")))
         self.assertLessEqual(
             set(BINAURAL_EXPORTS) - {"nsp_pipeline_update_binaural_config"},
             lookups,
         )
-        resident = MODULE_DIR.parent / "zig-scheduler" / "aoip_resident.zig"
-        aoip_lookups = set(re.findall(r'"(nsp_aoip_\w+)"', resident.read_text("utf-8")))
         self.assertLessEqual(
             {
                 "nsp_aoip_standby_levels_v1",
                 "nsp_aoip_standby_first_error_v1",
                 "nsp_aoip_standby_slow_flows_v1",
             },
-            aoip_lookups,
+            lookups,
+        )
+        self.assertLessEqual(
+            {
+                "nsp_pipeline_post_dsp_levels_v1",
+                "nsp_pipeline_request_primary_lane",
+            },
+            lookups,
         )
         manifest = MOD.load_manifest(MODULE_DIR)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
         self.assertLessEqual(lookups, expected)
-        self.assertLessEqual(aoip_lookups, expected)
 
     def test_core_build_rejects_aoip_routes_even_when_supported_by_other_builds(
         self,
