@@ -1326,6 +1326,13 @@ class BinauralStackTests(unittest.TestCase):
             (8, []),
         )
 
+    def test_imported_memset_iat_thunk_is_a_terminal_crt_leaf(self):
+        function = stack.Function(
+            "memset",
+            ["180955aa0: ff 25 00 00 00 00\tjmpq\t*__imp_memset(%rip)"],
+        )
+        self.assertEqual(stack.inspect_frame(0x180955AA0, function, None), (8, []))
+
     def test_output_writer_chain_is_bounded_and_reaches_processor(self):
         symbols, records, rdata = fixture()
         self.add_writer_chain(symbols, records)

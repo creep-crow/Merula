@@ -370,11 +370,10 @@ def disassembly(lines):
 
 def inspect_frame(address, function, record):
     """Cross-check PE frame size against contiguous, byte-counted x64 code."""
-    # Imported CRT leaves such as ``sincos`` and ``memset`` have no local code
-    # or unwind record in the release image. Charge the Win64 return address
-    # and stop at the explicitly-listed leaf instead of treating it as an
-    # unresolved first-party edge.
-    if function.name.lstrip("<") in KNOWN_LEAF_SYMBOLS and not function.lines:
+    # Imported CRT leaves such as ``sincos`` and ``memset`` may appear without
+    # local code or as a single IAT ``jmpq`` thunk without .pdata unwind data.
+    # Always charge the Win64 return address and stop at the listed leaf.
+    if function.name.lstrip("<") in KNOWN_LEAF_SYMBOLS:
         return 8, []
     end, prologue, size = unwind_frame(record) if record else (None, 0, 0)
     cursor = address

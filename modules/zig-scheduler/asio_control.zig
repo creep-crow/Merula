@@ -311,11 +311,11 @@ test "ASIO binaural rates require the additive v1 interface and preserve speaker
     try std.testing.expectError(error.BinauralRequiresStereo, Backend.nativeFlags(&cfg, true));
     cfg.output_channels = 2;
     cfg.source_channels = 2;
-    for ([_]f64{ 0, 48000.5, 88200, std.math.inf(f64), std.math.nan(f64) }) |rate| {
+    for ([_]f64{ 0, 32000, 48000.5, 384000, std.math.inf(f64), std.math.nan(f64) }) |rate| {
         cfg.sample_rate = rate;
         try std.testing.expectError(error.InvalidBinauralSampleRate, Backend.nativeFlags(&cfg, true));
     }
-    for ([_]f64{ 44100, 48000, 96000 }) |rate| {
+    for ([_]f64{ 44100, 48000, 88200, 96000, 176400, 192000 }) |rate| {
         cfg.sample_rate = rate;
         try std.testing.expectError(error.AsioBinauralAbiRequired, Backend.nativeFlags(&cfg, false));
         try expectEqual(@as(u32, 7), try Backend.nativeFlags(&cfg, true));

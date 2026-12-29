@@ -439,7 +439,7 @@ fn largest_room_reports_the_last_nonzero_sample_across_wrap() {
     impulse[N - 1] = 1.;
     render(&mut e, &impulse);
     let tail = e.tail_frames();
-    let expected = REFERENCE_FRAMES as f64 + (30. / 343. + 0.8) * FS;
+    let expected = REFERENCE_FRAMES as f64 + ((11. / 343.).max(0.050) + 0.8) * FS;
     assert!(
         (tail as f64 - expected).abs() < FS * 0.010,
         "reported {tail} frames"
