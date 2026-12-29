@@ -81,9 +81,12 @@ checks. Duplicate tags and malformed entries return `-111`.
 HpTF snapshot v1 accepts immutable stereo 48 kHz impulse responses up to 65,536
 taps. A zero-tap snapshot clears the slot. Preparation clones the bank on the
 control thread, and commit publishes it through the same writer handoff used by
-the output pool. The 10 Hz Binaspect reader exports a fixed 2,488-byte native
-snapshot. Scheduler packets use authenticated `NSPB` framing and are independent
-of the existing `NSPL` and `NSPR` reports.
+the output pool. The 10 Hz Binaspect readers export the frozen 2,488-byte v1 native snapshot and
+the 2,496-byte v2 snapshot, which appends four explicit metrics at offset 2,488.
+Scheduler packets use authenticated `NSPB` framing. Version 1 is 2,492 bytes with
+its strict zero 8-byte trailer. Version 2 is 2,500 bytes and appends the metric
+bytes after that preserved v1 prefix. Both are independent of the existing
+`NSPL` and `NSPR` reports.
 
 Creation, standalone updates and the inner headphone payload of a coordinated reload use the same layout. The first two fields are `size` and `version` as unsigned 32-bit integers. Windows x64 callers use the following exact sizes and offsets.
 
@@ -123,4 +126,4 @@ The pipeline serializes coordinated commits and standalone configuration writes 
 
 - Source & manifest check: `python modules/croksor/Check-AbiExports.py`
 - Unit tests: `python -m unittest discover -s modules/croksor -p "test_*.py"`
-- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 70 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.
+- Build-time PE/COFF DLL export-table check: `tools/Build-Product.ps1` invokes `Check-AbiExports.py --dll <nsp_croksor.dll> --readobj <llvm-readobj> --features aoip-output`, verifying that all 71 declared symbols are present, all 12 removed symbols are absent, and no undeclared `nsp_*` symbols are exported.

@@ -357,8 +357,7 @@ SNAPSHOT = obj(
     events=array(ref("event"), 256),
 )
 SNAPSHOT["properties"]["pcmUpmixedBed"] = array(ref("channel"), 8, 8)
-optional(SNAPSHOT, "hoaInput", "lastBlockFrames")
-SNAPSHOT["properties"]["hoaInput"] = enum("0OA", "1OA", "2OA", "3OA", "4OA")
+SNAPSHOT["properties"]["hoaInput"] = ref("hoaInput")
 SNAPSHOT["properties"]["lastBlockFrames"] = dict(
     type="integer", minimum=1, maximum=4096
 )
@@ -369,8 +368,7 @@ SNAPSHOT_V03 = obj(
     events=array(ref("eventV03"), 256),
 )
 SNAPSHOT_V03["properties"]["pcmUpmixedBed"] = array(ref("channelV03"), 8, 8)
-optional(SNAPSHOT_V03, "hoaInput", "lastBlockFrames")
-SNAPSHOT_V03["properties"]["hoaInput"] = enum("0OA", "1OA", "2OA", "3OA", "4OA")
+SNAPSHOT_V03["properties"]["hoaInput"] = ref("hoaInput")
 SNAPSHOT_V03["properties"]["lastBlockFrames"] = dict(
     type="integer", minimum=1, maximum=4096
 )
@@ -496,19 +494,20 @@ BINASPECT = obj(
     bandIcHighQ15=dict(type="integer", minimum=-32768, maximum=32767),
     spectralEntropyQ16=dict(type="integer", minimum=0, maximum=65535),
     zeroLagIcQ15=dict(type="integer", minimum=-32768, maximum=32767),
-    peakWidthUs=dict(type="number", minimum=0),
+    peakWidthUs=nullable(dict(type="number", minimum=0)),
     directPose=dict(
         type="object",
         properties={
             "quat": array(dict(type="number"), 4, 4),
             "position": array(dict(type="number"), 3, 3),
+            "ageUs": UINT,
             "stale": BOOL,
             "valid": BOOL,
         },
         required=["quat", "position", "stale", "valid"],
         additionalProperties=False,
     ),
-    hoaInput=enum("0OA", "1OA", "2OA", "3OA", "4OA"),
+    hoaInput=ref("hoaInput"),
     iamfIngress=dict(
         type="object",
         properties={"state": enum("not-implemented")},
@@ -516,9 +515,20 @@ BINASPECT = obj(
         additionalProperties=False,
     ),
 )
+HOA_INPUT = obj(
+    state=enum("live", "unavailable", "not-implemented"),
+    order=nullable(dict(type="integer", minimum=0, maximum=4)),
+    channelCount=dict(type="integer", minimum=0, maximum=25),
+    channels=array(ID, 25),
+)
 optional(
     BINASPECT,
     "version",
+    "poseAgeUs",
+    "poseValid",
+    "poseStale",
+    "directPoseQuat",
+    "directPosePos",
     "bandIcLowQ15",
     "bandIcHighQ15",
     "spectralEntropyQ16",
@@ -547,6 +557,7 @@ SCHEMA = {
         channelV03=CHANNEL_V03,
         tap=TAP,
         tapV03=TAP_V03,
+        hoaInput=HOA_INPUT,
     ),
     "oneOf": [
         SNAPSHOT,
@@ -556,6 +567,7 @@ SCHEMA = {
         SUBSCRIPTION,
         HISTORY,
         BINASPECT,
+        HOA_INPUT,
     ],
 }
 
@@ -1021,13 +1033,69 @@ def validate(message):
             )
     elif kind == "snapshot":
         check_snapshot(message)
+    elif kind == "binaspect":
+        require(message["sequence"] >= 1, "binaspect sequence must advance")
+        pose = message["directPose"]
+        pose_valid = message.get("poseValid", pose["valid"])
+        pose_stale = message.get("poseStale", pose["stale"])
+        require(pose["valid"] == pose_valid, "direct pose validity mismatch")
+        require(
+            pose["stale"] == (not pose_valid or pose_stale),
+            "direct pose stale mismatch",
+        )
+        if pose_valid:
+            require(
+                abs(sum(x * x for x in pose["quat"]) - 1.0) <= 1e-3,
+                "measured pose quaternion must be unit length",
+            )
+        if message.get("version") == 2:
+            require(
+                message["flags"] & 0x20 != 0, "v2 binaspect requires extended metrics"
+            )
+            require(
+                all(
+                    key in message
+                    for key in (
+                        "bandIcLowQ15",
+                        "bandIcHighQ15",
+                        "spectralEntropyQ16",
+                        "zeroLagIcQ15",
+                    )
+                ),
+                "v2 metrics missing",
+            )
+        if "hoaInput" in message:
+            check_hoa_input(message["hoaInput"])
     elif kind == "history":
         check_history(message)
     return message
 
 
+def check_hoa_input(value):
+    state = value["state"]
+    if state == "live":
+        order = value["order"]
+        require(
+            order is not None and value["channelCount"] == (order + 1) ** 2,
+            "live HOA order/channel count mismatch",
+        )
+        require(
+            len(value["channels"]) == value["channelCount"],
+            "live HOA channel list mismatch",
+        )
+    else:
+        require(
+            value["order"] is None
+            and value["channelCount"] == 0
+            and value["channels"] == [],
+            "unavailable HOA must be empty",
+        )
+
+
 def check_snapshot(m):
     compact = m["schemaVersion"] == "0.3.0"
+    if "hoaInput" in m:
+        check_hoa_input(m["hoaInput"])
     if "pcmUpmixedBed" in m:
         bed = m["pcmUpmixedBed"]
         require(

@@ -36,5 +36,7 @@ comptime {
     _ = @import("pcm_window_identity.zig");
     _ = @import("primary_election.zig");
     _ = @import("signal_levels.zig");
+    _ = @import("sofa_library_web.zig");
+    _ = @import("validate_binaural.zig");
     _ = @import("lsac_filter.zig");
 }

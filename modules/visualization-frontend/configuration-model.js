@@ -669,7 +669,7 @@ function headphoneSettings(settings={}){
  return {enabled:true,mode:'hybrid',equalLoudnessMatch:true,headRadiusMm:87.5,maxDirectObjects:16,hoaOrder:3,
   decoder:'bimagls',nearFieldDvf:true,
   externalization:0.65,rt60MidS:0.28,roomDimsM:[4.2,5,2.8],drrFrontProtectDb:3,lfeGainDb:0,
-  sofaFile:null,brirFile:null,decayTrimS:null,lowLatencyMode:'auto',...settings,
+  sofaFile:null,sofaLibrary:null,brirFile:null,decayTrimS:null,lowLatencyMode:'auto',...settings,
   crossfeed:{angleDeg:30,feedDb:-4.5,lowpassHz:700,itdUs:220,...settings?.crossfeed}};
 }
 
@@ -999,7 +999,7 @@ export function preserveStereoGainEdit(saved,next){
  return comparable(edited)===comparable(next)?edited:next;
 }
 
-function stripLiveDspFields(config){
+export function stripLiveDspFields(config){
  const copy=normalizedPlayback(config);
  delete copy.master;
  if(copy.pcmCapture){

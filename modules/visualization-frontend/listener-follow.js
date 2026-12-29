@@ -32,6 +32,44 @@ export function directPoseTransform(pose) {
     return [x, z, -y];
   };
   if (!pose || typeof pose !== 'object') return null;
+  if (Array.isArray(pose.quat) && Array.isArray(pose.position)) {
+    if (pose.valid === false || pose.quat.length !== 4 || pose.position.length !== 3 ||
+        !pose.quat.every(Number.isFinite) || !pose.position.every(Number.isFinite)) return null;
+    const [x, y, z, w] = pose.quat;
+    const norm = Math.hypot(x, y, z, w);
+    if (!Number.isFinite(norm) || norm < 1e-8) return null;
+    const qx = x / norm, qy = y / norm, qz = z / norm, qw = w / norm;
+    const r = [
+      [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+      [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+      [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)],
+    ];
+    // Input right/front/up maps to output right/up/back as (x, z, -y).
+    const t = [[1, 0, 0], [0, 0, 1], [0, -1, 0]];
+    const out = t.map((row, i) => t.map((column, j) => row.reduce((sum, value, k) => sum + value * r[k][j] * column[k], 0)));
+    const trace = out[0][0] + out[1][1] + out[2][2];
+    let oqx, oqy, oqz, oqw;
+    if (trace > 0) {
+      const s = 2 * Math.sqrt(trace + 1);
+      oqw = 0.25 * s; oqx = (out[2][1] - out[1][2]) / s; oqy = (out[0][2] - out[2][0]) / s; oqz = (out[1][0] - out[0][1]) / s;
+    } else if (out[0][0] > out[1][1] && out[0][0] > out[2][2]) {
+      const s = 2 * Math.sqrt(1 + out[0][0] - out[1][1] - out[2][2]);
+      oqw = (out[2][1] - out[1][2]) / s; oqx = 0.25 * s; oqy = (out[0][1] + out[1][0]) / s; oqz = (out[0][2] + out[2][0]) / s;
+    } else if (out[1][1] > out[2][2]) {
+      const s = 2 * Math.sqrt(1 + out[1][1] - out[0][0] - out[2][2]);
+      oqw = (out[0][2] - out[2][0]) / s; oqx = (out[0][1] + out[1][0]) / s; oqy = 0.25 * s; oqz = (out[1][2] + out[2][1]) / s;
+    } else {
+      const s = 2 * Math.sqrt(1 + out[2][2] - out[0][0] - out[1][1]);
+      oqw = (out[1][0] - out[0][1]) / s; oqx = (out[0][2] + out[2][0]) / s; oqy = (out[1][2] + out[2][1]) / s; oqz = 0.25 * s;
+    }
+    return {
+      quat: [oqx, oqy, oqz, oqw],
+      position: [pose.position[0], pose.position[2], -pose.position[1]],
+      valid: pose.valid !== false,
+      stale: pose.stale === true,
+      provenance: pose.stale === true ? 'stale' : 'measured',
+    };
+  }
   const right = convert(pose.right), front = convert(pose.front), up = convert(pose.up);
   if (!right || !front || !up) return null;
   return { right, front, up, provenance: pose.provenance ?? 'measured' };

@@ -1,94 +1,113 @@
-/**
- * Draft isolation for output configuration. Drafts are kept separate from the
- * active raw JSON until an explicit commit. The class is deliberately DOM and
- * transport independent so the configuration page can use it offline.
- */
+/** Draft isolation for output configuration. */
 const clone = value => value == null ? value : structuredClone(value);
+const keysFor = path => String(path).split('.').filter(Boolean);
+function readAt(root, path, fallback) {
+  let value = root;
+  for (const key of keysFor(path)) {
+    if (value == null || !Object.hasOwn(value, key)) return fallback;
+    value = value[key];
+  }
+  return value;
+}
+function writeAt(root, path, value) {
+  const keys = keysFor(path);
+  if (!keys.length) throw new TypeError('path required');
+  let node = root;
+  for (const key of keys.slice(0, -1)) {
+    if (!node[key] || typeof node[key] !== 'object' || Array.isArray(node[key])) node[key] = {};
+    node = node[key];
+  }
+  node[keys.at(-1)] = clone(value);
+}
+function mergeInto(target, source) {
+  for (const [key, value] of Object.entries(source ?? {})) {
+    if (value && typeof value === 'object' && !Array.isArray(value) && target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])) mergeInto(target[key], value);
+    else target[key] = clone(value);
+  }
+  return target;
+}
 
 export class OutputDrafts {
   constructor(initial = {}, rendererDrafts = {}) {
     this.raw = clone(initial) ?? {};
-    this.rendererDrafts = clone(rendererDrafts) ?? {};
-    this.outputs = {
-      asio: clone(this.rendererDrafts.asio ?? this.raw.asio ?? {}),
-      wasapi: clone(this.rendererDrafts.wasapi ?? this.raw.wasapi ?? {}),
-      aoip: clone(this.rendererDrafts.aoip ?? this.raw.aoip ?? {}),
-    };
-    this.rates = clone(this.rendererDrafts.rates ?? this.raw.rates ?? {});
-    this.headphoneCalibration = clone(this.rendererDrafts.headphoneCalibration ?? this.raw.outputProcessing?.headphoneCalibration ?? null);
-    this.lowLatencyMode = this.rendererDrafts.lowLatencyMode ?? this.raw.binaural?.lowLatencyMode ?? 'auto';
+    this.rendererDrafts = mergeInto(clone(this.raw), clone(rendererDrafts) ?? {});
+    this.outputs = {asio: {}, wasapi: {}, aoip: {}};
+    this.rates = {};
+    this.headphoneCalibration = null;
+    this.lowLatencyMode = 'auto';
     this.rawDirty = false;
+    this.formDirty = false;
+    this.undoStack = [];
     this.revision = null;
     this.conflict = null;
+    this._syncDerived();
   }
-  get(path, fallback) {
-    const value = path.split('.').reduce((node, key) => node?.[key], this.rendererDrafts);
-    return value === undefined ? fallback : value;
+  _syncDerived() {
+    for (const key of Object.keys(this.outputs)) this.outputs[key] = clone(this.rendererDrafts[key] ?? {});
+    this.rates = clone(this.rendererDrafts.rates ?? {});
+    this.headphoneCalibration = clone(this.rendererDrafts.outputProcessing?.headphoneCalibration ?? this.rendererDrafts.headphoneCalibration ?? null);
+    this.lowLatencyMode = this.rendererDrafts.binaural?.lowLatencyMode ?? this.rendererDrafts.lowLatencyMode ?? 'auto';
   }
+  get(path, fallback) { return readAt(this.rendererDrafts, path, fallback); }
   set(path, value) {
-    const keys = String(path).split('.');
-    let node = this.rendererDrafts;
-    for (const key of keys.slice(0, -1)) node = node[key] ??= {};
-    node[keys.at(-1)] = clone(value);
-    const [root, field] = String(path).split('.');
-    if (Object.hasOwn(this.outputs, root)) this.outputs[root][field] = clone(value);
-    if (root === 'rates') this.rates[field] = clone(value);
-    if (path === 'headphoneCalibration') this.headphoneCalibration = clone(value);
-    if (path === 'lowLatencyMode') this.lowLatencyMode = value;
-    this.rawDirty = true;
+    const previous = clone(this.get(path));
+    this.undoStack.push({path: String(path), value: previous});
+    writeAt(this.rendererDrafts, path, value);
+    this.formDirty = true;
+    this._syncDerived();
     return this;
   }
   patch(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('draft must be an object');
-    this.rendererDrafts = {...this.rendererDrafts, ...clone(value)};
-    for (const key of ['asio', 'wasapi', 'aoip']) if (value[key]) this.outputs[key] = {...this.outputs[key], ...clone(value[key])};
-    if (value.rates) this.rates = {...this.rates, ...clone(value.rates)};
-    if (value.headphoneCalibration) this.headphoneCalibration = clone(value.headphoneCalibration);
-    if (value.lowLatencyMode) this.lowLatencyMode = value.lowLatencyMode;
-    this.rawDirty = true;
+    this.undoStack.push({path: '', value: clone(this.rendererDrafts)});
+    mergeInto(this.rendererDrafts, value);
+    this.formDirty = true;
+    this._syncDerived();
     return this;
+  }
+  markRawDirty(value = true) { this.rawDirty = Boolean(value); return this; }
+  undo(path = null) {
+    const index = path == null ? this.undoStack.length - 1 : this.undoStack.findLastIndex(entry => entry.path === String(path));
+    if (index < 0) return false;
+    const entry = this.undoStack.splice(index, 1)[0];
+    if (entry.path) writeAt(this.rendererDrafts, entry.path, entry.value);
+    else this.rendererDrafts = clone(entry.value);
+    this.formDirty = true;
+    this._syncDerived();
+    return true;
   }
   reset() {
-    this.rendererDrafts = clone(this.raw);
-    this.outputs = {asio: clone(this.raw.asio ?? {}), wasapi: clone(this.raw.wasapi ?? {}), aoip: clone(this.raw.aoip ?? {})};
-    this.rates = clone(this.raw.rates ?? {});
-    this.headphoneCalibration = clone(this.raw.outputProcessing?.headphoneCalibration ?? null);
-    this.lowLatencyMode = this.raw.binaural?.lowLatencyMode ?? 'auto';
+    this.rendererDrafts = clone(this.raw) ?? {};
     this.rawDirty = false;
+    this.formDirty = false;
+    this.undoStack = [];
     this.conflict = null;
+    this._syncDerived();
     return this;
   }
-  /** Serialize the draft. A dirty raw profile needs an explicit confirmation. */
   toJson({confirm = false, space = 0} = {}) {
     if (this.rawDirty && !confirm) {
-      const error = Object.assign(new Error('Draft changes require confirmation'), {code: 'DraftConfirmationRequired'});
-      throw error;
+      throw Object.assign(new Error('Raw JSON changes require confirmation'), {code: 'DraftConfirmationRequired'});
     }
     return JSON.stringify(this.rendererDrafts, null, space);
   }
-  /** Load raw JSON. Dirty drafts are preserved unless discardDirty is explicit. */
   fromJson(raw, {discardDirty = false} = {}) {
-    if (this.rawDirty && !discardDirty) {
-      const error = Object.assign(new Error('Dirty drafts would be discarded'), {code: 'DraftDiscardConfirmationRequired'});
-      throw error;
+    if ((this.rawDirty || this.formDirty) && !discardDirty) {
+      throw Object.assign(new Error('Dirty drafts would be discarded'), {code: 'DraftDiscardConfirmationRequired'});
     }
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : clone(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new TypeError('configuration must be an object');
     this.raw = clone(parsed);
     this.rendererDrafts = clone(parsed);
-    this.outputs = {asio: clone(parsed.asio ?? {}), wasapi: clone(parsed.wasapi ?? {}), aoip: clone(parsed.aoip ?? {})};
-    this.rates = clone(parsed.rates ?? {});
-    this.headphoneCalibration = clone(parsed.outputProcessing?.headphoneCalibration ?? null);
-    this.lowLatencyMode = parsed.binaural?.lowLatencyMode ?? 'auto';
     this.rawDirty = false;
+    this.formDirty = false;
+    this.undoStack = [];
     this.conflict = null;
+    this._syncDerived();
     return this;
   }
   markRevision(revision) { this.revision = revision ?? null; return this; }
-  markConflict(detail = {}) {
-    this.conflict = {code: 'RevisionConflict', ...detail};
-    return this;
-  }
+  markConflict(detail = {}) { this.conflict = {code: 'RevisionConflict', ...detail}; return this; }
   consumeConflict() { const current = this.conflict; this.conflict = null; return current; }
   toObject({confirm = false} = {}) { return JSON.parse(this.toJson({confirm})); }
 }

@@ -320,6 +320,8 @@ def _decode_binaspect(payload):
     expected = 1 if len(payload) == _BINASPECT_SIZE else 2
     if version != expected:
         return None
+    if version == 2 and not (struct.unpack_from("<I", payload, 40)[0] & 0x20):
+        return None
     sequence, frames, dropped = struct.unpack_from("<QQQ", payload, 8)
     mode, tap_point, flags, valid_ratio = struct.unpack_from("<IIII", payload, 32)
     pose_age = struct.unpack_from("<Q", payload, 48)[0]
@@ -345,8 +347,16 @@ def _decode_binaspect(payload):
         quat_norm = sum(value * value for value in pose[:4])
         if not 0.5 <= quat_norm <= 1.5:
             return None
-    elif not all(math.isfinite(value) for value in pose):
-        pose = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    else:
+        invalid_pose = (
+            not all(math.isfinite(value) for value in pose)
+            or not 0.5 <= sum(value * value for value in pose[:4]) <= 1.5
+            or any(abs(value) > 1e6 for value in pose[4:])
+        )
+        if invalid_pose and version == 1:
+            return None
+        if invalid_pose:
+            pose = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
     offset = 84
     itd = struct.unpack_from("<400H", payload, offset)
     offset += 800
@@ -370,10 +380,18 @@ def _decode_binaspect(payload):
         itdHist=list(itd),
         ilrHist=list(ild),
         itdSpectDiffQ8=list(spect),
+        hoaInput={
+            "state": "unavailable",
+            "order": None,
+            "channelCount": 0,
+            "channels": [],
+        },
+        iamfIngress={"state": "not-implemented"},
     )
     sample["directPose"] = {
         "quat": list(pose[:4]),
         "position": list(pose[4:]),
+        "ageUs": pose_age,
         "stale": sample["poseStale"],
         "valid": sample["poseValid"],
     }
@@ -384,19 +402,26 @@ def _decode_binaspect(payload):
             bandIcHighQ15=high,
             spectralEntropyQ16=entropy,
             zeroLagIcQ15=zero_lag,
-            peakWidthUs=_peak_width_us(sample["itdHist"]),
+            peakWidthUs=_peak_width_us(sample["itdHist"], valid_ratio),
         )
     return sample
 
 
-def _peak_width_us(hist):
-    if not hist:
-        return 0.0
+def _peak_width_us(hist, valid_ratio_q16):
+    if not hist or valid_ratio_q16 == 0:
+        return None
     peak = max(hist)
     if peak <= 0:
-        return 0.0
-    width = sum(value * 2 >= peak for value in hist)
-    return float(width * 4.4)
+        return None
+    center = hist.index(peak)
+    threshold = peak / 2.0
+    left = center
+    right = center
+    while left > 0 and hist[left - 1] >= threshold:
+        left -= 1
+    while right + 1 < len(hist) and hist[right + 1] >= threshold:
+        right += 1
+    return float((right - left + 1) * 4.4)
 
 
 _ROUTE_FIELDS = frozenset(
@@ -565,6 +590,7 @@ class _SignalReports:
                     or sample["sequence"] > previous["sequence"]
                     or (
                         sample["sequence"] == previous["sequence"]
+                        and sample.get("version") == 2
                         and pose_state != previous_state
                     )
                 ):
@@ -1060,7 +1086,12 @@ def signal_path(directory, reports=None):
         mediaFoundation=mft,
         postDsp=level,
         binaspect=binaspect,
-        hoaInput=(binaspect.get("hoaInput") if binaspect else None),
+        hoaInput={
+            "state": "unavailable",
+            "order": None,
+            "channelCount": 0,
+            "channels": [],
+        },
         iamfIngress={"state": "not-implemented"},
         **_device_status(report, backend, binaural=route.get("adapter") == "Binaural"),
     )
@@ -1254,7 +1285,16 @@ def run(
                 if value is None:
                     self.reply({"error": "not-found-or-not-ready"}, 404)
                 else:
-                    self.reply(value)
+                    envelope = {
+                        "schemaVersion": "0.3.0",
+                        "messageType": "binaspect",
+                        "dataOrigin": "measured",
+                        "routeId": "native-route",
+                        **value,
+                    }
+                    if debug:
+                        contract.validate(envelope)
+                    self.reply(envelope)
                 return
             try:
                 raw_body = None
@@ -1465,19 +1505,19 @@ def run(
                                         sample.get("poseValid"),
                                         sample.get("poseStale"),
                                     )
+                                    if sample.get("version") != 2:
+                                        bkey = (sample.get("sequence"),)
                                     if bkey != last_binaspect:
-                                        self.send_frame(
-                                            1,
-                                            encode(
-                                                dict(
-                                                    schemaVersion="0.3.0",
-                                                    messageType="binaspect",
-                                                    dataOrigin="measured",
-                                                    routeId=engine.route,
-                                                    **sample,
-                                                )
-                                            ),
+                                        envelope = dict(
+                                            schemaVersion="0.3.0",
+                                            messageType="binaspect",
+                                            dataOrigin="measured",
+                                            routeId=engine.route,
+                                            **sample,
                                         )
+                                        if debug:
+                                            contract.validate(envelope)
+                                        self.send_frame(1, encode(envelope))
                                         last_binaspect = bkey
                             deadline = time.monotonic() + 1 / request["publishRateHz"]
                         if not ws_buffer:

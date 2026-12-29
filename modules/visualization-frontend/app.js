@@ -19,7 +19,7 @@ import {updateWeakField,selectWeakAnchors,buildWeakNetwork,weakNetworkBlocks,wea
 import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegments} from './voice-visual.js';
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
-import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {ListenerFollow,DirectPoseState,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
 import {renderBinaspectView} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
@@ -33,7 +33,7 @@ let diagnosticStorage=null;try{diagnosticStorage=localStorage;}catch{}
 const diagnostics=new FrontendDiagnostics({storage:diagnosticStorage});
 function diagnostic(kind,message,details={}){const event=diagnostics.record(kind,message,details);if(event)console.info('[Merula frontend]',JSON.stringify(event));}
 const baseline=new URLSearchParams(location.search).get('navigation')==='off';
-const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),listenerFollow=new ListenerFollow(),listenerCenter=listenerBoundsCenter(listenerLines);
+const navigation=new Navigation(),heading=new VisualHeading(),forecast=new NavigationForecast(),pattern=new SpatialPattern(),weakInertia=new WeakInertia(),listenerFollow=new ListenerFollow(),directPoseState=new DirectPoseState(),listenerCenter=listenerBoundsCenter(listenerLines);
 let demoTick=0,spaceScale=null;
 let scenario='turn',manualUntil=0,lastNavigation=0,gridOffset=[0,0,0],lastRollSeq=-1;
 let listenerHidden=[],lastListenerOcclusion=-Infinity;
@@ -303,6 +303,16 @@ function accept(m,{validated=false}={}){
     return;
   }
   if(m.messageType==='negotiated'){negotiated=true;setText(dom.frameLabel,'frameLabel',t('app.scene.frameRate',{rate:m.publishRateHz}));return;}
+  if(m.messageType==='binaspect'){
+    state.binaspect=m;
+    if(m.directPose) directPoseState.update(m.directPose);
+    state.directPose=directPoseState.snapshot();
+    const panel=$('binaspectPanel');
+    if(panel) panel.hidden=false;
+    const view=$('binaspectView');
+    if(view) renderBinaspectView(view,m);
+    return;
+  }
   if(m.messageType!=='snapshot')return;
   if(state.source==='socket')assert(negotiated,t('app.error.negotiatedFirst'));
   const scope=JSON.stringify([m.routeId,m.sessionId,m.streamEpoch]);
@@ -311,7 +321,7 @@ function accept(m,{validated=false}={}){
     setPaused(false);
     const historyIncompatible=state.history&&!(state.source==='socket'?historyMatchesSnapshot(state.history,m):historyMatchesScope(state.history,m));
     if(state.scope!==''||historyIncompatible||(state.window&&!state.history))invalidateHistory();
-    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
+    lastSpectrumSignature=null;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.scope=scope;spaceScale=null;navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];
   }else if(state.source==='socket'&&(state.window||state.history||pendingHistory)&&((state.snapshot&&(state.snapshot.meterRevision!==m.meterRevision||state.snapshot.layoutRevision!==m.layoutRevision))||(state.history&&!historyMatchesSnapshot(state.history,m)))){
     invalidateHistory();
   }
@@ -1553,7 +1563,7 @@ function syncHistoryWindow(seconds){
   syncToggleGroup(historyButtons,b=>Number(b.dataset.window)===seconds,'active');
   updateHistoryControls();
 }
-function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';resetUiDomCache();lastInspectorSelection=undefined;lastInspectorRowCount=-1;syncHistoryWindow(0);updateLiveBar();}
+function resetSource(source){setPaused(false);hoverKey=null;lastSpectrumSignature=null;disconnect();replayGeneration++;replay?.dispose();replay=null;replayManifest=null;$('replayBar').hidden=true;historyGeneration++;state.source=source;scenePanel?.toggleAttribute?.('data-darkroom',source==='replay');if(source!=='socket')state.connectionState='disconnected';navigation.reset();heading.reset();weakInertia.reset();listenerFollow.reset();directPoseState.reset();lastRollSeq=-1;forecast.reset();pattern.reset();gridOffset=[0,0,0];$('navigationControls').hidden=source!=='demo'||state.mode!=='navigation';state.scope='';state.snapshot=null;state.binaspect=null;state.history=null;state.window=0;state.events.clear();clearObjects();clearWeakEchoes();state.transientUntil.clear();state.onsetHistory.clear();state.channelLatches.clear();state.selected=null;state.error='';selectorSignature='reset';resetUiDomCache();lastInspectorSelection=undefined;lastInspectorRowCount=-1;syncHistoryWindow(0);updateLiveBar();}
 if($('resetClip'))$('resetClip').onclick=()=>{state.channelLatches.clear();pausedFrame?.channelLatches.clear();updateUI();};
 for(const [value,label]of Object.entries(scenarios)){const option=document.createElement('option');option.value=value;option.textContent=label;$('scenario').append(option);}
 $('scenario').onchange=()=>{scenario=$('scenario').value;$('demo').click();};
@@ -1723,7 +1733,7 @@ function wasapiState(output){
   if(output?.state==='faulted')return t('app.signal.wasapiFaulted');
   return output?.state==='running'?t('app.signal.wasapiRunning'):t('app.signal.wasapiWaiting');
 }
-function binauralDiagnostics(metrics,settings,tracking){
+function binauralDiagnostics(metrics,settings,tracking,pathStatus=null){
   const missing=t('common.unavailable');
   // Tracker input can be visible before the renderer has consumed a block.
   const tracker=trackerRows(tracking);
@@ -1744,13 +1754,13 @@ function binauralDiagnostics(metrics,settings,tracking){
     [t('app.signal.binauralCounts'),[direct,overflow,beds].map(count).join(' / ')],
     [t('app.signal.modeFade'),fading===1?t('common.active'):fading===0?t('common.idle'):missing],
     ...tracker,
-    [t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing],
+    ...(directPose?.ageUs == null ? [[t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing]] : []),
     [t('app.signal.interauralLevel'),Number.isFinite(ild_db)?`${displayNumber(ild_db,2)} dB`:missing],
     [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?displayNumber(ic,3):missing],
     ...(directPose ? [[t('app.binaspect.directPose'), directPose.stale ? t('app.signal.tracker.stale') : directPose.valid === false ? t('common.notReceived') : t('app.signal.tracker.live'), directPose.stale ? 'warn' : '']]:[]),
     ...(Number.isSafeInteger(directPose?.ageUs) ? [[t('app.signal.poseAge'), `${directPose.ageUs} µs`]] : []),
-    ...(metrics.hoaInput == null ? [] : [[t('app.binaspect.hoaInput'), String(metrics.hoaInput)]]),
-    ...(metrics.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), metrics.iamfIngress.state ?? String(metrics.iamfIngress)]]),
+    ...(pathStatus?.hoaInput == null ? [] : [[t('app.binaspect.hoaInput'), pathStatus.hoaInput.state ?? String(pathStatus.hoaInput)]]),
+    ...(pathStatus?.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), pathStatus.iamfIngress.state ?? String(pathStatus.iamfIngress)]]),
   ];
 }
 function watchSignalPath(http, generation) {
@@ -1771,7 +1781,7 @@ function watchSignalPath(http, generation) {
       if (binaspectPanel) {
         binaspectPanel.hidden = !binaspect;
         if (binaspect) {
-          const summary = renderBinaspectView($('binaspectView'), binaspect);
+          const summary = renderBinaspectView($('binaspectView'), {...binaspect, hoaInput: status.hoaInput, iamfIngress: status.iamfIngress});
           $('binaspectPreview').textContent = summary?.directPose?.status ?? '';
         }
       }
@@ -1822,7 +1832,7 @@ function watchSignalPath(http, generation) {
         ...rates,
         ...(sourceFrames!==null?[[t('app.signal.sourceFrames'),sourceFrames]]:[]),
         ...(deviceFrames!==null?[[t('app.signal.deviceFrames'),deviceFrames]]:[]),
-        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings,status.headTracking) : []),
+        ...(binaural ? binauralDiagnostics(status.binauralMetrics,status.binauralSettings,status.headTracking,status) : []),
         ...(mft ? [['Media Foundation', mft.state ?? t('common.notReceived')]] : []),
         ...(pcmCapture ? [[t('app.signal.pcmCapture'), pcmCapture.state ?? t('common.loaded')]] : []),
         ...(pcmCapture?.activeSources == null ? [] : [
@@ -1989,7 +1999,7 @@ async function connectLive({fromReconnect=false}={}){
     state.layout=loadedLayout;
     socket=new WebSocket(url);syncConnectButton();
     watchSignalPath(http, generation);
-    socket.onopen=()=>{if(generation!==socketGeneration)return;resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all']}));notice(t('app.notice.connectedWaiting'));updateUI();};
+    socket.onopen=()=>{if(generation!==socketGeneration)return;resetReconnectState();state.connectionState='connected';state.error='';socket.send(JSON.stringify({schemaVersion:caps.schemaVersion,messageType:'subscribe',routeId:route.routeId,mode:route.soundNavigation&&route.soundSpectrum?'both':route.soundNavigation?'sound-navigation':'sound-spectrum',publishRateHz:caps.publishRatesHz.includes(10)?10:caps.publishRatesHz[0],bands:['all'],binaspect:true}));notice(t('app.notice.connectedWaiting'));updateUI();};
     socket.onmessage=e=>{if(generation!==socketGeneration)return;try{assert(typeof e.data==='string'&&e.data.length<2*1024*1024,t('app.error.messageTooLarge'));accept(JSON.parse(e.data));}catch(err){state.error=t('app.error.dataRejected',{error:err.message});notice(state.error);}};
     socket.onclose=()=>{if(generation!==socketGeneration)return;disconnect();state.connectionState='disconnected';retryingInFlight=false;state.error=t('app.notice.serviceDisconnected');const outcome=scheduleReconnect();updateUI();if(outcome==='paused'){hasAnnouncedDisconnect=true;notice(t('app.liveBar.pausedDetail',{error:state.error,max:MAX_RECONNECT_ATTEMPTS}));}else if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(outcome==='scheduled'?t('app.notice.disconnectedReconnecting'):t('app.notice.serviceDisconnected'));}};
     socket.onerror=()=>{if(generation!==socketGeneration)return;if(!hasAnnouncedDisconnect){hasAnnouncedDisconnect=true;notice(t('app.notice.connectError'));}};

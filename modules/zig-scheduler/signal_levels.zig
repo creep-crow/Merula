@@ -85,7 +85,11 @@ pub const Binaspect = struct {
             if (dest.len < wire_size_v2) return null;
             var sample: BinaspectSnapshotV2 = undefined;
             if (query(self.pipeline, &sample) != 0 or sample.size != @sizeOf(BinaspectSnapshotV2) or
-                sample.version != 2 or !self.accept(sample.sequence, sample.flags, sample.frames_analyzed, sample.dropped_blocks, sample.pose_age_us, sample.reserved, sample.valid_ratio_q16, sample.mode, sample.tap_point, sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
+                sample.version != 2 or (sample.flags & FLAG_EXT_METRICS) == 0 or !self.accept(sample.sequence, sample.flags, sample.frames_analyzed, sample.dropped_blocks, sample.pose_age_us, sample.reserved, sample.valid_ratio_q16, sample.mode, sample.tap_point, sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) return null;
+            if ((sample.flags & FLAG_POSE_VALID) == 0 and !validPose(sample.direct_pose_quat_xyzw, sample.direct_pose_pos_xyz_m)) {
+                sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
+                sample.direct_pose_pos_xyz_m = .{ 0, 0, 0 };
+            }
             const packet = self.encodeV2(dest, sample) orelse return null;
             self.commit(sample.sequence, sample.flags);
             return packet;

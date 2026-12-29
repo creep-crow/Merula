@@ -1985,7 +1985,9 @@ fn handle(ctx: Context, stream: std.net.Stream) !void {
         if (!is_get and size != 0 and !json_type) return send(stream, 415, .{ .@"error" = "ContentTypeRequired" });
         if (size > http_request.max_body_bytes) return send(stream, 413, .{ .@"error" = "BodyTooLarge" });
         const body = if (size == 0) "" else try http_request.readBodyInto(&io, &buffer, head, size);
-        const routed = try sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body);
+        const routed = sofa_library_web.dispatch(.{ .home = ctx.home, .root = ctx.root }, stream, method, route_path, body) catch |err| {
+            return send(stream, 500, .{ .@"error" = @errorName(err), .domain = "binaural-library" });
+        };
         if (routed) return;
     }
     if (is_get or is_head) {

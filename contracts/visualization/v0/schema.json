@@ -840,6 +840,52 @@
         "channels"
       ],
       "additionalProperties": false
+    },
+    "hoaInput": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "live",
+            "unavailable",
+            "not-implemented"
+          ]
+        },
+        "order": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "channelCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 25
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "minItems": 0,
+          "maxItems": 25
+        }
+      },
+      "required": [
+        "state",
+        "order",
+        "channelCount",
+        "channels"
+      ],
+      "additionalProperties": false
     }
   },
   "oneOf": [
@@ -1032,13 +1078,7 @@
           "maxItems": 8
         },
         "hoaInput": {
-          "enum": [
-            "0OA",
-            "1OA",
-            "2OA",
-            "3OA",
-            "4OA"
-          ]
+          "$ref": "#/$defs/hoaInput"
         },
         "lastBlockFrames": {
           "type": "integer",
@@ -1259,13 +1299,7 @@
           "maxItems": 8
         },
         "hoaInput": {
-          "enum": [
-            "0OA",
-            "1OA",
-            "2OA",
-            "3OA",
-            "4OA"
-          ]
+          "$ref": "#/$defs/hoaInput"
         },
         "lastBlockFrames": {
           "type": "integer",
@@ -2033,8 +2067,15 @@
           "maximum": 32767
         },
         "peakWidthUs": {
-          "type": "number",
-          "minimum": 0
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "directPose": {
           "type": "object",
@@ -2055,6 +2096,11 @@
               "minItems": 3,
               "maxItems": 3
             },
+            "ageUs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
             "stale": {
               "type": "boolean"
             },
@@ -2071,13 +2117,7 @@
           "additionalProperties": false
         },
         "hoaInput": {
-          "enum": [
-            "0OA",
-            "1OA",
-            "2OA",
-            "3OA",
-            "4OA"
-          ]
+          "$ref": "#/$defs/hoaInput"
         },
         "iamfIngress": {
           "type": "object",
@@ -2106,15 +2146,56 @@
         "tapPoint",
         "flags",
         "validRatioQ16",
-        "poseAgeUs",
-        "poseValid",
-        "poseStale",
-        "directPoseQuat",
-        "directPosePos",
         "itdHist",
         "ilrHist",
         "itdSpectDiffQ8",
         "directPose"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "state": {
+          "enum": [
+            "live",
+            "unavailable",
+            "not-implemented"
+          ]
+        },
+        "order": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "channelCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 25
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "minItems": 0,
+          "maxItems": 25
+        }
+      },
+      "required": [
+        "state",
+        "order",
+        "channelCount",
+        "channels"
       ],
       "additionalProperties": false
     }

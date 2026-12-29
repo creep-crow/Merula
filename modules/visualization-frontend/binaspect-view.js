@@ -1,5 +1,5 @@
-// Binaspect Observatory view helpers. The renderer is intentionally DOM-light
-// so the same deterministic formatting is usable by the offline test harness.
+// Binaspect Observatory view helpers. Rendering uses a fixed, small DOM so
+// telemetry polling updates values in place without replacing live regions.
 import {t} from './i18n.js';
 
 const finite = value => Number.isFinite(value);
@@ -17,6 +17,22 @@ export function normalizeHistogram(values, count = 400) {
   return out;
 }
 
+function downsample(values, count = 40, scale = 1) {
+  const source = Array.isArray(values) || ArrayBuffer.isView(values) ? Array.from(values) : [];
+  const out = new Array(count).fill(0);
+  for (let column = 0; column < count; column++) {
+    const start = Math.floor(column * source.length / count);
+    const end = Math.max(start + 1, Math.floor((column + 1) * source.length / count));
+    let maximum = 0;
+    for (let index = start; index < Math.min(end, source.length); index++) {
+      const value = Number(source[index]);
+      if (finite(value)) maximum = Math.max(maximum, Math.abs(value));
+    }
+    out[column] = Math.max(0, Math.min(1, maximum * scale));
+  }
+  return out;
+}
+
 export function binaspectSummary(sample = {}) {
   const pose = sample.directPose ?? sample.pose ?? {};
   const flags = Number(sample.flags) || 0;
@@ -24,7 +40,7 @@ export function binaspectSummary(sample = {}) {
   const valid = pose.valid === true || (flags & 0x01) !== 0;
   return {
     sequence: Number.isSafeInteger(sample.sequence) ? sample.sequence : null,
-    tap: sample.tap ?? sample.tapName ?? missing(),
+    tap: sample.tapPoint ?? sample.tap ?? sample.tapName ?? missing(),
     calibration: sample.calibration ?? sample.calibrationSource ?? missing(),
     gate: sample.gate ?? (sample.validRatioQ16 == null ? missing() : percent(Number(sample.validRatioQ16) / 65535)),
     interauralCorrelationLow: finite(sample.bandIcLowQ15) ? sample.bandIcLowQ15 / 32767 : null,
@@ -32,65 +48,82 @@ export function binaspectSummary(sample = {}) {
     spectralEntropy: finite(sample.spectralEntropyQ16) ? sample.spectralEntropyQ16 / 65535 : null,
     zeroLagCorrelation: finite(sample.zeroLagIcQ15) ? sample.zeroLagIcQ15 / 32767 : null,
     peakWidthUs: finite(sample.peakWidthUs) ? sample.peakWidthUs : null,
-    directPose: {valid, stale, status: stale ? 'stale' : valid ? 'measured' : 'synthetic', ageUs: sample.poseAgeUs ?? pose.ageUs ?? null},
+    directPose: {
+      quat: Array.isArray(pose.quat) ? pose.quat : [0, 0, 0, 1],
+      position: Array.isArray(pose.position) ? pose.position : [0, 0, 0],
+      valid,
+      stale,
+      status: stale ? 'stale' : valid ? 'measured' : 'synthetic',
+      ageUs: sample.poseAgeUs ?? pose.ageUs ?? null,
+    },
     hoaInput: sample.hoaInput ?? missing(),
     iamfIngress: sample.iamfIngress ?? {state: 'not-implemented'},
     itdHist: normalizeHistogram(sample.itdHist ?? sample.ITD_hist),
     ilrHist: normalizeHistogram(sample.ilrHist ?? sample.ILR_hist),
-    itdSpectDiff: Array.from(sample.itdSpectDiff ?? sample.ITD_spect_diff ?? []).slice(0, 400),
+    itdSpectDiff: Array.from(sample.itdSpectDiffQ8 ?? sample.itdSpectDiff ?? sample.ITD_spect_diff ?? []).slice(0, 400),
   };
 }
 
-function addRow(parent, label, value, state = '') {
+function addRow(parent, label) {
   const row = parent.ownerDocument.createElement('div');
   row.className = 'binaspect-row';
   const name = parent.ownerDocument.createElement('span');
   name.textContent = label;
   const output = parent.ownerDocument.createElement('b');
-  output.textContent = value;
-  if (state) output.dataset.state = state;
   row.append(name, output);
   parent.append(row);
 }
 
+const rowLabels = () => [
+  t('app.binaspect.tap'), t('app.binaspect.calibration'), t('app.binaspect.gate'),
+  t('app.binaspect.directPose'), t('app.binaspect.peakWidth'), t('app.binaspect.icLow'),
+  t('app.binaspect.icHigh'), t('app.binaspect.entropy'), t('app.binaspect.hoaInput'),
+  t('app.binaspect.iamfIngress'),
+];
+
 export function renderBinaspectView(container, sample, {document: doc = globalThis.document} = {}) {
   if (!container || !doc) return null;
   const summary = binaspectSummary(sample);
-  container.replaceChildren();
   container.classList.add('binaspect-view');
-  container.setAttribute('aria-live', 'polite');
-  const heading = doc.createElement('h3');
-  heading.textContent = t('app.binaspect.title');
-  container.append(heading);
-  const rows = doc.createElement('div');
-  rows.className = 'binaspect-rows';
-  addRow(rows, t('app.binaspect.tap'), String(summary.tap));
-  addRow(rows, t('app.binaspect.calibration'), String(summary.calibration));
-  addRow(rows, t('app.binaspect.gate'), String(summary.gate));
-  addRow(rows, t('app.binaspect.directPose'), summary.directPose.status, summary.directPose.status);
-  addRow(rows, t('app.binaspect.peakWidth'), signed(summary.peakWidthUs, 1, ' µs'));
-  addRow(rows, t('app.binaspect.icLow'), signed(summary.interauralCorrelationLow, 3));
-  addRow(rows, t('app.binaspect.icHigh'), signed(summary.interauralCorrelationHigh, 3));
-  addRow(rows, t('app.binaspect.entropy'), signed(summary.spectralEntropy, 3));
-  addRow(rows, t('app.binaspect.hoaInput'), String(summary.hoaInput));
-  addRow(rows, t('app.binaspect.iamfIngress'), summary.iamfIngress?.state ?? missing());
-  container.append(rows);
-  for (const [name, values] of [['ITD_hist', summary.itdHist], ['ILR_hist', summary.ilrHist], ['ITD_spect_diff', summary.itdSpectDiff]]) {
-    const figure = doc.createElement('figure');
-    figure.className = 'binaspect-histogram';
-    figure.dataset.metric = name;
-    figure.setAttribute('aria-label', name);
-    const label = doc.createElement('figcaption');
-    label.textContent = name;
-    const bars = doc.createElement('div');
-    bars.className = 'binaspect-bars';
-    for (const value of values) {
-      const bar = doc.createElement('i');
-      bar.style.setProperty('--bar-value', String(Math.abs(Number(value)) || 0));
-      bars.append(bar);
+  if (!container.querySelector?.('.binaspect-rows')) {
+    container.replaceChildren();
+    container.setAttribute('aria-live', 'polite');
+    const heading = doc.createElement('h3');
+    heading.textContent = t('app.binaspect.title');
+    container.append(heading);
+    const rows = doc.createElement('div');
+    rows.className = 'binaspect-rows';
+    rowLabels().forEach(label => addRow(rows, label));
+    container.append(rows);
+    for (const name of ['ITD_hist', 'ILR_hist', 'ITD_spect_diff']) {
+      const figure = doc.createElement('figure');
+      figure.className = 'binaspect-histogram';
+      figure.dataset.metric = name;
+      figure.setAttribute('aria-label', name);
+      const label = doc.createElement('figcaption');
+      label.textContent = name;
+      const bars = doc.createElement('div');
+      bars.className = 'binaspect-bars';
+      for (let index = 0; index < 40; index++) bars.append(doc.createElement('i'));
+      figure.append(label, bars);
+      container.append(figure);
     }
-    figure.append(label, bars);
-    container.append(figure);
   }
+  const hoa = summary.hoaInput && typeof summary.hoaInput === 'object' ? summary.hoaInput.state ?? missing() : summary.hoaInput;
+  const values = [
+    String(summary.tap), String(summary.calibration), String(summary.gate), summary.directPose.status,
+    signed(summary.peakWidthUs, 1, ' µs'), signed(summary.interauralCorrelationLow, 3),
+    signed(summary.interauralCorrelationHigh, 3), signed(summary.spectralEntropy, 3),
+    String(hoa), summary.iamfIngress?.state ?? missing(),
+  ];
+  const rowValues = container.querySelectorAll?.('.binaspect-row b') ?? [];
+  values.forEach((value, index) => { if (rowValues[index]) rowValues[index].textContent = value; });
+  if (rowValues[3]) rowValues[3].dataset.state = summary.directPose.status;
+  const bars = container.querySelectorAll?.('.binaspect-histogram .binaspect-bars') ?? [];
+  const columns = [downsample(summary.itdHist), downsample(summary.ilrHist), downsample(summary.itdSpectDiff, 40, 1 / 256)];
+  bars.forEach((group, groupIndex) => {
+    const items = group.querySelectorAll?.('i') ?? [];
+    columns[groupIndex].forEach((value, index) => { if (items[index]) items[index].style.setProperty('--bar-value', String(value)); });
+  });
   return summary;
 }

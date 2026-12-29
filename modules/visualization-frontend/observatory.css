@@ -657,7 +657,7 @@
   .binaspect-histogram { margin: 0; }
   .binaspect-histogram figcaption { font-size: var(--text-micro); color: var(--text-muted); }
   .binaspect-bars { display: grid; grid-template-columns: repeat(40, 1fr); align-items: end; gap: 1px; min-height: 26px; }
-  .binaspect-bars i { display: block; min-height: 1px; height: calc(var(--bar-value) * 26px); background: var(--accent-surface); }
+  .binaspect-bars i { display: block; min-height: 1px; height: calc(var(--bar-value) * 26px); background: var(--accent-surface); forced-color-adjust: none; }
 }
 @media (forced-colors: active) {
   .binaspect-bars i { background: Highlight; }

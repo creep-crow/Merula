@@ -128,9 +128,6 @@ const _: () = {
 #[derive(Clone, Copy)]
 struct TapMeta {
     mode: u32,
-    quat: [f32; 4],
-    pos: [f32; 3],
-    timestamp_ns: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -154,12 +151,7 @@ impl Ring {
         let slot = TapSlot {
             data: [0.; BLOCK_SAMPLES],
             len: 0,
-            meta: TapMeta {
-                mode: 0,
-                quat: [0., 0., 0., 1.],
-                pos: [0.; 3],
-                timestamp_ns: 0,
-            },
+            meta: TapMeta { mode: 0 },
         };
         let slots = (0..SLOTS)
             .map(|_| UnsafeCell::new(slot))
@@ -251,18 +243,24 @@ impl Control {
 
     pub(super) fn set_pose(&self, pose: nsp_binaural::HeadPose) {
         let norm = pose.quat_xyzw.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let valid =
-            norm.is_finite() && norm > f32::EPSILON && pose.quat_xyzw.iter().all(|v| v.is_finite());
-        let quat = if valid {
-            normalize_quaternion(pose.quat_xyzw)
+        let pos_valid = pose
+            .pos_xyz_m
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1e6);
+        let valid = norm.is_finite()
+            && norm > f32::EPSILON
+            && pose.quat_xyzw.iter().all(|v| v.is_finite())
+            && pos_valid;
+        let (quat, pos) = if valid {
+            (normalize_quaternion(pose.quat_xyzw), pose.pos_xyz_m)
         } else {
-            [0., 0., 0., 1.]
+            ([0., 0., 0., 1.], [0., 0., 0.])
         };
         let mut words = identity_words();
         for (dst, value) in words[..4].iter_mut().zip(quat) {
             *dst = u64::from(value.to_bits());
         }
-        for (dst, value) in words[4..7].iter_mut().zip(pose.pos_xyz_m) {
+        for (dst, value) in words[4..7].iter_mut().zip(pos) {
             *dst = u64::from(value.to_bits());
         }
         words[7] = pose.timestamp_ns;
@@ -274,29 +272,15 @@ impl Control {
     }
 
     #[inline(never)]
-    pub(super) fn push(&self, data: &[f32], _seq: u64, mode: u32, timestamp_ns: u64) {
+    pub(super) fn push(&self, data: &[f32], _seq: u64, mode: u32, _timestamp_ns: u64) {
         if !self.shared.enabled.load(Ordering::Acquire)
             || data.len() < 2
             || data.len() > BLOCK_SAMPLES
-            || data.len() % 2 != 0
+            || !data.len().is_multiple_of(2)
         {
             return;
         }
-        let words = self.shared.pose.read().unwrap_or_else(identity_words);
-        let quat = std::array::from_fn(|i| f32::from_bits(words[i] as u32));
-        let pos = std::array::from_fn(|i| f32::from_bits(words[4 + i] as u32));
-        self.shared
-            .pose_timestamp_ns
-            .store(timestamp_ns, Ordering::Release);
-        self.shared.ring.push(
-            data,
-            TapMeta {
-                mode,
-                quat,
-                pos,
-                timestamp_ns,
-            },
-        );
+        self.shared.ring.push(data, TapMeta { mode });
     }
 
     fn pose_state(&self) -> (u32, u64) {
@@ -348,6 +332,16 @@ impl Control {
         let (pose_flags, age) = self.pose_state();
         snapshot.flags = (snapshot.flags & FLAG_EXT_METRICS) | pose_flags;
         snapshot.pose_age_us = age;
+        let words = self.shared.pose.read().unwrap_or_else(identity_words);
+        if self.shared.pose_valid.load(Ordering::Acquire) {
+            snapshot.direct_pose_quat_xyzw =
+                std::array::from_fn(|i| f32::from_bits(words[i] as u32));
+            snapshot.direct_pose_pos_xyz_m =
+                std::array::from_fn(|i| f32::from_bits(words[4 + i] as u32));
+        } else {
+            snapshot.direct_pose_quat_xyzw = [0., 0., 0., 1.];
+            snapshot.direct_pose_pos_xyz_m = [0., 0., 0.];
+        }
         snapshot
     }
 }
@@ -366,53 +360,39 @@ fn normalize_quaternion(mut quat: [f32; 4]) -> [f32; 4] {
     quat
 }
 
-fn quantize_i16(value: f64, scale: f64) -> i16 {
-    (value.clamp(-1.0, 1.0) * scale).round() as i16
-}
-fn corr(left: &[f32], right: &[f32], lag: isize) -> f64 {
-    let (start_l, start_r) = if lag >= 0 {
-        (lag as usize, 0)
-    } else {
-        (0, (-lag) as usize)
-    };
-    let n = left
-        .len()
-        .saturating_sub(start_l)
-        .min(right.len().saturating_sub(start_r));
-    if n == 0 {
-        return 0.;
-    }
-    let mut xy = 0.;
-    let mut xx = 0.;
-    let mut yy = 0.;
-    for i in 0..n {
-        let l = f64::from(left[start_l + i]);
-        let r = f64::from(right[start_r + i]);
-        xy += l * r;
-        xx += l * l;
-        yy += r * r;
-    }
-    xy / (xx.sqrt() * yy.sqrt() + 1e-12)
-}
-
 fn run_worker(shared: Arc<Shared>) {
-    let mut slot = [0.; BLOCK_SAMPLES];
-    let mut left = Vec::with_capacity(8192);
-    let mut right = Vec::with_capacity(8192);
+    let mut slot = [0.0_f32; BLOCK_SAMPLES];
+    let mut left = [0.0_f32; ANALYSIS_SIZE * 2];
+    let mut right = [0.0_f32; ANALYSIS_SIZE * 2];
+    let mut buffered = 0usize;
+    let mut total_frames_pushed = 0usize;
+    let mut next_hop_end = ANALYSIS_SIZE;
+    let mut next_pub_end = ANALYSIS_FRAMES;
+    let mut total_hops = 0u64;
+    let mut valid_hops = 0u64;
+    let mut itd_acc = [0.0_f64; 400];
+    let mut ilr_acc = [0.0_f64; 400];
+    let mut low_ic_sum = 0.0_f64;
+    let mut high_ic_sum = 0.0_f64;
+    let mut entropy_sum = 0.0_f64;
+    let mut zero_lag_sum = 0.0_f64;
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(ANALYSIS_SIZE);
+    let scratch_len = fft.get_inplace_scratch_len();
+    let mut scratch = fft.make_scratch_vec();
+    if scratch.len() < scratch_len {
+        scratch.resize(scratch_len, Complex::new(0.0, 0.0));
+    }
     let hann: Vec<f32> = (0..ANALYSIS_SIZE)
         .map(|i| {
             let phase = std::f64::consts::TAU * i as f64 / (ANALYSIS_SIZE - 1) as f64;
             (0.5 - 0.5 * phase.cos()) as f32
         })
         .collect();
+    let mut buf_l = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
+    let mut buf_r = vec![Complex::new(0.0_f32, 0.0); ANALYSIS_SIZE];
     let mut snapshot = NativeBinaspectSnapshotV2::default();
-    let mut itd_acc = [0f64; 400];
-    let mut ilr_acc = [0f64; 400];
-    let mut total_hops = 0u64;
-    let mut valid_hops = 0u64;
-    let mut stream_frames = 0usize;
+
     while !shared.stop.load(Ordering::Acquire) {
         if !shared.enabled.load(Ordering::Acquire) {
             let guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -424,121 +404,168 @@ fn run_worker(shared: Arc<Shared>) {
             let _ = shared.wake.wait_timeout(guard, Duration::from_millis(10));
             continue;
         };
-        for pair in slot[..len].chunks_exact(2) {
-            left.push(pair[0]);
-            right.push(pair[1]);
+        let frames = len / 2;
+        if buffered + frames > left.len() {
+            let keep = left.len().saturating_sub(frames);
+            left.copy_within(buffered.saturating_sub(keep)..buffered, 0);
+            right.copy_within(buffered.saturating_sub(keep)..buffered, 0);
+            buffered = keep;
         }
-        stream_frames += len / 2;
+        for (i, pair) in slot[..len].chunks_exact(2).enumerate() {
+            left[buffered + i] = pair[0];
+            right[buffered + i] = pair[1];
+        }
+        buffered += frames;
+        total_frames_pushed = total_frames_pushed.saturating_add(frames);
         snapshot.mode = meta.mode;
-        snapshot.frames_analyzed = snapshot.frames_analyzed.saturating_add((len / 2) as u64);
+        snapshot.frames_analyzed = total_frames_pushed as u64;
         snapshot.dropped_blocks = shared.ring.dropped.load(Ordering::Relaxed);
-        snapshot.direct_pose_quat_xyzw = meta.quat;
-        snapshot.direct_pose_pos_xyz_m = meta.pos;
-        while left.len() >= ANALYSIS_SIZE {
-            total_hops += 1;
-            let rms = (left[..ANALYSIS_SIZE]
-                .iter()
-                .map(|v| f64::from(*v) * f64::from(*v))
-                .sum::<f64>()
-                / ANALYSIS_SIZE as f64)
-                .sqrt();
-            if rms >= RMS_GATE {
-                valid_hops += 1;
-                let mut best_lag = 0isize;
-                let mut best = f64::NEG_INFINITY;
-                for lag in -42isize..=42 {
-                    let c = corr(&left[..ANALYSIS_SIZE], &right[..ANALYSIS_SIZE], lag);
-                    if c > best {
-                        best = c;
-                        best_lag = lag;
-                    }
-                }
-                let itd_bin = ((best_lag as f64 * 1_000_000.0 / 48_000.0 + 880.0) / 4.4)
-                    .round()
-                    .clamp(0., 399.) as usize;
-                itd_acc[itd_bin] += best.max(0.);
-                let mut high_l = 0.;
-                let mut high_r = 0.;
-                let mut power = 0.;
-                let mut buf_l = vec![Complex::new(0., 0.); ANALYSIS_SIZE];
-                let mut buf_r = vec![Complex::new(0., 0.); ANALYSIS_SIZE];
-                for i in 0..ANALYSIS_SIZE {
-                    buf_l[i] = Complex::new(left[i] * hann[i], 0.);
-                    buf_r[i] = Complex::new(right[i] * hann[i], 0.);
-                }
-                fft.process(&mut buf_l);
-                fft.process(&mut buf_r);
-                let mut entropy_sum = 0.;
-                let mut entropy = 0.;
-                for k in 4..=393 {
-                    let ml = f64::from(buf_l[k].norm());
-                    let mr = f64::from(buf_r[k].norm());
-                    let p = ml * ml + mr * mr;
-                    power += p;
-                    if (145..=393).contains(&k) {
-                        high_l += ml;
-                        high_r += mr;
-                    }
-                }
-                let ratio = (high_l - high_r) / (high_l + high_r + 1e-12);
-                let ilr_bin =
-                    (((ratio.clamp(-1., 1.).powi(3) + 1.0) * 0.5) * 399.0).round() as usize;
-                ilr_acc[ilr_bin] += power.max(0.);
-                for k in 1..=ANALYSIS_SIZE / 2 {
-                    let p = f64::from(buf_l[k].norm_sqr() + buf_r[k].norm_sqr());
-                    if p > 0. {
-                        entropy_sum += p;
-                        entropy += p * p.ln();
-                    }
-                }
-                if entropy_sum > 0. {
-                    snapshot.spectral_entropy_q16 = ((-(entropy / entropy_sum).ln()
-                        / ((ANALYSIS_SIZE / 2) as f64).ln())
-                    .clamp(0., 1.)
-                        * 65_535.)
-                        .round() as u16;
-                }
-                snapshot.zero_lag_ic_q15 = quantize_i16(
-                    corr(&left[..ANALYSIS_SIZE], &right[..ANALYSIS_SIZE], 0),
-                    32_767.,
-                );
-                snapshot.band_ic_low_q15 = quantize_i16(best, 32_767.);
-                snapshot.band_ic_high_q15 = quantize_i16(ratio.abs(), 32_767.);
+
+        while buffered >= ANALYSIS_SIZE && total_frames_pushed >= next_hop_end {
+            total_hops = total_hops.saturating_add(1);
+            let hop_end = next_hop_end;
+            next_hop_end = next_hop_end.saturating_add(HOP_SIZE);
+            let mut joint_energy = 0.0_f64;
+            for i in 0..ANALYSIS_SIZE {
+                let l = f64::from(left[i]);
+                let r = f64::from(right[i]);
+                joint_energy += l * l + r * r;
+                buf_l[i] = Complex::new(left[i] * hann[i], 0.0);
+                buf_r[i] = Complex::new(right[i] * hann[i], 0.0);
             }
-            left.drain(..HOP_SIZE);
-            right.drain(..HOP_SIZE);
-            if stream_frames >= ANALYSIS_FRAMES {
-                let itd_sum: f64 = itd_acc.iter().sum();
-                let ilr_sum: f64 = ilr_acc.iter().sum();
-                for i in 0..400 {
-                    snapshot.itd_hist[i] = if itd_sum > 0. {
-                        (itd_acc[i] / itd_sum * 65_535.).round() as u16
-                    } else {
-                        0
-                    };
-                    snapshot.ilr_hist[i] = if ilr_sum > 0. {
-                        (ilr_acc[i] / ilr_sum * 65_535.).round() as u16
-                    } else {
-                        0
-                    };
-                    snapshot.itd_spect_diff_q8[i] =
-                        (((f64::from(snapshot.itd_hist[i]) - f64::from(snapshot.ilr_hist[i]))
-                            / 65_535.0
-                            * 100.0
-                            * 256.0)
+            let rms = (joint_energy / (2.0 * ANALYSIS_SIZE as f64)).sqrt();
+            if rms >= RMS_GATE {
+                valid_hops = valid_hops.saturating_add(1);
+                fft.process_with_scratch(&mut buf_l, &mut scratch);
+                fft.process_with_scratch(&mut buf_r, &mut scratch);
+                let mut low_cross = 0.0_f64;
+                let mut low_l = 0.0_f64;
+                let mut low_r = 0.0_f64;
+                let mut high_cross = 0.0_f64;
+                let mut high_l = 0.0_f64;
+                let mut high_r = 0.0_f64;
+                let mut entropy_power = 0.0_f64;
+                let mut entropy_log = 0.0_f64;
+                for k in 1..=ANALYSIS_SIZE / 2 {
+                    let l = buf_l[k];
+                    let r = buf_r[k];
+                    let lp = f64::from(l.norm_sqr());
+                    let rp = f64::from(r.norm_sqr());
+                    let power = lp + rp;
+                    if power > 0.0 {
+                        entropy_power += power;
+                        entropy_log += power * power.ln();
+                    }
+                    if (4..=53).contains(&k) {
+                        let c = l * r.conj();
+                        let mag = f64::from(c.norm());
+                        let freq = k as f64 * 48_000.0 / ANALYSIS_SIZE as f64;
+                        let phase = f64::from(c.arg());
+                        let delay_us = phase / (std::f64::consts::TAU * freq) * 1_000_000.0;
+                        let bin = ((delay_us.clamp(-880.0, 880.0) + 880.0) / 4.4)
                             .round()
-                            .clamp(-32768., 32767.)) as i16;
+                            .clamp(0.0, 399.0) as usize;
+                        itd_acc[bin] += mag;
+                        low_cross += c.re as f64;
+                        low_l += lp;
+                        low_r += rp;
+                    }
+                    if (145..=393).contains(&k) {
+                        let c = l * r.conj();
+                        high_cross += c.re as f64;
+                        high_l += lp;
+                        high_r += rp;
+                        let ml = f64::from(l.norm());
+                        let mr = f64::from(r.norm());
+                        let ratio = (ml - mr) / (ml + mr + 1e-12);
+                        let bin = (((ratio.clamp(-1.0, 1.0).powi(3) + 1.0) * 0.5) * 399.0)
+                            .round()
+                            .clamp(0.0, 399.0) as usize;
+                        ilr_acc[bin] += power;
+                    }
+                }
+                let low_den = (low_l * low_r + 1e-24).sqrt();
+                let high_den = (high_l * high_r + 1e-24).sqrt();
+                low_ic_sum += (low_cross / low_den).clamp(-1.0, 1.0);
+                high_ic_sum += (high_cross / high_den).clamp(-1.0, 1.0);
+                if entropy_power > 0.0 {
+                    let h = -(entropy_log / entropy_power);
+                    entropy_sum += (h / ((ANALYSIS_SIZE / 2) as f64).ln()).clamp(0.0, 1.0);
+                }
+                let mut xy = 0.0_f64;
+                let mut xx = 0.0_f64;
+                let mut yy = 0.0_f64;
+                for i in 0..ANALYSIS_SIZE {
+                    let l = f64::from(left[i]) * f64::from(hann[i]);
+                    let r = f64::from(right[i]) * f64::from(hann[i]);
+                    xy += l * r;
+                    xx += l * l;
+                    yy += r * r;
+                }
+                zero_lag_sum += (xy / (xx * yy + 1e-24).sqrt()).clamp(-1.0, 1.0);
+            }
+            left.copy_within(HOP_SIZE..buffered, 0);
+            right.copy_within(HOP_SIZE..buffered, 0);
+            buffered -= HOP_SIZE;
+
+            if hop_end <= next_pub_end && total_frames_pushed >= next_pub_end {
+                let itd_total: f64 = itd_acc.iter().sum();
+                let ilr_total: f64 = ilr_acc.iter().sum();
+                if valid_hops == 0 {
+                    snapshot.itd_hist = [0; 400];
+                    snapshot.ilr_hist = [0; 400];
+                    snapshot.itd_spect_diff_q8 = [0; 400];
+                    snapshot.band_ic_low_q15 = 0;
+                    snapshot.band_ic_high_q15 = 0;
+                    snapshot.spectral_entropy_q16 = 0;
+                    snapshot.zero_lag_ic_q15 = 0;
+                } else {
+                    for i in 0..400 {
+                        let itd_pdf = if itd_total > 0.0 {
+                            itd_acc[i] / itd_total
+                        } else {
+                            0.0
+                        };
+                        let ilr_pdf = if ilr_total > 0.0 {
+                            ilr_acc[i] / ilr_total
+                        } else {
+                            0.0
+                        };
+                        snapshot.itd_hist[i] = (itd_pdf * 65_535.0).round() as u16;
+                        snapshot.ilr_hist[i] = (ilr_pdf * 65_535.0).round() as u16;
+                        snapshot.itd_spect_diff_q8[i] = ((itd_pdf - ilr_pdf) * 100.0 * 256.0)
+                            .round()
+                            .clamp(-32768.0, 32767.0)
+                            as i16;
+                    }
+                    let n = valid_hops as f64;
+                    snapshot.band_ic_low_q15 =
+                        (low_ic_sum / n * 32_767.0).round().clamp(-32767.0, 32767.0) as i16;
+                    snapshot.band_ic_high_q15 = (high_ic_sum / n * 32_767.0)
+                        .round()
+                        .clamp(-32767.0, 32767.0)
+                        as i16;
+                    snapshot.spectral_entropy_q16 =
+                        (entropy_sum / n * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+                    snapshot.zero_lag_ic_q15 = (zero_lag_sum / n * 32_767.0)
+                        .round()
+                        .clamp(-32767.0, 32767.0)
+                        as i16;
                 }
                 snapshot.sequence = snapshot.sequence.saturating_add(1).max(1);
                 snapshot.valid_ratio_q16 =
-                    ((valid_hops as f64 / total_hops.max(1) as f64) * 65_535.).round() as u32;
+                    ((valid_hops as f64 / total_hops.max(1) as f64) * 65_535.0).round() as u32;
                 snapshot.flags = FLAG_EXT_METRICS;
                 *shared.snapshots.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
-                itd_acc = [0.; 400];
-                ilr_acc = [0.; 400];
+                itd_acc = [0.0; 400];
+                ilr_acc = [0.0; 400];
                 total_hops = 0;
                 valid_hops = 0;
-                stream_frames = 0;
+                low_ic_sum = 0.0;
+                high_ic_sum = 0.0;
+                entropy_sum = 0.0;
+                zero_lag_sum = 0.0;
+                next_pub_end = next_pub_end.saturating_add(ANALYSIS_FRAMES);
             }
         }
     }
@@ -550,12 +577,14 @@ pub unsafe extern "C" fn nsp_pipeline_binaspect_read_v2(
     out: *mut NativeBinaspectSnapshotV2,
 ) -> i32 {
     std::panic::catch_unwind(|| {
-        if p.is_null() || out.is_null() || !out.is_aligned() {
+        if p.is_null()
+            || !p.cast::<super::Pipeline>().is_aligned()
+            || out.is_null()
+            || !out.is_aligned()
+        {
             return -1;
         }
-        let pipeline = unsafe { p.cast::<super::Pipeline>().as_ref() }
-            .ok_or(())
-            .ok();
+        let pipeline = unsafe { p.cast::<super::Pipeline>().as_ref() };
         let Some(pipeline) = pipeline else {
             return -1;
         };
@@ -599,12 +628,7 @@ mod tests {
     fn ring_drops_when_full_without_blocking() {
         let ring = Ring::new();
         let block = [1.0_f32; BLOCK_SAMPLES];
-        let meta = TapMeta {
-            mode: 1,
-            quat: [0., 0., 0., 1.],
-            pos: [0.; 3],
-            timestamp_ns: 0,
-        };
+        let meta = TapMeta { mode: 1 };
         for _ in 0..SLOTS {
             ring.push(&block, meta);
         }
@@ -614,12 +638,7 @@ mod tests {
     #[test]
     fn accepts_short_stereo_chunks() {
         let ring = Ring::new();
-        let meta = TapMeta {
-            mode: 0,
-            quat: [0., 0., 0., 1.],
-            pos: [0.; 3],
-            timestamp_ns: 0,
-        };
+        let meta = TapMeta { mode: 0 };
         ring.push(&[0.; 2], meta);
         let mut out = [0.; BLOCK_SAMPLES];
         assert_eq!(ring.pop(&mut out).map(|(_, n)| n), Some(2));

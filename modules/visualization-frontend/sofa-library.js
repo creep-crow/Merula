@@ -49,9 +49,11 @@ export class SofaLibraryClient {
   }
   libraries() { return this.request('/libraries'); }
   async scan(inputs, options = {}) {
-    const files = (Array.isArray(inputs) ? inputs : [inputs]).map(normalizeImportEntry);
-    const body = await this.request('/libraries/scan', {method: 'POST', body: JSON.stringify({files, ...options})});
-    if (body?.id) this.activeScans.set(body.id, {cancelled: false});
+    const entries = (Array.isArray(inputs) ? inputs : [inputs]).map(normalizeImportEntry);
+    const mode = options.mode ?? (entries.some(entry => entry.kind === 'directory') ? 'directory' : 'files');
+    const request = {mode, inputs: entries.map(entry => entry.path), ...(options.root ? {root: options.root} : {})};
+    const body = await this.request('/libraries/scan', {method: 'POST', body: JSON.stringify(request)});
+    if (body?.scanId) this.activeScans.set(body.scanId, {cancelled: false});
     return body;
   }
   scanStatus(id) { return this.request(`/libraries/scan/${encodeLibraryId(id)}`); }

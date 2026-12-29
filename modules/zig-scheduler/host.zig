@@ -1386,13 +1386,15 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         };
         const binaspect_entries = [_]binaural.TlvEntry{binaspect_entry};
         for (bridge.dspPipelines[0..bridge.dspPipelineCount]) |maybe_pipeline| {
-            if (maybe_pipeline) |*pipeline| {
+            if (maybe_pipeline) |pipeline| {
                 const capabilities = pipeline.binauralCapabilities() catch 0;
                 if ((capabilities & ((@as(u32, 1) << 7) | (@as(u32, 1) << 9))) ==
                     ((@as(u32, 1) << 7) | (@as(u32, 1) << 9)))
                 {
                     if (pipeline.prepareBinauralExtension(&binaspect_entries)) |prepared| {
-                        pipeline.commitBinauralExtension(prepared) catch pipeline.discardBinauralExtension(prepared);
+                        pipeline.commitBinauralExtension(prepared) catch |err| {
+                            if (err == error.MissingNativeExport) pipeline.discardBinauralExtension(prepared);
+                        };
                     } else |_| {}
                 }
             }
