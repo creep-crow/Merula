@@ -31,10 +31,36 @@ private:
          0x180958, 0x180880},
     };
     static constexpr size_t serviceScanBudget = 64 * 1024 * 1024;
+    static constexpr size_t streamRecordBytes = 0x250;
+    static constexpr size_t ownerRecordBytes = 0xb8;
+    static constexpr size_t aumidBufferChars = 64;
+    static constexpr size_t aumidReadChars = std::char_traits<wchar_t>::length(apps[0]) + 1;
+    static_assert(aumidReadChars == 54, "unexpected first-party AUMID length");
+    static_assert(std::char_traits<wchar_t>::length(apps[1]) + 1 == aumidReadChars,
+                  "all first-party AUMIDs must share the expected read length");
+    static_assert(aumidReadChars <= aumidBufferChars, "AUMID read length must fit in buffer");
+
+    struct CachedStream {
+        uintptr_t stream = 0;
+        uintptr_t owner = 0;
+        uintptr_t ownerVtable = 0;
+        size_t appIndex = appCount;
+    };
+
+    struct ParsedStream {
+        uintptr_t vtable = 0;
+        uintptr_t infoVtable = 0;
+        uint64_t field30 = 0;
+        uintptr_t owner = 0;
+        PcmStreamId id{};
+        uintptr_t tail248 = 0;
+    };
 
     const Profile* profile = nullptr;
     HANDLE process = nullptr;
     uintptr_t image = 0;
+    std::map<PcmStreamId, CachedStream> streamCache;
+    std::map<uintptr_t, bool> validatedOwnerVtables;
 
     bool read(uintptr_t at, void* out, size_t size) const {
         SIZE_T got = 0;
@@ -44,6 +70,7 @@ private:
     bool connect() {
         DWORD exitCode = 0;
         if (process && GetExitCodeProcess(process, &exitCode) && exitCode == STILL_ACTIVE) return image != 0;
+        clear_caches();
         if (process) CloseHandle(process);
         process = nullptr;
         image = 0;
@@ -93,29 +120,97 @@ private:
         return appCount;
     }
 
+    static ParsedStream parse_stream_record(const BYTE* data) {
+        ParsedStream parsed{};
+        memcpy(&parsed.vtable, data + 0x00, sizeof(parsed.vtable));
+        memcpy(&parsed.infoVtable, data + 0x08, sizeof(parsed.infoVtable));
+        memcpy(&parsed.field30, data + 0x30, sizeof(parsed.field30));
+        memcpy(&parsed.owner, data + 0x48, sizeof(parsed.owner));
+        memcpy(&parsed.id, data + 0x1c0, sizeof(parsed.id));
+        memcpy(&parsed.tail248, data + 0x248, sizeof(parsed.tail248));
+        return parsed;
+    }
+
+    static bool is_valid_stream_record(const ParsedStream& parsed, const Profile& activeProfile,
+                                       uintptr_t serviceImage) {
+        return parsed.vtable == serviceImage + activeProfile.streamVtable &&
+               parsed.infoVtable == serviceImage + activeProfile.streamInfoVtable &&
+               parsed.id != PcmStreamId{} &&
+               parsed.field30 != 0 &&
+               parsed.tail248 != 0;
+    }
+
     template <class Read>
-    static size_t stream_app_with(Read&& readMem, uintptr_t stream) {
-        auto val = [&](auto tag, uintptr_t at) {
-            using T = decltype(tag);
-            T result{};
-            readMem(at, &result, sizeof(result));
-            return result;
-        };
-        const auto owner = val(uintptr_t{}, stream + 0x48);
+    static size_t stream_app_with(Read&& readMem, uintptr_t owner,
+                                  std::map<uintptr_t, bool>& ownerVtableCache,
+                                  uintptr_t& outOwnerVtable) {
+        outOwnerVtable = 0;
         if (!owner) return appCount;
-        const auto ownerVtable = val(uintptr_t{}, owner);
-        if (!ownerVtable) return appCount;
-        const auto getter = val(uintptr_t{}, ownerVtable + 0x48);
-        // The observed IAudioProcess getter returns the AUMID pointer at +0xb0.
-        if (!getter || val(uint64_t{}, getter) != 0xc3000000b0818b48ULL) return appCount;
-        const auto text = val(uintptr_t{}, owner + 0xb0);
-        if (!text) return appCount;
+        std::array<BYTE, ownerRecordBytes> ownerBlock{};
+        if (!readMem(owner, ownerBlock.data(), ownerBlock.size())) return appCount;
+        uintptr_t ownerVtable = 0;
+        uintptr_t text = 0;
+        memcpy(&ownerVtable, ownerBlock.data() + 0x00, sizeof(ownerVtable));
+        memcpy(&text, ownerBlock.data() + 0xb0, sizeof(text));
+        if (!ownerVtable || !text) return appCount;
+
+        auto cached = ownerVtableCache.find(ownerVtable);
+        if (cached == ownerVtableCache.end()) {
+            uintptr_t getter = 0;
+            uint64_t opcode = 0;
+            // The observed IAudioProcess getter returns the AUMID pointer at +0xb0.
+            const bool valid = readMem(ownerVtable + 0x48, &getter, sizeof(getter)) &&
+                               getter != 0 &&
+                               readMem(getter, &opcode, sizeof(opcode)) &&
+                               opcode == 0xc3000000b0818b48ULL;
+            cached = ownerVtableCache.emplace(ownerVtable, valid).first;
+        }
+        if (!cached->second) return appCount;
+
+        wchar_t id[aumidBufferChars]{};
+        if (!readMem(text, id, aumidReadChars * sizeof(wchar_t))) return appCount;
         for (size_t i = 0; i < appCount; ++i) {
-            wchar_t id[64]{};
             const auto length = wcslen(apps[i]) + 1;
-            if (readMem(text, id, length * sizeof(wchar_t)) && wmemcmp(id, apps[i], length) == 0) return i;
+            if (wmemcmp(id, apps[i], length) == 0) {
+                outOwnerVtable = ownerVtable;
+                return i;
+            }
         }
         return appCount;
+    }
+
+    template <class Read>
+    static bool revalidate_cached_stream(const Profile& activeProfile, uintptr_t serviceImage,
+                                         const CachedStream& cached, const PcmStreamId& expectedId,
+                                         const std::map<uintptr_t, bool>& ownerVtableCache,
+                                         Read&& readMem) {
+        if (cached.appIndex >= appCount || !cached.stream || !cached.owner || !cached.ownerVtable ||
+            expectedId == PcmStreamId{}) {
+            return false;
+        }
+        const auto vtableIt = ownerVtableCache.find(cached.ownerVtable);
+        if (vtableIt == ownerVtableCache.end() || !vtableIt->second) return false;
+
+        std::array<BYTE, streamRecordBytes> streamBlock{};
+        if (!readMem(cached.stream, streamBlock.data(), streamBlock.size())) return false;
+        const ParsedStream parsed = parse_stream_record(streamBlock.data());
+        if (!is_valid_stream_record(parsed, activeProfile, serviceImage) ||
+            parsed.id != expectedId || parsed.owner != cached.owner) {
+            return false;
+        }
+
+        std::array<BYTE, ownerRecordBytes> ownerBlock{};
+        if (!readMem(cached.owner, ownerBlock.data(), ownerBlock.size())) return false;
+        uintptr_t ownerVtable = 0;
+        uintptr_t text = 0;
+        memcpy(&ownerVtable, ownerBlock.data() + 0x00, sizeof(ownerVtable));
+        memcpy(&text, ownerBlock.data() + 0xb0, sizeof(text));
+        if (ownerVtable != cached.ownerVtable || !text) return false;
+
+        wchar_t id[aumidBufferChars]{};
+        const auto length = wcslen(apps[cached.appIndex]) + 1;
+        return readMem(text, id, length * sizeof(wchar_t)) &&
+               wmemcmp(id, apps[cached.appIndex], length) == 0;
     }
 
     template <class Read>
@@ -123,24 +218,46 @@ private:
                                 uintptr_t address, const BYTE* chunk, size_t size,
                                 const std::vector<QueueInfo>& queues,
                                 std::vector<size_t>& matches, std::vector<bool>& seen,
+                                std::vector<CachedStream>* resolved,
+                                std::map<uintptr_t, bool>& ownerVtableCache,
                                 Read&& readMem) {
-        auto val = [&](auto tag, uintptr_t at) {
-            using T = decltype(tag);
-            T result{};
-            readMem(at, &result, sizeof(result));
-            return result;
-        };
+        const uintptr_t expectedVtable = serviceImage + activeProfile.streamVtable;
         for (size_t i = 0; i + sizeof(uintptr_t) <= size; i += sizeof(uintptr_t)) {
             uintptr_t vtable = 0;
             memcpy(&vtable, chunk + i, sizeof(vtable));
-            if (vtable != serviceImage + activeProfile.streamVtable) continue;
+            if (vtable != expectedVtable) continue;
+
             const auto stream = address + i;
-            const auto id = val(PcmStreamId{}, stream + 0x1c0);
-            if (id == PcmStreamId{} || val(uintptr_t{}, stream + 8) != serviceImage + activeProfile.streamInfoVtable ||
-                !val(uint64_t{}, stream + 0x30) || !val(uintptr_t{}, stream + 0x248)) continue;
+            ParsedStream parsed{};
+            if (i + streamRecordBytes <= size) {
+                parsed = parse_stream_record(chunk + i);
+            } else {
+                std::array<BYTE, streamRecordBytes> straddle{};
+                if (!readMem(stream, straddle.data(), straddle.size())) continue;
+                parsed = parse_stream_record(straddle.data());
+            }
+            if (!is_valid_stream_record(parsed, activeProfile, serviceImage)) continue;
+
+            bool resolvedApp = false;
+            size_t app = appCount;
+            uintptr_t ownerVtable = 0;
             for (size_t j = 0; j < queues.size(); ++j) {
-                if (queues[j].streamId != id) continue;
-                matches[j] = seen[j] ? appCount : stream_app_with(readMem, stream);
+                if (queues[j].streamId != parsed.id) continue;
+                if (seen[j]) {
+                    matches[j] = appCount;
+                    if (resolved) (*resolved)[j] = {};
+                } else {
+                    if (!resolvedApp) {
+                        app = stream_app_with(readMem, parsed.owner, ownerVtableCache, ownerVtable);
+                        resolvedApp = true;
+                    }
+                    matches[j] = app;
+                    if (resolved) {
+                        (*resolved)[j] = (app < appCount)
+                            ? CachedStream{stream, parsed.owner, ownerVtable, app}
+                            : CachedStream{};
+                    }
+                }
                 seen[j] = true;
             }
         }
@@ -199,6 +316,11 @@ public:
 
     const Profile* selected_profile() const { return profile; }
 
+    void clear_caches() {
+        streamCache.clear();
+        validatedOwnerVtables.clear();
+    }
+
     ActivePlayers active_players(const std::set<DWORD>& eligible) const {
         ActivePlayers players{};
         if (!profile) return players;
@@ -231,7 +353,50 @@ public:
         if (!matches_service_image(profile, readImage)) return false;
         std::vector<size_t> matches(queues.size(), appCount);
         std::vector<bool> seen(queues.size());
-        scan_chunk_with(*profile, serviceImage, chunkAddress, chunk, chunkSize, queues, matches, seen, readMem);
+        std::map<uintptr_t, bool> localOwnerVtables;
+        scan_chunk_with(*profile, serviceImage, chunkAddress, chunk, chunkSize, queues,
+                        matches, seen, nullptr, localOwnerVtables, readMem);
+        apply_matches(queues, players, matches);
+        return true;
+    }
+
+    template <class Read, class ScanChunks>
+    bool match_with(std::vector<QueueInfo>& queues, const ActivePlayers& players,
+                    uintptr_t serviceImage, Read&& readMem, ScanChunks&& scanChunks) {
+        if (!profile || queues.empty() || !serviceImage) return false;
+        std::vector<size_t> matches(queues.size(), appCount);
+        bool needsScan = false;
+        for (size_t i = 0; i < queues.size(); ++i) {
+            const auto cached = streamCache.find(queues[i].streamId);
+            if (cached == streamCache.end()) {
+                needsScan = true;
+                continue;
+            }
+            if (revalidate_cached_stream(*profile, serviceImage, cached->second,
+                                         queues[i].streamId, validatedOwnerVtables, readMem)) {
+                matches[i] = cached->second.appIndex;
+            } else {
+                streamCache.erase(cached);
+                needsScan = true;
+            }
+        }
+        if (needsScan) {
+            matches.assign(queues.size(), appCount);
+            std::vector<bool> seen(queues.size());
+            std::vector<CachedStream> resolved(queues.size());
+            const bool completed = scanChunks([&](uintptr_t address, const BYTE* chunk, size_t size) {
+                scan_chunk_with(*profile, serviceImage, address, chunk, size, queues,
+                                matches, seen, &resolved, validatedOwnerVtables, readMem);
+            });
+            if (!completed) return false;
+            for (size_t i = 0; i < queues.size(); ++i) {
+                if (matches[i] < appCount) {
+                    streamCache[queues[i].streamId] = resolved[i];
+                } else {
+                    streamCache.erase(queues[i].streamId);
+                }
+            }
+        }
         apply_matches(queues, players, matches);
         return true;
     }
@@ -239,30 +404,31 @@ public:
     void match(std::vector<QueueInfo>& queues, const ActivePlayers& players,
                std::vector<BYTE>& bytes, HANDLE stop) {
         if (!profile || queues.empty() || !connect()) return;
-        std::vector<size_t> matches(queues.size(), appCount);
-        std::vector<bool> seen(queues.size());
         auto readMem = [&](uintptr_t at, void* out, size_t size) { return read(at, out, size); };
-        size_t scanned = 0;
-        for (uintptr_t at = 0x10000; scanned < serviceScanBudget;) {
-            MEMORY_BASIC_INFORMATION region{};
-            if (!VirtualQueryEx(process, reinterpret_cast<void*>(at), &region, sizeof(region))) break;
-            const auto base = reinterpret_cast<uintptr_t>(region.BaseAddress);
-            const auto next = base + region.RegionSize;
-            if (next <= at) break;
-            at = next;
-            if (region.State != MEM_COMMIT || region.Type != MEM_PRIVATE ||
-                (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
-                !(region.Protect & (PAGE_READWRITE | PAGE_WRITECOPY))) continue;
-            for (size_t offset = 0; offset < region.RegionSize && scanned < serviceScanBudget; offset += bytes.size()) {
-                if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return;
-                const auto size = pcm_scan_chunk_size(bytes.size(), region.RegionSize - offset, serviceScanBudget, scanned);
-                if (size == 0) break;
-                const auto address = base + offset;
-                scanned += size;
-                if (!read(address, bytes.data(), size)) continue;
-                scan_chunk_with(*profile, image, address, bytes.data(), size, queues, matches, seen, readMem);
+        auto scanChunks = [&](auto&& onChunk) -> bool {
+            size_t scanned = 0;
+            for (uintptr_t at = 0x10000; scanned < serviceScanBudget;) {
+                MEMORY_BASIC_INFORMATION region{};
+                if (!VirtualQueryEx(process, reinterpret_cast<void*>(at), &region, sizeof(region))) break;
+                const auto base = reinterpret_cast<uintptr_t>(region.BaseAddress);
+                const auto next = base + region.RegionSize;
+                if (next <= at) break;
+                at = next;
+                if (region.State != MEM_COMMIT || region.Type != MEM_PRIVATE ||
+                    (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+                    !(region.Protect & (PAGE_READWRITE | PAGE_WRITECOPY))) continue;
+                for (size_t offset = 0; offset < region.RegionSize && scanned < serviceScanBudget; offset += bytes.size()) {
+                    if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return false;
+                    const auto size = pcm_scan_chunk_size(bytes.size(), region.RegionSize - offset, serviceScanBudget, scanned);
+                    if (size == 0) break;
+                    const auto address = base + offset;
+                    scanned += size;
+                    if (!read(address, bytes.data(), size)) continue;
+                    onChunk(address, bytes.data(), size);
+                }
             }
-        }
-        apply_matches(queues, players, matches);
+            return true;
+        };
+        match_with(queues, players, image, readMem, scanChunks);
     }
 };

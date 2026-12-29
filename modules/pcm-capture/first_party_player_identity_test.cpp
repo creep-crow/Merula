@@ -366,6 +366,213 @@ static void verify_unknown_and_corrupt_fail_closed() {
     assert(queues[0].pid == 0);
 }
 
+static void verify_caching_and_chunk_parsing() {
+    auto serviceImage = image_for_key(kWin11ServiceKey);
+    const uintptr_t serviceBase = reinterpret_cast<uintptr_t>(serviceImage.data());
+    FirstPartyPlayerIdentity identity(kWin11GraphKey);
+    assert(identity.selected_profile() != nullptr);
+
+    SyntheticStreamRecord videoRecord{};
+    SyntheticStreamRecord musicRecord{};
+    SyntheticStreamRecord decoyRecord{};
+    const PcmStreamId videoId{0x1010, 0x2020};
+    const PcmStreamId musicId{0x3030, 0x4040};
+    const PcmStreamId decoyId{0x5050, 0x6060};
+    videoRecord.configure(serviceBase, kWin11StreamVtable, kWin11StreamInfoVtable,
+                          videoId, L"Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo");
+    musicRecord.configure(serviceBase, kWin11StreamVtable, kWin11StreamInfoVtable,
+                          musicId, L"Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic");
+    // Share ownerVtable between videoRecord and musicRecord to also test ownerVtable validation caching.
+    const uintptr_t sharedOwnerVtableAddr = reinterpret_cast<uintptr_t>(videoRecord.ownerVtable.data());
+    memcpy(musicRecord.owner.data() + 0x00, &sharedOwnerVtableAddr, sizeof(sharedOwnerVtableAddr));
+    // Decoy has matching streamVtable, valid fields, but an unrequested PcmStreamId.
+    decoyRecord.configure(serviceBase, kWin11StreamVtable, kWin11StreamInfoVtable,
+                          decoyId, L"Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo");
+
+    // Non-matching streamVtable hit (bad streamInfoVtable) inside the chunk must issue 0 readMem calls.
+    SyntheticStreamRecord badInfoRecord{};
+    badInfoRecord.configure(serviceBase, kWin11StreamVtable, kLegacyStreamInfoVtable,
+                            videoId, L"Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo");
+
+    struct ChunkLayout {
+        std::array<BYTE, 0x20> prefix{};
+        std::array<BYTE, 0x280> badInfo{};
+        std::array<BYTE, 0x280> decoy{};
+        std::array<BYTE, 0x280> first{};
+        std::array<BYTE, 0x280> second{};
+    };
+    ChunkLayout chunk{};
+    chunk.badInfo = badInfoRecord.stream;
+    chunk.decoy = decoyRecord.stream;
+    chunk.first = videoRecord.stream;
+    chunk.second = musicRecord.stream;
+
+    size_t readCalls = 0;
+    size_t chunkScanCalls = 0;
+    auto countingRead = [&](uintptr_t at, void* out, size_t size) -> bool {
+        ++readCalls;
+        return read_local_memory(at, out, size);
+    };
+    auto scanFullChunk = [&](auto&& onChunk) -> bool {
+        ++chunkScanCalls;
+        onChunk(reinterpret_cast<uintptr_t>(&chunk),
+                reinterpret_cast<const BYTE*>(&chunk), sizeof(chunk));
+        return true;
+    };
+
+    const FirstPartyPlayerIdentity::ActivePlayers players{4100u, 5200u};
+
+    // 1. Cold scan with only non-matching streamVtable hits inside a chunk issues 0 readMem calls.
+    {
+        FirstPartyPlayerIdentity coldOnly(kWin11GraphKey);
+        std::vector<QueueInfo> missQueues(1);
+        missQueues[0].streamId = {0x9999, 0x8888};
+        readCalls = 0;
+        chunkScanCalls = 0;
+        assert(coldOnly.match_with(missQueues, players, serviceBase, countingRead, scanFullChunk));
+        assert(chunkScanCalls == 1);
+        assert(readCalls == 0);
+        assert(missQueues[0].pid == 0);
+    }
+
+    // 2. Cold scan matching two streams:
+    //    - 0 reads for badInfo and decoy hits inside the chunk
+    //    - 4 reads for first matched stream (owner 0xb8, getter ptr, getter opcode, AUMID)
+    //    - 2 reads for second matched stream sharing ownerVtable (owner 0xb8, AUMID)
+    //    Total <= 4 reads per matched stream (6 total here vs 18+ unoptimized).
+    std::vector<QueueInfo> queues(2);
+    queues[0].streamId = videoId;
+    queues[1].streamId = musicId;
+    readCalls = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 1);
+    assert(readCalls == 6);
+    assert(queues[0].pid == 4100u);
+    assert(queues[1].pid == 5200u);
+    const size_t coldMatchedReads = readCalls;
+
+    // 3. Steady-state cache hit: 0 chunk scan reads and at most 3 readMem calls per stream (6 total).
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    readCalls = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 0);
+    assert(readCalls == 6);
+    assert(queues[0].pid == 4100u);
+    assert(queues[1].pid == 5200u);
+    const size_t steadyHitReads = readCalls;
+
+    // 4. Chunk-boundary straddling hit: split the buffer right inside chunk.first so its streamVtable
+    //    is inside chunk A but i + 0x250 > chunkASize. Expect 1 batched 0x250 fallback read + <= 4 reads.
+    {
+        FirstPartyPlayerIdentity straddleIdentity(kWin11GraphKey);
+        const auto* baseBytes = reinterpret_cast<const BYTE*>(&chunk);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(&chunk);
+        const size_t splitOffset = offsetof(ChunkLayout, first) + 0x40;
+        std::vector<QueueInfo> oneQueue(1);
+        oneQueue[0].streamId = videoId;
+        readCalls = 0;
+        chunkScanCalls = 0;
+        auto scanSplitChunks = [&](auto&& onChunk) -> bool {
+            ++chunkScanCalls;
+            onChunk(baseAddr, baseBytes, splitOffset);
+            onChunk(baseAddr + splitOffset, baseBytes + splitOffset, sizeof(chunk) - splitOffset);
+            return true;
+        };
+        assert(straddleIdentity.match_with(oneQueue, players, serviceBase, countingRead, scanSplitChunks));
+        assert(chunkScanCalls == 1);
+        assert(readCalls == 5); // 1 straddle 0x250 read + 4 stream_app_with reads
+        assert(oneQueue[0].pid == 4100u);
+
+        // Next cycle hits the cache with 0 chunk scans and 3 reads.
+        oneQueue[0].pid = 0;
+        readCalls = 0;
+        chunkScanCalls = 0;
+        assert(straddleIdentity.match_with(oneQueue, players, serviceBase, countingRead, scanSplitChunks));
+        assert(chunkScanCalls == 0);
+        assert(readCalls == 3);
+        assert(oneQueue[0].pid == 4100u);
+    }
+
+    // 5. Stale / mutated cached stream invalidates cache and falls back to full scan to rebind new address.
+    SyntheticStreamRecord movedVideo{};
+    movedVideo.configure(serviceBase, kWin11StreamVtable, kWin11StreamInfoVtable,
+                         videoId, L"Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo");
+    memcpy(movedVideo.owner.data() + 0x00, &sharedOwnerVtableAddr, sizeof(sharedOwnerVtableAddr));
+    // Corrupt old cached location (chunk.first) and place the live stream at chunk.decoy.
+    chunk.first.fill(0);
+    chunk.decoy = movedVideo.stream;
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    readCalls = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 1); // Fell back to full scan after chunk.first failed revalidation
+    assert(queues[0].pid == 4100u);
+    assert(queues[1].pid == 5200u);
+
+    // Subsequent cycle uses the updated cached address with 0 chunk scans and 3 reads per stream.
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    readCalls = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 0);
+    assert(readCalls == 6);
+    assert(queues[0].pid == 4100u);
+    assert(queues[1].pid == 5200u);
+
+    // 6. clear_caches() (as called on Audiosrv reconnect) clears both stream and ownerVtable caches.
+    identity.clear_caches();
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    readCalls = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 1);
+    assert(readCalls == 6); // Re-validated ownerVtable (4 reads for first + 2 for second)
+    assert(queues[0].pid == 4100u);
+    assert(queues[1].pid == 5200u);
+
+    // 7. Ambiguity fail-closed: duplicate PcmStreamId on fallback scan fails closed.
+    chunk.first = movedVideo.stream; // duplicate videoId alongside chunk.decoy
+    chunk.second.fill(0);            // force musicId revalidation failure -> fallback full scan
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 1);
+    assert(queues[0].pid == 0);
+    assert(queues[1].pid == 0);
+
+    // 8. Ambiguity fail-closed: two distinct streamIds claiming the same AUMID fail closed even on cache hit.
+    SyntheticStreamRecord dupAumidMusic{};
+    dupAumidMusic.configure(serviceBase, kWin11StreamVtable, kWin11StreamInfoVtable,
+                            musicId, L"Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo");
+    memcpy(dupAumidMusic.owner.data() + 0x00, &sharedOwnerVtableAddr, sizeof(sharedOwnerVtableAddr));
+    chunk.first.fill(0);
+    chunk.decoy = movedVideo.stream;
+    chunk.second = dupAumidMusic.stream;
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(queues[0].pid == 0);
+    assert(queues[1].pid == 0);
+    // Steady-state cached cycle must continue failing closed for duplicate AUMID claims.
+    queues[0].pid = 0;
+    queues[1].pid = 0;
+    chunkScanCalls = 0;
+    assert(identity.match_with(queues, players, serviceBase, countingRead, scanFullChunk));
+    assert(chunkScanCalls == 0);
+    assert(queues[0].pid == 0);
+    assert(queues[1].pid == 0);
+
+    printf("FirstPartyPlayerIdentity readCalls: cold2Streams=%zu, steady2Streams=%zu (0 chunk scans)\n",
+           coldMatchedReads, steadyHitReads);
+}
+
 int main() {
     // (a) Legacy Win11 audiodg / Audiosrv pair.
     verify_paired_profile_end_to_end(kLegacyGraphKey, kLegacyServiceKey,
@@ -384,6 +591,9 @@ int main() {
                                kWin11StreamVtable, kWin11StreamInfoVtable);
     verify_unknown_and_corrupt_fail_closed();
 
-    puts("PASS first-party player identity: legacy pair, Win11 pair, vtable checks and fail-closed rejection");
+    // (d) Stream caching, in-chunk parsing, boundary straddling, and invalidation.
+    verify_caching_and_chunk_parsing();
+
+    puts("PASS first-party player identity: legacy pair, Win11 pair, vtable checks, caching and fail-closed rejection");
     return 0;
 }

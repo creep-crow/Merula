@@ -371,6 +371,8 @@ int main() {
     assert(capture.pool.slots[1].key.mask == 12);
 
     // An APPX replay can reuse its queue address, mapping and control block.
+    // Within activeRevalidateNs, same-size packets skip same_queue; once activeRevalidateNs
+    // elapses, capture_one revalidates, detects the new streamId, and retires without publishing.
     auto& reused = sources[1];
     reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {1, 2});
     changed = reused.info;
@@ -383,6 +385,8 @@ int main() {
     const auto packetsBeforeReplay = capture.transports[1].packets.load();
     reused.configure_format(48000, 2, 3, WAVE_FORMAT_IEEE_FLOAT, 32, WAVE_FORMAT_IEEE_FLOAT, 0, 0, {3, 4});
     changed = reused.info;
+    cursors[1].lastValidatedNs = cursors[1].lastValidatedNs >= PcmCapture::activeRevalidateNs
+        ? cursors[1].lastValidatedNs - PcmCapture::activeRevalidateNs : 0;
     reused.append(4);
     poll(1);
     assert(capture.transports[1].packets == packetsBeforeReplay);
@@ -726,6 +730,119 @@ int main() {
                static_cast<unsigned long long>(activePacketReads),
                static_cast<unsigned long long>(activeSimTotalReads),
                static_cast<unsigned long long>(activeSteadyLocks));
+
+        // Active AppX 8-channel burst draining simulation (1,000 ms, 1 ms polls, 110 ms bursts of
+        // 168,960 bytes = 5,280 frames drained in 3 bounded blocks per burst):
+        // verify same_queue is throttled to activeRevalidateNs (50 ms / 20 Hz) rather than per block,
+        // and verify corrupted headers and cursor anomalies retire the slot immediately.
+        {
+            auto appxOwner = std::make_unique<PcmCapture>();
+            auto& appx = *appxOwner;
+            appx.multi = false;
+            appx.process = GetCurrentProcess();
+            appx.host = GetCurrentProcessId();
+            appx.image = capture.image;
+            appx.inputVtable = capture.inputVtable;
+            appx.baseName = L"Local\\Merula-Appx-Perf-Test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(pcm_qpc_ns());
+            appx.baseEvent = appx.baseName + L"-event";
+            assert(appx.prepare(0));
+            assert(nsp_pcm_capture_activate_source(&appx, 0) == 0);
+
+            std::vector<float> appxRing(0x4b000 / sizeof(float), 0.5f);
+            auto appxQueueOwner = std::make_unique<OwnedQueue>(appx.inputVtable);
+            auto& appxQueue = *appxQueueOwner;
+            appxQueue.configure_format(48000, 8, 0x63f, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT,
+                                       0x4b000, reinterpret_cast<uintptr_t>(appxRing.data()), {0x77, 0x88});
+            appxQueue.control[2] = 0;
+            appx.select_sources({appxQueue.info});
+            assert(appx.pool.slots[0].active);
+
+            PcmCapture::ReaderState appxState{};
+            appx.capture_one(0, appx.pool.slots[0], appx.queues[0], appxState);
+            assert(appxState.ready);
+
+            // Drain one full 3-block burst within activeRevalidateNs: every block must skip same_queue
+            // (<= 3 reads non-wrapping, <= 4 wrapping).
+            appxState.lastValidatedNs = pcm_qpc_ns();
+            appxQueue.control[2] = 168960;
+            for (unsigned step = 0; step < 3; ++step) {
+                const uint64_t r0 = appx.readCalls.load();
+                appx.capture_one(0, appx.pool.slots[0], appx.queues[0], appxState);
+                const uint64_t stepReads = appx.readCalls.load() - r0;
+                assert(stepReads <= 4);
+                const uint32_t pubIdx = (appxState.index - 1) % PCM_SLOTS;
+                assert(appx.transports[0].ring->blocks[pubIdx].ready == 1);
+                InterlockedExchange(&appx.transports[0].ring->blocks[pubIdx].ready, 0);
+            }
+            assert(appx.transports[0].frames.load() == 5280);
+
+            // Simulate 100 back-to-back bursts (300 active blocks over 300 ms, 1 ms polls, 0 idle ticks):
+            // Previous per-block validation added 2 extra readCalls per block (600 validation reads).
+            // With 50 ms activeRevalidateNs throttling (20 Hz), ~6 revalidations (~12 validation reads)
+            // occur across the 300 ms drain (>95% reduction in active AppX validation syscalls).
+            appxQueue.control[2] = 0;
+            appxState.local = 0;
+            appxState.reset_packet_tracking();
+            appxState.lastValidatedNs = pcm_qpc_ns();
+            const uint64_t blocksBefore = appx.transports[0].packets.load();
+            uint64_t activeBlockReads = 0;
+            uint64_t blocksWithValidation = 0;
+            for (uint32_t tick = 0; tick < 300; ++tick) {
+                if (appxState.lastValidatedNs >= 1000000ULL)
+                    appxState.lastValidatedNs -= 1000000ULL;
+                if (tick % 3 == 0) appxQueue.control[2] += 168960;
+                const uint64_t prevValidated = appxState.lastValidatedNs;
+                const uint64_t r0 = appx.readCalls.load();
+                appx.capture_one(0, appx.pool.slots[0], appx.queues[0], appxState);
+                activeBlockReads += appx.readCalls.load() - r0;
+                if (appxState.lastValidatedNs > prevValidated) ++blocksWithValidation;
+                const uint32_t pubIdx = (appxState.index - 1) % PCM_SLOTS;
+                auto& blk = appx.transports[0].ring->blocks[pubIdx];
+                assert(blk.ready == 1);
+                InterlockedExchange(&blk.ready, 0);
+            }
+            const uint64_t drainedBlocks = appx.transports[0].packets.load() - blocksBefore;
+            assert(drainedBlocks == 300);
+            // 300 blocks without throttling would invoke same_queue 300 times; at 20 Hz over 300 ms expect ~6.
+            assert(blocksWithValidation >= 5 && blocksWithValidation <= 8);
+            const uint64_t unthrottledValidationReads = drainedBlocks * 2;
+            const uint64_t throttledValidationReads = blocksWithValidation * 2;
+            assert(throttledValidationReads * 5 <= unthrottledValidationReads); // >= 80% reduction
+            printf("AppX 300-block burst drain (300 ms): activeBlockReads=%llu, validations=%llu (vs %llu unthrottled; validationReads=%llu vs %llu)\n",
+                   static_cast<unsigned long long>(activeBlockReads),
+                   static_cast<unsigned long long>(blocksWithValidation),
+                   static_cast<unsigned long long>(drainedBlocks),
+                   static_cast<unsigned long long>(throttledValidationReads),
+                   static_cast<unsigned long long>(unthrottledValidationReads));
+
+            // Corrupted AppX queue header must retire immediately on activeRevalidateNs without publishing.
+            const uint64_t packetsBeforeCorrupt = appx.transports[0].packets.load();
+            uintptr_t badVtable = 0;
+            memcpy(appxQueue.object.data() + 0x1e0, &badVtable, sizeof(badVtable));
+            appxState.lastValidatedNs = appxState.lastValidatedNs >= PcmCapture::activeRevalidateNs
+                ? appxState.lastValidatedNs - PcmCapture::activeRevalidateNs : 0;
+            appxQueue.control[2] += 168960;
+            appx.capture_one(0, appx.pool.slots[0], appx.queues[0], appxState);
+            assert(!appx.pool.slots[0].active);
+            assert(appx.transports[0].packets.load() == packetsBeforeCorrupt);
+
+            // Re-bind healthy AppX queue and verify cursor anomaly (producer overrun > capacity)
+            // retires immediately when header is also invalid, or drops and resets when header is valid.
+            appxQueue.configure_format(48000, 8, 0x63f, WAVE_FORMAT_EXTENSIBLE, 32, WAVE_FORMAT_IEEE_FLOAT,
+                                       0x4b000, reinterpret_cast<uintptr_t>(appxRing.data()), {0x77, 0x88});
+            appxQueue.control[2] = 0;
+            appx.select_sources({appxQueue.info});
+            assert(appx.pool.slots[0].active);
+            appx.capture_one(0, appx.pool.slots[0], appx.queues[0], appxState);
+            assert(appxState.ready);
+            // Corrupt header and trigger cursor anomaly (available > capacity) -> immediate retirement.
+            appxState.lastValidatedNs = pcm_qpc_ns();
+            memcpy(appxQueue.object.data() + 0x1e0, &badVtable, sizeof(badVtable));
+            appxQueue.control[2] = appxQueue.info.capacity + appxQueue.info.align;
+            appx.capture_one(0, appx.pool.slots[0], appx.queues[0], appxState);
+            assert(!appx.pool.slots[0].active);
+            assert(appx.transports[0].packets.load() == packetsBeforeCorrupt);
+        }
     }
 
     // Verify lock-free BrowserIdentityReader fast path, 4-slot ring lookup, and ReaderState caching.

@@ -430,11 +430,17 @@ struct PcmCapture : QueueProbe {
     static constexpr uint64_t activeRevalidateNs = 50000000ULL;
 
     struct ReaderState {
-        uint64_t lease = 0, local = 0, lastValidatedNs = 0, lastPacketBytes = 0;
+        uint64_t lease = 0, local = 0, lastValidatedNs = 0, lastPacketBytes = 0, lastBurstBytes = 0;
         uint64_t tagValidatedQpcNs = 0, tagSnapshotGen = 0;
         uint32_t generation = 0, index = 0;
-        bool ready = false, tagCached = false;
+        bool ready = false, tagCached = false, drainingBurst = false;
         BrowserIdentityTag tag{};
+
+        void reset_packet_tracking() {
+            lastPacketBytes = 0;
+            lastBurstBytes = 0;
+            drainingBurst = false;
+        }
     };
 
     bool next_generation(uint32_t slot, ReaderState& active, uint64_t lease) {
@@ -501,7 +507,7 @@ struct PcmCapture : QueueProbe {
         if (!binding.active || !(activatedMask.load(std::memory_order_acquire) & (1u << lane))) {
             active.ready = false;
             active.tagCached = false;
-            active.lastPacketBytes = 0;
+            active.reset_packet_tracking();
             return;
         }
         uint64_t nowNs = 0;
@@ -532,20 +538,20 @@ struct PcmCapture : QueueProbe {
         if (sourceTabId && tag.tabId != sourceTabId) {
             active.ready = false;
             active.tagCached = false;
-            active.lastPacketBytes = 0;
+            active.reset_packet_tracking();
             return;
         }
         const bool primed = active.ready && active.lease == binding.lease;
         if (!primed) {
             if (!same_queue(q)) {
-                ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                ++errors; active.ready = false; active.tagCached = false; active.reset_packet_tracking(); retire(lane, binding.lease); return;
             }
             active.lastValidatedNs = get_now();
         }
         uint64_t cursors[2]{};
         ++polls;
         if (!read(q.control + 0x10, cursors, sizeof(cursors))) {
-            ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+            ++errors; active.ready = false; active.tagCached = false; active.reset_packet_tracking(); retire(lane, binding.lease); return;
         }
         const uint64_t producerWrite = cursors[0];
         uint64_t write = producerWrite;
@@ -555,12 +561,12 @@ struct PcmCapture : QueueProbe {
         if (resetState) {
             if (primed && write < active.local) {
                 if (!same_queue(q)) {
-                    ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                    ++errors; active.ready = false; active.tagCached = false; active.reset_packet_tracking(); retire(lane, binding.lease); return;
                 }
                 active.lastValidatedNs = get_now();
             }
             if (!next_generation(lane, active, binding.lease)) {
-                active.lastPacketBytes = 0;
+                active.reset_packet_tracking();
                 return;
             }
             active.lease = binding.lease;
@@ -569,7 +575,7 @@ struct PcmCapture : QueueProbe {
             active.tagSnapshotGen = tagSnapGen;
             active.tagCached = identityActive;
             active.local = write;
-            active.lastPacketBytes = 0;
+            active.reset_packet_tracking();
             active.ready = true;
         } else if (identityActive) {
             active.tagValidatedQpcNs = tagValidatedQpcNs;
@@ -581,7 +587,7 @@ struct PcmCapture : QueueProbe {
                 const uint64_t now = get_now();
                 if (now >= active.lastValidatedNs && now - active.lastValidatedNs >= idleRevalidateNs) {
                     if (!same_queue(q)) {
-                        ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                        ++errors; active.ready = false; active.tagCached = false; active.reset_packet_tracking(); retire(lane, binding.lease); return;
                     }
                     active.lastValidatedNs = now;
                 }
@@ -595,10 +601,10 @@ struct PcmCapture : QueueProbe {
         if (available > q.capacity || available % q.align ||
             (q.streamId == PcmStreamId{} && available > maxBlock)) {
             if (!same_queue(q)) {
-                ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+                ++errors; active.ready = false; active.tagCached = false; active.reset_packet_tracking(); retire(lane, binding.lease); return;
             }
             active.lastValidatedNs = observed;
-            active.lastPacketBytes = 0;
+            active.reset_packet_tracking();
             ++dropped; active.local = write; next_generation(lane, active, binding.lease); return;
         }
         // Drain each verified APPX burst in bounded blocks over successive reader polls.
@@ -607,32 +613,47 @@ struct PcmCapture : QueueProbe {
         if (transport.activeLease.load(std::memory_order_acquire) != binding.lease) {
             active.ready = false;
             active.tagCached = false;
-            active.lastPacketBytes = 0;
+            active.reset_packet_tracking();
             return;
         }
         auto& slot = transport.ring->blocks[active.index % PCM_SLOTS];
         if (InterlockedCompareExchange(&slot.ready, 0, 0) != 0) {
+            active.reset_packet_tracking();
             ++dropped; active.local = write; return;
         }
         const uint32_t offset = static_cast<uint32_t>(active.local % q.capacity);
         const uint32_t first = (std::min)(static_cast<uint32_t>(count), q.capacity - offset);
         if (!read(q.mapping + q.start + offset, slot.pcm, first) ||
             (count > first && !read(q.mapping + q.start, reinterpret_cast<BYTE*>(slot.pcm) + first, count - first))) {
-            ++errors; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0; retire(lane, binding.lease); return;
+            ++errors; active.ready = false; active.tagCached = false; active.reset_packet_tracking(); retire(lane, binding.lease); return;
         }
         uint64_t after[2]{};
         const bool afterOk = read(q.control + 0x10, after, sizeof(after));
         const bool cursorAnomaly = !afterOk || after[0] < producerWrite || after[0] - active.local > q.capacity;
-        const bool sizeAnomaly = active.lastPacketBytes != 0 &&
-            (available > active.lastPacketBytes
-                 ? available - active.lastPacketBytes > q.align
-                 : active.lastPacketBytes - available > q.align);
+        const bool isAppx = q.streamId != PcmStreamId{};
+        const auto withinAlign = [&](uint64_t a, uint64_t b) {
+            return a > b ? (a - b <= q.align) : (b - a <= q.align);
+        };
+        bool sizeAnomaly = false;
+        if (active.lastPacketBytes != 0) {
+            if (isAppx && active.drainingBurst) {
+                const uint64_t expectedRemaining = active.lastPacketBytes - maxBlock;
+                const bool matchesStep = withinAlign(available, expectedRemaining);
+                const bool matchesOverlap = active.lastBurstBytes != 0 &&
+                    withinAlign(available, expectedRemaining + active.lastBurstBytes);
+                sizeAnomaly = !matchesStep && !matchesOverlap;
+            } else if (isAppx && available > maxBlock) {
+                sizeAnomaly = active.lastBurstBytes != 0 && !withinAlign(available, active.lastBurstBytes);
+            } else {
+                sizeAnomaly = !withinAlign(available, active.lastPacketBytes);
+            }
+        }
         const bool cadenceElapsed = observed >= active.lastValidatedNs &&
             observed - active.lastValidatedNs >= activeRevalidateNs;
-        const bool needValidate = cadenceElapsed || cursorAnomaly || sizeAnomaly || q.streamId != PcmStreamId{};
+        const bool needValidate = cadenceElapsed || cursorAnomaly || sizeAnomaly;
         const bool sameAfter = !needValidate || same_queue(q);
         if (cursorAnomaly || !sameAfter) {
-            ++dropped; active.ready = false; active.tagCached = false; active.lastPacketBytes = 0;
+            ++dropped; active.ready = false; active.tagCached = false; active.reset_packet_tracking();
             if (!sameAfter) retire(lane, binding.lease);
             return;
         }
@@ -640,7 +661,7 @@ struct PcmCapture : QueueProbe {
         if (transport.activeLease.load(std::memory_order_acquire) != binding.lease) {
             active.ready = false;
             active.tagCached = false;
-            active.lastPacketBytes = 0;
+            active.reset_packet_tracking();
             return;
         }
         const bool unread = after[1] <= active.local;
@@ -654,6 +675,10 @@ struct PcmCapture : QueueProbe {
         if (unread) early += n;
         SetEvent(transport.event);
         active.local = write;
+        if (isAppx && !active.drainingBurst && available > maxBlock) {
+            active.lastBurstBytes = available;
+        }
+        active.drainingBurst = isAppx && available > maxBlock;
         active.lastPacketBytes = available;
     }
 
