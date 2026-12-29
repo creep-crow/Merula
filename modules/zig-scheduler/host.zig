@@ -1188,6 +1188,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     if (!fixture) n.refreshProfile(root, python);
     var hook = try n.Hook.init(root, out, pid, owner, created, fixture);
     defer {
+        hook.deinit();
         u.remove(hook.path);
         a.free(hook.path);
     }
@@ -1206,9 +1207,11 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     try n.Hook.text(&hook.config.send, send);
     try n.Hook.text(&hook.config.mapping, receiver.mapping);
     try n.Hook.text(&hook.config.event, receiver.event);
+    const host_pid = c.GetCurrentProcessId();
+    const host_created: ?u64 = u.processIdentity(host_pid) catch null;
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
-    try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
+    try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hostPid = host_pid, .hostCreated = host_created, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (desktop) |settings| {
         const dsp_target = try settings.value.liveDspTarget();
@@ -1341,6 +1344,8 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
             var status = hook.call("status") catch {
                 break;
             };
+            const checked_at = c.GetTickCount64();
+            publishHookStatusProof(out, hook.pid, hook.config.target_created, host_pid, host_created, status.value, checked_at) catch {};
             const active = (u.number(u.field(status.value, "state")) catch 0) == 1;
             status.deinit();
             if (!active) break;
@@ -1359,6 +1364,31 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
             return error.AsioOutputFailed;
         }
     }
+}
+fn publishHookStatusProof(
+    out: []const u8,
+    pid: u32,
+    created: u64,
+    host_pid: u32,
+    host_created: ?u64,
+    status_value: u.Value,
+    checked_tick_ms: u64,
+) !void {
+    const path = try u.join(&.{ out, "hook-status.json" });
+    defer a.free(path);
+    const state = u.number(u.field(status_value, "state")) catch 0;
+    const hook_enabled = u.yes(u.field(status_value, "hookEnabled"));
+    const hook_bytes_restored = u.yes(u.field(status_value, "hookBytesRestored"));
+    try u.writeJsonNoSync(path, .{
+        .pid = pid,
+        .created = created,
+        .hostPid = host_pid,
+        .hostCreated = host_created,
+        .state = state,
+        .hookEnabled = hook_enabled,
+        .hookBytesRestored = hook_bytes_restored,
+        .checkedTickMs = checked_tick_ms,
+    });
 }
 fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *?std.Thread, pcm: *?PcmSession, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8, producer_stopped: *bool) !void {
     stopBridgeAndPcm(bridge, thread, pcm);
@@ -2138,4 +2168,26 @@ test "Telemetry.start rejects bare python.exe when elevated" {
         error.UntrustedPythonPath,
         Telemetry.start(root_dir, "python.exe", "8866", "http://127.0.0.1:8865", "7.1.4", root_dir),
     );
+}
+
+test "publishHookStatusProof writes atomic hook-status.json with identity and monotonic timestamp" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(out);
+    var status = try u.parse("{\"state\":1,\"activeOriginalCalls\":0,\"stopError\":0,\"hookBytesRestored\":false,\"hookEnabled\":true}");
+    defer status.deinit();
+    try publishHookStatusProof(out, 4242, 987654321, 1337, 555666777, status.value, 123456);
+    const path = try u.join(&.{ out, "hook-status.json" });
+    defer a.free(path);
+    var saved = try u.load(path);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(u64, 4242), try u.number(u.field(saved.value, "pid")));
+    try std.testing.expectEqual(@as(u64, 987654321), try u.number(u.field(saved.value, "created")));
+    try std.testing.expectEqual(@as(u64, 1337), try u.number(u.field(saved.value, "hostPid")));
+    try std.testing.expectEqual(@as(u64, 555666777), try u.number(u.field(saved.value, "hostCreated")));
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(saved.value, "state")));
+    try std.testing.expect(u.yes(u.field(saved.value, "hookEnabled")));
+    try std.testing.expect(!u.yes(u.field(saved.value, "hookBytesRestored")));
+    try std.testing.expectEqual(@as(u64, 123456), try u.number(u.field(saved.value, "checkedTickMs")));
 }
