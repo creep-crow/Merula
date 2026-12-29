@@ -1744,8 +1744,10 @@ pub const Controller = struct {
 
     root: []const u8,
     home: []const u8,
+    backend_pid: u32 = 0,
     web_runtime_dir: ?[]const u8 = null,
     web_runtime_confined: bool = false,
+    test_fail_fault_summary_write: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     python: []const u8,
     port: u16,
     telemetryPort: u16,
@@ -1988,12 +1990,24 @@ pub const Controller = struct {
     fn statePath(self: *Controller, name: []const u8) ![]u8 {
         return u.join(&.{ self.home, name });
     }
+    fn currentPid() u32 {
+        return if (@import("builtin").os.tag == .windows) c.GetCurrentProcessId() else 1;
+    }
     fn configureWebRuntimeDir(self: *Controller, dir: []const u8, confined: bool) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         self.web_runtime_dir = dir;
         self.web_runtime_confined = confined;
-        if (self.fault != null) self.mirrorFaultLogLocked();
+        if (self.fault != null) {
+            self.publishFaultSummaryLocked();
+        } else {
+            self.removeMirroredFaultLogLocked();
+        }
+    }
+    fn clearMirroredFaultSummary(self: *Controller) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.removeMirroredFaultLogLocked();
     }
     fn removeMirroredFaultLogLocked(self: *Controller) void {
         const web_dir = self.web_runtime_dir orelse return;
@@ -2004,118 +2018,48 @@ pub const Controller = struct {
         }
         u.remove(dst);
     }
-    fn readConfinedTail(root_dir: []const u8, candidate: []const u8, max_bytes: usize) !struct { bytes: []u8, truncated: bool } {
-        if (@import("builtin").os.tag == .windows) {
-            const file_handle = try module_guard.openFileNoReparse(
-                a,
-                candidate,
-                module_guard.win.GENERIC_READ,
-                module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE | module_guard.win.FILE_SHARE_DELETE,
-                null,
-                module_guard.win.OPEN_EXISTING,
-                module_guard.win.FILE_ATTRIBUTE_NORMAL,
-                root_dir,
-            );
-            defer module_guard.closeHandle(file_handle);
-            const file = std.fs.File{ .handle = file_handle };
-            const size = try file.getEndPos();
-            var truncated = false;
-            var to_read: usize = @intCast(@min(size, @as(u64, max_bytes)));
-            if (size > max_bytes) {
-                try file.seekTo(size - max_bytes);
-                truncated = true;
-                to_read = max_bytes;
-            }
-            const buf = try a.alloc(u8, to_read);
-            errdefer a.free(buf);
-            const bytes_read = try file.readAll(buf);
-            return .{ .bytes = try a.realloc(buf, bytes_read), .truncated = truncated };
-        }
-        const lex_root = try module_guard.canonicalizeLexical(a, root_dir);
-        defer a.free(lex_root);
-        const lex_cand = try module_guard.canonicalizeLexical(a, candidate);
-        defer a.free(lex_cand);
-        if (!module_guard.isWithinRootLexical(lex_root, lex_cand)) return error.UntrustedRuntimePath;
-        const file = try std.fs.cwd().openFile(lex_cand, .{});
-        defer file.close();
-        const size = try file.getEndPos();
-        var truncated = false;
-        var to_read: usize = @intCast(@min(size, @as(u64, max_bytes)));
-        if (size > max_bytes) {
-            try file.seekTo(size - max_bytes);
-            truncated = true;
-            to_read = max_bytes;
-        }
-        const buf = try a.alloc(u8, to_read);
-        errdefer a.free(buf);
-        const bytes_read = try file.readAll(buf);
-        return .{ .bytes = try a.realloc(buf, bytes_read), .truncated = truncated };
+    fn faultSummaryIdentityLocked(self: *Controller, active_fault: fault_mod.Fault) fault_mod.FaultSummaryIdentity {
+        return .{
+            .backend_pid = if (self.backend_pid != 0) self.backend_pid else currentPid(),
+            .session_state = self.state,
+            .session_id = if (self.session) |session| session.id else "",
+            .code = active_fault.code,
+            .category = active_fault.category,
+            .occurred_at = active_fault.occurredAt,
+        };
     }
-    fn mirrorFaultLogLocked(self: *Controller) void {
+    fn writeFaultSummaryLocked(self: *Controller) !void {
         const web_dir = self.web_runtime_dir orelse return;
         const active_fault = self.fault orelse return;
-
-        var raw_bytes: ?[]u8 = null;
-        var truncated = false;
-        defer if (raw_bytes) |buf| a.free(buf);
-
-        var candidates_buf: [4]?[]u8 = .{ null, null, null, null };
-        defer for (candidates_buf) |maybe_path| {
-            if (maybe_path) |p| a.free(p);
-        };
-        var count: usize = 0;
-        if (active_fault.logPath.len > 0) {
-            if (a.dupe(u8, active_fault.logPath)) |p| {
-                candidates_buf[count] = p;
-                count += 1;
-            } else |_| {}
+        if (@import("builtin").is_test and self.test_fail_fault_summary_write) {
+            return error.InjectedSummaryWriteFailure;
         }
-        if (self.session) |session| {
-            if (session.outputDirectory.len > 0) {
-                if (u.fmt("{s}.log", .{session.outputDirectory})) |p| {
-                    candidates_buf[count] = p;
-                    count += 1;
-                } else |_| {}
-            }
-        }
-        if (u.join(&.{ self.home, "last-error.json" })) |p| {
-            candidates_buf[count] = p;
-            count += 1;
-        } else |_| {}
-        if (u.join(&.{ self.home, "backend.log" })) |p| {
-            candidates_buf[count] = p;
-            count += 1;
-        } else |_| {}
-
-        for (candidates_buf[0..count]) |maybe_path| {
-            const path = maybe_path orelse continue;
-            if (readConfinedTail(self.home, path, fault_mod.max_mirrored_log_bytes)) |loaded| {
-                if (loaded.bytes.len > 0) {
-                    raw_bytes = loaded.bytes;
-                    truncated = loaded.truncated;
-                    break;
-                }
-                a.free(loaded.bytes);
-            } else |_| {}
-        }
-
-        const sanitized = if (raw_bytes) |buf|
-            fault_mod.sanitizeMirroredLog(a, buf, truncated) catch return
-        else
-            fault_mod.formatFaultFallbackLog(a, active_fault) catch return;
-        defer a.free(sanitized);
+        const identity = self.faultSummaryIdentityLocked(active_fault);
+        const summary = try fault_mod.formatStructuredFaultSummary(a, identity, active_fault);
+        defer a.free(summary);
 
         if (self.web_runtime_confined) {
-            const verified_dir = module_guard.ensureAdminWriteUserReadDirectory(a, web_dir) catch return;
+            const verified_dir = try module_guard.ensureAdminWriteUserReadDirectory(a, web_dir);
             defer a.free(verified_dir);
-            const dst = u.join(&.{ verified_dir, fault_mod.mirrored_fault_log_name }) catch return;
+            const dst = try u.join(&.{ verified_dir, fault_mod.mirrored_fault_log_name });
             defer a.free(dst);
-            u.writeUnderRoot(verified_dir, dst, sanitized) catch {};
+            try u.writeUnderRoot(verified_dir, dst, summary);
         } else {
-            const dst = u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name }) catch return;
+            const dst = try u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name });
             defer a.free(dst);
-            u.write(dst, sanitized) catch {};
+            try u.write(dst, summary);
         }
+    }
+    fn publishFaultSummaryLocked(self: *Controller) void {
+        if (self.web_runtime_dir == null) return;
+        if (self.fault == null) {
+            self.removeMirroredFaultLogLocked();
+            return;
+        }
+        self.writeFaultSummaryLocked() catch {
+            // Never leave a prior session or fault's summary on disk after a failed update.
+            self.removeMirroredFaultLogLocked();
+        };
     }
     fn clearFaultLocked(self: *Controller) void {
         self.fault = null;
@@ -2150,7 +2094,7 @@ pub const Controller = struct {
         self.fault_arena = next_arena;
         self.fault = resolved;
         self.err = resolved.summary;
-        self.mirrorFaultLogLocked();
+        self.publishFaultSummaryLocked();
     }
     fn persistSession(self: *Controller, session: Session) !void {
         const path = try self.statePath("session.json");
@@ -2209,7 +2153,7 @@ pub const Controller = struct {
         }
     }
     pub fn init(root: []const u8, home: []const u8, python: []const u8, port: u16, telemetryPort: u16) !Controller {
-        var self = Controller{ .root = root, .home = home, .python = python, .port = port, .telemetryPort = telemetryPort };
+        var self = Controller{ .root = root, .home = home, .backend_pid = currentPid(), .python = python, .port = port, .telemetryPort = telemetryPort };
         const config = try self.statePath("config.json");
         defer a.free(config);
         self.config = readConfig(config) catch |err| switch (err) {
@@ -3096,7 +3040,7 @@ pub const Controller = struct {
         const observed = self.cachedHookObservationLocked(c.GetTickCount64());
         const session = if (self.session) |s| s.withOutputStatus(running) else null;
         const data_state: []const u8 = if (running) (if (self.telemetry_live.load(.acquire)) "live" else "waiting-or-stale") else "disconnected";
-        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = c.GetCurrentProcessId(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config });
+        return u.json(.{ .backend = "ready", .scheduler = "zig", .root = self.root, .capabilities = .{ .desktopPlayback = true, .guardedStop = true, .hotOutputRouting = true, .liveDspReload = true }, .pid = if (self.backend_pid != 0) self.backend_pid else currentPid(), .checkedAt = std.time.timestamp(), .sessionState = self.state, .observedCode = observed.code, .hookVerified = observed.verified, .dataState = data_state, .inputHealth = self.inputHealthLocked(running), .@"error" = self.err, .fault = self.fault, .session = session, .config = self.config });
     }
     pub fn command(self: *Controller, action: []const u8, value: u.Value) ![]u8 {
         self.mutex.lock();
@@ -3538,6 +3482,7 @@ pub const Controller = struct {
                 arena.deinit();
                 self.fault_arena = null;
             }
+            self.removeMirroredFaultLogLocked();
             self.bumpHookProofGenerationLocked();
             sync_proof_generation = self.hook_proof_generation;
         } else if (std.mem.eql(u8, action, "configure")) {
@@ -3983,6 +3928,7 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
     if (publish_in_programdata_web) {
         controller.configureWebRuntimeDir(web_runtime_dir, true);
     }
+    defer if (publish_in_programdata_web) controller.clearMirroredFaultSummary();
     const web_runtime = try u.join(&.{ web_runtime_dir, "web-runtime.json" });
     defer a.free(web_runtime);
     if (publish_in_programdata_web) {
@@ -4891,7 +4837,7 @@ test "statusLocked surfaces structured fault from start-error.json and aoip-outp
     try std.testing.expectEqualStrings("AoipOutputFault(4)", try u.string(u.field(aoip_val, "code")));
 }
 
-test "setFaultLocked mirrors sanitized fault log to web_runtime_dir and clearFaultLocked removes it" {
+test "publishFaultSummaryLocked writes allowlisted bound summary and invalidates stale copies on clean start, failed update, and clear" {
     var runtime_tmp = std.testing.tmpDir(.{});
     defer runtime_tmp.cleanup();
     var web_tmp = std.testing.tmpDir(.{});
@@ -4901,24 +4847,53 @@ test "setFaultLocked mirrors sanitized fault log to web_runtime_dir and clearFau
     const web_dir = try web_tmp.dir.realpathAlloc(a, ".");
     defer a.free(web_dir);
 
+    const mirrored_path = try u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name });
+    defer a.free(mirrored_path);
+
+    // Pre-existing stale file from an earlier run must be invalidated on a clean start.
+    try u.write(mirrored_path, "Merula Fault Summary\nformatVersion: 1\nbackendPid: 1111\n");
+
     const last_error_path = try u.join(&.{ home, "last-error.json" });
     defer a.free(last_error_path);
-    try u.write(last_error_path, "{\"error\":\"WasapiRequiresLsac48000\",\"token\":\"secret-admin-token-42\"}\x07");
+    try u.write(last_error_path, "{\"error\":\"WasapiRequiresLsac48000\",\"secretContext\":\"elevated-internal-only\",\"token\":\"secret-admin-token-42\"}\x07");
 
     var controller = try Controller.init(home, home, "unused", 0, 0);
     defer controller.clearFaultLocked();
+    controller.backend_pid = 4242;
+
     controller.configureWebRuntimeDir(web_dir, false);
+    try std.testing.expect(!u.exists(mirrored_path));
+
+    controller.state = "faulted";
     controller.setFaultLocked("WasapiRequiresLsac48000", null);
 
-    const mirrored_path = try u.join(&.{ web_dir, fault_mod.mirrored_fault_log_name });
-    defer a.free(mirrored_path);
     const mirrored = try u.read(mirrored_path);
     defer a.free(mirrored);
-    try std.testing.expect(std.mem.indexOf(u8, mirrored, "WasapiRequiresLsac48000") != null);
+    const active = controller.fault.?;
+    const expected_identity = fault_mod.FaultSummaryIdentity{
+        .backend_pid = 4242,
+        .session_state = "faulted",
+        .session_id = "",
+        .code = active.code,
+        .category = active.category,
+        .occurred_at = active.occurredAt,
+    };
+    try std.testing.expect(fault_mod.matchesStructuredFaultSummary(mirrored, expected_identity));
+    // Arbitrary raw elevated log contents must never cross the boundary.
+    try std.testing.expect(std.mem.indexOf(u8, mirrored, "elevated-internal-only") == null);
     try std.testing.expect(std.mem.indexOf(u8, mirrored, "secret-admin-token-42") == null);
-    try std.testing.expect(std.mem.indexOf(u8, mirrored, "[REDACTED]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mirrored, "last-error.json") == null);
     try std.testing.expect(std.mem.indexOf(u8, mirrored, "\x07") == null);
 
+    // A failed update must invalidate the prior summary rather than leaving a stale file behind.
+    controller.test_fail_fault_summary_write = true;
+    controller.setFaultLocked("StopTimedOut", null);
+    try std.testing.expect(!u.exists(mirrored_path));
+
+    // Once writes succeed again, clearFaultLocked removes the summary.
+    controller.test_fail_fault_summary_write = false;
+    controller.setFaultLocked("StopTimedOut", null);
+    try std.testing.expect(u.exists(mirrored_path));
     controller.clearFaultLocked();
     try std.testing.expect(!u.exists(mirrored_path));
 }

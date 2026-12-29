@@ -1542,12 +1542,73 @@ fn resolveStatusFault(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value
     return resolveBootstrapFault(alloc, ctx);
 }
 
-fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, active_fault: ?fault_mod.Fault) ?[]const u8 {
-    if (ctx.backend_runtime_dir.len > 0) {
-        const mirrored = std.fs.path.resolve(alloc, &.{ ctx.backend_runtime_dir, fault_mod.mirrored_fault_log_name }) catch "";
-        if (mirrored.len > 0) {
-            if (resolveConfinedFileNoReparse(alloc, ctx.backend_runtime_dir, mirrored)) |verified| return verified;
+fn expectedFaultSummaryIdentity(observed: ?u.Value, active_fault: ?fault_mod.Fault) ?fault_mod.FaultSummaryIdentity {
+    const value = observed orelse return null;
+    const fault = active_fault orelse return null;
+    const pid = std.math.cast(u32, u.number(u.field(value, "pid")) catch return null) orelse return null;
+    if (pid == 0) return null;
+    const session_state = u.string(u.field(value, "sessionState")) catch return null;
+    if (!std.mem.eql(u8, session_state, "faulted") and !std.mem.eql(u8, session_state, "recovery-required")) return null;
+    const session_val = u.field(value, "session");
+    const session_id = if (session_val == .object)
+        (u.string(u.field(session_val, "id")) catch "")
+    else
+        "";
+    return .{
+        .backend_pid = pid,
+        .session_state = session_state,
+        .session_id = session_id,
+        .code = fault.code,
+        .category = fault.category,
+        .occurred_at = fault.occurredAt,
+    };
+}
+
+fn verifyMirroredFaultSummary(alloc: std.mem.Allocator, root_dir: []const u8, file_path: []const u8, expected: fault_mod.FaultSummaryIdentity) bool {
+    const max_read = fault_mod.max_fault_summary_bytes + 1;
+    const bytes = blk: {
+        if (@import("builtin").os.tag == .windows) {
+            const share = module_guard.win.FILE_SHARE_READ | module_guard.win.FILE_SHARE_WRITE | module_guard.win.FILE_SHARE_DELETE;
+            const file_handle = module_guard.openFileNoReparse(
+                alloc,
+                file_path,
+                module_guard.win.GENERIC_READ,
+                share,
+                null,
+                module_guard.win.OPEN_EXISTING,
+                module_guard.win.FILE_ATTRIBUTE_NORMAL,
+                root_dir,
+            ) catch return false;
+            defer module_guard.closeHandle(file_handle);
+            const file = std.fs.File{ .handle = file_handle };
+            break :blk file.readToEndAlloc(alloc, max_read) catch return false;
+        } else {
+            const file = std.fs.cwd().openFile(file_path, .{}) catch return false;
+            defer file.close();
+            break :blk file.readToEndAlloc(alloc, max_read) catch return false;
         }
+    };
+    defer alloc.free(bytes);
+    if (bytes.len > fault_mod.max_fault_summary_bytes) return false;
+    return fault_mod.matchesStructuredFaultSummary(bytes, expected);
+}
+
+fn resolveLogPath(alloc: std.mem.Allocator, ctx: Context, observed: ?u.Value, active_fault: ?fault_mod.Fault) ?[]const u8 {
+    const split_web_runtime = ctx.backend_runtime_dir.len > 0 and !std.ascii.eqlIgnoreCase(ctx.backend_runtime_dir, ctx.home);
+    if (ctx.backend_runtime_dir.len > 0) {
+        if (expectedFaultSummaryIdentity(observed, active_fault)) |expected| {
+            const mirrored = std.fs.path.resolve(alloc, &.{ ctx.backend_runtime_dir, fault_mod.mirrored_fault_log_name }) catch "";
+            if (mirrored.len > 0) {
+                if (resolveConfinedFileNoReparse(alloc, ctx.backend_runtime_dir, mirrored)) |verified| {
+                    if (verifyMirroredFaultSummary(alloc, ctx.backend_runtime_dir, verified, expected)) {
+                        return verified;
+                    }
+                }
+            }
+        }
+        // Across the elevated boundary (WebRuntime != local home), disable Open Log
+        // unless the mirrored summary exists and matches the current backend, session, and fault.
+        if (split_web_runtime) return null;
     }
     if (active_fault) |info| {
         if (info.logPath.len > 0) {
@@ -2049,4 +2110,72 @@ pub fn serve(args: []const []const u8, root: []const u8, home: []const u8) !void
             connection.stream.close();
         };
     }
+}
+
+test "resolveLogPath requires exact backend, session, and fault identity match across split web runtime" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var web_tmp = std.testing.tmpDir(.{});
+    defer web_tmp.cleanup();
+
+    const home = try home_tmp.dir.realpathAlloc(alloc, ".");
+    const web_dir = try web_tmp.dir.realpathAlloc(alloc, ".");
+
+    // Put an unrelated local backend.log in ctx.home to prove split web runtime never falls back to it.
+    const local_log = try std.fs.path.join(alloc, &.{ home, "backend.log" });
+    try u.write(local_log, "unrelated local log");
+
+    const active_fault = fault_mod.classifyError("WasapiRequiresLsac48000", "status", "", 1700000100);
+    const matching_identity = fault_mod.FaultSummaryIdentity{
+        .backend_pid = 4242,
+        .session_state = "faulted",
+        .session_id = "sess-42",
+        .code = active_fault.code,
+        .category = active_fault.category,
+        .occurred_at = active_fault.occurredAt,
+    };
+    const summary_bytes = try fault_mod.formatStructuredFaultSummary(alloc, matching_identity, active_fault);
+    const mirrored_path = try std.fs.path.join(alloc, &.{ web_dir, fault_mod.mirrored_fault_log_name });
+    try u.write(mirrored_path, summary_bytes);
+
+    const ctx = Context{
+        .root = home,
+        .home = home,
+        .backend_runtime_dir = web_dir,
+        .ini = "",
+        .port = 0,
+        .token = "test",
+        .owner = 0,
+    };
+
+    var matching_obs = try u.parse("{\"pid\":4242,\"sessionState\":\"faulted\",\"session\":{\"id\":\"sess-42\"}}");
+    defer matching_obs.deinit();
+    const resolved = resolveLogPath(alloc, ctx, matching_obs.value, active_fault);
+    try std.testing.expect(resolved != null);
+
+    // Clean start / idle backend must not surface a stale file.
+    var clean_obs = try u.parse("{\"pid\":4242,\"sessionState\":\"idle\",\"session\":null}");
+    defer clean_obs.deinit();
+    try std.testing.expect(resolveLogPath(alloc, ctx, clean_obs.value, null) == null);
+
+    // Offline backend (observed == null) must not surface a stale file.
+    try std.testing.expect(resolveLogPath(alloc, ctx, null, active_fault) == null);
+
+    // Different backend PID must be rejected.
+    var wrong_pid_obs = try u.parse("{\"pid\":9999,\"sessionState\":\"faulted\",\"session\":{\"id\":\"sess-42\"}}");
+    defer wrong_pid_obs.deinit();
+    try std.testing.expect(resolveLogPath(alloc, ctx, wrong_pid_obs.value, active_fault) == null);
+
+    // Different session ID must be rejected.
+    var wrong_session_obs = try u.parse("{\"pid\":4242,\"sessionState\":\"faulted\",\"session\":{\"id\":\"sess-99\"}}");
+    defer wrong_session_obs.deinit();
+    try std.testing.expect(resolveLogPath(alloc, ctx, wrong_session_obs.value, active_fault) == null);
+
+    // Different fault code/timestamp (e.g. after a failed update left the previous fault file behind) must be rejected.
+    const next_fault = fault_mod.classifyError("StopTimedOut", "status", "", 1700000200);
+    try std.testing.expect(resolveLogPath(alloc, ctx, matching_obs.value, next_fault) == null);
 }

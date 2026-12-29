@@ -1360,11 +1360,13 @@ static void CALLBACK foreground_event(HWINEVENTHOOK hook,DWORD event,HWND hwnd,L
 }
 static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
     static UINT recreated;
+    static int fault_balloon_active;
     if(!recreated) recreated=RegisterWindowMessageW(L"TaskbarCreated");
     if(msg==recreated) { Shell_NotifyIconW(NIM_ADD,&tray); return 0; }
     if(msg==WM_TRAY) {
         if(l==WM_RBUTTONUP || l==WM_LBUTTONUP) {menu();return 0;}
-        if(l==NIN_BALLOONUSERCLICK) {web_open(FSA_WEB_ROUTE_CONFIG);return 0;}
+        if(l==NIN_BALLOONUSERCLICK && fault_balloon_active) {fault_balloon_active=0;web_open(FSA_WEB_ROUTE_CONFIG);return 0;}
+        if(l==NIN_BALLOONTIMEOUT || l==NIN_BALLOONHIDE) {fault_balloon_active=0;return 0;}
     }
     if(msg==WM_NOTICE) {
         if(w==8 || w==9){MessageBoxW(hwnd,w==8?UI(TXT_WEB_START_FAILED):UI(TXT_WEB_TIMEOUT),L"Merula",MB_OK|MB_ICONWARNING);return 0;}
@@ -1413,6 +1415,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         notice.szInfoTitle[63]=0;
         if(w==TXT_NSP_FAULT_INSTALL) fsa_format_fault_notice(language,notice.szInfo,256,UI(TXT_NSP_FAULT_INSTALL),NULL);
         else fsa_format_fault_notice(language,notice.szInfo,256,UI((FSA_Text)w),UI(TXT_NSP_FAULT_NOTIFY_HINT));
+        fault_balloon_active=1;
         Shell_NotifyIconW(NIM_MODIFY,&notice);
         return 0;
     }

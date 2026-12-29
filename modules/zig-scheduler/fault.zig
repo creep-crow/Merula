@@ -3,7 +3,18 @@ const std = @import("std");
 const u = @import("common.zig");
 
 pub const mirrored_fault_log_name = "last-fault.log";
-pub const max_mirrored_log_bytes: usize = 256 * 1024;
+pub const max_fault_summary_bytes: usize = 8 * 1024;
+pub const fault_summary_truncation_marker = "\n[... truncated ...]\n";
+const fault_summary_header = "Merula Fault Summary";
+
+pub const FaultSummaryIdentity = struct {
+    backend_pid: u32,
+    session_state: []const u8,
+    session_id: []const u8,
+    code: []const u8,
+    category: []const u8,
+    occurred_at: i64,
+};
 
 pub const Fault = struct {
     code: []const u8,
@@ -332,125 +343,17 @@ pub fn readSessionFault(alloc: std.mem.Allocator, home: []const u8, output_dir: 
     return try readFaultFile(alloc, last_error, "last-error");
 }
 
-fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (haystack.len < needle.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
-}
-
-fn isSecretKeyBoundaryBefore(buf: []const u8, idx: usize) bool {
-    if (idx == 0) return true;
-    const prev = buf[idx - 1];
-    return !(std.ascii.isAlphanumeric(prev) or prev == '_');
-}
-
-fn isTokenValueChar(ch: u8) bool {
-    return ch > 0x20 and ch < 0x7f and ch != '"' and ch != '\'' and ch != ',' and ch != '}' and ch != ']' and ch != '&' and ch != ';';
-}
-
-fn redactSecretsLine(alloc: std.mem.Allocator, line: []const u8, out: *std.ArrayList(u8)) !void {
-    const secret_keys = [_][]const u8{
-        "x-merula-token",
-        "authorization",
-        "api_key",
-        "apikey",
-        "password",
-        "secret",
-        "cookie",
-        "token",
-    };
+fn appendSanitizedSingleLine(out: *std.ArrayList(u8), raw: []const u8) !void {
     var i: usize = 0;
-    while (i < line.len) {
-        var matched = false;
-        if (isSecretKeyBoundaryBefore(line, i)) {
-            for (secret_keys) |key| {
-                if (!startsWithIgnoreCase(line[i..], key)) continue;
-                const after_key = i + key.len;
-                var j = after_key;
-                if (j < line.len and (line[j] == '"' or line[j] == '\'')) j += 1;
-                while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
-                if (j >= line.len or (line[j] != ':' and line[j] != '=')) continue;
-                const sep_idx = j;
-                j += 1;
-                while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
-                if (j >= line.len) continue;
-
-                // Preserve header/key prefix up to and including separator + whitespace.
-                try out.appendSlice(line[i..j]);
-                if (startsWithIgnoreCase(line[j..], "bearer ")) {
-                    try out.appendSlice(line[j .. j + 7]);
-                    j += 7;
-                    while (j < line.len and (line[j] == ' ' or line[j] == '\t')) : (j += 1) {}
-                }
-                if (j < line.len and (line[j] == '"' or line[j] == '\'')) {
-                    const quote = line[j];
-                    try out.append(quote);
-                    j += 1;
-                    while (j < line.len) : (j += 1) {
-                        if (line[j] == '\\' and j + 1 < line.len) {
-                            j += 1;
-                            continue;
-                        }
-                        if (line[j] == quote) break;
-                    }
-                    try out.appendSlice("[REDACTED]");
-                    if (j < line.len and line[j] == quote) {
-                        try out.append(quote);
-                        j += 1;
-                    }
-                } else if (line[sep_idx] == ':' and std.ascii.eqlIgnoreCase(key, "cookie")) {
-                    try out.appendSlice("[REDACTED]");
-                    j = line.len;
-                } else {
-                    while (j < line.len and isTokenValueChar(line[j])) : (j += 1) {}
-                    try out.appendSlice("[REDACTED]");
-                }
-                i = j;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            try out.append(line[i]);
-            i += 1;
-        }
-    }
-    _ = alloc;
-}
-
-/// Strips ANSI escape sequences and non-printable control characters, redacts
-/// sensitive tokens/credentials, and bounds the output to `max_mirrored_log_bytes`.
-pub fn sanitizeMirroredLog(alloc: std.mem.Allocator, raw: []const u8, truncated_input: bool) ![]u8 {
-    var slice = raw;
-    var truncated = truncated_input;
-    if (slice.len > max_mirrored_log_bytes) {
-        slice = slice[slice.len - max_mirrored_log_bytes ..];
-        truncated = true;
-    }
-    if (truncated) {
-        // Avoid starting in the middle of a multi-byte UTF-8 character.
-        while (slice.len > 0 and (slice[0] & 0xC0) == 0x80) {
-            slice = slice[1..];
-        }
-    }
-
-    var stripped = std.ArrayList(u8).init(alloc);
-    defer stripped.deinit();
-    try stripped.ensureTotalCapacity(slice.len + 48);
-
-    if (truncated) {
-        try stripped.appendSlice("[... truncated to last 256 KiB ...]\n");
-    }
-
-    var i: usize = 0;
-    while (i < slice.len) {
-        const b = slice[i];
+    while (i < raw.len) {
+        const b = raw[i];
         // Strip ANSI CSI escape sequences (ESC '[' ... final byte 0x40..0x7E).
         if (b == 0x1b) {
             i += 1;
-            if (i < slice.len and slice[i] == '[') {
+            if (i < raw.len and raw[i] == '[') {
                 i += 1;
-                while (i < slice.len) : (i += 1) {
-                    if (slice[i] >= 0x40 and slice[i] <= 0x7e) {
+                while (i < raw.len) : (i += 1) {
+                    if (raw[i] >= 0x40 and raw[i] <= 0x7e) {
                         i += 1;
                         break;
                     }
@@ -458,46 +361,147 @@ pub fn sanitizeMirroredLog(alloc: std.mem.Allocator, raw: []const u8, truncated_
             }
             continue;
         }
-        if (b == '\t' or b == '\n' or b == '\r' or (b >= 0x20 and b != 0x7f)) {
-            try stripped.append(b);
+        if (b == '\r' or b == '\n' or b == '\t') {
+            try out.append(' ');
+        } else if (b >= 0x20 and b != 0x7f) {
+            try out.append(b);
         }
         i += 1;
     }
+}
 
+fn appendStructuredField(out: *std.ArrayList(u8), key: []const u8, value: []const u8) !void {
+    try out.appendSlice(key);
+    try out.appendSlice(": ");
+    try appendSanitizedSingleLine(out, value);
+    try out.append('\n');
+}
+
+/// Formats a strictly allowlisted, structured fault summary bound to the
+/// current backend, session, and fault. Output is bounded to
+/// `max_fault_summary_bytes`, releasing the working buffer and preserving
+/// `fault_summary_truncation_marker` when oversized.
+pub fn formatStructuredFaultSummary(alloc: std.mem.Allocator, identity: FaultSummaryIdentity, fault: Fault) ![]u8 {
     var out = std.ArrayList(u8).init(alloc);
-    errdefer out.deinit();
-    try out.ensureTotalCapacity(stripped.items.len);
+    defer out.deinit();
 
-    var line_start: usize = 0;
-    const text = stripped.items;
-    for (text, 0..) |ch, idx| {
-        if (ch == '\n') {
-            try redactSecretsLine(alloc, text[line_start..idx], &out);
-            try out.append('\n');
-            line_start = idx + 1;
-        }
-    }
-    if (line_start < text.len) {
-        try redactSecretsLine(alloc, text[line_start..], &out);
-    }
+    try out.appendSlice(fault_summary_header);
+    try out.append('\n');
+    try out.appendSlice("formatVersion: 1\n");
+    try out.writer().print("backendPid: {d}\n", .{identity.backend_pid});
+    try appendStructuredField(&out, "sessionState", identity.session_state);
+    try appendStructuredField(&out, "sessionId", identity.session_id);
+    try appendStructuredField(&out, "code", identity.code);
+    try appendStructuredField(&out, "category", identity.category);
+    try out.writer().print("recoverable: {s}\n", .{if (fault.recoverable) "true" else "false"});
+    try out.writer().print("occurredAt: {d}\n", .{identity.occurred_at});
+    try appendStructuredField(&out, "summary", fault.summary);
+    try appendStructuredField(&out, "detail", fault.detail);
 
-    if (out.items.len > max_mirrored_log_bytes) {
-        const tail = out.items[out.items.len - max_mirrored_log_bytes ..];
-        var start: usize = 0;
-        while (start < tail.len and (tail[start] & 0xC0) == 0x80) : (start += 1) {}
-        return try alloc.dupe(u8, tail[start..]);
+    if (out.items.len > max_fault_summary_bytes) {
+        const marker = fault_summary_truncation_marker;
+        var keep = max_fault_summary_bytes - marker.len;
+        // Back up to a valid UTF-8 codepoint boundary.
+        while (keep > 0 and (out.items[keep] & 0xC0) == 0x80) : (keep -= 1) {}
+        const bounded = try alloc.alloc(u8, keep + marker.len);
+        @memcpy(bounded[0..keep], out.items[0..keep]);
+        @memcpy(bounded[keep..], marker);
+        return bounded;
     }
     return try out.toOwnedSlice();
 }
 
-pub fn formatFaultFallbackLog(alloc: std.mem.Allocator, fault: Fault) ![]u8 {
-    const raw = try std.fmt.allocPrint(
-        alloc,
-        "Merula Fault Summary\ncode: {s}\ncategory: {s}\nsummary: {s}\ndetail: {s}\noccurredAt: {d}\n",
-        .{ fault.code, fault.category, fault.summary, fault.detail, fault.occurredAt },
-    );
-    defer alloc.free(raw);
-    return try sanitizeMirroredLog(alloc, raw, false);
+fn eqlSanitizedSingleLine(actual: []const u8, expected_raw: []const u8) bool {
+    var ai: usize = 0;
+    var ei: usize = 0;
+    while (ei < expected_raw.len) {
+        const b = expected_raw[ei];
+        if (b == 0x1b) {
+            ei += 1;
+            if (ei < expected_raw.len and expected_raw[ei] == '[') {
+                ei += 1;
+                while (ei < expected_raw.len) : (ei += 1) {
+                    if (expected_raw[ei] >= 0x40 and expected_raw[ei] <= 0x7e) {
+                        ei += 1;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        const expected_ch: ?u8 = if (b == '\r' or b == '\n' or b == '\t')
+            ' '
+        else if (b >= 0x20 and b != 0x7f)
+            b
+        else
+            null;
+        ei += 1;
+        if (expected_ch) |ch| {
+            if (ai >= actual.len or actual[ai] != ch) return false;
+            ai += 1;
+        }
+    }
+    return ai == actual.len;
+}
+
+/// Verifies that `bytes` is a v1 structured fault summary whose bound
+/// backend, session, and fault identity matches `expected`.
+pub fn matchesStructuredFaultSummary(bytes: []const u8, expected: FaultSummaryIdentity) bool {
+    if (expected.backend_pid == 0 or expected.session_state.len == 0 or expected.code.len == 0 or expected.category.len == 0) {
+        return false;
+    }
+    if (bytes.len == 0 or bytes.len > max_fault_summary_bytes) return false;
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const first_raw = lines.next() orelse return false;
+    const first = std.mem.trimRight(u8, first_raw, "\r");
+    if (!std.mem.eql(u8, first, fault_summary_header)) return false;
+
+    var seen_version = false;
+    var seen_pid = false;
+    var seen_state = false;
+    var seen_session = false;
+    var seen_code = false;
+    var seen_category = false;
+    var seen_occurred_at = false;
+
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "formatVersion: ")) {
+            if (seen_version) return false;
+            seen_version = true;
+            if (!std.mem.eql(u8, line["formatVersion: ".len..], "1")) return false;
+        } else if (std.mem.startsWith(u8, line, "backendPid: ")) {
+            if (seen_pid) return false;
+            seen_pid = true;
+            const pid = std.fmt.parseInt(u32, line["backendPid: ".len..], 10) catch return false;
+            if (pid != expected.backend_pid) return false;
+        } else if (std.mem.startsWith(u8, line, "sessionState: ")) {
+            if (seen_state) return false;
+            seen_state = true;
+            if (!eqlSanitizedSingleLine(line["sessionState: ".len..], expected.session_state)) return false;
+        } else if (std.mem.startsWith(u8, line, "sessionId: ")) {
+            if (seen_session) return false;
+            seen_session = true;
+            if (!eqlSanitizedSingleLine(line["sessionId: ".len..], expected.session_id)) return false;
+        } else if (std.mem.startsWith(u8, line, "code: ")) {
+            if (seen_code) return false;
+            seen_code = true;
+            if (!eqlSanitizedSingleLine(line["code: ".len..], expected.code)) return false;
+        } else if (std.mem.startsWith(u8, line, "category: ")) {
+            if (seen_category) return false;
+            seen_category = true;
+            if (!eqlSanitizedSingleLine(line["category: ".len..], expected.category)) return false;
+        } else if (std.mem.startsWith(u8, line, "occurredAt: ")) {
+            if (seen_occurred_at) return false;
+            seen_occurred_at = true;
+            const ts = std.fmt.parseInt(i64, line["occurredAt: ".len..], 10) catch return false;
+            if (ts != expected.occurred_at) return false;
+        }
+    }
+
+    return seen_version and seen_pid and seen_state and seen_session and seen_code and seen_category and seen_occurred_at;
 }
 
 test "a previous control failure cannot replace the next session's fault" {
@@ -567,30 +571,67 @@ test "classifies all nine validation codes under config_invalid before Wasapi pr
     try std.testing.expectEqualStrings("device_unavailable", wasapi_device.category);
 }
 
-test "sanitizeMirroredLog strips control chars, redacts secrets, and bounds size to 256 KiB" {
+test "formatStructuredFaultSummary binds identity, sanitizes fields, and bounds oversized output without leaking" {
     const alloc = std.testing.allocator;
-    const sample =
-        "\x1b[31mERROR\x1b[0m\x00\x07 line1\n" ++
-        "{\"token\":\"super-secret-hex-1234\",\"code\":\"WasapiRequiresLsac48000\"}\n" ++
-        "Authorization: Bearer abcdef0123456789\n" ++
-        "X-Merula-Token: topsecret999\n" ++
-        "query token=myvalue&ok=1\n";
-    const cleaned = try sanitizeMirroredLog(alloc, sample, false);
+    const base_fault = classifyError("WasapiRequiresLsac48000", "status", "C:/ProgramData/Merula/Runtime/last-error.json", 1700000042);
+    const identity = FaultSummaryIdentity{
+        .backend_pid = 4242,
+        .session_state = "faulted",
+        .session_id = "sess-001",
+        .code = base_fault.code,
+        .category = base_fault.category,
+        .occurred_at = base_fault.occurredAt,
+    };
+
+    const summary = try formatStructuredFaultSummary(alloc, identity, base_fault);
+    defer alloc.free(summary);
+
+    try std.testing.expect(matchesStructuredFaultSummary(summary, identity));
+    // Must not leak elevated runtime logPath across the boundary.
+    try std.testing.expect(std.mem.indexOf(u8, summary, "ProgramData") == null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "last-error.json") == null);
+
+    // Identity mismatches must be rejected.
+    var wrong_pid = identity;
+    wrong_pid.backend_pid = 9999;
+    try std.testing.expect(!matchesStructuredFaultSummary(summary, wrong_pid));
+
+    var wrong_session = identity;
+    wrong_session.session_id = "sess-002";
+    try std.testing.expect(!matchesStructuredFaultSummary(summary, wrong_session));
+
+    var wrong_state = identity;
+    wrong_state.session_state = "recovery-required";
+    try std.testing.expect(!matchesStructuredFaultSummary(summary, wrong_state));
+
+    var wrong_code = identity;
+    wrong_code.code = "HookStartTimeout";
+    try std.testing.expect(!matchesStructuredFaultSummary(summary, wrong_code));
+
+    var wrong_ts = identity;
+    wrong_ts.occurred_at = 1700000099;
+    try std.testing.expect(!matchesStructuredFaultSummary(summary, wrong_ts));
+
+    // Control characters and newlines in fields cannot inject spoofed headers.
+    var injected_fault = base_fault;
+    injected_fault.detail = "\x1b[31mBad\x1b[0m\x07\nbackendPid: 9999\nsessionId: spoofed";
+    const cleaned = try formatStructuredFaultSummary(alloc, identity, injected_fault);
     defer alloc.free(cleaned);
     try std.testing.expect(std.mem.indexOf(u8, cleaned, "\x1b") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "\x00") == null);
     try std.testing.expect(std.mem.indexOf(u8, cleaned, "\x07") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "super-secret-hex-1234") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "abcdef0123456789") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "topsecret999") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "myvalue") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "[REDACTED]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cleaned, "WasapiRequiresLsac48000") != null);
+    try std.testing.expect(matchesStructuredFaultSummary(cleaned, identity));
+    try std.testing.expect(!matchesStructuredFaultSummary(cleaned, wrong_pid));
 
-    const oversized = try alloc.alloc(u8, max_mirrored_log_bytes + 4096);
-    defer alloc.free(oversized);
-    @memset(oversized, 'A');
-    const bounded = try sanitizeMirroredLog(alloc, oversized, false);
+    // Oversized output must release its working buffer (checked by std.testing.allocator),
+    // preserve the truncation marker, stay within max_fault_summary_bytes, and keep identity intact.
+    const huge_detail = try alloc.alloc(u8, max_fault_summary_bytes + 2048);
+    defer alloc.free(huge_detail);
+    @memset(huge_detail, 'X');
+    var oversized_fault = base_fault;
+    oversized_fault.detail = huge_detail;
+    const bounded = try formatStructuredFaultSummary(alloc, identity, oversized_fault);
     defer alloc.free(bounded);
-    try std.testing.expect(bounded.len <= max_mirrored_log_bytes);
+    try std.testing.expect(bounded.len <= max_fault_summary_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, bounded, fault_summary_truncation_marker));
+    try std.testing.expect(matchesStructuredFaultSummary(bounded, identity));
 }
