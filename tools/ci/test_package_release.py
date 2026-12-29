@@ -126,6 +126,8 @@ def create_synthetic_workspace(
         encoding="utf-8",
     )
     (product / "src/lib.rs").write_text("// patched library\n", encoding="utf-8")
+    (product / "PATENTS").write_text("AOM Patent License 1.0\n", encoding="utf-8")
+    (product / "LICENSE").write_text("BSD-3-Clause-Clear\n", encoding="utf-8")
 
     # Fake Cargo registry
     cargo_home = base / "cargo"
@@ -272,9 +274,17 @@ class PackageReleaseTests(unittest.TestCase):
                     [n for n in names if n.startswith("work/roar")],
                     [
                         "work/roar-product-1.2.1/Cargo.toml",
+                        "work/roar-product-1.2.1/LICENSE",
+                        "work/roar-product-1.2.1/PATENTS",
                         "work/roar-product-1.2.1/src/lib.c",
                         "work/roar-product-1.2.1/src/lib.rs",
                     ],
+                )
+                self.assertIn("licenses/ROAR-PATENTS", names)
+                self.assertIn("work/roar-product-1.2.1/PATENTS", names)
+                self.assertEqual(
+                    zf.read("work/roar-product-1.2.1/PATENTS"),
+                    (repo / "work/roar-product-1.2.1/PATENTS").read_bytes(),
                 )
                 self.assertEqual(
                     zf.read("work/roar-product-1.2.1/src/lib.c"),
@@ -433,6 +443,17 @@ class PackageReleaseTests(unittest.TestCase):
                     repo, out, "v0.1.0", "HEAD", "1", cargo_home, llvm_bin
                 )
             self.assertEqual(list(out.glob("*.zip")), [])
+
+    def test_missing_roar_root_patents_blocks_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, cargo_home, llvm_bin = create_synthetic_workspace(base)
+            (repo / "work/roar-product-1.2.1/PATENTS").unlink()
+            with self.assertRaisesRegex(FileNotFoundError, r"PATENTS"):
+                PKG.package_release(
+                    repo, base / "out", "v0.1.0", "HEAD", "1", cargo_home, llvm_bin
+                )
+            self.assertEqual(list((base / "out").glob("*.zip")), [])
 
     def test_wrong_crate_in_product_cache_blocks_packaging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

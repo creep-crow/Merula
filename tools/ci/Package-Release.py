@@ -277,10 +277,10 @@ def verify_roar_source(product: Path) -> None:
         or "nsp-olr-batch-experiment" not in crate.get("features", {})
     ):
         raise ValueError(f"Expected patched ROAR {ROAR_VERSION} under: {product}")
-    if not (product / "src/lib.rs").is_file():
-        raise FileNotFoundError(
-            f"Missing ROAR library source: {product / 'src/lib.rs'}"
-        )
+    for required in ("src/lib.rs", "PATENTS", "LICENSE"):
+        path = product / required
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing ROAR source file: {path}")
 
 
 def collect_llvm_notices(llvm_bin: Path, archive_prefix: str) -> dict[str, Path]:

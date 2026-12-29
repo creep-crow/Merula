@@ -1,7 +1,7 @@
 Merula
 Maintained independently by creep-crow and Merula contributors.
 Based on BestGreed/NativeSpatialPipe, revision 5979c2d644144183946107754ad9e5271696560d.
-Merula modifications through 2026-12-28 include live calibration, DSP,
+Merula modifications through 2026-12-29 include live calibration, DSP,
 hybrid binaural rendering, output recovery, decoder and frontend changes,
 packaging and product identity.
 See MODIFICATIONS.md, LICENSING.md and THIRD_PARTY_NOTICES.md.
