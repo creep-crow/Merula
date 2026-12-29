@@ -35,4 +35,6 @@ comptime {
     _ = @import("module_guard.zig");
     _ = @import("pcm_window_identity.zig");
     _ = @import("primary_election.zig");
+    _ = @import("signal_levels.zig");
+    _ = @import("lsac_filter.zig");
 }
