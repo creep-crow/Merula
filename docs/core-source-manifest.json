@@ -6204,7 +6204,7 @@
       "path": "modules/telemetry/service.py",
       "sourcePath": "modules/telemetry/service.py",
       "sourceSha256": "85083c17a84ea87e851aa02ba69eb29b9f4fc034e80a8fd5c31922d1c1ba731e",
-      "sha256": "02f8f8f15fd6a90566d053b426bdc669197c7ac4e1633c70e6b6d673dbaafded",
+      "sha256": "beeb07dd07c35bd87bc35419b6b6f9c638f97fe4933ec318c3eeaddc61630e40",
       "bytes": 53072
     },
     {
@@ -6246,7 +6246,7 @@
       "path": "modules/telemetry/test_service.py",
       "sourcePath": "modules/telemetry/test_service.py",
       "sourceSha256": "543468ba0dbb02eda94868aade94d8288ed68681c051d82f8d5ff7bb691e5d21",
-      "sha256": "577f66761c8827ce380332935c91e68ec8e27b8b978af4d2299e55d4770d68f1",
+      "sha256": "2e8c6a2f8ffe6a35fb239ac3c74709ec9b3d173ecb796360292b7b2a80d3ac0f",
       "adaptations": [
         "Point telemetry integration test at the current product bridge output"
       ],

@@ -31,6 +31,32 @@ HTTP_CONNECTION_SLOTS = 32
 WEBSOCKET_CONNECTION_SLOTS = 16
 BUSY_CLOSE_MAX_PENDING = 64
 BUSY_CLOSE_TIMEOUT_S = 0.05
+_UNSELECTABLE_CONTROL_POLL_S = 0.05
+
+
+def _selectable_control(connection):
+    stream = getattr(connection, "stream", None)
+    if stream is not None and hasattr(stream, "fileno"):
+        try:
+            if stream.fileno() >= 0:
+                return stream
+        except (OSError, ValueError):
+            pass
+    if os.name != "nt" and hasattr(connection, "fileno"):
+        try:
+            if connection.fileno() >= 0:
+                return connection
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _wake_sockets(wakers):
+    for sock in wakers:
+        try:
+            sock.send(b"\x01")
+        except OSError:
+            pass
 
 
 def encode(value):
@@ -893,6 +919,9 @@ def run(
     busy_closer = _BusyCloser()
     origins = set(allowed_origins)
     encoded_key = encoded_body = compressed_body = None
+    deflate_in_flight_key = deflate_in_flight_event = deflate_in_flight_box = None
+    ws_wakers = set()
+    shutting_down = False
 
     def snapshot_key(snapshot):
         return (
@@ -905,11 +934,15 @@ def run(
         # Called under lock. Published snapshots are immutable: flush pre-encodes
         # and publishes cached bytes atomically with engine.latest.
         nonlocal encoded_key, encoded_body, compressed_body
+        nonlocal deflate_in_flight_key, deflate_in_flight_event, deflate_in_flight_box
         key = snapshot_key(snapshot)
         if key != encoded_key:
             encoded_body = encode(snapshot)
             encoded_key = key
             compressed_body = None
+            deflate_in_flight_key = None
+            deflate_in_flight_event = None
+            deflate_in_flight_box = None
         return encoded_body
 
     ingress = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1127,6 +1160,8 @@ def run(
 
         def websocket(self):
             nonlocal compressed_body
+            nonlocal deflate_in_flight_key, deflate_in_flight_event
+            nonlocal deflate_in_flight_box
             key = self.headers.get("Sec-WebSocket-Key", "")
             try:
                 if (
@@ -1201,65 +1236,149 @@ def run(
                     response = dict(request, messageType="negotiated")
                     self.send_frame(1, encode(response))
                     self.connection.settimeout(0.2)
-                    last = None
-                    deadline = 0
-                    while True:
-                        if time.monotonic() >= deadline:
-                            with lock:
-                                live = engine.status()["status"] == "live"
-                                latest = engine.latest if live else None
-                                body = None
+                    wake_r, wake_w = socket.socketpair()
+                    wake_r.setblocking(False)
+                    wake_w.setblocking(False)
+                    registered = False
+                    try:
+                        with lock:
+                            if shutting_down:
+                                return
+                            ws_wakers.add(wake_w)
+                            registered = True
+                        last = None
+                        deadline = 0.0
+                        interval = 1.0 / request["publishRateHz"]
+                        while True:
+                            body = None
+                            ident = None
+                            has_unsent = False
+                            while True:
                                 raw_for_deflate = None
                                 snap_key = None
-                                if latest is not None:
-                                    ident = (
-                                        latest["streamEpoch"],
-                                        latest["telemetrySeq"],
-                                    )
-                                    if ident != last:
-                                        raw = snapshot_bytes(latest)
-                                        if use_deflate:
-                                            if compressed_body is not None:
-                                                body = compressed_body
-                                            else:
-                                                snap_key = encoded_key
-                                                raw_for_deflate = raw
-                                        else:
-                                            body = raw
-                            if raw_for_deflate is not None:
-                                body = deflate_payload(raw_for_deflate)
+                                my_event = None
+                                my_box = None
+                                wait_event = None
+                                wait_box = None
+                                now = time.monotonic()
                                 with lock:
-                                    if (
-                                        encoded_key == snap_key
-                                        and compressed_body is None
-                                    ):
-                                        compressed_body = body
+                                    if shutting_down:
+                                        return
+                                    live = engine.status()["status"] == "live"
+                                    latest = engine.latest if live else None
+                                    if latest is not None:
+                                        cand_ident = (
+                                            latest["streamEpoch"],
+                                            latest["telemetrySeq"],
+                                        )
+                                        if cand_ident != last:
+                                            has_unsent = True
+                                            if now >= deadline:
+                                                ident = cand_ident
+                                                raw = snapshot_bytes(latest)
+                                                if use_deflate:
+                                                    if compressed_body is not None:
+                                                        body = compressed_body
+                                                    elif (
+                                                        deflate_in_flight_key
+                                                        == encoded_key
+                                                        and deflate_in_flight_event
+                                                        is not None
+                                                    ):
+                                                        wait_event = (
+                                                            deflate_in_flight_event
+                                                        )
+                                                        wait_box = deflate_in_flight_box
+                                                    else:
+                                                        snap_key = encoded_key
+                                                        raw_for_deflate = raw
+                                                        my_event = threading.Event()
+                                                        my_box = [None]
+                                                        deflate_in_flight_key = snap_key
+                                                        deflate_in_flight_event = (
+                                                            my_event
+                                                        )
+                                                        deflate_in_flight_box = my_box
+                                                else:
+                                                    body = raw
+                                if raw_for_deflate is not None:
+                                    result = None
+                                    try:
+                                        result = deflate_payload(raw_for_deflate)
+                                        my_box[0] = result
+                                    finally:
+                                        with lock:
+                                            if (
+                                                result is not None
+                                                and encoded_key == snap_key
+                                                and compressed_body is None
+                                            ):
+                                                compressed_body = result
+                                            if (
+                                                deflate_in_flight_key == snap_key
+                                                and deflate_in_flight_event is my_event
+                                            ):
+                                                deflate_in_flight_key = None
+                                                deflate_in_flight_event = None
+                                                deflate_in_flight_box = None
+                                        my_event.set()
+                                    body = result
+                                    break
+                                if wait_event is not None:
+                                    wait_event.wait()
+                                    if wait_box[0] is not None:
+                                        body = wait_box[0]
+                                        break
+                                    continue
+                                break
                             if body is not None:
                                 self.send_frame(1, body, compressed=use_deflate)
                                 last = ident
-                            deadline = time.monotonic() + 1 / request["publishRateHz"]
-                        if not ws_buffer:
-                            if not select.select([self.connection], [], [], 0.02)[0]:
-                                continue
-                            chunk = self.connection.recv(4096)
-                            if not chunk:
+                                deadline = time.monotonic() + interval
+                                has_unsent = False
+                            if not ws_buffer:
+                                timeout = (
+                                    max(0.0, deadline - time.monotonic())
+                                    if has_unsent
+                                    else None
+                                )
+                                readable = select.select(
+                                    [self.connection, wake_r], [], [], timeout
+                                )[0]
+                                if wake_r in readable:
+                                    while True:
+                                        try:
+                                            if not wake_r.recv(4096):
+                                                break
+                                        except BlockingIOError:
+                                            break
+                                if self.connection not in readable:
+                                    continue
+                                chunk = self.connection.recv(4096)
+                                if not chunk:
+                                    break
+                                ws_buffer.extend(chunk)
+                            closed = False
+                            while ws_buffer:
+                                opcode, body = self.read_frame(
+                                    ws_buffer, allow_deflate=use_deflate
+                                )
+                                if opcode == 8:
+                                    self.send_frame(8, body)
+                                    closed = True
+                                    break
+                                if opcode == 9:
+                                    self.send_frame(10, body)
+                                elif opcode != 10:
+                                    raise ValueError("unexpected message")
+                            if closed:
                                 break
-                            ws_buffer.extend(chunk)
-                        closed = False
-                        while ws_buffer:
-                            opcode, body = self.read_frame(
-                                ws_buffer, allow_deflate=use_deflate
-                            )
-                            if opcode == 8:
-                                self.send_frame(8, body)
-                                closed = True
-                                break
-                            if opcode == 9:
-                                self.send_frame(10, body)
-                            elif opcode != 10:
-                                raise ValueError("unexpected message")
-                        if closed:
-                            break
+                    finally:
+                        if registered:
+                            with lock:
+                                ws_wakers.discard(wake_w)
+                        _close_quietly(wake_r)
+                        _close_quietly(wake_w)
                 except (ValueError, UnicodeError, KeyError, TypeError):
                     try:
                         self.send_frame(
@@ -1293,15 +1412,38 @@ def run(
             meterBackend=engine.metering.name,
         )
     )
+    control_sock = _selectable_control(connection)
+    wait_sockets = [ingress, control_sock] if control_sock is not None else [ingress]
+
+    def next_ingress_timeout():
+        timeout = None
+        batch = engine.batch
+        if batch is not None:
+            remaining = batch["deadline"] - engine.clock()
+            timeout = 0.0 if remaining <= 0.0 else remaining
+        if reassembler.frames:
+            earliest = min(frame["at"] for frame in reassembler.frames.values())
+            remaining = earliest + 0.201 - reassembler.clock()
+            if remaining <= 0.0:
+                timeout = 0.0
+            elif timeout is None or remaining < timeout:
+                timeout = remaining
+        if control_sock is None:
+            if timeout is None or timeout > _UNSELECTABLE_CONTROL_POLL_S:
+                timeout = _UNSELECTABLE_CONTROL_POLL_S
+        return timeout
+
     try:
         running = True
         while running:
-            if connection.poll():
+            while running and connection.poll():
                 command = connection.recv()
                 history_snapshot = None
                 with lock:
                     if command == "stop":
                         running = False
+                        shutting_down = True
+                        _wake_sockets(ws_wakers)
                         value = True
                     elif command == "status":
                         value = dict(engine.status(), pid=os.getpid())
@@ -1316,7 +1458,10 @@ def run(
                     if debug:
                         contract.validate(value)
                 connection.send(value)
-            if select.select([ingress], [], [], 0.01)[0]:
+            if not running:
+                break
+            readable = select.select(wait_sockets, [], [], next_ingress_timeout())[0]
+            if ingress in readable:
                 for _ in range(32):
                     try:
                         # Avoid WSAEMSGSIZE before authentication when a bad
@@ -1341,25 +1486,34 @@ def run(
                                 prepared = engine.prepare_ingest(payload)
                                 with lock:
                                     engine.commit_ingest(prepared)
-            reassembler.expire()
-            with lock:
-                pending = engine.claim_flush()
-            if pending is not None:
-                message = engine.build_snapshot(pending)
-                if debug:
-                    contract.validate(message)
-                body = encode(message)
-                key = snapshot_key(message)
+            if reassembler.frames:
+                reassembler.expire()
+            if engine.batch is not None:
                 with lock:
-                    previous_latest = engine.latest
-                    if engine.publish_snapshot(pending, message):
-                        encoded_key = key
-                        encoded_body = body
-                        compressed_body = None
-                del previous_latest, pending, message
+                    pending = engine.claim_flush()
+                if pending is not None:
+                    message = engine.build_snapshot(pending)
+                    if debug:
+                        contract.validate(message)
+                    body = encode(message)
+                    key = snapshot_key(message)
+                    with lock:
+                        previous_latest = engine.latest
+                        if engine.publish_snapshot(pending, message):
+                            encoded_key = key
+                            encoded_body = body
+                            compressed_body = None
+                            deflate_in_flight_key = None
+                            deflate_in_flight_event = None
+                            deflate_in_flight_box = None
+                            _wake_sockets(ws_wakers)
+                    del previous_latest, pending, message
     except (EOFError, BrokenPipeError):
         pass
     finally:
+        with lock:
+            shutting_down = True
+            _wake_sockets(ws_wakers)
         server.shutdown()
         server.server_close()
         busy_closer.close()

@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import tempfile
@@ -19,6 +20,7 @@ import zlib
 from client import TelemetryService as _TelemetryService
 from engine import contract
 import service as telemetry_service
+import standalone as telemetry_standalone
 from test_engine import block
 from test_soundscape import objects
 from transport import fragments
@@ -2593,6 +2595,342 @@ class ServiceTests(unittest.TestCase):
                     self.assertEqual(json.loads(body), {"error": "server-busy"})
                 elapsed = time.monotonic() - started
                 self.assertLess(elapsed, 0.65)
+
+    def test_concurrent_permessage_deflate_runs_single_flight_outside_lock(self):
+        parent, child = multiprocessing.Pipe()
+        secret = b"S" * 32
+        now = 0.0
+        engine = telemetry_service.SoundscapeEngine(clock=lambda: now)
+        service_lock = threading.Lock()
+        real_deflate = telemetry_service.deflate_payload
+        deflate_calls = []
+        deflate_lock_states = []
+        deflate_guard = threading.Lock()
+
+        def slow_deflate(data):
+            with deflate_guard:
+                deflate_lock_states.append(service_lock.locked())
+                deflate_calls.append(len(data))
+            time.sleep(0.08)
+            return real_deflate(data)
+
+        def read_raw_frame(sock):
+            def exact(n):
+                data = b""
+                while len(data) < n:
+                    chunk = sock.recv(n - len(data))
+                    if not chunk:
+                        raise AssertionError("WebSocket closed")
+                    data += chunk
+                return data
+
+            a, b = exact(2)
+            size = b & 127
+            if size == 126:
+                size = struct.unpack("!H", exact(2))[0]
+            elif size == 127:
+                size = struct.unpack("!Q", exact(8))[0]
+            return a, exact(size)
+
+        def open_subscriber(port, deflate):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+            sock.settimeout(3.0)
+            key = base64.b64encode(os.urandom(16)).decode()
+            ext = "Sec-WebSocket-Extensions: permessage-deflate\r\n" if deflate else ""
+            sock.sendall(
+                (
+                    f"GET /v1/telemetry HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Origin: http://127.0.0.1:8865\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    f"{ext}\r\n"
+                ).encode()
+            )
+            resp = read_upgrade_response(sock, error_cls=AssertionError)
+            self.assertIn(b" 101 ", resp)
+            sub = json.dumps(
+                dict(
+                    schemaVersion="0.3.0",
+                    messageType="subscribe",
+                    routeId="native-route",
+                    mode="both",
+                    publishRateHz=10,
+                    bands=["all"],
+                )
+            ).encode()
+            sock.sendall(mask_frame(1, sub))
+            fb, neg = read_raw_frame(sock)
+            self.assertEqual(fb, 0x81)
+            self.assertEqual(json.loads(neg)["messageType"], "negotiated")
+            return sock
+
+        with (
+            mock.patch.object(
+                telemetry_service, "_new_lock", return_value=service_lock
+            ),
+            mock.patch.object(
+                telemetry_service, "deflate_payload", side_effect=slow_deflate
+            ),
+            mock.patch.object(
+                telemetry_service, "SoundscapeEngine", return_value=engine
+            ),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                self.assertTrue(parent.poll(5), "Telemetry thread startup timeout")
+                info = parent.recv()
+                self.assertNotIn("error", info)
+                port = int(info["url"].rsplit(":", 1)[1])
+
+                with ExitStack() as stack:
+                    compressed = [
+                        stack.enter_context(open_subscriber(port, deflate=True))
+                        for _ in range(6)
+                    ]
+                    plain = [
+                        stack.enter_context(open_subscriber(port, deflate=False))
+                        for _ in range(2)
+                    ]
+
+                    for snap_index, target_now in enumerate((0.11, 0.22)):
+                        udp.sendto(secret + block(seq=snap_index), info["udp"])
+                        for part in fragments(
+                            objects(seq=snap_index, count=140), snap_index + 1
+                        ):
+                            udp.sendto(secret + part, info["udp"])
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            parent.send("status")
+                            self.assertTrue(parent.poll(2))
+                            counts = parent.recv()
+                            if (
+                                counts["receivedBlocks"]
+                                == counts["objectBlocks"]
+                                == snap_index + 1
+                            ):
+                                break
+                            time.sleep(0.01)
+                        now = target_now
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            parent.send("snapshot")
+                            self.assertTrue(parent.poll(2))
+                            snap = parent.recv()
+                            if snap is not None and snap["telemetrySeq"] == snap_index:
+                                break
+                            time.sleep(0.01)
+
+                        comp_frames = [read_raw_frame(sock) for sock in compressed]
+                        plain_frames = [read_raw_frame(sock) for sock in plain]
+                        for fb, payload in comp_frames:
+                            self.assertEqual(fb, 0xC1)
+                            self.assertEqual(payload, comp_frames[0][1])
+                            decoded = json.loads(
+                                telemetry_service.inflate_payload(
+                                    payload, max_size=1024 * 1024
+                                )
+                            )
+                            self.assertEqual(decoded["telemetrySeq"], snap_index)
+                        for fb, payload in plain_frames:
+                            self.assertEqual(fb, 0x81)
+                            decoded = json.loads(payload)
+                            self.assertEqual(decoded["telemetrySeq"], snap_index)
+                        self.assertEqual(len(deflate_calls), snap_index + 1)
+
+                self.assertEqual(deflate_lock_states, [False, False])
+            finally:
+                udp.close()
+                try:
+                    parent.send("stop")
+                    if parent.poll(2):
+                        parent.recv()
+                except OSError:
+                    pass
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+    def test_idle_websockets_and_ingress_avoid_polling_wakeups_while_staying_responsive(
+        self,
+    ):
+        client_sock, server_sock = socket.socketpair()
+        parent = telemetry_standalone.Connection(client_sock)
+        child = telemetry_standalone.Connection(server_sock)
+        secret = b"W" * 32
+        real_select = select.select
+        wakeups = 0
+        count_enabled = False
+        wakeup_lock = threading.Lock()
+
+        def counted_select(*args, **kwargs):
+            nonlocal wakeups
+            result = real_select(*args, **kwargs)
+            if count_enabled:
+                with wakeup_lock:
+                    wakeups += 1
+            return result
+
+        engine = telemetry_service.SoundscapeEngine()
+        claim_calls = 0
+        real_claim_flush = engine.claim_flush
+
+        def spy_claim_flush(*args, **kwargs):
+            nonlocal claim_calls
+            claim_calls += 1
+            return real_claim_flush(*args, **kwargs)
+
+        engine.claim_flush = spy_claim_flush
+
+        with (
+            mock.patch.object(
+                telemetry_service.select, "select", side_effect=counted_select
+            ),
+            mock.patch.object(
+                telemetry_service, "SoundscapeEngine", return_value=engine
+            ),
+        ):
+            worker = threading.Thread(
+                target=telemetry_service.run,
+                args=(child, secret, ("http://127.0.0.1:8865",), False, 0),
+                daemon=True,
+            )
+            worker.start()
+            try:
+                client_sock.settimeout(5.0)
+                info = parent.recv()
+                self.assertNotIn("error", info)
+                port = int(info["url"].rsplit(":", 1)[1])
+
+                with ExitStack() as stack:
+                    socks = []
+                    for idx in range(8):
+                        rate_hz = 1 if idx < 4 else 10
+                        sock = stack.enter_context(
+                            socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                        )
+                        sock.settimeout(2.0)
+                        sock.sendall(build_upgrade_request(port))
+                        resp = read_upgrade_response(sock, error_cls=AssertionError)
+                        self.assertIn(b" 101 ", resp)
+                        sub = json.dumps(
+                            dict(
+                                schemaVersion="0.3.0",
+                                messageType="subscribe",
+                                routeId="native-route",
+                                mode="both",
+                                publishRateHz=rate_hz,
+                                bands=["all"],
+                            )
+                        ).encode()
+                        sock.sendall(mask_frame(1, sub))
+                        op, body = read_frame(sock, error_cls=AssertionError)
+                        self.assertEqual(op, 1)
+                        self.assertEqual(json.loads(body)["messageType"], "negotiated")
+                        socks.append(sock)
+
+                    time.sleep(0.1)
+                    wakeups = 0
+                    claim_calls = 0
+                    count_enabled = True
+                    time.sleep(0.5)
+                    count_enabled = False
+                    # 8 idle WebSockets + ingress loop should stay near 0 wakeups.
+                    self.assertLessEqual(wakeups, 4)
+                    self.assertEqual(claim_calls, 0)
+
+                    # Idle WebSocket still answers Ping promptly.
+                    ping_started = time.monotonic()
+                    socks[0].sendall(mask_frame(9, b"idle-ping"))
+                    op, pong = read_frame(socks[0], error_cls=AssertionError)
+                    self.assertEqual(op, 10)
+                    self.assertEqual(pong, b"idle-ping")
+                    self.assertLess(time.monotonic() - ping_started, 0.25)
+
+                    # Idle ingress loop still answers control commands promptly
+                    # without invoking claim_flush when no batch is pending.
+                    cmd_started = time.monotonic()
+                    parent.send("status")
+                    status = parent.recv()
+                    self.assertEqual(status["status"], "warmup")
+                    self.assertLess(time.monotonic() - cmd_started, 0.25)
+                    self.assertEqual(claim_calls, 0)
+
+                    # Idle WebSocket still answers Close promptly.
+                    close_started = time.monotonic()
+                    close_payload = struct.pack("!H", 1000)
+                    socks[1].sendall(mask_frame(8, close_payload))
+                    op, reply = read_frame(socks[1], error_cls=AssertionError)
+                    self.assertEqual(op, 8)
+                    self.assertEqual(reply, close_payload)
+                    self.assertLess(time.monotonic() - close_started, 0.25)
+
+                    # Stop wakes all remaining sleeping WebSockets and exits cleanly.
+                    stop_started = time.monotonic()
+                    parent.send("stop")
+                    self.assertTrue(parent.recv())
+                    worker.join(timeout=2.0)
+                    self.assertFalse(worker.is_alive())
+                    self.assertLess(time.monotonic() - stop_started, 1.0)
+            finally:
+                parent.close()
+                child.close()
+                worker.join(timeout=5)
+
+        # Unselectable control channels (e.g. Windows multiprocessing.Pipe) still
+        # answer control commands promptly via the bounded idle fallback.
+        pipe_parent, pipe_child = multiprocessing.Pipe()
+
+        class _UnselectableConnection:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def poll(self):
+                return self._inner.poll()
+
+            def recv(self):
+                return self._inner.recv()
+
+            def send(self, value):
+                return self._inner.send(value)
+
+            def close(self):
+                return self._inner.close()
+
+        wrapped_child = _UnselectableConnection(pipe_child)
+        self.assertIsNone(telemetry_service._selectable_control(wrapped_child))
+        fallback_worker = threading.Thread(
+            target=telemetry_service.run,
+            args=(wrapped_child, secret, ("http://127.0.0.1:8865",), False, 0),
+            daemon=True,
+        )
+        fallback_worker.start()
+        try:
+            self.assertTrue(pipe_parent.poll(5))
+            info = pipe_parent.recv()
+            self.assertNotIn("error", info)
+            started = time.monotonic()
+            pipe_parent.send("status")
+            self.assertTrue(pipe_parent.poll(1.0))
+            self.assertEqual(pipe_parent.recv()["status"], "warmup")
+            self.assertLess(time.monotonic() - started, 0.5)
+            pipe_parent.send("stop")
+            self.assertTrue(pipe_parent.poll(1.0))
+            self.assertTrue(pipe_parent.recv())
+            fallback_worker.join(timeout=2.0)
+            self.assertFalse(fallback_worker.is_alive())
+        finally:
+            pipe_parent.close()
+            wrapped_child.close()
+            fallback_worker.join(timeout=5)
 
 
 class EpochTests(unittest.TestCase):
