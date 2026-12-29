@@ -6,6 +6,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import sys
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -31,6 +32,17 @@ PIPELINE.loader.exec_module(pipeline)
 
 
 class Phase2PipelineTests(unittest.TestCase):
+    def test_renderer_tail_excludes_dsp_lookahead(self):
+        block = struct.pack("<960f", *([0.1] * 960))
+        lookahead_only = struct.pack("<96f", *([0.1] * 96))
+        callbacks = [
+            (0, 0, 480, 0, block),
+            (0, 480, 48, 0, lookahead_only),
+        ]
+        self.assertEqual(pipeline.measure_renderer_tail_peak(callbacks, 480, 48), 0.0)
+        callbacks.append((0, 528, 48, 0, lookahead_only))
+        self.assertGreater(pipeline.measure_renderer_tail_peak(callbacks, 480, 48), 0.0)
+
     def test_age_bounds_retain_ambiguous_and_submicrosecond_observations(self):
         stamps = [7000, 7001, 8000, 8001, 10_000]
         # floor(age_ns / 1000) == 2 admits 7001..8000, excluding 7000.
@@ -78,6 +90,10 @@ class Phase2EvidenceTests(unittest.TestCase):
         "allocations": 0,
         "deallocations": 0,
         "lock_waits": 0,
+        "lock_scope": "windows_dispatch_wait_blocks",
+        "wait_reason_bitmap": 0,
+        "blocks_with_dispatch": 0,
+        "warmup": 64,
     }
 
     def test_plan_covers_each_stage_without_unrequested_timing(self):
@@ -160,6 +176,10 @@ class Phase2EvidenceTests(unittest.TestCase):
             {"deallocations": 1},
             {"lock_waits": 1},
             {"blocks": True},
+            {"lock_scope": "unavailable"},
+            {"wait_reason_bitmap": None},
+            {"blocks_with_dispatch": None},
+            {"warmup": 0},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 phase2.check_results(

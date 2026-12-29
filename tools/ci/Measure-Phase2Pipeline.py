@@ -96,6 +96,21 @@ def observed_change(metrics, block, mode):
     return seen, False
 
 
+def measure_renderer_tail_peak(callbacks, total_frames, lookahead):
+    """Return peak energy after input and the DSP lookahead have ended."""
+    start = total_frames + lookahead
+    peak = 0.0
+    for _, first, frames, _, data in callbacks:
+        end = first + frames
+        if end <= start:
+            continue
+        offset = max(0, start - first)
+        samples = memoryview(data).cast("f")[2 * offset :]
+        if samples:
+            peak = max(peak, max(map(abs, samples)))
+    return peak
+
+
 def scene(objects):
     rng = random.Random(0xAB1065)
     # One ordinary capture packet permits at most 160 mono records total.
@@ -386,8 +401,7 @@ def analyze(args, result, native, callbacks, poses, submissions, metrics, lookah
             active_peak = max(active_peak, peak)
             if any(max(map(abs, samples[ear::2])) < 1e-8 for ear in range(2)):
                 silent.append(idx)
-        elif not tail:
-            renderer_tail_peak = max(renderer_tail_peak, peak)
+    renderer_tail_peak = measure_renderer_tail_peak(callbacks, total * N, lookahead)
     check(
         not silent and not discontinuities,
         f"silent={silent[:5]} gaps={discontinuities[:5]}",

@@ -412,6 +412,15 @@ def check_results(name, log, output):
                     value < 1_000 if field == "blocks" else value != 0
                 ):
                     raise ValueError(f"G8 {field}={value}")
+            if measurement.get("lock_scope") != "windows_dispatch_wait_blocks":
+                raise ValueError("G8 lock scope is unavailable or ambiguous")
+            for field in ("wait_reason_bitmap", "blocks_with_dispatch"):
+                value = measurement.get(field)
+                if type(value) is not int or value < 0:
+                    raise ValueError(f"G8 {field}={value}")
+            warmup = measurement.get("warmup")
+            if type(warmup) is not int or warmup <= 0:
+                raise ValueError(f"G8 warmup={warmup}")
             return measurement
         return {"passed": passed}
     return {}
