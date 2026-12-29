@@ -225,7 +225,7 @@ impl Control {
         shared
             .pose_timestamp_ns
             .store(timestamp_ns, Ordering::Release);
-        let _ = seq;
+
         shared.ring.push(data, meta);
         shared.wake.notify_one();
     }
