@@ -5641,8 +5641,8 @@
       "path": "modules/native-capture/Native-Capture.c",
       "sourcePath": "modules/native-capture/Native-Capture.c",
       "sourceSha256": "3638abe8fb1561cd55f8a52c992055d2b830947edd6738e2cd6bc7d8c33710c3",
-      "sha256": "c2e88a1524fc71efb3da8e718a0df8f838ac7a0d675fefd7e63e77a5b9e84f51",
-      "bytes": 14226
+      "sha256": "560cea2c0958dbffe24ad6e7225fbbb44a15978b150d59d91c7a0a32927226b6",
+      "bytes": 14816
     },
     {
       "path": "modules/native-capture/Native-Hook-Control.c",
@@ -5658,8 +5658,8 @@
       "path": "modules/native-capture/Native-Hook.c",
       "sourcePath": "modules/native-capture/Native-Hook.c",
       "sourceSha256": "2b56d0014660c08fb00cfd1290f997a9d8b1f884ce748327c303011caa40d38b",
-      "sha256": "2b56d0014660c08fb00cfd1290f997a9d8b1f884ce748327c303011caa40d38b",
-      "bytes": 10527
+      "sha256": "3d08fe604097a9b8564f0965004f2ccf8ad58a604956650bd128754a1f0a1f53",
+      "bytes": 10717
     },
     {
       "path": "modules/native-capture/Native-Hook.h",
@@ -5672,8 +5672,8 @@
       "path": "modules/native-capture/Native-Send.c",
       "sourcePath": "modules/native-capture/Native-Send.c",
       "sourceSha256": "edf07ab5f01ea8924ec7250c328f72b859ab702185bd99121e742e72f87c626c",
-      "sha256": "edf07ab5f01ea8924ec7250c328f72b859ab702185bd99121e742e72f87c626c",
-      "bytes": 4471
+      "sha256": "023cfc14d0eb7243942a72de00f4cb14c2fc545f5285ec462d0e7e2b418f3635",
+      "bytes": 5932
     },
     {
       "path": "modules/native-capture/NspCaptureLayout.h",
@@ -5681,6 +5681,13 @@
       "sourceSha256": "1572fe92e9619726ca15d2381ff82a85a7b9962fed81f0a81f9ff494119f15dc",
       "sha256": "1572fe92e9619726ca15d2381ff82a85a7b9962fed81f0a81f9ff494119f15dc",
       "bytes": 3576
+    },
+    {
+      "path": "modules/native-capture/NspRingV2.h",
+      "sha256": "df07834282c2c4da79235fd8b6af14bd8d5ae19c1cec4a4421d012462eec6edc",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "bytes": 2358
     },
     {
       "path": "modules/native-capture/README.md",
@@ -5698,10 +5705,10 @@
     },
     {
       "path": "modules/native-capture/test_capture_recovery.c",
-      "sha256": "f9c1750605840b0ee78aaa6f5df4a322d4376a6d55ff5f69b518405ed3b7d5e0",
+      "sha256": "46e513fa22252e343ba1a85324fc00a9e1f556d75a475f815ba35580befc18ef",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 17234
+      "bytes": 21216
     },
     {
       "path": "modules/native-receiver/Build.ps1",
@@ -5728,8 +5735,8 @@
       "path": "modules/native-receiver/src/lib.rs",
       "sourcePath": "modules/native-receiver/src/lib.rs",
       "sourceSha256": "83527180a8dce7d3ee1fe072a8e344324735e890d4caa4f61c888e0a9043b762",
-      "sha256": "0942a92da4de586d8813ab142adc0a86393b7b0247b7736becc2f05e90d3411f",
-      "bytes": 110900
+      "sha256": "23b4bc430bf12d98c171336491254c06f2493f8fef0d25d69b24f915d08d18c0",
+      "bytes": 116999
     },
     {
       "path": "modules/pcm-capture/Build.ps1",

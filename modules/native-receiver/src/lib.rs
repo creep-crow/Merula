@@ -1,24 +1,64 @@
-// Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
-//! Windows x64, one reader, NSP v1 ring. No Python calls on the worker.
+// Modified by the Merula project, 2026-12-28. See MODIFICATIONS.md.
+//! Windows x64, one reader, NSP v2 binary ring. No Python calls on the worker.
 //! Control caller must stop producer before finish and keep the pipeline/DLL alive
 //! until finish succeeds. Failures retain an unconsumed slot and fail closed.
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     ffi::c_void,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 const CAP: usize = 16;
-const HEADER: usize = 8192;
 const MAX_RECORDS: usize = 160;
 const PAYLOAD: usize = MAX_RECORDS * (32 + 4096 * 4);
-const SLOT: usize = 12 + HEADER + PAYLOAD;
-const RING: usize = 16 + CAP * SLOT;
+const RING_MAGIC: u32 = 0x3150_534e;
+const RING_VERSION: u32 = 2;
+const RING_HEADER_BYTES: usize = 64;
+const RING_WRITE_INDEX_OFFSET: usize = 16;
+const RING_READ_INDEX_OFFSET: usize = 20;
+const RING_CONSUMER_WAITING_OFFSET: usize = 24;
+const SLOT_HEADER_OFFSET: usize = 8;
+const SLOT_DATA_OFFSET: usize = SLOT_HEADER_OFFSET + std::mem::size_of::<NspPacketHeader>();
+const SLOT: usize = SLOT_DATA_OFFSET + PAYLOAD;
+const RING: usize = RING_HEADER_BYTES + CAP * SLOT;
+const SLOT_FREE: i32 = 0;
+const SLOT_READY: i32 = 1;
+const SLOT_SKIPPED: i32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct NspPacketHeader {
+    block: u64,
+    sequence: u64,
+    ordinal: u64,
+    capture_qpc_ns: u64,
+    callback_start_qpc_ns: u64,
+    copy_done_qpc_ns: u64,
+    send_qpc_ns: u64,
+    buffer_index: u32,
+    count: u32,
+    stride: u32,
+    thread_id: u32,
+    frames_uniform: u32,
+    frames: [u32; MAX_RECORDS],
+    reserved0: u32,
+}
+
+type Descriptor = NspPacketHeader;
+
+const _: () = {
+    assert!(std::mem::size_of::<NspPacketHeader>() == 720);
+    assert!(std::mem::align_of::<NspPacketHeader>() == 8);
+    assert!(SLOT_DATA_OFFSET == 728);
+    assert!(SLOT == 2_627_288);
+    assert!(RING == 42_036_672);
+};
 // Control-thread diagnostic: high 32 bits = stage, low 32 = OS error.
 // 1 arguments, 2 mapping open, 3 event open, 4 view, 5 header,
 // 6 QPC frequency, 7 worker spawn, 8 panic. Zero means start succeeded.
@@ -526,58 +566,12 @@ impl Mapping {
             return None;
         }
         let header = unsafe { std::slice::from_raw_parts(m.view as *const u32, 4) };
-        if header != [0x3150534e, 1, CAP as u32, SLOT as u32] {
+        if header != [RING_MAGIC, RING_VERSION, CAP as u32, SLOT as u32] {
             start_error(5, 0);
             return None;
         }
         Some(m)
     }
-}
-#[derive(Debug)]
-struct Frames {
-    values: [u32; 160],
-    len: usize,
-}
-impl<'de> Deserialize<'de> for Frames {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Frames;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("at most 160 frame counts")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Frames, A::Error> {
-                let mut frames = Frames {
-                    values: [0; 160],
-                    len: 0,
-                };
-                while let Some(v) = seq.next_element::<u32>()? {
-                    if frames.len == 160 {
-                        return Err(serde::de::Error::custom("Too many frames"));
-                    }
-                    frames.values[frames.len] = v;
-                    frames.len += 1;
-                }
-                Ok(frames)
-            }
-        }
-        d.deserialize_seq(Visitor)
-    }
-}
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-struct Descriptor<'a> {
-    block: &'a str,
-    sequence: u64,
-    count: u32,
-    frames_uniform: Option<u32>,
-    frames: Option<Frames>,
-    capture_qpc_ns: u64,
-    copy_done_qpc_ns: u64,
-    send_qpc_ns: u64,
 }
 fn validate(
     d: &Descriptor,
@@ -586,21 +580,22 @@ fn validate(
     block: Option<u64>,
     last: Option<u64>,
 ) -> Result<(u64, bool), &'static str> {
-    let id = d
-        .block
-        .strip_prefix("0x")
-        .and_then(|v| u64::from_str_radix(v, 16).ok())
-        .ok_or("Invalid block")?;
+    let id = d.block;
+    if id == 0 {
+        return Err("Invalid block");
+    }
     if !(1..=MAX_RECORDS as u32).contains(&d.count)
         || bytes != d.count as usize * (32 + frames as usize * 4)
     {
         return Err("Invalid payload length/count");
     }
-    match (&d.frames_uniform, &d.frames) {
-        (Some(n), None) if *n == frames => (),
-        (None, Some(ns))
-            if ns.len == d.count as usize && ns.values[..ns.len].iter().all(|n| *n == frames) => {}
-        _ => return Err("Frame descriptor mismatch"),
+    let frames_ok = if d.frames_uniform != 0 {
+        d.frames_uniform == frames
+    } else {
+        d.frames[..d.count as usize].iter().all(|&n| n == frames)
+    };
+    if !frames_ok {
+        return Err("Frame descriptor mismatch");
     }
     if block.is_some_and(|b| b != id) {
         return Err("Multiple streams are not supported by this receiver");
@@ -743,33 +738,60 @@ fn run(
         failed.store(true, Ordering::Release);
         return stats;
     }
-    let mut next = 0;
+    let write_index = unsafe { &*((map.view + RING_WRITE_INDEX_OFFSET) as *const AtomicU32) };
+    let read_index = unsafe { &*((map.view + RING_READ_INDEX_OFFSET) as *const AtomicU32) };
+    let consumer_waiting =
+        unsafe { &*((map.view + RING_CONSUMER_WAITING_OFFSET) as *const AtomicI32) };
+    let mut read_seq = read_index.load(Ordering::Acquire);
     let outcome =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
             loop {
-                let ptr = (map.view + 16 + next * SLOT) as *const u8;
+                let next = (read_seq as usize) % CAP;
+                let ptr = (map.view + RING_HEADER_BYTES + next * SLOT) as *const u8;
                 let ready = unsafe { &*(ptr as *const AtomicI32) };
                 // Windows x64 interlocked publisher + acquire/release consumer. Borrow
                 // only this slot's published bytes, never form a reference to the ring.
-                if ready.load(Ordering::Acquire) != 1 {
-                    if stopping.load(Ordering::Acquire) {
+                let state = ready.load(Ordering::Acquire);
+                if state == SLOT_SKIPPED {
+                    ready.store(SLOT_FREE, Ordering::Release);
+                    read_seq = read_seq.wrapping_add(1);
+                    read_index.store(read_seq, Ordering::Release);
+                    continue;
+                }
+                if state != SLOT_READY {
+                    if stopping.load(Ordering::Acquire)
+                        && write_index.load(Ordering::Acquire) == read_seq
+                    {
+                        break;
+                    }
+                    consumer_waiting.store(1, Ordering::SeqCst);
+                    let recheck = ready.load(Ordering::SeqCst);
+                    if recheck == SLOT_READY || recheck == SLOT_SKIPPED {
+                        consumer_waiting.store(0, Ordering::Release);
+                        continue;
+                    }
+                    if stopping.load(Ordering::Acquire)
+                        && write_index.load(Ordering::Acquire) == read_seq
+                    {
+                        consumer_waiting.store(0, Ordering::Release);
                         break;
                     }
                     let wait = unsafe { WaitForSingleObject(map.event as *mut _, 100) };
+                    consumer_waiting.store(0, Ordering::Release);
                     if wait != 0 && wait != 258 {
                         return Err("Event wait failed".into());
                     }
                     continue;
                 }
                 let acquired = if timing { now(hz) } else { 0 };
-                let nh = unsafe { (ptr.add(4) as *const u32).read() } as usize;
-                let nd = unsafe { (ptr.add(8) as *const u32).read() } as usize;
-                if nh == 0 || nh > HEADER || nd == 0 || nd > PAYLOAD {
+                let nd = unsafe { (ptr.add(4) as *const u32).read() } as usize;
+                if nd == 0 || nd > PAYLOAD {
                     return Err("Invalid slot bounds".into());
                 }
-                let header = unsafe { std::slice::from_raw_parts(ptr.add(12), nh) };
-                let d: Descriptor = serde_json::from_slice(header).map_err(|e| e.to_string())?;
-                let payload = unsafe { std::slice::from_raw_parts(ptr.add(12 + HEADER), nd) };
+                let d = unsafe {
+                    std::ptr::read_unaligned(ptr.add(SLOT_HEADER_OFFSET) as *const NspPacketHeader)
+                };
+                let payload = unsafe { std::slice::from_raw_parts(ptr.add(SLOT_DATA_OFFSET), nd) };
                 let (
                     block,
                     target,
@@ -782,8 +804,9 @@ fn run(
                     submit_len,
                 ) = if let Some(routes) = stats.routes.as_mut() {
                     let Some((slot, keep)) = routes.select(&d, payload, frames)? else {
-                        ready.store(0, Ordering::Release);
-                        next = (next + 1) % CAP;
+                        ready.store(SLOT_FREE, Ordering::Release);
+                        read_seq = read_seq.wrapping_add(1);
+                        read_index.store(read_seq, Ordering::Release);
                         received.fetch_add(1, Ordering::Release);
                         continue;
                     };
@@ -824,7 +847,7 @@ fn run(
                         None,
                         0,
                         d.count,
-                        unsafe { ptr.add(12 + HEADER) },
+                        unsafe { ptr.add(SLOT_DATA_OFFSET) },
                         nd,
                     )
                 };
@@ -886,8 +909,9 @@ fn run(
                     stats.block = Some(block);
                     stats.first.get_or_insert(d.sequence);
                     stats.last = Some(d.sequence);
-                    ready.store(0, Ordering::Release);
-                    next = (next + 1) % CAP;
+                    ready.store(SLOT_FREE, Ordering::Release);
+                    read_seq = read_seq.wrapping_add(1);
+                    read_index.store(read_seq, Ordering::Release);
                     received.fetch_add(1, Ordering::Release);
                     continue;
                 }
@@ -951,8 +975,9 @@ fn run(
                         }
                     }
                 }
-                ready.store(0, Ordering::Release);
-                next = (next + 1) % CAP;
+                ready.store(SLOT_FREE, Ordering::Release);
+                read_seq = read_seq.wrapping_add(1);
+                read_index.store(read_seq, Ordering::Release);
                 received.fetch_add(1, Ordering::Release);
             }
             Ok(())
@@ -1340,6 +1365,103 @@ pub unsafe extern "C" fn nsp_receiver_destroy(p: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn make_header(
+        block: u64,
+        sequence: u64,
+        count: u32,
+        frames_uniform: u32,
+        capture_qpc_ns: u64,
+        copy_done_qpc_ns: u64,
+        send_qpc_ns: u64,
+    ) -> NspPacketHeader {
+        let mut frames = [0u32; MAX_RECORDS];
+        if frames_uniform != 0 {
+            for f in frames.iter_mut().take((count as usize).min(MAX_RECORDS)) {
+                *f = frames_uniform;
+            }
+        }
+        NspPacketHeader {
+            block,
+            sequence,
+            ordinal: sequence,
+            capture_qpc_ns,
+            callback_start_qpc_ns: capture_qpc_ns,
+            copy_done_qpc_ns,
+            send_qpc_ns,
+            buffer_index: 0,
+            count,
+            stride: 480 * 4,
+            thread_id: 1,
+            frames_uniform,
+            frames,
+            reserved0: 0,
+        }
+    }
+
+    fn alloc_v2_ring() -> Vec<u64> {
+        let mut ring = vec![0u64; RING.div_ceil(8)];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ring.as_mut_ptr() as *mut u8, RING) };
+        let header_words = [RING_MAGIC, RING_VERSION, CAP as u32, SLOT as u32];
+        for (i, word) in header_words.iter().enumerate() {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        ring
+    }
+
+    fn reset_v2_ring(ring: &mut [u64]) {
+        ring.fill(0);
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ring.as_mut_ptr() as *mut u8, RING) };
+        let header_words = [RING_MAGIC, RING_VERSION, CAP as u32, SLOT as u32];
+        for (i, word) in header_words.iter().enumerate() {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn write_v2_slot(
+        ring: &mut [u64],
+        slot_seq: u32,
+        hdr: &NspPacketHeader,
+        payload_len: usize,
+        object_type: Option<u32>,
+    ) {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ring.as_mut_ptr() as *mut u8, RING) };
+        let base = RING_HEADER_BYTES + (slot_seq as usize % CAP) * SLOT;
+        bytes[base + 4..base + 8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        let hdr_bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::from_ref(hdr) as *const u8,
+                std::mem::size_of::<NspPacketHeader>(),
+            )
+        };
+        bytes[base + SLOT_HEADER_OFFSET..base + SLOT_DATA_OFFSET].copy_from_slice(hdr_bytes);
+        if let Some(typ) = object_type {
+            let payload_base = base + SLOT_DATA_OFFSET;
+            let frames = if hdr.frames_uniform != 0 {
+                hdr.frames_uniform
+            } else {
+                hdr.frames[0]
+            };
+            bytes[payload_base + 4..payload_base + 8].copy_from_slice(&frames.to_le_bytes());
+            bytes[payload_base + 8..payload_base + 12].copy_from_slice(&typ.to_le_bytes());
+        }
+        let write_idx =
+            unsafe { &*(bytes.as_ptr().add(RING_WRITE_INDEX_OFFSET) as *const AtomicU32) };
+        write_idx.store(slot_seq.wrapping_add(1), Ordering::Release);
+        let ready = unsafe { &*(bytes.as_ptr().add(base) as *const AtomicI32) };
+        ready.store(SLOT_READY, Ordering::Release);
+    }
+
+    fn write_v2_skipped_slot(ring: &mut [u64], slot_seq: u32) {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ring.as_mut_ptr() as *mut u8, RING) };
+        let base = RING_HEADER_BYTES + (slot_seq as usize % CAP) * SLOT;
+        let write_idx =
+            unsafe { &*(bytes.as_ptr().add(RING_WRITE_INDEX_OFFSET) as *const AtomicU32) };
+        write_idx.store(slot_seq.wrapping_add(1), Ordering::Release);
+        let ready = unsafe { &*(bytes.as_ptr().add(base) as *const AtomicI32) };
+        ready.store(SLOT_SKIPPED, Ordering::Release);
+    }
+
     #[test]
     fn route_snapshot_preserves_count_and_source_time_without_a_torn_pair() {
         assert_eq!(unpack_route_snapshot(0), None);
@@ -1358,10 +1480,7 @@ mod tests {
         let mut routes = PriorityRoutes::new([1; 16], 4, 1_000_000);
         routes.submit_all = true;
         for (sequence, types) in [[1u32, 1, 2], [2, 4, 8]].iter().enumerate() {
-            let text = format!(
-                r#"{{"block":"0x123","sequence":{sequence},"count":3,"captureQpcNs":1,"copyDoneQpcNs":2,"sendQpcNs":3,"framesUniform":480}}"#
-            );
-            let descriptor: Descriptor = serde_json::from_str(&text).unwrap();
+            let descriptor = make_header(0x123, sequence as u64, 3, 480, 1, 2, 3);
             let mut payload = vec![0u8; 3 * (32 + 480 * 4)];
             for (index, typ) in types.iter().enumerate() {
                 payload[index * 32 + 4..index * 32 + 8].copy_from_slice(&480u32.to_le_bytes());
@@ -1383,10 +1502,7 @@ mod tests {
         sequence: u64,
         time: u64,
     ) -> Option<(usize, bool)> {
-        let wire = format!(
-            r#"{{"block":"0x{block:x}","sequence":{sequence},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
-        );
-        let descriptor = serde_json::from_str(&wire).unwrap();
+        let descriptor = make_header(block, sequence, 1, 480, time, time, time);
         let mut payload = [0; 32 + 480 * 4];
         payload[4..8].copy_from_slice(&480u32.to_le_bytes());
         payload[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -1489,16 +1605,13 @@ mod tests {
         assert_eq!(routes.live.snapshot(1)["staleSourceDrops"], 2);
     }
 
-    fn packet(extra: &str) -> String {
-        format!(
-            r#"{{"block":"0x123","sequence":2,"count":2,"captureQpcNs":1,"copyDoneQpcNs":2,"sendQpcNs":3,{extra}}}"#
-        )
-    }
     #[test]
     fn descriptor_contract() {
-        for frames in [r#""framesUniform":480"#, r#""frames":[480,480]"#] {
-            let text = packet(frames);
-            let d: Descriptor = serde_json::from_str(&text).unwrap();
+        let d_uniform = make_header(0x123, 2, 2, 480, 1, 2, 3);
+        let mut d_per_obj = make_header(0x123, 2, 2, 0, 1, 2, 3);
+        d_per_obj.frames[0] = 480;
+        d_per_obj.frames[1] = 480;
+        for d in [d_uniform, d_per_obj] {
             assert_eq!(
                 validate(&d, 3904, 480, Some(0x123), Some(1)),
                 Ok((0x123, false))
@@ -1532,10 +1645,7 @@ mod tests {
         time: u64,
         object_type: u32,
     ) -> Option<(usize, bool)> {
-        let wire = format!(
-            r#"{{"block":"0x{block:x}","sequence":{sequence},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
-        );
-        let descriptor = serde_json::from_str(&wire).unwrap();
+        let descriptor = make_header(block, sequence, 1, 480, time, time, time);
         let mut payload = [0; 32 + 480 * 4];
         payload[4..8].copy_from_slice(&480u32.to_le_bytes());
         payload[8..12].copy_from_slice(&object_type.to_le_bytes());
@@ -1677,10 +1787,7 @@ mod tests {
     #[test]
     fn non_leased_route_reanchors_restarts_and_guards_duplicates_and_backwards_clock() {
         let select_packet = |routes: &mut PriorityRoutes, block: u64, seq: u64, time: u64| {
-            let wire = format!(
-                r#"{{"block":"0x{block:x}","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
-            );
-            let descriptor = serde_json::from_str(&wire).unwrap();
+            let descriptor = make_header(block, seq, 1, 480, time, time, time);
             let mut payload = [0; 32 + 480 * 4];
             payload[4..8].copy_from_slice(&480u32.to_le_bytes());
             payload[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -1808,24 +1915,12 @@ mod tests {
             0
         }
 
-        // Allocate an in-memory ring buffer matching the exact NSP v1 wire layout.
-        let mut ring = vec![0u8; RING];
-        let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
-        for (i, word) in header_words.iter().enumerate() {
-            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-        }
+        // Allocate an in-memory ring buffer matching the exact NSP v2 wire layout.
+        let mut ring = alloc_v2_ring();
 
-        let write_slot = |ring: &mut [u8], slot_idx: usize, seq: u64| {
-            let base = 16 + (slot_idx % CAP) * SLOT;
-            let hdr = format!(
-                r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{seq},"copyDoneQpcNs":{seq},"sendQpcNs":{seq},"framesUniform":480}}"#
-            );
-            let payload_len = 32 + 480 * 4;
-            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
-            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
-            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
-            ready.store(1, Ordering::Release);
+        let write_slot = |ring: &mut [u64], slot_idx: usize, seq: u64| {
+            let hdr = make_header(0x123, seq, 1, 480, seq, seq, seq);
+            write_v2_slot(ring, slot_idx as u32, &hdr, 32 + 480 * 4, None);
         };
 
         // 1. Backpressure burst (-2 for 10 blocks) + sequence drop (skip seq=10):
@@ -1871,6 +1966,7 @@ mod tests {
         assert_eq!(sink.accepted.load(Ordering::Relaxed), 5);
 
         // 2. Fatal -1 submit must still fail closed.
+        reset_v2_ring(&mut ring);
         for idx in 0..4u64 {
             write_slot(&mut ring, idx as usize, idx);
         }
@@ -1938,28 +2034,14 @@ mod tests {
             unsafe { stub_plain(ctx, seq, count, data, len) }
         }
 
-        let mut ring = vec![0u8; RING];
-        let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
-        for (i, word) in header_words.iter().enumerate() {
-            ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-        }
-        let write_slot = |ring: &mut [u8], slot_idx: usize, seq: u64, time: u64| {
-            let base = 16 + (slot_idx % CAP) * SLOT;
-            let hdr = format!(
-                r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
-            );
-            let payload_len = 32 + 480 * 4;
-            ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
-            ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-            ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
-            let payload_base = base + 12 + HEADER;
-            ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
-            ring[payload_base + 8..payload_base + 12].copy_from_slice(&1u32.to_le_bytes());
-            let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
-            ready.store(1, Ordering::Release);
+        let mut ring = alloc_v2_ring();
+        let write_slot = |ring: &mut [u64], slot_idx: usize, seq: u64, time: u64| {
+            let hdr = make_header(0x123, seq, 1, 480, time, time, time);
+            write_v2_slot(ring, slot_idx as u32, &hdr, 32 + 480 * 4, Some(1));
         };
 
         for mode in [Submission::Plain(stub_plain), Submission::Timed(stub_timed)] {
+            reset_v2_ring(&mut ring);
             // Upstream sequences: 0, 1 (-2 drop), 2, 5 (upstream gap of 2), 6
             let seqs = [0u64, 1, 2, 5, 6];
             for (idx, &seq) in seqs.iter().enumerate() {
@@ -2012,6 +2094,7 @@ mod tests {
         // Same-block producer restart with lost packet 0 on Plain and Timed modes
         // must re-anchor and forward restarted packets with a discontinuity rather than dropping.
         for mode in [Submission::Plain(stub_plain), Submission::Timed(stub_timed)] {
+            reset_v2_ring(&mut ring);
             let seqs = [0u64, 1, 2, 3, 1, 2, 3];
             for (idx, &seq) in seqs.iter().enumerate() {
                 write_slot(&mut ring, idx, seq, 100 + idx as u64 * 10_000_000);
@@ -2092,26 +2175,11 @@ mod tests {
         }
 
         let run_case = |seqs: &[u64], drop_call: Option<u64>| {
-            let mut ring = vec![0u8; RING];
-            let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
-            for (i, word) in header_words.iter().enumerate() {
-                ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-            }
+            let mut ring = alloc_v2_ring();
             for (idx, &seq) in seqs.iter().enumerate() {
-                let base = 16 + (idx % CAP) * SLOT;
                 let time = 100 + idx as u64 * 10;
-                let hdr = format!(
-                    r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
-                );
-                let payload_len = 32 + 480 * 4;
-                ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
-                ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-                ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
-                let payload_base = base + 12 + HEADER;
-                ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
-                ring[payload_base + 8..payload_base + 12].copy_from_slice(&1u32.to_le_bytes());
-                let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
-                ready.store(1, Ordering::Release);
+                let hdr = make_header(0x123, seq, 1, 480, time, time, time);
+                write_v2_slot(&mut ring, idx as u32, &hdr, 32 + 480 * 4, Some(1));
             }
 
             let sink = LeasedSink {
@@ -2220,37 +2288,46 @@ mod tests {
     }
     #[test]
     fn reject_ambiguous_and_variable_frames() {
-        for frames in [
-            r#""framesUniform":480,"frames":[480,480]"#,
-            r#""frames":[480,479]"#,
-            r#""frames":[]"#,
-        ] {
-            let text = packet(frames);
-            let d: Descriptor = serde_json::from_str(&text).unwrap();
-            assert!(validate(&d, 3904, 480, None, None).is_err());
-        }
-        let text = packet(r#""framesUniform":480,"count":2"#);
-        assert!(serde_json::from_str::<Descriptor>(&text).is_err());
+        let mut variable = make_header(0x123, 2, 2, 0, 1, 2, 3);
+        variable.frames[0] = 480;
+        variable.frames[1] = 479;
+        assert!(validate(&variable, 3904, 480, None, None).is_err());
+
+        let empty_frames = make_header(0x123, 2, 2, 0, 1, 2, 3);
+        assert!(validate(&empty_frames, 3904, 480, None, None).is_err());
+
+        let wrong_uniform = make_header(0x123, 2, 2, 240, 1, 2, 3);
+        assert!(validate(&wrong_uniform, 3904, 480, None, None).is_err());
+
+        let zero_block = make_header(0, 2, 2, 480, 1, 2, 3);
+        assert!(validate(&zero_block, 3904, 480, None, None).is_err());
     }
     #[test]
     fn fixed_frame_bound() {
-        let text = format!("[{}]", vec!["480"; 161].join(","));
-        assert!(serde_json::from_str::<Frames>(&text).is_err());
+        let over_limit = make_header(0x123, 0, (MAX_RECORDS + 1) as u32, 480, 1, 2, 3);
+        assert!(
+            validate(
+                &over_limit,
+                (MAX_RECORDS + 1) * (32 + 480 * 4),
+                480,
+                None,
+                None
+            )
+            .is_err()
+        );
     }
     #[test]
     fn wire_layout() {
-        assert_eq!(SLOT, 2634764);
-        assert_eq!(RING, 42156240);
-        assert_eq!(SLOT % 4, 0);
+        assert_eq!(std::mem::size_of::<NspPacketHeader>(), 720);
+        assert_eq!(SLOT_DATA_OFFSET, 728);
+        assert_eq!(SLOT, 2_627_288);
+        assert_eq!(RING, 42_036_672);
+        assert_eq!(SLOT % 8, 0);
     }
     #[test]
     fn priority_route_accepts_extended_beds_and_strips_only_unsupported_objects() {
         fn select(types: &[u32]) -> (bool, u64, u32) {
-            let text = format!(
-                r#"{{"block":"0x123","sequence":0,"count":{},"captureQpcNs":1,"copyDoneQpcNs":2,"sendQpcNs":3,"framesUniform":480}}"#,
-                types.len()
-            );
-            let d: Descriptor = serde_json::from_str(&text).unwrap();
+            let d = make_header(0x123, 0, types.len() as u32, 480, 1, 2, 3);
             let mut payload = vec![0u8; types.len() * (32 + 480 * 4)];
             for (i, typ) in types.iter().enumerate() {
                 payload[i * 32 + 4..i * 32 + 8].copy_from_slice(&480u32.to_le_bytes());
@@ -2282,11 +2359,7 @@ mod tests {
             131072, 262144, 524288, 0x10_0000,
         ];
         let frames = 480usize;
-        let text = format!(
-            r#"{{"block":"0x123","sequence":0,"count":{},"captureQpcNs":1,"copyDoneQpcNs":2,"sendQpcNs":3,"framesUniform":480}}"#,
-            types.len()
-        );
-        let d: Descriptor = serde_json::from_str(&text).unwrap();
+        let d = make_header(0x123, 0, types.len() as u32, 480, 1, 2, 3);
         let prop_bytes = types.len() * 32;
         let frame_bytes = frames * 4;
         let mut payload = vec![0u8; prop_bytes + types.len() * frame_bytes];
@@ -2341,16 +2414,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let d = Descriptor {
-                block: "0x123",
-                sequence: seq as u64,
-                count: 2,
-                frames_uniform: Some(1),
-                frames: None,
-                capture_qpc_ns: 1,
-                copy_done_qpc_ns: 2,
-                send_qpc_ns: 3,
-            };
+            let d = make_header(0x123, seq as u64, 2, 1, 1, 2, 3);
             let mut payload = [0u8; 72];
             for (i, typ) in [prefix, 1].into_iter().enumerate() {
                 let property = &mut payload[i * 32..(i + 1) * 32];
@@ -2385,17 +2449,8 @@ mod tests {
         let mut routes = PriorityRoutes::new([1; 16], 2, 10);
         routes.submit_all = true;
         routes.allow_recycling = true;
-        let mut send = |block, sequence, time, prefix: u32, ident: u32, flags: u32, x: f32| {
-            let d = Descriptor {
-                block,
-                sequence,
-                count: 2,
-                frames_uniform: Some(1),
-                frames: None,
-                capture_qpc_ns: time,
-                copy_done_qpc_ns: time,
-                send_qpc_ns: time,
-            };
+        let mut send = |block: u64, sequence, time, prefix: u32, ident: u32, flags: u32, x: f32| {
+            let d = make_header(block, sequence, 2, 1, time, time, time);
             let mut payload = [0u8; 72];
             payload[4..8].copy_from_slice(&1u32.to_le_bytes());
             payload[8..12].copy_from_slice(&prefix.to_le_bytes());
@@ -2412,19 +2467,19 @@ mod tests {
             assert_eq!(prop[16..20], x.to_le_bytes());
         };
         let unknown = 1 << 20;
-        send("0x1", 0, 1, 2, 1, 4, -0.25);
-        send("0x2", 0, 2, unknown, 1, 0, 0.); // another route
-        send("0x1", 1, 3, unknown, 1, 1, 0.); // new object with reused ID
-        send("0x1", 2, 4, 2, 1, 4, -0.5);
-        send("0x1", 3, 5, unknown, 2, 0, 0.); // changed ID
-        send("0x1", 4, 6, 2, 2, 4 | 8, 0.25);
-        send("0x1", 5, 7, unknown, 2, 0, 0.); // end of stream
-        send("0x1", 6, 8, 2, 2, 4, -0.75);
-        send("0x1", 7, 9, unknown, 2, 0, f32::NAN);
-        send("0x1", 0, 10, unknown, 2, 0, 0.); // same-address restart
-        send("0x1", 1, 11, 2, 2, 4, 0.75);
-        send("0x2", 1, 12, 2, 2, 4, 1.);
-        send("0x3", 0, 25, unknown, 2, 0, 0.); // recycled route
+        send(0x1, 0, 1, 2, 1, 4, -0.25);
+        send(0x2, 0, 2, unknown, 1, 0, 0.); // another route
+        send(0x1, 1, 3, unknown, 1, 1, 0.); // new object with reused ID
+        send(0x1, 2, 4, 2, 1, 4, -0.5);
+        send(0x1, 3, 5, unknown, 2, 0, 0.); // changed ID
+        send(0x1, 4, 6, 2, 2, 4 | 8, 0.25);
+        send(0x1, 5, 7, unknown, 2, 0, 0.); // end of stream
+        send(0x1, 6, 8, 2, 2, 4, -0.75);
+        send(0x1, 7, 9, unknown, 2, 0, f32::NAN);
+        send(0x1, 0, 10, unknown, 2, 0, 0.); // same-address restart
+        send(0x1, 1, 11, 2, 2, 4, 0.75);
+        send(0x2, 1, 12, 2, 2, 4, 1.);
+        send(0x3, 0, 25, unknown, 2, 0, 0.); // recycled route
     }
 
     #[test]
@@ -2447,25 +2502,10 @@ mod tests {
         }
 
         let run_case = |packets: &[(u64, u64, u32)]| {
-            let mut ring = vec![0u8; RING];
-            let header_words = [0x3150534eu32, 1, CAP as u32, SLOT as u32];
-            for (i, word) in header_words.iter().enumerate() {
-                ring[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-            }
+            let mut ring = alloc_v2_ring();
             for (idx, &(seq, time, typ)) in packets.iter().enumerate() {
-                let base = 16 + (idx % CAP) * SLOT;
-                let hdr = format!(
-                    r#"{{"block":"0x123","sequence":{seq},"count":1,"captureQpcNs":{time},"copyDoneQpcNs":{time},"sendQpcNs":{time},"framesUniform":480}}"#
-                );
-                let payload_len = 32 + 480 * 4;
-                ring[base + 4..base + 8].copy_from_slice(&(hdr.len() as u32).to_le_bytes());
-                ring[base + 8..base + 12].copy_from_slice(&(payload_len as u32).to_le_bytes());
-                ring[base + 12..base + 12 + hdr.len()].copy_from_slice(hdr.as_bytes());
-                let payload_base = base + 12 + HEADER;
-                ring[payload_base + 4..payload_base + 8].copy_from_slice(&480u32.to_le_bytes());
-                ring[payload_base + 8..payload_base + 12].copy_from_slice(&typ.to_le_bytes());
-                let ready = unsafe { &*(ring.as_ptr().add(base) as *const AtomicI32) };
-                ready.store(1, Ordering::Release);
+                let hdr = make_header(0x123, seq, 1, 480, time, time, time);
+                write_v2_slot(&mut ring, idx as u32, &hdr, 32 + 480 * 4, Some(typ));
             }
 
             let sink = LeasedSink {
@@ -2701,5 +2741,174 @@ mod tests {
         assert!(routes.routes[0].discontinuity_pending);
         assert_eq!(routes.live.discontinuities.load(Ordering::Acquire), 2);
         assert_eq!(routes.live.resync_count.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn binary_header_v2_timestamp_monotonicity_validation() {
+        let valid_equal = make_header(0x123, 0, 1, 480, 100, 100, 100);
+        assert_eq!(
+            validate(&valid_equal, 32 + 480 * 4, 480, None, None),
+            Ok((0x123, false))
+        );
+
+        let valid_inc = make_header(0x123, 1, 1, 480, 100, 150, 200);
+        assert_eq!(
+            validate(&valid_inc, 32 + 480 * 4, 480, Some(0x123), Some(0)),
+            Ok((0x123, false))
+        );
+
+        let bad_copy_done = make_header(0x123, 2, 1, 480, 200, 150, 250);
+        assert_eq!(
+            validate(&bad_copy_done, 32 + 480 * 4, 480, None, None),
+            Err("Invalid source timestamps")
+        );
+
+        let bad_send = make_header(0x123, 3, 1, 480, 100, 250, 200);
+        assert_eq!(
+            validate(&bad_send, 32 + 480 * 4, 480, None, None),
+            Err("Invalid source timestamps")
+        );
+    }
+
+    #[test]
+    fn skipped_slots_advance_without_submitting_or_wedging() {
+        struct RecordSink {
+            seqs: std::sync::Mutex<Vec<u64>>,
+        }
+        unsafe extern "C" fn stub_submit(
+            ctx: *mut c_void,
+            seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const RecordSink) };
+            sink.seqs.lock().unwrap().push(seq);
+            0
+        }
+
+        let mut ring = alloc_v2_ring();
+        let hdr0 = make_header(0x123, 0, 1, 480, 10, 11, 12);
+        let hdr3 = make_header(0x123, 1, 1, 480, 20, 21, 22);
+        write_v2_slot(&mut ring, 0, &hdr0, 32 + 480 * 4, Some(1));
+        write_v2_skipped_slot(&mut ring, 1);
+        write_v2_skipped_slot(&mut ring, 2);
+        write_v2_slot(&mut ring, 3, &hdr3, 32 + 480 * 4, Some(1));
+
+        let sink = RecordSink {
+            seqs: std::sync::Mutex::new(Vec::new()),
+        };
+        let map = Arc::new(Mapping {
+            handle: 0,
+            event: 0,
+            view: ring.as_ptr() as usize,
+        });
+        let received = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let stats = run(
+            Arc::new(AtomicI32::new(-1)),
+            Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            map,
+            Arc::new(AtomicBool::new(true)),
+            received.clone(),
+            failed.clone(),
+            std::ptr::from_ref(&sink) as usize,
+            Submission::Plain(stub_submit),
+            480,
+            1_000_000_000,
+            false,
+            false,
+            Statistics::new(),
+        );
+        assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(received.load(Ordering::Acquire), 2);
+        assert_eq!(*sink.seqs.lock().unwrap(), vec![0, 1]);
+
+        let bytes = unsafe { std::slice::from_raw_parts(ring.as_ptr() as *const u8, RING) };
+        let read_idx =
+            unsafe { &*(bytes.as_ptr().add(RING_READ_INDEX_OFFSET) as *const AtomicU32) };
+        assert_eq!(read_idx.load(Ordering::Acquire), 4);
+        for slot in 0..4 {
+            let ready = unsafe {
+                &*(bytes.as_ptr().add(RING_HEADER_BYTES + slot * SLOT) as *const AtomicI32)
+            };
+            assert_eq!(ready.load(Ordering::Acquire), SLOT_FREE);
+        }
+    }
+
+    #[test]
+    fn consumer_waiting_flag_set_around_wait_and_cleared_on_wakeup() {
+        struct CountSink {
+            count: AtomicU64,
+        }
+        unsafe extern "C" fn stub_submit(
+            ctx: *mut c_void,
+            _seq: u64,
+            _count: u32,
+            _data: *const u8,
+            _len: usize,
+        ) -> i32 {
+            let sink = unsafe { &*(ctx as *const CountSink) };
+            sink.count.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        let mut ring = alloc_v2_ring();
+        let ring_ptr = ring.as_ptr() as usize;
+        let map = Arc::new(Mapping {
+            handle: 0,
+            event: 0,
+            view: ring_ptr,
+        });
+        let stopping = Arc::new(AtomicBool::new(false));
+        let received = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CountSink {
+            count: AtomicU64::new(0),
+        });
+
+        let map_bg = map.clone();
+        let stopping_bg = stopping.clone();
+        let received_bg = received.clone();
+        let failed_bg = failed.clone();
+        let sink_bg = sink.clone();
+        let worker = thread::spawn(move || {
+            run(
+                Arc::new(AtomicI32::new(-1)),
+                Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+                map_bg,
+                stopping_bg,
+                received_bg,
+                failed_bg,
+                Arc::as_ptr(&sink_bg) as usize,
+                Submission::Plain(stub_submit),
+                480,
+                1_000_000_000,
+                false,
+                false,
+                Statistics::new(),
+            )
+        });
+
+        // Wait until worker enters wait path and publishes consumer_waiting == 1.
+        let waiting = unsafe { &*((ring_ptr + RING_CONSUMER_WAITING_OFFSET) as *const AtomicI32) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while waiting.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(waiting.load(Ordering::Acquire), 1);
+
+        // Publish one packet and stop; worker must wake, consume it, and clear consumer_waiting.
+        let hdr = make_header(0x123, 0, 1, 480, 10, 11, 12);
+        write_v2_slot(&mut ring, 0, &hdr, 32 + 480 * 4, Some(1));
+        stopping.store(true, Ordering::Release);
+
+        let stats = worker.join().unwrap();
+        assert!(stats.error.is_none(), "unexpected error: {:?}", stats.error);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(received.load(Ordering::Acquire), 1);
+        assert_eq!(sink.count.load(Ordering::Relaxed), 1);
+        assert_eq!(waiting.load(Ordering::Acquire), 0);
     }
 }

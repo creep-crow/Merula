@@ -5,7 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 typedef uintptr_t (*Boundary)(void*,void*,void*);
-typedef void* (*Create)(void*,void*,void*,void*,uint64_t);
+typedef void* (*Create)(void*,void*,void*,void*,void*,void*,uint64_t);
 typedef void (*Packet)(void*,void*);
 typedef int (*Stop)(void*);
 typedef int (*Report)(void*,char*,uint32_t);
@@ -104,11 +104,14 @@ __declspec(dllexport) DWORD WINAPI nsp_hook_start(HookConfig *c){
  capture_dll=LoadLibraryW(c->capture);send_dll=LoadLibraryW(c->send);
  if(!capture_dll||!send_dll){result=fail(c,8);goto cleanup;}
  Create create=(Create)GetProcAddress(capture_dll,"nsp_capture_create");packet=(Packet)GetProcAddress(capture_dll,"nsp_capture_packet");stop_capture=(Stop)GetProcAddress(capture_dll,"nsp_capture_stop");report_capture=(Report)GetProcAddress(capture_dll,"nsp_capture_report");destroy_capture=(Destroy)GetProcAddress(capture_dll,"nsp_capture_destroy");
- Open open=(Open)GetProcAddress(send_dll,"nsp_link_open");close_link=(Close)GetProcAddress(send_dll,"nsp_link_close");void *publish=(void*)GetProcAddress(send_dll,"nsp_link_send");
- if(!create||!packet||!stop_capture||!report_capture||!destroy_capture||!open||!close_link||!publish){result=fail(c,9);goto cleanup;}
+ Open open=(Open)GetProcAddress(send_dll,"nsp_link_open");close_link=(Close)GetProcAddress(send_dll,"nsp_link_close");
+ void *reserve=(void*)GetProcAddress(send_dll,"nsp_link_reserve");
+ void *commit=(void*)GetProcAddress(send_dll,"nsp_link_commit");
+ void *abort_slot=(void*)GetProcAddress(send_dll,"nsp_link_abort");
+ if(!create||!packet||!stop_capture||!report_capture||!destroy_capture||!open||!close_link||!reserve||!commit||!abort_slot){result=fail(c,9);goto cleanup;}
  link=open(c->mapping,c->event,0);if(!link){result=fail(c,10);goto cleanup;}
  /* Vtable identity comes from the resolved profile, never from a build flag. */
- ctx=create(&c->layout,image,publish,link,c->budget);
+ ctx=create(&c->layout,image,reserve,commit,abort_slot,link,c->budget);
  if(!ctx){result=fail(c,11);goto cleanup;}
  if(!target){
   MH_STATUS status=MH_Initialize();if(status!=MH_OK){result=fail(c,100+(DWORD)status);goto cleanup;}

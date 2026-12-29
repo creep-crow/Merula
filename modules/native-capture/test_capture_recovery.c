@@ -1,12 +1,14 @@
-/* Synthetic 48 kHz / 480-frame recovery tests for Native-Capture.c:
- * 1. 10-block burst of -2 ring-full returns (keyed by packet ordinal) keeps
- *    worker alive, increments backpressureDrops to 10, and delivers all 10
- *    post-burst packets across both normal (full 3-retry) and early-deadline
- *    (4 ms cutoff) retry paths.
- * 2. Two concurrent producer threads calling nsp_capture_packet() record zero
- *    silent concurrent drops while queue capacity remains available.
- * 3. Vtable layout shift triggers locate_block() re-probe and resumes capture.
- * 4. Fatal -1 send error increments sendErrors and terminates drain() cleanly.
+/* Synthetic 48 kHz / 480-frame recovery & regression tests for Native-Capture.c (binary ring v2):
+ * 1. Multi-producer concurrency (2 and 4 threads) calling nsp_capture_packet() concurrently
+ *    with zero spinlock drops, plus vtable layout shift triggering locate_block() re-probe.
+ * 2. Full-ring drop (-2 from reserve) and budget rejection advance per-source sequence without
+ *    stalling or blocking real-time callbacks.
+ * 3. Simulated torn read after slot reservation aborts the slot as NSP_SLOT_SKIPPED, refunds
+ *    budget, and does not wedge the ring.
+ * 4. Invalid descriptors do not consume source slots or advance registered source sequences.
+ * 5. Fatal commit error increments sendErrors cleanly.
+ * 6. Regression guard failing if a local staging ring (>= 1 MiB) or c->busy spin-waiting is
+ *    reintroduced on the capture path.
  */
 #include "Native-Capture.c"
 #include <assert.h>
@@ -61,384 +63,360 @@ static void populate_endpoint(SyntheticEndpoint *ep, void *image_base, int32_t b
     for (int i = 0; i < 480; i++) ep->pcm[i] = 0.25f;
 }
 
-#define MAX_TRACKED_DROPS 10u
+typedef struct {
+    NspRing *ring;
+    volatile LONG reserve_calls;
+    volatile LONG commit_calls;
+    volatile LONG abort_calls;
+    volatile LONG wakes;
+    int fail_commit_on_call;
+    /* Optional hook for torn-read simulation: clear flag byte after reserve */
+    uint8_t *tear_flag_ptr;
+    int tear_once;
+    /* Optional hook for non-blocking concurrency regression test */
+    HANDLE pause_entered;
+    HANDLE pause_release;
+    volatile LONG pause_armed;
+} TestRingLink;
 
-typedef enum {
-    STUB_MODE_NORMAL = 0,
-    STUB_MODE_BACKPRESSURE_BURST = 1,
-    STUB_MODE_FATAL_ON_SECOND_CALL = 2
-} StubMode;
+static void test_ring_init(TestRingLink *tl) {
+    memset(tl, 0, sizeof(*tl));
+    tl->ring = (NspRing *)calloc(1, sizeof(NspRing));
+    assert(tl->ring != NULL);
+    tl->ring->magic = NSP_RING_MAGIC;
+    tl->ring->version = NSP_RING_VERSION;
+    tl->ring->capacity = NSP_RING_SLOTS;
+    tl->ring->slot_bytes = sizeof(NspRingSlot);
+}
+
+static void test_ring_destroy(TestRingLink *tl) {
+    free(tl->ring);
+    tl->ring = NULL;
+}
+
+static int test_ring_reserve(void *ctx, NspPacketHeader **hdr_out, void **data_out, uint32_t *slot_out) {
+    TestRingLink *tl = (TestRingLink *)ctx;
+    InterlockedIncrement(&tl->reserve_calls);
+    NspRing *r = tl->ring;
+    for (;;) {
+        uint32_t w = (uint32_t)InterlockedCompareExchange(&r->write_index, 0, 0);
+        uint32_t rd = (uint32_t)InterlockedCompareExchange(&r->read_index, 0, 0);
+        if ((uint32_t)(w - rd) >= NSP_RING_SLOTS) return -2;
+        if (InterlockedCompareExchange(&r->write_index, (LONG)(w + 1), (LONG)w) == (LONG)w) {
+            uint32_t idx = w % NSP_RING_SLOTS;
+            NspRingSlot *s = &r->slots[idx];
+            InterlockedExchange(&s->ready, NSP_SLOT_WRITING);
+            *hdr_out = &s->header;
+            *data_out = s->data;
+            *slot_out = idx;
+            if (tl->tear_once && tl->tear_flag_ptr) {
+                tl->tear_once = 0;
+                *tl->tear_flag_ptr = 0;
+            }
+            if (InterlockedCompareExchange(&tl->pause_armed, 0, 1) == 1) {
+                SetEvent(tl->pause_entered);
+                WaitForSingleObject(tl->pause_release, 5000);
+            }
+            return 0;
+        }
+        YieldProcessor();
+    }
+}
+
+static int test_ring_commit(void *ctx, uint32_t slot, uint32_t nd) {
+    TestRingLink *tl = (TestRingLink *)ctx;
+    LONG call = InterlockedIncrement(&tl->commit_calls);
+    if (tl->fail_commit_on_call > 0 && call == tl->fail_commit_on_call) {
+        return -1;
+    }
+    if (slot >= NSP_RING_SLOTS || nd == 0 || nd > NSP_RING_PAYLOAD) return -1;
+    NspRingSlot *s = &tl->ring->slots[slot];
+    s->nd = nd;
+    InterlockedExchange(&s->ready, NSP_SLOT_READY);
+    if (InterlockedCompareExchange(&tl->ring->consumer_waiting, 0, 0) != 0) {
+        InterlockedIncrement(&tl->wakes);
+    }
+    return 0;
+}
+
+static int test_ring_abort(void *ctx, uint32_t slot) {
+    TestRingLink *tl = (TestRingLink *)ctx;
+    InterlockedIncrement(&tl->abort_calls);
+    if (slot >= NSP_RING_SLOTS) return -1;
+    NspRingSlot *s = &tl->ring->slots[slot];
+    s->nd = 0;
+    InterlockedExchange(&s->ready, NSP_SLOT_SKIPPED);
+    if (InterlockedCompareExchange(&tl->ring->consumer_waiting, 0, 0) != 0) {
+        InterlockedIncrement(&tl->wakes);
+    }
+    return 0;
+}
+
+/* Single consumer helper: returns 1 if READY packet consumed (copying header),
+ * 0 if no slot ready yet. Automatically advances past NSP_SLOT_SKIPPED slots. */
+static int test_ring_consume_one(TestRingLink *tl, NspPacketHeader *hdr_out, uint32_t *nd_out, uint32_t *skipped_out) {
+    NspRing *r = tl->ring;
+    for (;;) {
+        uint32_t rd = (uint32_t)InterlockedCompareExchange(&r->read_index, 0, 0);
+        uint32_t idx = rd % NSP_RING_SLOTS;
+        NspRingSlot *s = &r->slots[idx];
+        LONG st = InterlockedCompareExchange(&s->ready, 0, 0);
+        if (st == NSP_SLOT_SKIPPED) {
+            if (skipped_out) (*skipped_out)++;
+            InterlockedExchange(&s->ready, NSP_SLOT_FREE);
+            InterlockedExchange(&r->read_index, (LONG)(rd + 1));
+            continue;
+        }
+        if (st != NSP_SLOT_READY) return 0;
+        if (hdr_out) *hdr_out = s->header;
+        if (nd_out) *nd_out = s->nd;
+        InterlockedExchange(&s->ready, NSP_SLOT_FREE);
+        InterlockedExchange(&r->read_index, (LONG)(rd + 1));
+        return 1;
+    }
+}
 
 typedef struct {
-    volatile LONG calls;
-    volatile LONG delivered;
-    StubMode mode;
-    uint32_t drop_burst_count;
-    uint32_t delay_retry_ms;
-    HANDLE first_call_gate;
-    LARGE_INTEGER qpc_hz;
-    uint32_t tracked_drop_count;
-    uint64_t tracked_drop_ordinals[MAX_TRACKED_DROPS];
-    uint32_t tracked_drop_attempts[MAX_TRACKED_DROPS];
-    uint32_t drop_attempts_total;
-} StubLink;
+    TestRingLink *tl;
+    volatile LONG stop;
+    volatile LONG consumed;
+    volatile LONG skipped;
+} ConsumerArgs;
 
-static int parse_header_u64(const char *header, uint32_t nh, const char *key, uint64_t *out) {
-    const uint32_t key_len = (uint32_t)strlen(key);
-    if (!header || !out || nh <= key_len) return 0;
-    for (uint32_t i = 0; i + key_len < nh; i++) {
-        if (memcmp(header + i, key, key_len) == 0) {
-            uint32_t pos = i + key_len;
-            if (pos >= nh || header[pos] < '0' || header[pos] > '9') return 0;
-            uint64_t val = 0;
-            while (pos < nh && header[pos] >= '0' && header[pos] <= '9') {
-                val = val * 10ULL + (uint64_t)(header[pos] - '0');
-                pos++;
-            }
-            *out = val;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int parse_header_ordinal(const char *header, uint32_t nh, uint64_t *ordinal_out) {
-    return parse_header_u64(header, nh, "\"ordinal\":", ordinal_out);
-}
-
-static void wait_at_least_ms(const LARGE_INTEGER *hz, uint32_t ms) {
-    LARGE_INTEGER start, now;
-    QueryPerformanceCounter(&start);
-    uint64_t target_ticks = ((uint64_t)hz->QuadPart * (uint64_t)ms + 999ULL) / 1000ULL;
-    Sleep(ms);
+static DWORD WINAPI consumer_thread(void *arg) {
+    ConsumerArgs *ca = (ConsumerArgs *)arg;
+    NspPacketHeader hdr;
+    uint32_t nd = 0;
     for (;;) {
-        QueryPerformanceCounter(&now);
-        if ((uint64_t)(now.QuadPart - start.QuadPart) >= target_ticks) break;
-        SwitchToThread();
-    }
-}
-
-static void enqueue_packet_wait_slot(Capture *c, void *storage) {
-    for (int i = 0; i < 5000; i++) {
-        uint32_t w = (uint32_t)acquire(&c->write_seq);
-        uint32_t r = (uint32_t)acquire(&c->read_seq);
-        if (w - r < CAP) break;
-        Sleep(1);
-    }
-    nsp_capture_packet(c, storage);
-}
-
-static void wait_for_drain(Capture *c, uint32_t expected_read_seq) {
-    for (int i = 0; i < 5000; i++) {
-        if ((uint32_t)acquire(&c->read_seq) >= expected_read_seq) return;
-        Sleep(1);
-    }
-}
-
-static int stub_send(void *ctx, const char *header, uint32_t nh, const void *data, uint32_t nd) {
-    (void)data;
-    (void)nd;
-    StubLink *link = (StubLink *)ctx;
-    LONG n = InterlockedIncrement(&link->calls);
-    if (link->first_call_gate != NULL && n == 1) {
-        WaitForSingleObject(link->first_call_gate, 5000);
-    }
-    if (link->mode == STUB_MODE_BACKPRESSURE_BURST) {
-        uint64_t ordinal = 0;
-        int parsed = parse_header_ordinal(header, nh, &ordinal);
-        assert(parsed == 1);
-
-        int should_drop = 0;
-        uint32_t attempt_num = 0;
-        for (uint32_t i = 0; i < link->tracked_drop_count; i++) {
-            if (link->tracked_drop_ordinals[i] == ordinal) {
-                attempt_num = ++link->tracked_drop_attempts[i];
-                should_drop = 1;
-                break;
+        uint32_t sk = 0;
+        if (test_ring_consume_one(ca->tl, &hdr, &nd, &sk)) {
+            if (sk) InterlockedExchangeAdd(&ca->skipped, (LONG)sk);
+            assert(hdr.block != 0);
+            assert(hdr.count == 1);
+            assert(hdr.frames_uniform == 480);
+            assert(hdr.capture_qpc_ns <= hdr.copy_done_qpc_ns);
+            assert(hdr.copy_done_qpc_ns <= hdr.send_qpc_ns);
+            assert(nd == 32u + 480u * 4u);
+            InterlockedIncrement(&ca->consumed);
+        } else {
+            if (sk) InterlockedExchangeAdd(&ca->skipped, (LONG)sk);
+            if (InterlockedCompareExchange(&ca->stop, 0, 0) != 0) {
+                uint32_t w = (uint32_t)InterlockedCompareExchange(&ca->tl->ring->write_index, 0, 0);
+                uint32_t rd = (uint32_t)InterlockedCompareExchange(&ca->tl->ring->read_index, 0, 0);
+                if (w == rd) break;
             }
+            SwitchToThread();
         }
-        if (!should_drop && link->tracked_drop_count < link->drop_burst_count &&
-            link->tracked_drop_count < MAX_TRACKED_DROPS) {
-            uint32_t idx = link->tracked_drop_count++;
-            link->tracked_drop_ordinals[idx] = ordinal;
-            link->tracked_drop_attempts[idx] = 1;
-            attempt_num = 1;
-            should_drop = 1;
-        }
-        if (should_drop) {
-            link->drop_attempts_total++;
-            if (link->delay_retry_ms > 0 && attempt_num == 2) {
-                wait_at_least_ms(&link->qpc_hz, link->delay_retry_ms);
-            }
-            return -2;
-        }
-    } else if (link->mode == STUB_MODE_FATAL_ON_SECOND_CALL) {
-        if (n == 2) return -1;
     }
-    InterlockedIncrement(&link->delivered);
     return 0;
-}
-
-static void test_backpressure_burst_normal_retry_recovery(void) {
-    NspCaptureLayout layout;
-    init_layout(&layout);
-    uint8_t image_base[16] = {0};
-    SyntheticEndpoint ep;
-    populate_endpoint(&ep, image_base, 0x20);
-
-    HANDLE start_gate = CreateEventW(NULL, TRUE, FALSE, NULL);
-    assert(start_gate != NULL);
-
-    StubLink link;
-    memset(&link, 0, sizeof(link));
-    link.mode = STUB_MODE_BACKPRESSURE_BURST;
-    link.drop_burst_count = 10;
-    link.first_call_gate = start_gate;
-    QueryPerformanceFrequency(&link.qpc_hz);
-
-    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
-    assert(c != NULL);
-
-    /* Fill CAP slots while the worker is held on ordinal 0's initial send so
-     * cur_w - r >= CAP - 1 exercises the SwitchToThread() normal 3-retry path. */
-    for (int i = 0; i < CAP; i++) {
-        nsp_capture_packet(c, ep.storage);
-    }
-    assert(SetEvent(start_gate) != 0);
-    for (int i = CAP; i < 20; i++) {
-        enqueue_packet_wait_slot(c, ep.storage);
-    }
-    wait_for_drain(c, 20);
-    assert(nsp_capture_stop(c) == 0);
-    CloseHandle(start_gate);
-
-    char report[16384];
-    int len = nsp_capture_report(c, report, sizeof(report));
-    assert(len > 0);
-    assert(c->dropped == 0);
-    assert(c->send_errors == 0);
-    assert(c->backpressure_drops == 10);
-    assert(c->sent == 10);
-    assert(link.delivered == 10);
-    assert(strstr(report, "\"backpressureDrops\":10") != NULL);
-    assert(link.tracked_drop_count == 10);
-
-    uint32_t max_attempts = 0;
-    for (uint32_t i = 0; i < link.tracked_drop_count; i++) {
-        assert(link.tracked_drop_ordinals[i] == (uint64_t)i);
-        assert(link.tracked_drop_attempts[i] >= 2 && link.tracked_drop_attempts[i] <= 4);
-        if (link.tracked_drop_attempts[i] > max_attempts) {
-            max_attempts = link.tracked_drop_attempts[i];
-        }
-    }
-    /* At least the queue-full burst packets must complete all 3 extra retries (4 total attempts). */
-    assert(max_attempts == 4);
-    nsp_capture_destroy(c);
-}
-
-static void test_backpressure_burst_early_deadline_recovery(void) {
-    NspCaptureLayout layout;
-    init_layout(&layout);
-    uint8_t image_base[16] = {0};
-    SyntheticEndpoint ep;
-    populate_endpoint(&ep, image_base, 0x20);
-
-    StubLink link;
-    memset(&link, 0, sizeof(link));
-    link.mode = STUB_MODE_BACKPRESSURE_BURST;
-    link.drop_burst_count = 10;
-    link.delay_retry_ms = 5; /* Exceeds the 4 ms retry deadline on the first retry. */
-    QueryPerformanceFrequency(&link.qpc_hz);
-
-    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
-    assert(c != NULL);
-
-    /* Send 10 packets that hit -2 backpressure and early 4 ms cutoff, then 10 post-burst packets. */
-    for (int i = 0; i < 20; i++) {
-        enqueue_packet_wait_slot(c, ep.storage);
-    }
-    wait_for_drain(c, 20);
-    assert(nsp_capture_stop(c) == 0);
-
-    char report[16384];
-    int len = nsp_capture_report(c, report, sizeof(report));
-    assert(len > 0);
-    assert(c->dropped == 0);
-    assert(c->send_errors == 0);
-    assert(c->backpressure_drops == 10);
-    assert(c->sent == 10);
-    assert(link.delivered == 10);
-    assert(strstr(report, "\"backpressureDrops\":10") != NULL);
-    assert(link.tracked_drop_count == 10);
-    assert(link.drop_attempts_total == 20);
-    for (uint32_t i = 0; i < link.tracked_drop_count; i++) {
-        assert(link.tracked_drop_ordinals[i] == (uint64_t)i);
-        assert(link.tracked_drop_attempts[i] == 2);
-    }
-    nsp_capture_destroy(c);
 }
 
 typedef struct {
     Capture *c;
     SyntheticEndpoint *ep;
     int count;
+    int sleep_ms;
 } ProducerArgs;
 
 static DWORD WINAPI producer_thread(void *arg) {
     ProducerArgs *a = (ProducerArgs *)arg;
     for (int i = 0; i < a->count; i++) {
         nsp_capture_packet(a->c, a->ep->storage);
-        Sleep(1);
+        if (a->sleep_ms > 0) Sleep((DWORD)a->sleep_ms);
     }
     return 0;
 }
 
-static void test_concurrent_callbacks_and_vtable_reprobe(void) {
+static void test_concurrent_2_and_4_producers_and_vtable_reprobe(void) {
     NspCaptureLayout layout;
     init_layout(&layout);
     uint8_t image_base[16] = {0};
-    SyntheticEndpoint ep1, ep2;
-    populate_endpoint(&ep1, image_base, 0x20);
-    populate_endpoint(&ep2, image_base, 0x20);
+    SyntheticEndpoint eps[4];
+    for (int i = 0; i < 4; i++) populate_endpoint(&eps[i], image_base, 0x20);
 
-    StubLink link;
-    memset(&link, 0, sizeof(link));
-    link.mode = STUB_MODE_NORMAL;
-    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
+    TestRingLink tl;
+    test_ring_init(&tl);
+    Capture *c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
-    /* Two concurrent producer threads firing into nsp_capture_packet. */
-    ProducerArgs a1 = {c, &ep1, 20};
-    ProducerArgs a2 = {c, &ep2, 20};
-    HANDLE t1 = CreateThread(NULL, 0, producer_thread, &a1, 0, NULL);
-    HANDLE t2 = CreateThread(NULL, 0, producer_thread, &a2, 0, NULL);
-    assert(t1 != NULL && t2 != NULL);
-    WaitForSingleObject(t1, 5000);
-    WaitForSingleObject(t2, 5000);
-    CloseHandle(t1);
-    CloseHandle(t2);
+    ConsumerArgs ca = {&tl, 0, 0, 0};
+    HANDLE consumer = CreateThread(NULL, 0, consumer_thread, &ca, 0, NULL);
+    assert(consumer != NULL);
 
-    assert(c->concurrent == 0);
-    assert(c->copies == 40);
+    /* 1. Two concurrent producer threads */
+    ProducerArgs a2[2] = {
+        {c, &eps[0], 20, 1},
+        {c, &eps[1], 20, 1},
+    };
+    HANDLE t2[2];
+    for (int i = 0; i < 2; i++) {
+        t2[i] = CreateThread(NULL, 0, producer_thread, &a2[i], 0, NULL);
+        assert(t2[i] != NULL);
+    }
+    for (int i = 0; i < 2; i++) {
+        WaitForSingleObject(t2[i], 5000);
+        CloseHandle(t2[i]);
+    }
+    assert(acquire(&c->concurrent) == 0);
+    assert(acquire64(&c->copies) == 40);
+    assert(acquire64(&c->sent) == 40);
 
-    /* Now shift vtable layout from offset 0x20 to 0x60 and verify locate_block re-probe. */
-    populate_endpoint(&ep1, image_base, 0x60);
-    nsp_capture_packet(c, ep1.storage);
-    nsp_capture_packet(c, ep1.storage);
-    assert(c->vt_miss == 1);
-    assert(c->blockOffset == 0x60);
-    assert(c->copies == 42);
-
-    assert(nsp_capture_stop(c) == 0);
-    assert(c->send_errors == 0);
-    assert(c->sent == 42);
-    assert(link.delivered == 42);
-    nsp_capture_destroy(c);
-}
-
-static void test_fatal_send_error_terminates_drain(void) {
-    NspCaptureLayout layout;
-    init_layout(&layout);
-    uint8_t image_base[16] = {0};
-    SyntheticEndpoint ep;
-    populate_endpoint(&ep, image_base, 0x20);
-
-    StubLink link;
-    memset(&link, 0, sizeof(link));
-    link.mode = STUB_MODE_FATAL_ON_SECOND_CALL;
-    Capture *c = nsp_capture_create(&layout, image_base, (void *)stub_send, &link, 1024ULL * 1024 * 64);
-    assert(c != NULL);
-
+    /* 2. Four concurrent producer threads */
+    ProducerArgs a4[4];
+    HANDLE t4[4];
     for (int i = 0; i < 4; i++) {
-        nsp_capture_packet(c, ep.storage);
-        Sleep(2);
+        a4[i].c = c;
+        a4[i].ep = &eps[i];
+        a4[i].count = 25;
+        a4[i].sleep_ms = 1;
+        t4[i] = CreateThread(NULL, 0, producer_thread, &a4[i], 0, NULL);
+        assert(t4[i] != NULL);
     }
+    for (int i = 0; i < 4; i++) {
+        WaitForSingleObject(t4[i], 10000);
+        CloseHandle(t4[i]);
+    }
+    assert(acquire(&c->concurrent) == 0);
+    assert(acquire(&c->faults) == 0);
+    assert(acquire(&c->send_errors) == 0);
+    assert(acquire64(&c->dropped) == 0);
+    assert(acquire64(&c->copies) == 140);
+    assert(acquire64(&c->sent) == 140);
+
+    /* 3. Vtable layout shift from offset 0x20 to 0x60 triggers locate_block re-probe. */
+    populate_endpoint(&eps[0], image_base, 0x60);
+    nsp_capture_packet(c, eps[0].storage);
+    nsp_capture_packet(c, eps[0].storage);
+    assert(acquire64(&c->vt_miss) == 1);
+    assert(acquire(&c->blockOffset) == 0x60);
+    assert(acquire64(&c->copies) == 142);
+    assert(acquire64(&c->sent) == 142);
+
     assert(nsp_capture_stop(c) == 0);
-    assert(c->send_errors == 1);
-    assert(c->sent == 1);
+    InterlockedExchange(&ca.stop, 1);
+    WaitForSingleObject(consumer, 5000);
+    CloseHandle(consumer);
+    assert(ca.consumed == 142);
+    assert(ca.skipped == 0);
+
     nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
 }
 
-typedef struct {
-    volatile LONG delivered;
-    HANDLE first_call_gate;
-    uint64_t sequences[32];
-    uint32_t seq_count;
-} SequenceLink;
-
-static int sequence_send(void *ctx, const char *header, uint32_t nh, const void *data, uint32_t nd) {
-    (void)data;
-    (void)nd;
-    SequenceLink *link = (SequenceLink *)ctx;
-    LONG n = InterlockedIncrement(&link->delivered);
-    if (link->first_call_gate != NULL && n == 1) {
-        WaitForSingleObject(link->first_call_gate, 5000);
-    }
-    uint64_t seq = 0;
-    assert(parse_header_u64(header, nh, "\"sequence\":", &seq) == 1);
-    if (link->seq_count < 32) {
-        link->sequences[link->seq_count++] = seq;
-    }
-    return 0;
-}
-
-static void test_ring_overflow_and_budget_rejection_advance_sequence(void) {
+static void test_full_ring_drop_and_budget_rejection_advance_sequence(void) {
     NspCaptureLayout layout;
     init_layout(&layout);
     uint8_t image_base[16] = {0};
     SyntheticEndpoint ep;
     populate_endpoint(&ep, image_base, 0x20);
 
-    /* 1. Fill all 16 ring slots, drop 5 on overflow, drain, capture 1 more -> sequence 21. */
-    HANDLE gate = CreateEventW(NULL, TRUE, FALSE, NULL);
-    assert(gate != NULL);
-    SequenceLink link;
-    memset(&link, 0, sizeof(link));
-    link.first_call_gate = gate;
-
-    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    /* 1. Fill all 16 ring slots, drop 5 on overflow, consume, capture 1 more -> sequence 21. */
+    TestRingLink tl;
+    test_ring_init(&tl);
+    Capture *c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, 1024ULL * 1024 * 64);
     assert(c != NULL);
-    for (int i = 0; i < CAP; i++) {
+
+    for (uint32_t i = 0; i < NSP_RING_SLOTS; i++) {
         nsp_capture_packet(c, ep.storage);
     }
     for (int i = 0; i < 5; i++) {
         nsp_capture_packet(c, ep.storage);
     }
-    assert(c->dropped == 5);
-    assert(SetEvent(gate) != 0);
-    wait_for_drain(c, 1);
-    nsp_capture_packet(c, ep.storage);
-    wait_for_drain(c, CAP + 1);
-    assert(nsp_capture_stop(c) == 0);
-    CloseHandle(gate);
+    assert(acquire64(&c->dropped) == 5);
+    assert(acquire64(&c->sent) == NSP_RING_SLOTS);
 
-    assert(c->sent == CAP + 1);
-    assert(link.seq_count == CAP + 1);
-    uint32_t gaps = 0;
-    for (uint32_t i = 1; i < link.seq_count; i++) {
-        if (link.sequences[i] != link.sequences[i - 1] + 1) gaps++;
+    uint64_t seqs[NSP_RING_SLOTS + 1];
+    uint32_t seq_count = 0;
+    NspPacketHeader hdr;
+    uint32_t nd = 0;
+    while (test_ring_consume_one(&tl, &hdr, &nd, NULL)) {
+        seqs[seq_count++] = hdr.sequence;
     }
-    assert(link.sequences[CAP - 1] == CAP - 1);
-    assert(link.sequences[CAP] == CAP + 5);
-    assert(gaps == 1);
+    assert(seq_count == NSP_RING_SLOTS);
+
+    nsp_capture_packet(c, ep.storage);
+    assert(test_ring_consume_one(&tl, &hdr, &nd, NULL) == 1);
+    seqs[seq_count++] = hdr.sequence;
+
+    assert(nsp_capture_stop(c) == 0);
+    assert(acquire64(&c->sent) == NSP_RING_SLOTS + 1);
+    assert(seqs[NSP_RING_SLOTS - 1] == NSP_RING_SLOTS - 1);
+    assert(seqs[NSP_RING_SLOTS] == NSP_RING_SLOTS + 5);
     nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
 
     /* 2. Budget rejection also advances per-source sequence. */
-    memset(&link, 0, sizeof(link));
+    test_ring_init(&tl);
     uint64_t one_packet_bytes = 32 + 480 * 4;
-    c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, one_packet_bytes);
+    c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, one_packet_bytes);
     assert(c != NULL);
     nsp_capture_packet(c, ep.storage); /* seq 0 accepted */
     nsp_capture_packet(c, ep.storage); /* seq 1 budget-rejected */
-    assert(c->budget_rejected == 1);
+    assert(acquire64(&c->budget_rejected) == 1);
     c->budget = one_packet_bytes * 4;
     nsp_capture_packet(c, ep.storage); /* seq 2 accepted */
-    wait_for_drain(c, 2);
     assert(nsp_capture_stop(c) == 0);
-    assert(link.seq_count == 2);
-    assert(link.sequences[0] == 0);
-    assert(link.sequences[1] == 2);
+
+    assert(test_ring_consume_one(&tl, &hdr, &nd, NULL) == 1);
+    assert(hdr.sequence == 0);
+    assert(test_ring_consume_one(&tl, &hdr, &nd, NULL) == 1);
+    assert(hdr.sequence == 2);
+    assert(test_ring_consume_one(&tl, &hdr, &nd, NULL) == 0);
     nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
+}
+
+static void test_torn_read_abort_marks_skipped_and_does_not_wedge_ring(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+    SyntheticEndpoint ep;
+    populate_endpoint(&ep, image_base, 0x20);
+
+    TestRingLink tl;
+    test_ring_init(&tl);
+    Capture *c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    /* Simulate torn read: clear flag byte during reserve so post-copy check fails. */
+    tl.tear_flag_ptr = ep.storage + 0x20 + 8;
+    tl.tear_once = 1;
+    nsp_capture_packet(c, ep.storage);
+
+    assert(tl.abort_calls == 1);
+    assert(acquire64(&c->invalid) == 1);
+    assert(acquire64(&c->sent) == 0);
+    assert(acquire64(&c->total) == 0);
+    assert(InterlockedCompareExchange(&tl.ring->slots[0].ready, 0, 0) == NSP_SLOT_SKIPPED);
+
+    /* Restore flag and publish 20 valid packets (wrapping the 16-slot ring). */
+    ep.storage[0x20 + 8] = 1;
+    uint32_t total_skipped = 0;
+    uint32_t total_consumed = 0;
+    for (int i = 0; i < 20; i++) {
+        nsp_capture_packet(c, ep.storage);
+        NspPacketHeader hdr;
+        uint32_t nd = 0;
+        uint32_t sk = 0;
+        assert(test_ring_consume_one(&tl, &hdr, &nd, &sk) == 1);
+        total_skipped += sk;
+        total_consumed++;
+        assert(hdr.sequence == (uint64_t)i);
+    }
+    assert(total_skipped == 1);
+    assert(total_consumed == 20);
+    assert(acquire64(&c->sent) == 20);
+    assert(nsp_capture_stop(c) == 0);
+    nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
 }
 
 static void test_invalid_descriptors_do_not_consume_source_slots(void) {
@@ -454,50 +432,151 @@ static void test_invalid_descriptors_do_not_consume_source_slots(void) {
     SyntheticEndpoint valid_ep;
     populate_endpoint(&valid_ep, image_base, 0x20);
 
-    SequenceLink link;
-    memset(&link, 0, sizeof(link));
-    Capture *c = nsp_capture_create(&layout, image_base, (void *)sequence_send, &link, 1024ULL * 1024 * 64);
+    TestRingLink tl;
+    test_ring_init(&tl);
+    Capture *c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, 1024ULL * 1024 * 64);
     assert(c != NULL);
 
     for (uint32_t i = 0; i < SOURCE_LIMIT; i++) {
         nsp_capture_packet(c, invalid_eps[i].storage);
     }
-    assert(c->block_count == 0);
-    assert(c->invalid == SOURCE_LIMIT);
-    assert(c->copies == 0);
+    assert(acquire(&c->block_count) == 0);
+    assert(acquire64(&c->invalid) == SOURCE_LIMIT);
+    assert(acquire64(&c->copies) == 0);
 
     nsp_capture_packet(c, valid_ep.storage);
-    assert(c->block_count == 1);
-    assert(c->invalid == SOURCE_LIMIT);
-    assert(c->copies == 1);
+    assert(acquire(&c->block_count) == 1);
+    assert(acquire64(&c->invalid) == SOURCE_LIMIT);
+    assert(acquire64(&c->copies) == 1);
 
     /* An invalid descriptor on an already-registered source must not advance its sequence. */
     *(uint32_t *)(valid_ep.props + 4) = 481;
     nsp_capture_packet(c, valid_ep.storage);
-    assert(c->block_count == 1);
-    assert(c->invalid == SOURCE_LIMIT + 1);
-    assert(c->copies == 1);
+    assert(acquire(&c->block_count) == 1);
+    assert(acquire64(&c->invalid) == SOURCE_LIMIT + 1);
+    assert(acquire64(&c->copies) == 1);
 
     *(uint32_t *)(valid_ep.props + 4) = 480;
     nsp_capture_packet(c, valid_ep.storage);
-    assert(c->copies == 2);
+    assert(acquire64(&c->copies) == 2);
 
-    wait_for_drain(c, 2);
+    NspPacketHeader hdr;
+    uint32_t nd = 0;
+    assert(test_ring_consume_one(&tl, &hdr, &nd, NULL) == 1);
+    assert(hdr.sequence == 0);
+    assert(test_ring_consume_one(&tl, &hdr, &nd, NULL) == 1);
+    assert(hdr.sequence == 1);
+
     assert(nsp_capture_stop(c) == 0);
-    assert(c->sent == 2);
-    assert(link.seq_count == 2);
-    assert(link.sequences[0] == 0);
-    assert(link.sequences[1] == 1);
+    assert(acquire64(&c->sent) == 2);
     nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
+}
+
+static void test_fatal_commit_error_increments_send_errors(void) {
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+    SyntheticEndpoint ep;
+    populate_endpoint(&ep, image_base, 0x20);
+
+    TestRingLink tl;
+    test_ring_init(&tl);
+    tl.fail_commit_on_call = 2;
+    Capture *c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    nsp_capture_packet(c, ep.storage);
+    nsp_capture_packet(c, ep.storage);
+    assert(nsp_capture_stop(c) == 0);
+    assert(acquire(&c->send_errors) == 1);
+    assert(acquire64(&c->sent) == 1);
+    nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
+}
+
+static void test_regression_no_spinlock_and_no_staging_ring(void) {
+    /* 1. Fail if Capture::slots[16] (~40 MiB staging ring) is reintroduced. */
+    assert(sizeof(Capture) < 1024u * 1024u);
+
+    NspCaptureLayout layout;
+    init_layout(&layout);
+    uint8_t image_base[16] = {0};
+    SyntheticEndpoint ep1, ep2;
+    populate_endpoint(&ep1, image_base, 0x20);
+    populate_endpoint(&ep2, image_base, 0x20);
+    for (int i = 0; i < 480; i++) ep2.pcm[i] = 0.75f;
+
+    TestRingLink tl;
+    test_ring_init(&tl);
+    tl.pause_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    tl.pause_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(tl.pause_entered != NULL && tl.pause_release != NULL);
+    InterlockedExchange(&tl.pause_armed, 1);
+
+    Capture *c = nsp_capture_create(
+        &layout, image_base, (void *)test_ring_reserve, (void *)test_ring_commit,
+        (void *)test_ring_abort, &tl, 1024ULL * 1024 * 64);
+    assert(c != NULL);
+
+    /* 2. Pause producer 1 inside reserve() while holding slot 0 in WRITING.
+     *    Producer 2 must reserve slot 1 and commit synchronously without spinning
+     *    or waiting for producer 1. Reintroducing c->busy would deadlock here. */
+    ProducerArgs a1 = {c, &ep1, 1, 0};
+    HANDLE t1 = CreateThread(NULL, 0, producer_thread, &a1, 0, NULL);
+    assert(t1 != NULL);
+    assert(WaitForSingleObject(tl.pause_entered, 5000) == WAIT_OBJECT_0);
+
+    /* Producer 2 runs while producer 1 is paused mid-capture. */
+    nsp_capture_packet(c, ep2.storage);
+    assert(acquire64(&c->sent) == 1);
+    assert(acquire(&c->concurrent) == 0);
+    assert(InterlockedCompareExchange(&tl.ring->slots[0].ready, 0, 0) == NSP_SLOT_WRITING);
+    assert(InterlockedCompareExchange(&tl.ring->slots[1].ready, 0, 0) == NSP_SLOT_READY);
+
+    /* Verify single-copy direct write into slot 1's shared-memory data buffer. */
+    float sample = 0.0f;
+    memcpy(&sample, tl.ring->slots[1].data + 32, sizeof(float));
+    assert(sample == 0.75f);
+
+    /* Release producer 1 and verify both slots complete cleanly. */
+    assert(SetEvent(tl.pause_release) != 0);
+    assert(WaitForSingleObject(t1, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t1);
+    CloseHandle(tl.pause_entered);
+    CloseHandle(tl.pause_release);
+
+    assert(acquire64(&c->sent) == 2);
+    assert(acquire64(&c->copies) == 2);
+    assert(acquire(&c->concurrent) == 0);
+    assert(nsp_capture_stop(c) == 0);
+
+    char report[16384];
+    int len = nsp_capture_report(c, report, sizeof(report));
+    assert(len > 0);
+    assert(strstr(report, "\"backend\":\"direct-lock-free-v2\"") != NULL);
+    assert(strstr(report, "\"queueDropped\":0") != NULL);
+    assert(strstr(report, "\"budgetRejected\":0") != NULL);
+    assert(strstr(report, "\"queueRemaining\":0") != NULL);
+    assert(strstr(report, "\"concurrentRejected\":0") != NULL);
+    assert(strstr(report, "\"faults\":0") != NULL);
+    assert(strstr(report, "\"sendErrors\":0") != NULL);
+
+    nsp_capture_destroy(c);
+    test_ring_destroy(&tl);
 }
 
 int main(void) {
-    test_backpressure_burst_normal_retry_recovery();
-    test_backpressure_burst_early_deadline_recovery();
-    test_concurrent_callbacks_and_vtable_reprobe();
-    test_fatal_send_error_terminates_drain();
-    test_ring_overflow_and_budget_rejection_advance_sequence();
+    test_concurrent_2_and_4_producers_and_vtable_reprobe();
+    test_full_ring_drop_and_budget_rejection_advance_sequence();
+    test_torn_read_abort_marks_skipped_and_does_not_wedge_ring();
     test_invalid_descriptors_do_not_consume_source_slots();
+    test_fatal_commit_error_increments_send_errors();
+    test_regression_no_spinlock_and_no_staging_ring();
     printf("Native-Capture recovery tests passed.\n");
     return 0;
 }
