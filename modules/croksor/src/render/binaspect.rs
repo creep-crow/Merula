@@ -207,7 +207,7 @@ impl Control {
     }
 
     #[inline(never)]
-    pub(super) fn push(&self, data: &[f32], seq: u64, mode: u32, timestamp_ns: u64) {
+    pub(super) fn push(&self, data: &[f32], _seq: u64, mode: u32, timestamp_ns: u64) {
         let shared = &self.shared;
         if !shared.enabled.load(Ordering::Acquire) || data.len() != BLOCK_SAMPLES {
             return;
