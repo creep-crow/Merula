@@ -1,8 +1,28 @@
 /* Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md. */
 @layer layout {
-  .config-navigator { display: none; }
+  .configuration { --config-jump-h: 44px; }
+  .config-navigator {
+    display: block;
+    position: sticky;
+    top: var(--topbar-h);
+    z-index: 6;
+    background-color: var(--bg-surface);
+    border-bottom: 1px solid var(--border-hairline);
+    padding-block: 3px;
+  }
+  #configForm > [data-section], #fields > [data-section] {
+    scroll-margin-top: calc(var(--topbar-h) + var(--config-jump-h) + 10px);
+  }
+
+  @media (max-width: 767px) {
+    .config-navigator {
+      margin-inline: calc(-1 * var(--page-edge));
+      padding-inline: var(--page-edge);
+    }
+  }
 
   @media (min-width: 1260px) {
+    .configuration { --config-jump-h: 0px; }
     /* Keep the DSP editor at its calibrated 1120px maximum; the extra room
        is for a persistent map and direct access to the slower setup tasks. */
     .configuration main:has(.config-navigator:not([hidden])) {
@@ -20,11 +40,15 @@
       display: grid;
       position: sticky;
       top: calc(var(--topbar-h) + 6px);
+      z-index: auto;
       max-height: calc(100dvh - var(--topbar-h) - 14px);
       padding-block: 6px 12px;
+      padding-inline: 0;
       gap: clamp(10px, 1.8dvh, 24px);
       overflow-y: auto;
       scrollbar-width: thin;
+      background-color: transparent;
+      border-bottom: 0;
     }
     .config-toolbar, .config-editor { grid-column: 2; }
     #configForm > [data-section], #fields > [data-section] {
@@ -34,7 +58,7 @@
 }
 
 @layer components {
-  .speaker-map { padding-inline: 6px; }
+  .speaker-map { display: none; padding-inline: 6px; }
   .map-heading {
     display: flex;
     align-items: center;
@@ -104,48 +128,101 @@
   }
   .map-heading span, .map-caption { font-size: var(--text-sm); }
   .map-caption[data-reading] { color: var(--ink-primary); font-variant-numeric: tabular-nums; }
-  .config-navigator nav { display: grid; }
+  .config-navigator nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .config-navigator nav::-webkit-scrollbar { display: none; }
   .config-navigator nav button {
     position: relative;
-    width: 100%;
-    justify-content: start;
-    gap: 14px;
-    padding-inline: 16px 6px;
-    min-height: clamp(32px, 4.25dvh, 42px);
-    background: transparent;
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 0;
+    min-height: 36px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-hairline);
+    background-color: var(--bg-raised);
     color: var(--ink-secondary);
-    border: 0;
-    font-weight: 475;
-    text-align: start;
+    font-size: var(--text-micro);
+    font-weight: 500;
+    white-space: nowrap;
   }
-  .config-navigator nav button .icon { color: var(--text-muted); width: 18px; height: 18px; }
-  .config-navigator nav button[aria-current] { color: var(--ink-primary); font-weight: 600; }
+  .config-navigator nav button .icon { display: none; color: var(--text-muted); width: 18px; height: 18px; }
+  .config-navigator nav button[aria-current] {
+    color: var(--ink-primary);
+    background-color: var(--accent-surface);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
   .config-navigator nav button[aria-current] .icon { color: var(--ink-accent); }
-  .config-navigator nav button[aria-current]::before {
-    content: "";
-    position: absolute;
-    inset-inline-start: 0;
-    height: 18px;
-    width: 2px;
-    background-color: var(--accent);
-  }
-  .config-navigator nav :is([data-jump="device"], [data-jump="advanced-audio"]) {
-    margin-top: 14px;
-  }
-  .config-navigator nav :is([data-jump="device"], [data-jump="advanced-audio"])::after {
-    content: "";
-    position: absolute;
-    inset: -8px 12px auto;
-    border-block-start: 1px solid var(--border-hairline);
-  }
   @media (hover: hover) and (pointer: fine) {
-    .config-navigator nav button:enabled:hover {
-      background: var(--bg-surface);
+    .config-navigator nav button:enabled:not([aria-current]):hover {
+      background-color: var(--bg-raised);
+      border-color: var(--border-control-active);
       color: var(--ink-primary);
     }
     .config-navigator nav button:enabled:hover .icon { color: var(--ink-accent); }
   }
-  @media (max-height: 800px) {
+  @media (min-width: 1260px) {
+    .speaker-map { display: block; }
+    .config-navigator nav {
+      display: grid;
+      gap: 0;
+      overflow-x: visible;
+    }
+    .config-navigator nav button {
+      width: 100%;
+      justify-content: start;
+      gap: 14px;
+      padding: 3px 6px 3px 16px;
+      min-height: clamp(32px, 4.25dvh, 42px);
+      border: 0;
+      border-radius: var(--radius-ctl);
+      background-color: transparent;
+      color: var(--ink-secondary);
+      font-size: var(--text-sm);
+      font-weight: 475;
+      text-align: start;
+      white-space: normal;
+    }
+    .config-navigator nav button .icon { display: block; }
+    .config-navigator nav button[aria-current] {
+      color: var(--ink-primary);
+      background-color: transparent;
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .config-navigator nav button[aria-current]::before {
+      content: "";
+      position: absolute;
+      inset-inline-start: 0;
+      height: 18px;
+      width: 2px;
+      background-color: var(--accent);
+    }
+    .config-navigator nav :is([data-jump="device"], [data-jump="advanced-audio"]) {
+      margin-top: 14px;
+    }
+    .config-navigator nav :is([data-jump="device"], [data-jump="advanced-audio"])::after {
+      content: "";
+      position: absolute;
+      inset: -8px 12px auto;
+      border-block-start: 1px solid var(--border-hairline);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .config-navigator nav button:enabled:hover {
+        background-color: var(--bg-surface);
+        border-color: transparent;
+        color: var(--ink-primary);
+      }
+    }
+  }
+  @media (min-width: 1260px) and (max-height: 800px) {
     .speaker-plot { margin-block: 4px; }
     .config-navigator { gap: 4px; }
     .config-navigator nav button { min-height: 32px; }
@@ -157,6 +234,12 @@
     .speaker-point { color: CanvasText; }
     .speaker-point text { stroke: Canvas; }
     .speaker-point[data-lit], .speaker-point:focus-visible { color: Highlight; }
-    .config-navigator nav button[aria-current] { border-left: 2px solid Highlight; }
+    .config-navigator, .config-navigator nav button { border-color: ButtonBorder; }
+    .config-navigator nav button[aria-current] { border-color: Highlight; }
+    @media (min-width: 1260px) {
+      .config-navigator { border-color: transparent; }
+      .config-navigator nav button { border-color: transparent; }
+      .config-navigator nav button[aria-current] { border-left: 2px solid Highlight; }
+    }
   }
 }

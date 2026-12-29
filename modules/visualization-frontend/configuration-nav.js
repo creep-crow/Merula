@@ -24,20 +24,38 @@ export function createConfigNavigator(rail, fields) {
   const map = rail.querySelector('figure');
   const nav = rail.querySelector('nav');
   let links = [], active, pending = false;
-  const desktop = matchMedia('(min-width: 1260px)');
-  const topbar = document.querySelector('.merula-topbar');
+  const desktop = typeof matchMedia === 'function' ? matchMedia('(min-width: 1260px)') : {matches: false};
+  const topbar = document.querySelector?.('.merula-topbar');
+
+  function revealPill(link) {
+    if (!link || desktop.matches || !nav || typeof nav.scrollWidth !== 'number') return;
+    if (nav.scrollWidth <= nav.clientWidth) return;
+    const left = link.offsetLeft;
+    const right = left + link.offsetWidth;
+    const viewLeft = nav.scrollLeft;
+    const viewRight = viewLeft + nav.clientWidth;
+    if (left < viewLeft + 12) {
+      nav.scrollLeft = Math.max(0, left - 12);
+    } else if (right > viewRight - 12) {
+      nav.scrollLeft = Math.min(nav.scrollWidth - nav.clientWidth, right - nav.clientWidth + 12);
+    }
+  }
 
   function mark(link) {
     if (link === active) return;
     active?.removeAttribute('aria-current');
     link?.setAttribute('aria-current', 'location');
     active = link;
+    revealPill(link);
   }
 
   function follow() {
     pending = false;
-    if (!links.length || !desktop.matches) return;
-    const top = topbar.getBoundingClientRect().bottom + 72;
+    if (!links.length || rail.hidden) return;
+    const topbarBottom = topbar?.getBoundingClientRect?.().bottom ?? 0;
+    const top = desktop.matches
+      ? topbarBottom + 72
+      : topbarBottom + (rail.offsetHeight || 44) + 28;
     let current = links[0];
     for (const section of links) {
       if (section.target.getBoundingClientRect().top > top) break;
@@ -45,24 +63,26 @@ export function createConfigNavigator(rail, fields) {
     }
     // Small sections near the end of the form can never reach the top edge.
     // In that case retain the explicitly focused location while it is visible.
-    const focus = links.find(({target}) => target.contains(document.activeElement));
+    const focus = links.find(({target}) => target.contains?.(document.activeElement));
     if (focus && focus.target.getBoundingClientRect().bottom > top &&
         focus.target.getBoundingClientRect().top < innerHeight - 65) current = focus;
     mark(current.button);
   }
 
   function schedule() {
-    if (!pending && desktop.matches && links.length) {
+    if (!pending && !rail.hidden && links.length) {
       pending = true;
       requestAnimationFrame(follow);
     }
   }
   window.addEventListener('scroll', schedule, {passive: true});
   window.addEventListener('resize', schedule);
-  fields.parentElement.addEventListener('toggle', schedule, true);
-  fields.parentElement.addEventListener('focusin', schedule);
-  const observer = new ResizeObserver(schedule);
-  observer.observe(fields);
+  fields.parentElement?.addEventListener('toggle', schedule, true);
+  fields.parentElement?.addEventListener('focusin', schedule);
+  if (typeof ResizeObserver === 'function') {
+    const observer = new ResizeObserver(schedule);
+    observer.observe(fields);
+  }
 
   return function update(layout, labels) {
     links = [];

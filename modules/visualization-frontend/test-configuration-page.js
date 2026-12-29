@@ -470,6 +470,12 @@ try{
  assert.equal(playback.renderer,'lira');assert.equal(playback.mode,null);assert.equal(playback.positionMapping,undefined);
  input('channelOrder').value='custom';input('channelOrder').listeners.change();
  assert.ok(input('routing.sourceChannelIndices.11'));
+ for(let i=0;i<12;i++){
+  const span=labelSpan(`routing.sourceChannelIndices.${i}`);
+  assert.ok(span,`ASIO custom slot ${i+1} speaker cell keeps accessible label span`);
+  assert.equal(span.hidden,false);
+  assert.ok(String(span.className).split(/\s+/).includes('sr-only'),`ASIO custom slot ${i+1} speaker label is visually hidden via sr-only`);
+ }
  input('routing.sourceChannelIndices.0').value='2';input('routing.sourceChannelIndices.0').listeners.change();
  assert.ok(preview().textContent.startsWith('Channel order: C →'));
  await element('configForm').listeners.submit({preventDefault(){}});
