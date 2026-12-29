@@ -22,6 +22,47 @@ METER = spec_from_file_location(
 assert METER and METER.loader
 meter = module_from_spec(METER)
 METER.loader.exec_module(meter)
+PIPELINE = spec_from_file_location(
+    "phase2_pipeline", ROOT / "tools/ci/Measure-Phase2Pipeline.py"
+)
+assert PIPELINE and PIPELINE.loader
+pipeline = module_from_spec(PIPELINE)
+PIPELINE.loader.exec_module(pipeline)
+
+
+class Phase2PipelineTests(unittest.TestCase):
+    def test_age_bounds_retain_ambiguous_and_submicrosecond_observations(self):
+        stamps = [7000, 7001, 8000, 8001, 10_000]
+        # floor(age_ns / 1000) == 2 admits 7001..8000, excluding 7000.
+        matches = pipeline.matched_pose(stamps, 10_000, 10_000, 2)
+        self.assertEqual(list(matches), [1, 2])
+        # An observed age of one also includes a freshly published pose.
+        matches = pipeline.matched_pose(stamps, 10_000, 10_000, 1)
+        self.assertEqual(list(matches), [3, 4])
+        self.assertEqual(
+            list(pipeline.matched_pose(stamps, 10_000, 10_001, 2)), [1, 2, 3]
+        )
+        self.assertFalse(pipeline.matched_pose(stamps, 20_000, 20_010, 2))
+
+    def test_replacement_must_settle_after_the_observed_fade(self):
+        old_bank = (11, 10, 0, 0, 0, 2, 0)
+        fading = (12, 11, 0, 0, 0, 2, 1)
+        failed_read = (13, 12, 0, 0, -1, 2, 0)
+        wrong_mode = (13, 12, 0, 0, 0, 1, 0)
+        next_edit = (18, 17, 0, 0, 0, 2, 0)
+        rows = [old_bank, fading, failed_read, wrong_mode]
+        self.assertEqual(
+            pipeline.observed_change(rows + [next_edit], 10, 2), (True, False)
+        )
+        rows.append((14, 13, 0, 0, 0, 2, 0))
+        self.assertEqual(pipeline.observed_change(rows, 10, 2), (True, True))
+
+    def test_deadline_includes_exact_boundary_and_rejects_clock_reversal(self):
+        sample = pipeline.stats([9_999_999, 10_000_000, 10_000_001])
+        self.assertEqual(sample["ge_10ms"], 2)
+        self.assertEqual(sample["p999_ms"], sample["max_ms"])
+        with self.assertRaises(RuntimeError):
+            pipeline.stats([-1])
 
 
 class Phase2EvidenceTests(unittest.TestCase):

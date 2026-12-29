@@ -315,6 +315,14 @@ P2 从 `87359df` 的 P1 直达声 A、共享声场 B 和四维房间文件读取
 
 在空闲目标机上另跑 `./tools/ci/Test-Phase2.ps1 -Stage P2.5,P2.8 -Timing -Cpu 2`。逻辑处理器 2 是示例，按本机拓扑选择。长卷积用 MMCSS 和固定节拍。运动场景与 K 调整测试另在指定处理器上逐包计时，保留即时调整对照。默认在 `build/ci-logs/phase2/` 下生成新目录。摘要中的 `focused` 代表所选检查，`phase2` 仍需真机记录。退出码 0、1、2 分别表示所选检查通过、有失败、缺少前提或证据。
 
+另用[内存输出长测](../../tools/ci/Measure-Phase2Pipeline.py)检查发布 DLL 的入队、渲染、换房间、输出回调及排空。每次指定新目录。普通单输入包的 160 个声源名额分配给 143 个动态对象和 17 个床声道，完整的 160 个动态对象加 17 个床由 G8 多输入压力测试覆盖。合成姿态目标间隔为 2.5 ms。DLL 上报最近完成块的姿态年龄，逐片消费另见 `phase2_profiles` 的 `P2_POSE` 记录。
+
+```powershell
+python tools/ci/Measure-Phase2Pipeline.py --output build/ci-logs/phase2-pipeline --strict-period
+```
+
+`--strict-period` 将预热后每包从预定提交时刻到 Python 收到回调的 10 ms 期限计入退出码。省略该选项仍记录超期，退出码只反映功能和证据是否完整。调度迟到和 Python 回调开销会影响结果。原生队列与渲染统计包含预热包，物理运动到声音时延仍需单独测量。
+
 ### P2.1 参考监听与基线
 
 - [x] **P2.1a 固定对照输入。** 在 [phase2_reference.rs](../../modules/binaural-renderer/tests/phase2_reference.rs) 中复用原有基线，固定单声道、反相、逐床脉冲、移动对象和独立 LFE。记录 48 kHz / 480 帧下的时间原点、左右增益与尾长。关闭房间后能复现 P1 的 A/B 输出，LFE 仅在末端等幅加入一次。

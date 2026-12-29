@@ -425,8 +425,8 @@
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "16afc9d3f01909fdc8c91006f800045564b0ff1a58ed7de3eacf555c3f29ec9f",
-      "bytes": 58194
+      "sha256": "ec3756d96015ec9be2ec8c895690e555369d360a0ef3356026018cbe18005f05",
+      "bytes": 59132
     },
     {
       "path": "docs/binaural/PHASE0-AUDIT-AND-SOTA-UPGRADE.md",
@@ -8141,6 +8141,13 @@
       "bytes": 19042
     },
     {
+      "path": "tools/ci/Measure-Phase2Pipeline.py",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "787e50d69b74f5e1b5cd482d7d4b35a7585a3728abe75dd2e2e41992a62d806e",
+      "bytes": 19832
+    },
+    {
       "path": "tools/ci/Package-Release.py",
       "sha256": "42d0119c793d61f8803c6cd7ea0731b7ca2d542bff4ce74c2a7e6724f9f45530",
       "origin": "public-maintained",
@@ -8303,8 +8310,8 @@
       "path": "tools/ci/test_phase2_contracts.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "8270e5e2f613a377b24a5508f96f0a2be25c5efd2391596351eada99006051de",
-      "bytes": 11337
+      "sha256": "16b597e5292256d5192beabedc2ca58ccefa8259f8d9022089c30d52ebd6fe4c",
+      "bytes": 13219
     },
     {
       "path": "tools/ci/test_phase2_motion.py",
