@@ -22,14 +22,15 @@ const MAX_BLOCK_FRAMES: usize = 480;
 pub(super) const EARLY_RING_FRAMES: usize = 4096;
 const RING: usize = EARLY_RING_FRAMES;
 const MASK: usize = EARLY_RING_FRAMES - 1;
-// Per-wall filter histories only need the maximum in-domain first-order
-// flight plus warm-up. Keeping these separate from the world delay ring is
-// what allows all three room banks to remain within the L2 admission ceiling.
-const LINE_RING_FRAMES: usize = 2048;
-const LINE_MASK: usize = LINE_RING_FRAMES - 1;
+// Beds and per-phase wall queues retain the full world ring. The IIR output
+// history is read only over the listener warm-up window, so it can use a
+// smaller independent ring without aliasing a 12 m first-order flight.
+const HISTORY_RING_FRAMES: usize = 1024;
+const HISTORY_MASK: usize = HISTORY_RING_FRAMES - 1;
 const WARM: usize = 128;
 const _: () =
     assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
+const _: () = assert!(HISTORY_RING_FRAMES > WARM + MAX_BLOCK_FRAMES);
 // Split the common delay between the source-to-node and node-to-ear legs.
 // Even opposing extremes of the image and wall projections are causal at
 // the largest allowed head radius (15.4 frames from centre to one ear).
@@ -272,10 +273,10 @@ impl Tap {
 // A wall receives every source. Group by fractional phase before running
 // the allpasses, leaving just two contiguous scaled adds per ray. Adjacent
 // phase weights sum to 1 and their first moment is the exact travel time.
-// Every sixth of a sample is a third-order Thiran, including a pure
+// Every quarter of a sample is a third-order Thiran, including a pure
 // 3-frame delay. Wrap from the final phase to the *same* first filter
 // one sample later, so there is no phase jump at an integer boundary.
-const PHASES: usize = 6;
+const PHASES: usize = 4;
 const BASE: f64 = 2. + 2. / PHASES as f64;
 
 #[derive(Clone, Copy)]
@@ -307,16 +308,19 @@ struct Line {
 }
 
 impl Line {
-    fn new() -> Self {
+    fn new(frames: usize) -> Self {
+        debug_assert!(frames.is_power_of_two());
         Self {
-            data: vec![0.; LINE_RING_FRAMES],
+            data: vec![0.; frames],
         }
     }
 
     #[inline(always)]
     fn scatter(&mut self, cursor: usize, pcm: &[f32], gain: f32) {
-        let start = cursor & LINE_MASK;
-        let n = pcm.len().min(LINE_RING_FRAMES - start);
+        let mask = self.data.len() - 1;
+        let ring = self.data.len();
+        let start = cursor & mask;
+        let n = pcm.len().min(ring - start);
         for (y, &x) in self.data[start..start + n].iter_mut().zip(&pcm[..n]) {
             *y += x * gain;
         }
@@ -327,8 +331,9 @@ impl Line {
 
     #[inline(always)]
     fn blend(&mut self, cursor: usize, a: &[f32], b: &[f32], x: f32, y: f32) {
-        let start = cursor & LINE_MASK;
-        if start + a.len() <= LINE_RING_FRAMES {
+        let ring = self.data.len();
+        let start = cursor & (ring - 1);
+        if start + a.len() <= ring {
             for ((out, &old), &new) in self.data[start..start + a.len()].iter_mut().zip(a).zip(b) {
                 *out += x * old + y * new;
             }
@@ -353,7 +358,7 @@ struct Ear {
 impl Ear {
     fn new() -> Self {
         let bins = std::array::from_fn(|i| Queue {
-            line: Line::new(),
+            line: Line::new(RING),
             coefficients: crate::direct_path::thiran(
                 (i as f32 + 2. - PHASES as f32) / PHASES as f32,
             ),
@@ -361,7 +366,7 @@ impl Ear {
         });
         Self {
             bins,
-            history: Line::new(),
+            history: Line::new(HISTORY_RING_FRAMES),
         }
     }
 
@@ -402,8 +407,8 @@ impl Ear {
         }
     }
 
-    fn accumulate(&mut self, start: usize, n: usize) {
-        let output = &mut self.history.data[start..start + n];
+    fn accumulate(&mut self, start: usize, history_start: usize, n: usize) {
+        let output = &mut self.history.data[history_start..history_start + n];
         // The independent recurrences can advance in parallel. Accumulate
         // them in phase order and write the return only once per frame.
         let mut state = self.bins.each_ref().map(|q| q.memory);
@@ -492,7 +497,7 @@ impl Incident {
     fn new() -> Self {
         Self {
             objects: std::array::from_fn(|_| Ear::new()),
-            beds: Line::new(),
+            beds: Line::new(RING),
         }
     }
 
@@ -567,13 +572,13 @@ impl Node {
     fn sample(&mut self, input: &Incident, pos: usize, mix: f32, out: &mut [f32; 2]) {
         let bed = self
             .bed
-            .process(input.beds.data[pos.wrapping_sub(self.bed.lag) & LINE_MASK]);
+            .process(input.beds.data[pos.wrapping_sub(self.bed.lag) & MASK]);
         let finish = self.finish;
         for (ear, output) in out.iter_mut().enumerate() {
             let from = &mut self.current[ear];
             let to = &mut self.next[ear];
             let shadow = from.amplitude + (to.amplitude - from.amplitude) * mix;
-            let x = (input.objects[ear].history.data[pos & LINE_MASK] + bed) * shadow;
+            let x = (input.objects[ear].history.data[pos & HISTORY_MASK] + bed) * shadow;
             let y =
                 clean(x * (1. - finish.pole) * finish.pressure + self.pressure[ear] * finish.pole);
             self.pressure[ear] = y;
@@ -708,7 +713,7 @@ impl Early {
             let gain = ((1. + BED_BIAS * side * direction[axis]) / norm) as f32;
             let [first, step] = ramp.map(|x| x * gain / SPATIAL_SCALE);
             for (i, &x) in pcm.iter().enumerate() {
-                input.beds.data[(self.pos + i) & LINE_MASK] +=
+                input.beds.data[(self.pos + i) & MASK] +=
                     x * (first + (i + 1) as u32 as f32 * step);
             }
         }
@@ -784,22 +789,26 @@ impl Early {
     }
 
     pub(super) fn collect(&mut self, frames: usize) {
-        let start = self.pos & LINE_MASK;
-        let n = frames.min(LINE_RING_FRAMES - start);
-        for input in &mut self.lines {
-            for ear in &mut input.objects {
-                if self.pending == 0 {
-                    // No object wave nor IIR release remains in flight.
-                    // Keep history defined for a room edit in a bed scene.
-                    ear.history.data[start..start + n].fill(0.);
-                    ear.history.data[..frames - n].fill(0.);
-                    continue;
-                }
-                ear.accumulate(start, n);
-                if n < frames {
-                    ear.accumulate(0, frames - n);
+        let mut offset = 0;
+        while offset < frames {
+            let world = self.pos + offset;
+            let bin_start = world & MASK;
+            let history_start = world & HISTORY_MASK;
+            let n = (frames - offset)
+                .min(RING - bin_start)
+                .min(HISTORY_RING_FRAMES - history_start);
+            for input in &mut self.lines {
+                for ear in &mut input.objects {
+                    if self.pending == 0 {
+                        // No object wave nor IIR release remains in flight.
+                        // Keep history defined for a room edit in a bed scene.
+                        ear.history.data[history_start..history_start + n].fill(0.);
+                    } else {
+                        ear.accumulate(bin_start, history_start, n);
+                    }
                 }
             }
+            offset += n;
         }
     }
 
@@ -850,7 +859,7 @@ impl Early {
             // This used to be a second, hard-coded ring size.  Derive the
             // cleanup cursor from the ring itself so every wrap proof remains
             // valid when the bounded physical domain changes.
-            input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & LINE_MASK] = 0.;
+            input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & MASK] = 0.;
         }
         self.pos = (self.pos + 1) & MASK;
     }

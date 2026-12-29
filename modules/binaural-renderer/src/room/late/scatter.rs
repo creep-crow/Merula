@@ -26,10 +26,11 @@ fn iso9613_air_absorption_db_per_m(freq_hz: f32) -> f32 {
     // scattering pole at the upper bands.
     let f = freq_hz.clamp(500., 8_000.);
     let t = 293.15_f32;
-    let fr_o = 24.0 + 4.04e4 * 0.05 * (0.391 + 0.001 * f * f).sqrt();
+    let h = 1.154_f32;
+    let fr_o = 24.0 + 4.04e4 * h * (0.02 + h) / (0.391 + h);
     let fr_n = (t / 293.15).powf(-0.5)
-        * (9.0 + 280.0 * 0.05 * (-4.17 * ((t / 293.15).powf(-1.0 / 3.0) - 1.0)).exp());
-    let oxygen = 0.01278 * (-2239.1 / t).exp() / (fr_o + f * f / fr_o);
+        * (9.0 + 280.0 * h * (-4.17 * ((t / 293.15).powf(-1.0 / 3.0) - 1.0)).exp());
+    let oxygen = 0.01275 * (-2239.1 / t).exp() / (fr_o + f * f / fr_o);
     let nitrogen = 0.1068 * (-3352.0 / t).exp() / (fr_n + f * f / fr_n);
     8.686 * f * f * (1.84e-11 + oxygen + nitrogen)
 }

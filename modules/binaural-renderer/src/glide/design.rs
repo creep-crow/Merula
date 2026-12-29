@@ -526,18 +526,8 @@ impl Design {
             for k in 0..=intervals {
                 let t = inverse_mix(k as f64 / intervals as f64);
                 let (mut first, mut last) = (intervals, 0);
-                // On return to the direct path, the long final interval
-                // of the bilateral fade must anticipate the bus tail.
-                // Keep earlier intervals and the stationary endpoints fixed.
-                let advance = if intervals == super::BILATERAL_INTERVALS && sign < 0. && k == 1 {
-                    1.75
-                } else {
-                    1.
-                };
                 for lag in 0..TAPS {
-                    let query =
-                        mix(t + sign * advance * (lag as f64 - REFERENCE_DELAY as f64)
-                            / FADE as f64);
+                    let query = mix(t + sign * (lag as f64 - REFERENCE_DELAY as f64) / FADE as f64);
                     let u =
                         (query * intervals as f64 - k as f64).clamp(-(SHIFT as f64), SHIFT as f64);
                     let at = (k as f64 + u).clamp(0., intervals as f64);

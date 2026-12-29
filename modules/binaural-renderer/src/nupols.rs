@@ -54,6 +54,21 @@ impl Schedule {
 pub const MAX_CHANNELS: usize = 64;
 pub const MAX_TAPS: usize = 480_000;
 
+/// Prepared overlap-save geometry for both supported callback schedules.
+#[allow(dead_code)]
+enum Tiers {
+    FiveSmooth {
+        short: Option<Tier<60>>,
+        middle: Option<Tier<480>>,
+        late: Option<Tier<3840>>,
+    },
+    PowerOfTwo {
+        short: Option<Tier<64>>,
+        middle: Option<Tier<512>>,
+        late: Option<Tier<4096>>,
+    },
+}
+
 /// Control-thread prepared room FIR. Each input plane feeds both ears.
 /// All working storage, including FFT scratch, belongs to this instance.
 pub struct Nupols {
@@ -69,6 +84,8 @@ pub struct Nupols {
     middle: Option<Tier<MID>>,
     late: Option<Tier<TAIL>>,
     schedule: Schedule,
+    #[allow(dead_code)]
+    tiers: Tiers,
 }
 
 impl Nupols {
@@ -118,6 +135,19 @@ impl Nupols {
                 }
             }
         }
+        let schedule = Schedule::for_block(block_frames);
+        let tiers = match schedule {
+            Schedule::FiveSmooth60 => Tiers::FiveSmooth {
+                short: Tier::<60>::new(impulses, 60, taps.min(960))?,
+                middle: Tier::<480>::new(impulses, 960, taps.min(7680))?,
+                late: Tier::<3840>::new(impulses, 7680, taps)?,
+            },
+            Schedule::PowerOfTwo64 => Tiers::PowerOfTwo {
+                short: Tier::<64>::new(impulses, 64, taps.min(1024))?,
+                middle: Tier::<512>::new(impulses, 1024, taps.min(8192))?,
+                late: Tier::<4096>::new(impulses, 8192, taps)?,
+            },
+        };
         Ok(Self {
             head,
             planes: vec![[0.; HEAD]; impulses.len()],
@@ -130,12 +160,36 @@ impl Nupols {
             short: Tier::new(impulses, HEAD, taps.min(2 * MID))?,
             middle: Tier::new(impulses, 2 * MID, taps.min(2 * TAIL))?,
             late: Tier::new(impulses, 2 * TAIL, taps)?,
-            schedule: Schedule::for_block(block_frames),
+            schedule,
+            tiers,
         })
     }
 
     pub const fn schedule(&self) -> Schedule {
         self.schedule
+    }
+
+    pub fn tier_lengths(&self) -> (usize, usize, usize) {
+        match &self.tiers {
+            Tiers::FiveSmooth {
+                short,
+                middle,
+                late,
+            } => (
+                short.as_ref().map_or(0, |_| 60),
+                middle.as_ref().map_or(0, |_| 480),
+                late.as_ref().map_or(0, |_| 3840),
+            ),
+            Tiers::PowerOfTwo {
+                short,
+                middle,
+                late,
+            } => (
+                short.as_ref().map_or(0, |_| 64),
+                middle.as_ref().map_or(0, |_| 512),
+                late.as_ref().map_or(0, |_| 4096),
+            ),
+        }
     }
 
     pub fn channels(&self) -> usize {
@@ -648,6 +702,17 @@ mod schedule_tests {
         assert_eq!(Schedule::for_block(128), Schedule::PowerOfTwo64);
         assert_eq!(Schedule::FiveSmooth60.partitions(), (60, 480, 3840));
         assert_eq!(Schedule::PowerOfTwo64.partitions(), (64, 512, 4096));
+    }
+
+    #[test]
+    fn selected_schedule_prepares_real_const_generic_tiers() {
+        let ir = vec![[vec![0.125; 9_000], vec![0.0625; 9_000]]; 2];
+        let smooth = Nupols::new_for_block(&ir, 120).unwrap();
+        assert_eq!(smooth.schedule(), Schedule::FiveSmooth60);
+        assert_eq!(smooth.tier_lengths(), (60, 480, 3840));
+        let power = Nupols::new_for_block(&ir, 64).unwrap();
+        assert_eq!(power.schedule(), Schedule::PowerOfTwo64);
+        assert_eq!(power.tier_lengths(), (64, 512, 4096));
     }
 
     #[test]

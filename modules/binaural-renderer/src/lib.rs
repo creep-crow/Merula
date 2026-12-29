@@ -755,21 +755,10 @@ impl BinauralEngine {
                     (y / radius) as f32,
                 ]
             };
-            // Only the selected direct objects and active beds enter the
-            // isolated early bus. Overflow objects continue through the
-            // diffuse FOA send below and never consume private early state.
-            if early_direct {
-                let flight = (radius.max(0.) * SAMPLE_RATE_HZ as f64 / 343.).ceil() as usize;
-                let delay = direct_path::REFERENCE_DELAY
-                    .saturating_add(flight)
-                    .min(hoa_bus::EARLY_SH_RING_FRAMES - 1);
-                self.early_sh.push_foa_ramped(
-                    delay,
-                    basis,
-                    pcm,
-                    [first / SPATIAL_SCALE, step / SPATIAL_SCALE],
-                );
-            }
+            // Mode 2's image-source reflector is the canonical early return.
+            // Do not enqueue a delayed direct copy in the isolated decoder.
+            // Overflow objects continue through the diffuse FOA send below
+            // and never consume private early state.
             if step == 0. {
                 let weights = basis.map(|v| v * first);
                 for (x, send) in pcm.iter().zip(&mut self.send) {
@@ -992,23 +981,26 @@ impl BinauralEngine {
                 self.bus.add_native(hoa_scenes);
             }
             self.bus.finish_add(&mut self.spatial);
-            // The private early SH decoder is an independent Path C source.
-            // Decode it after direct Path B and add it before the late room
-            // field so room-off sessions leave both direct paths untouched.
-            self.early_sh.finish(&mut self.early_sh_scratch);
-            for (dst, early) in self.spatial.iter_mut().zip(&self.early_sh_scratch) {
-                dst[0] += early[0];
-                dst[1] += early[1];
-            }
             for x in self.spatial.iter_mut().flatten() {
                 *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
             }
             if wet {
+                // The isolated early bus is fed with source-scale samples,
+                // then decoded after Path B has returned to output scale.
+                // This keeps dry sessions bit-identical and avoids a second
+                // SPATIAL_SCALE division.
+                self.early_sh.finish(&mut self.early_sh_scratch);
+                for (dst, early) in self.spatial.iter_mut().zip(&self.early_sh_scratch) {
+                    dst[0] += early[0];
+                    dst[1] += early[1];
+                }
                 for x in self.send.iter_mut().flatten() {
                     *x =
                         flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
                 }
                 self.room.add(&self.send, &mut self.spatial, &self.pose);
+            } else {
+                self.early_sh.reset();
             }
         }
         self.protect.advance(scene.frames);

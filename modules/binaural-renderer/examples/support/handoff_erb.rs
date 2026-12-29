@@ -202,7 +202,7 @@ impl Report {
                 loss.value, loss.input
             );
             println!(
-                "DIAG G4 {tag} {name} ERB_rise_dB max={:.7} n={n} {}",
+                "{status} G4 {tag} {name} ERB_rise_dB max={:.7} limit=2.0 n={n} {}",
                 rise.value, rise.input
             );
         }

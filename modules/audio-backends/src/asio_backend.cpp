@@ -796,14 +796,7 @@ void AsioRenderer::DiscardConsumed(InterleavedPcmQueue& queue) const {
     queue.DiscardBefore(std::max(0., p.ConsumedFrame() - history));
 }
 std::uint64_t AsioRenderer::BufferedFrames(const InterleavedPcmQueue& queue) const {return queue.FramesAvailable(impl_->ConsumedFrame());}
-std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& queue) const {
-    // A JIT route intentionally removes the long software-period reserve,
-    // but frame zero must still leave one callback's worth of source PCM
-    // available to the prime/service loop.
-    return (std::max)(
-        std::uint64_t(impl_->bufferFrames),
-        queue.FramesAvailable(impl_->SourceFrame()));
-}
+std::uint64_t AsioRenderer::MinimumFramesAvailable(const InterleavedPcmQueue& queue) const { return queue.FramesAvailable(impl_->SourceFrame()); }
 std::uint32_t AsioRenderer::MaximumBufferFrames() const {
     const double maxStep = impl_->MaximumResampleStep(impl_->rate);
     const std::uint32_t lookahead = impl_->UsesSinc() ? HighQualitySinc::Radius(maxStep) + 2 : 0;

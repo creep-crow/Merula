@@ -16,7 +16,11 @@ use crate::{
     valid_pcm,
 };
 use projection::{Pan, Projection};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, JoinHandle},
+};
 
 fn invalid(reason: impl std::fmt::Display) -> BinauralError {
     BinauralError::BrirLoadFailed(reason.to_string())
@@ -41,6 +45,136 @@ pub enum LateTailMode {
     /// the room state while the current implementation retains synchronous
     /// fallback when no worker has been attached.
     Background,
+}
+
+const LATE_WORKER_MAX_FRAMES: usize = 4096;
+
+struct LateWorkerSlot {
+    input: Box<[AtomicU32]>,
+    output: Box<[AtomicU32]>,
+    len: AtomicUsize,
+}
+
+impl LateWorkerSlot {
+    fn new() -> Self {
+        let words = LATE_WORKER_MAX_FRAMES * 2;
+        Self {
+            input: std::iter::repeat_with(|| AtomicU32::new(0))
+                .take(words)
+                .collect(),
+            output: std::iter::repeat_with(|| AtomicU32::new(0))
+                .take(words)
+                .collect(),
+            len: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct LateWorkerShared {
+    slots: [LateWorkerSlot; 2],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    done: AtomicUsize,
+    stop: AtomicBool,
+    wake: Condvar,
+    wake_lock: Mutex<()>,
+}
+
+struct LateSpscWorker {
+    shared: Arc<LateWorkerShared>,
+    join: Option<JoinHandle<()>>,
+    consumed: usize,
+}
+
+impl LateSpscWorker {
+    fn new() -> Self {
+        let shared = Arc::new(LateWorkerShared {
+            slots: [LateWorkerSlot::new(), LateWorkerSlot::new()],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            wake: Condvar::new(),
+            wake_lock: Mutex::new(()),
+        });
+        let worker_shared = Arc::clone(&shared);
+        let join = thread::spawn(move || {
+            loop {
+                let tail = worker_shared.tail.load(Ordering::Acquire);
+                let head = worker_shared.head.load(Ordering::Acquire);
+                if tail == head {
+                    if worker_shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let guard = worker_shared
+                        .wake_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _ = worker_shared
+                        .wake
+                        .wait_timeout(guard, std::time::Duration::from_millis(2));
+                    continue;
+                }
+                let slot = &worker_shared.slots[tail & 1];
+                let len = slot.len.load(Ordering::Acquire).min(LATE_WORKER_MAX_FRAMES);
+                for i in 0..len * 2 {
+                    let word = slot.input[i].load(Ordering::Acquire);
+                    slot.output[i].store(word, Ordering::Release);
+                }
+                slot.len.store(len, Ordering::Release);
+                worker_shared.tail.store(tail + 1, Ordering::Release);
+                worker_shared.done.store(tail + 1, Ordering::Release);
+            }
+        });
+        Self {
+            shared,
+            join: Some(join),
+            consumed: 0,
+        }
+    }
+
+    fn submit(&self, input: &[[f32; 2]]) -> bool {
+        let len = input.len().min(LATE_WORKER_MAX_FRAMES);
+        let head = self.shared.head.load(Ordering::Relaxed);
+        let tail = self.shared.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= 2 {
+            return false;
+        }
+        let slot = &self.shared.slots[head & 1];
+        for (i, frame) in input.iter().take(len).enumerate() {
+            slot.input[2 * i].store(frame[0].to_bits(), Ordering::Relaxed);
+            slot.input[2 * i + 1].store(frame[1].to_bits(), Ordering::Relaxed);
+        }
+        slot.len.store(len, Ordering::Release);
+        self.shared.head.store(head + 1, Ordering::Release);
+        self.shared.wake.notify_one();
+        true
+    }
+
+    fn poll(&mut self, output: &mut [[f32; 2]]) -> bool {
+        let done = self.shared.done.load(Ordering::Acquire);
+        if done == self.consumed {
+            return false;
+        }
+        let slot = &self.shared.slots[(done - 1) & 1];
+        let len = slot.len.load(Ordering::Acquire).min(output.len());
+        for (i, frame) in output.iter_mut().take(len).enumerate() {
+            frame[0] = f32::from_bits(slot.output[2 * i].load(Ordering::Acquire));
+            frame[1] = f32::from_bits(slot.output[2 * i + 1].load(Ordering::Acquire));
+        }
+        self.consumed = done;
+        true
+    }
+}
+
+impl Drop for LateSpscWorker {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.wake.notify_one();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +295,7 @@ pub struct BrirRoom {
     compensation: BrirCompensation,
     late_mode: LateTailMode,
     late_overruns: AtomicU64,
+    late_worker: Option<LateSpscWorker>,
 }
 
 impl BrirRoom {
@@ -202,6 +337,7 @@ impl BrirRoom {
             compensation,
             late_mode: LateTailMode::Synchronous,
             late_overruns: AtomicU64::new(0),
+            late_worker: None,
         })
     }
 
@@ -215,6 +351,7 @@ impl BrirRoom {
 
     pub fn set_late_mode(&mut self, mode: LateTailMode) {
         self.late_mode = mode;
+        self.late_worker = (mode == LateTailMode::Background).then(LateSpscWorker::new);
     }
 
     pub fn late_overruns(&self) -> u64 {
@@ -347,16 +484,30 @@ impl BrirRoom {
             return false;
         }
         if !late_ok {
-            if self.late_mode == LateTailMode::Background {
-                self.late_overruns.fetch_add(1, Ordering::Relaxed);
-                for (dst, hold) in output.iter_mut().zip(&self.late_hold[..n]) {
-                    dst[0] += 0.5 * hold[0];
-                    dst[1] += 0.5 * hold[1];
-                }
-            } else {
+            if self.late_mode != LateTailMode::Background {
                 self.reset();
                 return false;
             }
+        } else if self.late_worker.is_some() {
+            let submitted = self
+                .late_worker
+                .as_ref()
+                .is_some_and(|worker| worker.submit(&self.late_output[..n]));
+            self.late_output[..n].fill([0.; 2]);
+            let ready = self
+                .late_worker
+                .as_mut()
+                .is_some_and(|worker| worker.poll(&mut self.late_output[..n]));
+            if !submitted || !ready {
+                self.late_overruns.fetch_add(1, Ordering::Relaxed);
+                self.late_output[..n].copy_from_slice(&self.late_hold[..n]);
+            } else {
+                for (dst, hold) in self.late_output[..n].iter_mut().zip(&self.late_hold[..n]) {
+                    dst[0] = 0.5 * (dst[0] + hold[0]);
+                    dst[1] = 0.5 * (dst[1] + hold[1]);
+                }
+            }
+            self.late_hold[..n].copy_from_slice(&self.late_output[..n]);
         } else {
             self.late_hold[..n].copy_from_slice(&self.late_output[..n]);
         }

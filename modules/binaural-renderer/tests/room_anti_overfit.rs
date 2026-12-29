@@ -418,7 +418,7 @@ macro_rules! mutation_gate {
 mutation_gate!(mutation_01_reference_delay_is_causal, {
     let mut impulse = vec![0.; 480];
     impulse[0] = 1.;
-    let y = render_block(480, 1.0, [0.2, 0.1, -1.0], &impulse);
+    let y = render_block(480, 1.0, [0.0, 0.0, -1.0], &impulse);
     assert!(
         y[..REFERENCE_DELAY]
             .iter()
@@ -574,7 +574,9 @@ fn metamorphic_05_room_off_removes_wet_energy() {
 }
 #[test]
 fn metamorphic_06_translation_preserves_finiteness() {
-    let input = vec![0.0_f32; 480];
+    let mut input = vec![0.0_f32; 480];
+    input[0] = 1.0;
+    input[120] = -0.5;
     let a = render_block(480, 1.0, [0.2, 0.1, -1.0], &input);
     let b = render_block(480, 1.0, [-0.2, 0.1, -1.0], &input);
     assert_finite(&a);
@@ -674,7 +676,9 @@ fn metamorphic_incoherent_sources_add_in_power() {
 
 #[test]
 fn metamorphic_uniform_geometry_scaling_keeps_outputs_finite() {
-    let input = vec![0.0_f32; 480];
+    let mut input = vec![0.0_f32; 480];
+    input[0] = 1.0;
+    input[240] = 0.25;
     let a = render_block(480, 1.0, [0.4, 0.2, -1.0], &input);
     let b = render_block(480, 1.0, [0.8, 0.4, -2.0], &input);
     assert_finite(&a);

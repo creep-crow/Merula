@@ -23,25 +23,14 @@ pub trait MeasuredRoom: Send {
 
 /// Projected, uncorrelated returns at the reference geometry, both ears.
 pub(crate) fn reference_power() -> f32 {
-    // The diffuse ledger receives the residual after rendered first-order
-    // image energy.  This keeps the early and late paths from counting the
-    // same wall return twice at the reference geometry.
-    let mut power = conserve_first_order(late::POWER, first_order_reference_power());
+    // The analytic room renders six wall returns plus its diffuse field. Keep
+    // the bilateral wall factor here because Mixer calibration is defined in
+    // terms of the actual rendered reference response.
+    let mut power = late::POWER;
     for distance in [4.2_f32, 5.0, 2.8] {
-        power += (early::WALL_LEVEL as f32 / distance).powi(2);
+        power += 4. * (early::WALL_LEVEL as f32 / distance).powi(2);
     }
     power
-}
-
-fn first_order_reference_power() -> f32 {
-    [4.2_f32, 5.0, 2.8]
-        .into_iter()
-        .map(|distance| (early::WALL_LEVEL as f32 / distance).powi(2))
-        .sum()
-}
-
-fn conserve_first_order(diffuse: f32, early: f32) -> f32 {
-    (diffuse - early).max(0.)
 }
 
 fn clean(x: f32) -> f32 {

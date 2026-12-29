@@ -711,8 +711,8 @@
     },
     {
       "path": "modules/audio-backends/src/asio_backend.cpp",
-      "bytes": 50399,
-      "sha256": "35eee786177575a087eb1ad562f393ba337671bf797ad12f40005c7b68d780b8"
+      "bytes": 50137,
+      "sha256": "4f628ab30f3cead85091c0cb22dd6a53f76955dc77c99d5f6e1842ef2e121597"
     },
     {
       "path": "modules/audio-backends/src/asio_backend.h",
@@ -1208,10 +1208,10 @@
     },
     {
       "path": "modules/binaural-renderer/examples/support/handoff_erb.rs",
-      "sha256": "4c24ad59123460736b71766aed98bd3b8aba072c556db8e6f083adb43ad4003d",
+      "sha256": "f198769f105a76485647c66a55b145776ebdf8a087702f0b55051c8a6d477d47",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 10211
+      "bytes": 10225
     },
     {
       "path": "modules/binaural-renderer/examples/support/mmcss.rs",
@@ -1259,8 +1259,8 @@
       "path": "modules/binaural-renderer/src/brir.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "2e204684e225f81ae753d5eff7e132341b3c667a7f620b72b66ce3938ab1860b",
-      "bytes": 16051
+      "sha256": "b7848b0f614b75aa3789802fcba2dcf734ae52b426d4a9bd4f52edc2cdbc2fa1",
+      "bytes": 21343
     },
     {
       "path": "modules/binaural-renderer/src/brir/projection.rs",
@@ -1355,10 +1355,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/glide/design.rs",
-      "sha256": "d925777b9ded3a5bb878113a30c48f333dfd5f177abaf3ed39367cc040ad0826",
+      "sha256": "50f177f4ce09b46c81931715d9e523e4a7d299f8c421b025161af0b15ca8cb74",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 25808
+      "bytes": 25334
     },
     {
       "path": "modules/binaural-renderer/src/glide/guard.rs",
@@ -1434,8 +1434,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a776d0fb8d73d2665dddac6d42315bd8235613103c297a13fb863cf745b65a16",
-      "bytes": 43358
+      "sha256": "42bb1e666481cc4217999fba71c6eabc40f1f1fb0bc7ce59ac5bb32e5c29d9c0",
+      "bytes": 43027
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1462,8 +1462,8 @@
       "path": "modules/binaural-renderer/src/nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f36533caa4422631949cff83bdd96669963114e1a23f87beb5783c2ed1814fba",
-      "bytes": 24520
+      "sha256": "be01fb94118e5803b4c3862e154c9878ba9b31d1927a14db6f762ba96013c33b",
+      "bytes": 26776
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",
@@ -1490,8 +1490,8 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "77c32cc30fcfb4502b258b5e79664328a86ac6b951ca77c87c9d8505dd557392",
-      "bytes": 11667
+      "sha256": "2c3fbe4ae2fce171915a79472abc8349e69080fb1d67ce9dbfa040f70ff48c57",
+      "bytes": 11356
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
@@ -1504,8 +1504,8 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "f0c097327ec5e7e9189d8e2f94d8e995bc279824e400b1d93ca23f511cf05a69",
-      "bytes": 30238
+      "sha256": "626e3f0c85056fbec991d103d255be5b5b520a9fc80ef4408c3ee9ecf72a4cb5",
+      "bytes": 30693
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
@@ -1532,8 +1532,8 @@
       "path": "modules/binaural-renderer/src/room/late/scatter.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "403485dc282fe9e88572777180d7689945255452a988b633e54bcfed2f9e01fd",
-      "bytes": 9146
+      "sha256": "be93fa02ff143e664afc4fe0418947205fc6fa321e80ea8fd64c17b6824ae3dd",
+      "bytes": 9157
     },
     {
       "path": "modules/binaural-renderer/src/room/late/velvet.rs",
@@ -8576,10 +8576,10 @@
     },
     {
       "path": "modules/binaural-renderer/tests/room_anti_overfit.rs",
-      "sha256": "b8f4fb0eb8784ba18b4c40e4224fd65cf39dc953b885bb022f51898d604c4035",
+      "sha256": "ec90978aa3b85c3e53b55365946d65e16b85e3191825aaaf5466d4031e624727",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 21574
+      "bytes": 21668
     }
   ],
   "merulaChanges": "Modified by the Merula project on 2026-12-27. Original source and base revisions retained for provenance. See MODIFICATIONS.md."
