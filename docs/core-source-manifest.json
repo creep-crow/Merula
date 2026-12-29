@@ -7122,10 +7122,10 @@
     },
     {
       "path": "modules/zig-scheduler/_scheduler_test_support.py",
-      "sha256": "c8b57cb640d5931967b1808ce79301d56ac8f8e5db409e11a46c95ddb292494f",
+      "sha256": "9434febe05ce91e239d6779fc0aac27f825a6ca2797524e3bf57c0583f72f0f4",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 5750
+      "bytes": 6486
     },
     {
       "path": "modules/zig-scheduler/aoip_config.zig",
