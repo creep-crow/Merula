@@ -6,6 +6,7 @@ let seq = 0;
 let connectionGeneration = 0;
 let revision = 0;
 let inFlightRunId = 0;
+let inFlightDiscovery = false;
 let debounceTimer = null;
 let debounceIsBoundsOnly = false;
 let retryTimer = null;
@@ -13,14 +14,18 @@ let retryAttempt = 0;
 let pendingReason = null;
 let pendingIsBoundsOnly = false;
 let needsFullRefresh = true;
+let needsTargetRefresh = false;
 let snapshotValid = false;
 let lastValidSnapshotSeq = 0;
 let lastSnapshotPayload = null;
+let lastActivityAt = 0;
 let currentRemovedSet = null;
 
 const SNAPSHOT_DEBOUNCE_MS = 75;
 const BOUNDS_DEBOUNCE_MS = 250;
 const KEEPALIVE_INTERVAL_MS = 1000;
+const DISCOVERY_TIMEOUT_MS = 1500;
+const SNAPSHOT_EXPIRY_MS = 3000;
 const RETRY_BASE_DELAY_MS = 250;
 const RETRY_MAX_DELAY_MS = 4000;
 const WEB_URL_RE = /^(https?|file):/;
@@ -35,6 +40,33 @@ const tabGenerations = new Map();
 
 function isWebUrl(url) {
   return WEB_URL_RE.test(url || '');
+}
+
+function hasValidTargetId(targetId) {
+  return typeof targetId === 'string' && targetId.length > 0;
+}
+
+function hasValidActiveTopFrame(frames) {
+  if (!Array.isArray(frames) || frames.length === 0) return false;
+  return frames.some(
+    f => f && typeof f === 'object' && f.frameId === 0 && f.lifecycle === 'active' && f.processId >= 0 && Boolean(f.documentId),
+  );
+}
+
+function withDeadline(promise, label, timeoutMs = DISCOVERY_TIMEOUT_MS) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timer = null;
+      reject(new Error(`Merula discovery timeout: ${label}`));
+    }, timeoutMs);
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  });
 }
 
 function getTabGeneration(tabId) {
@@ -64,7 +96,7 @@ function normalizeBounds(win) {
 
 function normalizeFrames(frames) {
   return (frames || [])
-    .filter(f => f.documentLifecycle === 'active' && f.processId >= 0)
+    .filter(f => f && f.documentLifecycle === 'active' && f.processId >= 0)
     .map(f => ({
       frameId: f.frameId,
       parentFrameId: f.parentFrameId,
@@ -72,6 +104,26 @@ function normalizeFrames(frames) {
       processId: f.processId,
       lifecycle: f.documentLifecycle,
     }));
+}
+
+function reconcileTargets(targets, removed) {
+  if (!Array.isArray(targets)) return false;
+  const nextTargets = new Map();
+  for (const t of targets) {
+    if (t && t.tabId !== undefined && hasValidTargetId(t.id) && !removed.has(t.tabId)) {
+      nextTargets.set(t.tabId, t.id);
+    }
+  }
+  targetByTab.clear();
+  for (const [id, targetId] of nextTargets) {
+    targetByTab.set(id, targetId);
+  }
+  for (const tabId of tabCache.keys()) {
+    if (!removed.has(tabId) && !hasValidTargetId(targetByTab.get(tabId))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function upsertTab(tab) {
@@ -100,33 +152,53 @@ function removeTabFromCache(tabId) {
 function sendInvalidateTab(tabId) {
   lastSnapshotPayload = null;
   if (socket?.readyState === WebSocket.OPEN) {
+    lastActivityAt = Date.now();
     socket.send(JSON.stringify({version: 1, instance, seq: ++seq, invalidateTab: tabId}));
   }
 }
 
-function invalidateSnapshotState() {
+function invalidateSnapshotState(sendMessage = true) {
   const wasValid = snapshotValid;
   snapshotValid = false;
   lastValidSnapshotSeq = 0;
   lastSnapshotPayload = null;
-  if (wasValid && socket?.readyState === WebSocket.OPEN) {
+  if (sendMessage && wasValid && socket?.readyState === WebSocket.OPEN) {
+    lastActivityAt = Date.now();
     socket.send(JSON.stringify({version: 1, instance, seq: ++seq, invalidateAll: true}));
   }
 }
 
+function hasCompleteSnapshotState() {
+  if (needsFullRefresh || needsTargetRefresh || dirtyTabs.size > 0) return false;
+  for (const tabId of tabCache.keys()) {
+    if (!hasValidActiveTopFrame(frameCache.get(tabId))) return false;
+    if (!hasValidTargetId(targetByTab.get(tabId))) return false;
+  }
+  return true;
+}
+
+function isOwnershipUncertain() {
+  return inFlightDiscovery || !hasCompleteSnapshotState();
+}
+
 function sendKeepalive() {
   if (socket?.readyState !== WebSocket.OPEN) return;
+  const nowMs = Date.now();
+  const expired = lastActivityAt > 0 && nowMs - lastActivityAt > SNAPSHOT_EXPIRY_MS;
+  lastActivityAt = nowMs;
+  if (expired) {
+    invalidateSnapshotState(false);
+    needsFullRefresh = true;
+    socket.send(JSON.stringify({version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid: false}));
+    snapshot('expired');
+    return;
+  }
+  if (isOwnershipUncertain()) {
+    invalidateSnapshotState(false);
+  }
   const payload = {version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid};
   if (snapshotValid) payload.snapshotSeq = lastValidSnapshotSeq;
   socket.send(JSON.stringify(payload));
-}
-
-function hasCompleteFrameCache() {
-  if (needsFullRefresh || dirtyTabs.size > 0) return false;
-  for (const tabId of tabCache.keys()) {
-    if (!frameCache.has(tabId)) return false;
-  }
-  return true;
 }
 
 function buildRows() {
@@ -172,12 +244,15 @@ function scheduleRetry(reason) {
 async function refreshFullCache(connGen, runId, removed) {
   const startTabGens = new Map(tabGenerations);
   const [tabs, targets, windows] = await Promise.all([
-    chrome.tabs.query({}),
-    chrome.debugger.getTargets(),
-    chrome.windows.getAll(),
+    withDeadline(chrome.tabs.query({}), 'tabs.query'),
+    withDeadline(chrome.debugger.getTargets(), 'debugger.getTargets'),
+    withDeadline(chrome.windows.getAll(), 'windows.getAll'),
   ]);
   if (!isRunActive(connGen, runId)) {
     return {aborted: true, hadFailure: false, hadStale: false};
+  }
+  if (!Array.isArray(tabs) || !Array.isArray(targets) || !Array.isArray(windows)) {
+    throw new Error('Merula invalid full-refresh discovery response');
   }
 
   const nextTabs = new Map();
@@ -211,13 +286,6 @@ async function refreshFullCache(connGen, runId, removed) {
     webTabs.push({tabId: t.id, expectedGen});
   }
 
-  const nextTargets = new Map();
-  for (const t of targets) {
-    if (t.tabId !== undefined && !removed.has(t.tabId)) {
-      nextTargets.set(t.tabId, t.id);
-    }
-  }
-
   const nextBounds = new Map();
   for (const w of windows) {
     if (w.id !== undefined) {
@@ -228,11 +296,15 @@ async function refreshFullCache(connGen, runId, removed) {
   const frameResults = await Promise.all(
     webTabs.map(async ({tabId, expectedGen}) => {
       try {
-        const frames = await chrome.webNavigation.getAllFrames({tabId});
+        const frames = await withDeadline(chrome.webNavigation.getAllFrames({tabId}), 'webNavigation.getAllFrames');
         if (!Array.isArray(frames)) {
           return {tabId, expectedGen, ok: false, frames: null};
         }
-        return {tabId, expectedGen, ok: true, frames: normalizeFrames(frames)};
+        const normalized = normalizeFrames(frames);
+        if (!hasValidActiveTopFrame(normalized)) {
+          return {tabId, expectedGen, ok: false, frames: null};
+        }
+        return {tabId, expectedGen, ok: true, frames: normalized};
       } catch {
         return {tabId, expectedGen, ok: false, frames: null};
       }
@@ -259,9 +331,11 @@ async function refreshFullCache(connGen, runId, removed) {
     if (!removed.has(id) && !tabCache.has(id)) tabCache.set(id, entry);
   }
 
-  targetByTab.clear();
-  for (const [id, targetId] of nextTargets) {
-    if (!removed.has(id)) targetByTab.set(id, targetId);
+  let hadFailure = false;
+  let hadStale = false;
+  if (!reconcileTargets(targets, removed)) {
+    needsTargetRefresh = true;
+    hadFailure = true;
   }
 
   windowBounds.clear();
@@ -269,8 +343,6 @@ async function refreshFullCache(connGen, runId, removed) {
     windowBounds.set(id, b);
   }
 
-  let hadFailure = false;
-  let hadStale = false;
   frameCache.clear();
   for (const {tabId, expectedGen, ok, frames} of frameResults) {
     if (removed.has(tabId) || !tabCache.has(tabId)) continue;
@@ -295,7 +367,7 @@ async function refreshFullCache(connGen, runId, removed) {
   return {aborted: false, hadFailure, hadStale};
 }
 
-async function refreshDirtyTabs(dirtyIds, connGen, runId, removed) {
+async function refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, removed) {
   let hadFailure = false;
   let hadStale = false;
   const failedIds = new Set();
@@ -306,7 +378,7 @@ async function refreshDirtyTabs(dirtyIds, connGen, runId, removed) {
       unresolvedIds.map(async tabId => {
         const callGen = getTabGeneration(tabId);
         try {
-          const tab = await chrome.tabs.get(tabId);
+          const tab = await withDeadline(chrome.tabs.get(tabId), 'tabs.get');
           if (!tab) return {tabId, callGen, ok: false, tab: null};
           return {tabId, callGen, ok: true, tab};
         } catch {
@@ -332,15 +404,14 @@ async function refreshDirtyTabs(dirtyIds, connGen, runId, removed) {
   }
 
   let webDirtyIds = dirtyIds.filter(id => tabCache.has(id) && !removed.has(id) && !failedIds.has(id));
-  if (webDirtyIds.some(id => !targetByTab.has(id))) {
-    const targets = await chrome.debugger.getTargets();
+  if (doTargetRefresh || webDirtyIds.some(id => !hasValidTargetId(targetByTab.get(id)))) {
+    const targets = await withDeadline(chrome.debugger.getTargets(), 'debugger.getTargets');
     if (!isRunActive(connGen, runId)) {
       return {aborted: true, hadFailure: false, hadStale: false};
     }
-    for (const t of targets) {
-      if (t.tabId !== undefined && !removed.has(t.tabId)) {
-        targetByTab.set(t.tabId, t.id);
-      }
+    if (!reconcileTargets(targets, removed)) {
+      needsTargetRefresh = true;
+      hadFailure = true;
     }
   }
 
@@ -352,9 +423,12 @@ async function refreshDirtyTabs(dirtyIds, connGen, runId, removed) {
     }
   }
   if (missingWindow) {
-    const windows = await chrome.windows.getAll();
+    const windows = await withDeadline(chrome.windows.getAll(), 'windows.getAll');
     if (!isRunActive(connGen, runId)) {
       return {aborted: true, hadFailure: false, hadStale: false};
+    }
+    if (!Array.isArray(windows)) {
+      throw new Error('Merula invalid windows.getAll response');
     }
     for (const w of windows) {
       if (w.id !== undefined) windowBounds.set(w.id, normalizeBounds(w));
@@ -367,11 +441,15 @@ async function refreshDirtyTabs(dirtyIds, connGen, runId, removed) {
       webDirtyIds.map(async tabId => {
         const callGen = getTabGeneration(tabId);
         try {
-          const frames = await chrome.webNavigation.getAllFrames({tabId});
+          const frames = await withDeadline(chrome.webNavigation.getAllFrames({tabId}), 'webNavigation.getAllFrames');
           if (!Array.isArray(frames)) {
             return {tabId, callGen, ok: false, frames: null};
           }
-          return {tabId, callGen, ok: true, frames: normalizeFrames(frames)};
+          const normalized = normalizeFrames(frames);
+          if (!hasValidActiveTopFrame(normalized)) {
+            return {tabId, callGen, ok: false, frames: null};
+          }
+          return {tabId, callGen, ok: true, frames: normalized};
         } catch {
           return {tabId, callGen, ok: false, frames: null};
         }
@@ -418,21 +496,33 @@ async function snapshot(reason) {
   currentRemovedSet = removed;
 
   const doFull = needsFullRefresh;
+  const doTargetRefresh = !doFull && needsTargetRefresh;
   const dirtyIds = doFull ? [] : [...dirtyTabs];
   if (doFull) {
     needsFullRefresh = false;
+    needsTargetRefresh = false;
     dirtyTabs.clear();
   } else {
+    needsTargetRefresh = false;
     dirtyTabs.clear();
   }
+  inFlightDiscovery = doFull || doTargetRefresh || dirtyIds.length > 0;
 
   try {
     let result = {aborted: false, hadFailure: false, hadStale: false};
     if (doFull) {
       result = await refreshFullCache(connGen, runId, removed);
     } else if (dirtyIds.length > 0) {
-      result = await refreshDirtyTabs(dirtyIds, connGen, runId, removed);
+      result = await refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, removed);
     } else {
+      if (doTargetRefresh) {
+        const targets = await withDeadline(chrome.debugger.getTargets(), 'debugger.getTargets');
+        if (!isRunActive(connGen, runId)) return;
+        if (!reconcileTargets(targets, removed)) {
+          needsTargetRefresh = true;
+          result.hadFailure = true;
+        }
+      }
       let missingWindow = false;
       for (const t of tabCache.values()) {
         if (t.windowId !== undefined && !windowBounds.has(t.windowId)) {
@@ -441,8 +531,12 @@ async function snapshot(reason) {
         }
       }
       if (missingWindow) {
-        const windows = await chrome.windows.getAll();
+        inFlightDiscovery = true;
+        const windows = await withDeadline(chrome.windows.getAll(), 'windows.getAll');
         if (!isRunActive(connGen, runId)) return;
+        if (!Array.isArray(windows)) {
+          throw new Error('Merula invalid windows.getAll response');
+        }
         for (const w of windows) {
           if (w.id !== undefined) windowBounds.set(w.id, normalizeBounds(w));
         }
@@ -460,7 +554,8 @@ async function snapshot(reason) {
       return;
     }
 
-    if (!hasCompleteFrameCache()) {
+    if (!hasCompleteSnapshotState()) {
+      invalidateSnapshotState();
       if (pendingReason === null && debounceTimer === null) {
         pendingReason = 'stale-refresh';
         pendingIsBoundsOnly = false;
@@ -477,12 +572,14 @@ async function snapshot(reason) {
     const nextSeq = ++seq;
     snapshotValid = true;
     lastValidSnapshotSeq = nextSeq;
+    lastActivityAt = Date.now();
     socket.send(JSON.stringify({version: 1, instance, seq: nextSeq, reason, blockedTabs, tabs: rows}));
   } catch (e) {
     if (!isRunActive(connGen, runId)) return;
     if (doFull) {
       needsFullRefresh = true;
     } else {
+      if (doTargetRefresh) needsTargetRefresh = true;
       for (const id of dirtyIds) {
         if (!removed.has(id)) dirtyTabs.add(id);
       }
@@ -495,6 +592,7 @@ async function snapshot(reason) {
     if (currentRemovedSet === removed) currentRemovedSet = null;
     if (inFlightRunId === runId) {
       inFlightRunId = 0;
+      inFlightDiscovery = false;
       if (pendingReason !== null && debounceTimer === null && retryTimer === null && socket?.readyState === WebSocket.OPEN) {
         const nextReason = pendingReason;
         pendingReason = null;
@@ -560,6 +658,7 @@ function committed(details) {
     bumpTabGeneration(details.tabId);
     dirtyTabs.add(details.tabId);
   }
+  needsTargetRefresh = true;
   scheduleSnapshot('committed');
 }
 
@@ -575,27 +674,33 @@ async function connect() {
     if (socket !== ws) return;
     connectionGeneration++;
     inFlightRunId = 0;
+    inFlightDiscovery = false;
     currentRemovedSet = null;
     clearScheduledSnapshot();
     clearRetryTimer();
     retryAttempt = 0;
     needsFullRefresh = true;
+    needsTargetRefresh = false;
     snapshotValid = false;
     lastValidSnapshotSeq = 0;
     lastSnapshotPayload = null;
+    lastActivityAt = Date.now();
     snapshot('connected');
   };
   ws.onclose = () => {
     if (socket !== ws) return;
     connectionGeneration++;
     inFlightRunId = 0;
+    inFlightDiscovery = false;
     currentRemovedSet = null;
     clearScheduledSnapshot();
     clearRetryTimer();
     retryAttempt = 0;
+    needsTargetRefresh = false;
     snapshotValid = false;
     lastValidSnapshotSeq = 0;
     lastSnapshotPayload = null;
+    lastActivityAt = 0;
     socket = null;
     setTimeout(connect, 1000);
   };
@@ -610,6 +715,7 @@ chrome.webNavigation.onErrorOccurred.addListener(d => {
     bumpTabGeneration(d.tabId);
     dirtyTabs.add(d.tabId);
   }
+  needsTargetRefresh = true;
   scheduleSnapshot('navigation-error');
 });
 chrome.webNavigation.onCompleted.addListener(d => {
@@ -617,6 +723,7 @@ chrome.webNavigation.onCompleted.addListener(d => {
     bumpTabGeneration(d.tabId);
     dirtyTabs.add(d.tabId);
   }
+  needsTargetRefresh = true;
   scheduleSnapshot('completed');
 });
 chrome.webNavigation.onTabReplaced.addListener(d => {
@@ -625,6 +732,7 @@ chrome.webNavigation.onTabReplaced.addListener(d => {
     bumpTabGeneration(d.replacedTabId);
     if (currentRemovedSet) currentRemovedSet.add(d.replacedTabId);
     removeTabFromCache(d.replacedTabId);
+    sendInvalidateTab(d.replacedTabId);
   }
   if (d?.tabId !== undefined) {
     bumpTabGeneration(d.tabId);
@@ -659,6 +767,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     tabCache.get(tabId).url = url;
   }
   dirtyTabs.add(tabId);
+  needsTargetRefresh = true;
   scheduleSnapshot('updated');
 });
 chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
@@ -666,9 +775,13 @@ chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
   if (cached && attachInfo?.newWindowId !== undefined) {
     cached.windowId = attachInfo.newWindowId;
   }
+  needsTargetRefresh = true;
   scheduleSnapshot('attached');
 });
-chrome.tabs.onDetached.addListener(() => scheduleSnapshot('detached'));
+chrome.tabs.onDetached.addListener(() => {
+  needsTargetRefresh = true;
+  scheduleSnapshot('detached');
+});
 chrome.windows.onBoundsChanged.addListener(win => {
   if (win && win.id !== undefined) {
     windowBounds.set(win.id, normalizeBounds(win));

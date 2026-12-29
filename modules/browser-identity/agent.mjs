@@ -11,18 +11,35 @@ import {atomicAsync,flushAtomicWrites} from './atomic-file.mjs';
 import {buildDiagnosticHookScript,buildDiagnosticPollScript,selectAudioRenderers,selectLogicalOwners,selectPhysicalStreams} from './media-internals-cache.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url));
 
+export const PEER_TTL_MS=3000;
+
 export function frame(socket,opcode,payload=Buffer.alloc(0)){const h=payload.length<126?Buffer.from([0x80|opcode,payload.length]):Buffer.from([0x80|opcode,126,payload.length>>8,payload.length&255]);socket.write(Buffer.concat([h,payload]));}
+
+function hasValidActiveTopFrame(frames){
+ if(!Array.isArray(frames)||frames.length===0)return false;
+ return frames.some(f=>f&&typeof f==='object'&&f.frameId===0&&f.lifecycle==='active'&&f.processId>=0&&Boolean(f.documentId));
+}
 
 export function collectOwners(peers,targetIds,now=Date.now()){
  const map=new Map();
  if(!targetIds)return map;
  for(const peer of peers){
-  if(!peer.latest||!peer.snapshotValid||peer.latest.instance!==peer.instance||now-peer.seen>3000)continue;
+  if(!peer.latest||!peer.snapshotValid||peer.latest.instance!==peer.instance||now-peer.seen>PEER_TTL_MS)continue;
   const blocked=new Set(peer.latest.blockedTabs||[]);
-  for(const t of peer.latest.tabs||[]){
-   if(blocked.has(t.tabId)||!targetIds.has(t.targetId))continue;
-   const top=t.frames?.find(f=>f.frameId===0&&f.lifecycle==='active');
-   if(!top?.documentId)continue;
+  const tabs=peer.latest.tabs||[];
+  let peerComplete=true;
+  for(const t of tabs){
+   if(blocked.has(t.tabId))continue;
+   if(typeof t.targetId!=='string'||!t.targetId||!targetIds.has(t.targetId)||!hasValidActiveTopFrame(t.frames)){
+    peerComplete=false;
+    break;
+   }
+  }
+  if(!peerComplete)continue;
+  for(const t of tabs){
+   if(blocked.has(t.tabId))continue;
+   const top=t.frames.find(f=>f.frameId===0&&f.lifecycle==='active'&&f.processId>=0&&Boolean(f.documentId));
+   if(!top)continue;
    for(const f of t.frames){
     if(f.processId<0||f.lifecycle!=='active')continue;
     const owner={instance:peer.instance,tabId:t.tabId,windowId:t.windowId,documentId:top.documentId,bounds:t.bounds};
@@ -40,7 +57,9 @@ function isValidSnapshotMessage(m){
  if(m.snapshotValid===false||m.complete===false||m.partial===true)return false;
  if(!Array.isArray(m.tabs)||m.tabs.length>512)return false;
  for(const t of m.tabs){
-  if(!t||typeof t!=='object'||!Number.isSafeInteger(t.tabId)||!Array.isArray(t.frames))return false;
+  if(!t||typeof t!=='object'||!Number.isSafeInteger(t.tabId))return false;
+  if(typeof t.targetId!=='string'||t.targetId.length===0)return false;
+  if(!hasValidActiveTopFrame(t.frames))return false;
  }
  return true;
 }
@@ -83,23 +102,30 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
     const m=JSON.parse(Buffer.concat(fragments).toString());
     fragments=[];
     if(m.version!==1||typeof m.instance!=='string'||!Number.isSafeInteger(m.seq))continue;
+    const currentNow=now();
     const hadPreviousValid=Boolean(peer.snapshotValid||peer.latest);
+    const expired=peer.seen>0&&currentNow-peer.seen>PEER_TTL_MS;
     const instanceChanged=peer.instance!==m.instance;
-    if(instanceChanged){
-     peer.instance=m.instance;
-     peer.seq=0;
+    if(instanceChanged||expired){
+     if(instanceChanged){
+      peer.instance=m.instance;
+      peer.seq=0;
+     }
      peer.latest=null;
      peer.snapshotValid=false;
      peer.snapshotSeq=0;
      peer.routeKey=undefined;
     }
-    if(m.seq<=peer.seq)continue;
-    peer.seq=m.seq;peer.seen=now();
+    if(m.seq<=peer.seq){
+     if(expired&&hadPreviousValid)invalidatePeer();
+     continue;
+    }
+    peer.seq=m.seq;peer.seen=currentNow;
     if(m.heartbeat===true){
      const invalidHeartbeat=m.snapshotValid===false||(peer.snapshotValid&&m.snapshotSeq!==undefined&&m.snapshotSeq!==peer.snapshotSeq);
      if(invalidHeartbeat&&(peer.snapshotValid||peer.latest||hadPreviousValid)){
       invalidatePeer();
-     }else if(instanceChanged&&hadPreviousValid){
+     }else if((instanceChanged||expired)&&hadPreviousValid){
       invalidatePeer();
      }
      continue;
@@ -126,7 +152,7 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
      peer.snapshotValid=true;
      peer.snapshotSeq=m.seq;
      if(changed)onPublish();
-    }else if(instanceChanged&&hadPreviousValid){
+    }else if((instanceChanged||expired)&&hadPreviousValid){
      invalidatePeer();
     }
    }

@@ -511,7 +511,7 @@ test('single-tab onCommitted or onCompleted calls getAllFrames exactly once for 
     assert.equal(worker.counts.getAllFrames, 1, `onCommitted must query getAllFrames exactly once (${tabCount} tabs)`);
     assert.deepEqual(worker.counts.getAllFramesTabIds, [targetTab]);
     assert.equal(worker.counts.tabsQuery, 0);
-    assert.equal(worker.counts.debuggerGetTargets, 0);
+    assert.equal(worker.counts.debuggerGetTargets, 1, `onCommitted must reconcile target IDs in O(1) (${tabCount} tabs)`);
     assert.equal(worker.counts.windowsGetAll, 0);
     assert.equal(agent.peer.latest.tabs.find(t => t.tabId === targetTab).frames[0].documentId, `doc-${targetTab}-committed`);
 
@@ -535,7 +535,7 @@ test('single-tab onCommitted or onCompleted calls getAllFrames exactly once for 
     assert.equal(worker.counts.getAllFrames, 1, `onCompleted must query getAllFrames exactly once (${tabCount} tabs)`);
     assert.deepEqual(worker.counts.getAllFramesTabIds, [otherTab]);
     assert.equal(worker.counts.tabsQuery, 0);
-    assert.equal(worker.counts.debuggerGetTargets, 0);
+    assert.equal(worker.counts.debuggerGetTargets, 1, `onCompleted must reconcile target IDs in O(1) (${tabCount} tabs)`);
     assert.equal(worker.counts.windowsGetAll, 0);
     assert.equal(agent.peer.latest.tabs.find(t => t.tabId === otherTab).frames[0].documentId, `doc-${otherTab}-completed`);
   }
@@ -1151,4 +1151,274 @@ test('agent separates connection liveness from snapshot validity, rejects partia
   assert.equal(agent.peer.seen, 8500);
   assert.equal(agent.peer.snapshotValid, false);
   assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+});
+
+test('pending getAllFrames promise for 10s invalidates old snapshot through deadlines and heartbeats, then recovers cleanly', async () => {
+  let hangTab2 = false;
+  const hungResolvers = [];
+  const attemptTimes = [];
+  const worker = createWorkerHarness(2, {
+    sharedRendererTabs: true,
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 2 && hangTab2) {
+          attemptTimes.push(worker.clock.now());
+          return new Promise(resolve => {
+            hungResolvers.push(() =>
+              resolve([
+                {
+                  frameId: 0,
+                  parentFrameId: -1,
+                  documentId: 'doc-2-late-hung',
+                  processId: 5000,
+                  documentLifecycle: 'active',
+                },
+              ]),
+            );
+          });
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrlShared = 'E'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrlShared}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(5000)?.size, 2);
+
+  // Tab 2 commits a navigation whose getAllFrames promise hangs for 10 seconds
+  hangTab2 = true;
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-recovered', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 2, frameId: 0});
+  }
+
+  for (let sec = 1; sec <= 10; sec++) {
+    await worker.clock.advance(1000);
+    assert.ok(worker.clock.now() - agent.peer.seen <= 1000, `connection must remain live at t=${sec}s`);
+    assert.equal(agent.peer.snapshotValid, false, `old snapshot must NOT stay valid during pending frame read at t=${sec}s`);
+    assert.equal(agent.peer.latest, null, `peer.latest must be cleared while frame read is pending at t=${sec}s`);
+    const owners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+    assert.equal(owners.size, 0, `no apparent owner allowed during pending frame read at t=${sec}s`);
+    assert.equal(selectLogicalOwners(components, owners, new Map()).has(ctrlShared), false);
+  }
+
+  // Discovery deadline must have timed out and retried with bounded backoff (not stuck on a single hung promise)
+  assert.ok(attemptTimes.length >= 3 && attemptTimes.length <= 6, `expected bounded deadline retries over 10s, got ${attemptTimes.length}`);
+
+  // Let any currently active hung attempt hit its discovery deadline too, then resolve ALL timed-out promises
+  await worker.clock.advance(2000);
+  const timedOutResolvers = hungResolvers.splice(0, hungResolvers.length);
+  hangTab2 = false;
+  for (const resolveOld of timedOutResolvers) resolveOld();
+  await worker.clock.flushMicrotasks();
+
+  // Late resolutions from already-timed-out discovery calls must NEVER enter any sent snapshot
+  for (const msg of worker.sentMessages) {
+    if (!Array.isArray(msg.tabs)) continue;
+    assert.notEqual(msg.tabs.find(t => t.tabId === 2)?.frames?.[0]?.documentId, 'doc-2-late-hung');
+  }
+
+  // Advance past backoff retry -> fresh discovery call recovers current document
+  await worker.clock.advance(5000);
+
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.find(t => t.tabId === 2).frames[0].documentId, 'doc-2-recovered');
+  const recoveredOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(recoveredOwners.get(5000)?.size, 2);
+  assert.equal(selectLogicalOwners(components, recoveredOwners, new Map()).has(ctrlShared), false);
+});
+
+test('empty frame arrays are rejected fail-closed in worker and agent so a shared renderer never has a single apparent owner', async () => {
+  let emptyTab2CallsRemaining = 2;
+  const worker = createWorkerHarness(2, {
+    sharedRendererTabs: true,
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 2 && emptyTab2CallsRemaining > 0) {
+          emptyTab2CallsRemaining--;
+          return [];
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrlShared = 'F'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrlShared}];
+
+  // Initial sync sees empty frames for tab 2 -> must NOT emit partial snapshot with tab 1 as sole owner
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0);
+  assert.equal(selectLogicalOwners(components, collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()), new Map()).size, 0);
+
+  // First retry at +250ms also gets [] -> still invalid
+  await worker.clock.advance(250);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0);
+
+  // Second retry at +500ms returns active top frame -> recovers both candidates and withholds selection
+  await worker.clock.advance(500);
+  assert.equal(agent.peer.snapshotValid, true);
+  const recovered = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(recovered.get(5000)?.size, 2);
+  assert.equal(selectLogicalOwners(components, recovered, new Map()).has(ctrlShared), false);
+
+  // Direct agent check: snapshot with an empty frames array for tab 2 is rejected fail-closed
+  let now = 5000;
+  const directAgent = createAgentPeerHarness(() => now);
+  const validTab1 = {
+    tabId: 1,
+    windowId: 1,
+    targetId: 'target-1',
+    audible: true,
+    active: true,
+    bounds: {left: 0, top: 0, width: 1280, height: 720, state: 'normal'},
+    frames: [{frameId: 0, parentFrameId: -1, documentId: 'doc-1', processId: 5000, lifecycle: 'active'}],
+  };
+  const validTab2 = {
+    ...validTab1,
+    tabId: 2,
+    targetId: 'target-2',
+    audible: false,
+    active: false,
+    frames: [{frameId: 0, parentFrameId: -1, documentId: 'doc-2', processId: 5000, lifecycle: 'active'}],
+  };
+  directAgent.sendJson({version: 1, instance: 'inst-1', seq: 1, blockedTabs: [], tabs: [validTab1, validTab2]});
+  assert.equal(directAgent.peer.snapshotValid, true);
+
+  directAgent.sendJson({
+    version: 1,
+    instance: 'inst-1',
+    seq: 2,
+    blockedTabs: [],
+    tabs: [validTab1, {...validTab2, frames: []}],
+  });
+  assert.equal(directAgent.peer.snapshotValid, false);
+  assert.equal(directAgent.peer.latest, null);
+  assert.equal(collectOwners(new Set([directAgent.peer]), targetIds, now).size, 0);
+});
+
+test('target replacement and missing target IDs reconcile on lifecycle changes and fail closed on shared renderers', async () => {
+  let omitTab2Target = false;
+  const worker = createWorkerHarness(2, {
+    sharedRendererTabs: true,
+    hooks: {
+      async getTargets(defaultImpl) {
+        const list = defaultImpl();
+        return omitTab2Target ? list.filter(t => t.tabId !== 2) : list;
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const ctrlShared = '1'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrlShared}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+
+  // 1. Target ID changes in Chrome CDP BEFORE worker reconciles -> agent collectOwners fails closed (no single apparent owner)
+  const replacedCdpTargets = new Set(['target-1', 'target-2-replaced']);
+  const staleTargetOwners = collectOwners(new Set([agent.peer]), replacedCdpTargets, worker.clock.now());
+  assert.equal(staleTargetOwners.size, 0, 'stale targetId for tab 2 must not leave tab 1 as sole apparent owner');
+  assert.equal(selectLogicalOwners(components, staleTargetOwners, new Map()).has(ctrlShared), false);
+
+  // 2. Tab 2 undergoes lifecycle change (onCommitted) with replaced target ID -> worker reconciles targetByTab
+  worker.targets.set(2, {id: 'target-2-replaced', tabId: 2});
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-v2', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 2, frameId: 0});
+  }
+  await worker.clock.advance(80);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.find(t => t.tabId === 2).targetId, 'target-2-replaced');
+  const reconciledOwners = collectOwners(new Set([agent.peer]), replacedCdpTargets, worker.clock.now());
+  assert.equal(reconciledOwners.get(5000)?.size, 2, 'reconciled target ID must preserve both shared-renderer candidates');
+  assert.equal(selectLogicalOwners(components, reconciledOwners, new Map()).has(ctrlShared), false);
+
+  // 3. Lifecycle change where target ID for existing tab 2 is temporarily missing -> worker invalidates and retries
+  omitTab2Target = true;
+  for (const fn of worker.listeners.onUpdated) {
+    fn(2, {url: 'https://example.test/tab-2-reloaded'}, {...worker.tabs.get(2), url: 'https://example.test/tab-2-reloaded'});
+  }
+  await worker.clock.advance(80);
+  assert.equal(agent.peer.snapshotValid, false, 'missing target ID must invalidate snapshot fail-closed');
+  assert.equal(agent.peer.latest, null);
+  assert.equal(collectOwners(new Set([agent.peer]), replacedCdpTargets, worker.clock.now()).size, 0);
+
+  // Target reappears with a third target ID -> retry reconciles and restores both candidates
+  omitTab2Target = false;
+  worker.targets.set(2, {id: 'target-2-v3', tabId: 2});
+  const v3CdpTargets = new Set(['target-1', 'target-2-v3']);
+  await worker.clock.advance(250);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.find(t => t.tabId === 2).targetId, 'target-2-v3');
+  const v3Owners = collectOwners(new Set([agent.peer]), v3CdpTargets, worker.clock.now());
+  assert.equal(v3Owners.get(5000)?.size, 2);
+  assert.equal(selectLogicalOwners(components, v3Owners, new Map()).has(ctrlShared), false);
+});
+
+test('agent requires a fresh valid snapshot after liveness expiry rather than reviving an expired snapshot on heartbeat', () => {
+  let now = 5000;
+  const agent = createAgentPeerHarness(() => now);
+  const targetIds = new Set(['t-1']);
+
+  const tabA = {
+    tabId: 1,
+    windowId: 1,
+    targetId: 't-1',
+    audible: true,
+    active: true,
+    bounds: {left: 0, top: 0, width: 1000, height: 700, state: 'normal'},
+    frames: [{frameId: 0, parentFrameId: -1, documentId: 'doc-1', processId: 100, lifecycle: 'active'}],
+  };
+
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 1, blockedTabs: [], tabs: [tabA]});
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(100)?.size, 1);
+  const publishesBeforeExpiry = agent.state.publishes;
+
+  // Advance past 3000ms liveness TTL without any messages
+  now = 8500;
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0, 'expired peer must not expose owners');
+
+  // Heartbeat arrives after expiry claiming snapshotValid: true -> must NOT revive expired snapshot
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 2, heartbeat: true, snapshotValid: true, snapshotSeq: 1});
+  assert.equal(agent.peer.seen, 8500, 'connection liveness updates on heartbeat');
+  assert.equal(agent.peer.snapshotValid, false, 'expired snapshot must remain invalid on heartbeat');
+  assert.equal(agent.peer.latest, null);
+  assert.equal(agent.state.publishes, publishesBeforeExpiry + 1);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+
+  // Another heartbeat 1s later still cannot revive ownership
+  now = 9500;
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 3, heartbeat: true, snapshotValid: true, snapshotSeq: 1});
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+
+  // Fresh valid snapshot restores ownership
+  now = 10000;
+  const freshTabA = {
+    ...tabA,
+    frames: [{frameId: 0, parentFrameId: -1, documentId: 'doc-1-fresh', processId: 100, lifecycle: 'active'}],
+  };
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 4, blockedTabs: [], tabs: [freshTabA]});
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(100)?.get('inst-1:1')?.documentId, 'doc-1-fresh');
 });
