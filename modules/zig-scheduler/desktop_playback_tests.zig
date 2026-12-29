@@ -1934,7 +1934,7 @@ test "device rate selection is independent of the 48 kHz stereo DSP and shared m
         var cfg = initial;
         cfg.lsac = null;
         cfg.renderer = "binaural";
-        for ([_]f64{ 44100, 48000, 96000 }) |hz| {
+        for ([_]f64{ 44100, 48000, 88200, 96000, 176400, 192000 }) |hz| {
             cfg.sampleRate = hz;
             try cfg.validate();
             var device = Device{};
@@ -1954,7 +1954,7 @@ test "device rate selection is independent of the 48 kHz stereo DSP and shared m
                 sink.mode = "shared";
             }
         }
-        for ([_]f64{ 0, 44100.5, 47999, 88200, 192000, std.math.inf(f64), std.math.nan(f64) }) |bad| {
+        for ([_]f64{ 0, 44100.5, 47999, 8000, 384000, std.math.inf(f64), std.math.nan(f64) }) |bad| {
             cfg.sampleRate = bad;
             try std.testing.expectError(error.InvalidBinauralSampleRate, cfg.validate());
         }

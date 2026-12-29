@@ -42,12 +42,35 @@ pub const Tracker = enum { none, osc, opentrack, @"usb-imu", midi };
 /// to remain in the document so cancelling an edit never destroys a working
 /// configuration.
 pub const CalibrationSource = enum { bypass, @"model-5128", personal };
+pub const HptfCompensationPolicy = enum { auto, @"bypass-on-brir", @"force-apply" };
+pub const LowLatencyMode = enum { auto, standard, jit };
 
+const HeadphoneCalibrationValue = struct {
+    source: CalibrationSource = .bypass,
+    firFile: ?[]const u8 = null,
+    digest: ?[]const u8 = null,
+    reference: ?[]const u8 = null,
+    compensationPolicy: HptfCompensationPolicy = .auto,
+};
 pub const HeadphoneCalibration = struct {
     source: CalibrationSource = .bypass,
     firFile: ?[]const u8 = null,
     digest: ?[]const u8 = null,
     reference: ?[]const u8 = null,
+    compensationPolicy: HptfCompensationPolicy = .auto,
+
+    /// Normalize JSON null to the bypass value so optional persisted fields remain compatible.
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!HeadphoneCalibration {
+        if (value == .null) return .{};
+        const parsed = try std.json.innerParseFromValue(HeadphoneCalibrationValue, allocator, value, options);
+        return .{ .source = parsed.source, .firFile = parsed.firFile, .digest = parsed.digest, .reference = parsed.reference, .compensationPolicy = parsed.compensationPolicy };
+    }
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !HeadphoneCalibration {
+        if (try source.peekNextTokenType() == .null) { _ = try source.next(); return .{}; }
+        const parsed = try std.json.innerParse(HeadphoneCalibrationValue, allocator, source, options);
+        return .{ .source = parsed.source, .firFile = parsed.firFile, .digest = parsed.digest, .reference = parsed.reference, .compensationPolicy = parsed.compensationPolicy };
+    }
 
     fn isHex(ch: u8) bool {
         return std.ascii.isHex(ch);
@@ -67,28 +90,32 @@ pub const HeadphoneCalibration = struct {
         return true;
     }
 
-    fn jsonIssue(value: std.json.Value) ?ValidationIssue {
+    pub fn jsonIssue(value: std.json.Value) ?ValidationIssue {
         if (value != .object) return .{ .field = "binaural.headphoneCalibration", .expected = "object or null" };
         if (value.object.get("source")) |v| {
             if (v != .string or std.meta.stringToEnum(CalibrationSource, v.string) == null)
-                return .{ .field = "binaural.headphoneCalibration.source", .expected = "bypass | model-5128 | personal" };
+                return .{ .field = "outputProcessing.headphoneCalibration.source", .expected = "bypass | model-5128 | personal" };
         }
         inline for (.{"firFile", "digest", "reference"}) |key| {
             if (value.object.get(key)) |v| if (v != .null and v != .string)
-                return .{ .field = "binaural.headphoneCalibration." ++ key, .expected = "string or null" };
+                return .{ .field = "outputProcessing.headphoneCalibration." ++ key, .expected = "string or null" };
+        }
+        if (value.object.get("compensationPolicy")) |v| {
+            if (v != .string or std.meta.stringToEnum(HptfCompensationPolicy, v.string) == null)
+                return .{ .field = "outputProcessing.headphoneCalibration.compensationPolicy", .expected = "auto | bypass-on-brir | force-apply" };
         }
         return null;
     }
 
-    fn validationIssue(self: HeadphoneCalibration) ?ValidationIssue {
+    pub fn validationIssue(self: HeadphoneCalibration) ?ValidationIssue {
         if (self.firFile) |path| if (!validProfilePath(path, ".wav"))
-            return .{ .err = error.InvalidDesktopPlaybackPath, .field = "binaural.headphoneCalibration.firFile", .expected = "Local absolute .wav FIR file" };
+            return .{ .err = error.InvalidDesktopPlaybackPath, .field = "outputProcessing.headphoneCalibration.firFile", .expected = "Local absolute .wav FIR file" };
         if (self.digest) |digest| if (!validDigest(digest))
-            return .{ .field = "binaural.headphoneCalibration.digest", .expected = "64 hexadecimal characters" };
+            return .{ .field = "outputProcessing.headphoneCalibration.digest", .expected = "64 hexadecimal characters" };
         if (self.reference) |reference| if (!validLabel(reference))
-            return .{ .field = "binaural.headphoneCalibration.reference", .expected = "1..128 printable characters" };
+            return .{ .field = "outputProcessing.headphoneCalibration.reference", .expected = "1..128 printable characters" };
         if (self.source != .bypass and self.firFile == null)
-            return .{ .field = "binaural.headphoneCalibration.firFile", .expected = "Required for model-5128 or personal calibration" };
+            return .{ .field = "outputProcessing.headphoneCalibration.firFile", .expected = "Required for model-5128 or personal calibration" };
         return null;
     }
 };
@@ -255,7 +282,7 @@ pub const Settings = struct {
     lfeGainDb: f32 = 0,
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
     headTracking: HeadTracking = .{},
-    headphoneCalibration: HeadphoneCalibration = .{},
+    lowLatencyMode: LowLatencyMode = .auto,
     sofaLibrary: []SofaLibraryEntry = &.{},
 
     fn range(x: f32, min: f32, max: f32) bool {
@@ -276,10 +303,11 @@ pub const Settings = struct {
             if (v != .string or std.meta.stringToEnum(Mode, v.string) == null)
                 return .{ .field = "binaural.mode", .expected = "crossfeed | hybrid | brir" };
         }
-        if (value.object.get("headTracking")) |tracking| if (HeadTracking.jsonIssue(tracking)) |issue| return issue;
-        if (value.object.get("headphoneCalibration")) |calibration| {
-            if (calibration != .null) if (HeadphoneCalibration.jsonIssue(calibration)) |issue| return issue;
+        if (value.object.get("lowLatencyMode")) |v| {
+            if (v != .string or std.meta.stringToEnum(LowLatencyMode, v.string) == null)
+                return .{ .field = "binaural.lowLatencyMode", .expected = "auto | standard | jit" };
         }
+        if (value.object.get("headTracking")) |tracking| if (HeadTracking.jsonIssue(tracking)) |issue| return issue;
         if (value.object.get("sofaLibrary")) |library| {
             if (library != .array) return .{ .field = "binaural.sofaLibrary", .expected = "array" };
             if (library.array.items.len > 256) return .{ .field = "binaural.sofaLibrary", .expected = "at most 256 entries" };
@@ -323,7 +351,6 @@ pub const Settings = struct {
             if (self.brirFile == null) return .{ .field = "binaural.decayTrimS", .expected = "A multichannel BRIR WAV or room SOFA file" };
         }
         if (self.headTracking.validationIssue()) |issue| return issue;
-        if (self.headphoneCalibration.validationIssue()) |issue| return issue;
         if (self.sofaLibrary.len > 256) return .{ .field = "binaural.sofaLibrary", .expected = "at most 256 entries" };
         for (self.sofaLibrary, 0..) |entry, index| {
             if (entry.validationIssue(index)) |issue| return issue;
@@ -425,7 +452,18 @@ pub const TlvTags = struct {
     pub const base_config_v4: u32 = 0x80000001;
     pub const binaspect_enabled: u32 = 0x00000002;
     pub const hptf_compensation_policy: u32 = 0x80000003;
+    pub const low_latency_mode: u32 = 0x80000004;
 };
+
+/// Build optional extension entries without changing the frozen Native ABI.
+pub fn buildExtensionEntries(settings: Settings, values: []u32, entries: []TlvEntry) !usize {
+    if (values.len < 2 or entries.len < 2) return error.BufferTooSmall;
+    values[0] = @intFromEnum(settings.lowLatencyMode);
+    values[1] = @intFromEnum(HptfCompensationPolicy.auto);
+    entries[0] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = @ptrCast(&values[0]) };
+    entries[1] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = @ptrCast(&values[1]) };
+    return 2;
+}
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
 /// in the same monotonic clock domain as Croksor's qpc_ns().
 pub const HeadPose = extern struct { quat_xyzw: [4]f32, pos_xyz_m: [3]f32, timestamp_ns: u64, flags: u32 };
@@ -438,15 +476,15 @@ test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
     try testing.expect(Settings.jsonIssue(legacy.value) == null);
     try (Settings{}).validate();
 
-    const model_without_fir = Settings{ .headphoneCalibration = .{ .source = .@"model-5128" } };
-    try testing.expectEqualStrings("binaural.headphoneCalibration.firFile", model_without_fir.validationIssue(true).?.field);
+    const model_without_fir = HeadphoneCalibration{ .source = .@"model-5128" };
+    try testing.expectEqualStrings("outputProcessing.headphoneCalibration.firFile", model_without_fir.validationIssue().?.field);
 
-    const bad_digest = Settings{ .headphoneCalibration = .{
+    const bad_digest = HeadphoneCalibration{
         .source = .personal,
         .firFile = "C:/Merula/calibration.wav",
         .digest = "not-a-sha256",
-    } };
-    try testing.expectEqualStrings("binaural.headphoneCalibration.digest", bad_digest.validationIssue(true).?.field);
+    };
+    try testing.expectEqualStrings("outputProcessing.headphoneCalibration.digest", bad_digest.validationIssue().?.field);
 
     const invalid_role = std.json.parseFromSlice(std.json.Value, testing.allocator,
         "{\"path\":\"C:/Merula/ears.sofa\",\"role\":\"invalid\"}", .{}) catch unreachable;
@@ -460,7 +498,6 @@ test "phase 3 calibration and SOFA library contracts preserve legacy defaults" {
 
     var valid_entries = [_]SofaLibraryEntry{.{ .path = "C:/Merula/ears.sofa", .role = .listener, .dataset = "custom" }};
     const valid = Settings{
-        .headphoneCalibration = .{ .source = .personal, .firFile = "C:/Merula/calibration.wav", .digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" },
         .sofaLibrary = valid_entries[0..],
     };
     try valid.validate();

@@ -167,6 +167,8 @@ pub const ConvolutionConfig = struct {
 };
 
 pub const OutputProcessing = struct {
+    /// Per-output headphone calibration. This stays outside binaural profile selection.
+    headphoneCalibration: ?@import("binaural.zig").HeadphoneCalibration = null,
     bypass: bool = false,
     // Always renderer-standard order, before device routing; source is 48 kHz.
     trim: ?[]const f64 = null,
@@ -587,11 +589,18 @@ pub const Config = struct {
             if (layout.presets.get(saved_layout) == null) return error.UnsupportedOutputLayout;
         }
         const renderer = try select(self.renderer, self.mode);
+        if (self.outputProcessing) |op| if (op.headphoneCalibration) |calibration| {
+            if (self.binauralEnabled()) {
+                if (calibration.validationIssue()) |issue| return issue.err;
+            } else if (calibration.source != .bypass) {
+                return error.InvalidBinauralConfig;
+            }
+        };
         if (self.binauralEnabled()) {
             // The 7.1.4 preset identifies the compatible core, not an ingress
             // channel cap. Native spatial packets can carry the full 8.1.4.4 bed.
             if (network or core.code != 714 or std.mem.eql(u8, self.channelOrder, "dvs-speakers")) return error.BinauralRequiresStereo;
-            if (self.sampleRate != 44100 and self.sampleRate != 48000 and self.sampleRate != 96000)
+            if (self.sampleRate != 44100 and self.sampleRate != 48000 and self.sampleRate != 88200 and self.sampleRate != 96000 and self.sampleRate != 176400 and self.sampleRate != 192000)
                 return error.InvalidBinauralSampleRate;
             if (!unified and !std.mem.eql(u8, self.sourcePolicy, "fixed")) return error.InvalidSourcePolicy;
             const params = self.binaural orelse @import("binaural.zig").Settings{};
@@ -998,6 +1007,12 @@ pub fn parseProjected(allocator: std.mem.Allocator, bytes: []const u8) !std.json
     if (settings != .null) {
         if (live_binaural.Settings.jsonIssue(settings)) |issue| return issue.err;
     }
+    const processing_value = jsonField(active, "outputProcessing");
+    if (processing_value != .null and processing_value == .object) {
+        if (processing_value.object.get("headphoneCalibration")) |calibration| {
+            if (calibration != .null) if (live_binaural.HeadphoneCalibration.jsonIssue(calibration)) |issue| return issue.err;
+        }
+    }
     var result = try std.json.parseFromValue(Config, allocator, active, .{});
     if (result.value.binauralEnabled() and result.value.binaural == null) result.value.binaural = .{};
     return result;
@@ -1210,6 +1225,14 @@ fn sameProfile(a: ?[]const u8, b: ?[]const u8) bool {
 
 pub fn sameBinauralFiles(a: live_binaural.Settings, b: live_binaural.Settings) bool {
     return sameProfile(a.sofaFile, b.sofaFile) and sameProfile(a.brirFile, b.brirFile) and a.decayTrimS == b.decayTrimS;
+}
+
+pub fn sameHeadphoneCalibration(a: ?live_binaural.HeadphoneCalibration, b: ?live_binaural.HeadphoneCalibration) bool {
+    if (a == null or b == null) return a == null and b == null;
+    const left = a.?; const right = b.?;
+    return left.source == right.source and left.compensationPolicy == right.compensationPolicy and
+        sameProfile(left.firFile, right.firFile) and sameProfile(left.digest, right.digest) and
+        sameProfile(left.reference, right.reference);
 }
 
 // Fast check for routing a potentially expensive prepare to a worker. Missing
