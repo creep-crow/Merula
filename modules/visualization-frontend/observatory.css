@@ -643,3 +643,22 @@
     .signal-inspector[data-scroll-more="true"]::after { display: none; }
   }
 }
+
+@layer inspector {
+  #binaspectPanel { border-top: 1px solid var(--border-hairline); padding-top: 4px; }
+  #binaspectPanel > summary { color: var(--ink-secondary); }
+  .binaspect-view { display: grid; gap: 8px; padding-block: 8px; }
+  .binaspect-view h3 { margin: 0; font-size: var(--text-body); }
+  .binaspect-rows { display: grid; gap: 3px; }
+  .binaspect-row { display: flex; justify-content: space-between; gap: 8px; }
+  .binaspect-row b { font-family: var(--font-mono); font-weight: 500; }
+  .binaspect-row b[data-state="stale"] { color: var(--ink-warning); }
+  .binaspect-row b[data-state="synthetic"] { color: var(--text-muted); }
+  .binaspect-histogram { margin: 0; }
+  .binaspect-histogram figcaption { font-size: var(--text-micro); color: var(--text-muted); }
+  .binaspect-bars { display: grid; grid-template-columns: repeat(40, 1fr); align-items: end; gap: 1px; min-height: 26px; }
+  .binaspect-bars i { display: block; min-height: 1px; height: calc(var(--bar-value) * 26px); background: var(--accent-surface); }
+}
+@media (forced-colors: active) {
+  .binaspect-bars i { background: Highlight; }
+}

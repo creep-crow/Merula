@@ -20,6 +20,7 @@ import {isVoiceCategory,visualLayer,voiceArcVisible,voiceArcRadius,voiceArcSegme
 import {createVoiceOverlay} from './voice-labels.js';
 import {listenerLines,listenerFaces,listenerConeFaces,listenerCore} from './assets/toilet-wire.js';
 import {ListenerFollow,listenerBoundsCenter,listenerTransform} from './listener-follow.js';
+import {renderBinaspectView} from './binaspect-view.js';
 import {prepareListenerOccluders,coveredListenerLine} from './listener-occlusion.js';
 import {createViewProjector,namedView,dragView,keyboardOrbitView,keyboardZoomView} from './view-camera.js';
 import {scenarios,scenarioObjects,metricScenario} from './navigation-scenarios.js';
@@ -1522,7 +1523,7 @@ document.addEventListener('keydown',e=>{
   if(!$('connection').hidden){e.preventDefault();showSources(false);return;}
   if(!isInteractiveTarget(e.target))$('clearSelection').click();
 });
-function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
+function disconnect(){socketGeneration++;clearInterval(signalPathTimer);outputLevel=null;showOutputLevel();$('signalPath').hidden=true;if($('binaspectPanel'))$('binaspectPanel').hidden=true;$('signalSpatialWarning').hidden=true;if($('signalPathDiagnostics'))$('signalPathDiagnostics').open=false;if(socket){socket.close();socket=null;}negotiated=false;syncConnectButton();}
 function updateHistoryControls(){
   for(const button of historyButtons){
     const seconds=Number(button.dataset.window);
@@ -1729,6 +1730,7 @@ function binauralDiagnostics(metrics,settings,tracking){
   if(!metrics)return [[t('config.binaural.title'),t('common.waitingSample')],...tracker,[t('app.signal.poseAge'),missing]];
   const count=n=>Number.isSafeInteger(n)&&n>=0?String(n):'–';
   const {direct,overflow,beds,fading,age_us,ild_db,ic}=metrics;
+  const directPose=metrics.directPose ?? tracking?.directPose;
   const decoder=settings?.decoder==='bimagls'?'BiMagLS':settings?.decoder==='magls-pc'?'MagLS-PC':missing;
   const profile=settings?.profile==='sadie-h7'?t('config.binaural.sadie'):settings?.profile==='user-sofa'?t('config.binaural.userSofa'):missing;
   // A zero pose timestamp is the ABI sentinel for no head pose. ILD and IC
@@ -1745,6 +1747,10 @@ function binauralDiagnostics(metrics,settings,tracking){
     [t('app.signal.poseAge'),Number.isSafeInteger(age_us)&&age_us>0?`${age_us} µs`:missing],
     [t('app.signal.interauralLevel'),Number.isFinite(ild_db)?`${displayNumber(ild_db,2)} dB`:missing],
     [t('app.signal.interauralCorrelation'),Number.isFinite(ic)&&Math.abs(ic)<=1?displayNumber(ic,3):missing],
+    ...(directPose ? [[t('app.binaspect.directPose'), directPose.stale ? t('app.signal.tracker.stale') : directPose.valid === false ? t('common.notReceived') : t('app.signal.tracker.live'), directPose.stale ? 'warn' : '']]:[]),
+    ...(Number.isSafeInteger(directPose?.ageUs) ? [[t('app.signal.poseAge'), `${directPose.ageUs} µs`]] : []),
+    ...(metrics.hoaInput == null ? [] : [[t('app.binaspect.hoaInput'), String(metrics.hoaInput)]]),
+    ...(metrics.iamfIngress == null ? [] : [[t('app.binaspect.iamfIngress'), metrics.iamfIngress.state ?? String(metrics.iamfIngress)]]),
   ];
 }
 function watchSignalPath(http, generation) {
@@ -1760,6 +1766,15 @@ function watchSignalPath(http, generation) {
       if (generation !== socketGeneration) return;
       const input = status?.input;
       $('signalPath').hidden = !status;
+      const binaspect = status?.binaspect;
+      const binaspectPanel = $('binaspectPanel');
+      if (binaspectPanel) {
+        binaspectPanel.hidden = !binaspect;
+        if (binaspect) {
+          const summary = renderBinaspectView($('binaspectView'), binaspect);
+          $('binaspectPreview').textContent = summary?.directPose?.status ?? '';
+        }
+      }
       const wasapi = status?.outputBackend === 'wasapi';
       const output = wasapi ? status.output?.stats : null;
       const spatial = Array.isArray(input?.spatialBlocks) ? input.spatialBlocks.reduce((total, value) => total + value, 0) : undefined;
@@ -1877,6 +1892,7 @@ function watchSignalPath(http, generation) {
         outputLevel=null;
         showOutputLevel();
         $('signalPath').hidden = true;
+        if ($('binaspectPanel')) $('binaspectPanel').hidden = true;
         $('signalSpatialWarning').hidden = true;
         previous=undefined;upmixActivity='';updateUpmixPanel();
       }

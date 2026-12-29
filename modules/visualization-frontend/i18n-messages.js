@@ -1275,7 +1275,20 @@ const en = Object.freeze({
   'config.preset.dirtyRestart': 'Preset saved; restart session via Merula to apply',
   'config.preset.restartRequired': 'Selected preset has structural changes and was saved to playback.json. Restart the session via Merula to apply.',
   'config.preset.liveFailed': 'Preset saved to playback.json, but live DSP reload failed: {error}.',
-  'config.preset.savedOffline': 'Preset saved to playback.json; applies on next session start.'
+  'config.preset.savedOffline': 'Preset saved to playback.json; applies on next session start.',
+  'app.binaspect.aria': 'Binaspect diagnostics',
+  'app.binaspect.title': 'Binaspect',
+  'app.binaspect.tap': 'Tap',
+  'app.binaspect.calibration': 'Calibration',
+  'app.binaspect.gate': 'Valid hop gate',
+  'app.binaspect.directPose': 'Direct pose',
+  'app.binaspect.peakWidth': 'Peak width',
+  'app.binaspect.icLow': 'Low-band interaural correlation',
+  'app.binaspect.icHigh': 'High-band interaural correlation',
+  'app.binaspect.entropy': 'Spectral entropy',
+  'app.binaspect.hoaInput': 'HOA input',
+  'app.binaspect.iamfIngress': 'IAMF ingress',
+
 });
 
 const zh = Object.freeze({
@@ -2552,7 +2565,20 @@ const zh = Object.freeze({
   'config.preset.dirtyRestart': '预设已保存，需通过 Merula 重启会话生效',
   'config.preset.restartRequired': '所选预设包含结构性变更，已保存至 playback.json，请通过 Merula 重启会话后生效。',
   'config.preset.liveFailed': '预设已保存至 playback.json，但实时 DSP 应用失败：{error}。',
-  'config.preset.savedOffline': '预设已保存至 playback.json，将在下次会话启动时生效。'
+  'config.preset.savedOffline': '预设已保存至 playback.json，将在下次会话启动时生效。',
+  'app.binaspect.aria': 'Binaspect ??',
+  'app.binaspect.title': 'Binaspect',
+  'app.binaspect.tap': '????',
+  'app.binaspect.calibration': '??',
+  'app.binaspect.gate': '??????',
+  'app.binaspect.directPose': '????',
+  'app.binaspect.peakWidth': '????',
+  'app.binaspect.icLow': '???????',
+  'app.binaspect.icHigh': '???????',
+  'app.binaspect.entropy': '???',
+  'app.binaspect.hoaInput': 'HOA ??',
+  'app.binaspect.iamfIngress': 'IAMF ??',
+
 });
 
 export const messages = Object.freeze({ en, zh });

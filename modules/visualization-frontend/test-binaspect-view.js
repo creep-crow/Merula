@@ -1,0 +1,12 @@
+﻿import assert from 'node:assert/strict';
+import {binaspectSummary, normalizeHistogram} from './binaspect-view.js';
+import {directPoseTransform, DirectPoseState} from './listener-follow.js';
+assert.equal(normalizeHistogram([0, 65535, 99999], 3)[1], 1);
+assert.deepEqual(directPoseTransform({right:[1,0,0],front:[0,1,0],up:[0,0,1]}).front, [0,0,-1]);
+const state = new DirectPoseState({now: () => 1000000});
+state.update({right:[1,0,0],front:[0,1,0],up:[0,0,1],timestampUs:950000});
+assert.equal(state.snapshot().status, 'measured');
+const summary = binaspectSummary({flags:2, bandIcLowQ15:16384, spectralEntropyQ16:32768, validRatioQ16:65535});
+assert.equal(summary.directPose.status, 'stale');
+assert.equal(summary.itdHist.length, 400);
+console.log('binaspect view tests passed');
