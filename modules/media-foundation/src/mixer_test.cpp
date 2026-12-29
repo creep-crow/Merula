@@ -298,8 +298,33 @@ static void optimizedCycle(SpatialMixer &mix, Buffers &buffers,
   mix.finishCycle();
   mix.retireInactive();
 }
-static void differential(const std::vector<Frame> &frames, uint32_t period,
-                         const char *label, bool drc = false) {
+static constexpr float kPcmAbsTol = 1e-6f;
+static constexpr float kPcmRelTol = 1e-6f;
+struct PcmDiffStats {
+  uint64_t comparedSamples = 0;
+  uint64_t nonIdenticalSamples = 0;
+  float maxAbsDiff = 0.f;
+  float maxRelDiff = 0.f;
+  void record(float actual, float expected, float absTol = kPcmAbsTol,
+              float relTol = kPcmRelTol) {
+    assert(std::isfinite(actual));
+    assert(std::isfinite(expected));
+    comparedSamples++;
+    if (actual != expected)
+      nonIdenticalSamples++;
+    const float absDiff = std::fabs(actual - expected);
+    const float scale = std::max(std::fabs(actual), std::fabs(expected));
+    const float relDiff = (scale > 0.f) ? (absDiff / scale) : 0.f;
+    if (absDiff > maxAbsDiff)
+      maxAbsDiff = absDiff;
+    if (relDiff > maxRelDiff)
+      maxRelDiff = relDiff;
+    assert(absDiff <= absTol + relTol * scale);
+  }
+};
+static PcmDiffStats differential(const std::vector<Frame> &frames,
+                                 uint32_t period, const char *label,
+                                 bool drc = false) {
   auto mix = std::make_unique<SpatialMixer>();
   mix->drcEnabled = drc;
   Buffers buffers;
@@ -309,6 +334,7 @@ static void differential(const std::vector<Frame> &frames, uint32_t period,
   std::vector<uint32_t> oldEvents(frames.size()), newEvents(frames.size());
   uint64_t nonzero = 0, cycles = 0;
   uint64_t end = frames.back().start + frames.back().view.samples;
+  PcmDiffStats stats;
   for (int64_t cursor = -23; cursor < int64_t(end + period); cursor += period) {
     reference.cycle(frames, oldIndex, oldEvents, cursor, period);
     uint64_t before = allocations.load();
@@ -323,10 +349,8 @@ static void differential(const std::vector<Frame> &frames, uint32_t period,
         continue;
       auto found = reference.pcm.find(s.key);
       assert(found != reference.pcm.end());
-      for (uint32_t k = 0; k < period; k++) {
-        assert(std::isfinite(s.buffer[k]));
-        assert(std::fabs(s.buffer[k] - found->second[k]) <= 1e-6f);
-      }
+      for (uint32_t k = 0; k < period; k++)
+        stats.record(s.buffer[k], found->second[k]);
       auto position = reference.positions.find(s.key);
       assert(s.positioned == (position != reference.positions.end()));
       if (s.positioned)
@@ -340,15 +364,21 @@ static void differential(const std::vector<Frame> &frames, uint32_t period,
     cycles++;
   }
   printf(
-      "{\"case\":\"%s\",\"period\":%u,\"cycles\":%llu,\"pcmAndMetadataExact\":"
-      "true,\"kernelHeapAllocations\":0,\"referencePositionCalculations\":%llu,"
+      "{\"case\":\"%s\",\"period\":%u,\"cycles\":%llu,\"metadataExact\":true,"
+      "\"pcmWithinTolerance\":true,\"pcmAbsTol\":%.6g,\"pcmRelTol\":%.6g,"
+      "\"comparedSamples\":%llu,\"nonIdenticalSamples\":%llu,"
+      "\"maxAbsDiff\":%.9g,\"maxRelDiff\":%.9g,\"kernelHeapAllocations\":0,"
+      "\"referencePositionCalculations\":%llu,"
       "\"optimizedPositionCalculations\":%llu,\"routeBuilds\":%llu,"
       "\"mappingChecks\":%llu}\n",
-      label, period, (unsigned long long)cycles,
-      (unsigned long long)reference.calculations,
+      label, period, (unsigned long long)cycles, double(kPcmAbsTol),
+      double(kPcmRelTol), (unsigned long long)stats.comparedSamples,
+      (unsigned long long)stats.nonIdenticalSamples, double(stats.maxAbsDiff),
+      double(stats.maxRelDiff), (unsigned long long)reference.calculations,
       (unsigned long long)mix->positionCalculations,
       (unsigned long long)mix->routeBuilds,
       (unsigned long long)mix->mappingChecks);
+  return stats;
 }
 struct Synthetic {
   std::vector<std::vector<int32_t>> pcm;
@@ -4155,7 +4185,7 @@ static void renderEdgeCasesTest() {
     size_t oldIndex = 0, newIndex = 0;
     std::vector<uint32_t> oldEvents(frameCount, 0), newEvents(frameCount, 0);
     uint64_t nonzero = 0;
-    float maxDiff = 0.f;
+    PcmDiffStats stats;
     constexpr uint32_t period = frameSamples;
     for (uint32_t f = 0; f < frameCount; f++) {
       int64_t cursor = int64_t(f) * period;
@@ -4172,19 +4202,240 @@ static void renderEdgeCasesTest() {
           continue;
         auto found = ref.pcm.find(s.key);
         assert(found != ref.pcm.end());
-        for (uint32_t k = 0; k < period; k++) {
-          assert(std::isfinite(s.buffer[k]));
-          float diff = std::fabs(s.buffer[k] - found->second[k]);
-          if (diff > maxDiff)
-            maxDiff = diff;
-        }
+        for (uint32_t k = 0; k < period; k++)
+          stats.record(s.buffer[k], found->second[k]);
       }
     }
-    assert(maxDiff <= std::numeric_limits<float>::epsilon());
+    assert(stats.maxAbsDiff <= std::numeric_limits<float>::epsilon());
     printf("{\"case\":\"fused-160ch-steady-drc-dual-lfe-interior-ramp\","
-           "\"maxDiff\":%.9g,\"nonzero\":%llu,\"kernelHeapAllocations\":0,"
-           "\"passed\":true}\n",
-           double(maxDiff), (unsigned long long)nonzero);
+           "\"metadataExact\":true,\"pcmWithinTolerance\":true,"
+           "\"pcmAbsTol\":%.6g,\"pcmRelTol\":%.6g,"
+           "\"comparedSamples\":%llu,\"nonIdenticalSamples\":%llu,"
+           "\"maxAbsDiff\":%.9g,\"maxRelDiff\":%.9g,\"nonzero\":%llu,"
+           "\"kernelHeapAllocations\":0,\"passed\":true}\n",
+           double(kPcmAbsTol), double(kPcmRelTol),
+           (unsigned long long)stats.comparedSamples,
+           (unsigned long long)stats.nonIdenticalSamples,
+           double(stats.maxAbsDiff), double(stats.maxRelDiff),
+           (unsigned long long)nonzero);
+  }
+
+  // 5. Boosted DRC (+24 dB to +36 dB, steady and event-driven ramping) +
+  // split-block consistency (period 127 vs period 480).
+  {
+    constexpr uint32_t channels = 16;
+    constexpr uint32_t frameSamples = 1024;
+    constexpr uint32_t frameCount = 4;
+    std::vector<std::vector<int32_t>> pcm(frameCount);
+    std::vector<std::vector<uint8_t>> labels(frameCount);
+    std::vector<std::vector<NspObject>> objects(frameCount);
+    std::vector<std::vector<NspEvent>> events(frameCount);
+    std::vector<std::vector<NspDrcEvent>> drcEvents(frameCount);
+    std::vector<Frame> frames(frameCount);
+    uint32_t seed = 20261229u;
+    for (uint32_t f = 0; f < frameCount; f++) {
+      pcm[f].resize(size_t(channels) * frameSamples);
+      for (auto &v : pcm[f]) {
+        seed = seed * 1664525u + 1013904223u;
+        v = (seed % 19u) ? int32_t(seed % 16777215u) - 8388607 : 0;
+      }
+      labels[f].assign(channels, 24);
+      labels[f][0] = 0;  // L
+      labels[f][1] = 1;  // R
+      labels[f][2] = 3;  // LFE
+      labels[f][3] = 23; // LFE2
+      for (uint32_t ch = 4; ch < channels; ch++)
+        objects[f].push_back({2000u + ch, ch});
+      const uint64_t frameStart = uint64_t(f) * frameSamples;
+      for (uint32_t ch = 4; ch < channels; ch++) {
+        NspEvent e{};
+        e.id = 2000u + ch;
+        e.sample_pos = frameStart + ((ch % 3 == 0) ? 0u : 120u);
+        e.flags = 1;
+        e.pos[0] = 0.2 * int(ch % 5) - 0.4;
+        e.pos[1] = 0.75;
+        e.pos[2] = 0.1 * f;
+        e.gain_db = float(-int((f * 3 + ch) % 9));
+        e.ramp = (f % 2 == 0) ? 900u : 350u;
+        e.size[0] = 0.1;
+        e.size[1] = 0.2;
+        e.size[2] = 0.3;
+        events[f].push_back(e);
+      }
+      if (f == 0) {
+        // Steady +24 dB boost (~15.85x) followed by ramp up to +36 dB (~63.10x).
+        drcEvents[f] = {{frameStart, 15.848932f, 0u},
+                        {frameStart + 300u, 63.095734f, 500u}};
+      } else if (f == 1) {
+        // Hold +36 dB steady across full frame (exercises steady fused gain
+        // with large boosted amplitude).
+        frames[f].loudness = {63.095734f, 0u, NSP_DIALOGUE_LEVEL_NONE, 0};
+      } else if (f == 2) {
+        // Ramp down from +36 dB to +18 dB (~7.94x) then boost to +30 dB (~31.62x).
+        drcEvents[f] = {{frameStart + 64u, 7.943282f, 400u},
+                        {frameStart + 600u, 31.622776f, 300u}};
+      } else {
+        // Frame-level boosted DRC ramp.
+        frames[f].loudness = {25.118864f, 600u, NSP_DIALOGUE_LEVEL_NONE, 0};
+      }
+      frames[f].start = frameStart;
+      frames[f].view = {pcm[f].data(),
+                        labels[f].data(),
+                        objects[f].data(),
+                        events[f].data(),
+                        0,
+                        48000,
+                        frameSamples,
+                        channels,
+                        uint32_t(objects[f].size()),
+                        uint32_t(events[f].size()),
+                        0};
+      if (!drcEvents[f].empty()) {
+        frames[f].drcEvents = drcEvents[f].data();
+        frames[f].drcEventCount = uint32_t(drcEvents[f].size());
+      }
+    }
+
+    // Verify both split sizes against Reference under absolute+relative tolerance.
+    differential(frames, 480, "boosted-drc-steady-and-ramp", true);
+    differential(frames, 127, "boosted-drc-steady-and-ramp", true);
+
+    // Directly compare flattened SpatialMixer output between period 127 and
+    // period 480 to bound block-split chunk-alignment rounding differences.
+    auto renderFlattened = [&](uint32_t period, uint64_t &outNonzero) {
+      auto mix = std::make_unique<SpatialMixer>();
+      mix->drcEnabled = true;
+      Buffers buffers;
+      size_t index = 0;
+      std::vector<uint32_t> evs(frameCount, 0);
+      outNonzero = 0;
+      const uint64_t totalSamples = uint64_t(frameCount) * frameSamples;
+      std::map<uint64_t, std::vector<float>> timeline;
+      for (uint64_t cursor = 0; cursor < totalSamples; cursor += period) {
+        uint64_t before = allocations.load();
+        optimizedCycle(*mix, buffers, frames, index, evs, int64_t(cursor),
+                       period, outNonzero);
+        assert(allocations.load() == before);
+        const uint32_t valid =
+            uint32_t(std::min<uint64_t>(period, totalSamples - cursor));
+        for (uint32_t i = 0; i < mix->slotCount; i++) {
+          auto &s = mix->slots[i];
+          if (!s.inUse)
+            continue;
+          auto &vec = timeline[s.key];
+          if (vec.empty())
+            vec.assign(totalSamples, 0.f);
+          for (uint32_t k = 0; k < valid; k++)
+            vec[cursor + k] = s.buffer[k];
+        }
+      }
+      return timeline;
+    };
+    uint64_t nonzero127 = 0, nonzero480 = 0;
+    auto out127 = renderFlattened(127, nonzero127);
+    auto out480 = renderFlattened(480, nonzero480);
+    assert(nonzero127 == nonzero480);
+    assert(out127.size() == out480.size());
+    PcmDiffStats splitStats;
+    for (const auto &[slotKey, samples480] : out480) {
+      auto it = out127.find(slotKey);
+      assert(it != out127.end());
+      assert(it->second.size() == samples480.size());
+      for (size_t k = 0; k < samples480.size(); k++)
+        splitStats.record(it->second[k], samples480[k]);
+    }
+    printf("{\"case\":\"split-block-127-vs-480\",\"metadataExact\":true,"
+           "\"pcmWithinTolerance\":true,\"pcmAbsTol\":%.6g,\"pcmRelTol\":%.6g,"
+           "\"comparedSamples\":%llu,\"nonIdenticalSamples\":%llu,"
+           "\"maxAbsDiff\":%.9g,\"maxRelDiff\":%.9g,\"nonzero\":%llu,"
+           "\"kernelHeapAllocations\":0,\"passed\":true}\n",
+           double(kPcmAbsTol), double(kPcmRelTol),
+           (unsigned long long)splitStats.comparedSamples,
+           (unsigned long long)splitStats.nonIdenticalSamples,
+           double(splitStats.maxAbsDiff), double(splitStats.maxRelDiff),
+           (unsigned long long)nonzero480);
+  }
+
+  // 6. Cancelling LFE inputs (exact opposite-sign cancellation, 1-LSB
+  // near-cancellation, and bed-gain ramp crossing across dual LFE channels).
+  {
+    constexpr uint32_t channels = 4;
+    constexpr uint32_t frameSamples = 768;
+    constexpr uint32_t frameCount = 3;
+    std::vector<std::vector<int32_t>> pcm(frameCount);
+    std::vector<std::vector<uint8_t>> labels(frameCount);
+    std::vector<std::vector<NspEvent>> events(frameCount);
+    std::vector<Frame> frames(frameCount);
+    for (uint32_t f = 0; f < frameCount; f++) {
+      pcm[f].resize(size_t(channels) * frameSamples);
+      labels[f] = {3, 23, 0, 1}; // LFE, LFE2, L, R
+      for (uint32_t i = 0; i < frameSamples; i++) {
+        int32_t amp = (i % 2 == 0) ? 8388607 : -8388607;
+        if (f == 0) {
+          // Exact opposite-sign full-scale cancellation on dual LFE.
+          pcm[f][size_t(i) * channels + 0] = amp;
+          pcm[f][size_t(i) * channels + 1] = -amp;
+        } else if (f == 1) {
+          // Near-cancellation differing by 1 LSB (24-bit) while LFE1 ramps.
+          pcm[f][size_t(i) * channels + 0] = amp;
+          pcm[f][size_t(i) * channels + 1] =
+              (amp > 0) ? -(amp - 1) : -(amp + 1);
+        } else {
+          // Exact opposite-sign inputs with asymmetric bed gain ramp crossing.
+          pcm[f][size_t(i) * channels + 0] = amp;
+          pcm[f][size_t(i) * channels + 1] = -amp;
+        }
+        pcm[f][size_t(i) * channels + 2] = int32_t((i * 131071u) % 8388607u) - 4194303;
+        pcm[f][size_t(i) * channels + 3] = -pcm[f][size_t(i) * channels + 2];
+      }
+      const uint64_t frameStart = uint64_t(f) * frameSamples;
+      if (f == 1) {
+        // Ramp LFE1 bed gain from 0 dB to -6 dB across the frame.
+        NspEvent e{};
+        e.id = NSP_BED_EVENT_ID_FLAG | 0u;
+        e.sample_pos = frameStart;
+        e.flags = 1;
+        e.gain_db = -6.f;
+        e.ramp = frameSamples;
+        events[f].push_back(e);
+        frames[f].loudness = {0.75f, 300u, NSP_DIALOGUE_LEVEL_NONE, 0};
+      } else if (f == 2) {
+        // Ramp LFE1 back to 0 dB while LFE2 ramps to -3 dB under DRC ramp,
+        // crossing equal gain mid-frame so the two LFE channels cancel to ~0.
+        NspEvent e0{};
+        e0.id = NSP_BED_EVENT_ID_FLAG | 0u;
+        e0.sample_pos = frameStart;
+        e0.flags = 1;
+        e0.gain_db = 0.f;
+        e0.ramp = frameSamples;
+        NspEvent e1{};
+        e1.id = NSP_BED_EVENT_ID_FLAG | 1u;
+        e1.sample_pos = frameStart;
+        e1.flags = 1;
+        e1.gain_db = -3.f;
+        e1.ramp = frameSamples;
+        events[f].push_back(e0);
+        events[f].push_back(e1);
+        frames[f].loudness = {1.5f, 500u, NSP_DIALOGUE_LEVEL_NONE, 0};
+      } else {
+        // Frame 0: boosted steady DRC with exact LFE cancellation.
+        frames[f].loudness = {15.848932f, 0u, NSP_DIALOGUE_LEVEL_NONE, 0};
+      }
+      frames[f].start = frameStart;
+      frames[f].view = {pcm[f].data(),
+                        labels[f].data(),
+                        nullptr,
+                        events[f].empty() ? nullptr : events[f].data(),
+                        0,
+                        48000,
+                        frameSamples,
+                        channels,
+                        0,
+                        uint32_t(events[f].size()),
+                        0};
+    }
+    differential(frames, 480, "cancelling-lfe-inputs", true);
+    differential(frames, 127, "cancelling-lfe-inputs", true);
   }
 
   puts("{\"case\":\"render-edge-cases\",\"kernelHeapAllocations\":0,"

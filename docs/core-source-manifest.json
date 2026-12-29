@@ -5511,8 +5511,8 @@
       "path": "modules/media-foundation/src/mixer_test.cpp",
       "sourcePath": "modules/media-foundation/src/mixer_test.cpp",
       "sourceSha256": "40f4a6a7ff4bc76cd71eb4944342ecb134ddf40272c106637f023d91666a67e6",
-      "sha256": "194ac5edfd33b1e6a155561fea3b28f8ea72f0f1e2b9fb46f82d5867200a40cb",
-      "bytes": 165613
+      "sha256": "e57c855dd97cd803ebabed043a492d381b8e58f2984a3a1da6a2e8a285d3ecd8",
+      "bytes": 180737
     },
     {
       "path": "modules/media-foundation/src/progress_signal.h",
