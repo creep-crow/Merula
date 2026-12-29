@@ -482,5 +482,143 @@ class AsioHarnessTests(unittest.TestCase):
             )
 
 
+class ControlWorkerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        asio_dir = str(REPO_ROOT / "tools/asio-output")
+        if asio_dir not in sys.path:
+            sys.path.insert(0, asio_dir)
+        cls.control_worker = _load_module(
+            "test_control_worker_module",
+            REPO_ROOT / "tools/asio-output/Test-ControlWorker.py",
+        )
+
+    def test_parse_zig_test_count_derives_passed_count_and_rejects_skips_or_failures(
+        self,
+    ) -> None:
+        parse = self.control_worker.parse_zig_test_count
+        self.assertEqual(
+            parse(
+                "1/27 output_control_tests.test.a...OK\n"
+                "27/27 output_control_tests.test.z...OK\n"
+                "All 27 tests passed.\n"
+            ),
+            27,
+        )
+        self.assertEqual(parse("27 passed; 0 skipped; 0 failed.\n"), 27)
+        with self.assertRaises(RuntimeError):
+            parse("26 passed; 1 skipped; 0 failed.\n")
+        with self.assertRaises(RuntimeError):
+            parse("26 passed; 0 skipped; 1 failed.\n")
+        with self.assertRaises(RuntimeError):
+            parse("All 0 tests passed.\n")
+        with self.assertRaises(RuntimeError):
+            parse("no summary line here\n")
+
+    def test_stage_trusted_install_subtree_enforces_root_confinement_and_icacls(
+        self,
+    ) -> None:
+        mod = self.control_worker
+        calls: list[tuple[str, ...]] = []
+        orig_elevated = mod.is_windows_elevated
+        orig_icacls = mod.run_icacls
+        mod.is_windows_elevated = lambda: True
+        mod.run_icacls = lambda *args: calls.append(args)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                inside = root / "build" / "nsp-control-1"
+                inside.mkdir(parents=True)
+                mod.stage_trusted_install_subtree(inside, root)
+                self.assertEqual(
+                    calls,
+                    [
+                        (str(inside), "/setowner", "*S-1-5-32-544", "/T", "/Q"),
+                        (str(inside), "/reset", "/T", "/Q"),
+                    ],
+                )
+                with self.assertRaises(AssertionError):
+                    mod.stage_trusted_install_subtree(root, root)
+                with self.assertRaises(AssertionError):
+                    mod.stage_trusted_install_subtree(root.parent, root)
+        finally:
+            mod.is_windows_elevated = orig_elevated
+            mod.run_icacls = orig_icacls
+
+    def test_stage_and_run_control_tests_stages_three_level_install_layout(
+        self,
+    ) -> None:
+        mod = self.control_worker
+        icacls_calls: list[tuple[str, ...]] = []
+        observed: dict[str, object] = {}
+        orig_elevated = mod.is_windows_elevated
+        orig_icacls = mod.run_icacls
+        mod.is_windows_elevated = lambda: True
+        mod.run_icacls = lambda *args: icacls_calls.append(args)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                out_dir = _make_fake_dir(
+                    base / "out",
+                    (
+                        "control-tests.exe",
+                        "NSP.AsioOutput.Fake.dll",
+                        "libc++.dll",
+                        "libunwind.dll",
+                    ),
+                )
+                stage_root = base / "stage-root"
+                stage_root.mkdir()
+                log_file = out_dir / "test.log"
+
+                def fake_runner(cmd, *, cwd, env, log_file):
+                    exe_path = Path(cmd[0]).resolve()
+                    dll_path = Path(env["NSP_ASIO_CONTROL_TEST_DLL"]).resolve()
+                    observed["exe_parent_depth_root"] = exe_path.parents[2]
+                    observed["same_dir"] = exe_path.parent == dll_path.parent
+                    observed["files"] = sorted(
+                        p.name for p in exe_path.parent.iterdir()
+                    )
+                    observed["cwd"] = cwd
+                    observed["log_file"] = log_file
+                    return type(
+                        "Result",
+                        (),
+                        {"stdout": "", "stderr": "All 27 tests passed.\n"},
+                    )()
+
+                result = mod.stage_and_run_control_tests(
+                    test_exe=out_dir / "control-tests.exe",
+                    dll=out_dir / "NSP.AsioOutput.Fake.dll",
+                    runtime_dir=out_dir,
+                    env={"PATH": "C:\\Windows\\System32"},
+                    log_file=log_file,
+                    stage_root=stage_root,
+                    runner=fake_runner,
+                )
+                self.assertEqual(
+                    mod.parse_zig_test_count(result.stdout + result.stderr), 27
+                )
+                self.assertEqual(observed["exe_parent_depth_root"], stage_root)
+                self.assertTrue(observed["same_dir"])
+                self.assertEqual(
+                    observed["files"],
+                    [
+                        "NSP.AsioOutput.Fake.dll",
+                        "control-tests.exe",
+                        "libc++.dll",
+                        "libunwind.dll",
+                    ],
+                )
+                self.assertEqual(len(icacls_calls), 2)
+                self.assertEqual(
+                    icacls_calls[0][1:], ("/setowner", "*S-1-5-32-544", "/T", "/Q")
+                )
+                self.assertEqual(icacls_calls[1][1:], ("/reset", "/T", "/Q"))
+        finally:
+            mod.is_windows_elevated = orig_elevated
+            mod.run_icacls = orig_icacls
+
+
 if __name__ == "__main__":
     unittest.main()

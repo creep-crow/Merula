@@ -47,8 +47,8 @@
     },
     {
       "path": "AGENTS.md",
-      "bytes": 26000,
-      "sha256": "8b36c84084bda1a0c55670fdb48fd3e61270ea30ac1dfde5ff78b055daba9d13"
+      "bytes": 26585,
+      "sha256": "d71ee6f94ae5df7f64a0e78eb3226ba9c802d5fb3174ddc77e793b08a02c8176"
     },
     {
       "path": "CONTRIBUTING.md",
@@ -479,8 +479,8 @@
     },
     {
       "path": "docs/ci.md",
-      "bytes": 21161,
-      "sha256": "fd23cfa2a0655d39ecddc0faefcaf81c875cf63c2d410ba0a31b554475f47c81"
+      "bytes": 21662,
+      "sha256": "8a516fd32bed2809142b1d7885be93b9f5f6bd6d5c0a678d6db4dd0f6a31e4d2"
     },
     {
       "path": "docs/development.md",
@@ -2096,7 +2096,7 @@
       "path": "modules/croksor/src/dsp/output_processing.rs",
       "sourcePath": "modules/croksor/src/dsp/output_processing.rs",
       "sourceSha256": "42f77d7dd6d78f2c7e3d2f67e45161897e275bc92ca384e106ef44adebdb55c4",
-      "sha256": "54ab18b390ca3732be13ddcd1058dad0e16ebbe81d27c4d1f32aedd84ddc8e45",
+      "sha256": "03654225c2cc8a6c88d8ba276279d3ddb8e5d0ed8758d491f7b8751a79b43fc5",
       "bytes": 503202
     },
     {
@@ -2255,10 +2255,10 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "22a27e5fbcd96f9a5fd885892278d2256dbd45e34078d1a4bb36dba76c861574",
+      "sha256": "1fa8a8f14de143db8f2888590c14dd717ffa76969326b1f1df47268afe9802ad",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8854
+      "bytes": 14158
     },
     {
       "path": "modules/croksor/test_binaural_output.py",
@@ -6522,8 +6522,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "c6579a06302960ef2ec50dbf4c425098e8c9c7d7119e512bd9e544bf94c22ffa",
-      "bytes": 272512
+      "sha256": "2df6b099ab91574235997ef6dbf71a46ffdbd491cb1bb6c01b3f8f3986077bc4",
+      "bytes": 271684
     },
     {
       "path": "modules/visualization-frontend/data.js",
@@ -7334,8 +7334,8 @@
       "path": "modules/zig-scheduler/output_control_tests.zig",
       "sourcePath": "modules/zig-scheduler/output_control_tests.zig",
       "sourceSha256": "c0feba96a9a40c2497a2731b891c0cdcef0d1fd923d68922951fdb65231681fa",
-      "sha256": "e1fe995ba435d9e78e81cb386bb740e3b48d2c5dcdaade383ef674759e602af4",
-      "bytes": 34646
+      "sha256": "899a800b53e3aead86f2742e63c51eda68dedb1d38464bc7f103b8507222c4a8",
+      "bytes": 35370
     },
     {
       "path": "modules/zig-scheduler/output_layout.zig",
@@ -7546,10 +7546,10 @@
     },
     {
       "path": "modules/zig-scheduler/tests_root.zig",
-      "sha256": "7deed6962b98307a161da1c5711556cd709c0ed50b74ba4ab8c6f7e9550d9c7c",
+      "sha256": "b2865c9cea2700b6590551f8d8fb70185b9ce686fe4771f8a30edfdd401ae6b0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 1253
+      "bytes": 1327
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
@@ -7668,8 +7668,8 @@
       "path": "tools/asio-output/Test-ControlWorker.py",
       "sourcePath": "tools/asio-output/Test-ControlWorker.py",
       "sourceSha256": "4ae0c1a1964239fa19ae1be1ab58edd4df1def13f3fae67fca9875bc387e0d36",
-      "sha256": "6c101c93d377d501429dc5084ef576b76716d2e1384d0e285da9d35dbe30fffe",
-      "bytes": 1977
+      "sha256": "fd9bb85bb8bff36734718351a9a2ab8b59ad06c7503b82a7ba91a9558bb614c0",
+      "bytes": 9115
     },
     {
       "path": "tools/asio-output/Test-DeviceModule.py",
@@ -7830,8 +7830,8 @@
     },
     {
       "path": "tools/ci/Test-Candidate.ps1",
-      "bytes": 20846,
-      "sha256": "98a99f0819790bd267cd0aab3a0ace2fc18a21a1547cb429c575ad47df56fe90"
+      "bytes": 22390,
+      "sha256": "48946602eee0d6d8140d874f07ffef7fb4561849bf8754c4c114fd0fd13bfa99"
     },
     {
       "path": "tools/ci/Test-InstallLayoutStage.ps1",
@@ -7947,8 +7947,8 @@
     },
     {
       "path": "tools/ci/test_toolchain_paths.py",
-      "bytes": 17715,
-      "sha256": "77f66430833f02651d3484c6f9a676d57c82bdf60324947fd5f163b61fb5a12f"
+      "bytes": 23394,
+      "sha256": "2363d38846324b3fb56946386cf6f50e24a7d92cc8debc1c9a21fc3f5df0ba61"
     },
     {
       "path": "tools/ci/test_workflow_action_pins.py",
