@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {visuallyHideLabel,syncToggleButton,syncToggleGroup,ensureStatusRegion,announceStatus,addDescribedBy,removeDescribedBy} from './a11y.js';
 
 // Mock-DOM element without classList (mirrors test-configuration-page.js).
@@ -205,5 +206,114 @@ assert.ok(savePresetAsTag,'configuration.html defines #savePresetAs');
 assert.ok(savePresetAsTag[0].includes('aria-expanded="false"'),'#savePresetAs declares initial aria-expanded="false"');
 assert.ok(savePresetAsTag[0].includes('aria-controls="savePresetInline"'),'#savePresetAs declares aria-controls="savePresetInline"');
 assert.match(configHtml,/<a\b[^>]*href="licenses\.html"[^>]*data-i18n="app\.footer\.licenses"/,'configuration.html links to licenses.html with localized key');
+assert.match(configCss,/\.config-footer a\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*min-height:\s*44px[^}]*padding-inline:\s*4px/,'configuration footer links meet 44px minimum touch target height');
 
-console.log('PASS shared a11y helpers, mock-DOM compatibility, toggle synchronization, live status translation, and HTML/CSS contracts');
+// 6. Theme toggle label ownership in shell.js and HTML pages.
+for(const html of [indexHtml,configHtml]){
+  const themeTag=html.match(/<button\b[^>]*\bid="themeToggle"[^>]*>/);
+  assert.ok(themeTag,'page defines #themeToggle');
+  assert.doesNotMatch(themeTag[0],/\bdata-i18n-attr=/,'#themeToggle omits static data-i18n-attr so shell.js owns label state');
+  assert.ok(!html.includes('data-i18n="common.theme"'),'menu-label omits static data-i18n="common.theme"');
+}
+
+const shellJs=readFileSync(new URL('./shell.js',import.meta.url),'utf8');
+function runShellThemeScenario({lang,savedTheme}){
+  const docListeners=new Map();
+  const winListeners=new Map();
+  const buttonListeners=new Map();
+  const storage=new Map(savedTheme?[['merula.theme',savedTheme]]:[]);
+  const root=new ClassListElement();
+  root.lang=lang;
+  root.dataset={};
+  const menuLabel={textContent:''};
+  const themeButton=new ClassListElement();
+  themeButton.querySelector=selector=>selector==='.menu-label'?menuLabel:null;
+  themeButton.addEventListener=(type,fn)=>buttonListeners.set(type,fn);
+  const ctx={
+    document:{
+      documentElement:root,
+      getElementById:id=>id==='themeToggle'?themeButton:null,
+      addEventListener:(type,fn)=>docListeners.set(type,fn),
+    },
+    window:{addEventListener:(type,fn)=>winListeners.set(type,fn)},
+    localStorage:{
+      getItem:k=>storage.has(k)?storage.get(k):null,
+      setItem:(k,v)=>storage.set(k,String(v)),
+    },
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    setTimeout:()=>1,
+    clearTimeout(){},
+  };
+  vm.runInNewContext(shellJs,ctx);
+  docListeners.get('DOMContentLoaded')?.();
+  return {
+    root,
+    themeButton,
+    menuLabel,
+    click:()=>buttonListeners.get('click')?.(),
+  };
+}
+
+{
+  const enDark=runShellThemeScenario({lang:'en',savedTheme:'dark'});
+  assert.equal(enDark.themeButton.attrs['aria-pressed'],'false');
+  assert.equal(enDark.themeButton.attrs['aria-label'],'Light theme');
+  assert.equal(enDark.themeButton.attrs.title,'Light theme');
+  assert.equal(enDark.menuLabel.textContent,'Light theme');
+  enDark.click();
+  assert.equal(enDark.root.dataset.theme,'light');
+  assert.equal(enDark.themeButton.attrs['aria-pressed'],'true');
+  assert.equal(enDark.themeButton.attrs['aria-label'],'Dark theme');
+  assert.equal(enDark.themeButton.attrs.title,'Dark theme');
+  assert.equal(enDark.menuLabel.textContent,'Dark theme');
+  enDark.click();
+  assert.equal(enDark.root.dataset.theme,'dark');
+  assert.equal(enDark.themeButton.attrs['aria-label'],'Light theme');
+  assert.equal(enDark.themeButton.attrs.title,'Light theme');
+  assert.equal(enDark.menuLabel.textContent,'Light theme');
+
+  const zhLight=runShellThemeScenario({lang:'zh-CN',savedTheme:'light'});
+  assert.equal(zhLight.themeButton.attrs['aria-pressed'],'true');
+  assert.equal(zhLight.themeButton.attrs['aria-label'],'深色主题');
+  assert.equal(zhLight.themeButton.attrs.title,'深色主题');
+  assert.equal(zhLight.menuLabel.textContent,'深色主题');
+  zhLight.click();
+  assert.equal(zhLight.root.dataset.theme,'dark');
+  assert.equal(zhLight.themeButton.attrs['aria-pressed'],'false');
+  assert.equal(zhLight.themeButton.attrs['aria-label'],'浅色主题');
+  assert.equal(zhLight.themeButton.attrs.title,'浅色主题');
+  assert.equal(zhLight.menuLabel.textContent,'浅色主题');
+}
+
+// 7. licenses.html same-origin referrer Back link and removal of static theme override.
+const licensesHtml=readFileSync(new URL('./licenses.html',import.meta.url),'utf8');
+const licensesScriptMatch=licensesHtml.match(/<script>([\s\S]*?)<\/script>/);
+assert.ok(licensesScriptMatch,'licenses.html contains inline localization/referrer script');
+assert.ok(!licensesScriptMatch[1].includes("getElementById('themeToggle')"),'licenses.html leaves #themeToggle labels to shell.js');
+
+function runLicensesScript({referrer,origin='http://127.0.0.1:8867',pathname='/licenses.html',lang='en'}){
+  const backLink={href:'./',setAttribute(k,v){if(k==='href')this.href=v;}};
+  const ctx={
+    URL,
+    document:{
+      documentElement:{lang},
+      title:'',
+      referrer,
+      querySelector:sel=>sel==='.merula-topbar a.config-link'?backLink:null,
+      querySelectorAll:()=>[],
+    },
+    window:{location:{origin,pathname}},
+  };
+  vm.runInNewContext(licensesScriptMatch[1],ctx);
+  return backLink.href;
+}
+
+assert.equal(runLicensesScript({referrer:'http://127.0.0.1:8867/configuration.html#dsp'}),'/configuration.html#dsp');
+assert.equal(runLicensesScript({referrer:'http://127.0.0.1:8867/?mode=spectrum'}),'/?mode=spectrum');
+assert.equal(runLicensesScript({referrer:''}),'./');
+assert.equal(runLicensesScript({referrer:'https://example.com/configuration.html'}),'./');
+assert.equal(runLicensesScript({referrer:'not a valid url'}),'./');
+assert.equal(runLicensesScript({referrer:'http://127.0.0.1:8867/licenses.html?ref=1'}),'./');
+assert.equal(runLicensesScript({referrer:'file:///tmp/configuration.html',origin:'null',pathname:'/tmp/licenses.html'}),'./');
+
+console.log('PASS shared a11y helpers, mock-DOM compatibility, toggle synchronization, live status translation, theme labels, licenses referrer, and HTML/CSS contracts');

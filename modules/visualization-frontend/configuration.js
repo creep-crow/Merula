@@ -1157,7 +1157,7 @@ function inputHealthSummary(backend,playback){
    status=t('config.input.failed');
    advice=t(mf.state==='invalid-config'?'config.input.mfConfig':'config.input.mfController');
   }
-  add('Media Foundation',status,advice);
+  add(t('config.input.mediaFoundation'),status,advice);
  }
  const enabled=pcm?.enabled===true;
  const active=enabled&&pcm.state==='capturing'&&Number.isInteger(pcm.sourceCount)&&pcm.sourceCount>0&&pcm.sourceCount<=8;

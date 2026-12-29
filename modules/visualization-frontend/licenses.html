@@ -119,11 +119,16 @@
   const isZh = /^zh(?:-|$)/i.test(document.documentElement.lang || '');
   document.documentElement.lang = isZh ? 'zh-CN' : 'en';
   document.title = isZh ? 'Merula · 开源许可' : 'Merula · Open source licenses';
-  const themeToggle = document.getElementById('themeToggle');
-  if (themeToggle) {
-    const label = isZh ? '浅色主题' : 'Light theme';
-    themeToggle.setAttribute('aria-label', label);
-    themeToggle.setAttribute('title', label);
+  const backLink = document.querySelector('.merula-topbar a.config-link');
+  if (backLink && document.referrer) {
+    try {
+      const ref = new URL(document.referrer);
+      if (ref.origin !== 'null' && ref.origin === window.location.origin && ref.pathname !== window.location.pathname) {
+        backLink.setAttribute('href', `${ref.pathname}${ref.search}${ref.hash}`);
+      }
+    } catch {
+      // Keep default ./ fallback for malformed referrers.
+    }
   }
   const active = isZh ? 'zh' : 'en';
   for (const el of document.querySelectorAll('[data-lang]')) {

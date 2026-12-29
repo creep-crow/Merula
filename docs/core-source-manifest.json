@@ -101,14 +101,14 @@
     },
     {
       "path": "README.md",
-      "sha256": "0113d3bedb3fe8451f94b3d0be9fbb18738d0f1ad7820b7ed7fde3d2a2a26322",
+      "sha256": "855c015ef85d7a1af45e76cad278bf6b3909be36a976219f84c5cfd858114a48",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 5086
     },
     {
       "path": "README.zh-CN.md",
-      "sha256": "cb6d8b3aba602be610425d13c4d901e93cedfe68b796210b3716db26de7f7b1b",
+      "sha256": "ed93d09ff7da6203c977be8b9c51bb6772e608096c37263f4c1ed5ee35cd2766",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 4853
@@ -519,7 +519,7 @@
     },
     {
       "path": "docs/scheduler.md",
-      "sha256": "09fdc4505ef43f8acb43d0c59bf44499bcf4c66ef280b02c17a5668a13946a72",
+      "sha256": "7af7dc8d2b6abbb517d54b7579c8f2fe87374fa7769874b649f58616d33bc518",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 2085
@@ -533,7 +533,7 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "c1dcb81579237093b8877b347e11fd55a61348a0976ea15683d3914fadeb0655",
+      "sha256": "18c002d67b8f1746d4af826b4822562a9b15a55f15f577b575936575fd7e91fe",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 11132
@@ -542,7 +542,7 @@
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6ed156676073d1a8ab21d8d7da5cf2334c42a23413618e631e7cd46d31f12fa1",
+      "sha256": "017f956fe0f75c7174f5f167afca217eeb526d20aa3671a279750f4f99eb4316",
       "bytes": 11061
     },
     {
@@ -6508,21 +6508,21 @@
       "path": "modules/visualization-frontend/configuration.css",
       "sourcePath": "modules/visualization-frontend/configuration.css",
       "sourceSha256": "eeca443b1f3b6cdebea74b469a4f0d83140e0ec7f2bacfc44c572b9486e4a579",
-      "sha256": "4dd310625a950c25e8221915e2f5f6fc76431a47ea30bed33682a0e91d16065c",
+      "sha256": "a5d363b1ee0f23bcc3a9df9b3327fd8832f8a5f1cc981bd4b61628ec05f81546",
       "bytes": 27880
     },
     {
       "path": "modules/visualization-frontend/configuration.html",
       "sourcePath": "modules/visualization-frontend/configuration.html",
       "sourceSha256": "d5e7eda51e6737fbb52919c5bec0daf76c4467eb6e7ff74f86b1126794548cf7",
-      "sha256": "15d9a39f24902b0d841586785570a7030f777c07b9d10bc5ffcf26bf51199e0a",
+      "sha256": "b517009ca7ae4b897da6b2d6a3f33a5c3d269cf3944bc665a8125b6938b7b683",
       "bytes": 17651
     },
     {
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "f19b764527e15c90ec9d16e7843f1ae4933a2df1c23eb16bad829d2fdbe9ab9a",
+      "sha256": "64e6e5475c52134475350eb505c798cd6b5ca761a555a3b896787608fa60418a",
       "bytes": 272033
     },
     {
@@ -6578,7 +6578,7 @@
       "path": "modules/visualization-frontend/i18n-messages.js",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "5002d495b38d8e16a3e675ad32ae7efc4fc95e87fd0ebb655683b90c2748caa6",
+      "sha256": "a5e8eea431938afec0410fbdb9e440c74b68494add3804a6360cc1bb4b50eaa3",
       "bytes": 170590
     },
     {
@@ -6592,7 +6592,7 @@
       "path": "modules/visualization-frontend/index.html",
       "sourcePath": "modules/visualization-frontend/index.html",
       "sourceSha256": "2ad9e0c017d16a9a2987a5062a0feff3c0c90e3d3a9c6cc2283a70469e4762d2",
-      "sha256": "6e9cd44c97a8277d82ff5c086cb9569e560194c620c73a5c6b217d216b142639",
+      "sha256": "e9ab35217a024e88a6cd62d97f34529388c4458b6b47c299f745af80dbc10218",
       "bytes": 21136
     },
     {
@@ -6604,7 +6604,7 @@
     },
     {
       "path": "modules/visualization-frontend/licenses.html",
-      "sha256": "b142760b1321254f34fb69110984bba81da37184becb64dc0f3dc2b5b1729b59",
+      "sha256": "26c3376177899bd008b81e658f58e50a4c77e612df0f97135c163fff31d74b6e",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 8166
@@ -6747,7 +6747,7 @@
     },
     {
       "path": "modules/visualization-frontend/shell.js",
-      "sha256": "dac30606d106629fd20c0eac6119e23bb5ef897d870fd5007d058b2123f4de11",
+      "sha256": "1cea56d8caa5f91364db70b45a4f1b4be1e466797b736e34cb267940f8c0a868",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 3017
@@ -6791,7 +6791,7 @@
       "path": "modules/visualization-frontend/test-a11y.js",
       "sourcePath": "modules/visualization-frontend/test-a11y.js",
       "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
-      "sha256": "781938dd6b5ac616a852fa36822fa20a03b0b91cb32cea35979eaaff2ef2d117",
+      "sha256": "c152d590c33ac8115dd6cdda3b78b4a9f23d04294c102a5b161b8eee4797dbdf",
       "bytes": 11485
     },
     {
@@ -6859,7 +6859,7 @@
       "path": "modules/visualization-frontend/test-i18n.js",
       "sourcePath": "modules/visualization-frontend/test-i18n.js",
       "sourceSha256": "c8ae59d59d07dc9114c71345686191331969165aca368a9e4dcf1a859a4d4370",
-      "sha256": "6042459bf6c096941ba45198ff96e8e96956ef50fc09591a4493a0c764b0209c",
+      "sha256": "1dfe2e440374d892dc90b48421199e5a8506f116cb92a1bfbc80fd2a24664561",
       "bytes": 22953
     },
     {
@@ -7913,6 +7913,12 @@
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 2129
+    },
+    {
+      "path": "tools/ci/test_docs_consistency.py",
+      "origin": "public-maintained",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
+      "sha256": "a7a48fd3b14e00655b048e00f44f90114b7f9785e3d003c9d5295d5cb8e6d40a"
     },
     {
       "path": "tools/ci/test_merula_identity.py",
