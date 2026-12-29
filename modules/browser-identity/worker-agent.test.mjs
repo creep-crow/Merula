@@ -777,11 +777,13 @@ test('agent consume() skips publish on heartbeat and duplicate routeKey, and enf
   agent.sendJson({version: 2, instance: 'inst-1', seq: 5, heartbeat: true});
   assert.equal(agent.peer.seq, 4);
 
-  // Over 512 tabs cap ignored
+  // Over 512 tabs cap invalidates immediately without requesting resync
   const tooManyTabs = Array.from({length: 513}, (_, i) => ({...tabANav, tabId: i + 1}));
   agent.sendJson({version: 1, instance: 'inst-1', seq: 5, blockedTabs: [], tabs: tooManyTabs});
-  assert.equal(agent.peer.latest.tabs.length, 1);
-  assert.equal(agent.state.publishes, 2);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(agent.peer.latest, null);
+  assert.equal(agent.state.publishes, 3);
+  assert.equal(agent.state.writes.length, 0);
 
   // Ping frame receives Pong frame
   agent.consume(encodeMaskedFrame('hi', {opcode: 9}));
@@ -1649,4 +1651,236 @@ test('detaching a subframe without navigation event is reconciled periodically s
   assert.equal(reassignedOwners.get(7000)?.size, 1, 'reassigned renderer must have exactly 1 owner');
   assert.equal(reassignedOwners.get(7000)?.get(`${agent.peer.instance}:2`)?.tabId, 2);
   assert.equal(selectLogicalOwners(components, reassignedOwners, new Map()).get(ctrl)?.tabId, 2);
+});
+
+for (const eventKind of ['bounds', 'tab2-completed']) {
+  test(`periodic reconciliation does not starve under continuous ${eventKind} events 50ms before each keepalive`, async () => {
+    const worker = createWorkerHarness(2);
+    worker.frames.set(1, [
+      {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 1001, documentLifecycle: 'active'},
+      {frameId: 10, parentFrameId: 0, documentId: 'subdoc-1', processId: 5000, documentLifecycle: 'active'},
+    ]);
+    worker.frames.set(2, [
+      {frameId: 0, parentFrameId: -1, documentId: 'doc-2-v1', processId: 1002, documentLifecycle: 'active'},
+    ]);
+
+    const agent = createAgentPeerHarness(worker.clock.now, {
+      onWrite(buf) {
+        const ws = worker.sockets[worker.sockets.length - 1];
+        for (const text of decodeServerTextFrames(buf)) {
+          ws.receive(text);
+        }
+      },
+    });
+    worker.onSend(raw => agent.sendRaw(raw));
+
+    const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+    const ctrl = 'D'.repeat(32);
+    const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrl}];
+
+    await worker.connectAndInitialSync();
+    assert.equal(agent.peer.snapshotValid, true);
+    assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(5000)?.size, 1);
+    assert.equal(selectLogicalOwners(components, collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()), new Map()).get(ctrl)?.tabId, 1);
+
+    // Silently detach the renderer-5000 subframe from Tab 1 without firing any event for Tab 1
+    worker.frames.set(1, [
+      {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 1001, documentLifecycle: 'active'},
+    ]);
+    worker.resetCounts();
+
+    // Emit window bounds change or tab 2 onCompleted 50ms before each 1-second keepalive for 60 seconds
+    for (let sec = 0; sec < 60; sec++) {
+      await worker.clock.advance(950);
+      if (eventKind === 'bounds') {
+        const win = {id: 1, left: sec, top: 0, width: 1280, height: 720, state: 'normal'};
+        worker.windows.set(1, win);
+        for (const fn of worker.listeners.onBoundsChanged) fn(win);
+      } else {
+        for (const fn of worker.listeners.onCompleted) fn({tabId: 2, frameId: 0});
+      }
+      await worker.clock.advance(50);
+    }
+    await worker.clock.advance(300);
+
+    const tab1FrameReads = worker.counts.getAllFramesTabIds.filter(id => id === 1).length;
+    assert.ok(tab1FrameReads >= 3, `tab 1 must be reconciled periodically under continuous ${eventKind} events (got ${tab1FrameReads} reads)`);
+    const ownersAfter60s = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+    assert.equal(ownersAfter60s.has(5000), false, 'detached subframe renderer 5000 must not remain owned by tab 1 after 60s');
+    assert.equal(selectLogicalOwners(components, ownersAfter60s, new Map()).has(ctrl), false);
+  });
+}
+
+test('high-frequency continuous events cannot renew unverified ownership indefinitely and still trigger reconciliation', async () => {
+  const worker = createWorkerHarness(2);
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 1001, documentLifecycle: 'active'},
+    {frameId: 10, parentFrameId: 0, documentId: 'subdoc-1', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-v1', processId: 1002, documentLifecycle: 'active'},
+  ]);
+
+  const agent = createAgentPeerHarness(worker.clock.now, {
+    onWrite(buf) {
+      const ws = worker.sockets[worker.sockets.length - 1];
+      for (const text of decodeServerTextFrames(buf)) {
+        ws.receive(text);
+      }
+    },
+  });
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrl = 'E'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrl}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).get(5000)?.size, 1);
+
+  // Detach renderer-5000 subframe silently from Tab 1
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 1001, documentLifecycle: 'active'},
+  ]);
+  worker.resetCounts();
+
+  // Emit tab 2 onCompleted every 40ms (faster than 75ms debounce) for 20 seconds
+  for (let i = 0; i < 500; i++) {
+    for (const fn of worker.listeners.onCompleted) fn({tabId: 2, frameId: 0});
+    await worker.clock.advance(40);
+  }
+
+  const tab1FrameReads = worker.counts.getAllFramesTabIds.filter(id => id === 1).length;
+  assert.ok(tab1FrameReads >= 1, 'forced reconciliation must read tab 1 frames even under 40ms event storm');
+  const ownersAfterStorm = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(ownersAfterStorm.has(5000), false, 'unverified ownership of detached subframe must not survive high-frequency storm');
+  assert.equal(selectLogicalOwners(components, ownersAfterStorm, new Map()).has(ctrl), false);
+});
+
+test('over-cap (>512 tabs) invalidates immediately at both ends, suppresses repeated resync/frame refreshes, and recovers below cap', async () => {
+  const worker = createWorkerHarness(512);
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-v1', processId: 5000, documentLifecycle: 'active'},
+  ]);
+
+  let resyncRequests = 0;
+  const agent = createAgentPeerHarness(worker.clock.now, {
+    onWrite(buf) {
+      const ws = worker.sockets[worker.sockets.length - 1];
+      for (const text of decodeServerTextFrames(buf)) {
+        const msg = JSON.parse(text);
+        if (msg.resync === true) resyncRequests++;
+        ws.receive(text);
+      }
+    },
+  });
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrl = 'F'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrl}];
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.length, 512);
+  const initialOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(initialOwners.get(5000)?.size, 1);
+  assert.equal(selectLogicalOwners(components, initialOwners, new Map()).get(ctrl)?.tabId, 1);
+
+  // Add a 513th tab sharing renderer 5000 with Tab 1
+  worker.tabs.set(513, {
+    id: 513,
+    windowId: 1,
+    url: 'https://example.test/tab-513',
+    audible: false,
+    active: false,
+  });
+  worker.targets.set(513, {id: 'target-513', tabId: 513});
+  worker.frames.set(513, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-513-v1', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  targetIds.add('target-513');
+  worker.resetCounts();
+
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 513, frameId: 0});
+  }
+
+  // At 900ms (before the next 1000ms heartbeat), over-cap must ALREADY be invalidated
+  await worker.clock.advance(900);
+  assert.equal(agent.peer.snapshotValid, false, 'over-cap update must invalidate immediately before next heartbeat');
+  assert.equal(agent.peer.latest, null);
+  const ownersAt900ms = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(ownersAt900ms.size, 0, 'tab 1 must not remain selected alone at 900ms when over cap');
+  assert.equal(selectLogicalOwners(components, ownersAt900ms, new Map()).has(ctrl), false);
+
+  // Advance 60 seconds while over cap: must suppress impossible resyncs and repeated frame reads
+  worker.resetCounts();
+  resyncRequests = 0;
+  for (let sec = 0; sec < 60; sec++) {
+    await worker.clock.advance(1000);
+  }
+  assert.equal(resyncRequests, 0, 'agent must not emit repeated resync requests while over cap');
+  assert.equal(worker.counts.getAllFrames, 0, 'worker must not run repeated frame reads while over cap');
+  assert.equal(agent.peer.snapshotValid, false);
+
+  // Remove the 513th tab so count falls back to 512 -> must recover ownership cleanly
+  worker.tabs.delete(513);
+  worker.targets.delete(513);
+  worker.frames.delete(513);
+  targetIds.delete('target-513');
+  for (const fn of worker.listeners.onRemoved) {
+    fn(513);
+  }
+  await worker.clock.advance(100);
+
+  assert.equal(agent.peer.snapshotValid, true, 'snapshot must recover when tab count falls to 512');
+  assert.equal(agent.peer.latest.tabs.length, 512);
+  const recoveredOwners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(recoveredOwners.get(5000)?.size, 1);
+  assert.equal(selectLogicalOwners(components, recoveredOwners, new Map()).get(ctrl)?.tabId, 1);
+});
+
+test('agent directly invalidates >512 tab snapshot, suppresses resync loop on subsequent heartbeats, and recovers at <=512', () => {
+  let now = 5000;
+  const agent = createAgentPeerHarness(() => now);
+  const targetIds = new Set(Array.from({length: 513}, (_, i) => `t-${i + 1}`));
+
+  const makeTab = (id, processId = 1000 + id) => ({
+    tabId: id,
+    windowId: 1,
+    targetId: `t-${id}`,
+    audible: id === 1,
+    active: id === 1,
+    bounds: {left: 0, top: 0, width: 1000, height: 700, state: 'normal'},
+    frames: [{frameId: 0, parentFrameId: -1, documentId: `doc-${id}`, processId, lifecycle: 'active'}],
+  });
+
+  const tabs512 = Array.from({length: 512}, (_, i) => makeTab(i + 1, i === 0 ? 5000 : 1000 + i + 1));
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 1, blockedTabs: [], tabs: tabs512});
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(5000)?.size, 1);
+
+  // Oversized 513-tab snapshot arrives directly -> immediate invalidation, 0 resyncs
+  now = 5900;
+  const tabs513 = [...tabs512, makeTab(513, 5000)];
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 2, blockedTabs: [], tabs: tabs513});
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(agent.peer.latest, null);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+  assert.equal(agent.state.writes.length, 0);
+
+  // Subsequent heartbeats referencing the over-cap snapshot seq must NOT trigger a resync storm
+  for (let i = 0; i < 5; i++) {
+    now += 1000;
+    agent.sendJson({version: 1, instance: 'inst-1', seq: 3 + i, heartbeat: true, snapshotValid: true, snapshotSeq: 2});
+  }
+  assert.equal(agent.state.writes.length, 0, 'agent must suppress resync loop for over-cap snapshot heartbeats');
+  assert.equal(agent.peer.snapshotValid, false);
+
+  // Valid <=512 snapshot restores ownership
+  now += 500;
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 10, blockedTabs: [], tabs: tabs512});
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(5000)?.size, 1);
 });

@@ -12,6 +12,7 @@ import {buildDiagnosticHookScript,buildDiagnosticPollScript,selectAudioRenderers
 const here=path.dirname(fileURLToPath(import.meta.url));
 
 export const PEER_TTL_MS=3000;
+export const MAX_SNAPSHOT_TABS=512;
 
 export function frame(socket,opcode,payload=Buffer.alloc(0)){const h=payload.length<126?Buffer.from([0x80|opcode,payload.length]):Buffer.from([0x80|opcode,126,payload.length>>8,payload.length&255]);socket.write(Buffer.concat([h,payload]));}
 
@@ -55,7 +56,7 @@ export function collectOwners(peers,targetIds,now=Date.now()){
 
 function isValidSnapshotMessage(m){
  if(m.snapshotValid===false||m.complete===false||m.partial===true)return false;
- if(!Array.isArray(m.tabs)||m.tabs.length>512)return false;
+ if(!Array.isArray(m.tabs)||m.tabs.length>MAX_SNAPSHOT_TABS)return false;
  for(const t of m.tabs){
   if(!t||typeof t!=='object'||!Number.isSafeInteger(t.tabId))return false;
   if(typeof t.targetId!=='string'||t.targetId.length===0)return false;
@@ -115,6 +116,8 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
      if(instanceChanged){
       peer.instance=m.instance;
       peer.seq=0;
+      peer.overCap=false;
+      peer.overCapSeq=0;
      }
      peer.latest=null;
      peer.snapshotValid=false;
@@ -124,12 +127,17 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
     if(m.seq<=peer.seq){
      if(expired){
       if(hadPreviousValid)invalidatePeer();
-      requestResync('expired');
+      if(!peer.overCap)requestResync('expired');
      }
      continue;
     }
     peer.seq=m.seq;peer.seen=currentNow;
     if(m.heartbeat===true){
+     if(m.overCap===true){
+      peer.overCap=true;
+      if(peer.snapshotValid||peer.latest||hadPreviousValid)invalidatePeer();
+      continue;
+     }
      const seqMismatch=peer.snapshotValid&&m.snapshotSeq!==undefined&&m.snapshotSeq!==peer.snapshotSeq;
      const invalidHeartbeat=m.snapshotValid===false||seqMismatch;
      if(invalidHeartbeat&&(peer.snapshotValid||peer.latest||hadPreviousValid)){
@@ -137,22 +145,33 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
      }else if((instanceChanged||expired)&&hadPreviousValid){
       invalidatePeer();
      }
-     if(m.snapshotValid!==false&&(!peer.snapshotValid||expired||seqMismatch)){
+     const suppressOverCapResync=Boolean(peer.overCap&&(m.snapshotSeq===undefined||m.snapshotSeq===peer.overCapSeq));
+     if(!suppressOverCapResync&&m.snapshotValid!==false&&(!peer.snapshotValid||expired||seqMismatch)){
       requestResync(expired?'expired':seqMismatch?'seq-mismatch':'desync');
      }
      continue;
     }
     if(m.invalidateAll===true){
+     peer.overCap=false;
+     peer.overCapSeq=0;
      invalidatePeer();
      continue;
     }
     if(m.invalidateTab!==undefined){
      peer.routeKey=undefined;
      onInvalidateTab(m.invalidateTab);
-     if(expired)requestResync('expired');
+     if(expired&&!peer.overCap)requestResync('expired');
      continue;
     }
-    if(Array.isArray(m.tabs)&&m.tabs.length<=512){
+    if(Array.isArray(m.tabs)){
+     if(m.tabs.length>MAX_SNAPSHOT_TABS){
+      peer.overCap=true;
+      peer.overCapSeq=m.seq;
+      invalidatePeer();
+      continue;
+     }
+     peer.overCap=false;
+     peer.overCapSeq=0;
      if(!isValidSnapshotMessage(m)){
       invalidatePeer();
       continue;
@@ -167,7 +186,7 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,
      if(changed)onPublish();
     }else if((instanceChanged||expired)&&hadPreviousValid){
      invalidatePeer();
-     if(expired)requestResync('expired');
+     if(expired&&!peer.overCap)requestResync('expired');
     }
    }
   }catch{socket.destroy();}
@@ -195,7 +214,7 @@ function currentRecords(){if(!lastNative||!sourceInfo||Date.now()-lastNativeAt>5
 function publish(){const records=currentRecords(),b=Buffer.alloc(32+96*records.length);b.writeUInt32LE(0x3149424e,0);b.writeUInt32LE(1,4);b.writeUInt32LE(records.length,8);b.writeUInt32LE(96,12);b.writeBigUInt64LE(BigInt(lastNative?.validatedQpcNs||0),16);records.forEach((r,i)=>{const o=32+i*96;b.writeUInt32LE(r.hostPid,o);b.writeUInt32LE(r.sourcePid,o+4);for(const [off,v]of [[8,r.sourceStarted],[16,r.queue],[24,r.mapping],[32,r.control],[40,r.validatedQpcNs],[48,r.keyHi],[56,r.keyLo],[80,r.browserStarted]])b.writeBigUInt64LE(v,o+off);for(const[off,v]of [[64,r.browserPid],[68,r.tabId],[72,r.windowId],[76,r.generation]])b.writeUInt32LE(v>>>0,o+off);});if(lastPublishedBuffer&&b.equals(lastPublishedBuffer))return;lastPublishedBuffer=b;atomicAsync(cfg.identityFile,b).then(ok=>{if(!ok&&lastPublishedBuffer===b)lastPublishedBuffer=null;}).catch(e=>{if(lastPublishedBuffer===b)lastPublishedBuffer=null;console.error('Merula identity publish error',String(e));});}
 function invalidate(){lastNative=null;lastNativeAt=0;dirty=true;publish();}
 const server=http.createServer((req,res)=>{res.writeHead(404);res.end();});
-server.on('upgrade',(req,socket,head)=>{if(req.url!=='/identity'||req.headers.origin!=='chrome-extension://'+cfg.extensionId||!req.headers['sec-websocket-key']){socket.destroy();return;}const accept=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');const peer={socket,latest:null,seen:0,seq:0,instance:null,routeKey:undefined,snapshotValid:false,snapshotSeq:0};peers.add(peer);
+server.on('upgrade',(req,socket,head)=>{if(req.url!=='/identity'||req.headers.origin!=='chrome-extension://'+cfg.extensionId||!req.headers['sec-websocket-key']){socket.destroy();return;}const accept=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');const peer={socket,latest:null,seen:0,seq:0,instance:null,routeKey:undefined,snapshotValid:false,snapshotSeq:0,overCap:false,overCapSeq:0};peers.add(peer);
  const consume=createPeerConsumer({
   peer,
   socket,

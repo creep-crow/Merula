@@ -6,6 +6,7 @@ let seq = 0;
 let connectionGeneration = 0;
 let revision = 0;
 let inFlightRunId = 0;
+let inFlightIsFull = false;
 let inFlightDiscovery = false;
 let debounceTimer = null;
 let debounceIsBoundsOnly = false;
@@ -15,6 +16,7 @@ let pendingReason = null;
 let pendingIsBoundsOnly = false;
 let needsFullRefresh = true;
 let needsTargetRefresh = false;
+let overTabCap = false;
 let snapshotValid = false;
 let lastValidSnapshotSeq = 0;
 let lastSnapshotPayload = null;
@@ -30,6 +32,9 @@ const FRAME_RECONCILE_INTERVAL_MS = 15000;
 const FRAME_RECONCILE_TICKS = Math.ceil(FRAME_RECONCILE_INTERVAL_MS / KEEPALIVE_INTERVAL_MS);
 const DISCOVERY_TIMEOUT_MS = 1500;
 const SNAPSHOT_EXPIRY_MS = 3000;
+const MAX_UNVERIFIED_OWNERSHIP_MS = FRAME_RECONCILE_INTERVAL_MS + SNAPSHOT_EXPIRY_MS;
+const MAX_UNVERIFIED_RECONCILE_TICKS = Math.ceil(MAX_UNVERIFIED_OWNERSHIP_MS / KEEPALIVE_INTERVAL_MS);
+const MAX_SNAPSHOT_TABS = 512;
 const RETRY_BASE_DELAY_MS = 250;
 const RETRY_MAX_DELAY_MS = 4000;
 const WEB_URL_RE = /^(https?|file):/;
@@ -177,6 +182,7 @@ function invalidateSnapshotState(sendMessage = true) {
 }
 
 function hasCompleteSnapshotState() {
+  if (overTabCap || tabCache.size > MAX_SNAPSHOT_TABS) return false;
   if (needsFullRefresh || needsTargetRefresh || dirtyTabs.size > 0) return false;
   for (const tabId of tabCache.keys()) {
     if (!hasValidActiveTopFrame(frameCache.get(tabId))) return false;
@@ -185,12 +191,44 @@ function hasCompleteSnapshotState() {
   return true;
 }
 
+function isReconcileDue(nowMs = Date.now()) {
+  if (overTabCap || tabCache.size > MAX_SNAPSHOT_TABS) return false;
+  return (
+    keepaliveTicksSinceReconcile >= FRAME_RECONCILE_TICKS ||
+    (lastReconcileAt > 0 && nowMs - lastReconcileAt >= FRAME_RECONCILE_INTERVAL_MS)
+  );
+}
+
+function isUnverifiedOwnershipExpired(nowMs = Date.now()) {
+  if (overTabCap || tabCache.size > MAX_SNAPSHOT_TABS) return false;
+  return (
+    keepaliveTicksSinceReconcile >= MAX_UNVERIFIED_RECONCILE_TICKS ||
+    (lastReconcileAt > 0 && nowMs - lastReconcileAt >= MAX_UNVERIFIED_OWNERSHIP_MS)
+  );
+}
+
 function isOwnershipUncertain() {
   return inFlightDiscovery || !hasCompleteSnapshotState();
 }
 
+function enterOverTabCap() {
+  overTabCap = true;
+  needsFullRefresh = false;
+  needsTargetRefresh = false;
+  dirtyTabs.clear();
+  frameCache.clear();
+  retryAttempt = 0;
+  clearRetryTimer();
+  clearScheduledSnapshot();
+  invalidateSnapshotState(true);
+}
+
 function handleResyncRequest(reason = 'resync') {
   if (socket?.readyState !== WebSocket.OPEN) return;
+  if (overTabCap && tabCache.size > MAX_SNAPSHOT_TABS) {
+    invalidateSnapshotState(true);
+    return;
+  }
   lastSnapshotPayload = null;
   needsFullRefresh = true;
   clearScheduledSnapshot();
@@ -208,6 +246,11 @@ function sendKeepalive() {
   const nowMs = Date.now();
   const expired = lastActivityAt > 0 && nowMs - lastActivityAt > SNAPSHOT_EXPIRY_MS;
   lastActivityAt = nowMs;
+  if (overTabCap && tabCache.size > MAX_SNAPSHOT_TABS) {
+    invalidateSnapshotState(false);
+    socket.send(JSON.stringify({version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid: false, overCap: true}));
+    return;
+  }
   if (expired) {
     invalidateSnapshotState(false);
     needsFullRefresh = true;
@@ -215,19 +258,32 @@ function sendKeepalive() {
     snapshot('expired');
     return;
   }
-  if (isOwnershipUncertain()) {
+  keepaliveTicksSinceReconcile++;
+  const reconcileDue = isReconcileDue(nowMs);
+  const unverifiedExpired = isUnverifiedOwnershipExpired(nowMs);
+  if (unverifiedExpired || isOwnershipUncertain()) {
     invalidateSnapshotState(false);
   }
   const payload = {version: 1, instance, seq: ++seq, heartbeat: true, snapshotValid};
   if (snapshotValid) payload.snapshotSeq = lastValidSnapshotSeq;
   socket.send(JSON.stringify(payload));
-  keepaliveTicksSinceReconcile++;
-  const reconcileDue =
-    keepaliveTicksSinceReconcile >= FRAME_RECONCILE_TICKS ||
-    (lastReconcileAt > 0 && nowMs - lastReconcileAt >= FRAME_RECONCILE_INTERVAL_MS);
-  if (reconcileDue && inFlightRunId === 0 && debounceTimer === null && retryTimer === null) {
-    needsFullRefresh = true;
-    snapshot('reconcile');
+  if (reconcileDue) {
+    if (inFlightRunId === 0 || !inFlightIsFull) {
+      needsFullRefresh = true;
+    }
+    if (unverifiedExpired && inFlightRunId === 0 && retryTimer === null) {
+      clearScheduledSnapshot();
+      snapshot('reconcile');
+    } else if (inFlightRunId === 0 && debounceTimer === null && retryTimer === null) {
+      snapshot('reconcile');
+    } else if (debounceTimer !== null) {
+      debounceIsBoundsOnly = false;
+      pendingIsBoundsOnly = false;
+      if (pendingReason === null) pendingReason = 'reconcile';
+    } else if (inFlightRunId !== 0 && !inFlightIsFull) {
+      if (pendingReason === null) pendingReason = 'reconcile';
+      pendingIsBoundsOnly = false;
+    }
   }
 }
 
@@ -328,6 +384,28 @@ async function refreshFullCache(connGen, runId, removed) {
     }
   }
 
+  if (nextTabs.size > MAX_SNAPSHOT_TABS) {
+    const preservedTabs = new Map();
+    for (const [id, entry] of tabCache) {
+      if (!removed.has(id) && getTabGeneration(id) !== (startTabGens.get(id) || 0)) {
+        preservedTabs.set(id, entry);
+      }
+    }
+    tabCache.clear();
+    for (const [id, entry] of nextTabs) {
+      if (!removed.has(id)) tabCache.set(id, preservedTabs.get(id) || entry);
+    }
+    for (const [id, entry] of preservedTabs) {
+      if (!removed.has(id) && !tabCache.has(id)) tabCache.set(id, entry);
+    }
+    windowBounds.clear();
+    for (const [id, b] of nextBounds) {
+      windowBounds.set(id, b);
+    }
+    frameCache.clear();
+    return {aborted: false, hadFailure: false, hadStale: false, overCap: tabCache.size > MAX_SNAPSHOT_TABS};
+  }
+
   const frameResults = await Promise.all(
     webTabs.map(async ({tabId, expectedGen}) => {
       try {
@@ -399,7 +477,12 @@ async function refreshFullCache(connGen, runId, removed) {
     }
   }
 
-  return {aborted: false, hadFailure, hadStale};
+  if (tabCache.size > MAX_SNAPSHOT_TABS) {
+    frameCache.clear();
+    return {aborted: false, hadFailure: false, hadStale: false, overCap: true};
+  }
+
+  return {aborted: false, hadFailure, hadStale, overCap: false};
 }
 
 async function refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, removed) {
@@ -436,6 +519,10 @@ async function refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, remov
         upsertTab(tab);
       }
     }
+  }
+
+  if (tabCache.size > MAX_SNAPSHOT_TABS) {
+    return {aborted: false, hadFailure: false, hadStale: false, overCap: true};
   }
 
   let webDirtyIds = dirtyIds.filter(id => tabCache.has(id) && !removed.has(id) && !failedIds.has(id));
@@ -526,11 +613,17 @@ async function refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, remov
     if (!removed.has(tabId)) dirtyTabs.add(tabId);
   }
 
-  return {aborted: false, hadFailure, hadStale};
+  return {aborted: false, hadFailure, hadStale, overCap: false};
 }
 
 async function snapshot(reason) {
   if (socket?.readyState !== WebSocket.OPEN) return;
+  if (overTabCap && tabCache.size > MAX_SNAPSHOT_TABS && !needsFullRefresh) {
+    dirtyTabs.clear();
+    needsTargetRefresh = false;
+    invalidateSnapshotState(true);
+    return;
+  }
   if (inFlightRunId !== 0) {
     pendingReason = reason;
     pendingIsBoundsOnly = false;
@@ -543,7 +636,8 @@ async function snapshot(reason) {
   const removed = new Set();
   currentRemovedSet = removed;
 
-  const doFull = needsFullRefresh;
+  const doFull = needsFullRefresh || isReconcileDue(Date.now());
+  inFlightIsFull = doFull;
   const doTargetRefresh = !doFull && needsTargetRefresh;
   const dirtyIds = doFull ? [] : [...dirtyTabs];
   if (doFull) {
@@ -557,9 +651,11 @@ async function snapshot(reason) {
   inFlightDiscovery = doFull || doTargetRefresh || dirtyIds.length > 0;
 
   try {
-    let result = {aborted: false, hadFailure: false, hadStale: false};
+    let result = {aborted: false, hadFailure: false, hadStale: false, overCap: false};
     if (doFull) {
       result = await refreshFullCache(connGen, runId, removed);
+    } else if (tabCache.size > MAX_SNAPSHOT_TABS) {
+      result.overCap = true;
     } else if (dirtyIds.length > 0) {
       result = await refreshDirtyTabs(dirtyIds, doTargetRefresh, connGen, runId, removed);
     } else {
@@ -592,6 +688,13 @@ async function snapshot(reason) {
     }
 
     if (result.aborted || !isRunActive(connGen, runId)) return;
+
+    if (result.overCap || tabCache.size > MAX_SNAPSHOT_TABS) {
+      enterOverTabCap();
+      return;
+    }
+
+    overTabCap = false;
 
     if (result.hadFailure) {
       invalidateSnapshotState();
@@ -644,6 +747,7 @@ async function snapshot(reason) {
     if (currentRemovedSet === removed) currentRemovedSet = null;
     if (inFlightRunId === runId) {
       inFlightRunId = 0;
+      inFlightIsFull = false;
       inFlightDiscovery = false;
       if (pendingReason !== null && debounceTimer === null && retryTimer === null && socket?.readyState === WebSocket.OPEN) {
         const nextReason = pendingReason;
@@ -726,6 +830,7 @@ async function connect() {
     if (socket !== ws) return;
     connectionGeneration++;
     inFlightRunId = 0;
+    inFlightIsFull = false;
     inFlightDiscovery = false;
     currentRemovedSet = null;
     clearScheduledSnapshot();
@@ -733,6 +838,7 @@ async function connect() {
     retryAttempt = 0;
     needsFullRefresh = true;
     needsTargetRefresh = false;
+    overTabCap = false;
     snapshotValid = false;
     lastValidSnapshotSeq = 0;
     lastSnapshotPayload = null;
@@ -759,12 +865,14 @@ async function connect() {
     if (socket !== ws) return;
     connectionGeneration++;
     inFlightRunId = 0;
+    inFlightIsFull = false;
     inFlightDiscovery = false;
     currentRemovedSet = null;
     clearScheduledSnapshot();
     clearRetryTimer();
     retryAttempt = 0;
     needsTargetRefresh = false;
+    overTabCap = false;
     snapshotValid = false;
     lastValidSnapshotSeq = 0;
     lastSnapshotPayload = null;
@@ -807,6 +915,9 @@ chrome.webNavigation.onTabReplaced.addListener(d => {
   if (d?.tabId !== undefined) {
     bumpTabGeneration(d.tabId);
   }
+  if (overTabCap && tabCache.size <= MAX_SNAPSHOT_TABS) {
+    overTabCap = false;
+  }
   needsFullRefresh = true;
   scheduleSnapshot('replaced');
 });
@@ -816,6 +927,10 @@ chrome.tabs.onRemoved.addListener(id => {
   if (currentRemovedSet) currentRemovedSet.add(id);
   removeTabFromCache(id);
   sendInvalidateTab(id);
+  if (overTabCap && tabCache.size <= MAX_SNAPSHOT_TABS) {
+    overTabCap = false;
+    needsFullRefresh = true;
+  }
   scheduleSnapshot('removed');
 });
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -825,6 +940,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (currentRemovedSet) currentRemovedSet.add(tabId);
     const wasCached = tabCache.has(tabId);
     removeTabFromCache(tabId);
+    if (overTabCap && tabCache.size <= MAX_SNAPSHOT_TABS) {
+      overTabCap = false;
+      needsFullRefresh = true;
+    }
     if (wasCached) {
       sendInvalidateTab(tabId);
       scheduleSnapshot('discarded');
@@ -841,6 +960,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (currentRemovedSet) currentRemovedSet.add(tabId);
     if (!tabCache.has(tabId)) return;
     removeTabFromCache(tabId);
+    if (overTabCap && tabCache.size <= MAX_SNAPSHOT_TABS) {
+      overTabCap = false;
+      needsFullRefresh = true;
+    }
     scheduleSnapshot('updated');
     return;
   }
