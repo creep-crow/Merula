@@ -7278,7 +7278,7 @@ mod source_lease_tests {
         let raw_bp = unsafe {
             nsp_pipeline_create_live(
                 480,
-                BP_CAPACITY,
+                BP_CAPACITY as u32,
                 714,
                 0,
                 1.,
