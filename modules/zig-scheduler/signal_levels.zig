@@ -60,6 +60,9 @@ pub const BinaspectSnapshotV2 = extern struct {
     zero_lag_ic_q15: i16,
 };
 pub const BinaspectQueryV2 = *const fn (?*anyopaque, *BinaspectSnapshotV2) callconv(.C) c_int;
+pub const FLAG_POSE_VALID: u32 = 0x01;
+pub const FLAG_POSE_STALE: u32 = 0x02;
+pub const FLAG_EXT_METRICS: u32 = 0x20;
 
 comptime {
     if (@sizeOf(BinaspectSnapshot) != 2488) @compileError("unexpected Binaspect snapshot size");
@@ -77,10 +80,6 @@ pub const Binaspect = struct {
 
     pub const wire_size = 2492;
     pub const wire_size_v2 = 2500;
-    pub const FLAG_POSE_VALID: u32 = 0x01;
-    pub const FLAG_POSE_STALE: u32 = 0x02;
-    pub const FLAG_EXT_METRICS: u32 = 0x20;
-
     pub fn read(self: *Binaspect, dest: []u8) ?[]const u8 {
         if (self.query_v2) |query| {
             if (dest.len < wire_size_v2) return null;
@@ -418,7 +417,7 @@ test "binaspect wire framing validates pose and sequence watermark" {
     sample.version = 1;
     sample.sequence = 1;
     sample.mode = 2;
-    sample.flags = Binaspect.FLAG_POSE_VALID;
+    sample.flags = FLAG_POSE_VALID;
     sample.valid_ratio_q16 = 65_535;
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
     var reader = Binaspect{ .query = Stub.query, .pipeline = &sample };
@@ -449,7 +448,7 @@ test "binaspect v2 carries metrics and publishes same-sequence pose transitions"
     sample.size = @sizeOf(BinaspectSnapshotV2);
     sample.version = 2;
     sample.sequence = 7;
-    sample.flags = Binaspect.FLAG_POSE_VALID;
+    sample.flags = FLAG_POSE_VALID;
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 1 };
     sample.band_ic_low_q15 = 123;
     sample.band_ic_high_q15 = -45;
@@ -461,7 +460,7 @@ test "binaspect v2 carries metrics and publishes same-sequence pose transitions"
     try std.testing.expectEqual(@as(usize, 2500), first.len);
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, first[4..][0..4], .little));
     try std.testing.expectEqual(@as(i16, 123), std.mem.readInt(i16, first[2492..][0..2], .little));
-    sample.flags = Binaspect.FLAG_POSE_STALE;
+    sample.flags = FLAG_POSE_STALE;
     sample.direct_pose_quat_xyzw = .{ 0, 0, 0, 0 };
     try std.testing.expect(reader.read(&wire) != null);
     try std.testing.expect(reader.read(&wire) == null);
