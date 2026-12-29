@@ -180,6 +180,13 @@ impl Ring {
         self.write.store(write.wrapping_add(1), Ordering::Release);
     }
 
+    #[cfg(test)]
+    fn has_space(&self) -> bool {
+        let write = self.write.load(Ordering::Relaxed);
+        let read = self.read.load(Ordering::Acquire);
+        write.wrapping_sub(read) < SLOTS
+    }
+
     fn pop(&self, data: &mut [f32; BLOCK_SAMPLES]) -> Option<(TapMeta, usize)> {
         let read = self.read.load(Ordering::Relaxed);
         let write = self.write.load(Ordering::Acquire);
@@ -281,6 +288,15 @@ impl Control {
             return;
         }
         self.shared.ring.push(data, TapMeta { mode });
+    }
+
+    #[cfg(test)]
+    fn push_blocking(&self, interleaved: &[f32], seq: u64, mode: u32, pose_ts: u64) {
+        while !self.shared.ring.has_space() {
+            self.shared.wake.notify_one();
+            std::thread::yield_now();
+        }
+        self.push(interleaved, seq, mode, pose_ts);
     }
 
     fn pose_state(&self) -> (u32, u64) {
@@ -637,6 +653,16 @@ impl Drop for Control {
 mod tests {
     use super::*;
 
+    fn noise_sample(index: usize, seed: u64) -> f32 {
+        let mut x = (index as u64)
+            .wrapping_add(seed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        ((x >> 40) as f32 / ((1u32 << 23) as f32)) - 1.0
+    }
+
     fn feed_chunks(control: &Control, total_frames: usize, chunk_frames: usize, delay: i32) {
         let mut frame = 0usize;
         while frame < total_frames {
@@ -645,7 +671,7 @@ mod tests {
             for i in 0..count {
                 let n = frame + i;
                 let left_source = if delay < 0 {
-                    n.saturating_add((-delay) as usize)
+                    n.saturating_sub((-delay) as usize)
                 } else {
                     n
                 };
@@ -654,11 +680,11 @@ mod tests {
                 } else {
                     n
                 };
-                let left = (((left_source.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
-                let right = (((right_source.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
+                let left = noise_sample(left_source, 0x1234_5678);
+                let right = noise_sample(right_source, 0x1234_5678);
                 data.extend([left, right]);
             }
-            control.push(&data, 0, 0, 0);
+            control.push_blocking(&data, 0, 0, 0);
             frame += count;
         }
     }
@@ -670,11 +696,11 @@ mod tests {
             let mut data = Vec::with_capacity(count * 2);
             for i in 0..count {
                 let n = frame + i;
-                let left = (((n.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
-                let right = (((n.wrapping_mul(31) + 7) % 991) as f32 / 495.5) - 1.0;
+                let left = noise_sample(n, 0x1234_5678);
+                let right = noise_sample(n, 0x9abc_def0);
                 data.extend([left, right]);
             }
-            control.push(&data, 0, 0, 0);
+            control.push_blocking(&data, 0, 0, 0);
             frame += count;
         }
     }
@@ -685,7 +711,7 @@ mod tests {
             for &(left, right) in chunk {
                 data.extend([left, right]);
             }
-            control.push(&data, 0, 0, 0);
+            control.push_blocking(&data, 0, 0, 0);
         }
     }
 
@@ -792,7 +818,7 @@ mod tests {
         control.set_enabled(true);
         let silent = vec![0.001_f32; 960];
         for _ in 0..10 {
-            control.push(&silent, 0, 0, 0);
+            control.push_blocking(&silent, 0, 0, 0);
         }
         let snapshot = wait_for_sequence(&control, 1);
         assert_eq!(snapshot.valid_ratio_q16, 0);
@@ -822,6 +848,8 @@ mod tests {
         second.set_enabled(true);
         feed_chunks(&second, 9600, 480, 0);
         let b = wait_for_sequence(&second, 2);
+        assert!(a.dropped_blocks == 0 && b.dropped_blocks == 0);
+        assert!(a.sequence >= 2 && b.sequence >= 2);
         assert_eq!(a.itd_hist, b.itd_hist);
         assert_eq!(a.ilr_hist, b.ilr_hist);
         assert_eq!(a.itd_spect_diff_q8, b.itd_spect_diff_q8);
@@ -854,7 +882,7 @@ mod tests {
             tone.extend([value, value]);
         }
         for _ in 0..10 {
-            tone_control.push(&tone, 0, 0, 0);
+            tone_control.push_blocking(&tone, 0, 0, 0);
         }
         let tone_snapshot = wait_for_sequence(&tone_control, 1);
         assert!(tone_snapshot.spectral_entropy_q16 < 18_000);
