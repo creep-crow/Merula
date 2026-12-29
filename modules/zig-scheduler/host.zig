@@ -749,7 +749,7 @@ const AsioReport = struct {
         const source_frames = status.received_frames + status.dsp_tail_frames;
         const lookahead = if (clock.rate != null) status.resampler_lookahead else null;
         const timing = if (final) |last| last.processing.timing() else null;
-        try u.writeJson(path, .{
+        const payload = .{
             .outputBackend = "asio",
             .outputLayout = self.device_layout,
             .outputChannels = channels,
@@ -820,7 +820,12 @@ const AsioReport = struct {
             .rebufferWaitNs = status.rebuffer_wait_ns,
             .errorDetail = if (final) |last| last.detail else null,
             .failure = if (status.failure) |err| @errorName(err) else null,
-        });
+        };
+        if (final != null) {
+            try u.writeJson(path, payload);
+        } else {
+            try u.writeJsonNoSync(path, payload);
+        }
     }
 };
 
@@ -1188,6 +1193,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     if (!fixture) n.refreshProfile(root, python);
     var hook = try n.Hook.init(root, out, pid, owner, created, fixture);
     defer {
+        hook.deinit();
         u.remove(hook.path);
         a.free(hook.path);
     }
@@ -1206,9 +1212,11 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     try n.Hook.text(&hook.config.send, send);
     try n.Hook.text(&hook.config.mapping, receiver.mapping);
     try n.Hook.text(&hook.config.event, receiver.event);
+    const host_pid = c.GetCurrentProcessId();
+    const host_created: ?u64 = u.processIdentity(host_pid) catch null;
     const marker = try u.join(&.{ out, "hook-session.json" });
     defer a.free(marker);
-    try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hookGeneration = 2, .scheduler = "zig" });
+    try u.writeJson(marker, .{ .pid = pid, .created = created, .ownerPid = owner, .hostPid = host_pid, .hostCreated = host_created, .hookGeneration = 2, .scheduler = "zig" });
     var bridge = Bridge{ .pipelines = pipelines, .receiver = &receiver, .telemetry = &telemetry, .out = out, .unified = unified, .unified_slot_profile = if (unified) @tagName(desktop.?.value.unifiedSlotProfile) else null, .unified_primary_policy = if (unified) (if (auto_primary) "objectCount" else "legacy") else null, .renderer_layout = output_layout, .device_layout = device_layout, .lsac_enabled = notebook_file != null, .startup_binaural = if (headphones) desktop.?.value.binaural orelse binaural.Settings{} else null, .audioRoute = if (outputRoute) |*route| route else null, .audioAutomatic = aoip_automatic, .audioSelected = aoip_selected, .dspBypassed = if (desktop) |settings| settings.value.processingConfig().bypass else false };
     if (desktop) |settings| {
         const dsp_target = try settings.value.liveDspTarget();
@@ -1263,6 +1271,7 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
     const deadline = if (u.option(args, "--duration-ms")) |v| c.GetTickCount64() + try std.fmt.parseInt(u64, v, 10) else std.math.maxInt(u64);
     var nextCheck: u64 = 0;
     var reportedAoipFault: u32 = 0;
+    var asio_throttle = ReportThrottle(AsioReportKey, AsioReportKey.eql){};
     var wasapi_throttle = ReportThrottle(WasapiReportKey, WasapiReportKey.eql){};
     var pcm_throttle = ReportThrottle(u32, eqlU32){};
     while (c.GetTickCount64() < deadline and !u.exists(stopFile)) {
@@ -1295,7 +1304,12 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
         }
         if (audio) |session| {
             const status = session.stream.snapshot();
-            audio_report.?.write(asio_report, status, null) catch {};
+            const key = AsioReportKey.fromStatus(status);
+            if (asio_throttle.shouldReport(loop_now, key)) {
+                if (audio_report.?.write(asio_report, status, null)) |_| {
+                    asio_throttle.record(loop_now, key);
+                } else |_| {}
+            }
             if (status.failure != null) break;
         }
         if (wasapi) |*session| {
@@ -1341,6 +1355,8 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
             var status = hook.call("status") catch {
                 break;
             };
+            const checked_at = c.GetTickCount64();
+            publishHookStatusProof(out, hook.pid, hook.config.target_created, host_pid, host_created, status.value, checked_at) catch {};
             const active = (u.number(u.field(status.value, "state")) catch 0) == 1;
             status.deinit();
             if (!active) break;
@@ -1359,6 +1375,31 @@ fn runSession(args: []const []const u8, root: []const u8, starting: *?[]const u8
             return error.AsioOutputFailed;
         }
     }
+}
+fn publishHookStatusProof(
+    out: []const u8,
+    pid: u32,
+    created: u64,
+    host_pid: u32,
+    host_created: ?u64,
+    status_value: u.Value,
+    checked_tick_ms: u64,
+) !void {
+    const path = try u.join(&.{ out, "hook-status.json" });
+    defer a.free(path);
+    const state = u.number(u.field(status_value, "state")) catch 0;
+    const hook_enabled = u.yes(u.field(status_value, "hookEnabled"));
+    const hook_bytes_restored = u.yes(u.field(status_value, "hookBytesRestored"));
+    try u.writeJsonNoSync(path, .{
+        .pid = pid,
+        .created = created,
+        .hostPid = host_pid,
+        .hostCreated = host_created,
+        .state = state,
+        .hookEnabled = hook_enabled,
+        .hookBytesRestored = hook_bytes_restored,
+        .checkedTickMs = checked_tick_ms,
+    });
 }
 fn shutdown(hook: *n.Hook, receiver: *n.Receiver, pipelines: []n.Pipeline, bridge: *Bridge, thread: *?std.Thread, pcm: *?PcmSession, recorder: *Recorder, recordThread: *?std.Thread, out: []const u8, producer_stopped: *bool) !void {
     stopBridgeAndPcm(bridge, thread, pcm);
@@ -1494,6 +1535,31 @@ fn finalTelemetry(bridge: *Bridge) ![]u8 {
 
 const status_report_interval_ms: u64 = 1000;
 
+const AsioReportKey = struct {
+    state: output_stream.State,
+    failure: ?anyerror,
+    device_sample_rate: f64,
+    device_buffer_frames: u32,
+
+    fn fromStatus(status: output_stream.Status) AsioReportKey {
+        return .{
+            .state = status.state,
+            .failure = status.failure,
+            .device_sample_rate = status.device_sample_rate,
+            .device_buffer_frames = status.device_buffer_frames,
+        };
+    }
+
+    fn eql(lhs: AsioReportKey, rhs: AsioReportKey) bool {
+        const rate_eql = lhs.device_sample_rate == rhs.device_sample_rate or
+            (std.math.isNan(lhs.device_sample_rate) and std.math.isNan(rhs.device_sample_rate));
+        return lhs.state == rhs.state and
+            lhs.failure == rhs.failure and
+            rate_eql and
+            lhs.device_buffer_frames == rhs.device_buffer_frames;
+    }
+};
+
 const WasapiReportKey = struct {
     state: []const u8,
     attenuation: ?f64,
@@ -1526,14 +1592,26 @@ fn ReportThrottle(comptime Key: type, comptime eqlFn: fn (Key, Key) bool) type {
 }
 
 test "ReportThrottle reports on first tick, every 1000 ms steady-state, and immediately on key change" {
+    var asio_throttle = ReportThrottle(AsioReportKey, AsioReportKey.eql){};
     var wasapi_throttle = ReportThrottle(WasapiReportKey, WasapiReportKey.eql){};
     var pcm_throttle = ReportThrottle(u32, eqlU32){};
 
+    const asio_steady = AsioReportKey{
+        .state = .playing,
+        .failure = null,
+        .device_sample_rate = 48000,
+        .device_buffer_frames = 256,
+    };
     const steady = WasapiReportKey{ .state = "running", .attenuation = -6.0 };
+    var asio_writes: usize = 0;
     var wasapi_writes: usize = 0;
     var pcm_writes: usize = 0;
     var tick_ms: u64 = 10_000;
     for (0..100) |_| {
+        if (asio_throttle.shouldReport(tick_ms, asio_steady)) {
+            asio_throttle.record(tick_ms, asio_steady);
+            asio_writes += 1;
+        }
         if (wasapi_throttle.shouldReport(tick_ms, steady)) {
             wasapi_throttle.record(tick_ms, steady);
             wasapi_writes += 1;
@@ -1545,8 +1623,51 @@ test "ReportThrottle reports on first tick, every 1000 ms steady-state, and imme
         tick_ms += 100;
     }
     // Over 10 seconds (100 ticks at 100 ms), each reporter writes once per second (10 writes).
+    try std.testing.expectEqual(@as(usize, 10), asio_writes);
     try std.testing.expectEqual(@as(usize, 10), wasapi_writes);
     try std.testing.expectEqual(@as(usize, 10), pcm_writes);
+
+    // ASIO state, clock, and failure transitions flush immediately without waiting for 1000 ms.
+    const asio_rebuffer = AsioReportKey{
+        .state = .rebuffering,
+        .failure = null,
+        .device_sample_rate = 48000,
+        .device_buffer_frames = 256,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms, asio_rebuffer));
+    // Skipping record on a write error forces an immediate retry on the next 100 ms tick.
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 100, asio_rebuffer));
+    asio_throttle.record(tick_ms + 100, asio_rebuffer);
+    try std.testing.expect(!asio_throttle.shouldReport(tick_ms + 200, asio_rebuffer));
+
+    const asio_rate_change = AsioReportKey{
+        .state = .rebuffering,
+        .failure = null,
+        .device_sample_rate = 96000,
+        .device_buffer_frames = 256,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 200, asio_rate_change));
+    asio_throttle.record(tick_ms + 200, asio_rate_change);
+    try std.testing.expect(!asio_throttle.shouldReport(tick_ms + 300, asio_rate_change));
+
+    const asio_buffer_change = AsioReportKey{
+        .state = .rebuffering,
+        .failure = null,
+        .device_sample_rate = 96000,
+        .device_buffer_frames = 512,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 300, asio_buffer_change));
+    asio_throttle.record(tick_ms + 300, asio_buffer_change);
+    try std.testing.expect(!asio_throttle.shouldReport(tick_ms + 400, asio_buffer_change));
+
+    const asio_failed = AsioReportKey{
+        .state = .rebuffering,
+        .failure = error.AsioOutputFailed,
+        .device_sample_rate = 96000,
+        .device_buffer_frames = 512,
+    };
+    try std.testing.expect(asio_throttle.shouldReport(tick_ms + 400, asio_failed));
+    asio_throttle.record(tick_ms + 400, asio_failed);
 
     // Hardware attenuation change flushes immediately without waiting for the 1000 ms timer.
     const louder = WasapiReportKey{ .state = "running", .attenuation = -3.0 };
@@ -2138,4 +2259,26 @@ test "Telemetry.start rejects bare python.exe when elevated" {
         error.UntrustedPythonPath,
         Telemetry.start(root_dir, "python.exe", "8866", "http://127.0.0.1:8865", "7.1.4", root_dir),
     );
+}
+
+test "publishHookStatusProof writes atomic hook-status.json with identity and monotonic timestamp" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(out);
+    var status = try u.parse("{\"state\":1,\"activeOriginalCalls\":0,\"stopError\":0,\"hookBytesRestored\":false,\"hookEnabled\":true}");
+    defer status.deinit();
+    try publishHookStatusProof(out, 4242, 987654321, 1337, 555666777, status.value, 123456);
+    const path = try u.join(&.{ out, "hook-status.json" });
+    defer a.free(path);
+    var saved = try u.load(path);
+    defer saved.deinit();
+    try std.testing.expectEqual(@as(u64, 4242), try u.number(u.field(saved.value, "pid")));
+    try std.testing.expectEqual(@as(u64, 987654321), try u.number(u.field(saved.value, "created")));
+    try std.testing.expectEqual(@as(u64, 1337), try u.number(u.field(saved.value, "hostPid")));
+    try std.testing.expectEqual(@as(u64, 555666777), try u.number(u.field(saved.value, "hostCreated")));
+    try std.testing.expectEqual(@as(u64, 1), try u.number(u.field(saved.value, "state")));
+    try std.testing.expect(u.yes(u.field(saved.value, "hookEnabled")));
+    try std.testing.expect(!u.yes(u.field(saved.value, "hookBytesRestored")));
+    try std.testing.expectEqual(@as(u64, 123456), try u.number(u.field(saved.value, "checkedTickMs")));
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {scenarioObjects} from './navigation-scenarios.js';
 import {mapPosition} from './visual-space.js';
-import {namedView,projectViewPoint} from './view-camera.js';
+import {createViewProjector,namedView} from './view-camera.js';
 const read=name=>JSON.parse(readFileSync(new URL('../../contracts/visualization/v0/fixtures/'+name,import.meta.url),'utf8'));
 const layout=read('layout.json');
 const front=layout.channels.find(c=>c.channelId==='C').direction;
@@ -12,9 +12,9 @@ assert(layout.channels.find(c=>c.channelId==='FR').direction[0]>0);
 const saved={yaw:-.72,tilt:.42,zoom:1,toiletHeight:.2};
 const axes=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,-1],[0,0,1]];
 for(const name of ['front','top','left','oblique']){
-  const view=namedView(name,saved,[],1.5);
+  const view=namedView(name,saved,[],1.5),project=createViewProjector(view,1.5);
   for(const point of axes){
-    const mapped=mapPosition(point,1),a=projectViewPoint(point,view,1.5),b=projectViewPoint(mapped,view,1.5);
+    const mapped=mapPosition(point,1),a=project(point),b=project(mapped);
     assert(Math.abs(a[0]*b[1]-a[1]*b[0])<1e-8,'radial mapping preserves screen bearing');
     assert(a[2]*b[2]>=-1e-10,'radial mapping preserves near/far side');
   }

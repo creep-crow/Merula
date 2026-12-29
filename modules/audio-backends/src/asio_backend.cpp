@@ -165,10 +165,11 @@ struct AsioRenderer::Impl {
     std::vector<int> bytes;
     std::vector<AsioChannelWriter> writers;
     std::vector<std::uint64_t> ditherStates;
-    std::vector<float> producerFrame, callbackBatch;
-    std::vector<double> callbackPositions;
+    std::vector<float> producerBatch, callbackBatch;
+    std::vector<double> producerPositions, callbackPositions;
     std::vector<std::uint8_t> activeMask;
     std::array<float,32> sincFrame{};
+    HighQualitySincSession resampler{};
     ClockRateServo clockServo;
     AudioGapRamp gapRamp;
     bool clockSync=false;
@@ -234,7 +235,6 @@ struct AsioRenderer::Impl {
         buffers.assign(channels, {}); types.resize(channels); bytes.resize(channels);
         writers.resize(channels);
         ditherStates.resize(channels);
-        producerFrame.resize(channels);
         std::set<long> unique;
         for (std::size_t i = 0; i < channels; ++i) {
             ditherStates[i] = TpdfChannelSeed(i);
@@ -305,7 +305,10 @@ struct AsioRenderer::Impl {
         // rounded to whole callbacks. A reset can change both factors.
         minimumPeriods = route.sourceChannels == 2 && rate > 48000.
             ? static_cast<unsigned>(std::ceil(rate / (125. * bufferFrames))) : 0U;
-        ring = std::make_unique<AsioPcmRing>(batchFrames * std::max(4U, minimumPeriods), channels);
+        const std::size_t ringCapacity = batchFrames * std::max(4U, minimumPeriods);
+        producerBatch.resize(ringCapacity * channels);
+        producerPositions.resize(ringCapacity);
+        ring = std::make_unique<AsioPcmRing>(ringCapacity, channels);
         pending.store(0, std::memory_order_release);
         pendingRate.store(0.0, std::memory_order_release);
         callbacks = {BufferSwitch, RateChanged, Message, TimeSwitch};
@@ -511,6 +514,7 @@ struct AsioRenderer::Impl {
             const auto gapEpoch=clockGapEpoch.load(std::memory_order_acquire);
             if(gapEpoch!=seenClockGapEpoch){
                 clockServo.MarkDiscontinuity();
+                resampler.Reset();
                 seenClockGapEpoch=gapEpoch;
                 seenClockSequence=clockSequence.load(std::memory_order_acquire);
             } else {
@@ -522,6 +526,7 @@ struct AsioRenderer::Impl {
                     const auto latestGapEpoch=clockGapEpoch.load(std::memory_order_acquire);
                     if(latestGapEpoch!=gapEpoch){
                         clockServo.MarkDiscontinuity();
+                        resampler.Reset();
                         seenClockGapEpoch=latestGapEpoch;
                         seenClockSequence=clockSequence.load(std::memory_order_acquire);
                         break;
@@ -538,30 +543,128 @@ struct AsioRenderer::Impl {
         // have to prepare several periods before the next clustered wake.
         const auto target = static_cast<std::uint64_t>(bufferFrames) * SoftwarePeriods();
         const auto available = ring->Available();
-        auto frames = available < target ? target - available : 0;
+        const auto frames = available < target ? target - available : 0;
+        if (frames == 0) return;
+        const std::size_t maxBatch = std::min<std::size_t>(
+            static_cast<std::size_t>(frames),
+            std::min(producerPositions.size(), static_cast<std::size_t>(ring->Free())));
+        if (maxBatch == 0) return;
         const bool finishing = inputComplete.load(std::memory_order_relaxed);
-        while (frames--) {
-            const double source = SourceFrame();
-            if (source >= static_cast<double>(queue.EndFrame())) break;
-            const bool useSinc = UsesSinc();
-            if (useSinc && !finishing && source + HighQualitySinc::Radius(step) >= double(queue.EndFrame())) break;
-            if (useSinc) HighQualitySinc::SampleContiguous(source,step,queue.Channels(),queue.Data(),static_cast<std::int64_t>(queue.BaseFrame()),queue.FrameCount(),{sincFrame.data(),queue.Channels()});
-            for (std::size_t c = 0; c < route.sourceChannelIndices.size(); ++c) {
-                double sample = 0;
-                if (useSinc) sample = sincFrame[route.sourceChannelIndices[c]];
-                else if (source >= 0) {
-                    sample = queue.Sample(static_cast<std::uint64_t>(source), route.sourceChannelIndices[c]);
+        const bool alwaysSinc = clockSync || std::abs(rate - 48000.0) > 0.1;
+        const double sincRadius = static_cast<double>(HighQualitySincSession::Lookahead(step));
+        const double queueEnd = static_cast<double>(queue.EndFrame());
+        const double queueEndPhase = queueEnd * kSourceStep;
+        const auto validBegin = static_cast<std::int64_t>(queue.BaseFrame());
+        const auto validEnd = static_cast<std::int64_t>(queue.EndFrame());
+        const std::size_t outChannels = route.sourceChannelIndices.size();
+        double phase = sourcePhase;
+        double error = phaseError;
+        const bool exactUnityStep = !alwaysSinc && phaseStep == kSourceStep && error == 0.0;
+        const double initialCursor = phase / kSourceStep;
+        std::size_t produced = 0;
+        if (alwaysSinc || (exactUnityStep && std::floor(initialCursor) != initialCursor)) {
+            while (produced < maxBatch) {
+                const double cursor = phase / kSourceStep;
+                if (cursor >= queueEnd) break;
+                if (!finishing && cursor + sincRadius >= queueEnd) break;
+                resampler.SampleRing(
+                    cursor,
+                    step,
+                    queue.Channels(),
+                    queue.RingData(),
+                    queue.RingCapacity(),
+                    validBegin,
+                    validEnd,
+                    {sincFrame.data(), queue.Channels()});
+                float* dst = producerBatch.data() + produced * outChannels;
+                for (std::size_t c = 0; c < outChannels; ++c) {
+                    dst[c] = sincFrame[route.sourceChannelIndices[c]];
                 }
-                producerFrame[c] = static_cast<float>(sample);
+                // Compensate the fractional step under clock drift. At EOF the last
+                // partial device frame ends at the submitted source boundary.
+                const double increment = phaseStep - error;
+                const double next = phase + increment;
+                const double end = finishing ? std::min(next, queueEndPhase) : next;
+                producerPositions[produced] = end;
+                error = (next - phase) - increment;
+                phase = end;
+                ++produced;
             }
-            // Compensate the fractional step under clock drift. At EOF the last
-            // partial device frame ends at the submitted source boundary.
-            const double increment = phaseStep - phaseError;
-            const double next = sourcePhase + increment;
-            const double end = finishing ? std::min(next, queue.EndFrame() * kSourceStep) : next;
-            if (!ring->Push(producerFrame.data(), end)) break;
-            phaseError = (next - sourcePhase) - increment;
-            sourcePhase = end;
+        } else if (exactUnityStep) {
+            while (produced < maxBatch) {
+                const double cursor = phase / kSourceStep;
+                if (cursor >= queueEnd) break;
+                float* dst = producerBatch.data() + produced * outChannels;
+                if (cursor >= 0.0) {
+                    const auto frameIdx = static_cast<std::uint64_t>(cursor);
+                    if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
+                        for (std::size_t c = 0; c < outChannels; ++c) {
+                            dst[c] = srcFrame[route.sourceChannelIndices[c]];
+                        }
+                    } else {
+                        std::memset(dst, 0, outChannels * sizeof(float));
+                    }
+                } else {
+                    std::memset(dst, 0, outChannels * sizeof(float));
+                }
+                const double increment = phaseStep - error;
+                const double next = phase + increment;
+                const double end = finishing ? std::min(next, queueEndPhase) : next;
+                producerPositions[produced] = end;
+                error = (next - phase) - increment;
+                phase = end;
+                ++produced;
+            }
+        } else {
+            while (produced < maxBatch) {
+                const double cursor = phase / kSourceStep;
+                if (cursor >= queueEnd) break;
+                const bool useSinc = std::floor(cursor) != cursor;
+                if (useSinc && !finishing && cursor + sincRadius >= queueEnd) break;
+                float* dst = producerBatch.data() + produced * outChannels;
+                if (useSinc) {
+                    resampler.SampleRing(
+                        cursor,
+                        step,
+                        queue.Channels(),
+                        queue.RingData(),
+                        queue.RingCapacity(),
+                        validBegin,
+                        validEnd,
+                        {sincFrame.data(), queue.Channels()});
+                    for (std::size_t c = 0; c < outChannels; ++c) {
+                        dst[c] = sincFrame[route.sourceChannelIndices[c]];
+                    }
+                } else if (cursor >= 0.0) {
+                    const auto frameIdx = static_cast<std::uint64_t>(cursor);
+                    if (const float* srcFrame = queue.Frame(static_cast<std::int64_t>(frameIdx))) {
+                        for (std::size_t c = 0; c < outChannels; ++c) {
+                            dst[c] = srcFrame[route.sourceChannelIndices[c]];
+                        }
+                    } else {
+                        std::memset(dst, 0, outChannels * sizeof(float));
+                    }
+                } else {
+                    std::memset(dst, 0, outChannels * sizeof(float));
+                }
+                const double increment = phaseStep - error;
+                const double next = phase + increment;
+                const double end = finishing ? std::min(next, queueEndPhase) : next;
+                producerPositions[produced] = end;
+                error = (next - phase) - increment;
+                phase = end;
+                ++produced;
+            }
+        }
+        if (produced > 0) {
+            const std::size_t pushed = ring->PushBatch(producerBatch.data(), producerPositions.data(), produced);
+            if (pushed == produced) {
+                sourcePhase = phase;
+                phaseError = error;
+            } else if (pushed > 0) {
+                sourcePhase = producerPositions[pushed - 1];
+                phaseError = 0.0;
+            }
         }
     }
     void Start() {
@@ -585,6 +688,7 @@ void AsioRenderer::Prime(const InterleavedPcmQueue& queue) {
     // driver handshake before capture. Arm PCM on the worker, without another
     // driver start/stop. Idle callbacks write zero and do not consume source.
     if (impl_->feeding) throw std::runtime_error("ASIO: playback is already primed.");
+    impl_->resampler.Reset();
     impl_->Fill(queue);
     impl_->primeRendered=impl_->rendered.load();impl_->clockServo.Reset();
     impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
@@ -637,6 +741,7 @@ void AsioRenderer::Service(const InterleavedPcmQueue& queue, bool count, DWORD t
         p.pending.store(0, std::memory_order_release);
         p.sourcePhase = p.consumedPhase.load(std::memory_order_acquire);
         p.phaseError = 0;
+        p.resampler.Reset();
         const auto frames = p.deviceFrames.load(std::memory_order_relaxed);
         const auto rendered = p.rendered.load(std::memory_order_relaxed);
         p.priorDeviceSeconds += (frames - p.priorDeviceFrames) / p.rate;
@@ -731,6 +836,7 @@ void AsioRenderer::Pause() {
 void AsioRenderer::Hold(bool enabled) {
     if(!impl_->started||!impl_->feeding)throw std::runtime_error("Hold requires active primed playback");
     if(!enabled){
+        impl_->resampler.Reset();
         impl_->clockServo.Reset();impl_->primeRendered=impl_->rendered.load();
         impl_->seenClockGapEpoch=impl_->clockGapEpoch.load(std::memory_order_acquire);
         impl_->seenClockSequence=impl_->clockSequence.load(std::memory_order_acquire);

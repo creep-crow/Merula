@@ -3,10 +3,10 @@
 import assert from 'node:assert/strict';
 import {
  prepare,numeric,parseConfigJson,checkedNumber,decimalKey,finish,setPath,orders,updateSourceSelection,
- outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,computeEffectiveSoloMute,
- DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MAX_DELAY_MS,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
- linearToDb,dbToLinear,framesToMs,msToFrames,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
- parseEqFilterText,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
+ outputLayouts,migrateLayout,switchRenderer,switchDeviceRate,deviceChannels,layoutFor,hasStructuralChanges,
+ DSP_SAMPLE_RATE,MIN_LINEAR_GAIN,MAX_LINEAR_GAIN,MAX_GAIN_DB,MIN_DELAY_FRAMES,MAX_DELAY_FRAMES,MUTE_DB_TOKEN,PCM_STEREO_GAIN,validateStereoGainDb,preserveStereoGainEdit,
+ linearToDb,dbToLinear,framesToMs,formatDbInput,formatMsInput,parseGainInput,parseDelayInput,
+ parseEqFilterText,computeBiquadCoeffs,compileEqBiquads,evaluateCompiledEqMagnitudeDb,createEqEvaluator,evaluateCompiledEqSamples,evaluateEqMagnitudeDb,EQ_FILTER_TYPES,EQ_MAX_BANDS,isAbsoluteFilePath,isSafeBinauralProfilePath,binauralErrors,
  EQ_BOUNDS,parseEqFieldPath,validateEqNumber,validateEqConfig,getInvalidEqScopes
 } from './configuration-model.js';
 const original={renderer:'roar',bridgeDll:'C:/bridge.dll',asioDll:'C:/asio.dll',driver:'asio:{test}',startupTimeoutMs:120000};
@@ -232,7 +232,6 @@ assert.equal(MIN_LINEAR_GAIN,0);
 assert.equal(MAX_LINEAR_GAIN,16);
 assert.equal(MIN_DELAY_FRAMES,0);
 assert.equal(MAX_DELAY_FRAMES,48000);
-assert.equal(MAX_DELAY_MS,1000);
 assert.equal(MUTE_DB_TOKEN,'-inf');
 
 // linearToDb & dbToLinear conversions and zero-gain mute handling
@@ -250,19 +249,12 @@ assert.ok(Math.abs(dbToLinear(MAX_GAIN_DB)-16)<1e-12);
 assert.ok(Number.isNaN(dbToLinear(Number.NaN)));
 assert.ok(Number.isNaN(dbToLinear(Infinity)));
 
-// framesToMs & msToFrames conversions at 48 kHz
+// framesToMs conversions at 48 kHz
 assert.equal(framesToMs(0),0);
 assert.equal(framesToMs(48),1);
 assert.equal(framesToMs(24),0.5);
 assert.equal(framesToMs(48000),1000);
-assert.equal(msToFrames(0),0);
-assert.equal(msToFrames(1),48);
-assert.equal(msToFrames(0.5),24);
-assert.equal(msToFrames(1000),48000);
-assert.equal(msToFrames(-0),0);
-assert.equal(Object.is(msToFrames(-0),0),true);
 assert.ok(Number.isNaN(framesToMs(Number.NaN)));
-assert.ok(Number.isNaN(msToFrames(Number.NaN)));
 
 // Input formatting & lossless 48 kHz frame round-trips
 assert.equal(formatDbInput(1),'0');
@@ -424,6 +416,46 @@ assert.ok(Math.abs(lp15kDsp-(-16.01))<0.05,`Expected ~-16.01 dB at 20 kHz for 15
 assert.ok(Math.abs(lp15k96k-(-7.27))<0.05,`Expected ~-7.27 dB at 20 kHz for 15 kHz LP Q=0.7 at 96 kHz, got ${lp15k96k}`);
 const flatMag=evaluateEqMagnitudeDb([{enabled:false,type:'PK',frequencyHz:1000,gainDb:12,q:2}],1000,0,DSP_SAMPLE_RATE);
 assert.ok(Math.abs(flatMag)<1e-6);
+// Precompiled biquad evaluator: at most 32 computeBiquadCoeffs calls for 16+16 channel bands across 317 frequencies,
+// matching evaluateEqMagnitudeDb within floating-point precision across all 7 filter types.
+{
+ const denseTypes=['PK','LS','HS','PK','NO','PK','LP','HP','PK','PK','AP','PK','PK','LS','HS','PK'];
+ const makeDenseBands=offset=>Array.from({length:16},(_,i)=>({
+  enabled:i!==13,
+  type:denseTypes[i],
+  frequencyHz:Math.round(25*10**((i/15)*2.8)+offset),
+  gainDb:((i%7)-3)*2.1,
+  q:0.71+(i%5)*0.85
+ }));
+ const denseGlobal=makeDenseBands(0);
+ const denseChannel=makeDenseBands(17);
+ const denseEffective=[...denseGlobal,...denseChannel];
+ const denseFreqs=Array.from({length:285},(_,i)=>20*10**((i/284)*Math.log10(20000/20)));
+ for(const band of denseEffective){
+  if(band.enabled!==false&&band.frequencyHz>20&&band.frequencyHz<20000)denseFreqs.push(band.frequencyHz);
+ }
+ denseFreqs.sort((a,b)=>a-b);
+ let coeffCalls=0;
+ const countingCoeffs=(band,sr)=>{coeffCalls++;return computeBiquadCoeffs(band,sr);};
+ const compiledGlobal=compileEqBiquads(denseGlobal,DSP_SAMPLE_RATE,countingCoeffs);
+ const compiledChannel=compileEqBiquads(denseChannel,DSP_SAMPLE_RATE,countingCoeffs);
+ assert.equal(coeffCalls,30,'Only enabled bands (15 global + 15 channel <= 32) invoke computeBiquadCoeffs');
+ const sampled=evaluateCompiledEqSamples(compiledGlobal,compiledChannel,denseFreqs,-3.5,true);
+ assert.equal(sampled.effectiveSamples.length,denseFreqs.length);
+ assert.equal(sampled.channelSamples.length,denseFreqs.length);
+ const effCompiled={sampleRate:DSP_SAMPLE_RATE,coeffs:[...compiledGlobal.coeffs,...compiledChannel.coeffs]};
+ const effEval=createEqEvaluator(effCompiled,-3.5,DSP_SAMPLE_RATE);
+ for(let i=0;i<denseFreqs.length;i++){
+  const hz=denseFreqs[i];
+  const expectedEff=evaluateEqMagnitudeDb(denseEffective,hz,-3.5,DSP_SAMPLE_RATE);
+  const expectedCh=evaluateEqMagnitudeDb(denseChannel,hz,0,DSP_SAMPLE_RATE);
+  assert.ok(Math.abs(sampled.effectiveSamples[i][1]-expectedEff)<1e-11,`Effective sample mismatch at ${hz} Hz`);
+  assert.ok(Math.abs(sampled.channelSamples[i][1]-expectedCh)<1e-11,`Channel sample mismatch at ${hz} Hz`);
+  assert.ok(Math.abs(effEval(hz)-expectedEff)<1e-11,`createEqEvaluator mismatch at ${hz} Hz`);
+  assert.ok(Math.abs(evaluateCompiledEqMagnitudeDb(effCompiled,hz,-3.5)-expectedEff)<1e-11,`evaluateCompiledEqMagnitudeDb mismatch at ${hz} Hz`);
+ }
+ assert.equal(coeffCalls,30,'Evaluating 315+ frequencies does not trigger additional computeBiquadCoeffs calls');
+}
 const eqPrepared=prepare({...original,outputProcessing:{eq:{enabled:true,preampDb:-3.5,globalBands:[parsedEq.bands[0]],channelBands:{L:[parsedEq.bands[2]]}}}},'playback');
 assert.equal(eqPrepared.outputProcessing.eq.enabled,true);
 assert.equal(eqPrepared.outputProcessing.eq.preampDb,-3.5);
@@ -549,10 +581,7 @@ const wasapiMuteInvert=structuredClone(wasapiBase);
 wasapiMuteInvert.lsac.mute=[true,false];
 wasapiMuteInvert.lsac.invert=[false,true];
 assert.equal(hasStructuralChanges(wasapiBase,wasapiMuteInvert),false);
-assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,false,false]),[false,true,false,false]);
-assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,false,true,false]),[true,true,false,true]);
-assert.deepEqual(computeEffectiveSoloMute([false,true,false,false],[false,true,true,false]),[true,false,false,true]);
-console.log('PASS per-channel mute/invert defaults, speaker-identity migration, live-DSP classification, and ephemeral solo mute computation');
+console.log('PASS per-channel mute/invert defaults, speaker-identity migration, and live-DSP classification');
 
 for(const outputBackend of ['asio','wasapi']){
  const base=prepare({...original,outputBackend,lsac:outputBackend==='wasapi'?{enabled:true,filterFile:'C:/test.nbf'}:null},'playback');

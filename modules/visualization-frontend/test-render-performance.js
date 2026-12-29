@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {listenerFaces} from './assets/toilet-wire.js';
 import {readFileSync} from 'node:fs';
-import {createViewProjector,projectViewPoint} from './view-camera.js';
+import {createViewProjector} from './view-camera.js';
 import {ProjectedField} from './field-surface.js';
 import {emitGrid,gridHeightAt} from './ground-grid.js';
 import {rotation} from './navigation.js';
@@ -366,7 +366,7 @@ async function runHarness({search='',hash='',webgl=true,enableLiveSocket=false}=
     // Verify switching named view to 'front' projects origin to (0, 0).
     h.viewButtons[1].click(); // 'front'
     h.tick(2600);
-    const expectedOrigin=projectViewPoint([0,0,0],{yaw:0,tilt:0,zoom:1},800/600);
+    const expectedOrigin=createViewProjector({yaw:0,tilt:0,zoom:1},800/600)([0,0,0]);
     assert(Math.abs(expectedOrigin[0])<1e-9&&Math.abs(expectedOrigin[1])<1e-9,'front view origin projection sanity check');
   }finally{
     h.cleanup();

@@ -145,6 +145,7 @@ RUNTIME_FILES = (
     "modules/telemetry/transport.py",
     "modules/browser-identity/agent.mjs",
     "modules/browser-identity/atomic-file.mjs",
+    "modules/browser-identity/media-internals-cache.mjs",
     "modules/browser-identity/Inspect-Browser.ps1",
     "modules/browser-identity/extension-id.txt",
     "modules/browser-identity/extension/manifest.json",
@@ -167,6 +168,7 @@ RUNTIME_FILES = (
     "tools/capture-profile/pdb_symbols.py",
     "modules/fsa-integration/native/merula.example.ini",
     "modules/fsa-integration/Configure-Scheduler.ps1",
+    "tools/Merula-PathGuard.ps1",
 )
 
 

@@ -160,6 +160,79 @@ export function computeBiquadCoeffs(band,sampleRate=DSP_SAMPLE_RATE){
  const invA0=1/a0;
  return {b0:b0*invA0,b1:b1*invA0,b2:b2*invA0,a1:a1*invA0,a2:a2*invA0};
 }
+export function compileEqBiquads(bands,sampleRate=DSP_SAMPLE_RATE,computeCoeffs=computeBiquadCoeffs){
+ const coeffs=[];
+ for(const band of bands??[]){
+  if(!band||band.enabled===false)continue;
+  coeffs.push(computeCoeffs(band,sampleRate));
+ }
+ return {sampleRate,coeffs};
+}
+function evaluateBiquadCoeffsAtTrig(coeffs,cosW,sinW,cos2W,sin2W,baseDb=0){
+ let totalDb=baseDb;
+ for(let i=0;i<coeffs.length;i++){
+  const {b0,b1,b2,a1,a2}=coeffs[i];
+  const numRe=b0+b1*cosW+b2*cos2W;
+  const numIm=-(b1*sinW+b2*sin2W);
+  const denRe=1+a1*cosW+a2*cos2W;
+  const denIm=-(a1*sinW+a2*sin2W);
+  const numMag=Math.sqrt(numRe*numRe+numIm*numIm);
+  const denMag=Math.sqrt(denRe*denRe+denIm*denIm);
+  totalDb+=20*Math.log10(Math.max(1e-12,numMag/Math.max(1e-12,denMag)));
+ }
+ return totalDb;
+}
+export function evaluateCompiledEqMagnitudeDb(compiled,freqHz,preampDb=0){
+ const sampleRate=compiled?.sampleRate||DSP_SAMPLE_RATE;
+ const coeffs=compiled?.coeffs??[];
+ const baseDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ if(coeffs.length===0)return baseDb;
+ const w=(2*Math.PI*freqHz)/sampleRate;
+ const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+ return evaluateBiquadCoeffsAtTrig(coeffs,cosW,sinW,cos2W,sin2W,baseDb);
+}
+export function createEqEvaluator(bandsOrCompiled,preampDb=0,sampleRate=DSP_SAMPLE_RATE){
+ const compiled=Array.isArray(bandsOrCompiled)||!bandsOrCompiled?.coeffs
+  ?compileEqBiquads(bandsOrCompiled,sampleRate)
+  :bandsOrCompiled;
+ const baseDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ const sr=compiled.sampleRate||sampleRate;
+ const coeffs=compiled.coeffs;
+ return freqHz=>{
+  if(coeffs.length===0)return baseDb;
+  const w=(2*Math.PI*freqHz)/sr;
+  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+  return evaluateBiquadCoeffsAtTrig(coeffs,cosW,sinW,cos2W,sin2W,baseDb);
+ };
+}
+export function evaluateCompiledEqSamples(globalCompiled,channelCompiled,sampleFreqs,preampDb=0,includeChannel=false){
+ const sr=globalCompiled?.sampleRate||channelCompiled?.sampleRate||DSP_SAMPLE_RATE;
+ const globalCoeffs=globalCompiled?.coeffs??[];
+ const channelCoeffs=includeChannel?(channelCompiled?.coeffs??[]):[];
+ const baseDb=Number.isFinite(Number(preampDb))?Number(preampDb):0;
+ const effectiveSamples=[];
+ const channelSamples=[];
+ let upper=baseDb,lower=baseDb;
+ const twoPiOverSr=(2*Math.PI)/sr;
+ for(let i=0;i<sampleFreqs.length;i++){
+  const hz=sampleFreqs[i];
+  const w=twoPiOverSr*hz;
+  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
+  const globalDb=evaluateBiquadCoeffsAtTrig(globalCoeffs,cosW,sinW,cos2W,sin2W,baseDb);
+  let effDb=globalDb;
+  if(includeChannel){
+   const chDb=evaluateBiquadCoeffsAtTrig(channelCoeffs,cosW,sinW,cos2W,sin2W,0);
+   channelSamples.push([hz,chDb]);
+   if(chDb>upper)upper=chDb;
+   if(chDb<lower)lower=chDb;
+   effDb=globalDb+chDb;
+  }
+  effectiveSamples.push([hz,effDb]);
+  if(effDb>upper)upper=effDb;
+  if(effDb<lower)lower=effDb;
+ }
+ return {effectiveSamples,channelSamples,upper,lower};
+}
 export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=DSP_SAMPLE_RATE){
  const w=(2*Math.PI*freqHz)/sampleRate;
  const cosW=Math.cos(w),sinW=Math.sin(w),cos2W=Math.cos(2*w),sin2W=Math.sin(2*w);
@@ -177,7 +250,6 @@ export function evaluateEqMagnitudeDb(bands,freqHz,preampDb=0,sampleRate=DSP_SAM
  }
  return totalDb;
 }
-export const EQ_CHANNEL_LABELS=['L','R','C','LFE','Ls','Rs','Lrs','Rrs','Ltf','Rtf','Ltr','Rtr','Lw','Rw','Ltm','Rtm'];
 const EQ_CHANNEL_ALIASES=Object.freeze({
  l:'L',r:'R',c:'C',lfe:'LFE',sub:'LFE',
  ls:'Ls',rs:'Rs',sl:'Ls',sr:'Rs',
@@ -655,7 +727,6 @@ export const MAX_LINEAR_GAIN=16;
 export const MAX_GAIN_DB=20*Math.log10(MAX_LINEAR_GAIN);
 export const MIN_DELAY_FRAMES=0;
 export const MAX_DELAY_FRAMES=48000;
-export const MAX_DELAY_MS=(MAX_DELAY_FRAMES*1000)/DSP_SAMPLE_RATE;
 // A delay is always stored as whole frames on the 48 kHz DSP bus. The
 // distance controls express that delay as propagation in air at 343 m/s.
 export const DELAY_UNITS=Object.freeze({ms:1000,m:343,cm:34300,frames:DSP_SAMPLE_RATE});
@@ -678,12 +749,6 @@ export function framesToMs(frames,sampleRate=DSP_SAMPLE_RATE){
  if(!Number.isFinite(value)||!Number.isFinite(sampleRate)||sampleRate<=0)return Number.NaN;
  const ms=(value*1000)/sampleRate;
  return ms===0?0:ms;
-}
-export function msToFrames(ms,sampleRate=DSP_SAMPLE_RATE){
- const value=Number(ms);
- if(!Number.isFinite(value)||!Number.isFinite(sampleRate)||sampleRate<=0)return Number.NaN;
- const frames=Math.round((value*sampleRate)/1000);
- return frames===0?0:frames;
 }
 export function formatDbInput(linear){
  const value=Number(linear);
@@ -810,12 +875,6 @@ export function migrateLayout(value,oldId,newId){
  value.outputProcessing.mute=next.map(c=>old.includes(c)?Boolean(mutes[old.indexOf(c)]):false);
  value.outputProcessing.invert=next.map(c=>old.includes(c)?Boolean(inverts[old.indexOf(c)]):false);
  value.outputLayout=newId;value.channelOrder='olr';value.routing={physicalChannels:physical};return value;
-}
-
-export function computeEffectiveSoloMute(mute,solo){
- const count=Array.isArray(mute)?mute.length:0;
- const anySolo=Array.isArray(solo)&&solo.some(Boolean);
- return Array.from({length:count},(_,i)=>anySolo?!solo[i]:Boolean(mute[i]));
 }
 
 function canonicalize(value){
