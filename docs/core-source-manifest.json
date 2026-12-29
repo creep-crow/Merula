@@ -6522,8 +6522,8 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "d25507cf110a75bdfb53cb696bec3e40520e8e7bc096dd5214d395495af94f6d",
-      "bytes": 272095
+      "sha256": "89f60038627234a73571f68a086e782d631086caed15739a6edcac4f514113e9",
+      "bytes": 271267
     },
     {
       "path": "modules/visualization-frontend/data.js",
