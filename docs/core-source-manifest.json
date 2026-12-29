@@ -1462,7 +1462,7 @@
       "path": "modules/binaural-renderer/src/nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "29917c348dc7f81cc3bbfa9b55368b9e61ff5a4cb27baf0add5010f4eaebb12f",
+      "sha256": "188c2e9e9f054786732f42ce976ab34d81d45940ce1df73353dec826f8d7636d",
       "bytes": 19108
     },
     {
@@ -1504,7 +1504,7 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c3e1396651e7b5c40c68826f89090464520afd66c4a126a89b56a6742d5f3d8c",
+      "sha256": "7ac3ade59707b5d8cb5864c86ce312002732ac5628f8d287a1ec459f9a68e257",
       "bytes": 23953
     },
     {

@@ -620,38 +620,6 @@ pub(super) struct Early {
     pub(super) radius: f64,
 }
 
-#[cfg(test)]
-mod ray_table_tests {
-    use super::*;
-    use crate::MAX_SCENE_OBJECTS;
-
-    fn ray(seed: usize) -> Ray {
-        let x = seed as f64;
-        Ray {
-            source: [x, 0., 0.],
-            listener: [0., x, 0.],
-            right: [0., 0., 1.],
-            radius: 0.0875,
-            direct: x,
-            size: [4., 5., 3.],
-        }
-    }
-
-    #[test]
-    fn fixed_ray_table_handles_six_walls_for_max_scene() {
-        let mut table = RayTable::new();
-        let count = MAX_SCENE_OBJECTS * WALLS;
-        for i in 0..count {
-            table.insert((i as u32, i as u64), ray(i));
-        }
-        assert_eq!(table.len, count);
-        for i in 0..count {
-            assert_eq!(table.get((i as u32, i as u64)).unwrap().source[0], i as f64);
-        }
-        table.clear();
-        assert_eq!(table.len, 0);
-    }
-}
 impl Early {
     pub(super) fn new(radius: f32) -> Self {
         Self {
@@ -831,5 +799,38 @@ impl Early {
     pub(super) fn finish(&mut self) {
         std::mem::swap(&mut self.previous, &mut self.current);
         self.current.clear();
+    }
+}
+
+#[cfg(test)]
+mod ray_table_tests {
+    use super::*;
+    use crate::MAX_SCENE_OBJECTS;
+
+    fn ray(seed: usize) -> Ray {
+        let x = seed as f64;
+        Ray {
+            source: [x, 0., 0.],
+            listener: [0., x, 0.],
+            right: [0., 0., 1.],
+            radius: 0.0875,
+            direct: x,
+            size: [4., 5., 3.],
+        }
+    }
+
+    #[test]
+    fn fixed_ray_table_handles_six_walls_for_max_scene() {
+        let mut table = RayTable::new();
+        let count = MAX_SCENE_OBJECTS * WALLS;
+        for i in 0..count {
+            table.insert((i as u32, i as u64), ray(i));
+        }
+        assert_eq!(table.len, count);
+        for i in 0..count {
+            assert_eq!(table.get((i as u32, i as u64)).unwrap().source[0], i as f64);
+        }
+        table.clear();
+        assert_eq!(table.len, 0);
     }
 }

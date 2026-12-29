@@ -223,32 +223,6 @@ enum Work {
     Inverse(usize),
 }
 
-#[cfg(test)]
-mod schedule_tests {
-    use super::*;
-
-    #[test]
-    fn middle_inverse_is_not_in_last_slot_of_late_cycle() {
-        let ir = vec![[vec![0.125; 8193], vec![0.0625; 8193]]; 16];
-        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL).unwrap().unwrap();
-        let last_slot = MID / HEAD - 1;
-        let jobs = &tier.jobs[tier.offsets[last_slot]..tier.offsets[last_slot + 1]];
-        assert!(
-            jobs.is_empty(),
-            "middle tier must finish before late slot 63"
-        );
-        let prior = &tier.jobs[tier.offsets[last_slot - 1]..tier.offsets[last_slot]];
-        assert_eq!(
-            prior
-                .iter()
-                .filter(|job| matches!(job, Work::Inverse(_)))
-                .count(),
-            2,
-            "both middle inverses must complete in slot 6"
-        );
-    }
-}
-
 struct Input {
     // The active FFT window is [previous | newest]. Capture into the
     // third slot until the last scheduled transform has consumed its pair.
@@ -606,5 +580,31 @@ impl<const B: usize> Tier<B> {
             dst[ear] = *src;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn middle_inverse_is_not_in_last_slot_of_late_cycle() {
+        let ir = vec![[vec![0.125; 8193], vec![0.0625; 8193]]; 16];
+        let tier = Tier::<MID>::new(&ir, 2 * MID, 2 * TAIL).unwrap().unwrap();
+        let last_slot = MID / HEAD - 1;
+        let jobs = &tier.jobs[tier.offsets[last_slot]..tier.offsets[last_slot + 1]];
+        assert!(
+            jobs.is_empty(),
+            "middle tier must finish before late slot 63"
+        );
+        let prior = &tier.jobs[tier.offsets[last_slot - 1]..tier.offsets[last_slot]];
+        assert_eq!(
+            prior
+                .iter()
+                .filter(|job| matches!(job, Work::Inverse(_)))
+                .count(),
+            2,
+            "both middle inverses must complete in slot 6"
+        );
     }
 }
