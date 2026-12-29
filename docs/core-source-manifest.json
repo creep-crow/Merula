@@ -425,7 +425,7 @@
       "path": "docs/binaural/FOUNDATION-HANDOFF.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b5a4bbe92d5a1749538caf29260240c2bb0ff9f7e5bea5218ae9a509f66fa591",
+      "sha256": "43cacbe5736516976992f6da994f73c1320be1908c9fd665a2648bd47dc7618a",
       "bytes": 46282
     },
     {
@@ -458,7 +458,7 @@
     },
     {
       "path": "docs/binaural/VALIDATION.md",
-      "sha256": "3a32705614ec2eb2ee2e853297127890ad0556c31d94943ecd04f33a4c1a6f01",
+      "sha256": "aabdca063d363cbc4611209226ee76e8c28b8797b86e03e8482dc2ed702a5b38",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 41272
@@ -2255,10 +2255,10 @@
     },
     {
       "path": "modules/croksor/test_abi_exports.py",
-      "sha256": "4c1ca7a7f49172d4d781bdf63d9dfa52dba0c748814dec2d291199a45bcb8c32",
+      "sha256": "1fa8a8f14de143db8f2888590c14dd717ffa76969326b1f1df47268afe9802ad",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8854
+      "bytes": 14158
     },
     {
       "path": "modules/croksor/test_binaural_output.py",

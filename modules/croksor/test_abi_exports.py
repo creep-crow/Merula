@@ -22,6 +22,74 @@ BINAURAL_EXPORTS = (
     "nsp_pipeline_binaural_metrics",
 )
 
+ZIG_TOKEN_PATTERN = re.compile(
+    r"//[^\n]*|\\\\[^\n]*|'(?:\\.|[^'\\])*'|\"((?:\\.|[^\"\\])*)\""
+)
+CROKSOR_SYMBOL_PATTERN = re.compile(
+    r"^nsp_(?:pipeline|aoip|output_dsp|convolution|packet)_\w+$"
+)
+OWNER_REQUIRED_LOOKUPS: dict[str, set[str]] = {
+    "native.zig": set(BINAURAL_EXPORTS) - {"nsp_pipeline_update_binaural_config"},
+    "aoip_resident.zig": {
+        "nsp_aoip_standby_levels_v1",
+        "nsp_aoip_standby_first_error_v1",
+        "nsp_aoip_standby_slow_flows_v1",
+    },
+    "host.zig": {
+        "nsp_pipeline_post_dsp_levels_v1",
+        "nsp_pipeline_request_primary_lane",
+    },
+}
+
+
+def _extract_zig_croksor_lookups(text: str) -> set[str]:
+    lookups: set[str] = set()
+    for match in ZIG_TOKEN_PATTERN.finditer(text):
+        literal = match.group(1)
+        if literal and CROKSOR_SYMBOL_PATTERN.match(literal):
+            lookups.add(literal)
+    return lookups
+
+
+def _verify_scheduler_lookups(scheduler_dir: Path, expected: set[str]) -> list[str]:
+    problems: list[str] = []
+    for owner_name, required_symbols in OWNER_REQUIRED_LOOKUPS.items():
+        owner_path = scheduler_dir / owner_name
+        if not owner_path.is_file():
+            problems.append(f"Missing scheduler owner file: {owner_name}")
+            continue
+        owner_lookups = _extract_zig_croksor_lookups(owner_path.read_text("utf-8"))
+        missing = sorted(required_symbols - owner_lookups)
+        if missing:
+            problems.append(
+                f"Missing required lookups in {owner_name}: {', '.join(missing)}"
+            )
+
+    for zig_file in sorted(scheduler_dir.rglob("*.zig")):
+        file_lookups = _extract_zig_croksor_lookups(zig_file.read_text("utf-8"))
+        unlisted = sorted(file_lookups - expected)
+        if unlisted:
+            rel = zig_file.relative_to(scheduler_dir).as_posix()
+            problems.append(f"Unlisted Croksor lookup in {rel}: {', '.join(unlisted)}")
+
+    return problems
+
+
+def _write_minimal_scheduler_tree(
+    root: Path,
+    overrides: dict[str, str] | None = None,
+) -> None:
+    files: dict[str, str] = {}
+    for owner_name, required_symbols in OWNER_REQUIRED_LOOKUPS.items():
+        lines = [f'const _ = "{sym}";' for sym in sorted(required_symbols)]
+        files[owner_name] = "\n".join(lines) + "\n"
+    if overrides:
+        files.update(overrides)
+    for rel_path, content in files.items():
+        target = root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
 
 def _format_coff(names: list[str]) -> str:
     blocks = []
@@ -35,34 +103,98 @@ def _format_coff(names: list[str]) -> str:
 class AbiExportsContractTests(unittest.TestCase):
     def test_scheduler_pipeline_lookups_have_a_matching_export(self) -> None:
         scheduler_dir = MODULE_DIR.parent / "zig-scheduler"
-        pattern = re.compile(
-            r'"(nsp_(?:pipeline|aoip|output_dsp|convolution|packet)_\w+)"'
-        )
-        lookups: set[str] = set()
-        for zig_file in sorted(scheduler_dir.glob("*.zig")):
-            lookups.update(pattern.findall(zig_file.read_text("utf-8")))
-        self.assertLessEqual(
-            set(BINAURAL_EXPORTS) - {"nsp_pipeline_update_binaural_config"},
-            lookups,
-        )
-        self.assertLessEqual(
-            {
-                "nsp_aoip_standby_levels_v1",
-                "nsp_aoip_standby_first_error_v1",
-                "nsp_aoip_standby_slow_flows_v1",
-            },
-            lookups,
-        )
-        self.assertLessEqual(
-            {
-                "nsp_pipeline_post_dsp_levels_v1",
-                "nsp_pipeline_request_primary_lane",
-            },
-            lookups,
-        )
         manifest = MOD.load_manifest(MODULE_DIR)
         expected = MOD.expected_exports(manifest, ["aoip-output"])
-        self.assertLessEqual(lookups, expected)
+        self.assertEqual(_verify_scheduler_lookups(scheduler_dir, expected), [])
+
+    def test_scheduler_lookup_check_rejects_missing_owner(self) -> None:
+        manifest = MOD.load_manifest(MODULE_DIR)
+        expected = MOD.expected_exports(manifest, ["aoip-output"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_scheduler_tree(root)
+            (root / "host.zig").unlink()
+            problems = _verify_scheduler_lookups(root, expected)
+            self.assertEqual(problems, ["Missing scheduler owner file: host.zig"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_scheduler_tree(
+                root,
+                {
+                    "host.zig": (
+                        '// "nsp_pipeline_post_dsp_levels_v1"\n'
+                        'const _ = "nsp_pipeline_request_primary_lane";\n'
+                    ),
+                    "host_tests.zig": '// "nsp_pipeline_post_dsp_levels_v1"\n',
+                },
+            )
+            problems = _verify_scheduler_lookups(root, expected)
+            self.assertEqual(
+                problems,
+                [
+                    "Missing required lookups in host.zig: nsp_pipeline_post_dsp_levels_v1"
+                ],
+            )
+
+    def test_scheduler_lookup_check_rejects_duplicate_text_in_other_file(self) -> None:
+        manifest = MOD.load_manifest(MODULE_DIR)
+        expected = MOD.expected_exports(manifest, ["aoip-output"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            native_without_pose_and_caps = sorted(
+                OWNER_REQUIRED_LOOKUPS["native.zig"]
+                - {"nsp_pipeline_set_head_pose", "nsp_pipeline_binaural_capabilities"}
+            )
+            _write_minimal_scheduler_tree(
+                root,
+                {
+                    "native.zig": "\n".join(
+                        f'const _ = "{sym}";' for sym in native_without_pose_and_caps
+                    )
+                    + "\n",
+                    "pcm_capture.zig": (
+                        'const _ = "nsp_pipeline_binaural_capabilities";\n'
+                        'const _ = "nsp_pipeline_set_head_pose";\n'
+                    ),
+                },
+            )
+            problems = _verify_scheduler_lookups(root, expected)
+            self.assertEqual(
+                problems,
+                [
+                    "Missing required lookups in native.zig: "
+                    "nsp_pipeline_binaural_capabilities, nsp_pipeline_set_head_pose"
+                ],
+            )
+
+    def test_scheduler_lookup_check_rejects_unlisted_lookup_in_nested_source_file(
+        self,
+    ) -> None:
+        manifest = MOD.load_manifest(MODULE_DIR)
+        expected = MOD.expected_exports(manifest, ["aoip-output"])
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_minimal_scheduler_tree(
+                root,
+                {
+                    "nested/sub/extra.zig": (
+                        '// "nsp_pipeline_ignored_comment"\n'
+                        'const _ = "nsp_pipeline_unlisted_export";\n'
+                    )
+                },
+            )
+            problems = _verify_scheduler_lookups(root, expected)
+            self.assertEqual(
+                problems,
+                [
+                    "Unlisted Croksor lookup in nested/sub/extra.zig: "
+                    "nsp_pipeline_unlisted_export"
+                ],
+            )
 
     def test_core_build_rejects_aoip_routes_even_when_supported_by_other_builds(
         self,
