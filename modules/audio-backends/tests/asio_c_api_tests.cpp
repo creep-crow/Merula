@@ -167,9 +167,9 @@ void TestBinauralRates(nsp_asio_config config) {
     }
     driverRate = 48000;
     config.device_sample_rate = 48000;
-    config.device_sample_rate = 48000;
+    const int beforeMono = opens;
     config.output_channels = 1;
-    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_INVALID && !h && opens == before,
+    Expect(nsp_asio_open(&config, &h) == NSP_ASIO_INVALID && !h && opens == beforeMono,
            "Mono binaural route reached the driver");
     config.output_channels = 2;
     driverRate = 44100;

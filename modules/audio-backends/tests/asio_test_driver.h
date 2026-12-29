@@ -87,7 +87,7 @@ public:
     ASIOError getLatencies(long* i,long* o) override { *i=*o=0;return ASE_OK; }
     ASIOError getBufferSize(long* a,long* b,long* p,long* g) override { *a=64;*b=256;*p=preferred;*g=64;return ASE_OK; }
     ASIOError canSampleRate(double r) override {
-        return (r==8000||r==44100||(r==48000&&allow48k)||r==88200||r==96000||r==192000||r==384000)?ASE_OK:ASE_NoClock;
+        return (r==8000||r==44100||(r==48000&&allow48k)||r==88200||r==96000||r==176400||r==192000||r==384000)?ASE_OK:ASE_NoClock;
     }
     ASIOError getSampleRate(double* r) override { *r=driverRate;return ASE_OK; }
     ASIOError setSampleRate(double r) override {

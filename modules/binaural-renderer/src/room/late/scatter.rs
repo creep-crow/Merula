@@ -37,9 +37,10 @@ fn iso9613_air_absorption_db_per_m(freq_hz: f32) -> f32 {
 
 fn unified_hf_air_pole(rt60: f32, delay_frames: usize, line: usize) -> f32 {
     let line_hz = 500. + 750. * line as f32;
-    let air_db = iso9613_air_absorption_db_per_m(line_hz) * (delay_frames as f32 / FS) * 343.;
-    let hf = 1. - 10f32.powf(-3. * delay_frames as f32 / (rt60 * FS));
-    (0.5 * hf * 10f32.powf(-air_db / 20.)).clamp(0., 0.5)
+    let dist_m = (delay_frames as f32 / FS) * 343.;
+    let air_db = iso9613_air_absorption_db_per_m(line_hz) * dist_m;
+    let excess_db = 60. * 0.08 * delay_frames as f32 / (rt60 * FS) + air_db;
+    (0.5 * (1. - 10f32.powf(-excess_db / 20.))).clamp(0., 0.5)
 }
 
 // Keep dying recurrences out of the subnormal range, including the inner

@@ -981,8 +981,8 @@
       "path": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourcePath": "modules/audio-backends/tests/asio_c_api_tests.cpp",
       "sourceSha256": "579e849ba33a4864b206b1c2c21c68838a725e9579114cd3de90e4e629015696",
-      "sha256": "cc19f34b7fa18d2024de8158d290579d8ca3210a21328210256ab5de5355f3f3",
-      "bytes": 87153
+      "sha256": "09042c43aad7eed4474d13c4981a700f725c9d5cb099c396f4f5c93b4d1965f1",
+      "bytes": 87152
     },
     {
       "path": "modules/audio-backends/tests/asio_c_header_test.c",
@@ -1021,8 +1021,8 @@
     },
     {
       "path": "modules/audio-backends/tests/asio_test_driver.h",
-      "bytes": 5732,
-      "sha256": "6a15e3b03cdb7f3c208a5eb0aacbfc981fc7f7df43afc956a210d91eacba343d"
+      "bytes": 5743,
+      "sha256": "1251e5ac2fe5dd2a9488c600fa4f9a7259b87a8056fe65f2e8e15bec0da9ad1b"
     },
     {
       "path": "modules/audio-backends/tests/asio_test_harnesses.h",
@@ -1490,8 +1490,8 @@
       "path": "modules/binaural-renderer/src/room.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "691b21693afa1d58de317fd81084532be6dd4fc02267f4b6384c331b5147674c",
-      "bytes": 11418
+      "sha256": "a3814f4df6e2f2065ed4230204a5b742ca0cc9ce849d5e07100b351985f520e7",
+      "bytes": 11439
     },
     {
       "path": "modules/binaural-renderer/src/room/alignment.rs",
@@ -1504,22 +1504,22 @@
       "path": "modules/binaural-renderer/src/room/early.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "9e9bc3ab88b8ab02a2347517d2f1a8b461a789226467b6e326911bccf15e9456",
-      "bytes": 30742
+      "sha256": "7949bf887eac5c48b98ec2f8b5c77aa5eab49574efb36724c588a8d757c18193",
+      "bytes": 31982
     },
     {
       "path": "modules/binaural-renderer/src/room/late.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7736036d39fd427b65aeeeec592724ed7c62b52e3adb5a27eef46cbb6b601ff1",
-      "bytes": 11903
+      "sha256": "fc27a21781fd5b3dff1aac3442a18d8da272c4a88abd3744dd5a1226b45bfd31",
+      "bytes": 11917
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "b515aae81e3d6dff09835bb9ace5c79839601c213f63a8380aa84d7f30a3b385",
-      "bytes": 5382
+      "sha256": "b0b4f95e3c63ca7660ec0f191456204241db9566e85007fbdf4e13c80e4779ba",
+      "bytes": 4841
     },
     {
       "path": "modules/binaural-renderer/src/room/late/bridge/tests.rs",
@@ -1532,8 +1532,8 @@
       "path": "modules/binaural-renderer/src/room/late/scatter.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "cd2e936942cd38c8ddc55cd1cdadb8852ed24a219eb69ad87aa4ea5575ebf320",
-      "bytes": 9174
+      "sha256": "062f35fae45d17b2bcd72aaf0813a5eba0285de1b6a25459a7a472fbfdbccdf9",
+      "bytes": 9210
     },
     {
       "path": "modules/binaural-renderer/src/room/late/velvet.rs",
@@ -2538,8 +2538,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ee97b3a88fe20f79c8e97ab37f412201fb2fb0d6a43d098c134156e02aabf857",
-      "bytes": 89483
+      "sha256": "b999c6220c6bed8ee586b96db0db973412dfe7234de61b87751e85112336e3a3",
+      "bytes": 90164
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",

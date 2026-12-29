@@ -28,9 +28,16 @@ const MASK: usize = EARLY_RING_FRAMES - 1;
 const HISTORY_RING_FRAMES: usize = 1024;
 const HISTORY_MASK: usize = HISTORY_RING_FRAMES - 1;
 const WARM: usize = 128;
+const BIN_RING_FRAMES: usize = 2560;
+const POS_WRAP: usize = 20_480;
 const _: () =
     assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
 const _: () = assert!(HISTORY_RING_FRAMES > WARM + MAX_BLOCK_FRAMES);
+const _: () =
+    assert!(BIN_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
+const _: () = assert!(POS_WRAP.is_multiple_of(EARLY_RING_FRAMES));
+const _: () = assert!(POS_WRAP.is_multiple_of(BIN_RING_FRAMES));
+const _: () = assert!(POS_WRAP.is_multiple_of(HISTORY_RING_FRAMES));
 // Split the common delay between the source-to-node and node-to-ear legs.
 // Even opposing extremes of the image and wall projections are causal at
 // the largest allowed head radius (15.4 frames from centre to one ear).
@@ -146,24 +153,27 @@ impl Ray {
 
 // Scene validation bounds the number of live rays. A fixed open-addressed
 // table keeps route lookup and replacement allocation-free on the callback.
+#[derive(Clone, Copy, Default)]
+struct RayContext {
+    listener: Point,
+    right: Point,
+    radius: f64,
+    size: Point,
+}
+
 #[derive(Clone, Copy)]
 struct RaySlot {
-    key: Key,
-    ray: Ray,
+    key_gen: u64,
+    source: Point,
+    key_slot: u32,
     occupied: bool,
 }
 
 impl RaySlot {
     const EMPTY: Self = Self {
-        key: (0, 0),
-        ray: Ray {
-            source: [0.; 3],
-            listener: [0.; 3],
-            right: [0.; 3],
-            radius: 0.,
-            direct: 0.,
-            size: [0.; 3],
-        },
+        key_gen: 0,
+        source: [0.; 3],
+        key_slot: 0,
         occupied: false,
     };
 }
@@ -172,6 +182,7 @@ struct RayTable {
     slots: Box<[RaySlot; RAY_TABLE_CAPACITY]>,
     touched: Box<[u16; RAY_TABLE_CAPACITY]>,
     len: usize,
+    context: RayContext,
 }
 
 impl RayTable {
@@ -180,6 +191,7 @@ impl RayTable {
             slots: Box::new([RaySlot::EMPTY; RAY_TABLE_CAPACITY]),
             touched: Box::new([0; RAY_TABLE_CAPACITY]),
             len: 0,
+            context: RayContext::default(),
         }
     }
 
@@ -203,8 +215,17 @@ impl RayTable {
             if !slot.occupied {
                 return None;
             }
-            if slot.key == key {
-                return Some(slot.ray);
+            if slot.key_slot == key.0 && slot.key_gen == key.1 {
+                return Some(Ray {
+                    source: slot.source,
+                    listener: self.context.listener,
+                    right: self.context.right,
+                    radius: self.context.radius,
+                    direct: length(std::array::from_fn(|i| {
+                        slot.source[i] - self.context.listener[i]
+                    })),
+                    size: self.context.size,
+                });
             }
             index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
         }
@@ -212,6 +233,12 @@ impl RayTable {
     }
 
     fn insert(&mut self, key: Key, ray: Ray) {
+        self.context = RayContext {
+            listener: ray.listener,
+            right: ray.right,
+            radius: ray.radius,
+            size: ray.size,
+        };
         let mut index = Self::hash(key);
         for _ in 0..RAY_TABLE_CAPACITY {
             let slot = &mut self.slots[index];
@@ -219,15 +246,16 @@ impl RayTable {
                 if self.len == RAY_TABLE_CAPACITY {
                     return;
                 }
-                slot.key = key;
-                slot.ray = ray;
+                slot.key_slot = key.0;
+                slot.key_gen = key.1;
+                slot.source = ray.source;
                 slot.occupied = true;
                 self.touched[self.len] = index as u16;
                 self.len += 1;
                 return;
             }
-            if slot.key == key {
-                slot.ray = ray;
+            if slot.key_slot == key.0 && slot.key_gen == key.1 {
+                slot.source = ray.source;
                 return;
             }
             index = (index + 1) & (RAY_TABLE_CAPACITY - 1);
@@ -309,7 +337,7 @@ struct Line {
 
 impl Line {
     fn new(frames: usize) -> Self {
-        debug_assert!(frames.is_power_of_two());
+        debug_assert!(frames > 0);
         Self {
             data: vec![0.; frames],
         }
@@ -317,9 +345,8 @@ impl Line {
 
     #[inline(always)]
     fn scatter(&mut self, cursor: usize, pcm: &[f32], gain: f32) {
-        let mask = self.data.len() - 1;
         let ring = self.data.len();
-        let start = cursor & mask;
+        let start = cursor % ring;
         let n = pcm.len().min(ring - start);
         for (y, &x) in self.data[start..start + n].iter_mut().zip(&pcm[..n]) {
             *y += x * gain;
@@ -332,7 +359,7 @@ impl Line {
     #[inline(always)]
     fn blend(&mut self, cursor: usize, a: &[f32], b: &[f32], x: f32, y: f32) {
         let ring = self.data.len();
-        let start = cursor & (ring - 1);
+        let start = cursor % ring;
         if start + a.len() <= ring {
             for ((out, &old), &new) in self.data[start..start + a.len()].iter_mut().zip(a).zip(b) {
                 *out += x * old + y * new;
@@ -358,7 +385,7 @@ struct Ear {
 impl Ear {
     fn new() -> Self {
         let bins = std::array::from_fn(|i| Queue {
-            line: Line::new(RING),
+            line: Line::new(BIN_RING_FRAMES),
             coefficients: crate::direct_path::thiran(
                 (i as f32 + 2. - PHASES as f32) / PHASES as f32,
             ),
@@ -694,6 +721,7 @@ impl Early {
             + self.lines.capacity() * std::mem::size_of::<Incident>()
             + incident_heap
             + self.waves.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<f32>()
+            + 2 * std::mem::size_of::<RayContext>()
             + 2 * RAY_TABLE_CAPACITY * (std::mem::size_of::<RaySlot>() + std::mem::size_of::<u16>())
     }
 
@@ -795,10 +823,10 @@ impl Early {
         let mut offset = 0;
         while offset < frames {
             let world = self.pos + offset;
-            let bin_start = world & MASK;
+            let bin_start = world % BIN_RING_FRAMES;
             let history_start = world & HISTORY_MASK;
             let n = (frames - offset)
-                .min(RING - bin_start)
+                .min(BIN_RING_FRAMES - bin_start)
                 .min(HISTORY_RING_FRAMES - history_start);
             for input in &mut self.lines {
                 for ear in &mut input.objects {
@@ -864,7 +892,10 @@ impl Early {
             // valid when the bounded physical domain changes.
             input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & MASK] = 0.;
         }
-        self.pos = (self.pos + 1) & MASK;
+        self.pos += 1;
+        if self.pos == POS_WRAP {
+            self.pos = 0;
+        }
     }
 
     pub(super) fn finish(&mut self) {

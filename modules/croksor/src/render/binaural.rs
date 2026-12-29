@@ -483,6 +483,21 @@ impl JitSubblockRing {
         ];
         Some((timestamp_ns, gate))
     }
+
+    fn sync_planar(&mut self, parent_seq: u64, planar: &[f32]) {
+        if planar.len() != JIT_SUBBLOCK_FRAMES * JIT_SUBBLOCK_COUNT * 2 {
+            return;
+        }
+        for subblock in 0..JIT_SUBBLOCK_COUNT {
+            let start = subblock * JIT_SUBBLOCK_FRAMES;
+            let dst = &mut self.payload[subblock];
+            for i in 0..JIT_SUBBLOCK_FRAMES {
+                dst[2 * i] = planar[start + i];
+                dst[2 * i + 1] = planar[480 + start + i];
+            }
+            self.parent_seq[subblock] = parent_seq;
+        }
+    }
 }
 
 // The linked API uses one 480-frame transport packet in both modes. Only a
@@ -740,6 +755,9 @@ impl Stage {
         let pcm = self
             .ingest
             .decode_sources(seq, sources, Some(tap), unified, upmix, render)?;
+        if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
+            jit_ring.sync_planar(seq, pcm);
+        }
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }

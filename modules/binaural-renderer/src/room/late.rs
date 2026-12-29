@@ -111,13 +111,13 @@ impl Readout {
 #[derive(Clone, Copy)]
 struct Return {
     ears: [Lane; 2],
-    silence: usize,
+    silence: u32,
 }
 
 impl Return {
     const SILENT: Self = Self {
         ears: [[0.; LANES]; 2],
-        silence: MAX_DECAY + 1,
+        silence: (MAX_DECAY + 1) as u32,
     };
 }
 
@@ -198,7 +198,7 @@ impl Late {
             let field = self.network.step(self.active, sample);
             *slot = Return {
                 ears: self.dvn.pickup(self.active, sample, field),
-                silence: self.silence,
+                silence: self.silence as u32,
             };
             self.active = self.active.wrapping_add(1);
         }
@@ -229,11 +229,11 @@ mod tests {
         assert!(room.set_mixing_frame(796 + 320));
         assert_eq!(room.tail(), 796 + 320 + 12_000);
         assert!(room.set_mixing_frame(2448));
-        let mut large = Readout::new(0.8, 4300);
-        assert_eq!(large.mixing_frame(), 4620);
-        for frame in [0, 2448, 4619, 4621, usize::MAX] {
+        let mut large = Readout::new(0.8, 2600);
+        assert_eq!(large.mixing_frame(), 2920);
+        for frame in [0, 2448, 2919, 2921, usize::MAX] {
             assert!(!large.set_mixing_frame(frame));
-            assert_eq!(large.mixing_frame(), 4620);
+            assert_eq!(large.mixing_frame(), 2920);
         }
     }
 
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn extending_the_decay_cannot_replay_a_fully_drained_event() {
         let short = Readout::new(0.1, 796);
-        let long = Readout::new(0.8, 4300);
+        let long = Readout::new(0.8, 2600);
         for remain in [0, 1, 3200] {
             let mut stream = Late::new();
             stream.set_horizon(short.tail());
@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn decay_edits_read_warm_history_and_reset_clears_every_lag() {
         let mut late = Late::new();
-        let r = Readout::new(0.8, 4300);
+        let r = Readout::new(0.8, 2600);
         let q = Readout::new(0.1, 796);
         let mut fresh = Late::new();
         for t in 0..12000 {

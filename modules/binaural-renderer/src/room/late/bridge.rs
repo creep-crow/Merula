@@ -97,27 +97,19 @@ impl Bridge {
                 continue;
             }
             let at = head - lag;
-            // Bridge taps follow the same exponential T60 ledger as the
-            // diffuse return. This prevents the short-room plateau inversion
-            // where a 100 ms bridge could become louder than its source.
-            let decay = 10f32.powf(-3. * lag as f32 / read.duration.max(1) as f32);
             let mut a = [0.; 2];
             if i != 0 {
                 for (ear, jitter) in a.iter_mut().zip(ray.jitter) {
                     if at >= jitter {
                         *ear = incident[(at - jitter) & (HISTORY - 1)][ray.line]
                             * ray.sign
-                            * read.scatter
-                            * decay;
+                            * read.scatter;
                     }
                 }
             }
             let b = if i < STEPS {
                 let value = &history[at & (HISTORY - 1)];
-                // Match the continuous incident-tap envelope through the
-                // bridge crossfade. The bridge contributes the same RT60
-                // decay as the discrete incident path.
-                diffuse_pressure(value, read).map(|x| x * decay)
+                diffuse_pressure(value, read)
             } else {
                 [0.; 2]
             };
@@ -131,13 +123,13 @@ impl Bridge {
 
 #[inline]
 fn diffuse_pressure(value: &Return, read: &Readout) -> [f32; 2] {
-    if value.silence > read.duration {
+    if value.silence as usize > read.duration {
         return [0.; 2];
     }
     // Bound an otherwise infinite IIR tail. Start the release only during
     // silence, at the very end of the requested decay.
-    let fade = if value.silence + super::RELEASE > read.duration {
-        let u = (read.duration + 1 - value.silence) as f32 / super::RELEASE as f32;
+    let fade = if value.silence as usize + super::RELEASE > read.duration {
+        let u = (read.duration + 1 - value.silence as usize) as f32 / super::RELEASE as f32;
         u * u * (3. - 2. * u)
     } else {
         1.
