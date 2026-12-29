@@ -341,10 +341,6 @@ pub fn inspectProfile(bytes: []const u8) !ProfileInfo {
 
 /// Record one refresh attempt. Overwritten on every session start so a stale
 /// success cannot hide a later failure.
-pub fn writeStatus(profile: []const u8, report: Report) !void {
-    try writeStatusUnderRoot(null, profile, report);
-}
-
 pub fn writeStatusUnderRoot(sidecar_root: ?[]const u8, profile: []const u8, report: Report) !void {
     const status_dir = sidecar_root orelse (std.fs.path.dirname(profile) orelse ".");
     const path = try u.join(&.{ status_dir, status_file });
