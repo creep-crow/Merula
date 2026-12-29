@@ -1462,8 +1462,8 @@
       "path": "modules/binaural-renderer/src/nupols.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "1b84c7ee881125134b265f9859de07219125c79272f852b2aa2e0b90fc163b01",
-      "bytes": 27018
+      "sha256": "3e3810d5e352aaaa532a737720bdf1670e2f0d3377f811da9553cb6e1ed0e517",
+      "bytes": 26970
     },
     {
       "path": "modules/binaural-renderer/src/pose.rs",

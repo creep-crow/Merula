@@ -478,12 +478,10 @@ impl<const B: usize> Tier<B> {
         for job in &jobs {
             let slot = if stagger_middle_inverse && matches!(job, Work::Inverse(_)) {
                 schedule_slots.saturating_sub(1)
+            } else if total == 0 {
+                0
             } else {
-                if total == 0 {
-                    0
-                } else {
-                    units * schedule_slots / total
-                }
+                units * schedule_slots / total
             };
             offsets[slot + 1] += 1;
             if !stagger_middle_inverse || !matches!(job, Work::Inverse(_)) {
