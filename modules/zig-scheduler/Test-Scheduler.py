@@ -329,8 +329,114 @@ class SchedulerTests(unittest.TestCase):
                     "outputProcessing": {
                         "headphoneCalibration": {
                             "source": "personal",
+                            "firFile": None,
+                        }
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "personal",
                             "firFile": "C:/fixture/model.wav",
                         }
+                    },
+                }
+            )
+            check({**asio, "outputProcessing": {"headphoneCalibration": None}})
+            check({**asio, "outputProcessing": {"headphoneCalibration": {}}})
+            for policy in ("bypass-on-brir", "force-apply"):
+                check(
+                    {
+                        **asio,
+                        "outputProcessing": {
+                            "headphoneCalibration": {
+                                "source": "bypass",
+                                "compensationPolicy": policy,
+                            }
+                        },
+                    }
+                )
+            check(
+                {**asio, "outputProcessing": {"headphoneCalibration": {"source": 0}}},
+                "InvalidBinauralConfig",
+            )
+            check(
+                {**asio, "outputProcessing": {"headphoneCalibration": {"source": "0"}}},
+                "InvalidBinauralConfig",
+            )
+            for field, value in (
+                ("source", 0),
+                ("compensationPolicy", 1),
+                ("compensationPolicy", "1"),
+            ):
+                check(
+                    {
+                        **asio,
+                        "outputProcessing": {"headphoneCalibration": {field: value}},
+                    },
+                    "InvalidBinauralConfig",
+                )
+            check(
+                {
+                    **asio,
+                    "outputProcessing": {
+                        "headphoneCalibration": {
+                            "source": "bypass",
+                            "firFile": r"C:\fixture\.wav",
+                        }
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "lowLatencyMode": "jit",
+                        "sofaLibrary": [
+                            {"path": "C:/fixture/ears.sofa", "role": "listener"}
+                        ],
+                    },
+                }
+            )
+            for sample_rate in (44100, 48000, 88200, 96000, 176400, 192000):
+                check({**asio, "sampleRate": sample_rate})
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "sofaLibrary": [{"path": None, "role": "listener"}],
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "sofaLibrary": [
+                            {"path": "C:/fixture/ears.sofa", "role": "bad"}
+                        ],
+                    },
+                },
+                "InvalidBinauralConfig",
+            )
+            check(
+                {
+                    **asio,
+                    "binaural": {
+                        "enabled": True,
+                        "sofaLibrary": [
+                            {"path": "C:/fixture/ears.sofa", "role": "listener"}
+                        ]
+                        * 257,
                     },
                 },
                 "InvalidBinauralConfig",

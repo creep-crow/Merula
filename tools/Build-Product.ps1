@@ -29,15 +29,26 @@ Build-Step 'modules/croksor/Build.ps1' $croksorOptions
 # product runtime so install-layout validation can use the same canonical
 # SOFA classification code as the renderer.  Keep its release artifact beside
 # nsp_croksor.dll under the runtime release directory.
-$env:CARGO_HOME=Join-Path $root 'work/rust/cargo'
-$env:RUSTUP_HOME=Join-Path $root 'work/rust/rustup'
-$env:CARGO_TARGET_DIR=Join-Path $root 'build/nsp-product/runtime'
-$cargo=Join-Path $env:CARGO_HOME 'bin/cargo.exe'
-if(-not(Test-Path -LiteralPath $cargo -PathType Leaf)){throw "Pinned Cargo executable is missing: $cargo"}
-& $cargo '+1.97.1-x86_64-pc-windows-gnullvm' build --release --locked --offline --manifest-path (Join-Path $root 'modules/binaural-renderer/Cargo.toml') --bin merula-binaural-inspect
-if($LASTEXITCODE){throw 'Binaural inspection CLI build failed'}
-$inspectCli=Join-Path $env:CARGO_TARGET_DIR 'release/merula-binaural-inspect.exe'
-if(-not(Test-Path -LiteralPath $inspectCli -PathType Leaf)){throw "Binaural inspection CLI artifact is missing: $inspectCli"}
+$savedCargoHome=$env:CARGO_HOME; $savedRustupHome=$env:RUSTUP_HOME; $savedTargetDir=$env:CARGO_TARGET_DIR; $savedPath=$env:PATH
+try {
+ $env:CARGO_HOME=Join-Path $root 'work/rust/cargo'
+ $env:RUSTUP_HOME=Join-Path $root 'work/rust/rustup'
+ $inspectTarget=Join-Path $root 'build/binaural-inspect'
+ $cargo=Join-Path $env:CARGO_HOME 'bin/cargo.exe'
+ if(-not(Test-Path -LiteralPath $cargo -PathType Leaf)){throw "Pinned Cargo executable is missing: $cargo"}
+ $llvm=& "$root/tools/Resolve-LlvmBin.ps1" -Root $root -Tool 'clang.exe','libunwind.dll'
+ $llvmBin=($llvm | Select-Object -First 1)
+ $env:PATH="$llvmBin;$savedPath"
+ & $cargo '+1.97.1-x86_64-pc-windows-gnullvm' build --target x86_64-pc-windows-gnullvm --target-dir $inspectTarget --release --locked --offline --manifest-path (Join-Path $root 'modules/binaural-renderer/Cargo.toml') --bin merula-binaural-inspect
+ if($LASTEXITCODE){throw 'Binaural inspection CLI build failed'}
+ $inspectCli=Join-Path $inspectTarget 'x86_64-pc-windows-gnullvm/release/merula-binaural-inspect.exe'
+ if(-not(Test-Path -LiteralPath $inspectCli -PathType Leaf)){throw "Binaural inspection CLI artifact is missing: $inspectCli"}
+ $runtimeRelease=Join-Path $root 'build/nsp-product/runtime/release'
+ New-Item -ItemType Directory -Force $runtimeRelease | Out-Null
+ Copy-Item -LiteralPath $inspectCli -Destination (Join-Path $runtimeRelease 'merula-binaural-inspect.exe') -Force
+} finally {
+ $env:CARGO_HOME=$savedCargoHome; $env:RUSTUP_HOME=$savedRustupHome; $env:CARGO_TARGET_DIR=$savedTargetDir; $env:PATH=$savedPath
+}
 $frontend=Join-Path $root 'build/nsp-product/web'
 New-Item -ItemType Directory -Force $frontend | Out-Null
 Copy-Item -Path "$root/modules/visualization-frontend/*" -Destination $frontend -Recurse -Force

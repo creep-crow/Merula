@@ -169,7 +169,7 @@ pub fn sha256(content: &[u8]) -> [u8; 32] {
     let mut msg = Vec::with_capacity((content.len() + 72) & !63);
     msg.extend_from_slice(content);
     msg.push(0x80);
-    while (msg.len() + 8) % 64 != 0 {
+    while !(msg.len() + 8).is_multiple_of(64) {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
@@ -183,38 +183,54 @@ pub fn sha256(content: &[u8]) -> [u8; 32] {
                 block[4 * i + 3],
             ]);
         }
-        for i in 16..64 {
-            let a = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let b = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(a)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(b);
+        for schedule_index in 16..64 {
+            let sigma0 = w[schedule_index - 15].rotate_right(7)
+                ^ w[schedule_index - 15].rotate_right(18)
+                ^ (w[schedule_index - 15] >> 3);
+            let sigma1 = w[schedule_index - 2].rotate_right(17)
+                ^ w[schedule_index - 2].rotate_right(19)
+                ^ (w[schedule_index - 2] >> 10);
+            w[schedule_index] = w[schedule_index - 16]
+                .wrapping_add(sigma0)
+                .wrapping_add(w[schedule_index - 7])
+                .wrapping_add(sigma1);
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        let (
+            mut state_a,
+            mut state_b,
+            mut state_c,
+            mut state_d,
+            mut state_e,
+            mut state_f,
+            mut state_g,
+            mut state_h,
+        ) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
         for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
+            let s1 = state_e.rotate_right(6) ^ state_e.rotate_right(11) ^ state_e.rotate_right(25);
+            let ch = (state_e & state_f) ^ ((!state_e) & state_g);
+            let t1 = state_h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
                 .wrapping_add(K[i])
                 .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let s0 = state_a.rotate_right(2) ^ state_a.rotate_right(13) ^ state_a.rotate_right(22);
+            let maj = (state_a & state_b) ^ (state_a & state_c) ^ (state_b & state_c);
             let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+            state_h = state_g;
+            state_g = state_f;
+            state_f = state_e;
+            state_e = state_d.wrapping_add(t1);
+            state_d = state_c;
+            state_c = state_b;
+            state_b = state_a;
+            state_a = t1.wrapping_add(t2);
         }
         for i in 0..8 {
-            h[i] = h[i].wrapping_add([a, b, c, d, e, f, g, hh][i]);
+            h[i] = h[i].wrapping_add(
+                [
+                    state_a, state_b, state_c, state_d, state_e, state_f, state_g, state_h,
+                ][i],
+            );
         }
     }
     let mut out = [0u8; 32];
@@ -252,9 +268,9 @@ pub fn inspect_bytes(path: String, bytes: &[u8]) -> Result<SofaLibraryEntry, Str
     }
     if let Ok(room) = RoomProfile::from_bytes(bytes.to_vec()) {
         let p = room.metadata().provenance.clone();
-        let compensation = crate::brir_profile::PreparedBrir::from_room(&room, None)
-            .ok()
-            .map(|x| format!("{:?}", x.compensation));
+        let prepared = crate::brir_profile::PreparedBrir::from_room(&room, None)
+            .map_err(|error| error.to_string())?;
+        let compensation = Some(format!("{:?}", prepared.compensation));
         let coverage = coverage_for_room(&room);
         let subject_id = subject_id(&p, SubjectKind::Room);
         return Ok(SofaLibraryEntry {
@@ -297,7 +313,8 @@ fn entry_from_profile(path: String, digest: [u8; 32], profile: Profile) -> SofaL
         profile.measured_kernels(),
         profile.measured_total_itd(),
     );
-    let coverage = coverage_for_directions(&directions, &profile.measurements());
+    let mut coverage = coverage_for_directions(&directions, profile.measurements());
+    coverage.largest_gap_deg = profile.refinement().largest_cap_rad.to_degrees().ceil() as u32;
     SofaLibraryEntry {
         path,
         content_sha256: digest,
@@ -331,14 +348,13 @@ fn classify_subject(p: &Provenance, room_type: &str) -> (SubjectKind, SofaRole) 
     .collect::<Vec<_>>()
     .join(" ")
     .to_ascii_lowercase();
-    if text.contains("single room") || text.contains("mimo") || text.contains("brir") {
-        return (SubjectKind::Room, SofaRole::Room);
-    }
-    if text.contains("5128") || text.contains("b&k") || text.contains("b k 5128") {
+    if text.contains("5128") || text.contains("4620") || text.contains("bk 5128") {
         return (SubjectKind::Reference5128, SofaRole::ArtificialHead5128);
     }
     if text.contains("ku100")
         || text.contains("kemar")
+        || text.contains("b&k 4128")
+        || text.contains("711")
         || text.contains("artificial")
         || text.contains("dummy head")
     {
@@ -363,8 +379,11 @@ fn coverage_for_room(room: &RoomProfile) -> CoverageMetrics {
     let dirs: Vec<[f32; 3]> = room
         .measurements()
         .iter()
-        .map(|m| {
-            let [x, y, z] = m.source.position_m;
+        .enumerate()
+        .map(|(measurement, m)| {
+            let [x, y, z] = room
+                .emitter_relative_m(measurement, 0)
+                .unwrap_or(m.source.position_m);
             let r = x.hypot(y).hypot(z).max(1e-9);
             [x / r, y / r, z / r]
         })
@@ -376,7 +395,7 @@ fn coverage_for_directions(dirs: &[[f32; 3]], rows: &[sofa::Measurement]) -> Cov
     let mut elevations = Vec::new();
     for d in dirs {
         az.push(d[1].atan2(d[0]).to_degrees());
-        elevations.push(d[2].asin().to_degrees());
+        elevations.push(d[2].clamp(-1.0, 1.0).asin().to_degrees());
     }
     az.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     let mut largest = 0.;
@@ -408,21 +427,34 @@ fn coverage_for_directions(dirs: &[[f32; 3]], rows: &[sofa::Measurement]) -> Cov
 
 fn erb_centers() -> [f64; ERB_BANDS] {
     let mut out = [0.; ERB_BANDS];
-    let ratio = (ERB_HIGH / ERB_LOW).powf(1. / (ERB_BANDS as f64 - 1.));
+    let erb_rate = |f: f64| 21.4 * (1.0 + 0.00437 * f).log10();
+    let inv_erb = |e: f64| ((10f64.powf(e / 21.4) - 1.0) / 0.00437).max(0.0);
+    let lo = erb_rate(ERB_LOW);
+    let hi = erb_rate(ERB_HIGH);
     for i in 0..ERB_BANDS {
-        out[i] = ERB_LOW * ratio.powi(i as i32);
+        out[i] = inv_erb(lo + (hi - lo) * i as f64 / (ERB_BANDS - 1) as f64);
     }
     out
 }
 fn response_db(ir: &[f32; 128], freq: f64) -> f32 {
-    let mut re = 0.;
-    let mut im = 0.;
-    for (n, &x) in ir.iter().enumerate() {
-        let a = std::f64::consts::TAU * freq * n as f64 / SAMPLE_RATE;
-        re += f64::from(x) * a.cos();
-        im -= f64::from(x) * a.sin();
+    let mut real = 0.;
+    let mut imaginary = 0.;
+    for (sample_index, &sample) in ir.iter().enumerate() {
+        let phase = std::f64::consts::TAU * freq * sample_index as f64 / SAMPLE_RATE;
+        real += f64::from(sample) * phase.cos();
+        imaginary -= f64::from(sample) * phase.sin();
     }
-    (20. * (re.hypot(im).max(1e-12).log10())) as f32
+    (20. * (real.hypot(imaginary).max(1e-12).log10())) as f32
+}
+
+fn broadband_db(ir: &[f32; 128]) -> f32 {
+    let centers = erb_centers();
+    let power = centers
+        .iter()
+        .map(|&f| 10f64.powf(f64::from(response_db(ir, f)) / 10.0))
+        .sum::<f64>()
+        / centers.len() as f64;
+    (10.0 * power.max(1e-12).log10()) as f32
 }
 fn compute_features(
     dirs: &[[f32; 3]],
@@ -439,34 +471,34 @@ fn compute_features(
         .map(|x| f64::from(*x))
         .sum::<f64>()
         .max(1e-12);
-    for i in 0..kernels.len() {
-        let k = &kernels[i];
-        let el = [response_db(&k.ears[0], 700.), response_db(&k.ears[1], 700.)];
-        let l700 = el[0];
-        let r700 = el[1];
+    for direction_index in 0..kernels.len() {
+        let kernel = &kernels[direction_index];
+        let l_broad = broadband_db(&kernel.ears[0]);
+        let r_broad = broadband_db(&kernel.ears[1]);
         let mut left = [0.; ERB_BANDS];
         let mut right = [0.; ERB_BANDS];
-        for j in 0..ERB_BANDS {
-            left[j] = response_db(&k.ears[0], centers[j]);
-            right[j] = response_db(&k.ears[1], centers[j]);
+        for band_index in 0..ERB_BANDS {
+            left[band_index] = response_db(&kernel.ears[0], centers[band_index]);
+            right[band_index] = response_db(&kernel.ears[1], centers[band_index]);
         }
-        let itd = itds.get(i).copied().unwrap_or(k.itd) * 1_000_000. / SAMPLE_RATE as f32;
+        let itd = itds.get(direction_index).copied().unwrap_or(kernel.itd) * 1_000_000.
+            / SAMPLE_RATE as f32;
         cells.push(DirectionalFeatures {
-            direction: dirs.get(i).copied().unwrap_or([0., 0., 1.]),
+            direction: dirs.get(direction_index).copied().unwrap_or([0., 0., 1.]),
             itd_us: itd,
-            ild_db: l700 - r700,
+            ild_db: l_broad - r_broad,
             left_erb_db: left,
             right_erb_db: right,
         });
-        weights.push((f64::from(*areas.get(i).unwrap_or(&1.)) / sum) as f32);
+        weights.push((f64::from(*areas.get(direction_index).unwrap_or(&1.)) / sum) as f32);
     }
     let mut values = [0.; 58];
-    for (cell, &w) in cells.iter().zip(&weights) {
-        values[0] += w * cell.itd_us;
-        values[1] += w * cell.ild_db;
-        for j in 0..ERB_BANDS {
-            values[2 + j] += w * cell.left_erb_db[j];
-            values[30 + j] += w * cell.right_erb_db[j];
+    for (cell, &weight) in cells.iter().zip(&weights) {
+        values[0] += weight * cell.itd_us;
+        values[1] += weight * cell.ild_db;
+        for band_index in 0..ERB_BANDS {
+            values[2 + band_index] += weight * cell.left_erb_db[band_index];
+            values[30 + band_index] += weight * cell.right_erb_db[band_index];
         }
     }
     HrtfFeatures {
@@ -476,50 +508,95 @@ fn compute_features(
     }
 }
 
-pub fn auditory_distance(a: &SofaLibraryEntry, b: &SofaLibraryEntry) -> Option<f32> {
-    let (Some(af), Some(bf)) = (&a.features, &b.features) else {
+fn auditory_distance_one_way(first: &SofaLibraryEntry, second: &SofaLibraryEntry) -> Option<f32> {
+    let (Some(first_features), Some(second_features)) = (&first.features, &second.features) else {
         return None;
     };
-    let mut pairs = Vec::new();
-    for (i, x) in af.direction_features.iter().enumerate() {
-        let mut best = None;
-        for (j, y) in bf.direction_features.iter().enumerate() {
-            let dot = f64::from(x.direction[0]) * f64::from(y.direction[0])
-                + f64::from(x.direction[1]) * f64::from(y.direction[1])
-                + f64::from(x.direction[2]) * f64::from(y.direction[2]);
+    let mut candidates = Vec::new();
+    for (first_index, first_cell) in first_features.direction_features.iter().enumerate() {
+        let mut best: Option<(usize, f64)> = None;
+        for (second_index, second_cell) in second_features.direction_features.iter().enumerate() {
+            let dot = f64::from(first_cell.direction[0]) * f64::from(second_cell.direction[0])
+                + f64::from(first_cell.direction[1]) * f64::from(second_cell.direction[1])
+                + f64::from(first_cell.direction[2]) * f64::from(second_cell.direction[2]);
             let angle = dot.clamp(-1., 1.).acos().to_degrees();
-            if angle <= MATCH_TOLERANCE_DEG && best.map_or(true, |(_, d)| angle < d) {
-                best = Some((j, angle));
+            if angle <= MATCH_TOLERANCE_DEG && best.is_none_or(|(_, d)| angle < d) {
+                best = Some((second_index, angle));
             }
         }
-        if let Some((j, _)) = best {
-            pairs.push((i, j));
+        if let Some((second_index, angle)) = best {
+            candidates.push((angle, first_index, second_index));
         }
     }
-    if pairs.len() < 3
-        || (pairs.len() as f32)
-            / (af.direction_features.len().max(bf.direction_features.len()) as f32)
-            < 0.25
-    {
+    candidates.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then(left.1.cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+    });
+    let mut used_first = std::collections::BTreeSet::new();
+    let mut used_second = std::collections::BTreeSet::new();
+    let pairs = candidates
+        .into_iter()
+        .filter_map(|(_, first_index, second_index)| {
+            if used_first.insert(first_index) && used_second.insert(second_index) {
+                Some((first_index, second_index))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let total_first: f32 = first_features.weights.iter().copied().sum();
+    let total_second: f32 = second_features.weights.iter().copied().sum();
+    let shared_weight: f32 = pairs
+        .iter()
+        .map(|(first_index, second_index)| {
+            first_features.weights[*first_index].min(second_features.weights[*second_index])
+        })
+        .sum();
+    if pairs.len() < 3 || shared_weight / total_first.max(total_second).max(1e-6) < 0.10 {
         return None;
     }
     let mut sum = 0.;
     let mut weight = 0.;
-    for (i, j) in pairs {
-        let x = &af.direction_features[i];
-        let y = &bf.direction_features[j];
-        let mut d = (x.itd_us - y.itd_us).powi(2) + (x.ild_db - y.ild_db).powi(2);
-        for k in 0..ERB_BANDS {
-            d += (x.left_erb_db[k] - y.left_erb_db[k]).powi(2)
-                + (x.right_erb_db[k] - y.right_erb_db[k]).powi(2);
+    for (first_index, second_index) in pairs {
+        let first_cell = &first_features.direction_features[first_index];
+        let second_cell = &second_features.direction_features[second_index];
+        let mut d = ((first_cell.itd_us - second_cell.itd_us) / 50.0).powi(2)
+            + ((first_cell.ild_db - second_cell.ild_db) / 2.0).powi(2);
+        for band_index in 0..ERB_BANDS {
+            d += ((first_cell.left_erb_db[band_index] - second_cell.left_erb_db[band_index]) / 2.0)
+                .powi(2)
+                + ((first_cell.right_erb_db[band_index] - second_cell.right_erb_db[band_index])
+                    / 2.0)
+                    .powi(2);
         }
-        let w = af.weights.get(i).copied().unwrap_or(1.) + bf.weights.get(j).copied().unwrap_or(1.);
-        sum += w * d / 58.;
-        weight += w;
+        let pair_weight = first_features
+            .weights
+            .get(first_index)
+            .copied()
+            .unwrap_or(1.)
+            + second_features
+                .weights
+                .get(second_index)
+                .copied()
+                .unwrap_or(1.);
+        sum += pair_weight * d / 58.;
+        weight += pair_weight;
     }
     let coverage = weight.max(1e-6);
-    let shared = coverage / (af.weights.iter().sum::<f32>() + bf.weights.iter().sum::<f32>());
+    let shared = shared_weight / total_first.max(total_second).max(1e-6);
     Some((sum / coverage).sqrt() + ((1. - shared).max(0.) * 10.))
+}
+
+pub fn auditory_distance(first: &SofaLibraryEntry, second: &SofaLibraryEntry) -> Option<f32> {
+    match (
+        auditory_distance_one_way(first, second),
+        auditory_distance_one_way(second, first),
+    ) {
+        (Some(left), Some(right)) => Some((left + right) * 0.5),
+        _ => None,
+    }
 }
 
 pub fn cluster_candidates(
@@ -534,9 +611,25 @@ pub fn cluster_candidates(
     }
     let mut pool: Vec<SofaLibraryEntry> = entries
         .iter()
-        .filter(|e| e.accepted && e.effective_role != SofaRole::Room)
+        .filter(|e| {
+            e.accepted
+                && e.effective_role != SofaRole::Room
+                && matches!(
+                    e.subject_kind,
+                    SubjectKind::Human | SubjectKind::Reference5128 | SubjectKind::Unknown
+                )
+        })
         .cloned()
         .collect();
+    pool.sort_by(|a, b| {
+        a.effective_role
+            .as_str()
+            .cmp(b.effective_role.as_str())
+            .then(a.content_sha256.cmp(&b.content_sha256))
+    });
+    pool.dedup_by(|left, right| {
+        left.effective_role == right.effective_role && left.content_sha256 == right.content_sha256
+    });
     pool.sort_by(|a, b| {
         a.subject_id
             .cmp(&b.subject_id)
@@ -545,44 +638,91 @@ pub fn cluster_candidates(
     if let Some(cur) = current {
         pool.retain(|e| e.sha256_hex != cur);
     }
-    if pool.is_empty() {
+    if pool.len() <= 1 {
         return ClusterPlan::Bypassed {
-            reason: "no eligible candidates".into(),
+            reason: "insufficient eligible candidates".into(),
         };
     }
-    let mut medoids = Vec::new();
-    for entry in &pool {
-        if medoids
-            .iter()
-            .all(|m: &SofaLibraryEntry| m.subject_id != entry.subject_id)
-        {
-            medoids.push(entry.clone());
-            if medoids.len() == max_candidates {
-                break;
+    for left in 0..pool.len() {
+        for right in left + 1..pool.len() {
+            if auditory_distance(&pool[left], &pool[right]).is_none() {
+                return ClusterPlan::Bypassed {
+                    reason: "insufficient shared measured-cell coverage".into(),
+                };
             }
         }
     }
+    let cluster_count = max_candidates.min(pool.len());
+    let mut medoid_indices: Vec<usize> = (0..cluster_count).collect();
+    loop {
+        let current_cost = pam_cost(&pool, &medoid_indices);
+        let mut best = (current_cost, medoid_indices.clone());
+        for medoid_slot in 0..medoid_indices.len() {
+            for candidate in 0..pool.len() {
+                if medoid_indices.contains(&candidate) {
+                    continue;
+                }
+                let mut trial = medoid_indices.clone();
+                trial[medoid_slot] = candidate;
+                trial.sort_unstable();
+                let cost = pam_cost(&pool, &trial);
+                if cost < best.0
+                    || (cost == best.0 && medoid_keys(&pool, &trial) < medoid_keys(&pool, &best.1))
+                {
+                    best = (cost, trial);
+                }
+            }
+        }
+        if best.0 >= current_cost {
+            break;
+        }
+        medoid_indices = best.1;
+    }
     let mut result = Vec::new();
-    for entry in pool.into_iter().take(max_candidates.max(1) * 16) {
-        let cluster_id = medoids
+    for entry in pool.iter() {
+        let (cluster_id, _) = medoid_indices
             .iter()
             .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                auditory_distance(&entry, a)
-                    .unwrap_or(f32::MAX)
-                    .total_cmp(&auditory_distance(&entry, b).unwrap_or(f32::MAX))
-                    .then_with(|| a.content_sha256.cmp(&b.content_sha256))
-            })
-            .map(|(i, _)| i + 1)
-            .unwrap_or(1);
-        result.push(ClusterCandidate {
-            eligible_elevation: entry.coverage.eligible_elevation,
-            horizontal_ring_only: entry.coverage.horizontal_ring_only,
-            entry,
-            cluster_id,
-        });
+            .map(|(index, medoid)| (index + 1, auditory_distance(entry, &pool[*medoid]).unwrap()))
+            .min_by(|left, right| left.1.total_cmp(&right.1).then(left.0.cmp(&right.0)))
+            .unwrap();
+        if medoid_indices
+            .iter()
+            .any(|medoid| std::ptr::eq(entry, &pool[*medoid]))
+        {
+            result.push(ClusterCandidate {
+                eligible_elevation: entry.coverage.eligible_elevation,
+                horizontal_ring_only: entry.coverage.horizontal_ring_only,
+                entry: entry.clone(),
+                cluster_id,
+            });
+        }
     }
     ClusterPlan::Clustered { candidates: result }
+}
+
+fn pam_cost(entries: &[SofaLibraryEntry], medoids: &[usize]) -> f32 {
+    entries
+        .iter()
+        .map(|entry| {
+            medoids
+                .iter()
+                .map(|medoid| auditory_distance(entry, &entries[*medoid]).unwrap_or(f32::MAX))
+                .fold(f32::MAX, f32::min)
+        })
+        .sum()
+}
+
+fn medoid_keys(entries: &[SofaLibraryEntry], medoids: &[usize]) -> Vec<(String, [u8; 32])> {
+    medoids
+        .iter()
+        .map(|index| {
+            (
+                entries[*index].subject_id.clone(),
+                entries[*index].content_sha256,
+            )
+        })
+        .collect()
 }
 pub fn build_candidates(
     entries: &[SofaLibraryEntry],
@@ -599,7 +739,9 @@ pub fn validate_binaural(
     digest: Option<&str>,
 ) -> ValidationReport {
     let mut checks = Vec::new();
-    let sofa_ok = inspect_file(sofa_path).map(|e| e.accepted).unwrap_or(false);
+    let sofa_ok = inspect_file(sofa_path)
+        .map(|entry| entry.accepted && entry.effective_role != SofaRole::Room)
+        .unwrap_or(false);
     checks.push(ValidationCheck {
         name: "sofa".into(),
         ok: sofa_ok,
@@ -610,7 +752,18 @@ pub fn validate_binaural(
         },
     });
     if let Some(path) = brir_path {
-        let ok = ProfileKind::Brir.read(path.to_str().unwrap_or("")).is_ok();
+        let ok = ProfileKind::Brir
+            .read(path.to_str().unwrap_or(""))
+            .ok()
+            .and_then(|bytes| {
+                crate::brir_profile::PreparedBrir::from_file_bytes(
+                    path.to_str().unwrap_or(""),
+                    bytes,
+                    None,
+                )
+                .ok()
+            })
+            .is_some();
         checks.push(ValidationCheck {
             name: "brir".into(),
             ok,
@@ -622,8 +775,11 @@ pub fn validate_binaural(
         });
     }
     if let Some(path) = hptf_fir {
+        let size_ok = fs::metadata(path)
+            .map(|metadata| metadata.len() <= 128 * 1024 * 1024)
+            .unwrap_or(false);
         let bytes = fs::read(path).unwrap_or_default();
-        let ok = (2..=65_536).contains(&(bytes.len() / 4)) && bytes.len() % 4 == 0;
+        let ok = size_ok && valid_hptf_wave(&bytes);
         if let Some(expected) = digest {
             checks.push(ValidationCheck {
                 name: "hptf-digest".into(),
@@ -644,6 +800,45 @@ pub fn validate_binaural(
     }
 }
 
+fn valid_hptf_wave(bytes: &[u8]) -> bool {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return false;
+    }
+    let mut pos = 12usize;
+    let mut fmt = None;
+    let mut data = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let end = pos.saturating_add(8).saturating_add(len);
+        if end > bytes.len() {
+            return false;
+        }
+        if id == b"fmt " && len >= 16 {
+            fmt = Some(&bytes[pos + 8..end]);
+        }
+        if id == b"data" {
+            data = Some(&bytes[pos + 8..end]);
+        }
+        pos = end + (len & 1);
+    }
+    let Some(f) = fmt else { return false };
+    let Some(d) = data else { return false };
+    let format = u16::from_le_bytes(f[0..2].try_into().unwrap());
+    let channels = u16::from_le_bytes(f[2..4].try_into().unwrap());
+    let rate = u32::from_le_bytes(f[4..8].try_into().unwrap());
+    let bits = u16::from_le_bytes(f[14..16].try_into().unwrap());
+    if rate != 48_000
+        || !(channels == 1 || channels == 2)
+        || !((format == 1 && (bits == 24 || bits == 32)) || (format == 3 && bits == 32))
+    {
+        return false;
+    }
+    let bytes_per_sample = usize::from(bits / 8);
+    let frame_bytes = bytes_per_sample * usize::from(channels);
+    data.len().is_multiple_of(frame_bytes) && (2..=65_536).contains(&(data.len() / frame_bytes))
+}
+
 /// Bounded, root-confined path collection used by the inspection CLI.
 pub fn collect_inspection_paths(
     mode: &str,
@@ -652,31 +847,32 @@ pub fn collect_inspection_paths(
     max_files: usize,
     max_bytes: u64,
 ) -> Result<Vec<PathBuf>, String> {
-    let root = root.unwrap_or(input);
+    let root = root.unwrap_or_else(|| {
+        if mode == "manifest" {
+            input.parent().unwrap_or(input)
+        } else {
+            input
+        }
+    });
     let canonical_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
     let mut paths = Vec::new();
     match mode {
         "files" => paths.push(input.to_path_buf()),
-        "directory" => {
-            for item in fs::read_dir(input).map_err(|e| e.to_string())? {
-                let path = item.map_err(|e| e.to_string())?.path();
-                if path
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .is_some_and(|x| x.eq_ignore_ascii_case("sofa"))
-                {
-                    paths.push(path);
-                }
-            }
-        }
+        "directory" => collect_sofa_files(input, &mut paths)?,
         "manifest" => {
-            for line in fs::read_to_string(input)
-                .map_err(|e| e.to_string())?
-                .lines()
-            {
+            let raw = fs::read(input).map_err(|e| e.to_string())?;
+            if raw.len() as u64 > max_bytes {
+                return Err("manifest byte limit exceeded".into());
+            }
+            for line in String::from_utf8_lossy(&raw).lines() {
                 let value = line.trim().trim_matches('"');
                 if !value.is_empty() {
-                    paths.push(PathBuf::from(value));
+                    let candidate = PathBuf::from(value);
+                    paths.push(if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        root.join(candidate)
+                    });
                 }
             }
         }
@@ -685,15 +881,58 @@ pub fn collect_inspection_paths(
     paths.sort();
     paths.truncate(max_files);
     let mut total = 0u64;
-    for path in &paths {
-        let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    for path in &mut paths {
+        let canonical = fs::canonicalize(&*path).map_err(|e| e.to_string())?;
         if !canonical.starts_with(&canonical_root) {
             return Err("path escapes root".into());
         }
-        total = total.saturating_add(fs::metadata(path).map_err(|e| e.to_string())?.len());
+        total = total.saturating_add(fs::metadata(&canonical).map_err(|e| e.to_string())?.len());
         if total > max_bytes {
             return Err("byte limit exceeded".into());
         }
+        *path = canonical;
+    }
+    Ok(paths)
+}
+
+fn collect_sofa_files(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(), String> {
+    for item in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let path = item.map_err(|e| e.to_string())?.path();
+        if path.is_dir() {
+            collect_sofa_files(&path, paths)?;
+        } else if path
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|x| x.eq_ignore_ascii_case("sofa"))
+        {
+            paths.push(path);
+        }
+    }
+    Ok(())
+}
+
+pub fn bound_paths(
+    mut paths: Vec<PathBuf>,
+    root: Option<&Path>,
+    max_bytes: u64,
+) -> Result<Vec<PathBuf>, String> {
+    let root = root
+        .map(fs::canonicalize)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut total = 0u64;
+    for path in &mut paths {
+        let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+        if let Some(root) = &root {
+            if !canonical.starts_with(root) {
+                return Err("path escapes root".into());
+            }
+        }
+        total = total.saturating_add(fs::metadata(&canonical).map_err(|e| e.to_string())?.len());
+        if total > max_bytes {
+            return Err("byte limit exceeded".into());
+        }
+        *path = canonical;
     }
     Ok(paths)
 }
@@ -706,12 +945,14 @@ pub fn inspection_entry_json(entry: &SofaLibraryEntry, duplicate: bool) -> Strin
         .map(|x| format!("\"{}\"", json_escape(x)))
         .unwrap_or_else(|| "null".to_owned());
     format!(
-        "{{\"type\":\"entry\",\"path\":\"{}\",\"sha256\":\"{}\",\"role\":\"{}\",\"subjectKind\":\"{}\",\"subjectId\":\"{}\",\"coverage\":{{\"eligibleElevation\":{},\"horizontalRingOnly\":{},\"largestGapDeg\":{}}},\"brirCompensation\":{},\"duplicate\":{},\"reason\":\"{}\"}}",
+        "{{\"type\":\"entry\",\"path\":\"{}\",\"sha256\":\"{}\",\"role\":\"{}\",\"subjectKind\":\"{}\",\"subjectId\":\"{}\",\"provenance\":{{\"title\":\"{}\",\"databaseName\":\"{}\"}},\"coverage\":{{\"eligibleElevation\":{},\"horizontalRingOnly\":{},\"largestGapDeg\":{}}},\"brirCompensation\":{},\"duplicate\":{},\"reason\":\"{}\"}}",
         json_escape(&entry.path),
         entry.sha256_hex,
         entry.effective_role.as_str(),
         entry.subject_kind.as_str(),
         json_escape(&entry.subject_id),
+        json_escape(entry.provenance.title.as_deref().unwrap_or("")),
+        json_escape(entry.provenance.database_name.as_deref().unwrap_or("")),
         entry.coverage.eligible_elevation,
         entry.coverage.horizontal_ring_only,
         entry.coverage.largest_gap_deg,
@@ -726,38 +967,57 @@ pub fn build_candidates_json(
     max: usize,
     current: Option<&str>,
 ) -> Result<String, String> {
-    let mut entries = Vec::new();
+    let mut paths = Vec::new();
     for line in contents.lines() {
-        let value = line.trim().trim_matches('"');
-        if value.is_empty() {
-            continue;
+        let trimmed = line.trim();
+        if let Some(marker) = trimmed.find("\"path\"") {
+            if let Some(start) = trimmed[marker + 6..].find('"') {
+                let start = marker + 6 + start + 1;
+                if let Some(end) = trimmed[start..].find('"') {
+                    paths.push(trimmed[start..start + end].replace("\\\\", "\\"));
+                }
+            }
+        } else if trimmed.starts_with('"') {
+            let value = trimmed.trim_matches(|ch| ch == '"' || ch == ',' || ch == ' ');
+            if !value.is_empty() {
+                paths.push(value.replace("\\\\", "\\"));
+            }
         }
-        if let Ok(entry) = inspect_file(Path::new(value)) {
-            if entry.accepted && current.is_none_or(|x| x != entry.sha256_hex) {
+    }
+    let mut entries = Vec::new();
+    for path in paths {
+        if let Ok(entry) = inspect_file(Path::new(&path)) {
+            if entry.accepted && current.is_none_or(|value| value != entry.sha256_hex) {
                 entries.push(entry);
             }
         }
     }
-    entries.sort_by(|a, b| {
-        a.subject_id
-            .cmp(&b.subject_id)
-            .then(a.content_sha256.cmp(&b.content_sha256))
-    });
-    entries.truncate(max);
-    let plan = if entries.len() > 1 {
-        "clustered"
-    } else {
-        "bypassed"
-    };
-    let mut out = format!("{{\"plan\":\"{plan}\",\"candidates\":[");
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    match cluster_candidates(&entries, max, current) {
+        ClusterPlan::Bypassed { reason } => Ok(format!(
+            "{{\"plan\":\"bypassed\",\"reason\":\"{}\",\"candidates\":[]}}",
+            json_escape(&reason)
+        )),
+        ClusterPlan::Clustered { candidates } => {
+            let mut out = String::from("{\"plan\":\"clustered\",\"reason\":null,\"candidates\":[");
+            for (index, candidate) in candidates.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                let entry = &candidate.entry;
+                out.push_str(&format!(
+                    "{{\"sha256\":\"{}\",\"path\":\"{}\",\"subjectId\":\"{}\",\"clusterId\":{},\"eligibleElevation\":{},\"horizontalRingOnly\":{}}}",
+                    entry.sha256_hex,
+                    json_escape(&entry.path),
+                    json_escape(&entry.subject_id),
+                    candidate.cluster_id,
+                    candidate.eligible_elevation,
+                    candidate.horizontal_ring_only
+                ));
+            }
+            out.push_str("]}");
+            Ok(out)
         }
-        out.push_str(&format!("{{\"sha256\":\"{}\",\"path\":\"{}\",\"subjectId\":\"{}\",\"clusterId\":{},\"eligibleElevation\":{},\"horizontalRingOnly\":{}}}", e.sha256_hex, json_escape(&e.path), json_escape(&e.subject_id), i, e.coverage.eligible_elevation, e.coverage.horizontal_ring_only));
     }
-    out.push_str("]}");
-    Ok(out)
 }
 
 pub fn validate_binaural_json(
@@ -787,10 +1047,19 @@ pub fn validate_binaural_json(
 }
 
 fn json_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -806,6 +1075,51 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&million_a),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn json_escaping_covers_windows_controls_and_unicode() {
+        let mut entry = SofaLibraryEntry {
+            path: format!(
+                "C:\\{}{}\\ears.sofa\r\t",
+                char::from_u32(0x6d4b).unwrap(),
+                char::from_u32(0x8bd5).unwrap()
+            ),
+            content_sha256: [0; 32],
+            sha256_hex: "00".repeat(32),
+            accepted: false,
+            effective_role: SofaRole::Rejected,
+            subject_kind: SubjectKind::Unknown,
+            subject_id: format!(
+                "{}{}\n",
+                char::from_u32(0x8033).unwrap(),
+                char::from_u32(0x673a).unwrap()
+            ),
+            provenance: Provenance::default(),
+            coverage: CoverageMetrics::default(),
+            measured_distances_m: Vec::new(),
+            features: None,
+            brir_compensation: None,
+            reason: Some("bad\tpath".into()),
+        };
+        let json = inspection_entry_json(&entry, false);
+        assert!(json.contains(&format!(
+            "{}{}",
+            char::from_u32(0x6d4b).unwrap(),
+            char::from_u32(0x8bd5).unwrap()
+        )));
+        assert!(json.contains(&format!(
+            "{}{}\\n",
+            char::from_u32(0x8033).unwrap(),
+            char::from_u32(0x673a).unwrap()
+        )));
+        entry.reason = Some("nul\0".into());
+        assert!(inspection_entry_json(&entry, false).contains("\\u0000"));
     }
     #[test]
     fn features_are_full_sphere_weighted() {

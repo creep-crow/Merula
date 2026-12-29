@@ -6,7 +6,7 @@
 //! JSONL protocol consumed by the scheduler tools.
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use nsp_binaural::sofa_library;
 
@@ -34,6 +34,11 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find_map(|pair| (pair[0] == name).then(|| pair[1].clone()))
 }
+fn arg_values(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter_map(|pair| (pair[0] == name).then(|| pair[1].clone()))
+        .collect()
+}
 
 fn arg_usize(args: &[String], name: &str, default: usize) -> usize {
     arg_value(args, name)
@@ -47,26 +52,37 @@ fn emit_error(message: impl AsRef<str>) {
 
 fn inspect_sofa(args: &[String]) -> i32 {
     let mode = arg_value(args, "--mode").unwrap_or_else(|| "files".to_owned());
-    let input = match arg_value(args, "--input") {
-        Some(value) => PathBuf::from(value),
-        None => {
-            emit_error("--input is required");
-            return 2;
-        }
-    };
+    let inputs = arg_values(args, "--input");
+    if inputs.is_empty() {
+        emit_error("--input is required");
+        return 2;
+    }
     let root = arg_value(args, "--root").map(PathBuf::from);
     let max_files = arg_usize(args, "--max-files", 512);
     let max_bytes = arg_value(args, "--max-bytes")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(4_294_967_296);
 
-    let paths = match sofa_library::collect_inspection_paths(
-        &mode,
-        &input,
-        root.as_deref(),
-        max_files,
-        max_bytes,
-    ) {
+    let mut paths = Vec::new();
+    for input in inputs {
+        match sofa_library::collect_inspection_paths(
+            &mode,
+            &PathBuf::from(input),
+            root.as_deref(),
+            max_files,
+            max_bytes,
+        ) {
+            Ok(mut found) => paths.append(&mut found),
+            Err(error) => {
+                emit_error(error);
+                return 20;
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths.truncate(max_files);
+    let paths = match sofa_library::bound_paths(paths, root.as_deref(), max_bytes) {
         Ok(paths) => paths,
         Err(error) => {
             emit_error(error);
@@ -82,14 +98,14 @@ fn inspect_sofa(args: &[String]) -> i32 {
         scanned += 1;
         match sofa_library::inspect_file(&path) {
             Ok(entry) => {
-                let digest = entry.sha256_hex.clone();
-                let duplicate = !seen.insert(digest.clone());
+                let key = (entry.effective_role.as_str(), entry.sha256_hex.clone());
+                let duplicate = !seen.insert(key);
                 if duplicate {
                     duplicates += 1;
                 }
-                if entry.accepted {
+                if entry.accepted && !duplicate {
                     accepted += 1;
-                } else {
+                } else if !entry.accepted && !duplicate {
                     rejected += 1;
                 }
                 println!("{}", sofa_library::inspection_entry_json(&entry, duplicate));
@@ -97,7 +113,7 @@ fn inspect_sofa(args: &[String]) -> i32 {
             Err(error) => {
                 rejected += 1;
                 println!(
-                    "{{\"type\":\"entry\",\"path\":{},\"role\":\"rejected\",\"reason\":{}}}",
+                    "{{\"type\":\"entry\",\"path\":{},\"sha256\":null,\"role\":\"rejected\",\"subjectKind\":\"Unknown\",\"subjectId\":\"\",\"provenance\":null,\"coverage\":null,\"brirCompensation\":null,\"duplicate\":false,\"reason\":{}}}",
                     quote(path.display().to_string()),
                     quote(error)
                 );
@@ -179,11 +195,4 @@ fn main() {
         }
     };
     std::process::exit(code);
-}
-
-// Keep Path imported in generated documentation and make accidental platform
-// path handling visible to reviewers.
-#[allow(dead_code)]
-fn _path_is_absolute(path: &Path) -> bool {
-    path.is_absolute()
 }

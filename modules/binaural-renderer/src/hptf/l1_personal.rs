@@ -3,7 +3,7 @@
 //! This module is deliberately independent from the renderer.  It performs
 //! validation, robust statistics and FIR staging on the control thread.  The
 //! renderer only receives an already committed FIR.
-use super::{FrequencyResponse, inverse};
+use super::{CalibrationCurve, CalibrationOptions, FrequencyResponse, apply_l0_guardrails};
 use std::fmt;
 
 /// Five measurements of one ear, taken after independent reseatings.
@@ -118,12 +118,16 @@ pub enum CalibrationSession {
 pub struct CalibrationTransaction {
     active: CalibrationSession,
     staged: Option<CalibrationSession>,
+    active_fir: Option<Vec<f32>>,
+    staged_fir: Option<Vec<f32>>,
 }
 impl CalibrationTransaction {
     pub fn new(active: CalibrationSession) -> Self {
         Self {
             active,
             staged: None,
+            active_fir: None,
+            staged_fir: None,
         }
     }
     pub fn active(&self) -> CalibrationSession {
@@ -131,13 +135,23 @@ impl CalibrationTransaction {
     }
     pub fn stage(&mut self, mode: CalibrationSession) {
         self.staged = Some(mode);
+        self.staged_fir = None;
+    }
+    pub fn stage_with_fir(&mut self, mode: CalibrationSession, fir: Vec<f32>) {
+        self.staged = Some(mode);
+        self.staged_fir = Some(fir);
+    }
+    pub fn active_fir(&self) -> Option<&[f32]> {
+        self.active_fir.as_deref()
     }
     pub fn cancel(&mut self) {
         self.staged = None;
+        self.staged_fir = None;
     }
     pub fn commit(&mut self) -> CalibrationSession {
         if let Some(mode) = self.staged.take() {
             self.active = mode;
+            self.active_fir = self.staged_fir.take();
         }
         self.active
     }
@@ -150,11 +164,13 @@ impl CalibrationTransaction {
         F: FnOnce() -> Result<(), String>,
     {
         let previous = self.active;
+        let previous_fir = self.active_fir.clone();
         self.stage(mode);
         match operation() {
             Ok(()) => Ok(self.commit()),
             Err(error) => {
                 self.active = previous;
+                self.active_fir = previous_fir;
                 self.cancel();
                 Err(error)
             }
@@ -163,20 +179,26 @@ impl CalibrationTransaction {
 }
 
 fn aligned(curve: &FrequencyResponse) -> Result<Vec<f32>, PersonalCalibrationError> {
-    if curve.frequencies_hz.len() != curve.db.len() || curve.db.iter().any(|x| !x.is_finite()) {
+    if curve.frequencies_hz.len() < 2
+        || curve.frequencies_hz.len() != curve.db.len()
+        || curve.db.iter().any(|x| !x.is_finite())
+    {
         return Err(PersonalCalibrationError::NonFinite);
     }
-    if !curve.frequencies_hz.iter().all(|x| x.is_finite())
+    if !curve
+        .frequencies_hz
+        .iter()
+        .all(|x| x.is_finite() && *x > 0.)
         || curve.frequencies_hz.windows(2).any(|w| w[0] >= w[1])
     {
         return Err(PersonalCalibrationError::MismatchedGrid);
     }
-    let anchor = curve
-        .frequencies_hz
-        .iter()
-        .position(|f| (*f - 1000.).abs() <= 1.)
-        .ok_or(PersonalCalibrationError::MissingAnchor)?;
-    let offset = curve.db[anchor];
+    let first = curve.frequencies_hz[0];
+    let last = *curve.frequencies_hz.last().unwrap();
+    if !(first..=last).contains(&1000.0) {
+        return Err(PersonalCalibrationError::MissingAnchor);
+    }
+    let offset = curve.sample(1000.0);
     Ok(curve.db.iter().map(|x| x - offset).collect())
 }
 
@@ -191,25 +213,13 @@ fn validate_side(
     if curves.iter().any(|c| c.frequencies_hz != grid) {
         return Err(PersonalCalibrationError::MismatchedGrid);
     }
-    let mut sum_sq = 0.0_f32;
-    let mut pairs = 0;
-    for i in 0..5 {
-        for j in i + 1..5 {
-            let rms = (rows[i]
-                .iter()
-                .zip(&rows[j])
-                .map(|(a, b)| (a - b) * (a - b))
-                .sum::<f32>()
-                / rows[i].len() as f32)
-                .sqrt();
-            if rms < 1e-3 {
-                return Err(PersonalCalibrationError::IdenticalReseatings);
-            }
-            sum_sq += rms * rms;
-            pairs += 1;
-        }
+    let mut sigma_sq = 0.0_f32;
+    for i in 0..rows[0].len() {
+        let mean = rows.iter().map(|row| row[i]).sum::<f32>() / 5.0;
+        let sigma = (rows.iter().map(|row| (row[i] - mean).powi(2)).sum::<f32>() / 4.0).sqrt();
+        sigma_sq += sigma * sigma;
     }
-    let mean_sigma = (sum_sq / pairs as f32).sqrt();
+    let mean_sigma = (sigma_sq / rows[0].len() as f32).sqrt();
     if mean_sigma < 0.05 {
         return Err(PersonalCalibrationError::IdenticalReseatings);
     }
@@ -234,32 +244,42 @@ fn seal_leak(rows: &[Vec<f32>], grid: &[f32]) -> bool {
 
 fn target(grid: &[f32], rows: &[Vec<f32>], options: PersonalL1Options) -> Vec<f32> {
     let k = options.sensitivity_k;
+    let mut means = vec![0.0f32; grid.len()];
+    let mut sigmas = vec![0.0f32; grid.len()];
+    for index in 0..grid.len() {
+        means[index] = rows.iter().map(|row| row[index]).sum::<f32>() / rows.len() as f32;
+        sigmas[index] = (rows
+            .iter()
+            .map(|row| (row[index] - means[index]).powi(2))
+            .sum::<f32>()
+            / (rows.len() - 1) as f32)
+            .sqrt();
+    }
+    let envelopes: Vec<f32> = means
+        .iter()
+        .zip(&sigmas)
+        .map(|(mean, sigma)| mean + k * sigma)
+        .collect();
     (0..grid.len())
         .map(|i| {
-            let mu = rows.iter().map(|r| r[i]).sum::<f32>() / rows.len() as f32;
-            let sigma =
-                (rows.iter().map(|r| (r[i] - mu).powi(2)).sum::<f32>() / rows.len() as f32).sqrt();
-            let envelope = mu + k * sigma;
+            let envelope = envelopes[i];
             // A one-half octave moving average is the specified smooth E_1/2.
             let mut smooth_sum = 0.;
             let mut smooth_n = 0.;
             for (j, &f) in grid.iter().enumerate() {
                 if (f / grid[i]).log2().abs() <= 0.25 {
-                    smooth_sum += {
-                        let m = rows.iter().map(|r| r[j]).sum::<f32>() / rows.len() as f32;
-                        let s = (rows.iter().map(|r| (r[j] - m).powi(2)).sum::<f32>()
-                            / rows.len() as f32)
-                            .sqrt();
-                        m + k * s
-                    };
+                    smooth_sum += envelopes[j];
                     smooth_n += 1.;
                 }
             }
             let smooth = smooth_sum / smooth_n.max(1.);
-            let eps = (envelope - smooth).abs() + options.sigma_weight * sigma;
+            let eps = (envelope - smooth).abs() + options.sigma_weight * sigmas[i];
             // Norcross inverse, with a unit desired signal and bounded correction.
-            let correction = envelope / (1. + options.beta * eps * eps);
-            (-correction).clamp(-60., 6.)
+            let signal = 10f32.powf(envelope / 20.0);
+            let regularization = 10f32.powf(eps / 20.0) - 1.0;
+            let correction =
+                signal / (signal * signal + options.beta * regularization * regularization);
+            (20.0 * correction.max(1e-12).log10()).clamp(-60., 6.)
         })
         .collect()
 }
@@ -292,13 +312,36 @@ pub fn calibrate_personal_l1(
     if left_grid != right_grid {
         return Err(PersonalCalibrationError::MismatchedGrid);
     }
-    let left_db = target(&left_grid, &left_rows, options);
-    let right_db = target(&right_grid, &right_rows, options);
-    let left_target = response(left_grid.clone(), left_db.clone())?;
-    let right_target = response(right_grid, right_db.clone())?;
-    let left = inverse(&left_db, options.taps).ok_or(PersonalCalibrationError::FftDesignFailed)?;
-    let right =
-        inverse(&right_db, options.taps).ok_or(PersonalCalibrationError::FftDesignFailed)?;
+    let measured_left = target(&left_grid, &left_rows, options);
+    let measured_right = target(&right_grid, &right_rows, options);
+    let working_grid = uniform_log_grid();
+    let left_db: Vec<f32> = working_grid
+        .iter()
+        .map(|frequency| interpolate(&left_grid, &measured_left, *frequency))
+        .collect();
+    let right_db: Vec<f32> = working_grid
+        .iter()
+        .map(|frequency| interpolate(&right_grid, &measured_right, *frequency))
+        .collect();
+    let guarded_left = apply_l0_guardrails(&working_grid, &left_db, &CalibrationOptions::default());
+    let guarded_right =
+        apply_l0_guardrails(&working_grid, &right_db, &CalibrationOptions::default());
+    let left_target = response(working_grid.clone(), guarded_left.clone())?;
+    let right_target = response(working_grid.clone(), guarded_right.clone())?;
+    let left = CalibrationCurve {
+        frequencies_hz: working_grid.clone(),
+        gain_db: guarded_left,
+        reference_residual_db: None,
+    }
+    .minimum_phase_fir(options.taps)
+    .ok_or(PersonalCalibrationError::FftDesignFailed)?;
+    let right = CalibrationCurve {
+        frequencies_hz: working_grid,
+        gain_db: guarded_right,
+        reference_residual_db: None,
+    }
+    .minimum_phase_fir(options.taps)
+    .ok_or(PersonalCalibrationError::FftDesignFailed)?;
     Ok(PersonalL1Calibration {
         left,
         right,
@@ -308,6 +351,26 @@ pub fn calibrate_personal_l1(
         seal_leak_right: leak_r,
         options,
     })
+}
+
+fn uniform_log_grid() -> Vec<f32> {
+    (-600..=600)
+        .map(|index| 1000.0 * 2f32.powf(index as f32 / 96.0))
+        .filter(|frequency| (20.0..=20_000.0).contains(frequency))
+        .collect()
+}
+
+fn interpolate(grid: &[f32], values: &[f32], frequency: f32) -> f32 {
+    if frequency <= grid[0] {
+        return values[0];
+    }
+    if frequency >= *grid.last().unwrap() {
+        return *values.last().unwrap();
+    }
+    let high = grid.partition_point(|value| *value < frequency);
+    let low = high - 1;
+    let fraction = (frequency.ln() - grid[low].ln()) / (grid[high].ln() - grid[low].ln());
+    values[low] + (values[high] - values[low]) * fraction
 }
 
 pub fn design_personal_l1(
@@ -337,7 +400,7 @@ pub fn evaluate_personal_loo(
         for (out, rows) in [(&mut left[held], &rows_l), (&mut right[held], &rows_r)] {
             let mean = (0..5)
                 .filter(|i| *i != held)
-                .map(|i| &rows[*i])
+                .map(|i| &rows[i])
                 .collect::<Vec<_>>();
             let mut sum = 0.;
             let mut n = 0;

@@ -1,6 +1,7 @@
 use nsp_binaural::hptf::{
     CalibrationCurve, CalibrationError, CalibrationOptions, FrequencyResponse, Hptf5128Input,
-    SofaDirectionResponse, calibrate_5128, derive_sofa_common_response,
+    SofaDirectionResponse, calibrate_5128, derive_sofa_common_response, evaluate_5128_holdout,
+    parse_autoeq_csv, parse_rew_txt, verify_t7_fir,
 };
 
 fn grid() -> Vec<f32> {
@@ -103,17 +104,48 @@ fn calibration_options_reject_nonfinite_and_out_of_range_values() {
         sofa: None,
         diffuse_field_is_inverse_compensation: false,
     };
-    let mut options = CalibrationOptions::default();
-    options.max_boost_db = f32::NAN;
+    let options = CalibrationOptions {
+        max_boost_db: f32::NAN,
+        ..CalibrationOptions::default()
+    };
     assert_eq!(
         calibrate_5128(&input, &options),
         Err(CalibrationError::InvalidOptions)
     );
-    options.max_boost_db = 19.;
+    let options = CalibrationOptions {
+        max_boost_db: 19.,
+        ..CalibrationOptions::default()
+    };
     assert_eq!(
         calibrate_5128(&input, &options),
         Err(CalibrationError::InvalidOptions)
     );
+}
+
+#[test]
+fn parsers_strip_metadata_comments_and_reject_unknown_units() {
+    let csv = "# Model: fixture\nFrequency,Raw,Error\n20,1,0\n1000,0,0\n20000,-1,0\n";
+    let parsed = parse_autoeq_csv(csv).unwrap();
+    assert_eq!(parsed.response.db, vec![1.0, 0.0, -1.0]);
+    let rew = "* Model: fixture\n20 1\n1000 0\n20000 -1\n";
+    assert_eq!(parse_rew_txt(rew).unwrap().response.db.len(), 3);
+    assert!(parse_autoeq_csv("frequency,magnitude\n20,1\n1000,0\n").is_err());
+}
+
+#[test]
+fn t7_and_holdout_reports_measure_real_values() {
+    let mut valid = vec![0.0f32; 256];
+    valid[0] = 1.0;
+    let report = verify_t7_fir(&valid, 0.0);
+    assert!(report.passed);
+    let mut non_minimum_phase = vec![0.0f32; 256];
+    non_minimum_phase[1] = 1.0;
+    assert!(!verify_t7_fir(&non_minimum_phase, 0.0).passed);
+    let mut excessive = vec![0.0f32; 256];
+    excessive[0] = 3.0;
+    assert!(!verify_t7_fir(&excessive, 0.0).passed);
+    assert!(evaluate_5128_holdout(None).is_none());
+    assert!(evaluate_5128_holdout(Some(&response(0.0))).unwrap() > 0.0);
 }
 
 #[test]

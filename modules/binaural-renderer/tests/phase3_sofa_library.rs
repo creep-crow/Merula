@@ -13,6 +13,8 @@ fn entry(cells: Vec<DirectionalFeatures>) -> SofaLibraryEntry {
     SofaLibraryEntry {
         path: "synthetic.sofa".into(),
         content_sha256: [0; 32],
+        sha256_hex: "00".repeat(32),
+        accepted: true,
         effective_role: SofaRole::HumanHrtf,
         subject_kind: SubjectKind::Human,
         subject_id: "synthetic".into(),

@@ -31,7 +31,7 @@
         "firFile": {
           "$ref": "#/$defs/localProfilePath",
           "type": ["string", "null"],
-          "pattern": "[^\\/. ][^\\/]*\\.[wW][aA][vV]$",
+          "pattern": "[^\\\\/. ][^\\\\/]*\\.[wW][aA][vV]$",
           "default": null
         },
         "digest": {
@@ -52,6 +52,7 @@
         }
       },
       "if": {
+        "type": "object",
         "required": ["source"],
         "properties": { "source": { "enum": ["model-5128", "personal"] } }
       },
@@ -232,6 +233,7 @@
             "properties": {
               "path": {
                 "$ref": "#/$defs/localProfilePath",
+                "type": "string",
                 "pattern": "[^\\\\/. ][^\\\\/]*\\.[sS][oO][fF][aA]$"
               },
               "role": {
@@ -413,6 +415,7 @@
             }
           },
           "if": {
+            "type": "object",
             "required": ["enabled"],
             "properties": { "enabled": { "const": true } }
           },
@@ -1593,7 +1596,7 @@
               "headphoneCalibration": {
                 "oneOf": [
                   { "type": "null" },
-                  { "type": "object", "required": ["source"], "properties": { "source": { "const": "bypass" } } }
+                  { "type": "object", "properties": { "source": { "const": "bypass" } } }
                 ]
               }
             }

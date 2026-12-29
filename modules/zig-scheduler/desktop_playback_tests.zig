@@ -2,8 +2,31 @@
 // Modified by the Merula project, 2026-12-27. See MODIFICATIONS.md.
 const std = @import("std");
 const Config = @import("desktop_playback.zig").Config;
+comptime {
+    std.testing.refAllDecls(@import("binaural.zig"));
+}
 fn valid() Config {
     return .{ .bridgeDll = "C:\\fixture\\bridge.dll", .asioDll = "C:\\fixture\\asio.dll", .driver = "asio:test" };
+}
+
+test "phase3 output calibration and low latency parity" {
+    var value = valid();
+    value.renderer = "binaural";
+    value.outputProcessing = .{ .headphoneCalibration = .{} };
+    try value.validate();
+    value.outputProcessing.?.headphoneCalibration = .{ .source = .personal, .firFile = "C:/fixture/model.wav" };
+    try value.validate();
+    value.outputProcessing.?.headphoneCalibration = .{ .source = .personal };
+    try std.testing.expectError(error.InvalidDesktopPlaybackPath, value.validate());
+    try std.testing.expect(sameHeadphoneCalibration(.{}, .{}));
+    var a: @import("binaural.zig").Settings = .{ .lowLatencyMode = .jit };
+    var values: [2]u32 = undefined;
+    var entries: [2]@import("binaural.zig").TlvEntry = undefined;
+    try std.testing.expectEqual(@as(usize, 2), @import("binaural.zig").buildExtensionEntries(a, .{ .compensationPolicy = .@"force-apply" }, &values, &entries));
+    try std.testing.expectEqual(@as(u32, 2), values[0]);
+    try std.testing.expectEqual(@as(u32, 2), values[1]);
+    a.lowLatencyMode = .standard;
+    try std.testing.expectEqual(@as(u32, 1), @intFromEnum(a.lowLatencyMode));
 }
 
 test "Unified slot profile and primary policy require the expected source and format" {

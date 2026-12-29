@@ -590,9 +590,8 @@ pub const Config = struct {
         }
         const renderer = try select(self.renderer, self.mode);
         if (self.outputProcessing) |op| if (op.headphoneCalibration) |calibration| {
-            if (self.binauralEnabled()) {
-                if (calibration.validationIssue()) |issue| return issue.err;
-            } else if (calibration.source != .bypass) {
+            if (calibration.validationIssue()) |issue| return issue.err;
+            if (!self.binauralEnabled() and calibration.source != .bypass) {
                 return error.InvalidBinauralConfig;
             }
         };
@@ -935,7 +934,8 @@ fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, sele
                                 }
                             else
                                 project(Type, a, scan, selection) catch |err| {
-                                    if (headphones and std.mem.eql(u8, key, "binaural")) switch (err) {
+                                    if (std.mem.eql(u8, key, "binaural") or
+                                        (T == OutputProcessing and std.mem.eql(u8, key, "headphoneCalibration"))) switch (err) {
                                         error.UnexpectedToken, error.InvalidNumber, error.Overflow => return error.InvalidBinauralConfig,
                                         else => {},
                                     };

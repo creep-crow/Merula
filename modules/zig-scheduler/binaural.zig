@@ -42,8 +42,8 @@ pub const Tracker = enum { none, osc, opentrack, @"usb-imu", midi };
 /// to remain in the document so cancelling an edit never destroys a working
 /// configuration.
 pub const CalibrationSource = enum { bypass, @"model-5128", personal };
-pub const HptfCompensationPolicy = enum { auto, @"bypass-on-brir", @"force-apply" };
-pub const LowLatencyMode = enum { auto, standard, jit };
+pub const HptfCompensationPolicy = enum(u32) { auto = 0, @"bypass-on-brir" = 1, @"force-apply" = 2 };
+pub const LowLatencyMode = enum(u32) { auto = 0, standard = 1, jit = 2 };
 
 const HeadphoneCalibrationValue = struct {
     source: CalibrationSource = .bypass,
@@ -94,7 +94,8 @@ pub const HeadphoneCalibration = struct {
     }
 
     pub fn jsonIssue(value: std.json.Value) ?ValidationIssue {
-        if (value != .object) return .{ .field = "binaural.headphoneCalibration", .expected = "object or null" };
+        if (value == .null) return null;
+        if (value != .object) return .{ .field = "outputProcessing.headphoneCalibration", .expected = "object or null" };
         if (value.object.get("source")) |v| {
             if (v != .string or std.meta.stringToEnum(CalibrationSource, v.string) == null)
                 return .{ .field = "outputProcessing.headphoneCalibration.source", .expected = "bypass | model-5128 | personal" };
@@ -266,6 +267,10 @@ pub const HeadTracking = struct {
         return null;
     }
 };
+/// P3.3 runtime handoff uses 48 kHz mono/stereo float32, int24, or int32 WAV
+/// FIRs with 2..=65,536 taps. A supplied SHA-256 digest is verified before
+/// `nsp_hptf_snapshot_create/prepare/commit`. Bypass clears to an empty FIR,
+/// and all failures roll back atomically to the previous committed snapshot.
 pub const Settings = struct {
     enabled: bool = true,
     mode: Mode = .hybrid,
@@ -286,7 +291,7 @@ pub const Settings = struct {
     crossfeed: struct { angleDeg: f32 = 30, feedDb: f32 = -4.5, lowpassHz: f32 = 700, itdUs: f32 = 220 } = .{},
     headTracking: HeadTracking = .{},
     lowLatencyMode: LowLatencyMode = .auto,
-    sofaLibrary: []SofaLibraryEntry = &.{},
+    sofaLibrary: []const SofaLibraryEntry = &.{},
 
     fn range(x: f32, min: f32, max: f32) bool {
         return x >= min and x <= max;
@@ -459,12 +464,12 @@ pub const TlvTags = struct {
 };
 
 /// Build optional extension entries without changing the frozen Native ABI.
-pub fn buildExtensionEntries(settings: Settings, values: []u32, entries: []TlvEntry) !usize {
+pub fn buildExtensionEntries(settings: Settings, calibration: ?HeadphoneCalibration, values: []u32, entries: []TlvEntry) !usize {
     if (values.len < 2 or entries.len < 2) return error.BufferTooSmall;
     values[0] = @intFromEnum(settings.lowLatencyMode);
-    values[1] = @intFromEnum(HptfCompensationPolicy.auto);
-    entries[0] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = @ptrCast(&values[0]) };
-    entries[1] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = @ptrCast(&values[1]) };
+    values[1] = @intFromEnum(if (calibration) |value| value.compensationPolicy else .auto);
+    entries[0] = .{ .tag = TlvTags.low_latency_mode, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[0]).ptr };
+    entries[1] = .{ .tag = TlvTags.hptf_compensation_policy, .len = @sizeOf(u32), .payload = std.mem.asBytes(&values[1]).ptr };
     return 2;
 }
 /// timestamp_ns uses QueryPerformanceCounter ticks converted to nanoseconds,
