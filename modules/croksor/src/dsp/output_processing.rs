@@ -6582,6 +6582,176 @@ pub(crate) mod tests {
             run_step(&mut eq_hybrid, &mut eq_scalar, 2176, 480, "steady_final");
         }
     }
+
+    #[test]
+    fn pre_delay_dsp_matches_between_delay_ring_and_non_delay_paths() {
+        let make_signal = |frames: usize, start: usize| -> Vec<f32> {
+            let mut buf = vec![0.0_f32; frames * 2];
+            for f in 0..frames {
+                let t = (start + f) as f64 / 48000.0;
+                buf[f * 2] = (0.35 * (std::f64::consts::TAU * 440.0 * t).sin()) as f32;
+                buf[f * 2 + 1] = (0.25 * (std::f64::consts::TAU * 1000.0 * t).cos()) as f32;
+            }
+            buf
+        };
+        let make_bank = |taps: &[f32]| -> Box<crate::convolution::ConvolverBank> {
+            Box::new(
+                crate::convolution::ConvolverBank::from_impulses(
+                    &[Some(taps), Some(taps)],
+                    true,
+                    0.0,
+                )
+                .unwrap(),
+            )
+        };
+
+        // 1. Steady convolution (EQ bypassed) + steady EQ + transitioning gain/EQ/convolution IR swap.
+        let mut cfg = Config {
+            channels: 2,
+            sample_rate: 48000,
+            master: 0.85,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_preamp_db: -1.5,
+            ..Config::default()
+        };
+        cfg.trim[0] = 0.9;
+        cfg.trim[1] = 1.1;
+        cfg.eq_channel_counts[0] = 1;
+        cfg.eq_channel_bands[0][0] = EqBand {
+            enabled: 1,
+            filter_type: EQ_FILTER_PK,
+            frequency_hz: 1000.0,
+            gain_db: 3.0,
+            q: 1.4,
+        };
+
+        let mut p_no_delay = Processor::new(cfg).unwrap();
+        let mut p_delay_ring = Processor::new(cfg).unwrap();
+        let _live = p_delay_ring.attach_live_control();
+        assert!(p_no_delay.delay.is_empty());
+        assert!(!p_delay_ring.delay.is_empty());
+
+        // Phase A: steady_eq without convolution
+        let mut a = make_signal(256, 0);
+        let mut b = a.clone();
+        p_no_delay.process(&mut a).unwrap();
+        p_delay_ring.process(&mut b).unwrap();
+        assert_eq!(
+            a.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            "steady_eq mismatch between non-delay and delay-ring paths"
+        );
+
+        // Phase B: steady_conv with steady_eq
+        let ir_a = [0.6_f32, -0.25_f32, 0.1_f32];
+        p_no_delay.set_convolution(Some(make_bank(&ir_a))).unwrap();
+        p_delay_ring
+            .set_convolution(Some(make_bank(&ir_a)))
+            .unwrap();
+        let mut a = make_signal(256, 256);
+        let mut b = a.clone();
+        p_no_delay.process(&mut a).unwrap();
+        p_delay_ring.process(&mut b).unwrap();
+        assert_eq!(
+            a.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            "steady_conv mismatch between non-delay and delay-ring paths"
+        );
+
+        // Phase C: non-steady fallback (master/trim ramp + EQ transition + conv_prev IR crossfade + partial conv_mix)
+        let ir_b = [0.4_f32, 0.3_f32, -0.15_f32];
+        for p in [&mut p_no_delay, &mut p_delay_ring] {
+            p.current_master = 0.5;
+            p.current_trim[0] = 0.5;
+            p.current_trim[1] = 1.3;
+            p.conv_prev = p.conv.replace(make_bank(&ir_b));
+            p.conv_xfade_left = XFADE_FRAMES;
+            p.conv_mix = 0.25;
+            p.target_conv_mix = 0.75;
+            let mut next_eq = cfg;
+            next_eq.eq_preamp_db = 2.0;
+            p.eq.update(&next_eq, true);
+        }
+        let mut a = make_signal(320, 512);
+        let mut b = a.clone();
+        p_no_delay.process(&mut a).unwrap();
+        p_delay_ring.process(&mut b).unwrap();
+        assert_eq!(
+            a.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+            "non-steady pre-delay DSP + conv crossfade mismatch between non-delay and delay-ring paths"
+        );
+    }
+
+    #[test]
+    fn bypass_warmup_zeroes_f32_overflow_while_active_path_clamps() {
+        let cfg = Config {
+            channels: 2,
+            sample_rate: 48000,
+            bypass: 1,
+            master: 1.0,
+            limiter: 0,
+            lookahead_frames: 0,
+            eq_enabled: 1,
+            eq_preamp_db: 12.0,
+            ..Config::default()
+        };
+
+        // 1. Bypass warm-up with delay ring zeroes finite values exceeding f32::MAX.
+        let mut p_bypass_delay = Processor::new(cfg).unwrap();
+        let _live_delay = p_bypass_delay.attach_live_control();
+        assert!(!p_bypass_delay.delay.is_empty());
+        assert!(!p_bypass_delay.pending.is_empty());
+        let mut raw_delay = [f32::MAX * 0.5, -f32::MAX * 0.5];
+        let raw_delay_bits = raw_delay.map(f32::to_bits);
+        p_bypass_delay.process(&mut raw_delay).unwrap();
+        assert_eq!(raw_delay.map(f32::to_bits), raw_delay_bits);
+        assert_eq!(&p_bypass_delay.delay[..2], &[0.0, 0.0]);
+        assert_eq!(&p_bypass_delay.pending[..2], &[0.0, 0.0]);
+
+        // 2. Bypass warm-up without delay ring also zeroes finite values exceeding f32::MAX.
+        let mut p_bypass_nodelay = Processor::new(cfg).unwrap();
+        let _live_nodelay = p_bypass_nodelay.attach_live_control();
+        p_bypass_nodelay.delay.clear();
+        let mut raw_nodelay = [f32::MAX * 0.5, -f32::MAX * 0.5];
+        let raw_nodelay_bits = raw_nodelay.map(f32::to_bits);
+        p_bypass_nodelay.process(&mut raw_nodelay).unwrap();
+        assert_eq!(raw_nodelay.map(f32::to_bits), raw_nodelay_bits);
+        assert_eq!(&p_bypass_nodelay.pending[..2], &[0.0, 0.0]);
+
+        // 3. Active path clamps finite values exceeding f32::MAX to +/-f32::MAX (both steady_eq and non-steady, delay and non-delay).
+        let active_cfg = Config { bypass: 0, ..cfg };
+        for use_delay_ring in [false, true] {
+            // steady_eq path
+            let mut p_steady = Processor::new(active_cfg).unwrap();
+            let _live_steady = use_delay_ring.then(|| p_steady.attach_live_control());
+            let mut buf_steady = [f32::MAX * 0.5, -f32::MAX * 0.5];
+            p_steady.process(&mut buf_steady).unwrap();
+            assert_eq!(buf_steady, [f32::MAX, -f32::MAX]);
+
+            // non-steady per-channel path (ramping master)
+            let mut p_ramp = Processor::new(active_cfg).unwrap();
+            let _live_ramp = use_delay_ring.then(|| p_ramp.attach_live_control());
+            p_ramp.current_master = 0.99;
+            let mut next_eq = active_cfg;
+            next_eq.eq_preamp_db = 12.0;
+            next_eq.eq_channel_counts[0] = 1;
+            next_eq.eq_channel_bands[0][0] = EqBand {
+                enabled: 1,
+                filter_type: EQ_FILTER_PK,
+                frequency_hz: 1000.0,
+                gain_db: 0.5,
+                q: 1.0,
+            };
+            p_ramp.eq.update(&next_eq, true);
+            assert!(!p_ramp.eq.is_steady_active());
+            let mut buf_ramp = [f32::MAX * 0.5, -f32::MAX * 0.5];
+            p_ramp.process(&mut buf_ramp).unwrap();
+            assert_eq!(buf_ramp, [f32::MAX, -f32::MAX]);
+        }
+    }
 }
 impl Default for Config {
     fn default() -> Self {
@@ -9069,6 +9239,19 @@ pub struct Processor {
     has_input: bool,
     master_is_ceiling: bool,
 }
+#[derive(Clone, Copy)]
+struct PreDelayFrameState {
+    tile_frames: usize,
+    f_idx: usize,
+    steady_conv: bool,
+    steady_eq: bool,
+    eq_active: bool,
+    conv_active: bool,
+    conv_swap_active: bool,
+    conv_xfade_t: f64,
+    boost: f64,
+}
+
 impl Processor {
     pub fn new(config: Config) -> Result<Self, String> {
         Self::new_for_output(config, false)
@@ -9908,101 +10091,34 @@ impl Processor {
                     0
                 };
                 for frame in samples.chunks_exact(channels) {
-                    if self.boost_db != target_boost {
-                        self.boost_db +=
-                            (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
-                        self.boost_linear = 10f64.powf(self.boost_db / 20.);
-                    }
-                    if self.current_master != self.config.master {
-                        let delta = self.config.master - self.current_master;
-                        if delta.abs() <= self.master_step {
-                            self.current_master = self.config.master;
-                        } else {
-                            self.current_master += delta.clamp(-self.master_step, self.master_step);
-                        }
-                    }
+                    self.ramp_frame_gains(target_boost);
                     let boost = self.boost_linear;
                     let eq_active = self.eq.needs_processing();
                     let mut aligned = [0f32; 32];
                     let delay_ready;
+                    self.process_bypass_warmup_frame(
+                        frame,
+                        &mut aligned[..channels],
+                        boost,
+                        eq_active,
+                    );
                     if use_delay_ring {
                         let base = delay_write * channels;
                         delay_ready = self.delay_valid_frames >= bypass_max_delay as u64;
-                        for (ch, &s) in frame.iter().enumerate() {
-                            let target_trim = self.config.effective_trim(ch);
-                            if self.current_trim[ch] != target_trim {
-                                let delta = target_trim - self.current_trim[ch];
-                                if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = target_trim;
-                                } else {
-                                    self.current_trim[ch] +=
-                                        delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
-                                }
-                            }
-                            let dry_s = if s.is_finite() { s } else { 0.0 };
-                            let gain = self.current_master * self.current_trim[ch] * boost;
-                            let value = if gain == 1. && !eq_active {
-                                dry_s
-                            } else {
-                                let scaled = dry_s as f64 * gain;
-                                let eq_out = if eq_active {
-                                    self.eq.process_sample(ch, scaled)
-                                } else {
-                                    scaled
-                                };
-                                if eq_out.is_finite() && eq_out.abs() <= f32::MAX as f64 {
-                                    eq_out as f32
-                                } else {
-                                    0.0
-                                }
-                            };
-                            self.delay[base + ch] = value;
+                        self.delay[base..base + channels].copy_from_slice(&aligned[..channels]);
+                        for (ch, slot) in aligned.iter_mut().enumerate().take(channels) {
                             let delay = self.config.delay_frames[ch] as usize;
                             if delay as u64 <= self.delay_valid_frames {
-                                let read = if delay_write >= delay {
-                                    delay_write - delay
-                                } else {
-                                    delay_write + delay_len - delay
-                                };
-                                aligned[ch] = self.delay[read * channels + ch];
+                                let read = Self::ring_sub(delay_write, delay, delay_len);
+                                *slot = self.delay[read * channels + ch];
+                            } else {
+                                *slot = 0.0;
                             }
                         }
                         self.delay_valid_frames = self.delay_valid_frames.saturating_add(1);
-                        delay_write += 1;
-                        if delay_write == delay_len {
-                            delay_write = 0;
-                        }
+                        Self::advance_ring_cursor(&mut delay_write, delay_len);
                     } else {
                         delay_ready = true;
-                        for (ch, &s) in frame.iter().enumerate() {
-                            let target_trim = self.config.effective_trim(ch);
-                            if self.current_trim[ch] != target_trim {
-                                let delta = target_trim - self.current_trim[ch];
-                                if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = target_trim;
-                                } else {
-                                    self.current_trim[ch] +=
-                                        delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
-                                }
-                            }
-                            let dry_s = if s.is_finite() { s } else { 0.0 };
-                            let gain = self.current_master * self.current_trim[ch] * boost;
-                            aligned[ch] = if gain == 1. && !eq_active {
-                                dry_s
-                            } else {
-                                let scaled = dry_s as f64 * gain;
-                                let eq_out = if eq_active {
-                                    self.eq.process_sample(ch, scaled)
-                                } else {
-                                    scaled
-                                };
-                                if eq_out.is_finite() && eq_out.abs() <= f32::MAX as f64 {
-                                    eq_out as f32
-                                } else {
-                                    0.0
-                                }
-                            };
-                        }
                     }
                     self.eq.finish_frame();
                     if use_pending_ring {
@@ -10015,10 +10131,7 @@ impl Processor {
                         } else {
                             self.serial_pending_valid_frames = 0;
                         }
-                        pending_write += 1;
-                        if pending_write == pending_len {
-                            pending_write = 0;
-                        }
+                        Self::advance_ring_cursor(&mut pending_write, pending_len);
                     }
                 }
             }
@@ -10063,12 +10176,164 @@ impl Processor {
             }
         }
     }
-    #[inline]
+    #[inline(always)]
+    fn clamp_sample_f64_to_f32(value: f64) -> f32 {
+        if value.is_finite() {
+            value.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+        } else {
+            0.0
+        }
+    }
+    #[inline(always)]
+    fn zero_overflow_sample_f64_to_f32(value: f64) -> f32 {
+        if value.is_finite() && value.abs() <= f32::MAX as f64 {
+            value as f32
+        } else {
+            0.0
+        }
+    }
+    #[inline(always)]
     fn ring_sub(write: usize, offset: usize, len: usize) -> usize {
         if write >= offset {
             write - offset
         } else {
             write + len - offset
+        }
+    }
+    #[inline(always)]
+    fn advance_ring_cursor(cursor: &mut usize, len: usize) {
+        *cursor += 1;
+        if *cursor == len {
+            *cursor = 0;
+        }
+    }
+    #[inline(always)]
+    fn ramp_frame_gains(&mut self, target_boost: f64) {
+        if self.boost_db != target_boost {
+            self.boost_db += (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
+            self.boost_linear = 10f64.powf(self.boost_db / 20.);
+        }
+        if self.current_master != self.config.master {
+            let delta = self.config.master - self.current_master;
+            if delta.abs() <= self.master_step {
+                self.current_master = self.config.master;
+            } else {
+                self.current_master += delta.clamp(-self.master_step, self.master_step);
+            }
+        }
+    }
+    #[inline(always)]
+    fn ramp_channel_trim(&mut self, ch: usize, target_trim: f64) -> f64 {
+        if self.current_trim[ch] != target_trim {
+            let delta = target_trim - self.current_trim[ch];
+            if delta.abs() <= self.trim_step[ch] {
+                self.current_trim[ch] = target_trim;
+            } else {
+                self.current_trim[ch] += delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
+            }
+        }
+        self.current_trim[ch]
+    }
+    #[inline(always)]
+    fn gains_are_settled(&self, channels: usize, target_boost: f64, target_trim: &[f64]) -> bool {
+        self.boost_db == target_boost
+            && self.current_master == self.config.master
+            && self.current_trim[..channels] == target_trim[..channels]
+    }
+    #[inline(always)]
+    fn settled_channel_gains(&self, channels: usize) -> [f64; 32] {
+        let mut ch_gain = [0.0_f64; 32];
+        for (slot, &trim) in ch_gain[..channels]
+            .iter_mut()
+            .zip(&self.current_trim[..channels])
+        {
+            *slot = self.current_master * trim * self.boost_linear;
+        }
+        ch_gain
+    }
+    #[inline(always)]
+    fn process_bypass_warmup_frame(
+        &mut self,
+        frame: &[f32],
+        dst: &mut [f32],
+        boost: f64,
+        eq_active: bool,
+    ) {
+        for (ch, (&s, slot)) in frame.iter().zip(dst.iter_mut()).enumerate() {
+            let target_trim = self.config.effective_trim(ch);
+            let trim = self.ramp_channel_trim(ch, target_trim);
+            let dry_s = if s.is_finite() { s } else { 0.0 };
+            let gain = self.current_master * trim * boost;
+            *slot = if gain == 1. && !eq_active {
+                dry_s
+            } else {
+                let scaled = dry_s as f64 * gain;
+                let eq_out = if eq_active {
+                    self.eq.process_sample(ch, scaled)
+                } else {
+                    scaled
+                };
+                Self::zero_overflow_sample_f64_to_f32(eq_out)
+            };
+        }
+    }
+    #[inline(always)]
+    fn process_pre_delay_frame(
+        &mut self,
+        input: &[f32],
+        dst: &mut [f32],
+        target_trim: &[f64],
+        state: PreDelayFrameState,
+    ) {
+        let channels = dst.len();
+        if state.steady_conv {
+            for (ch, slot) in dst.iter_mut().enumerate() {
+                *slot = self.conv_tile[ch * state.tile_frames + state.f_idx];
+            }
+            return;
+        }
+        if state.steady_eq {
+            let eq_frame = &self.eq_tile[state.f_idx * channels..(state.f_idx + 1) * channels];
+            for (&eq_out, slot) in eq_frame.iter().zip(dst.iter_mut()) {
+                *slot = Self::clamp_sample_f64_to_f32(eq_out);
+            }
+        } else {
+            for (ch, (&sample, slot)) in input.iter().zip(dst.iter_mut()).enumerate() {
+                let trim = self.ramp_channel_trim(ch, target_trim[ch]);
+                let gain = self.current_master * trim * state.boost;
+                *slot = if gain == 1. && !state.eq_active {
+                    sample
+                } else {
+                    let gained = sample as f64 * gain;
+                    let eq_out = if state.eq_active {
+                        self.eq.process_sample(ch, gained)
+                    } else {
+                        gained
+                    };
+                    Self::clamp_sample_f64_to_f32(eq_out)
+                };
+            }
+        }
+        if state.conv_active {
+            let conv = self.conv.as_mut().unwrap();
+            for (ch, slot) in dst.iter_mut().enumerate() {
+                let value = *slot;
+                let wet_new = conv.process_sample(ch, value);
+                let wet_new = if wet_new.is_finite() { wet_new } else { 0.0 };
+                let wet = if state.conv_swap_active {
+                    let wet_old = self.conv_prev.as_mut().unwrap().process_sample(ch, value);
+                    let wet_old = if wet_old.is_finite() { wet_old } else { 0.0 };
+                    ((wet_old as f64) * (1.0 - state.conv_xfade_t)
+                        + (wet_new as f64) * state.conv_xfade_t) as f32
+                } else {
+                    wet_new
+                };
+                *slot = if self.conv_mix == 1.0 {
+                    wet
+                } else {
+                    ((value as f64) * (1.0 - self.conv_mix) + (wet as f64) * self.conv_mix) as f32
+                };
+            }
         }
     }
     fn process_unchecked(&mut self, samples: &mut [f32]) {
@@ -10139,19 +10404,10 @@ impl Processor {
             }
             let steady_eq = self.eq.is_steady_active();
             if steady_eq {
-                let eq_buf = &mut self.eq_tile[..tile_frames * channels];
-                let gains_settled = self.boost_db == target_boost
-                    && self.current_master == self.config.master
-                    && self.current_trim[..channels] == target_trim[..channels];
-                if gains_settled {
-                    let mut ch_gain = [0.0_f64; 32];
-                    for (slot, &trim) in ch_gain[..channels]
-                        .iter_mut()
-                        .zip(&self.current_trim[..channels])
-                    {
-                        *slot = self.current_master * trim * self.boost_linear;
-                    }
+                if self.gains_are_settled(channels, target_boost, &target_trim) {
+                    let ch_gain = self.settled_channel_gains(channels);
                     let ch_gain = &ch_gain[..channels];
+                    let eq_buf = &mut self.eq_tile[..tile_frames * channels];
                     for (src, dst) in tile
                         .chunks_exact(channels)
                         .zip(eq_buf.chunks_exact_mut(channels))
@@ -10162,43 +10418,20 @@ impl Processor {
                     }
                     tile_boost_db[..tile_frames].fill(self.boost_db);
                 } else {
-                    for (f_idx, (src, dst)) in tile
-                        .chunks_exact(channels)
-                        .zip(eq_buf.chunks_exact_mut(channels))
-                        .enumerate()
-                    {
-                        if self.boost_db != target_boost {
-                            self.boost_db +=
-                                (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
-                            self.boost_linear = 10f64.powf(self.boost_db / 20.);
-                        }
+                    for (f_idx, src) in tile.chunks_exact(channels).enumerate() {
+                        self.ramp_frame_gains(target_boost);
                         tile_boost_db[f_idx] = self.boost_db;
-                        if self.current_master != self.config.master {
-                            let delta = self.config.master - self.current_master;
-                            if delta.abs() <= self.master_step {
-                                self.current_master = self.config.master;
-                            } else {
-                                self.current_master +=
-                                    delta.clamp(-self.master_step, self.master_step);
-                            }
-                        }
                         let boost = self.boost_linear;
-                        for ch in 0..channels {
-                            if self.current_trim[ch] != target_trim[ch] {
-                                let delta = target_trim[ch] - self.current_trim[ch];
-                                if delta.abs() <= self.trim_step[ch] {
-                                    self.current_trim[ch] = target_trim[ch];
-                                } else {
-                                    self.current_trim[ch] +=
-                                        delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
-                                }
-                            }
-                            let gain = self.current_master * self.current_trim[ch] * boost;
-                            dst[ch] = src[ch] as f64 * gain;
+                        let dst_base = f_idx * channels;
+                        for (ch, &sample) in src.iter().enumerate() {
+                            let trim = self.ramp_channel_trim(ch, target_trim[ch]);
+                            let gain = self.current_master * trim * boost;
+                            self.eq_tile[dst_base + ch] = sample as f64 * gain;
                         }
                     }
                 }
-                self.eq.process_steady_block(eq_buf, tile_frames);
+                self.eq
+                    .process_steady_block(&mut self.eq_tile[..tile_frames * channels], tile_frames);
             }
             let eq_bypassed_settled =
                 !steady_eq && !self.eq.needs_processing() && self.eq.is_settled();
@@ -10209,92 +10442,48 @@ impl Processor {
                 && self.conv_xfade_left == 0
                 && (steady_eq || eq_bypassed_settled);
             if steady_conv {
-                let conv_buf = &mut self.conv_tile[..tile_frames * channels];
                 if steady_eq {
                     let eq_buf = &self.eq_tile[..tile_frames * channels];
+                    let conv_buf = &mut self.conv_tile[..tile_frames * channels];
                     for (f_idx, eq_frame) in eq_buf.chunks_exact(channels).enumerate() {
                         for ch in 0..channels {
-                            let eq_out = eq_frame[ch];
-                            conv_buf[ch * tile_frames + f_idx] = if eq_out.is_finite() {
-                                eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                            } else {
-                                0.0
-                            };
+                            conv_buf[ch * tile_frames + f_idx] =
+                                Self::clamp_sample_f64_to_f32(eq_frame[ch]);
                         }
                     }
+                } else if self.gains_are_settled(channels, target_boost, &target_trim) {
+                    let ch_gain = self.settled_channel_gains(channels);
+                    let conv_buf = &mut self.conv_tile[..tile_frames * channels];
+                    for (f_idx, src) in tile.chunks_exact(channels).enumerate() {
+                        for ch in 0..channels {
+                            let gain = ch_gain[ch];
+                            let value = if gain == 1.0 {
+                                src[ch]
+                            } else {
+                                Self::clamp_sample_f64_to_f32(src[ch] as f64 * gain)
+                            };
+                            conv_buf[ch * tile_frames + f_idx] = value;
+                        }
+                    }
+                    tile_boost_db[..tile_frames].fill(self.boost_db);
                 } else {
-                    let gains_settled = self.boost_db == target_boost
-                        && self.current_master == self.config.master
-                        && self.current_trim[..channels] == target_trim[..channels];
-                    if gains_settled {
-                        let mut ch_gain = [0.0_f64; 32];
-                        for (slot, &trim) in ch_gain[..channels]
-                            .iter_mut()
-                            .zip(&self.current_trim[..channels])
-                        {
-                            *slot = self.current_master * trim * self.boost_linear;
-                        }
-                        for (f_idx, src) in tile.chunks_exact(channels).enumerate() {
-                            for ch in 0..channels {
-                                let gain = ch_gain[ch];
-                                let value = if gain == 1.0 {
-                                    src[ch]
-                                } else {
-                                    let gained = src[ch] as f64 * gain;
-                                    if gained.is_finite() {
-                                        gained.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                conv_buf[ch * tile_frames + f_idx] = value;
-                            }
-                        }
-                        tile_boost_db[..tile_frames].fill(self.boost_db);
-                    } else {
-                        for (f_idx, src) in tile.chunks_exact(channels).enumerate() {
-                            if self.boost_db != target_boost {
-                                self.boost_db +=
-                                    (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
-                                self.boost_linear = 10f64.powf(self.boost_db / 20.);
-                            }
-                            tile_boost_db[f_idx] = self.boost_db;
-                            if self.current_master != self.config.master {
-                                let delta = self.config.master - self.current_master;
-                                if delta.abs() <= self.master_step {
-                                    self.current_master = self.config.master;
-                                } else {
-                                    self.current_master +=
-                                        delta.clamp(-self.master_step, self.master_step);
-                                }
-                            }
-                            let boost = self.boost_linear;
-                            for ch in 0..channels {
-                                if self.current_trim[ch] != target_trim[ch] {
-                                    let delta = target_trim[ch] - self.current_trim[ch];
-                                    if delta.abs() <= self.trim_step[ch] {
-                                        self.current_trim[ch] = target_trim[ch];
-                                    } else {
-                                        self.current_trim[ch] +=
-                                            delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
-                                    }
-                                }
-                                let gain = self.current_master * self.current_trim[ch] * boost;
-                                let value = if gain == 1.0 {
-                                    src[ch]
-                                } else {
-                                    let gained = src[ch] as f64 * gain;
-                                    if gained.is_finite() {
-                                        gained.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                conv_buf[ch * tile_frames + f_idx] = value;
-                            }
+                    for (f_idx, src) in tile.chunks_exact(channels).enumerate() {
+                        self.ramp_frame_gains(target_boost);
+                        tile_boost_db[f_idx] = self.boost_db;
+                        let boost = self.boost_linear;
+                        for (ch, &sample) in src.iter().enumerate() {
+                            let trim = self.ramp_channel_trim(ch, target_trim[ch]);
+                            let gain = self.current_master * trim * boost;
+                            let value = if gain == 1.0 {
+                                sample
+                            } else {
+                                Self::clamp_sample_f64_to_f32(sample as f64 * gain)
+                            };
+                            self.conv_tile[ch * tile_frames + f_idx] = value;
                         }
                     }
                 }
+                let conv_buf = &mut self.conv_tile[..tile_frames * channels];
                 let conv = self.conv.as_mut().unwrap();
                 for ch in 0..channels {
                     let ch_slice = &mut conv_buf[ch * tile_frames..(ch + 1) * tile_frames];
@@ -10385,19 +10574,7 @@ impl Processor {
                 let frame_boost_db = if steady_eq || steady_conv {
                     tile_boost_db[f_idx]
                 } else {
-                    if self.boost_db != target_boost {
-                        self.boost_db +=
-                            (target_boost - self.boost_db).clamp(-12. / 2400., 12. / 2400.);
-                        self.boost_linear = 10f64.powf(self.boost_db / 20.);
-                    }
-                    if self.current_master != self.config.master {
-                        let delta = self.config.master - self.current_master;
-                        if delta.abs() <= self.master_step {
-                            self.current_master = self.config.master;
-                        } else {
-                            self.current_master += delta.clamp(-self.master_step, self.master_step);
-                        }
-                    }
+                    self.ramp_frame_gains(target_boost);
                     boost = self.boost_linear;
                     eq_active = self.eq.needs_processing();
                     self.boost_db
@@ -10410,80 +10587,26 @@ impl Processor {
                     || self.serial_pending_valid_frames >= self.lookahead as u64;
                 let mut aligned = [0f32; 32];
                 let mut aligned_valid = true;
-                if !use_delay_ring {
-                    if steady_conv {
-                        for (ch, slot) in aligned.iter_mut().enumerate().take(channels) {
-                            *slot = self.conv_tile[ch * tile_frames + f_idx];
-                        }
-                    } else {
-                        if steady_eq {
-                            let eq_frame = &self.eq_tile[f_idx * channels..(f_idx + 1) * channels];
-                            for ch in 0..channels {
-                                let eq_out = eq_frame[ch];
-                                aligned[ch] = if eq_out.is_finite() {
-                                    eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                                } else {
-                                    0.0
-                                };
-                            }
-                        } else {
-                            for ch in 0..channels {
-                                if self.current_trim[ch] != target_trim[ch] {
-                                    let delta = target_trim[ch] - self.current_trim[ch];
-                                    if delta.abs() <= self.trim_step[ch] {
-                                        self.current_trim[ch] = target_trim[ch];
-                                    } else {
-                                        self.current_trim[ch] +=
-                                            delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
-                                    }
-                                }
-                                let gain = self.current_master * self.current_trim[ch] * boost;
-                                let value = if gain == 1. && !eq_active {
-                                    output[ch]
-                                } else {
-                                    let gained = output[ch] as f64 * gain;
-                                    let eq_out = if eq_active {
-                                        self.eq.process_sample(ch, gained)
-                                    } else {
-                                        gained
-                                    };
-                                    if eq_out.is_finite() {
-                                        eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                aligned[ch] = value;
-                            }
-                        }
-                        if conv_active {
-                            let conv = self.conv.as_mut().unwrap();
-                            for (ch, slot) in aligned.iter_mut().enumerate().take(channels) {
-                                let value = *slot;
-                                let wet_new = conv.process_sample(ch, value);
-                                let wet_new = if wet_new.is_finite() { wet_new } else { 0.0 };
-                                let wet = if conv_swap_active {
-                                    let wet_old =
-                                        self.conv_prev.as_mut().unwrap().process_sample(ch, value);
-                                    let wet_old = if wet_old.is_finite() { wet_old } else { 0.0 };
-                                    ((wet_old as f64) * (1.0 - conv_xfade_t)
-                                        + (wet_new as f64) * conv_xfade_t)
-                                        as f32
-                                } else {
-                                    wet_new
-                                };
-                                *slot = if self.conv_mix == 1.0 {
-                                    wet
-                                } else {
-                                    ((value as f64) * (1.0 - self.conv_mix)
-                                        + (wet as f64) * self.conv_mix)
-                                        as f32
-                                };
-                            }
-                        }
-                    }
-                } else {
+                self.process_pre_delay_frame(
+                    output,
+                    &mut aligned[..channels],
+                    &target_trim,
+                    PreDelayFrameState {
+                        tile_frames,
+                        f_idx,
+                        steady_conv,
+                        steady_eq,
+                        eq_active,
+                        conv_active,
+                        conv_swap_active,
+                        conv_xfade_t,
+                        boost,
+                    },
+                );
+                if use_delay_ring {
                     let write_base = delay_write * channels;
+                    self.delay[write_base..write_base + channels]
+                        .copy_from_slice(&aligned[..channels]);
                     let xfade_active = self.delay_xfade_left > 0;
                     let defer_delay_xfade = xfade_active && !delay_primed;
                     let xfade_t = if xfade_active {
@@ -10491,89 +10614,6 @@ impl Processor {
                     } else {
                         1.0
                     };
-                    if steady_conv {
-                        for (ch, dst) in self.delay[write_base..write_base + channels]
-                            .iter_mut()
-                            .enumerate()
-                        {
-                            *dst = self.conv_tile[ch * tile_frames + f_idx];
-                        }
-                    } else {
-                        if steady_eq {
-                            let eq_frame = &self.eq_tile[f_idx * channels..(f_idx + 1) * channels];
-                            for (&eq_out, dst) in eq_frame
-                                .iter()
-                                .zip(&mut self.delay[write_base..write_base + channels])
-                            {
-                                *dst = if eq_out.is_finite() {
-                                    eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                                } else {
-                                    0.0
-                                };
-                            }
-                        } else {
-                            for (ch, (&sample, dst)) in output
-                                .iter()
-                                .zip(&mut self.delay[write_base..write_base + channels])
-                                .enumerate()
-                            {
-                                if self.current_trim[ch] != target_trim[ch] {
-                                    let delta = target_trim[ch] - self.current_trim[ch];
-                                    if delta.abs() <= self.trim_step[ch] {
-                                        self.current_trim[ch] = target_trim[ch];
-                                    } else {
-                                        self.current_trim[ch] +=
-                                            delta.clamp(-self.trim_step[ch], self.trim_step[ch]);
-                                    }
-                                }
-                                let gain = self.current_master * self.current_trim[ch] * boost;
-                                let value = if gain == 1. && !eq_active {
-                                    sample
-                                } else {
-                                    let gained = sample as f64 * gain;
-                                    let eq_out = if eq_active {
-                                        self.eq.process_sample(ch, gained)
-                                    } else {
-                                        gained
-                                    };
-                                    if eq_out.is_finite() {
-                                        eq_out.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                *dst = value;
-                            }
-                        }
-                        if conv_active {
-                            let conv = self.conv.as_mut().unwrap();
-                            for (ch, dst) in self.delay[write_base..write_base + channels]
-                                .iter_mut()
-                                .enumerate()
-                            {
-                                let value = *dst;
-                                let wet_new = conv.process_sample(ch, value);
-                                let wet_new = if wet_new.is_finite() { wet_new } else { 0.0 };
-                                let wet = if conv_swap_active {
-                                    let wet_old =
-                                        self.conv_prev.as_mut().unwrap().process_sample(ch, value);
-                                    let wet_old = if wet_old.is_finite() { wet_old } else { 0.0 };
-                                    ((wet_old as f64) * (1.0 - conv_xfade_t)
-                                        + (wet_new as f64) * conv_xfade_t)
-                                        as f32
-                                } else {
-                                    wet_new
-                                };
-                                *dst = if self.conv_mix == 1.0 {
-                                    wet
-                                } else {
-                                    ((value as f64) * (1.0 - self.conv_mix)
-                                        + (wet as f64) * self.conv_mix)
-                                        as f32
-                                };
-                            }
-                        }
-                    }
                     for (ch, slot) in aligned.iter_mut().enumerate().take(channels) {
                         let delay = self.config.delay_frames[ch] as usize;
                         let delayed = if defer_delay_xfade {
@@ -10622,10 +10662,7 @@ impl Processor {
                         self.delay_xfade_left -= 1;
                     }
                     self.delay_valid_frames = self.delay_valid_frames.saturating_add(1);
-                    delay_write += 1;
-                    if delay_write == delay_len {
-                        delay_write = 0;
-                    }
+                    Self::advance_ring_cursor(&mut delay_write, delay_len);
                 }
                 if !steady_eq && !steady_conv {
                     self.eq.finish_frame();
@@ -10950,10 +10987,7 @@ impl Processor {
                     } else {
                         self.serial_pending_valid_frames = 0;
                     }
-                    pending_write += 1;
-                    if pending_write == pending_len {
-                        pending_write = 0;
-                    }
+                    Self::advance_ring_cursor(&mut pending_write, pending_len);
                 }
                 if crossfading_bypass {
                     let hold_bypass_exit = self.bypass_mix == 1.0
