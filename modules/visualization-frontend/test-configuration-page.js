@@ -1017,6 +1017,90 @@ try{
  badChannel.value='2';badChannel.listeners.input();
  assert.equal(badChannel.attrs['aria-describedby'],'customRoutingHint','clearFieldError removes only error ID and preserves helper ID');
  badChannel.removeAttribute('aria-describedby');
+ // Narrow 320 px routing-field fixture: invalid routing.physicalChannels.0 clipped horizontally at x=372..480 inside .config-channels still scrolls inline into view even when vertically inside safe bounds.
+ {
+  const badChannel0=input('routing.physicalChannels.0');
+  let routeWrap=badChannel0.parentElement;
+  while(routeWrap&&!String(routeWrap.className||'').split(/\s+/).includes('config-channels'))routeWrap=routeWrap.parentElement;
+  assert.ok(routeWrap,'routing.physicalChannels.0 must live inside .config-channels');
+  const prevScrollTo=window.scrollTo;
+  const prevMatchMedia=window.matchMedia;
+  const prevInnerWidth=window.innerWidth;
+  const prevInnerHeight=window.innerHeight;
+  const prevScrollX=window.scrollX;
+  const prevScrollY=window.scrollY;
+  const prevWrapRect=routeWrap.getBoundingClientRect;
+  const prevWrapScrollLeft=routeWrap.scrollLeft;
+  const prevWrapScrollWidth=routeWrap.scrollWidth;
+  const prevWrapClientWidth=routeWrap.clientWidth;
+  const prevTargetRect=badChannel0.getBoundingClientRect;
+  const prevFocus=badChannel0.focus;
+  try{
+   const scrollCalls=[];
+   window.innerWidth=320;
+   window.innerHeight=640;
+   window.scrollX=0;
+   window.scrollY=0;
+   window.matchMedia=()=>({matches:true});
+   window.scrollTo=opts=>{
+    scrollCalls.push(opts);
+    if(typeof opts?.left==='number')window.scrollX=opts.left;
+    if(typeof opts?.top==='number')window.scrollY=opts.top;
+   };
+   routeWrap.scrollLeft=0;
+   routeWrap.scrollWidth=520;
+   routeWrap.clientWidth=296;
+   routeWrap.getBoundingClientRect=()=>({left:12,right:308,top:140,bottom:420,width:296,height:280});
+   badChannel0.getBoundingClientRect=()=>({
+    left:372-routeWrap.scrollLeft,
+    right:480-routeWrap.scrollLeft,
+    top:200-window.scrollY,
+    bottom:236-window.scrollY,
+    width:108,
+    height:36,
+   });
+   let focusOpts=null;
+   badChannel0.focus=opts=>{focusOpts=opts;prevFocus.call(badChannel0,opts);};
+   focusedElement=null;
+   nextPutError={error:'DuplicatePhysicalChannel',field:'routing.physicalChannels.0',expected:'Unique 1-based physical channel per output slot'};
+   await element('configForm').listeners.submit({preventDefault(){}});
+   assert.equal(focusedElement,badChannel0,'Invalid routing.physicalChannels.0 receives focus');
+   assert.deepEqual(focusOpts,{preventScroll:true});
+   assert.ok(routeWrap.scrollLeft>0,'Routing table wrapper scrolls horizontally to reveal clipped control');
+   const visibleRect=badChannel0.getBoundingClientRect();
+   assert.ok(visibleRect.left>=12&&visibleRect.right<=308,`Expected routing.physicalChannels.0 within [12, 308], got [${visibleRect.left}, ${visibleRect.right}]`);
+   assert.ok(visibleRect.left>=0&&visibleRect.right<=320,`Expected routing.physicalChannels.0 within 320px viewport, got [${visibleRect.left}, ${visibleRect.right}]`);
+   assert.equal(scrollCalls.length,0,'Window does not scroll vertically when control is already within vertical safe bounds');
+   // Also verify scrolling back left when the table was panned past the control.
+   routeWrap.scrollLeft=224;
+   badChannel0.getBoundingClientRect=()=>({
+    left:160-routeWrap.scrollLeft,
+    right:268-routeWrap.scrollLeft,
+    top:200-window.scrollY,
+    bottom:236-window.scrollY,
+    width:108,
+    height:36,
+   });
+   nextPutError={error:'DuplicatePhysicalChannel',field:'routing.physicalChannels.0',expected:'Unique 1-based physical channel per output slot'};
+   await element('configForm').listeners.submit({preventDefault(){}});
+   const scrolledBackRect=badChannel0.getBoundingClientRect();
+   assert.ok(scrolledBackRect.left>=12&&scrolledBackRect.right<=308,`Expected control scrolled back into [12, 308], got [${scrolledBackRect.left}, ${scrolledBackRect.right}]`);
+   badChannel0.value='1';badChannel0.listeners.input();
+  }finally{
+   if(prevScrollTo===undefined)delete window.scrollTo;else window.scrollTo=prevScrollTo;
+   if(prevMatchMedia===undefined)delete window.matchMedia;else window.matchMedia=prevMatchMedia;
+   if(prevInnerWidth===undefined)delete window.innerWidth;else window.innerWidth=prevInnerWidth;
+   if(prevInnerHeight===undefined)delete window.innerHeight;else window.innerHeight=prevInnerHeight;
+   if(prevScrollX===undefined)delete window.scrollX;else window.scrollX=prevScrollX;
+   if(prevScrollY===undefined)delete window.scrollY;else window.scrollY=prevScrollY;
+   if(prevWrapRect===undefined)delete routeWrap.getBoundingClientRect;else routeWrap.getBoundingClientRect=prevWrapRect;
+   if(prevWrapScrollLeft===undefined)delete routeWrap.scrollLeft;else routeWrap.scrollLeft=prevWrapScrollLeft;
+   if(prevWrapScrollWidth===undefined)delete routeWrap.scrollWidth;else routeWrap.scrollWidth=prevWrapScrollWidth;
+   if(prevWrapClientWidth===undefined)delete routeWrap.clientWidth;else routeWrap.clientWidth=prevWrapClientWidth;
+   if(prevTargetRect===undefined)delete badChannel0.getBoundingClientRect;else badChannel0.getBoundingClientRect=prevTargetRect;
+   badChannel0.focus=prevFocus;
+  }
+ }
  // Load-time structured validationErrorDetail highlights and focuses the target field.
  focusedElement=null;
  nextGetValidationDetail={code:'AoipRequires48000',field:'sampleRate',expected:'48000'};

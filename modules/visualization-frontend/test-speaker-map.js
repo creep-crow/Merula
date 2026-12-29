@@ -122,7 +122,12 @@ try {
     globalThis.window = {
       addEventListener(key, fn) { windowListeners.set(key, fn); },
     };
-    globalThis.matchMedia = () => ({matches: false});
+    const mqlListeners = [];
+    const desktopMql = {
+      matches: false,
+      addEventListener(key, fn) { if (key === 'change') mqlListeners.push(fn); },
+    };
+    globalThis.matchMedia = () => desktopMql;
     globalThis.requestAnimationFrame = fn => fn();
     globalThis.innerHeight = 844;
 
@@ -130,7 +135,7 @@ try {
     const figure = element('figure');
     const nav = element('nav');
     nav.scrollWidth = 600;
-    nav.clientWidth = 370;
+    nav.clientWidth = 540;
     nav.scrollLeft = 0;
     rail.offsetHeight = 43;
     rail.querySelector = sel => (sel === 'figure' ? figure : sel === 'nav' ? nav : null);
@@ -174,12 +179,20 @@ try {
     calStub.querySelectorAll = () => [];
     fields.querySelector = sel => (sel === '[data-section="calibration"]' ? calStub : null);
     const topbar = {getBoundingClientRect: () => ({bottom: 44})};
+    const pillOffsets = [0, 360, 490];
+    let createdButtons = 0;
     globalThis.document = {
       createElement: tag => {
         const el = element(tag);
         el.tagName = tag.toUpperCase();
-        el.offsetLeft = 0;
-        el.offsetWidth = 120;
+        if (tag === 'button') {
+          el.offsetLeft = pillOffsets[createdButtons] ?? (createdButtons * 120);
+          el.offsetWidth = createdButtons === 2 ? 110 : 120;
+          createdButtons++;
+        } else {
+          el.offsetLeft = 0;
+          el.offsetWidth = 120;
+        }
         return el;
       },
       createElementNS: (_, tag) => element(tag),
@@ -201,12 +214,36 @@ try {
     assert.equal(routingSection.location, 'start');
     assert.equal(nav.children[1].attr('aria-current'), 'location');
     assert.equal(nav.children[0].attr('aria-current'), undefined);
+    // At 540 px wide, routing pill (360..480) already fits without scrolling.
+    assert.equal(nav.scrollLeft, 0);
 
     // Scrolling updates aria-current on compact viewports without desktop media match.
     eqSection.getBoundingClientRect = () => ({top: -400, bottom: -20});
     routingSection.getBoundingClientRect = () => ({top: 90, bottom: 420});
     windowListeners.get('scroll')?.();
     assert.equal(nav.children[1].attr('aria-current'), 'location');
+
+    // Shrinking the rail from 540 px to 310 px re-runs revealPill even though the same pill stays active.
+    nav.clientWidth = 310;
+    windowListeners.get('resize')?.();
+    assert.equal(nav.children[1].attr('aria-current'), 'location');
+    assert.ok(nav.scrollLeft > 0, 'Shrinking viewport scrolls active pill into view');
+    const activeLeft = nav.children[1].offsetLeft;
+    const activeRight = activeLeft + nav.children[1].offsetWidth;
+    assert.ok(
+      activeLeft >= nav.scrollLeft && activeRight <= nav.scrollLeft + nav.clientWidth,
+      `Expected active pill [${activeLeft}, ${activeRight}] within [${nav.scrollLeft}, ${nav.scrollLeft + nav.clientWidth}]`,
+    );
+
+    // Crossing the breakpoint from desktop (>=1260px) to compact (310px) also reveals the active pill.
+    desktopMql.matches = true;
+    nav.scrollLeft = 0;
+    desktopMql.matches = false;
+    for (const fn of mqlListeners) fn({matches: false});
+    assert.ok(
+      activeLeft >= nav.scrollLeft && activeRight <= nav.scrollLeft + nav.clientWidth,
+      `Expected active pill [${activeLeft}, ${activeRight}] visible after breakpoint change, got [${nav.scrollLeft}, ${nav.scrollLeft + nav.clientWidth}]`,
+    );
 
     // Clearing layout hides the jump bar.
     updateNav(null);

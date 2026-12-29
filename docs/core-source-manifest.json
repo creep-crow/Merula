@@ -6499,7 +6499,7 @@
     },
     {
       "path": "modules/visualization-frontend/configuration-nav.js",
-      "sha256": "3167d1ee062191324cf6baa725292e8dd45f25b3b732f9b010e125ecb7953897",
+      "sha256": "0fccacaa8566960e68e198393f5ad7300f1ab9c48463c4330bdbb6810356c95d",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 4076
@@ -6522,7 +6522,7 @@
       "path": "modules/visualization-frontend/configuration.js",
       "sourcePath": "modules/visualization-frontend/configuration.js",
       "sourceSha256": "90a6948b7e941d4d10972d22d6b4ede5aa7ddd71da4dfdbf415fbc45c1a412f5",
-      "sha256": "92f85a448b609ea106fb594b20fad99f53f387614bcbf4fd707bb918ee1d1f40",
+      "sha256": "0be9bc6b81bbe60b2318702a17010cab81523c8035bb5065c21552e25d767cfa",
       "bytes": 272033
     },
     {
@@ -6826,7 +6826,7 @@
       "path": "modules/visualization-frontend/test-configuration-page.js",
       "sourcePath": "modules/visualization-frontend/test-configuration-page.js",
       "sourceSha256": "37b60370ecf58bfc3f9dfc5c7398ec3fdcfc925ec4ec272e1514cb19be83fdd6",
-      "sha256": "c98807a56d21c2054d3ba566ab08f9e6f37daa6d60619c6fac9e708a5fc1df87",
+      "sha256": "35dfbfd12c0b7055ed8d76b1678c25a18eff957fdece85e293ed0cff86cca0e5",
       "bytes": 420526
     },
     {
@@ -6947,7 +6947,7 @@
     },
     {
       "path": "modules/visualization-frontend/test-speaker-map.js",
-      "sha256": "23e95980dcef3b0f693d4d8697397c8f4a494cdbd8315963d9dca275a49a8c3f",
+      "sha256": "79fac04381282feb4b2d868154638eda530cb6f9cc338a1d9a965b3c535ddcb3",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "bytes": 5243
