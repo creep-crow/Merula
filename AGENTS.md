@@ -227,7 +227,10 @@ fresh and executes every suite—including the five cross-platform suites
 `.github/workflows/windows-release.yml` retain full default coverage. Passing
 `-SkipCrossPlatform` skips the five Linux-gated suites while keeping
 `modules/pipeline-init`, `modules/telemetry`,
-`tools/capture-profile/test_extract.py`, and `PackageRelease` (`tools/ci`)
+`modules/croksor/Test-RecordingIsolation.py`,
+`tools/spatial-renderer/Test-Load.py`,
+`tools/capture-profile/test_extract.py`,
+`tools/capture-profile/test_resolve.py`, and `PackageRelease` (`tools/ci`)
 active on Windows. Core also requires the product DLLs and runs the
 Windows-specific Croksor headphone, PCM ingress and LIRA tests that
 cannot run on Linux.
@@ -300,8 +303,9 @@ New-Item -ItemType Directory -Force build/ci-test/native-capture | Out-Null
 & "$llvm/clang.exe" -O2 -fms-extensions @warningFlags -Imodules/native-capture modules/native-capture/test_capture_recovery.c -o build/ci-test/native-capture/test_capture_recovery.exe
 ./build/ci-test/native-capture/test_capture_recovery.exe
 
-# 4. ASIO fake-driver & Zig host-ABI suite + spatial-renderer gain-ramp & planar-SoA suites
+# 4. ASIO fake-driver & Zig host-ABI / control-worker suites + spatial-renderer gain-ramp & planar-SoA suites
 python tools/asio-output/Test-DeviceModule.py --compiler "$llvm/clang++.exe" --output build/ci-test/asio --host-abi
+python tools/asio-output/Test-ControlWorker.py
 New-Item -ItemType Directory -Force build/ci-test/spatial-renderer | Out-Null
 & "$llvm/clang++.exe" -std=c++20 -O2 @warningFlags -DUNICODE -D_UNICODE -DNOMINMAX -Imodules/audio-backends/src modules/audio-backends/tests/native_scene_gain_ramp_tests.cpp modules/audio-backends/src/native_scene.cpp modules/audio-backends/src/metadata_renderer.cpp modules/audio-backends/src/point_geometry.cpp modules/audio-backends/src/speaker_identity.cpp -o build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
 ./build/ci-test/spatial-renderer/native_scene_gain_ramp_tests.exe
@@ -357,12 +361,16 @@ python -m unittest discover -s modules/telemetry -p 'test_*.py' -v
 python -m unittest discover -s modules/croksor -p 'test_*.py' -v
 python -m unittest discover -s tools/edid-probe -p 'test_*.py' -v
 python -m unittest discover -s modules/visualization-contract -p 'test_*.py' -v
+python modules/croksor/Test-RecordingIsolation.py --bridge build/nsp-product/runtime/release/nsp_croksor.dll --lira build/backend-relocation-20261022/lira/NSP.SpatialRenderer.dll --report build/ci-logs/recording-isolation.json
+python tools/spatial-renderer/Test-Load.py build/backend-relocation-20261022/lira
 python tools/capture-profile/test_extract.py
+python tools/capture-profile/test_resolve.py
 ```
 
 `./modules/zig-scheduler/Build.ps1` compiles `merula-scheduler.exe` in
 `-O ReleaseSafe`, runs all Zig scheduler unit tests (including
-`module_guard.zig`, `pcm_window_identity.zig`, and `primary_election.zig`)
+`module_guard.zig`, `pcm_window_identity.zig`, `primary_election.zig`,
+`signal_levels.zig`, and `lsac_filter.zig`)
 through the unified `modules/zig-scheduler/tests_root.zig` entry point in a
 single `-O Debug` binary (`scheduler-unit-tests.exe`), and compiles
 `native_library_probe.exe` alongside `merula-scheduler.exe` unless `-SkipTests`

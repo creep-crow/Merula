@@ -268,6 +268,17 @@ test "actual ASIO ABI lifecycle stays on owner worker (fake DLL only)" {
     const path = std.process.getEnvVarOwned(std.testing.allocator, "NSP_ASIO_CONTROL_TEST_DLL") catch return error.SkipZigTest;
     defer std.testing.allocator.free(path);
     const worker = try asio.Worker.create(std.testing.allocator, .{});
+    var worker_destroyed = false;
+    errdefer if (!worker_destroyed) {
+        worker.requestExit();
+        var cleanup_timer = std.time.Timer.start() catch null;
+        while (!worker.tryDestroy()) {
+            if (cleanup_timer) |*t| {
+                if (t.read() > 3 * std.time.ns_per_s) break;
+            }
+            std.time.sleep(std.time.ns_per_ms);
+        }
+    };
     var config = try asio.Backend.Config.init(path, "asio:test");
     // Keep API flags compatible with the fixture; no PCM is submitted in N05.
     config.clock_sync = false;
@@ -299,20 +310,33 @@ test "actual ASIO ABI lifecycle stays on owner worker (fake DLL only)" {
         if (timer.read() > 3 * std.time.ns_per_s) return error.AsioExitTimeout;
         std.time.sleep(std.time.ns_per_ms);
     }
+    worker_destroyed = true;
     // Verify Session.retire completes within 500 ms and allows a clean subsequent open.
     var session_config = try asio.Backend.Config.init(path, "asio:test");
     session_config.clock_sync = false;
     const first = try playback.Session.create(std.testing.allocator, session_config);
+    var first_destroyed = false;
+    errdefer if (!first_destroyed) {
+        first.retire();
+        first.destroy();
+    };
     var retire_timer = try std.time.Timer.start();
     first.retire();
     const retire_ns = retire_timer.read();
     try expect(first.worker == null);
     try expect(retire_ns < 500 * std.time.ns_per_ms);
     first.destroy();
+    first_destroyed = true;
     const second = try playback.Session.create(std.testing.allocator, session_config);
+    var second_destroyed = false;
+    errdefer if (!second_destroyed) {
+        second.retire();
+        second.destroy();
+    };
     second.retire();
     try expect(second.worker == null);
     second.destroy();
+    second_destroyed = true;
 }
 
 const AsioHandle = @TypeOf(@as(asio.Backend, .{}).handle);
