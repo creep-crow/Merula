@@ -463,14 +463,22 @@ impl BinauralEngine {
     /// Apply scalar settings only. Omitted file paths mean keep the prepared
     /// assets. A different asset requires a new control-thread preparation.
     pub fn update(&mut self, c: &BinauralConfig) -> bool {
+        if (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
+            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
+        {
+            return false;
+        }
+        self.update_scalars(c)
+    }
+
+    // The owner checked either the supplied names or the prepared assets.
+    fn update_scalars(&mut self, c: &BinauralConfig) -> bool {
         if !c.valid()
             || !self.room.accepts(&c.hybrid)
             || c.block_frames != self.config.block_frames
             || c.hybrid.decoder != self.config.hybrid.decoder
             || c.hybrid.reference != self.config.hybrid.reference
             || (c.mode == BinauralMode::MeasuredControlRoomBrir && self.measured.is_none())
-            || (c.hybrid.sofa_path.is_some() && c.hybrid.sofa_path != self.config.hybrid.sofa_path)
-            || (c.brir.brir_path.is_some() && c.brir.brir_path != self.config.brir.brir_path)
             || (c.brir.decay_trim_s.is_some()
                 && c.brir.decay_trim_s != self.config.brir.decay_trim_s)
         {

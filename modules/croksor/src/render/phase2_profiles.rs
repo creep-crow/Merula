@@ -249,6 +249,158 @@ fn discontinuity_disposes_the_old_engine_before_new_samples() {
     }
 }
 
+fn scalar_mode(s: &Stage, mode: u32) {
+    let mut cfg = native();
+    cfg.mode = mode;
+    let request = unsafe { s.live.prepare_reload(&cfg) }.unwrap();
+    s.live.publish_reload(request);
+}
+
+fn crossfeed_with_dormant_room(tracking: bool) -> Stage {
+    let mut s = stage_with_matrix(tracking, 0.75, 2400);
+    scalar_mode(&s, 0);
+    for seq in 0..4 {
+        output(&mut s, seq);
+    }
+    s
+}
+
+#[test]
+fn a_file_replacement_retires_an_unheard_mode_but_keeps_an_audible_fade() {
+    for tracking in [false, true] {
+        // A has 5 packets of predelay. At 5 the first arrival is imminent,
+        // but no sample of A has been mixed. At 6 its fade is audible.
+        for age in [1, 5, 6] {
+            let mut changing = crossfeed_with_dormant_room(tracking);
+            let mut reference = crossfeed_with_dormant_room(tracking);
+            scalar_mode(&changing, 2);
+            if age == 6 {
+                scalar_mode(&reference, 2);
+            }
+            let at = 4 + age;
+            for seq in 4..at {
+                assert_eq!(output(&mut changing, seq), output(&mut reference, seq));
+            }
+            // If A was still inaudible, hear exactly a direct change to B.
+            // Otherwise A must continue playing while B warms up.
+            changing.live.publish_reload(replace(&changing, 0.25, 4800));
+            if age != 6 {
+                reference
+                    .live
+                    .publish_reload(replace(&reference, 0.25, 4800));
+            }
+            for seq in at..at + 13 {
+                let actual = output(&mut changing, seq);
+                if age != 6 || seq < at + 10 {
+                    let expected = output(&mut reference, seq);
+                    assert_eq!(
+                        actual, expected,
+                        "tracking={tracking}, age={age}, seq={seq}"
+                    );
+                }
+            }
+            assert!(!changing.transition.fading());
+            assert_eq!(changing.last[0], 2);
+        }
+    }
+}
+
+#[test]
+fn identical_room_files_during_a_mode_edit_follow_the_scalar_reference() {
+    for tracking in [false, true] {
+        for (age, lfe_db) in [(1, 0.), (5, -3.), (6, -6.)] {
+            let mut changing = crossfeed_with_dormant_room(tracking);
+            let mut reference = crossfeed_with_dormant_room(tracking);
+            let at = 4 + age;
+            for s in [&mut changing, &mut reference] {
+                scalar_mode(s, 2);
+                for seq in 4..at {
+                    output(s, seq);
+                }
+            }
+            let edit = |cfg: &mut NativeBinauralConfig| {
+                cfg.mode = 2;
+                cfg.lfe_db = lfe_db;
+                cfg.match_loudness = u32::from(lfe_db != 0.);
+            };
+            let mut scalar = native();
+            edit(&mut scalar);
+            let update = unsafe { reference.live.prepare_reload(&scalar) }.unwrap();
+            reference.live.publish_reload(update);
+            let request = file("wav", &matrix(0.75, 2400), |path| {
+                let mut cfg = v3(REPLACE_PROFILES);
+                cfg.base.base.brir = path;
+                edit(&mut cfg.base.base);
+                unsafe { changing.live.prepare_reload(cfg.ptr()) }.unwrap()
+            });
+            let bank = request.words[BANK_ID];
+            changing.live.publish_reload(request);
+            for seq in at..at + 9 {
+                let actual = output(&mut changing, seq);
+                let expected = output(&mut reference, seq);
+                assert_eq!(
+                    actual, expected,
+                    "tracking={tracking}, age={age}, seq={seq}"
+                );
+                assert!(!changing.transition.fading());
+                assert_eq!(changing.last[BANK_ID], bank);
+            }
+        }
+    }
+}
+
+#[test]
+fn reloading_the_same_head_without_a_room_keeps_the_mode_fade() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("binaural-renderer/data/sadie-h7.sofa");
+    let head = CString::new(path.to_str().unwrap()).unwrap();
+    for tracking in [false, true] {
+        for initial in [0, 1] {
+            let target = 1 - initial;
+            let start = || {
+                let mut cfg = v3(TRACKING);
+                cfg.base.base.mode = initial;
+                let mut s = if tracking {
+                    unsafe { Stage::new(cfg.ptr(), false) }.unwrap()
+                } else {
+                    let plain = NativeBinauralConfig {
+                        mode: initial,
+                        ..native()
+                    };
+                    unsafe { Stage::new(&plain, false) }.unwrap()
+                };
+                for seq in 0..3 {
+                    output(&mut s, seq);
+                }
+                scalar_mode(&s, target);
+                output(&mut s, 3);
+                s
+            };
+            let mut changing = start();
+            let mut reference = start();
+            let mut reload = v3(REPLACE_PROFILES);
+            let mut scalar = native();
+            for cfg in [&mut reload.base.base, &mut scalar] {
+                cfg.mode = target;
+                cfg.lfe_db = -6.;
+                cfg.match_loudness = 1;
+            }
+            reload.base.base.sofa = head.as_ptr();
+            let new = unsafe { changing.live.prepare_reload(reload.ptr()) }.unwrap();
+            let update = unsafe { reference.live.prepare_reload(&scalar) }.unwrap();
+            changing.live.publish_reload(new);
+            reference.live.publish_reload(update);
+            for seq in 4..9 {
+                let actual = output(&mut changing, seq);
+                assert_eq!(actual, output(&mut reference, seq));
+                assert!(!changing.transition.fading());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_cold_room_can_be_superseded_or_canceled_without_ever_becoming_audible() {
     for tracking in [false, true] {

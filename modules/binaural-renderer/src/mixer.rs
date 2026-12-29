@@ -186,6 +186,7 @@ pub(crate) struct Mixer {
     measured_warmup: usize,
     warming: usize,
     mode: BinauralMode,
+    previous_mode: BinauralMode,
     current: [f32; 3],
     origin: [f32; 3],
     angle: f32,
@@ -223,6 +224,7 @@ impl Mixer {
             measured_warmup,
             warming: 0,
             mode: c.mode,
+            previous_mode: c.mode,
             current: unit(c.mode),
             origin: unit(c.mode),
             angle: 0.,
@@ -277,6 +279,7 @@ impl Mixer {
             // Retarget from the actual instantaneous vector, even during a
             // previous fade. Slerp preserves unit power for all three weights.
             self.origin = self.current;
+            self.previous_mode = self.mode;
             self.mode = c.mode;
             self.angle = self.origin[self.mode as usize].clamp(0., 1.).acos();
             if self.angle < 1e-5 {
@@ -296,6 +299,12 @@ impl Mixer {
         for (r, g) in self.lfe.iter_mut().zip(bass(c)) {
             r.set(g);
         }
+    }
+    /// The last silent warmup sample can end exactly on a block boundary.
+    /// Test the actual weight rather than just the remaining warmup time.
+    pub(super) fn unheard_room_origin(&self) -> Option<BinauralMode> {
+        (self.mode == BinauralMode::MeasuredControlRoomBrir && self.current[2] == 0.)
+            .then_some(self.previous_mode)
     }
     pub fn active(&self) -> [bool; 3] {
         std::array::from_fn(|i| self.current[i] > 0. || self.mode as usize == i)

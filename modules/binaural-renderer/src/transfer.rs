@@ -6,11 +6,11 @@ use std::{mem::swap, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum ActiveTransfer {
-    /// The current engine accepted the new inactive room.
+    /// The current engine accepted the edit without replacing its active path.
     KeepCurrent,
     /// The replacement now owns the live state. Exchange the two handles.
     UseNew,
-    /// Both engines are unchanged. The host must crossfade the outputs.
+    /// Each engine keeps its assets. The host must crossfade the outputs.
     Fade,
 }
 
@@ -61,10 +61,56 @@ impl BinauralEngine {
     /// other on a non-render thread. No buffers are allocated or dropped.
     #[inline(never)]
     pub fn retain_active(&mut self, replacement: &mut Self, same_brir: bool) -> ActiveTransfer {
+        if !Arc::ptr_eq(&self.slot, &replacement.slot)
+            || self.native_bus.is_some() != replacement.native_bus.is_some()
+        {
+            return ActiveTransfer::Fade;
+        }
+        let same_room = same_brir
+            && self.config.brir.decay_trim_s == replacement.config.brir.decay_trim_s
+            && matches!(
+                (&self.measured, &replacement.measured),
+                (None, None)
+                    | (
+                        Some(MeasuredRoomState::Matrix(_)),
+                        Some(MeasuredRoomState::Matrix(_))
+                    )
+                    | (
+                        Some(MeasuredRoomState::Scene(_)),
+                        Some(MeasuredRoomState::Scene(_))
+                    )
+            );
+        // Reopening the same assets during a mode change is a scalar edit.
+        // Keep the warmup and fade clocks instead of mixing correlated copies.
+        if self.mixer.fading()
+            && !replacement.mixer.fading()
+            && same_room
+            && self.head.same_source(&replacement.head)
+            && self.room.same_alignment(&replacement.room)
+            && self.update_scalars(&replacement.config)
+        {
+            swap(
+                &mut self.config.hybrid.sofa_path,
+                &mut replacement.config.hybrid.sofa_path,
+            );
+            swap(
+                &mut self.config.brir.brir_path,
+                &mut replacement.config.brir.brir_path,
+            );
+            return ActiveTransfer::KeepCurrent;
+        }
+        // A scalar mode edit can already be warming a dormant room when a
+        // new file arrives. Do not fade that superseded room into the old
+        // side of the resource transition. Retarget from the actual mix,
+        // preserving any room that has already contributed to the output.
+        if let Some(origin) = self.mixer.unheard_room_origin() {
+            let active = self.mixer.active();
+            self.config.mode = origin;
+            self.mixer.update(&self.config);
+            self.retire_inactive(active);
+        }
         if self.mixer.fading()
             || replacement.mixer.fading()
-            || !Arc::ptr_eq(&self.slot, &replacement.slot)
-            || self.native_bus.is_some() != replacement.native_bus.is_some()
             || !same_audible_controls(&self.config, &replacement.config)
         {
             return ActiveTransfer::Fade;
@@ -95,19 +141,7 @@ impl BinauralEngine {
                 return ActiveTransfer::KeepCurrent;
             }
             BinauralMode::MeasuredControlRoomBrir => {
-                if !same_brir
-                    || self.config.brir.decay_trim_s != replacement.config.brir.decay_trim_s
-                    || !matches!(
-                        (&self.measured, &replacement.measured),
-                        (
-                            Some(MeasuredRoomState::Matrix(_)),
-                            Some(MeasuredRoomState::Matrix(_))
-                        ) | (
-                            Some(MeasuredRoomState::Scene(_)),
-                            Some(MeasuredRoomState::Scene(_))
-                        )
-                    )
-                {
+                if !same_room {
                     return ActiveTransfer::Fade;
                 }
                 self.swap_room(replacement);

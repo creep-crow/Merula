@@ -1371,8 +1371,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "6dda8f20caac579aadd6487cc630a31f5d8b8f70921db59b941cfef27f0689c3",
-      "bytes": 38054
+      "sha256": "4f46c825a56f15585cca5b15c3c2a98a194bcc6d0bf500391be35d92ab977d3d",
+      "bytes": 38272
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1390,10 +1390,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/mixer.rs",
-      "sha256": "d710e1f2c005bccadecd523537584faf41b4f00a8198327686a89191643e18c1",
+      "sha256": "b0bb4e4e53583e3a2d08fd428eaecb4db0ee2afb950910ff5ce0245e39f71521",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 11999
+      "bytes": 12467
     },
     {
       "path": "modules/binaural-renderer/src/nupols.rs",
@@ -1560,8 +1560,8 @@
       "path": "modules/binaural-renderer/src/transfer.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "c6cd718380f0565c080c149fcab73d0744178c5a77a284814933e33f4b3b51b3",
-      "bytes": 5520
+      "sha256": "f9370d1fca1c3fabc9a56ad1c3a43509afb33791d668a5d55588f87f3a704b17",
+      "bytes": 6929
     },
     {
       "path": "modules/binaural-renderer/src/upsample.rs",
@@ -2488,8 +2488,8 @@
       "path": "modules/croksor/src/render/phase2_profiles.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "4a0abcfdb1fe61757dad708e4798dd46614a1cda15aaf05e36cdbacc8fad835b",
-      "bytes": 19247
+      "sha256": "3ae0dced4c54084d9182958ca2dbb25ea1f88f16711e38d617cff21ef47ba6f6",
+      "bytes": 25070
     },
     {
       "path": "modules/croksor/src/render/phase2_realtime.rs",
