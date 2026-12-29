@@ -33,27 +33,26 @@ struct Live {
   return pipeline.submit(input,first,epoch)?first+1:0;
  }
  bool read(uint64_t source,unsigned sourceEpoch,float*out){
-  bool ready=true;
-  for(unsigned i=0;i<B;i++){auto&r=pipeline.result[(source+i)%R];auto expected=tag(sourceEpoch,source+i);
-   if(r.stamp.load(std::memory_order_acquire)!=expected){ready=false;break;}
-   for(unsigned c=0;c<12;c++)out[c*B+i]=r.pcm[c].load(std::memory_order_relaxed);
-   std::atomic_thread_fence(std::memory_order_acquire);
-   if(r.stamp.load(std::memory_order_relaxed)!=expected){ready=false;break;}
+  bool ready=false;
+  if constexpr (B%HalfBlock==0){
+   if((source%HalfBlock)==0){
+    ready=nsp_joint::readOutputAligned(pipeline.result,source,B,sourceEpoch,out);
+   }else{
+    ready=pipeline.readOutputRange(source,B,sourceEpoch,out);
+   }
+  }else{
+   ready=pipeline.readOutputRange(source,B,sourceEpoch,out);
   }
   if(ready)available++;else{
-   auto&input=pipeline.raw[source%R];
-   lastFallbackAgeUs=input.stamp.load(std::memory_order_acquire)==tag(sourceEpoch,source)
-       ? (nowNs()-input.submittedNs.load(std::memory_order_relaxed))/1000 : -1;
+   int64_t submittedNs=0;
+   lastFallbackAgeUs=nsp_joint::readRawSubmittedNs(pipeline.raw,source,sourceEpoch,submittedNs)
+       ? (nowNs()-submittedNs)/1000 : -1;
    std::fill_n(out,12*B,0.f);fallback++;
   }
   return ready;
  }
  bool ready(uint64_t source,unsigned sourceEpoch) const {
-  const auto last=source+B-1;
-  // The residual worker publishes source samples in order. Check both ends
-  // to reject a stale ticket whose beginning was already recycled.
-  return pipeline.result[last%R].stamp.load(std::memory_order_acquire)==tag(sourceEpoch,last)
-      && pipeline.result[source%R].stamp.load(std::memory_order_acquire)==tag(sourceEpoch,source);
+  return nsp_joint::readyOutputSlots(pipeline.result,source,B,sourceEpoch);
  }
  bool process(const float*input,float*out,unsigned nextEpoch){
   if(!nextEpoch||nextEpoch>=0xffffff){std::fill_n(out,12*B,0.f);return false;}

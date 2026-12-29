@@ -6071,22 +6071,29 @@
       "path": "modules/semantic-separator/joint_deadline_probe.cpp",
       "sourcePath": "modules/semantic-separator/joint_deadline_probe.cpp",
       "sourceSha256": "ac8f6a719154fbe9de48ee86f0d68614417b93aef15659ac00791249fe779598",
-      "sha256": "daa9722b8e5946be0245abe696736d241b28e50ee8f416e76e23f946688a7b6b",
+      "sha256": "32a28cc0c32fd150b5a0075889329e81150c5c0ee167376e6c4fc14daf032fb6",
       "bytes": 10697
     },
     {
       "path": "modules/semantic-separator/joint_live.cpp",
       "sourcePath": "modules/semantic-separator/joint_live.cpp",
       "sourceSha256": "7699a5c9cf0859e524a5259cae6d15716a79160e85c22a89b1c181b608f0b04e",
-      "sha256": "1b488bb5a56de042e6940a636b557081ea4f77ba4706d40e3aec5ce2c23b45c8",
+      "sha256": "21eef036aad7e4bc6087c296af8065d98d982d07255707152f506c13cb195a61",
       "bytes": 7878
     },
     {
       "path": "modules/semantic-separator/joint_pipeline.h",
       "sourcePath": "modules/semantic-separator/joint_pipeline.h",
       "sourceSha256": "c1d61364f0b9dacfe09167f618b1fb49d6620a9dd2fb407a33c3edc2dfaccffe",
-      "sha256": "42360001f94a5502fc3b4112b42f83ba5932e7771156dd9300b39a11e2e860fd",
+      "sha256": "dd3ca29560fe64dc943d1a5e332409ff13a7e0e79f1225b1333f06f6e417d27e",
       "bytes": 29259
+    },
+    {
+      "path": "modules/semantic-separator/joint_planar_ring.h",
+      "sourcePath": "modules/semantic-separator/joint_planar_ring.h",
+      "origin": "public-maintained",
+      "sha256": "397c37ba0249f31d1c7d1bc705d6bb803931b8fce4ad5aaebfa2f900230ebaee",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/semantic-separator/shared_model_probe.cpp",
@@ -6094,6 +6101,13 @@
       "sourceSha256": "668509fd9be4f96a00b8da6e25f32e2c0e1622c777fbc8d4fe14d125084f7266",
       "sha256": "668509fd9be4f96a00b8da6e25f32e2c0e1622c777fbc8d4fe14d125084f7266",
       "bytes": 1860
+    },
+    {
+      "path": "modules/semantic-separator/test_planar_ring.cpp",
+      "sourcePath": "modules/semantic-separator/test_planar_ring.cpp",
+      "origin": "public-maintained",
+      "sha256": "c5899b21e55433bd7edf50a1e092acf71a42ea78cd5e64e9af8053c8d65b2114",
+      "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10"
     },
     {
       "path": "modules/semantic-separator/vendor/STEMGENRT-LICENSE.md",

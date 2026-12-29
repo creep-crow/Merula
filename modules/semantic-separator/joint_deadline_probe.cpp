@@ -25,10 +25,10 @@ int wmain(int argc,wchar_t**argv){try{
    int64_t dueNs=ctx->originNs.load()+(source+consumerDeadline)*1000000000LL/48000;
    int64_t remaining=dueNs-nowNs();if(remaining>0){LARGE_INTEGER due;due.QuadPart=-std::max<int64_t>(1,remaining/100);SetWaitableTimer(tick,&due,0,nullptr,nullptr,FALSE);WaitForSingleObject(tick,1000);}
    if(source>=48000)deviceWakeUs.add((nowNs()-dueNs)*1e-3);
-   bool ok=true,allPresent=true;int64_t latest=0;
-   for(unsigned i=0;i<240;i++){auto&o=ctx->result[(source+i)%R];if(o.stamp.load(std::memory_order_acquire)!=tag(1,source+i)){ok=false;allPresent=false;deviceMissingFrames++;continue;}
-    auto ready=o.readyNs.load(std::memory_order_relaxed);latest=std::max(latest,ready);if(ready>dueNs)ok=false;for(auto&v:o.pcm)if(!std::isfinite(v.load(std::memory_order_relaxed)))deviceNonfinite++;
-   }
+   auto check=ctx->checkOutputRange(source,240,1,dueNs);
+   deviceMissingFrames+=check.missingFrames;
+   deviceNonfinite+=check.nonfiniteSamples;
+   bool ok=check.ok,allPresent=check.allPresent;int64_t latest=check.latestReadyNs;
    if(source>=48000){deviceChecked++;if(!ok){deviceMissed++;deviceLongestRun=std::max(deviceLongestRun,++run);}else run=0;if(allPresent)deviceRequiredMs.add((latest-ctx->originNs.load())*1e-6-source/48.);}
    else if(!ok)deviceStartupMissed++;
   }
@@ -44,10 +44,11 @@ int wmain(int argc,wchar_t**argv){try{
   ctx->submit(audio.data(),frame,epoch);
   // Deadline is relative to arrival of the complete source block at the
   // separation stage. Capture batching is reported separately, not hidden.
-  if(frame>=deadline){uint64_t source=frame-deadline;bool ok=true;
+  if(frame>=deadline){uint64_t source=frame-deadline;
    int64_t deadlineNs=ctx->originNs.load()+(source+B+deadline)*1000000000LL/48000;
-   for(unsigned i=0;i<B;i++){auto&o=ctx->result[(source+i)%R];if(o.stamp.load(std::memory_order_acquire)!=tag(epoch,source+i)){ok=false;continue;}if(o.readyNs.load(std::memory_order_relaxed)>deadlineNs)ok=false;for(auto&v:o.pcm)if(!std::isfinite(v.load(std::memory_order_relaxed)))nonfinite++;
-   }
+   auto check=ctx->checkOutputRange(source,B,epoch,deadlineNs);
+   nonfinite+=check.nonfiniteSamples;
+   bool ok=check.ok;
    if(block>48000/B&&source+B<=programFrames){checked++;if(!ok){miss++;run++;maxRun=std::max(maxRun,run);}else run=0;}
   }
  }
