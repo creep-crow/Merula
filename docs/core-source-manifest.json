@@ -1074,11 +1074,11 @@
     },
     {
       "path": "modules/audio-backends/tests/wasapi_pool_tests.cpp",
-      "sha256": "a35a8deafda175cc470a1ca84381cda796d51815e076861807f973c69738e6f1",
+      "sha256": "e7ad2fe3696123466b0a04169048d4e5e399539dce50b1ab19c03739601c3c5b",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
       "size": 138493,
-      "bytes": 169111
+      "bytes": 169145
     },
     {
       "path": "modules/audio-backends/third_party/asio/LICENSE.txt",
@@ -1434,8 +1434,8 @@
       "path": "modules/binaural-renderer/src/lib.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "77b642d6da0fc92fe7f3f3e9fa2880a09278467369ff251fa31dbebfbbabf8c5",
-      "bytes": 38272
+      "sha256": "11d8eea2f7656a3aad495c5a1105de34a665fbb3e60430b3dcbd88565cbcddbf",
+      "bytes": 39012
     },
     {
       "path": "modules/binaural-renderer/src/mesh.rs",
@@ -1551,10 +1551,10 @@
     },
     {
       "path": "modules/binaural-renderer/src/routing.rs",
-      "sha256": "c89f9c10eea15b259661c4971d9b28c8448e2db9b1d1b7c3d3d21e2346e1544a",
+      "sha256": "ae59b44d3e927c02624b79ee46efb7b19393770650959f97c6d4943d1bea42e0",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 24399
+      "bytes": 29716
     },
     {
       "path": "modules/binaural-renderer/src/scene.rs",
@@ -2558,8 +2558,8 @@
       "path": "modules/croksor/src/render/phase2_realtime.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "ef5dd2e81bc1c44cecd1bc8207e12d34611d495eb1593da3ebce6d1774e97cae",
-      "bytes": 18954
+      "sha256": "fdf3b8abca93132b908357be0de7948da78e727618d4a230f3c78e269478ad8a",
+      "bytes": 18752
     },
     {
       "path": "modules/croksor/src/render/profile_exchange.rs",

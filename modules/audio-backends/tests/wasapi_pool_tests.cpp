@@ -2518,7 +2518,6 @@ void testDrainResumePartialTailZeroSkew() {
   }
 
   // Execute a short (< 250 ms simulated) drain on a helper thread while stepping simulated periods.
-  const uint64_t producedBeforeDrain = h.getProducedFrames();
   const uint64_t drainStartSimNs = h.cfg.simQpcNs.load(std::memory_order_acquire);
   std::atomic<bool> drainDone{false};
   int drainRc = -99;
@@ -2527,8 +2526,10 @@ void testDrainResumePartialTailZeroSkew() {
     drainDone.store(true, std::memory_order_release);
   });
 
-  // Wait for draining=true to flush the held-back resampler lookahead frames before stepping periods.
-  h.waitProducedAtLeast(producedBeforeDrain + 1,
+  // Wait for draining=true to flush any held-back resampler lookahead frames
+  // before stepping periods (on 48 kHz zero-lookahead unity bypass, all
+  // h.srcFrame frames are already produced prior to drain).
+  h.waitProducedAtLeast(h.srcFrame,
                         "Timed out waiting for nsp_wasapi_drain to flush resampler lookahead");
 
   uint64_t drainPeriods = 0;

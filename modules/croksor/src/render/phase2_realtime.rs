@@ -9,7 +9,7 @@ use std::{
     ptr::null,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -42,9 +42,11 @@ fn packet(types: &[u32]) -> Vec<u8> {
 // Materialize the local file only during control-side preparation. A callback
 // attempting to reopen a room will find that its source is already gone.
 fn with_file<T>(multichannel: bool, prepare: impl FnOnce(*const c_char) -> T) -> T {
+    static FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::current_exe()
         .unwrap()
-        .with_file_name(format!("g8-room-{}.wav", std::process::id()));
+        .with_file_name(format!("g8-room-{}-{seq}.wav", std::process::id()));
     let file = CString::new(path.to_str().unwrap()).unwrap();
     fs::File::create_new(&path)
         .unwrap()
@@ -179,24 +181,28 @@ fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
     // Keep rendering on this thread while the two live-control producers run
     // independently. This exercises the product boundary under the same
     // control/pose contention that a host presents at runtime.
-    let cfg = profile_config(null(), TRACKING);
-    // SAFETY: the complete v3 configuration remains valid through construction.
-    let mut stage = unsafe { Stage::new(std::ptr::from_ref(&cfg).cast(), false) }.unwrap();
+    let mut stage = with_file(false, |path| {
+        let cfg = profile_config(path, TRACKING);
+        // SAFETY: the complete v3 configuration remains valid through construction.
+        unsafe { Stage::new(std::ptr::from_ref(&cfg).cast(), false) }
+    })
+    .unwrap();
     stage.ingest.enable_unified();
     let live = Arc::clone(&stage.live);
     let stop = Arc::new(AtomicBool::new(false));
 
-    let (control_tx, control_rx) = mpsc::channel::<u32>();
+    let (control_tx, control_rx) = mpsc::channel::<(u32, u32)>();
     let control_live = Arc::clone(&live);
     let control_stop = Arc::clone(&stop);
     let control = thread::spawn(move || {
         while !control_stop.load(Ordering::Acquire) {
-            let target = match control_rx.recv_timeout(Duration::from_millis(2)) {
-                Ok(target) => target,
+            let (mode, target) = match control_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(update) => update,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let request = NativeBinauralConfig {
+                mode,
                 max_direct: target,
                 ..config_for_stage()
             };
@@ -234,11 +240,11 @@ fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
     let mut probe = Probe::new();
     let mut full = 0usize;
     let mut switches = 0usize;
-    let mut previous_target = None;
-    // Probe::report has a fixed BLOCKS contract (1_000..BLOCKS full blocks)
-    // shared with the renderer integration test. Keep the concurrent
-    // control/pose run at the same measured length and vary object count
-    // periodically so its p99.9, full-block count, and wait bitmap stay valid.
+    let mut previous_mode = None;
+    // Probe::report has a fixed BLOCKS contract (1_000..BLOCKS full blocks and
+    // >250 blocks per requested mode) shared with the renderer integration
+    // test. Cycle all three modes and K targets concurrently with the 400 Hz
+    // pose writer so its p99.9, full-block count, and wait bitmap stay valid.
     for i in 0..(WARMUP + BLOCKS) {
         let (count, pcm) = if i % 16 == 0 {
             (16, few.as_slice())
@@ -246,18 +252,16 @@ fn g8_stage_has_concurrent_control_and_400hz_pose_writers() {
             (OBJECTS, all.as_slice())
         };
         let sources = [(0, count, pcm, 1), (1, 17, beds.as_slice(), 1)];
+        let mode = [1, 2, 0][(i / 51) % 3];
         let target = [0, 16, 64][(i / 23) % 3];
-        control_tx.send(target).unwrap();
+        control_tx.send((mode, target)).unwrap();
         if i >= WARMUP {
             full += usize::from(count == OBJECTS);
-            if previous_target
-                .replace(target)
-                .is_some_and(|old| old != target)
-            {
+            if previous_mode.replace(mode).is_some_and(|old| old != mode) {
                 switches += 1;
             }
         }
-        probe.measure(i, 1, || {
+        probe.measure(i, mode as usize, || {
             stage
                 .process(i as u64, &sources, &mut tap, true, None, &mut out)
                 .unwrap();
@@ -340,21 +344,9 @@ fn stage_preserves_requested_k_during_migration_for_all_transport_versions() {
             render(0, 0);
         }
         // After crossfeed has retired the hybrid engine, no previous object
-        // history remains. The shared renderer-owned budget still admits a
-        // new target at most two seats per 480-frame callback, regardless of
-        // whether tracking is enabled or a mode is being reactivated.
+        // history remains. A new target is effective on the next activation.
         assert_eq!(render(0, 64), 0);
-        active = 0;
-        for _ in 0..32 {
-            let next = render(1, 64);
-            assert!(active.abs_diff(next) <= 2);
-            assert!(next.abs_diff(64) < active.abs_diff(64));
-            active = next;
-            if active == 64 {
-                break;
-            }
-        }
-        assert_eq!(active, 64);
+        assert_eq!(render(1, 64), 64);
     }
 }
 

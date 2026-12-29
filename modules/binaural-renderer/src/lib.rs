@@ -832,16 +832,17 @@ impl BinauralEngine {
         // Skip the per-source send entirely in a settled dry session.
         let wet = active[1] && self.room.rendering();
         let route_active = [stereo_active, active[1], wet];
-        // K-step throttling lives in the routing layer, and is advanced even
-        // while spatial rendering is temporarily inactive so a re-enabled
-        // session cannot start a burst of simultaneous A/B migrations.
-        let direct_limit = self
-            .routes
-            .effective_direct_budget(self.config.hybrid.max_direct_objects, scene.frames);
         if stereo_active {
             self.stereo.fill([0.; 2]);
         }
         let direct = if active[1] {
+            // Advance K-step throttling only while the spatial route bank is
+            // active; once crossfeed or BRIR retires the bank (`routes.reset`),
+            // reactivation starts cleanly from the new target without a stale
+            // ramp accumulated while inactive.
+            let direct_limit = self
+                .routes
+                .effective_direct_budget(self.config.hybrid.max_direct_objects, scene.frames);
             self.spatial.fill([0.; 2]);
             if wet {
                 self.send.fill([0.; 4]);

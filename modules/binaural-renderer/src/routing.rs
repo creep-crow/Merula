@@ -276,11 +276,16 @@ struct DirectBudgetState {
 }
 
 impl DirectBudgetState {
+    // Leading-edge token bucket: once idle, the first seat change starts on
+    // sample 0 regardless of callback length (1..4096 frames), while further
+    // seats still respect the 2-seats-per-480-frames rate bound.
+    const READY: usize = DIRECT_BUDGET_PACKET - 1;
+
     fn new(requested: usize) -> Self {
         Self {
             current: requested,
             target: requested,
-            units: 0,
+            units: Self::READY,
             frozen: false,
         }
     }
@@ -290,11 +295,12 @@ impl DirectBudgetState {
             self.frozen = false;
             return self.current;
         }
-        if requested != self.target {
-            self.target = requested;
-            self.units = 0;
-        }
+        self.target = requested;
         if self.current == self.target {
+            self.units = self
+                .units
+                .saturating_add(frames.saturating_mul(DIRECT_BUDGET_STEP))
+                .min(Self::READY);
             return self.current;
         }
         self.units = self
@@ -321,7 +327,7 @@ impl DirectBudgetState {
         // cannot start a second cohort of A/B migrations while the other bank
         // is still fading. The next ordinary block observes the requested
         // target again and resumes the frame-scaled ramp.
-        self.units = 0;
+        self.units = self.units.min(Self::READY);
         self.frozen = true;
     }
 }
@@ -785,12 +791,24 @@ mod direct_budget_tests {
     #[test]
     fn scales_two_seats_per_480_frames_across_tracking_slices() {
         let mut budget = DirectBudgetState::new(64);
-        assert_eq!(budget.advance(0, 119), 64);
-        assert_eq!(budget.advance(0, 120), 64);
         assert_eq!(budget.advance(0, 120), 63);
         assert_eq!(budget.advance(0, 120), 63);
         assert_eq!(budget.advance(0, 120), 62);
+        assert_eq!(budget.advance(0, 120), 62);
         assert_eq!(DIRECT_BUDGET_STEP * DIRECT_BUDGET_PACKET, 960);
+
+        // Split-block parity: a 1-seat edit from steady state starts on
+        // sample 0 for any block size while 480 single-sample callbacks still
+        // release at most two seats.
+        for block in [1, 31, 127, 251, 480, 1003, 4096] {
+            let mut split = DirectBudgetState::new(1);
+            assert_eq!(split.advance(0, block), 0, "block={block}");
+        }
+        let mut single = DirectBudgetState::new(64);
+        for _ in 0..480 {
+            single.advance(0, 1);
+        }
+        assert_eq!(single.current, 62);
     }
 
     #[test]
