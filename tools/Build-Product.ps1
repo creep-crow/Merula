@@ -25,6 +25,19 @@ if($WasapiUpmix){
 $croksorOptions=@('-TargetDirectory','build/nsp-product/runtime','-Features','aoip-output')
 if(-not $SkipCroksorTests){$croksorOptions+='-Test'}
 Build-Step 'modules/croksor/Build.ps1' $croksorOptions
+# The inspection CLI is a standalone Rust binary, but it ships with the
+# product runtime so install-layout validation can use the same canonical
+# SOFA classification code as the renderer.  Keep its release artifact beside
+# nsp_croksor.dll under the runtime release directory.
+$env:CARGO_HOME=Join-Path $root 'work/rust/cargo'
+$env:RUSTUP_HOME=Join-Path $root 'work/rust/rustup'
+$env:CARGO_TARGET_DIR=Join-Path $root 'build/nsp-product/runtime'
+$cargo=Join-Path $env:CARGO_HOME 'bin/cargo.exe'
+if(-not(Test-Path -LiteralPath $cargo -PathType Leaf)){throw "Pinned Cargo executable is missing: $cargo"}
+& $cargo '+1.97.1-x86_64-pc-windows-gnullvm' build --release --locked --offline --manifest-path (Join-Path $root 'modules/binaural-renderer/Cargo.toml') --bin merula-binaural-inspect
+if($LASTEXITCODE){throw 'Binaural inspection CLI build failed'}
+$inspectCli=Join-Path $env:CARGO_TARGET_DIR 'release/merula-binaural-inspect.exe'
+if(-not(Test-Path -LiteralPath $inspectCli -PathType Leaf)){throw "Binaural inspection CLI artifact is missing: $inspectCli"}
 $frontend=Join-Path $root 'build/nsp-product/web'
 New-Item -ItemType Directory -Force $frontend | Out-Null
 Copy-Item -Path "$root/modules/visualization-frontend/*" -Destination $frontend -Recurse -Force

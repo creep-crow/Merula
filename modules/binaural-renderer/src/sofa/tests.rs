@@ -132,6 +132,20 @@ fn malformed_files_and_wrong_sample_rate_fail_closed() {
     assert!(RoomProfile::from_bytes(CARDINAL.to_vec()).is_err());
 }
 
+#[test]
+fn hrir_direction_zero_and_nonfinite_are_rejected_before_normalization() {
+    for direction in [[0.0, 0.0, 0.0], [f32::NAN, 0.0, 1.0], [f32::INFINITY, 0.0, 1.0]] {
+        let error = normalize_direction(direction, 7).expect_err("invalid direction accepted");
+        match error {
+            BinauralError::SofaLoadFailed(reason) => {
+                assert!(reason.contains("index 7"));
+                assert!(reason.contains("non-finite or zero radius"));
+            }
+            other => panic!("expected SOFA load failure, got {other:?}"),
+        }
+    }
+}
+
 fn near(a: f32, b: f32, tolerance: f32) {
     assert!(
         (a - b).abs() <= tolerance,

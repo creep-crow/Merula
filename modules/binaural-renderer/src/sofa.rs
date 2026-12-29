@@ -181,6 +181,16 @@ fn length([x, y, z]: [f32; 3]) -> f32 {
     x.hypot(y).hypot(z)
 }
 
+fn normalize_direction(point: [f32; 3], index: usize) -> Result<([f32; 3], f32)> {
+    let radius = length(point);
+    if !radius.is_finite() || radius <= 1e-6 {
+        return Err(invalid(format!(
+            "Invalid HRIR direction at index {index}: non-finite or zero radius"
+        )));
+    }
+    Ok((point.map(|x| x / radius), radius))
+}
+
 fn measured_radius(rows: &[Measurement]) -> Option<f32> {
     // Some files (e.g. HUTUBS pp2) report ±0.75 m. These positions
     // unambiguously specify ear order, but would attenuate every ITD by
@@ -202,10 +212,10 @@ pub(crate) fn raw_hrir(bytes: Vec<u8>) -> Result<RawHrir> {
     let asset = container::read(bytes, Kind::Hrir)?;
     let mut directions = asset.relative_m;
     let mut distances = Vec::with_capacity(directions.len());
-    for p in &mut directions {
-        let r = length(*p);
-        distances.push(r);
-        *p = p.map(|x| x / r);
+    for (index, p) in directions.iter_mut().enumerate() {
+        let (unit, radius) = normalize_direction(*p, index)?;
+        distances.push(radius);
+        *p = unit;
     }
     let measured_radius = measured_radius(&asset.measurements);
     // The direct path retains the interaural difference. Remove each
