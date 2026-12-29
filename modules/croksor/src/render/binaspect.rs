@@ -380,7 +380,7 @@ fn run_worker(shared: Arc<Shared>) {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(ANALYSIS_SIZE);
     let scratch_len = fft.get_inplace_scratch_len();
-    let mut scratch = fft.make_scratch_vec();
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()];
     if scratch.len() < scratch_len {
         scratch.resize(scratch_len, Complex::new(0.0, 0.0));
     }
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn swapping_channels_mirrors_both_histograms() {
-        let samples = (0..9600)
+        let samples = (0..9600usize)
             .map(|frame| {
                 let left = (((frame.wrapping_mul(17) + 13) % 997) as f32 / 498.5) - 1.0;
                 let delayed = frame.saturating_sub(14);

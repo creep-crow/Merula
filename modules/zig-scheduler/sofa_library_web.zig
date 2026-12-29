@@ -184,6 +184,10 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     defer argv.deinit();
     var owned_args = std.ArrayList([]u8).init(u.a);
     defer for (owned_args.items) |arg| u.a.free(arg);
+    if (std.ascii.endsWithIgnoreCase(executable, ".cmd") or std.ascii.endsWithIgnoreCase(executable, ".bat")) {
+        try argv.append("cmd.exe");
+        try argv.append("/c");
+    }
     try argv.append(executable);
     try argv.append(command);
     var body_document: ?std.json.Parsed(u.Value) = null;
