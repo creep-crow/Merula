@@ -292,6 +292,21 @@ assert.equal(t('config.option.posModeDirection', {}, 'en'), 'Unit direction only
 assert.equal(t('config.option.posModeDirection', {}, 'zh'), '仅保留单位方向');
 assert.equal(t('config.unit.framesCompact', {}, 'en'), 'f');
 assert.equal(t('config.unit.framesCompact', {}, 'zh'), '帧');
+assert.equal(t('config.eq.importConvSkippedLsacNote', {count: 1}, 'en'), '1 FIR convolution file skipped in LSAC mode');
+assert.equal(t('config.eq.importConvSkippedLsacNote', {count: 2}, 'en'), '2 FIR convolution files skipped in LSAC mode');
+assert.equal(t('config.eq.importConvSkippedLsacNote', {count: 2}, 'zh'), 'LSAC 模式下已跳过 2 个 FIR 卷积文件');
+assert.equal(
+  t('config.eq.importConvSkippedLsacOnly', {count: 1}, 'en'),
+  'Skipped 1 FIR convolution file because LSAC manages its own filter bank. Existing EQ settings were not changed.',
+);
+assert.equal(
+  t('config.eq.importConvSkippedLsacOnly', {count: 2}, 'en'),
+  'Skipped 2 FIR convolution files because LSAC manages its own filter bank. Existing EQ settings were not changed.',
+);
+assert.equal(
+  t('config.eq.importConvSkippedLsacOnly', {count: 2}, 'zh'),
+  '由于 LSAC 使用独立滤波器组，已跳过 2 个 FIR 卷积文件。现有 EQ 设置未被修改。',
+);
 const configJsSource = readFileSync(new URL('./configuration.js', import.meta.url), 'utf8');
 assert.ok(!configJsSource.includes('Inferno AoIP'), 'configuration.js must not hardcode Inferno AoIP');
 const calibrationCssSource = readFileSync(new URL('./calibration.css', import.meta.url), 'utf8');

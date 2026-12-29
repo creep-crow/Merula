@@ -6106,6 +6106,210 @@ console.log('PASS cold-start exponential backoff, deduplicated offline UI, hidde
 }
 console.log('PASS context-aware save bar, inline structural guidance, Chinese restart copy, concurrent save warning, and preset overwrite confirmation');
 
+// Reconcile LSAC EQ/convolution import, session-stop solo UI reset, and WASAPI upmix disabled-state persistence.
+{
+ const previousLanguage=getLanguage();
+ const prior={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch,localStorage:globalThis.localStorage,setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout};
+ try{
+  const jsonHeaders={get:name=>name.toLowerCase()==='content-type'?'application/json; charset=utf-8':null};
+  const flushAsync=async()=>{for(let k=0;k<12;k++)await Promise.resolve();};
+
+  // 1. LSAC-mode REW/APO imports (en & zh): convolution-only stays clean without undo; mixed imports EQ only and warns without relative WAV error.
+  for(const locale of ['en','zh']){
+   setLanguage(locale);
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   const storage=new Map();
+   globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>0;
+   globalThis.clearTimeout=()=>{};
+   let lsacCfg={
+    renderer:'roar',outputBackend:'wasapi',outputLayout:'7.1.4',sampleRate:48000,
+    bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',
+    master:1,lsac:{enabled:true,filtersDir:'D:/lsac'},
+    outputProcessing:{trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}}
+   };
+   const savedConfigs=[];
+   globalThis.fetch=async(url,opts={})=>{
+    const method=opts.method??'GET';
+    if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'lsac-eq-token'})};
+    if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[]})};
+    if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+    if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+    if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'stopped',session:null}})};
+    if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'rev-lsac-1',config:structuredClone(lsacCfg),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+    if(url.endsWith('/config/playback')&&method==='PUT'){
+     const req=JSON.parse(opts.body);
+     lsacCfg=structuredClone(req.config);
+     savedConfigs.push(structuredClone(req.config));
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'rev-lsac-2',config:structuredClone(lsacCfg),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+    }
+    throw Error('Unexpected LSAC import fixture API '+method+' '+url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?lsac-eq-import=${locale}-${Date.now()}`);
+   const eqImport=()=>el('fields').querySelectorAll('input').find(i=>i.id==='eqImportFile');
+   const eqFeedback=()=>el('fields').querySelector('.eq-feedback');
+
+   // 1a. Convolution-only file (with relative path) in LSAC mode leaves form clean, omits undo, and shows explicit LSAC-skipped notice.
+   eqImport().files=[{name:'conv-only.txt',text:async()=>'Convolution: relative/room_48k.wav\n'}];
+   await eqImport().listeners.change();
+   assert.equal(el('dirtyState').textContent,'',`[${locale}] LSAC convolution-only import must not mark form dirty`);
+   assert.equal(el('undoAction').hidden,true,`[${locale}] LSAC convolution-only import must not show undo banner`);
+   assert.equal(eqFeedback().dataset.tone,'error',`[${locale}] LSAC convolution-only import uses error feedback tone`);
+   assert.equal(eqFeedback().textContent,el('result').textContent,`[${locale}] #eqFeedback mirrors #result`);
+   assert.ok(el('result').textContent.includes('LSAC'),`[${locale}] LSAC convolution-only notice mentions LSAC`);
+   assert.ok(!el('result').textContent.includes('relative/room_48k.wav'),`[${locale}] LSAC convolution-only notice omits relative WAV path warning`);
+   assert.equal(lsacCfg.outputProcessing.convolution,undefined,`[${locale}] LSAC convolution-only import leaves convolution unchanged`);
+
+   // 1b. Mixed EQ + preamp + relative convolution file in LSAC mode imports EQ only, marks dirty, warns about skipped convolution, and omits relative WAV path warning.
+   eqImport().files=[{name:'mixed.txt',text:async()=>'Preamp: -2.5 dB\nFilter 1: ON PK Fc 100 Hz Gain -3.0 dB Q 1.4\nConvolution: relative/room_48k.wav\n'}];
+   await eqImport().listeners.change();
+   assert.notEqual(el('dirtyState').textContent,'',`[${locale}] LSAC mixed import marks form dirty`);
+   assert.equal(el('undoAction').hidden,false,`[${locale}] LSAC mixed import exposes undo banner`);
+   assert.equal(eqFeedback().dataset.tone,'warn',`[${locale}] LSAC mixed import uses warn tone`);
+   assert.ok(el('result').textContent.includes('LSAC'),`[${locale}] LSAC mixed import warns that convolution was skipped in LSAC mode`);
+   assert.ok(!el('result').textContent.includes('relative/room_48k.wav'),`[${locale}] LSAC mixed import omits relative WAV path warning for skipped files`);
+   await el('configForm').listeners.submit({preventDefault(){}});
+   assert.equal(savedConfigs.length,1,`[${locale}] LSAC mixed import submits saved config`);
+   assert.equal(savedConfigs[0].outputProcessing.eq.preampDb,-2.5,`[${locale}] LSAC mixed import persists preamp`);
+   assert.equal(savedConfigs[0].outputProcessing.eq.globalBands.length,1,`[${locale}] LSAC mixed import persists EQ band`);
+   assert.equal(savedConfigs[0].outputProcessing.convolution,undefined,`[${locale}] LSAC mixed import leaves convolution absent`);
+  }
+
+  // 2. Session stop/fault transition in poll() clears soloChannels, removes row solo/dimmed attributes, and hides/disables Clear Solo without queuing stale solo sync.
+  {
+   setLanguage('en');
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   const storage=new Map();
+   globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   let scheduledPollFn=null;
+   globalThis.setTimeout=(fn)=>{scheduledPollFn=fn;return 1;};
+   globalThis.clearTimeout=()=>{};
+   let sessionState='running';
+   const dspRequests=[];
+   const soloCfg={
+    renderer:'roar',outputBackend:'asio',outputLayout:'7.1.4',sampleRate:48000,
+    bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{solo}',
+    master:1,outputProcessing:{trim:Array(12).fill(1),delayFrames:Array(12).fill(0),mute:Array(12).fill(false),invert:Array(12).fill(false),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}}
+   };
+   globalThis.fetch=async(url,opts={})=>{
+    const method=opts.method??'GET';
+    if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'solo-stop-token'})};
+    if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{id:'asio:{solo}',name:'Solo ASIO',channels:12}]})};
+    if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+    if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+    if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},activeConfigurationRevision:sessionState==='running'?'rev-solo-1':null,backend:{sessionState,session:sessionState==='running'?{playback:structuredClone(soloCfg),endpoint:'ep'}:null}})};
+    if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'rev-solo-1',config:structuredClone(soloCfg),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+    if(url.endsWith('/dsp/apply')&&method==='POST'){
+     const req=JSON.parse(opts.body);
+     dspRequests.push(req);
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'rev-solo-1',config:structuredClone(soloCfg),formDefaults:{pcmCapture:{},wasapiUpmix:{}},appliedLive:true,pendingLive:false,activeConfigurationRevision:'rev-solo-1',pendingConfigurationRevision:null,dspReloadError:null})};
+    }
+    throw Error('Unexpected solo-stop fixture API '+method+' '+url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?solo-stop=${Date.now()}`);
+   const soloBtn=index=>el('fields').querySelectorAll('button').find(b=>b.dataset.calToggle==='solo'&&b.dataset.channelIndex===String(index));
+   const clearSoloBtn=()=>el('fields').querySelectorAll('button').find(b=>b.dataset.clearSolo==='true');
+   soloBtn(3).onclick();
+   await flushAsync();
+   assert.equal(soloBtn(3).attrs['aria-pressed'],'true','Solo button pressed before stop');
+   assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,'true','Solo row marked data-solo=true before stop');
+   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,'true','Non-solo row dimmed before stop');
+   assert.equal(clearSoloBtn().hidden,false,'Clear Solo visible before stop');
+   assert.equal(clearSoloBtn().disabled,false,'Clear Solo enabled before stop');
+   assert.equal(dspRequests.length,1,'One live solo DSP request sent');
+
+   // Transition poll() to stopped session: solo UI and local solo state clear immediately.
+   sessionState='stopped';
+   assert.equal(typeof scheduledPollFn,'function','poll() scheduled via setTimeout');
+   await scheduledPollFn();
+   await flushAsync();
+   assert.equal(soloBtn(3).attrs['aria-pressed'],'false','Solo button cleared on session stop');
+   assert.equal(soloBtn(3).parentElement.parentElement.dataset.solo,undefined,'data-solo removed on session stop');
+   assert.equal(soloBtn(0).parentElement.parentElement.dataset.soloDimmed,undefined,'data-solo-dimmed removed on session stop');
+   assert.equal(clearSoloBtn().hidden,true,'Clear Solo hidden on session stop');
+   assert.equal(clearSoloBtn().disabled,true,'Clear Solo disabled on session stop');
+
+   // Session resumes: no stale solo sync is replayed.
+   sessionState='running';
+   await scheduledPollFn();
+   await flushAsync();
+   assert.equal(dspRequests.length,1,'No stale solo sync sent when session resumes');
+   assert.equal(clearSoloBtn().hidden,true,'Clear Solo stays hidden when session resumes');
+  }
+
+  // 3. Disabling PCM capture reconciles wasapiUpmix.enabled=false when wasapiUpmix exists, and keeps wasapiUpmix omitted when absent.
+  for(const hasExistingUpmix of [true,false]){
+   setLanguage('en');
+   const els=new Map();
+   const el=id=>{if(!els.has(id))els.set(id,new Element());return els.get(id);};
+   el('configForm').append(el('fields'));
+   const storage=new Map();
+   globalThis.localStorage={getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v))};
+   globalThis.document={getElementById:el,createElement:tag=>new Element(tag),hidden:false};
+   globalThis.window={addEventListener(){}};
+   globalThis.setTimeout=()=>0;
+   globalThis.clearTimeout=()=>{};
+   let upmixCfg={
+    renderer:'roar',outputBackend:'asio',outputLayout:'7.1.4',sampleRate:48000,
+    sourcePolicy:'unified',
+    bridgeDll:'D:/bridge.dll',asioDll:'D:/asio.dll',rendererDll:'D:/lira.dll',driver:'asio:{upmix}',
+    master:1,pcmCapture:{enabled:true},
+    ...(hasExistingUpmix?{wasapiUpmix:{enabled:true,dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}}:{}),
+    outputProcessing:{trim:Array(12).fill(1),delayFrames:Array(12).fill(0),limiter:{enabled:true,ceiling:0.99,releaseMs:50,lookaheadFrames:48}}
+   };
+   const savedConfigs=[];
+   globalThis.fetch=async(url,opts={})=>{
+    const method=opts.method??'GET';
+    if(url.endsWith('/bootstrap'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({token:'upmix-token'})};
+    if(url.endsWith('/drivers'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({drivers:[{id:'asio:{upmix}',name:'Upmix ASIO',channels:12}]})};
+    if(url.endsWith('/endpoints'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({endpoints:[]})};
+    if(url.endsWith('/presets'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({presets:[]})};
+    if(url.endsWith('/status'))return {ok:true,status:200,headers:jsonHeaders,json:async()=>({fsa:{known:true,stale:false,message:'ok',endpoint:'ep'},backend:{sessionState:'stopped',session:null}})};
+    if(url.endsWith('/config/playback')&&method==='GET')return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'rev-upmix-1',config:structuredClone(upmixCfg),formDefaults:{pcmCapture:{},wasapiUpmix:{dllPath:'D:/joint.dll',modelPath:'D:/vocals.onnx',freeSurroundDll:'D:/fs.dll',cpuFallbackDll:'D:/cpu.dll'}}})};
+    if(url.endsWith('/config/playback')&&method==='PUT'){
+     const req=JSON.parse(opts.body);
+     upmixCfg=structuredClone(req.config);
+     savedConfigs.push(structuredClone(req.config));
+     return {ok:true,status:200,headers:jsonHeaders,json:async()=>({id:'playback',exists:true,path:'D:/playback.json',revision:'rev-upmix-2',config:structuredClone(upmixCfg),formDefaults:{pcmCapture:{},wasapiUpmix:{}}})};
+    }
+    throw Error('Unexpected upmix fixture API '+method+' '+url);
+   };
+   await import(new URL('./configuration.js',import.meta.url).href+`?upmix-reconcile=${hasExistingUpmix}-${Date.now()}`);
+   const byPath=path=>el('fields').querySelectorAll('[data-path]').find(n=>n.dataset.path===path);
+   const pcmEnabled=byPath('pcmCapture.enabled');
+   const upmixEnabled=byPath('wasapiUpmix.enabled');
+   assert.equal(pcmEnabled.checked,true,'PCM capture starts enabled');
+   assert.equal(upmixEnabled.disabled,false,'Upmix checkbox starts enabled when unified PCM capture is on');
+   assert.equal(upmixEnabled.checked,hasExistingUpmix,'Upmix checkbox matches initial config');
+
+   pcmEnabled.checked=false;
+   pcmEnabled.listeners.change();
+   assert.equal(upmixEnabled.disabled,true,'Disabling PCM capture disables upmix checkbox');
+   assert.equal(upmixEnabled.checked,false,'Disabling PCM capture unchecks upmix checkbox');
+   await el('configForm').listeners.submit({preventDefault(){}});
+   assert.equal(savedConfigs.length,1,'Config saved after disabling PCM capture');
+   assert.equal(savedConfigs[0].pcmCapture.enabled,false,'Saved pcmCapture.enabled is false');
+   if(hasExistingUpmix){
+    assert.equal(savedConfigs[0].wasapiUpmix.enabled,false,'Saved wasapiUpmix.enabled is false when block existed');
+   }else{
+    assert.equal(savedConfigs[0].wasapiUpmix,undefined,'Omitted wasapiUpmix remains absent when none existed');
+   }
+  }
+ }finally{
+  setLanguage(previousLanguage);
+  for(const [key,value]of Object.entries(prior))globalThis[key]=value;
+ }
+}
+console.log('PASS LSAC EQ/convolution import reconciliation, session-stop solo reset, and WASAPI upmix disabled-state persistence');
+
 // Parallel startup GET concurrency (verified deterministically via deferred() gates) and per-route failure semantics.
 {
  const previousLanguage=getLanguage();

@@ -3483,7 +3483,10 @@ function render(){
   ];
   function updateUpmixFields(){
    upmixEnabled.disabled=working.sourcePolicy!=='unified'||!pcmEnabled.checked;
-   if(upmixEnabled.disabled)upmixEnabled.checked=false;
+   if(upmixEnabled.disabled){
+    upmixEnabled.checked=false;
+    if(working.wasapiUpmix)working.wasapiUpmix.enabled=false;
+   }
    for(const input of upmixPaths)input.disabled=!upmixEnabled.checked;
   }
   pcmEnabled.addEventListener('change',updateUpmixFields);
@@ -5159,6 +5162,9 @@ function renderParametricEq(channelLabels){
    const importedChannelKeys=Object.keys(parsed.channelBands);
    const convChannelKeys=Object.keys(parsed.convolution?.channelFiles??{});
    const convFileCount=(parsed.convolution?.globalFile?1:0)+convChannelKeys.length;
+   const lsacEnabled=Boolean(working.lsac?.enabled);
+   const convImportedCount=lsacEnabled?0:convFileCount;
+   const convSkippedForLsacCount=lsacEnabled?convFileCount:0;
    if(parsed.hasChannelDirectives||convChannelKeys.length>0){
     const allImportedChannels=[...new Set([...importedChannelKeys,...convChannelKeys])];
     const unknownChannels=allImportedChannels.filter(ch=>!channelLabels.includes(ch));
@@ -5180,6 +5186,10 @@ function renderParametricEq(channelLabels){
     );
     return;
    }
+   if(importedCount===0&&parsed.preampDb===null&&convImportedCount===0){
+    message(t('config.eq.importConvSkippedLsacOnly',{count:convSkippedForLsacCount}),true,{scope:'eq'});
+    return;
+   }
    const touchedScopes=[];
    if(parsed.hasChannelDirectives){
     if(parsed.globalBands.length>0)touchedScopes.push('Global');
@@ -5189,7 +5199,7 @@ function renderParametricEq(channelLabels){
    }
    const willSwitchScope=parsed.hasChannelDirectives&&touchedScopes.length>0&&!touchedScopes.includes(eqScope);
    if(willSwitchScope&&!validateActiveEqBandFields())return;
-   const willModifyConv=convFileCount>0&&!working.lsac?.enabled;
+   const willModifyConv=convImportedCount>0;
    const eqSnapshot=captureEqSnapshot(willModifyConv);
    let scopeSummary=scopeDisplayLabel(eqScope);
    if(importedCount>0||parsed.preampDb!==null){
@@ -5218,7 +5228,7 @@ function renderParametricEq(channelLabels){
      else state.channelBands[eqScope]=parsed.bands;
     }
    }
-   if(convFileCount>0&&!working.lsac?.enabled){
+   if(convImportedCount>0){
     working.outputProcessing??={};
     working.outputProcessing.convolution??={enabled:false,gainDb:0,globalFile:null,channelFiles:{}};
     const conv=working.outputProcessing.convolution;
@@ -5235,7 +5245,8 @@ function renderParametricEq(channelLabels){
    renderBandTable();
    markDirty();updateActionButtons();
    const warningParts=[];
-   if(convFileCount>0&&importedCount>0)warningParts.push(t('config.eq.importConvNote',{count:convFileCount}));
+   if(convImportedCount>0&&importedCount>0)warningParts.push(t('config.eq.importConvNote',{count:convImportedCount}));
+   if(convSkippedForLsacCount>0)warningParts.push(t('config.eq.importConvSkippedLsacNote',{count:convSkippedForLsacCount}));
    if(parsed.skipped>0)warningParts.push(t('config.eq.importSkippedNote',{count:parsed.skipped}));
    if(parsed.truncated>0)warningParts.push(t('config.eq.importTruncatedNote',{count:parsed.truncated}));
    const suffix=warningParts.length>0
@@ -5248,12 +5259,12 @@ function renderParametricEq(channelLabels){
    const untouchedNote=untouchedActiveScopes.length>0
     ?t('config.eq.importUntouchedActiveNote',{scopes:untouchedActiveScopes.map(scopeDisplayLabel).join(', ')})
     :'';
-   const baseMsg=importedCount===0&&parsed.preampDb===null&&convFileCount>0
-    ?t('config.eq.importConvOnly',{count:convFileCount})
+   const baseMsg=importedCount===0&&parsed.preampDb===null&&convImportedCount>0
+    ?t('config.eq.importConvOnly',{count:convImportedCount})
     :(parsed.preampDb!==null
      ?t('config.eq.importedWithPreamp',{count:importedCount,preamp:parsed.preampDb,scope:scopeSummary})
      :t('config.eq.imported',{count:importedCount,scope:scopeSummary}));
-   const relPaths=parsed.convolution?.relativePaths??[];
+   const relPaths=convImportedCount>0?(parsed.convolution?.relativePaths??[]):[];
    if(relPaths.length>0){
     message(baseMsg+suffix+untouchedNote+' '+t('config.eq.importRelativeWarning',{paths:relPaths.join(', ')}),true,{scope:'eq',undo:createEqUndo(eqSnapshot)});
    }else{
@@ -5571,6 +5582,10 @@ function collect(options){
   if(input.dataset.path==='binaural.nearFieldDvf'&&input.indeterminate)continue;
   if(input.dataset.path==='binaural.sofaFile'&&input.disabled){
    value.binaural.sofaFile=null;
+   continue;
+  }
+  if(input.dataset.path==='wasapiUpmix.enabled'&&input.disabled){
+   if(value.wasapiUpmix)value.wasapiUpmix.enabled=false;
    continue;
   }
   if(input.disabled)continue;
@@ -6140,6 +6155,10 @@ async function poll(prefetchedStatusResult=null){
    transientSoloPending=false;
    pendingSoloChannels=null;
    confirmedSoloChannels.clear();
+   soloChannels.clear();
+   soloSyncQueued=false;
+   soloTransitionContext=null;
+   syncCalibrationSoloUi();
    if(backendAbsentConfirmed&&(testSignal.active||testSignal.stopPending||testSignal.needsReconcile)){clearTestSignalState();}
   }else{
    if(activeSessionRevision&&(!activePlaybackBaseline||activePlaybackBaselineRevision!==activeSessionRevision)){
