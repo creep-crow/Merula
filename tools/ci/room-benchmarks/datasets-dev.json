@@ -1,0 +1,45 @@
+﻿{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "version": 1,
+  "purpose": "deterministic development fixtures only",
+  "fixtures": [
+    {
+      "id": "analytic-direct-path",
+      "kind": "analytic",
+      "generator": "image-source-first-order",
+      "seed": 12001,
+      "parameters": {
+        "sample_rate_hz": 48000,
+        "order": 1,
+        "distance_normalization": "relative_to_direct"
+      }
+    },
+    {
+      "id": "analytic-eyring-decay",
+      "kind": "analytic",
+      "generator": "eyring-isotropic-decay",
+      "seed": 12002,
+      "parameters": {
+        "sample_rate_hz": 48000,
+        "bands_hz": [500, 1000, 2000, 4000, 8000],
+        "air_absorption": "iso-9613-1"
+      }
+    },
+    {
+      "id": "synthetic-motion-grid",
+      "kind": "synthetic",
+      "generator": "low-discrepancy-pose-grid",
+      "seed": 12003,
+      "parameters": {
+        "directions": 256,
+        "geometries": 32,
+        "poses": 72
+      }
+    }
+  ],
+  "policy": {
+    "audio_files_committed": false,
+    "holdout_identifiers_allowed": false,
+    "randomness": "seeded"
+  }
+}

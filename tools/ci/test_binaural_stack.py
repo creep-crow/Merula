@@ -1341,3 +1341,23 @@ class BinauralStackTests(unittest.TestCase):
         self.add_writer_chain(symbols, records, banned_name="WaitOnAddress")
         with self.assertRaisesRegex(ValueError, "banned blocking sync"):
             self.run_gate(symbols, records, rdata)
+
+    def test_room_dsp_admission_has_two_kib_headroom(self):
+        symbols, records, rdata = fixture(
+            phase2=True,
+            outlined_room=True,
+            frame_sizes={stack.ROOM + "add": stack.ROOM_DSP_LIMIT - 16},
+        )
+        with self.assertRaisesRegex(ValueError, "room-DSP admission chain"):
+            self.run_gate(symbols, records, rdata)
+
+        symbols, records, rdata = fixture(
+            phase2=True,
+            outlined_room=True,
+            frame_sizes={stack.ROOM + "add": stack.ROOM_DSP_LIMIT - 256},
+        )
+        self.assertLessEqual(self.run_gate(symbols, records, rdata), stack.LIMIT)
+
+    def test_realfft_symbols_are_traversed_as_first_party_leaves(self):
+        self.assertTrue(stack.first_party("realfft::RealToComplex::process"))
+        self.assertTrue(stack.first_party("rustfft::Fft::process"))

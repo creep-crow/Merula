@@ -2,11 +2,14 @@
 
 Count simultaneous frames from the Rust thread trampoline through both
 binaural Backend dispatches and their first-party callees. Include the BRIR
-trait callbacks and the realfft wrappers for HOA, A/B handoff and all three
-NUPOLS tiers. The scope ends at external runtime, OS and RustFFT calls.
+trait callbacks, RustFFT/realfft wrappers, and the explicitly listed CRT
+leaves (``sincos`` and ``memset``) for HOA, A/B handoff and all NUPOLS tiers.
+The scope ends at external runtime and OS calls after those leaves.
 This is a static bound on the selected compiled frames. It excludes ingress
 polling and thread startup above the trampoline. The output-pool writer chain
-is checked separately, including the live DSP configuration handoff.
+is checked separately, including the live DSP configuration handoff. Room DSP
+is admitted at 14,336 B, leaving 2,048 B of headroom below the 16,384 B
+worker ceiling.
 """
 
 import argparse
@@ -24,6 +27,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / "build/ci-test/stack"
 PIN = "+1.97.1-x86_64-pc-windows-gnullvm"
 LIMIT = 16 * 1024
+# Room DSP has a stricter admission budget.  Keeping this separate from the
+# worker limit makes the headroom contractual even when the surrounding
+# packet/dispatch frames change.
+ROOM_DSP_LIMIT = 14_336
 PIPELINE = "<nsp_croksor::packet::Pipeline>::with_ingress::"
 BACKEND = "<nsp_croksor::packet::backend::Backend>::"
 STAGE = "<nsp_croksor::packet::binaural::Stage>::process"
@@ -126,6 +133,10 @@ INVERSE = "<realfft::ComplexToRealEven<f32> as realfft::ComplexToReal<f32>>::pro
 WRITER = "output_pool::Sink>::process"
 OUTPUT_PROCESSOR = "output_processing::Processor>::process"
 BANNED_SYNC = ("AcquireSRWLock", "WaitOnAddress", "SwitchToThread", "Sleep")
+# These CRT leaves are allowed at the bottom of a measured path.  Keep them
+# explicit so a new release cannot silently hide a call behind the generic
+# external-runtime exclusion.
+KNOWN_LEAF_SYMBOLS = frozenset({"sincos", "memset"})
 # Static call sites, not loop trip counts. The two handoff helpers are
 # shared by both ears. Keep the HOA and handoff slice contracts separate.
 REALFFT_LAYOUTS = {
@@ -279,11 +290,22 @@ def check_vector_paths(graph, names):
 
 
 def first_party(name):
-    return name.lstrip("<").startswith(
-        ("nsp_binaural::", "nsp_croksor::", "nsp_vector::", "rustfft::")
-    ) or (
-        "nsp_binaural::" in name
-        and ("::try_map::" in name or name.startswith("<hashbrown::"))
+    stripped = name.lstrip("<")
+    return (
+        stripped in KNOWN_LEAF_SYMBOLS
+        or stripped.startswith(
+            (
+                "nsp_binaural::",
+                "nsp_croksor::",
+                "nsp_vector::",
+                "rustfft::",
+                "realfft::",
+            )
+        )
+        or (
+            "nsp_binaural::" in name
+            and ("::try_map::" in name or name.startswith("<hashbrown::"))
+        )
     )
 
 
@@ -310,6 +332,12 @@ def disassembly(lines):
 
 def inspect_frame(address, function, record):
     """Cross-check PE frame size against contiguous, byte-counted x64 code."""
+    # Imported CRT leaves such as ``sincos`` and ``memset`` have no local code
+    # or unwind record in the release image. Charge the Win64 return address
+    # and stop at the explicitly-listed leaf instead of treating it as an
+    # unresolved first-party edge.
+    if function.name.lstrip("<") in KNOWN_LEAF_SYMBOLS and not function.lines:
+        return 8, []
     end, prologue, size = unwind_frame(record) if record else (None, 0, 0)
     cursor = address
     allocated = 0
@@ -1144,6 +1172,10 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     )
     require(total < LIMIT, "combined render-worker stack exceeds the budget")
 
+    # The room path is admitted independently of the packet shell.  This is
+    # intentionally computed from the same resolved graph and unwind frames,
+    # so every first-party leaf (including realfft/rustfft wrappers) remains
+    # part of the proof when a release build outlines a helper.
     def check_reachable_entry(root, label):
         local_graph = {root: set()}
         local_frames = {}
@@ -1206,6 +1238,23 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         print(f"output_processing::Processor::process symbols {len(processor_hits)}")
     elif require_phase2:
         raise ValueError("missing output writer hot entry")
+
+    # ``names`` is populated above after the render graph has been walked. A
+    # room entry is present only on Phase 2 builds. Reuse the resolved graph
+    # rather than rebuilding a second disassembly traversal.
+    room_roots = [i for i, n in names.items() if n == ROOM + "add"]
+    room_outlined = any(n == ROOM + "reflect" for n in names.values())
+    for root in room_roots if room_outlined else ():
+        room_total, room_path = longest_path(graph, frames, root)
+        print(f"room-DSP admission chain {room_total} B")
+        print(
+            "Largest room-DSP chain "
+            + " -> ".join(f"{symbols[i].name} ({frames[i]})" for i in room_path)
+        )
+        require(
+            room_total <= ROOM_DSP_LIMIT,
+            f"room-DSP admission chain exceeds {ROOM_DSP_LIMIT} B",
+        )
     return total
 
 

@@ -1,0 +1,27 @@
+﻿{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://merula.invalid/schemas/datasets-holdout.schema.json",
+  "title": "Sealed room benchmark manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "entries"],
+  "properties": {
+    "schema_version": {"type": "integer", "minimum": 1},
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["opaque_id", "source", "license", "sha256"],
+        "properties": {
+          "opaque_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,}$"},
+          "source": {"type": "string", "enum": ["BRAS-v3", "SRIRACHA", "OpenAirLib", "SADIE-II"]},
+          "license": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "artifact_uri": {"type": "string", "pattern": "^sealed://"},
+          "metadata": {"type": "object", "additionalProperties": false}
+        }
+      }
+    }
+  }
+}
