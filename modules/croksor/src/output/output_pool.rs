@@ -63,6 +63,8 @@ struct Slab {
     recycled: AtomicU64,
     #[cfg(test)]
     next_unissued: AtomicUsize,
+    #[cfg(test)]
+    rt_session_id: AtomicU64,
 }
 
 impl Slab {
@@ -93,6 +95,8 @@ impl Slab {
             recycled: AtomicU64::new(0),
             #[cfg(test)]
             next_unissued: AtomicUsize::new(if prefill_free { count } else { 0 }),
+            #[cfg(test)]
+            rt_session_id: AtomicU64::new(0),
         });
         let raw = Arc::as_ptr(&slab) as *mut Self;
         for slot in slab.slots.iter() {
@@ -139,6 +143,11 @@ impl BlockPool {
         Self {
             slab: Slab::from_blocks(blocks, true),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rt_session_id(&self, session_id: u64) {
+        self.slab.rt_session_id.store(session_id, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -399,8 +408,6 @@ pub struct Sink {
 }
 
 unsafe extern "C" fn release(token: *mut c_void) {
-    #[cfg(test)]
-    let _rt_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Release);
     RELEASED.fetch_add(1, Ordering::Relaxed);
     // Called exactly once after successful publication, never for rejected blocks.
     // The slab stays alive via Arc refcount until every outstanding lease returns;
@@ -408,6 +415,11 @@ unsafe extern "C" fn release(token: *mut c_void) {
     let slot = unsafe { &*token.cast::<SlabSlot>() };
     let slab_ptr = slot.slab_ptr.load(Ordering::Acquire);
     let index = slot.index;
+    #[cfg(test)]
+    let _rt_guard = crate::rt_alloc::RoleGuard::enter_session(
+        crate::rt_alloc::Role::Release,
+        unsafe { &*slab_ptr }.rt_session_id.load(Ordering::Acquire),
+    );
     let slab = unsafe { Arc::from_raw(slab_ptr) };
     slab.recycle_index(index);
 }

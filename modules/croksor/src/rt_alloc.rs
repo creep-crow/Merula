@@ -6,7 +6,7 @@ use std::{
     cell::Cell,
     sync::{
         Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -21,7 +21,8 @@ pub(crate) enum Role {
 
 const ROLE_COUNT: usize = 4;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SESSION: AtomicU64 = AtomicU64::new(0);
 static ALLOCS: [AtomicUsize; ROLE_COUNT] = [
     AtomicUsize::new(0),
     AtomicUsize::new(0),
@@ -38,6 +39,8 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 thread_local! {
     static CURRENT_ROLE: Cell<u8> = const { Cell::new(0) };
+    static CURRENT_SESSION: Cell<u64> = const { Cell::new(0) };
+    static NEXT_PIPELINE_SESSION: Cell<u64> = const { Cell::new(0) };
     static THREAD_COUNT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
@@ -56,7 +59,8 @@ unsafe impl GlobalAlloc for RtAllocCounter {
                 v.set(Some((a + 1, d)));
             }
         });
-        if ACTIVE.load(Ordering::Relaxed) {
+        let active = ACTIVE_SESSION.load(Ordering::Relaxed);
+        if active != 0 && CURRENT_SESSION.with(Cell::get) == active {
             let role = CURRENT_ROLE.with(Cell::get);
             if role != 0 {
                 ALLOCS[(role - 1) as usize].fetch_add(1, Ordering::Relaxed);
@@ -71,7 +75,8 @@ unsafe impl GlobalAlloc for RtAllocCounter {
                 v.set(Some((a, d + 1)));
             }
         });
-        if ACTIVE.load(Ordering::Relaxed) {
+        let active = ACTIVE_SESSION.load(Ordering::Relaxed);
+        if active != 0 && CURRENT_SESSION.with(Cell::get) == active {
             let role = CURRENT_ROLE.with(Cell::get);
             if role != 0 {
                 DEALLOCS[(role - 1) as usize].fetch_add(1, Ordering::Relaxed);
@@ -97,21 +102,40 @@ pub(crate) fn assert_none() {
     );
 }
 
+pub(crate) fn reserve_session_id() -> u64 {
+    NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn set_next_pipeline_session(session_id: u64) {
+    NEXT_PIPELINE_SESSION.with(|cell| cell.set(session_id));
+}
+
+pub(crate) fn take_next_pipeline_session() -> u64 {
+    NEXT_PIPELINE_SESSION.with(|cell| cell.replace(0))
+}
+
 pub(crate) struct RoleGuard {
-    prev: u8,
+    prev_role: u8,
+    prev_session: u64,
 }
 
 impl RoleGuard {
-    pub(crate) fn enter(role: Role) -> Self {
-        let prev = CURRENT_ROLE.with(|cell| cell.replace(role as u8));
-        Self { prev }
+    pub(crate) fn enter_session(role: Role, session_id: u64) -> Self {
+        let prev_role = CURRENT_ROLE.with(|cell| cell.replace(role as u8));
+        let prev_session = CURRENT_SESSION.with(|cell| cell.replace(session_id));
+        Self {
+            prev_role,
+            prev_session,
+        }
     }
 }
 
 impl Drop for RoleGuard {
     fn drop(&mut self) {
-        let prev = self.prev;
-        CURRENT_ROLE.with(|cell| cell.set(prev));
+        let prev_role = self.prev_role;
+        let prev_session = self.prev_session;
+        CURRENT_ROLE.with(|cell| cell.set(prev_role));
+        CURRENT_SESSION.with(|cell| cell.set(prev_session));
     }
 }
 
@@ -120,14 +144,15 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn start() -> Self {
+    pub(crate) fn start_for(session_id: u64) -> Self {
+        assert_ne!(session_id, 0, "session_id must be non-zero");
         let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         Self::reset_counters();
-        ACTIVE.store(true, Ordering::Release);
+        ACTIVE_SESSION.store(session_id, Ordering::Release);
         // Positive control before the measured interval: verify the global
         // allocator hook actually records allocations and deallocations.
         {
-            let _guard = RoleGuard::enter(Role::Submit);
+            let _guard = RoleGuard::enter_session(Role::Submit, session_id);
             drop(std::hint::black_box(Box::new(1_u32)));
         }
         assert_eq!(
@@ -167,7 +192,42 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Release);
+        ACTIVE_SESSION.store(0, Ordering::Release);
         Self::reset_counters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn session_ignores_allocations_from_other_parallel_sessions() {
+        let session_id = reserve_session_id();
+        let b1 = Arc::new(Barrier::new(2));
+        let b2 = Arc::new(Barrier::new(2));
+        let b1_t = Arc::clone(&b1);
+        let b2_t = Arc::clone(&b2);
+        let other = std::thread::spawn(move || {
+            let _guard = RoleGuard::enter_session(Role::Writer, 0);
+            b1_t.wait();
+            let v = vec![1u64, 2, 3, 4];
+            std::hint::black_box(&v);
+            drop(v);
+            b2_t.wait();
+        });
+        let session = Session::start_for(session_id);
+        b1.wait();
+        b2.wait();
+        session.assert_all_zero();
+        // Verify allocations in the active session ARE observed.
+        {
+            let _guard = RoleGuard::enter_session(Role::Worker, session_id);
+            drop(std::hint::black_box(Box::new(42u64)));
+        }
+        assert_eq!(Session::counts(Role::Worker), (1, 1));
+        drop(session);
+        other.join().unwrap();
     }
 }

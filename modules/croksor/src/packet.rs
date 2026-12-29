@@ -673,7 +673,7 @@ impl Olr {
                 channels,
                 self.frames,
             ))?;
-            if unified && !self.grouped {
+            if (unified || input.compact.is_some()) && !self.grouped {
                 oar(self.rdr.render_olr_sparse(&inputs[..len], &mut output))?;
             } else {
                 oar(self.rdr.render(&inputs[..len], &mut output))?;
@@ -1193,6 +1193,10 @@ impl Pipeline {
         let out_rx = Arc::clone(&out_tx);
         let out_pool =
             crate::output_pool::BlockPool::new(capacity + 1, channels, n as usize * channels);
+        #[cfg(test)]
+        let rt_session_id = crate::rt_alloc::take_next_pipeline_session();
+        #[cfg(test)]
+        out_pool.set_rt_session_id(rt_session_id);
         let writer_pool = out_pool.clone();
         let enqueued = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -1264,7 +1268,10 @@ impl Pipeline {
             let mut writer_error: Option<WriterError> = None;
             {
                 #[cfg(test)]
-                let _rt_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Writer);
+                let _rt_guard = crate::rt_alloc::RoleGuard::enter_session(
+                    crate::rt_alloc::Role::Writer,
+                    rt_session_id,
+                );
                 while let Some(packet) = next_packet {
                     let begin = Instant::now();
                     if let Some(trace) = writer_trace.get() {
@@ -1431,7 +1438,10 @@ impl Pipeline {
             let mut writer_closed = false;
             {
                 #[cfg(test)]
-                let _rt_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Worker);
+                let _rt_guard = crate::rt_alloc::RoleGuard::enter_session(
+                    crate::rt_alloc::Role::Worker,
+                    rt_session_id,
+                );
                 while stats.error.is_none() {
                     if let Some(ingress) = &mut ingress {
                         match ingress.next_with_primary_control(
@@ -7128,6 +7138,32 @@ mod source_lease_tests {
             }
         }
 
+        fn create_compact_g8_pipeline(capacity: usize, rt_session_id: u64) -> Box<Pipeline> {
+            let mut engine =
+                Engine::new_layout_with_storage(480, 48000, false, false, false, 1.0, 714, false)
+                    .unwrap();
+            let (expansion, prepared) = Expansion::new(480);
+            engine
+                .enable_compact(prepared, Arc::new(AtomicU64::new(0)))
+                .unwrap();
+            crate::rt_alloc::set_next_pipeline_session(rt_session_id);
+            let mut pipeline = Box::new(
+                Pipeline::with_recording(
+                    480,
+                    capacity,
+                    false,
+                    1.0,
+                    "",
+                    Backend::Roar(RoarMode::Olr(engine)),
+                    false,
+                    false,
+                )
+                .unwrap(),
+            );
+            pipeline.expansion = Some(expansion);
+            pipeline
+        }
+
         const BLOCKS: usize = 1_200;
         let leases = Arc::new(RingQueue::new(64));
         let released_counter = Arc::new(AtomicUsize::new(0));
@@ -7141,11 +7177,8 @@ mod source_lease_tests {
         });
         let raw_ctx = std::ptr::from_ref(ctx.as_ref()).cast_mut().cast::<c_void>();
 
-        let raw_p = unsafe {
-            nsp_pipeline_create_live(480, 16, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
-        };
-        assert!(!raw_p.is_null());
-        let mut pipeline = unsafe { Box::from_raw(raw_p.cast::<Pipeline>()) };
+        let session_id = crate::rt_alloc::reserve_session_id();
+        let mut pipeline = create_compact_g8_pipeline(16, session_id);
         let p_ptr = std::ptr::from_mut(pipeline.as_mut()).cast::<c_void>();
         assert_eq!(
             unsafe {
@@ -7179,11 +7212,14 @@ mod source_lease_tests {
 
         // Start the global RT allocation/deallocation session after pipeline &
         // thread creation so only steady-state RT paths are measured.
-        let session = crate::rt_alloc::Session::start();
+        let session = crate::rt_alloc::Session::start_for(session_id);
         let mut accepted = 0usize;
         let mut submit_rejected = 0usize;
         {
-            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter_session(
+                crate::rt_alloc::Role::Submit,
+                session_id,
+            );
             for seq in 0..BLOCKS {
                 let (count, ref payload) = variants[seq % variants.len()];
                 // Keep in-flight count strictly below queue/pool capacity so the
@@ -7275,20 +7311,8 @@ mod source_lease_tests {
         let raw_bp_ctx = std::ptr::from_ref(bp_ctx.as_ref())
             .cast_mut()
             .cast::<c_void>();
-        let raw_bp = unsafe {
-            nsp_pipeline_create_live(
-                480,
-                BP_CAPACITY as u32,
-                714,
-                0,
-                1.,
-                std::ptr::null(),
-                c"".as_ptr(),
-                0,
-            )
-        };
-        assert!(!raw_bp.is_null());
-        let mut pipeline_bp = unsafe { Box::from_raw(raw_bp.cast::<Pipeline>()) };
+        let bp_session_id = crate::rt_alloc::reserve_session_id();
+        let mut pipeline_bp = create_compact_g8_pipeline(BP_CAPACITY, bp_session_id);
         let bp_ptr = std::ptr::from_mut(pipeline_bp.as_mut()).cast::<c_void>();
         assert_eq!(
             unsafe {
@@ -7353,12 +7377,15 @@ mod source_lease_tests {
             drained
         });
 
-        let session_bp = crate::rt_alloc::Session::start();
+        let session_bp = crate::rt_alloc::Session::start_for(bp_session_id);
         let mut bp_accepted = 0usize;
         let mut bp_seq = 0u64;
         // Saturate all BP_POOL_SLOTS output pool leases one-by-one.
         {
-            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter_session(
+                crate::rt_alloc::Role::Submit,
+                bp_session_id,
+            );
             for _ in 0..BP_POOL_SLOTS {
                 let (count, ref payload) = variants[(bp_seq as usize) % variants.len()];
                 while bp_accepted > bp_ctx.published.load(Ordering::Acquire) {
@@ -7391,7 +7418,10 @@ mod source_lease_tests {
         // Submit a burst while every output-pool slot is held so the worker
         // deterministically drops blocks under output-pool backpressure.
         {
-            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter_session(
+                crate::rt_alloc::Role::Submit,
+                bp_session_id,
+            );
             for _ in 0..BP_BURST {
                 let (count, ref payload) = variants[(bp_seq as usize) % variants.len()];
                 while pipeline_bp.tx.as_ref().unwrap().len() > 0 {
@@ -7431,7 +7461,10 @@ mod source_lease_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         {
-            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter_session(
+                crate::rt_alloc::Role::Submit,
+                bp_session_id,
+            );
             for _ in 0..BP_RECOVERY {
                 let (count, ref payload) = variants[(bp_seq as usize) % variants.len()];
                 while bp_accepted.saturating_sub(
@@ -7512,11 +7545,8 @@ mod source_lease_tests {
         let raw_reject_ctx = std::ptr::from_ref(reject_ctx.as_ref())
             .cast_mut()
             .cast::<c_void>();
-        let raw_p2 = unsafe {
-            nsp_pipeline_create_live(480, 4, 714, 0, 1., std::ptr::null(), c"".as_ptr(), 0)
-        };
-        assert!(!raw_p2.is_null());
-        let mut pipeline2 = unsafe { Box::from_raw(raw_p2.cast::<Pipeline>()) };
+        let reject_session_id = crate::rt_alloc::reserve_session_id();
+        let mut pipeline2 = create_compact_g8_pipeline(4, reject_session_id);
         let p2_ptr = std::ptr::from_mut(pipeline2.as_mut()).cast::<c_void>();
         assert_eq!(
             unsafe {
@@ -7530,9 +7560,12 @@ mod source_lease_tests {
             0
         );
 
-        let session2 = crate::rt_alloc::Session::start();
+        let session2 = crate::rt_alloc::Session::start_for(reject_session_id);
         {
-            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter_session(
+                crate::rt_alloc::Role::Submit,
+                reject_session_id,
+            );
             let (count, ref payload) = variants[0];
             assert_eq!(
                 unsafe {
@@ -7552,7 +7585,10 @@ mod source_lease_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         {
-            let _submit_guard = crate::rt_alloc::RoleGuard::enter(crate::rt_alloc::Role::Submit);
+            let _submit_guard = crate::rt_alloc::RoleGuard::enter_session(
+                crate::rt_alloc::Role::Submit,
+                reject_session_id,
+            );
             let (count, ref payload) = variants[1];
             let rc = unsafe {
                 nsp_pipeline_submit(p2_ptr, 1, count as u32, payload.as_ptr(), payload.len())
