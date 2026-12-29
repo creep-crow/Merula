@@ -41,7 +41,6 @@
       <div class="session-panel">
         <p id="runtime" role="status" data-i18n="config.status.reading">正在读取…</p>
         <div id="runtimeConfig" class="runtime-summary" role="region" aria-label="运行时摘要" data-i18n-attr="aria-label:config.status.runtimeAria"></div>
-        <p id="endpointInfo"></p>
         <div id="editorHeader" class="editor-header" hidden>
           <h2 id="configTitle" data-i18n="config.tabs.playback">播放与公共 DSP</h2>
           <p id="applyInfo" data-i18n="config.applyInfo.playback">公共 DSP 与声道校准修改可实时生效。输出方式与 AoIP 参数修改后需重启会话。</p>
@@ -61,12 +60,12 @@
   </button>
   <div id="shellActions" class="shell-actions">
     <a class="config-link" href="configuration.html" aria-current="page"><svg class="icon" aria-hidden="true"><use href="assets/controls.svg#settings"/></svg><span data-i18n="app.action.config">配置</span></a>
-    <button type="button" id="themeToggle" class="icon-button" aria-pressed="false" aria-label="浅色主题" data-i18n-attr="aria-label:common.theme;title:common.theme">
+    <button type="button" id="themeToggle" class="icon-button" aria-pressed="false" aria-label="Light theme" title="Light theme">
       <svg class="icon when-off" viewBox="0 0 20 20" aria-hidden="true">
         <circle cx="10" cy="10" r="3.5"/><path d="M10 1v2m0 14v2M1 10h2m14 0h2M3.6 3.6 5 5m10 10 1.4 1.4m0-12.8L15 5M5 15l-1.4 1.4"/>
       </svg>
       <svg class="icon when-on" viewBox="0 0 20 20" aria-hidden="true"><path d="M17.6 11.6A8 8 0 0 1 8.4 2.4a7.9 7.9 0 1 0 9.2 9.2Z"/></svg>
-      <span class="menu-label" data-i18n="common.theme">浅色主题</span>
+      <span class="menu-label">Light theme</span>
     </button>
   </div>
 </header>

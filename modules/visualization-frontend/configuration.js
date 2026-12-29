@@ -1239,7 +1239,7 @@ function inputHealthSummary(backend,playback){
    status=t('config.input.failed');
    advice=t(mf.state==='invalid-config'?'config.input.mfConfig':'config.input.mfController');
   }
-  add('Media Foundation',status,advice);
+  add(t('config.input.mediaFoundation'),status,advice);
  }
  const enabled=pcm?.enabled===true;
  const active=enabled&&pcm.state==='capturing'&&Number.isInteger(pcm.sourceCount)&&pcm.sourceCount>0&&pcm.sourceCount<=8;
@@ -6259,7 +6259,6 @@ async function poll(prefetchedStatusResult=null){
    const faultSummary=faulted?localizeFault(state.backend?.sessionState,state.fault??state.backend?.fault).cause:'';
    runtime.textContent=t(fsa.known?(fsa.stale?'config.runtime.fsaStale':'config.runtime.fsaOnline'):'config.runtime.fsaUnknown')+' · '+code+(faultSummary?' · '+faultSummary:(fsa.message?' · '+fsa.message:''))+(errorKey?' · '+t(errorKey):'');
   }
-  $('endpointInfo').textContent=fsa.endpoint?t('config.runtime.activeEndpointLine',{endpoint:fsa.endpoint}):'';
   renderFaultRecoveryBanner(state);
   renderRuntimeSummary(state);updateSyncStatus();updateCalibrationHighlights();updateActionButtons();updateTestSignalUi();
   flushQueuedSoloSync();

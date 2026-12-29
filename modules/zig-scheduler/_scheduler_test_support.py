@@ -76,6 +76,21 @@ def wait_for(predicate, process=None, timeout=15):
     raise AssertionError("Timed out")
 
 
+def _reap_host(host, timeout, *, force_kill=False):
+    if host.poll() is not None:
+        return
+    if force_kill:
+        host.kill()
+        host.wait(timeout=timeout)
+        return
+    host.terminate()
+    try:
+        host.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        host.kill()
+        host.wait(timeout=timeout)
+
+
 @contextmanager
 def managed_serve_host(
     exe,
@@ -136,42 +151,49 @@ def managed_serve_host(
         yield host, runtime
     finally:
         if host.poll() is None:
-            if teardown == "terminate":
-                host.terminate()
-                host.wait(timeout=exit_timeout)
-            else:
-                exit_cmd = [
-                    str(exe),
-                    "request",
-                    "--action",
-                    "exit",
-                    "--root",
-                    str(root),
-                ]
-                if home is not None:
-                    exit_cmd.extend(["--home", str(home)])
-                run_kwargs = dict(FLAGS)
-                if env is not None:
-                    run_kwargs["env"] = env
-                try:
-                    if pre_exit is not None:
-                        pre_exit()
-                finally:
-                    subprocess.run(
-                        exit_cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                        **run_kwargs,
-                    )
+            try:
+                if teardown == "terminate":
+                    host.terminate()
+                    host.wait(timeout=exit_timeout)
+                else:
+                    exit_cmd = [
+                        str(exe),
+                        "request",
+                        "--action",
+                        "exit",
+                        "--root",
+                        str(root),
+                    ]
+                    if home is not None:
+                        exit_cmd.extend(["--home", str(home)])
+                    run_kwargs = dict(FLAGS)
+                    if env is not None:
+                        run_kwargs["env"] = env
                     try:
-                        host.wait(timeout=exit_timeout)
-                    except subprocess.TimeoutExpired:
-                        if timeout_fallback == "kill":
-                            host.kill()
+                        if pre_exit is not None:
+                            pre_exit()
+                    finally:
+                        subprocess.run(
+                            exit_cmd,
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                            **run_kwargs,
+                        )
+                        try:
                             host.wait(timeout=exit_timeout)
-                        elif timeout_fallback == "terminate":
-                            host.terminate()
-                            host.wait(timeout=exit_timeout)
-                        else:
-                            raise
+                        except subprocess.TimeoutExpired:
+                            if timeout_fallback == "kill":
+                                host.kill()
+                                host.wait(timeout=exit_timeout)
+                            elif timeout_fallback == "terminate":
+                                host.terminate()
+                                host.wait(timeout=exit_timeout)
+                            else:
+                                raise
+            finally:
+                _reap_host(
+                    host,
+                    exit_timeout,
+                    force_kill=(teardown == "terminate" or timeout_fallback == "kill"),
+                )
