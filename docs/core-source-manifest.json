@@ -7573,8 +7573,8 @@
       "path": "modules/zig-scheduler/desktop_playback.zig",
       "sourcePath": "modules/zig-scheduler/desktop_playback.zig",
       "sourceSha256": "d5ea0ff6b4cff3845ee12a4987c6a35aa0f6c58651ea124ce458b8e39b2177e7",
-      "sha256": "9853115a4b3a0fe301cd5ee6d3e12fe87b3e7d49d7f7d54b9ad431cfed999256",
-      "bytes": 73313
+      "sha256": "78cb43c5b8241439d78907c43145bba56389c633d49c21651b52dd09cd130563",
+      "bytes": 73330
     },
     {
       "path": "modules/zig-scheduler/desktop_playback_tests.zig",

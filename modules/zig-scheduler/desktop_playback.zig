@@ -934,7 +934,7 @@ fn project(comptime T: type, a: std.mem.Allocator, scan: *std.json.Scanner, sele
                                 }
                             else
                                 project(Type, a, scan, selection) catch |err| {
-                                    if (std.mem.eql(u8, key, "binaural") or
+                                    if ((headphones and std.mem.eql(u8, key, "binaural")) or
                                         (T == OutputProcessing and std.mem.eql(u8, key, "headphoneCalibration"))) switch (err) {
                                         error.UnexpectedToken, error.InvalidNumber, error.Overflow => return error.InvalidBinauralConfig,
                                         else => {},
