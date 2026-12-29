@@ -7945,8 +7945,8 @@
       "path": "modules/zig-scheduler/sofa_library_web.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 22136,
-      "sha256": "29917135a1afa78dc385d7e9967fd5d51a32ab41320c5430e9a3585d6267c8c3"
+      "bytes": 22267,
+      "sha256": "6a7dd94b69bb28d8d12606f8fb3e62c539935dcb0bf4123eec3051d9fd89eb19"
     },
     {
       "path": "modules/zig-scheduler/stop_proof.zig",
@@ -7994,8 +7994,8 @@
       "path": "modules/zig-scheduler/validate_binaural.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8494,
-      "sha256": "19739da3560a85273467f1c1bba26a274612ed25edd33f6d22ee74e0c527e8d3"
+      "bytes": 8503,
+      "sha256": "3c08f5c2b5eb547f9708b275fc3f44bf093dbce4df1811de372e283ceebe7498"
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",

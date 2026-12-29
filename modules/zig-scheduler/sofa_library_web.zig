@@ -260,7 +260,9 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
         defer parsed.deinit();
         const record = u.string(u.field(parsed.value, "type")) catch u.string(u.field(parsed.value, "record")) catch "";
         if (std.mem.eql(u8, record, "summary")) {
-            summary = try u.a.dupe(u8, trimmed);
+            const next_summary = try u.a.dupe(u8, trimmed);
+            if (!std.mem.eql(u8, summary, "{}")) u.a.free(@constCast(summary));
+            summary = next_summary;
         } else {
             try entries.append(try u.a.dupe(u8, trimmed));
         }
@@ -299,7 +301,7 @@ fn inspect(ctx: RequestContext, command: []const u8, body: []const u8) !?[]u8 {
     try output.appendSlice(summary);
     try output.writer().print(",\"updatedAt\":{d}}}", .{now});
     u.a.free(result.stdout);
-    return output.toOwnedSlice();
+    return try output.toOwnedSlice();
 }
 
 fn upsertLibrary(path: []const u8, metadata: []const u8) !u64 {

@@ -18,7 +18,7 @@ fn validString(value: u.Value, values: []const []const u8) bool {
 }
 
 fn removeField(value: *u.Value, name: []const u8) void {
-    if (value.* == .object) _ = value.object.fetchRemove(name);
+    if (value.* == .object) _ = value.object.swapRemove(name);
 }
 
 fn projectForPlayback(value: *u.Value, sample_rate: u64) ![]u8 {
@@ -148,7 +148,7 @@ test "binaural extension validation accepts Track B values" {
     defer parsed.deinit();
     const sample_rate = u.field(parsed.value, "sampleRate");
     try std.testing.expect(sample_rate == .float);
-    try std.testing.expectEqual(@as(u64, 48000), @intFromFloat(sample_rate.float));
+    try std.testing.expectEqual(@as(u64, 48000), @as(u64, @intFromFloat(sample_rate.float)));
     const projected = try projectForPlayback(&parsed.value, 48000);
     defer u.a.free(projected);
     try std.testing.expect(std.mem.indexOf(u8, projected, "headphoneCalibration") == null);
