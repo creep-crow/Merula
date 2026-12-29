@@ -555,7 +555,7 @@ impl Stage {
         let lanes = &mut self.lanes;
         let scratch = &mut self.objects;
         let policy = live.hptf_compensation_policy.load(Ordering::Acquire);
-        let mut gate_start = transition.hptf_gain_range(engine, policy);
+        let mut gate_start = transition.last_hptf_gate();
         let mut gate_end = gate_start;
         let render = |input: &SceneIngest, block: DecodedBlock<'_>| {
             let discontinuity = lanes.should_reset(
@@ -706,6 +706,7 @@ impl Stage {
                     self.live.hptf_compensation_policy.load(Ordering::Acquire),
                 )
                 .map_err(|e| format!("{e:?}"))?;
+            self.last_hptf_gate = self.transition.last_hptf_gate();
             for i in 0..(n - offset).min(frames) {
                 tail.extend([l[i], r[i]]);
             }

@@ -2538,8 +2538,8 @@
       "path": "modules/croksor/src/render/binaural.rs",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "7db632645b8ba9b31aff69d633f455c877e4888cfdd158f0561eaaa8ce6d45a1",
-      "bytes": 83749
+      "sha256": "018096041824b7f52d70d0b21e0918725e6cfed00c01e42fedb11e0e6f75be7f",
+      "bytes": 83802
     },
     {
       "path": "modules/croksor/src/render/layouts.rs",
