@@ -15,7 +15,7 @@
         "required": ["opaque_id", "source", "license", "sha256"],
         "properties": {
           "opaque_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,}$"},
-          "source": {"type": "string", "enum": ["BRAS-v3", "SRIRACHA", "OpenAirLib", "SADIE-II"]},
+          "source": {"type": "string", "minLength": 1},
           "license": {"type": "string"},
           "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
           "artifact_uri": {"type": "string", "pattern": "^sealed://"},
