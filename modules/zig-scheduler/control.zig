@@ -440,6 +440,7 @@ test "pre-start output guard matches shared readiness fixture matrix" {
         name: []const u8,
         ready: bool,
         raw: []const u8,
+        runtimeValid: ?bool = null,
     };
     var parsed = try std.json.parseFromSlice([]const FixtureCase, a, @embedFile("output_readiness_fixtures.json"), .{});
     defer parsed.deinit();

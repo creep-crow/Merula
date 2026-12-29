@@ -369,6 +369,53 @@ static int nsp_json_validate_number(const char **cursor,const char *end) {
     *cursor=p;
     return 1;
 }
+static uint64_t nsp_fnv1a_64(const char *data,size_t len) {
+    uint64_t h=14695981039346656037ULL;
+    for(size_t i=0;i<len;i++){
+        h^=(unsigned char)data[i];
+        h*=1099511628211ULL;
+    }
+    return h;
+}
+typedef struct {
+    char *data;
+    size_t len;
+    uint64_t hash;
+} NspJsonKeySlot;
+static int nsp_json_key_table_insert(NspJsonKeySlot **slots_io,size_t *cap_io,size_t *count_io,char *kdata,size_t klen) {
+    size_t cap=*cap_io,count=*count_io;
+    NspJsonKeySlot *slots=*slots_io;
+    if(cap==0 || (count+1u)*4u>cap*3u){
+        size_t next_cap=cap?cap*2u:16u;
+        if(next_cap<cap || next_cap>SIZE_MAX/sizeof(NspJsonKeySlot))return -1;
+        NspJsonKeySlot *next=(NspJsonKeySlot *)calloc(next_cap,sizeof(NspJsonKeySlot));
+        if(!next)return -1;
+        size_t mask=next_cap-1u;
+        for(size_t i=0;i<cap;i++){
+            if(!slots[i].data)continue;
+            size_t idx=(size_t)(slots[i].hash&mask);
+            while(next[idx].data)idx=(idx+1u)&mask;
+            next[idx]=slots[i];
+        }
+        free(slots);
+        slots=next;
+        cap=next_cap;
+        *slots_io=slots;
+        *cap_io=cap;
+    }
+    uint64_t h=nsp_fnv1a_64(kdata,klen);
+    size_t mask=cap-1u;
+    size_t idx=(size_t)(h&mask);
+    while(slots[idx].data){
+        if(slots[idx].hash==h && slots[idx].len==klen && (klen==0 || !memcmp(slots[idx].data,kdata,klen)))return 0;
+        idx=(idx+1u)&mask;
+    }
+    slots[idx].data=kdata;
+    slots[idx].len=klen;
+    slots[idx].hash=h;
+    *count_io=count+1u;
+    return 1;
+}
 static int nsp_json_validate_value(const char **cursor,const char *end,int depth) {
     if(depth>32)return 0;
     const char *p=nsp_json_skip_ws_end(*cursor,end);
@@ -380,29 +427,15 @@ static int nsp_json_validate_value(const char **cursor,const char *end,int depth
     if(*p=='{'){
         p=nsp_json_skip_ws_end(p+1,end);
         if(p<end && *p=='}'){*cursor=p+1;return 1;}
-        typedef struct { char *data; size_t len; } NspJsonKey;
-        NspJsonKey *keys=NULL;
+        NspJsonKeySlot *slots=NULL;
         size_t key_count=0,key_cap=0;
         int ok=0;
         for(;;){
             char *kdata=NULL;
             size_t klen=0;
             if(!nsp_json_decode_string_alloc(&p,end,&kdata,&klen))break;
-            int dup=0;
-            for(size_t i=0;i<key_count;i++){
-                if(keys[i].len==klen && (klen==0 || !memcmp(keys[i].data,kdata,klen))){dup=1;break;}
-            }
-            if(dup){free(kdata);break;}
-            if(key_count==key_cap){
-                size_t next_cap=key_cap?key_cap*2u:8u;
-                NspJsonKey *next=(NspJsonKey *)realloc(keys,next_cap*sizeof(NspJsonKey));
-                if(!next){free(kdata);break;}
-                keys=next;
-                key_cap=next_cap;
-            }
-            keys[key_count].data=kdata;
-            keys[key_count].len=klen;
-            key_count++;
+            int ins=nsp_json_key_table_insert(&slots,&key_cap,&key_count,kdata,klen);
+            if(ins<=0){free(kdata);break;}
             p=nsp_json_skip_ws_end(p,end);
             if(p>=end || *p!=':')break;
             p++;
@@ -413,8 +446,8 @@ static int nsp_json_validate_value(const char **cursor,const char *end,int depth
             if(*p!=',')break;
             p=nsp_json_skip_ws_end(p+1,end);
         }
-        for(size_t i=0;i<key_count;i++)free(keys[i].data);
-        free(keys);
+        for(size_t i=0;i<key_cap;i++)free(slots[i].data);
+        free(slots);
         return ok;
     }
     if(*p=='['){
@@ -551,7 +584,7 @@ static int nsp_playback_json_output_ready(const char *json,size_t len) {
         if(!nsp_json_find_string(json,"outputBackend",backend,sizeof(backend)))return 0;
     }
     if(!strcmp(backend,"asio")){
-        char driver[512];
+        char driver[4096];
         if(!nsp_json_find_string(json,"driver",driver,sizeof(driver)))return 0;
         return !strncmp(driver,"asio:",5) && nsp_str_has_non_ws(driver+5);
     }

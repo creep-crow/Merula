@@ -8,12 +8,121 @@ static int fake_control(const wchar_t *action) {
     InterlockedIncrement(&calls);
     return InterlockedCompareExchange(&fake_code,0,0);
 }
+static HRESULT fake_coinit_fail(void *reserved,DWORD coinit) {
+    (void)reserved;(void)coinit;
+    return RPC_E_CHANGED_MODE;
+}
+static int fake_init_profiles_fail(int *first) {
+    if(first)*first=0;
+    return 0;
+}
 static unsigned __stdcall test_worker(void *context) {(void)context;return exit_only_worker();}
 static void pump(void) {
     MSG msg;
     while(PeekMessageW(&msg,NULL,0,0,PM_REMOVE)){
         if(msg.message!=WM_QUIT){TranslateMessage(&msg);DispatchMessageW(&msg);}
     }
+}
+static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
+    wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],runtime_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
+    wchar_t saved_ini[MAX_PATH];
+    wcscpy(saved_ini,ini);
+    assert(GetTempPathW(MAX_PATH,temp_root)>0);
+    swprintf(temp_dir,MAX_PATH,L"%lsmerula-exit-init-%lu",temp_root,GetCurrentProcessId());
+    CreateDirectoryW(temp_dir,NULL);
+    swprintf(merula_dir,MAX_PATH,L"%ls\\Merula",temp_dir);
+    CreateDirectoryW(merula_dir,NULL);
+    assert(SetEnvironmentVariableW(L"PROGRAMDATA",temp_dir));
+    assert(SetEnvironmentVariableW(L"LOCALAPPDATA",temp_dir));
+    assert(nsp_runtime_dir(runtime_dir,MAX_PATH));
+    CreateDirectoryW(runtime_dir,NULL);
+    swprintf(missing_exe,MAX_PATH,L"%ls\\missing-merula-scheduler.exe",temp_dir);
+    swprintf(ini,MAX_PATH,L"%ls\\test.ini",temp_dir);
+    assert(WritePrivateProfileStringW(L"NSP",L"Scheduler",L"Zig",ini));
+    assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
+    assert(!nsp_configured());
+
+    quiet_start=1;
+    /* 1. Without session.json, both CoInitializeEx and initialize_profiles failures cancel an undispatched start (1). */
+    for(int branch=0;branch<2;branch++){
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;profile_degraded=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_next_mode=-1;nsp_fault_state=0;
+        window=CreateWindowExW(0,wc->lpszClassName,L"InitFailStart",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        nsp_queue_request(1);InterlockedExchange(&nsp_starting,1);InterlockedExchange(&nsp_ui_locked,1);
+        fsa_test_coinit=(branch==0)?fake_coinit_fail:NULL;
+        fsa_test_init_profiles=(branch==1)?fake_init_profiles_fail:NULL;
+        SetEvent(stop);
+        assert(worker(NULL)==0);
+        fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_starting,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==0);
+        DestroyWindow(window);window=NULL;pump();
+    }
+
+    /* 2. With session.json present and scheduler missing, queue stop (2) / emergency stop (3) through WM_NSP_COMMAND
+       and force either CoInitializeEx or initialize_profiles to fail in worker(). Both must retain queued=2/3 and ui_locked=1. */
+    swprintf(session_path,MAX_PATH,L"%ls\\session.json",runtime_dir);
+    HANDLE sf=CreateFileW(session_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+    assert(sf!=INVALID_HANDLE_VALUE);
+    DWORD written=0;
+    assert(WriteFile(sf,"{\"state\":\"running\"}",19,&written,NULL));
+    CloseHandle(sf);
+    assert(nsp_session_marker_exists());
+
+    for(int branch=0;branch<2;branch++)for(WPARAM stop_cmd=2;stop_cmd<=3;stop_cmd++){
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;profile_degraded=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_next_mode=-1;nsp_fault_state=0;
+        nsp_clear_fault_category();
+        window=CreateWindowExW(0,wc->lpszClassName,L"InitFailStop",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        SendMessageW(window,WM_NSP_COMMAND,stop_cmd,0);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        fsa_test_coinit=(branch==0)?fake_coinit_fail:NULL;
+        fsa_test_init_profiles=(branch==1)?fake_init_profiles_fail:NULL;
+        SetEvent(stop);
+        assert(worker(NULL)==0);
+        fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
+        wchar_t cat[64]={0};
+        nsp_get_fault_category(cat,64);
+        assert(!wcscmp(cat,L"installation_incomplete"));
+        DestroyWindow(window);window=NULL;pump();
+    }
+
+    /* 3. Unobserved session.json marker: tray restarted with nsp_locked=0 and scheduler unavailable.
+       nsp_handle_unconfigured_request promotes nsp_locked=1 before returning so worker() keeps ui_locked=1
+       and request_manual_mode(MODE_STEREO) defers instead of switching immediately. */
+    for(WPARAM stop_cmd=2;stop_cmd<=3;stop_cmd++){
+        int local_locked=0,local_fault=0,local_notified=0;
+        available_modes=(1u<<MODE_STEREO)|(1u<<MODE_NSP);
+        nsp_requested=(LONG)stop_cmd;nsp_ui_locked=0;nsp_next_mode=-1;nsp_fault_state=0;
+        AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
+        assert(nsp_handle_unconfigured_request(&local_locked,&local_fault,&local_notified)==1);
+        assert(local_locked==1);
+        InterlockedExchange(&nsp_ui_locked,local_locked);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        request_manual_mode(MODE_STEREO);
+        AcquireSRWLockShared(&state_lock);assert(manual==-1);ReleaseSRWLockShared(&state_lock);
+        assert(InterlockedCompareExchange(&nsp_next_mode,0,0)==MODE_STEREO);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+    }
+
+    quiet_start=0;
+    nsp_requested=0;nsp_ui_locked=0;nsp_starting=0;nsp_next_mode=-1;nsp_fault_state=0;profile_degraded=0;
+    ResetEvent(stop);ResetEvent(wake);
+    DeleteFileW(session_path);
+    DeleteFileW(ini);
+    if(wcscmp(runtime_dir,merula_dir))RemoveDirectoryW(runtime_dir);
+    RemoveDirectoryW(merula_dir);
+    RemoveDirectoryW(temp_dir);
+    wcscpy(ini,saved_ini);
 }
 int wmain(void) {
     HANDLE mutex=CreateMutexW(NULL,FALSE,L"Local\\Merula-Exit-Regression");
@@ -77,7 +186,9 @@ int wmain(void) {
     fake_code=NSP_STOPPED;SetEvent(wake);deadline=GetTickCount64()+3000;
     while(IsWindow(window) && GetTickCount64()<deadline){pump();Sleep(5);}
     assert(!IsWindow(window));assert(WaitForSingleObject(thread,1000)==WAIT_OBJECT_0);
-    CloseHandle(thread);CloseHandle(wake);CloseHandle(stop);CloseHandle(mutex);
+    CloseHandle(thread);
+    test_worker_init_failure_and_unobserved_session(&wc);
+    CloseHandle(wake);CloseHandle(stop);CloseHandle(mutex);
     assert(DeleteFileW(ini));
     printf("PASS %u mode/lock/observation combinations; repeated close, priority, stale requests, live worker exit and mutex release\n",combinations);
     return 0;

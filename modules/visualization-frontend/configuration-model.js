@@ -952,13 +952,14 @@ export function hasStructuralChanges(savedConfig,nextConfig){
 }
 
 const OUTPUT_ASCII_WS_ONLY=/^[ \t\r\n]*$/;
+const OUTPUT_UTF8_ENCODER=new TextEncoder();
 function isPlainObject(value){
  return Boolean(value)&&typeof value==='object'&&!Array.isArray(value);
 }
 function hasNonEmptyStringField(obj,key){
  if(!isPlainObject(obj)||!Object.hasOwn(obj,key))return false;
  const value=obj[key];
- return typeof value==='string'&&!OUTPUT_ASCII_WS_ONLY.test(value);
+ return typeof value==='string'&&!value.includes('\0')&&!OUTPUT_ASCII_WS_ONLY.test(value);
 }
 export function isOutputReadyConfig(cfg){
  if(!isPlainObject(cfg))return false;
@@ -967,7 +968,7 @@ export function isOutputReadyConfig(cfg){
  if(typeof backend!=='string')return false;
  if(backend==='asio'){
   if(!Object.hasOwn(cfg,'driver')||typeof cfg.driver!=='string')return false;
-  return cfg.driver.startsWith('asio:')&&!OUTPUT_ASCII_WS_ONLY.test(cfg.driver.slice(5));
+  return cfg.driver.startsWith('asio:')&&!cfg.driver.includes('\0')&&OUTPUT_UTF8_ENCODER.encode(cfg.driver).length<=4095&&!OUTPUT_ASCII_WS_ONLY.test(cfg.driver.slice(5));
  }
  if(backend==='wasapi'){
   return hasNonEmptyStringField(cfg.wasapi,'endpointId');

@@ -765,8 +765,15 @@ static HRESULT switch_mode(SpatialPolicy *p,int mode) {
 static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io) {
     LONG pending=InterlockedCompareExchange(&nsp_requested,0,0);
     int locked=nsp_locked_io && *nsp_locked_io;
+    int ui_locked=InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0;
     int has_session=locked || nsp_session_marker_exists();
     if(pending>=2){
+        /* Promote a live session marker or prior lock before returning so
+           worker() keeps nsp_ui_locked=1 until shutdown is confirmed. */
+        if(has_session || ui_locked){
+            if(nsp_locked_io)*nsp_locked_io=1;
+            InterlockedExchange(&nsp_ui_locked,1);
+        }
         /* Retain pending stop (2) / emergency stop (3) and keep existing
            session state intact while explicitly reporting the missing scheduler. */
         nsp_record_fault_category_ascii("installation_incomplete");
@@ -787,6 +794,7 @@ static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,
     if(has_session){
         /* Keep existing session locks and starting state until shutdown is confirmed. */
         if(nsp_locked_io)*nsp_locked_io=1;
+        InterlockedExchange(&nsp_ui_locked,1);
         return 0;
     }
     if(pending==1 && InterlockedCompareExchange(&nsp_requested,0,1)==1){
@@ -809,21 +817,75 @@ static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,
     }
     return 0;
 }
+static void nsp_handle_worker_init_failure(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io) {
+    LONG pending=InterlockedCompareExchange(&nsp_requested,0,0);
+    int locked=nsp_locked_io && *nsp_locked_io;
+    int ui_locked=InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0;
+    int has_session=locked || nsp_session_marker_exists();
+    if(pending<2 && !has_session && pending==1 && InterlockedCompareExchange(&nsp_requested,0,1)==1){
+        InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&nsp_next_mode,-1);
+        if(nsp_locked_io)*nsp_locked_io=0;
+        InterlockedExchange(&nsp_ui_locked,0);
+        if(window)PostMessageW(window,WM_STATUS,0,0);
+        return;
+    }
+    pending=InterlockedCompareExchange(&nsp_requested,0,0);
+    if(pending>=2){
+        if(has_session || ui_locked){
+            if(nsp_locked_io)*nsp_locked_io=1;
+            InterlockedExchange(&nsp_ui_locked,1);
+        }
+        if(!nsp_configured()){
+            nsp_handle_unconfigured_request(nsp_locked_io,nsp_fault_io,nsp_fault_notified_io);
+        } else {
+            if(nsp_fault_io)*nsp_fault_io=1;
+            InterlockedExchange(&nsp_fault_state,1);
+            if(!nsp_fault_notified_io || !*nsp_fault_notified_io){
+                if(nsp_fault_notified_io)*nsp_fault_notified_io=1;
+                log_line(pending==3?L"Merula emergency stop retained after worker initialization failure"
+                                   :L"Merula stop retained after worker initialization failure",E_FAIL);
+                if(window)PostMessageW(window,WM_STATUS,0,0);
+            }
+        }
+        return;
+    }
+    if(has_session){
+        if(nsp_locked_io)*nsp_locked_io=1;
+        InterlockedExchange(&nsp_ui_locked,1);
+    }
+}
+#ifdef FSA_CONTROL_TEST
+static HRESULT (*fsa_test_coinit)(void *,DWORD);
+static int (*fsa_test_init_profiles)(int *);
+#endif
 static unsigned __stdcall worker(void *unused) {
-    (void)unused; HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);
-    if(FAILED(hr)) { InterlockedExchange(&nsp_starting,0);InterlockedExchange(&nsp_requested,0);InterlockedExchange(&nsp_ui_locked,0);publish(-1,UI(TXT_COM_FAILED)); return exit_only_worker(); }
+    (void)unused;
+    int nsp_locked=0,nsp_fault=0,nsp_announced=0,nsp_fault_notified=0;
+#ifdef FSA_CONTROL_TEST
+    HRESULT hr=fsa_test_coinit?fsa_test_coinit(NULL,COINIT_MULTITHREADED):CoInitializeEx(NULL,COINIT_MULTITHREADED);
+#else
+    HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);
+#endif
+    if(FAILED(hr)) {
+        publish(-1,UI(TXT_COM_FAILED));
+        nsp_handle_worker_init_failure(&nsp_locked,&nsp_fault,&nsp_fault_notified);
+        return exit_only_worker();
+    }
     SpatialPolicy *p=NULL;
     hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
     if(FAILED(hr))log_line(L"Spatial interface unavailable; PCM only",hr);
     int first=0;
+#ifdef FSA_CONTROL_TEST
+    int profiles_ready=fsa_test_init_profiles?fsa_test_init_profiles(&first):initialize_profiles(&first);
+#else
     int profiles_ready=initialize_profiles(&first);
+#endif
     if(!profiles_ready) {
-        InterlockedExchange(&nsp_starting,0);
-        InterlockedExchange(&nsp_requested,0);
-        InterlockedExchange(&nsp_ui_locked,0);
         InterlockedExchange(&available_modes,0);
         InterlockedExchange(&profile_degraded,1);
         publish(-1,UI(TXT_INIT_FAILED));
+        nsp_handle_worker_init_failure(&nsp_locked,&nsp_fault,&nsp_fault_notified);
         if(!quiet_start)PostMessageW(window,WM_NOTICE,10,0);
     } else {
         InterlockedExchange(&profile_degraded,0);
@@ -836,7 +898,7 @@ static unsigned __stdcall worker(void *unused) {
     ULONGLONG capability_due=GetTickCount64()+30000;
     Debounce d={-1,0}; int cached=-1,verified=-1; ULONGLONG audit=0,retry=0; int failed_target=-1;
     LONG generation=-1;
-    int nsp_locked=0,nsp_fault=0,nsp_announced=0,nsp_fault_notified=0;ULONGLONG nsp_due=0,route_due=0;
+    ULONGLONG nsp_due=0,route_due=0;
     ULONGLONG pipeline_due=0;int pipeline_first=1;
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
@@ -914,6 +976,8 @@ static unsigned __stdcall worker(void *unused) {
             }
         }
         if(InterlockedCompareExchange(&profile_degraded,0,0)) {
+            if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0)>=2 || nsp_locked || nsp_session_marker_exists()))
+                nsp_handle_unconfigured_request(&nsp_locked,&nsp_fault,&nsp_fault_notified);
             WaitForMultipleObjects(2,events,FALSE,capture_profile_process?250:1000);
             continue;
         }
@@ -1084,7 +1148,7 @@ static unsigned __stdcall worker(void *unused) {
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;InterlockedExchange(&nsp_fault_state,1);nsp_control(L"emergency-stop");}
                 }
             }
-        } else if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0) || InterlockedCompareExchange(&nsp_starting,0,0))) {
+        } else if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0) || InterlockedCompareExchange(&nsp_starting,0,0) || nsp_locked || InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists())) {
             nsp_handle_unconfigured_request(&nsp_locked,&nsp_fault,&nsp_fault_notified);
         }
         InterlockedExchange(&nsp_ui_locked,nsp_locked);

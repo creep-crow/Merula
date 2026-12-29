@@ -4,7 +4,7 @@ const std = @import("std");
 fn hasNonEmptyStringField(obj: std.json.ObjectMap, key: []const u8) bool {
     const val = obj.get(key) orelse return false;
     return switch (val) {
-        .string => |s| std.mem.trim(u8, s, " \t\r\n").len > 0,
+        .string => |s| std.mem.indexOfScalar(u8, s, 0) == null and std.mem.trim(u8, s, " \t\r\n").len > 0,
         else => false,
     };
 }
@@ -62,7 +62,10 @@ pub fn isOutputConfiguredJson(allocator: std.mem.Allocator, bytes: []const u8) b
     if (std.mem.eql(u8, output_backend, "asio")) {
         const driver_val = parsed.value.object.get("driver") orelse return false;
         return switch (driver_val) {
-            .string => |s| std.mem.startsWith(u8, s, "asio:") and std.mem.trim(u8, s[5..], " \t\r\n").len > 0,
+            .string => |s| std.mem.startsWith(u8, s, "asio:") and
+                s.len <= 4095 and
+                std.mem.indexOfScalar(u8, s, 0) == null and
+                std.mem.trim(u8, s[5..], " \t\r\n").len > 0,
             else => false,
         };
     }
@@ -83,22 +86,36 @@ pub fn isOutputConfiguredJson(allocator: std.mem.Allocator, bytes: []const u8) b
     return false;
 }
 
-test "output readiness matches shared fixture matrix" {
+test "output readiness matches shared fixture matrix and parseConfined boundaries" {
+    const dp = @import("desktop_playback.zig");
     const FixtureCase = struct {
         name: []const u8,
         ready: bool,
         raw: []const u8,
+        runtimeValid: ?bool = null,
     };
     var parsed = try std.json.parseFromSlice([]const FixtureCase, std.testing.allocator, @embedFile("output_readiness_fixtures.json"), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.len >= 40);
+    var runtime_checked: usize = 0;
     for (parsed.value) |entry| {
         const actual = isOutputConfiguredJson(std.testing.allocator, entry.raw);
         if (actual != entry.ready) {
-            std.debug.print("output readiness mismatch for {s}: expected={} actual={} raw={s}\n", .{ entry.name, entry.ready, actual, entry.raw });
+            std.debug.print("output readiness mismatch for {s}: expected={} actual={}\n", .{ entry.name, entry.ready, actual });
         }
         try std.testing.expectEqual(entry.ready, actual);
+        if (entry.runtimeValid) |expected_runtime| {
+            runtime_checked += 1;
+            const confined = dp.parseConfined(std.testing.allocator, entry.raw, "C:\\Program Files\\Merula");
+            if (expected_runtime) {
+                var ok = try confined;
+                defer ok.deinit();
+            } else {
+                try std.testing.expectError(error.InvalidDesktopPlayback, confined);
+            }
+        }
     }
+    try std.testing.expect(runtime_checked >= 8);
 }
 
 test "output readiness aligns duplicate key, UTF-8 BOM, and surrogate handling" {

@@ -249,21 +249,45 @@ static void test_parse_and_mapping(void) {
         memcpy(obj_copy,obj_start,obj_len);
         obj_copy[obj_len]=0;
         char case_name[128]={0};
-        char case_raw[1024]={0};
+        size_t raw_cap=obj_len+16u;
+        char *case_raw=(char *)malloc(raw_cap);
+        assert(case_raw!=NULL);
         int expected_ready=0;
         assert(nsp_json_find_string(obj_copy,"name",case_name,sizeof(case_name)));
         assert(nsp_json_find_bool(obj_copy,"ready",&expected_ready));
-        assert(nsp_json_find_string(obj_copy,"raw",case_raw,sizeof(case_raw)));
+        assert(nsp_json_find_string(obj_copy,"raw",case_raw,raw_cap));
         int actual_ready=nsp_playback_json_output_ready(case_raw,strlen(case_raw));
         if(actual_ready!=(expected_ready?1:0)){
-            fprintf(stderr,"output readiness mismatch for %s: expected=%d actual=%d raw=%s\n",case_name,expected_ready,actual_ready,case_raw);
+            fprintf(stderr,"output readiness mismatch for %s: expected=%d actual=%d\n",case_name,expected_ready,actual_ready);
             assert(0);
         }
+        free(case_raw);
         free(obj_copy);
         fixture_count++;
     }
-    assert(fixture_count>=40);
+    assert(fixture_count>=49);
     free(fixture_buf);
+
+    /* Large-object duplicate-key validation (verifies hash-table resizing and non-quadratic scan). */
+    {
+        size_t big_obj_cap=131072u;
+        char *big_obj=(char *)malloc(big_obj_cap);
+        assert(big_obj!=NULL);
+        size_t pos=(size_t)snprintf(big_obj,big_obj_cap,"{\"outputBackend\":\"asio\",\"driver\":\"asio:large\"");
+        for(unsigned k=0;k<4096u;k++){
+            int w=snprintf(big_obj+pos,big_obj_cap-pos,",\"k%u\":%u",k,k);
+            assert(w>0 && pos+(size_t)w<big_obj_cap);
+            pos+=(size_t)w;
+        }
+        assert(pos+2u<big_obj_cap);
+        big_obj[pos]='}';
+        big_obj[pos+1u]=0;
+        assert(nsp_playback_json_output_ready(big_obj,pos+1u));
+        int dup_w=snprintf(big_obj+pos,big_obj_cap-pos,",\"k0\":999}");
+        assert(dup_w>0 && pos+(size_t)dup_w<big_obj_cap);
+        assert(!nsp_playback_json_output_ready(big_obj,pos+(size_t)dup_w));
+        free(big_obj);
+    }
 
     /* C/Zig parser alignment: reject duplicate keys (including escaped/nested) and lone surrogates, and handle single UTF-8 BOM. */
     const char *dup_cases[]={
@@ -495,6 +519,52 @@ int wmain(void) {
     InterlockedExchange(&nsp_ui_locked,0);
     assert(exit_ready()==0);
     InterlockedExchange(&exit_requested,0);
+
+    /* Unobserved session.json marker: tray restarted with nsp_locked=0 and scheduler unavailable.
+       Pending stop (2/3) must promote nsp_locked=1 before returning so worker() does not overwrite
+       nsp_ui_locked with 0 and request_manual_mode(MODE_STEREO) cannot switch immediately. */
+    available_modes=(1u<<MODE_STEREO)|(1u<<MODE_NSP);
+    for(LONG stop_req=2;stop_req<=3;stop_req++){
+        test_locked=0;test_fault=0;test_notified=0;
+        nsp_clear_fault_category();
+        InterlockedExchange(&nsp_ui_locked,0);
+        InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&nsp_next_mode,-1);
+        InterlockedExchange(&nsp_fault_state,0);
+        InterlockedExchange(&nsp_requested,stop_req);
+        AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
+        assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==1);
+        assert(test_locked==1);
+        InterlockedExchange(&nsp_ui_locked,test_locked);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==stop_req);
+        request_manual_mode(MODE_STEREO);
+        AcquireSRWLockShared(&state_lock);
+        assert(manual==-1);
+        ReleaseSRWLockShared(&state_lock);
+        assert(InterlockedCompareExchange(&nsp_next_mode,0,0)==MODE_STEREO);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==stop_req);
+        nsp_get_fault_category(recorded_cat,64);
+        assert(!wcscmp(recorded_cat,L"installation_incomplete"));
+    }
+
+    /* Worker init failure with session.json present and pending stop (2/3) must retain and report stop. */
+    for(LONG stop_req=2;stop_req<=3;stop_req++){
+        test_locked=0;test_fault=0;test_notified=0;
+        nsp_clear_fault_category();
+        InterlockedExchange(&nsp_ui_locked,1);
+        InterlockedExchange(&nsp_starting,0);
+        InterlockedExchange(&nsp_next_mode,-1);
+        InterlockedExchange(&nsp_fault_state,0);
+        InterlockedExchange(&nsp_requested,stop_req);
+        nsp_handle_worker_init_failure(&test_locked,&test_fault,&test_notified);
+        assert(test_locked==1 && test_fault==1 && test_notified==1);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==stop_req);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
+        nsp_get_fault_category(recorded_cat,64);
+        assert(!wcscmp(recorded_cat,L"installation_incomplete"));
+    }
 
     /* Pending stop (2) and emergency stop (3) must be retained and explicitly reported when scheduler is unavailable. */
     for(LONG stop_req=2;stop_req<=3;stop_req++){
