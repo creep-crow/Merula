@@ -3,8 +3,10 @@
 #include "final_spatial_audio.c"
 #include <assert.h>
 static LONG fake_code=NSP_UNKNOWN,calls;
+static wchar_t fake_last_action[32];
 static int fake_control(const wchar_t *action) {
-    assert(!wcscmp(action,L"shutdown"));
+    assert(!wcscmp(action,L"shutdown") || !wcscmp(action,L"stop") || !wcscmp(action,L"emergency-stop"));
+    wcsncpy(fake_last_action,action,31);fake_last_action[31]=0;
     InterlockedIncrement(&calls);
     return InterlockedCompareExchange(&fake_code,0,0);
 }
@@ -24,9 +26,10 @@ static void pump(void) {
     }
 }
 static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
-    wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],runtime_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH];
+    wchar_t temp_root[MAX_PATH],temp_dir[MAX_PATH],merula_dir[MAX_PATH],runtime_dir[MAX_PATH],session_path[MAX_PATH],missing_exe[MAX_PATH],self_exe[MAX_PATH];
     wchar_t saved_ini[MAX_PATH];
     wcscpy(saved_ini,ini);
+    assert(GetModuleFileNameW(NULL,self_exe,MAX_PATH)>0);
     assert(GetTempPathW(MAX_PATH,temp_root)>0);
     swprintf(temp_dir,MAX_PATH,L"%lsmerula-exit-init-%lu",temp_root,GetCurrentProcessId());
     CreateDirectoryW(temp_dir,NULL);
@@ -43,14 +46,65 @@ static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
     assert(!nsp_configured());
 
     quiet_start=1;
+    /* 0. Idle exit regression: no scheduler, no session.json, no previous worker lock, no in-flight control.
+       WM_NSP_COMMAND(2/3) sets a temporary UI lock that must NOT be promoted to a persistent worker lock.
+       Calling request_exit() clears the queue and exit_ready() must return 1, 1, 1. */
+    for(WPARAM stop_cmd=2;stop_cmd<=3;stop_cmd++){
+        int local_locked=0,local_fault=0,local_notified=0;
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;profile_degraded=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
+        window=CreateWindowExW(0,wc->lpszClassName,L"IdleStopExit",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        SendMessageW(window,WM_NSP_COMMAND,stop_cmd,0);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
+        assert(InterlockedCompareExchange(&nsp_ui_command_lock,0,0)==1);
+        assert(nsp_handle_unconfigured_request(&local_locked,&local_fault,&local_notified)==1);
+        assert(local_locked==0);
+        nsp_set_ui_lock_persistent(local_locked);
+        request_exit();
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(exit_ready()==1 && exit_ready()==1 && exit_ready()==1);
+        DestroyWindow(window);window=NULL;pump();
+
+        /* Immediate request_exit() before worker runs must also allow exit_ready() == 1, 1, 1. */
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
+        window=CreateWindowExW(0,wc->lpszClassName,L"IdleStopExitImmediate",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        SendMessageW(window,WM_NSP_COMMAND,stop_cmd,0);
+        request_exit();
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(exit_ready()==1 && exit_ready()==1 && exit_ready()==1);
+        DestroyWindow(window);window=NULL;pump();
+
+        /* Prior UI lock held BEFORE WM_NSP_COMMAND(2/3) must still be promoted and block exit_ready(). */
+        local_locked=0;local_fault=0;local_notified=0;
+        ResetEvent(stop);ResetEvent(wake);
+        exit_requested=exit_verified=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=1;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
+        window=CreateWindowExW(0,wc->lpszClassName,L"PriorLockStopExit",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
+        assert(window);
+        SendMessageW(window,WM_NSP_COMMAND,stop_cmd,0);
+        assert(InterlockedCompareExchange(&nsp_ui_command_lock,0,0)==0);
+        assert(nsp_handle_unconfigured_request(&local_locked,&local_fault,&local_notified)==1);
+        assert(local_locked==1);
+        nsp_set_ui_lock_persistent(local_locked);
+        request_exit();
+        assert(exit_ready()==0 && exit_ready()==0 && exit_ready()==0);
+        DestroyWindow(window);window=NULL;pump();
+    }
+
     /* 1. Without session.json, both CoInitializeEx and initialize_profiles failures cancel an undispatched start (1). */
     for(int branch=0;branch<2;branch++){
         ResetEvent(stop);ResetEvent(wake);
         exit_requested=exit_verified=0;profile_degraded=0;
-        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_next_mode=-1;nsp_fault_state=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
         window=CreateWindowExW(0,wc->lpszClassName,L"InitFailStart",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
         assert(window);
-        nsp_queue_request(1);InterlockedExchange(&nsp_starting,1);InterlockedExchange(&nsp_ui_locked,1);
+        nsp_queue_request(1);InterlockedExchange(&nsp_starting,1);nsp_latch_ui_command_lock();
         fsa_test_coinit=(branch==0)?fake_coinit_fail:NULL;
         fsa_test_init_profiles=(branch==1)?fake_init_profiles_fail:NULL;
         SetEvent(stop);
@@ -63,7 +117,8 @@ static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
     }
 
     /* 2. With session.json present and scheduler missing, queue stop (2) / emergency stop (3) through WM_NSP_COMMAND
-       and force either CoInitializeEx or initialize_profiles to fail in worker(). Both must retain queued=2/3 and ui_locked=1. */
+       and force either CoInitializeEx or initialize_profiles to fail in a live worker thread.
+       Verify retention while missing, then restore the scheduler and verify actual dispatch without exiting. */
     swprintf(session_path,MAX_PATH,L"%ls\\session.json",runtime_dir);
     HANDLE sf=CreateFileW(session_path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     assert(sf!=INVALID_HANDLE_VALUE);
@@ -73,9 +128,12 @@ static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
     assert(nsp_session_marker_exists());
 
     for(int branch=0;branch<2;branch++)for(WPARAM stop_cmd=2;stop_cmd<=3;stop_cmd++){
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
+        assert(!nsp_configured());
         ResetEvent(stop);ResetEvent(wake);
         exit_requested=exit_verified=0;profile_degraded=0;
-        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_next_mode=-1;nsp_fault_state=0;
+        nsp_requested=0;nsp_starting=0;nsp_ui_locked=0;nsp_ui_command_lock=0;nsp_next_mode=-1;nsp_fault_state=0;
+        fake_code=NSP_STOPPED;calls=0;fake_last_action[0]=0;
         nsp_clear_fault_category();
         window=CreateWindowExW(0,wc->lpszClassName,L"InitFailStop",0,0,0,0,0,NULL,NULL,wc->hInstance,NULL);
         assert(window);
@@ -84,17 +142,39 @@ static void test_worker_init_failure_and_unobserved_session(WNDCLASSW *wc) {
         assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
         fsa_test_coinit=(branch==0)?fake_coinit_fail:NULL;
         fsa_test_init_profiles=(branch==1)?fake_init_profiles_fail:NULL;
-        SetEvent(stop);
-        assert(worker(NULL)==0);
-        fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
+        HANDLE wthread=(HANDLE)_beginthreadex(NULL,0,worker,NULL,0,NULL);
+        assert(wthread!=NULL);
+        ULONGLONG deadline=GetTickCount64()+3000;
+        while(!InterlockedCompareExchange(&nsp_fault_state,0,0) && GetTickCount64()<deadline){pump();Sleep(5);}
+        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
         assert(InterlockedCompareExchange(&nsp_requested,0,0)==(LONG)stop_cmd);
         assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==1);
-        assert(InterlockedCompareExchange(&nsp_fault_state,0,0)==1);
         wchar_t cat[64]={0};
         nsp_get_fault_category(cat,64);
         assert(!wcscmp(cat,L"installation_incomplete"));
+        assert(InterlockedCompareExchange(&calls,0,0)==0);
+
+        /* Restore the scheduler and wake the worker; stop / emergency-stop must dispatch without calling request_exit(). */
+        assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",self_exe,ini));
+        assert(nsp_configured());
+        SetEvent(wake);
+        deadline=GetTickCount64()+3000;
+        while((!InterlockedCompareExchange(&calls,0,0) || InterlockedCompareExchange(&nsp_requested,0,0)!=0 || InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0) && GetTickCount64()<deadline){
+            pump();Sleep(5);
+        }
+        assert(InterlockedCompareExchange(&calls,0,0)>=1);
+        assert(!wcscmp(fake_last_action,stop_cmd==3?L"emergency-stop":L"stop"));
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==0);
+        assert(InterlockedCompareExchange(&exit_requested,0,0)==0);
+
+        SetEvent(stop);
+        assert(WaitForSingleObject(wthread,3000)==WAIT_OBJECT_0);
+        CloseHandle(wthread);
+        fsa_test_coinit=NULL;fsa_test_init_profiles=NULL;
         DestroyWindow(window);window=NULL;pump();
     }
+    assert(WritePrivateProfileStringW(L"NSP",L"ControlExecutable",missing_exe,ini));
 
     /* 3. Unobserved session.json marker: tray restarted with nsp_locked=0 and scheduler unavailable.
        nsp_handle_unconfigured_request promotes nsp_locked=1 before returning so worker() keeps ui_locked=1

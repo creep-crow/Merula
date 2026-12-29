@@ -310,6 +310,13 @@ static void test_parse_and_mapping(void) {
     const char *bom_wasapi="\xEF\xBB\xBF{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{1}\"}}";
     assert(nsp_playback_json_output_ready(bom_asio,strlen(bom_asio)));
     assert(nsp_playback_json_output_ready(bom_wasapi,strlen(bom_wasapi)));
+    /* Inactive backend drafts with \u0000 must not block a valid selected backend, while duplicate NUL keys are still rejected. */
+    const char *inactive_nul="{\"driver\":\"asio:example\",\"wasapi\":{\"endpointId\":\"\\u0000\"}}";
+    const char *distinct_nul_keys="{\"a\\u0000b\":1,\"a\\u0000c\":2,\"driver\":\"asio:example\"}";
+    const char *dup_nul_keys="{\"a\\u0000b\":1,\"a\\u0000b\":2,\"driver\":\"asio:example\"}";
+    assert(nsp_playback_json_output_ready(inactive_nul,strlen(inactive_nul)));
+    assert(nsp_playback_json_output_ready(distinct_nul_keys,strlen(distinct_nul_keys)));
+    assert(!nsp_playback_json_output_ready(dup_nul_keys,strlen(dup_nul_keys)));
 
     /* hook-status.ini handle-read parser tests */
     int ini_code=-1;
@@ -478,6 +485,24 @@ int wmain(void) {
     nsp_get_fault_category(recorded_cat,64);
     assert(!wcscmp(recorded_cat,L"installation_incomplete"));
     assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==0);
+    InterlockedExchange(&nsp_fault_state,0);
+
+    /* Idle stop/emergency-stop command with no session.json or prior lock must not promote its temporary UI lock. */
+    for(LONG stop_req=2;stop_req<=3;stop_req++){
+        test_locked=0;test_fault=0;test_notified=0;
+        InterlockedExchange(&nsp_ui_locked,0);
+        InterlockedExchange(&nsp_ui_command_lock,0);
+        nsp_latch_ui_command_lock();
+        InterlockedExchange(&nsp_requested,stop_req);
+        assert(nsp_handle_unconfigured_request(&test_locked,&test_fault,&test_notified)==1);
+        assert(test_locked==0);
+        assert(InterlockedCompareExchange(&nsp_ui_locked,0,0)==0);
+        assert(InterlockedCompareExchange(&nsp_requested,0,0)==stop_req);
+        InterlockedExchange(&exit_requested,1);
+        InterlockedExchange(&nsp_requested,0);
+        assert(exit_ready()==1 && exit_ready()==1 && exit_ready()==1);
+        InterlockedExchange(&exit_requested,0);
+    }
     InterlockedExchange(&nsp_fault_state,0);
 
     /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning. */

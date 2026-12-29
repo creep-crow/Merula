@@ -127,6 +127,9 @@ test "output readiness aligns duplicate key, UTF-8 BOM, and surrogate handling" 
     try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"a\",\"endpointId\":\"\"}}"));
     try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"aa\",\"mac\":\"bb\"}}"));
     try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:test\",\"extra\":1,\"extra\":2}"));
+    try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:example\",\"a\\u0000b\":1,\"a\\u0000b\":2}"));
+    try std.testing.expect(isOutputConfiguredJson(alloc, "{\"driver\":\"asio:example\",\"a\\u0000b\":1,\"a\\u0000c\":2}"));
+    try std.testing.expect(isOutputConfiguredJson(alloc, "{\"driver\":\"asio:example\",\"wasapi\":{\"endpointId\":\"\\u0000\"}}"));
     try std.testing.expect(!isOutputConfiguredJson(alloc, "{\"driver\":\"asio:test\",\"bad\":\"\\uD800\"}"));
     try std.testing.expect(isOutputConfiguredJson(alloc, "\xef\xbb\xbf{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}"));
     try std.testing.expect(isOutputConfiguredJson(alloc, "\xef\xbb\xbf{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{1}\"}}"));

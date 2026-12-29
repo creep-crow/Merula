@@ -509,6 +509,8 @@ static void request_exit(void) {
     if(InterlockedExchange(&exit_requested,1))return;
     InterlockedExchange(&nsp_next_mode,-1);
     InterlockedExchange(&nsp_requested,0);
+    if(InterlockedExchange(&nsp_ui_command_lock,0))
+        InterlockedExchange(&nsp_ui_locked,0);
     InterlockedExchange(&capture_requested,0);
     InterlockedExchange(&profile_reset_requested,0);
     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
@@ -519,7 +521,7 @@ static void request_exit(void) {
 static int exit_ready(void) {
     if(!InterlockedCompareExchange(&exit_requested,0,0))return 0;
     if(InterlockedCompareExchange(&edid_busy,0,0)){publish(-1,UI(TXT_EXIT_WAITING_EDID));return 0;}
-    int code=nsp_configured()?nsp_shutdown():(InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists())?NSP_UNKNOWN:NSP_STOPPED;
+    int code=nsp_configured()?nsp_shutdown():(InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists() || nsp_has_pending_control())?NSP_UNKNOWN:NSP_STOPPED;
     if(code==NSP_STOPPED)return 1;
     publish(-1,UI(TXT_EXIT_AWAITING_STOP));
     return 0;
@@ -534,17 +536,26 @@ static void retry_start_after_stop(LONG request,int code,int prior_locked) {
 static int nsp_start_cancelled(void){
     return InterlockedCompareExchange(&exit_requested,0,0) || InterlockedCompareExchange(&nsp_requested,0,0)>=2;
 }
+static void nsp_service_degraded_stop(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io);
 /* Also keeps the exit path available after endpoint/COM initialization fails. */
-static unsigned exit_only_worker(void) {
+static unsigned exit_only_worker_state(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io) {
     HANDLE events[]={stop,wake};
     while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0){
         if(exit_ready()){
             InterlockedExchange(&exit_verified,1);PostMessageW(window,WM_EXIT_READY,0,0);return 0;
         }
+        if(!InterlockedCompareExchange(&exit_requested,0,0))
+            nsp_service_degraded_stop(nsp_locked_io,nsp_fault_io,nsp_fault_notified_io);
         WaitForMultipleObjects(2,events,FALSE,2000);
     }
     return 0;
 }
+#ifdef FSA_CONTROL_TEST
+static unsigned exit_only_worker(void) {
+    int nsp_locked=0,nsp_fault=0,nsp_fault_notified=0;
+    return exit_only_worker_state(&nsp_locked,&nsp_fault,&nsp_fault_notified);
+}
+#endif
 static int profile_id(const wchar_t *value) {
     for(int i=0;i<MODE_COUNT;i++) if(!_wcsicmp(value,names[i])) return i;
     if(InterlockedCompareExchange(&route_lock_index,0,0)>=0) {
@@ -766,13 +777,18 @@ static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,
     LONG pending=InterlockedCompareExchange(&nsp_requested,0,0);
     int locked=nsp_locked_io && *nsp_locked_io;
     int ui_locked=InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0;
-    int has_session=locked || nsp_session_marker_exists();
+    int cmd_ui_lock=InterlockedCompareExchange(&nsp_ui_command_lock,0,0)!=0;
+    int prior_ui_lock=ui_locked && !cmd_ui_lock;
+    int has_session=locked || nsp_session_marker_exists() || nsp_has_pending_control();
     if(pending>=2){
-        /* Promote a live session marker or prior lock before returning so
-           worker() keeps nsp_ui_locked=1 until shutdown is confirmed. */
-        if(has_session || ui_locked){
+        /* Promote a live session marker, in-flight control, or prior lock before returning so
+           worker() keeps nsp_ui_locked=1 until shutdown is confirmed. Do not promote a
+           command's own temporary UI lock when idle. */
+        if(has_session || prior_ui_lock){
             if(nsp_locked_io)*nsp_locked_io=1;
-            InterlockedExchange(&nsp_ui_locked,1);
+            nsp_set_ui_lock_persistent(1);
+        } else if(cmd_ui_lock) {
+            nsp_set_ui_lock_persistent(0);
         }
         /* Retain pending stop (2) / emergency stop (3) and keep existing
            session state intact while explicitly reporting the missing scheduler. */
@@ -794,7 +810,7 @@ static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,
     if(has_session){
         /* Keep existing session locks and starting state until shutdown is confirmed. */
         if(nsp_locked_io)*nsp_locked_io=1;
-        InterlockedExchange(&nsp_ui_locked,1);
+        nsp_set_ui_lock_persistent(1);
         return 0;
     }
     if(pending==1 && InterlockedCompareExchange(&nsp_requested,0,1)==1){
@@ -803,7 +819,7 @@ static int nsp_handle_unconfigured_request(int *nsp_locked_io,int *nsp_fault_io,
         nsp_record_fault_category_ascii("installation_incomplete");
         if(nsp_locked_io)*nsp_locked_io=0;
         if(nsp_fault_io)*nsp_fault_io=0;
-        InterlockedExchange(&nsp_ui_locked,0);
+        nsp_set_ui_lock_persistent(0);
         InterlockedExchange(&nsp_fault_state,1);
         web_nsp_code=NSP_UNKNOWN;
         log_line(L"Merula start failed: scheduler executable missing or unconfigured",HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
@@ -821,20 +837,24 @@ static void nsp_handle_worker_init_failure(int *nsp_locked_io,int *nsp_fault_io,
     LONG pending=InterlockedCompareExchange(&nsp_requested,0,0);
     int locked=nsp_locked_io && *nsp_locked_io;
     int ui_locked=InterlockedCompareExchange(&nsp_ui_locked,0,0)!=0;
-    int has_session=locked || nsp_session_marker_exists();
+    int cmd_ui_lock=InterlockedCompareExchange(&nsp_ui_command_lock,0,0)!=0;
+    int prior_ui_lock=ui_locked && !cmd_ui_lock;
+    int has_session=locked || nsp_session_marker_exists() || nsp_has_pending_control();
     if(pending<2 && !has_session && pending==1 && InterlockedCompareExchange(&nsp_requested,0,1)==1){
         InterlockedExchange(&nsp_starting,0);
         InterlockedExchange(&nsp_next_mode,-1);
         if(nsp_locked_io)*nsp_locked_io=0;
-        InterlockedExchange(&nsp_ui_locked,0);
+        nsp_set_ui_lock_persistent(0);
         if(window)PostMessageW(window,WM_STATUS,0,0);
         return;
     }
     pending=InterlockedCompareExchange(&nsp_requested,0,0);
     if(pending>=2){
-        if(has_session || ui_locked){
+        if(has_session || prior_ui_lock){
             if(nsp_locked_io)*nsp_locked_io=1;
-            InterlockedExchange(&nsp_ui_locked,1);
+            nsp_set_ui_lock_persistent(1);
+        } else if(cmd_ui_lock) {
+            nsp_set_ui_lock_persistent(0);
         }
         if(!nsp_configured()){
             nsp_handle_unconfigured_request(nsp_locked_io,nsp_fault_io,nsp_fault_notified_io);
@@ -852,8 +872,45 @@ static void nsp_handle_worker_init_failure(int *nsp_locked_io,int *nsp_fault_io,
     }
     if(has_session){
         if(nsp_locked_io)*nsp_locked_io=1;
-        InterlockedExchange(&nsp_ui_locked,1);
+        nsp_set_ui_lock_persistent(1);
     }
+}
+static void nsp_service_degraded_stop(int *nsp_locked_io,int *nsp_fault_io,int *nsp_fault_notified_io) {
+    LONG pending=InterlockedCompareExchange(&nsp_requested,0,0);
+    int locked=nsp_locked_io && *nsp_locked_io;
+    if(!nsp_configured()){
+        if(pending>=2 || locked || nsp_session_marker_exists() || nsp_has_pending_control())
+            nsp_handle_unconfigured_request(nsp_locked_io,nsp_fault_io,nsp_fault_notified_io);
+        else if(pending==1)
+            nsp_handle_worker_init_failure(nsp_locked_io,nsp_fault_io,nsp_fault_notified_io);
+        return;
+    }
+    if(pending>=2){
+        LONG req=InterlockedExchange(&nsp_requested,0);
+        if(req>=2){
+            int code=nsp_control(req==3?L"emergency-stop":L"stop");
+            web_nsp_code=code;
+            if(!nsp_blocks_rules(code)){
+                InterlockedExchange(&nsp_starting,0);
+                InterlockedExchange(&nsp_fault_state,0);
+                InterlockedExchange(&nsp_next_mode,-1);
+                if(nsp_locked_io)*nsp_locked_io=0;
+                if(nsp_fault_io)*nsp_fault_io=0;
+                if(nsp_fault_notified_io)*nsp_fault_notified_io=0;
+                nsp_set_ui_lock_persistent(0);
+                if(window)PostMessageW(window,WM_STATUS,0,0);
+            } else {
+                if(nsp_locked_io)*nsp_locked_io=1;
+                nsp_set_ui_lock_persistent(1);
+                if(nsp_fault_io)*nsp_fault_io=(code!=NSP_BUSY)?1:0;
+                InterlockedExchange(&nsp_fault_state,(code!=NSP_BUSY)?1:0);
+                if(window)PostMessageW(window,WM_STATUS,0,0);
+            }
+        }
+        return;
+    }
+    if(pending==1)
+        nsp_handle_worker_init_failure(nsp_locked_io,nsp_fault_io,nsp_fault_notified_io);
 }
 #ifdef FSA_CONTROL_TEST
 static HRESULT (*fsa_test_coinit)(void *,DWORD);
@@ -870,7 +927,7 @@ static unsigned __stdcall worker(void *unused) {
     if(FAILED(hr)) {
         publish(-1,UI(TXT_COM_FAILED));
         nsp_handle_worker_init_failure(&nsp_locked,&nsp_fault,&nsp_fault_notified);
-        return exit_only_worker();
+        return exit_only_worker_state(&nsp_locked,&nsp_fault,&nsp_fault_notified);
     }
     SpatialPolicy *p=NULL;
     hr=CoCreateInstance(&spatial_policy_class,NULL,CLSCTX_ALL,&spatial_policy_iid,(void**)&p);
@@ -976,8 +1033,7 @@ static unsigned __stdcall worker(void *unused) {
             }
         }
         if(InterlockedCompareExchange(&profile_degraded,0,0)) {
-            if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0)>=2 || nsp_locked || nsp_session_marker_exists()))
-                nsp_handle_unconfigured_request(&nsp_locked,&nsp_fault,&nsp_fault_notified);
+            nsp_service_degraded_stop(&nsp_locked,&nsp_fault,&nsp_fault_notified);
             WaitForMultipleObjects(2,events,FALSE,capture_profile_process?250:1000);
             continue;
         }
@@ -1049,7 +1105,7 @@ static unsigned __stdcall worker(void *unused) {
                 if(!nsp_playback_output_ready(ini)){
                     log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
                     InterlockedExchange(&nsp_starting,0);
-                    InterlockedExchange(&nsp_ui_locked,0);
+                    nsp_set_ui_lock_persistent(0);
                     InterlockedExchange(&nsp_fault_state,0);
                     if(!quiet_start)PostMessageW(window,WM_WEB_COMMAND,FSA_WEB_ROUTE_CONFIG_SETUP,0);
                     PostMessageW(window,WM_STATUS,0,0);
@@ -1086,7 +1142,7 @@ static unsigned __stdcall worker(void *unused) {
                         log_line(L"Merula start blocked: output device not configured; opening Configuration",S_OK);
                         nsp_locked=0;
                         InterlockedExchange(&nsp_starting,0);
-                        InterlockedExchange(&nsp_ui_locked,0);
+                        nsp_set_ui_lock_persistent(0);
                         InterlockedExchange(&nsp_fault_state,0);
                         if(!quiet_start)PostMessageW(window,WM_WEB_COMMAND,FSA_WEB_ROUTE_CONFIG_SETUP,0);
                         PostMessageW(window,WM_STATUS,0,0);
@@ -1148,10 +1204,10 @@ static unsigned __stdcall worker(void *unused) {
                     if(code==0 && (FAILED(read) || !pipeline_selected(&selection)) && !nsp_fault){nsp_fault=1;InterlockedExchange(&nsp_fault_state,1);nsp_control(L"emergency-stop");}
                 }
             }
-        } else if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0) || InterlockedCompareExchange(&nsp_starting,0,0) || nsp_locked || InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists())) {
+        } else if(!nsp_configured() && (InterlockedCompareExchange(&nsp_requested,0,0) || InterlockedCompareExchange(&nsp_starting,0,0) || nsp_locked || InterlockedCompareExchange(&nsp_ui_locked,0,0) || nsp_session_marker_exists() || nsp_has_pending_control())) {
             nsp_handle_unconfigured_request(&nsp_locked,&nsp_fault,&nsp_fault_notified);
         }
-        InterlockedExchange(&nsp_ui_locked,nsp_locked);
+        nsp_set_ui_lock_persistent(nsp_locked);
         if(nsp_locked){
             int route_auto;AcquireSRWLockShared(&state_lock);route_auto=automatic;ReleaseSRWLockShared(&state_lock);
             InterlockedExchange(&foreground_needed,route_auto && has_foreground);
@@ -1515,7 +1571,7 @@ static void request_nsp_toggle(void){
     }
     AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
     InterlockedExchange(&nsp_starting,request==1);update_tray();
-    InterlockedExchange(&nsp_next_mode,-1);InterlockedExchange(&nsp_ui_locked,1);
+    InterlockedExchange(&nsp_next_mode,-1);nsp_latch_ui_command_lock();
     nsp_queue_request(request);SetEvent(wake);
 }
 static void menu(void) {
@@ -1551,7 +1607,7 @@ static void menu(void) {
         AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
         InterlockedExchange(&nsp_starting,0);update_tray();
         InterlockedExchange(&nsp_next_mode,-1);
-        InterlockedExchange(&nsp_ui_locked,1);
+        nsp_latch_ui_command_lock();
         if(!nsp_emergency_dispatch())publish(-1,UI(TXT_NSP_EMERGENCY_FAILED));
         nsp_queue_request(3);SetEvent(wake);return;
     }
@@ -1638,7 +1694,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         if(InterlockedCompareExchange(&exit_requested,0,0) && w!=3)return 0;
         if(w==1 && !nsp_configured()){
             nsp_record_fault_category_ascii("installation_incomplete");
-            if(!InterlockedCompareExchange(&nsp_ui_locked,0,0) && !nsp_session_marker_exists()){
+            if(!InterlockedCompareExchange(&nsp_ui_locked,0,0) && !nsp_session_marker_exists() && !nsp_has_pending_control()){
                 InterlockedExchange(&nsp_starting,0);
                 InterlockedExchange(&nsp_next_mode,-1);
             }
@@ -1658,7 +1714,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         AcquireSRWLockExclusive(&state_lock);automatic=0;manual=-1;ReleaseSRWLockExclusive(&state_lock);
         InterlockedExchange(&nsp_starting,w==1);update_tray();
         InterlockedExchange(&nsp_next_mode,-1);
-        InterlockedExchange(&nsp_ui_locked,1);
+        nsp_latch_ui_command_lock();
         if(w==3)nsp_emergency_dispatch();
         nsp_queue_request((LONG)w);SetEvent(wake);return 0;
     }
@@ -1711,7 +1767,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
         HWND existing=FindWindowW(L"MerulaWindow",L"Merula");
         if(existing)return PostMessageW(existing,WM_NSP_COMMAND,nsp_command,0)?0:1;
         if(nsp_command!=1)return 0;
-        nsp_queue_request(1);InterlockedExchange(&nsp_ui_locked,1);
+        nsp_queue_request(1);nsp_latch_ui_command_lock();
         InterlockedExchange(&nsp_starting,1);
     }
     if(!wcscmp(cmd,L"--stop")) {
@@ -1736,7 +1792,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE previous,LPWSTR cmd,int show) {
     log_line(L"Startup",S_OK);
     quiet_start=!wcscmp(cmd,L"--smoke") || !wcscmp(cmd,L"--check");
     if(!quiet_start && !nsp_command && GetPrivateProfileIntW(L"NSP",L"StartOnLaunch",0,ini)) {
-        nsp_queue_request(1);InterlockedExchange(&nsp_ui_locked,1);InterlockedExchange(&nsp_starting,1);
+        nsp_queue_request(1);nsp_latch_ui_command_lock();InterlockedExchange(&nsp_starting,1);
     }
     if(!wcscmp(cmd,L"--check")) {
         HRESULT hr=CoInitializeEx(NULL,COINIT_MULTITHREADED);if(FAILED(hr))return 1;

@@ -267,5 +267,21 @@
     "ready": false,
     "runtimeValid": false,
     "raw": "{\"outputBackend\":\"asio\",\"driver\":\"asio:test\\u0000tail\"}"
+  },
+  {
+    "name": "asio_valid_with_inactive_wasapi_nul_draft",
+    "ready": true,
+    "runtimeValid": true,
+    "raw": "{\"driver\":\"asio:example\",\"wasapi\":{\"endpointId\":\"\\u0000\"}}"
+  },
+  {
+    "name": "wasapi_valid_with_inactive_asio_nul_draft",
+    "ready": true,
+    "raw": "{\"outputBackend\":\"wasapi\",\"driver\":\"asio:bad\\u0000draft\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}"
+  },
+  {
+    "name": "wasapi_selected_endpoint_nul_rejected",
+    "ready": false,
+    "raw": "{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}\\u0000\"}}"
   }
 ]

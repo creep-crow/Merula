@@ -25,9 +25,9 @@ static int nsp_hex_val(char ch) {
     if(ch>='A' && ch<='F')return 10+(ch-'A');
     return -1;
 }
-static int nsp_append_utf8(char *out,size_t out_cap,size_t *n_io,uint32_t cp) {
+static int nsp_append_utf8_ex(char *out,size_t out_cap,size_t *n_io,uint32_t cp,int allow_nul) {
     size_t n=*n_io;
-    if(cp==0 || cp>0x10FFFFu || (cp>=0xD800u && cp<=0xDFFFu))return 0;
+    if((!allow_nul && cp==0) || cp>0x10FFFFu || (cp>=0xD800u && cp<=0xDFFFu))return 0;
     if(cp<=0x7Fu){
         if(n+1>=out_cap)return 0;
         out[n++]=(char)cp;
@@ -50,7 +50,7 @@ static int nsp_append_utf8(char *out,size_t out_cap,size_t *n_io,uint32_t cp) {
     *n_io=n;
     return 1;
 }
-static int nsp_json_decode_char(const char **cursor,char out_utf8[5],size_t *out_len) {
+static int nsp_json_decode_char_ex(const char **cursor,char out_utf8[5],size_t *out_len,int allow_nul) {
     const char *p=*cursor;
     unsigned char ch=(unsigned char)*p;
     if(ch<0x20)return 0;
@@ -100,7 +100,7 @@ static int nsp_json_decode_char(const char **cursor,char out_utf8[5],size_t *out
                 p+=6;
             }
             size_t n=0;
-            if(!nsp_append_utf8(out_utf8,5,&n,cp))return 0;
+            if(!nsp_append_utf8_ex(out_utf8,5,&n,cp,allow_nul))return 0;
             *out_len=n;
             *cursor=p;
             return 1;
@@ -121,7 +121,7 @@ static int nsp_json_match_key(const char *p,const char *key,size_t key_len,int *
     while(*p && *p!='"'){
         char utf8[5];
         size_t ulen=0;
-        if(!nsp_json_decode_char(&p,utf8,&ulen))return 0;
+        if(!nsp_json_decode_char_ex(&p,utf8,&ulen,1))return 0;
         if(eq){
             if(pos+ulen<=key_len && !memcmp(key+pos,utf8,ulen))pos+=ulen;
             else eq=0;
@@ -180,7 +180,7 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     while(*p && *p!='"'){
         char utf8[5];
         size_t ulen=0;
-        if(!nsp_json_decode_char(&p,utf8,&ulen))return 0;
+        if(!nsp_json_decode_char_ex(&p,utf8,&ulen,0))return 0;
         if(n+ulen>=out_cap)return 0;
         memcpy(out+n,utf8,ulen);
         n+=ulen;
@@ -285,7 +285,7 @@ static int nsp_json_decode_char_end(const char **cursor,const char *end,char out
                 p+=6;
             }
             size_t n=0;
-            if(!nsp_append_utf8(out_utf8,5,&n,cp))return 0;
+            if(!nsp_append_utf8_ex(out_utf8,5,&n,cp,1))return 0;
             *out_len=n;
             *cursor=p;
             return 1;
@@ -721,9 +721,24 @@ static int nsp_resolve_status(int locked,int has_pending,int marker_exists,int (
 #include "nsp_playback.h"
 static LONG nsp_requested;
 static LONG nsp_ui_locked;
+static LONG nsp_ui_command_lock;
 static LONG nsp_next_mode=-1;
 static HANDLE nsp_emergency_process;
 static HANDLE nsp_pending_control;
+static void nsp_latch_ui_command_lock(void) {
+    if(InterlockedExchange(&nsp_ui_locked,1)==0)
+        InterlockedExchange(&nsp_ui_command_lock,1);
+}
+static void nsp_set_ui_lock_persistent(int locked) {
+    InterlockedExchange(&nsp_ui_command_lock,0);
+    InterlockedExchange(&nsp_ui_locked,locked?1:0);
+}
+static int nsp_has_pending_control(void) {
+    if(!nsp_pending_control)return 0;
+    if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)return 1;
+    CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
+    return 0;
+}
 static SRWLOCK nsp_fault_lock=SRWLOCK_INIT;
 static wchar_t nsp_fault_category[64];
 static void nsp_clear_fault_category(void) {
@@ -1145,11 +1160,7 @@ static int nsp_control_process(const wchar_t *action) {
     return (int)code;
 }
 static int nsp_poll_status(int locked) {
-    int has_pending=0;
-    if(nsp_pending_control){
-        if(WaitForSingleObject(nsp_pending_control,0)==WAIT_TIMEOUT)has_pending=1;
-        else {CloseHandle(nsp_pending_control);nsp_pending_control=NULL;}
-    }
+    int has_pending=nsp_has_pending_control();
     wchar_t program[MAX_PATH];
     if(!nsp_program(program))return NSP_UNKNOWN;
     if(nsp_idle_without_session(locked))return NSP_STOPPED;
