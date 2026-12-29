@@ -992,6 +992,14 @@ impl BinauralEngine {
                 self.bus.add_native(hoa_scenes);
             }
             self.bus.finish_add(&mut self.spatial);
+            // The private early SH decoder is an independent Path C source.
+            // Decode it after direct Path B and add it before the late room
+            // field so room-off sessions leave both direct paths untouched.
+            self.early_sh.finish(&mut self.early_sh_scratch);
+            for (dst, early) in self.spatial.iter_mut().zip(&self.early_sh_scratch) {
+                dst[0] += early[0];
+                dst[1] += early[1];
+            }
             for x in self.spatial.iter_mut().flatten() {
                 *x = flush_pcm(*x, (PCM_FLOOR * SPATIAL_SCALE).to_bits()) * (1. / SPATIAL_SCALE);
             }
@@ -1002,10 +1010,6 @@ impl BinauralEngine {
                 }
                 self.room.add(&self.send, &mut self.spatial, &self.pose);
             }
-            // Drain the isolated early bus after the room's existing readout,
-            // including dry/fading blocks, so delayed slots cannot survive a
-            // room-off transition and replay after reactivation.
-            self.early_sh.finish(&mut self.early_sh_scratch);
         }
         self.protect.advance(scene.frames);
         if active[2]

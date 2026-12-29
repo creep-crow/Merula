@@ -20,8 +20,18 @@ const ALLPASS: [f32; LINES] = [0.37, -0.31, 0.41, 0.29, -0.33, 0.39, -0.28, -0.4
 // loss are applied once in the same energy ledger rather than as two stacked
 // shelves. The low-frequency reference remains unity.
 fn iso9613_air_absorption_db_per_m(freq_hz: f32) -> f32 {
+    // ISO 9613-1, 20 °C and 50% relative humidity.  Frequencies are in Hz
+    // and the result is dB/m.  Keeping the relaxation terms in the standard
+    // form avoids the several-orders-of-magnitude error that collapses the
+    // scattering pole at the upper bands.
     let f = freq_hz.clamp(500., 8_000.);
-    0.000_12 * f.powf(1.7)
+    let t = 293.15_f32;
+    let fr_o = 24.0 + 4.04e4 * 0.05 * (0.391 + 0.001 * f * f).sqrt();
+    let fr_n = (t / 293.15).powf(-0.5)
+        * (9.0 + 280.0 * 0.05 * (-4.17 * ((t / 293.15).powf(-1.0 / 3.0) - 1.0)).exp());
+    let oxygen = 0.01278 * (-2239.1 / t).exp() / (fr_o + f * f / fr_o);
+    let nitrogen = 0.1068 * (-3352.0 / t).exp() / (fr_n + f * f / fr_n);
+    8.686 * f * f * (1.84e-11 + oxygen + nitrogen)
 }
 
 fn unified_hf_air_pole(rt60: f32, delay_frames: usize, line: usize) -> f32 {
@@ -118,8 +128,16 @@ impl Network {
             previous: [[0.; LANES]; LINES],
             // One unified physical pole per line. This replaces the former
             // two-tap shelf and includes ISO 9613-1 air attenuation once.
-            absorption: super::DECAYS.map(|t| unified_hf_air_pole(t, FLIGHT[0], 0)),
+            absorption: super::DECAYS.map(|t| unified_hf_air_pole(t, length(FLIGHT[0]), 0)),
         }
+    }
+
+    pub(super) fn working_set_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.flight.ring.capacity() * std::mem::size_of::<Lane>()
+            + self.cross.ring.capacity() * std::mem::size_of::<Lane>()
+            + self.fine.ring.capacity() * std::mem::size_of::<Lane>()
+            + self.diffuser.ring.capacity() * std::mem::size_of::<Lane>()
     }
 
     pub(super) fn reset(&mut self) {
@@ -159,6 +177,22 @@ impl Network {
 #[cfg(test)]
 mod damping_tests {
     use super::{iso9613_air_absorption_db_per_m, unified_hf_air_pole};
+
+    #[test]
+    fn iso9613_reference_bands_are_physical() {
+        let bands = [
+            iso9613_air_absorption_db_per_m(500.),
+            iso9613_air_absorption_db_per_m(1_000.),
+            iso9613_air_absorption_db_per_m(2_000.),
+            iso9613_air_absorption_db_per_m(4_000.),
+            iso9613_air_absorption_db_per_m(8_000.),
+        ];
+        assert!(bands.windows(2).all(|w| w[1] > w[0]));
+        assert!((0.001..0.01).contains(&bands[0]));
+        assert!((0.002..0.02).contains(&bands[1]));
+        assert!((0.01..0.06).contains(&bands[3]));
+        assert!((0.04..0.2).contains(&bands[4]));
+    }
 
     #[test]
     fn air_absorption_and_pole_are_bounded_and_monotonic() {

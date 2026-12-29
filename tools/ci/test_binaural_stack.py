@@ -487,7 +487,6 @@ class BinauralStackTests(unittest.TestCase):
             (stack.TIMED, 19),
             (stack.POSE_SAMPLE, 10),
             (stack.EARLY + "emit", 12),
-            (stack.EARLY + "read", 11),
             (stack.BRIR_RENDER, 14),
             *(
                 (tier + op, 14)

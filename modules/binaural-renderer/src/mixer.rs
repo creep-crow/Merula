@@ -435,7 +435,7 @@ mod tests {
         let mut c = BinauralConfig::reference();
         let base = crate::room::reference_power();
         let reference = room_power_for(&c, base);
-        c.hybrid.room_dims_m = [1.0; 3];
+        c.hybrid.room_dims_m = [2.5, 4.0, 3.0];
         let close_walls = room_power_for(&c, base);
         assert!(close_walls > reference);
         c.hybrid.drr_front_protect_db += 6.0;
@@ -449,7 +449,7 @@ mod tests {
         let mut mixer = Mixer::new(&c, 1.0, 0, [1.0, 1.0]);
         let old_power = mixer.room_power;
         let mut next = c.clone();
-        next.hybrid.room_dims_m = [1.0; 3];
+        next.hybrid.room_dims_m = [2.5, 4.0, 3.0];
         mixer.update(&next);
         assert!(mixer.room_power > old_power);
         assert!(mixer.trim[1].value(0).is_finite());

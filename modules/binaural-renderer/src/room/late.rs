@@ -82,6 +82,10 @@ impl Readout {
         }
     }
 
+    pub(super) fn working_set_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
     pub(super) fn tail(&self) -> usize {
         self.onset + self.duration
     }
@@ -141,6 +145,14 @@ impl Late {
             silence: MAX_DECAY + 1,
             horizon: MAX_DECAY + HISTORY,
         }
+    }
+
+    pub(super) fn working_set_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.incident.capacity() * std::mem::size_of::<[f32; 8]>()
+            + self.history.capacity() * std::mem::size_of::<Return>()
+            + self.network.working_set_bytes()
+            + self.dvn.working_set_bytes()
     }
 
     pub(super) fn reset(&mut self) {

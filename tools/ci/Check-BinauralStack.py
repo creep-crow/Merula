@@ -94,7 +94,7 @@ CONVOLVE_FFT_HELPERS = {
 CONVOLVE_FFT_OWNERS = {CONVOLVE, *CONVOLVE_FFT_HELPERS}
 MIX = "<nsp_binaural::mixer::Mixer>::mix"
 COMMIT = "<nsp_binaural::routing::Routes>::commit"
-VOICE = "<nsp_binaural::direct_path::Voice>::render"
+VOICE = "<nsp_binaural::direct_path::Voice>::render_with_scratch"
 HOA = "<nsp_binaural::hoa_bus::HoaBus>::"
 HOA_ADD = HOA + "add::<nsp_binaural::hoa_bus::Cues>"
 BILATERAL_MIX = "<nsp_binaural::hoa_bus::Motion<25>>::mix_bilateral"
@@ -248,7 +248,26 @@ class Branch:
         return None
 
 
-VECTOR = "<nsp_vector::Dispatch>::avx2::<"
+VECTOR_PREFIXES = (
+    "<nsp_vector::Dispatch>::avx2::<",
+    "<nsp_vector::Dispatch>::avx2_fma_call::<",
+)
+# Keep the portable test fixture's historical spelling while accepting both
+# target-feature adapters in production images.
+VECTOR = VECTOR_PREFIXES[0]
+OPTIONAL_VECTOR_OWNERS = {
+    "nsp_binaural::direct_path::convolve_static",
+    "nsp_binaural::hoa_fir::Spectrum::add_product_dispatch",
+    "nsp_binaural::hoa_fir::StereoFir::process_add",
+    "nsp_binaural::hoa_fir::add_bilateral",
+    "nsp_binaural::hoa_fir::add_shared",
+}
+
+
+def vector_prefix(name):
+    return next((prefix for prefix in VECTOR_PREFIXES if name.startswith(prefix)), None)
+
+
 DIRECT_KERNEL = "nsp_binaural::direct_path::convolve_moving"
 
 
@@ -282,8 +301,12 @@ def check_vector_paths(graph, names, tiers=None):
             name = names[target]
             if not name.lstrip("<").startswith("nsp_vector::"):
                 continue
-            require(name.startswith(VECTOR), f"unexpected vector call {name}")
-            match = re.fullmatch(r"(.+)::\{closure#\d+\}>", name[len(VECTOR) :])
+            vector_prefix = next(
+                (prefix for prefix in VECTOR_PREFIXES if name.startswith(prefix)),
+                None,
+            )
+            require(vector_prefix is not None, f"unexpected vector call {name}")
+            match = re.fullmatch(r"(.+)::\{closure#\d+\}>", name[len(vector_prefix) :])
             require(match is not None, f"unknown vector kernel {name}")
             owner = match[1]
             # The direct FIR closure reads the prepared planes, never the
@@ -292,8 +315,11 @@ def check_vector_paths(graph, names, tiers=None):
             # be the planar path, and the actual target frame is measured.
             if owner == SLICE_VECTOR:
                 owner = PLANAR_VECTOR
+            allowed = paths.get(owner)
+            if allowed is None and owner in OPTIONAL_VECTOR_OWNERS:
+                allowed = {owner}
             require(
-                names[caller] in paths.get(owner, ()),
+                names[caller] in (allowed or ()),
                 f"unexpected vector caller {names[caller]} for {owner}",
             )
             found.add(owner)
@@ -381,7 +407,7 @@ def inspect_frame(address, function, record):
             not record
             and cursor - length == address
             and op == "jmp"
-            and function.name.startswith(VECTOR)
+            and vector_prefix(function.name) is not None
         ):
             # Some AVX2 adapters consist of a single near jump to their
             # outlined closure. Verify its rel32 bytes, then verify the
@@ -761,13 +787,15 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
             f"{fn.name} frame is {frames[addr]} bytes (limit < {LIMIT})",
         )
         direct = {b.target for b in branches if b.target is not None}
-        if caller.startswith(VECTOR) and addr not in records and branches:
+        caller_vector_prefix = vector_prefix(caller)
+        if caller_vector_prefix is not None and addr not in records and branches:
             target = branches[0].target
             require(
                 len(branches) == 1
                 and branches[0].op == "jmp"
                 and target in symbols
-                and logical_name(symbols[target].name) == caller[len(VECTOR) : -1]
+                and logical_name(symbols[target].name)
+                == caller[len(caller_vector_prefix) : -1]
                 and first_party(symbols[target].name),
                 f"unverified vector closure jump in {fn.name}",
             )
@@ -1267,8 +1295,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
     # room entry is present only on Phase 2 builds. Reuse the resolved graph
     # rather than rebuilding a second disassembly traversal.
     room_roots = [i for i, n in names.items() if n == ROOM + "add"]
-    room_outlined = any(n == ROOM + "reflect" for n in names.values())
-    for root in room_roots if room_outlined else ():
+    for root in room_roots:
         room_total, room_path = longest_path(graph, frames, root)
         print(f"room-DSP admission chain {room_total} B")
         print(
@@ -1277,7 +1304,7 @@ def check(symbols, records, rdata=None, *, require_phase2=False):
         )
         require(
             room_total <= ROOM_DSP_LIMIT,
-            f"room-DSP admission chain exceeds {ROOM_DSP_LIMIT} B",
+            f"room-DSP admission chain exceeds {ROOM_DSP_LIMIT} B combined stack budget",
         )
     return total
 

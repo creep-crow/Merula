@@ -114,7 +114,10 @@ impl Bridge {
             }
             let b = if i < STEPS {
                 let value = &history[at & (HISTORY - 1)];
-                diffuse_pressure(value, read).map(|x| x * decay)
+                // The FDN/DVN return already carries the unified RT60
+                // envelope. Applying the bridge pole here would count that
+                // decay twice and create a short-room seam dip.
+                diffuse_pressure(value, read)
             } else {
                 [0.; 2]
             };

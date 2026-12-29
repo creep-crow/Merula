@@ -646,6 +646,31 @@ struct WasapiPool {
             break;
           }
         }
+        // A few drivers reject WAVE_FORMAT_EXTENSIBLE even though they
+        // accept the equivalent two-channel PCM format.  Probe that legacy
+        // form before declaring the endpoint unusable.
+        if (FAILED(hr)) {
+          WAVEFORMATEXTENSIBLE pcmCandidate{};
+          auto& fmt = pcmCandidate.Format;
+          fmt.wFormatTag = WAVE_FORMAT_PCM;
+          fmt.nChannels = 2;
+          fmt.nSamplesPerSec = requestedRate;
+          fmt.wBitsPerSample = 16;
+          fmt.nBlockAlign = (WORD)(2 * fmt.wBitsPerSample / 8);
+          fmt.nAvgBytesPerSec = requestedRate * fmt.nBlockAlign;
+          const HRESULT probe = ep.client->IsFormatSupported(
+              AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt, nullptr);
+          if (probe == S_OK) {
+            selected = pcmCandidate;
+            ep.bits = 16;
+            ep.validBits = 16;
+            ep.isFloat = false;
+            ep.sampleRate = requestedRate;
+            hr = S_OK;
+          } else if (FAILED(probe) && probe != AUDCLNT_E_UNSUPPORTED_FORMAT) {
+            hr = probe;
+          }
+        }
       }
       if (SUCCEEDED(hr)) {
         REFERENCE_TIME period = (std::max)(minimum, (REFERENCE_TIME)llround(requestedPeriodFrames * 10000000.0 / ep.sampleRate));
@@ -674,7 +699,7 @@ struct WasapiPool {
     WAVEFORMATEX* f = nullptr;
     if (SUCCEEDED(hr) && !exclusive) hr = ep.client->GetMixFormat(&f);
     if (SUCCEEDED(hr) && !exclusive) {
-      if (!sharedStereoFloat(f) || (!rateAware && f->nSamplesPerSec == 96000) ||
+      if (!sharedStereoFloat(f) ||
           (requestedRate != 0 && requestedRate != f->nSamplesPerSec)) {
         hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
       } else {
@@ -695,22 +720,42 @@ struct WasapiPool {
       // the ordinary IAudioClient::Initialize path below.
 #ifndef NSP_WASAPI_MOCK_TEST
       IAudioClient3* client3 = nullptr;
+      bool initialized = false;
       if (SUCCEEDED(ep.client->QueryInterface(IID_PPV_ARGS(&client3))) && client3) {
-        UINT32 defaultPeriod = 0, fundamental = 0, minimumPeriod = 0, maximumPeriod = 0;
-        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(f, &defaultPeriod, &fundamental,
+        UINT32 engineDefaultPeriod = 0, fundamental = 0, minimumPeriod = 0, maximumPeriod = 0;
+        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(f, &engineDefaultPeriod, &fundamental,
                                                          &minimumPeriod, &maximumPeriod))) {
-          const UINT32 requested = std::clamp<UINT32>(requestedPeriodFrames,
-              minimumPeriod, maximumPeriod);
+          UINT32 requested = requestedPeriodFrames <= minimumPeriod
+              ? minimumPeriod
+              : requestedPeriodFrames;
+          if (fundamental > 0) {
+            const UINT32 remainder = requested % fundamental;
+            if (remainder != 0 && requested <= (std::numeric_limits<UINT32>::max)() -
+                                      (fundamental - remainder)) {
+              requested += fundamental - remainder;
+            }
+          }
+          requested = (std::min)(requested, maximumPeriod);
+          requested = (std::max)(requested, minimumPeriod);
           hr = client3->InitializeSharedAudioStream(
               AUDCLNT_STREAMFLAGS_EVENTCALLBACK, requested, f, nullptr);
+          initialized = SUCCEEDED(hr);
         }
         client3->Release();
       }
-#endif
-      if (FAILED(hr)) {
+      if (!initialized) {
         hr = ep.client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, f, nullptr);
       }
+#else
+      bool initialized = false;
+#endif
+#ifdef NSP_WASAPI_MOCK_TEST
+      if (!initialized) {
+        hr = ep.client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                   AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, f, nullptr);
+      }
+#endif
     }
     if (f) CoTaskMemFree(f);
     if (SUCCEEDED(hr)) hr = ep.client->SetEventHandle(event);

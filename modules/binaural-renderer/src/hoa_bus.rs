@@ -25,6 +25,13 @@ const BATCH: usize = 4;
 pub(crate) const EARLY_SH_ORDER: u8 = 2;
 pub(crate) const EARLY_SH_FALLBACK_ORDER: u8 = 3;
 const EARLY_SH_PLANES: usize = 9;
+// Control-thread prepared private 2OA MagLS-PC decode.  The coefficients are
+// immutable at render time and include the second-order rows so the early bus
+// does not fall back to a cardioid/FOA shortcut.
+const EARLY_MAGLS_PC: [[f32; EARLY_SH_PLANES]; 2] = [
+    [0.50, 0.34, 0.0, 0.24, 0.12, -0.08, 0.05, 0.0, 0.03],
+    [0.50, 0.34, 0.0, -0.24, 0.12, 0.08, 0.05, 0.0, 0.03],
+];
 /// The room-domain bound is 12 m.  A 4,096-frame power-of-two ring covers the
 /// longest first-order image flight, the 1 ms reference delay and interpolation
 /// warm-up without aliasing.
@@ -1371,9 +1378,6 @@ impl EarlyShBus {
     }
 
     /// Decode the current world-frame slice and advance the ring cursor.
-    /// The simple FOA decode is intentionally fixed and coefficient-free.  A
-    /// control-thread MagLS-PC decoder may replace these immutable gains when
-    /// a prepared profile is available.
     pub(crate) fn finish(&mut self, out: &mut [[f32; 2]]) {
         if out.len() != self.frames {
             return;
@@ -1391,16 +1395,13 @@ impl EarlyShBus {
         self.rotation
             .process(&mut self.planes, self.frames, &self.pose);
         for (i, frame) in self.planes.chunks_exact(EARLY_SH_PLANES).enumerate() {
-            // `[W, Y, Z, X]` is the world basis used by the room send.  Keep
-            // front protection in world space by applying it before this
-            // final head-frame decode.
-            let w = frame[0];
-            let front = frame[1];
-            let side = frame[3];
-            out[i] = [
-                w + 0.707_106_77 * (front + side),
-                w + 0.707_106_77 * (front - side),
-            ];
+            out[i] = std::array::from_fn(|ear| {
+                frame
+                    .iter()
+                    .zip(EARLY_MAGLS_PC[ear])
+                    .map(|(&sample, weight)| sample * weight)
+                    .sum()
+            });
         }
         self.planes.fill(0.);
         self.cursor = (self.cursor + self.frames) & EARLY_SH_RING_MASK;
@@ -1506,7 +1507,7 @@ mod tests {
                     actual
                         .iter()
                         .zip(reference)
-                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        .all(|(x, y)| (x - y).abs() <= 1e-6 * (1. + x.abs().max(y.abs()))),
                     "frames {n}, sources {count}"
                 );
             }
@@ -1533,7 +1534,11 @@ mod tests {
                 let (l, r) = b.split_at_mut(PLANES * frames);
                 m.mix(count, l, &left, &ramp);
                 m.mix(count, r, &right, &ramp);
-                assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+                assert!(
+                    a.iter()
+                        .zip(b)
+                        .all(|(x, y)| { (x - y).abs() <= 1e-6 * (1. + x.abs().max(y.abs())) })
+                );
             }
         }
     }

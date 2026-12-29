@@ -193,7 +193,7 @@ fn a_turn_in_flight_rotates_both_arrival_time_and_ear_level() {
     const N: usize = 120;
     let mut cfg = BinauralConfig::reference();
     cfg.block_frames = N;
-    cfg.hybrid.room_dims_m = [15., 3., 3.];
+    cfg.hybrid.room_dims_m = [11., 3., 3.];
     cfg.hybrid.externalization = 1.;
     cfg.equal_loudness_match = false;
     let mut pulse = [0.; N];
@@ -252,10 +252,10 @@ fn a_smaller_room_cannot_truncate_a_retired_voices_wave() {
         cfg.block_frames = n;
         cfg.equal_loudness_match = false;
         cfg.hybrid.externalization = 1.;
-        cfg.hybrid.room_dims_m = [30., 3., 3.];
+        cfg.hybrid.room_dims_m = [11., 3., 3.];
         let slot = Arc::new(AtomicHeadPoseSlot::default());
         assert!(slot.publish(HeadPose {
-            pos_xyz_m: [14.8, 0., 0.],
+            pos_xyz_m: [5.2, 0., 0.],
             flags: 3,
             ..Default::default()
         }));
@@ -265,12 +265,12 @@ fn a_smaller_room_cannot_truncate_a_retired_voices_wave() {
         let source = ObjectSlice {
             slot_id: 5,
             generation: 9,
-            raw_xyz_m: [14.8, 0., 0.],
+            raw_xyz_m: [5.2, 0., 0.],
             gain: 1.,
             pcm: &pulse,
         };
         render_slice(&mut engine, n, Some(&source));
-        cfg.hybrid.room_dims_m = [3.; 3];
+        cfg.hybrid.room_dims_m = [3.5; 3];
         cfg.hybrid.rt60_mid_s = 0.1;
         assert!(engine.update(&cfg));
         for _ in 0..960 / n {
@@ -669,7 +669,7 @@ fn timing_keeps_geometry_if_echoes_do_not_support_the_change() {
     assert_eq!(quiet.mixing_decision, MixingDecision::NoImprovement);
     assert_eq!(quiet.selected_mixing_frame, 2448);
 
-    room.dimensions_m = [30., 5., 2.8];
+    room.dimensions_m = [11., 5., 2.8];
     let early = RoomAlignment::from_brir(&transition(32, 0.007), room)
         .unwrap()
         .report();

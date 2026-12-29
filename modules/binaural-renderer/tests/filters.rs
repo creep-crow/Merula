@@ -282,10 +282,10 @@ fn room_live_edits_follow_continuous_blends_and_settle_on_latest_settings() {
     start.hybrid.externalization = 1.;
     start.hybrid.rt60_mid_s = 0.1;
     let mut next = start.clone();
-    next.hybrid.room_dims_m = [2., 12., 3.];
+    next.hybrid.room_dims_m = [2.5, 12., 3.];
     next.hybrid.rt60_mid_s = 0.8;
     let mut latest = start.clone();
-    latest.hybrid.room_dims_m = [9., 1., 10.];
+    latest.hybrid.room_dims_m = [9., 2.5, 10.];
     latest.hybrid.rt60_mid_s = 0.2;
     let mut dry = latest.clone();
     dry.hybrid.externalization = 0.;
@@ -354,7 +354,7 @@ fn room_reset_discards_wrapped_history_and_pending_edits() {
     c.hybrid.rt60_mid_s = 0.1;
     assert!(e.update(&c));
     c.hybrid.rt60_mid_s = 0.8;
-    c.hybrid.room_dims_m = [1., 3., 5.];
+    c.hybrid.room_dims_m = [2.5, 3., 5.];
     assert!(e.update(&c));
     e.reset();
     let mut fresh = engine(&c);
@@ -378,11 +378,11 @@ fn room_size_changes_move_the_first_image_by_fractional_samples_on_each_axis() {
     let mut baseline = render(&mut dry, &impulse);
     baseline.extend(render(&mut dry, &[0.; N]));
     for axis in 0..3 {
-        for width in [1., 17., 29.8] {
+        for width in [2.6, 8., 10.] {
             // A millimetre moves a wall return by only 0.14 samples. Read
             // its centre of mass before the two more distant axes arrive.
             for d in [width, width + 0.001] {
-                c.hybrid.room_dims_m = [30.; 3];
+                c.hybrid.room_dims_m = [4.2, 5., 2.8];
                 c.hybrid.room_dims_m[axis] = d;
                 let mut e = engine(&c);
                 let mut y = render(&mut e, &impulse);
@@ -429,7 +429,7 @@ fn largest_room_reports_the_last_nonzero_sample_across_wrap() {
     const N: usize = 1021;
     let mut c = config(BinauralMode::DynamicHybridSpatial, N);
     c.hybrid.externalization = 1.;
-    c.hybrid.room_dims_m = [30.; 3];
+    c.hybrid.room_dims_m = [11.; 3];
     c.hybrid.rt60_mid_s = 0.8;
     let mut e = engine(&c);
     for _ in 0..60 {

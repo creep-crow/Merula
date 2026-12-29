@@ -23,11 +23,25 @@ pub trait MeasuredRoom: Send {
 
 /// Projected, uncorrelated returns at the reference geometry, both ears.
 pub(crate) fn reference_power() -> f32 {
-    let mut power = late::POWER;
+    // The diffuse ledger receives the residual after rendered first-order
+    // image energy.  This keeps the early and late paths from counting the
+    // same wall return twice at the reference geometry.
+    let mut power = conserve_first_order(late::POWER, first_order_reference_power());
     for distance in [4.2_f32, 5.0, 2.8] {
-        power += 4. * (early::WALL_LEVEL as f32 / distance).powi(2);
+        power += (early::WALL_LEVEL as f32 / distance).powi(2);
     }
     power
+}
+
+fn first_order_reference_power() -> f32 {
+    [4.2_f32, 5.0, 2.8]
+        .into_iter()
+        .map(|distance| (early::WALL_LEVEL as f32 / distance).powi(2))
+        .sum()
+}
+
+fn conserve_first_order(diffuse: f32, early: f32) -> f32 {
+    (diffuse - early).max(0.)
 }
 
 fn clean(x: f32) -> f32 {
@@ -136,6 +150,34 @@ pub(crate) struct Room {
 impl Room {
     pub(crate) const fn working_set_budget_bytes() -> usize {
         ROOM_WORKING_SET_LIMIT_BYTES
+    }
+
+    pub(crate) fn working_set_bytes(&self) -> usize {
+        let bank_bytes = self
+            .banks
+            .iter()
+            .map(|bank| {
+                std::mem::size_of::<Bank>()
+                    + bank.walls.working_set_bytes()
+                    + bank.late.working_set_bytes()
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>()
+            + self.materials.working_set_bytes()
+            + bank_bytes
+            + self.early.working_set_bytes()
+            + self.late.working_set_bytes()
+    }
+}
+
+#[cfg(test)]
+mod working_set_tests {
+    use super::*;
+
+    #[test]
+    fn all_three_preallocated_banks_fit_the_admission_ceiling() {
+        let room = Room::new(&HybridSpatialConfig::default());
+        assert!(room.working_set_bytes() <= ROOM_WORKING_SET_LIMIT_BYTES);
     }
 }
 

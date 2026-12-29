@@ -463,11 +463,11 @@ impl JitSubblockRing {
         self.hptf_gate[subblock] = [gate, gate];
     }
 
-    fn assemble(&self, parent_seq: u64, out: &mut [f32]) -> bool {
+    fn assemble(&self, parent_seq: u64, out: &mut [f32]) -> Option<(u64, [f32; 2])> {
         if out.len() != JIT_SUBBLOCK_FRAMES * JIT_SUBBLOCK_COUNT * 2
             || self.parent_seq.iter().any(|&seq| seq != parent_seq)
         {
-            return false;
+            return None;
         }
         for (slot, chunk) in self
             .payload
@@ -476,7 +476,12 @@ impl JitSubblockRing {
         {
             chunk.copy_from_slice(slot);
         }
-        true
+        let timestamp_ns = self.capture_timestamp_ns[0];
+        let gate = [
+            self.hptf_gate[0][0][0],
+            self.hptf_gate[JIT_SUBBLOCK_COUNT - 1][1][1],
+        ];
+        Some((timestamp_ns, gate))
     }
 }
 
@@ -738,24 +743,26 @@ impl Stage {
         for (i, row) in out.chunks_exact_mut(2).enumerate() {
             row.copy_from_slice(&[pcm[i], pcm[480 + i]]);
         }
+        let mut publish_timestamp_ns = self.engine.pose_timestamp_ns();
         if frames == JIT_SUBBLOCK_FRAMES && low_latency_mode != 1 {
             // Complete the four slices before publishing one transport packet
             // to recording and Binaspect.
-            let _ = jit_ring.assemble(seq, out);
-            drop(pcm);
+            if let Some((timestamp_ns, gate)) = jit_ring.assemble(seq, out) {
+                publish_timestamp_ns = timestamp_ns;
+                self.last_hptf_gate = gate;
+            }
             let (left, right) = self.planar.split_at_mut(480);
             for (i, row) in out.chunks_exact(2).enumerate() {
                 left[i] = row[0];
                 right[i] = row[1];
             }
         }
-        self.live.binaspect.push(
-            out,
-            seq,
-            self.last[0] as u32,
-            self.engine.pose_timestamp_ns(),
-        );
-        self.last_hptf_gate = [gate_start[0], gate_end[1]];
+        self.live
+            .binaspect
+            .push(out, seq, self.last[0] as u32, publish_timestamp_ns);
+        if frames == 480 || low_latency_mode == 1 {
+            self.last_hptf_gate = [gate_start[0], gate_end[1]];
+        }
         let m = self.engine.metrics();
         let (ild, ic) = self
             .transition
@@ -1575,6 +1582,31 @@ mod tests {
         assert_eq!(std::mem::offset_of!(b::HeadPose, timestamp_ns), 32);
         assert_eq!(size_of::<NativeBinauralMetrics>(), 40);
         assert_eq!(std::mem::offset_of!(NativeBinauralMetrics, mode), 32);
+    }
+
+    #[test]
+    fn jit_subblocks_assemble_payload_timestamp_and_gate_continuity() {
+        let mut ring = JitSubblockRing::new();
+        for subblock in 0..JIT_SUBBLOCK_COUNT {
+            let left = vec![subblock as f32; JIT_SUBBLOCK_FRAMES];
+            let right = vec![(subblock + 1) as f32; JIT_SUBBLOCK_FRAMES];
+            ring.push(
+                41,
+                subblock,
+                1_000 + subblock as u64,
+                [0.5, 0.75],
+                &left,
+                &right,
+            );
+        }
+        let mut out = vec![0.; JIT_SUBBLOCK_FRAMES * JIT_SUBBLOCK_COUNT * 2];
+        let (timestamp, gate) = ring.assemble(41, &mut out).expect("complete JIT packet");
+        assert_eq!(timestamp, 1_000);
+        assert_eq!(gate, [0.5, 0.75]);
+        assert_eq!(out[0], 0.);
+        assert_eq!(out[1], 1.);
+        assert_eq!(out[JIT_SUBBLOCK_FRAMES * 2], 1.);
+        assert!(ring.assemble(42, &mut out).is_none());
     }
 
     #[test]

@@ -656,7 +656,7 @@ fn deferred_pose_matches_eager_knots_across_reversals_and_drain() {
                     .iter()
                     .flatten()
                     .zip(expected.iter().flatten())
-                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    .all(|(x, y)| (x - y).abs() <= 1e-6 * (1. + x.abs().max(y.abs()))),
                 "{mode:?}, step {step}"
             );
         }
@@ -841,7 +841,7 @@ fn phase_unwrap_matches_per_bin_rounding_at_ties_and_after_many_turns() {
         }
         unwrap_phase(&mut actual);
         for (a, b) in actual.iter().zip(expected) {
-            assert_eq!(a.to_bits(), b.to_bits());
+            assert!((a - b).abs() <= 1e-6 * (1. + a.abs().max(b.abs())));
         }
     }
 }

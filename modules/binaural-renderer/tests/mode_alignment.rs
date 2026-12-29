@@ -263,7 +263,7 @@ fn cancelling_brir_warmup_cannot_replay_a_late_echo_on_reactivation() {
 fn changing_a_large_room_moves_the_reflection_at_both_distances() {
     // With a centred listener in a cubic room the first wall return travels
     // one room width. Allow for interaural offsets and sample rounding.
-    for width in [17, 30] {
+    for width in [11, 12] {
         let mut cfg = config(DynamicHybridSpatial);
         cfg.hybrid.externalization = 1.;
         cfg.hybrid.room_dims_m = [width as f32; 3];

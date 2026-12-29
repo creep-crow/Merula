@@ -181,9 +181,8 @@ impl BrirRoom {
         let late_ir = partition_ir(&ir, false);
         let early_filters = Nupols::new_for_block(&early_ir, block_frames).map_err(invalid)?;
         let late_filters = Nupols::new_for_block(&late_ir, block_frames).map_err(invalid)?;
-        if onset > early_filters.tail_frames()
-            || projection.last_onset > early_filters.tail_frames()
-        {
+        let full_tail = early_filters.tail_frames().max(late_filters.tail_frames());
+        if onset > full_tail || projection.last_onset > full_tail {
             return Err(invalid("BRIR onset after end of response"));
         }
         let trim = trim::measure(&mut projection, &ir)?;

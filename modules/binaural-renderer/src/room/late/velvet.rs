@@ -101,6 +101,12 @@ impl Velvet {
         }
     }
 
+    pub(super) fn working_set_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.history.capacity() * std::mem::size_of::<Arrival>()
+            + self.taps.capacity() * std::mem::size_of::<Tap>()
+    }
+
     #[inline]
     pub(super) fn pickup(&mut self, time: usize, early: [f32; 8], late: Field) -> [Lane; 2] {
         self.history[time & (HISTORY - 1)] = Arrival { early, late };

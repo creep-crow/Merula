@@ -22,6 +22,11 @@ const MAX_BLOCK_FRAMES: usize = 480;
 pub(super) const EARLY_RING_FRAMES: usize = 4096;
 const RING: usize = EARLY_RING_FRAMES;
 const MASK: usize = EARLY_RING_FRAMES - 1;
+// Per-wall filter histories only need the maximum in-domain first-order
+// flight plus warm-up. Keeping these separate from the world delay ring is
+// what allows all three room banks to remain within the L2 admission ceiling.
+const LINE_RING_FRAMES: usize = 2048;
+const LINE_MASK: usize = LINE_RING_FRAMES - 1;
 const WARM: usize = 128;
 const _: () =
     assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + MAX_FIRST_ORDER_FLIGHT + MAX_BLOCK_FRAMES + WARM);
@@ -304,14 +309,14 @@ struct Line {
 impl Line {
     fn new() -> Self {
         Self {
-            data: vec![0.; RING],
+            data: vec![0.; LINE_RING_FRAMES],
         }
     }
 
     #[inline(always)]
     fn scatter(&mut self, cursor: usize, pcm: &[f32], gain: f32) {
-        let start = cursor & MASK;
-        let n = pcm.len().min(RING - start);
+        let start = cursor & LINE_MASK;
+        let n = pcm.len().min(LINE_RING_FRAMES - start);
         for (y, &x) in self.data[start..start + n].iter_mut().zip(&pcm[..n]) {
             *y += x * gain;
         }
@@ -322,8 +327,8 @@ impl Line {
 
     #[inline(always)]
     fn blend(&mut self, cursor: usize, a: &[f32], b: &[f32], x: f32, y: f32) {
-        let start = cursor & MASK;
-        if start + a.len() <= RING {
+        let start = cursor & LINE_MASK;
+        if start + a.len() <= LINE_RING_FRAMES {
             for ((out, &old), &new) in self.data[start..start + a.len()].iter_mut().zip(a).zip(b) {
                 *out += x * old + y * new;
             }
@@ -472,6 +477,10 @@ impl Materials {
         let index = ((mean * factor * 32.).round() as usize).min(256);
         self.0[index]
     }
+
+    pub(super) fn working_set_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<Finish>()
+    }
 }
 
 struct Incident {
@@ -558,13 +567,13 @@ impl Node {
     fn sample(&mut self, input: &Incident, pos: usize, mix: f32, out: &mut [f32; 2]) {
         let bed = self
             .bed
-            .process(input.beds.data[pos.wrapping_sub(self.bed.lag) & MASK]);
+            .process(input.beds.data[pos.wrapping_sub(self.bed.lag) & LINE_MASK]);
         let finish = self.finish;
         for (ear, output) in out.iter_mut().enumerate() {
             let from = &mut self.current[ear];
             let to = &mut self.next[ear];
             let shadow = from.amplitude + (to.amplitude - from.amplitude) * mix;
-            let x = (input.objects[ear].history.data[pos & MASK] + bed) * shadow;
+            let x = (input.objects[ear].history.data[pos & LINE_MASK] + bed) * shadow;
             let y =
                 clean(x * (1. - finish.pole) * finish.pressure + self.pressure[ear] * finish.pole);
             self.pressure[ear] = y;
@@ -621,6 +630,10 @@ impl Walls {
             node.line = [[0.; 64]; 2];
         }
     }
+
+    pub(super) fn working_set_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.nodes.capacity() * std::mem::size_of::<Node>()
+    }
 }
 
 pub(super) struct Early {
@@ -648,6 +661,34 @@ impl Early {
         }
     }
 
+    pub(super) fn working_set_bytes(&self) -> usize {
+        let incident_heap = self
+            .lines
+            .iter()
+            .map(|incident| {
+                incident.beds.data.capacity() * std::mem::size_of::<f32>()
+                    + incident
+                        .objects
+                        .iter()
+                        .map(|ear| {
+                            ear.history.data.capacity() * std::mem::size_of::<f32>()
+                                + ear
+                                    .bins
+                                    .iter()
+                                    .map(|queue| queue.line.data.capacity())
+                                    .sum::<usize>()
+                                    * std::mem::size_of::<f32>()
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>()
+            + self.lines.capacity() * std::mem::size_of::<Incident>()
+            + incident_heap
+            + self.waves.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<f32>()
+            + 2 * RAY_TABLE_CAPACITY * (std::mem::size_of::<RaySlot>() + std::mem::size_of::<u16>())
+    }
+
     pub(super) fn reset(&mut self) {
         self.pos = 0;
         self.pending = 0;
@@ -667,7 +708,7 @@ impl Early {
             let gain = ((1. + BED_BIAS * side * direction[axis]) / norm) as f32;
             let [first, step] = ramp.map(|x| x * gain / SPATIAL_SCALE);
             for (i, &x) in pcm.iter().enumerate() {
-                input.beds.data[(self.pos + i) & MASK] +=
+                input.beds.data[(self.pos + i) & LINE_MASK] +=
                     x * (first + (i + 1) as u32 as f32 * step);
             }
         }
@@ -743,17 +784,18 @@ impl Early {
     }
 
     pub(super) fn collect(&mut self, frames: usize) {
-        let n = frames.min(RING - self.pos);
+        let start = self.pos & LINE_MASK;
+        let n = frames.min(LINE_RING_FRAMES - start);
         for input in &mut self.lines {
             for ear in &mut input.objects {
                 if self.pending == 0 {
                     // No object wave nor IIR release remains in flight.
                     // Keep history defined for a room edit in a bed scene.
-                    ear.history.data[self.pos..self.pos + n].fill(0.);
+                    ear.history.data[start..start + n].fill(0.);
                     ear.history.data[..frames - n].fill(0.);
                     continue;
                 }
-                ear.accumulate(self.pos, n);
+                ear.accumulate(start, n);
                 if n < frames {
                     ear.accumulate(0, frames - n);
                 }
@@ -808,7 +850,7 @@ impl Early {
             // This used to be a second, hard-coded ring size.  Derive the
             // cleanup cursor from the ring itself so every wrap proof remains
             // valid when the bounded physical domain changes.
-            input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & MASK] = 0.;
+            input.beds.data[self.pos.wrapping_sub(EARLY_RING_FRAMES / 2) & LINE_MASK] = 0.;
         }
         self.pos = (self.pos + 1) & MASK;
     }

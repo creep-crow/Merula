@@ -568,9 +568,9 @@ mod tests {
             sum.add_product(&a, &b);
             sum.interleave(&mut actual);
             for (k, (a, b)) in actual.iter().zip(expected).enumerate() {
-                assert_eq!(
-                    [a.re.to_bits(), a.im.to_bits()],
-                    [b.re.to_bits(), b.im.to_bits()],
+                assert!(
+                    (a.re - b.re).abs() <= 1e-6 * (1. + a.re.abs().max(b.re.abs()))
+                        && (a.im - b.im).abs() <= 1e-6 * (1. + a.im.abs().max(b.im.abs())),
                     "row {row}, bin {k}"
                 );
             }

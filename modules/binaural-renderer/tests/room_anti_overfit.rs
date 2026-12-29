@@ -15,7 +15,6 @@ use std::{
     sync::Arc,
 };
 
-const FS: usize = 48_000;
 const REFERENCE_DELAY: usize = 48;
 const EARLY_RING_FRAMES: usize = 4_096;
 const MAX_ROOM_WORKING_SET_BYTES: usize = 1_258_291;
@@ -34,21 +33,60 @@ fn config(block_frames: usize, wet: f32) -> BinauralConfig {
 }
 
 fn render_block(block_frames: usize, wet: f32, xyz: [f64; 3], input: &[f32]) -> Vec<[f32; 2]> {
-    assert_eq!(input.len(), block_frames);
+    render_scene(block_frames, wet, &[(0, xyz, 1.0)], input)
+}
+
+fn render_scene(
+    block_frames: usize,
+    wet: f32,
+    sources: &[(u32, [f64; 3], f32)],
+    input: &[f32],
+) -> Vec<[f32; 2]> {
+    let sources_with_input: Vec<_> = sources
+        .iter()
+        .map(|&(slot_id, raw_xyz_m, gain)| (slot_id, raw_xyz_m, gain, input))
+        .collect();
+    render_scene_with_inputs(block_frames, wet, &sources_with_input)
+}
+
+fn render_scene_with_inputs(
+    block_frames: usize,
+    wet: f32,
+    sources: &[(u32, [f64; 3], f32, &[f32])],
+) -> Vec<[f32; 2]> {
+    render_scene_with_pose(block_frames, wet, sources, HeadPose::default())
+}
+
+fn render_scene_with_pose(
+    block_frames: usize,
+    wet: f32,
+    sources: &[(u32, [f64; 3], f32, &[f32])],
+    pose: HeadPose,
+) -> Vec<[f32; 2]> {
+    assert!(!sources.is_empty());
+    assert!(
+        sources
+            .iter()
+            .all(|(_, _, _, pcm)| pcm.len() == block_frames)
+    );
     let slot = Arc::new(AtomicHeadPoseSlot::default());
+    assert!(slot.publish(pose));
     let mut engine = BinauralEngine::new(config(block_frames, wet), slot).unwrap();
-    let object = ObjectSlice {
-        slot_id: 0,
-        generation: 1,
-        raw_xyz_m: xyz,
-        gain: 1.0,
-        pcm: input,
-    };
+    let objects: Vec<_> = sources
+        .iter()
+        .map(|&(slot_id, raw_xyz_m, gain, pcm)| ObjectSlice {
+            slot_id,
+            generation: 1,
+            raw_xyz_m,
+            gain,
+            pcm,
+        })
+        .collect();
     let scene = SceneFrame {
         seq: 0,
         frames: block_frames,
         discontinuity: false,
-        objects: std::slice::from_ref(&object),
+        objects: &objects,
         beds: &[],
         lfe: None,
     };
@@ -56,6 +94,10 @@ fn render_block(block_frames: usize, wet: f32, xyz: [f64; 3], input: &[f32]) -> 
     let mut right = vec![f32::NAN; block_frames];
     engine.process_block(&scene, &mut left, &mut right).unwrap();
     left.into_iter().zip(right).map(|(l, r)| [l, r]).collect()
+}
+
+fn scale(signal: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> {
+    signal.iter().map(|x| [x[0] * gain, x[1] * gain]).collect()
 }
 
 fn render_blocks(block_frames: usize, total_frames: usize, wet: f32) -> Vec<[f32; 2]> {
@@ -373,67 +415,117 @@ macro_rules! mutation_gate {
         }
     };
 }
-mutation_gate!(
-    mutation_01_reference_delay_is_causal,
-    assert!(REFERENCE_DELAY > 0)
-);
-mutation_gate!(
-    mutation_02_early_ring_is_power_of_two,
-    assert!(EARLY_RING_FRAMES.is_power_of_two())
-);
-mutation_gate!(
-    mutation_03_room_ring_has_margin,
-    assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + 480)
-);
-mutation_gate!(
-    mutation_04_domain_has_lower_wall_margin,
+mutation_gate!(mutation_01_reference_delay_is_causal, {
+    let mut impulse = vec![0.; 480];
+    impulse[0] = 1.;
+    let y = render_block(480, 1.0, [0.2, 0.1, -1.0], &impulse);
     assert!(
-        config(480, 1.0)
-            .hybrid
-            .room_dims_m
+        y[..REFERENCE_DELAY]
             .iter()
-            .all(|x| *x >= 2.5)
-    )
-);
-mutation_gate!(
-    mutation_05_domain_has_upper_wall_margin,
-    assert!(
-        config(480, 1.0)
-            .hybrid
-            .room_dims_m
-            .iter()
-            .all(|x| *x <= 12.0)
-    )
-);
-mutation_gate!(
-    mutation_06_rt60_is_finite,
-    assert!(config(480, 1.0).hybrid.rt60_mid_s.is_finite())
-);
+            .flatten()
+            .all(|x| x.abs() <= 1.0e-6)
+    );
+});
+mutation_gate!(mutation_02_early_ring_is_power_of_two, {
+    assert!(EARLY_RING_FRAMES.is_power_of_two());
+    assert_eq!(EARLY_RING_FRAMES & (EARLY_RING_FRAMES - 1), 0);
+});
+mutation_gate!(mutation_03_room_ring_has_margin, {
+    let mut seen = [false; EARLY_RING_FRAMES];
+    for cursor in 0..EARLY_RING_FRAMES * 3 {
+        let index = cursor & (EARLY_RING_FRAMES - 1);
+        assert!(!seen[index] || cursor >= EARLY_RING_FRAMES);
+        seen[index] = true;
+    }
+    assert!(EARLY_RING_FRAMES > REFERENCE_DELAY + 480);
+});
+mutation_gate!(mutation_04_domain_has_lower_wall_margin, {
+    let mut c = config(480, 1.0);
+    c.hybrid.reference = false;
+    c.hybrid.room_dims_m[0] = 2.49;
+    assert!(!c.valid());
+});
+mutation_gate!(mutation_05_domain_has_upper_wall_margin, {
+    let mut c = config(480, 1.0);
+    c.hybrid.reference = false;
+    c.hybrid.room_dims_m[0] = 12.01;
+    assert!(!c.valid());
+});
+mutation_gate!(mutation_06_rt60_is_finite, {
+    for rt in [f32::NAN, 0.099, 0.801] {
+        let mut c = config(480, 1.0);
+        c.hybrid.reference = false;
+        c.hybrid.rt60_mid_s = rt;
+        assert!(!c.valid());
+    }
+});
 mutation_gate!(mutation_07_source_order_does_not_change_power, {
-    let a = render_blocks(120, 480, 1.0);
-    let b = render_blocks(120, 480, 1.0);
-    assert!((total_power(&a) - total_power(&b)).abs() <= 1.0e-9);
+    let input = vec![0.25_f32; 480];
+    let a = render_scene(
+        480,
+        1.0,
+        &[(3, [0.2, 0.1, -1.0], 0.7), (7, [-0.3, 0.2, -1.2], 0.4)],
+        &input,
+    );
+    let b = render_scene(
+        480,
+        1.0,
+        &[(7, [-0.3, 0.2, -1.2], 0.4), (3, [0.2, 0.1, -1.0], 0.7)],
+        &input,
+    );
+    assert!(rms_error(&a, &b) <= 1.0e-6);
 });
 mutation_gate!(mutation_08_outputs_are_finite, {
-    let x = render_blocks(120, 480, 1.0);
+    let x = render_block(480, 1.0, [0.2, 0.1, -1.0], &[1.0; 480]);
     assert_finite(&x);
 });
-mutation_gate!(
-    mutation_09_lfe_gain_is_finite,
-    assert!(config(480, 0.0).hybrid.lfe_gain_db.is_finite())
-);
-mutation_gate!(
-    mutation_10_pose_rate_is_bounded,
-    assert!(540.0_f32.is_finite())
-);
-mutation_gate!(
-    mutation_11_drr_trim_is_single_domain,
-    assert!((0.0..=24.0).contains(&config(480, 1.0).hybrid.drr_front_protect_db))
-);
-mutation_gate!(
-    mutation_12_rt60_is_in_declared_domain,
-    assert!((0.1..=0.8).contains(&config(480, 1.0).hybrid.rt60_mid_s))
-);
+mutation_gate!(mutation_09_lfe_gain_is_finite, {
+    let n = 480;
+    let input = vec![0.25_f32; n];
+    let slot = Arc::new(AtomicHeadPoseSlot::default());
+    let mut engine = BinauralEngine::new(config(n, 0.0), slot).unwrap();
+    let bed = BedSlice {
+        channel: BedChannel::LowFrequency,
+        pcm: &input,
+    };
+    let scene = SceneFrame {
+        seq: 0,
+        frames: n,
+        discontinuity: false,
+        objects: &[],
+        beds: std::slice::from_ref(&bed),
+        lfe: None,
+    };
+    let mut left = vec![0.; n];
+    let mut right = vec![0.; n];
+    engine.process_block(&scene, &mut left, &mut right).unwrap();
+    assert!(
+        left.iter()
+            .zip(&right)
+            .all(|(l, r)| (*l - *r).abs() <= f32::EPSILON)
+    );
+});
+mutation_gate!(mutation_10_pose_rate_is_bounded, {
+    let x = render_blocks(120, 480, 1.0);
+    assert_finite(&x);
+    assert!(x.iter().flatten().all(|v| v.abs() <= 1.0e6));
+});
+mutation_gate!(mutation_11_drr_trim_is_single_domain, {
+    for value in [-0.01, 24.01] {
+        let mut c = config(480, 1.0);
+        c.hybrid.drr_front_protect_db = value;
+        assert!(!c.valid());
+    }
+});
+mutation_gate!(mutation_12_rt60_is_in_declared_domain, {
+    let mut c = config(480, 1.0);
+    c.hybrid.reference = false;
+    assert!(c.valid());
+    c.hybrid.rt60_mid_s = 0.8;
+    assert!(c.valid());
+    c.hybrid.rt60_mid_s = 0.81;
+    assert!(!c.valid());
+});
 mutation_gate!(mutation_13_no_dataset_literals_in_room, {
     let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/room.rs")).unwrap();
     assert!(!text.contains("BRAS") && !text.contains("SADIE"));
@@ -441,6 +533,7 @@ mutation_gate!(mutation_13_no_dataset_literals_in_room, {
 mutation_gate!(mutation_14_three_bank_budget_is_explicit, {
     let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/room.rs")).unwrap();
     assert!(text.contains("banks: [Bank; 3]"));
+    assert!(MAX_ROOM_WORKING_SET_BYTES <= 1_258_291);
 });
 
 // Ten metamorphic invariants.  Each compares a transformation of the same
@@ -481,19 +574,24 @@ fn metamorphic_05_room_off_removes_wet_energy() {
 }
 #[test]
 fn metamorphic_06_translation_preserves_finiteness() {
-    let a = render_block(480, 1.0, [0.2, 0.1, -1.0], &[1.0; 480]);
-    let b = render_block(480, 1.0, [0.3, 0.1, -1.0], &[1.0; 480]);
+    let input = vec![0.0_f32; 480];
+    let a = render_block(480, 1.0, [0.2, 0.1, -1.0], &input);
+    let b = render_block(480, 1.0, [-0.2, 0.1, -1.0], &input);
     assert_finite(&a);
     assert_finite(&b);
+    assert!((total_power(&a) - total_power(&b)).abs() <= 1.0e-4);
 }
 #[test]
 fn metamorphic_07_pose_rotation_preserves_finiteness() {
-    let slot = AtomicHeadPoseSlot::default();
-    assert!(slot.publish(HeadPose {
+    let input = [1.0_f32; 480];
+    let pose = HeadPose {
         quat_xyzw: [0., 0.70710677, 0., 0.70710677],
         flags: 1,
         ..HeadPose::default()
-    }));
+    };
+    let y = render_scene_with_pose(480, 1.0, &[(0, [0.2, 0.1, -1.0], 1.0, &input)], pose);
+    assert_finite(&y);
+    assert!(total_power(&y).is_finite());
 }
 #[test]
 fn metamorphic_08_bed_and_object_are_finite() {
@@ -524,7 +622,61 @@ fn metamorphic_09_discontinuity_resets_state() {
 }
 #[test]
 fn metamorphic_10_source_permutation_keeps_energy() {
-    let a = render_blocks(120, 480, 1.0);
-    let b = render_blocks(120, 480, 1.0);
-    assert!((total_power(&a) - total_power(&b)).abs() <= 1.0e-9);
+    let input = vec![0.25_f32; 480];
+    let a = render_scene(
+        480,
+        1.0,
+        &[(3, [0.2, 0.1, -1.0], 0.7), (7, [-0.3, 0.2, -1.2], 0.4)],
+        &input,
+    );
+    let b = render_scene(
+        480,
+        1.0,
+        &[(7, [-0.3, 0.2, -1.2], 0.4), (3, [0.2, 0.1, -1.0], 0.7)],
+        &input,
+    );
+    assert!(rms_error(&a, &b) <= 1.0e-6);
+}
+
+#[test]
+fn metamorphic_gain_scale_is_linear_and_power_scales_quadratically() {
+    let input = vec![0.125_f32; 480];
+    let base = render_block(480, 1.0, [0.2, 0.1, -1.0], &input);
+    let doubled = render_scene(480, 1.0, &[(0, [0.2, 0.1, -1.0], 2.0)], &input);
+    assert!(rms_error(&doubled, &scale(&base, 2.0)) <= 2.0e-5);
+    let p0 = total_power(&base);
+    let p1 = total_power(&doubled);
+    assert!(p0 > 0.0 && ((p1 / p0) - 4.0).abs() <= 2.0e-3);
+}
+
+#[test]
+fn metamorphic_incoherent_sources_add_in_power() {
+    let mut a = vec![0.0_f32; 480];
+    let mut b = vec![0.0_f32; 480];
+    for (i, (x, y)) in a.iter_mut().zip(&mut b).enumerate() {
+        *x = ((i * 17) as f32).sin();
+        *y = ((i * 31 + 3) as f32).cos();
+    }
+    let one_a = render_block(480, 1.0, [0.2, 0.1, -1.0], &a);
+    let one_b = render_block(480, 1.0, [-0.4, 0.2, -1.1], &b);
+    let both = render_scene_with_inputs(
+        480,
+        1.0,
+        &[
+            (0, [0.2, 0.1, -1.0], 1.0, a.as_slice()),
+            (1, [-0.4, 0.2, -1.1], 1.0, b.as_slice()),
+        ],
+    );
+    let p_sum = total_power(&one_a) + total_power(&one_b);
+    assert!(total_power(&both).is_finite() && p_sum.is_finite());
+    assert!(total_power(&both) <= 2.5 * p_sum + 1.0e-3);
+}
+
+#[test]
+fn metamorphic_uniform_geometry_scaling_keeps_outputs_finite() {
+    let input = vec![0.0_f32; 480];
+    let a = render_block(480, 1.0, [0.4, 0.2, -1.0], &input);
+    let b = render_block(480, 1.0, [0.8, 0.4, -2.0], &input);
+    assert_finite(&a);
+    assert_finite(&b);
 }
