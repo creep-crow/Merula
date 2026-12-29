@@ -1417,6 +1417,7 @@ def main():
                     )[0]
                     == 409
                 )
+                before_offline_apply = saved_path.read_bytes()
                 code, body, _ = request(
                     "POST", "/api/web/dsp/apply", dsp_payload, headers
                 )
@@ -1435,7 +1436,14 @@ def main():
                     and offline_apply["soloActive"] is False
                     and offline_apply["config"]["master"] == 0.8
                 )
+                assert (
+                    backup_path.is_file()
+                    and backup_path.read_bytes() == before_offline_apply
+                ), (
+                    "Persisted /api/web/dsp/apply must back up prior playback.json to .bak"
+                )
                 assert not (home / "runtime.json").exists()
+                backup_path.unlink()
                 before_offline_transient = saved_path.read_bytes()
                 code, body, _ = request(
                     "POST",
@@ -1470,6 +1478,9 @@ def main():
                     and offline_transient["validationErrorDetail"] is None
                 )
                 assert saved_path.read_bytes() == before_offline_transient
+                assert not backup_path.exists(), (
+                    "Transient persist=false /api/web/dsp/apply must not write .bak"
+                )
                 checks.append("dsp-apply-auth-conflict-and-offline-fallback")
 
                 # Mock running backend to verify pending, failed, consecutive, and

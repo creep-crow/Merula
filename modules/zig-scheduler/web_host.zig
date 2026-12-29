@@ -957,6 +957,7 @@ fn applyDsp(ctx: Context, bytes: []const u8, stream: std.net.Stream) !void {
         }
         return send(stream, 200, buildTransientDspApplyResponse(path, prior.bytes != null, parsed.value.revision, parsed.value.config.root, suggestions, .{}, any_solo));
     }
+    try prior.writeBackup(path);
     try u.write(path, encoded);
     const new_rev = revision(encoded);
     if (active_matches_live) {

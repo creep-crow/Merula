@@ -165,26 +165,63 @@ static void test_parse_and_mapping(void) {
     assert(!nsp_verified(NSP_RUNNING,0,0));
     assert(!nsp_verified(NSP_RUNNING,1,1));
 
+    /* JSON string escape decoding (paths, quotes, slashes, control escapes, \uXXXX ASCII/UTF-8/surrogates). */
+    char decoded[256]={0};
+    assert(nsp_json_find_string("{\"path\":\"C:\\\\Program Files\\\\Merula\\\\playback.json\"}","path",decoded,sizeof(decoded)));
+    assert(!strcmp(decoded,"C:\\Program Files\\Merula\\playback.json"));
+    assert(nsp_json_find_string("{\"s\":\"a\\\"b\\/c\\bd\\fe\\nf\\rg\\th\"}","s",decoded,sizeof(decoded)));
+    assert(!strcmp(decoded,"a\"b/c\bd\fe\nf\rg\th"));
+    assert(nsp_json_find_string("{\"u\":\"\\u0041\\u00e9\\u4e2d\\uD83D\\uDE00\"}","u",decoded,sizeof(decoded)));
+    assert(!strcmp(decoded,"A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80"));
+    assert(!nsp_json_find_string("{\"bad\":\"\\u0000\"}","bad",decoded,sizeof(decoded)));
+    assert(!nsp_json_find_string("{\"bad\":\"\\uD83D\"}","bad",decoded,sizeof(decoded)));
+    assert(!nsp_json_find_string("{\"bad\":\"\\uDC00\"}","bad",decoded,sizeof(decoded)));
+    assert(!nsp_json_find_string("{\"bad\":\"\\x41\"}","bad",decoded,sizeof(decoded)));
+    assert(!nsp_json_find_string("{\"bad\":\"\\u123\"}","bad",decoded,sizeof(decoded)));
+    assert(!nsp_json_find_string("{\"bad\":\"trailing\\","bad",decoded,sizeof(decoded)));
+
     /* Pre-start playback.json output readiness guard checks. */
     const char *empty_asio="{\"outputBackend\":\"asio\",\"driver\":\"\"}";
     const char *missing_driver="{\"outputBackend\":\"asio\"}";
     const char *prefix_only="{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}";
+    const char *ws_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:   \"}";
     const char *valid_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:{fixture}\"}";
+    const char *escaped_asio="{\"outputBackend\":\"asio\",\"driver\":\"asio:C:\\\\Audio\\\\Driver\"}";
     const char *implicit_asio="{\"driver\":\"asio:ASIO4ALL\"}";
     const char *implicit_empty="{\"master\":1}";
     const char *valid_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}";
+    const char *escaped_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\\\\?\\\\SWD#MMDEVAPI#{0.0.0.00000000}.{1111}\"}}";
     const char *null_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":null}";
-    const char *valid_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}";
+    const char *empty_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{}}";
+    const char *blank_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\"}}";
+    const char *ws_wasapi="{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"  \\t\\n \"}}";
+    const char *valid_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"f0d7afd04b1d\"}}";
+    const char *empty_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{}}";
+    const char *missing_mac_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}";
+    const char *missing_ip_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"mac\":\"f0d7afd04b1d\"}}";
+    const char *ws_mac_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"  \"}}";
+    const char *ws_ip_aoip="{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"\\t\",\"mac\":\"f0d7afd04b1d\"}}";
     const char *unknown_backend="{\"outputBackend\":\"jack\"}";
     assert(!nsp_playback_json_output_ready(empty_asio,strlen(empty_asio)));
     assert(!nsp_playback_json_output_ready(missing_driver,strlen(missing_driver)));
     assert(!nsp_playback_json_output_ready(prefix_only,strlen(prefix_only)));
+    assert(!nsp_playback_json_output_ready(ws_asio,strlen(ws_asio)));
     assert(nsp_playback_json_output_ready(valid_asio,strlen(valid_asio)));
+    assert(nsp_playback_json_output_ready(escaped_asio,strlen(escaped_asio)));
     assert(nsp_playback_json_output_ready(implicit_asio,strlen(implicit_asio)));
     assert(!nsp_playback_json_output_ready(implicit_empty,strlen(implicit_empty)));
     assert(nsp_playback_json_output_ready(valid_wasapi,strlen(valid_wasapi)));
+    assert(nsp_playback_json_output_ready(escaped_wasapi,strlen(escaped_wasapi)));
     assert(!nsp_playback_json_output_ready(null_wasapi,strlen(null_wasapi)));
+    assert(!nsp_playback_json_output_ready(empty_wasapi,strlen(empty_wasapi)));
+    assert(!nsp_playback_json_output_ready(blank_wasapi,strlen(blank_wasapi)));
+    assert(!nsp_playback_json_output_ready(ws_wasapi,strlen(ws_wasapi)));
     assert(nsp_playback_json_output_ready(valid_aoip,strlen(valid_aoip)));
+    assert(!nsp_playback_json_output_ready(empty_aoip,strlen(empty_aoip)));
+    assert(!nsp_playback_json_output_ready(missing_mac_aoip,strlen(missing_mac_aoip)));
+    assert(!nsp_playback_json_output_ready(missing_ip_aoip,strlen(missing_ip_aoip)));
+    assert(!nsp_playback_json_output_ready(ws_mac_aoip,strlen(ws_mac_aoip)));
+    assert(!nsp_playback_json_output_ready(ws_ip_aoip,strlen(ws_ip_aoip)));
     assert(!nsp_playback_json_output_ready(unknown_backend,strlen(unknown_backend)));
     assert(!nsp_playback_json_output_ready("{invalid",8));
 
@@ -214,6 +251,22 @@ static void test_parse_and_mapping(void) {
     assert(nsp_fault_text_id(L"LsacFilterUnavailable")==TXT_NSP_LSAC_UNAVAILABLE);
     assert(wcsstr(fsa_text(FSA_ZH,TXT_NSP_LSAC_INVALID),L".nbf"));
     assert(wcsstr(fsa_text(FSA_EN,TXT_NSP_LSAC_UNAVAILABLE),L".nbf"));
+    /* Verify Capture layout launch failure mapping and localized balloon formatting in EN and ZH. */
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_PROGRAM_MISSING)==TXT_CAPTURE_LAUNCH_PROGRAM_MISSING);
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING)==TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON);
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED)==TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON);
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_CREATE_FAILED)==TXT_CAPTURE_LAUNCH_FAILED);
+    assert(capture_launch_error_text(FSA_CAPTURE_LAUNCH_INVALID_FILE)==TXT_CAPTURE_LAUNCH_FAILED);
+    wchar_t balloon_title[64]={0},balloon_body[256]={0};
+    fsa_format_balloon_notice(FSA_EN,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE,balloon_title,64,balloon_body,256);
+    assert(!wcscmp(balloon_title,fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE)));
+    assert(wcsstr(balloon_body,L"[NSP] Python")!=NULL);
+    fsa_format_balloon_notice(FSA_ZH,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE,balloon_title,64,balloon_body,256);
+    assert(!wcscmp(balloon_title,fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE)));
+    assert(wcsstr(balloon_body,L"[NSP] Python")!=NULL);
+    fsa_format_balloon_notice(FSA_EN,TXT_NSP_FAULT_HOOK,0,balloon_title,64,balloon_body,256);
+    assert(!wcscmp(balloon_title,fsa_text(FSA_EN,TXT_NSP_FAULT_NOTIFY_TITLE)));
+    assert(wcsstr(balloon_body,fsa_text(FSA_EN,TXT_NSP_FAULT_NOTIFY_HINT))!=NULL);
 #endif
 }
 
@@ -304,8 +357,14 @@ int wmain(void) {
     assert(nsp_program(resolved_program));
     assert(!nsp_verified_program(resolved_program));
     assert(!nsp_emergency_dispatch());
+    /* Early nsp_control_process failure must replace any stale fault category instead of leaving it intact. */
+    nsp_record_fault_category_ascii("stale_category");
     assert(nsp_control_process(L"status")==20);
-    assert(!capture_profile_launch(NULL));
+    wchar_t recorded_cat[64]={0};
+    nsp_get_fault_category(recorded_cat,64);
+    assert(!wcscmp(recorded_cat,L"installation_incomplete"));
+    assert(nsp_fault_text_id(recorded_cat)==TXT_NSP_FAULT_INSTALL);
+    assert(capture_profile_launch(NULL)==FSA_CAPTURE_LAUNCH_PROGRAM_MISSING);
     assert(!web_start());
 
     /* Idle short-circuit: unlocked + no session.json => NSP_STOPPED without spawning. */

@@ -49,6 +49,45 @@ static const char *nsp_json_find_value(const char *json,const char *key) {
     }
     return NULL;
 }
+static int nsp_hex_val(char ch) {
+    if(ch>='0' && ch<='9')return ch-'0';
+    if(ch>='a' && ch<='f')return 10+(ch-'a');
+    if(ch>='A' && ch<='F')return 10+(ch-'A');
+    return -1;
+}
+static int nsp_append_utf8(char *out,size_t out_cap,size_t *n_io,uint32_t cp) {
+    size_t n=*n_io;
+    if(cp==0 || cp>0x10FFFFu || (cp>=0xD800u && cp<=0xDFFFu))return 0;
+    if(cp<=0x7Fu){
+        if(n+1>=out_cap)return 0;
+        out[n++]=(char)cp;
+    } else if(cp<=0x7FFu){
+        if(n+2>=out_cap)return 0;
+        out[n++]=(char)(0xC0u|(cp>>6));
+        out[n++]=(char)(0x80u|(cp&0x3Fu));
+    } else if(cp<=0xFFFFu){
+        if(n+3>=out_cap)return 0;
+        out[n++]=(char)(0xE0u|(cp>>12));
+        out[n++]=(char)(0x80u|((cp>>6)&0x3Fu));
+        out[n++]=(char)(0x80u|(cp&0x3Fu));
+    } else {
+        if(n+4>=out_cap)return 0;
+        out[n++]=(char)(0xF0u|(cp>>18));
+        out[n++]=(char)(0x80u|((cp>>12)&0x3Fu));
+        out[n++]=(char)(0x80u|((cp>>6)&0x3Fu));
+        out[n++]=(char)(0x80u|(cp&0x3Fu));
+    }
+    *n_io=n;
+    return 1;
+}
+static int nsp_str_has_non_ws(const char *s) {
+    if(!s)return 0;
+    while(*s){
+        if(*s!=' ' && *s!='\t' && *s!='\r' && *s!='\n')return 1;
+        s++;
+    }
+    return 0;
+}
 static int nsp_json_find_string(const char *json,const char *key,char *out,size_t out_cap) {
     if(!out || out_cap<2)return 0;
     const char *p=nsp_json_find_value(json,key);
@@ -57,7 +96,58 @@ static int nsp_json_find_string(const char *json,const char *key,char *out,size_
     size_t n=0;
     while(*p && *p!='"'){
         unsigned char ch=(unsigned char)*p;
-        if(ch<0x20 || ch=='\\' || n+1>=out_cap)return 0;
+        if(ch<0x20)return 0;
+        if(ch=='\\'){
+            p++;
+            char esc=*p;
+            if(!esc)return 0;
+            char decoded=0;
+            switch(esc){
+                case '"': decoded='"'; p++; break;
+                case '\\': decoded='\\'; p++; break;
+                case '/': decoded='/'; p++; break;
+                case 'b': decoded='\b'; p++; break;
+                case 'f': decoded='\f'; p++; break;
+                case 'n': decoded='\n'; p++; break;
+                case 'r': decoded='\r'; p++; break;
+                case 't': decoded='\t'; p++; break;
+                case 'u': {
+                    int d0=nsp_hex_val(p[1]);
+                    if(d0<0)return 0;
+                    int d1=nsp_hex_val(p[2]);
+                    if(d1<0)return 0;
+                    int d2=nsp_hex_val(p[3]);
+                    if(d2<0)return 0;
+                    int d3=nsp_hex_val(p[4]);
+                    if(d3<0)return 0;
+                    uint32_t cp=((uint32_t)d0<<12)|((uint32_t)d1<<8)|((uint32_t)d2<<4)|(uint32_t)d3;
+                    p+=5;
+                    if(cp>=0xD800u && cp<=0xDBFFu){
+                        if(p[0]!='\\' || p[1]!='u')return 0;
+                        int l0=nsp_hex_val(p[2]);
+                        if(l0<0)return 0;
+                        int l1=nsp_hex_val(p[3]);
+                        if(l1<0)return 0;
+                        int l2=nsp_hex_val(p[4]);
+                        if(l2<0)return 0;
+                        int l3=nsp_hex_val(p[5]);
+                        if(l3<0)return 0;
+                        uint32_t lo=((uint32_t)l0<<12)|((uint32_t)l1<<8)|((uint32_t)l2<<4)|(uint32_t)l3;
+                        if(lo<0xDC00u || lo>0xDFFFu)return 0;
+                        cp=0x10000u+((cp-0xD800u)<<10)+(lo-0xDC00u);
+                        p+=6;
+                    }
+                    if(!nsp_append_utf8(out,out_cap,&n,cp))return 0;
+                    continue;
+                }
+                default:
+                    return 0;
+            }
+            if(n+1>=out_cap)return 0;
+            out[n++]=decoded;
+            continue;
+        }
+        if(n+1>=out_cap)return 0;
         out[n++]=(char)ch;
         p++;
     }
@@ -328,15 +418,23 @@ static int nsp_playback_json_output_ready(const char *json,size_t len) {
     if(!strcmp(backend,"asio")){
         char driver[512];
         if(!nsp_json_find_string(json,"driver",driver,sizeof(driver)))return 0;
-        return !strncmp(driver,"asio:",5) && driver[5]!=0;
+        return !strncmp(driver,"asio:",5) && nsp_str_has_non_ws(driver+5);
     }
     if(!strcmp(backend,"wasapi")){
         const char *wasapi_val=nsp_json_find_value(json,"wasapi");
-        return wasapi_val!=NULL && *wasapi_val=='{';
+        if(!wasapi_val || *wasapi_val!='{')return 0;
+        char endpoint_id[512];
+        return nsp_json_find_string(wasapi_val,"endpointId",endpoint_id,sizeof(endpoint_id)) &&
+               nsp_str_has_non_ws(endpoint_id);
     }
     if(!strcmp(backend,"aoip")){
         const char *aoip_val=nsp_json_find_value(json,"aoip");
-        return aoip_val!=NULL && *aoip_val=='{';
+        if(!aoip_val || *aoip_val!='{')return 0;
+        char interface_ip[128],mac[64];
+        return nsp_json_find_string(aoip_val,"interfaceIp",interface_ip,sizeof(interface_ip)) &&
+               nsp_str_has_non_ws(interface_ip) &&
+               nsp_json_find_string(aoip_val,"mac",mac,sizeof(mac)) &&
+               nsp_str_has_non_ws(mac);
     }
     return 0;
 }
@@ -808,49 +906,54 @@ static int nsp_control_process(const wchar_t *action) {
         CloseHandle(nsp_pending_control);nsp_pending_control=NULL;
     }
     wchar_t program[MAX_PATH],command[4096],marker[MAX_PATH],request_id[80];
-    if(!nsp_verified_program(program))return 20;
-    if(!nsp_runtime_merula_path(L"hook-status.ini",marker,MAX_PATH))return 20;
+    if(!nsp_verified_program(program)){nsp_record_fault_category_ascii("installation_incomplete");return 20;}
+    if(!nsp_runtime_merula_path(L"hook-status.ini",marker,MAX_PATH)){nsp_record_fault_category_ascii("installation_incomplete");return 20;}
     char request_id_utf8[80];
     snprintf(request_id_utf8,sizeof(request_id_utf8),"%lu-%llu",(unsigned long)GetCurrentProcessId(),(unsigned long long)GetTickCount64());
     swprintf(request_id,80,L"%hs",request_id_utf8);
     swprintf(command,4096,L"\"%ls\" %ls --owner-pid %lu --endpoint \"%ls\" --request-id %ls",program,action,GetCurrentProcessId(),profiles[0].endpoint,request_id);
-    if(!nsp_append_runtime_home(command,4096))return 20;
+    if(!nsp_append_runtime_home(command,4096)){nsp_record_fault_category_ascii("installation_incomplete");return 20;}
     if(!wcscmp(action,L"start")){
         wchar_t format[80];GetPrivateProfileStringW(L"NSP",L"FrontendFormat",L"WindowsSonic",format,80,ini);
-        if(wcschr(format,L'"') || wcschr(format,L' '))return NSP_UNKNOWN;
+        if(wcschr(format,L'"') || wcschr(format,L' ')){nsp_record_fault_category_ascii("config_invalid");return NSP_UNKNOWN;}
         size_t used=wcslen(command);swprintf(command+used,4096-used,L" --spatial-format %ls",format);
     }
     if((!wcscmp(action,L"start") || !wcscmp(action,L"preflight")) &&
-       !nsp_append_playback(command,4096,ini))return NSP_UNKNOWN;
+       !nsp_append_playback(command,4096,ini)){nsp_record_fault_category_ascii("config_invalid");return NSP_UNKNOWN;}
     wchar_t telemetry_python[MAX_PATH],verified_python[MAX_PATH];
     GetPrivateProfileStringW(L"NSP",L"Python",L"",telemetry_python,MAX_PATH,ini);
     if(telemetry_python[0]){
-        if(!nsp_verify_trusted_file_w(telemetry_python,verified_python,MAX_PATH))return 20;
+        if(!nsp_verify_trusted_file_w(telemetry_python,verified_python,MAX_PATH)){nsp_record_fault_category_ascii("config_invalid");return 20;}
         size_t used=wcslen(command);
-        if(used+wcslen(verified_python)+12>=4096)return 20;
+        if(used+wcslen(verified_python)+12>=4096){nsp_record_fault_category_ascii("config_invalid");return 20;}
         swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
     } else if(nsp_process_is_elevated() && !wcscmp(action,L"start")){
         log_line(L"Sonic Merula start rejected: [NSP] Python must be configured when elevated",E_FAIL);
+        nsp_record_fault_category_ascii("config_invalid");
         return 20;
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
-    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return 20;
+    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child)){nsp_record_fault_category_ascii("launch_failed");return 20;}
     DWORD wait=WaitForSingleObject(child.hProcess,45000),code=20;
     if(wait==WAIT_OBJECT_0)GetExitCodeProcess(child.hProcess,&code);
     CloseHandle(child.hThread);
-    if(wait!=WAIT_OBJECT_0){nsp_pending_control=child.hProcess;return 20;}
+    if(wait!=WAIT_OBJECT_0){
+        nsp_pending_control=child.hProcess;
+        nsp_record_fault_category_ascii((!wcscmp(action,L"stop") || !wcscmp(action,L"emergency-stop") || !wcscmp(action,L"shutdown"))?"stop_timeout":"launch_failed");
+        return 20;
+    }
     CloseHandle(child.hProcess);
     char marker_buf[2048];
     DWORD marker_read=0;
-    if(!nsp_read_file_no_reparse(marker,marker_buf,sizeof(marker_buf),&marker_read))return 20;
+    if(!nsp_read_file_no_reparse(marker,marker_buf,sizeof(marker_buf),&marker_read)){nsp_record_fault_category_ascii("launch_failed");return 20;}
     int disk=20;
     uint64_t checked=0;
     char reply_id[80];
-    if(!nsp_parse_hook_status_ini(marker_buf,&disk,&checked,reply_id,sizeof(reply_id)))return 20;
-    if(strcmp(request_id_utf8,reply_id))return 20;
+    if(!nsp_parse_hook_status_ini(marker_buf,&disk,&checked,reply_id,sizeof(reply_id))){nsp_record_fault_category_ascii("launch_failed");return 20;}
+    if(strcmp(request_id_utf8,reply_id)){nsp_record_fault_category_ascii("launch_failed");return 20;}
     FILETIME ft;GetSystemTimeAsFileTime(&ft);ULARGE_INTEGER now;now.LowPart=ft.dwLowDateTime;now.HighPart=ft.dwHighDateTime;
     uint64_t seconds=now.QuadPart/10000000ULL-11644473600ULL;
-    if(seconds<checked || seconds-checked>5ULL || disk!=(int)code)return 20;
+    if(seconds<checked || seconds-checked>5ULL || disk!=(int)code){nsp_record_fault_category_ascii("launch_failed");return 20;}
     if(code==20){
         char cat[64]={0};
         if(nsp_parse_hook_status_ini_fault_category(marker_buf,cat,sizeof(cat)))nsp_record_fault_category_ascii(cat);

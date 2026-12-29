@@ -264,32 +264,77 @@ static int capture_profile_pick(wchar_t *path,size_t capacity) {
     wcscpy(path,selection);
     return 1;
 }
+typedef enum {
+    FSA_CAPTURE_LAUNCH_OK = 0,
+    FSA_CAPTURE_LAUNCH_BUSY,
+    FSA_CAPTURE_LAUNCH_PROGRAM_MISSING,
+    FSA_CAPTURE_LAUNCH_INVALID_FILE,
+    FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED,
+    FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING,
+    FSA_CAPTURE_LAUNCH_CREATE_FAILED
+} FSA_CaptureLaunchResult;
+static FSA_Text capture_launch_error_text(FSA_CaptureLaunchResult result) {
+    switch(result) {
+        case FSA_CAPTURE_LAUNCH_BUSY:
+            return TXT_CAPTURE_LAYOUT_BUSY;
+        case FSA_CAPTURE_LAUNCH_PROGRAM_MISSING:
+            return TXT_CAPTURE_LAUNCH_PROGRAM_MISSING;
+        case FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED:
+        case FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING:
+            return TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON;
+        case FSA_CAPTURE_LAUNCH_INVALID_FILE:
+        case FSA_CAPTURE_LAUNCH_CREATE_FAILED:
+        default:
+            return TXT_CAPTURE_LAUNCH_FAILED;
+    }
+}
+static void fsa_format_balloon_notice(FSA_Language lang,FSA_Text body_id,FSA_Text title_id,
+                                      wchar_t *title_out,size_t title_cap,
+                                      wchar_t *body_out,size_t body_cap) {
+    if(title_out && title_cap) {
+        FSA_Text resolved_title=title_id?title_id:TXT_NSP_FAULT_NOTIFY_TITLE;
+        wcsncpy(title_out,fsa_text(lang,resolved_title),title_cap-1);
+        title_out[title_cap-1]=0;
+    }
+    if(body_out && body_cap) {
+        if(title_id || body_id==TXT_NSP_FAULT_INSTALL) {
+            swprintf(body_out,body_cap,L"%ls",fsa_text(lang,body_id));
+        } else {
+            swprintf(body_out,body_cap,L"%ls. %ls",fsa_text(lang,body_id),fsa_text(lang,TXT_NSP_FAULT_NOTIFY_HINT));
+        }
+    }
+}
+static void capture_profile_report_launch_failure(FSA_CaptureLaunchResult result) {
+    FSA_Text text_id=capture_launch_error_text(result);
+    log_line(fsa_text(FSA_EN,text_id),E_FAIL);
+    if(window)PostMessageW(window,WM_FAULT_NOTICE,(WPARAM)text_id,(LPARAM)TXT_CAPTURE_LAUNCH_NOTIFY_TITLE);
+}
 /* Explicit user action only: the scheduler owns the selector, status file and
  * offline modes, so FSA never rebuilds that logic. */
-static int capture_profile_launch(const wchar_t *file) {
-    if(InterlockedCompareExchange(&capture_profile_busy,0,0))return 0;
+static FSA_CaptureLaunchResult capture_profile_launch(const wchar_t *file) {
+    if(InterlockedCompareExchange(&capture_profile_busy,0,0))return FSA_CAPTURE_LAUNCH_BUSY;
     wchar_t program[MAX_PATH],python[MAX_PATH],verified_python[MAX_PATH],command[4096];
-    if(!nsp_verified_program(program) || !program[0])return 0;
+    if(!nsp_verified_program(program) || !program[0])return FSA_CAPTURE_LAUNCH_PROGRAM_MISSING;
     GetPrivateProfileStringW(L"NSP",L"Python",L"",python,MAX_PATH,ini);
     if(file && file[0]) {
-        if(wcslen(file)>=MAX_PATH || wcschr(file,L'"'))return 0;
+        if(wcslen(file)>=MAX_PATH || wcschr(file,L'"'))return FSA_CAPTURE_LAUNCH_INVALID_FILE;
         swprintf(command,4096,L"\"%ls\" profile-import --file \"%ls\"",program,file);
     } else swprintf(command,4096,L"\"%ls\" profile-resolve",program);
     if(python[0]) {
-        if(!nsp_verify_trusted_file_w(python,verified_python,MAX_PATH))return 0;
+        if(!nsp_verify_trusted_file_w(python,verified_python,MAX_PATH))return FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED;
         size_t used=wcslen(command);
-        if(used+wcslen(verified_python)+12>=4096)return 0;
+        if(used+wcslen(verified_python)+12>=4096)return FSA_CAPTURE_LAUNCH_PYTHON_UNTRUSTED;
         swprintf(command+used,4096-used,L" --python \"%ls\"",verified_python);
     } else if(nsp_process_is_elevated()) {
-        return 0;
+        return FSA_CAPTURE_LAUNCH_ELEVATED_PYTHON_MISSING;
     }
     STARTUPINFOW startup={.cb=sizeof(startup)};PROCESS_INFORMATION child={0};
-    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return 0;
+    if(!CreateProcessW(program,command,NULL,NULL,FALSE,CREATE_NO_WINDOW,NULL,NULL,&startup,&child))return FSA_CAPTURE_LAUNCH_CREATE_FAILED;
     CloseHandle(child.hThread);
     InterlockedExchange(&capture_profile_busy,1);
     capture_profile_process=child.hProcess;
     log_line(file&&file[0]?L"Capture layout import started":L"Capture layout resolution started",S_OK);
-    return 1;
+    return FSA_CAPTURE_LAUNCH_OK;
 }
 static HANDLE web_process,web_mapping,web_open_thread;
 static FSA_WebSnapshot *web_snapshot;
@@ -1320,7 +1365,8 @@ static void menu(void) {
         if(InterlockedCompareExchange(&nsp_ui_locked,0,0) || InterlockedCompareExchange(&capture_profile_busy,0,0))return;
         wchar_t file[MAX_PATH]={0};
         if(command==FSA_CMD_CAPTURE_IMPORT && !capture_profile_pick(file,MAX_PATH))return;
-        if(!capture_profile_launch(command==FSA_CMD_CAPTURE_IMPORT?file:NULL))log_line(L"Capture layout action unavailable",E_FAIL);
+        FSA_CaptureLaunchResult launch_res=capture_profile_launch(command==FSA_CMD_CAPTURE_IMPORT?file:NULL);
+        if(launch_res!=FSA_CAPTURE_LAUNCH_OK)capture_profile_report_launch_failure(launch_res);
         else {update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
         return;
     }
@@ -1376,8 +1422,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
                !InterlockedCompareExchange(&nsp_ui_locked,0,0) && !InterlockedCompareExchange(&capture_profile_busy,0,0)) {
                 wchar_t file[MAX_PATH]={0};
                 if(capture_profile_pick(file,MAX_PATH)) {
-                    if(capture_profile_launch(file)){update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
-                    else log_line(L"Capture layout action unavailable",E_FAIL);
+                    FSA_CaptureLaunchResult launch_res=capture_profile_launch(file);
+                    if(launch_res==FSA_CAPTURE_LAUNCH_OK){update_tray();PostMessageW(window,WM_STATUS,0,0);SetEvent(wake);}
+                    else capture_profile_report_launch_failure(launch_res);
                 }
             } else if(choice==2) {
                 wchar_t refresh_log[MAX_PATH];
@@ -1406,10 +1453,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         NOTIFYICONDATAW notice=tray;
         notice.uFlags=NIF_INFO;
         notice.dwInfoFlags=NIIF_ERROR;
-        wcsncpy(notice.szInfoTitle,UI(TXT_NSP_FAULT_NOTIFY_TITLE),63);
-        notice.szInfoTitle[63]=0;
-        if(w==TXT_NSP_FAULT_INSTALL)swprintf(notice.szInfo,256,L"%ls",UI(TXT_NSP_FAULT_INSTALL));
-        else swprintf(notice.szInfo,256,L"%ls. %ls",UI((FSA_Text)w),UI(TXT_NSP_FAULT_NOTIFY_HINT));
+        fsa_format_balloon_notice(language,(FSA_Text)w,(FSA_Text)l,
+                                  notice.szInfoTitle,sizeof(notice.szInfoTitle)/sizeof(notice.szInfoTitle[0]),
+                                  notice.szInfo,sizeof(notice.szInfo)/sizeof(notice.szInfo[0]));
         Shell_NotifyIconW(NIM_MODIFY,&notice);
         return 0;
     }

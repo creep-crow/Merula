@@ -38,6 +38,8 @@ typedef enum {
     TXT_RESET_PROFILES, TXT_PROFILE_INIT_RECOVERY,
     TXT_PROFILE_RESET_OK, TXT_PROFILE_RESET_FAILED,
     TXT_NSP_LSAC_INVALID, TXT_NSP_LSAC_UNAVAILABLE,
+    TXT_CAPTURE_LAUNCH_NOTIFY_TITLE, TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON,
+    TXT_CAPTURE_LAUNCH_PROGRAM_MISSING, TXT_CAPTURE_LAUNCH_FAILED,
     TXT_COUNT
 } FSA_Text;
 
@@ -146,6 +148,10 @@ static inline const wchar_t *fsa_text(FSA_Language language,FSA_Text id) {
         ,{L"Failed to reset audio profiles. See the log for details.",L"重置音频配置失败。详情请查看日志。"}
         ,{L"LSAC requires a 48 kHz 12-to-2 .nbf matrix. Choose a valid file or use binaural rendering.",L"LSAC 需要 48 kHz 的 12→2 .nbf 矩阵。请选择有效文件或切换到双耳渲染。"}
         ,{L"Cannot read the LSAC filter. Check the local .nbf path and read permissions.",L"无法读取 LSAC 滤波器。请检查本地 .nbf 文件的路径和读取权限。"}
+        ,{L"Capture layout unavailable",L"\u6355\u83b7\u5e03\u5c40\u4e0d\u53ef\u7528"}
+        ,{L"Elevated mode requires a trusted [NSP] Python path in merula.ini. Configure Python or run without administrator privileges.",L"\u7ba1\u7406\u5458\u6a21\u5f0f\u4e0b\u9700\u8981\u5728 merula.ini \u4e2d\u914d\u7f6e\u53d7\u4fe1\u4efb\u7684 [NSP] Python \u8def\u5f84\u3002\u8bf7\u914d\u7f6e Python \u6216\u4ee5\u666e\u901a\u6743\u9650\u8fd0\u884c\u3002"}
+        ,{L"Merula scheduler executable is missing or untrusted. Repair the installation and check [NSP] ControlExecutable in merula.ini.",L"Merula \u8c03\u5ea6\u7a0b\u5e8f\u7f3a\u5931\u6216\u4e0d\u53d7\u4fe1\u4efb\u3002\u8bf7\u4fee\u590d\u5b89\u88c5\u5e76\u68c0\u67e5 merula.ini \u4e2d\u7684 [NSP] ControlExecutable\u3002"}
+        ,{L"Unable to start the capture layout tool. Check merula.ini and view the Merula log for details.",L"\u65e0\u6cd5\u542f\u52a8\u6355\u83b7\u5e03\u5c40\u5de5\u5177\u3002\u8bf7\u68c0\u67e5 merula.ini \u5e76\u67e5\u770b Merula \u65e5\u5fd7\u4e86\u89e3\u8be6\u60c5\u3002"}
     };
     if((unsigned)id>=TXT_COUNT) return L"";
     return strings[id][language==FSA_ZH?FSA_ZH:FSA_EN];

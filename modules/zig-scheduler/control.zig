@@ -228,6 +228,13 @@ fn retireOrphanWithAudio(root: []const u8, home: []const u8, audio_pid: *const f
     }
     return true;
 }
+fn hasNonEmptyStringField(obj: std.json.ObjectMap, key: []const u8) bool {
+    const val = obj.get(key) orelse return false;
+    return switch (val) {
+        .string => |s| std.mem.trim(u8, s, " \t\r\n").len > 0,
+        else => false,
+    };
+}
 pub fn isOutputConfiguredJson(bytes: []const u8) bool {
     var parsed = std.json.parseFromSlice(u.Value, a, bytes, .{}) catch return false;
     defer parsed.deinit();
@@ -240,17 +247,23 @@ pub fn isOutputConfiguredJson(bytes: []const u8) bool {
     if (std.mem.eql(u8, output_backend, "asio")) {
         const driver_val = parsed.value.object.get("driver") orelse return false;
         return switch (driver_val) {
-            .string => |s| std.mem.startsWith(u8, s, "asio:") and s.len > 5,
+            .string => |s| std.mem.startsWith(u8, s, "asio:") and std.mem.trim(u8, s[5..], " \t\r\n").len > 0,
             else => false,
         };
     }
     if (std.mem.eql(u8, output_backend, "wasapi")) {
         const wasapi_val = parsed.value.object.get("wasapi") orelse return false;
-        return wasapi_val == .object;
+        return switch (wasapi_val) {
+            .object => |obj| hasNonEmptyStringField(obj, "endpointId"),
+            else => false,
+        };
     }
     if (std.mem.eql(u8, output_backend, "aoip")) {
         const aoip_val = parsed.value.object.get("aoip") orelse return false;
-        return aoip_val == .object;
+        return switch (aoip_val) {
+            .object => |obj| hasNonEmptyStringField(obj, "interfaceIp") and hasNonEmptyStringField(obj, "mac"),
+            else => false,
+        };
     }
     return false;
 }
@@ -460,10 +473,22 @@ test "pre-start output guard rejects empty asio driver without fault exit code 2
     try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"\"}"));
     try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\"}"));
     try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:\"}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:   \"}"));
     try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"asio\",\"driver\":\"asio:test\"}"));
     try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"{0.0.0.00000000}.{1111}\"}}"));
     try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":null}"));
-    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":\"   \\t\\n\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"wasapi\",\"wasapi\":{\"endpointId\":123}}"));
+    try std.testing.expect(isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"f0d7afd04b1d\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"mac\":\"f0d7afd04b1d\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"\",\"mac\":\"f0d7afd04b1d\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"   \",\"mac\":\"f0d7afd04b1d\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"\"}}"));
+    try std.testing.expect(!isOutputConfiguredJson("{\"outputBackend\":\"aoip\",\"aoip\":{\"interfaceIp\":\"192.168.1.10\",\"mac\":\"  \\t \"}}"));
     try std.testing.expectEqual(@as(u8, 10), exitCodeForError(error.OutputConfigurationRequired));
     try std.testing.expectEqual(@as(u8, 20), exitCodeForError(error.InvalidDesktopPlayback));
 }

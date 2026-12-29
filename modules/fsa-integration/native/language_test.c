@@ -61,6 +61,16 @@ int main(void) {
     assert(!wcscmp(fsa_text(FSA_EN,TXT_RESET_PROFILES),L"Reset Audio Profiles"));
     assert(*fsa_text(FSA_ZH,TXT_RESET_PROFILES));
     assert(*fsa_text(FSA_EN,TXT_CP_ERR_SELECTOR_TIMEOUT) && *fsa_text(FSA_ZH,TXT_CP_ERR_SELECTOR_TIMEOUT));
+    assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE))<64);
+    assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_NOTIFY_TITLE))<64);
+    assert(wcsstr(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON),L"[NSP] Python")!=NULL);
+    assert(wcsstr(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON),L"[NSP] Python")!=NULL);
+    assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON))<256);
+    assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_ELEVATED_PYTHON))<256);
+    assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_PROGRAM_MISSING))<256);
+    assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_PROGRAM_MISSING))<256);
+    assert(wcslen(fsa_text(FSA_EN,TXT_CAPTURE_LAUNCH_FAILED))<256);
+    assert(wcslen(fsa_text(FSA_ZH,TXT_CAPTURE_LAUNCH_FAILED))<256);
     for(int i=0;i<TXT_COUNT;i++) {
         assert(*fsa_text(FSA_ZH,(FSA_Text)i));
         const wchar_t *en=fsa_text(FSA_EN,(FSA_Text)i);
