@@ -786,7 +786,6 @@ struct SpatialMixer {
       float *dstBase[maxSignals];
       const Pose *posePtr[maxSignals];
       float scales[maxSignals];
-      bool anyScale = false;
       for (uint32_t ch = 0; ch < chCount; ch++) {
         auto &r = routes[ch];
         auto &s = *r.slot;
@@ -799,16 +798,15 @@ struct SpatialMixer {
         }
         dstBase[ch] = s.buffer + destination + done;
         scales[ch] = r.scale;
-        anyScale |= (r.scale != 1.f);
       }
 
-      double constGain[maxSignals];
-      double rampFrom[maxSignals];
-      double rampDelta[maxSignals];
-      double rampDur[maxSignals];
-      double rampElapsed0[maxSignals];
+      float combinedGain[maxSignals];
+      float rampBase[maxSignals];
+      float rampStep[maxSignals];
+      float baseFactorF[maxSignals];
       uint8_t poseRamping[maxSignals];
-      double drcBuf[kChunkSize];
+      float drcBuf[kChunkSize];
+      constexpr double kInvPcmScale = 1.0 / 8388608.0;
 
       for (uint32_t chunkOffset = 0; chunkOffset < span;
            chunkOffset += kChunkSize) {
@@ -827,7 +825,7 @@ struct SpatialMixer {
             drcScalar = drcGainAt(chunkAt);
           } else {
             for (uint32_t i = 0; i < chunkLen; i++)
-              drcBuf[i] = drcGainAt(chunkAt + int64_t(i));
+              drcBuf[i] = float(drcGainAt(chunkAt + int64_t(i)));
           }
         }
 
@@ -835,31 +833,36 @@ struct SpatialMixer {
         bool anyBoundaryRamp = false;
         for (uint32_t ch = 0; ch < chCount; ch++) {
           const Pose *p = posePtr[ch];
+          const double baseFactor =
+              kInvPcmScale * double(scales[ch]) * drcScalar;
+          baseFactorF[ch] = float(baseFactor);
           if (!p || isRampConstant(chunkAt, chunkEnd, p->at, p->ramp,
                                    p->fromGain, p->gain)) {
-            double g = p ? gainAt(*p, chunkAt) : 1.;
+            const double g = p ? gainAt(*p, chunkAt) : 1.;
+            const float cg = float(g * baseFactor);
             poseRamping[ch] = 0;
-            constGain[ch] = g;
-            rampFrom[ch] = g;
-            rampDelta[ch] = 0.;
-            rampDur[ch] = 1.;
-            rampElapsed0[ch] = 0.;
+            combinedGain[ch] = cg;
+            rampBase[ch] = cg;
+            rampStep[ch] = 0.f;
           } else {
             poseRamping[ch] = 1;
-            constGain[ch] = 1.;
+            combinedGain[ch] = baseFactorF[ch];
             anyPoseRamp = true;
             if (chunkAt > p->at && chunkEnd - p->at < int64_t(p->ramp)) {
-              rampFrom[ch] = p->fromGain;
-              rampDelta[ch] = p->gain - p->fromGain;
-              rampDur[ch] = double(p->ramp);
-              rampElapsed0[ch] = double(chunkAt - p->at);
+              const double slope = (p->gain - p->fromGain) / double(p->ramp);
+              const double startGain =
+                  p->fromGain + slope * double(chunkAt - p->at);
+              rampBase[ch] = float(startGain * baseFactor);
+              rampStep[ch] = float(slope * baseFactor);
             } else {
               anyBoundaryRamp = true;
+              rampBase[ch] = 0.f;
+              rampStep[ch] = 0.f;
             }
           }
         }
 
-        auto mixChunk = [&](auto hasDrc, auto rampMode, auto hasScale) {
+        auto mixChunk = [&](auto hasDynamicDrc, auto rampMode) {
           constexpr uint32_t kTileSamples = 16;
           float staged[kTileSamples][maxSignals];
           uint32_t localNonzero = 0;
@@ -871,29 +874,27 @@ struct SpatialMixer {
               const uint32_t i = tileStart + ti;
               const int32_t *srcRow = srcBase + size_t(i) * chCount;
               float *stageRow = staged[ti];
-              double drc = 1.;
-              if constexpr (hasDrc)
-                drc = drcConstant ? drcScalar : drcBuf[i];
-              const double doubleI = double(i);
+              float drc = 1.f;
+              if constexpr (hasDynamicDrc)
+                drc = drcBuf[i];
+              const float floatI = float(i);
               const int64_t sample = chunkAt + int64_t(i);
               for (uint32_t ch = 0; ch < chCount; ch++) {
-                float value = srcRow[ch] / 8388608.f;
+                float value = float(srcRow[ch]);
                 if constexpr (rampMode == 0) {
-                  value *= constGain[ch];
+                  value *= combinedGain[ch];
                 } else if constexpr (rampMode == 1) {
-                  double t = (rampElapsed0[ch] + doubleI) / rampDur[ch];
-                  value *= rampFrom[ch] + rampDelta[ch] * t;
+                  value *= rampBase[ch] + rampStep[ch] * floatI;
                 } else {
-                  double g = poseRamping[ch] ? gainAt(*posePtr[ch], sample)
-                                             : constGain[ch];
-                  value *= g;
+                  value *= poseRamping[ch]
+                               ? float(gainAt(*posePtr[ch], sample)) *
+                                     baseFactorF[ch]
+                               : combinedGain[ch];
                 }
-                if constexpr (hasDrc)
+                if constexpr (hasDynamicDrc)
                   value *= drc;
-                if constexpr (hasScale)
-                  value *= scales[ch];
                 stageRow[ch] = value;
-                localNonzero += value != 0;
+                localNonzero += value != 0.f;
               }
             }
             const uint32_t dstTileOffset = chunkOffset + tileStart;
@@ -906,21 +907,15 @@ struct SpatialMixer {
           nonzero += localNonzero;
         };
 
-        auto dispatchScale = [&](auto hasDrc, auto rampMode) {
-          if (anyScale)
-            mixChunk(hasDrc, rampMode, std::true_type{});
-          else
-            mixChunk(hasDrc, rampMode, std::false_type{});
-        };
-        auto dispatchRamp = [&](auto hasDrc) {
+        auto dispatchRamp = [&](auto hasDynamicDrc) {
           if (!anyPoseRamp)
-            dispatchScale(hasDrc, std::integral_constant<int, 0>{});
+            mixChunk(hasDynamicDrc, std::integral_constant<int, 0>{});
           else if (!anyBoundaryRamp)
-            dispatchScale(hasDrc, std::integral_constant<int, 1>{});
+            mixChunk(hasDynamicDrc, std::integral_constant<int, 1>{});
           else
-            dispatchScale(hasDrc, std::integral_constant<int, 2>{});
+            mixChunk(hasDynamicDrc, std::integral_constant<int, 2>{});
         };
-        if (drcEnabled)
+        if (drcEnabled && !drcConstant)
           dispatchRamp(std::true_type{});
         else
           dispatchRamp(std::false_type{});

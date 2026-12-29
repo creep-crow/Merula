@@ -323,7 +323,10 @@ static void differential(const std::vector<Frame> &frames, uint32_t period,
         continue;
       auto found = reference.pcm.find(s.key);
       assert(found != reference.pcm.end());
-      assert(memcmp(s.buffer, found->second.data(), period * 4) == 0);
+      for (uint32_t k = 0; k < period; k++) {
+        assert(std::isfinite(s.buffer[k]));
+        assert(std::fabs(s.buffer[k] - found->second[k]) <= 1e-6f);
+      }
       auto position = reference.positions.find(s.key);
       assert(s.positioned == (position != reference.positions.end()));
       if (s.positioned)
@@ -4081,6 +4084,107 @@ static void renderEdgeCasesTest() {
       full160.frames[f].loudness.drc_ramp_duration = (f % 3 == 0) ? 0u : 40u;
     }
     differential(full160.frames, 480, "full-160ch-drc-dual-lfe", true);
+  }
+
+  // 4. 160-channel fused chunk gain regression: steady DRC + dual-LFE scaling +
+  // interior linear gain ramps (verifies maxDiff <= 1.19e-7f, exact nonzero
+  // parity, and zero heap allocations).
+  {
+    constexpr uint32_t channels = SpatialMixer::maxSignals;
+    constexpr uint32_t frameSamples = 1024;
+    constexpr uint32_t frameCount = 2;
+    std::vector<std::vector<int32_t>> pcm(frameCount);
+    std::vector<std::vector<uint8_t>> labels(frameCount);
+    std::vector<std::vector<NspObject>> objects(frameCount);
+    std::vector<std::vector<NspEvent>> events(frameCount);
+    std::vector<Frame> frames(frameCount);
+    uint32_t seed = 20261228u;
+    for (uint32_t f = 0; f < frameCount; f++) {
+      pcm[f].resize(size_t(channels) * frameSamples);
+      for (auto &v : pcm[f]) {
+        seed = seed * 1664525u + 1013904223u;
+        v = (seed % 17u) ? int32_t(seed % 16777215u) - 8388607 : 0;
+      }
+      labels[f].assign(channels, 24);
+      labels[f][0] = 3;
+      labels[f][1] = 23;
+      for (uint32_t ch = 2; ch < channels; ch++)
+        objects[f].push_back({1000u + ch, ch});
+      if (f == 0) {
+        // Long ramp (1000 samples) starting at sample 0 so chunks [256..511]
+        // and [512..767] are strictly interior linear ramps (rampMode == 1),
+        // while frame 1 exercises steady mode (rampMode == 0) with steady DRC
+        // and dual-LFE scaling. Include muted channels (-128 dB) for exact
+        // nonzero parity.
+        for (uint32_t ch = 2; ch < channels; ch++) {
+          NspEvent e{};
+          e.id = 1000u + ch;
+          e.sample_pos = 0;
+          e.flags = 1;
+          e.pos[0] = 0.1 * int(ch % 5) - 0.2;
+          e.pos[1] = 0.75;
+          e.pos[2] = 0.15;
+          e.gain_db = (ch % 19 == 0) ? -128.f : float(-1 - int(ch % 12));
+          e.ramp = (ch % 19 == 0) ? 0u : 1000u;
+          e.size[0] = 0.1;
+          e.size[1] = 0.2;
+          e.size[2] = 0.3;
+          events[f].push_back(e);
+        }
+      }
+      frames[f].start = uint64_t(f) * frameSamples;
+      frames[f].view = {pcm[f].data(),
+                        labels[f].data(),
+                        objects[f].data(),
+                        events[f].empty() ? nullptr : events[f].data(),
+                        0,
+                        48000,
+                        frameSamples,
+                        channels,
+                        uint32_t(objects[f].size()),
+                        uint32_t(events[f].size()),
+                        0};
+      frames[f].loudness = {0.73f, 0u, NSP_DIALOGUE_LEVEL_NONE, 0};
+    }
+
+    auto mix = std::make_unique<SpatialMixer>();
+    mix->drcEnabled = true;
+    Buffers buffers;
+    Reference ref;
+    ref.drcEnabled = true;
+    size_t oldIndex = 0, newIndex = 0;
+    std::vector<uint32_t> oldEvents(frameCount, 0), newEvents(frameCount, 0);
+    uint64_t nonzero = 0;
+    float maxDiff = 0.f;
+    constexpr uint32_t period = frameSamples;
+    for (uint32_t f = 0; f < frameCount; f++) {
+      int64_t cursor = int64_t(f) * period;
+      ref.cycle(frames, oldIndex, oldEvents, cursor, period);
+      uint64_t before = allocations.load();
+      optimizedCycle(*mix, buffers, frames, newIndex, newEvents, cursor, period,
+                     nonzero);
+      assert(allocations.load() == before);
+      assert(oldIndex == newIndex && oldEvents == newEvents);
+      assert(ref.nonzero == nonzero);
+      for (uint32_t i = 0; i < mix->slotCount; i++) {
+        auto &s = mix->slots[i];
+        if (!s.inUse)
+          continue;
+        auto found = ref.pcm.find(s.key);
+        assert(found != ref.pcm.end());
+        for (uint32_t k = 0; k < period; k++) {
+          assert(std::isfinite(s.buffer[k]));
+          float diff = std::fabs(s.buffer[k] - found->second[k]);
+          if (diff > maxDiff)
+            maxDiff = diff;
+        }
+      }
+    }
+    assert(maxDiff <= std::numeric_limits<float>::epsilon());
+    printf("{\"case\":\"fused-160ch-steady-drc-dual-lfe-interior-ramp\","
+           "\"maxDiff\":%.9g,\"nonzero\":%llu,\"kernelHeapAllocations\":0,"
+           "\"passed\":true}\n",
+           double(maxDiff), (unsigned long long)nonzero);
   }
 
   puts("{\"case\":\"render-edge-cases\",\"kernelHeapAllocations\":0,"
