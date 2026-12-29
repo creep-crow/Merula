@@ -533,17 +533,17 @@
     },
     {
       "path": "docs/user-guide.md",
-      "sha256": "18c002d67b8f1746d4af826b4822562a9b15a55f15f577b575936575fd7e91fe",
+      "sha256": "a9d0de169e27e82d724a365f16cfd1ade320b86aef0fbd268e5f2ed2c7536653",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 11132
+      "bytes": 11339
     },
     {
       "path": "docs/user-guide.zh-CN.md",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "017f956fe0f75c7174f5f167afca217eeb526d20aa3671a279750f4f99eb4316",
-      "bytes": 11061
+      "sha256": "4ea717bf0235543582373c4c92fcace8260e77885a5bc54986a4728c3f0f6276",
+      "bytes": 11115
     },
     {
       "path": "docs/wasapi-diagnostics.md",
@@ -6747,10 +6747,10 @@
     },
     {
       "path": "modules/visualization-frontend/shell.js",
-      "sha256": "1cea56d8caa5f91364db70b45a4f1b4be1e466797b736e34cb267940f8c0a868",
+      "sha256": "99663acec441e069049b61b9282752a7456d7939637b5cbbb14f3c3b9f1412a6",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 3017
+      "bytes": 3426
     },
     {
       "path": "modules/visualization-frontend/spatial-pattern.js",
@@ -6791,8 +6791,8 @@
       "path": "modules/visualization-frontend/test-a11y.js",
       "sourcePath": "modules/visualization-frontend/test-a11y.js",
       "sourceSha256": "578e39ea0adc96c35b9f1c43170ab2bec73b44886c6f4a1ad9898d089e8e589c",
-      "sha256": "c152d590c33ac8115dd6cdda3b78b4a9f23d04294c102a5b161b8eee4797dbdf",
-      "bytes": 11485
+      "sha256": "98ee851509e6c0a7c3f777539abefd4e73158d832a06810b7e6aa24b3ff8b43f",
+      "bytes": 17311
     },
     {
       "path": "modules/visualization-frontend/test-app-harness.js",
@@ -7918,7 +7918,7 @@
       "path": "tools/ci/test_docs_consistency.py",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "sha256": "a7a48fd3b14e00655b048e00f44f90114b7f9785e3d003c9d5295d5cb8e6d40a"
+      "sha256": "f9be548b5e344ccabc77f51e58c57e07a7b5544d163b050d913322cf9327a2e1"
     },
     {
       "path": "tools/ci/test_merula_identity.py",

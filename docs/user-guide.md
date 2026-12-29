@@ -97,7 +97,7 @@ The save button changes with the session and your edits.
 
 - **Apply Live** saves `playback.json` and submits compatible changes to the running session. These include common DSP, channel calibration and the live headphone controls above. Wait for confirmation and check the active revision.
 - **Save for Next Restart** appears when no session is active or when any change needs a restart. Start a new session after changing renderer, layout, routing, sample rate, capture, upmix, decoder or profile files.
-- Ordinary session changes apply on the next start. Only resident AoIP configuration or layout changes require restarting Merula (FSA) before starting a session. After saving backend defaults, restart the corresponding backend service.
+- Settings that require a restart take effect on the next session start; only resident AoIP configuration or layout changes require restarting Merula (FSA) before starting a session. After saving backend defaults, restart the corresponding backend service.
 
 For a revision conflict, reload, reapply edits and save. Apply advanced JSON to
 the form before saving. Use Merula for start/stop, endpoint modes and emergency stop.

@@ -13,9 +13,8 @@
     const themeButton = document.getElementById('themeToggle');
     if (!themeButton) return;
     let timer;
-    function themeLabel(theme) {
+    function themeLabel() {
       const isZh = /^zh(?:-|$)/i.test(root.lang || '');
-      if (theme === 'light') return isZh ? '\u6df1\u8272\u4e3b\u9898' : 'Dark theme';
       return isZh ? '\u6d45\u8272\u4e3b\u9898' : 'Light theme';
     }
     function showTheme(theme, animate = false) {
@@ -25,7 +24,7 @@
       root.classList.toggle('theme-changing', motion);
       root.dataset.theme = theme;
       themeButton.setAttribute('aria-pressed', String(theme === 'light'));
-      const label = themeLabel(theme);
+      const label = themeLabel();
       themeButton.setAttribute('aria-label', label);
       themeButton.setAttribute('title', label);
       const menuLabel = themeButton.querySelector?.('.menu-label');

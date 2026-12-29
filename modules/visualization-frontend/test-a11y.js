@@ -251,38 +251,54 @@ function runShellThemeScenario({lang,savedTheme}){
     themeButton,
     menuLabel,
     click:()=>buttonListeners.get('click')?.(),
+    syncStorage:(nextTheme,eventKey='merula.theme')=>{
+      if(nextTheme==null)storage.delete('merula.theme');
+      else storage.set('merula.theme',nextTheme);
+      winListeners.get('storage')?.({key:eventKey});
+    },
   };
 }
 
-{
-  const enDark=runShellThemeScenario({lang:'en',savedTheme:'dark'});
-  assert.equal(enDark.themeButton.attrs['aria-pressed'],'false');
-  assert.equal(enDark.themeButton.attrs['aria-label'],'Light theme');
-  assert.equal(enDark.themeButton.attrs.title,'Light theme');
-  assert.equal(enDark.menuLabel.textContent,'Light theme');
-  enDark.click();
-  assert.equal(enDark.root.dataset.theme,'light');
-  assert.equal(enDark.themeButton.attrs['aria-pressed'],'true');
-  assert.equal(enDark.themeButton.attrs['aria-label'],'Dark theme');
-  assert.equal(enDark.themeButton.attrs.title,'Dark theme');
-  assert.equal(enDark.menuLabel.textContent,'Dark theme');
-  enDark.click();
-  assert.equal(enDark.root.dataset.theme,'dark');
-  assert.equal(enDark.themeButton.attrs['aria-label'],'Light theme');
-  assert.equal(enDark.themeButton.attrs.title,'Light theme');
-  assert.equal(enDark.menuLabel.textContent,'Light theme');
+function spokenToggleTheme(ariaLabel,ariaPressed){
+  const pressed=ariaPressed==='true';
+  if(ariaLabel==='Light theme'||ariaLabel==='浅色主题')return pressed?'light':'dark';
+  if(ariaLabel==='Dark theme'||ariaLabel==='深色主题')return pressed?'dark':'light';
+  return 'unknown';
+}
 
-  const zhLight=runShellThemeScenario({lang:'zh-CN',savedTheme:'light'});
-  assert.equal(zhLight.themeButton.attrs['aria-pressed'],'true');
-  assert.equal(zhLight.themeButton.attrs['aria-label'],'深色主题');
-  assert.equal(zhLight.themeButton.attrs.title,'深色主题');
-  assert.equal(zhLight.menuLabel.textContent,'深色主题');
-  zhLight.click();
-  assert.equal(zhLight.root.dataset.theme,'dark');
-  assert.equal(zhLight.themeButton.attrs['aria-pressed'],'false');
-  assert.equal(zhLight.themeButton.attrs['aria-label'],'浅色主题');
-  assert.equal(zhLight.themeButton.attrs.title,'浅色主题');
-  assert.equal(zhLight.menuLabel.textContent,'浅色主题');
+function assertSpokenTheme(scenario,{lang,activeTheme}){
+  const expectedLabel=lang.startsWith('zh')?'浅色主题':'Light theme';
+  const expectedPressed=activeTheme==='light';
+  assert.equal(scenario.root.dataset.theme,activeTheme);
+  assert.equal(scenario.themeButton.attrs['aria-label'],expectedLabel);
+  assert.equal(scenario.themeButton.attrs.title,expectedLabel);
+  assert.equal(scenario.menuLabel.textContent,expectedLabel);
+  assert.equal(scenario.themeButton.attrs['aria-pressed'],String(expectedPressed));
+  assert.equal(
+    spokenToggleTheme(scenario.themeButton.attrs['aria-label'],scenario.themeButton.attrs['aria-pressed']),
+    activeTheme,
+    `spoken toggle meaning ("${scenario.themeButton.attrs['aria-label']}", aria-pressed=${scenario.themeButton.attrs['aria-pressed']}) must announce ${activeTheme} theme`,
+  );
+}
+
+for(const lang of ['en','zh-CN']){
+  const fromDark=runShellThemeScenario({lang,savedTheme:'dark'});
+  assertSpokenTheme(fromDark,{lang,activeTheme:'dark'});
+  fromDark.click();
+  assertSpokenTheme(fromDark,{lang,activeTheme:'light'});
+  fromDark.click();
+  assertSpokenTheme(fromDark,{lang,activeTheme:'dark'});
+  fromDark.syncStorage('light');
+  assertSpokenTheme(fromDark,{lang,activeTheme:'light'});
+  fromDark.syncStorage('dark',null);
+  assertSpokenTheme(fromDark,{lang,activeTheme:'dark'});
+
+  const fromLight=runShellThemeScenario({lang,savedTheme:'light'});
+  assertSpokenTheme(fromLight,{lang,activeTheme:'light'});
+  fromLight.click();
+  assertSpokenTheme(fromLight,{lang,activeTheme:'dark'});
+  fromLight.syncStorage('light');
+  assertSpokenTheme(fromLight,{lang,activeTheme:'light'});
 }
 
 // 7. licenses.html same-origin referrer Back link and removal of static theme override.

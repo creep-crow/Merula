@@ -147,9 +147,12 @@ class DocsConsistencyTests(unittest.TestCase):
         self.assertIn("首次使用设置", guide_zh)
         self.assertIn("保存输出", guide_zh)
 
-        self.assertIn("Ordinary session changes apply on the next start", guide_en)
+        self.assertIn(
+            "Settings that require a restart take effect on the next session start",
+            guide_en,
+        )
         self.assertIn("resident AoIP", guide_en)
-        self.assertIn("常规会话设置在下次启动播放会话时生效", guide_zh)
+        self.assertIn("需要重启会话的设置在下次启动播放会话时生效", guide_zh)
         self.assertIn("仅驻留 AoIP", guide_zh)
 
 
