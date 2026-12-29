@@ -8,7 +8,7 @@
     font-size: var(--text-sm);
   }
   .configuration :where(button, input, summary, select, textarea, [tabindex]) {
-    scroll-margin-block: calc(var(--topbar-h) + 72px) 110px;
+    scroll-margin-block: calc(var(--topbar-h) + max(var(--config-jump-h, 0px) + 16px, 72px)) 110px;
   }
   .config-toolbar:has(#configTabs[hidden]) { border-bottom: 0; }
   .config-toolbar {
@@ -38,16 +38,23 @@
     top: 100%;
     right: var(--page-edge);
     display: grid;
-    gap: 10px;
+    gap: 8px;
     width: min(calc(100vw - 2 * var(--page-edge)), 570px);
-    max-height: min(64dvh, 600px);
+    max-height: min(78dvh, 720px);
     overscroll-behavior: contain;
     overflow-y: auto;
     color: var(--ink-secondary);
-    background: var(--bg-raised);
+    background-color: var(--bg-raised);
+    background-image:
+      linear-gradient(to top, var(--bg-raised) 35%, color-mix(in srgb, var(--bg-raised) 0%, transparent)),
+      linear-gradient(to top, rgb(0 0 0 / 18%), transparent);
+    background-position: bottom, bottom;
+    background-repeat: no-repeat;
+    background-size: 100% 34px, 100% 22px;
+    background-attachment: local, scroll;
     border: 1px solid var(--border-control);
     border-radius: var(--radius-ctl);
-    padding: var(--section-pad);
+    padding: 12px var(--section-pad);
   }
   .session-panel > * { min-width: 0; }
   .config-tabs button {
@@ -227,20 +234,53 @@
 
   @media (max-width: 767px) {
     .configuration { --section-pad: 10px; --page-edge: 10px; }
+    .configuration :where(button, input, summary, select, textarea, [tabindex]) {
+      scroll-margin-block-end: 78px;
+    }
     .config-toolbar { grid-template-columns: minmax(0, 1fr); gap: 0; }
     .config-tabs { gap: 4px; grid-row: 1; }
     .config-tabs button { flex: 1; padding-inline: 3px; }
     .shell-actions:has(.config-status) { width: min(100%, 320px); }
     .shell-actions .config-status { width: 100%; }
-    .shell-actions .session-panel { position: static; width: 100%; max-height: 50dvh; background: none; border: 0; border-block: 1px solid var(--border-hairline); }
+    .shell-actions .session-panel {
+      position: static;
+      width: 100%;
+      max-height: 50dvh;
+      padding: 10px 10px 14px;
+      margin-bottom: 6px;
+      border: 0;
+      border-block: 1px solid var(--border-hairline);
+      border-radius: 0;
+    }
     .config-status > summary { justify-content: space-between; }
     .config-status > summary::after { margin-inline-start: auto; }
     .config-fields { grid-template-columns: minmax(0, 1fr); }
-    .config-dock { margin-inline: calc(-1 * var(--page-edge)); display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
-    .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.5fr 1fr; gap: 6px; }
+    .config-dock {
+      margin-inline: calc(-1 * var(--page-edge));
+      padding: 6px var(--page-edge);
+      padding-bottom: max(6px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 3px;
+    }
+    .config-dock .config-actions-buttons { display: grid; grid-template-columns: 1.4fr 1fr; gap: 6px; }
     .config-dock .config-actions-buttons:has([hidden]) { grid-template-columns: 1fr; }
-    .config-dock .config-actions-buttons button { padding-inline: 4px; }
-    .config-dock .result-bar, .config-dock #dirtyState { justify-content: start; text-align: start; }
+    .config-dock .config-actions-buttons button {
+      min-height: 36px;
+      padding: 4px 8px;
+      font-size: var(--text-sm);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .config-dock .result-bar, .config-dock #dirtyState {
+      justify-content: center;
+      text-align: center;
+      gap: 4px 8px;
+      font-size: var(--text-micro);
+      line-height: 1.25;
+    }
   }
 }
 @layer components {
@@ -271,7 +311,11 @@
     user-select: text;
   }
   .runtime-item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 8px; padding-block: 3px; }
-  .runtime-value { color: var(--ink-primary); text-align: end; }
+  .runtime-value { color: var(--ink-primary); text-align: end; overflow-wrap: break-word; }
+  @media (max-width: 767px) {
+    .runtime-item { grid-template-columns: minmax(0, 1fr); gap: 2px; padding-block: 4px; }
+    .runtime-value { text-align: start; }
+  }
   .runtime-raw-details { border-top: 1px solid var(--border-hairline); }
   #runtimeRawJson, #rawConfig {
     width: 100%;
@@ -372,7 +416,7 @@
   .session-revision:is([data-state="drift"], [data-state="pending"]),
   #dirtyState:is([data-tone="dirty"], [data-tone="warn"]),
   #result[data-tone="warn"], .inline-feedback[data-tone="warn"] { color: var(--ink-warning); }
-  :is(.config-dock p, .inline-feedback, .field-warning, #endpointInfo, #dirtyState):empty { display: none; }
+  :is(.config-dock p, .inline-feedback, .field-warning, #dirtyState):empty { display: none; }
   #result, #dirtyState { overflow-wrap: anywhere; }
   .session-revision { color: var(--ink-secondary); }
   .session-revision[data-state="synced"] { color: var(--ink-secondary); }
@@ -737,6 +781,14 @@
     .config-disclosure > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; }
     .config-disclosure > summary::after { grid-column: 3; }
     .apply-scope { margin-inline-start: 0; }
+    .config-dock .choose-output {
+      min-height: 24px;
+      padding: 1px 6px;
+      font-size: var(--text-micro);
+      gap: 5px;
+    }
+    .config-dock .choose-output .icon { width: 14px; height: 14px; }
+    .config-dock .result-undo-btn { min-height: 24px; padding: 1px 8px; font-size: var(--text-micro); }
   }
   @media (max-width: 480px) {
     .preset-bar-main { grid-template-columns: minmax(0, 1fr) auto; }

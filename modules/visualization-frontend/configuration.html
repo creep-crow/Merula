@@ -41,7 +41,6 @@
       <div class="session-panel">
         <p id="runtime" role="status" data-i18n="config.status.reading">正在读取…</p>
         <div id="runtimeConfig" class="runtime-summary" role="region" aria-label="运行时摘要" data-i18n-attr="aria-label:config.status.runtimeAria"></div>
-        <p id="endpointInfo"></p>
         <div id="editorHeader" class="editor-header" hidden>
           <h2 id="configTitle" data-i18n="config.tabs.playback">播放与公共 DSP</h2>
           <p id="applyInfo" data-i18n="config.applyInfo.playback">公共 DSP 与声道校准修改可实时生效。输出方式与 AoIP 参数修改后需重启会话。</p>
@@ -72,10 +71,6 @@
 </header>
 <main>
   <h1 class="sr-only" data-i18n="config.heading">输出链路配置</h1>
-  <aside class="config-navigator" id="configNavigator" hidden>
-    <figure class="speaker-map"></figure>
-    <nav data-i18n-attr="aria-label:config.nav.name" aria-label="调音与路由"></nav>
-  </aside>
   <div class="config-toolbar">
     <div id="configTabs" class="config-tabs" role="group" aria-label="配置类型" data-i18n-attr="aria-label:config.tabs.aria" hidden>
       <button id="playbackTab" type="button" aria-pressed="true" data-i18n="config.tabs.playback">播放与公共 DSP</button>
@@ -117,6 +112,10 @@
       <p id="presetFeedback" class="inline-feedback preset-feedback"></p>
     </section>
   </div>
+  <aside class="config-navigator" id="configNavigator" hidden>
+    <figure class="speaker-map"></figure>
+    <nav data-i18n-attr="aria-label:config.nav.name" aria-label="调音与路由"></nav>
+  </aside>
   <section id="configEditor" class="config-editor" data-offline="true">
     <section id="faultRecoveryBanner" class="fault-recovery-banner" role="alert" aria-live="assertive" aria-label="会话故障恢复" data-i18n-attr="aria-label:config.fault.bannerAria" hidden>
       <div class="fault-recovery-body">
