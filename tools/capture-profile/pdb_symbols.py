@@ -99,7 +99,7 @@ def _msf_streams(pdb):
     return stream
 
 
-def pdb_identity(pdb, stream):
+def pdb_identity(stream):
     info = stream(1)
     if len(info) < 28:
         raise ProfileError("PDB info stream missing")
@@ -130,11 +130,3 @@ def public_symbols(pdb):
             out.append((segment, offset, name))
         i += 2 + length
     return out
-
-
-def find_symbol(publics, decorated):
-    """Exact decorated-name match; returns (segment, offset) or None."""
-    for segment, offset, name in publics:
-        if name == decorated:
-            return segment, offset
-    return None
