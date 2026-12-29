@@ -67,7 +67,7 @@ function createFakeClock() {
   }
 
   async function flushMicrotasks() {
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 32; i++) {
       await Promise.resolve();
     }
   }
@@ -111,7 +111,7 @@ function createFakeClock() {
   };
 }
 
-function createWorkerHarness(tabCount, {sharedRendererTabs = false} = {}) {
+function createWorkerHarness(tabCount, {sharedRendererTabs = false, hooks = {}} = {}) {
   const clock = createFakeClock();
   const listeners = {
     onBeforeNavigate: [],
@@ -230,10 +230,18 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false} = {}) {
     tabs: {
       async query() {
         counts.tabsQuery++;
+        if (hooks.tabsQuery) return hooks.tabsQuery(() => [...tabs.values()].map(t => ({...t})));
         return [...tabs.values()].map(t => ({...t}));
       },
       async get(tabId) {
         counts.tabsGet++;
+        if (hooks.tabsGet) {
+          return hooks.tabsGet(tabId, () => {
+            const t = tabs.get(tabId);
+            if (!t) throw new Error('No tab');
+            return {...t};
+          });
+        }
         const t = tabs.get(tabId);
         if (!t) throw new Error('No tab');
         return {...t};
@@ -246,12 +254,14 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false} = {}) {
     debugger: {
       async getTargets() {
         counts.debuggerGetTargets++;
+        if (hooks.getTargets) return hooks.getTargets(() => [...targets.values()].map(t => ({...t})));
         return [...targets.values()].map(t => ({...t}));
       },
     },
     windows: {
       async getAll() {
         counts.windowsGetAll++;
+        if (hooks.windowsGetAll) return hooks.windowsGetAll(() => [...windows.values()].map(w => ({...w})));
         return [...windows.values()].map(w => ({...w}));
       },
       onBoundsChanged: {addListener: fn => listeners.onBoundsChanged.push(fn)},
@@ -260,6 +270,9 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false} = {}) {
       async getAllFrames({tabId}) {
         counts.getAllFrames++;
         counts.getAllFramesTabIds.push(tabId);
+        if (hooks.getAllFrames) {
+          return hooks.getAllFrames(tabId, () => (frames.get(tabId) || []).map(f => ({...f})));
+        }
         return (frames.get(tabId) || []).map(f => ({...f}));
       },
       onBeforeNavigate: {addListener: fn => listeners.onBeforeNavigate.push(fn)},
@@ -313,12 +326,22 @@ function createWorkerHarness(tabCount, {sharedRendererTabs = false} = {}) {
 }
 
 function createAgentPeerHarness(nowFn = () => Date.now()) {
-  const peer = {socket: null, latest: null, seen: 0, seq: 0, instance: null, routeKey: undefined};
+  const peer = {
+    socket: null,
+    latest: null,
+    seen: 0,
+    seq: 0,
+    instance: null,
+    routeKey: undefined,
+    snapshotValid: false,
+    snapshotSeq: 0,
+  };
   const state = {
     ended: false,
     destroyed: false,
     writes: [],
     invalidatedTabs: [],
+    invalidatedAll: 0,
     routeChanges: 0,
     publishes: 0,
   };
@@ -343,6 +366,11 @@ function createAgentPeerHarness(nowFn = () => Date.now()) {
       if (peer.latest) {
         peer.latest.blockedTabs = [...new Set([...(peer.latest.blockedTabs || []), tabId])];
       }
+    },
+    onInvalidateAll() {
+      state.invalidatedAll++;
+      state.routeChanges++;
+      state.publishes++;
     },
     onRouteChange() {
       state.routeChanges++;
@@ -740,4 +768,387 @@ test('agent consume() skips publish on heartbeat and duplicate routeKey, and enf
   fakeHeader.writeBigUInt64BE(1048577n, 2);
   oversizedAgent.consume(fakeHeader);
   assert.equal(oversizedAgent.state.destroyed, true);
+});
+
+test('two-tab shared-renderer fixture with failed frame enumeration rejects partial ownership, retries with bounded backoff, and recovers both candidates', async () => {
+  let tab2FailuresRemaining = 2;
+  const worker = createWorkerHarness(2, {
+    sharedRendererTabs: true,
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 2 && tab2FailuresRemaining > 0) {
+          tab2FailuresRemaining--;
+          throw new Error('transient getAllFrames failure');
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrlShared = 'C'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrlShared}];
+
+  await worker.connectAndInitialSync();
+
+  // Immediately after failed initial enumeration: no partial snapshot sent, no apparent sole owner
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(agent.peer.latest, null);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0);
+  assert.equal(selectLogicalOwners(components, collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()), new Map()).size, 0);
+
+  // First retry at +250ms also fails for tab 2 -> still no partial ownership
+  await worker.clock.advance(250);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, worker.clock.now()).size, 0);
+
+  // Second retry at +500ms succeeds -> recovers BOTH candidates and withholds selection
+  await worker.clock.advance(500);
+  assert.equal(agent.peer.snapshotValid, true);
+  const ownersAfterRecovery = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(ownersAfterRecovery.get(5000)?.size, 2, 'both shared-renderer tabs must be recovered');
+  const owned = selectLogicalOwners(components, ownersAfterRecovery, new Map());
+  assert.equal(owned.has(ctrlShared), false, 'shared renderer must withhold selection after recovery');
+
+  // Advance to 10 seconds total: selection remains withheld and idle heartbeats make 0 IPC calls
+  worker.resetCounts();
+  await worker.clock.advance(9250);
+  assert.equal(worker.counts.getAllFrames, 0);
+  const ownersAt10s = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+  assert.equal(ownersAt10s.get(5000)?.size, 2);
+  assert.equal(selectLogicalOwners(components, ownersAt10s, new Map()).has(ctrlShared), false);
+});
+
+test('persistent frame enumeration failure keeps connection liveness separate from snapshot validity over 10s with bounded backoff', async () => {
+  const retryTimes = [];
+  const worker = createWorkerHarness(2, {
+    sharedRendererTabs: true,
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 2) {
+          retryTimes.push(worker.clock.now());
+          throw new Error('persistent getAllFrames failure');
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  const targetIds = new Set([...worker.targets.values()].map(t => t.id));
+  const ctrlShared = 'D'.repeat(32);
+  const components = [{component_type: 1, render_process_id: 5000, controllerId: ctrlShared}];
+
+  await worker.connectAndInitialSync();
+
+  for (let sec = 1; sec <= 10; sec++) {
+    await worker.clock.advance(1000);
+    // Connection remains alive via heartbeats
+    assert.ok(worker.clock.now() - agent.peer.seen <= 1000, `connection must remain live at t=${sec}s`);
+    // Snapshot validity stays false so tab 1 is NEVER exposed as a sole apparent owner
+    assert.equal(agent.peer.snapshotValid, false, `snapshot must remain invalid at t=${sec}s`);
+    const owners = collectOwners(new Set([agent.peer]), targetIds, worker.clock.now());
+    assert.equal(owners.size, 0, `no apparent owner allowed at t=${sec}s`);
+    assert.equal(selectLogicalOwners(components, owners, new Map()).has(ctrlShared), false);
+  }
+
+  // Backoff intervals must grow exponentially up to 4000ms cap (250, 500, 1000, 2000, 4000 -> ~6 attempts in 10s)
+  assert.ok(retryTimes.length >= 4 && retryTimes.length <= 7, `expected bounded retries, got ${retryTimes.length}`);
+  assert.equal(retryTimes[1] - retryTimes[0], 250);
+  assert.equal(retryTimes[2] - retryTimes[1], 500);
+  assert.equal(retryTimes[3] - retryTimes[2], 1000);
+  assert.equal(retryTimes[4] - retryTimes[3], 2000);
+  if (retryTimes.length >= 6) {
+    assert.equal(retryTimes[5] - retryTimes[4], 4000);
+  }
+});
+
+test('failed dirty-tab refresh retains failed dirty ID, invalidates previous snapshot, and retries with bounded backoff', async () => {
+  let failTab2Once = false;
+  const worker = createWorkerHarness(2, {
+    sharedRendererTabs: true,
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 2 && failTab2Once) {
+          failTab2Once = false;
+          throw new Error('dirty refresh failure');
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  await worker.connectAndInitialSync();
+  assert.equal(agent.peer.snapshotValid, true);
+  worker.resetCounts();
+
+  // Tab 2 commits a navigation and its getAllFrames fails once
+  failTab2Once = true;
+  worker.frames.set(2, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-2-v2', processId: 5000, documentLifecycle: 'active'},
+  ]);
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 2, frameId: 0});
+  }
+  await worker.clock.advance(80);
+
+  // Worker must invalidate the previous snapshot rather than keep stale/partial identity alive
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(agent.peer.latest, null);
+  assert.equal(agent.state.invalidatedAll, 1);
+  assert.deepEqual(worker.counts.getAllFramesTabIds, [2]);
+
+  // Retry after 250ms backoff queries ONLY retained dirty tab 2 and restores valid snapshot
+  await worker.clock.advance(250);
+  assert.deepEqual(worker.counts.getAllFramesTabIds, [2, 2]);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.find(t => t.tabId === 2).frames[0].documentId, 'doc-2-v2');
+});
+
+test('initial debugger.getTargets failure retries with bounded backoff and recovers valid snapshot', async () => {
+  let failuresRemaining = 2;
+  const attemptTimes = [];
+  const worker = createWorkerHarness(3, {
+    hooks: {
+      async getTargets(defaultImpl) {
+        attemptTimes.push(worker.clock.now());
+        if (failuresRemaining > 0) {
+          failuresRemaining--;
+          throw new Error('debugger.getTargets unavailable');
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  await worker.connectAndInitialSync();
+  assert.equal(attemptTimes.length, 1);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(agent.peer.latest, null);
+
+  // First retry at +250ms fails
+  await worker.clock.advance(250);
+  assert.equal(attemptTimes.length, 2);
+  assert.equal(agent.peer.snapshotValid, false);
+
+  // Second retry at +500ms succeeds
+  await worker.clock.advance(500);
+  assert.equal(attemptTimes.length, 3);
+  assert.equal(attemptTimes[1] - attemptTimes[0], 250);
+  assert.equal(attemptTimes[2] - attemptTimes[1], 500);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest?.tabs?.length, 3);
+});
+
+test('navigation during a full refresh does not let an obsolete document back into the snapshot', async () => {
+  let releaseFirstTab1Frames = null;
+  let tab1Calls = 0;
+  const worker = createWorkerHarness(2, {
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 1) {
+          tab1Calls++;
+          if (tab1Calls === 1) {
+            return new Promise(resolve => {
+              releaseFirstTab1Frames = () =>
+                resolve([
+                  {
+                    frameId: 0,
+                    parentFrameId: -1,
+                    documentId: 'doc-1-obsolete',
+                    processId: 1001,
+                    documentLifecycle: 'active',
+                  },
+                ]);
+            });
+          }
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  // Start initial connect full refresh; tab 1 getAllFrames is paused in flight
+  await worker.connectAndInitialSync();
+  assert.ok(releaseFirstTab1Frames, 'initial full refresh must have paused on tab 1 getAllFrames');
+
+  // While full refresh is in flight, tab 1 navigates to doc-1-current
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-current', processId: 1001, documentLifecycle: 'active'},
+  ]);
+  for (const fn of worker.listeners.onBeforeNavigate) {
+    fn({tabId: 1, frameId: 0, url: 'https://example.test/tab-1-new'});
+  }
+  for (const fn of worker.listeners.onCommitted) {
+    fn({tabId: 1, frameId: 0, url: 'https://example.test/tab-1-new'});
+  }
+
+  // Now resolve the obsolete in-flight getAllFrames response
+  releaseFirstTab1Frames();
+  await worker.clock.flushMicrotasks();
+
+  // Obsolete document must NEVER appear in any sent snapshot
+  for (const msg of worker.sentMessages) {
+    if (!Array.isArray(msg.tabs)) continue;
+    const t1 = msg.tabs.find(t => t.tabId === 1);
+    assert.notEqual(t1?.frames?.[0]?.documentId, 'doc-1-obsolete', 'obsolete document must not enter snapshot');
+  }
+
+  // Advance past debounce for the follow-up dirty refresh -> snapshot has doc-1-current
+  await worker.clock.advance(80);
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs.find(t => t.tabId === 1).frames[0].documentId, 'doc-1-current');
+});
+
+test('connection generation guard discards stale async results across disconnect and reconnect', async () => {
+  let releaseConn1Frames = null;
+  let tab1Calls = 0;
+  const worker = createWorkerHarness(1, {
+    hooks: {
+      async getAllFrames(tabId, defaultImpl) {
+        if (tabId === 1) {
+          tab1Calls++;
+          if (tab1Calls === 1) {
+            return new Promise(resolve => {
+              releaseConn1Frames = () =>
+                resolve([
+                  {
+                    frameId: 0,
+                    parentFrameId: -1,
+                    documentId: 'doc-1-stale-conn1',
+                    processId: 1001,
+                    documentLifecycle: 'active',
+                  },
+                ]);
+            });
+          }
+        }
+        return defaultImpl();
+      },
+    },
+  });
+  const agent = createAgentPeerHarness(worker.clock.now);
+  worker.onSend(raw => agent.sendRaw(raw));
+
+  // Connection 1 starts full refresh and pauses on getAllFrames
+  await worker.connectAndInitialSync();
+  assert.ok(releaseConn1Frames);
+
+  // Connection 1 closes; document updates; connection 2 opens and completes sync
+  worker.sockets[0].close();
+  worker.frames.set(1, [
+    {frameId: 0, parentFrameId: -1, documentId: 'doc-1-fresh-conn2', processId: 1001, documentLifecycle: 'active'},
+  ]);
+  await worker.clock.advance(1000);
+  assert.equal(worker.sockets.length, 2);
+  worker.sockets[1].open();
+  await worker.clock.flushMicrotasks();
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(agent.peer.latest.tabs[0].frames[0].documentId, 'doc-1-fresh-conn2');
+
+  // Now connection 1's stale getAllFrames resolves -> must be discarded completely
+  releaseConn1Frames();
+  await worker.clock.flushMicrotasks();
+  assert.equal(agent.peer.latest.tabs[0].frames[0].documentId, 'doc-1-fresh-conn2');
+  for (const msg of worker.sentMessages) {
+    if (!Array.isArray(msg.tabs)) continue;
+    assert.notEqual(msg.tabs[0]?.frames?.[0]?.documentId, 'doc-1-stale-conn1');
+  }
+});
+
+test('agent separates connection liveness from snapshot validity, rejects partial ownership data, and requires a new valid snapshot after instance change', () => {
+  let now = 5000;
+  const agent = createAgentPeerHarness(() => now);
+  const targetIds = new Set(['t-1', 't-2']);
+
+  const tabA = {
+    tabId: 1,
+    windowId: 1,
+    targetId: 't-1',
+    audible: true,
+    active: true,
+    bounds: {left: 0, top: 0, width: 1000, height: 700, state: 'normal'},
+    frames: [{frameId: 0, parentFrameId: -1, documentId: 'doc-1', processId: 100, lifecycle: 'active'}],
+  };
+
+  // Heartbeat before any valid snapshot keeps connection live but snapshotValid remains false
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 1, heartbeat: true});
+  assert.equal(agent.peer.seen, 5000);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+
+  // Valid snapshot enables ownership
+  now = 5500;
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 2, blockedTabs: [], tabs: [tabA]});
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(100)?.size, 1);
+  const publishesAfterValid = agent.state.publishes;
+
+  // Partial ownership data (missing frames array) is rejected and clears snapshot validity
+  now = 6000;
+  agent.sendJson({
+    version: 1,
+    instance: 'inst-1',
+    seq: 3,
+    blockedTabs: [],
+    tabs: [tabA, {tabId: 2, windowId: 1, targetId: 't-2', frames: null}],
+  });
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(agent.peer.latest, null);
+  assert.equal(agent.state.publishes, publishesAfterValid + 1);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+
+  // Restore valid snapshot for inst-1
+  now = 6500;
+  agent.sendJson({version: 1, instance: 'inst-1', seq: 4, blockedTabs: [], tabs: [tabA]});
+  assert.equal(agent.peer.snapshotValid, true);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).get(100)?.size, 1);
+  const publishesBeforeInstanceChange = agent.state.publishes;
+
+  // Instance change followed by heartbeat clears old snapshot and requires a new valid snapshot
+  now = 7000;
+  agent.sendJson({version: 1, instance: 'inst-2', seq: 1, heartbeat: true});
+  assert.equal(agent.peer.instance, 'inst-2');
+  assert.equal(agent.peer.seen, 7000, 'connection liveness updates on new instance heartbeat');
+  assert.equal(agent.peer.snapshotValid, false, 'instance change must invalidate prior snapshot');
+  assert.equal(agent.peer.latest, null);
+  assert.equal(agent.state.publishes, publishesBeforeInstanceChange + 1);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+
+  // Subsequent heartbeats on inst-2 still do not restore ownership without a valid snapshot
+  now = 7500;
+  agent.sendJson({version: 1, instance: 'inst-2', seq: 2, heartbeat: true, snapshotValid: true});
+  assert.equal(agent.peer.seen, 7500);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
+
+  // New valid snapshot for inst-2 restores ownership under inst-2
+  now = 8000;
+  const tabB = {
+    ...tabA,
+    tabId: 2,
+    targetId: 't-2',
+    frames: [{frameId: 0, parentFrameId: -1, documentId: 'doc-2', processId: 200, lifecycle: 'active'}],
+  };
+  agent.sendJson({version: 1, instance: 'inst-2', seq: 3, blockedTabs: [], tabs: [tabB]});
+  assert.equal(agent.peer.snapshotValid, true);
+  const ownersInst2 = collectOwners(new Set([agent.peer]), targetIds, now);
+  assert.equal(ownersInst2.has(100), false);
+  assert.equal(ownersInst2.get(200)?.get('inst-2:2')?.documentId, 'doc-2');
+
+  // Heartbeat with snapshotValid: false keeps connection alive while invalidating ownership
+  now = 8500;
+  agent.sendJson({version: 1, instance: 'inst-2', seq: 4, heartbeat: true, snapshotValid: false});
+  assert.equal(agent.peer.seen, 8500);
+  assert.equal(agent.peer.snapshotValid, false);
+  assert.equal(collectOwners(new Set([agent.peer]), targetIds, now).size, 0);
 });

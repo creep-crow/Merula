@@ -17,7 +17,7 @@ export function collectOwners(peers,targetIds,now=Date.now()){
  const map=new Map();
  if(!targetIds)return map;
  for(const peer of peers){
-  if(!peer.latest||now-peer.seen>3000)continue;
+  if(!peer.latest||!peer.snapshotValid||peer.latest.instance!==peer.instance||now-peer.seen>3000)continue;
   const blocked=new Set(peer.latest.blockedTabs||[]);
   for(const t of peer.latest.tabs||[]){
    if(blocked.has(t.tabId)||!targetIds.has(t.targetId))continue;
@@ -36,8 +36,29 @@ export function collectOwners(peers,targetIds,now=Date.now()){
  return map;
 }
 
-export function createPeerConsumer({peer,socket,onInvalidateTab,onRouteChange,onPublish,now=()=>Date.now()}){
+function isValidSnapshotMessage(m){
+ if(m.snapshotValid===false||m.complete===false||m.partial===true)return false;
+ if(!Array.isArray(m.tabs)||m.tabs.length>512)return false;
+ for(const t of m.tabs){
+  if(!t||typeof t!=='object'||!Number.isSafeInteger(t.tabId)||!Array.isArray(t.frames))return false;
+ }
+ return true;
+}
+
+export function createPeerConsumer({peer,socket,onInvalidateTab,onInvalidateAll,onRouteChange,onPublish,now=()=>Date.now()}){
  let wire=Buffer.alloc(0),fragments=[];
+ function invalidatePeer(){
+  peer.latest=null;
+  peer.snapshotValid=false;
+  peer.snapshotSeq=0;
+  peer.routeKey=undefined;
+  if(onInvalidateAll){
+   onInvalidateAll();
+  }else{
+   onRouteChange();
+   onPublish();
+  }
+ }
  function consume(chunk){
   if(chunk&&chunk.length)wire=wire.length?Buffer.concat([wire,chunk]):chunk;
   try{
@@ -62,20 +83,51 @@ export function createPeerConsumer({peer,socket,onInvalidateTab,onRouteChange,on
     const m=JSON.parse(Buffer.concat(fragments).toString());
     fragments=[];
     if(m.version!==1||typeof m.instance!=='string'||!Number.isSafeInteger(m.seq))continue;
-    if(peer.instance!==m.instance){peer.instance=m.instance;peer.seq=0;}
+    const hadPreviousValid=Boolean(peer.snapshotValid||peer.latest);
+    const instanceChanged=peer.instance!==m.instance;
+    if(instanceChanged){
+     peer.instance=m.instance;
+     peer.seq=0;
+     peer.latest=null;
+     peer.snapshotValid=false;
+     peer.snapshotSeq=0;
+     peer.routeKey=undefined;
+    }
     if(m.seq<=peer.seq)continue;
     peer.seq=m.seq;peer.seen=now();
-    if(m.heartbeat===true)continue;
+    if(m.heartbeat===true){
+     const invalidHeartbeat=m.snapshotValid===false||(peer.snapshotValid&&m.snapshotSeq!==undefined&&m.snapshotSeq!==peer.snapshotSeq);
+     if(invalidHeartbeat&&(peer.snapshotValid||peer.latest||hadPreviousValid)){
+      invalidatePeer();
+     }else if(instanceChanged&&hadPreviousValid){
+      invalidatePeer();
+     }
+     continue;
+    }
+    if(m.invalidateAll===true){
+     invalidatePeer();
+     continue;
+    }
     if(m.invalidateTab!==undefined){
      peer.routeKey=undefined;
      onInvalidateTab(m.invalidateTab);
-    }else if(Array.isArray(m.tabs)&&m.tabs.length<=512){
+     continue;
+    }
+    if(Array.isArray(m.tabs)&&m.tabs.length<=512){
+     if(!isValidSnapshotMessage(m)){
+      invalidatePeer();
+      continue;
+     }
      const routeKey=JSON.stringify([m.blockedTabs,m.tabs.map(t=>[t.tabId,t.targetId,t.frames])]);
-     const changed=peer.routeKey!==routeKey;
+     const changed=!peer.snapshotValid||peer.routeKey!==routeKey;
      if(changed)onRouteChange();
      peer.routeKey=routeKey;
      peer.latest=m;
+     peer.snapshotValid=true;
+     peer.snapshotSeq=m.seq;
      if(changed)onPublish();
+    }else if(instanceChanged&&hadPreviousValid){
+     invalidatePeer();
     }
    }
   }catch{socket.destroy();}
@@ -103,11 +155,12 @@ function currentRecords(){if(!lastNative||!sourceInfo||Date.now()-lastNativeAt>5
 function publish(){const records=currentRecords(),b=Buffer.alloc(32+96*records.length);b.writeUInt32LE(0x3149424e,0);b.writeUInt32LE(1,4);b.writeUInt32LE(records.length,8);b.writeUInt32LE(96,12);b.writeBigUInt64LE(BigInt(lastNative?.validatedQpcNs||0),16);records.forEach((r,i)=>{const o=32+i*96;b.writeUInt32LE(r.hostPid,o);b.writeUInt32LE(r.sourcePid,o+4);for(const [off,v]of [[8,r.sourceStarted],[16,r.queue],[24,r.mapping],[32,r.control],[40,r.validatedQpcNs],[48,r.keyHi],[56,r.keyLo],[80,r.browserStarted]])b.writeBigUInt64LE(v,o+off);for(const[off,v]of [[64,r.browserPid],[68,r.tabId],[72,r.windowId],[76,r.generation]])b.writeUInt32LE(v>>>0,o+off);});if(lastPublishedBuffer&&b.equals(lastPublishedBuffer))return;lastPublishedBuffer=b;atomicAsync(cfg.identityFile,b).then(ok=>{if(!ok&&lastPublishedBuffer===b)lastPublishedBuffer=null;}).catch(e=>{if(lastPublishedBuffer===b)lastPublishedBuffer=null;console.error('Merula identity publish error',String(e));});}
 function invalidate(){lastNative=null;lastNativeAt=0;dirty=true;publish();}
 const server=http.createServer((req,res)=>{res.writeHead(404);res.end();});
-server.on('upgrade',(req,socket,head)=>{if(req.url!=='/identity'||req.headers.origin!=='chrome-extension://'+cfg.extensionId||!req.headers['sec-websocket-key']){socket.destroy();return;}const accept=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');const peer={socket,latest:null,seen:0,seq:0,instance:null,routeKey:undefined};peers.add(peer);
+server.on('upgrade',(req,socket,head)=>{if(req.url!=='/identity'||req.headers.origin!=='chrome-extension://'+cfg.extensionId||!req.headers['sec-websocket-key']){socket.destroy();return;}const accept=crypto.createHash('sha1').update(req.headers['sec-websocket-key']+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');const peer={socket,latest:null,seen:0,seq:0,instance:null,routeKey:undefined,snapshotValid:false,snapshotSeq:0};peers.add(peer);
  const consume=createPeerConsumer({
   peer,
   socket,
   onInvalidateTab(tabId){for(const [token,owner]of logicalOwners())if(owner.instance===peer.instance&&owner.tabId===tabId)retiredControllers.set(token,owner.documentId);if(peer.latest){peer.latest.blockedTabs=[...new Set([...(peer.latest.blockedTabs||[]),tabId])];}invalidate();},
+  onInvalidateAll(){invalidate();},
   onRouteChange(){dirty=true;},
   onPublish(){publish();}
  });
