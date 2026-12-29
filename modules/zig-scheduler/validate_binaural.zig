@@ -32,10 +32,9 @@ fn projectForPlayback(value: *u.Value, sample_rate: u64) ![]u8 {
             removeField(binaural, "sofaLibrary");
         }
     }
-    if (sample_rate == 88200 or sample_rate == 176400 or sample_rate == 192000) {
-        if (value.* == .object) {
-            const rate = value.object.getPtr("sampleRate") orelse return error.InvalidBinauralConfig;
-            rate.* = .{ .integer = 48000 };
+    if (value.* == .object) {
+        if (value.object.getPtr("sampleRate")) |rate| {
+            rate.* = .{ .integer = if (sample_rate == 88200 or sample_rate == 176400 or sample_rate == 192000) 48000 else @intCast(sample_rate) };
         }
     }
     return u.json(value.*);

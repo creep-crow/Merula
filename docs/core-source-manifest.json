@@ -7994,8 +7994,8 @@
       "path": "modules/zig-scheduler/validate_binaural.zig",
       "origin": "public-maintained",
       "publicBaseRevision": "cf9badb42061e90250489a6e336325bb42b8da10",
-      "bytes": 8523,
-      "sha256": "1a21a5bb8ffe17fa6a86e754d8825c5fe0cab9847267bae0cedfc3758d57e498"
+      "bytes": 8494,
+      "sha256": "19739da3560a85273467f1c1bba26a274612ed25edd33f6d22ee74e0c527e8d3"
     },
     {
       "path": "modules/zig-scheduler/wasapi_control.zig",
